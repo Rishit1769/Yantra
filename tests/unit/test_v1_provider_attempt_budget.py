@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 import pytest
 from pydantic import ValidationError
@@ -368,3 +368,29 @@ def test_config_rejects_negative_and_non_finite_limits() -> None:
         AttemptBudgetConfig(account_cost_limit_usd=Decimal("NaN"))
     with pytest.raises(ValidationError):
         AttemptBudgetConfig(max_in_flight_total=0)
+
+
+async def test_ambient_decimal_rounding_cannot_bypass_strict_ceiling() -> None:
+    budget = _budget(global_cost_limit_usd=Decimal("0.099"))
+    with localcontext() as ambient:
+        ambient.prec = 2
+        first = await budget.reserve(KEY_A, cost_usd=Decimal("0.0495"))
+        second = await budget.reserve(KEY_A, cost_usd=Decimal("0.0495"))
+        with pytest.raises(AttemptBudgetExceededError):
+            await budget.reserve(KEY_B, cost_usd=Decimal("0.000001"))
+        await second.release_unspent()
+        await first.settle_observed(tokens=1, cost_usd=Decimal("0.0497"))
+        snapshot = await budget.snapshot()
+    assert snapshot.spent_cost_usd == Decimal("0.0497")
+    assert snapshot.remaining_cost_usd == Decimal("0.0493")
+    assert snapshot.reserved_cost_usd == 0
+
+
+async def test_excessive_decimal_exponents_cannot_change_a_balance() -> None:
+    budget = _budget()
+    reservation = await budget.reserve(KEY_A, cost_usd=Decimal("0.05"))
+    with pytest.raises(ValueError, match="amount or precision"):
+        await reservation.settle_observed(tokens=1, cost_usd=Decimal("1e1000000"))
+    assert not reservation.settled
+    assert (await budget.snapshot()).reserved_cost_usd == Decimal("0.05")
+    await reservation.release_unspent()

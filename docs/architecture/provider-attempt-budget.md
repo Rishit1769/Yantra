@@ -103,7 +103,8 @@ else:
 - `budget.snapshot()` returns an immutable `AttemptBudgetSnapshot` with global
   balances, rejection counters and one `AttemptAccountBudgetSnapshot` per
   retained account. Token and cost totals identify observed usage and retained
-  estimates separately at both levels.
+  estimates separately at both levels. Ledger arithmetic uses its own decimal
+  context. Monetary inputs support up to 256 integer and fractional digits.
 - `reservation.settled` and `budget.is_settled(handle)` are advisory reads.
 
 ## Accounting semantics

@@ -34,13 +34,15 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Context, Decimal, localcontext
 from enum import StrEnum
 from typing import Final, Literal, Self
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from yantra.core.errors import ExecutionBudgetError
 from yantra.providers.attempt_gate import ProviderEndpointKey
@@ -48,6 +50,8 @@ from yantra.providers.attempt_gate import ProviderEndpointKey
 DEFAULT_MAX_IN_FLIGHT_TOTAL: Final = 256
 DEFAULT_MAX_IN_FLIGHT_PER_ACCOUNT: Final = 16
 DEFAULT_MAX_KNOWN_ACCOUNTS: Final = 1024
+_MAX_COST_DECIMAL_PLACES: Final = 256
+_COST_CONTEXT: Final = Context(prec=1024)
 
 BudgetDimension = Literal["tokens", "cost"]
 BudgetScope = Literal["global", "account"]
@@ -176,6 +180,13 @@ class AttemptBudgetConfig(BaseModel):
     account_cost_limit_usd: Decimal | None = Field(default=None, ge=0)
     strict_estimates: bool = True
     configured_accounts: frozenset[ProviderEndpointKey] | None = None
+
+    @field_validator("global_cost_limit_usd", "account_cost_limit_usd")
+    @classmethod
+    def cost_limit_precision_is_bounded(cls, value: Decimal | None) -> Decimal | None:
+        if value is not None:
+            _require_nonnegative_decimal(value, name="USD cost limit")
+        return value
 
     @model_validator(mode="after")
     def configured_accounts_fit(self) -> Self:
@@ -390,7 +401,7 @@ class ProviderAttemptBudget:
         if cost_usd is not None:
             _require_nonnegative_decimal(cost_usd, name="cost_usd")
 
-        async with self._lock:
+        async with self._accounting():
             allowed = self._config.configured_accounts
             if allowed is not None and key not in allowed:
                 self._admission_rejections += 1
@@ -449,7 +460,7 @@ class ProviderAttemptBudget:
         if cost_usd is not None:
             _require_nonnegative_decimal(cost_usd, name="cost_usd")
 
-        async with self._lock:
+        async with self._accounting():
             state = self._require_active_locked(reservation)
             tokens_observed = tokens is not None
             cost_observed = cost_usd is not None
@@ -488,7 +499,7 @@ class ProviderAttemptBudget:
         """
         reason = UnknownSettlementReason(reason)
 
-        async with self._lock:
+        async with self._accounting():
             state = self._require_active_locked(reservation)
             tokens_spent = _int_or_zero(reservation.reserved_tokens)
             cost_spent = _decimal_or_zero(reservation.reserved_cost_usd)
@@ -509,7 +520,7 @@ class ProviderAttemptBudget:
 
     async def release_unspent(self, reservation: AttemptBudgetReservation) -> bool:
         """Release a reservation without spending; ``True`` only for the first call."""
-        async with self._lock:
+        async with self._accounting():
             state = self._accounts.get(reservation.key)
             if state is None or self._active.get(reservation.reservation_id) is not reservation:
                 return False
@@ -524,7 +535,7 @@ class ProviderAttemptBudget:
 
     async def snapshot(self) -> AttemptBudgetSnapshot:
         """Return a consistent, credential-free view of every balance."""
-        async with self._lock:
+        async with self._accounting():
             accounts = tuple(self._account_snapshot(state) for state in self._accounts.values())
             return AttemptBudgetSnapshot(
                 max_in_flight_total=self._config.max_in_flight_total,
@@ -564,6 +575,14 @@ class ProviderAttemptBudget:
                 tracked_accounts=len(self._accounts),
                 accounts=accounts,
             )
+
+    @asynccontextmanager
+    async def _accounting(self) -> AsyncGenerator[None]:
+        # Hold a private arithmetic context so caller precision and rounding
+        # cannot make a strict ceiling optimistic or corrupt an existing balance.
+        async with self._lock:
+            with localcontext(_COST_CONTEXT):
+                yield
 
     # -- internals (ledger lock held by the caller) -------------------------
 
@@ -852,3 +871,10 @@ def _require_nonnegative_decimal(value: object, *, name: str) -> None:
         raise TypeError(f"{name} must be a Decimal, not {type(value).__name__}")
     if not value.is_finite() or value < 0:
         raise ValueError(f"{name} must be a finite nonnegative Decimal")
+    exponent = value.as_tuple().exponent
+    if (
+        not isinstance(exponent, int)
+        or abs(exponent) > _MAX_COST_DECIMAL_PLACES
+        or value.adjusted() >= _MAX_COST_DECIMAL_PLACES
+    ):
+        raise ValueError(f"{name} exceeds the supported USD amount or precision")
