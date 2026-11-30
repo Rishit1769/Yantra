@@ -1,9 +1,10 @@
 # Lazy Resource Lifecycle
 
-**Status: Implemented (primitive only).** `src/yantra/runtime/resources.py` provides the keyed
-single-flight factory and lease primitive required by the master specification (chapter 2.4 and
-2.6). It is not yet wired into provider transports, the agent engine or the scheduler; those
-owners adopt it in later work. Tests: `tests/unit/test_v1_lazy_resources.py`.
+**Status: Implemented.** `src/yantra/runtime/resources.py` provides the keyed single-flight
+factory and lease primitive required by the master specification (chapter 2.4 and 2.6), and
+`src/yantra/providers/lazy.py` wires it into the provider contract. Provider transports are not
+bound to a concrete network client yet; the host injects the factory. Tests:
+`tests/unit/test_v1_lazy_resources.py` and `tests/unit/test_v1_lazy_provider.py`.
 
 ## Purpose
 
@@ -62,6 +63,49 @@ and returns the first `ShutdownReport`; concurrent callers share one shutdown ta
 All durations must be finite. `initialization_timeout`, `close_timeout` must be positive;
 `retry_cooldown`, `idle_timeout` and the `shutdown(drain_timeout, settle_timeout)` arguments must
 be non-negative. `None` disables idle eviction only.
+
+## Lazy provider adapter
+
+`src/yantra/providers/lazy.py` exposes `LazyProviderAdapter`, a provider-contract proxy the host
+can register like any eager adapter:
+
+```python
+adapter = LazyProviderAdapter(
+    provider_id="opencode",
+    capabilities=declared_capabilities,   # served before activation
+    key=build_resource_key(                # opaque, bounded, no raw credentials
+        account_ref="account-ref-7", trust_domain="local",
+        transport="https", config_version="cfg-1",
+    ),
+    factory=create_provider,               # Callable[[ResourceKey], Awaitable[ModelProvider]]
+    close=close_provider,                  # Callable[[ModelProvider], Awaitable[None]]
+    admission=admission_scope,             # per-request async context manager
+    capacity=initialization_scope,         # optional; defaults to `admission`
+)
+
+registry.register(adapter, is_local=False)
+response = await ModelGateway(registry).complete(request)   # activates here, once
+await adapter.evict_idle()                                  # host scheduler sweep
+report = await adapter.shutdown()                           # host-owned close
+```
+
+- `provider_id` and `capabilities` are returned without activation, so registry metadata and
+  capability checks stay cheap.
+- `complete` and `stream` acquire the configured `ResourceKey` lease and then enter the request
+  admission context. Initialization finishes before the request takes admission, so the contexts
+  can share a one-slot gate. Closing or cancelling a stream releases its lease.
+- `stream` checks the declared streaming capability before activation and checks the adapter's
+  method before dispatch. Unsupported streams raise `UnsupportedCapabilityError`.
+- The factory output is validated before it can be cached: when its `provider_id` differs from the
+  configured identity, the host closer is invoked once and a generic `ProviderError` is raised.
+  The mismatched identity and closer failure are never included in the error chain.
+- Pool lifecycle failures (`ResourceClosedError`, `ResourceCapacityError`,
+  `ResourceInitializationError`, ...) surface as a generic `ProviderError` carrying the configured
+  provider id; the pool's key and retry metadata are not exposed.
+- Key fields are bounded to 128 characters. Callers supply opaque credential references and
+  account identifiers and keep raw credentials in the vault.
+- `evict_idle`, `shutdown`, `closed` and `snapshot` forward to the owned pool, so idle eviction,
+  bounded shutdown and the `ShutdownReport` are reused rather than reimplemented.
 
 ## Lifecycle guarantees
 
@@ -122,7 +166,7 @@ paths.
 ## Known limitations
 
 - Eviction is explicit (`evict_idle`); hosts must call it from their scheduler. There is no
-  background sweeper.
+  background sweeper, and the provider adapter does not schedule its own sweep.
 - The pool is process-local and does not coordinate across processes or replicas.
 - Cached bytes, sockets, subprocesses and threads are bounded by the host's `max_entries` and
   capacity gate, not measured by the pool.
@@ -131,5 +175,7 @@ paths.
   its own reporting: the entry stays reserved until a resistant initializer settles, and a
   resistant closer keeps a referenced background task after the deadline. Both are reported as
   unresolved / failed rather than silently dropped.
-- Integration with provider transports (`src/yantra/providers/http.py`) and the agent engine is
-  outstanding.
+- `LazyProviderAdapter` binds one configured `ResourceKey`; changing account or configuration
+  requires a new adapter instance. Concrete network transports (`src/yantra/providers/http.py`)
+  are still supplied by the host factory rather than selected by the adapter.
+- Omitting `capacity` uses the same admission context for initialization and requests.
