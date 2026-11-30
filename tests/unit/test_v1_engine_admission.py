@@ -232,11 +232,12 @@ async def test_trace_orders_lease_around_the_model_wait() -> None:
     result = await engine_with(KeyedProvider(), scheduler).run(config_for("alpha"))
 
     assert [entry.event for entry in result.trace] == [
-        "run_queued",
+        "run_ready",
         "execution_lease_acquired",
         "run_started",
         "model_waiting",
         "execution_lease_released",
+        "model_settled",
         "execution_lease_acquired",
         "model_received",
         "model_response",
@@ -305,7 +306,7 @@ async def test_queued_run_past_deadline_never_calls_provider_and_leaks_nothing()
         engine.run(config_for("delta", timeout_seconds=0.05)), timeout=5
     )
 
-    assert result.state == RunState.FAILED
+    assert result.state == RunState.DEADLINE_EXCEEDED
     assert result.termination_reason == AgentTerminationReason.TIMEOUT
     assert result.error_code == "run_timeout"
     assert provider.calls == []
@@ -468,7 +469,7 @@ async def test_injected_capacity_is_applied_before_the_first_provider_effect() -
     # The initial host snapshot replaced the host-supplied eight slots before
     # the provider callback saw the scheduler.
     assert provider.seen_capacity == [2]
-    assert result.trace[0].event == "run_queued"
+    assert result.trace[0].event == "run_ready"
     snapshot = await scheduler.snapshot()
     assert snapshot.capacity.execution == 2
     assert sampler.calls >= 1
@@ -562,7 +563,7 @@ async def test_deadline_interrupts_the_caller_wait_but_not_the_shared_probe() ->
         engine.run(config_for("alpha", timeout_seconds=0.03)), timeout=5
     )
 
-    assert result.state == RunState.FAILED
+    assert result.state == RunState.DEADLINE_EXCEEDED
     assert result.termination_reason == AgentTerminationReason.TIMEOUT
     assert provider.calls == []
     assert sampler.calls == 1

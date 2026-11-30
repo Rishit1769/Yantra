@@ -13,7 +13,7 @@ from yantra.core.contracts import TokenUsage
 from yantra.core.errors import ProviderError, ToolNotFoundError, YantraError
 from yantra.core.identity import Principal
 from yantra.core.messages import Message, MessageRole, ToolCall, ToolResult
-from yantra.core.states import RunState, validate_transition
+from yantra.core.states import RunState, is_terminal_state, validate_transition
 from yantra.core.tools_schema import ProviderToolSchema
 from yantra.providers.base import GenerationSettings
 from yantra.providers.gateway import GatewayResponse, ModelGateway
@@ -269,6 +269,10 @@ class AgentExecutionEngine:
         principal: Principal | None = None,
     ) -> AgentRunResult:
         scheduler = self.admission
+        scheduled = scheduler is not None
+        # Scheduler-backed runs report the v1 stop-specific terminal; the
+        # legacy embedded path keeps its historical FAILED result.
+        budget_terminal = RunState.BUDGET_EXHAUSTED if scheduled else RunState.FAILED
         active_principal = principal if principal is not None else self.principal
         if not isinstance(active_principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise TypeError("principal must be a host-supplied Principal")
@@ -284,6 +288,10 @@ class AgentExecutionEngine:
         cost_known = True
         tool_count = 0
         deadline = asyncio.get_running_loop().time() + config.timeout_seconds
+        # True while a provider or tool effect may be in flight. A deadline
+        # that interrupts such an attempt is ambiguous, so it is not settled as
+        # DEADLINE_EXCEEDED; the effect journal owns that settlement later.
+        effect_in_flight = False
 
         def set_state(target: RunState, *, event: str, error_code: str | None = None) -> None:
             nonlocal state
@@ -323,9 +331,23 @@ class AgentExecutionEngine:
             )
 
         def terminal(target: RunState, event: str, *, error_code: str | None = None) -> RunState:
+            """Settle a terminal state and return the state actually recorded.
+
+            READY has no direct failure edge in the v1 contract, so a run that
+            fails before its first permit is first recorded as
+            RESOURCE_BLOCKED (admitted but unable to run, then impossible).
+            """
+            if is_terminal_state(state):
+                return state
             if state != target:
+                if state == RunState.READY and target == RunState.FAILED:
+                    set_state(
+                        RunState.RESOURCE_BLOCKED,
+                        event="admission_blocked",
+                        error_code=error_code,
+                    )
                 set_state(target, event=event, error_code=error_code)
-            return target
+            return state
 
         lease: AdmissionLease | None = None
 
@@ -351,6 +373,18 @@ class AgentExecutionEngine:
                 deadline=deadline,
             )
 
+            if scheduled and state == RunState.READY:
+                # The scheduler admits immediately only when its queue is empty
+                # and the demand fits the current effective capacity. Recording
+                # the wait before it happens keeps the queued evidence ordered;
+                # demand that can never fit is rejected instead of queued.
+                capacity = await self._await(admitted.snapshot, cancellation, deadline=deadline)
+                infeasible = bool(request.demand.exceeds(capacity.capacity))
+                if not infeasible and (
+                    capacity.queued > 0 or not request.demand.fits_within(capacity.available)
+                ):
+                    set_state(RunState.RESOURCE_BLOCKED, event="resource_blocked")
+
             async def reserve() -> None:
                 nonlocal lease
                 lease = await admitted.acquire(request)
@@ -365,6 +399,8 @@ class AgentExecutionEngine:
                 raise _CancellationRequested
             if deadline <= loop.time():
                 raise TimeoutError
+            if state == RunState.RESOURCE_BLOCKED:
+                set_state(RunState.READY, event="resource_available")
             add_trace("execution_lease_acquired", outcome="granted")
 
         async def release_execution_lease() -> None:
@@ -426,7 +462,10 @@ class AgentExecutionEngine:
                 # failure never changes the run outcome.
                 return
 
-        set_state(RunState.QUEUED, event="run_queued")
+        if scheduled:
+            set_state(RunState.READY, event="run_ready")
+        else:
+            set_state(RunState.QUEUED, event="run_queued")
         self._active_runs += 1
         self._start_maintenance()
         try:
@@ -443,7 +482,7 @@ class AgentExecutionEngine:
                         return self._result(
                             config,
                             terminal(
-                                RunState.FAILED,
+                                budget_terminal,
                                 "token_budget_exhausted",
                                 error_code="token_budget_exhausted",
                             ),
@@ -477,11 +516,15 @@ class AgentExecutionEngine:
                         timeout_seconds=config.timeout_seconds,
                     )
 
+                effect_in_flight = True
                 gateway_result = await self._await(
                     lambda output_token_limit=remaining_tokens: request_model(output_token_limit),
                     cancellation,
                     deadline=deadline,
                 )
+                effect_in_flight = False
+                if scheduled:
+                    set_state(RunState.READY, event="model_settled")
                 await acquire_execution_lease()
                 set_state(RunState.RUNNING, event="model_received")
                 response = gateway_result.response
@@ -567,7 +610,7 @@ class AgentExecutionEngine:
                     return self._result(
                         config,
                         terminal(
-                            RunState.FAILED,
+                            budget_terminal,
                             "token_budget_exhausted",
                             error_code="token_budget_exhausted",
                         ),
@@ -615,7 +658,7 @@ class AgentExecutionEngine:
                     return self._result(
                         config,
                         terminal(
-                            RunState.FAILED,
+                            budget_terminal,
                             "cost_budget_exhausted",
                             error_code="cost_budget_exhausted",
                         ),
@@ -890,11 +933,13 @@ class AgentExecutionEngine:
                             )
 
                         await release_execution_lease()
+                        effect_in_flight = True
                         result = await self._await(
                             execute_tool,
                             cancellation,
                             deadline=deadline,
                         )
+                        effect_in_flight = False
                         await acquire_execution_lease()
                     tool_results.append(result)
                     tool_count += 1
@@ -905,6 +950,8 @@ class AgentExecutionEngine:
                         call_id=call.call_id,
                         outcome="error" if result.is_error else "success",
                     )
+                if scheduled:
+                    set_state(RunState.READY, event="tools_settled")
                 set_state(RunState.RUNNING, event="tools_completed")
             return self._result(
                 config,
@@ -921,11 +968,10 @@ class AgentExecutionEngine:
                 "maximum model steps reached",
             )
         except _CancellationRequested:
-            if state not in {RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED}:
-                set_state(RunState.CANCELLED, event="run_cancelled")
+            cancelled = terminal(RunState.CANCELLED, "run_cancelled")
             return self._result(
                 config,
-                RunState.CANCELLED,
+                cancelled,
                 AgentTerminationReason.CANCELLED,
                 steps,
                 tool_results,
@@ -938,11 +984,18 @@ class AgentExecutionEngine:
                 "agent run was cancelled",
             )
         except TimeoutError:
-            if state not in {RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED}:
-                set_state(RunState.FAILED, event="run_timeout", error_code="run_timeout")
+            # A timeout with an attempt possibly in flight is an ambiguous
+            # external effect; only a settled slice settles DEADLINE_EXCEEDED.
+            timed_out = terminal(
+                RunState.DEADLINE_EXCEEDED
+                if scheduled and not effect_in_flight
+                else RunState.FAILED,
+                "run_timeout",
+                error_code="run_timeout",
+            )
             return self._result(
                 config,
-                RunState.FAILED,
+                timed_out,
                 AgentTerminationReason.TIMEOUT,
                 steps,
                 tool_results,
@@ -955,11 +1008,10 @@ class AgentExecutionEngine:
                 "agent run exceeded its wall-clock timeout",
             )
         except ProviderError as exc:
-            if state not in {RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED}:
-                set_state(RunState.FAILED, event="provider_failure", error_code=exc.code)
+            failed = terminal(RunState.FAILED, "provider_failure", error_code=exc.code)
             return self._result(
                 config,
-                RunState.FAILED,
+                failed,
                 AgentTerminationReason.PROVIDER_FAILURE,
                 steps,
                 tool_results,
@@ -973,11 +1025,10 @@ class AgentExecutionEngine:
             )
         except (YantraError, ValueError) as exc:
             error_code = getattr(exc, "code", "invalid_response")
-            if state not in {RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED}:
-                set_state(RunState.FAILED, event="invalid_response", error_code=error_code)
+            failed = terminal(RunState.FAILED, "invalid_response", error_code=error_code)
             return self._result(
                 config,
-                RunState.FAILED,
+                failed,
                 (
                     AgentTerminationReason.INVALID_RESPONSE
                     if isinstance(exc, ValueError)
@@ -995,11 +1046,10 @@ class AgentExecutionEngine:
             )
         except Exception:
             add_trace("provider_failure", outcome="unexpected_error", error_code="provider_error")
-            if state not in {RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED}:
-                set_state(RunState.FAILED, event="provider_failure", error_code="provider_error")
+            failed = terminal(RunState.FAILED, "provider_failure", error_code="provider_error")
             return self._result(
                 config,
-                RunState.FAILED,
+                failed,
                 AgentTerminationReason.PROVIDER_FAILURE,
                 steps,
                 tool_results,

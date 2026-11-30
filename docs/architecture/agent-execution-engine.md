@@ -97,6 +97,20 @@ waits and obtains a reservation before processing the result. Cancellation
 and deadline expiry settle queued or newly granted leases. The engine checks
 the deadline before starting the callback.
 
+Scheduler-backed runs emit the v1 run states from dream_build.md 4.2-4.4.
+Admission transitions CREATED to READY (`run_ready`); a feasible request that
+must wait in the scheduler queue is recorded as RESOURCE_BLOCKED and returns
+to READY (`resource_available`) before RUNNING. Provider and tool waits settle
+through READY (`model_settled`, `tools_settled`) before the next RUNNING slice,
+and the ordered trace keeps the lease evidence around each wait. Exhausted
+token or cost budgets settle as BUDGET_EXHAUSTED, and a deadline expiring with
+no attempt in flight settles as DEADLINE_EXCEEDED; the termination reason
+remains TOKEN_BUDGET, COST_BUDGET or TIMEOUT. A deadline that interrupts an
+in-flight provider or tool attempt keeps the historical FAILED result because
+that external effect is ambiguous, and the effect journal owns its settlement
+in a later phase. Runs without a scheduler keep the legacy QUEUED/FAILED
+sequence and result behavior.
+
 ### Host-capacity feedback
 
 A host may also inject a `HostCapacityController` together with the scheduler.
