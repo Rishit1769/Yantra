@@ -97,8 +97,33 @@ waits and obtains a reservation before processing the result. Cancellation
 and deadline expiry settle queued or newly granted leases. The engine checks
 the deadline before starting the callback.
 
-Host-capacity refresh and distinct service reservations are follow-up P02
-integration work.
+### Host-capacity feedback
+
+A host may also inject a `HostCapacityController` together with the scheduler.
+The controller requires a scheduler; without one, the legacy embedded call path
+remains unchanged, deterministic and offline. When present, the engine:
+
+- refreshes capacity before the run's first admission attempt, so provider and
+  tool effects never start under capacity the host already computed as stale;
+- forces one fresh sample after the run's final lease settlement, bounded by
+  the run deadline; a cancelled or already-expired run returns without waiting
+  for that sample;
+- runs one shared bounded maintenance task per engine while it has candidate or
+  running work. The task uses the controller policy's sampling interval, calls
+  `busy_tick` (which returns `None` when the scheduler is idle), and is
+  reclaimed when the last run settles. `aclose()` stops it explicitly.
+
+Deadline and cancellation interrupt the engine's wait for a refresh, but the
+controller shields its in-flight OS probe, so a shared sample is never
+cancelled by one caller. A capacity shrink only changes future grants: leases
+already held keep their reservation. A sampler failure degrades to the
+controller's conservative single light slot and never changes the run outcome.
+`engine.host_capacity_diagnostics` exposes the latest sanitized snapshot
+(dimensions, pressure, limiting resource, remedy, sample count and the
+sampler's exception type name only); probe output and exception messages are
+not exposed. Distinct provider-request and worker-pool reservations remain
+composition work for the host. The live macOS sampler is verified separately
+from these mocked-host engine tests.
 
 ## Safety and failures
 

@@ -8,6 +8,8 @@ test controls, so the ordering assertions are reproducible.
 from __future__ import annotations
 
 import asyncio
+import threading
+from collections.abc import Callable
 from uuid import UUID, uuid4
 
 import pytest
@@ -29,7 +31,15 @@ from yantra.runtime.admission import (
     AdmissionLease,
     AdmissionRequest,
     AdmissionScheduler,
+    AdmissionSnapshot,
     ResourceVector,
+)
+from yantra.runtime.host_capacity import (
+    HostCapacityController,
+    HostCapacityPolicy,
+    HostCapacitySnapshot,
+    HostSample,
+    MemoryPressure,
 )
 from yantra.tools import ToolRegistry
 
@@ -118,6 +128,7 @@ def engine_with(
     scheduler: AdmissionScheduler | None,
     *,
     principal: Principal | None = None,
+    host_capacity: HostCapacityController | None = None,
 ) -> AgentExecutionEngine:
     providers = ProviderRegistry()
     providers.register(provider, is_local=True)
@@ -126,6 +137,7 @@ def engine_with(
         ToolRegistry(),
         admission=scheduler,
         principal=principal,
+        host_capacity=host_capacity,
     )
 
 
@@ -334,3 +346,355 @@ async def test_no_provider_call_after_the_run_deadline_elapses() -> None:
 
     assert result.termination_reason == AgentTerminationReason.TIMEOUT
     assert provider.calls == ["epsilon"]
+
+
+MIB = 1024 * 1024
+GIB = 1024 * MIB
+
+
+class CapacityRecordingProvider(KeyedProvider):
+    """Provider that captures the scheduler's effective capacity at dispatch."""
+
+    def __init__(self, scheduler: AdmissionScheduler) -> None:
+        super().__init__()
+        self.scheduler = scheduler
+        self.seen_capacity: list[int] = []
+
+    async def complete(self, request: ModelRequest) -> ModelResponse:
+        self.seen_capacity.append(self.scheduler.capacity.execution)
+        return await super().complete(request)
+
+
+class InjectedSampler:
+    """Deterministic sampler; a stored exception simulates a probe failure."""
+
+    def __init__(self, state: HostSample | Exception) -> None:
+        self.state = state
+        self.calls = 0
+
+    def sample(self) -> HostSample:
+        self.calls += 1
+        if isinstance(self.state, Exception):
+            raise self.state
+        return self.state
+
+
+class ControllableSampler:
+    """Sampler whose pressure evidence the test changes between ticks."""
+
+    def __init__(self) -> None:
+        self.pressure = MemoryPressure.NORMAL
+        self.calls = 0
+
+    def sample(self) -> HostSample:
+        self.calls += 1
+        return HostSample(
+            total_memory_bytes=8 * GIB,
+            available_memory_bytes=6 * GIB,
+            cpu_count=2,
+            disk_free_bytes=100 * GIB,
+            pressure=self.pressure,
+        )
+
+
+class GatedSampler:
+    """Sampler that blocks its worker thread until the test releases it."""
+
+    def __init__(self) -> None:
+        self.started = threading.Event()
+        self.gate = threading.Event()
+        self.calls = 0
+
+    def sample(self) -> HostSample:
+        self.calls += 1
+        self.started.set()
+        if not self.gate.wait(10):
+            raise RuntimeError("gated sampler was never released")
+        return HostSample(
+            total_memory_bytes=8 * GIB,
+            available_memory_bytes=6 * GIB,
+            cpu_count=1,
+            disk_free_bytes=100 * GIB,
+            pressure=MemoryPressure.NORMAL,
+        )
+
+
+def healthy_sample(cpu_count: int = 2) -> HostSample:
+    return HostSample(
+        total_memory_bytes=8 * GIB,
+        available_memory_bytes=6 * GIB,
+        cpu_count=cpu_count,
+        disk_free_bytes=100 * GIB,
+        pressure=MemoryPressure.NORMAL,
+    )
+
+
+async def wait_until(predicate: Callable[[], bool], *, timeout: float = 5.0) -> None:
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    while not predicate():
+        if loop.time() >= end:
+            raise AssertionError("condition was not reached before the test deadline")
+        await asyncio.sleep(0.005)
+
+
+async def wait_for_scheduler(
+    scheduler: AdmissionScheduler,
+    predicate: Callable[[AdmissionSnapshot], bool],
+    *,
+    timeout: float = 5.0,
+) -> None:
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    while not predicate(await scheduler.snapshot()):
+        if loop.time() >= end:
+            raise AssertionError("scheduler condition was not reached before the deadline")
+        await asyncio.sleep(0.005)
+
+
+@pytest.mark.asyncio
+async def test_injected_capacity_is_applied_before_the_first_provider_effect() -> None:
+    sampler = InjectedSampler(healthy_sample(cpu_count=2))
+    controller = HostCapacityController(
+        sampler=sampler, policy=HostCapacityPolicy(sample_interval_seconds=60.0)
+    )
+    scheduler = AdmissionScheduler(ResourceVector(execution=8))
+    provider = CapacityRecordingProvider(scheduler)
+    engine = engine_with(provider, scheduler, host_capacity=controller)
+
+    result = await engine.run(config_for("alpha"))
+
+    assert result.state == RunState.COMPLETED
+    # The initial host snapshot replaced the host-supplied eight slots before
+    # the provider callback saw the scheduler.
+    assert provider.seen_capacity == [2]
+    assert result.trace[0].event == "run_queued"
+    snapshot = await scheduler.snapshot()
+    assert snapshot.capacity.execution == 2
+    assert sampler.calls >= 1
+
+
+@pytest.mark.asyncio
+async def test_sampling_failure_falls_back_to_a_single_light_slot() -> None:
+    sampler = InjectedSampler(RuntimeError("probe unavailable"))
+    controller = HostCapacityController(
+        sampler=sampler, policy=HostCapacityPolicy(sample_interval_seconds=60.0)
+    )
+    scheduler = AdmissionScheduler(ResourceVector(execution=4))
+    provider = CapacityRecordingProvider(scheduler)
+    engine = engine_with(provider, scheduler, host_capacity=controller)
+
+    result = await engine.run(config_for("alpha"))
+
+    assert result.state == RunState.COMPLETED
+    assert provider.seen_capacity == [1]
+    snapshot = await scheduler.snapshot()
+    assert snapshot.capacity == ResourceVector(execution=1)
+    assert controller.last_sample_error == "RuntimeError"
+    diagnostics = engine.host_capacity_diagnostics
+    assert diagnostics is not None
+    assert diagnostics["source"] == "sample_error"
+    assert diagnostics["sample_count"] == sampler.calls
+    assert "probe unavailable" not in repr(diagnostics)
+
+
+@pytest.mark.asyncio
+async def test_capacity_saturation_refresh_never_reclaims_an_existing_lease() -> None:
+    sampler = ControllableSampler()
+    controller = HostCapacityController(
+        sampler=sampler,
+        policy=HostCapacityPolicy(
+            sample_interval_seconds=0.01,
+            recovery_ratio=0.79,
+            recovery_hold_seconds=0.0,
+        ),
+    )
+    scheduler = AdmissionScheduler(ResourceVector(execution=2))
+    holder = uuid4()
+    blocker = await scheduler.acquire(
+        AdmissionRequest(
+            task_id=holder,
+            root_id=holder,
+            owner_id=uuid4(),
+            demand=ResourceVector(execution=1),
+        )
+    )
+    provider = KeyedProvider(blocked_marker="alpha")
+    engine = engine_with(provider, scheduler, host_capacity=controller)
+
+    run = asyncio.create_task(engine.run(config_for("alpha")))
+    await asyncio.wait_for(provider.started.wait(), timeout=5)
+
+    sampler.pressure = MemoryPressure.CRITICAL
+    await wait_until(
+        lambda: controller.pressure is MemoryPressure.CRITICAL and scheduler.capacity.execution == 0
+    )
+
+    saturated = await scheduler.snapshot()
+    assert saturated.active_leases == 1
+    assert saturated.reserved == ResourceVector(execution=1)
+    assert blocker.released is False
+
+    sampler.pressure = MemoryPressure.NORMAL
+    await wait_until(lambda: scheduler.capacity.execution >= 1)
+    provider.release.set()
+    settled = await asyncio.wait_for(run, timeout=5)
+    assert settled.state == RunState.COMPLETED
+
+    assert blocker.released is False
+    assert await blocker.release() is True
+    final = await scheduler.snapshot()
+    assert final.reserved.is_zero()
+    assert final.active_leases == 0
+
+
+@pytest.mark.asyncio
+async def test_deadline_interrupts_the_caller_wait_but_not_the_shared_probe() -> None:
+    sampler = GatedSampler()
+    controller = HostCapacityController(
+        sampler=sampler, policy=HostCapacityPolicy(sample_interval_seconds=60.0)
+    )
+    scheduler = AdmissionScheduler(ResourceVector(execution=1))
+    provider = KeyedProvider()
+    engine = engine_with(provider, scheduler, host_capacity=controller)
+
+    result = await asyncio.wait_for(
+        engine.run(config_for("alpha", timeout_seconds=0.03)), timeout=5
+    )
+
+    assert result.state == RunState.FAILED
+    assert result.termination_reason == AgentTerminationReason.TIMEOUT
+    assert provider.calls == []
+    assert sampler.calls == 1
+    assert sampler.started.is_set()
+
+    # The caller's deadline ended its wait, but the single OS probe is still the
+    # shared in-flight sample: a later refresh reuses it instead of re-probing.
+    sampler.gate.set()
+    snapshot = await asyncio.wait_for(controller.refresh(scheduler), timeout=5)
+    assert sampler.calls == 1
+    assert controller.sample_count == 1
+    assert snapshot.capacity.execution == 1
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_external_cancellation_returns_without_waiting_for_the_probe() -> None:
+    sampler = GatedSampler()
+    controller = HostCapacityController(
+        sampler=sampler, policy=HostCapacityPolicy(sample_interval_seconds=60.0)
+    )
+    scheduler = AdmissionScheduler(ResourceVector(execution=1))
+    provider = KeyedProvider()
+    engine = engine_with(provider, scheduler, host_capacity=controller)
+
+    run = asyncio.create_task(engine.run(config_for("alpha")))
+    await wait_until(sampler.started.is_set)
+    loop = asyncio.get_running_loop()
+    cancelled_at = loop.time()
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run, timeout=0.5)
+
+    assert loop.time() - cancelled_at < 0.5
+    assert provider.calls == []
+    assert engine._maintenance_task is None  # pyright: ignore[reportPrivateUsage]
+
+    sampler.gate.set()
+    await asyncio.wait_for(controller.refresh(scheduler), timeout=5)
+    assert sampler.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_run_does_not_start_a_provider_effect() -> None:
+    sampler = InjectedSampler(healthy_sample(cpu_count=1))
+    controller = HostCapacityController(
+        sampler=sampler, policy=HostCapacityPolicy(sample_interval_seconds=60.0)
+    )
+    scheduler = AdmissionScheduler(ResourceVector(execution=1))
+    holder = uuid4()
+    blocker = await scheduler.acquire(
+        AdmissionRequest(
+            task_id=holder,
+            root_id=holder,
+            owner_id=uuid4(),
+            demand=ResourceVector(execution=1),
+        )
+    )
+    provider = KeyedProvider()
+    engine = engine_with(provider, scheduler, host_capacity=controller)
+    token = CancellationToken()
+
+    run = asyncio.create_task(engine.run(config_for("gamma"), cancellation=token))
+    await wait_for_scheduler(scheduler, lambda snapshot: snapshot.queued == 1)
+    token.cancel()
+    result = await asyncio.wait_for(run, timeout=5)
+
+    assert result.state == RunState.CANCELLED
+    assert provider.calls == []
+    assert sampler.calls >= 1
+    assert await blocker.release() is True
+    assert (await scheduler.snapshot()).reserved.is_zero()
+
+
+async def test_cancel_token_interrupts_the_completion_refresh() -> None:
+    refresh_started = asyncio.Event()
+
+    class WaitingController(HostCapacityController):
+        async def on_completion(
+            self, scheduler: AdmissionScheduler | None = None
+        ) -> HostCapacitySnapshot:
+            refresh_started.set()
+            await asyncio.Future()
+            raise AssertionError("completion refresh unexpectedly finished")
+
+    controller = WaitingController(sampler=InjectedSampler(healthy_sample()))
+    scheduler = AdmissionScheduler(ResourceVector(execution=1))
+    engine = engine_with(KeyedProvider(), scheduler, host_capacity=controller)
+    token = CancellationToken()
+    run = asyncio.create_task(engine.run(config_for("alpha"), cancellation=token))
+    try:
+        async with asyncio.timeout(1):
+            await refresh_started.wait()
+            token.cancel()
+            result = await run
+    finally:
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+    assert result.state == RunState.COMPLETED
+    assert (await scheduler.snapshot()).reserved.is_zero()
+
+
+@pytest.mark.asyncio
+async def test_one_shared_maintenance_task_is_reclaimed_when_all_runs_settle() -> None:
+    sampler = InjectedSampler(healthy_sample(cpu_count=4))
+    controller = HostCapacityController(
+        sampler=sampler, policy=HostCapacityPolicy(sample_interval_seconds=0.01)
+    )
+    scheduler = AdmissionScheduler(ResourceVector(execution=4))
+    provider = KeyedProvider(blocked_marker="alpha")
+    engine = engine_with(provider, scheduler, host_capacity=controller)
+
+    alpha = asyncio.create_task(engine.run(config_for("alpha")))
+    await asyncio.wait_for(provider.started.wait(), timeout=5)
+    await tick()
+    maintenance = engine._maintenance_task  # pyright: ignore[reportPrivateUsage]
+    assert maintenance is not None and not maintenance.done()
+
+    beta = await asyncio.wait_for(engine.run(config_for("beta")), timeout=5)
+    assert beta.state == RunState.COMPLETED
+    # The second run shares the engine's single maintenance loop.
+    assert engine._maintenance_task is maintenance  # pyright: ignore[reportPrivateUsage]
+
+    provider.release.set()
+    settled = await asyncio.wait_for(alpha, timeout=5)
+    assert settled.state == RunState.COMPLETED
+    await wait_until(
+        lambda: engine._maintenance_task is None  # pyright: ignore[reportPrivateUsage]
+    )
+    assert not any(
+        task.get_name() == "yantra-host-capacity-maintenance" for task in asyncio.all_tasks()
+    )
+    assert sampler.calls >= 2
+    assert engine.host_capacity_diagnostics is not None

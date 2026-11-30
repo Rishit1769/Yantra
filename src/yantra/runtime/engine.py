@@ -25,6 +25,7 @@ from yantra.runtime.admission import (
     AdmissionScheduler,
     ResourceVector,
 )
+from yantra.runtime.host_capacity import HostCapacityController
 from yantra.runtime.models import (
     AgentRunConfig,
     AgentRunResult,
@@ -131,6 +132,7 @@ class AgentExecutionEngine:
         execution_limits: ExecutionLimits | None = None,
         admission: AdmissionScheduler | None = None,
         admission_demand: ResourceVector | None = None,
+        host_capacity: HostCapacityController | None = None,
         principal: Principal | None = None,
     ) -> None:
         self.gateway = gateway
@@ -138,10 +140,17 @@ class AgentExecutionEngine:
             raise ValueError("admission_demand must reserve at least one resource")
         if admission_demand is not None and admission is None:
             raise ValueError("admission_demand requires an admission scheduler")
+        if host_capacity is not None and admission is None:
+            raise ValueError("host_capacity requires an admission scheduler")
         if principal is not None and not isinstance(principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise TypeError("principal must be a host-supplied Principal")
         self.admission = admission
         self.admission_demand = admission_demand or ResourceVector(execution=1)
+        # An optional trusted host-capacity adapter; without one the engine is
+        # deterministic and offline, exactly as before.
+        self.host_capacity = host_capacity
+        self._active_runs = 0
+        self._maintenance_task: asyncio.Task[None] | None = None
         # One engine-local principal is reused for calls that do not supply a
         # trusted host principal, so legacy callers keep working unchanged.
         self.principal = principal or Principal.local_instance()
@@ -179,6 +188,78 @@ class AgentExecutionEngine:
         cancellation: CancellationToken | None = None,
     ) -> AgentRunResult:
         return await self._run(config, cancellation, principal=principal)
+
+    @property
+    def host_capacity_diagnostics(self) -> dict[str, object] | None:
+        """Return the latest sanitized capacity view, or ``None`` without a controller.
+
+        Only measured dimensions, safe reason codes and the sampler's exception
+        type name are exposed; no probe output or exception message is included.
+        """
+        controller = self.host_capacity
+        if controller is None:
+            return None
+        snapshot = controller.latest
+        if snapshot is None:
+            return None
+        diagnostics = snapshot.as_diagnostics()
+        diagnostics["sample_count"] = controller.sample_count
+        diagnostics["last_sample_error"] = controller.last_sample_error
+        return diagnostics
+
+    async def aclose(self) -> None:
+        """Stop the shared capacity maintenance loop.
+
+        An in-flight OS probe is owned and shielded by the controller, so it is
+        never cancelled here; a later refresh can still reuse its sample.
+        """
+        task = self._maintenance_task
+        self._maintenance_task = None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    def _start_maintenance(self) -> None:
+        """Start the one shared bounded capacity tick if it is not already live."""
+        if self.host_capacity is None or self.admission is None:
+            return
+        current = self._maintenance_task
+        if current is not None and not current.done():
+            return
+        self._maintenance_task = asyncio.get_running_loop().create_task(
+            self._maintenance_loop(),
+            name="yantra-host-capacity-maintenance",
+        )
+
+    async def _maintenance_loop(self) -> None:
+        controller = self.host_capacity
+        scheduler = self.admission
+        if controller is None or scheduler is None:
+            return
+        interval = controller.policy.sample_interval_seconds
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                snapshot = await controller.busy_tick(scheduler)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Capacity and ledger failures must never break a run; the
+                # controller already degrades to conservative, reason-tagged
+                # capacity on its own.
+                continue
+            if snapshot is None and self._active_runs == 0:
+                return
+
+    async def _stop_maintenance_if_idle(self) -> None:
+        if self._active_runs > 0:
+            return
+        task = self._maintenance_task
+        self._maintenance_task = None
+        if task is None:
+            return
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
     async def _run(
         self,
@@ -304,8 +385,52 @@ class AgentExecutionEngine:
             except AdmissionError as exc:
                 add_trace("execution_lease_release_failed", outcome=exc.code)
 
+        async def refresh_capacity() -> None:
+            """Refresh host capacity before this run's first admission attempt.
+
+            The caller's wait is deadline- and cancellation-bounded. The OS
+            probe itself is shielded by the controller, so one in-flight sample
+            stays shared instead of being cancelled by this caller.
+            """
+            controller = self.host_capacity
+            if controller is None or scheduler is None:
+                return
+            await self._await(
+                lambda: controller.on_admission(scheduler),
+                cancellation,
+                deadline=deadline,
+            )
+
+        async def settle_capacity() -> None:
+            """Apply a fresh host sample after the final lease settlement.
+
+            A cancelled or already-expired run does not wait for another probe,
+            so cancellation and deadlines still return promptly.
+            """
+            controller = self.host_capacity
+            if controller is None or scheduler is None:
+                return
+            run_task = asyncio.current_task()
+            if run_task is not None and run_task.cancelling():
+                return
+            try:
+                await self._await(
+                    lambda: controller.on_completion(scheduler),
+                    cancellation,
+                    deadline=deadline,
+                )
+            except (TimeoutError, _CancellationRequested):
+                return
+            except Exception:
+                # Diagnostics already carry a safe reason; a capacity refresh
+                # failure never changes the run outcome.
+                return
+
         set_state(RunState.QUEUED, event="run_queued")
+        self._active_runs += 1
+        self._start_maintenance()
         try:
+            await refresh_capacity()
             await acquire_execution_lease()
             set_state(RunState.RUNNING, event="run_started")
             for _ in range(config.max_steps):
@@ -887,9 +1012,14 @@ class AgentExecutionEngine:
                 "model gateway execution failed unexpectedly",
             )
         finally:
-            # Every exit path releases the active slice; cancellation during a
-            # wait leaves no reservation behind.
-            await release_execution_lease()
+            try:
+                # Every exit path releases the active slice first; cancellation
+                # during a wait leaves no reservation behind.
+                await release_execution_lease()
+                await settle_capacity()
+            finally:
+                self._active_runs -= 1
+                await self._stop_maintenance_if_idle()
 
     def _schemas(self, config: AgentRunConfig) -> tuple[ProviderToolSchema, ...]:
         definitions = self.tool_executor.registry.list()
