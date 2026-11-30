@@ -118,6 +118,17 @@ class AttemptCircuitOpenError(AttemptAdmissionError):
         super().__init__(message)
 
 
+class AttemptThrottledError(AttemptAdmissionError):
+    """The provider instructed this account to pause new attempts."""
+
+    code = "attempt_throttled"
+
+    def __init__(self, key: ProviderEndpointKey, retry_after_seconds: float) -> None:
+        self.key = key
+        self.retry_after_seconds = retry_after_seconds
+        super().__init__("provider account is temporarily throttled")
+
+
 class AttemptDeadlineExceededError(AttemptAdmissionError):
     """A waiting attempt's absolute monotonic deadline passed before admission."""
 
@@ -255,6 +266,7 @@ class AttemptCircuitSnapshot(BaseModel):
     probe_in_flight: bool
     failures_in_window: int = Field(ge=0)
     cooldown_remaining_seconds: float = Field(ge=0)
+    throttle_remaining_seconds: float = Field(ge=0)
     attempts_started: int = Field(ge=0)
     outcomes: dict[AttemptOutcome, int]
 
@@ -274,6 +286,7 @@ class AttemptGateSnapshot(BaseModel):
     attempts_settled_total: int = Field(ge=0)
     attempts_released_without_outcome_total: int = Field(ge=0)
     circuit_rejections_total: int = Field(ge=0)
+    throttle_rejections_total: int = Field(ge=0)
     queue_rejections_total: int = Field(ge=0)
     deadline_rejections_total: int = Field(ge=0)
     transitions_total: int = Field(ge=0)
@@ -293,6 +306,7 @@ class _KeyState:
     probe_in_flight: bool = False
     failures: deque[float] = field(default_factory=lambda: deque[float]())
     open_until: float = 0.0
+    throttled_until: float = 0.0
     consecutive_probe_failures: int = 0
     attempts_started: int = 0
     outcomes: dict[AttemptOutcome, int] = field(default_factory=lambda: dict[AttemptOutcome, int]())
@@ -316,14 +330,16 @@ class AttemptPermit:
     def settled(self) -> bool:
         return self._gate.is_settled(self)
 
-    async def settle(self, outcome: AttemptOutcome) -> None:
+    async def settle(
+        self, outcome: AttemptOutcome, *, retry_after_seconds: float | None = None
+    ) -> None:
         """Record the normalized provider result and release all counters.
 
         Raises :class:`InvalidAttemptPermitError` when the permit was already
         settled or released, because a double settlement would corrupt the
         breaker's evidence.
         """
-        await self._gate.settle(self, outcome)
+        await self._gate.settle(self, outcome, retry_after_seconds=retry_after_seconds)
 
     async def release(self) -> bool:
         """Release without a provider result; return ``True`` only once.
@@ -373,6 +389,7 @@ class ProviderAttemptGate:
         self._attempts_settled = 0
         self._attempts_released_without_outcome = 0
         self._circuit_rejections = 0
+        self._throttle_rejections = 0
         self._queue_rejections = 0
         self._deadline_rejections = 0
         self._transitions = 0
@@ -429,6 +446,9 @@ class ProviderAttemptGate:
                             key=key,
                             deadline=deadline,
                         )
+                    if state.throttled_until > now:
+                        self._throttle_rejections += 1
+                        raise AttemptThrottledError(key, state.throttled_until - now)
                     if self._has_capacity_locked(state):
                         permit = self._issue_locked(state, key, now)
                         return permit
@@ -462,8 +482,20 @@ class ProviderAttemptGate:
         finally:
             self._emit(events)
 
-    async def settle(self, permit: AttemptPermit, outcome: AttemptOutcome) -> None:
-        """Record one normalized result for an active permit and free its slots."""
+    async def settle(
+        self,
+        permit: AttemptPermit,
+        outcome: AttemptOutcome,
+        *,
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        """Record one normalized result and the account's server-directed pause."""
+        if retry_after_seconds is not None and (
+            outcome is not AttemptOutcome.THROTTLED
+            or not math.isfinite(retry_after_seconds)
+            or retry_after_seconds < 0
+        ):
+            raise ValueError("retry-after must be finite and nonnegative on a throttled attempt")
         events: list[CircuitTransition] = []
         try:
             async with self._condition:
@@ -472,7 +504,10 @@ class ProviderAttemptGate:
                 self._attempts_settled += 1
                 self._outcomes[outcome] = self._outcomes.get(outcome, 0) + 1
                 state.record_outcome(outcome)
-                self._apply_outcome_locked(state, permit, outcome, self._clock(), events)
+                now = self._clock()
+                if retry_after_seconds is not None:
+                    state.throttled_until = max(state.throttled_until, now + retry_after_seconds)
+                self._apply_outcome_locked(state, permit, outcome, now, events)
                 self._condition.notify_all()
         finally:
             self._emit(events)
@@ -543,6 +578,7 @@ class ProviderAttemptGate:
                         cooldown_remaining_seconds=(
                             max(state.open_until - now, 0.0) if state.state == "open" else 0.0
                         ),
+                        throttle_remaining_seconds=max(state.throttled_until - now, 0.0),
                         attempts_started=state.attempts_started,
                         outcomes=dict(state.outcomes),
                     )
@@ -558,6 +594,7 @@ class ProviderAttemptGate:
                 attempts_settled_total=self._attempts_settled,
                 attempts_released_without_outcome_total=(self._attempts_released_without_outcome),
                 circuit_rejections_total=self._circuit_rejections,
+                throttle_rejections_total=self._throttle_rejections,
                 queue_rejections_total=self._queue_rejections,
                 deadline_rejections_total=self._deadline_rejections,
                 transitions_total=self._transitions,
@@ -634,9 +671,11 @@ class ProviderAttemptGate:
 
     def _is_idle(self, key: ProviderEndpointKey) -> bool:
         state = self._keys[key]
-        self._prune_failures_locked(state, self._clock())
+        now = self._clock()
+        self._prune_failures_locked(state, now)
         return (
             state.state == "closed"
+            and state.throttled_until <= now
             and state.in_flight == 0
             and state.pending == 0
             and not state.failures

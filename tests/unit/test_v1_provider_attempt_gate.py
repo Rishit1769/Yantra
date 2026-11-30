@@ -19,6 +19,7 @@ from yantra.providers.attempt_gate import (
     AttemptKeyLimitError,
     AttemptOutcome,
     AttemptQueueSaturatedError,
+    AttemptThrottledError,
     CircuitTransition,
     InvalidAttemptPermitError,
     ProviderAttemptGate,
@@ -555,3 +556,40 @@ def test_keys_reject_raw_or_malformed_identities() -> None:
         with pytest.raises(ValueError):
             ProviderEndpointKey("openai", "api-v1", account)
     assert KEY_A.key_id == "openai/api-v1/acct-alpha"
+
+
+async def test_retry_after_pauses_only_the_affected_account() -> None:
+    clock = FakeClock()
+    gate = _gate(clock, per_key_capacity=1)
+    first = await gate.acquire(KEY_A)
+    queued = asyncio.create_task(gate.acquire(KEY_A))
+    await _wait_for_pending(gate, 1)
+
+    await first.settle(AttemptOutcome.THROTTLED, retry_after_seconds=600)
+
+    with pytest.raises(AttemptThrottledError) as denied:
+        await queued
+    assert denied.value.retry_after_seconds == 600
+    await (await gate.acquire(KEY_B)).release()
+    balance = await gate.snapshot()
+    assert balance.pending == 0
+    assert balance.throttle_rejections_total == 1
+    assert balance.keys[0].throttle_remaining_seconds == 600
+    assert balance.keys[0].state == "closed"
+
+    clock.advance(600)
+    await (await gate.acquire(KEY_A)).release()
+
+
+async def test_account_table_pressure_preserves_throttle_state() -> None:
+    clock = FakeClock()
+    gate = _gate(clock, max_known_keys=1)
+    first = await gate.acquire(KEY_A)
+    with pytest.raises(ValueError):
+        await first.settle(AttemptOutcome.THROTTLED, retry_after_seconds=float("inf"))
+    assert not first.settled
+    await first.settle(AttemptOutcome.THROTTLED, retry_after_seconds=30)
+    with pytest.raises(AttemptKeyLimitError):
+        await gate.acquire(KEY_B)
+    clock.advance(30)
+    await (await gate.acquire(KEY_B)).release()

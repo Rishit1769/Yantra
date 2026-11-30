@@ -128,6 +128,13 @@ Outcomes are classified deliberately:
   cooldown without escalating it; abandoning a probe frees the probe slot and
   leaves the breaker half-open.
 
+On a throttled result, pass the provider-directed delay to
+`permit.settle(AttemptOutcome.THROTTLED, retry_after_seconds=delay)`.
+New and queued attempts for that exact key fail before dispatch with the
+remaining delay. Concurrent throttle observations may extend the pause. Other
+accounts keep their own state, and a throttle adds no transient failure evidence
+to the circuit breaker.
+
 ## Errors
 
 | Error | Condition |
@@ -136,6 +143,7 @@ Outcomes are classified deliberately:
 | `AttemptCircuitOpenError` | the key's circuit is open or its single probe is already in flight |
 | `AttemptDeadlineExceededError` | the absolute deadline passed before or during admission |
 | `AttemptKeyLimitError` | the bounded key table is full and every key is busy |
+| `AttemptThrottledError` | new attempts paused for this account until the recorded retry delay elapses |
 | `InvalidAttemptPermitError` | a permit was settled twice or belongs to another gate |
 
 Rejections never leave a reservation, a pending slot or a half-reserved counter.
@@ -145,7 +153,7 @@ Rejections never leave a reservation, a pending slot or a half-reserved counter.
 - `global_capacity`, `per_key_capacity`, `max_pending_total` and
   `max_pending_per_key` bound concurrency and waiting.
 - `max_known_keys` bounds the key table. It can evict closed, unused keys
-  with no recent failures. Open and half-open circuits retain their state.
+  with no recent failures or active throttles. Open and half-open circuits retain their state.
 - Failure history stores at most `transient_failure_threshold` timestamps, all
   inside the configured window. Snapshotting prunes expired entries.
 - Every configuration value is finite and range-checked by
