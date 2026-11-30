@@ -177,10 +177,10 @@ class HttpxProvider:
                 credential = self.credential_manager.resolve(
                     self.credential_reference
                 ).get_secret_value()
-            except CredentialUnavailableError as exc:
+            except CredentialUnavailableError:
                 raise ProviderAuthenticationError(
                     "provider credential could not be resolved", provider_id=self.provider_id
-                ) from exc
+                ) from None
         value = f"{scheme} {credential}" if scheme else credential
         return {header_name: value}
 
@@ -234,10 +234,10 @@ class HttpxProvider:
                         )
                     try:
                         parsed_raw: Any = json.loads(body) if body else {}
-                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    except (UnicodeDecodeError, json.JSONDecodeError):
                         raise ProviderProtocolError(
                             "provider returned invalid JSON", provider_id=self.provider_id
-                        ) from exc
+                        ) from None
                     if not isinstance(parsed_raw, dict):
                         raise ProviderProtocolError(
                             "provider returned an unexpected JSON root",
@@ -245,7 +245,7 @@ class HttpxProvider:
                         )
                     parsed = cast(dict[str, Any], parsed_raw)
                     return parsed, response.headers
-        except TimeoutError as exc:
+        except TimeoutError:
             # The outer asyncio deadline can expire at any point, including after
             # submission, so its outcome stays conservatively ambiguous.
             raise ProviderTimeoutError(
@@ -253,48 +253,48 @@ class HttpxProvider:
                 provider_id=self.provider_id,
                 retryable=True,
                 accepted=True,
-            ) from exc
-        except (httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            ) from None
+        except (httpx.ConnectTimeout, httpx.PoolTimeout):
             raise ProviderTimeoutError(
                 "provider connection timed out",
                 provider_id=self.provider_id,
                 retryable=True,
                 accepted=False,
-            ) from exc
-        except httpx.ConnectError as exc:
+            ) from None
+        except httpx.ConnectError:
             raise ProviderNetworkError(
                 "provider connection failed",
                 provider_id=self.provider_id,
                 retryable=True,
                 accepted=False,
-            ) from exc
-        except httpx.TimeoutException as exc:
+            ) from None
+        except httpx.TimeoutException:
             # Read/write timeouts occur after the request may have been submitted.
             raise ProviderTimeoutError(
                 "provider request timed out",
                 provider_id=self.provider_id,
                 retryable=True,
                 accepted=True,
-            ) from exc
-        except httpx.ProtocolError as exc:
+            ) from None
+        except httpx.ProtocolError:
             raise ProviderProtocolError(
                 "provider interrupted the response protocol",
                 provider_id=self.provider_id,
                 retryable=True,
                 accepted=True,
-            ) from exc
-        except httpx.NetworkError as exc:
+            ) from None
+        except httpx.NetworkError:
             # Non-connect network failures may occur after submission.
             raise ProviderNetworkError(
                 "provider network request failed",
                 provider_id=self.provider_id,
                 retryable=True,
                 accepted=True,
-            ) from exc
-        except httpx.InvalidURL as exc:
+            ) from None
+        except httpx.InvalidURL:
             raise ProviderInvalidRequestError(
                 "provider request URL is invalid", provider_id=self.provider_id
-            ) from exc
+            ) from None
 
     @asynccontextmanager
     async def stream_response(
@@ -331,7 +331,7 @@ class HttpxProvider:
                         )
                 response.extensions[_STREAM_DEADLINE_EXTENSION] = deadline
                 yield response
-        except TimeoutError as exc:
+        except TimeoutError:
             # The outer asyncio deadline can expire at any point, including after
             # submission, so its outcome stays conservatively ambiguous.
             raise ProviderTimeoutError(
@@ -339,42 +339,42 @@ class HttpxProvider:
                 provider_id=self.provider_id,
                 retryable=True,
                 accepted=True,
-            ) from exc
-        except (httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            ) from None
+        except (httpx.ConnectTimeout, httpx.PoolTimeout):
             raise ProviderTimeoutError(
                 "provider stream connection timed out",
                 provider_id=self.provider_id,
                 retryable=True,
                 accepted=False,
-            ) from exc
-        except httpx.ConnectError as exc:
+            ) from None
+        except httpx.ConnectError:
             raise ProviderNetworkError(
                 "provider stream connection failed",
                 provider_id=self.provider_id,
                 retryable=True,
                 accepted=False,
-            ) from exc
-        except httpx.TimeoutException as exc:
+            ) from None
+        except httpx.TimeoutException:
             raise ProviderTimeoutError(
                 "provider stream timed out",
                 provider_id=self.provider_id,
                 retryable=True,
                 accepted=True,
-            ) from exc
-        except httpx.ProtocolError as exc:
+            ) from None
+        except httpx.ProtocolError:
             raise ProviderProtocolError(
                 "provider stream response protocol was interrupted",
                 provider_id=self.provider_id,
                 retryable=True,
                 accepted=True,
-            ) from exc
-        except httpx.NetworkError as exc:
+            ) from None
+        except httpx.NetworkError:
             raise ProviderNetworkError(
                 "provider stream failed at the network layer",
                 provider_id=self.provider_id,
                 retryable=True,
                 accepted=True,
-            ) from exc
+            ) from None
 
     async def _read_limited(self, response: httpx.Response, limit: int) -> bytes:
         content_length = response.headers.get("content-length")
@@ -441,6 +441,8 @@ class HttpxProvider:
                 f"provider is unavailable (HTTP {status_code})",
                 provider_id=self.provider_id,
                 retryable=True,
+                # An upstream or proxy can return a 5xx after inference started.
+                accepted=status_code >= 500,
             )
         else:
             error = ProviderError(

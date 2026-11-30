@@ -10,6 +10,7 @@ import asyncio
 import math
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
+from traceback import format_exception
 
 import httpx
 import pytest
@@ -19,6 +20,7 @@ from yantra.core.errors import (
     ProviderNetworkError,
     ProviderProtocolError,
     ProviderTimeoutError,
+    ProviderUnavailableError,
 )
 from yantra.providers.http import HttpxProvider, iter_provider_stream_bytes, parse_retry_after
 from yantra.providers.retries import RetryPolicy
@@ -99,7 +101,7 @@ async def test_pre_acceptance_transport_failures_are_not_accepted(
     assert type(error) is expected_type
     assert error.accepted is False
     assert error.retryable is True
-    assert SECRET not in str(error)
+    assert SECRET not in "".join(format_exception(error))
 
 
 @pytest.mark.parametrize(("exc_type", "expected_type"), AMBIGUOUS_CASES)
@@ -110,7 +112,7 @@ async def test_post_submission_transport_failures_are_ambiguous(
 
     assert type(error) is expected_type
     assert error.accepted is True
-    assert SECRET not in str(error)
+    assert SECRET not in "".join(format_exception(error))
 
 
 @pytest.mark.parametrize(("exc_type", "expected_type"), PRE_ACCEPTANCE_CASES)
@@ -121,7 +123,7 @@ async def test_stream_pre_acceptance_transport_failures_are_not_accepted(
 
     assert type(error) is expected_type
     assert error.accepted is False
-    assert SECRET not in str(error)
+    assert SECRET not in "".join(format_exception(error))
 
 
 @pytest.mark.parametrize(("exc_type", "expected_type"), AMBIGUOUS_CASES)
@@ -132,7 +134,7 @@ async def test_stream_post_submission_transport_failures_are_ambiguous(
 
     assert type(error) is expected_type
     assert error.accepted is True
-    assert SECRET not in str(error)
+    assert SECRET not in "".join(format_exception(error))
 
 
 async def test_outer_asyncio_deadline_stays_ambiguously_accepted() -> None:
@@ -208,3 +210,16 @@ async def test_stream_deadline_does_not_cancel_consumer_between_reads() -> None:
 
     assert consumer_resumed
     assert excinfo.value.accepted
+
+
+@pytest.mark.parametrize("status", [500, 502, 503])
+async def test_upstream_5xx_may_follow_an_accepted_request(status: int) -> None:
+    def failure(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"error": {"message": SECRET}})
+
+    error = await _request_error(failure)
+    assert isinstance(error, ProviderUnavailableError)
+    assert error.accepted
+    assert error.http_status == status
+    assert not RetryPolicy(max_attempts=2).can_retry(error, 1)
+    assert SECRET not in "".join(format_exception(error))
