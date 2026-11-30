@@ -30,6 +30,8 @@ class RoutingDecision(BaseModel):
     mode: RoutingMode
     reason: str = Field(min_length=1, max_length=1000)
     fallback_from: str | None = None
+    strategy_version: str | None = Field(default=None, min_length=1, max_length=64)
+    strategy_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class ModelRoutingPolicy(BaseModel):
@@ -47,12 +49,17 @@ class ModelRoutingPolicy(BaseModel):
     allow_local_to_cloud: bool = False
     max_attempts_per_provider: int = Field(default=1, ge=1, le=5)
     max_estimated_cost_usd: Decimal | None = Field(default=None, gt=0)
+    strategy_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     approval_digest: str | None = None
 
     def approval_fingerprint(self) -> str:
         payload = self.model_dump(mode="json", exclude={"approval_digest"})
         payload["approved_providers"] = sorted(self.approved_providers)
         payload["approved_models"] = sorted(self.approved_models)
+        if self.strategy_digest is None:
+            # Legacy approved settings never carried a scoring strategy, so their
+            # fingerprint must not gain a null field.
+            payload.pop("strategy_digest", None)
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
         return hashlib.sha256(encoded).hexdigest()
 
@@ -129,6 +136,14 @@ class ModelRoutingPolicy(BaseModel):
                 entry.capabilities.supports(capability) for capability in required_capabilities
             ):
                 continue
+            if not fits_known_token_limits(
+                context_window_tokens=entry.context_window_tokens
+                or entry.capabilities.context_window_tokens,
+                max_supported_output_tokens=entry.max_output_tokens,
+                estimated_input_tokens=estimated_input_tokens,
+                max_output_tokens=max_output_tokens,
+            ):
+                continue
             if self.max_estimated_cost_usd is not None:
                 if (
                     estimated_input_tokens is None
@@ -171,3 +186,28 @@ class ModelRoutingPolicy(BaseModel):
             )
             approved.append(reference)
         return tuple(approved)
+
+
+def fits_known_token_limits(
+    *,
+    context_window_tokens: int | None,
+    max_supported_output_tokens: int | None,
+    estimated_input_tokens: int | None,
+    max_output_tokens: int | None,
+) -> bool:
+    """Exclude only *known* context-window or output-limit violations.
+
+    Unknown limits or estimates never exclude a model; the gateway still
+    performs its own capability and provider checks before invoking.
+    """
+    if (
+        max_output_tokens is not None
+        and max_supported_output_tokens is not None
+        and max_output_tokens > max_supported_output_tokens
+    ):
+        return False
+    if estimated_input_tokens is not None and context_window_tokens is not None:
+        demanded = estimated_input_tokens + (max_output_tokens or 0)
+        if demanded > context_window_tokens:
+            return False
+    return True

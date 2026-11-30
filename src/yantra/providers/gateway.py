@@ -43,7 +43,18 @@ from yantra.providers.validation import (
     CredentialValidationResult,
     CredentialValidationStatus,
 )
-from yantra.routing.policy import ModelRoutingPolicy, RoutingDecision, RoutingMode
+from yantra.routing.evidence import (
+    RoutingEvidence,
+    RoutingStrategy,
+    rank_eligible_routes,
+    validate_approved_strategy,
+)
+from yantra.routing.policy import (
+    ModelRoutingPolicy,
+    RoutingDecision,
+    RoutingMode,
+    fits_known_token_limits,
+)
 from yantra.security.credentials import CredentialManager
 
 GatewayEventHandler = Callable[[GatewayEvent], Awaitable[None] | None]
@@ -75,6 +86,8 @@ class ModelGateway:
         retry_policy: RetryPolicy | None = None,
         event_handler: GatewayEventHandler | None = None,
         credential_manager: CredentialManager | None = None,
+        routing_strategy: RoutingStrategy | None = None,
+        routing_evidence: RoutingEvidence | None = None,
     ) -> None:
         self.registry = registry
         self.catalog = catalog or ModelCatalog(registry)
@@ -82,6 +95,13 @@ class ModelGateway:
         self.default_model = default_model
         self.retry_policy = retry_policy or RetryPolicy()
         self.credential_manager = credential_manager or CredentialManager()
+        # Frozen snapshots: the gateway never refetches or reweights evidence.
+        self.routing_strategy = routing_strategy
+        self.routing_evidence = routing_evidence
+        if routing_strategy is not None:
+            validate_approved_strategy(self.routing_policy, routing_strategy)
+        elif routing_evidence is not None:
+            raise RoutingPolicyError("routing evidence requires an approved routing strategy")
         if self.retry_policy.max_attempts > self.routing_policy.max_attempts_per_provider:
             raise RoutingPolicyError(
                 "retry policy attempts exceed the configured routing policy limit"
@@ -660,6 +680,18 @@ class ModelGateway:
                 f"{names}",
                 provider_id=identifier.provider_id,
             )
+        if not fits_known_token_limits(
+            context_window_tokens=capabilities.context_window_tokens,
+            max_supported_output_tokens=(
+                catalog_entry.max_output_tokens if catalog_entry is not None else None
+            ),
+            estimated_input_tokens=request.estimated_input_tokens,
+            max_output_tokens=request.generation.max_output_tokens,
+        ):
+            raise UnsupportedCapabilityError(
+                "request exceeds the selected model's known token limits",
+                provider_id=identifier.provider_id,
+            )
 
     async def _select_automatic(
         self, request: ModelRequest
@@ -680,18 +712,44 @@ class ModelGateway:
             provider.metadata.provider_id: provider.metadata.is_local
             for provider in self.registry.list()
         }
-        selected = self.routing_policy.choose_automatic(
+        eligible = self.routing_policy.choose_automatic(
             candidates,
             required_capabilities=request.required_capabilities,
             is_local_by_provider=is_local,
             estimated_input_tokens=request.estimated_input_tokens,
             max_output_tokens=request.generation.max_output_tokens,
-        )[0]
+        )
+        selected = eligible[0]
+        reason = "first approved model meeting capability, privacy, and cost filters"
+        strategy_version: str | None = None
+        strategy_digest: str | None = None
+        if self.routing_strategy is not None:
+            # Re-check before ranking so a policy swapped after construction
+            # still cannot select an unapproved strategy.
+            strategy_digest = validate_approved_strategy(self.routing_policy, self.routing_strategy)
+            strategy_version = self.routing_strategy.strategy_version
+            ranking = rank_eligible_routes(
+                eligible=eligible,
+                evidence=self.routing_evidence,
+                strategy=self.routing_strategy,
+                static_order=self.routing_policy.automatic_model_order,
+            )
+            by_reference = {entry.reference: entry for entry in eligible}
+            selected = by_reference[ranking.ordered_references[0]]
+            ranked_count = len(ranking.ranked)
+            reason = (
+                f"evidence-ranked {ranked_count} eligible model(s) with strategy {strategy_version}"
+                if ranked_count
+                else "no comparable routing evidence; configured static order "
+                f"with strategy {strategy_version}"
+            )
         identifier = ModelIdentifier(provider_id=selected.provider_id, model_id=selected.model_id)
         return identifier, RoutingDecision(
             selected_model=identifier.reference,
             mode=RoutingMode.AUTOMATIC,
-            reason="first approved model meeting capability, privacy, and cost filters",
+            reason=reason,
+            strategy_version=strategy_version,
+            strategy_digest=strategy_digest,
         )
 
     async def _catalog_entry_for_cost(

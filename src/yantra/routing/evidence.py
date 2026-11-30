@@ -31,12 +31,14 @@ from pydantic import (
 )
 
 from yantra.core.contracts import ModelCapability
+from yantra.core.errors import RoutingPolicyError
 from yantra.core.serialization import canonical_json_digest
 from yantra.providers.catalog import ModelCatalogEntry
 from yantra.providers.identifiers import ModelIdentifier
 from yantra.routing.policy import ModelRoutingPolicy
 
 EVIDENCE_SCHEMA_VERSION = "yantra.routing-evidence.v1"
+ROUTING_STRATEGY_SCHEMA_VERSION = "yantra.routing-strategy.v1"
 DEFAULT_MIN_HELD_OUT_SAMPLES = 20
 
 _TASK_CLASS = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
@@ -108,6 +110,32 @@ class RoutingStrategy(BaseModel):
 class EvidenceSource(StrEnum):
     ONLINE = "online"
     OFFLINE_BENCHMARK = "offline_benchmark"
+
+
+def strategy_digest(strategy: RoutingStrategy) -> str:
+    """Return the canonical digest an approval must bind for this exact strategy."""
+    document = cast("dict[str, JsonValue]", strategy.model_dump(mode="json"))
+    return canonical_json_digest(document, schema_version=ROUTING_STRATEGY_SCHEMA_VERSION)
+
+
+def validate_approved_strategy(
+    policy: ModelRoutingPolicy,
+    strategy: RoutingStrategy,
+) -> str:
+    """Check the policy approves this exact strategy; return its digest.
+
+    Rejects disabled/approval-less automatic routing, policies that bind no
+    strategy at all, and any strategy whose digest is stale. Nothing is ranked
+    or invoked before this check passes.
+    """
+    if not policy.automatic_enabled or not policy.optional_routing_approved:
+        raise RoutingPolicyError("automatic routing is disabled or lacks current policy approval")
+    digest = strategy_digest(strategy)
+    if policy.strategy_digest is None:
+        raise RoutingPolicyError("policy does not bind an approved routing strategy")
+    if policy.strategy_digest != digest:
+        raise RoutingPolicyError("routing strategy digest does not match the approved policy")
+    return digest
 
 
 class EvidenceState(StrEnum):
@@ -218,17 +246,26 @@ def rank_eligible_routes(
     eligible: Sequence[ModelCatalogEntry],
     evidence: RoutingEvidence | None,
     strategy: RoutingStrategy,
+    static_order: Sequence[str] | None = None,
 ) -> RoutingEvidenceResult:
-    """Rank already eligible candidates; evidence for other models is ignored."""
+    """Rank already eligible candidates; evidence for other models is ignored.
+
+    ``static_order`` is the configured order used for unknown models and for
+    tie-breaks when the strategy declares no preference for a candidate. The
+    supplied eligible sequence is assumed to follow that same order.
+    """
     ordered_eligible = tuple(eligible)
     references = [entry.reference for entry in ordered_eligible]
     if len(set(references)) != len(references):
         raise ValueError("eligible candidates must be unique")
 
     preference = {reference: index for index, reference in enumerate(strategy.preference_order)}
+    configured = {reference: index for index, reference in enumerate(static_order or ())}
 
-    def static_key(reference: str) -> tuple[int, str]:
-        return (preference.get(reference, len(preference)), reference)
+    def static_key(reference: str) -> tuple[int, int, str]:
+        if reference in preference:
+            return (0, preference[reference], reference)
+        return (1, configured.get(reference, len(configured)), reference)
 
     scored: list[tuple[float, str, ModelTaskEvidence]] = []
     unknown: list[str] = []
@@ -296,6 +333,7 @@ def rank_model_routes(
     strategy: RoutingStrategy,
     estimated_input_tokens: int | None = None,
     max_output_tokens: int | None = None,
+    static_order: Sequence[str] | None = None,
 ) -> RoutingEvidenceResult:
     """Apply the existing eligibility filter, then rank the eligible models.
 
@@ -310,7 +348,12 @@ def rank_model_routes(
         estimated_input_tokens=estimated_input_tokens,
         max_output_tokens=max_output_tokens,
     )
-    return rank_eligible_routes(eligible=eligible, evidence=evidence, strategy=strategy)
+    return rank_eligible_routes(
+        eligible=eligible,
+        evidence=evidence,
+        strategy=strategy,
+        static_order=static_order,
+    )
 
 
 def _comparable_evidence(
