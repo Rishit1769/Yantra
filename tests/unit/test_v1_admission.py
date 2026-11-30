@@ -390,3 +390,229 @@ async def test_capacity_update_never_reclaims_existing_leases() -> None:
 
     await lease.release()
     assert (await scheduler.snapshot()).reserved.is_zero()
+
+
+async def test_split_never_exposes_transient_capacity_and_keeps_memory_accounted() -> None:
+    scheduler = AdmissionScheduler(_vector(execution=1, memory_bytes=12))
+    lease = await scheduler.acquire(_request(demand=_vector(execution=1, memory_bytes=10)))
+
+    small = asyncio.create_task(
+        scheduler.acquire(
+            _request(
+                root_id=ROOT_B,
+                owner_id=OTHER_OWNER,
+                demand=_vector(execution=1, memory_bytes=1),
+            )
+        )
+    )
+    await _wait_queued(scheduler, 1)
+    full = asyncio.create_task(
+        scheduler.acquire(
+            _request(
+                root_id=uuid4(),
+                owner_id=OTHER_OWNER,
+                demand=_vector(execution=1, memory_bytes=10),
+            )
+        )
+    )
+    await _wait_queued(scheduler, 2)
+
+    active, retained = await scheduler.split(
+        lease.lease_id,
+        lease.generation,
+        retained_task_id=uuid4(),
+        retained=_vector(memory_bytes=10),
+    )
+
+    # The split itself frees nothing: the retained vector stays reserved, so no
+    # waiter may observe transient capacity or be granted during the operation.
+    snapshot = await scheduler.snapshot()
+    assert snapshot.reserved == _vector(execution=1, memory_bytes=10)
+    assert snapshot.queued == 2
+    assert snapshot.active_leases == 2
+    assert snapshot.grants_total == 3  # original grant plus the two fresh segments
+    assert not small.done()
+    assert not full.done()
+    assert active.demand == _vector(execution=1)
+    assert retained.demand == _vector(memory_bytes=10)
+
+    # Releasing the active segment frees only the execution slot: a task that
+    # needs the memory still cannot run, while a small one can.
+    assert await active.release() is True
+    small_lease = await small
+    assert (await scheduler.snapshot()).queued == 1
+    assert not full.done()
+
+    await small_lease.release()
+    assert not full.done()  # retained memory still blocks the full vector
+
+    assert await retained.release() is True
+    full_lease = await full
+    await full_lease.release()
+
+    final = await scheduler.snapshot()
+    assert final.reserved.is_zero()
+    assert final.queued == 0
+    assert final.active_leases == 0
+
+
+async def test_split_preserves_identity_owner_root_and_acquisition_time() -> None:
+    scheduler = AdmissionScheduler(_vector(execution=1, memory_bytes=16, worker_slots=1))
+    original = await scheduler.acquire(
+        _request(demand=_vector(execution=1, memory_bytes=16, worker_slots=1))
+    )
+    retained_id = uuid4()
+
+    active, retained = await scheduler.split(
+        original.lease_id,
+        original.generation,
+        retained_task_id=retained_id,
+        retained=_vector(memory_bytes=6, worker_slots=1),
+    )
+
+    assert active.task_id == original.task_id
+    assert retained.task_id == retained_id
+    assert active.demand == _vector(execution=1, memory_bytes=10)
+    assert retained.demand == _vector(memory_bytes=6, worker_slots=1)
+    assert active.demand.plus(retained.demand) == original.demand
+    for segment in (active, retained):
+        assert segment.lease_id != original.lease_id
+        assert segment.root_id == original.root_id
+        assert segment.owner_id == original.owner_id
+        assert segment.acquired_at == original.acquired_at
+        assert segment.generation > original.generation
+    assert active.generation != retained.generation
+    assert original.released is True
+    assert (await scheduler.snapshot()).reserved == original.demand
+
+    await active.release()
+    await retained.release()
+    assert (await scheduler.snapshot()).reserved.is_zero()
+
+
+async def test_split_rejects_invalid_requests_without_touching_the_ledger() -> None:
+    scheduler = AdmissionScheduler(_vector(execution=1, memory_bytes=10))
+    lease = await scheduler.acquire(_request(demand=_vector(execution=1, memory_bytes=10)))
+    retained_id = uuid4()
+    before = await scheduler.snapshot()
+
+    with pytest.raises(StaleLeaseError):
+        await scheduler.split(
+            lease.lease_id,
+            lease.generation - 1,
+            retained_task_id=retained_id,
+            retained=_vector(memory_bytes=1),
+        )
+    with pytest.raises(InvalidLeaseError):
+        await scheduler.split(
+            uuid4(),
+            lease.generation,
+            retained_task_id=retained_id,
+            retained=_vector(memory_bytes=1),
+        )
+    with pytest.raises(ValueError, match="at least one resource"):
+        await scheduler.split(
+            lease.lease_id,
+            lease.generation,
+            retained_task_id=retained_id,
+            retained=ResourceVector(),
+        )
+    with pytest.raises(ValueError, match="strict subset"):
+        await scheduler.split(
+            lease.lease_id,
+            lease.generation,
+            retained_task_id=retained_id,
+            retained=_vector(execution=1, memory_bytes=10),
+        )
+    with pytest.raises(ValueError, match="subset"):
+        await scheduler.split(
+            lease.lease_id,
+            lease.generation,
+            retained_task_id=retained_id,
+            retained=_vector(memory_bytes=11),
+        )
+    with pytest.raises(DuplicateAdmissionError):
+        await scheduler.split(
+            lease.lease_id,
+            lease.generation,
+            retained_task_id=lease.task_id,
+            retained=_vector(memory_bytes=1),
+        )
+
+    after = await scheduler.snapshot()
+    assert after.reserved == before.reserved
+    assert after.active_leases == before.active_leases == 1
+    assert after.grants_total == before.grants_total
+    assert after.releases_total == before.releases_total
+    assert after.queued == 0
+    assert lease.released is False
+
+    await lease.release()
+    assert (await scheduler.snapshot()).reserved.is_zero()
+
+
+async def test_split_rejects_a_retained_task_id_that_is_already_queued() -> None:
+    scheduler = AdmissionScheduler(_vector(execution=1, memory_bytes=1))
+    lease = await scheduler.acquire(_request(demand=_vector(execution=1, memory_bytes=1)))
+
+    queued_id = uuid4()
+    queued = asyncio.create_task(
+        scheduler.acquire(
+            _request(
+                task_id=queued_id,
+                root_id=ROOT_B,
+                owner_id=OTHER_OWNER,
+                demand=_vector(execution=1, memory_bytes=1),
+            )
+        )
+    )
+    await _wait_queued(scheduler, 1)
+
+    with pytest.raises(DuplicateAdmissionError) as caught:
+        await scheduler.split(
+            lease.lease_id,
+            lease.generation,
+            retained_task_id=queued_id,
+            retained=_vector(memory_bytes=1),
+        )
+    assert caught.value.task_id == queued_id
+    assert (await scheduler.snapshot()).reserved == lease.demand
+
+    queued.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await queued
+    await lease.release()
+    assert (await scheduler.snapshot()).reserved.is_zero()
+
+
+async def test_split_retires_original_and_both_segments_release_idempotently() -> None:
+    scheduler = AdmissionScheduler(_vector(execution=1, memory_bytes=8))
+    lease = await scheduler.acquire(_request(demand=_vector(execution=1, memory_bytes=8)))
+    active, retained = await scheduler.split(
+        lease.lease_id,
+        lease.generation,
+        retained_task_id=uuid4(),
+        retained=_vector(memory_bytes=8),
+    )
+
+    # The original lease is retired by the split: its own release is a no-op.
+    assert await lease.release() is False
+    with pytest.raises(InvalidLeaseError):
+        await scheduler.split(
+            lease.lease_id,
+            lease.generation,
+            retained_task_id=uuid4(),
+            retained=_vector(memory_bytes=1),
+        )
+
+    stale = replace(active, generation=active.generation - 1)
+    with pytest.raises(StaleLeaseError):
+        await stale.release()
+
+    assert await active.release() is True
+    assert await active.release() is False
+    assert await retained.release() is True
+    assert await retained.release() is False
+    snapshot = await scheduler.snapshot()
+    assert snapshot.reserved.is_zero()
+    assert snapshot.active_leases == 0

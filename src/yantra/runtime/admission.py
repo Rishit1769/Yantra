@@ -423,6 +423,57 @@ class AdmissionScheduler:
             self._drain_locked()
             return True
 
+    async def split(
+        self,
+        lease_id: UUID,
+        generation: int,
+        *,
+        retained_task_id: UUID,
+        retained: ResourceVector,
+    ) -> tuple[AdmissionLease, AdmissionLease]:
+        """Partition one live lease into an active and a retained lease.
+
+        The original lease is retired and replaced, in a single critical
+        section, by two fresh generation-bound leases whose demands sum to the
+        original. The active lease keeps the original task identity; the
+        retained lease belongs to the caller-provided ``retained_task_id``.
+        Owner, root and acquisition time are preserved on both.
+
+        The ledger total does not change, so no waiter is granted and no
+        intermediate capacity is observable while the split runs. Both new
+        leases are released independently and idempotently.
+
+        Raises :class:`InvalidLeaseError` for an unknown or already retired
+        lease, :class:`StaleLeaseError` for a generation that is not the active
+        one, :class:`DuplicateAdmissionError` when ``retained_task_id`` is
+        already queued or leased, and :class:`ValueError` when ``retained`` is
+        zero, equal to the demand or not a strict subset of it. Nothing is
+        mutated on rejection.
+        """
+        async with self._lock:
+            lease = self._require_active_lease_locked(lease_id, generation)
+            active_demand = self._partition_demand_locked(lease.demand, retained)
+            self._reject_duplicate_locked(retained_task_id)
+            self._retire_lease_locked(lease)
+            active_lease = self._issue_lease_locked(
+                task_id=lease.task_id,
+                root_id=lease.root_id,
+                owner_id=lease.owner_id,
+                demand=active_demand,
+                acquired_at=lease.acquired_at,
+            )
+            retained_lease = self._issue_lease_locked(
+                task_id=retained_task_id,
+                root_id=lease.root_id,
+                owner_id=lease.owner_id,
+                demand=retained,
+                acquired_at=lease.acquired_at,
+            )
+            # ``_reserved`` is intentionally untouched: the two fresh demands
+            # sum to the retired demand, so no capacity becomes available and
+            # waiters must not be re-evaluated.
+        return active_lease, retained_lease
+
     async def expire_deadlines(self, *, now: float | None = None) -> tuple[UUID, ...]:
         """Reap queued requests whose deadline passed and wake eligible waiters.
 
@@ -471,33 +522,92 @@ class AdmissionScheduler:
                 f"task {task_id} is already queued or holds a lease", task_id=task_id
             )
 
-    def _grant_locked(self, request: AdmissionRequest, now: float) -> AdmissionLease:
+    def _issue_lease_locked(
+        self,
+        *,
+        task_id: UUID,
+        root_id: UUID,
+        owner_id: UUID,
+        demand: ResourceVector,
+        acquired_at: float,
+    ) -> AdmissionLease:
+        """Register a new generation-bound lease against an already reserved vector."""
         self._generation += 1
         lease = AdmissionLease(
             lease_id=uuid4(),
+            task_id=task_id,
+            root_id=root_id,
+            owner_id=owner_id,
+            demand=demand,
+            generation=self._generation,
+            acquired_at=acquired_at,
+            _scheduler=self,
+        )
+        self._held[lease.lease_id] = lease
+        self._held_tasks[task_id] = lease.lease_id
+        self._grants_total += 1
+        return lease
+
+    def _grant_locked(self, request: AdmissionRequest, now: float) -> AdmissionLease:
+        lease = self._issue_lease_locked(
             task_id=request.task_id,
             root_id=request.root_id,
             owner_id=request.owner_id,
             demand=request.demand,
-            generation=self._generation,
             acquired_at=now,
-            _scheduler=self,
         )
         self._reserved = self._reserved.plus(request.demand)
-        self._held[lease.lease_id] = lease
-        self._held_tasks[request.task_id] = lease.lease_id
-        self._grants_total += 1
         return lease
 
-    def _release_active_locked(self, lease: AdmissionLease) -> None:
-        if self._held.pop(lease.lease_id, None) is None:
-            return
+    def _retire_lease_locked(self, lease: AdmissionLease) -> None:
+        """Drop an active lease from the ledger and record its generation."""
+        self._held.pop(lease.lease_id, None)
         self._held_tasks.pop(lease.task_id, None)
-        self._reserved = self._reserved.minus(lease.demand)
         self._retired[lease.lease_id] = lease.generation
         if len(self._retired) > MAX_RETIRED_LEASES:
             self._retired.pop(next(iter(self._retired)))
         self._releases_total += 1
+
+    def _release_active_locked(self, lease: AdmissionLease) -> None:
+        if lease.lease_id not in self._held:
+            return
+        self._retire_lease_locked(lease)
+        self._reserved = self._reserved.minus(lease.demand)
+
+    def _require_active_lease_locked(self, lease_id: UUID, generation: int) -> AdmissionLease:
+        """Return the live lease for exactly this identity and generation."""
+        active = self._held.get(lease_id)
+        if active is None:
+            retired = self._retired.get(lease_id)
+            if retired is None:
+                raise InvalidLeaseError(f"unknown lease {lease_id}", lease_id=lease_id)
+            if retired != generation:
+                raise StaleLeaseError(
+                    f"stale lease generation for {lease_id}",
+                    lease_id=lease_id,
+                    generation=generation,
+                )
+            raise InvalidLeaseError(f"lease {lease_id} is not active", lease_id=lease_id)
+        if active.generation != generation:
+            raise StaleLeaseError(
+                f"stale lease generation for {lease_id}",
+                lease_id=lease_id,
+                generation=generation,
+            )
+        return active
+
+    def _partition_demand_locked(
+        self, demand: ResourceVector, retained: ResourceVector
+    ) -> ResourceVector:
+        """Validate the retained vector and return the residual active demand."""
+        if retained.is_zero():
+            raise ValueError("retained split vector must reserve at least one resource")
+        if not retained.fits_within(demand):
+            raise ValueError("retained split vector must be a subset of the lease demand")
+        active = demand.minus(retained)
+        if active.is_zero():
+            raise ValueError("retained split vector must be a strict subset of the lease demand")
+        return active
 
     def _enqueue_locked(self, waiter: _Waiter) -> None:
         request = waiter.request

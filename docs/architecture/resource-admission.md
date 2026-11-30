@@ -2,9 +2,10 @@
 
 **Status: Implemented and unit-tested in process; not yet wired into the execution engine.**
 `yantra.runtime.admission` provides the atomic reservation ledger, bounded fair
-queue and generation-bound execution lease required by the approved
-specification (§4.5–4.7). Platform sampling, state persistence, retained-memory
-accounting and per-service leases are explicitly out of scope for this unit.
+queue, generation-bound execution lease and lease-split primitive required by
+the approved specification (§4.5–4.7). Platform sampling, state persistence,
+engine-driven retained-state handoff and per-service leases are explicitly out
+of scope for this unit.
 
 ## Purpose
 
@@ -48,6 +49,10 @@ async with await scheduler.acquire(request) as lease:
   valid as capacity or an accounting snapshot.
 - `AdmissionLease.release()` is idempotent by `(lease_id, generation)`; the
   lease is also an async context manager.
+- `split(lease_id, generation, retained_task_id=..., retained=...)` atomically
+  replaces one live lease with two generation-bound segments whose demands sum
+  to the original: an active segment under the original task identity and a
+  retained segment under `retained_task_id`. See "Lease split" below.
 - `set_capacity` replaces effective capacity. Existing leases are never
   reclaimed, so a shrink only limits future grants.
 - `expire_deadlines(now=None)` reaps queued requests whose monotonic deadline
@@ -100,6 +105,49 @@ Cancellation is handled on both sides of a grant:
   detects `waiter.lease` and releases the reservation in the same settlement
   path, so a cancellation can never leak capacity.
 
+## Lease split
+
+`AdmissionScheduler.split` implements the retained-state accounting required by
+§4.7 without a second ledger. A suspended parent must release its execution
+slot while remaining accountable for retained working set, so one live lease is
+converted into two:
+
+```python
+async with await scheduler.acquire(
+    AdmissionRequest(..., demand=ResourceVector(execution=1, memory_bytes=512 * 1024**2))
+) as lease:
+    active, retained = await scheduler.split(
+        lease.lease_id,
+        lease.generation,
+        retained_task_id=uuid4(),                      # new, distinct task identity
+        retained=ResourceVector(memory_bytes=512 * 1024**2),  # nonzero strict subset
+    )
+    await active.release()   # frees the execution slot, keeps memory reserved
+    ...
+    await retained.release() # only now can memory-blocked work be admitted
+```
+
+Under the single scheduler lock the operation validates the exact lease identity
+and generation, validates the retained vector, checks that `retained_task_id` is
+not already queued or leased, then retires the original and publishes both
+segments. Owner, root and `acquired_at` are copied from the original, so
+fairness and deadline accounting see the same origin. The original task
+identity stays on the active segment.
+
+Because `active.demand + retained.demand == original.demand`, the reserved total
+is unchanged and `_reserved` is deliberately not touched: no waiter is drained
+during the split and no intermediate capacity is ever observable. Rejection
+leaves the ledger untouched — a zero, equal or oversized retained vector raises
+`ValueError`, a stale generation raises `StaleLeaseError`, an unknown or already
+retired lease raises `InvalidLeaseError`, and a colliding task identity raises
+`DuplicateAdmissionError`.
+
+The original lease is retired, so a later `release()` on it returns `False`
+rather than double-releasing. Both segments release independently and
+idempotently, and each carries its own generation, so a stale handle cannot
+release a live segment. The split is a scheduler primitive only: deciding when
+to split and releasing the engine's execution slot remain engine work.
+
 ## Errors
 
 | Error | Code | Raised when |
@@ -124,9 +172,10 @@ adapter is responsible for subtracting OS headroom before admission.
 
 - Capacity is not sampled or persisted here; the caller must pass effective
   capacity (including headroom and emergency reserve) and refresh it.
-- Retained memory, model/tool/provider service leases and durable task state
-  transitions remain separate later units; a suspended parent's retained state
-  is not yet accounted by this ledger.
+- Retained memory is now expressible through `split`, but the engine does not
+  yet call it: a suspended parent's handoff of execution slot to retained-state
+  lease, model/tool/provider service leases and durable task state transitions
+  remain separate later units.
 - Expiry depends on the adapter calling `expire_deadlines`; there is no
   background timer inside the scheduler.
 - No cross-process or distributed lease fencing; the generation counter is
