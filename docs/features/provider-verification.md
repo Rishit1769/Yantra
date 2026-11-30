@@ -27,6 +27,32 @@ This matrix reports evidence for the adapter paths in the current registry. A ca
 
 All live evidence in this matrix is restricted to the exact OpenCode Go model row and is user-reported. No live catalog lookup, provider request, or billable inference was made during YANTRA-002-R03. Tool-call support for `opencode-go/deepseek-v4.1-flash` remains **UNKNOWN**; the capability gate remains fail-closed. Wire-format handling is not live model eligibility.
 
+## Offline Transport Conformance
+
+Mocked HTTP fixtures cover OpenAI, Anthropic, Gemini, DeepSeek, Ollama,
+OpenRouter, the OpenCode Zen and Go protocol delegates, and an explicitly
+configured generic compatible endpoint.
+
+- HTTP 401 maps to `provider_authentication_error` and keeps the response body
+  and synthetic credential out of public diagnostics.
+- HTTP 429 maps to `provider_rate_limited` and preserves the server's
+  `Retry-After` value.
+- A malformed HTTP 200 response maps to `provider_protocol_error` with a
+  redacted diagnostic.
+- Connect and read timeouts both map to `provider_timeout`. A connect timeout
+  records pre-submission failure, while a read timeout records possible
+  acceptance.
+
+The OpenCode fixtures verify each configured API path. Zen covers the
+Responses, Messages, Gemini and Chat Completions delegates. Go covers the
+Responses, Messages and Chat Completions delegates on `/zen/go/v1`. The
+diagnostic allowlist exposes fixed route suffixes and omits the model-scoped
+Gemini path.
+
+The suite also tests OpenRouter streaming tool proposals with trailing usage,
+plus the generic compatible endpoint's tool round trip and text stream. See
+[offline conformance fixtures](../../tests/unit/test_v1_provider_conformance.py).
+
 The provider registry is explicit and empty by default; applications register adapter instances themselves. The smoke CLI registers only Ollama and OpenCode Zen/Go. The matrix describes adapters available from `yantra.providers.adapters`, not providers automatically configured by a new `ModelGateway`.
 
 ## Limits
@@ -38,4 +64,4 @@ The provider registry is explicit and empty by default; applications register ad
 - Tool outputs are proposals. YANTRA does not execute them in the provider adapter or smoke CLI.
 - Tests use mocked transports. The matrix does not claim production readiness, provider parity, or cross-platform verification.
 
-See the [provider contract](../specifications/model-provider-contract.md), [gateway architecture](../architecture/model-gateway.md), and [tests](../../tests/unit/test_provider_adapters.py) for implementation details.
+See the [provider contract](../specifications/model-provider-contract.md), [gateway architecture](../architecture/model-gateway.md), and tests ([adapter fixtures](../../tests/unit/test_provider_adapters.py), [offline transport conformance](../../tests/unit/test_v1_provider_conformance.py)) for implementation details.
