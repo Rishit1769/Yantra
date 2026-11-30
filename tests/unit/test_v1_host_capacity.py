@@ -372,6 +372,129 @@ async def test_capacity_shrink_never_reclaims_an_active_lease() -> None:
     assert (await scheduler.snapshot()).reserved.is_zero()
 
 
+def test_default_policy_leaves_provider_and_worker_caps_at_zero() -> None:
+    policy = HostCapacityPolicy()
+    assert policy.provider_request_cap == 0
+    assert policy.worker_slot_cap == 0
+
+
+def test_policy_rejects_negative_capacity_caps() -> None:
+    with pytest.raises(ValueError, match="provider_request_cap"):
+        HostCapacityPolicy(provider_request_cap=-1)
+    with pytest.raises(ValueError, match="worker_slot_cap"):
+        HostCapacityPolicy(worker_slot_cap=-1)
+    with pytest.raises(ValueError, match="provider_request_cap"):
+        HostCapacityPolicy(provider_request_cap=True)
+    with pytest.raises(ValueError, match="worker_slot_cap"):
+        HostCapacityPolicy(worker_slot_cap=float("nan"))  # type: ignore[arg-type]
+
+
+async def test_trusted_configured_caps_apply_on_a_measured_host() -> None:
+    clock = FakeClock()
+    sampler = ScriptedSampler(_normal_sample())
+    policy = HostCapacityPolicy(provider_request_cap=6, worker_slot_cap=3)
+    controller = HostCapacityController(policy=policy, sampler=sampler, clock=clock)
+    scheduler = _permissive_scheduler(clock)
+
+    snapshot = await controller.refresh(scheduler)
+
+    assert snapshot.pressure is MemoryPressure.NORMAL
+    assert snapshot.capacity.provider_requests == 6
+    assert snapshot.capacity.worker_slots == 3
+    mapping = snapshot.capacity.to_mapping()
+    assert mapping["provider_requests"] == 6
+    assert mapping["worker_slots"] == 3
+    assert scheduler.capacity == snapshot.capacity
+
+
+async def test_unknown_memory_disables_worker_caps_but_keeps_provider_cap() -> None:
+    clock = FakeClock()
+    sampler = ScriptedSampler(
+        HostSample(
+            cpu_count=4,
+            load_average_1m=0.5,
+            disk_free_bytes=10 * GIB,
+            pressure=MemoryPressure.NORMAL,
+            source="test",
+        )
+    )
+    policy = HostCapacityPolicy(provider_request_cap=5, worker_slot_cap=2)
+    controller = HostCapacityController(policy=policy, sampler=sampler, clock=clock)
+
+    snapshot = await controller.refresh()
+
+    assert "memory_bytes" in snapshot.unknown_dimensions
+    assert snapshot.capacity.worker_slots == 0
+    assert snapshot.capacity.provider_requests == 5
+
+
+async def test_stale_sample_disables_worker_caps() -> None:
+    clock = FakeClock()
+    sampler = ScriptedSampler(_normal_sample())
+    policy = HostCapacityPolicy(provider_request_cap=4, worker_slot_cap=2)
+    controller = HostCapacityController(policy=policy, sampler=sampler, clock=clock)
+
+    fresh = await controller.refresh()
+    assert fresh.capacity.worker_slots == 2
+
+    clock.advance(6.0)  # beyond the 5 second staleness bound
+    stale = controller.view()
+
+    assert stale.stale is True
+    assert stale.capacity.worker_slots == 0
+    assert stale.capacity.provider_requests == 4
+
+
+async def test_pressure_constrains_caps_without_reclaiming_existing_leases() -> None:
+    clock = FakeClock()
+    sampler = SwitchableSampler(_sample_at_used_ratio(0.25, cpu=4))
+    policy = HostCapacityPolicy(provider_request_cap=6, worker_slot_cap=4)
+    controller = HostCapacityController(policy=policy, sampler=sampler, clock=clock)
+    scheduler = AdmissionScheduler(
+        ResourceVector(
+            execution=8,
+            memory_bytes=16 * GIB,
+            cpu_millicores=8000,
+            disk_bytes=100 * GIB,
+            provider_requests=6,
+            worker_slots=4,
+        ),
+        clock=clock,
+    )
+
+    normal = await controller.refresh(scheduler)
+    assert normal.capacity.provider_requests == 6
+    assert normal.capacity.worker_slots == 4
+
+    demand = ResourceVector(execution=1, provider_requests=1, worker_slots=1)
+    lease = await scheduler.acquire(_request(demand=demand))
+    reserved_before = (await scheduler.snapshot()).reserved
+    assert reserved_before == demand
+
+    sampler.current = _sample_at_used_ratio(0.85, cpu=4)
+    warning = await controller.refresh(scheduler, force=True)
+    assert warning.pressure is MemoryPressure.WARNING
+    assert warning.capacity.provider_requests == 6
+    assert warning.capacity.worker_slots == 1
+    state = await scheduler.snapshot()
+    assert state.active_leases == 1
+    assert state.reserved == demand
+    assert scheduler.is_released(lease.lease_id) is False
+
+    sampler.current = _sample_at_used_ratio(0.95, cpu=4)
+    critical = await controller.refresh(scheduler, force=True)
+    assert critical.pressure is MemoryPressure.CRITICAL
+    assert critical.capacity.provider_requests == 0
+    assert critical.capacity.worker_slots == 0
+    state = await scheduler.snapshot()
+    assert state.active_leases == 1
+    assert state.reserved == demand
+    assert scheduler.is_released(lease.lease_id) is False
+
+    assert await lease.release() is True
+    assert (await scheduler.snapshot()).reserved.is_zero()
+
+
 async def test_refresh_expires_queued_deadlines_with_the_shared_clock() -> None:
     clock = FakeClock()
     sampler = ScriptedSampler(_normal_sample())

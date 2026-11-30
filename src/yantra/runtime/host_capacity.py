@@ -130,6 +130,13 @@ class HostCapacityPolicy:
     pressure values follow §4.7: headroom ``max(256 MiB, 10% RAM)``, a 128 MiB
     emergency runtime allocation, soft pressure at 80%, critical at 90% and
     recovery below 70% sustained for 15 seconds.
+
+    ``provider_request_cap`` and ``worker_slot_cap`` are finite non-negative
+    concurrency ceilings supplied by trusted host configuration. Both default
+    to zero because provider and worker availability cannot be inferred from
+    host measurements. Provider concurrency is lightweight and survives memory
+    unknown/stale; worker capacity additionally requires a fresh memory
+    measurement and is serialized under warning pressure.
     """
 
     headroom_floor_bytes: int = 256 * MIB
@@ -144,6 +151,8 @@ class HostCapacityPolicy:
     recovery_hold_seconds: float = 15.0
     max_active_tasks: int = 8
     min_active_tasks: int = 1
+    provider_request_cap: int = 0
+    worker_slot_cap: int = 0
     memory_ceiling_bytes: int | None = None
     cpu_millicores_ceiling: int | None = None
 
@@ -174,6 +183,12 @@ class HostCapacityPolicy:
             raise ValueError("min_active_tasks must be non-negative")
         if self.max_active_tasks < max(self.min_active_tasks, 1):
             raise ValueError("max_active_tasks must be at least 1 and >= min_active_tasks")
+        for name, cap in (
+            ("provider_request_cap", self.provider_request_cap),
+            ("worker_slot_cap", self.worker_slot_cap),
+        ):
+            if type(cap) is not int or cap < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
         if self.memory_ceiling_bytes is not None and self.memory_ceiling_bytes < 0:
             raise ValueError("memory_ceiling_bytes must be non-negative")
         if self.cpu_millicores_ceiling is not None and self.cpu_millicores_ceiling < 0:
@@ -358,9 +373,9 @@ class HostCapacitySnapshot:
 
     ``capacity`` is the vector handed to the scheduler. A dimension measured as
     unknown is ``0`` (no positive evidence), so demand in that dimension is
-    rejected rather than queued. ``provider_requests`` and ``worker_slots`` are
-    not host-governed here and stay ``0``; callers compose those with the
-    provider and worker pools.
+    rejected rather than queued. ``provider_requests`` and ``worker_slots``
+    come from trusted policy caps and stay ``0`` unless configured; the engine
+    still composes them with the provider and worker pools.
     """
 
     capacity: ResourceVector
@@ -667,19 +682,32 @@ class HostCapacityController:
         else:
             disk_bytes = max(0, disk_free - policy.disk_reserve_bytes)
 
+        # Provider and worker concurrency come only from trusted host
+        # configuration; no value is inferred from host measurements.
+        provider_requests = policy.provider_request_cap
+        worker_slots = policy.worker_slot_cap
+        if "memory_bytes" in unknown:
+            # Worker capacity needs a fresh memory measurement.
+            worker_slots = 0
+
         if pressure is MemoryPressure.WARNING:
             slots = min(slots, 1)
+            worker_slots = min(worker_slots, 1)
         if pressure is MemoryPressure.CRITICAL:
             slots = 0
             cpu_millicores = 0
             memory_bytes = 0
             disk_bytes = 0
+            provider_requests = 0
+            worker_slots = 0
 
         capacity = ResourceVector(
             execution=slots,
             memory_bytes=memory_bytes,
             cpu_millicores=cpu_millicores,
             disk_bytes=disk_bytes,
+            provider_requests=provider_requests,
+            worker_slots=worker_slots,
         )
         return capacity, slots, tuple(unknown)
 

@@ -17,6 +17,16 @@ stops new admission. A sustained recovery interval lowers pressure controls
 without taking resources away from leases already granted. These limits are
 configurable prototype values.
 
+Provider and worker concurrency are separate, trusted host-configuration
+ceilings (`provider_request_cap`, `worker_slot_cap`). Both default to zero
+because neither provider nor worker availability can be inferred from host
+measurements. When configured, provider requests stay available for
+lightweight work through unknown/stale memory and warning pressure but drop to
+zero under critical pressure. Worker slots additionally require a fresh memory
+measurement, are limited to at most one under warning pressure, and drop to
+zero when memory is unknown/stale or pressure is critical. A reduced cap only
+affects future grants; leases already held are never reclaimed.
+
 Sampling and pressure feedback still need to be wired into the runtime host.
 Tests use fixed measurements and a controlled clock. The built-in memory
 probe has been exercised on macOS.
