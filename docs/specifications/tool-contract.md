@@ -23,3 +23,7 @@ worker thread, and validates declared outputs; it does not implement
 policy-based output truncation. Tool errors are structured observations, and
 developer diagnostics expose only recognized safe error categories. Idempotency
 is an adapter contract and cannot make arbitrary external effects exactly-once.
+
+P04 adds immutable registration versions, exact-version lookup, selected schema
+export and per-tool argument and result ceilings. See the
+[implemented tool contract](../architecture/tool-contract.md).

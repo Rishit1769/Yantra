@@ -1,5 +1,7 @@
 """In-process deterministic tool registry."""
 
+from collections.abc import Iterable
+
 from pydantic import ValidationError as PydanticValidationError
 
 from yantra.core.errors import (
@@ -39,12 +41,20 @@ class ToolRegistry:
             raise InvalidToolDefinitionError(f"tool {tool.name!r} has an invalid schema") from exc
         self._tools[tool.name] = tool
 
-    def get(self, name: str) -> ToolDefinition:
-        """Return a registered tool by exact name."""
+    def get(self, name: str, *, version: int | None = None) -> ToolDefinition:
+        """Return a registered tool by exact name and, when given, exact version.
+
+        The unversioned lookup remains the established entry point. One
+        definition is registered per name, so a requested version that differs
+        from the registered immutable version is an unknown tool version.
+        """
         try:
-            return self._tools[name]
+            tool = self._tools[name]
         except KeyError as exc:
             raise ToolNotFoundError(f"tool {name!r} is not registered") from exc
+        if version is not None and tool.version != version:
+            raise ToolNotFoundError(f"tool {name!r} version {version} is not registered")
+        return tool
 
     def list(self) -> tuple[ToolDefinition, ...]:
         """List definitions in stable name-sorted order."""
@@ -57,6 +67,21 @@ class ToolRegistry:
         except KeyError as exc:
             raise ToolNotFoundError(f"tool {name!r} is not registered") from exc
 
-    def export_provider_schemas(self) -> tuple[ProviderToolSchema, ...]:
-        """Export stable schemas without permission metadata or execution callables."""
-        return tuple(tool.provider_schema() for tool in self.list())
+    def export_provider_schemas(
+        self, names: Iterable[str] | None = None
+    ) -> tuple[ProviderToolSchema, ...]:
+        """Export only capability and parameters, optionally for a selected subset.
+
+        Omitting ``names`` keeps the established all-tools behavior. Metadata
+        such as version, scopes, risk, handlers, timeouts, and byte bounds is
+        never exported, and an unregistered selection fails closed.
+        """
+        if names is None:
+            return tuple(tool.provider_schema() for tool in self.list())
+        if isinstance(names, str):
+            raise TypeError("names must be an iterable of tool names, not a string")
+        selected = sorted(set(names))
+        missing = [name for name in selected if name not in self._tools]
+        if missing:
+            raise ToolNotFoundError(f"tool {missing[0]!r} is not registered")
+        return tuple(self._tools[name].provider_schema() for name in selected)

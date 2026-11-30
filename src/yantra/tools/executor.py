@@ -6,10 +6,11 @@ from threading import Lock
 from uuid import UUID
 
 from pydantic import JsonValue, TypeAdapter
+from pydantic import ValidationError as PydanticValidationError
 
 from yantra.core.errors import ToolNotFoundError, ToolValidationError
 from yantra.core.messages import ToolCall, ToolResult
-from yantra.tools.base import ToolDefinition
+from yantra.tools.base import ToolBoundExceededError, ToolDefinition
 from yantra.tools.execution import (
     ExecutionAuthorization,
     ExecutionBoundary,
@@ -68,6 +69,7 @@ class ToolExecutor:
         execution_authorization: ExecutionAuthorization | None = None,
         run_id: UUID | None = None,
         expected_definition: ToolDefinition | None = None,
+        expected_version: int | None = None,
         timeout_seconds: float | None = None,
     ) -> ToolResult:
         try:
@@ -78,6 +80,13 @@ class ToolExecutor:
         if expected_definition is not None and definition is not expected_definition:
             return self.failure(
                 call, "tool_not_permitted", "tool configuration changed during authorization"
+            )
+
+        if expected_version is not None and definition.version != expected_version:
+            return self.failure(
+                call,
+                "tool_version_mismatch",
+                "tool version does not match the authorized invocation",
             )
 
         if (
@@ -101,6 +110,11 @@ class ToolExecutor:
 
         try:
             arguments = definition.validate_input(call.arguments)
+            definition.check_input_bounds(arguments.model_dump(mode="json"))
+        except ToolBoundExceededError:
+            return self.failure(
+                call, "tool_input_too_large", "tool arguments exceed the declared input bounds"
+            )
         except ToolValidationError:
             return self.failure(
                 call, "invalid_arguments", "tool arguments failed schema validation"
@@ -135,7 +149,12 @@ class ToolExecutor:
             else:
                 value = validated
             result = _JSON_VALUE.validate_python(value)
-        except ToolValidationError:
+            definition.check_output_bounds(result)
+        except ToolBoundExceededError:
+            return self.failure(
+                call, "tool_output_too_large", "tool output exceeds the declared output bounds"
+            )
+        except (ToolValidationError, PydanticValidationError):
             return self.failure(call, "invalid_output", "tool output failed schema validation")
         except Exception:
             return self.failure(call, "tool_exception", "tool execution failed")
