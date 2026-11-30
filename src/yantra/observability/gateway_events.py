@@ -25,6 +25,7 @@ class GatewayEvent(BaseModel):
     event_type: GatewayEventType
     occurred_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     request_id: UUID | None = None
+    invocation_id: UUID | None = None
     provider_id: str | None = None
     model_id: str | None = None
     error_code: str | None = None

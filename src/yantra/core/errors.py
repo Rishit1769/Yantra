@@ -98,9 +98,13 @@ class ProviderError(YantraError):
         *,
         provider_id: str | None = None,
         retryable: bool = False,
+        accepted: bool = False,
     ) -> None:
         self.provider_id = provider_id
         self.retryable = retryable
+        # True when the provider may already have accepted the request, so a
+        # blind retry could duplicate inference and its billable exposure.
+        self.accepted = accepted
         self.http_status: int | None = None
         self.provider_error_code: str | None = None
         self.provider_request_id: str | None = None
@@ -181,6 +185,7 @@ class ProviderError(YantraError):
             self.message,
             provider_id=self.provider_id,
             retryable=self.retryable,
+            accepted=self.accepted,
         )
         return clone.set_http_diagnostics(
             status=self.http_status or 0,
@@ -201,9 +206,24 @@ class ProviderError(YantraError):
 
 
 class ProviderTimeoutError(ProviderError):
-    """Provider request exceeded its deadline."""
+    """Provider request exceeded its deadline or did not answer in time.
+
+    A timeout can occur after submission, so acceptance is unknown by default;
+    the gateway does not retry it unless the retry policy explicitly allows
+    ambiguous acceptance.
+    """
 
     code = "provider_timeout"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider_id: str | None = None,
+        retryable: bool = False,
+        accepted: bool = True,
+    ) -> None:
+        super().__init__(message, provider_id=provider_id, retryable=retryable, accepted=accepted)
 
 
 class ProviderAuthenticationError(ProviderError):

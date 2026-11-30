@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AbstractContextManager
 from decimal import Decimal
 from typing import cast
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, JsonValue, SecretStr
 
@@ -15,6 +17,7 @@ from yantra.core.errors import (
     CredentialUnavailableError,
     ExecutionBudgetError,
     ProviderError,
+    ProviderTimeoutError,
     RoutingPolicyError,
     UnsupportedCapabilityError,
 )
@@ -242,6 +245,17 @@ class ModelGateway:
 
     async def complete(self, request: ModelRequest, *, model: str | None = None) -> GatewayResponse:
         """Complete one request using the explicit model or configured manual default."""
+        deadline = asyncio.get_running_loop().time() + request.timeout_seconds
+        try:
+            async with asyncio.timeout_at(deadline):
+                return await self._complete(request, model=model, deadline=deadline)
+        except TimeoutError as exc:
+            raise ProviderTimeoutError("gateway request exceeded its deadline") from exc
+
+    async def _complete(
+        self, request: ModelRequest, *, model: str | None, deadline: float
+    ) -> GatewayResponse:
+        loop = asyncio.get_running_loop()
         requested_model = model or self.default_model or request.model_id
         if requested_model == "auto":
             selected, decision = await self._select_automatic(request)
@@ -262,6 +276,8 @@ class ModelGateway:
             )
 
         response: ModelResponse | None = None
+        response_invocation_id: UUID | None = None
+        last_error: ProviderError | None = None
         fallback_models: list[str] = []
         selected_preflight_cost: Decimal | None = None
         registrations = {
@@ -325,17 +341,30 @@ class ModelGateway:
                         reason=f"fallback from {candidates[0]}",
                     )
                 )
+            if deadline <= loop.time():
+                if last_error is not None:
+                    raise last_error
+                raise ProviderTimeoutError(
+                    "request deadline exhausted before a provider attempt",
+                    provider_id=identifier.provider_id,
+                    accepted=False,
+                )
             try:
-                response = await self._complete_with_retries(registration.adapter, current)
+                response, response_invocation_id = await self._complete_with_retries(
+                    registration.adapter, current, deadline=deadline
+                )
                 selected = identifier
                 selected_preflight_cost = preflight_cost
                 break
             except ProviderError as exc:
+                last_error = exc
                 can_fallback = (
                     index + 1 < len(candidates)
                     and exc.code in _FALLBACK_ERROR_CODES
+                    and not exc.accepted
                     and self.routing_policy.fallback_enabled
                     and self.routing_policy.optional_routing_approved
+                    and deadline > loop.time()
                 )
                 if not can_fallback:
                     raise
@@ -362,6 +391,7 @@ class ModelGateway:
             GatewayEvent(
                 event_type=GatewayEventType.REQUEST_COMPLETED,
                 request_id=request.request_id,
+                invocation_id=response_invocation_id,
                 provider_id=response.provider_id,
                 model_id=response.model_id,
                 metadata={
@@ -496,27 +526,52 @@ class ModelGateway:
                     raise
                 if exc.code not in _FALLBACK_ERROR_CODES:
                     raise
+                if exc.accepted:
+                    raise
                 continue
         raise ProviderError("no streaming provider returned events")
 
     async def _complete_with_retries(
-        self, adapter: ModelProvider, request: ModelRequest
-    ) -> ModelResponse:
+        self, adapter: ModelProvider, request: ModelRequest, *, deadline: float | None = None
+    ) -> tuple[ModelResponse, UUID]:
+        loop = asyncio.get_running_loop()
         attempt = 1
         while True:
+            remaining = None if deadline is None else deadline - loop.time()
+            if remaining is not None and remaining <= 0:
+                raise ProviderTimeoutError(
+                    "request deadline exhausted before a provider attempt",
+                    provider_id=adapter.provider_id,
+                    accepted=False,
+                )
+            # Request correlation stays stable; each real attempt gets fresh evidence.
+            invocation_id = uuid4()
             await self._emit(
                 GatewayEvent(
                     event_type=(
                         GatewayEventType.REQUEST_STARTED if attempt == 1 else GatewayEventType.RETRY
                     ),
                     request_id=request.request_id,
+                    invocation_id=invocation_id,
                     provider_id=adapter.provider_id,
                     model_id=request.model_id,
                     attempt=attempt,
                 )
             )
+            remaining = None if deadline is None else deadline - loop.time()
+            if remaining is not None and remaining <= 0:
+                raise ProviderTimeoutError(
+                    "request deadline exhausted before a provider attempt",
+                    provider_id=adapter.provider_id,
+                    accepted=False,
+                )
+            attempt_request = (
+                request
+                if remaining is None
+                else request.model_copy(update={"timeout_seconds": remaining})
+            )
             try:
-                response = await adapter.complete(request)
+                response = await adapter.complete(attempt_request)
                 if response.request_id != request.request_id:
                     raise ProviderError(
                         "provider response request ID did not match the request",
@@ -527,22 +582,24 @@ class ModelGateway:
                         "provider response identity did not match the registered adapter",
                         provider_id=adapter.provider_id,
                     )
-                return response
+                return response, invocation_id
             except ProviderError as exc:
                 await self._emit(
                     GatewayEvent(
                         event_type=GatewayEventType.REQUEST_FAILED,
                         request_id=request.request_id,
+                        invocation_id=invocation_id,
                         provider_id=adapter.provider_id,
                         model_id=request.model_id,
                         error_code=exc.code,
                         attempt=attempt,
                     )
                 )
-                if self.retry_policy.can_retry(exc, attempt):
-                    await self.retry_policy.wait(exc, attempt)
-                    attempt += 1
-                    continue
+                remaining = None if deadline is None else deadline - loop.time()
+                if self.retry_policy.can_retry(exc, attempt, remaining_seconds=remaining):
+                    if await self.retry_policy.wait(exc, attempt, remaining_seconds=remaining):
+                        attempt += 1
+                        continue
                 raise
 
     async def _check_capabilities(
