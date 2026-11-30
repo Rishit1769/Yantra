@@ -39,3 +39,8 @@ terminal streaming event settles its attempt before reaching the consumer.
 An interrupted stream keeps any usage already reported, including when the
 consumer closes the iterator. Provider pulls use the remaining monotonic
 deadline, leaving caller code between events free to run.
+
+An explicitly enabled billable credential smoke test makes one admission-checked
+attempt. With host admission configured, it uses the credential reference of
+the registered account. An override reference needs its own registered account
+before a billable check.

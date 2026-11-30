@@ -43,6 +43,7 @@ from yantra.providers.attempt_budget import (
     UnknownSettlementReason,
 )
 from yantra.providers.attempt_gate import (
+    AttemptAdmissionError,
     AttemptOutcome,
     AttemptPermit,
     AttemptThrottledError,
@@ -390,7 +391,8 @@ class ModelGateway:
     ) -> CredentialValidationResult:
         """Validate auth without inference, unless a billable smoke test is explicitly approved."""
         adapter = self.registry.get(provider_id).adapter
-        reference = credential_reference or getattr(adapter, "credential_reference", None)
+        configured_reference = getattr(adapter, "credential_reference", None)
+        reference = credential_reference or configured_reference
         secret: SecretStr | None = None
         if reference is not None:
             try:
@@ -426,6 +428,12 @@ class ModelGateway:
                 result = result.model_copy(
                     update={"message": "smoke test requires an explicitly resolved credential"}
                 )
+            elif (
+                self.attempt_gate is not None or self.attempt_budget is not None
+            ) and reference != configured_reference:
+                result = result.model_copy(
+                    update={"message": "billable validation requires its configured account"}
+                )
             else:
                 identifier = ModelIdentifier.parse(smoke_test_model)
                 if identifier.provider_id != provider_id:
@@ -446,10 +454,11 @@ class ModelGateway:
                 )
                 registration = self.registry.get(provider_id)
                 catalog_entry = await self._catalog_entry_for_cost(identifier, smoke_request)
+                maximum_cost = self._maximum_cost(catalog_entry, smoke_request)
                 self.routing_policy.authorize_model(
                     identifier.reference,
                     is_local=registration.metadata.is_local,
-                    estimated_cost_usd=self._maximum_cost(catalog_entry, smoke_request),
+                    estimated_cost_usd=maximum_cost,
                 )
                 use_credential = getattr(adapter, "use_credential", None)
                 if not callable(use_credential):
@@ -461,8 +470,29 @@ class ModelGateway:
                         credential_scope = cast(
                             Callable[[SecretStr], AbstractContextManager[None]], use_credential
                         )
+                        deadline = asyncio.get_running_loop().time() + smoke_request.timeout_seconds
                         with credential_scope(secret):
-                            await adapter.complete(smoke_request)
+                            async with asyncio.timeout_at(deadline):
+                                await self._complete_with_retries(
+                                    adapter,
+                                    smoke_request,
+                                    deadline=deadline,
+                                    maximum_cost=maximum_cost,
+                                    allow_retry=False,
+                                )
+                    except (AttemptAdmissionError, ConfigurationError, ExecutionBudgetError):
+                        result = result.model_copy(
+                            update={
+                                "message": "billable validation did not pass provider admission"
+                            }
+                        )
+                    except TimeoutError:
+                        result = result.model_copy(
+                            update={
+                                "status": CredentialValidationStatus.PROVIDER_UNAVAILABLE,
+                                "message": "billable validation exceeded its deadline",
+                            }
+                        )
                     except ProviderError as exc:
                         result = CredentialValidationResult(
                             provider_id=provider_id,
@@ -1113,6 +1143,7 @@ class ModelGateway:
         deadline: float | None = None,
         maximum_cost: Decimal | None = None,
         continuation_from: str | None = None,
+        allow_retry: bool = True,
     ) -> tuple[ModelResponse, UUID]:
         loop = asyncio.get_running_loop()
         attempt = 1
@@ -1209,7 +1240,9 @@ class ModelGateway:
                     )
                 )
                 remaining = None if deadline is None else deadline - loop.time()
-                if self.retry_policy.can_retry(exc, attempt, remaining_seconds=remaining):
+                if allow_retry and self.retry_policy.can_retry(
+                    exc, attempt, remaining_seconds=remaining
+                ):
                     if await self.retry_policy.wait(exc, attempt, remaining_seconds=remaining):
                         attempt += 1
                         continue

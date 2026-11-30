@@ -23,6 +23,16 @@ Local evidence covers the admission ledger, host capacity feedback, keyed
 resource activation, and scheduler-backed engine states and reservations.
 Durable settlement and actual workflow joins are tracked in P05 and P07.
 
+## v1.0.0 provider gateway and routing (P03)
+
+Local verification covers bounded discovery and streaming, per-account
+attempt admission and accounting, provider rate limits, deterministic routing,
+and lineage checks before cross-provider fallback. Provider conformance uses
+mocked transports. Live account entitlement and platform release verification
+are tracked in P13. The next phase covers trusted authorization and tools.
+[Gateway architecture](docs/architecture/model-gateway.md) and
+[provider verification](docs/features/provider-verification.md).
+
 ## YANTRA-004 Secure Tool Runtime — V05 Engineering Closure
 
 **Decision: PASS — accepted for engineering completion; not released.** V01–V04 provide exact-scope policy, trusted invocation-bound approval, engine-owned single-use dispatch authorization, and opt-in fixed-handler subprocess execution. V04 removed the public executor key-binding bypass and hardened startup/cancellation cleanup. V05 reviewed the full model-to-handler path and added dispatch-claim substitution regression coverage. Final local evidence is 229 passing offline tests, passing Ruff and Pyright checks, passing `uv lock --check`, and four successful deterministic examples on macOS 26.5.1/arm64/Python 3.12.15. Windows, Python 3.13/3.14, hosted CI, and a fresh package build remain release blockers. Subprocess execution is not a sandbox; package version remains `0.2.0`. See the [engineering closure](docs/development/yantra-004-engineering-closure.md) for findings, trust boundaries, API, limitations, and evidence.
