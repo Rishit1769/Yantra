@@ -6,8 +6,8 @@ import asyncio
 import ipaddress
 import json
 import math
-from collections.abc import AsyncGenerator, Generator, Mapping
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Generator, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar, Token
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -37,6 +37,21 @@ from yantra.providers.base import ModelRequest
 from yantra.security.credentials import CredentialManager
 
 DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+_STREAM_DEADLINE_EXTENSION = "yantra_stream_deadline"
+
+
+async def iter_provider_stream_bytes(response: httpx.Response) -> AsyncIterator[bytes]:
+    """Apply the transport deadline only while requesting response bytes."""
+    deadline = response.extensions.get(_STREAM_DEADLINE_EXTENSION)
+    chunks = response.aiter_bytes()
+    while True:
+        try:
+            async with asyncio.timeout_at(deadline if isinstance(deadline, float) else None):
+                chunk = await anext(chunks)
+        except StopAsyncIteration:
+            return
+        yield chunk
 
 
 def validate_endpoint(
@@ -294,15 +309,19 @@ class HttpxProvider:
     ) -> AsyncGenerator[httpx.Response, None]:
         """Open a streaming response with redirect denial and typed transport errors."""
         try:
-            async with asyncio.timeout(timeout_seconds):
-                async with self.client.stream(
-                    method,
-                    path,
-                    headers=dict(headers or {}),
-                    params=params,
-                    json=json_body,
-                    timeout=self.timeout(timeout_seconds),
-                ) as response:
+            deadline = asyncio.get_running_loop().time() + timeout_seconds
+            async with AsyncExitStack() as stack:
+                async with asyncio.timeout_at(deadline):
+                    response = await stack.enter_async_context(
+                        self.client.stream(
+                            method,
+                            path,
+                            headers=dict(headers or {}),
+                            params=params,
+                            json=json_body,
+                            timeout=self.timeout(timeout_seconds),
+                        )
+                    )
                     if response.status_code < 200 or response.status_code >= 300:
                         body = await self._read_limited(
                             response, min(self._max_response_bytes, 64 * 1024)
@@ -310,7 +329,8 @@ class HttpxProvider:
                         raise self._http_error(
                             response.status_code, response.headers, body, response.request
                         )
-                    yield response
+                response.extensions[_STREAM_DEADLINE_EXTENSION] = deadline
+                yield response
         except TimeoutError as exc:
             # The outer asyncio deadline can expire at any point, including after
             # submission, so its outcome stays conservatively ambiguous.

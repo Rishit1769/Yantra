@@ -20,7 +20,7 @@ from yantra.core.errors import (
     ProviderProtocolError,
     ProviderTimeoutError,
 )
-from yantra.providers.http import HttpxProvider, parse_retry_after
+from yantra.providers.http import HttpxProvider, iter_provider_stream_bytes, parse_retry_after
 from yantra.providers.retries import RetryPolicy
 
 Handler = Callable[[httpx.Request], httpx.Response]
@@ -181,3 +181,30 @@ def test_parse_retry_after_rejects_malformed_and_non_finite_values() -> None:
     assert parsed is not None
     assert math.isfinite(parsed)
     assert parsed == 0.0
+
+
+async def test_stream_deadline_does_not_cancel_consumer_between_reads() -> None:
+    class DelayedBody(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncGenerator[bytes, None]:
+            yield b"first"
+            await asyncio.sleep(1)
+            yield b"second"
+
+    def response(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=DelayedBody())
+
+    async with _client(response) as client:
+        provider = _provider(client)
+        consumer_resumed = False
+        with pytest.raises(ProviderTimeoutError) as excinfo:
+            async with provider.stream_response(
+                "POST", "/v1/stream", timeout_seconds=0.05
+            ) as result:
+                chunks = iter_provider_stream_bytes(result)
+                assert await anext(chunks) == b"first"
+                await asyncio.sleep(0.08)
+                consumer_resumed = True
+                await anext(chunks)
+
+    assert consumer_resumed
+    assert excinfo.value.accepted

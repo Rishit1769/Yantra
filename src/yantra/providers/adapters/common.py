@@ -19,6 +19,7 @@ from yantra.providers.base import (
     ModelResponse,
 )
 from yantra.providers.catalog import ModelCatalogEntry
+from yantra.providers.http import iter_provider_stream_bytes
 from yantra.providers.validation import CredentialValidationResult, CredentialValidationStatus
 
 
@@ -562,7 +563,7 @@ async def iter_bounded_lines(
     total = 0
     pending = bytearray()
     skip_lf = False
-    async for chunk in response.aiter_bytes():
+    async for chunk in iter_provider_stream_bytes(response):
         if not chunk:
             continue
         total += len(chunk)
