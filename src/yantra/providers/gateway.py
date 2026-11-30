@@ -69,6 +69,11 @@ from yantra.providers.validation import (
     CredentialValidationResult,
     CredentialValidationStatus,
 )
+from yantra.routing.continuation import (
+    ContinuationAuthority,
+    ContinuationError,
+    build_cross_provider_history,
+)
 from yantra.routing.evidence import (
     RoutingEvidence,
     RoutingStrategy,
@@ -84,6 +89,10 @@ from yantra.routing.policy import (
 from yantra.security.credentials import CredentialManager
 
 GatewayEventHandler = Callable[[GatewayEvent], Awaitable[None] | None]
+
+FallbackAuthorityResolver = Callable[
+    [ModelRequest, ModelIdentifier], ContinuationAuthority | Awaitable[ContinuationAuthority]
+]
 
 
 class GatewayResponse(BaseModel):
@@ -337,6 +346,7 @@ class ModelGateway:
         attempt_gate: ProviderAttemptGate | None = None,
         attempt_budget: ProviderAttemptBudget | None = None,
         attempt_keys: Mapping[str, ProviderEndpointKey] | None = None,
+        fallback_authority: FallbackAuthorityResolver | None = None,
     ) -> None:
         self.registry = registry
         self.catalog = catalog or ModelCatalog(registry)
@@ -368,6 +378,7 @@ class ModelGateway:
                 "provider attempt admission requires a configured attempt key mapping"
             )
         self.event_handler = event_handler
+        self._fallback_authority = fallback_authority
 
     async def validate_credentials(
         self,
@@ -701,6 +712,7 @@ class ModelGateway:
                     current,
                     deadline=deadline,
                     maximum_cost=preflight_cost,
+                    continuation_from=selected.provider_id if index else None,
                 )
                 selected = identifier
                 selected_preflight_cost = preflight_cost
@@ -861,6 +873,23 @@ class ModelGateway:
                 if candidate_index + 1 < len(candidates):
                     continue
                 raise
+            try:
+                async with asyncio.timeout_at(deadline):
+                    current = await self._prepare_fallback(
+                        current,
+                        continuation_from=selected.provider_id if candidate_index else None,
+                        destination=identifier,
+                    )
+            except TimeoutError:
+                await lease.finish()
+                raise ProviderTimeoutError(
+                    "stream deadline exhausted before provider dispatch",
+                    provider_id=identifier.provider_id,
+                    accepted=False,
+                ) from None
+            except BaseException:
+                await lease.finish()
+                raise
             remaining = deadline - loop.time()
             if remaining <= 0:
                 await lease.finish()
@@ -968,6 +997,34 @@ class ModelGateway:
                 return
         raise ProviderError("no streaming provider returned events")
 
+    async def _prepare_fallback(
+        self,
+        request: ModelRequest,
+        *,
+        continuation_from: str | None,
+        destination: ModelIdentifier,
+    ) -> ModelRequest:
+        if continuation_from is None or continuation_from == destination.provider_id:
+            return request
+        authority = None
+        if self._fallback_authority is not None:
+            try:
+                resolved = self._fallback_authority(request, destination)
+                authority = ContinuationAuthority.model_validate(
+                    await resolved if inspect.isawaitable(resolved) else resolved
+                )
+            except Exception:
+                raise RoutingPolicyError("fallback lineage authority is unavailable") from None
+        try:
+            return build_cross_provider_history(
+                request,
+                source_provider_id=continuation_from,
+                destination_provider_id=destination.provider_id,
+                authority=authority,
+            )
+        except ContinuationError as exc:
+            raise RoutingPolicyError(str(exc)) from None
+
     def _attempt_key(self, provider_id: str) -> ProviderEndpointKey | None:
         """Resolve the trusted admission key, or ``None`` when admission is unconfigured."""
         if self.attempt_gate is None and self.attempt_budget is None:
@@ -1055,6 +1112,7 @@ class ModelGateway:
         *,
         deadline: float | None = None,
         maximum_cost: Decimal | None = None,
+        continuation_from: str | None = None,
     ) -> tuple[ModelResponse, UUID]:
         loop = asyncio.get_running_loop()
         attempt = 1
@@ -1098,6 +1156,17 @@ class ModelGateway:
                 deadline=deadline,
                 maximum_cost=maximum_cost,
             )
+            try:
+                attempt_request = await self._prepare_fallback(
+                    attempt_request,
+                    continuation_from=continuation_from,
+                    destination=ModelIdentifier(
+                        provider_id=adapter.provider_id, model_id=request.model_id
+                    ),
+                )
+            except BaseException:
+                await lease.finish()
+                raise
             # Admission may have waited; recompute the dispatch budget and keep
             # pre-dispatch exhaustion free of any reserved exposure.
             remaining = None if deadline is None else deadline - loop.time()
@@ -1108,11 +1177,8 @@ class ModelGateway:
                     provider_id=adapter.provider_id,
                     accepted=False,
                 )
-            attempt_request = (
-                request
-                if remaining is None
-                else request.model_copy(update={"timeout_seconds": remaining})
-            )
+            if remaining is not None:
+                attempt_request = attempt_request.model_copy(update={"timeout_seconds": remaining})
             try:
                 response = await adapter.complete(attempt_request)
                 if response.request_id != request.request_id:

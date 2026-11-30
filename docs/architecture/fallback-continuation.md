@@ -1,15 +1,12 @@
 # Cross-provider continuation (YANTRA 6.4-6.5)
 
-Status: helper implemented in `src/yantra/routing/continuation.py`; tested in
-`tests/unit/test_v1_routing_continuation.py`. Specification reference:
-dream_build §6.4-6.5. The helper is **not yet wired into gateway dispatch**;
-that integration is a separate unit.
-
-`build_cross_provider_history` rebuilds the immutable history that will actually
-be forwarded to a different provider. It performs no model or tool call, no
-remote action, no policy decision and no observation synthesis. It does not
-decide whether fallback is authorized; the gateway/policy path must settle that
-first and then call this builder for an approved attempt.
+For an approved cross-provider fallback, `ModelGateway` rebuilds the
+conversation before invoking the replacement adapter. This applies to both
+completion and streaming. The optional host `fallback_authority` callback
+receives the request and exact destination model. Where configured, the
+gateway obtains fresh lineage authority after admission for each fallback
+attempt. Denial, missing authority or a history mapping error stops dispatch
+and releases the reservation.
 
 ## Contract
 
@@ -97,8 +94,8 @@ handle is accepted:
 ## Verification
 
 `tests/unit/test_v1_routing_continuation.py` uses mocked messages and lineage
-records only. It covers multi-tool turns with stable ids and results, orphan,
-duplicate and unresolved call ids, mismatched result names, reasoning-only
-messages, non-text blocks, removal of extensions and provider options, and
-lineage allowance/denial (prohibited destination, stale epoch, uncovered
-source). No live provider, network or gateway behavior is exercised or claimed.
+records. It covers settled tool turns, refusal of malformed or incomplete
+history, removal of provider settings and extensions, and checks for destination,
+epoch and source lineage. `tests/unit/test_v1_gateway_fallback_lineage.py`
+exercises completion and streaming with mocked adapters and confirms the
+replacement adapter receives only allowed history.
