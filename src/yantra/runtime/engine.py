@@ -45,6 +45,7 @@ from yantra.tools.base import ToolDefinition
 from yantra.tools.execution import (
     ExecutionAuthorizationAuthority,
     ExecutionLimits,
+    ToolExecutionBoundaryMode,
     canonical_json_digest,
 )
 from yantra.tools.executor import ToolExecutor, _EngineToolExecutor  # pyright: ignore[reportPrivateUsage]
@@ -116,6 +117,15 @@ def _authorization_digest(
     )
 
 
+def _trusted_byte_count(name: str, value: object) -> int:
+    """Validate a trusted nonnegative byte count, rejecting booleans."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be a nonnegative integer")
+    if value < 0:
+        raise ValueError(f"{name} must be a nonnegative integer")
+    return value
+
+
 class AgentExecutionEngine:
     """Execute a bounded model/tool loop using an existing ``ModelGateway``."""
 
@@ -134,6 +144,9 @@ class AgentExecutionEngine:
         admission_demand: ResourceVector | None = None,
         host_capacity: HostCapacityController | None = None,
         principal: Principal | None = None,
+        retained_memory_bytes: int = 0,
+        provider_admission: bool = False,
+        worker_admission: bool = False,
     ) -> None:
         self.gateway = gateway
         if admission_demand is not None and admission_demand.is_zero():
@@ -142,10 +155,26 @@ class AgentExecutionEngine:
             raise ValueError("admission_demand requires an admission scheduler")
         if host_capacity is not None and admission is None:
             raise ValueError("host_capacity requires an admission scheduler")
+        trusted_retained_memory = _trusted_byte_count(
+            "retained_memory_bytes", retained_memory_bytes
+        )
+        if trusted_retained_memory > 0 and admission is None:
+            raise ValueError("retained_memory_bytes requires an admission scheduler")
+        if (provider_admission or worker_admission) and admission is None:
+            raise ValueError("service admission requires an admission scheduler")
         if principal is not None and not isinstance(principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise TypeError("principal must be a host-supplied Principal")
         self.admission = admission
         self.admission_demand = admission_demand or ResourceVector(execution=1)
+        # Retained run state (message history, decoded context) is reserved
+        # separately from the execution permit: it stays resident while the run
+        # waits for a provider, tool or approval, and is settled only at the
+        # run's final settlement.
+        self.retained_memory_bytes = trusted_retained_memory
+        # Service permits are explicit opt-ins; legacy callers keep the
+        # execution-only ledger they had before.
+        self.provider_admission = provider_admission
+        self.worker_admission = worker_admission
         # An optional trusted host-capacity adapter; without one the engine is
         # deterministic and offline, exactly as before.
         self.host_capacity = host_capacity
@@ -350,6 +379,68 @@ class AgentExecutionEngine:
             return state
 
         lease: AdmissionLease | None = None
+        retained_lease: AdmissionLease | None = None
+        # Retained run state is reserved once, inside the first atomic grant,
+        # then split into its own lease so later slices reacquire only the
+        # active demand.
+        retained_demand = (
+            ResourceVector(memory_bytes=self.retained_memory_bytes)
+            if self.retained_memory_bytes > 0
+            else ResourceVector()
+        )
+
+        async def release_grant(held: AdmissionLease, *, failure_event: str) -> None:
+            """Settle one lease under a bounded shield; idempotent by generation."""
+            settlement = asyncio.ensure_future(held.release())
+            try:
+                await asyncio.shield(settlement)
+            except asyncio.CancelledError:
+                # Bounded shielded settlement: finish the release, then propagate.
+                await asyncio.wait({settlement})
+                raise
+            except AdmissionError as exc:
+                add_trace(failure_event, outcome=exc.code)
+
+        async def acquire_service_lease(demand: ResourceVector, *, event: str) -> AdmissionLease:
+            """Take one service permit, bounded by cancellation and the deadline.
+
+            The permit covers only the actual service await; the caller owns it
+            for that span and settles it before reacquiring the execution slice.
+            """
+            admitted = scheduler
+            assert admitted is not None
+            loop = asyncio.get_running_loop()
+            if deadline <= loop.time():
+                raise TimeoutError
+            request = AdmissionRequest(
+                task_id=uuid4(),
+                root_id=config.run_id,
+                owner_id=active_principal.owner_id,
+                demand=demand,
+                deadline=deadline,
+            )
+
+            granted: AdmissionLease | None = None
+
+            async def reserve() -> None:
+                nonlocal granted
+                granted = await admitted.acquire(request)
+
+            try:
+                await self._await(reserve, cancellation, deadline=deadline)
+                if cancellation is not None and cancellation.is_cancelled:
+                    raise _CancellationRequested
+                if deadline <= loop.time():
+                    raise TimeoutError
+            except AdmissionDeadlineExceededError as exc:
+                raise TimeoutError(str(exc)) from exc
+            except BaseException:
+                if granted is not None:
+                    await release_grant(granted, failure_event=f"{event}_release_failed")
+                raise
+            assert granted is not None
+            add_trace(event, outcome="granted")
+            return granted
 
         async def acquire_execution_lease() -> None:
             """Hold one atomic execution lease for the active slice.
@@ -358,18 +449,25 @@ class AgentExecutionEngine:
             principal and the run deadline, so a queued slice can never
             outlive the deadline it was admitted under.
             """
-            nonlocal lease
+            nonlocal lease, retained_lease
             admitted = scheduler
             if admitted is None or lease is not None:
                 return
             loop = asyncio.get_running_loop()
             if deadline <= loop.time():
                 raise TimeoutError
+            # Retained state participates in the first atomic grant only; after
+            # the split, an active reacquisition reserves just the slice.
+            demand = (
+                self.admission_demand
+                if retained_lease is not None
+                else self.admission_demand.plus(retained_demand)
+            )
             request = AdmissionRequest(
                 task_id=config.run_id,
                 root_id=config.run_id,
                 owner_id=active_principal.owner_id,
-                demand=self.admission_demand,
+                demand=demand,
                 deadline=deadline,
             )
 
@@ -402,6 +500,21 @@ class AgentExecutionEngine:
             if state == RunState.RESOURCE_BLOCKED:
                 set_state(RunState.READY, event="resource_available")
             add_trace("execution_lease_acquired", outcome="granted")
+            if retained_lease is None and not retained_demand.is_zero():
+                # Partition the trusted grant atomically inside the scheduler:
+                # the ledger total is unchanged, so no transient capacity is
+                # observable and no waiter is granted.
+                granted = lease
+                assert granted is not None
+                active, retained = await admitted.split(
+                    granted.lease_id,
+                    granted.generation,
+                    retained_task_id=uuid4(),
+                    retained=retained_demand,
+                )
+                lease = active
+                retained_lease = retained
+                add_trace("retained_memory_lease_acquired", outcome="retained")
 
         async def release_execution_lease() -> None:
             """Drop the active execution lease before an external wait."""
@@ -411,15 +524,17 @@ class AgentExecutionEngine:
                 return
             lease = None
             add_trace("execution_lease_released", outcome="waiting")
-            settlement = asyncio.ensure_future(held.release())
-            try:
-                await asyncio.shield(settlement)
-            except asyncio.CancelledError:
-                # Bounded shielded settlement: finish the release, then propagate.
-                await asyncio.wait({settlement})
-                raise
-            except AdmissionError as exc:
-                add_trace("execution_lease_release_failed", outcome=exc.code)
+            await release_grant(held, failure_event="execution_lease_release_failed")
+
+        async def release_retained_lease() -> None:
+            """Settle the retained-state reservation at final settlement only."""
+            nonlocal retained_lease
+            held = retained_lease
+            if held is None:
+                return
+            retained_lease = None
+            add_trace("retained_memory_lease_released", outcome="settled")
+            await release_grant(held, failure_event="retained_memory_lease_release_failed")
 
         async def refresh_capacity() -> None:
             """Refresh host capacity before this run's first admission attempt.
@@ -516,13 +631,29 @@ class AgentExecutionEngine:
                         timeout_seconds=config.timeout_seconds,
                     )
 
-                effect_in_flight = True
-                gateway_result = await self._await(
-                    lambda output_token_limit=remaining_tokens: request_model(output_token_limit),
-                    cancellation,
-                    deadline=deadline,
-                )
-                effect_in_flight = False
+                provider_lease: AdmissionLease | None = None
+                if self.provider_admission:
+                    provider_lease = await acquire_service_lease(
+                        ResourceVector(provider_requests=1),
+                        event="provider_request_lease_acquired",
+                    )
+                try:
+                    effect_in_flight = True
+                    gateway_result = await self._await(
+                        lambda output_token_limit=remaining_tokens: request_model(
+                            output_token_limit
+                        ),
+                        cancellation,
+                        deadline=deadline,
+                    )
+                    effect_in_flight = False
+                finally:
+                    if provider_lease is not None:
+                        add_trace("provider_request_lease_released", outcome="settled")
+                        await release_grant(
+                            provider_lease,
+                            failure_event="provider_request_lease_release_failed",
+                        )
                 if scheduled:
                     set_state(RunState.READY, event="model_settled")
                 await acquire_execution_lease()
@@ -760,6 +891,7 @@ class AgentExecutionEngine:
                                     current_decision,
                                 )
                             approved = False
+                            approved_request: ApprovalRequest | None = None
                             if current_decision.effect == PolicyEffect.APPROVAL_REQUIRED:
                                 approval_provider = self.approval_provider
                                 if approval_provider is None:
@@ -869,6 +1001,7 @@ class AgentExecutionEngine:
                                             "approval is expired, mismatched, or already consumed",
                                         )
                                     approved = True
+                                    approved_request = request
                                     add_trace("approval_consumed", outcome="approved")
                                     if cancellation is not None and cancellation.is_cancelled:
                                         add_trace(
@@ -908,29 +1041,75 @@ class AgentExecutionEngine:
                                     "tool_invalid_serialization",
                                     "tool arguments cannot be serialized safely",
                                 )
-                            execution_authorization = self.__execution_authority.issue(
-                                run_id=config.run_id,
-                                call_id=current_call.call_id,
-                                definition=current_definition,
-                                arguments_sha256=arguments_digest,
-                                decision=current_decision,
-                                approval_granted=approved,
-                            )
-                            add_trace(
-                                "tool_dispatched",
-                                outcome="approved" if approved else "authorized",
-                            )
-                            return await self.tool_executor.execute(
-                                current_call,
-                                authorization=current_decision,
-                                execution_authorization=execution_authorization,
-                                run_id=config.run_id,
-                                expected_definition=current_definition,
-                                timeout_seconds=max(
-                                    0.000001,
-                                    deadline - asyncio.get_running_loop().time(),
-                                ),
-                            )
+                            worker_lease: AdmissionLease | None = None
+                            if (
+                                self.worker_admission
+                                and current_definition.execution_boundary
+                                == ToolExecutionBoundaryMode.SUBPROCESS
+                            ):
+                                # A worker slot is taken only here: after trusted
+                                # authorization/approval and immediately before
+                                # the real dispatch.
+                                worker_lease = await acquire_service_lease(
+                                    ResourceVector(worker_slots=1),
+                                    event="worker_slot_lease_acquired",
+                                )
+                            try:
+                                if deadline <= asyncio.get_running_loop().time():
+                                    raise TimeoutError
+                                if worker_lease is not None and (
+                                    self.tool_executor.registry.get(current_call.name)
+                                    is not current_definition
+                                    or self._authorize(config, current_definition)
+                                    != current_decision
+                                    or _canonical_digest(current_call.arguments) != arguments_digest
+                                    or (
+                                        approved_request is not None
+                                        and (
+                                            datetime.now(UTC) >= approved_request.expires_at
+                                            or approved_request.arguments_sha256 != arguments_digest
+                                            or _authorization_digest(
+                                                config, current_definition, current_decision
+                                            )
+                                            != approved_request.authorization_sha256
+                                        )
+                                    )
+                                ):
+                                    return self.tool_executor.failure(
+                                        current_call,
+                                        "tool_authorization_stale",
+                                        "tool authorization changed while waiting for a worker",
+                                    )
+                                execution_authorization = self.__execution_authority.issue(
+                                    run_id=config.run_id,
+                                    call_id=current_call.call_id,
+                                    definition=current_definition,
+                                    arguments_sha256=arguments_digest,
+                                    decision=current_decision,
+                                    approval_granted=approved,
+                                )
+                                add_trace(
+                                    "tool_dispatched",
+                                    outcome="approved" if approved else "authorized",
+                                )
+                                return await self.tool_executor.execute(
+                                    current_call,
+                                    authorization=current_decision,
+                                    execution_authorization=execution_authorization,
+                                    run_id=config.run_id,
+                                    expected_definition=current_definition,
+                                    timeout_seconds=max(
+                                        0.000001,
+                                        deadline - asyncio.get_running_loop().time(),
+                                    ),
+                                )
+                            finally:
+                                if worker_lease is not None:
+                                    add_trace("worker_slot_lease_released", outcome="settled")
+                                    await release_grant(
+                                        worker_lease,
+                                        failure_event="worker_slot_lease_release_failed",
+                                    )
 
                         await release_execution_lease()
                         effect_in_flight = True
@@ -1063,9 +1242,13 @@ class AgentExecutionEngine:
             )
         finally:
             try:
-                # Every exit path releases the active slice first; cancellation
-                # during a wait leaves no reservation behind.
-                await release_execution_lease()
+                # Every exit path releases the active slice first, then the
+                # retained-state reservation; cancellation during a wait
+                # leaves no reservation behind.
+                try:
+                    await release_execution_lease()
+                finally:
+                    await release_retained_lease()
                 await settle_capacity()
             finally:
                 self._active_runs -= 1

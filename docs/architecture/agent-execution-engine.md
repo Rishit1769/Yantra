@@ -135,9 +135,50 @@ controller's conservative single light slot and never changes the run outcome.
 `engine.host_capacity_diagnostics` exposes the latest sanitized snapshot
 (dimensions, pressure, limiting resource, remedy, sample count and the
 sampler's exception type name only); probe output and exception messages are
-not exposed. Distinct provider-request and worker-pool reservations remain
-composition work for the host. The live macOS sampler is verified separately
-from these mocked-host engine tests.
+not exposed. The live macOS sampler is verified separately from these
+mocked-host engine tests.
+
+### Retained memory and service permits
+
+A trusted host that constructs the engine may declare `retained_memory_bytes`
+(a nonnegative integer, default `0`) and opt into `provider_admission` or
+`worker_admission` (both default off). Each option requires an
+`AdmissionScheduler`; the constructor raises `ValueError` otherwise. With all
+three at their defaults the ledger is execution-only, exactly as before.
+
+Retained memory accounts for run state that stays resident while the run
+waits: conversation history, decoded context and the run's own accounting. It
+participates in the run's first atomic grant together with the execution
+slice, and the engine immediately partitions that grant with
+`AdmissionScheduler.split`, so the ledger total never changes and no waiter is
+granted in between. The retained lease stays reserved across provider, tool
+and approval waits; later active reacquisitions reserve only the execution
+demand. It is released exactly once at final settlement, including success,
+failure, cancellation and deadline expiry. The split retires the original
+grant and issues two fresh generation-bound leases, so release remains
+idempotent per lease ID and generation.
+
+With `provider_admission` enabled, a model request takes one
+`provider_requests` permit only while the engine is actually awaiting the
+gateway. The execution slice is released first, and the permit is released
+before the slice is reacquired, so a run never holds a provider permit while
+waiting for a tool, child, approval or retry. Two concurrent runs therefore
+never exceed the configured provider permits even though both are admitted for
+execution.
+
+With `worker_admission` enabled, a tool call takes one `worker_slots` permit
+only when the engine is about to dispatch an authorized `SUBPROCESS` handler,
+after policy and trusted approval have succeeded and the signed execution
+authorization has been issued. Denied tools, approval waits and in-process
+handlers take no worker slot. Existing runtime authorization, approval TTL
+rechecks and executor worker limits are unchanged.
+
+Both permits carry a fresh task identity per acquisition and are released
+under the same bounded shielded settlement as the execution lease, so
+cancellation, deadline expiry and repeated cancellation leave the ledger
+empty. These are logical reservations in the scheduler ledger: they do not
+enforce CPU, memory or process limits in hardware, and retained bytes are a
+trusted declaration rather than a measurement.
 
 ## Safety and failures
 
@@ -236,6 +277,10 @@ V02 is locally tested with mocked providers and tools. Tests cover multiple
 model/tool turns, ordered call/result wire messages, repeated tool names,
 budget boundaries, provider failures, timeout and cancellation cleanup,
 partial-progress retention, trace redaction, and concurrent run isolation.
+Reservation tests also cover retained memory held across a blocked provider
+wait, a single provider permit across two runs, worker permits taken only at
+authorized dispatch, and empty ledgers after cancellation and deadline
+expiry.
 This does not establish live provider compatibility, Windows behavior, hosted
 CI results, hard termination of synchronous work, durable recovery, or
 exactly-once external effects. See the [core runtime API](../specifications/core-runtime-api.md)

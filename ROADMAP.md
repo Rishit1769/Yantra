@@ -17,6 +17,12 @@ and in-memory ownership, canonical messages and events, and lineage and
 configuration epochs. Runtime lineage enforcement and provider support for
 structured and media blocks are tracked in later phases.
 
+## v1.0.0 core and resource scheduler (P02)
+
+Local evidence covers the admission ledger, host capacity feedback, keyed
+resource activation, and scheduler-backed engine states and reservations.
+Durable settlement and actual workflow joins are tracked in P05 and P07.
+
 ## YANTRA-004 Secure Tool Runtime — V05 Engineering Closure
 
 **Decision: PASS — accepted for engineering completion; not released.** V01–V04 provide exact-scope policy, trusted invocation-bound approval, engine-owned single-use dispatch authorization, and opt-in fixed-handler subprocess execution. V04 removed the public executor key-binding bypass and hardened startup/cancellation cleanup. V05 reviewed the full model-to-handler path and added dispatch-claim substitution regression coverage. Final local evidence is 229 passing offline tests, passing Ruff and Pyright checks, passing `uv lock --check`, and four successful deterministic examples on macOS 26.5.1/arm64/Python 3.12.15. Windows, Python 3.13/3.14, hosted CI, and a fresh package build remain release blockers. Subprocess execution is not a sandbox; package version remains `0.2.0`. See the [engineering closure](docs/development/yantra-004-engineering-closure.md) for findings, trust boundaries, API, limitations, and evidence.
