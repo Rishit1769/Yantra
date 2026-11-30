@@ -212,13 +212,31 @@ def _text_parts(content: object, *, provider_id: str) -> tuple[TextContent, ...]
     )
 
 
+def text_content_parts(message: Message, *, provider_id: str) -> tuple[TextContent, ...]:
+    """Return text blocks only, rejecting unsupported blocks before dispatch.
+
+    Transports that implement text translation cannot represent structured data
+    or media references; failing explicitly avoids silently dropping content.
+    """
+    parts: list[TextContent] = []
+    for part in message.content:
+        if not isinstance(part, TextContent):
+            raise UnsupportedCapabilityError(
+                f"provider transport supports only text blocks, not {part.kind}",
+                provider_id=provider_id,
+            )
+        parts.append(part)
+    return tuple(parts)
+
+
 def chat_request_messages(
     messages: tuple[Message, ...], *, provider_id: str
 ) -> list[dict[str, Any]]:
     """Translate explicit normalized text/tool messages to chat-completions messages."""
     converted: list[dict[str, Any]] = []
     for message in messages:
-        content = "".join(part.text for part in message.content)
+        parts = text_content_parts(message, provider_id=provider_id)
+        content = "".join(part.text for part in parts)
         if message.role == MessageRole.TOOL:
             result = message.tool_result
             if result is None:

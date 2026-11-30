@@ -18,7 +18,7 @@ from yantra.core.errors import (
     UnsupportedCapabilityError,
 )
 from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
-from yantra.providers.adapters.common import is_json_object, iter_sse_data
+from yantra.providers.adapters.common import is_json_object, iter_sse_data, text_content_parts
 from yantra.providers.base import (
     FinishReason,
     ModelRequest,
@@ -321,13 +321,14 @@ def _gemini_contents(
     contents: list[dict[str, Any]] = []
     conversation_started = False
     for message in messages:
+        content_parts = text_content_parts(message, provider_id=provider_id)
         if message.role in (MessageRole.SYSTEM, MessageRole.DEVELOPER):
             if conversation_started:
                 raise ProviderInvalidRequestError(
                     "Gemini system instructions must precede conversation turns",
                     provider_id=provider_id,
                 )
-            system_parts.extend(part.text for part in message.content)
+            system_parts.extend(part.text for part in content_parts)
             continue
         conversation_started = True
         if message.role == MessageRole.TOOL:
@@ -352,7 +353,7 @@ def _gemini_contents(
             )
             continue
         role = "model" if message.role == MessageRole.ASSISTANT else "user"
-        parts: list[dict[str, Any]] = [{"text": part.text} for part in message.content]
+        parts: list[dict[str, Any]] = [{"text": part.text} for part in content_parts]
         if message.role == MessageRole.ASSISTANT:
             parts.extend(
                 {"functionCall": {"id": call.call_id, "name": call.name, "args": call.arguments}}

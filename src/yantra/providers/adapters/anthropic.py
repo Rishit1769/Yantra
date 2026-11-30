@@ -12,7 +12,11 @@ from pydantic import JsonValue, SecretStr
 from yantra.core.contracts import ProviderCapabilities, TokenUsage, merge_capabilities
 from yantra.core.errors import ProviderError, ProviderInvalidRequestError, ProviderProtocolError
 from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
-from yantra.providers.adapters.common import is_json_object, iter_sse_data
+from yantra.providers.adapters.common import (
+    is_json_object,
+    iter_sse_data,
+    text_content_parts,
+)
 from yantra.providers.base import (
     FinishReason,
     ModelRequest,
@@ -176,6 +180,7 @@ class AnthropicAdapter(HttpxProvider):
         messages: list[dict[str, Any]] = []
         conversation_started = False
         for message in request.messages:
+            content_parts = text_content_parts(message, provider_id=self.provider_id)
             if message.role in (MessageRole.SYSTEM, MessageRole.DEVELOPER):
                 if conversation_started:
                     raise ProviderInvalidRequestError(
@@ -183,7 +188,7 @@ class AnthropicAdapter(HttpxProvider):
                         "after conversation turns",
                         provider_id=self.provider_id,
                     )
-                system.extend({"type": "text", "text": part.text} for part in message.content)
+                system.extend({"type": "text", "text": part.text} for part in content_parts)
                 continue
             conversation_started = True
             if message.role == MessageRole.TOOL:
@@ -209,7 +214,7 @@ class AnthropicAdapter(HttpxProvider):
                 )
                 continue
             content: list[dict[str, Any]] = [
-                {"type": "text", "text": part.text} for part in message.content
+                {"type": "text", "text": part.text} for part in content_parts
             ]
             if message.role == MessageRole.ASSISTANT:
                 content.extend(

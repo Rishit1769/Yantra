@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 from yantra.core.contracts import TokenUsage
-from yantra.core.messages import Message, ToolResult
+from yantra.core.messages import Message, TextContent, ToolResult
 from yantra.core.states import RunState
 from yantra.tools.policy import PolicyContext
 
@@ -112,4 +112,6 @@ class AgentRunResult(BaseModel):
         """Return visible final text without exposing provider reasoning metadata."""
         if self.final_message is None:
             return None
-        return "".join(block.text for block in self.final_message.content)
+        return "".join(
+            block.text for block in self.final_message.content if isinstance(block, TextContent)
+        )

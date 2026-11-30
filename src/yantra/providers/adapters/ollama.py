@@ -17,7 +17,7 @@ from yantra.core.errors import (
     UnsupportedCapabilityError,
 )
 from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
-from yantra.providers.adapters.common import chat_tools, is_json_object
+from yantra.providers.adapters.common import chat_tools, is_json_object, text_content_parts
 from yantra.providers.base import (
     FinishReason,
     ModelRequest,
@@ -296,6 +296,7 @@ class OllamaAdapter(HttpxProvider):
 def _ollama_messages(messages: tuple[Message, ...], provider_id: str) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for message in messages:
+        content_parts = text_content_parts(message, provider_id=provider_id)
         if message.role == MessageRole.TOOL:
             tool_result = message.tool_result
             if tool_result is None:
@@ -314,7 +315,7 @@ def _ollama_messages(messages: tuple[Message, ...], provider_id: str) -> list[di
             continue
         item: dict[str, Any] = {
             "role": message.role.value,
-            "content": "".join(part.text for part in message.content),
+            "content": "".join(part.text for part in content_parts),
         }
         if message.tool_calls:
             item["tool_calls"] = [

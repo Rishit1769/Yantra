@@ -408,7 +408,7 @@ def _print_response(
     print(f"provider model: {_redact(response.model_id, secrets)}")
     print(f"finish reason: {response.finish_reason.value}")
     _print_response_shape(response.metadata)
-    text = "".join(part.text for part in response.message.content)
+    text = "".join(part.text for part in response.message.content if isinstance(part, TextContent))
     reasoning = _reasoning_present(response.message)
     content_kind = _content_kind(
         visible_text=bool(text),

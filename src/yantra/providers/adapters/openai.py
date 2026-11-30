@@ -16,6 +16,7 @@ from yantra.providers.adapters.common import (
     catalog_entries_from_openai,
     is_json_object,
     iter_sse_data,
+    text_content_parts,
     validation_from_error,
 )
 from yantra.providers.base import (
@@ -116,7 +117,7 @@ class OpenAIAdapter(HttpxProvider):
             )
         payload: dict[str, Any] = {
             "model": request.model_id,
-            "input": _responses_input(request.messages),
+            "input": _responses_input(request.messages, provider_id=self.provider_id),
         }
         settings = request.generation
         if settings.max_output_tokens is not None:
@@ -282,9 +283,10 @@ class OpenAIAdapter(HttpxProvider):
                 )
 
 
-def _responses_input(messages: tuple[Message, ...]) -> list[dict[str, Any]]:
+def _responses_input(messages: tuple[Message, ...], *, provider_id: str) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for message in messages:
+        content_parts = text_content_parts(message, provider_id=provider_id)
         if message.role == MessageRole.TOOL:
             result = message.tool_result
             if result is None:
@@ -308,7 +310,7 @@ def _responses_input(messages: tuple[Message, ...]) -> list[dict[str, Any]]:
                     }
                 )
         if message.content:
-            content = [{"type": "input_text", "text": part.text} for part in message.content]
+            content = [{"type": "input_text", "text": part.text} for part in content_parts]
             items.append(
                 {
                     "type": "message",
