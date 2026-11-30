@@ -8,13 +8,21 @@ import math
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
+from enum import StrEnum
 from typing import cast
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, JsonValue, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, SecretStr
 
-from yantra.core.contracts import ModelCapability, ProviderCapabilities, TokenUsage
+from yantra.core.contracts import (
+    CapabilityStatus,
+    ModelCapability,
+    ProviderCapabilities,
+    TokenUsage,
+    merge_capabilities,
+)
 from yantra.core.errors import (
     ConfigurationError,
     CredentialUnavailableError,
@@ -26,7 +34,7 @@ from yantra.core.errors import (
     RoutingPolicyError,
     UnsupportedCapabilityError,
 )
-from yantra.core.messages import Message, MessageRole, TextContent
+from yantra.core.messages import MediaRefContent, Message, MessageRole, TextContent
 from yantra.core.tools_schema import ProviderToolSchema
 from yantra.observability.gateway_events import GatewayEvent, GatewayEventType
 from yantra.providers.attempt_budget import (
@@ -89,6 +97,114 @@ class GatewayResponse(BaseModel):
     fallback_models: tuple[str, ...] = ()
     estimated_cost_usd: Decimal | None = None
     provider_reported_cost_usd: Decimal | None = None
+
+
+MAX_CATALOG_PAGE_SIZE = 100
+DEFAULT_CATALOG_PAGE_SIZE = 50
+
+
+class CapabilityDescriptionSource(StrEnum):
+    """Which local metadata contributed to a capability description."""
+
+    ADAPTER = "adapter"
+    ADAPTER_AND_CATALOG = "adapter+catalog"
+
+
+class ModelCapabilityDescription(BaseModel):
+    """Tri-state capabilities and known limits for one configured model.
+
+    The description is built from the registered adapter declaration and, when a
+    still-fresh catalog entry exists, its cached metadata. It never triggers
+    model discovery, network I/O or inference.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    provider_id: str = Field(min_length=1, max_length=128)
+    model_id: str = Field(min_length=1, max_length=512)
+    capabilities: ProviderCapabilities
+    context_window_tokens: int | None = Field(default=None, ge=1)
+    max_output_tokens: int | None = Field(default=None, ge=1)
+    source: CapabilityDescriptionSource
+    observed_at: datetime | None = None
+    cached: bool = False
+
+    def status(self, capability: ModelCapability) -> CapabilityStatus:
+        """Return supported/unsupported/unknown; unknown never satisfies a requirement."""
+        return self.capabilities.status(capability)
+
+
+class CatalogPage(BaseModel):
+    """One bounded page of locally discovered catalog metadata."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    provider_id: str = Field(min_length=1, max_length=128)
+    models: tuple[ModelCatalogEntry, ...]
+    next_cursor: str | None = None
+    total: int = Field(ge=0)
+
+
+_MEDIA_CAPABILITY_BY_TOP_LEVEL: dict[str, ModelCapability] = {
+    "image": ModelCapability.VISION,
+    "audio": ModelCapability.AUDIO,
+}
+
+
+def _declared_capabilities(adapter: ModelProvider, model_id: str) -> ProviderCapabilities:
+    """Prefer an explicit model-specific declaration over the adapter default."""
+    capability_resolver = getattr(adapter, "capabilities_for", None)
+    if callable(capability_resolver):
+        candidate_capabilities = capability_resolver(model_id)
+        if isinstance(candidate_capabilities, ProviderCapabilities):
+            return candidate_capabilities
+    return adapter.capabilities
+
+
+def _effective_capabilities(
+    adapter: ProviderCapabilities, catalog: ProviderCapabilities
+) -> ProviderCapabilities:
+    # Catalog eligibility can restrict media, but cannot implement its encoding.
+    return merge_capabilities(adapter, catalog).model_copy(
+        update={
+            "vision": False if catalog.vision is False else adapter.vision,
+            "audio": False if catalog.audio is False else adapter.audio,
+        }
+    )
+
+
+def _required_media_capabilities(request: ModelRequest) -> frozenset[ModelCapability]:
+    """Derive capability requirements from typed media blocks, not declarations."""
+    required: set[ModelCapability] = set()
+    for message in request.messages:
+        for block in message.content:
+            if not isinstance(block, MediaRefContent):
+                continue
+            top_level = block.media_type.split("/", 1)[0].lower()
+            capability = _MEDIA_CAPABILITY_BY_TOP_LEVEL.get(top_level)
+            if capability is None:
+                raise UnsupportedCapabilityError(
+                    f"gateway has no capability for media kind {top_level!r}"
+                )
+            required.add(capability)
+    return frozenset(required)
+
+
+def _with_media_requirements(request: ModelRequest) -> ModelRequest:
+    """Add the capabilities implied by media blocks without mutating the caller's request."""
+    media_required = _required_media_capabilities(request)
+    if not media_required:
+        return request
+    return request.model_copy(
+        update={"required_capabilities": request.required_capabilities | media_required}
+    )
+
+
+def _catalog_offset(cursor: str) -> int:
+    """Parse the opaque catalog cursor, rejecting anything but ASCII digits."""
+    if len(cursor) > 20 or not cursor.isascii() or not cursor.isdigit():
+        raise ValueError("cursor must be a bounded non-negative integer")
+    return int(cursor, 10)
 
 
 @dataclass(slots=True)
@@ -372,6 +488,72 @@ class ModelGateway:
             )
         )
 
+    async def describe(self, model: str) -> ModelCapabilityDescription:
+        """Describe one model's declared capabilities without discovery or network I/O.
+
+        Registered adapter declarations are authoritative for what the adapter can
+        encode. A still-fresh catalog entry may refine capabilities and add known
+        context/output limits; an expired or absent entry is never refreshed here.
+        """
+        identifier = ModelIdentifier.parse(model)
+        registration = self.registry.get(identifier.provider_id)
+        adapter_capabilities = _declared_capabilities(registration.adapter, identifier.model_id)
+        entry = await self.catalog.peek(identifier.reference)
+        if entry is None:
+            return ModelCapabilityDescription(
+                provider_id=identifier.provider_id,
+                model_id=identifier.model_id,
+                capabilities=adapter_capabilities,
+                context_window_tokens=adapter_capabilities.context_window_tokens,
+                max_output_tokens=None,
+                source=CapabilityDescriptionSource.ADAPTER,
+                observed_at=None,
+                cached=False,
+            )
+        capabilities = _effective_capabilities(adapter_capabilities, entry.capabilities)
+        context_window_tokens = entry.context_window_tokens
+        if context_window_tokens is None:
+            context_window_tokens = capabilities.context_window_tokens
+        return ModelCapabilityDescription(
+            provider_id=identifier.provider_id,
+            model_id=identifier.model_id,
+            capabilities=capabilities,
+            context_window_tokens=context_window_tokens,
+            max_output_tokens=entry.max_output_tokens,
+            source=CapabilityDescriptionSource.ADAPTER_AND_CATALOG,
+            observed_at=entry.last_refreshed_at,
+            cached=True,
+        )
+
+    async def list_models(
+        self,
+        provider_id: str,
+        *,
+        limit: int = DEFAULT_CATALOG_PAGE_SIZE,
+        cursor: str | None = None,
+        refresh: bool = False,
+    ) -> CatalogPage:
+        """List a provider catalog through the bounded, cached catalog.
+
+        Pages are at most ``MAX_CATALOG_PAGE_SIZE`` entries. The cursor is an
+        opaque offset into the current cached listing; callers must not assume it
+        survives an explicit refresh. No inference is requested here.
+        """
+        if type(limit) is not int:
+            raise ValueError("limit must be an integer")
+        if limit < 1 or limit > MAX_CATALOG_PAGE_SIZE:
+            raise ValueError(f"limit must be between 1 and {MAX_CATALOG_PAGE_SIZE}")
+        offset = 0 if cursor is None else _catalog_offset(cursor)
+        models = await self.catalog.list_models(provider_id, refresh=refresh)
+        page = models[offset : offset + limit]
+        next_offset = offset + limit
+        return CatalogPage(
+            provider_id=provider_id,
+            models=page,
+            next_cursor=str(next_offset) if next_offset < len(models) else None,
+            total=len(models),
+        )
+
     async def generate(
         self,
         *,
@@ -418,6 +600,7 @@ class ModelGateway:
     async def _complete(
         self, request: ModelRequest, *, model: str | None, deadline: float
     ) -> GatewayResponse:
+        request = _with_media_requirements(request)
         loop = asyncio.get_running_loop()
         requested_model = model or self.default_model or request.model_id
         if requested_model == "auto":
@@ -590,6 +773,7 @@ class ModelGateway:
         requested_model = model or self.default_model or request.model_id
         if not requested_model:
             raise RoutingPolicyError("manually select a model or configure a default_model")
+        request = _with_media_requirements(request)
         stream_request = request.model_copy(
             update={
                 "required_capabilities": request.required_capabilities
@@ -987,53 +1171,16 @@ class ModelGateway:
     async def _check_capabilities(
         self, adapter: ModelProvider, request: ModelRequest, identifier: ModelIdentifier
     ) -> None:
-        capability_resolver = getattr(adapter, "capabilities_for", None)
-        if callable(capability_resolver):
-            candidate_capabilities = capability_resolver(identifier.model_id)
-            adapter_capabilities = (
-                candidate_capabilities
-                if isinstance(candidate_capabilities, ProviderCapabilities)
-                else adapter.capabilities
-            )
-        else:
-            adapter_capabilities = adapter.capabilities
+        adapter_capabilities = _declared_capabilities(adapter, identifier.model_id)
         catalog_entry = await self.catalog.peek(identifier.reference)
         if catalog_entry is None:
             capabilities = adapter_capabilities
         else:
-            catalog_capabilities = catalog_entry.capabilities
-            capabilities = ProviderCapabilities(
-                tool_calling=(
-                    catalog_capabilities.tool_calling
-                    if catalog_capabilities.tool_calling is not None
-                    else adapter_capabilities.tool_calling
-                ),
-                structured_output=(
-                    catalog_capabilities.structured_output
-                    if catalog_capabilities.structured_output is not None
-                    else adapter_capabilities.structured_output
-                ),
-                streaming=(
-                    catalog_capabilities.streaming
-                    if catalog_capabilities.streaming is not None
-                    else adapter_capabilities.streaming
-                ),
-                token_usage=(
-                    catalog_capabilities.token_usage
-                    if catalog_capabilities.token_usage is not None
-                    else adapter_capabilities.token_usage
-                ),
-                cancellation=(
-                    catalog_capabilities.cancellation
-                    if catalog_capabilities.cancellation is not None
-                    else adapter_capabilities.cancellation
-                ),
-                context_window_tokens=(
-                    catalog_entry.context_window_tokens
-                    if catalog_entry.context_window_tokens is not None
-                    else adapter_capabilities.context_window_tokens
-                ),
-            )
+            capabilities = _effective_capabilities(adapter_capabilities, catalog_entry.capabilities)
+            if catalog_entry.context_window_tokens is not None:
+                capabilities = capabilities.model_copy(
+                    update={"context_window_tokens": catalog_entry.context_window_tokens}
+                )
         missing = missing_capabilities(capabilities, request.required_capabilities)
         if missing:
             names = ", ".join(sorted(capability.value for capability in missing))
@@ -1065,11 +1212,20 @@ class ModelGateway:
             )
         )
         candidates: list[ModelCatalogEntry] = []
+        media_required = request.required_capabilities.intersection(
+            _MEDIA_CAPABILITY_BY_TOP_LEVEL.values()
+        )
         for provider_id in provider_ids:
             registration = self.registry.get(provider_id)
             if registration.metadata.availability == ProviderAvailability.UNAVAILABLE:
                 continue
-            candidates.extend(await self.catalog.list_models(provider_id))
+            for entry in await self.catalog.list_models(provider_id):
+                if media_required and not all(
+                    _declared_capabilities(registration.adapter, entry.model_id).supports(cap)
+                    for cap in media_required
+                ):
+                    continue
+                candidates.append(entry)
         is_local = {
             provider.metadata.provider_id: provider.metadata.is_local
             for provider in self.registry.list()

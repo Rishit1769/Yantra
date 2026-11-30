@@ -90,6 +90,7 @@ class OpenAICompatibleAdapter(HttpxProvider):
             session_header_name=session_header_name,
         )
         self._default_capabilities = default_capabilities or ProviderCapabilities(
+            text=True,
             streaming=True,
             token_usage=True,
         )

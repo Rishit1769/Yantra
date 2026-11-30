@@ -36,6 +36,7 @@ class MockProvider:
             raise ValueError("provider_id must be non-empty")
         self._provider_id = provider_id
         self._capabilities = capabilities or ProviderCapabilities(
+            text=True,
             tool_calling=True,
             structured_output=True,
             token_usage=True,

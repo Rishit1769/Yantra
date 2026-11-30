@@ -74,7 +74,7 @@ class OllamaAdapter(HttpxProvider):
 
     @property
     def capabilities(self) -> ProviderCapabilities:
-        return ProviderCapabilities(streaming=True, cancellation=True)
+        return ProviderCapabilities(text=True, streaming=True, cancellation=True)
 
     def capabilities_for(self, model_id: str) -> ProviderCapabilities:
         return self._capability_overrides.get(
@@ -126,7 +126,7 @@ class OllamaAdapter(HttpxProvider):
                 "POST", "api/show", json_body={"model": model_id}, timeout_seconds=5.0
             )
         except ProviderError:
-            return self._capability_overrides.get(model_id, ProviderCapabilities()), ()
+            return self._capability_overrides.get(model_id, self.capabilities), ()
         raw = payload.get("capabilities")
         raw_capabilities = cast(list[Any], raw) if isinstance(raw, list) else []
         capabilities = tuple(item for item in raw_capabilities if isinstance(item, str))
@@ -137,6 +137,7 @@ class OllamaAdapter(HttpxProvider):
         if not isinstance(context_window, int) or isinstance(context_window, bool):
             context_window = None
         declared = ProviderCapabilities(
+            text=True,
             tool_calling=True if "tools" in capabilities else False if raw is not None else None,
             streaming=True,
             cancellation=True,
@@ -415,6 +416,9 @@ def _merge_capabilities(
     override: ProviderCapabilities, discovered: ProviderCapabilities
 ) -> ProviderCapabilities:
     return ProviderCapabilities(
+        text=discovered.text if override.text is None else override.text,
+        vision=discovered.vision if override.vision is None else override.vision,
+        audio=discovered.audio if override.audio is None else override.audio,
         tool_calling=(
             discovered.tool_calling if override.tool_calling is None else override.tool_calling
         ),

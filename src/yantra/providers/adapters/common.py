@@ -12,7 +12,7 @@ from pydantic import JsonValue, ValidationError
 
 from yantra.core.contracts import TokenUsage
 from yantra.core.errors import ProviderError, ProviderProtocolError, UnsupportedCapabilityError
-from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
+from yantra.core.messages import MediaRefContent, Message, MessageRole, TextContent, ToolCall
 from yantra.providers.base import (
     FinishReason,
     ModelRequest,
@@ -223,6 +223,11 @@ def text_content_parts(message: Message, *, provider_id: str) -> tuple[TextConte
     """
     parts: list[TextContent] = []
     for part in message.content:
+        if isinstance(part, MediaRefContent):
+            raise UnsupportedCapabilityError(
+                "provider text transport cannot accept media references",
+                provider_id=provider_id,
+            )
         if not isinstance(part, TextContent):
             raise UnsupportedCapabilityError(
                 f"provider transport supports only text blocks, not {part.kind}",

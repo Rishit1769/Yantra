@@ -69,7 +69,7 @@ class GeminiAdapter(HttpxProvider):
 
     @property
     def capabilities(self) -> ProviderCapabilities:
-        return ProviderCapabilities(streaming=True, token_usage=True)
+        return ProviderCapabilities(text=True, streaming=True, token_usage=True)
 
     def capabilities_for(self, model_id: str) -> ProviderCapabilities:
         return merge_capabilities(self.capabilities, self._capability_overrides.get(model_id))

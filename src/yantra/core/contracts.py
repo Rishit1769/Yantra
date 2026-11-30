@@ -11,6 +11,9 @@ type JsonObject = dict[str, object]
 
 
 class ModelCapability(StrEnum):
+    TEXT = "text"
+    VISION = "vision"
+    AUDIO = "audio"
     TOOL_CALLING = "tool_calling"
     STRUCTURED_OUTPUT = "structured_output"
     STREAMING = "streaming"
@@ -29,6 +32,9 @@ class ProviderCapabilities(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    text: bool | None = None
+    vision: bool | None = None
+    audio: bool | None = None
     tool_calling: bool | None = None
     structured_output: bool | None = None
     streaming: bool | None = None
@@ -55,6 +61,9 @@ def merge_capabilities(
     if specific is None:
         return baseline
     return ProviderCapabilities(
+        text=baseline.text if specific.text is None else specific.text,
+        vision=baseline.vision if specific.vision is None else specific.vision,
+        audio=baseline.audio if specific.audio is None else specific.audio,
         tool_calling=(
             baseline.tool_calling if specific.tool_calling is None else specific.tool_calling
         ),
