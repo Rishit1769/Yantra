@@ -13,7 +13,12 @@ from yantra.core.messages import Message
 
 
 class SessionRecord(BaseModel):
-    """Session metadata stored independently from mutable message history."""
+    """Session metadata stored independently from mutable message history.
+
+    Ownership is assigned by the storage adapter from the host-supplied
+    principal; records intentionally carry no fields that could claim or
+    override authority.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -23,7 +28,13 @@ class SessionRecord(BaseModel):
 
 
 class Storage(Protocol):
-    """Async boundary implemented by in-memory and future persistence adapters."""
+    """Async boundary implemented by in-memory and future persistence adapters.
+
+    Implementations are scoped to a host-supplied principal. Resource IDs are
+    opaque and never grant access; an absent record and a record owned by
+    another owner or tenant must both raise `RecordNotFoundError` with the same
+    typed result.
+    """
 
     async def create_session(self, session: SessionRecord) -> None:
         """Create a new session or raise a storage conflict."""
