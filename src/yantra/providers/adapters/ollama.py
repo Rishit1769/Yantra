@@ -17,7 +17,12 @@ from yantra.core.errors import (
     UnsupportedCapabilityError,
 )
 from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
-from yantra.providers.adapters.common import chat_tools, is_json_object, text_content_parts
+from yantra.providers.adapters.common import (
+    chat_tools,
+    is_json_object,
+    iter_bounded_lines,
+    text_content_parts,
+)
 from yantra.providers.base import (
     FinishReason,
     ModelRequest,
@@ -27,7 +32,7 @@ from yantra.providers.base import (
     ToolCallDelta,
 )
 from yantra.providers.catalog import ModelCatalogEntry
-from yantra.providers.http import HttpxProvider
+from yantra.providers.http import DEFAULT_MAX_RESPONSE_BYTES, HttpxProvider
 from yantra.providers.validation import CredentialValidationResult, CredentialValidationStatus
 
 
@@ -54,6 +59,7 @@ class OllamaAdapter(HttpxProvider):
         base_url: str = "http://127.0.0.1:11434",
         client: httpx.AsyncClient | None = None,
         capability_overrides: Mapping[str, ProviderCapabilities] | None = None,
+        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     ) -> None:
         super().__init__(
             "ollama",
@@ -61,6 +67,7 @@ class OllamaAdapter(HttpxProvider):
             credential_reference=None,
             trusted_hosts=frozenset({"localhost", "127.0.0.1", "::1"}),
             client=client,
+            max_response_bytes=max_response_bytes,
         )
         self._capability_overrides = dict(capability_overrides or {})
         self._discovered_capabilities: dict[str, ProviderCapabilities] = {}
@@ -210,7 +217,6 @@ class OllamaAdapter(HttpxProvider):
         return parse_ollama_response(payload, request)
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
-        total_bytes = 0
         async with self.stream_response(
             "POST",
             "api/chat",
@@ -224,12 +230,9 @@ class OllamaAdapter(HttpxProvider):
                 provider_id=self.provider_id,
                 model_id=request.model_id,
             )
-            async for line in response.aiter_lines():
-                total_bytes += len(line.encode("utf-8")) + 1
-                if total_bytes > self._max_response_bytes:
-                    raise ProviderProtocolError(
-                        "Ollama stream exceeded configured size limit", provider_id=self.provider_id
-                    )
+            async for line in iter_bounded_lines(
+                response, max_bytes=self._max_response_bytes, provider_id=self.provider_id
+            ):
                 if not line:
                     continue
                 try:

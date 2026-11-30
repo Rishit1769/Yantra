@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import AsyncIterator, Mapping
 from typing import Any, TypeGuard, cast
 
+from httpx import Response
 from pydantic import JsonValue, ValidationError
 
 from yantra.core.contracts import TokenUsage
@@ -535,14 +537,64 @@ def validation_from_error(provider_id: str, error: ProviderError) -> CredentialV
     return CredentialValidationResult(provider_id=provider_id, status=status, message=error.message)
 
 
-async def iter_sse_data(response: Any, *, max_stream_bytes: int) -> AsyncIterator[str]:
-    """Yield SSE data fields with a total byte ceiling; never buffers the full stream."""
+def _decode_stream_line(raw: bytes, *, provider_id: str | None) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ProviderProtocolError(
+            "provider stream was not valid UTF-8", provider_id=provider_id
+        ) from None
+
+
+_STREAM_DELIMITER = re.compile(rb"[\r\n]")
+
+
+async def iter_bounded_lines(
+    response: Response, *, max_bytes: int, provider_id: str | None = None
+) -> AsyncIterator[str]:
+    """Yield UTF-8 lines while counting bytes as they arrive.
+
+    The byte ceiling applies to the aggregate stream, so an unterminated line
+    cannot be retained or decoded past it. LF, CRLF and CR terminate lines; a
+    trailing partial line is emitted at end of stream. Invalid UTF-8 is
+    rejected without echoing any content.
+    """
     total = 0
+    pending = bytearray()
+    skip_lf = False
+    async for chunk in response.aiter_bytes():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise ProviderProtocolError(
+                "provider stream exceeded configured size limit", provider_id=provider_id
+            )
+        scan_from = len(pending)
+        pending.extend(chunk)
+        start = 1 if skip_lf and pending.startswith(b"\n") else 0
+        skip_lf = False
+        while delimiter := _STREAM_DELIMITER.search(pending, max(start, scan_from)):
+            yield _decode_stream_line(
+                bytes(pending[start : delimiter.start()]), provider_id=provider_id
+            )
+            start = delimiter.end()
+            if delimiter.group() == b"\r":
+                if start == len(pending):
+                    skip_lf = True
+                elif pending.startswith(b"\n", start):
+                    start += 1
+            scan_from = start
+        if start:
+            del pending[:start]
+    if pending:
+        yield _decode_stream_line(bytes(pending), provider_id=provider_id)
+
+
+async def iter_sse_data(response: Response, *, max_stream_bytes: int) -> AsyncIterator[str]:
+    """Yield SSE data fields with a total byte ceiling; never buffers the full stream."""
     data_lines: list[str] = []
-    async for line in response.aiter_lines():
-        total += len(line.encode("utf-8")) + 1
-        if total > max_stream_bytes:
-            raise ProviderProtocolError("provider stream exceeded configured size limit")
+    async for line in iter_bounded_lines(response, max_bytes=max_stream_bytes):
         if line == "":
             if data_lines:
                 yield "\n".join(data_lines)
