@@ -4,19 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+import math
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import cast
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, JsonValue, SecretStr
 
-from yantra.core.contracts import ModelCapability, ProviderCapabilities
+from yantra.core.contracts import ModelCapability, ProviderCapabilities, TokenUsage
 from yantra.core.errors import (
+    ConfigurationError,
     CredentialUnavailableError,
     ExecutionBudgetError,
     ProviderError,
+    ProviderProtocolError,
+    ProviderRateLimitError,
     ProviderTimeoutError,
     RoutingPolicyError,
     UnsupportedCapabilityError,
@@ -24,6 +29,18 @@ from yantra.core.errors import (
 from yantra.core.messages import Message, MessageRole, TextContent
 from yantra.core.tools_schema import ProviderToolSchema
 from yantra.observability.gateway_events import GatewayEvent, GatewayEventType
+from yantra.providers.attempt_budget import (
+    AttemptBudgetReservation,
+    ProviderAttemptBudget,
+    UnknownSettlementReason,
+)
+from yantra.providers.attempt_gate import (
+    AttemptOutcome,
+    AttemptPermit,
+    AttemptThrottledError,
+    ProviderAttemptGate,
+    ProviderEndpointKey,
+)
 from yantra.providers.base import (
     GenerationSettings,
     ModelProvider,
@@ -74,6 +91,118 @@ class GatewayResponse(BaseModel):
     provider_reported_cost_usd: Decimal | None = None
 
 
+@dataclass(slots=True)
+class _AttemptLease:
+    """Accounting handles for exactly one admitted provider attempt.
+
+    A lease is finished once, so gateway teardown cannot double-settle a permit
+    or a budget reservation. Missing handles mean admission is unconfigured for
+    that dimension and the gateway keeps its previous behaviour.
+    """
+
+    permit: AttemptPermit | None = None
+    reservation: AttemptBudgetReservation | None = None
+    finished: bool = False
+
+    async def finish(
+        self,
+        *,
+        usage: TokenUsage | None = None,
+        outcome: AttemptOutcome | None = None,
+        unknown: UnknownSettlementReason | None = None,
+        pause: float | None = None,
+    ) -> None:
+        """Finish a permit and preserve available accounting evidence even on cancellation."""
+        if self.finished:
+            return
+        self.finished = True
+        if self.permit is None and self.reservation is None:
+            return
+
+        async def settle() -> None:
+            try:
+                if self.reservation is not None:
+                    if usage is not None:
+                        try:
+                            await self.reservation.settle_observed(
+                                tokens=usage.total_tokens,
+                                cost_usd=usage.provider_reported_cost_usd,
+                            )
+                        except ValueError:
+                            # Unsupported provider money precision remains unknown.
+                            await self.reservation.settle_observed(
+                                tokens=usage.total_tokens, cost_usd=None
+                            )
+                    elif unknown is not None:
+                        await self.reservation.settle_unknown(unknown)
+                    else:
+                        await self.reservation.release_unspent()
+            finally:
+                if self.permit is not None:
+                    if outcome is None:
+                        await self.permit.release()
+                    else:
+                        await self.permit.settle(outcome, retry_after_seconds=pause)
+
+        cleanup = asyncio.create_task(settle())
+        cancelled: asyncio.CancelledError | None = None
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        cleanup.result()
+        if cancelled is not None:
+            raise cancelled
+
+    async def failed(
+        self,
+        error: ProviderError,
+        *,
+        observed_usage: TokenUsage | None = None,
+        throttle_wait: float | None = None,
+    ) -> None:
+        unknown = None
+        if error.accepted:
+            unknown = (
+                UnknownSettlementReason.TIMEOUT_AFTER_SUBMISSION
+                if isinstance(error, ProviderTimeoutError)
+                else UnknownSettlementReason.AMBIGUOUS_ACCEPTANCE
+            )
+        await self.finish(
+            usage=observed_usage,
+            outcome=_attempt_outcome(error),
+            unknown=unknown,
+            pause=throttle_wait,
+        )
+
+
+_AUTH_FAILURE_CODES = frozenset(
+    {
+        "provider_authentication_error",
+        "provider_credential_error",
+        "provider_authorization_error",
+    }
+)
+_THROTTLED_CODES = frozenset({"provider_rate_limited", "provider_quota_exceeded"})
+_CONFIG_FAILURE_CODES = frozenset(
+    {"provider_invalid_request", "provider_model_unavailable", "unsupported_capability"}
+)
+
+
+def _attempt_outcome(error: ProviderError) -> AttemptOutcome:
+    """Map one normalized provider failure onto the gate's outcome classes."""
+    if error.code in _THROTTLED_CODES:
+        return AttemptOutcome.THROTTLED
+    if error.accepted:
+        return AttemptOutcome.AMBIGUOUS_ACCEPTANCE
+    if error.code in _AUTH_FAILURE_CODES:
+        return AttemptOutcome.AUTH_FAILURE
+    if error.code in _CONFIG_FAILURE_CODES:
+        return AttemptOutcome.CONFIG_FAILURE
+    return AttemptOutcome.TRANSIENT_FAILURE if error.retryable else AttemptOutcome.CONFIG_FAILURE
+
+
 class ModelGateway:
     """Model-neutral request entry point independent of an agent execution loop."""
 
@@ -89,6 +218,9 @@ class ModelGateway:
         credential_manager: CredentialManager | None = None,
         routing_strategy: RoutingStrategy | None = None,
         routing_evidence: RoutingEvidence | None = None,
+        attempt_gate: ProviderAttemptGate | None = None,
+        attempt_budget: ProviderAttemptBudget | None = None,
+        attempt_keys: Mapping[str, ProviderEndpointKey] | None = None,
     ) -> None:
         self.registry = registry
         self.catalog = catalog or ModelCatalog(registry)
@@ -109,6 +241,16 @@ class ModelGateway:
             )
         if self.retry_policy.max_attempts > 1 and not self.routing_policy.optional_routing_approved:
             raise RoutingPolicyError("retries beyond one attempt require routing policy approval")
+        # Optional host-owned admission. Without a gate or ledger the gateway
+        # behaves exactly as before; configured admission needs a trusted key
+        # mapping so no attempt can be attributed to the wrong account.
+        self.attempt_gate = attempt_gate
+        self.attempt_budget = attempt_budget
+        self.attempt_keys = dict(attempt_keys) if attempt_keys is not None else {}
+        if (attempt_gate is not None or attempt_budget is not None) and attempt_keys is None:
+            raise ConfigurationError(
+                "provider attempt admission requires a configured attempt key mapping"
+            )
         self.event_handler = event_handler
 
     async def validate_credentials(
@@ -372,7 +514,10 @@ class ModelGateway:
                 )
             try:
                 response, response_invocation_id = await self._complete_with_retries(
-                    registration.adapter, current, deadline=deadline
+                    registration.adapter,
+                    current,
+                    deadline=deadline,
+                    maximum_cost=preflight_cost,
                 )
                 selected = identifier
                 selected_preflight_cost = preflight_cost
@@ -451,6 +596,10 @@ class ModelGateway:
                 | frozenset({ModelCapability.STREAMING})
             }
         )
+        loop = asyncio.get_running_loop()
+        # One total monotonic deadline covers admission, provider pulls and
+        # failover. Consumer work between yields is never bounded by a timeout.
+        deadline = loop.time() + stream_request.timeout_seconds
         if requested_model == "auto":
             selected, decision = await self._select_automatic(stream_request)
         else:
@@ -516,6 +665,27 @@ class ModelGateway:
             )
             await self._check_capabilities(adapter, current, identifier)
             emitted = False
+            observed_usage: TokenUsage | None = None
+            try:
+                lease = await self._admit_attempt(
+                    identifier.provider_id,
+                    request=current,
+                    deadline=deadline,
+                    maximum_cost=preflight_cost,
+                )
+            except ProviderRateLimitError:
+                if candidate_index + 1 < len(candidates):
+                    continue
+                raise
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                await lease.finish()
+                raise ProviderTimeoutError(
+                    "stream deadline exhausted before provider dispatch",
+                    provider_id=identifier.provider_id,
+                    accepted=False,
+                )
+            current = current.model_copy(update={"timeout_seconds": remaining})
             try:
                 streaming_adapter = cast(StreamingModelProvider, adapter)
                 # The validator runs before the consumer observes an event, so a
@@ -526,22 +696,66 @@ class ModelGateway:
                     request_id=current.request_id,
                     provider_id=identifier.provider_id,
                 ) as validated_stream:
-                    async for event in validated_stream:
+                    events = validated_stream.__aiter__()
+                    while True:
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            raise ProviderTimeoutError(
+                                "stream exceeded its request deadline",
+                                provider_id=identifier.provider_id,
+                                accepted=True,
+                            )
+                        try:
+                            next_event = await asyncio.wait_for(anext(events), timeout=remaining)
+                        except StopAsyncIteration:
+                            break
+                        except TimeoutError as exc:
+                            raise ProviderTimeoutError(
+                                "stream exceeded its request deadline",
+                                provider_id=identifier.provider_id,
+                                accepted=True,
+                            ) from exc
                         if (
-                            event.event_type == ModelStreamEventType.USAGE
-                            and self.routing_policy.max_estimated_cost_usd is not None
+                            next_event.event_type == ModelStreamEventType.USAGE
+                            and next_event.usage is not None
                         ):
-                            cost = self._streaming_usage_cost(event, entry)
-                            limit = self.routing_policy.max_estimated_cost_usd
-                            if cost is not None and cost > limit:
-                                raise ExecutionBudgetError(
-                                    "provider-reported or estimated streaming cost "
-                                    "exceeded the limit"
-                                )
+                            observed_usage = next_event.usage
+                            if self.routing_policy.max_estimated_cost_usd is not None:
+                                cost = self._streaming_usage_cost(next_event, entry)
+                                limit = self.routing_policy.max_estimated_cost_usd
+                                if cost is not None and cost > limit:
+                                    raise ExecutionBudgetError(
+                                        "provider-reported or estimated streaming cost "
+                                        "exceeded the limit"
+                                    )
+                        if next_event.event_type in {
+                            ModelStreamEventType.RESPONSE_COMPLETED,
+                            ModelStreamEventType.RESPONSE_FAILED,
+                        }:
+                            successful = (
+                                next_event.event_type is ModelStreamEventType.RESPONSE_COMPLETED
+                            )
+                            await lease.finish(
+                                usage=observed_usage,
+                                outcome=(
+                                    AttemptOutcome.SUCCESS
+                                    if successful
+                                    else AttemptOutcome.AMBIGUOUS_ACCEPTANCE
+                                ),
+                                unknown=(
+                                    UnknownSettlementReason.USAGE_NOT_REPORTED
+                                    if successful
+                                    else UnknownSettlementReason.AMBIGUOUS_ACCEPTANCE
+                                ),
+                            )
                         emitted = True
-                        yield event
-                return
+                        yield next_event
             except ProviderError as exc:
+                if emitted or isinstance(exc, ProviderProtocolError):
+                    exc.accepted = True
+                await lease.failed(
+                    exc, observed_usage=observed_usage, throttle_wait=self._throttle_wait(exc)
+                )
                 if emitted or candidate_index + 1 >= len(candidates):
                     raise
                 if exc.code not in _FALLBACK_ERROR_CODES:
@@ -549,10 +763,114 @@ class ModelGateway:
                 if exc.accepted:
                     raise
                 continue
+            except asyncio.CancelledError:
+                await lease.finish(
+                    usage=observed_usage,
+                    unknown=(
+                        UnknownSettlementReason.TIMEOUT_AFTER_SUBMISSION
+                        if loop.time() >= deadline
+                        else UnknownSettlementReason.CANCELLED_IN_FLIGHT
+                    ),
+                )
+                raise
+            except BaseException:
+                # GeneratorExit (consumer close) and other teardown keep the
+                # reservation as conservative exposure because dispatch began.
+                await lease.finish(
+                    usage=observed_usage, unknown=UnknownSettlementReason.CANCELLED_IN_FLIGHT
+                )
+                raise
+            else:
+                return
         raise ProviderError("no streaming provider returned events")
 
+    def _attempt_key(self, provider_id: str) -> ProviderEndpointKey | None:
+        """Resolve the trusted admission key, or ``None`` when admission is unconfigured."""
+        if self.attempt_gate is None and self.attempt_budget is None:
+            return None
+        key = self.attempt_keys.get(provider_id)
+        if key is None:
+            raise ConfigurationError(
+                f"provider {provider_id!r} has no configured attempt endpoint key"
+            )
+        if key.provider_id != provider_id:
+            raise ConfigurationError(
+                f"attempt endpoint key {key.key_id!r} does not match provider {provider_id!r}"
+            )
+        return key
+
+    @staticmethod
+    def _estimated_total_tokens(request: ModelRequest) -> int | None:
+        """Return the known input plus maximum-output estimate, or ``None`` when unknown."""
+        if request.estimated_input_tokens is None or request.generation.max_output_tokens is None:
+            return None
+        return request.estimated_input_tokens + request.generation.max_output_tokens
+
+    async def _admit_attempt(
+        self,
+        provider_id: str,
+        *,
+        request: ModelRequest,
+        deadline: float | None,
+        maximum_cost: Decimal | None,
+    ) -> _AttemptLease:
+        """Admit one real attempt and reserve its preflight estimate.
+
+        Admission failures propagate before the adapter is invoked; no state is
+        left behind because the permit is released if the reservation fails.
+        """
+        key = self._attempt_key(provider_id)
+        if key is None:
+            return _AttemptLease()
+        try:
+            permit = (
+                await self.attempt_gate.acquire(key, deadline=deadline)
+                if self.attempt_gate is not None
+                else None
+            )
+        except AttemptThrottledError as exc:
+            raise ProviderRateLimitError(
+                "provider account is temporarily throttled",
+                provider_id=provider_id,
+                retry_after_seconds=exc.retry_after_seconds,
+            ) from exc
+        if self.attempt_budget is None:
+            return _AttemptLease(permit=permit)
+        try:
+            reservation = await self.attempt_budget.reserve(
+                key,
+                tokens=self._estimated_total_tokens(request),
+                cost_usd=maximum_cost,
+            )
+        except BaseException:
+            if permit is not None:
+                await permit.release()
+            raise
+        return _AttemptLease(permit=permit, reservation=reservation)
+
+    def _throttle_wait(self, error: ProviderError, attempt: int = 1) -> float | None:
+        if self.attempt_gate is None or _attempt_outcome(error) is not AttemptOutcome.THROTTLED:
+            return None
+        if isinstance(error, ProviderRateLimitError):
+            advertised = error.retry_after_seconds
+            if advertised is not None and math.isfinite(advertised) and advertised >= 0:
+                return advertised
+            return (
+                min(
+                    self.retry_policy.base_delay_seconds * (2 ** (attempt - 1)),
+                    self.retry_policy.max_delay_seconds,
+                )
+                / 2
+            )
+        return self.attempt_gate.config.open_cooldown_seconds
+
     async def _complete_with_retries(
-        self, adapter: ModelProvider, request: ModelRequest, *, deadline: float | None = None
+        self,
+        adapter: ModelProvider,
+        request: ModelRequest,
+        *,
+        deadline: float | None = None,
+        maximum_cost: Decimal | None = None,
     ) -> tuple[ModelResponse, UUID]:
         loop = asyncio.get_running_loop()
         attempt = 1
@@ -590,20 +908,45 @@ class ModelGateway:
                 if remaining is None
                 else request.model_copy(update={"timeout_seconds": remaining})
             )
+            lease = await self._admit_attempt(
+                adapter.provider_id,
+                request=attempt_request,
+                deadline=deadline,
+                maximum_cost=maximum_cost,
+            )
+            # Admission may have waited; recompute the dispatch budget and keep
+            # pre-dispatch exhaustion free of any reserved exposure.
+            remaining = None if deadline is None else deadline - loop.time()
+            if remaining is not None and remaining <= 0:
+                await lease.finish()
+                raise ProviderTimeoutError(
+                    "request deadline exhausted before a provider attempt",
+                    provider_id=adapter.provider_id,
+                    accepted=False,
+                )
+            attempt_request = (
+                request
+                if remaining is None
+                else request.model_copy(update={"timeout_seconds": remaining})
+            )
             try:
                 response = await adapter.complete(attempt_request)
                 if response.request_id != request.request_id:
                     raise ProviderError(
                         "provider response request ID did not match the request",
                         provider_id=adapter.provider_id,
+                        accepted=True,
                     )
                 if response.provider_id != adapter.provider_id:
                     raise ProviderError(
                         "provider response identity did not match the registered adapter",
                         provider_id=adapter.provider_id,
+                        accepted=True,
                     )
-                return response, invocation_id
             except ProviderError as exc:
+                if isinstance(exc, ProviderProtocolError):
+                    exc.accepted = True
+                await lease.failed(exc, throttle_wait=self._throttle_wait(exc, attempt))
                 await self._emit(
                     GatewayEvent(
                         event_type=GatewayEventType.REQUEST_FAILED,
@@ -621,6 +964,25 @@ class ModelGateway:
                         attempt += 1
                         continue
                 raise
+            except asyncio.CancelledError:
+                await lease.finish(
+                    unknown=(
+                        UnknownSettlementReason.TIMEOUT_AFTER_SUBMISSION
+                        if deadline is not None and loop.time() >= deadline
+                        else UnknownSettlementReason.CANCELLED_IN_FLIGHT
+                    )
+                )
+                raise
+            except BaseException:
+                await lease.finish(unknown=UnknownSettlementReason.CANCELLED_IN_FLIGHT)
+                raise
+            else:
+                await lease.finish(
+                    usage=response.usage,
+                    outcome=AttemptOutcome.SUCCESS,
+                    unknown=UnknownSettlementReason.USAGE_NOT_REPORTED,
+                )
+                return response, invocation_id
 
     async def _check_capabilities(
         self, adapter: ModelProvider, request: ModelRequest, identifier: ModelIdentifier
