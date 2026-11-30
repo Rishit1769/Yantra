@@ -11,11 +11,20 @@ from uuid import uuid4
 
 from yantra.core.contracts import TokenUsage
 from yantra.core.errors import ProviderError, ToolNotFoundError, YantraError
+from yantra.core.identity import Principal
 from yantra.core.messages import Message, MessageRole, ToolCall, ToolResult
 from yantra.core.states import RunState, validate_transition
 from yantra.core.tools_schema import ProviderToolSchema
 from yantra.providers.base import GenerationSettings
 from yantra.providers.gateway import GatewayResponse, ModelGateway
+from yantra.runtime.admission import (
+    AdmissionDeadlineExceededError,
+    AdmissionError,
+    AdmissionLease,
+    AdmissionRequest,
+    AdmissionScheduler,
+    ResourceVector,
+)
 from yantra.runtime.models import (
     AgentRunConfig,
     AgentRunResult,
@@ -120,8 +129,22 @@ class AgentExecutionEngine:
         approval_ttl_seconds: float = 60.0,
         subprocess_boundary: SubprocessExecutionBoundary | None = None,
         execution_limits: ExecutionLimits | None = None,
+        admission: AdmissionScheduler | None = None,
+        admission_demand: ResourceVector | None = None,
+        principal: Principal | None = None,
     ) -> None:
         self.gateway = gateway
+        if admission_demand is not None and admission_demand.is_zero():
+            raise ValueError("admission_demand must reserve at least one resource")
+        if admission_demand is not None and admission is None:
+            raise ValueError("admission_demand requires an admission scheduler")
+        if principal is not None and not isinstance(principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise TypeError("principal must be a host-supplied Principal")
+        self.admission = admission
+        self.admission_demand = admission_demand or ResourceVector(execution=1)
+        # One engine-local principal is reused for calls that do not supply a
+        # trusted host principal, so legacy callers keep working unchanged.
+        self.principal = principal or Principal.local_instance()
         self.__execution_authority = ExecutionAuthorizationAuthority()
         if isinstance(tools, ToolExecutor):
             selected_boundary = subprocess_boundary
@@ -149,13 +172,25 @@ class AgentExecutionEngine:
         self.approval_ttl_seconds = approval_ttl_seconds
 
     async def run(
-        self, config: AgentRunConfig, *, cancellation: CancellationToken | None = None
+        self,
+        config: AgentRunConfig,
+        *,
+        principal: Principal | None = None,
+        cancellation: CancellationToken | None = None,
     ) -> AgentRunResult:
-        return await self._run(config, cancellation)
+        return await self._run(config, cancellation, principal=principal)
 
     async def _run(
-        self, config: AgentRunConfig, cancellation: CancellationToken | None
+        self,
+        config: AgentRunConfig,
+        cancellation: CancellationToken | None,
+        *,
+        principal: Principal | None = None,
     ) -> AgentRunResult:
+        scheduler = self.admission
+        active_principal = principal if principal is not None else self.principal
+        if not isinstance(active_principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise TypeError("principal must be a host-supplied Principal")
         state = RunState.CREATED
         trace: list[ExecutionTraceEntry] = []
         steps: list[AgentStep] = []
@@ -211,12 +246,73 @@ class AgentExecutionEngine:
                 set_state(target, event=event, error_code=error_code)
             return target
 
+        lease: AdmissionLease | None = None
+
+        async def acquire_execution_lease() -> None:
+            """Hold one atomic execution lease for the active slice.
+
+            The lease is bound to this run's identity, the trusted host
+            principal and the run deadline, so a queued slice can never
+            outlive the deadline it was admitted under.
+            """
+            nonlocal lease
+            admitted = scheduler
+            if admitted is None or lease is not None:
+                return
+            loop = asyncio.get_running_loop()
+            if deadline <= loop.time():
+                raise TimeoutError
+            request = AdmissionRequest(
+                task_id=config.run_id,
+                root_id=config.run_id,
+                owner_id=active_principal.owner_id,
+                demand=self.admission_demand,
+                deadline=deadline,
+            )
+
+            async def reserve() -> None:
+                nonlocal lease
+                lease = await admitted.acquire(request)
+
+            try:
+                await self._await(reserve, cancellation, deadline=deadline)
+            except AdmissionDeadlineExceededError as exc:
+                raise TimeoutError(str(exc)) from exc
+            # Cancellation or the deadline may have raced the grant: a lease
+            # stored by reserve is released by the run's finally block.
+            if cancellation is not None and cancellation.is_cancelled:
+                raise _CancellationRequested
+            if deadline <= loop.time():
+                raise TimeoutError
+            add_trace("execution_lease_acquired", outcome="granted")
+
+        async def release_execution_lease() -> None:
+            """Drop the active execution lease before an external wait."""
+            nonlocal lease
+            held = lease
+            if held is None:
+                return
+            lease = None
+            add_trace("execution_lease_released", outcome="waiting")
+            settlement = asyncio.ensure_future(held.release())
+            try:
+                await asyncio.shield(settlement)
+            except asyncio.CancelledError:
+                # Bounded shielded settlement: finish the release, then propagate.
+                await asyncio.wait({settlement})
+                raise
+            except AdmissionError as exc:
+                add_trace("execution_lease_release_failed", outcome=exc.code)
+
         set_state(RunState.QUEUED, event="run_queued")
-        set_state(RunState.RUNNING, event="run_started")
         try:
+            await acquire_execution_lease()
+            set_state(RunState.RUNNING, event="run_started")
             for _ in range(config.max_steps):
                 if cancellation is not None and cancellation.is_cancelled:
                     raise _CancellationRequested
+                if deadline <= asyncio.get_running_loop().time():
+                    raise TimeoutError
                 if total_usage is not None and config.token_budget is not None:
                     if total_usage.total_tokens >= config.token_budget:
                         return self._result(
@@ -238,6 +334,7 @@ class AgentExecutionEngine:
                             "token budget exhausted",
                         )
                 set_state(RunState.WAITING_FOR_MODEL, event="model_waiting")
+                await release_execution_lease()
                 remaining_tokens = None
                 if config.token_budget is not None:
                     remaining_tokens = (
@@ -260,6 +357,7 @@ class AgentExecutionEngine:
                     cancellation,
                     deadline=deadline,
                 )
+                await acquire_execution_lease()
                 set_state(RunState.RUNNING, event="model_received")
                 response = gateway_result.response
                 if response.message.role != MessageRole.ASSISTANT:
@@ -666,11 +764,13 @@ class AgentExecutionEngine:
                                 ),
                             )
 
+                        await release_execution_lease()
                         result = await self._await(
                             execute_tool,
                             cancellation,
                             deadline=deadline,
                         )
+                        await acquire_execution_lease()
                     tool_results.append(result)
                     tool_count += 1
                     messages.append(Message(role=MessageRole.TOOL, content=(), tool_result=result))
@@ -786,6 +886,10 @@ class AgentExecutionEngine:
                 "provider_error",
                 "model gateway execution failed unexpectedly",
             )
+        finally:
+            # Every exit path releases the active slice; cancellation during a
+            # wait leaves no reservation behind.
+            await release_execution_lease()
 
     def _schemas(self, config: AgentRunConfig) -> tuple[ProviderToolSchema, ...]:
         definitions = self.tool_executor.registry.list()
@@ -864,10 +968,16 @@ class AgentExecutionEngine:
     ) -> _T:
         if cancellation is not None and cancellation.is_cancelled:
             raise _CancellationRequested
+        if deadline <= asyncio.get_running_loop().time():
+            # Reject before the operation starts: no callback runs at an
+            # already elapsed deadline.
+            raise TimeoutError
 
         async def within_deadline() -> _T:
             remaining = deadline - asyncio.get_running_loop().time()
-            async with asyncio.timeout(max(0.0, remaining)):
+            if remaining <= 0:
+                raise TimeoutError
+            async with asyncio.timeout(remaining):
                 return await operation()
 
         task: asyncio.Task[_T] = asyncio.create_task(within_deadline())

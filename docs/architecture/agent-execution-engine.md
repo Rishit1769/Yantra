@@ -83,6 +83,23 @@ tool arguments, tool payloads, exception text, or reasoning. Runs keep their
 message history, counters, and trace local, so one engine can serve concurrent
 independent runs when its registry is not mutated during execution.
 
+## Execution admission (P02)
+
+A host can inject an `AdmissionScheduler` and an execution-slice
+`ResourceVector` when constructing the engine. The host may also provide an
+authenticated `Principal` when constructing the engine or starting a run.
+Calls without a principal reuse the engine's local identity. The owner's UUID
+scopes queue scheduling. Tool authorization continues through the runtime
+policy and approval path.
+
+An active slice releases its reservation before provider, tool, or approval
+waits and obtains a reservation before processing the result. Cancellation
+and deadline expiry settle queued or newly granted leases. The engine checks
+the deadline before starting the callback.
+
+Host-capacity refresh and distinct service reservations are follow-up P02
+integration work.
+
 ## Safety and failures
 
 Registration is explicit and does not itself grant permission. The executor
