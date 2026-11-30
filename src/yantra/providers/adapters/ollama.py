@@ -230,6 +230,7 @@ class OllamaAdapter(HttpxProvider):
                 provider_id=self.provider_id,
                 model_id=request.model_id,
             )
+            tool_calls_emitted = 0
             async for line in iter_bounded_lines(
                 response, max_bytes=self._max_response_bytes, provider_id=self.provider_id
             ):
@@ -256,11 +257,24 @@ class OllamaAdapter(HttpxProvider):
                             model_id=str(payload.get("model") or request.model_id),
                             text_delta=text,
                         )
-                    for index, tool_call in enumerate(message.get("tool_calls") or []):
+                    raw_tool_calls_value = message.get("tool_calls")
+                    if raw_tool_calls_value is None:
+                        raw_tool_calls_value = []
+                    if not isinstance(raw_tool_calls_value, list):
+                        raise ProviderProtocolError(
+                            "Ollama stream tool calls were malformed",
+                            provider_id=self.provider_id,
+                        )
+                    for tool_call in cast(list[Any], raw_tool_calls_value):
                         if not is_json_object(tool_call):
                             continue
                         function = tool_call.get("function")
                         if is_json_object(function):
+                            # Ollama omits tool-call identifiers when streaming; use the
+                            # deterministic convention from the non-stream adapter and a
+                            # stream-wide index so proposals never collide.
+                            index = tool_calls_emitted
+                            tool_calls_emitted += 1
                             yield ModelStreamEvent(
                                 event_type=ModelStreamEventType.TOOL_CALL_DELTA,
                                 request_id=request.request_id,
@@ -268,6 +282,7 @@ class OllamaAdapter(HttpxProvider):
                                 model_id=str(payload.get("model") or request.model_id),
                                 tool_call_delta=ToolCallDelta(
                                     index=index,
+                                    call_id=f"{request.request_id}-{index}",
                                     name_delta=function.get("name")
                                     if isinstance(function.get("name"), str)
                                     else None,
@@ -286,12 +301,17 @@ class OllamaAdapter(HttpxProvider):
                         usage=usage,
                     )
                 if payload.get("done") is True:
+                    finish = _ollama_finish(payload.get("done_reason"))
+                    if tool_calls_emitted and finish is FinishReason.STOP:
+                        # Ollama reports done_reason "stop" even when it proposed
+                        # tool calls; normalize the observable outcome instead.
+                        finish = FinishReason.TOOL_CALLS
                     yield ModelStreamEvent(
                         event_type=ModelStreamEventType.RESPONSE_COMPLETED,
                         request_id=request.request_id,
                         provider_id=self.provider_id,
                         model_id=str(payload.get("model") or request.model_id),
-                        finish_reason=_ollama_finish(payload.get("done_reason")),
+                        finish_reason=finish,
                         usage=usage,
                     )
 

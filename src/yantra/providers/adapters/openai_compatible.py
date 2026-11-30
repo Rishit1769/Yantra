@@ -10,7 +10,7 @@ from typing import Any, Literal, cast
 import httpx
 from pydantic import SecretStr
 
-from yantra.core.contracts import ProviderCapabilities, merge_capabilities
+from yantra.core.contracts import ProviderCapabilities, TokenUsage, merge_capabilities
 from yantra.core.errors import (
     ProviderError,
     ProviderProtocolError,
@@ -281,6 +281,13 @@ class OpenAICompatibleAdapter(HttpxProvider):
                 provider_id=self.provider_id,
                 model_id=request.model_id,
             )
+            # Chat Completions reports `finish_reason` on the chunk that ends the
+            # choices, then may emit a trailing usage-only chunk. Hold the terminal
+            # until the stream ends so usage always precedes response_completed.
+            finish: FinishReason | None = None
+            last_usage: TokenUsage | None = None
+            model_id = request.model_id
+            tool_call_ids: dict[int, tuple[str, str | None]] = {}
             async for data in iter_sse_data(response, max_stream_bytes=self._max_stream_bytes):
                 if data == "[DONE]":
                     continue
@@ -294,13 +301,15 @@ class OpenAICompatibleAdapter(HttpxProvider):
                     raise ProviderProtocolError(
                         "provider stream event was not an object", provider_id=self.provider_id
                     )
+                model_id = str(chunk.get("model") or request.model_id)
                 usage = usage_from_openai(chunk.get("usage"), provider_id=self.provider_id)
                 if usage is not None:
+                    last_usage = usage
                     yield ModelStreamEvent(
                         event_type=ModelStreamEventType.USAGE,
                         request_id=request.request_id,
                         provider_id=self.provider_id,
-                        model_id=str(chunk.get("model") or request.model_id),
+                        model_id=model_id,
                         usage=usage,
                     )
                 choices_value = chunk.get("choices")
@@ -321,7 +330,7 @@ class OpenAICompatibleAdapter(HttpxProvider):
                                 event_type=ModelStreamEventType.TEXT_DELTA,
                                 request_id=request.request_id,
                                 provider_id=self.provider_id,
-                                model_id=str(chunk.get("model") or request.model_id),
+                                model_id=model_id,
                                 text_delta=text,
                             )
                         reasoning = delta.get("reasoning_content")
@@ -330,7 +339,7 @@ class OpenAICompatibleAdapter(HttpxProvider):
                                 event_type=ModelStreamEventType.REASONING_DELTA,
                                 request_id=request.request_id,
                                 provider_id=self.provider_id,
-                                model_id=str(chunk.get("model") or request.model_id),
+                                model_id=model_id,
                                 text_delta=reasoning,
                             )
                         raw_tool_deltas_value = delta.get("tool_calls")
@@ -342,19 +351,27 @@ class OpenAICompatibleAdapter(HttpxProvider):
                                 provider_id=self.provider_id,
                             )
                         for raw_delta in cast(list[Any], raw_tool_deltas_value):
-                            event = _tool_delta_event(raw_delta, request, self.provider_id)
+                            event = _tool_delta_event(
+                                raw_delta, request, self.provider_id, tool_call_ids
+                            )
                             if event is not None:
                                 yield event
-                    finish = _finish_reason(choice.get("finish_reason"))
-                    if finish is not None:
-                        yield ModelStreamEvent(
-                            event_type=ModelStreamEventType.RESPONSE_COMPLETED,
-                            request_id=request.request_id,
-                            provider_id=self.provider_id,
-                            model_id=str(chunk.get("model") or request.model_id),
-                            finish_reason=finish,
-                            usage=usage,
-                        )
+                    choice_finish = _finish_reason(choice.get("finish_reason"))
+                    if choice_finish is not None and finish is None:
+                        finish = choice_finish
+            if finish is None:
+                raise ProviderProtocolError(
+                    "provider stream ended without a finish reason",
+                    provider_id=self.provider_id,
+                )
+            yield ModelStreamEvent(
+                event_type=ModelStreamEventType.RESPONSE_COMPLETED,
+                request_id=request.request_id,
+                provider_id=self.provider_id,
+                model_id=model_id,
+                finish_reason=finish,
+                usage=last_usage,
+            )
 
     @property
     def _max_stream_bytes(self) -> int:
@@ -362,7 +379,10 @@ class OpenAICompatibleAdapter(HttpxProvider):
 
 
 def _tool_delta_event(
-    raw: object, request: ModelRequest, provider_id: str
+    raw: object,
+    request: ModelRequest,
+    provider_id: str,
+    call_ids: dict[int, tuple[str, str | None]],
 ) -> ModelStreamEvent | None:
     if not is_json_object(raw):
         raise ProviderProtocolError("provider tool delta was malformed", provider_id=provider_id)
@@ -376,12 +396,21 @@ def _tool_delta_event(
         raise ProviderProtocolError(
             "provider tool delta index was malformed", provider_id=provider_id
         )
-    call_id = raw.get("id")
+    raw_call_id = raw.get("id")
+    provider_call_id = raw_call_id if isinstance(raw_call_id, str) and raw_call_id else None
+    stable_id, previous_id = call_ids.get(
+        index, (provider_call_id or f"{request.request_id}-{index}", None)
+    )
+    if provider_call_id is not None and previous_id is not None and provider_call_id != previous_id:
+        raise ProviderProtocolError(
+            "provider tool delta changed its identity", provider_id=provider_id
+        )
+    call_ids[index] = (stable_id, previous_id or provider_call_id)
     name = function.get("name")
     arguments = function.get("arguments")
     delta = ToolCallDelta(
         index=index,
-        call_id=call_id if isinstance(call_id, str) else None,
+        call_id=stable_id,
         name_delta=name if isinstance(name, str) else None,
         arguments_delta=arguments if isinstance(arguments, str) else "",
     )

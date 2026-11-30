@@ -38,6 +38,7 @@ from yantra.providers.catalog import ModelCatalog, ModelCatalogEntry
 from yantra.providers.identifiers import ModelIdentifier
 from yantra.providers.registry import ProviderAvailability, ProviderRegistry
 from yantra.providers.retries import RetryPolicy
+from yantra.providers.stream_validation import ValidatedStream
 from yantra.providers.validation import (
     CredentialValidatingProvider,
     CredentialValidationResult,
@@ -517,29 +518,28 @@ class ModelGateway:
             emitted = False
             try:
                 streaming_adapter = cast(StreamingModelProvider, adapter)
-                async for event in streaming_adapter.stream(current):
-                    emitted = True
-                    if (
-                        event.event_type == ModelStreamEventType.USAGE
-                        and self.routing_policy.max_estimated_cost_usd is not None
-                    ):
-                        cost = (
-                            event.usage.provider_reported_cost_usd
-                            if event.usage is not None
-                            else None
-                        )
+                # The validator runs before the consumer observes an event, so a
+                # lifecycle violation never presents output as a valid response.
+                # Closing or cancelling the consumer releases the adapter stream.
+                async with ValidatedStream(
+                    streaming_adapter.stream(current),
+                    request_id=current.request_id,
+                    provider_id=identifier.provider_id,
+                ) as validated_stream:
+                    async for event in validated_stream:
                         if (
-                            cost is None
-                            and event.usage is not None
-                            and entry is not None
-                            and entry.pricing
+                            event.event_type == ModelStreamEventType.USAGE
+                            and self.routing_policy.max_estimated_cost_usd is not None
                         ):
-                            cost = entry.pricing.estimate(event.usage)
-                        if cost is not None and cost > self.routing_policy.max_estimated_cost_usd:
-                            raise ExecutionBudgetError(
-                                "provider-reported or estimated streaming cost exceeded the limit"
-                            )
-                    yield event
+                            cost = self._streaming_usage_cost(event, entry)
+                            limit = self.routing_policy.max_estimated_cost_usd
+                            if cost is not None and cost > limit:
+                                raise ExecutionBudgetError(
+                                    "provider-reported or estimated streaming cost "
+                                    "exceeded the limit"
+                                )
+                        emitted = True
+                        yield event
                 return
             except ProviderError as exc:
                 if emitted or candidate_index + 1 >= len(candidates):
@@ -783,6 +783,19 @@ class ModelGateway:
         if response.usage is None or entry is None or entry.pricing is None:
             return None
         return entry.pricing.estimate(response.usage)
+
+    @staticmethod
+    def _streaming_usage_cost(
+        event: ModelStreamEvent, entry: ModelCatalogEntry | None
+    ) -> Decimal | None:
+        """Prefer provider-reported stream cost, else estimate from catalog pricing."""
+        if event.usage is None:
+            return None
+        if event.usage.provider_reported_cost_usd is not None:
+            return event.usage.provider_reported_cost_usd
+        if entry is None or entry.pricing is None:
+            return None
+        return entry.pricing.estimate(event.usage)
 
     async def _emit(self, event: GatewayEvent) -> None:
         if self.event_handler is None:

@@ -239,7 +239,9 @@ class GeminiAdapter(HttpxProvider):
                 provider_id=self.provider_id,
                 model_id=request.model_id,
             )
-            completed = False
+            finish: FinishReason | None = None
+            last_usage: TokenUsage | None = None
+            tool_calls_emitted = 0
             async for data in iter_sse_data(response, max_stream_bytes=self._max_response_bytes):
                 try:
                     payload = json.loads(data)
@@ -255,7 +257,7 @@ class GeminiAdapter(HttpxProvider):
                 content = candidate.get("content")
                 parts = content.get("parts") if is_json_object(content) else None
                 if isinstance(parts, list):
-                    for index, part in enumerate(cast(list[Any], parts)):
+                    for part in cast(list[Any], parts):
                         if not is_json_object(part):
                             continue
                         if isinstance(part.get("text"), str):
@@ -273,6 +275,10 @@ class GeminiAdapter(HttpxProvider):
                             )
                         function = part.get("functionCall")
                         if is_json_object(function):
+                            # Part positions restart in every chunk, so a stream-wide
+                            # counter keeps parallel proposals from colliding.
+                            index = tool_calls_emitted
+                            tool_calls_emitted += 1
                             call_id = function.get("id")
                             name = function.get("name")
                             args = function.get("args", {})
@@ -283,13 +289,16 @@ class GeminiAdapter(HttpxProvider):
                                 model_id=request.model_id,
                                 tool_call_delta=ToolCallDelta(
                                     index=index,
-                                    call_id=call_id if isinstance(call_id, str) else None,
+                                    call_id=call_id
+                                    if isinstance(call_id, str) and call_id
+                                    else f"{request.request_id}-{index}",
                                     name_delta=name if isinstance(name, str) else None,
                                     arguments_delta=json.dumps(args, separators=(",", ":")),
                                 ),
                             )
                 usage = _gemini_usage(payload.get("usageMetadata"), self.provider_id)
                 if usage is not None:
+                    last_usage = usage
                     yield ModelStreamEvent(
                         event_type=ModelStreamEventType.USAGE,
                         request_id=request.request_id,
@@ -297,21 +306,25 @@ class GeminiAdapter(HttpxProvider):
                         model_id=request.model_id,
                         usage=usage,
                     )
-                finish = _gemini_finish(candidate.get("finishReason"))
-                if finish is not None:
-                    yield ModelStreamEvent(
-                        event_type=ModelStreamEventType.RESPONSE_COMPLETED,
-                        request_id=request.request_id,
-                        provider_id=self.provider_id,
-                        model_id=request.model_id,
-                        finish_reason=finish,
-                        usage=usage,
-                    )
-                    completed = True
-            if not completed:
+                candidate_finish = _gemini_finish(candidate.get("finishReason"))
+                if candidate_finish is not None and finish is None:
+                    finish = candidate_finish
+            if finish is None:
                 raise ProviderProtocolError(
                     "Gemini stream ended without a finish reason", provider_id=self.provider_id
                 )
+            if tool_calls_emitted and finish is FinishReason.STOP:
+                # Gemini reports STOP alongside functionCall parts; normalize the
+                # observable outcome so proposals are validated as tool calls.
+                finish = FinishReason.TOOL_CALLS
+            yield ModelStreamEvent(
+                event_type=ModelStreamEventType.RESPONSE_COMPLETED,
+                request_id=request.request_id,
+                provider_id=self.provider_id,
+                model_id=request.model_id,
+                finish_reason=finish,
+                usage=last_usage,
+            )
 
 
 def _gemini_contents(

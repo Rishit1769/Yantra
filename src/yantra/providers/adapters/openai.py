@@ -219,9 +219,12 @@ class OpenAIAdapter(HttpxProvider):
                         call_id = item.get("call_id")
                         item_id = item.get("id")
                         key = str(item_id or call_id or len(tool_items))
+                        index = len(tool_items)
                         delta = ToolCallDelta(
-                            index=len(tool_items),
-                            call_id=call_id if isinstance(call_id, str) else None,
+                            index=index,
+                            call_id=call_id
+                            if isinstance(call_id, str) and call_id
+                            else f"{request.request_id}-{index}",
                             name_delta=item.get("name")
                             if isinstance(item.get("name"), str)
                             else None,
