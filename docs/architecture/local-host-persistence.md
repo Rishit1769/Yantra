@@ -49,15 +49,17 @@ The mode is validated before acquisition; an unknown value raises `LocalHostConf
 3. `capabilities()` is negotiated and validated:
    - `require_transition_support()` must pass (atomic transitions and a known schema version);
    - SQLite mode must report `durable=True`;
-   - memory mode must report `durable=False`.
+   - memory mode must report `durable=False`;
+   - when effect support was requested, the backend must also report `durable_effect_journal=True`.
 
 If negotiation fails — or the open itself fails — startup raises the typed persistence or configuration error. SQLite initialization failure propagates as `SQLiteInitializationError` and is never converted into an implicit memory host. When the adapter was already acquired, it is released before the exception propagates, including when the failure is cancellation: the caller's cancellation is re-raised only after the release completes.
 
 Error taxonomy:
 
 - `LocalHostConfigurationError` — incoherent host configuration, including a missing or invalid data directory, a non-plain database name or a non-positive capacity. Subclass of `ConfigurationError`.
+- `LocalHostEffectUnavailableError` — durable effect support was not configured for this host, or memory mode was asked for it. Subclass of `LocalHostConfigurationError` with code `local_host_effect_unavailable`.
 - `SQLiteInitializationError` and the other `SQLiteStorageError` subclasses — the durable backend could not provide its required guarantees; propagated unchanged.
-- `PersistenceCapabilityError` / `PersistenceSchemaError` — the backend contradicts the requested mode, cannot commit atomic transitions, or reports an unknown schema version.
+- `PersistenceCapabilityError` / `PersistenceSchemaError` — the backend contradicts the requested mode, cannot commit atomic transitions, reports an unknown schema version, or cannot currently prove the durable effect journal that the host requested.
 - `LocalHostClosedError` — the host's storage was already released. Subclass of `StorageError`.
 - `RunSettlementUncertainError` — a durable transition did not confirm inside its bounded wait and may still commit on the writer. Subclass of `StorageError`; see below.
 
@@ -89,6 +91,46 @@ result = await engine.run_with_host(host, config)
 
 Recovery of an ambiguous in-flight commit (for example a hard task cancellation while a commit has been sent but not acknowledged) remains outside this boundary; the last confirmed commit is the durable evidence. A commit that outruns its bound surfaces as `RunSettlementUncertainError` and recovery must read the durable record rather than retry from the caller's stale version. Cooperative cancellation through `CancellationToken` settles `CANCELLED` durably inside the settlement allowance; a hard task cancellation no longer cancels an already-issued terminal commit, but the caller still observes the cancellation.
 
+## Durable effect support
+
+Effect support is an explicit, host-owned option on the same host composition:
+
+```python
+from pathlib import Path
+
+from yantra.runtime.host import LocalHost, LocalHostEffectConfig
+from yantra.storage.disk_reserve import DiskReservePolicy
+from yantra.storage.sqlite import SQLiteReserveConfig
+
+effects = LocalHostEffectConfig(
+    authority=my_trusted_authority,          # EffectAuthoritySource
+    reserve=SQLiteReserveConfig(             # measured same-volume reserve
+        directory=Path("/var/lib/yantra/reserve"),
+        policy=DiskReservePolicy(...),
+    ),
+)
+
+async with await LocalHost.open(
+    principal=principal,
+    data_directory=Path("/var/lib/yantra"),
+    effects=effects,
+) as host:
+    support = host.effects
+    if (await support.capability()).durable_effect_journal:
+        await support.journal.authorize_effect_attempt(request)
+```
+
+- `LocalHostEffectConfig` pairs one trusted `EffectAuthoritySource` with one `SQLiteReserveConfig`. Both members are live host objects with behaviour, not strings, numbers or mappings, so no agent, model or transport parameter can construct or parse the configuration. Selecting one member without the other is refused with `LocalHostConfigurationError`.
+- `effects` is off by default. Without it the host exposes ordinary session/message/event/transition storage only, `capabilities.durable_effect_journal` is false, and `host.effects` raises `LocalHostEffectUnavailableError`. The adapter still composes its journal surface internally, but every journal operation fails closed with `EffectJournalUnavailableError` because no host authority was bound.
+- Memory mode rejects the option; ephemeral state cannot provide a durable journal.
+- With SQLite selected, startup binds the reserve and authority once, then requires `durable_effect_journal=True` before returning. An unverified reserve, a failed allocation, a foreign-volume reserve or a missing authority fails the whole open with `PersistenceCapabilityError` or the adapter's typed `SQLiteInitializationError`, after releasing the acquired writer.
+- `host.capabilities` is the startup snapshot. Reserve pressure can release the reserve without failing ordinary storage, so new consequential work must consult `await host.effects.capability()`. That value is read from the writer-owned cached reserve snapshot and performs no filesystem probe.
+- `host.effects` is not re-gated on the live capability. The already-configured journal stays reachable for settlement and pre-dispatch proof, which run on the reserved critical writer lane; only admission of new consequential work is withdrawn while the reserve is unverified.
+- The exposed journal is owner/tenant-bound: every operation joins the committed run to its owning session and samples the bound authority inside the writer transaction. `journal.principal` is the host principal.
+- Closing the host releases the writer and removes the owned reserve file exactly as before. After `close`, `host.effects` raises `LocalHostClosedError`. Cancellation during close is still re-raised only after the release completes.
+
+Starting external dispatch, provider reconciliation, engine wiring and automatic approval replay remain outside this boundary: this option grants access to the reviewed journal contract, not to an executor.
+
 ## Shutdown
 
 `close` is idempotent and safe to call concurrently. Repeated calls return after the first release, and a second call never opens or re-releases the adapter. A cancellation delivered during close is re-raised only after the underlying writer and reader pool are released, so ownership is never abandoned mid-shutdown. Once close begins, `host.closed` is true and `host.storage` raises `LocalHostClosedError`.
@@ -99,7 +141,7 @@ Memory mode has no external resource; its close path is a completed no-op.
 
 - One host instance owns one adapter and one database file. A single process writer is assumed, matching the SQLite adapter's bounded writer model; other processes must use authenticated IPC rather than opening the same writer.
 - There is no process-global host and no lazy singleton. Applications compose a host explicitly per principal and lifetime.
-- The host-backed run persists state transitions and their sanitized events only. Recovery of an ambiguous commit, full message history, checkpoints/resume, durable effect authorization/execution, disk-reserve integration and the optional remote (Prisma/PostgreSQL) backend remain follow-up work.
+- The host-backed run persists state transitions and their sanitized events only. Recovery of an ambiguous commit, full message history, checkpoints/resume, engine wiring for durable effect authorization/settlement and the optional remote (Prisma/PostgreSQL) backend remain follow-up work. The explicit `effects` option exposes the reviewed journal through the host, but no engine or tool starts external dispatch from it.
 - The host does not create directories, credentials or provider clients. Configuration and authentication remain the embedding application's responsibility.
 - No CLI command selects a host mode yet.
 
@@ -108,3 +150,5 @@ Memory mode has no external resource; its close path is a completed no-op.
 - [Persistence architecture](persistence-architecture.md) — modes, guarantees and transport.
 - [Persistence transition contract](persistence-transition-contract.md) — atomic request, CAS, idempotency and checkpoints.
 - [SQLite storage](sqlite-storage.md) — adapter lifecycle, pragmas and migrations.
+- [SQLite effect authorization](sqlite-effect-authorization.md) and [SQLite effect redemption](sqlite-effect-redemption.md) — transaction A/B semantics and the reserved settlement lane.
+- [Effect journal contract](effect-journal-contract.md) — logical effects, attempts, claims and receipts.
