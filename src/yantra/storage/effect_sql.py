@@ -117,16 +117,33 @@ persisted with the original authorization, which transaction A revalidates.
 Anything at or after redemption is unknown until a trusted executor proves no
 request left the host, and that classification belongs to the host lifecycle.
 
+Two narrow internal writers provision the authority those transactions consume:
+
+* ``persist_trusted_approval`` records one host-bound ``ApprovalRequest`` and
+  its ``ApprovalDecision`` as a ``GRANTED`` row after proving the authenticated
+  principal, the exact invocation, proposal, policy version and authority
+  epoch, the approver's complete identity, the bound preview digest and a live
+  deadline. It stores typed facts and digests only — never the preview, the
+  arguments or any credential payload — and inserts the immutable approval id
+  once, so a consumed grant is never reset or replayed.
+* ``provision_lease_fence`` and its rotation request insert or advance one
+  ``(owner, run)`` lease fence by exactly one token under an
+  ``expected_fence`` CAS, with a bounded future expiry and the live policy
+  version and authority epoch. A lease held live by another host cannot be
+  taken over, and an expired fence is only advanced, never reactivated.
+
+Both writers sample the host authority after ``BEGIN IMMEDIATE`` and never
+mint retry authority: a retry still requires the retry authority persisted with
+the original authorization.
+
 Scope
 -----
-Transactions A, B, C and the pre-dispatch proof only. Provider reconciliation,
-recovery runs, protected reconciliation evidence, restore fencing and the
-database writer pool are not implemented here. The host supplies SQLite
-connections and seeds the ``effect_journal_lease``,
-``effect_journal_approval`` and ``effect_journal_retry_authority`` rows from its
-own lease, approval and retry subsystems; this module neither mints leases,
-approvals nor retry authority.
-Writer integration follows once the SQLite foundation is committed.
+Transactions A, B, C, the pre-dispatch proof and the two trusted authority
+writers only. Provider reconciliation, recovery runs, protected reconciliation
+evidence, restore fencing, journal migrations and the database writer pool are
+not implemented here. The caller supplies SQLite connections and the trusted
+approval/lease inputs; retry authority provisioning and full runtime writer
+integration remain separate obligations.
 """
 
 from __future__ import annotations
@@ -173,12 +190,28 @@ from yantra.storage.effect_contract import (
     require_effect_transition,
     settlement_is_exact_replay,
 )
-from yantra.tools.policy import CanonicalResource, ResourceKind, proposal_digest
+from yantra.tools.approvals import (
+    ApprovalDecision,
+    ApprovalPreview,
+    ApprovalRequest,
+    ApprovalStatus,
+    approval_preview_digest,
+)
+from yantra.tools.policy import (
+    CanonicalResource,
+    GrantProposal,
+    PolicyEffect,
+    ResourceKind,
+    proposal_digest,
+)
 
-EFFECT_JOURNAL_SCHEMA_VERSION: Final = 5
+EFFECT_JOURNAL_SCHEMA_VERSION: Final = 6
 # Short-lived claim bound; a later redemption must still revalidate fence and
 # policy, so this only limits how long an unredeemed claim stays attemptable.
 CLAIM_LIFETIME: Final = timedelta(seconds=30)
+# Upper bound on a provisioned lease expiry relative to the trusted clock, so a
+# caller cannot mint an effectively permanent fence.
+MAX_LEASE_LIFETIME: Final = timedelta(minutes=15)
 
 _AUTHORIZED_EVENT_KIND: Final = "effect.authorized"
 _REDEEMED_EVENT_KIND: Final = "effect.redeemed"
@@ -320,6 +353,35 @@ class PreDispatchFailureReceipt:
     claim_state: DispatchClaimState
 
 
+@dataclass(frozen=True, slots=True)
+class TrustedApprovalGrant:
+    """Committed, payload-free approval row written from a trusted decision."""
+
+    approval_id: UUID
+    version: int
+    state: ApprovalState
+    proposal_digest: str
+    preview_digest: str
+    expires_at: datetime
+    provisioned_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class LeaseProvisioningRequest:
+    """One host-scoped lease fence insert or rotation with a CAS expectation."""
+
+    binding: EffectBinding
+    holder_id: UUID
+    expected_fence: int
+    expires_at: datetime
+
+    def __post_init__(self) -> None:
+        if self.expected_fence < 0:
+            raise ValueError("lease fence expectation must be non-negative")
+        if self.expires_at.tzinfo is None or self.expires_at.utcoffset() != timedelta(0):
+            raise ValueError("lease expiry must be timezone-aware UTC")
+
+
 _EFFECT_DDL: Final = """
 CREATE TABLE IF NOT EXISTS effect_journal_effect (
     owner_id TEXT NOT NULL,
@@ -378,6 +440,13 @@ CREATE TABLE IF NOT EXISTS effect_journal_approval (
     effect_id TEXT,
     invocation_id TEXT,
     consumed_at TEXT,
+    argument_sha256 TEXT,
+    authorization_sha256 TEXT,
+    preview_sha256 TEXT,
+    approver_principal_id TEXT,
+    approver_tenant_id TEXT,
+    approver_instance_id TEXT,
+    provisioned_at TEXT,
     PRIMARY KEY (owner_id, approval_id),
     FOREIGN KEY (owner_id, tenant_id, effect_id)
         REFERENCES effect_journal_effect (owner_id, tenant_id, effect_id)
@@ -902,7 +971,7 @@ def _consume_or_confirm_approval(
     row = _fetch_one(
         connection,
         "SELECT tenant_id, version, state, expires_at, effect_id, run_id, task_id,"
-        " proposal_digest, policy_version, authority_epoch"
+        " proposal_digest, policy_version, authority_epoch, invocation_id"
         " FROM effect_journal_approval WHERE owner_id = ? AND approval_id = ?",
         (str(binding.owner_id), str(approval.approval_id)),
     )
@@ -919,6 +988,7 @@ def _consume_or_confirm_approval(
         stored_proposal_digest,
         stored_policy,
         stored_epoch,
+        pinned_invocation,
     ) = row
     if str(tenant_id) != str(binding.tenant_id):
         raise EffectJournalDenied("approval is not available")
@@ -939,6 +1009,8 @@ def _consume_or_confirm_approval(
             raise EffectJournalConflict("approval has already been consumed")
         if str(state) != ApprovalState.GRANTED.value:
             raise EffectJournalDenied("approval is not available")
+        if pinned_invocation is not None and str(pinned_invocation) != str(invocation_id):
+            raise EffectJournalDenied("approval is bound to a different invocation")
         if int(str(version)) != approval.version:
             raise EffectJournalConflict("approval version conflict")
         now_text = _utc_text(trusted.now)
@@ -972,6 +1044,307 @@ def _consume_or_confirm_approval(
     if int(str(version)) != approval.version + 1:
         raise EffectJournalConflict("approval version conflict")
     return expires
+
+
+def _require_exact_trusted_approval(
+    *,
+    principal: Principal,
+    request: ApprovalRequest,
+    decision: ApprovalDecision,
+    binding: EffectBinding,
+) -> tuple[GrantProposal, ApprovalPreview, str]:
+    """Prove the trusted request/decision pair may become one GRANTED row.
+
+    The check is deliberately strict: an approval is a human/boundary grant, so
+    an incomplete principal or approver identity, a legacy request without an
+    exact dispatch binding, a decision that does not name the actual
+    invocation, or a decision whose preview digest does not cover the exact
+    proposal and account is refused rather than persisted. Only digests leave
+    this function; the preview itself is never stored.
+    """
+    if (binding.owner_id, binding.tenant_id) != (principal.owner_id, principal.tenant_id):
+        raise EffectJournalDenied("effect binding is outside the authenticated approval scope")
+    if request.owner_id is None or request.tenant_id is None or request.instance_id is None:
+        raise EffectJournalDenied("approval request must bind a complete principal identity")
+    if (
+        request.owner_id != principal.owner_id
+        or request.tenant_id != principal.tenant_id
+        or request.instance_id != principal.instance_id
+    ):
+        raise EffectJournalDenied("approval request does not belong to the authenticated principal")
+    if request.run_id != binding.run_id:
+        raise EffectJournalDenied("approval request belongs to a different run")
+
+    exact = request.exact_binding
+    if exact is None:
+        raise EffectJournalDenied("approval requires an exact dispatch binding")
+    if exact.principal_id != principal.owner_id:
+        raise EffectJournalDenied("exact dispatch binding names a different principal")
+    if exact.policy_version != binding.policy_version:
+        raise EffectJournalDenied("exact dispatch binding policy version is stale")
+    if exact.authority_epoch != binding.authority_epoch:
+        raise EffectJournalDenied("exact dispatch binding authority epoch is stale")
+    proposal = exact.proposal
+    bound_digest = proposal_digest(proposal, binding.policy_version)
+    if (
+        exact.decision.effect is PolicyEffect.DENY
+        or exact.decision.policy_version != exact.policy_version
+        or exact.decision.proposal_digest != bound_digest
+    ):
+        raise EffectJournalDenied("approval decision does not authorize the exact proposal")
+    if request.tool_name != proposal.tool_name:
+        raise EffectJournalDenied("approval request does not name the exact approved tool")
+    if request.required_scopes != proposal.required_scopes:
+        raise EffectJournalDenied("approval request does not bind the exact required scopes")
+    if request.arguments_sha256 != proposal.arguments_sha256:
+        raise EffectJournalDenied("approval request does not bind the exact arguments")
+    if proposal.account != binding.account:
+        raise EffectJournalDenied("approval proposal account does not match the effect binding")
+
+    preview = request.preview
+    if preview is None:
+        raise EffectJournalDenied("approval requires the bound transient preview")
+    if (
+        preview.execution_id != request.invocation_id
+        or preview.tool_name != proposal.tool_name
+        or preview.tool_version != proposal.tool_version
+        or preview.required_scopes != proposal.required_scopes
+        or preview.arguments_sha256 != request.arguments_sha256
+        or preview.expires_at != request.expires_at
+    ):
+        raise EffectJournalDenied("approval preview does not bind this invocation")
+    if preview.proposal_digest != bound_digest:
+        raise EffectJournalDenied("approval preview does not bind the exact proposal")
+    if preview.policy_version != binding.policy_version:
+        raise EffectJournalDenied("approval preview policy version is stale")
+    if preview.authority_epoch != binding.authority_epoch:
+        raise EffectJournalDenied("approval preview authority epoch is stale")
+    if preview.effect_class is not proposal.effect_class:
+        raise EffectJournalDenied("approval preview does not bind the exact effect class")
+    if preview.resource_kind is not proposal.resource.kind:
+        raise EffectJournalDenied("approval preview does not bind the exact resource")
+    if preview.resource != proposal.resource.identifier:
+        raise EffectJournalDenied("approval preview does not bind the exact resource")
+    if preview.account != proposal.account:
+        raise EffectJournalDenied("approval preview does not bind the exact account")
+
+    if decision.request_id != request.request_id:
+        raise EffectJournalDenied("approval decision does not reference this request")
+    if decision.status is not ApprovalStatus.APPROVED:
+        raise EffectJournalDenied("approval decision is not an approval")
+    if decision.authorization_sha256 != request.authorization_sha256:
+        raise EffectJournalDenied("approval decision does not bind the authorization")
+    if decision.execution_id is None or decision.execution_id != request.invocation_id:
+        raise EffectJournalDenied("approval decision does not bind the actual invocation")
+    if (
+        decision.approver_principal_id is None
+        or decision.approver_tenant_id is None
+        or decision.approver_instance_id is None
+    ):
+        raise EffectJournalDenied("approval decision must carry a complete approver identity")
+    if (
+        decision.approver_principal_id != request.owner_id
+        or decision.approver_tenant_id != request.tenant_id
+        or decision.approver_instance_id != request.instance_id
+    ):
+        raise EffectJournalDenied("approval decision approver does not match the principal")
+    if decision.preview_sha256 is None:
+        raise EffectJournalDenied("approval decision must bind the preview digest")
+    if decision.preview_sha256 != approval_preview_digest(preview):
+        raise EffectJournalDenied("approval decision does not bind the exact preview")
+    return proposal, preview, bound_digest
+
+
+def persist_trusted_approval(
+    connection: sqlite3.Connection,
+    *,
+    principal: Principal,
+    request: ApprovalRequest,
+    decision: ApprovalDecision,
+    binding: EffectBinding,
+    sample_authority: Callable[[], TrustedAuthority],
+) -> TrustedApprovalGrant:
+    """Persist one authenticated, exact, single-use approval grant.
+
+    This is an internal host/boundary writer, never a model or transport entry
+    point: it requires a complete ``ApprovalRequest`` identity and a
+    ``ApprovalDecision`` that names the actual invocation, the exact preview
+    digest and a complete approver identity. The live policy version, authority
+    epoch and clock are sampled after ``BEGIN IMMEDIATE``. The row stores typed
+    facts and digests only, is inserted exactly once under the immutable
+    ``request_id``, and is never reset, re-granted or returned to ``GRANTED`` by
+    a later call. Transaction A alone consumes it, binding the same invocation.
+    """
+    _, preview, bound_digest = _require_exact_trusted_approval(
+        principal=principal, request=request, decision=decision, binding=binding
+    )
+    try:
+        with _immediate_transaction(connection):
+            trusted = sample_authority()
+            if binding.policy_version != trusted.policy_version:
+                raise EffectJournalDenied("approval policy version is stale")
+            if binding.authority_epoch != trusted.authority_epoch:
+                raise EffectJournalDenied("approval authority epoch is stale")
+            if request.expires_at <= trusted.now:
+                raise EffectJournalDenied("approval deadline has expired")
+            existing = _fetch_one(
+                connection,
+                "SELECT 1 FROM effect_journal_approval WHERE owner_id = ? AND approval_id = ?",
+                (str(binding.owner_id), str(request.request_id)),
+            )
+            if existing is not None:
+                raise EffectJournalConflict("approval identifier is already provisioned")
+            provenance = _utc_text(trusted.now)
+            preview_digest = approval_preview_digest(preview)
+            connection.execute(
+                "INSERT INTO effect_journal_approval ("
+                " owner_id, tenant_id, approval_id, version, state, expires_at,"
+                " run_id, task_id, proposal_digest, policy_version, authority_epoch,"
+                " effect_id, invocation_id, consumed_at, argument_sha256,"
+                " authorization_sha256, preview_sha256, approver_principal_id,"
+                " approver_tenant_id, approver_instance_id, provisioned_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(binding.owner_id),
+                    str(binding.tenant_id),
+                    str(request.request_id),
+                    1,
+                    ApprovalState.GRANTED.value,
+                    _utc_text(request.expires_at),
+                    str(binding.run_id),
+                    str(binding.task_id),
+                    bound_digest,
+                    binding.policy_version,
+                    binding.authority_epoch,
+                    str(request.invocation_id),
+                    request.arguments_sha256,
+                    request.authorization_sha256,
+                    preview_digest,
+                    str(request.owner_id),
+                    str(request.tenant_id),
+                    str(request.instance_id),
+                    provenance,
+                ),
+            )
+            grant = TrustedApprovalGrant(
+                approval_id=request.request_id,
+                version=1,
+                state=ApprovalState.GRANTED,
+                proposal_digest=bound_digest,
+                preview_digest=preview_digest,
+                expires_at=request.expires_at,
+                provisioned_at=trusted.now,
+            )
+        return grant
+    except sqlite3.IntegrityError as exc:
+        raise EffectJournalConflict("effect journal integrity conflict") from exc
+    except sqlite3.OperationalError as exc:
+        raise EffectJournalError("effect journal storage operation failed") from exc
+    except sqlite3.Error as exc:
+        raise EffectJournalError("effect journal storage operation failed") from exc
+
+
+def provision_lease_fence(
+    connection: sqlite3.Connection,
+    *,
+    principal: Principal,
+    request: LeaseProvisioningRequest,
+    sample_authority: Callable[[], TrustedAuthority],
+) -> LeaseFence:
+    """Insert or monotonically rotate one host lease fence for a run.
+
+    The ``(owner, run)`` row is created with fence ``1`` only when
+    ``expected_fence`` is ``0``; every rotation must present the persisted
+    token and advances it by exactly one, so an old fence can never be reused or
+    revived. A different holder may take over only after the stored lease has
+    expired, and a live lease is never stolen. The expiry must be in the future
+    and within ``MAX_LEASE_LIFETIME`` of the trusted clock, and the binding's
+    policy version and authority epoch must equal the live sampled authority.
+    """
+    binding = request.binding
+    if principal.owner_id != binding.owner_id or principal.tenant_id != binding.tenant_id:
+        raise EffectJournalDenied("authenticated principal does not own the lease scope")
+    try:
+        with _immediate_transaction(connection):
+            trusted = sample_authority()
+            if binding.policy_version != trusted.policy_version:
+                raise EffectJournalDenied("lease policy version is stale")
+            if binding.authority_epoch != trusted.authority_epoch:
+                raise EffectJournalDenied("lease authority epoch is stale")
+            if request.expires_at <= trusted.now:
+                raise EffectJournalDenied("lease expiry must be in the future")
+            if request.expires_at > trusted.now + MAX_LEASE_LIFETIME:
+                raise EffectJournalDenied("lease expiry exceeds the bounded lifetime")
+
+            row = _fetch_one(
+                connection,
+                "SELECT tenant_id, holder_id, fence, expires_at"
+                " FROM effect_journal_lease WHERE owner_id = ? AND run_id = ?",
+                (str(binding.owner_id), str(binding.run_id)),
+            )
+            if row is None:
+                if request.expected_fence != 0:
+                    raise EffectJournalConflict("lease fence conflict")
+                connection.execute(
+                    "INSERT INTO effect_journal_lease ("
+                    " owner_id, tenant_id, run_id, holder_id, fence, expires_at,"
+                    " policy_version, authority_epoch"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        str(binding.owner_id),
+                        str(binding.tenant_id),
+                        str(binding.run_id),
+                        str(request.holder_id),
+                        1,
+                        _utc_text(request.expires_at),
+                        binding.policy_version,
+                        binding.authority_epoch,
+                    ),
+                )
+                fence_token = 1
+            else:
+                tenant_id, holder_id, stored_fence, expires_at = row
+                if str(tenant_id) != str(binding.tenant_id):
+                    raise EffectJournalDenied("lease belongs to a different tenant scope")
+                if int(str(stored_fence)) != request.expected_fence:
+                    raise EffectJournalConflict("lease fence conflict")
+                if (
+                    str(holder_id) != str(request.holder_id)
+                    and _parse_utc(str(expires_at)) > trusted.now
+                ):
+                    raise EffectJournalDenied("lease is live for a different host")
+                fence_token = request.expected_fence + 1
+                cursor = connection.execute(
+                    "UPDATE effect_journal_lease"
+                    " SET holder_id = ?, fence = ?, expires_at = ?,"
+                    " policy_version = ?, authority_epoch = ?"
+                    " WHERE owner_id = ? AND run_id = ? AND tenant_id = ? AND fence = ?",
+                    (
+                        str(request.holder_id),
+                        fence_token,
+                        _utc_text(request.expires_at),
+                        binding.policy_version,
+                        binding.authority_epoch,
+                        str(binding.owner_id),
+                        str(binding.run_id),
+                        str(binding.tenant_id),
+                        request.expected_fence,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise EffectJournalConflict("lease fence conflict")
+            fence = LeaseFence(
+                holder_id=request.holder_id,
+                fence=fence_token,
+                expires_at=request.expires_at,
+            )
+        return fence
+    except sqlite3.IntegrityError as exc:
+        raise EffectJournalConflict("effect journal integrity conflict") from exc
+    except sqlite3.OperationalError as exc:
+        raise EffectJournalError("effect journal storage operation failed") from exc
+    except sqlite3.Error as exc:
+        raise EffectJournalError("effect journal storage operation failed") from exc
 
 
 def _build_claim(
@@ -2247,11 +2620,16 @@ __all__ = [
     "EffectJournalDenied",
     "EffectJournalError",
     "EffectJournalInitializationError",
+    "MAX_LEASE_LIFETIME",
+    "LeaseProvisioningRequest",
     "PreDispatchFailureReceipt",
     "PreDispatchFailureRequest",
+    "TrustedApprovalGrant",
     "TrustedAuthority",
     "authorize_effect_attempt",
     "ensure_effect_journal_schema",
+    "persist_trusted_approval",
+    "provision_lease_fence",
     "record_pre_dispatch_failure",
     "redeem_effect_claim",
     "settle_effect_attempt",
