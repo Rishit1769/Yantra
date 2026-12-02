@@ -1,0 +1,332 @@
+"""Composition root for the local runtime host and its persistence lifecycle.
+
+The host owns exactly one storage adapter for one trusted principal. SQLite is
+the default durable backend and must be given an explicit data directory; the
+in-memory backend is only selected by an explicit ``LocalPersistenceMode.MEMORY``
+request. There is no process-global host, no implicit home-directory write and
+no downgrade from a failed durable open to ephemeral state.
+
+Startup performs capability negotiation before the host is returned. A backend
+that cannot commit atomic domain transitions, or that contradicts the requested
+mode, fails closed with a typed persistence error after the acquired adapter is
+released. Event sourcing inside the run loop, durable effect execution and the
+optional remote backend remain separate concerns.
+
+See ``docs/architecture/local-host-persistence.md`` for the public contract.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+from collections.abc import Callable, Coroutine
+from enum import StrEnum
+from pathlib import Path
+from types import TracebackType
+from typing import Any, Final, Protocol, runtime_checkable
+
+from yantra.core.errors import ConfigurationError, StorageError
+from yantra.core.identity import Principal
+from yantra.storage.base import Storage
+from yantra.storage.memory import InMemoryStorage
+from yantra.storage.sqlite import (
+    DEFAULT_READER_POOL_SIZE,
+    DEFAULT_WRITER_CAPACITY,
+    SQLiteStorage,
+)
+from yantra.storage.transitions import (
+    PersistenceCapabilities,
+    PersistenceCapabilityError,
+    PersistenceTransitionPort,
+)
+
+# File name used when the host is given a data directory but no explicit name.
+DEFAULT_DATABASE_NAME: Final = "yantra.db"
+
+# A bounded plain file name; separators, drive letters and traversal are denied.
+_DATABASE_NAME_PATTERN: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+_StorageRelease = Callable[[], Coroutine[Any, Any, None]]
+
+
+class LocalHostConfigurationError(ConfigurationError):
+    """The local host was asked to compose an incoherent configuration."""
+
+    code = "local_host_configuration_error"
+
+
+class LocalHostClosedError(StorageError):
+    """The host's storage was already released by ``close``."""
+
+    code = "local_host_closed"
+
+
+class LocalPersistenceMode(StrEnum):
+    """Explicit persistence selection for one local host instance."""
+
+    SQLITE = "sqlite"
+    MEMORY = "memory"
+
+
+@runtime_checkable
+class HostStorage(Storage, PersistenceTransitionPort, Protocol):
+    """Public storage surface exposed by a local host.
+
+    Embedding code depends on this port instead of importing an internal
+    adapter. Every implementation is bound to the host-supplied principal and
+    reports its own guarantees through :meth:`capabilities`.
+    """
+
+
+class LocalHost:
+    """One composed local runtime host.
+
+    Construct with :meth:`open`; the host owns the acquired storage until
+    :meth:`close` runs. Closing is idempotent and releases the durable writer
+    before returning, including when the caller is cancelled.
+    """
+
+    def __init__(
+        self,
+        *,
+        principal: Principal,
+        mode: LocalPersistenceMode,
+        storage: HostStorage,
+        capabilities: PersistenceCapabilities,
+        database_path: Path | None,
+        release: _StorageRelease,
+    ) -> None:
+        self._principal = principal
+        self._mode = mode
+        self._storage = storage
+        self._capabilities = capabilities
+        self._database_path = database_path
+        self._release: _StorageRelease | None = release
+        self._closed = False
+        self._close_lock = asyncio.Lock()
+
+    @classmethod
+    async def open(
+        cls,
+        *,
+        principal: Principal,
+        mode: LocalPersistenceMode = LocalPersistenceMode.SQLITE,
+        data_directory: str | os.PathLike[str] | None = None,
+        database_name: str = DEFAULT_DATABASE_NAME,
+        writer_capacity: int = DEFAULT_WRITER_CAPACITY,
+        reader_pool_size: int = DEFAULT_READER_POOL_SIZE,
+        allow_rollback_journal: bool = False,
+    ) -> LocalHost:
+        """Acquire one storage adapter and negotiate its capabilities.
+
+        SQLite mode requires an existing, explicit ``data_directory``; the
+        database file is ``data_directory / database_name``. Memory mode
+        rejects a data directory so ephemeral state cannot be requested by
+        accident. Any failure after acquisition releases the adapter before the
+        original exception propagates, so a failed durable open never leaves a
+        writer running or silently becomes memory mode.
+        """
+        resolved_mode = _resolve_mode(mode)
+        storage, release, database_path = await _acquire(
+            resolved_mode,
+            principal=principal,
+            data_directory=data_directory,
+            database_name=database_name,
+            writer_capacity=writer_capacity,
+            reader_pool_size=reader_pool_size,
+            allow_rollback_journal=allow_rollback_journal,
+        )
+        try:
+            capabilities = await storage.capabilities()
+            _require_compatible_capabilities(resolved_mode, capabilities)
+        except BaseException:
+            await _release_after_failed_startup(release)
+            raise
+        return cls(
+            principal=principal,
+            mode=resolved_mode,
+            storage=storage,
+            capabilities=capabilities,
+            database_path=database_path,
+            release=release,
+        )
+
+    @property
+    def principal(self) -> Principal:
+        """Return the trusted principal every storage operation is bound to."""
+        return self._principal
+
+    @property
+    def mode(self) -> LocalPersistenceMode:
+        """Return the explicitly selected persistence mode."""
+        return self._mode
+
+    @property
+    def storage(self) -> HostStorage:
+        """Return the storage port or raise once the host is closed."""
+        if self._closed:
+            raise LocalHostClosedError("local host storage is closed")
+        return self._storage
+
+    @property
+    def capabilities(self) -> PersistenceCapabilities:
+        """Return the guarantees negotiated at startup."""
+        return self._capabilities
+
+    @property
+    def database_path(self) -> Path | None:
+        """Return the durable database file, or ``None`` in memory mode."""
+        return self._database_path
+
+    @property
+    def closed(self) -> bool:
+        """Whether ``close`` has begun releasing the host's storage."""
+        return self._closed
+
+    async def close(self) -> None:
+        """Release the acquired storage exactly once.
+
+        Repeated and concurrent calls return without error. A cancellation
+        delivered while closing is re-raised only after the underlying release
+        completes, so the caller never abandons ownership of an open writer.
+        """
+        async with self._close_lock:
+            release = self._release
+            if release is None:
+                return
+            self._release = None
+            self._closed = True
+            await _close_owned(release)
+
+    async def __aenter__(self) -> LocalHost:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        await self.close()
+
+
+def _resolve_mode(mode: LocalPersistenceMode) -> LocalPersistenceMode:
+    """Return a validated mode, rejecting values outside the public enum."""
+    try:
+        return LocalPersistenceMode(mode)
+    except ValueError as exc:
+        raise LocalHostConfigurationError("unsupported local persistence mode") from exc
+
+
+async def _acquire(
+    mode: LocalPersistenceMode,
+    *,
+    principal: Principal,
+    data_directory: str | os.PathLike[str] | None,
+    database_name: str,
+    writer_capacity: int,
+    reader_pool_size: int,
+    allow_rollback_journal: bool,
+) -> tuple[HostStorage, _StorageRelease, Path | None]:
+    """Acquire the adapter for the selected mode without negotiating it."""
+    if mode is LocalPersistenceMode.MEMORY:
+        if data_directory is not None:
+            raise LocalHostConfigurationError("memory mode does not accept a data directory")
+        view: HostStorage = InMemoryStorage().bind_principal(principal)
+        return view, _release_nothing, None
+
+    database_path = _database_path_for(data_directory, database_name)
+    _validate_capacity(writer_capacity, "writer_capacity")
+    _validate_capacity(reader_pool_size, "reader_pool_size")
+    durable = await SQLiteStorage.open(
+        database_path,
+        principal=principal,
+        writer_capacity=writer_capacity,
+        reader_pool_size=reader_pool_size,
+        allow_rollback_journal=allow_rollback_journal,
+    )
+    return durable, durable.close, database_path
+
+
+def _database_path_for(data_directory: str | os.PathLike[str] | None, database_name: str) -> Path:
+    """Validate the explicit data location and return the database file path."""
+    if data_directory is None:
+        raise LocalHostConfigurationError("sqlite mode requires an explicit data directory")
+    if _DATABASE_NAME_PATTERN.fullmatch(database_name) is None:
+        raise LocalHostConfigurationError(
+            "database_name must be a plain file name using letters, digits, '.', '_' or '-'"
+        )
+    directory = Path(data_directory)
+    if not directory.exists():
+        raise LocalHostConfigurationError("data directory does not exist")
+    if not directory.is_dir():
+        raise LocalHostConfigurationError("data directory is not a directory")
+    return directory / database_name
+
+
+def _validate_capacity(value: int, name: str) -> None:
+    """Reject a non-positive bounded capacity before opening the adapter."""
+    if value < 1:
+        raise LocalHostConfigurationError(f"{name} must be at least 1")
+
+
+def _require_compatible_capabilities(
+    mode: LocalPersistenceMode, capabilities: PersistenceCapabilities
+) -> None:
+    """Fail closed when the backend contradicts the requested mode."""
+    capabilities.require_transition_support()
+    if mode is LocalPersistenceMode.SQLITE and not capabilities.durable:
+        raise PersistenceCapabilityError("sqlite mode requires a durable backend")
+    if mode is LocalPersistenceMode.MEMORY and capabilities.durable:
+        raise PersistenceCapabilityError("memory mode must not report a durable backend")
+
+
+async def _release_nothing() -> None:
+    """Memory mode owns no external resource to release."""
+
+
+async def _release_after_failed_startup(release: _StorageRelease) -> None:
+    """Release an acquisition without masking the startup failure."""
+    shutdown = asyncio.create_task(release())
+    while not shutdown.done():
+        try:
+            await asyncio.shield(shutdown)
+        except asyncio.CancelledError:
+            # The caller is already unwinding, but ownership still requires a
+            # completed release before the failure is allowed to propagate.
+            continue
+        except BaseException:
+            break
+    if shutdown.done() and not shutdown.cancelled():
+        shutdown.exception()
+
+
+async def _close_owned(release: _StorageRelease) -> None:
+    """Complete the release, then re-raise close failure or cancellation."""
+    shutdown = asyncio.create_task(release())
+    cancellation: asyncio.CancelledError | None = None
+    while not shutdown.done():
+        try:
+            await asyncio.shield(shutdown)
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+        except Exception:
+            break
+    if cancellation is not None:
+        raise cancellation
+    if shutdown.cancelled():
+        raise LocalHostClosedError("storage close was cancelled before it completed")
+    error = shutdown.exception()
+    if error is not None:
+        raise error
+
+
+__all__ = [
+    "DEFAULT_DATABASE_NAME",
+    "HostStorage",
+    "LocalHost",
+    "LocalHostClosedError",
+    "LocalHostConfigurationError",
+    "LocalPersistenceMode",
+]
