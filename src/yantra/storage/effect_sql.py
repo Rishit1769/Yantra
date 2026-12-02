@@ -1,7 +1,7 @@
-"""Durable SQLite transaction A for the effect journal (specification 12.5 / 13.4).
+"""Durable SQLite transactions A and B for the effect journal (spec 12.5 / 13.4).
 
 Transaction A is the only commit that happens before a consequential external
-call. In one ``BEGIN IMMEDIATE`` transaction this module:
+call. In one ``BEGIN IMMEDIATE`` transaction it:
 
 * verifies the authenticated principal against the owner/tenant effect binding;
 * rejects caller-authored clock drift and a stale policy version or authority
@@ -22,6 +22,32 @@ call. In one ``BEGIN IMMEDIATE`` transaction this module:
 * verifies the persisted claim metadata re-derives the exact claim digest
   before the transaction commits.
 
+Transaction B (``redeem_effect_claim``) is the last commit before the network
+boundary is crossed. In one ``BEGIN IMMEDIATE`` transaction it:
+
+* re-checks the authenticated principal against the claim's owner/tenant scope;
+* refuses a ``redeemed_at`` that is ahead of the host-trusted clock and
+  revalidates the live policy version and authority epoch;
+* loads the persisted effect and attempt, rebuilds the exact ``DispatchClaim``
+  from persisted metadata and refuses unless its digest and every field match
+  the request's claim, so a changed claim cannot redeem;
+* revalidates the persisted live lease fence and the claim expiry against the
+  trusted clock;
+* conditionally flips the attempt ``CLAIMED -> REDEEMED`` exactly once and
+  advances the effect ``AUTHORIZED -> IN_PROGRESS`` with ``version + 1``;
+* persists one ``OutboundIntent`` row and appends one ordered
+  ``effect.redeemed`` event.
+
+The external network call stays outside the transaction. A repeated redemption
+never mints a second dispatch permit: the attempt CAS loses and the caller gets
+a typed conflict, while the already-persisted outbound intent remains readable
+for recovery. Every authoritative read (lease, effect, attempt) is sampled
+inside the one write transaction; transaction A samples its lease the same way,
+so a lease or state change committed between an out-of-band read and the
+transaction cannot be smuggled in. The trusted clock is injected for tests and
+is the authority for every expiry decision; ``redeemed_at`` may not be in the
+future relative to it.
+
 Only typed metadata and canonical digests are persisted. The raw claim, raw
 arguments and credential payloads never reach the database. A failure at any
 point rolls the whole transaction back, so an approval debit and the journal
@@ -29,19 +55,19 @@ rows commit together or not at all.
 
 Scope
 -----
-Transaction A only. Transaction B (claim redemption / outbound intent),
-transaction C (receipt settlement), recovery and the database writer pool are
-not implemented here. The host supplies SQLite connections and seeds the
-``effect_journal_lease``, ``effect_journal_approval`` and
-``effect_journal_retry_authority`` rows from its own lease, approval and retry
-subsystems; this module neither mints leases, approvals nor retry authority.
-Writer integration follows once the SQLite foundation is committed.
+Transactions A and B only. Transaction C (receipt settlement), reconciliation,
+recovery and the database writer pool are not implemented here. The host
+supplies SQLite connections and seeds the ``effect_journal_lease``,
+``effect_journal_approval`` and ``effect_journal_retry_authority`` rows from its
+own lease, approval and retry subsystems; this module neither mints leases,
+approvals nor retry authority. Writer integration follows once the SQLite
+foundation is committed.
 """
 
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -57,18 +83,25 @@ from yantra.storage.effect_contract import (
     AuthorizeAttemptReceipt,
     AuthorizeAttemptRequest,
     DispatchClaim,
+    DispatchClaimState,
     EffectAttempt,
+    EffectBinding,
     EffectState,
     EvidenceKind,
+    LeaseFence,
+    OutboundIntent,
+    RedeemClaimReceipt,
+    RedeemClaimRequest,
 )
-from yantra.tools.policy import proposal_digest
+from yantra.tools.policy import CanonicalResource, ResourceKind, proposal_digest
 
-EFFECT_JOURNAL_SCHEMA_VERSION: Final = 2
+EFFECT_JOURNAL_SCHEMA_VERSION: Final = 3
 # Short-lived claim bound; a later redemption must still revalidate fence and
 # policy, so this only limits how long an unredeemed claim stays attemptable.
 CLAIM_LIFETIME: Final = timedelta(seconds=30)
 
 _AUTHORIZED_EVENT_KIND: Final = "effect.authorized"
+_REDEEMED_EVENT_KIND: Final = "effect.redeemed"
 
 
 class EffectJournalError(StorageError):
@@ -227,6 +260,27 @@ CREATE TABLE IF NOT EXISTS effect_journal_attempt (
 )
 """
 
+_OUTBOUND_INTENT_DDL: Final = """
+CREATE TABLE IF NOT EXISTS effect_journal_outbound_intent (
+    owner_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    effect_id TEXT NOT NULL,
+    invocation_id TEXT NOT NULL,
+    attempt_sequence INTEGER NOT NULL CHECK (attempt_sequence >= 1),
+    claim_digest TEXT NOT NULL,
+    target_kind TEXT NOT NULL,
+    target_identifier TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    idempotency_reference TEXT,
+    intent_digest TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (owner_id, effect_id, attempt_sequence),
+    UNIQUE (owner_id, invocation_id),
+    FOREIGN KEY (owner_id, tenant_id, effect_id)
+        REFERENCES effect_journal_effect (owner_id, tenant_id, effect_id)
+)
+"""
+
 _EVENT_DDL: Final = """
 CREATE TABLE IF NOT EXISTS effect_journal_event (
     owner_id TEXT NOT NULL,
@@ -250,6 +304,7 @@ _SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
     _APPROVAL_DDL,
     _RETRY_AUTHORITY_DDL,
     _ATTEMPT_DDL,
+    _OUTBOUND_INTENT_DDL,
     _EVENT_DDL,
 )
 
@@ -329,12 +384,13 @@ def _require_trusted_authority(request: AuthorizeAttemptRequest, trusted: Truste
         raise EffectJournalDenied("effect authority epoch is stale")
 
 
-def _require_live_lease(
+def _require_live_lease_for(
     connection: sqlite3.Connection,
-    request: AuthorizeAttemptRequest,
+    binding: EffectBinding,
+    lease_fence: LeaseFence,
     trusted: TrustedAuthority,
 ) -> None:
-    binding = request.effect.binding
+    """Verify a persisted live lease against a binding and fence snapshot."""
     row = _fetch_one(
         connection,
         "SELECT tenant_id, holder_id, fence, expires_at, policy_version, authority_epoch"
@@ -346,7 +402,7 @@ def _require_live_lease(
     tenant_id, holder_id, fence_token, expires_at, policy_version, authority_epoch = row
     if str(tenant_id) != str(binding.tenant_id):
         raise EffectJournalDenied("lease fence is not live for this run")
-    stored_fence = request.lease_fence
+    stored_fence = lease_fence
     if str(holder_id) != str(stored_fence.holder_id) or int(str(fence_token)) != stored_fence.fence:
         raise EffectJournalDenied("lease fence does not match the live lease")
     if str(policy_version) != trusted.policy_version:
@@ -358,6 +414,14 @@ def _require_live_lease(
         raise EffectJournalDenied("lease fence does not match the live lease")
     if stored_expiry <= trusted.now:
         raise EffectJournalDenied("lease fence has expired")
+
+
+def _require_live_lease(
+    connection: sqlite3.Connection,
+    request: AuthorizeAttemptRequest,
+    trusted: TrustedAuthority,
+) -> None:
+    _require_live_lease_for(connection, request.effect.binding, request.lease_fence, trusted)
 
 
 def _assert_identifiers_unused(
@@ -743,12 +807,17 @@ def _verify_persisted_claim(
         raise EffectJournalError("persisted dispatch claim does not match the authorized input")
 
 
-def _append_authorization_event(
+def _append_event(
     connection: sqlite3.Connection,
-    request: AuthorizeAttemptRequest,
+    *,
+    binding: EffectBinding,
+    effect_id: UUID,
     invocation_id: UUID,
+    kind: str,
+    evidence_digest: str,
+    created_at: datetime,
 ) -> int:
-    binding = request.effect.binding
+    """Append one ordered ``(owner, run)`` event and return its sequence."""
     row = _fetch_one(
         connection,
         "SELECT COALESCE(MAX(sequence), 0) FROM effect_journal_event"
@@ -766,14 +835,30 @@ def _append_authorization_event(
             str(binding.tenant_id),
             str(binding.run_id),
             next_sequence,
-            str(request.effect.effect_id),
+            str(effect_id),
             str(invocation_id),
-            _AUTHORIZED_EVENT_KIND,
-            request.digest(),
-            _utc_text(request.authorized_at),
+            kind,
+            evidence_digest,
+            _utc_text(created_at),
         ),
     )
     return next_sequence
+
+
+def _append_authorization_event(
+    connection: sqlite3.Connection,
+    request: AuthorizeAttemptRequest,
+    invocation_id: UUID,
+) -> int:
+    return _append_event(
+        connection,
+        binding=request.effect.binding,
+        effect_id=request.effect.effect_id,
+        invocation_id=invocation_id,
+        kind=_AUTHORIZED_EVENT_KIND,
+        evidence_digest=request.digest(),
+        created_at=request.authorized_at,
+    )
 
 
 def authorize_effect_attempt(
@@ -847,6 +932,289 @@ def authorize_effect_attempt(
         raise EffectJournalError("effect journal storage operation failed") from exc
 
 
+def _rebuild_persisted_claim(
+    *,
+    binding: EffectBinding,
+    effect_id: UUID,
+    attempt_sequence: int,
+    claim_id: object,
+    invocation_id: object,
+    claim_digest: object,
+    proposal_digest_value: object,
+    issued_at: object,
+    expires_at: object,
+    fence_holder: object,
+    fence_token: object,
+    fence_expiry: object,
+) -> DispatchClaim:
+    """Rebuild the exact issued claim from persisted metadata; verify its digest."""
+    try:
+        claim = DispatchClaim(
+            claim_id=UUID(str(claim_id)),
+            effect_id=effect_id,
+            invocation_id=UUID(str(invocation_id)),
+            attempt_sequence=attempt_sequence,
+            binding=binding,
+            proposal_digest=str(proposal_digest_value),
+            lease_fence=LeaseFence(
+                holder_id=UUID(str(fence_holder)),
+                fence=int(str(fence_token)),
+                expires_at=_parse_utc(str(fence_expiry)),
+            ),
+            issued_at=_parse_utc(str(issued_at)),
+            expires_at=_parse_utc(str(expires_at)),
+        )
+    except (ValueError, TypeError) as exc:
+        raise EffectJournalError("persisted claim metadata is invalid") from exc
+    if claim.digest() != str(claim_digest):
+        raise EffectJournalError("persisted claim digest does not match its metadata")
+    return claim
+
+
+def _insert_outbound_intent(
+    connection: sqlite3.Connection,
+    binding: EffectBinding,
+    intent: OutboundIntent,
+) -> None:
+    connection.execute(
+        "INSERT INTO effect_journal_outbound_intent ("
+        " owner_id, tenant_id, effect_id, invocation_id, attempt_sequence,"
+        " claim_digest, target_kind, target_identifier, operation,"
+        " idempotency_reference, intent_digest, created_at"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            str(binding.owner_id),
+            str(binding.tenant_id),
+            str(intent.effect_id),
+            str(intent.invocation_id),
+            intent.attempt_sequence,
+            intent.claim_digest,
+            intent.target.kind.value,
+            intent.target.identifier,
+            intent.operation,
+            intent.idempotency_reference,
+            intent.digest(),
+            _utc_text(intent.created_at),
+        ),
+    )
+
+
+def redeem_effect_claim(
+    connection: sqlite3.Connection,
+    *,
+    principal: Principal,
+    request: RedeemClaimRequest,
+    sample_authority: Callable[[], TrustedAuthority],
+) -> RedeemClaimReceipt:
+    """Commit transaction B: redeem one claim and persist outbound intent.
+
+    The claim is reconstructed from persisted metadata, its digest re-derived and
+    every field compared with the request, so a changed or forged claim cannot
+    redeem. Redemption is a single ``CLAIMED -> REDEEMED`` CAS; a repeated or
+    concurrent call never returns a second dispatch permit. The external network
+    call happens after this function returns, never inside the transaction.
+    The host authority sampler must be local and bounded. It runs after the
+    write lock is acquired, so lock contention cannot age a pre-lock sample.
+    """
+    claim = request.claim
+    binding = claim.binding
+    if principal.owner_id != binding.owner_id or principal.tenant_id != binding.tenant_id:
+        raise EffectJournalDenied("authenticated principal does not own the effect journal scope")
+    try:
+        with _immediate_transaction(connection):
+            trusted = sample_authority()
+            if request.redeemed_at > trusted.now:
+                raise EffectJournalDenied("redemption time is ahead of the trusted clock")
+            effect_row = _fetch_one(
+                connection,
+                "SELECT tenant_id, run_id, task_id, account, policy_version,"
+                " authority_epoch, target_kind, target_identifier, operation,"
+                " idempotency_reference, proposal_digest, state,"
+                " current_attempt_sequence, version"
+                " FROM effect_journal_effect WHERE owner_id = ? AND effect_id = ?",
+                (str(binding.owner_id), str(request.effect_id)),
+            )
+            if effect_row is None:
+                raise EffectJournalDenied("effect is not recorded")
+            (
+                effect_tenant,
+                stored_run,
+                stored_task,
+                stored_account,
+                stored_policy,
+                stored_epoch,
+                stored_target_kind,
+                stored_target_identifier,
+                stored_operation,
+                stored_idempotency,
+                stored_proposal,
+                stored_effect_state,
+                stored_current_sequence,
+                stored_effect_version,
+            ) = effect_row
+            if str(effect_tenant) != str(binding.tenant_id):
+                raise EffectJournalDenied("effect belongs to a different tenant scope")
+
+            attempt_row = _fetch_one(
+                connection,
+                "SELECT tenant_id, invocation_id, state, claim_id, claim_digest,"
+                " proposal_digest, claim_issued_at, claim_expires_at,"
+                " fence_holder_id, fence_token, fence_expires_at"
+                " FROM effect_journal_attempt"
+                " WHERE owner_id = ? AND effect_id = ? AND sequence = ?",
+                (str(binding.owner_id), str(request.effect_id), request.attempt_sequence),
+            )
+            if attempt_row is None:
+                raise EffectJournalDenied("attempt is not recorded")
+            (
+                attempt_tenant,
+                stored_invocation,
+                stored_attempt_state,
+                stored_claim_id,
+                stored_claim_digest,
+                stored_attempt_proposal,
+                stored_issued,
+                stored_expires,
+                stored_fence_holder,
+                stored_fence_token,
+                stored_fence_expiry,
+            ) = attempt_row
+            if str(attempt_tenant) != str(binding.tenant_id):
+                raise EffectJournalDenied("attempt belongs to a different tenant scope")
+            if str(stored_proposal) != str(stored_attempt_proposal):
+                raise EffectJournalError("stored attempt proposal does not match the effect")
+
+            try:
+                persisted_binding = EffectBinding(
+                    owner_id=binding.owner_id,
+                    tenant_id=UUID(str(effect_tenant)),
+                    run_id=UUID(str(stored_run)),
+                    task_id=UUID(str(stored_task)),
+                    account=str(stored_account) if stored_account is not None else None,
+                    policy_version=str(stored_policy),
+                    authority_epoch=int(str(stored_epoch)),
+                )
+            except (ValueError, TypeError) as exc:
+                raise EffectJournalError("persisted effect binding is invalid") from exc
+
+            persisted = _rebuild_persisted_claim(
+                binding=persisted_binding,
+                effect_id=request.effect_id,
+                attempt_sequence=request.attempt_sequence,
+                claim_id=stored_claim_id,
+                invocation_id=stored_invocation,
+                claim_digest=stored_claim_digest,
+                proposal_digest_value=stored_attempt_proposal,
+                issued_at=stored_issued,
+                expires_at=stored_expires,
+                fence_holder=stored_fence_holder,
+                fence_token=stored_fence_token,
+                fence_expiry=stored_fence_expiry,
+            )
+            if claim != persisted:
+                raise EffectJournalConflict("claim does not match the persisted claim")
+
+            if request.expected_policy_version != trusted.policy_version:
+                raise EffectJournalDenied("claim policy version is stale")
+            if persisted_binding.policy_version != trusted.policy_version:
+                raise EffectJournalDenied("claim policy version is stale")
+            if persisted_binding.authority_epoch != trusted.authority_epoch:
+                raise EffectJournalDenied("claim authority epoch is stale")
+
+            if str(stored_attempt_state) == AttemptState.REDEEMED.value:
+                raise EffectJournalConflict("claim has already been redeemed")
+            if str(stored_attempt_state) != AttemptState.CLAIMED.value:
+                raise EffectJournalConflict("claim is not redeemable in its current state")
+            if int(str(stored_current_sequence)) != request.attempt_sequence:
+                raise EffectJournalConflict("claim is not the current effect attempt")
+            if str(stored_effect_state) != EffectState.AUTHORIZED.value:
+                raise EffectJournalConflict("effect state conflict")
+
+            _require_live_lease_for(connection, persisted_binding, request.lease_fence, trusted)
+
+            if persisted.expires_at <= trusted.now:
+                raise EffectJournalDenied("claim has expired")
+
+            now_text = _utc_text(trusted.now)
+            redeem_cursor = connection.execute(
+                "UPDATE effect_journal_attempt SET state = ?, updated_at = ?"
+                " WHERE owner_id = ? AND tenant_id = ? AND effect_id = ?"
+                " AND sequence = ? AND state = ?",
+                (
+                    AttemptState.REDEEMED.value,
+                    now_text,
+                    str(binding.owner_id),
+                    str(persisted_binding.tenant_id),
+                    str(request.effect_id),
+                    request.attempt_sequence,
+                    AttemptState.CLAIMED.value,
+                ),
+            )
+            if redeem_cursor.rowcount != 1:
+                raise EffectJournalConflict("claim has already been redeemed")
+
+            expected_version = int(str(stored_effect_version))
+            effect_cursor = connection.execute(
+                "UPDATE effect_journal_effect"
+                " SET state = ?, version = version + 1, updated_at = ?"
+                " WHERE owner_id = ? AND tenant_id = ? AND effect_id = ?"
+                " AND state = ? AND current_attempt_sequence = ? AND version = ?",
+                (
+                    EffectState.IN_PROGRESS.value,
+                    now_text,
+                    str(binding.owner_id),
+                    str(persisted_binding.tenant_id),
+                    str(request.effect_id),
+                    EffectState.AUTHORIZED.value,
+                    request.attempt_sequence,
+                    expected_version,
+                ),
+            )
+            if effect_cursor.rowcount != 1:
+                raise EffectJournalConflict("effect state conflict")
+
+            intent = OutboundIntent(
+                effect_id=request.effect_id,
+                invocation_id=persisted.invocation_id,
+                attempt_sequence=request.attempt_sequence,
+                claim_digest=persisted.digest(),
+                target=CanonicalResource(
+                    kind=ResourceKind(str(stored_target_kind)),
+                    identifier=str(stored_target_identifier),
+                ),
+                operation=str(stored_operation),
+                idempotency_reference=(
+                    str(stored_idempotency) if stored_idempotency is not None else None
+                ),
+                created_at=trusted.now,
+            )
+            _insert_outbound_intent(connection, persisted_binding, intent)
+            _append_event(
+                connection,
+                binding=persisted_binding,
+                effect_id=request.effect_id,
+                invocation_id=persisted.invocation_id,
+                kind=_REDEEMED_EVENT_KIND,
+                evidence_digest=request.digest(),
+                created_at=trusted.now,
+            )
+            receipt = RedeemClaimReceipt(
+                committed_version=expected_version + 1,
+                effect_state=EffectState.IN_PROGRESS,
+                claim_digest=persisted.digest(),
+                claim_state=DispatchClaimState.REDEEMED,
+                attempt_state=AttemptState.REDEEMED,
+                outbound_intent=intent,
+            )
+        return receipt
+    except sqlite3.IntegrityError as exc:
+        raise EffectJournalConflict("effect journal integrity conflict") from exc
+    except sqlite3.OperationalError as exc:
+        raise EffectJournalError("effect journal storage operation failed") from exc
+    except sqlite3.Error as exc:
+        raise EffectJournalError("effect journal storage operation failed") from exc
+
+
 __all__ = [
     "CLAIM_LIFETIME",
     "EFFECT_JOURNAL_SCHEMA_VERSION",
@@ -857,4 +1225,5 @@ __all__ = [
     "TrustedAuthority",
     "authorize_effect_attempt",
     "ensure_effect_journal_schema",
+    "redeem_effect_claim",
 ]
