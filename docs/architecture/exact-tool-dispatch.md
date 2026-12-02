@@ -1,7 +1,8 @@
 # Exact tool dispatch binding
 
 Status: implemented and tested for the engine's in-process dispatch path.
-Durable dispatch claims and effect-journal settlement remain future work (P05).
+Durable dispatch claims, durable approval settlement and effect-journal
+settlement remain future work (P05).
 
 This document describes how the agent engine connects the opt-in exact-grant
 policy in `yantra.tools.policy` to a real tool invocation. It complements
@@ -71,6 +72,43 @@ resource change, or registry replacement fails the invocation before dispatch.
 Approvals stay single-use and time-limited; the existing replay protection is
 unchanged.
 
+## Approval preview, approver identity and the pinned execution ID
+
+For every approval-suspended invocation the engine composes an
+`ApprovalPreview` in trusted host code from the schema-validated argument
+snapshot and, in exact mode, the immutable dispatch binding. The preview
+carries:
+
+- the exact tool name and registered version;
+- the exact effect class, resource kind, canonical resource, selected account,
+  policy version and authority epoch in exact mode;
+- the declared scopes and up to eight bounded, printable argument renderings;
+- a host-authored consequence statement;
+- the pinned execution identifier, the argument digest, the proposal digest in
+  exact mode, and the expiry.
+
+`ApprovalRequest` additionally records the authenticated owner, tenant and
+instance for the run. The preview is transient and private to the
+`ApprovalProvider` callback: it is never placed in a model prompt, tool
+observation, trace entry, telemetry event or debug output, so
+`format_run_result` contains no preview text, approval identifier or digest.
+
+An `ApprovalDecision` may assert the authenticated approver identity (owner,
+tenant and instance together), the pinned execution identifier and the
+`preview_sha256` the approver was shown. When a decision supplies any of these,
+the engine and the atomic in-memory store both require them to match the stored
+request; a mismatch fails with `tool_approval_mismatched` (trace outcome
+`approver_binding`). A decision that omits them keeps the previous behavior:
+the callback itself is the trusted in-process boundary. Hosts that need
+approver attribution should always supply the full identity and preview
+digest.
+
+The execution identifier generated for the approval request is the same value
+embedded in the signed dispatch claim, so a claim cannot be minted for a
+different execution than the one that was approved. Approval expiry is checked
+when the callback returns and again immediately before the claim is minted,
+after any scheduler or worker wait.
+
 ## Failure behavior
 
 Configured exact mode fails closed and never falls back to legacy allow:
@@ -102,6 +140,15 @@ synthetic provider:
   requirements surviving an exact allow;
 - sensitive overwrite requiring trusted approval and binding the exact decision
   into the approval request;
+- an exact approval preview bound to the validated arguments, exact
+  effect/resource/account/version, policy version and epoch, execution
+  identifier, argument digest and expiry;
+- matching approver identity and preview digest being accepted, and mismatched
+  owner, tenant, execution identifier or digest failing closed;
+- approval expiry being rechecked immediately before the claim, after a worker
+  wait, and the claim reusing the approved execution identifier;
+- preview text, approval identifiers and digests being absent from model-facing
+  tool observations, provider schemas, trace entries and the rendered result;
 - a live epoch change during approval failing closed;
 - a rebinding between the last recheck and claim issuance failing closed;
 - external writes denied without durable dispatch even when the host asserts
@@ -120,6 +167,17 @@ synthetic provider:
   argument-dependent. A tool may be advertised and then denied before dispatch.
 - Grants, revocation epochs and durable storage are host state; the engine
   evaluates the snapshot the resolver returns at each revalidation.
+- The approval store is process-local and in memory. Approvals are invalid on
+  restart, and there is no durable approval settlement or bridge to another
+  process. External write and destructive effects remain denied until P05.
+- Approver identity and `preview_sha256` are optional on `ApprovalDecision` so
+  established trusted in-process callbacks keep working. A host that omits them
+  gets no authenticated approver attribution or preview acknowledgement.
+- The preview inherits the trusted resolver's choice of effect class, resource
+  and account; a misclassifying host resolver is a trusted-host defect.
 - No durable claim, effect journal or outcome reconciliation exists yet (P05).
 - Only the in-process engine path is covered; worker and subprocess dispatch
   inherit the same claim verification but were not exercised here.
+
+The signed claim carries the approved validated-argument digest and approval
+expiry. The executor checks both before entering the handler.

@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import time
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid4
@@ -185,6 +186,8 @@ class ExecutionAuthorization(BaseModel):
     decision: PolicyDecision
     approval_granted: StrictBool
     exact_binding: ExactDispatchBinding | None = None
+    validated_arguments_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    expires_at: float | None = Field(default=None, allow_inf_nan=False)
     signature: str = Field(pattern=r"^[a-f0-9]{64}$")
 
     def signed_payload(self) -> bytes:
@@ -214,7 +217,16 @@ class ExecutionAuthorizationAuthority:
         decision: PolicyDecision,
         approval_granted: bool,
         exact_binding: ExactDispatchBinding | None = None,
+        execution_id: UUID | None = None,
+        validated_arguments_sha256: str | None = None,
+        expires_at: float | None = None,
     ) -> ExecutionAuthorization:
+        """Mint one signed claim.
+
+        ``execution_id`` pins the claim to the identifier already used by a
+        trusted approval; when omitted a fresh identifier is generated for
+        unaffected legacy flows.
+        """
         if decision.effect == PolicyEffect.DENY or (
             decision.effect == PolicyEffect.APPROVAL_REQUIRED and not approval_granted
         ):
@@ -225,7 +237,7 @@ class ExecutionAuthorizationAuthority:
             or exact_binding.proposal.arguments_sha256 != arguments_sha256
         ):
             raise ValueError("exact dispatch binding does not match the invocation")
-        invocation_id = uuid4()
+        invocation_id = uuid4() if execution_id is None else execution_id
         claims = {
             "invocation_id": str(invocation_id),
             "run_id": str(run_id),
@@ -235,6 +247,8 @@ class ExecutionAuthorizationAuthority:
             "arguments_sha256": arguments_sha256,
             "decision": decision.model_dump(mode="json"),
             "approval_granted": approval_granted,
+            "validated_arguments_sha256": validated_arguments_sha256,
+            "expires_at": expires_at,
             "exact_binding": (
                 exact_binding.model_dump(mode="json") if exact_binding is not None else None
             ),
@@ -253,6 +267,8 @@ class ExecutionAuthorizationAuthority:
             decision=decision,
             approval_granted=approval_granted,
             exact_binding=exact_binding,
+            validated_arguments_sha256=validated_arguments_sha256,
+            expires_at=expires_at,
             signature=signature,
         )
 
@@ -290,6 +306,7 @@ def verify_execution_authorization(
     expected = hmac.new(key, authorization.signed_payload(), hashlib.sha256).hexdigest()
     return (
         hmac.compare_digest(expected, authorization.signature)
+        and (authorization.expires_at is None or time.time() < authorization.expires_at)
         and authorization.run_id == run_id
         and authorization.call_id == call_id
         and authorization.tool_name == definition.name

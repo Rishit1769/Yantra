@@ -110,7 +110,16 @@ class ToolExecutor:
 
         try:
             arguments = definition.validate_input(call.arguments)
-            definition.check_input_bounds(arguments.model_dump(mode="json"))
+            validated_payload = arguments.model_dump(mode="json")
+            definition.check_input_bounds(validated_payload)
+            expected_digest = execution_authorization.validated_arguments_sha256
+            if (
+                expected_digest is not None
+                and canonical_json_digest(validated_payload) != expected_digest
+            ):
+                return self.failure(
+                    call, "tool_authorization_stale", "validated arguments changed after approval"
+                )
         except ToolBoundExceededError:
             return self.failure(
                 call, "tool_input_too_large", "tool arguments exceed the declared input bounds"

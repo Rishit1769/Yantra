@@ -42,6 +42,8 @@ from yantra.tools.approvals import (
     ApprovalStatus,
     ApprovalStore,
     InMemoryApprovalStore,
+    approval_preview_digest,
+    compose_approval_preview,
 )
 from yantra.tools.base import ToolDefinition
 from yantra.tools.execution import (
@@ -952,6 +954,7 @@ class AgentExecutionEngine:
                                 )
                             approved = False
                             approved_request: ApprovalRequest | None = None
+                            approved_arguments_digest: str | None = None
                             if current_decision.effect == PolicyEffect.APPROVAL_REQUIRED:
                                 approval_provider = self.approval_provider
                                 if approval_provider is None:
@@ -962,6 +965,7 @@ class AgentExecutionEngine:
                                         "trusted approval is unavailable",
                                         current_decision,
                                     )
+                                execution_id = uuid4()
                                 try:
                                     args_digest = _canonical_digest(current_call.arguments)
                                     authorization_digest = _authorization_digest(
@@ -970,7 +974,27 @@ class AgentExecutionEngine:
                                         current_decision,
                                         current_binding,
                                     )
-                                except (TypeError, ValueError):
+                                    # The preview is composed here, in trusted
+                                    # host code, from the same validated
+                                    # snapshot the executor will run.
+                                    validated_arguments = current_definition.validate_input(
+                                        current_call.model_copy(deep=True).arguments
+                                    )
+                                    validated_payload = validated_arguments.model_dump(mode="json")
+                                    current_definition.check_input_bounds(validated_payload)
+                                    approved_arguments_digest = _canonical_digest(validated_payload)
+                                    expires_at = datetime.now(UTC) + timedelta(
+                                        seconds=self.approval_ttl_seconds
+                                    )
+                                    preview = compose_approval_preview(
+                                        definition=current_definition,
+                                        validated_arguments=validated_arguments,
+                                        invocation_id=execution_id,
+                                        arguments_sha256=args_digest,
+                                        expires_at=expires_at,
+                                        exact_binding=current_binding,
+                                    )
+                                except (TypeError, ValueError, YantraError):
                                     add_trace("approval_mismatched", outcome="invalid_binding")
                                     return self.tool_executor.failure(
                                         current_call,
@@ -981,7 +1005,7 @@ class AgentExecutionEngine:
                                     request_id=uuid4(),
                                     run_id=config.run_id,
                                     session_id=config.session_id,
-                                    invocation_id=uuid4(),
+                                    invocation_id=execution_id,
                                     tool_name=current_definition.name,
                                     definition_identity=id(current_definition),
                                     required_scopes=current_definition.permission_scopes,
@@ -991,8 +1015,11 @@ class AgentExecutionEngine:
                                     arguments_sha256=args_digest,
                                     authorization_sha256=authorization_digest,
                                     exact_binding=current_binding,
-                                    expires_at=datetime.now(UTC)
-                                    + timedelta(seconds=self.approval_ttl_seconds),
+                                    expires_at=expires_at,
+                                    owner_id=active_principal.owner_id,
+                                    tenant_id=active_principal.tenant_id,
+                                    instance_id=active_principal.instance_id,
+                                    preview=preview,
                                 )
                                 self.approval_store.register(request, current_definition)
                                 add_trace("approval_requested", outcome="pending")
@@ -1020,6 +1047,34 @@ class AgentExecutionEngine:
                                             current_call,
                                             "tool_approval_mismatched",
                                             "approval response does not match this invocation",
+                                        )
+                                    if (
+                                        (
+                                            decision.approver_principal_id is not None
+                                            and (
+                                                decision.approver_principal_id
+                                                != active_principal.owner_id
+                                                or decision.approver_tenant_id
+                                                != active_principal.tenant_id
+                                                or decision.approver_instance_id
+                                                != active_principal.instance_id
+                                            )
+                                        )
+                                        or (
+                                            decision.execution_id is not None
+                                            and decision.execution_id != request.invocation_id
+                                        )
+                                        or (
+                                            decision.preview_sha256 is not None
+                                            and decision.preview_sha256
+                                            != approval_preview_digest(preview)
+                                        )
+                                    ):
+                                        add_trace("approval_mismatched", outcome="approver_binding")
+                                        return self.tool_executor.failure(
+                                            current_call,
+                                            "tool_approval_mismatched",
+                                            "approval decision does not bind this invocation",
                                         )
                                     add_trace("approval_granted", outcome="approved")
                                     if datetime.now(UTC) >= request.expires_at:
@@ -1145,9 +1200,14 @@ class AgentExecutionEngine:
                                 def dispatch_is_stale() -> bool:
                                     """Re-check every bound fact immediately before the claim."""
                                     # Exact bindings are re-resolved after approval
-                                    # and any scheduler or worker wait; legacy
-                                    # tools keep their historical recheck points.
-                                    if current_binding is None and worker_lease is None:
+                                    # and any scheduler or worker wait; approved
+                                    # invocations also recheck their expiry here,
+                                    # immediately before the claim is minted.
+                                    if (
+                                        current_binding is None
+                                        and worker_lease is None
+                                        and approved_request is None
+                                    ):
                                         return False
                                     try:
                                         registered = self.tool_executor.registry.get(
@@ -1202,6 +1262,17 @@ class AgentExecutionEngine:
                                     decision=current_decision,
                                     approval_granted=approved,
                                     exact_binding=current_binding,
+                                    validated_arguments_sha256=approved_arguments_digest,
+                                    expires_at=(
+                                        None
+                                        if approved_request is None
+                                        else approved_request.expires_at.timestamp()
+                                    ),
+                                    execution_id=(
+                                        None
+                                        if approved_request is None
+                                        else approved_request.execution_id
+                                    ),
                                 )
                                 add_trace(
                                     "tool_dispatched",
