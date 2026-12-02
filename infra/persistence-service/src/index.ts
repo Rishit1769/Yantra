@@ -65,6 +65,14 @@ export {
   type ServiceResponse,
 } from "./http.js";
 
+export {
+  startHttpsServer,
+  TLS_MIN_VERSION,
+  type HttpsServerOptions,
+  type HttpsServerTlsOptions,
+  type RunningHttpsServer,
+} from "./https-server.js";
+
 export { PrismaPersistenceStore } from "./prisma-store.js";
 
 export type { EventPage, MessagePage, PersistenceStore } from "./store.js";
