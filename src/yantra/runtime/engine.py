@@ -6,8 +6,10 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import TypeVar
-from uuid import uuid4
+from typing import Protocol, TypeVar
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel, ConfigDict
 
 from yantra.core.contracts import TokenUsage
 from yantra.core.errors import ProviderError, ToolNotFoundError, YantraError
@@ -43,6 +45,7 @@ from yantra.tools.approvals import (
 )
 from yantra.tools.base import ToolDefinition
 from yantra.tools.execution import (
+    ExactDispatchBinding,
     ExecutionAuthorizationAuthority,
     ExecutionLimits,
     ToolExecutionBoundaryMode,
@@ -51,12 +54,18 @@ from yantra.tools.execution import (
 from yantra.tools.executor import ToolExecutor, _EngineToolExecutor  # pyright: ignore[reportPrivateUsage]
 from yantra.tools.policy import (
     DefaultPolicyEvaluator,
+    EffectClass,
+    ExactGrantEvaluator,
+    GrantCondition,
+    GrantProposal,
+    GrantRequest,
     PolicyContext,
     PolicyDecision,
     PolicyEffect,
     PolicyEvaluator,
     PolicyReason,
     PolicyRequest,
+    TrustedAuthority,
 )
 from yantra.tools.registry import ToolRegistry
 from yantra.tools.subprocess_boundary import SubprocessExecutionBoundary
@@ -90,7 +99,10 @@ def _canonical_digest(value: object) -> str:
 
 
 def _authorization_digest(
-    config: AgentRunConfig, definition: ToolDefinition, decision: PolicyDecision
+    config: AgentRunConfig,
+    definition: ToolDefinition,
+    decision: PolicyDecision,
+    exact_binding: ExactDispatchBinding | None = None,
 ) -> str:
     policy_context = config.permission_context
     context = None
@@ -109,12 +121,54 @@ def _authorization_digest(
             "context": context,
             "decision": decision.model_dump(mode="json"),
             "definition_identity": id(definition),
+            "exact_binding": (
+                None if exact_binding is None else exact_binding.model_dump(mode="json")
+            ),
             "permission_scopes": sorted(definition.permission_scopes),
             "risk_level": definition.risk_level.value,
             "side_effect": definition.side_effect.value,
             "tool_names": sorted(config.tool_names),
         }
     )
+
+
+class ExactGrantResolution(BaseModel):
+    """Trusted host resolution for one proposed invocation.
+
+    The resolver supplies both halves of exact evaluation: the typed proposal
+    derived from the authenticated invocation and the live authority that
+    currently applies to the owner. The engine still checks identity bindings
+    and evaluates the policy itself.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    proposal: GrantProposal
+    authority: TrustedAuthority
+
+
+class ExactGrantResolver(Protocol):
+    """Trusted synchronous host hook for exact dispatch authorization.
+
+    Implementations run inside the engine process, read current host stores and
+    never receive model-supplied authority. Returning ``None`` means the host
+    could not resolve an exact binding; configured exact mode then denies.
+    """
+
+    def resolve(
+        self,
+        *,
+        principal: Principal,
+        definition: ToolDefinition,
+        arguments: BaseModel,
+        arguments_sha256: str,
+        run_id: UUID,
+        call_id: str,
+    ) -> ExactGrantResolution | None: ...
+
+
+def _denied(reason: PolicyReason) -> PolicyDecision:
+    return PolicyDecision(effect=PolicyEffect.DENY, reason=reason)
 
 
 def _trusted_byte_count(name: str, value: object) -> int:
@@ -147,6 +201,7 @@ class AgentExecutionEngine:
         retained_memory_bytes: int = 0,
         provider_admission: bool = False,
         worker_admission: bool = False,
+        exact_grant_resolver: ExactGrantResolver | None = None,
     ) -> None:
         self.gateway = gateway
         if admission_demand is not None and admission_demand.is_zero():
@@ -203,6 +258,7 @@ class AgentExecutionEngine:
                 execution_limits=execution_limits,
             )
         self.policy_evaluator = policy_evaluator or DefaultPolicyEvaluator()
+        self.exact_grant_resolver = exact_grant_resolver
         self.approval_provider = approval_provider
         self.approval_store = approval_store or InMemoryApprovalStore()
         if not 0 < approval_ttl_seconds <= 3600:
@@ -863,6 +919,7 @@ class AgentExecutionEngine:
                         )
                     else:
                         definition: ToolDefinition | None = None
+                        exact_binding: ExactDispatchBinding | None = None
                         try:
                             definition = self.tool_executor.registry.get(call.name)
                         except ToolNotFoundError:
@@ -871,12 +928,15 @@ class AgentExecutionEngine:
                                 reason=PolicyReason.INVALID_POLICY,
                             )
                         else:
-                            decision = self._authorize(config, definition)
+                            decision, exact_binding = self._dispatch_authorization(
+                                config, active_principal, definition, call
+                            )
 
                         async def execute_tool(
                             current_call: ToolCall = call,
                             current_decision: PolicyDecision = decision,
                             current_definition: ToolDefinition | None = definition,
+                            current_binding: ExactDispatchBinding | None = exact_binding,
                         ) -> ToolResult:
                             if current_definition is None:
                                 return await self.tool_executor.execute(
@@ -905,7 +965,10 @@ class AgentExecutionEngine:
                                 try:
                                     args_digest = _canonical_digest(current_call.arguments)
                                     authorization_digest = _authorization_digest(
-                                        config, current_definition, current_decision
+                                        config,
+                                        current_definition,
+                                        current_decision,
+                                        current_binding,
                                     )
                                 except (TypeError, ValueError):
                                     add_trace("approval_mismatched", outcome="invalid_binding")
@@ -927,6 +990,7 @@ class AgentExecutionEngine:
                                     policy_reason=current_decision.reason,
                                     arguments_sha256=args_digest,
                                     authorization_sha256=authorization_digest,
+                                    exact_binding=current_binding,
                                     expires_at=datetime.now(UTC)
                                     + timedelta(seconds=self.approval_ttl_seconds),
                                 )
@@ -969,17 +1033,26 @@ class AgentExecutionEngine:
                                         raise _CancellationRequested
                                     if asyncio.get_running_loop().time() >= deadline:
                                         raise TimeoutError
+                                    reauthorized_decision, reauthorized_binding = (
+                                        self._dispatch_authorization(
+                                            config,
+                                            active_principal,
+                                            current_definition,
+                                            current_call,
+                                        )
+                                    )
                                     if (
                                         current_definition
                                         is not self.tool_executor.registry.get(current_call.name)
+                                        or reauthorized_decision != current_decision
+                                        or reauthorized_binding != current_binding
                                         or _authorization_digest(
                                             config,
                                             current_definition,
-                                            self._authorize(config, current_definition),
+                                            reauthorized_decision,
+                                            reauthorized_binding,
                                         )
                                         != request.authorization_sha256
-                                        or self._authorize(config, current_definition)
-                                        != current_decision
                                     ):
                                         add_trace(
                                             "approval_mismatched", outcome="revalidation_failed"
@@ -1027,7 +1100,18 @@ class AgentExecutionEngine:
                                         add_trace("approval_cancelled", outcome="cancelled")
                             else:
                                 # Re-check immediately; the registry remains authoritative.
-                                if self._authorize(config, current_definition) != current_decision:
+                                reauthorized_decision, reauthorized_binding = (
+                                    self._dispatch_authorization(
+                                        config,
+                                        active_principal,
+                                        current_definition,
+                                        current_call,
+                                    )
+                                )
+                                if (
+                                    reauthorized_decision != current_decision
+                                    or reauthorized_binding != current_binding
+                                ):
                                     return self.tool_executor.failure(
                                         current_call,
                                         "tool_not_permitted",
@@ -1057,24 +1141,54 @@ class AgentExecutionEngine:
                             try:
                                 if deadline <= asyncio.get_running_loop().time():
                                     raise TimeoutError
-                                if worker_lease is not None and (
-                                    self.tool_executor.registry.get(current_call.name)
-                                    is not current_definition
-                                    or self._authorize(config, current_definition)
-                                    != current_decision
-                                    or _canonical_digest(current_call.arguments) != arguments_digest
-                                    or (
-                                        approved_request is not None
-                                        and (
-                                            datetime.now(UTC) >= approved_request.expires_at
-                                            or approved_request.arguments_sha256 != arguments_digest
-                                            or _authorization_digest(
-                                                config, current_definition, current_decision
-                                            )
-                                            != approved_request.authorization_sha256
+
+                                def dispatch_is_stale() -> bool:
+                                    """Re-check every bound fact immediately before the claim."""
+                                    # Exact bindings are re-resolved after approval
+                                    # and any scheduler or worker wait; legacy
+                                    # tools keep their historical recheck points.
+                                    if current_binding is None and worker_lease is None:
+                                        return False
+                                    try:
+                                        registered = self.tool_executor.registry.get(
+                                            current_call.name
+                                        )
+                                    except ToolNotFoundError:
+                                        return True
+                                    if registered is not current_definition:
+                                        return True
+                                    try:
+                                        observed_digest = _canonical_digest(current_call.arguments)
+                                    except (TypeError, ValueError):
+                                        return True
+                                    if observed_digest != arguments_digest:
+                                        return True
+                                    reauthorized_decision, reauthorized_binding = (
+                                        self._dispatch_authorization(
+                                            config,
+                                            active_principal,
+                                            current_definition,
+                                            current_call,
                                         )
                                     )
-                                ):
+                                    if (
+                                        reauthorized_decision != current_decision
+                                        or reauthorized_binding != current_binding
+                                    ):
+                                        return True
+                                    return approved_request is not None and (
+                                        datetime.now(UTC) >= approved_request.expires_at
+                                        or approved_request.arguments_sha256 != arguments_digest
+                                        or _authorization_digest(
+                                            config,
+                                            current_definition,
+                                            reauthorized_decision,
+                                            reauthorized_binding,
+                                        )
+                                        != approved_request.authorization_sha256
+                                    )
+
+                                if dispatch_is_stale():
                                     return self.tool_executor.failure(
                                         current_call,
                                         "tool_authorization_stale",
@@ -1087,6 +1201,7 @@ class AgentExecutionEngine:
                                     arguments_sha256=arguments_digest,
                                     decision=current_decision,
                                     approval_granted=approved,
+                                    exact_binding=current_binding,
                                 )
                                 add_trace(
                                     "tool_dispatched",
@@ -1321,6 +1436,91 @@ class AgentExecutionEngine:
                 reason=PolicyReason.LEGACY_UNSCOPED,
             )
         return decision
+
+    def _dispatch_authorization(
+        self,
+        config: AgentRunConfig,
+        principal: Principal,
+        definition: ToolDefinition,
+        call: ToolCall,
+    ) -> tuple[PolicyDecision, ExactDispatchBinding | None]:
+        """Combine legacy run authority with optional exact grant resolution.
+
+        Legacy scope policy and the run's tool-name allowlist remain a ceiling:
+        they can only deny or escalate to approval, never widen an exact
+        decision. Without a configured resolver the legacy decision is returned
+        unchanged, preserving existing integrations.
+        """
+        legacy = self._authorize(config, definition)
+        resolver = self.exact_grant_resolver
+        if resolver is None or legacy.effect is PolicyEffect.DENY:
+            return legacy, None
+        try:
+            arguments = definition.validate_input(call.model_copy(deep=True).arguments)
+            definition.check_input_bounds(arguments.model_dump(mode="json"))
+            arguments_sha256 = _canonical_digest(call.arguments)
+        except (TypeError, ValueError, YantraError):
+            return _denied(PolicyReason.INVALID_POLICY), None
+        try:
+            resolution = resolver.resolve(
+                principal=principal,
+                definition=definition,
+                arguments=arguments,
+                arguments_sha256=arguments_sha256,
+                run_id=config.run_id,
+                call_id=call.call_id,
+            )
+            if resolution is None:
+                return _denied(PolicyReason.MISSING_BINDING), None
+            trusted = ExactGrantResolution.model_validate(resolution)
+        except Exception:
+            return _denied(PolicyReason.INVALID_POLICY), None
+        proposal = trusted.proposal
+        authority = trusted.authority
+        if (
+            authority.principal_id != principal.owner_id
+            or proposal.tool_name != definition.name
+            or proposal.tool_version != definition.version
+            or proposal.required_scopes != definition.permission_scopes
+            or proposal.arguments_sha256 != arguments_sha256
+        ):
+            return _denied(PolicyReason.MISSING_BINDING), None
+        try:
+            exact = ExactGrantEvaluator().evaluate(GrantRequest(proposal=proposal), authority)
+        except Exception:
+            return _denied(PolicyReason.EVALUATOR_ERROR), None
+        if exact.effect is PolicyEffect.DENY:
+            return _denied(exact.reason), None
+        if proposal.effect_class is EffectClass.PRIVILEGED:
+            # This engine can dispatch only the trusted in-process/fixed-worker paths.
+            return _denied(PolicyReason.UNSAFE_BOUNDARY), None
+        if GrantCondition.VERIFIED_DURABILITY in exact.conditions:
+            # The engine has no durable dispatch claim or effect journal yet,
+            # so an external or destructive effect cannot be recorded before
+            # dispatch and must fail closed even when the host claims storage.
+            return _denied(PolicyReason.DURABILITY_UNAVAILABLE), None
+        if (
+            legacy.effect is PolicyEffect.APPROVAL_REQUIRED
+            or exact.effect is PolicyEffect.APPROVAL_REQUIRED
+        ):
+            decision = PolicyDecision(
+                effect=PolicyEffect.APPROVAL_REQUIRED,
+                reason=(
+                    exact.reason
+                    if exact.effect is PolicyEffect.APPROVAL_REQUIRED
+                    else legacy.reason
+                ),
+            )
+        else:
+            decision = PolicyDecision(effect=PolicyEffect.ALLOW, reason=exact.reason)
+        binding = ExactDispatchBinding(
+            principal_id=authority.principal_id,
+            policy_version=exact.policy_version,
+            authority_epoch=authority.revocation_epoch,
+            proposal=proposal,
+            decision=exact,
+        )
+        return decision, binding
 
     async def _await(
         self,

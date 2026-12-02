@@ -10,6 +10,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from yantra.tools.execution import ExactDispatchBinding
 from yantra.tools.policy import PermissionScope, PolicyEffect, PolicyReason, ToolRiskLevel
 
 
@@ -35,6 +36,7 @@ class ApprovalRequest(BaseModel):
     policy_reason: PolicyReason
     arguments_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     authorization_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    exact_binding: ExactDispatchBinding | None = None
     expires_at: datetime
 
     @field_validator("expires_at")

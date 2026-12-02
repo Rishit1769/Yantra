@@ -11,9 +11,16 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, model_validator
 
-from yantra.tools.policy import PolicyDecision, PolicyEffect
+from yantra.tools.policy import (
+    ExactPolicyDecision,
+    GrantProposal,
+    PolicyDecision,
+    PolicyEffect,
+    PolicyVersion,
+    proposal_digest,
+)
 
 if TYPE_CHECKING:
     from yantra.tools.base import ToolDefinition
@@ -134,6 +141,36 @@ class InProcessExecutionBoundary:
         return ExecutionResult(status=ExecutionResultStatus.SUCCEEDED, value=value)
 
 
+class ExactDispatchBinding(BaseModel):
+    """Immutable exact-policy facts pinned to one authorized dispatch attempt.
+
+    The binding carries the trusted proposal, the live authority epoch and the
+    exact decision together, so approval, waiting and claim issuance cannot
+    observe a partially updated authorization. Everything except the epoch is
+    reachable through the decision digest; the epoch is recorded separately
+    because a revocation changes grant applicability without changing the
+    proposal digest.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    principal_id: UUID
+    policy_version: PolicyVersion
+    authority_epoch: int = Field(ge=0)
+    proposal: GrantProposal
+    decision: ExactPolicyDecision
+
+    @model_validator(mode="after")
+    def decision_binds_the_proposal(self) -> ExactDispatchBinding:
+        if self.decision.policy_version != self.policy_version:
+            raise ValueError("exact decision policy version does not match the binding")
+        if self.decision.proposal_digest != proposal_digest(self.proposal, self.policy_version):
+            raise ValueError("exact decision does not bind the supplied proposal")
+        if self.decision.effect is PolicyEffect.DENY:
+            raise ValueError("a dispatch binding cannot carry a denied decision")
+        return self
+
+
 class ExecutionAuthorization(BaseModel):
     """Publicly constructible claims with an engine-only HMAC signature."""
 
@@ -147,6 +184,7 @@ class ExecutionAuthorization(BaseModel):
     arguments_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     decision: PolicyDecision
     approval_granted: StrictBool
+    exact_binding: ExactDispatchBinding | None = None
     signature: str = Field(pattern=r"^[a-f0-9]{64}$")
 
     def signed_payload(self) -> bytes:
@@ -175,11 +213,18 @@ class ExecutionAuthorizationAuthority:
         arguments_sha256: str,
         decision: PolicyDecision,
         approval_granted: bool,
+        exact_binding: ExactDispatchBinding | None = None,
     ) -> ExecutionAuthorization:
         if decision.effect == PolicyEffect.DENY or (
             decision.effect == PolicyEffect.APPROVAL_REQUIRED and not approval_granted
         ):
             raise ValueError("cannot issue execution authority for a denied invocation")
+        if exact_binding is not None and (
+            exact_binding.proposal.tool_name != definition.name
+            or exact_binding.proposal.tool_version != definition.version
+            or exact_binding.proposal.arguments_sha256 != arguments_sha256
+        ):
+            raise ValueError("exact dispatch binding does not match the invocation")
         invocation_id = uuid4()
         claims = {
             "invocation_id": str(invocation_id),
@@ -190,6 +235,9 @@ class ExecutionAuthorizationAuthority:
             "arguments_sha256": arguments_sha256,
             "decision": decision.model_dump(mode="json"),
             "approval_granted": approval_granted,
+            "exact_binding": (
+                exact_binding.model_dump(mode="json") if exact_binding is not None else None
+            ),
         }
         payload = json.dumps(
             claims, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
@@ -204,8 +252,30 @@ class ExecutionAuthorizationAuthority:
             arguments_sha256=arguments_sha256,
             decision=decision,
             approval_granted=approval_granted,
+            exact_binding=exact_binding,
             signature=signature,
         )
+
+
+def _exact_binding_is_valid(
+    binding: ExactDispatchBinding | None,
+    *,
+    definition: ToolDefinition,
+    arguments_sha256: str,
+    approval_granted: bool,
+) -> bool:
+    """Check the signed binding against the definition the executor resolved."""
+    if binding is None:
+        return True
+    return (
+        binding.proposal.tool_name == definition.name
+        and binding.proposal.tool_version == definition.version
+        and binding.proposal.arguments_sha256 == arguments_sha256
+        and (
+            binding.decision.effect == PolicyEffect.ALLOW
+            or (binding.decision.effect == PolicyEffect.APPROVAL_REQUIRED and approval_granted)
+        )
+    )
 
 
 def verify_execution_authorization(
@@ -231,6 +301,12 @@ def verify_execution_authorization(
                 authorization.decision.effect == PolicyEffect.APPROVAL_REQUIRED
                 and authorization.approval_granted
             )
+        )
+        and _exact_binding_is_valid(
+            authorization.exact_binding,
+            definition=definition,
+            arguments_sha256=arguments_sha256,
+            approval_granted=authorization.approval_granted,
         )
     )
 
