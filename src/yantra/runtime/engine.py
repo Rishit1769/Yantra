@@ -6,13 +6,22 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Protocol, TypeVar
+from typing import TYPE_CHECKING, Final, Protocol, TypeVar
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict
 
 from yantra.core.contracts import TokenUsage
-from yantra.core.errors import ProviderError, ToolNotFoundError, YantraError
+from yantra.core.errors import (
+    ConfigurationError,
+    ProviderError,
+    RecordNotFoundError,
+    StorageConflictError,
+    StorageError,
+    ToolNotFoundError,
+    YantraError,
+)
+from yantra.core.events import RunTransitionEvent
 from yantra.core.identity import Principal
 from yantra.core.messages import Message, MessageRole, ToolCall, ToolResult
 from yantra.core.states import RunState, is_terminal_state, validate_transition
@@ -35,6 +44,8 @@ from yantra.runtime.models import (
     AgentTerminationReason,
     ExecutionTraceEntry,
 )
+from yantra.storage.base import SessionRecord
+from yantra.storage.transitions import TransitionRequest, TransitionResult
 from yantra.tools.approvals import (
     ApprovalDecision,
     ApprovalProvider,
@@ -73,6 +84,9 @@ from yantra.tools.registry import ToolRegistry
 from yantra.tools.subprocess_boundary import SubprocessExecutionBoundary
 
 _T = TypeVar("_T")
+
+if TYPE_CHECKING:
+    from yantra.runtime.host import HostStorage, LocalHost
 
 
 class CancellationToken:
@@ -182,6 +196,222 @@ def _trusted_byte_count(name: str, value: object) -> int:
     return value
 
 
+# A run's terminal settlement may use a short, fixed grace beyond the run
+# deadline so a timeout or cooperative cancellation can still record an
+# outcome on the writer. It is a persistence allowance, not extra run time: no
+# provider, tool or approval work starts after the run deadline.
+DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS: Final = 5.0
+_MAX_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS: Final = 60.0
+
+# Only runtime-defined codes are eligible for durable evidence. A provider
+# subclass may attach arbitrary strings, including strings shaped like codes.
+_DURABLE_ERROR_CODES: Final = frozenset(
+    {
+        "cost_budget_exhausted",
+        "cost_budget_unverifiable",
+        "duplicate_tool_call_id",
+        "invalid_response",
+        "max_steps",
+        "provider_authentication_error",
+        "provider_authorization_error",
+        "provider_credential_error",
+        "provider_error",
+        "provider_invalid_request",
+        "provider_model_unavailable",
+        "provider_network_error",
+        "provider_protocol_error",
+        "provider_quota_exceeded",
+        "provider_rate_limited",
+        "provider_timeout",
+        "provider_unavailable",
+        "run_timeout",
+        "token_budget_exhausted",
+        "token_budget_unverifiable",
+        "tool_budget_exhausted",
+        "unsupported_capability",
+    }
+)
+
+
+class RunSettlementUncertainError(StorageError):
+    """A durable run transition did not confirm inside its bounded wait.
+
+    The adapter may still commit the issued transition on its writer, so the
+    run stops without adopting a new state and without attempting a second
+    transition from an unconfirmed version. Recovery reads the durable record.
+    """
+
+    code = "run_settlement_uncertain"
+
+
+def _durable_error_code(value: str | None) -> str | None:
+    """Return a runtime-defined durable code or its generic fallback."""
+    if value is None:
+        return None
+    if value not in _DURABLE_ERROR_CODES:
+        return "run_error"
+    return value
+
+
+def _discard_transition_outcome(task: asyncio.Task[TransitionResult]) -> None:
+    """Mark a detached commit outcome as observed.
+
+    An already-running operation may still land on the writer after its asyncio
+    wait is cancelled. Retrieve the wrapper outcome to avoid losing an exception.
+    """
+    if not task.cancelled():
+        task.exception()
+
+
+class _RunTransitionJournal:
+    """Commit one host-backed run's state transitions before it progresses.
+
+    The journal keeps its own durable cursor, separate from the engine's
+    diagnostic trace sequence. A transition is recorded only after the storage
+    port confirms it, so the engine never reports a state it did not persist.
+    Every wait is bounded by the run's absolute monotonic deadline; terminal
+    settlement gets one documented settlement allowance on top.
+    """
+
+    def __init__(
+        self,
+        storage: HostStorage,
+        principal: Principal,
+        config: AgentRunConfig,
+        *,
+        deadline: float,
+        terminal_settlement_allowance: float,
+    ) -> None:
+        self._storage = storage
+        self._principal = principal
+        self._session_id = config.session_id
+        self._run_id = config.run_id
+        self._deadline = deadline
+        self._terminal_settlement_allowance = terminal_settlement_allowance
+        self._state: RunState = RunState.CREATED
+        self._version: int = 0
+        self._sequence: int = 0
+
+    async def ensure_session(self) -> None:
+        """Bind the run to a session owned by the trusted host principal.
+
+        An existing session must already belong to this principal. A missing
+        session is created once; a concurrent creation race is resolved by
+        re-reading, so a foreign owner still fails closed through the storage
+        adapter's owner scope.
+
+        Lookup and creation are bounded by the run's absolute deadline, which
+        starts before this call. A stalled backend therefore cannot consume the
+        run's budget before any transition exists; the startup failure is a
+        plain ``TimeoutError`` and no provider is dispatched.
+        """
+        remaining = self._deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise TimeoutError
+        async with asyncio.timeout(remaining):
+            try:
+                await self._storage.get_session(self._session_id)
+                return
+            except RecordNotFoundError:
+                pass
+            try:
+                await self._storage.create_session(SessionRecord(session_id=self._session_id))
+            except StorageConflictError:
+                await self._storage.get_session(self._session_id)
+
+    async def commit(
+        self,
+        next_state: RunState,
+        activity: str,
+        error_code: str | None,
+        *,
+        settlement: bool = False,
+    ) -> None:
+        """Commit one CAS-guarded transition and its sanitized event.
+
+        ``settlement`` marks a transition that is part of a terminal
+        settlement sequence, so it may use the settlement allowance even though
+        the intermediate state itself is not terminal.
+        """
+        sequence = self._sequence + 1
+        request = TransitionRequest.for_principal(
+            self._principal,
+            session_id=self._session_id,
+            run_id=self._run_id,
+            current_state=self._state,
+            next_state=next_state,
+            expected_version=self._version,
+            next_version=self._version + 1,
+            expected_event_sequence=sequence,
+            event=RunTransitionEvent(
+                session_id=self._session_id,
+                run_id=self._run_id,
+                sequence=sequence,
+                activity=activity,
+                state=next_state,
+                error_code=_durable_error_code(error_code),
+            ),
+            idempotency_key=f"run-transition:{self._run_id}:{sequence}",
+        )
+        terminal = settlement or is_terminal_state(next_state)
+        bound = self._deadline
+        if terminal:
+            # One documented settlement allowance lets a timeout or
+            # cancellation still record its outcome on a busy writer.
+            bound += self._terminal_settlement_allowance
+        result = await self._commit_bounded(request, bound=bound, settlement=terminal)
+        # Advance only after the adapter confirmed the commit. The local state
+        # and durable version therefore cannot drift ahead of stored evidence.
+        self._state = result.state
+        self._version = result.version
+        self._sequence = result.event_sequence
+
+    async def _commit_bounded(
+        self,
+        request: TransitionRequest,
+        *,
+        bound: float,
+        settlement: bool,
+    ) -> TransitionResult:
+        """Confirm one transition inside an absolute bound.
+
+        The storage call runs in its own task. Cancel its wait at the bound to
+        release any queue admission waiters. An already-running writer command
+        may finish, so a commit that does not confirm in time raises
+        :class:`RunSettlementUncertainError`, and the caller must not advance
+        its version or issue another transition from it.
+        """
+        loop = asyncio.get_running_loop()
+        remaining = bound - loop.time()
+        if remaining <= 0:
+            if not settlement:
+                # Nothing was issued yet: the run deadline expired before this
+                # transition, so the run may still settle terminally.
+                raise TimeoutError
+            raise RunSettlementUncertainError(
+                "terminal settlement did not start inside its allowance"
+            )
+        commit: asyncio.Task[TransitionResult] = asyncio.ensure_future(
+            self._storage.transition(request)
+        )
+        commit.add_done_callback(_discard_transition_outcome)
+        try:
+            try:
+                done, _ = await asyncio.wait({commit}, timeout=remaining)
+            except asyncio.CancelledError:
+                if settlement and not commit.done():
+                    await asyncio.wait({commit}, timeout=max(0.0, bound - loop.time()))
+                raise
+            if not done:
+                raise RunSettlementUncertainError(
+                    "transition unconfirmed at deadline; the writer may still commit it"
+                )
+            return commit.result()
+        finally:
+            if not commit.done():
+                commit.cancel()
+
+
 class AgentExecutionEngine:
     """Execute a bounded model/tool loop using an existing ``ModelGateway``."""
 
@@ -204,6 +434,9 @@ class AgentExecutionEngine:
         provider_admission: bool = False,
         worker_admission: bool = False,
         exact_grant_resolver: ExactGrantResolver | None = None,
+        terminal_settlement_allowance_seconds: float = (
+            DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS
+        ),
     ) -> None:
         self.gateway = gateway
         if admission_demand is not None and admission_demand.is_zero():
@@ -266,6 +499,14 @@ class AgentExecutionEngine:
         if not 0 < approval_ttl_seconds <= 3600:
             raise ValueError("approval_ttl_seconds must be between 0 and 3600")
         self.approval_ttl_seconds = approval_ttl_seconds
+        if not (
+            0 < terminal_settlement_allowance_seconds <= _MAX_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS
+        ):
+            raise ValueError(
+                "terminal_settlement_allowance_seconds must be greater than 0 and at most "
+                f"{_MAX_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS:g}"
+            )
+        self.terminal_settlement_allowance_seconds = terminal_settlement_allowance_seconds
 
     async def run(
         self,
@@ -273,8 +514,63 @@ class AgentExecutionEngine:
         *,
         principal: Principal | None = None,
         cancellation: CancellationToken | None = None,
+        host: LocalHost | None = None,
     ) -> AgentRunResult:
+        """Execute one bounded run.
+
+        Without ``host`` this is the legacy in-memory execution path, unchanged.
+        Supplying ``host`` routes through :meth:`run_with_host`, which persists
+        every state transition before the run advances.
+        """
+        if host is not None:
+            if principal is not None:
+                raise ConfigurationError("a host-backed run takes its principal from the host")
+            return await self.run_with_host(host, config, cancellation=cancellation)
         return await self._run(config, cancellation, principal=principal)
+
+    async def run_with_host(
+        self,
+        host: LocalHost,
+        config: AgentRunConfig,
+        *,
+        cancellation: CancellationToken | None = None,
+    ) -> AgentRunResult:
+        """Execute one run whose state transitions are committed through a host.
+
+        The host and the engine must share the trusted principal. The run is
+        associated with ``config.session_id`` (created once if missing), and
+        every state transition is an atomic CAS commit through the host's
+        storage port before the engine observes the new state. Persistence
+        failures therefore surface as typed storage errors before a provider or
+        tool call can proceed, and a failed terminal commit aborts the run
+        instead of returning a speculative success.
+
+        The absolute monotonic deadline is taken here, before session
+        association, and bounds the session lookup/create plus every nonterminal
+        transition. Only terminal settlement may use the documented settlement
+        allowance, so a timeout or cancellation can still record an outcome.
+        """
+        if host.principal != self.principal:
+            raise ConfigurationError(
+                "host principal must match the engine principal for persisted runs"
+            )
+        storage = host.storage
+        deadline = asyncio.get_running_loop().time() + config.timeout_seconds
+        journal = _RunTransitionJournal(
+            storage,
+            host.principal,
+            config,
+            deadline=deadline,
+            terminal_settlement_allowance=self.terminal_settlement_allowance_seconds,
+        )
+        await journal.ensure_session()
+        return await self._run(
+            config,
+            cancellation,
+            principal=host.principal,
+            journal=journal,
+            deadline=deadline,
+        )
 
     @property
     def host_capacity_diagnostics(self) -> dict[str, object] | None:
@@ -354,6 +650,8 @@ class AgentExecutionEngine:
         cancellation: CancellationToken | None,
         *,
         principal: Principal | None = None,
+        journal: _RunTransitionJournal | None = None,
+        deadline: float | None = None,
     ) -> AgentRunResult:
         scheduler = self.admission
         scheduled = scheduler is not None
@@ -374,15 +672,28 @@ class AgentExecutionEngine:
         total_cost: Decimal | None = Decimal("0")
         cost_known = True
         tool_count = 0
-        deadline = asyncio.get_running_loop().time() + config.timeout_seconds
+        # A host-backed run already took its absolute deadline before session
+        # association; the legacy path starts the same deadline here.
+        if deadline is None:
+            deadline = asyncio.get_running_loop().time() + config.timeout_seconds
         # True while a provider or tool effect may be in flight. A deadline
         # that interrupts such an attempt is ambiguous, so it is not settled as
         # DEADLINE_EXCEEDED; the effect journal owns that settlement later.
         effect_in_flight = False
 
-        def set_state(target: RunState, *, event: str, error_code: str | None = None) -> None:
+        async def set_state(
+            target: RunState,
+            *,
+            event: str,
+            error_code: str | None = None,
+            settlement: bool = False,
+        ) -> None:
             nonlocal state
             validate_transition(state, target)
+            # A host-backed run advances only after the transition commit is
+            # confirmed; a failed commit raises before state or trace changes.
+            if journal is not None:
+                await journal.commit(target, event, error_code, settlement=settlement)
             state = target
             trace.append(
                 ExecutionTraceEntry(
@@ -417,7 +728,9 @@ class AgentExecutionEngine:
                 )
             )
 
-        def terminal(target: RunState, event: str, *, error_code: str | None = None) -> RunState:
+        async def terminal(
+            target: RunState, event: str, *, error_code: str | None = None
+        ) -> RunState:
             """Settle a terminal state and return the state actually recorded.
 
             READY has no direct failure edge in the v1 contract, so a run that
@@ -428,12 +741,13 @@ class AgentExecutionEngine:
                 return state
             if state != target:
                 if state == RunState.READY and target == RunState.FAILED:
-                    set_state(
+                    await set_state(
                         RunState.RESOURCE_BLOCKED,
                         event="admission_blocked",
                         error_code=error_code,
+                        settlement=True,
                     )
-                set_state(target, event=event, error_code=error_code)
+                await set_state(target, event=event, error_code=error_code)
             return state
 
         lease: AdmissionLease | None = None
@@ -539,7 +853,7 @@ class AgentExecutionEngine:
                 if not infeasible and (
                     capacity.queued > 0 or not request.demand.fits_within(capacity.available)
                 ):
-                    set_state(RunState.RESOURCE_BLOCKED, event="resource_blocked")
+                    await set_state(RunState.RESOURCE_BLOCKED, event="resource_blocked")
 
             async def reserve() -> None:
                 nonlocal lease
@@ -556,7 +870,7 @@ class AgentExecutionEngine:
             if deadline <= loop.time():
                 raise TimeoutError
             if state == RunState.RESOURCE_BLOCKED:
-                set_state(RunState.READY, event="resource_available")
+                await set_state(RunState.READY, event="resource_available")
             add_trace("execution_lease_acquired", outcome="granted")
             if retained_lease is None and not retained_demand.is_zero():
                 # Partition the trusted grant atomically inside the scheduler:
@@ -636,15 +950,15 @@ class AgentExecutionEngine:
                 return
 
         if scheduled:
-            set_state(RunState.READY, event="run_ready")
+            await set_state(RunState.READY, event="run_ready")
         else:
-            set_state(RunState.QUEUED, event="run_queued")
+            await set_state(RunState.QUEUED, event="run_queued")
         self._active_runs += 1
         self._start_maintenance()
         try:
             await refresh_capacity()
             await acquire_execution_lease()
-            set_state(RunState.RUNNING, event="run_started")
+            await set_state(RunState.RUNNING, event="run_started")
             for _ in range(config.max_steps):
                 if cancellation is not None and cancellation.is_cancelled:
                     raise _CancellationRequested
@@ -654,7 +968,7 @@ class AgentExecutionEngine:
                     if total_usage.total_tokens >= config.token_budget:
                         return self._result(
                             config,
-                            terminal(
+                            await terminal(
                                 budget_terminal,
                                 "token_budget_exhausted",
                                 error_code="token_budget_exhausted",
@@ -670,7 +984,7 @@ class AgentExecutionEngine:
                             "token_budget_exhausted",
                             "token budget exhausted",
                         )
-                set_state(RunState.WAITING_FOR_MODEL, event="model_waiting")
+                await set_state(RunState.WAITING_FOR_MODEL, event="model_waiting")
                 await release_execution_lease()
                 remaining_tokens = None
                 if config.token_budget is not None:
@@ -713,9 +1027,9 @@ class AgentExecutionEngine:
                             failure_event="provider_request_lease_release_failed",
                         )
                 if scheduled:
-                    set_state(RunState.READY, event="model_settled")
+                    await set_state(RunState.READY, event="model_settled")
                 await acquire_execution_lease()
-                set_state(RunState.RUNNING, event="model_received")
+                await set_state(RunState.RUNNING, event="model_received")
                 response = gateway_result.response
                 if response.message.role != MessageRole.ASSISTANT:
                     raise ValueError("model response was not an assistant message")
@@ -750,7 +1064,7 @@ class AgentExecutionEngine:
                 if config.token_budget is not None and not usage_complete:
                     return self._result(
                         config,
-                        terminal(
+                        await terminal(
                             RunState.FAILED,
                             "token_budget_unverifiable",
                             error_code="token_budget_unverifiable",
@@ -769,7 +1083,7 @@ class AgentExecutionEngine:
                 if config.cost_budget_usd is not None and not cost_known:
                     return self._result(
                         config,
-                        terminal(
+                        await terminal(
                             RunState.FAILED,
                             "cost_budget_unverifiable",
                             error_code="cost_budget_unverifiable",
@@ -798,7 +1112,7 @@ class AgentExecutionEngine:
                 ):
                     return self._result(
                         config,
-                        terminal(
+                        await terminal(
                             budget_terminal,
                             "token_budget_exhausted",
                             error_code="token_budget_exhausted",
@@ -820,7 +1134,7 @@ class AgentExecutionEngine:
                 ):
                     return self._result(
                         config,
-                        terminal(
+                        await terminal(
                             RunState.FAILED,
                             "invalid_response",
                             error_code="duplicate_tool_call_id",
@@ -846,7 +1160,7 @@ class AgentExecutionEngine:
                 ):
                     return self._result(
                         config,
-                        terminal(
+                        await terminal(
                             budget_terminal,
                             "cost_budget_exhausted",
                             error_code="cost_budget_exhausted",
@@ -869,7 +1183,7 @@ class AgentExecutionEngine:
                         )
                     return self._result(
                         config,
-                        terminal(RunState.COMPLETED, "run_completed"),
+                        await terminal(RunState.COMPLETED, "run_completed"),
                         AgentTerminationReason.FINAL_RESPONSE,
                         steps,
                         tool_results,
@@ -888,7 +1202,7 @@ class AgentExecutionEngine:
                 if tool_count + len(response.message.tool_calls) > config.max_tool_calls:
                     return self._result(
                         config,
-                        terminal(
+                        await terminal(
                             RunState.FAILED,
                             "tool_budget_exhausted",
                             error_code="tool_budget_exhausted",
@@ -904,7 +1218,7 @@ class AgentExecutionEngine:
                         "tool_budget_exhausted",
                         "maximum tool calls exceeded",
                     )
-                set_state(RunState.WAITING_FOR_TOOL, event="tools_waiting")
+                await set_state(RunState.WAITING_FOR_TOOL, event="tools_waiting")
                 for call in response.message.tool_calls:
                     if call.name not in config.tool_names:
                         decision = PolicyDecision(
@@ -1316,11 +1630,11 @@ class AgentExecutionEngine:
                         outcome="error" if result.is_error else "success",
                     )
                 if scheduled:
-                    set_state(RunState.READY, event="tools_settled")
-                set_state(RunState.RUNNING, event="tools_completed")
+                    await set_state(RunState.READY, event="tools_settled")
+                await set_state(RunState.RUNNING, event="tools_completed")
             return self._result(
                 config,
-                terminal(RunState.FAILED, "max_steps", error_code="max_steps"),
+                await terminal(RunState.FAILED, "max_steps", error_code="max_steps"),
                 AgentTerminationReason.MAX_STEPS,
                 steps,
                 tool_results,
@@ -1333,7 +1647,7 @@ class AgentExecutionEngine:
                 "maximum model steps reached",
             )
         except _CancellationRequested:
-            cancelled = terminal(RunState.CANCELLED, "run_cancelled")
+            cancelled = await terminal(RunState.CANCELLED, "run_cancelled")
             return self._result(
                 config,
                 cancelled,
@@ -1351,7 +1665,7 @@ class AgentExecutionEngine:
         except TimeoutError:
             # A timeout with an attempt possibly in flight is an ambiguous
             # external effect; only a settled slice settles DEADLINE_EXCEEDED.
-            timed_out = terminal(
+            timed_out = await terminal(
                 RunState.DEADLINE_EXCEEDED
                 if scheduled and not effect_in_flight
                 else RunState.FAILED,
@@ -1373,7 +1687,7 @@ class AgentExecutionEngine:
                 "agent run exceeded its wall-clock timeout",
             )
         except ProviderError as exc:
-            failed = terminal(RunState.FAILED, "provider_failure", error_code=exc.code)
+            failed = await terminal(RunState.FAILED, "provider_failure", error_code=exc.code)
             return self._result(
                 config,
                 failed,
@@ -1389,8 +1703,12 @@ class AgentExecutionEngine:
                 exc.message,
             )
         except (YantraError, ValueError) as exc:
+            if journal is not None and isinstance(exc, StorageError):
+                # A durable commit failed. Never classify it as a model/tool
+                # failure or attempt a second terminal commit that can only fail.
+                raise
             error_code = getattr(exc, "code", "invalid_response")
-            failed = terminal(RunState.FAILED, "invalid_response", error_code=error_code)
+            failed = await terminal(RunState.FAILED, "invalid_response", error_code=error_code)
             return self._result(
                 config,
                 failed,
@@ -1411,7 +1729,9 @@ class AgentExecutionEngine:
             )
         except Exception:
             add_trace("provider_failure", outcome="unexpected_error", error_code="provider_error")
-            failed = terminal(RunState.FAILED, "provider_failure", error_code="provider_error")
+            failed = await terminal(
+                RunState.FAILED, "provider_failure", error_code="provider_error"
+            )
             return self._result(
                 config,
                 failed,

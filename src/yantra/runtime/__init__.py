@@ -1,7 +1,12 @@
 """Bounded asynchronous agent execution."""
 
 from yantra.runtime.diagnostics import format_run_result
-from yantra.runtime.engine import AgentExecutionEngine, CancellationToken
+from yantra.runtime.engine import (
+    DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS,
+    AgentExecutionEngine,
+    CancellationToken,
+    RunSettlementUncertainError,
+)
 from yantra.runtime.host import (
     DEFAULT_DATABASE_NAME,
     HostStorage,
@@ -20,6 +25,7 @@ from yantra.runtime.models import (
 
 __all__ = [
     "DEFAULT_DATABASE_NAME",
+    "DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS",
     "AgentExecutionEngine",
     "AgentRunConfig",
     "AgentRunResult",
@@ -32,5 +38,6 @@ __all__ = [
     "LocalHostClosedError",
     "LocalHostConfigurationError",
     "LocalPersistenceMode",
+    "RunSettlementUncertainError",
     "format_run_result",
 ]

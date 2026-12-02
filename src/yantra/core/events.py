@@ -23,6 +23,7 @@ from pydantic import (
 from yantra.core.contracts import TokenUsage
 from yantra.core.messages import ToolResult
 from yantra.core.serialization import CanonicalJSONError, canonical_json_loads
+from yantra.core.states import RunState
 
 SUPPORTED_EVENT_SCHEMA_VERSION: Final = "1"
 _EVENT_TYPE_PATTERN: Final = re.compile(r"^[a-z][a-z0-9_.-]{0,127}$")
@@ -67,6 +68,21 @@ class RunCreatedEvent(EventEnvelope):
 
 class RunStartedEvent(EventEnvelope):
     event_type: Literal["run.started"] = "run.started"
+
+
+class RunTransitionEvent(EventEnvelope):
+    """One committed run-state transition with sanitized metadata only.
+
+    The event carries the bounded transition label, the committed state and an
+    optional bounded error code. Message content, prompts, tool arguments,
+    observations and credentials are deliberately absent: durable history must
+    never be assembled from this event alone.
+    """
+
+    event_type: Literal["run.transition"] = "run.transition"
+    activity: str = Field(min_length=1, max_length=64)
+    state: RunState
+    error_code: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class ModelRequestCreatedEvent(EventEnvelope):
@@ -129,6 +145,7 @@ class RunCancelledEvent(EventEnvelope):
 type ExecutionEvent = Annotated[
     RunCreatedEvent
     | RunStartedEvent
+    | RunTransitionEvent
     | ModelRequestCreatedEvent
     | ModelResponseReceivedEvent
     | ToolCallRequestedEvent
@@ -147,6 +164,7 @@ _KNOWN_EVENT_TYPES: Final = frozenset(
     {
         "run.created",
         "run.started",
+        "run.transition",
         "model.request_created",
         "model.response_received",
         "tool.call_requested",

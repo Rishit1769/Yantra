@@ -1,6 +1,6 @@
 # Local Host Persistence
 
-`yantra.runtime.host.LocalHost` is the composition root for one local runtime host. It acquires exactly one persistence adapter for one trusted principal, negotiates that adapter's capabilities before returning, and owns the adapter until the host is closed. It does not start providers, tools or the agent loop.
+`yantra.runtime.host.LocalHost` is the composition root for one local runtime host. It acquires exactly one persistence adapter for one trusted principal, negotiates that adapter's capabilities before returning, and owns the adapter until the host is closed. It does not start providers, tools or the agent loop itself; the execution engine can run through it when durable run state is required.
 
 ## Public surface
 
@@ -59,6 +59,35 @@ Error taxonomy:
 - `SQLiteInitializationError` and the other `SQLiteStorageError` subclasses — the durable backend could not provide its required guarantees; propagated unchanged.
 - `PersistenceCapabilityError` / `PersistenceSchemaError` — the backend contradicts the requested mode, cannot commit atomic transitions, or reports an unknown schema version.
 - `LocalHostClosedError` — the host's storage was already released. Subclass of `StorageError`.
+- `RunSettlementUncertainError` — a durable transition did not confirm inside its bounded wait and may still commit on the writer. Subclass of `StorageError`; see below.
+
+## Host-backed run transitions
+
+`AgentExecutionEngine.run_with_host(host, config, *, cancellation=None)` — equivalently `run(config, host=host)` — executes one bounded run whose state transitions are durable. Without a host, `run` keeps the legacy in-memory behaviour unchanged.
+
+The host-backed path has these properties:
+
+- The engine and host must share the trusted principal. A mismatch raises `ConfigurationError` before any provider, tool or admission work begins.
+- A closed host raises `LocalHostClosedError` before provider acquisition.
+- The run's absolute deadline is one monotonic instant, `monotonic_now + config.timeout_seconds`, taken in `run_with_host` *before* session association. A slow backend therefore cannot extend the run's total budget.
+- Session lookup and creation are bounded by that deadline. An acquisition that overruns it raises `TimeoutError` before any transition is attempted and before any provider is dispatched; no run record is written.
+- The run is associated with `config.session_id`. A missing session is created once under the host principal; an existing session must already belong to that principal, so a foreign session fails closed through the adapter's owner scope.
+- Every state change is one CAS-guarded `TransitionRequest` committed through `host.storage.transition` before the engine adopts the new state. The request binds the principal, session, run, current and next state version, and the next durable event sequence.
+- Every nonterminal transition must confirm within the same run deadline. If it does not, the run raises `RunSettlementUncertainError`: the adapter may still commit the issued request on its writer, so the engine neither adopts the new state nor issues another transition from an unconfirmed version.
+- Terminal settlement (`COMPLETED`, `FAILED`, `CANCELLED`, `BUDGET_EXHAUSTED`, `DEADLINE_EXCEEDED`, `OUTCOME_UNKNOWN`) gets one documented settlement allowance beyond the deadline: `DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS` (5 seconds), configurable per engine through `terminal_settlement_allowance_seconds` (greater than 0 and at most 60). The allowance exists so a timeout or cooperative cancellation can still record an outcome on a busy writer. It is persistence time only — no provider, tool or approval work starts after the run deadline.
+- The already-issued terminal commit is shielded, so a hard task cancellation cannot cancel it mid-flight; the caller waits at most the remaining allowance before its cancellation propagates. A terminal commit that still does not confirm inside the allowance raises `RunSettlementUncertainError` instead of reporting the run as complete.
+- The durable event is `RunTransitionEvent`: a bounded activity label, the committed state and an optional bounded error code. It never contains prompt text, message content, tool arguments, observations, credentials or raw history.
+- Durable events preserve runtime-defined error codes. Other values are recorded as `run_error`. The in-memory `AgentRunResult` keeps its existing error code.
+- At the persistence deadline the runtime cancels its adapter wait so it cannot leave a task waiting indefinitely for a queue slot. A SQLite command already executing may still commit. Read the durable record before attempting recovery.
+- The journal keeps its own durable sequence (`1, 2, 3, ...`), distinct from `ExecutionTraceEntry.sequence`. The diagnostic trace stays complete, includes non-state entries and is not a durable cursor.
+- Reused ownership is rejected by existing CAS. A second run with the same `run_id` in the same session conflicts on the expected version (0) before its provider is called, and a `run_id` already bound to another session is rejected by the adapter's run/session binding.
+- A persistence failure before, during or after a transition propagates as the adapter's typed `StorageError` subclass. The run aborts, no `AgentRunResult` is returned, and a failed terminal commit is never reported as success. The engine's existing `finally` still settles active and retained admission leases.
+
+```python
+result = await engine.run_with_host(host, config)
+```
+
+Recovery of an ambiguous in-flight commit (for example a hard task cancellation while a commit has been sent but not acknowledged) remains outside this boundary; the last confirmed commit is the durable evidence. A commit that outruns its bound surfaces as `RunSettlementUncertainError` and recovery must read the durable record rather than retry from the caller's stale version. Cooperative cancellation through `CancellationToken` settles `CANCELLED` durably inside the settlement allowance; a hard task cancellation no longer cancels an already-issued terminal commit, but the caller still observes the cancellation.
 
 ## Shutdown
 
@@ -70,7 +99,7 @@ Memory mode has no external resource; its close path is a completed no-op.
 
 - One host instance owns one adapter and one database file. A single process writer is assumed, matching the SQLite adapter's bounded writer model; other processes must use authenticated IPC rather than opening the same writer.
 - There is no process-global host and no lazy singleton. Applications compose a host explicitly per principal and lifetime.
-- Event sourcing inside the agent loop, durable effect authorization/execution, checkpoint recovery, disk-reserve integration and the optional remote (Prisma/PostgreSQL) backend are not wired by this boundary. The host exposes the transition port; it does not drive the run loop.
+- The host-backed run persists state transitions and their sanitized events only. Recovery of an ambiguous commit, full message history, checkpoints/resume, durable effect authorization/execution, disk-reserve integration and the optional remote (Prisma/PostgreSQL) backend remain follow-up work.
 - The host does not create directories, credentials or provider clients. Configuration and authentication remain the embedding application's responsibility.
 - No CLI command selects a host mode yet.
 
