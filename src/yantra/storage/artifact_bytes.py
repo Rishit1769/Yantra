@@ -22,11 +22,15 @@ transaction protocol:
   published entry.
 
 The result is an internal ``ArtifactByteReceipt`` (digest, size, portable
-content reference and durability facts). There is deliberately no read, list,
-or enumeration API here: a caller can only address bytes through an exact,
-validated digest it already holds, so orphan bytes published before a metadata
-commit cannot be discovered through this module. Metadata commit, lineage,
-leases and orphan sweeping are separate units.
+content reference and durability facts).
+
+:class:`ArtifactByteReader` is the matching read-only half. It never writes,
+creates, flushes or deletes anything, and it is not an enumeration API: a
+caller must already hold the exact validated digest and recorded size and must
+state a bounded read limit. Bytes are re-verified in full (entry type, device,
+permissions, size and SHA-256) before they are returned. Metadata, lineage,
+leases, orphan sweeping and physical cleanup remain separate units, and a read
+through this module is never by itself authorization to disclose anything.
 
 Blocking
 --------
@@ -155,6 +159,17 @@ class ArtifactByteConflictError(ArtifactByteError):
     """Different bytes already occupy the same content address."""
 
     code = "artifact_byte_conflict"
+
+
+class ArtifactByteUnavailableError(ArtifactByteError):
+    """The content-addressed bytes are absent, truncated or no longer match.
+
+    This is the read-side "unavailable, not success" outcome: a missing entry,
+    a size that disagrees with the recorded metadata, or content that does not
+    hash to its address all raise it. A caller must never serve such a result.
+    """
+
+    code = "artifact_byte_unavailable"
 
 
 class ArtifactByteInsufficientSpaceError(ArtifactByteError):
@@ -520,27 +535,7 @@ class ArtifactByteStager:
             raise ArtifactByteStateError("the artifact byte stager is closed")
 
     def _open_root(self) -> int:
-        try:
-            observed = _lstat(os.fspath(self._root))
-        except OSError as exc:
-            _raise_os_error(exc, "revalidating the artifact root")
-        if stat_module.S_ISLNK(observed.st_mode):
-            raise ArtifactBytePathRejectedError("the artifact root was replaced by a symlink")
-        if not stat_module.S_ISDIR(observed.st_mode):
-            raise ArtifactByteChangedError("the artifact root is no longer a directory")
-        if os.name == "posix" and observed.st_mode & _PRIVATE_WRITE_BITS:
-            raise ArtifactBytePathRejectedError("the artifact root became group or world writable")
-        if (int(observed.st_dev), int(observed.st_ino)) != (
-            self._identity.device,
-            self._identity.inode,
-        ):
-            raise ArtifactByteChangedError("the artifact root identity changed")
-        return _open_verified_directory(
-            self._root,
-            dir_fd=None,
-            expected=self._identity,
-            context="opening the artifact root",
-        )
+        return _open_root_verified(self._root, self._identity)
 
     def _create_staging(self, staging_fd: int) -> tuple[str, int]:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -605,18 +600,7 @@ class ArtifactByteStager:
                 _raise_os_error(exc, "inspecting the content-address partition")
         except OSError as exc:
             _raise_os_error(exc, "inspecting the content-address partition")
-        if stat_module.S_ISLNK(observed.st_mode):
-            raise ArtifactBytePathRejectedError("the content-address partition path is a symlink")
-        if not stat_module.S_ISDIR(observed.st_mode):
-            raise ArtifactBytePathRejectedError(
-                "the content-address partition path is not a directory"
-            )
-        if int(observed.st_dev) != self._identity.device:
-            raise ArtifactByteChangedError("the content-address partition is on a different volume")
-        if observed.st_mode & _PRIVATE_WRITE_BITS:
-            raise ArtifactBytePathRejectedError(
-                "the content-address partition is group or world writable"
-            )
+        _validate_partition_entry(observed, self._identity.device)
         identity = DirectoryIdentity(int(observed.st_dev), int(observed.st_ino))
         fd = _open_verified_directory(
             prefix,
@@ -761,6 +745,147 @@ class ArtifactByteStager:
             pass
 
 
+class ArtifactByteReader:
+    """Reads published artifact bytes at one exact content address.
+
+    The reader is the read-only counterpart of :class:`ArtifactByteStager`. It
+    records one trusted root and its ``artifacts`` child, revalidates both before
+    every call, and never creates a directory, writes a byte, flushes or unlinks
+    anything. It exposes no list, scan or prefix API: the caller must already
+    hold the exact digest and recorded size, and every call states its own
+    bounded read limit.
+
+    One instance is safe to share across threads; calls are serialised by an
+    internal lock. ``close`` is terminal and idempotent.
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        identity: DirectoryIdentity,
+        blob_identity: DirectoryIdentity,
+    ) -> None:
+        self._root = root
+        self._identity = identity
+        self._blob_identity = blob_identity
+        self._closed = False
+        self._lock = threading.Lock()
+
+    # -- construction -------------------------------------------------------
+
+    @classmethod
+    def open(cls, root: str | os.PathLike[str]) -> ArtifactByteReader:
+        """Validate an existing trusted store without creating anything.
+
+        Unlike :meth:`ArtifactByteStager.open`, a missing store layout is an
+        availability failure rather than something this call would create.
+        """
+        capabilities = artifact_byte_capabilities()
+        if not (capabilities.dir_relative and capabilities.no_follow):
+            raise ArtifactByteUnsupportedError(
+                "the host lacks directory-relative no-follow operations"
+            )
+        path = Path(root)
+        if not path.is_absolute():
+            raise ArtifactBytePathRejectedError("the artifact root must be an absolute path")
+        identity = _inspect_root(path)
+        root_fd = _open_verified_directory(
+            path,
+            dir_fd=None,
+            expected=identity,
+            context="opening the artifact root",
+        )
+        try:
+            blob_identity = _existing_directory_identity(root_fd, BLOB_DIRNAME, identity.device)
+        finally:
+            os.close(root_fd)
+        return cls(path, identity=identity, blob_identity=blob_identity)
+
+    # -- public properties --------------------------------------------------
+
+    @property
+    def identity(self) -> DirectoryIdentity:
+        return self._identity
+
+    @property
+    def directory(self) -> str:
+        """Operator-facing root path; never embedded in error messages."""
+        return str(self._root)
+
+    def close(self) -> None:
+        """Close the reader. Idempotent; later operations are refused."""
+        with self._lock:
+            self._closed = True
+
+    def __enter__(self) -> ArtifactByteReader:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    # -- reading ------------------------------------------------------------
+
+    def read_verified(
+        self,
+        digest: str,
+        *,
+        expected_size: int,
+        max_bytes: int,
+    ) -> bytes:
+        """Return the bytes at ``digest`` only after full re-verification.
+
+        The caller declares the digest, the size it recorded and the largest
+        result it will accept. Absence, a size disagreement and a digest
+        disagreement raise :class:`ArtifactByteUnavailableError`; a symlink,
+        non-regular entry, cross-device entry or group/world access raises the
+        matching path rejection; a changed root or inode raises
+        :class:`ArtifactByteChangedError`. No partial or unverified bytes are
+        ever returned. The read is bounded by ``max_bytes`` and by the declared
+        size. Blocking; call from a worker thread.
+        """
+        content_digest = _require_digest(digest)
+        size = _require_content_size(expected_size)
+        limit = _require_read_limit(max_bytes)
+        if size > limit:
+            raise ArtifactByteInvalidRequestError(
+                "the recorded artifact size exceeds the read limit"
+            )
+
+        with self._lock:
+            if self._closed:
+                raise ArtifactByteStateError("the artifact byte reader is closed")
+            root_fd = _open_root_verified(self._root, self._identity)
+            blob_fd = -1
+            partition_fd = -1
+            try:
+                blob_fd = _open_verified_directory(
+                    BLOB_DIRNAME,
+                    dir_fd=root_fd,
+                    expected=self._blob_identity,
+                    context="opening the artifact store directory",
+                )
+                partition = _open_existing_partition(
+                    blob_fd, content_digest[:2], self._identity.device
+                )
+                if partition is None:
+                    raise ArtifactByteUnavailableError("the artifact bytes are not available")
+                partition_fd = partition
+                return _read_blob_verified(
+                    partition_fd,
+                    content_digest,
+                    size,
+                    limit,
+                    self._identity.device,
+                )
+            finally:
+                if partition_fd >= 0:
+                    os.close(partition_fd)
+                if blob_fd >= 0:
+                    os.close(blob_fd)
+                os.close(root_fd)
+
+
 async def stage_artifact_bytes_async(
     stager: ArtifactByteStager,
     payload: bytes | bytearray | memoryview,
@@ -798,6 +923,168 @@ def _inspect_root(path: Path) -> DirectoryIdentity:
     return DirectoryIdentity(int(observed.st_dev), int(observed.st_ino))
 
 
+def _open_root_verified(root: Path, identity: DirectoryIdentity) -> int:
+    """Revalidate a recorded root identity and open it without following links."""
+    try:
+        observed = _lstat(os.fspath(root))
+    except OSError as exc:
+        _raise_os_error(exc, "revalidating the artifact root")
+    if stat_module.S_ISLNK(observed.st_mode):
+        raise ArtifactBytePathRejectedError("the artifact root was replaced by a symlink")
+    if not stat_module.S_ISDIR(observed.st_mode):
+        raise ArtifactByteChangedError("the artifact root is no longer a directory")
+    if os.name == "posix" and observed.st_mode & _PRIVATE_WRITE_BITS:
+        raise ArtifactBytePathRejectedError("the artifact root became group or world writable")
+    if (int(observed.st_dev), int(observed.st_ino)) != (identity.device, identity.inode):
+        raise ArtifactByteChangedError("the artifact root identity changed")
+    return _open_verified_directory(
+        root,
+        dir_fd=None,
+        expected=identity,
+        context="opening the artifact root",
+    )
+
+
+def _validate_named_directory(observed: os.stat_result, name: str, device: int) -> None:
+    """Require one existing child of the root to be a private directory."""
+    if stat_module.S_ISLNK(observed.st_mode):
+        raise ArtifactBytePathRejectedError(f"the {name} directory must not be a symlink")
+    if not stat_module.S_ISDIR(observed.st_mode):
+        raise ArtifactBytePathRejectedError(f"the {name} entry must be a directory")
+    if int(observed.st_dev) != device:
+        raise ArtifactByteChangedError(f"the {name} directory is on a different volume")
+    if observed.st_mode & _PRIVATE_WRITE_BITS:
+        raise ArtifactBytePathRejectedError(
+            f"the {name} directory must not be group or world writable"
+        )
+
+
+def _existing_directory_identity(root_fd: int, name: str, device: int) -> DirectoryIdentity:
+    """Validate an existing private store directory without creating it."""
+    try:
+        observed = _stat(name, dir_fd=root_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        raise ArtifactByteUnavailableError(f"the {name} directory is not available") from None
+    except OSError as exc:
+        _raise_read_os_error(exc, f"inspecting the {name} directory")
+    _validate_named_directory(observed, name, device)
+    return DirectoryIdentity(int(observed.st_dev), int(observed.st_ino))
+
+
+def _validate_partition_entry(observed: os.stat_result, device: int) -> None:
+    """Require one content-address partition to be a private directory."""
+    if stat_module.S_ISLNK(observed.st_mode):
+        raise ArtifactBytePathRejectedError("the content-address partition path is a symlink")
+    if not stat_module.S_ISDIR(observed.st_mode):
+        raise ArtifactBytePathRejectedError("the content-address partition path is not a directory")
+    if int(observed.st_dev) != device:
+        raise ArtifactByteChangedError("the content-address partition is on a different volume")
+    if observed.st_mode & _PRIVATE_WRITE_BITS:
+        raise ArtifactBytePathRejectedError(
+            "the content-address partition is group or world writable"
+        )
+
+
+def _open_existing_partition(blob_fd: int, prefix: str, device: int) -> int | None:
+    """Open an existing partition, or return ``None`` when it is absent."""
+    try:
+        observed = _stat(prefix, dir_fd=blob_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        _raise_read_os_error(exc, "inspecting the content-address partition")
+    _validate_partition_entry(observed, device)
+    identity = DirectoryIdentity(int(observed.st_dev), int(observed.st_ino))
+    return _open_verified_directory(
+        prefix,
+        dir_fd=blob_fd,
+        expected=identity,
+        context="opening the content-address partition",
+    )
+
+
+def _read_blob_verified(
+    partition_fd: int,
+    digest: str,
+    expected_size: int,
+    max_bytes: int,
+    device: int,
+) -> bytes:
+    """Read, bound and fully hash one content-addressed entry before returning it.
+
+    The entry is opened relative to the verified partition with ``O_NOFOLLOW``,
+    its identity is compared before and after the read, and the result is
+    returned only when the byte count equals the recorded size and the SHA-256
+    equals the address. Nothing is written, flushed or removed.
+    """
+    try:
+        observed = _stat(digest, dir_fd=partition_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        raise ArtifactByteUnavailableError("the artifact bytes are not available") from None
+    except OSError as exc:
+        _raise_read_os_error(exc, "inspecting the content-addressed path")
+    if stat_module.S_ISLNK(observed.st_mode):
+        raise ArtifactBytePathRejectedError("the content-addressed path is a symlink")
+    if not stat_module.S_ISREG(observed.st_mode):
+        raise ArtifactBytePathRejectedError("the content-addressed path is not a regular file")
+    if int(observed.st_dev) != device:
+        raise ArtifactByteChangedError("the content-addressed path is on a different volume")
+    if observed.st_mode & 0o077:
+        raise ArtifactBytePathRejectedError("artifact bytes are accessible to group or world")
+    if int(observed.st_size) != expected_size:
+        raise ArtifactByteUnavailableError("the artifact bytes do not match the recorded size")
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    try:
+        fd = _open(digest, flags, dir_fd=partition_fd)
+    except FileNotFoundError:
+        raise ArtifactByteUnavailableError("the artifact bytes are not available") from None
+    except OSError as exc:
+        _raise_read_os_error(exc, "opening artifact bytes")
+
+    hasher = hashlib.sha256()
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        opened = _fstat(fd)
+        if not stat_module.S_ISREG(opened.st_mode) or (
+            int(opened.st_dev),
+            int(opened.st_ino),
+        ) != (int(observed.st_dev), int(observed.st_ino)):
+            raise ArtifactByteChangedError("artifact bytes changed while being opened")
+        while True:
+            try:
+                chunk = _read(fd, READ_CHUNK_BYTES)
+            except OSError as exc:
+                _raise_read_os_error(exc, "reading artifact bytes")
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > expected_size or total > max_bytes:
+                raise ArtifactByteUnavailableError("the artifact bytes exceed the recorded size")
+            hasher.update(chunk)
+            chunks.append(chunk)
+        after = _fstat(fd)
+    finally:
+        os.close(fd)
+    if total != expected_size or int(after.st_size) != expected_size:
+        raise ArtifactByteUnavailableError("the artifact bytes do not match the recorded size")
+    if hasher.hexdigest() != digest:
+        raise ArtifactByteUnavailableError("the artifact bytes do not match their content address")
+    return b"".join(chunks)
+
+
+def _raise_read_os_error(exc: OSError, context: str) -> NoReturn:
+    """Map a read-side OS failure; a vanished path is unavailable, not changed."""
+    if exc.errno == errno_module.ENOENT:
+        raise ArtifactByteUnavailableError(
+            f"{context} failed: the artifact bytes are not available"
+        ) from None
+    _raise_os_error(exc, context)
+
+
 def _ensure_private_directory(
     root_fd: int, name: str, device: int
 ) -> tuple[DirectoryIdentity, bool]:
@@ -818,16 +1105,7 @@ def _ensure_private_directory(
             _raise_os_error(exc, f"inspecting the {name} directory")
     except OSError as exc:
         _raise_os_error(exc, f"inspecting the {name} directory")
-    if stat_module.S_ISLNK(observed.st_mode):
-        raise ArtifactBytePathRejectedError(f"the {name} directory must not be a symlink")
-    if not stat_module.S_ISDIR(observed.st_mode):
-        raise ArtifactBytePathRejectedError(f"the {name} entry must be a directory")
-    if int(observed.st_dev) != device:
-        raise ArtifactByteChangedError(f"the {name} directory is on a different volume")
-    if observed.st_mode & _PRIVATE_WRITE_BITS:
-        raise ArtifactBytePathRejectedError(
-            f"the {name} directory must not be group or world writable"
-        )
+    _validate_named_directory(observed, name, device)
     identity = DirectoryIdentity(int(observed.st_dev), int(observed.st_ino))
     fd = _open_verified_directory(
         name, dir_fd=root_fd, expected=identity, context=f"opening the {name} directory"
@@ -951,6 +1229,24 @@ def _require_size(size: int, policy: ArtifactBytePolicy) -> int:
     return size
 
 
+def _require_content_size(size: int) -> int:
+    """Bound a recorded artifact size for a read, independent of any policy."""
+    if isinstance(size, bool) or not 0 <= size <= MAX_ARTIFACT_BYTES:
+        raise ArtifactByteInvalidRequestError(
+            f"expected_size must be between 0 and {MAX_ARTIFACT_BYTES}"
+        )
+    return size
+
+
+def _require_read_limit(limit: int) -> int:
+    """Require a positive, explicitly bounded read limit."""
+    if isinstance(limit, bool) or not 0 < limit <= MAX_ARTIFACT_BYTES:
+        raise ArtifactByteInvalidRequestError(
+            f"max_bytes must be between 1 and {MAX_ARTIFACT_BYTES}"
+        )
+    return limit
+
+
 def _content_ref(digest: str) -> str:
     return f"{BLOB_DIRNAME}/{digest[:2]}/{digest}"
 
@@ -981,10 +1277,12 @@ __all__ = [
     "ArtifactByteInvalidRequestError",
     "ArtifactBytePathRejectedError",
     "ArtifactBytePolicy",
+    "ArtifactByteReader",
     "ArtifactByteReceipt",
     "ArtifactByteSizeMismatchError",
     "ArtifactByteStager",
     "ArtifactByteStateError",
+    "ArtifactByteUnavailableError",
     "ArtifactByteUnsupportedError",
     "DirectoryIdentity",
     "artifact_byte_capabilities",

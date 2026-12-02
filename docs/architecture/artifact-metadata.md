@@ -162,6 +162,13 @@ read the bytes and verify the digest, and treat a missing, truncated or
 mismatched file as unavailable even when metadata is valid. Metadata remains
 necessary: without an active scoped row the bytes must not be served.
 
+`yantra.storage.artifact_read.read_artifact_bytes` is that access path: it
+requires this module's active scoped row, evaluates the stored lineage with the
+existing access-decision helper, reads through
+`yantra.storage.artifact_bytes.ArtifactByteReader` (full size and digest
+verification, no path exposure) and re-reads the row before returning bytes.
+See `artifact-verified-read.md`.
+
 ## Tombstones
 
 `tombstone_artifact_metadata` performs one compare-and-set transition:
@@ -286,9 +293,10 @@ uv run pyright src/yantra/storage/artifact_metadata.py
 
 * wire `ensure_artifact_metadata_schema` into the main adapter's migration
   ledger and writer queue, including schema-version reporting;
-* build the read path that resolves `content_ref`, verifies bytes against the
-  digest and treats absence or corruption as unavailable;
-* leases and in-flight read/write tracking that defer tombstone cleanup;
+* leases and in-flight read/write tracking that defer tombstone cleanup; the
+  verified read path (`yantra.storage.artifact_read`) closes revocation at the
+  end of its own call but takes no lease, so a tombstone landing after that
+  check cannot recall bytes already returned;
 * orphan sweep consuming `.staging` leftovers and tombstoned rows after a
   grace period, with physical deletion as a separate authorized step;
 * retention policy and backup manifests that record referenced content

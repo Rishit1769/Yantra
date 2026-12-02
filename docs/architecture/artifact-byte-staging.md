@@ -76,11 +76,40 @@ receipt = await stage_artifact_bytes_async(
 | `file_fsynced` | the artifact file was flushed before the receipt |
 | `directory_fsynced` | the entry and its parent store directories were flushed |
 
-There is deliberately no `read`, `open`, `list`, `iter` or `sweep` API. A caller
-can address bytes only through an exact digest it already holds, so bytes
+There is deliberately no `list`, `iter`, `scan` or `sweep` API. A caller can
+address bytes only through an exact digest and size it already holds, so bytes
 published before a metadata commit (orphans) cannot be discovered through this
 module. `content_ref` is a reference, not a capability: resolving it is the job
-of the later read path, which must check metadata, ownership and leases.
+of `yantra.storage.artifact_read`, which checks metadata, ownership and lineage
+before asking for bytes.
+
+## Verified reads
+
+`ArtifactByteReader` is the read-only counterpart. `ArtifactByteReader.open`
+validates the existing root and `artifacts` directory identity but **creates
+nothing**: a missing store layout is `ArtifactByteUnavailableError`, not a
+directory to be made. `read_verified(digest, expected_size, max_bytes)`:
+
+* requires the exact 64-character lowercase digest, a declared size and a
+  positive `max_bytes` limit no larger than the 1 GiB ceiling, and refuses a
+  declared size above the limit before touching the filesystem;
+* revalidates the root identity, the store directory and the partition
+  relative to verified descriptors with `O_DIRECTORY | O_NOFOLLOW`, and
+  requires the entry to be a regular file on the trusted device without
+  group/world access;
+* opens the entry with `O_NOFOLLOW`, compares `(st_dev, st_ino)` before and
+  after the read, reads at most `min(expected_size, max_bytes)` bytes, and
+  returns nothing unless the byte count equals the declared size and the
+  SHA-256 equals the address;
+* writes, flushes and unlinks nothing. A failed read leaves the store exactly
+  as it was.
+
+Read-side failures map to `ArtifactByteUnavailableError` (absent partition or
+entry, size disagreement, digest disagreement, entry vanished mid-read), a
+path rejection (symlink, non-regular entry, group/world access, cross-device
+partition) or `ArtifactByteChangedError` (root or inode identity changed).
+`yantra.storage.artifact_read` collapses all of them into one "not available"
+result for callers.
 
 ## Publication protocol
 
@@ -257,7 +286,8 @@ uv run pyright src/yantra/storage/artifact_bytes.py
 ## Remaining work
 
 * metadata transaction, lineage and state commit that references the receipt;
-* read path with ownership, metadata, lease and digest verification;
+* lease-aware access: verified reads exist in `yantra.storage.artifact_read`,
+  but in-flight lease tracking that defers physical cleanup is not wired;
 * staging lease, crash detection and orphan sweep with a grace period;
 * tombstone, revocation and deferred physical deletion;
 * artifact manifest and hash verification in backup/restore;
