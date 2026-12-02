@@ -543,6 +543,16 @@ def test_attempt_and_claim_transitions_are_single_use() -> None:
     assert not claim_transition_allowed(DispatchClaimState.ISSUED, DispatchClaimState.ISSUED)
 
 
+def test_redeemed_attempt_may_settle_without_a_synthetic_outbound_marker() -> None:
+    # Transaction B commits REDEEMED together with the durable outbound intent;
+    # a connector that never marks the outbound boundary still settles directly.
+    assert attempt_transition_allowed(AttemptState.REDEEMED, AttemptState.RECEIPT_RECORDED)
+    assert attempt_transition_allowed(AttemptState.OUTBOUND_STARTED, AttemptState.RECEIPT_RECORDED)
+    assert attempt_transition_allowed(AttemptState.UNKNOWN, AttemptState.RECEIPT_RECORDED)
+    assert not attempt_transition_allowed(AttemptState.CLAIMED, AttemptState.RECEIPT_RECORDED)
+    assert not attempt_transition_allowed(AttemptState.RECORDED, AttemptState.RECEIPT_RECORDED)
+
+
 def test_approval_is_never_returned_to_granted() -> None:
     assert approval_transition_allowed(ApprovalState.PENDING, ApprovalState.GRANTED)
     assert approval_transition_allowed(ApprovalState.GRANTED, ApprovalState.CONSUMED)

@@ -1,4 +1,4 @@
-"""Durable SQLite transactions A and B for the effect journal (spec 12.5 / 13.4).
+"""Durable SQLite transactions A, B and C for the effect journal (spec 12.5 / 13.4).
 
 Transaction A is the only commit that happens before a consequential external
 call. In one ``BEGIN IMMEDIATE`` transaction it:
@@ -53,25 +53,57 @@ arguments and credential payloads never reach the database. A failure at any
 point rolls the whole transaction back, so an approval debit and the journal
 rows commit together or not at all.
 
+Transaction C (``settle_effect_attempt``) is the receipt commit after the
+external call. In one ``BEGIN IMMEDIATE`` transaction it:
+
+* re-checks the authenticated principal against the persisted owner/tenant
+  scope and rebuilds the exact ``EffectBinding`` from persisted metadata;
+* requires the attempt to have a committed outbound intent whose claim digest
+  matches, and refuses evidence observed before that intent committed, so only
+  a real dispatch record can be settled;
+* rebuilds the persisted attempt identity and requires the request to carry the
+  exact invocation, claim digest, attempt state and effect version, then
+  validates the attempt and effect transitions;
+* CAS-settles the attempt to ``RECEIPT_RECORDED`` and advances the effect to the
+  state implied by the receipt outcome with ``version + 1``;
+* commits the minimal receipt, the normalized observation, one ordered
+  ``effect.settled`` event and, only for a fully accepted or confirmed outcome,
+  the versioned next batch cursor;
+* consumes exactly one batch slot: the cursor may move only from its committed
+  position to the next one, and the proposal digest recorded at the prior
+  position must equal the settled effect's proposal digest;
+* replays a byte-identical request as the committed result before judging live
+  authority, and refuses a changed receipt, claim or continuation.
+
+Settlement is a trusted internal seam: it is not exposed through a public or CLI
+surface, and a caller cannot settle an attempt that never recorded durable
+outbound intent. When the live policy version or authority epoch has moved past
+the effect's original binding, evidence that already occurred is still
+persisted under that original scoped binding, but the batch cursor is frozen and
+no advancement or dispatch is enabled. A partial, failed or unknown receipt
+never advances the batch cursor: the uncertainty is preserved for reconciliation
+instead of letting a batch skip past an effect whose outcome is unproven.
+
 Scope
 -----
-Transactions A and B only. Transaction C (receipt settlement), reconciliation,
-recovery and the database writer pool are not implemented here. The host
-supplies SQLite connections and seeds the ``effect_journal_lease``,
-``effect_journal_approval`` and ``effect_journal_retry_authority`` rows from its
-own lease, approval and retry subsystems; this module neither mints leases,
-approvals nor retry authority. Writer integration follows once the SQLite
-foundation is committed.
+Transactions A, B and C only. Provider reconciliation, recovery runs, protected
+reconciliation evidence, restore fencing and the database writer pool are not
+implemented here. The host supplies SQLite connections and seeds the
+``effect_journal_lease``, ``effect_journal_approval`` and
+``effect_journal_retry_authority`` rows from its own lease, approval and retry
+subsystems; this module neither mints leases, approvals nor retry authority.
+Writer integration follows once the SQLite foundation is committed.
 """
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Final
+from typing import Final, cast
 from uuid import UUID
 
 from yantra.core.errors import StorageConflictError, StorageError
@@ -86,22 +118,37 @@ from yantra.storage.effect_contract import (
     DispatchClaimState,
     EffectAttempt,
     EffectBinding,
+    EffectEvidence,
     EffectState,
     EvidenceKind,
     LeaseFence,
     OutboundIntent,
+    ReceiptOutcome,
     RedeemClaimReceipt,
     RedeemClaimRequest,
+    SettleAttemptReceipt,
+    SettleAttemptRequest,
+    SettlementConflict,
+    SettlementReceipt,
+    UncertaintyReason,
+    require_attempt_transition,
+    require_effect_transition,
+    settlement_is_exact_replay,
 )
 from yantra.tools.policy import CanonicalResource, ResourceKind, proposal_digest
 
-EFFECT_JOURNAL_SCHEMA_VERSION: Final = 3
+EFFECT_JOURNAL_SCHEMA_VERSION: Final = 4
 # Short-lived claim bound; a later redemption must still revalidate fence and
 # policy, so this only limits how long an unredeemed claim stays attemptable.
 CLAIM_LIFETIME: Final = timedelta(seconds=30)
 
 _AUTHORIZED_EVENT_KIND: Final = "effect.authorized"
 _REDEEMED_EVENT_KIND: Final = "effect.redeemed"
+_SETTLED_EVENT_KIND: Final = "effect.settled"
+
+# Only a fully accepted or confirmed outcome may advance a batch cursor; a
+# partial, failed or unknown result is preserved for reconciliation instead.
+_CURSOR_ADVANCING_OUTCOMES: Final = frozenset({ReceiptOutcome.ACCEPTED, ReceiptOutcome.CONFIRMED})
 
 
 class EffectJournalError(StorageError):
@@ -298,6 +345,63 @@ CREATE TABLE IF NOT EXISTS effect_journal_event (
 )
 """
 
+_SETTLEMENT_DDL: Final = """
+CREATE TABLE IF NOT EXISTS effect_journal_settlement (
+    owner_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    effect_id TEXT NOT NULL,
+    invocation_id TEXT NOT NULL,
+    attempt_sequence INTEGER NOT NULL CHECK (attempt_sequence >= 1),
+    claim_digest TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    receipt_digest TEXT NOT NULL,
+    request_digest TEXT NOT NULL,
+    committed_version INTEGER NOT NULL CHECK (committed_version >= 0),
+    event_sequence INTEGER NOT NULL CHECK (event_sequence >= 1),
+    cursor INTEGER NOT NULL CHECK (cursor >= 0),
+    settled_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (owner_id, effect_id, attempt_sequence),
+    UNIQUE (owner_id, invocation_id),
+    FOREIGN KEY (owner_id, tenant_id, effect_id)
+        REFERENCES effect_journal_effect (owner_id, tenant_id, effect_id)
+)
+"""
+
+_OBSERVATION_DDL: Final = """
+CREATE TABLE IF NOT EXISTS effect_journal_observation (
+    owner_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    effect_id TEXT NOT NULL,
+    attempt_sequence INTEGER NOT NULL CHECK (attempt_sequence >= 1),
+    evidence_kind TEXT NOT NULL,
+    evidence_digest TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    provider_reference TEXT,
+    trusted_executor INTEGER NOT NULL CHECK (trusted_executor IN (0, 1)),
+    uncertainty_reason TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (owner_id, effect_id, attempt_sequence),
+    FOREIGN KEY (owner_id, tenant_id, effect_id)
+        REFERENCES effect_journal_effect (owner_id, tenant_id, effect_id)
+)
+"""
+
+_BATCH_CONTINUATION_DDL: Final = """
+CREATE TABLE IF NOT EXISTS effect_journal_batch_continuation (
+    owner_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    response_digest TEXT NOT NULL,
+    proposal_digests TEXT NOT NULL,
+    next_position INTEGER NOT NULL CHECK (next_position >= 0),
+    pending_approval_id TEXT,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (owner_id, run_id)
+)
+"""
+
 _SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
     _EFFECT_DDL,
     _LEASE_DDL,
@@ -306,6 +410,9 @@ _SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
     _ATTEMPT_DDL,
     _OUTBOUND_INTENT_DDL,
     _EVENT_DDL,
+    _SETTLEMENT_DDL,
+    _OBSERVATION_DDL,
+    _BATCH_CONTINUATION_DDL,
 )
 
 
@@ -1215,6 +1322,494 @@ def redeem_effect_claim(
         raise EffectJournalError("effect journal storage operation failed") from exc
 
 
+def _rebuild_settlement_receipt(
+    *,
+    effect_id: UUID,
+    settlement_row: tuple[object, ...],
+    observation_row: tuple[object, ...],
+) -> SettlementReceipt:
+    """Rebuild and verify the committed receipt from settlement and observation rows."""
+    (
+        stored_invocation,
+        stored_sequence,
+        stored_claim_digest,
+        stored_outcome,
+        stored_receipt_digest,
+        stored_settled_at,
+    ) = settlement_row
+    (
+        stored_kind,
+        stored_evidence_digest,
+        stored_observed_at,
+        stored_reference,
+        stored_trusted,
+        stored_reason,
+    ) = observation_row
+    try:
+        receipt = SettlementReceipt(
+            effect_id=effect_id,
+            invocation_id=UUID(str(stored_invocation)),
+            attempt_sequence=int(str(stored_sequence)),
+            claim_digest=str(stored_claim_digest),
+            outcome=ReceiptOutcome(str(stored_outcome)),
+            evidence=EffectEvidence(
+                kind=EvidenceKind(str(stored_kind)),
+                evidence_digest=str(stored_evidence_digest),
+                observed_at=_parse_utc(str(stored_observed_at)),
+                provider_reference=(
+                    str(stored_reference) if stored_reference is not None else None
+                ),
+                trusted_executor=bool(int(str(stored_trusted))),
+            ),
+            uncertainty_reason=(
+                UncertaintyReason(str(stored_reason)) if stored_reason is not None else None
+            ),
+            settled_at=_parse_utc(str(stored_settled_at)),
+        )
+    except (ValueError, TypeError) as exc:
+        raise EffectJournalError("persisted settlement receipt is invalid") from exc
+    if receipt.digest() != str(stored_receipt_digest):
+        raise EffectJournalError("persisted settlement receipt digest does not match its metadata")
+    return receipt
+
+
+def _committed_batch_cursor(connection: sqlite3.Connection, binding: EffectBinding) -> int:
+    """Return the committed batch position for the run without changing it."""
+    row = _fetch_one(
+        connection,
+        "SELECT tenant_id, next_position FROM effect_journal_batch_continuation"
+        " WHERE owner_id = ? AND run_id = ?",
+        (str(binding.owner_id), str(binding.run_id)),
+    )
+    if row is None:
+        return 0
+    stored_tenant, stored_position = row
+    if str(stored_tenant) != str(binding.tenant_id):
+        raise EffectJournalDenied("batch continuation belongs to a different tenant scope")
+    return int(str(stored_position))
+
+
+def _advance_batch_continuation(
+    connection: sqlite3.Connection,
+    *,
+    binding: EffectBinding,
+    request: SettleAttemptRequest,
+    trusted: TrustedAuthority,
+    settled_proposal_digest: str,
+) -> int:
+    """Consume exactly one batch slot bound to the settled effect's proposal.
+
+    The cursor may move only from its committed position to the next one, and
+    the proposal digest recorded at the prior position must equal the proposal
+    digest of the effect actually settled. A jump, a repeated position or a
+    digest for a different proposal is a typed conflict.
+    """
+    continuation = request.continuation
+    if continuation is None:
+        return _committed_batch_cursor(connection, binding)
+    if continuation.run_id != binding.run_id:
+        raise EffectJournalDenied("batch continuation belongs to a different run")
+
+    now_text = _utc_text(trusted.now)
+    encoded = json.dumps(list(continuation.proposal_digests), separators=(",", ":"))
+    pending_approval = (
+        str(continuation.pending_approval_id)
+        if continuation.pending_approval_id is not None
+        else None
+    )
+    row = _fetch_one(
+        connection,
+        "SELECT tenant_id, response_digest, proposal_digests, next_position, version"
+        " FROM effect_journal_batch_continuation WHERE owner_id = ? AND run_id = ?",
+        (str(binding.owner_id), str(continuation.run_id)),
+    )
+    if row is None:
+        prior_position = 0
+        stored_version = 1
+    else:
+        stored_tenant, stored_response, stored_proposals, stored_position, stored_version = row
+        if str(stored_tenant) != str(binding.tenant_id):
+            raise EffectJournalDenied("batch continuation belongs to a different tenant scope")
+        prior_position = int(str(stored_position))
+        if str(stored_response) != continuation.response_digest:
+            raise EffectJournalConflict("batch continuation does not match the recorded batch")
+        decoded: object = json.loads(str(stored_proposals))
+        if not isinstance(decoded, list):
+            raise EffectJournalError("persisted batch continuation proposals are invalid")
+        stored_digests = tuple(str(item) for item in cast("list[object]", decoded))
+        if stored_digests != continuation.proposal_digests:
+            raise EffectJournalConflict("batch continuation does not match the recorded batch")
+        stored_version = int(str(stored_version))
+
+    if continuation.next_position != prior_position + 1:
+        raise EffectJournalConflict("batch cursor must advance exactly one slot")
+    if prior_position >= len(continuation.proposal_digests):
+        raise EffectJournalConflict("batch cursor position is not recorded in the batch")
+    if continuation.proposal_digests[prior_position] != settled_proposal_digest:
+        raise EffectJournalConflict("batch slot does not match the settled effect")
+
+    if row is None:
+        connection.execute(
+            "INSERT INTO effect_journal_batch_continuation ("
+            " owner_id, tenant_id, run_id, response_digest, proposal_digests,"
+            " next_position, pending_approval_id, version, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                str(binding.owner_id),
+                str(binding.tenant_id),
+                str(continuation.run_id),
+                continuation.response_digest,
+                encoded,
+                continuation.next_position,
+                pending_approval,
+                1,
+                now_text,
+            ),
+        )
+        return continuation.next_position
+
+    cursor = connection.execute(
+        "UPDATE effect_journal_batch_continuation"
+        " SET response_digest = ?, proposal_digests = ?, next_position = ?,"
+        " pending_approval_id = ?, version = version + 1, updated_at = ?"
+        " WHERE owner_id = ? AND run_id = ? AND version = ? AND next_position = ?",
+        (
+            continuation.response_digest,
+            encoded,
+            continuation.next_position,
+            pending_approval,
+            now_text,
+            str(binding.owner_id),
+            str(continuation.run_id),
+            stored_version,
+            prior_position,
+        ),
+    )
+    if cursor.rowcount != 1:
+        raise EffectJournalConflict("batch cursor is stale")
+    return continuation.next_position
+
+
+def settle_effect_attempt(
+    connection: sqlite3.Connection,
+    *,
+    principal: Principal,
+    request: SettleAttemptRequest,
+    sample_authority: Callable[[], TrustedAuthority],
+) -> SettleAttemptReceipt:
+    """Commit transaction C: receipt, observation, event and batch cursor.
+
+    The binding, attempt identity and claim digest are taken from persisted
+    metadata, never from the request. ``sample_authority`` must be a local,
+    bounded sampler and runs after ``BEGIN IMMEDIATE`` so a pre-lock sample
+    cannot age into a stale policy or back-dated evidence. A byte-identical
+    retry returns the committed result before live authority is judged; a
+    changed receipt, claim or continuation is a typed conflict. Evidence is
+    persisted even after a policy revision or epoch revocation, but the batch
+    cursor only advances while the effect's original binding still matches live
+    authority.
+    """
+    binding = request.binding
+    if principal.owner_id != binding.owner_id or principal.tenant_id != binding.tenant_id:
+        raise EffectJournalDenied("authenticated principal does not own the effect journal scope")
+    if request.receipt.settled_at < request.receipt.evidence.observed_at:
+        raise EffectJournalDenied("settlement time cannot precede the observed evidence")
+    try:
+        with _immediate_transaction(connection):
+            trusted = sample_authority()
+
+            effect_row = _fetch_one(
+                connection,
+                "SELECT tenant_id, run_id, task_id, account, policy_version,"
+                " authority_epoch, target_kind, target_identifier, operation,"
+                " idempotency_reference, proposal_digest, state,"
+                " current_attempt_sequence, version"
+                " FROM effect_journal_effect WHERE owner_id = ? AND effect_id = ?",
+                (str(binding.owner_id), str(request.effect_id)),
+            )
+            if effect_row is None:
+                raise EffectJournalDenied("effect is not recorded")
+            (
+                stored_tenant,
+                stored_run,
+                stored_task,
+                stored_account,
+                stored_policy,
+                stored_epoch,
+                _stored_target_kind,
+                _stored_target_identifier,
+                _stored_operation,
+                _stored_idempotency,
+                stored_effect_proposal,
+                stored_effect_state,
+                stored_current_sequence,
+                stored_effect_version,
+            ) = effect_row
+            if str(stored_tenant) != str(binding.tenant_id):
+                raise EffectJournalDenied("effect belongs to a different tenant scope")
+            try:
+                persisted_binding = EffectBinding(
+                    owner_id=binding.owner_id,
+                    tenant_id=UUID(str(stored_tenant)),
+                    run_id=UUID(str(stored_run)),
+                    task_id=UUID(str(stored_task)),
+                    account=str(stored_account) if stored_account is not None else None,
+                    policy_version=str(stored_policy),
+                    authority_epoch=int(str(stored_epoch)),
+                )
+            except (ValueError, TypeError) as exc:
+                raise EffectJournalError("persisted effect binding is invalid") from exc
+            if persisted_binding != binding:
+                raise EffectJournalDenied("settlement binding does not match the recorded effect")
+
+            attempt_row = _fetch_one(
+                connection,
+                "SELECT tenant_id, invocation_id, state, claim_digest, proposal_digest"
+                " FROM effect_journal_attempt"
+                " WHERE owner_id = ? AND effect_id = ? AND sequence = ?",
+                (str(binding.owner_id), str(request.effect_id), request.attempt_sequence),
+            )
+            if attempt_row is None:
+                raise EffectJournalDenied("attempt is not recorded")
+            (
+                attempt_tenant,
+                stored_invocation,
+                stored_attempt_state,
+                stored_attempt_claim,
+                stored_attempt_proposal,
+            ) = attempt_row
+            if str(attempt_tenant) != str(binding.tenant_id):
+                raise EffectJournalDenied("attempt belongs to a different tenant scope")
+            if str(stored_invocation) != str(request.invocation_id):
+                raise EffectJournalConflict("attempt invocation does not match the settlement")
+            if str(stored_attempt_proposal) != str(stored_effect_proposal):
+                raise EffectJournalError("stored attempt proposal does not match the effect")
+            if str(stored_attempt_claim) != request.claim_digest:
+                raise EffectJournalConflict("settlement claim does not match the recorded attempt")
+
+            settlement_row = _fetch_one(
+                connection,
+                "SELECT invocation_id, attempt_sequence, claim_digest, outcome,"
+                " receipt_digest, settled_at, committed_version, event_sequence, cursor,"
+                " request_digest"
+                " FROM effect_journal_settlement"
+                " WHERE owner_id = ? AND effect_id = ? AND attempt_sequence = ?",
+                (str(binding.owner_id), str(request.effect_id), request.attempt_sequence),
+            )
+            if settlement_row is not None:
+                observation_row = _fetch_one(
+                    connection,
+                    "SELECT evidence_kind, evidence_digest, observed_at, provider_reference,"
+                    " trusted_executor, uncertainty_reason"
+                    " FROM effect_journal_observation"
+                    " WHERE owner_id = ? AND effect_id = ? AND attempt_sequence = ?",
+                    (str(binding.owner_id), str(request.effect_id), request.attempt_sequence),
+                )
+                if observation_row is None:
+                    raise EffectJournalError("committed settlement is missing its observation")
+                replay_identity = settlement_row[:6]
+                stored_receipt = _rebuild_settlement_receipt(
+                    effect_id=request.effect_id,
+                    settlement_row=replay_identity,
+                    observation_row=observation_row,
+                )
+                try:
+                    settlement_is_exact_replay(stored_receipt, request.receipt)
+                except SettlementConflict as exc:
+                    raise EffectJournalConflict(
+                        "a different settlement is already recorded for this attempt"
+                    ) from exc
+                if str(settlement_row[9]) != request.digest():
+                    raise EffectJournalConflict(
+                        "a different settlement is already recorded for this attempt"
+                    )
+                return SettleAttemptReceipt(
+                    committed_version=int(str(settlement_row[6])),
+                    receipt=stored_receipt,
+                    event_sequence=int(str(settlement_row[7])),
+                    cursor=int(str(settlement_row[8])),
+                )
+
+            if str(stored_attempt_state) != request.expected_attempt_state.value:
+                raise EffectJournalConflict("attempt state conflict")
+            try:
+                require_attempt_transition(
+                    request.expected_attempt_state, AttemptState.RECEIPT_RECORDED
+                )
+            except ValueError as exc:
+                raise EffectJournalConflict("attempt state conflict") from exc
+            if str(stored_effect_state) != EffectState.IN_PROGRESS.value:
+                raise EffectJournalConflict("effect state conflict")
+            if int(str(stored_current_sequence)) != request.attempt_sequence:
+                raise EffectJournalConflict("effect attempt state conflict")
+            if int(str(stored_effect_version)) != request.expected_version:
+                raise EffectJournalConflict("effect version conflict")
+
+            if request.receipt.settled_at > trusted.now:
+                raise EffectJournalDenied("settlement time is ahead of the trusted clock")
+            if request.receipt.evidence.observed_at > trusted.now:
+                raise EffectJournalDenied("evidence was observed ahead of the trusted clock")
+
+            intent_row = _fetch_one(
+                connection,
+                "SELECT claim_digest, created_at FROM effect_journal_outbound_intent"
+                " WHERE owner_id = ? AND effect_id = ? AND attempt_sequence = ?"
+                " AND invocation_id = ?",
+                (
+                    str(binding.owner_id),
+                    str(request.effect_id),
+                    request.attempt_sequence,
+                    str(request.invocation_id),
+                ),
+            )
+            if intent_row is None:
+                raise EffectJournalConflict("settlement requires a committed outbound intent")
+            intent_claim, intent_created = intent_row
+            if str(intent_claim) != request.claim_digest:
+                raise EffectJournalConflict("settlement requires a committed outbound intent")
+            if request.receipt.evidence.observed_at < _parse_utc(str(intent_created)):
+                raise EffectJournalDenied("evidence predates the committed outbound intent")
+
+            # A stale policy version or revoked authority epoch freezes the batch
+            # cursor but never discards evidence that already occurred: the
+            # receipt and observation commit under the original scoped binding.
+            live_authority = (
+                persisted_binding.policy_version == trusted.policy_version
+                and persisted_binding.authority_epoch == trusted.authority_epoch
+            )
+
+            settled_effect_state = SettleAttemptReceipt(
+                committed_version=request.expected_version + 1,
+                receipt=request.receipt,
+                event_sequence=1,
+                cursor=0,
+            ).effect_state
+            try:
+                require_effect_transition(EffectState.IN_PROGRESS, settled_effect_state)
+            except ValueError as exc:
+                raise EffectJournalConflict("effect state conflict") from exc
+
+            if live_authority and request.receipt.outcome in _CURSOR_ADVANCING_OUTCOMES:
+                cursor = _advance_batch_continuation(
+                    connection,
+                    binding=persisted_binding,
+                    request=request,
+                    trusted=trusted,
+                    settled_proposal_digest=str(stored_effect_proposal),
+                )
+            else:
+                cursor = _committed_batch_cursor(connection, persisted_binding)
+            now_text = _utc_text(trusted.now)
+            attempt_update = connection.execute(
+                "UPDATE effect_journal_attempt SET state = ?, evidence_kind = ?,"
+                " evidence_digest = ?, updated_at = ?"
+                " WHERE owner_id = ? AND tenant_id = ? AND effect_id = ? AND sequence = ?"
+                " AND state = ? AND claim_digest = ?",
+                (
+                    AttemptState.RECEIPT_RECORDED.value,
+                    request.receipt.evidence.kind.value,
+                    request.receipt.evidence.evidence_digest,
+                    now_text,
+                    str(binding.owner_id),
+                    str(binding.tenant_id),
+                    str(request.effect_id),
+                    request.attempt_sequence,
+                    request.expected_attempt_state.value,
+                    request.claim_digest,
+                ),
+            )
+            if attempt_update.rowcount != 1:
+                raise EffectJournalConflict("attempt state conflict")
+            effect_update = connection.execute(
+                "UPDATE effect_journal_effect"
+                " SET state = ?, version = version + 1, updated_at = ?"
+                " WHERE owner_id = ? AND tenant_id = ? AND effect_id = ?"
+                " AND state = ? AND current_attempt_sequence = ? AND version = ?",
+                (
+                    settled_effect_state.value,
+                    now_text,
+                    str(binding.owner_id),
+                    str(binding.tenant_id),
+                    str(request.effect_id),
+                    EffectState.IN_PROGRESS.value,
+                    request.attempt_sequence,
+                    request.expected_version,
+                ),
+            )
+            if effect_update.rowcount != 1:
+                raise EffectJournalConflict("effect version conflict")
+
+            event_sequence = _append_event(
+                connection,
+                binding=persisted_binding,
+                effect_id=request.effect_id,
+                invocation_id=request.invocation_id,
+                kind=_SETTLED_EVENT_KIND,
+                evidence_digest=request.digest(),
+                created_at=trusted.now,
+            )
+            connection.execute(
+                "INSERT INTO effect_journal_settlement ("
+                " owner_id, tenant_id, effect_id, invocation_id, attempt_sequence,"
+                " claim_digest, outcome, receipt_digest, request_digest,"
+                " committed_version, event_sequence, cursor, settled_at, created_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(binding.owner_id),
+                    str(binding.tenant_id),
+                    str(request.effect_id),
+                    str(request.invocation_id),
+                    request.attempt_sequence,
+                    request.claim_digest,
+                    request.receipt.outcome.value,
+                    request.receipt.digest(),
+                    request.digest(),
+                    request.expected_version + 1,
+                    event_sequence,
+                    cursor,
+                    _utc_text(request.receipt.settled_at),
+                    now_text,
+                ),
+            )
+            connection.execute(
+                "INSERT INTO effect_journal_observation ("
+                " owner_id, tenant_id, effect_id, attempt_sequence, evidence_kind,"
+                " evidence_digest, observed_at, provider_reference, trusted_executor,"
+                " uncertainty_reason, created_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(binding.owner_id),
+                    str(binding.tenant_id),
+                    str(request.effect_id),
+                    request.attempt_sequence,
+                    request.receipt.evidence.kind.value,
+                    request.receipt.evidence.evidence_digest,
+                    _utc_text(request.receipt.evidence.observed_at),
+                    request.receipt.evidence.provider_reference,
+                    1 if request.receipt.evidence.trusted_executor else 0,
+                    (
+                        request.receipt.uncertainty_reason.value
+                        if request.receipt.uncertainty_reason is not None
+                        else None
+                    ),
+                    now_text,
+                ),
+            )
+            receipt = SettleAttemptReceipt(
+                committed_version=request.expected_version + 1,
+                receipt=request.receipt,
+                event_sequence=event_sequence,
+                cursor=cursor,
+            )
+        return receipt
+    except sqlite3.IntegrityError as exc:
+        raise EffectJournalConflict("effect journal integrity conflict") from exc
+    except sqlite3.OperationalError as exc:
+        raise EffectJournalError("effect journal storage operation failed") from exc
+    except sqlite3.Error as exc:
+        raise EffectJournalError("effect journal storage operation failed") from exc
+
+
 __all__ = [
     "CLAIM_LIFETIME",
     "EFFECT_JOURNAL_SCHEMA_VERSION",
@@ -1226,4 +1821,5 @@ __all__ = [
     "authorize_effect_attempt",
     "ensure_effect_journal_schema",
     "redeem_effect_claim",
+    "settle_effect_attempt",
 ]

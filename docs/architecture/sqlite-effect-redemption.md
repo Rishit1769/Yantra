@@ -1,8 +1,8 @@
 # SQLite effect redemption (transaction B)
 
-Status: implemented and tested on local SQLite fixture databases. Transaction C
-(receipt settlement), reconciliation, recovery and writer-pool integration are
-not implemented.
+Status: implemented and tested on local SQLite fixture databases. See
+[SQLite effect settlement](sqlite-effect-settlement.md) for transaction C.
+Reconciliation, recovery and writer-pool integration remain pending.
 
 This document describes the transaction-B half of `yantra.storage.effect_sql`
 from the approved specification (12.5, 13.4). Transaction A is documented in
@@ -73,7 +73,7 @@ effect update, outbound-intent insert and event together.
 ## Persisted metadata
 
 Transaction B adds one private table, created idempotently by
-`ensure_effect_journal_schema` (schema version 3):
+`ensure_effect_journal_schema` (the outbound intent was introduced in schema version 3):
 
 | Table | Contents |
 |---|---|
@@ -132,7 +132,7 @@ lease helper and event helper were factored out.
 
 ## Deliberately out of scope
 
-- Transaction C (receipt settlement), reconciliation and recovery.
+- Reconciliation and crash recovery.
 - The external network call and connector dispatch; this module stops at the
   durable intent.
 - The database writer pool, WAL/synchronous configuration and migration ledger.

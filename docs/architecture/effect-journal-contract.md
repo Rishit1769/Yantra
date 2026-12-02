@@ -89,8 +89,8 @@ Transition predicates cover logical effects, attempts, approvals and claims:
   `FAILED` or `UNKNOWN`; `UNKNOWN -> RECONCILING -> CONFIRMED/PARTIAL/FAILED/
   UNKNOWN`; `DENIED`/`CANCELLED` only before dispatch; `CONFIRMED`, `PARTIAL`,
   `FAILED`, `DENIED` and `CANCELLED` are terminal.
-- Attempt: `RECORDED -> CLAIMED -> REDEEMED -> OUTBOUND_STARTED ->
-  RECEIPT_RECORDED`, with `PRE_DISPATCH_FAILED` and `UNKNOWN` as defined exits;
+- Attempt: `RECORDED -> CLAIMED -> REDEEMED -> RECEIPT_RECORDED` after durable
+  outbound intent, with optional `OUTBOUND_STARTED` and `PRE_DISPATCH_FAILED` and `UNKNOWN` as defined exits;
   `UNKNOWN` may only become `RECEIPT_RECORDED` after reconciliation.
 - Approval: `PENDING -> GRANTED/DENIED/EXPIRED/REVOKED`; `GRANTED ->
   CONSUMED/EXPIRED/REVOKED`; `CONSUMED` never returns to `GRANTED`.

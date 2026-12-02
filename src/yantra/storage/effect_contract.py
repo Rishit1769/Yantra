@@ -208,7 +208,15 @@ _ATTEMPT_TRANSITIONS: Final[Mapping[AttemptState, frozenset[AttemptState]]] = {
     AttemptState.RECORDED: frozenset({AttemptState.CLAIMED}),
     AttemptState.CLAIMED: frozenset({AttemptState.REDEEMED, AttemptState.PRE_DISPATCH_FAILED}),
     AttemptState.REDEEMED: frozenset(
-        {AttemptState.OUTBOUND_STARTED, AttemptState.UNKNOWN, AttemptState.PRE_DISPATCH_FAILED}
+        {
+            AttemptState.OUTBOUND_STARTED,
+            # A connector that does not mark the outbound boundary settles the
+            # redeemed attempt directly; redemption already committed the
+            # durable outbound intent before the external call.
+            AttemptState.RECEIPT_RECORDED,
+            AttemptState.UNKNOWN,
+            AttemptState.PRE_DISPATCH_FAILED,
+        }
     ),
     AttemptState.OUTBOUND_STARTED: frozenset({AttemptState.RECEIPT_RECORDED, AttemptState.UNKNOWN}),
     AttemptState.UNKNOWN: frozenset({AttemptState.RECEIPT_RECORDED}),
