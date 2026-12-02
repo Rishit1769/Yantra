@@ -208,6 +208,88 @@ Two indexes support later work without adding a query surface:
 `(owner_id, digest, state)` for content/orphan reconciliation and
 `(state, tombstoned_at)` for tombstone cleanup ordering.
 
+## Read leases and cleanup eligibility
+
+`yantra.storage.artifact_leases` adds the lease and cleanup half of the same
+protocol. It is a separate module so this committed primitive and its evidence
+digest stay unchanged.
+
+> Deletion marks tombstone in DB, revokes access immediately, removes physical
+> bytes only after refs/leases end; record pending cleanup.
+
+### Lease lifecycle
+
+* `acquire_artifact_lease` opens one `BEGIN IMMEDIATE` transaction, resolves
+  the row through `get_artifact_metadata` and requires an active, owner- and
+  tenant-scoped artifact at the caller's exact `expected_version`. The content
+  digest and version are copied from the committed row; the request carries
+  neither.
+* A lease is bounded: the caller supplies a trusted UTC `issued_at` and a
+  positive `lifetime` of at most 15 minutes; `expires_at` is derived by this
+  module. `release_artifact_lease` records a trusted `released_at`, refuses a
+  time before the issue and is idempotent by lease id.
+* A tombstone hides the row from `get_artifact_metadata`, so acquisition after
+  a tombstone is `record_not_found`. A lease issued before the tombstone keeps
+  protecting the digest for cleanup until it is released or expires. It never
+  preserves read access: tombstoning revokes reads regardless of any lease, and
+  the read path does not consult leases.
+* Lookup, release and acquisition are filtered by both owner and tenant, so a
+  foreign lease is indistinguishable from a missing one.
+
+### Store-wide eligibility for one digest
+
+`evaluate_artifact_cleanup_eligibility` is the privileged calculation for old
+content. It runs in one `BEGIN IMMEDIATE` transaction and observes every
+metadata reference and every lease for the digest across all owners and
+tenants. `eligible` is true only when all of the following hold:
+
+| Gate | Blocker when violated |
+|---|---|
+| at least one metadata reference exists for the digest | `no_reference` |
+| no reference is still `active` anywhere in the store | `active_reference` |
+| no lease for the digest is live at `now` anywhere in the store | `live_lease` |
+| every tombstone is at least `orphan_grace` old (a future tombstone cannot prove grace) | `grace_not_elapsed` |
+| no reference declares an unproven deletion dependency | `dependency_unproven` |
+
+Deduplicated content makes this store-wide: two owners may register the same
+content address under different artifact ids, and tombstoning one says nothing
+about the other. A digest with no reference at all is never eligible here; that
+is orphan-sweep territory with its own staging evidence.
+
+The verdict is a bounded value: digest, observation time, an ordered tuple of
+blockers and one evidence digest. It contains no foreign owner, tenant,
+artifact id, reference count or lease count. The evidence digest hashes the
+complete observation plus the grace and blockers, so a verdict cannot be
+assembled from partial state; unreadable lease or reference rows raise
+`ArtifactLeaseIntegrityError` instead of producing a result.
+
+### Stale proofs and the later purge
+
+Eligibility is evidence, not an action. This module never unlinks, moves or
+truncates bytes and exposes no purge entry point. A verdict is bound to
+`observed_at` and `evidence_digest`; because the transaction ends when the
+function returns, a new reference or lease can be committed immediately
+afterwards. The purge unit must therefore:
+
+1. re-run eligibility under the same trusted authority, grace and clock;
+2. refuse to remove anything unless the recomputed verdict is eligible and its
+   evidence digest matches the proof being acted on (or simply use the fresh
+   verdict);
+3. hold the store-level writer exclusion while the final check and unlink run,
+   which this SQLite module cannot provide;
+4. journal pending cleanup before unlinking, per the artifact transaction
+   protocol.
+
+### Lease and eligibility errors
+
+| Error | Meaning |
+|---|---|
+| `ArtifactLeaseError` | base class; messages contain no payloads or paths |
+| `ArtifactLeaseInitializationError` | lease schema setup failed or the connection was in a transaction |
+| `ArtifactLeaseNotFound` | lease or artifact absent, foreign, other-tenant or tombstoned (`record_not_found`) |
+| `ArtifactLeaseConflict` | version, release-time, write-lock or state conflict; nothing changed |
+| `ArtifactLeaseIntegrityError` | stored lease or cleanup evidence is undecodable; never a verdict |
+
 ## Concurrency and transactions
 
 * Registration and tombstoning each run in one `BEGIN IMMEDIATE` transaction
@@ -280,25 +362,62 @@ Two indexes support later work without adding a query surface:
   final row always tombstoned;
 * idempotent schema setup and refusal on an open transaction.
 
+`tests/unit/test_v1_artifact_read_leases.py` covers, on a temporary database
+only:
+
+* acquisition and release round-trip with copied digest/version, derived
+  expiry, live/released state and idempotent re-release;
+* exact active matching (missing, foreign owner, other tenant, stale expected
+  version, post-tombstone), with no lease row left behind on refusal;
+* bounded lifetime and typed UTC clocks, and release times before the issue;
+* a tombstone blocking new leases while the pre-existing lease keeps the digest
+  from becoming eligible until release, and expired leases ceasing to protect
+  without a release;
+* the tombstone/lease race resolved in both orders;
+* the same digest registered by two owners: an active cross-owner reference
+  blocks, and so does a live cross-owner lease, until each ends;
+* grace measured per tombstone, including a future tombstone time failing to
+  prove grace, and an absent reference never being eligible;
+* declared deletion dependencies blocking until proven;
+* multiple blockers reported together, and the verdict disclosing no foreign
+  owner, tenant, artifact id or count;
+* a stale eligible proof becoming ineligible after a new same-digest
+  registration, with a different evidence digest;
+* bounded digest/grace/time inputs, idle-connection refusal, idempotent schema
+  setup, and tampered lease or reference evidence raising integrity instead of
+  producing a verdict.
+
 Run with:
 
 ```bash
-uv run pytest tests/unit/test_v1_artifact_metadata.py
-uv run ruff check src/yantra/storage/artifact_metadata.py tests/unit/test_v1_artifact_metadata.py
-uv run ruff format --check src/yantra/storage/artifact_metadata.py tests/unit/test_v1_artifact_metadata.py
-uv run pyright src/yantra/storage/artifact_metadata.py
+uv run pytest tests/unit/test_v1_artifact_metadata.py tests/unit/test_v1_artifact_read_leases.py
+uv run ruff check src/yantra/storage/artifact_metadata.py \
+  src/yantra/storage/artifact_leases.py \
+  tests/unit/test_v1_artifact_metadata.py tests/unit/test_v1_artifact_read_leases.py
+uv run ruff format --check src/yantra/storage/artifact_metadata.py \
+  src/yantra/storage/artifact_leases.py \
+  tests/unit/test_v1_artifact_metadata.py tests/unit/test_v1_artifact_read_leases.py
+uv run pyright src/yantra/storage/artifact_metadata.py src/yantra/storage/artifact_leases.py
 ```
 
 ## Remaining work
 
-* wire `ensure_artifact_metadata_schema` into the main adapter's migration
-  ledger and writer queue, including schema-version reporting;
-* leases and in-flight read/write tracking that defer tombstone cleanup; the
-  verified read path (`yantra.storage.artifact_read`) closes revocation at the
-  end of its own call but takes no lease, so a tombstone landing after that
-  check cannot recall bytes already returned;
-* orphan sweep consuming `.staging` leftovers and tombstoned rows after a
-  grace period, with physical deletion as a separate authorized step;
+* wire `ensure_artifact_metadata_schema` and `ensure_artifact_lease_schema`
+  into the main adapter's migration ledger and writer queue, including
+  schema-version reporting;
+* runtime wiring of `acquire_artifact_lease` / `release_artifact_lease` into
+  the verified read path, so a caller's in-flight use of returned bytes is
+  covered by a live lease; the read path currently closes revocation at the end
+  of its own call but takes no lease, so a tombstone landing after that check
+  cannot recall bytes already returned;
+* the purge step itself: re-run `evaluate_artifact_cleanup_eligibility` under
+  the same trusted authority and grace, hold the store-level writer exclusion
+  across the final check and unlink, journal pending cleanup, and unlink only
+  in a separate authorized operation — none of that exists in this unit;
+* a trusted deletion-dependency proof seam so `dependency_unproven` can be
+  cleared deliberately rather than never;
+* orphan sweep consuming `.staging` leftovers with its own staged-byte
+  evidence, distinct from this metadata/lease eligibility;
 * retention policy and backup manifests that record referenced content
   digests;
 * runtime registration after a real artifact-producing tool call;
