@@ -684,7 +684,7 @@ class AgentExecutionEngine:
                     return await self.gateway.generate(
                         model=config.model,
                         messages=messages,
-                        tools=self._schemas(config),
+                        tools=self._schemas(config, active_principal),
                         generation=GenerationSettings(max_output_tokens=output_token_limit),
                         timeout_seconds=config.timeout_seconds,
                     )
@@ -1440,21 +1440,27 @@ class AgentExecutionEngine:
                 self._active_runs -= 1
                 await self._stop_maintenance_if_idle()
 
-    def _schemas(self, config: AgentRunConfig) -> tuple[ProviderToolSchema, ...]:
+    def _schemas(
+        self, config: AgentRunConfig, principal: Principal
+    ) -> tuple[ProviderToolSchema, ...]:
         definitions = self.tool_executor.registry.list()
         names = set(config.tool_names)
         definitions = tuple(tool for tool in definitions if tool.name in names)
         eligible: list[ProviderToolSchema] = []
         for tool in definitions:
-            effect = self._authorize(config, tool).effect
+            effect = self._authorize(config, tool, principal).effect
             if effect == PolicyEffect.ALLOW or (
                 effect == PolicyEffect.APPROVAL_REQUIRED and self.approval_provider is not None
             ):
                 eligible.append(tool.provider_schema())
         return tuple(eligible)
 
-    def _authorize(self, config: AgentRunConfig, definition: ToolDefinition) -> PolicyDecision:
+    def _authorize(
+        self, config: AgentRunConfig, definition: ToolDefinition, principal: Principal
+    ) -> PolicyDecision:
         """Apply run authority before consulting a policy that can only restrict it."""
+        if definition.owner_id is not None and definition.owner_id != principal.owner_id:
+            return _denied(PolicyReason.MISSING_BINDING)
         required = definition.permission_scopes
         context = config.permission_context
         if not required:
@@ -1522,7 +1528,7 @@ class AgentExecutionEngine:
         decision. Without a configured resolver the legacy decision is returned
         unchanged, preserving existing integrations.
         """
-        legacy = self._authorize(config, definition)
+        legacy = self._authorize(config, definition, principal)
         resolver = self.exact_grant_resolver
         if resolver is None or legacy.effect is PolicyEffect.DENY:
             return legacy, None

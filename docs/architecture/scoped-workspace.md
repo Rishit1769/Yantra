@@ -93,6 +93,43 @@ durable commit from a committed write whose directory flush was unsupported or
 failed (reported as `False`, not hidden). `atomic_commit` is always `True` for
 a successful call because each mode commits with a single link or replace.
 
+## Registered read tools (`yantra.tools.workspace_tools`)
+
+The primitives above are exposed to the agent loop through ordinary trusted
+registrations. The host, not the model, owns every authorization fact:
+
+* The application constructs `WorkspaceRoot` itself, then either calls
+  `build_workspace_read_tools(root, limits=...)` and registers the result with
+  an explicit `ToolRegistry.register(...)`, or calls
+  `register_workspace_read_tools(registry, root, ...)`.
+* Constructing definitions performs no read, no capability probe and no
+  registration; importing the module does nothing to a registry.
+* Input schemas contain only the relative path fields. There is no field for
+  the root, owner, scopes, limits or policy, so model text cannot select them.
+* Both tools declare the `filesystem.read` scope, `read_only` side effect and
+  low risk. No write, patch, command or process tool is registered here.
+
+| Tool | Input | Observation |
+|---|---|---|
+| `workspace.read_file` | `relative_path` | one `WorkspaceFileObservation` or one denial |
+| `workspace.read_files` | `relative_paths` (bounded batch) | every file or one denial, never partial content |
+
+`WorkspaceReadLimits` sets the tool-level ceilings and intersects them with the
+root's `WorkspaceLimits`: the per-file read cap is the smaller of
+`max_file_bytes`, `max_read_bytes` and the aggregate budget; the batch size is
+the smaller of `max_files` and `max_batch_files`. `max_output_bytes` is declared
+on the `ToolDefinition` and is also checked by the handler against the exact
+canonical-JSON envelope the executor uses, so a delivered observation cannot be
+rejected later by a different ceiling. A value that would not fit is reported
+as `workspace_limit_exceeded` rather than truncated silently.
+
+Observations are portable and normalized: `/`-separated relative paths,
+strictly decoded UTF-8 text (no NUL or C0 control bytes; binary files are
+refused), the SHA-256 digest and the byte count. Denials are one of a fixed set
+of `WorkspaceReadDenialCode` values with fixed messages. They never include the
+canonical root path, raw OS error text, file content, the owner identifier or
+the rejected input.
+
 ## Known limitations
 
 * Not an OS sandbox. It does not isolate the process from the host and cannot
@@ -105,8 +142,12 @@ a successful call because each mode commits with a single link or replace.
 * Because `REPLACE` hashes the whole existing file within the byte cap, very
   large files are intentionally out of scope for this primitive.
 * Durable orchestration, journaling/reconciliation across process restarts,
-  and tool-registry integration are separate later scopes. This module does
-  not persist a journal or reconcile an interrupted rename across crashes.
+  and durable write effects are separate later scopes. This module does not
+  persist a journal or reconcile an interrupted rename across crashes.
+* Only reads are registered as tools. Write, patch and command tools stay
+  unregistered until a durable effect journal can record their effects before
+  dispatch; `WorkspaceRoot.write` remains a direct primitive for trusted host
+  code.
 
 ## Platform parity
 
@@ -126,3 +167,10 @@ Controls actually available and exercised on the macOS development host:
 without these primitives fails closed instead of degrading to path-only
 checks. A local POSIX pass does not establish Windows guarantees; Windows
 support requires a verified handle-based backend and its own tests.
+
+The registered read tools inherit exactly these controls: they add no
+filesystem mechanism of their own, and no read-tool test has been run on
+Windows.
+
+The runtime checks each workspace registration against the authenticated owner
+before exposing its schema and again before dispatch.

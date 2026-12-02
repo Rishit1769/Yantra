@@ -6,6 +6,7 @@ import inspect
 from collections.abc import Callable
 from enum import StrEnum
 from typing import Any
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 from pydantic import ValidationError as PydanticValidationError
@@ -65,6 +66,7 @@ class ToolDefinition(BaseModel):
     execution_boundary: ToolExecutionBoundaryMode = ToolExecutionBoundaryMode.IN_PROCESS
     worker_handler_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_.-]{0,127}$")
     permission_scopes: frozenset[PermissionScope] = frozenset()
+    owner_id: UUID | None = None
     risk_level: ToolRiskLevel = ToolRiskLevel.LOW
     side_effect: SideEffect = SideEffect.UNKNOWN
     timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
