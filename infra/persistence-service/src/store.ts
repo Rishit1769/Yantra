@@ -15,6 +15,7 @@
  */
 
 import type {
+  AcquireWorkerLeaseInput,
   AppendEventInput,
   AppendMessageInput,
   CreateRunInput,
@@ -26,6 +27,7 @@ import type {
   StoredMessage,
   StoredRun,
   StoredSession,
+  StoredWorkerLease,
   WorkloadIdentity,
 } from "./contracts.js";
 
@@ -75,6 +77,21 @@ export interface PersistenceStore {
     runId: string,
     checkpointId: string,
   ): Promise<StoredCheckpoint>;
+
+  /**
+   * Claim or renew one fenced task lease.
+   *
+   * The worker is the authenticated `identity.subjectId`; the task and every
+   * lease lookup are scoped by the authenticated owner/tenant, and an absent or
+   * foreign task is the same not-found error. A claim on an unexpired lease, a
+   * renewal of a stale/expired/wrong-worker/wrong-fence lease, and a renewal of
+   * a lease the caller does not hold all conflict. Expiry and the new expiry
+   * instant are decided by the database, not by the caller.
+   */
+  acquireWorkerLease(
+    identity: WorkloadIdentity,
+    input: AcquireWorkerLeaseInput,
+  ): Promise<StoredWorkerLease>;
 
   /** Allocate the next `(sessionId, ordinal)` and insert in one transaction. */
   appendMessage(

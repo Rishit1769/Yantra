@@ -152,6 +152,367 @@ test("PostgreSQL returns only the exact owner-scoped checkpoint boundary", {
   }
 });
 
+test("PostgreSQL fences concurrent claims, renewal and cross-scope denial", {
+  skip: !fixtureUrl,
+}, async () => {
+  const client = createPersistenceClient({ connectionString: fixtureUrl });
+  const secondClient = createPersistenceClient({ connectionString: fixtureUrl });
+  const identity = { subjectId: "fixture-worker-a", ownerId: randomUUID(), tenantId: randomUUID(), scopes: [] };
+  const otherWorker = { ...identity, subjectId: "fixture-worker-b" };
+  const foreign = { ...identity, ownerId: randomUUID(), tenantId: randomUUID() };
+  const store = new PrismaPersistenceStore(client);
+  const secondStore = new PrismaPersistenceStore(secondClient);
+
+  try {
+    await client.owner.create({
+      data: { ownerId: identity.ownerId, tenantId: identity.tenantId, display: "fixture" },
+    });
+    const taskId = await provisionTask(client, store, identity);
+
+    const claimed = await store.acquireWorkerLease(identity, {
+      action: "claim",
+      taskId,
+      durationSeconds: 300,
+    });
+    assert.equal(claimed.action, "claimed");
+    assert.equal(claimed.taskId, taskId);
+    assert.equal(claimed.workerId, "fixture-worker-a");
+    assert.equal(claimed.fencingVersion, 1);
+    assert.equal(typeof claimed.expiresAt, "string");
+
+    // Expiry is measured by the database: both `expires_at` and the row's
+    // `created_at` default come from the same transaction timestamp.
+    const stored = await client.workerLease.findUnique({ where: { leaseId: claimed.leaseId } });
+    assert.ok(stored !== null, "the claimed lease must be committed");
+    const delta = stored.expiresAt.getTime() - stored.createdAt.getTime();
+    assert.ok(
+      Math.abs(delta - 300_000) <= 1,
+      `lease expiry was not measured from database time (delta ${delta})`,
+    );
+
+    const renewed = await store.acquireWorkerLease(identity, {
+      action: "renew",
+      taskId,
+      durationSeconds: 600,
+      fencingVersion: 1,
+    });
+    assert.equal(renewed.action, "renewed");
+    assert.equal(renewed.leaseId, claimed.leaseId);
+    assert.equal(renewed.fencingVersion, 1);
+    assert.ok(new Date(renewed.expiresAt) > new Date(claimed.expiresAt));
+
+    await assert.rejects(
+      store.acquireWorkerLease(otherWorker, {
+        action: "renew",
+        taskId,
+        durationSeconds: 60,
+        fencingVersion: 1,
+      }),
+      { status: 409 },
+    );
+    await assert.rejects(
+      store.acquireWorkerLease(identity, {
+        action: "renew",
+        taskId,
+        durationSeconds: 60,
+        fencingVersion: 2,
+      }),
+      { status: 409 },
+    );
+    await assert.rejects(
+      store.acquireWorkerLease(otherWorker, { action: "claim", taskId, durationSeconds: 60 }),
+      { status: 409 },
+    );
+    await assert.rejects(
+      store.acquireWorkerLease(foreign, { action: "claim", taskId, durationSeconds: 60 }),
+      { status: 404 },
+    );
+    await assert.rejects(
+      store.acquireWorkerLease(foreign, {
+        action: "renew",
+        taskId,
+        durationSeconds: 60,
+        fencingVersion: 1,
+      }),
+      { status: 404 },
+    );
+
+    // Two independent connections race for one fresh task. Exactly one claim
+    // commits; the loser sees the winner's lease and conflicts.
+    const concurrentTask = await provisionTask(client, store, identity);
+    const race = await Promise.allSettled([
+      store.acquireWorkerLease(identity, {
+        action: "claim",
+        taskId: concurrentTask,
+        durationSeconds: 60,
+      }),
+      secondStore.acquireWorkerLease(otherWorker, {
+        action: "claim",
+        taskId: concurrentTask,
+        durationSeconds: 60,
+      }),
+    ]);
+    assert.equal(race.filter(({ status }) => status === "fulfilled").length, 1);
+    assert.equal(race.find(({ status }) => status === "rejected")?.reason.status, 409);
+    assert.equal(
+      await client.workerLease.count({ where: { taskId: concurrentTask } }),
+      1,
+    );
+  } finally {
+    await closePersistenceClient(client);
+    await closePersistenceClient(secondClient);
+  }
+});
+
+test("PostgreSQL rejects expired and stale renewals and advances fencing on takeover", {
+  skip: !fixtureUrl,
+}, async () => {
+  const client = createPersistenceClient({ connectionString: fixtureUrl });
+  const identity = { subjectId: "fixture-worker-a", ownerId: randomUUID(), tenantId: randomUUID(), scopes: [] };
+  const otherWorker = { ...identity, subjectId: "fixture-worker-b" };
+  const thirdWorker = { ...identity, subjectId: "fixture-worker-c" };
+  const store = new PrismaPersistenceStore(client);
+
+  try {
+    await client.owner.create({
+      data: { ownerId: identity.ownerId, tenantId: identity.tenantId, display: "fixture" },
+    });
+
+    const taskId = await provisionTask(client, store, identity, { status: "RUNNING" });
+    const claimed = await store.acquireWorkerLease(identity, {
+      action: "claim",
+      taskId,
+      durationSeconds: 300,
+    });
+
+    // Simulate an expired lease without waiting.
+    await client.workerLease.update({
+      where: { leaseId: claimed.leaseId },
+      data: { expiresAt: new Date(Date.now() - 60_000) },
+    });
+    await assert.rejects(
+      store.acquireWorkerLease(identity, {
+        action: "renew",
+        taskId,
+        durationSeconds: 300,
+        fencingVersion: claimed.fencingVersion,
+      }),
+      { status: 409 },
+    );
+
+    const takeover = await store.acquireWorkerLease(otherWorker, {
+      action: "claim",
+      taskId,
+      durationSeconds: 300,
+    });
+    assert.equal(takeover.action, "claimed");
+    assert.equal(takeover.fencingVersion, claimed.fencingVersion + 1);
+    assert.notEqual(takeover.leaseId, claimed.leaseId);
+
+    // The displaced worker's exact fence is stale even though the lease row
+    // exists; a third worker cannot steal the now-active lease. Push the old
+    // generation's expiry into the future to prove that being unexpired is not
+    // enough — only the newest generation may renew.
+    await client.workerLease.update({
+      where: { leaseId: claimed.leaseId },
+      data: { expiresAt: new Date(Date.now() + 300_000) },
+    });
+    await assert.rejects(
+      store.acquireWorkerLease(identity, {
+        action: "renew",
+        taskId,
+        durationSeconds: 300,
+        fencingVersion: claimed.fencingVersion,
+      }),
+      { status: 409 },
+    );
+    await assert.rejects(
+      store.acquireWorkerLease(thirdWorker, {
+        action: "claim",
+        taskId,
+        durationSeconds: 300,
+      }),
+      { status: 409 },
+    );
+
+    // A terminal task is not claimable.
+    const completedTask = await provisionTask(client, store, identity, { status: "COMPLETED" });
+    await assert.rejects(
+      store.acquireWorkerLease(identity, {
+        action: "claim",
+        taskId: completedTask,
+        durationSeconds: 60,
+      }),
+      { status: 409 },
+    );
+
+    // A leased task that becomes terminal cannot be renewed.
+    const terminalTask = await provisionTask(client, store, identity, { status: "RUNNING" });
+    const terminalLease = await store.acquireWorkerLease(identity, {
+      action: "claim",
+      taskId: terminalTask,
+      durationSeconds: 300,
+    });
+    await client.task.update({
+      where: {
+        taskId_ownerId_tenantId: {
+          taskId: terminalTask,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+        },
+      },
+      data: { status: "COMPLETED" },
+    });
+    await assert.rejects(
+      store.acquireWorkerLease(identity, {
+        action: "renew",
+        taskId: terminalTask,
+        durationSeconds: 60,
+        fencingVersion: terminalLease.fencingVersion,
+      }),
+      { status: 409 },
+    );
+
+    // A delayed renewal after the storage-authority deadline conflicts.
+    const delayedTask = await provisionTask(client, store, identity, { status: "RUNNING" });
+    const shortLease = await store.acquireWorkerLease(identity, {
+      action: "claim",
+      taskId: delayedTask,
+      durationSeconds: 1,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    await assert.rejects(
+      store.acquireWorkerLease(identity, {
+        action: "renew",
+        taskId: delayedTask,
+        durationSeconds: 60,
+        fencingVersion: shortLease.fencingVersion,
+      }),
+      { status: 409 },
+    );
+    const reclaimed = await store.acquireWorkerLease(otherWorker, {
+      action: "claim",
+      taskId: delayedTask,
+      durationSeconds: 60,
+    });
+    assert.equal(reclaimed.fencingVersion, shortLease.fencingVersion + 1);
+  } finally {
+    await closePersistenceClient(client);
+  }
+});
+
+for (const action of ["claim", "renew"]) {
+  test(`PostgreSQL checks lease expiry after the task lock for ${action}`, {
+    skip: !fixtureUrl,
+  }, async () => {
+    const client = createPersistenceClient({ connectionString: fixtureUrl });
+    const holder = createPersistenceClient({ connectionString: fixtureUrl });
+    const identity = { subjectId: "fixture-worker-a", ownerId: randomUUID(), tenantId: randomUUID(), scopes: [] };
+    const store = new PrismaPersistenceStore(client);
+
+    try {
+      await client.owner.create({
+        data: { ownerId: identity.ownerId, tenantId: identity.tenantId, display: "fixture" },
+      });
+      const taskId = await provisionTask(client, store, identity);
+      const original = action === "renew"
+        ? await store.acquireWorkerLease(identity, { action: "claim", taskId, durationSeconds: 1 })
+        : undefined;
+
+      // The request waits behind another connection beyond the one-second
+      // window. Claim gets a fresh expiry; renewal must respect the old expiry.
+      let signalLocked;
+      const locked = new Promise((resolve) => {
+        signalLocked = resolve;
+      });
+      let releaseLock;
+      const release = new Promise((resolve) => {
+        releaseLock = resolve;
+      });
+      const heldRow = holder.$transaction(async (tx) => {
+        await tx.$queryRaw`
+          SELECT "task_id"
+          FROM "task"
+          WHERE "task_id" = ${taskId}::uuid
+            AND "owner_id" = ${identity.ownerId}::uuid
+            AND "tenant_id" = ${identity.tenantId}::uuid
+          FOR UPDATE
+        `;
+        signalLocked();
+        await release;
+      });
+      await locked;
+
+      const pendingLease = store.acquireWorkerLease(identity, {
+        action,
+        taskId,
+        durationSeconds: 1,
+        ...(original === undefined ? {} : { fencingVersion: original.fencingVersion }),
+      });
+      const rejectedRenewal = original === undefined ? undefined : assert.rejects(pendingLease, {
+        status: 409,
+        message: "the lease has expired",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      releaseLock();
+      await heldRow;
+      if (rejectedRenewal !== undefined) {
+        await rejectedRenewal;
+        return;
+      }
+      const lease = await pendingLease;
+
+      const remaining = Date.parse(lease.expiresAt) - Date.now();
+      assert.ok(
+        remaining > 500,
+        `lease expiry must be measured after the row lock (remaining ${remaining}ms)`,
+      );
+      const stored = await client.workerLease.findUnique({ where: { leaseId: lease.leaseId } });
+      assert.ok(stored !== null, "the delayed claim must be committed");
+      assert.equal(
+        stored.createdAt.getTime(),
+        Date.parse(lease.expiresAt) - 1_000,
+        "created_at and expires_at must come from the same post-lock clock read",
+      );
+    } finally {
+      await closePersistenceClient(client);
+      await closePersistenceClient(holder);
+    }
+  });
+}
+
+/**
+ * Provision an owner-scoped task under a fresh session and run. The task row is
+ * created directly because the service exposes no task-creation route yet.
+ */
+async function provisionTask(client, store, identity, { status = "PENDING" } = {}) {
+  const sessionId = randomUUID();
+  const runId = randomUUID();
+  const taskId = randomUUID();
+  await store.createSession(identity, { sessionId, retentionPolicy: "fixture" });
+  await store.createRun(identity, {
+    runId,
+    sessionId,
+    definitionVersion: "fixture.v1",
+    event: {
+      eventId: randomUUID(),
+      sequence: 1,
+      type: "run.created",
+      occurredAt: new Date().toISOString(),
+    },
+  });
+  await client.task.create({
+    data: {
+      taskId,
+      runId,
+      ownerId: identity.ownerId,
+      tenantId: identity.tenantId,
+      status,
+    },
+  });
+  return taskId;
+}
+
 test("PostgreSQL commits run transitions with exact replay, CAS and rollback", {
   skip: !fixtureUrl,
 }, async () => {

@@ -24,6 +24,7 @@ import {
   RunState as DbRunState,
 } from "../prisma/generated/enums.js";
 import type {
+  AcquireWorkerLeaseInput,
   AppendEventInput,
   AppendMessageInput,
   CreateRunInput,
@@ -38,6 +39,8 @@ import type {
   StoredMessage,
   StoredRun,
   StoredSession,
+  StoredWorkerLease,
+  WorkerLeaseOutcome,
   WorkloadIdentity,
 } from "./contracts.js";
 import { RUN_STATES, runTransitionDigest } from "./contracts.js";
@@ -128,6 +131,23 @@ class RetryableTransitionError extends Error {
 }
 
 const MAX_WRITE_ATTEMPTS = 3;
+
+/**
+ * Task states a worker may claim. A terminal task is never claimable; a
+ * RUNNING task must stay claimable so an expired worker's task can be taken
+ * over with a higher fencing version.
+ */
+const CLAIMABLE_TASK_STATUSES: ReadonlySet<string> = new Set(["PENDING", "RUNNING"]);
+
+/** A terminal task never changes hands again, for a claim or a renewal. */
+const TERMINAL_TASK_STATUSES: ReadonlySet<string> = new Set([
+  "COMPLETED",
+  "FAILED",
+  "CANCELLED",
+]);
+
+/** PostgreSQL `integer` upper bound for `worker_lease.fencing_version`. */
+const MAX_FENCING_VERSION = 2_147_483_647;
 
 type Transaction = Prisma.TransactionClient;
 
@@ -441,6 +461,127 @@ export class PrismaPersistenceStore implements PersistenceStore {
     return toStoredCheckpoint(row);
   }
 
+  async acquireWorkerLease(
+    identity: WorkloadIdentity,
+    input: AcquireWorkerLeaseInput,
+  ): Promise<StoredWorkerLease> {
+    // One serializable transaction per claim/renewal. The exact owner/tenant
+    // task row is locked FOR UPDATE before the clock is read, so a request that
+    // waited behind another transaction measures expiry from the instant it can
+    // actually commit, not from transaction start. `clock_timestamp()` also
+    // advances across the wait, unlike `now()`. The unique
+    // (task_id, fencing_version) index is the backstop for two independent
+    // connections and its P2002 retry re-reads the winner's committed lease.
+    return this.write("worker lease", async (tx) => {
+      const tasks = await tx.$queryRaw<Array<{ status: string }>>`
+        SELECT "status"::text AS "status"
+        FROM "task"
+        WHERE "task_id" = ${input.taskId}::uuid
+          AND "owner_id" = ${identity.ownerId}::uuid
+          AND "tenant_id" = ${identity.tenantId}::uuid
+        FOR UPDATE
+      `;
+      const task = tasks[0];
+      if (task === undefined) {
+        // Absent and foreign are indistinguishable.
+        throw new NotFoundError();
+      }
+
+      const databaseNow = await readDatabaseNow(tx);
+      const expiresAt = new Date(
+        databaseNow.getTime() + input.durationSeconds * 1_000,
+      );
+      // The newest generation is the only writable lease. A lower generation
+      // that is still unexpired is superseded and can never renew.
+      const latest = await tx.workerLease.findFirst({
+        where: {
+          taskId: input.taskId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+        },
+        orderBy: { fencingVersion: "desc" },
+        select: {
+          leaseId: true,
+          taskId: true,
+          workerId: true,
+          fencingVersion: true,
+          expiresAt: true,
+        },
+      });
+
+      if (input.action === "renew") {
+        if (TERMINAL_TASK_STATUSES.has(task.status)) {
+          throw new ConflictError(`a task in state ${task.status} is not renewable`);
+        }
+        if (input.fencingVersion === undefined) {
+          throw new ConflictError("fencingVersion is required to renew a lease");
+        }
+        if (
+          latest === null ||
+          latest.fencingVersion !== input.fencingVersion ||
+          latest.workerId !== identity.subjectId
+        ) {
+          throw new ConflictError(
+            "the lease is not held by this worker at the latest fencing version",
+          );
+        }
+        if (latest.expiresAt.getTime() <= databaseNow.getTime()) {
+          // An expired lease is never resurrected; the task must be reclaimed
+          // with a higher fencing version.
+          throw new ConflictError("the lease has expired");
+        }
+        const renewed = await tx.workerLease.updateMany({
+          where: {
+            leaseId: latest.leaseId,
+            taskId: input.taskId,
+            ownerId: identity.ownerId,
+            tenantId: identity.tenantId,
+            workerId: identity.subjectId,
+            fencingVersion: input.fencingVersion,
+            expiresAt: { gt: databaseNow },
+          },
+          data: { expiresAt },
+        });
+        if (renewed.count !== 1) {
+          // A competing renewal or takeover committed between the read and the
+          // CAS write; the presented fence is no longer the active writer.
+          throw new ConflictError("the lease changed while it was being renewed");
+        }
+        return toStoredWorkerLease(
+          { ...latest, expiresAt },
+          "renewed",
+        );
+      }
+
+      if (!CLAIMABLE_TASK_STATUSES.has(task.status)) {
+        throw new ConflictError(`a task in state ${task.status} is not claimable`);
+      }
+
+      if (latest !== null && latest.expiresAt.getTime() > databaseNow.getTime()) {
+        // The current worker must renew; a claim never steals a live lease.
+        throw new ConflictError("the task already has an active lease");
+      }
+      const fencingVersion = latest === null ? 1 : latest.fencingVersion + 1;
+      if (fencingVersion > MAX_FENCING_VERSION) {
+        throw new ConflictError("the task fencing version is exhausted");
+      }
+
+      const created = await tx.workerLease.create({
+        data: {
+          leaseId: randomUUID(),
+          taskId: input.taskId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          workerId: identity.subjectId,
+          expiresAt,
+          createdAt: databaseNow,
+          fencingVersion,
+        },
+      });
+      return toStoredWorkerLease(created, "claimed");
+    });
+  }
+
   async appendMessage(
     identity: WorkloadIdentity,
     sessionId: string,
@@ -741,6 +882,41 @@ function parseTransitionReceiptResult(
     requestDigest,
     replayed: true,
     committedAt,
+  };
+}
+
+/** Read the committing transaction's wall clock; never trust the client.
+ *
+ * `clock_timestamp()` is evaluated when the statement runs, so a claim that
+ * blocked on the task row lock measures its window from the post-wait instant.
+ * `now()` would return transaction start and could hand out an already-expired
+ * lease. */
+async function readDatabaseNow(tx: Transaction): Promise<Date> {
+  const rows = await tx.$queryRaw<Array<{ now: Date }>>`SELECT clock_timestamp() AS "now"`;
+  const value = rows[0]?.now;
+  if (!(value instanceof Date) || Number.isNaN(value.getTime())) {
+    throw new PersistenceUnavailableError("the database clock is unavailable");
+  }
+  return value;
+}
+
+function toStoredWorkerLease(
+  row: {
+    leaseId: string;
+    taskId: string;
+    workerId: string;
+    fencingVersion: number;
+    expiresAt: Date;
+  },
+  action: WorkerLeaseOutcome,
+): StoredWorkerLease {
+  return {
+    leaseId: row.leaseId,
+    taskId: row.taskId,
+    workerId: row.workerId,
+    fencingVersion: row.fencingVersion,
+    expiresAt: row.expiresAt.toISOString(),
+    action,
   };
 }
 

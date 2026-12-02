@@ -6,6 +6,7 @@
 // deliberately not asserted here; see docs/database/persistence-service.md.
 
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { describe, it } from "node:test";
 
 import {
@@ -34,6 +35,7 @@ const ALL_SCOPES = [
   "sessions:write",
   "events:read",
   "events:write",
+  "leases:write",
 ];
 
 function identity(overrides = {}) {
@@ -54,6 +56,8 @@ class FakeStore {
     this.events = [];
     this.receipts = new Map();
     this.checkpoints = [];
+    this.tasks = new Map();
+    this.leases = [];
     this.calls = 0;
   }
 
@@ -267,6 +271,83 @@ class FakeStore {
     };
   }
 
+  seedTask(taskId, { ownerId = OWNER_A, tenantId = TENANT_A, status = "PENDING" } = {}) {
+    this.tasks.set(FakeStore.key(ownerId, tenantId, taskId), {
+      taskId,
+      ownerId,
+      tenantId,
+      status,
+    });
+  }
+
+  /** Expire a seeded lease without waiting, for renewal-conflict tests. */
+  expireLease(leaseId) {
+    const lease = this.leases.find((row) => row.leaseId === leaseId);
+    if (lease !== undefined) {
+      lease.expiresAt = new Date(Date.now() - 1_000).toISOString();
+    }
+  }
+
+  async acquireWorkerLease(identity, input) {
+    this.calls += 1;
+    const key = FakeStore.key(identity.ownerId, identity.tenantId, input.taskId);
+    const task = this.tasks.get(key);
+    if (task === undefined) {
+      throw new NotFoundError();
+    }
+    const now = Date.now();
+    const rows = this.leases
+      .filter((row) => row.scope === key)
+      .sort((left, right) => right.fencingVersion - left.fencingVersion);
+
+    if (input.action === "renew") {
+      if (["COMPLETED", "FAILED", "CANCELLED"].includes(task.status)) {
+        throw new ConflictError("a terminal task is not renewable");
+      }
+      const lease = rows[0];
+      if (
+        lease === undefined ||
+        lease.workerId !== identity.subjectId ||
+        lease.fencingVersion !== input.fencingVersion
+      ) {
+        throw new ConflictError("the lease is not held by this worker at the latest fence");
+      }
+      if (Date.parse(lease.expiresAt) <= now) {
+        throw new ConflictError("the lease has expired");
+      }
+      lease.expiresAt = new Date(now + input.durationSeconds * 1_000).toISOString();
+      return {
+        leaseId: lease.leaseId,
+        taskId: input.taskId,
+        workerId: lease.workerId,
+        fencingVersion: lease.fencingVersion,
+        expiresAt: lease.expiresAt,
+        action: "renewed",
+      };
+    }
+
+    const latest = rows[0];
+    if (latest !== undefined && Date.parse(latest.expiresAt) > now) {
+      throw new ConflictError("the task already has an active lease");
+    }
+    const lease = {
+      scope: key,
+      leaseId: randomUUID(),
+      workerId: identity.subjectId,
+      fencingVersion: latest === undefined ? 1 : latest.fencingVersion + 1,
+      expiresAt: new Date(now + input.durationSeconds * 1_000).toISOString(),
+    };
+    this.leases.push(lease);
+    return {
+      leaseId: lease.leaseId,
+      taskId: input.taskId,
+      workerId: lease.workerId,
+      fencingVersion: lease.fencingVersion,
+      expiresAt: lease.expiresAt,
+      action: "claimed",
+    };
+  }
+
   async appendMessage(identity, sessionId, input) {
     this.calls += 1;
     const key = FakeStore.key(identity.ownerId, identity.tenantId, sessionId);
@@ -352,6 +433,7 @@ const fixtures = new Map([
   ["fixture-token-full-a", identity()],
   ["fixture-token-read-a", identity({ scopes: ["sessions:read", "events:read"] })],
   ["fixture-token-none-a", identity({ scopes: [] })],
+  ["fixture-token-alt-worker-a", identity({ subjectId: "fixture-workload-c" })],
   ["fixture-token-b", identity({ subjectId: "fixture-workload-b", ownerId: OWNER_B, tenantId: TENANT_B })],
 ]);
 
@@ -1266,6 +1348,175 @@ describe("capability negotiation and checkpoint retrieval", () => {
       `/v1/runs/${UNKNOWN_ID}/checkpoints/${CHECKPOINT_ID}`,
       { headers: auth() },
     );
+    assert.equal(foreign.status, 404);
+    assert.equal(absent.status, 404);
+    assert.deepEqual(foreign.payload, absent.payload);
+  });
+});
+
+describe("fenced worker leases", () => {
+  const TASK_A = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const ABSENT_TASK = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+
+  function leaseBody(overrides = {}) {
+    return { action: "claim", taskId: TASK_A, durationSeconds: 300, ...overrides };
+  }
+
+  async function claim(service, token = "fixture-token-full-a", overrides = {}) {
+    return invoke(service, "POST", "/v1/workers/leases", {
+      headers: auth(token),
+      body: leaseBody(overrides),
+    });
+  }
+
+  it("requires the dedicated lease scope and takes no worker identity from the body", async () => {
+    const store = new FakeStore();
+    store.seedTask(TASK_A);
+    const service = freshHandler(store);
+
+    const denied = await claim(service, "fixture-token-read-a");
+    assert.equal(denied.status, 403);
+    assert.equal(denied.payload.error.code, "insufficient_scope");
+
+    const smuggled = await claim(service, "fixture-token-full-a", { workerId: "somebody-else" });
+    assert.equal(smuggled.status, 400);
+    assert.equal(smuggled.payload.error.code, "invalid_request");
+
+    const foreignOwner = await claim(service, "fixture-token-full-a", { ownerId: OWNER_B });
+    assert.equal(foreignOwner.status, 403);
+    assert.equal(foreignOwner.payload.error.code, "identity_mismatch");
+
+    const claimed = await claim(service, "fixture-token-full-a", {
+      schemaVersion: "yantra.worker-lease.v1",
+    });
+    assert.equal(claimed.status, 200);
+    assert.equal(claimed.payload.schemaVersion, "1");
+    assert.deepEqual(Object.keys(claimed.payload.lease).sort(), [
+      "action",
+      "expiresAt",
+      "fencingVersion",
+      "leaseId",
+      "taskId",
+      "workerId",
+    ]);
+    assert.equal(claimed.payload.lease.taskId, TASK_A);
+    assert.equal(claimed.payload.lease.workerId, "fixture-workload-a");
+    assert.equal(claimed.payload.lease.fencingVersion, 1);
+    assert.equal(claimed.payload.lease.action, "claimed");
+    assert.equal(typeof claimed.payload.lease.expiresAt, "string");
+    assert.equal(claimed.payload.lease.ownerId, undefined);
+    assert.equal(claimed.payload.lease.tenantId, undefined);
+  });
+
+  it("renews only the active exact worker and fence, then advances fencing after expiry", async () => {
+    const store = new FakeStore();
+    store.seedTask(TASK_A);
+    const service = freshHandler(store);
+
+    const claimed = await claim(service);
+    assert.equal(claimed.status, 200);
+    const { leaseId, fencingVersion } = claimed.payload.lease;
+
+    const renewed = await claim(service, "fixture-token-full-a", {
+      action: "renew",
+      fencingVersion,
+    });
+    assert.equal(renewed.status, 200);
+    assert.equal(renewed.payload.lease.action, "renewed");
+    assert.equal(renewed.payload.lease.leaseId, leaseId);
+    assert.equal(renewed.payload.lease.fencingVersion, fencingVersion);
+
+    const futureFence = await claim(service, "fixture-token-full-a", {
+      action: "renew",
+      fencingVersion: fencingVersion + 1,
+    });
+    assert.equal(futureFence.status, 409);
+    assert.equal(futureFence.payload.error.code, "conflict");
+
+    const wrongWorker = await claim(service, "fixture-token-alt-worker-a", {
+      action: "renew",
+      fencingVersion,
+    });
+    assert.equal(wrongWorker.status, 409);
+
+    const foreignScope = await claim(service, "fixture-token-b", {
+      action: "renew",
+      fencingVersion,
+    });
+    assert.equal(foreignScope.status, 404);
+
+    const steal = await claim(service, "fixture-token-alt-worker-a");
+    assert.equal(steal.status, 409);
+
+    store.expireLease(leaseId);
+    const expiredRenew = await claim(service, "fixture-token-full-a", {
+      action: "renew",
+      fencingVersion,
+    });
+    assert.equal(expiredRenew.status, 409);
+
+    const takeover = await claim(service, "fixture-token-alt-worker-a");
+    assert.equal(takeover.status, 200);
+    assert.equal(takeover.payload.lease.action, "claimed");
+    assert.equal(takeover.payload.lease.fencingVersion, fencingVersion + 1);
+    assert.equal(takeover.payload.lease.workerId, "fixture-workload-c");
+
+    const staleRenew = await claim(service, "fixture-token-full-a", {
+      action: "renew",
+      fencingVersion,
+    });
+    assert.equal(staleRenew.status, 409);
+  });
+
+  it("bounds the action, duration and fence combination", async () => {
+    const store = new FakeStore();
+    store.seedTask(TASK_A);
+    const service = freshHandler(store);
+
+    const cases = [
+      { label: "unknown action", body: leaseBody({ action: "steal" }), code: "invalid_request" },
+      { label: "zero duration", body: leaseBody({ durationSeconds: 0 }), code: "invalid_request" },
+      { label: "over-long duration", body: leaseBody({ durationSeconds: 3601 }), code: "invalid_request" },
+      {
+        label: "renew without fence",
+        body: leaseBody({ action: "renew" }),
+        code: "invalid_request",
+      },
+      {
+        label: "claim with fence",
+        body: leaseBody({ fencingVersion: 1 }),
+        code: "invalid_request",
+      },
+      {
+        label: "unsupported payload version",
+        body: leaseBody({ schemaVersion: "2" }),
+        code: "unsupported_api_version",
+      },
+    ];
+    for (const testCase of cases) {
+      const response = await invoke(service, "POST", "/v1/workers/leases", {
+        headers: auth(),
+        body: testCase.body,
+      });
+      assert.equal(response.status, 400, testCase.label);
+      assert.equal(response.payload.error.code, testCase.code, testCase.label);
+    }
+
+    // A GET on the known lease route is a method error, not a lookup.
+    const wrongMethod = await invoke(service, "GET", "/v1/workers/leases", {
+      headers: auth(),
+    });
+    assert.equal(wrongMethod.status, 405);
+    assert.equal(wrongMethod.payload.error.code, "method_not_allowed");
+  });
+
+  it("makes a foreign and an absent task indistinguishable", async () => {
+    const store = new FakeStore();
+    store.seedTask(TASK_A);
+    const service = freshHandler(store);
+
+    const foreign = await claim(service, "fixture-token-b");
+    const absent = await claim(service, "fixture-token-full-a", { taskId: ABSENT_TASK });
     assert.equal(foreign.status, 404);
     assert.equal(absent.status, 404);
     assert.deepEqual(foreign.payload, absent.payload);

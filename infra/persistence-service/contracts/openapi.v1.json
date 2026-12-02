@@ -4,7 +4,7 @@
     "title": "YANTRA Persistence Service",
     "version": "1.0.0",
     "summary": "Versioned, authenticated HTTP/JSON contract for implemented v1 persistence routes.",
-    "description": "Machine-readable agreement for the optional TypeScript/Prisma persistence service (dream_build.md 12.6-12.7). It publishes only behaviour implemented in infra/persistence-service: health, authenticated capability negotiation, session create/read, message append/list, run create/read, run transition with checkpoint and exact replay, event append/list, and exact owner-scoped checkpoint read. Identity is never read from a body; the bearer credential is verified by the deployment and its owner/tenant scope the request. An optional ownerId/tenantId body assertion is only cross-checked and never grants access. Requests are bounded by 1 MiB of UTF-8 body; list responses are bounded by limit=200. The transport origin, TLS termination and token verification policy are deployment responsibilities; see docs/database/persistence-service.md.",
+    "description": "Machine-readable agreement for the optional TypeScript/Prisma persistence service (dream_build.md 12.6-12.7). It publishes only behaviour implemented in infra/persistence-service: health, authenticated capability negotiation, session create/read, message append/list, run create/read, run transition with checkpoint and exact replay, event append/list, exact owner-scoped checkpoint read, and authenticated fenced task lease claim/renewal. Identity is never read from a body; the bearer credential is verified by the deployment and its owner/tenant scope the request. An optional ownerId/tenantId body assertion is only cross-checked and never grants access. Requests are bounded by 1 MiB of UTF-8 body; list responses are bounded by limit=200. The transport origin, TLS termination and token verification policy are deployment responsibilities; see docs/database/persistence-service.md.",
     "contact": { "name": "YANTRA maintainers" },
     "license": { "name": "Apache License 2.0", "identifier": "Apache-2.0" }
   },
@@ -14,7 +14,8 @@
     { "name": "health", "description": "Unauthenticated readiness." },
     { "name": "capabilities", "description": "Authenticated advertisement of implemented persistence guarantees." },
     { "name": "sessions", "description": "Owner-scoped session and message records." },
-    { "name": "runs", "description": "Owner-scoped run state, transitions, ordered events and checkpoints." }
+    { "name": "runs", "description": "Owner-scoped run state, transitions, ordered events and checkpoints." },
+    { "name": "workers", "description": "Authenticated fenced task lease claim and renewal." }
   ],
   "paths": {
     "/v1/health": {
@@ -43,7 +44,7 @@
         "tags": ["capabilities"],
         "summary": "Read the implemented persistence guarantees.",
         "x-yantra-scope": "events:read",
-        "description": "Authenticated capability advertisement for a runtime negotiating the durable persistence surface before admission (dream_build.md 12.1). The payload is a static description of implemented behaviour, not a liveness probe: use /v1/health for readiness. durable and atomicTransitions are true because state, ordered event, optional checkpoint and replay receipt commit in one database transaction. durableEffectJournal, keywordSearch, vectorSearch and distributedLeases are false because those routes are not implemented.",
+        "description": "Authenticated capability advertisement for a runtime negotiating the durable persistence surface before admission (dream_build.md 12.1). The payload is a static description of implemented behaviour, not a liveness probe: use /v1/health for readiness. durable and atomicTransitions are true because state, ordered event, optional checkpoint and replay receipt commit in one database transaction. distributedLeases stays false because it implies every protected write is fenced, which is not yet implemented; a single fenced claim/renew port exists at POST /v1/workers/leases. durableEffectJournal, keywordSearch and vectorSearch are false because those routes are not implemented.",
         "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
         "responses": {
           "200": {
@@ -381,6 +382,39 @@
           "403": { "$ref": "#/components/responses/Forbidden" },
           "404": { "$ref": "#/components/responses/NotFound" },
           "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/workers/leases": {
+      "post": {
+        "operationId": "acquireWorkerLease",
+        "tags": ["workers"],
+        "summary": "Claim or renew one fenced task lease.",
+        "x-yantra-scope": "leases:write",
+        "description": "Transport-neutral fenced lease port for one existing task in the authenticated owner/tenant scope (dream_build.md 12.3, 12.6). action=claim acquires an eligible task that is unleased or whose current lease has expired, inserting a new lease with a strictly higher fencingVersion; a live lease is never stolen and the current holder must use action=renew. action=renew extends the newest generation for the exact task/worker/fence tuple and conflicts when the presented worker or fencing version is not the newest active writer, the lease has already expired, or the task is terminal. The worker identity is the authenticated subjectId and workerId is not accepted from the body; owner/tenant come from authentication (a matching assertion is cross-checked only). durationSeconds is finite 1-3600; the expiry comparison and the new expiresAt use PostgreSQL clock_timestamp() read after the task row lock, never the caller clock and never transaction-start time. An absent or foreign task is the same 404. This route does not start workers and does not advertise the distributedLeases capability.",
+        "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/WorkerLeaseRequest" } }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The committed lease.",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/WorkerLeaseEnvelope" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "409": { "$ref": "#/components/responses/Conflict" },
           "500": { "$ref": "#/components/responses/InternalError" },
           "503": { "$ref": "#/components/responses/Unavailable" }
         }
@@ -1041,6 +1075,53 @@
         "properties": {
           "schemaVersion": { "type": "string", "const": "1" },
           "checkpoint": { "$ref": "#/components/schemas/Checkpoint" }
+        }
+      },
+      "WorkerLeaseRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action", "taskId", "durationSeconds"],
+        "properties": {
+          "schemaVersion": { "type": "string", "enum": ["1", "yantra.worker-lease.v1"] },
+          "action": { "type": "string", "enum": ["claim", "renew"] },
+          "taskId": { "type": "string", "format": "uuid" },
+          "durationSeconds": { "type": "integer", "minimum": 1, "maximum": 3600 },
+          "fencingVersion": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+          "ownerId": { "type": "string", "format": "uuid" },
+          "tenantId": { "type": "string", "format": "uuid" }
+        },
+        "oneOf": [
+          {
+            "properties": { "action": { "const": "renew" } },
+            "required": ["fencingVersion"]
+          },
+          {
+            "properties": { "action": { "const": "claim" } },
+            "not": { "required": ["fencingVersion"] }
+          }
+        ],
+        "description": "Claim or renew one task lease. workerId is never accepted: the worker is the authenticated subjectId. renew requires the exact fencingVersion held by the caller; claim must omit it."
+      },
+      "WorkerLease": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["leaseId", "taskId", "workerId", "fencingVersion", "expiresAt", "action"],
+        "properties": {
+          "leaseId": { "type": "string", "format": "uuid" },
+          "taskId": { "type": "string", "format": "uuid" },
+          "workerId": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "fencingVersion": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+          "expiresAt": { "type": "string", "format": "date-time" },
+          "action": { "type": "string", "enum": ["claimed", "renewed"] }
+        }
+      },
+      "WorkerLeaseEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schemaVersion", "lease"],
+        "properties": {
+          "schemaVersion": { "type": "string", "const": "1" },
+          "lease": { "$ref": "#/components/schemas/WorkerLease" }
         }
       }
     }

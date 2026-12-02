@@ -21,8 +21,10 @@ export const RUN_TRANSITION_SCHEMA_VERSION = "yantra.persistence-transition.v1" 
  * The persistence guarantees this service actually implements, advertised to
  * an authenticated caller so a runtime can negotiate before admission
  * (dream_build.md 12.1, 12.6). Effect-journal, keyword/vector search and
- * distributed leases are not implemented here and stay false; change a value
- * only together with the code and tests that prove it.
+ * distributed leases stay false; change a value only together with the code and
+ * tests that prove it. A fenced claim/renew port exists for a single task, but
+ * `distributedLeases` also implies that every protected write is fenced, which
+ * is not yet true, so it stays false.
  */
 export const PERSISTENCE_CAPABILITIES = Object.freeze({
   durable: true,
@@ -42,7 +44,12 @@ export const DEFAULT_PAGE_LIMIT = 50;
 export const MAX_PAGE_LIMIT = 200;
 
 /** Scopes a verified workload identity may carry. */
-export type Scope = "sessions:read" | "sessions:write" | "events:read" | "events:write";
+export type Scope =
+  | "sessions:read"
+  | "sessions:write"
+  | "events:read"
+  | "events:write"
+  | "leases:write";
 
 /**
  * Wire run states. The values are the exact lowercase strings serialized by
@@ -246,6 +253,40 @@ export interface StoredCheckpoint {
   readonly digest: string;
   readonly stateRef: string | null;
   readonly createdAt: string;
+}
+
+/** Versioned worker-lease payload label, accepted beside the plain `"1"`. */
+export const WORKER_LEASE_SCHEMA_VERSION = "yantra.worker-lease.v1" as const;
+
+/** Lease durations are finite and measured by the storage authority. */
+export const MIN_WORKER_LEASE_SECONDS = 1;
+export const MAX_WORKER_LEASE_SECONDS = 3_600;
+
+/** Requested operation on a task lease. */
+export type WorkerLeaseAction = "claim" | "renew";
+
+/**
+ * Committed outcome. `claimed` is a fresh or post-expiry acquisition with a new
+ * fencing version; `renewed` extends the exact active worker/fence pair.
+ */
+export type WorkerLeaseOutcome = "claimed" | "renewed";
+
+export interface AcquireWorkerLeaseInput {
+  readonly action: WorkerLeaseAction;
+  readonly taskId: string;
+  readonly durationSeconds: number;
+  /** Required for `renew`; forbidden for `claim`. */
+  readonly fencingVersion?: number;
+}
+
+/** Committed lease. Identity is the authenticated worker, never a body field. */
+export interface StoredWorkerLease {
+  readonly leaseId: string;
+  readonly taskId: string;
+  readonly workerId: string;
+  readonly fencingVersion: number;
+  readonly expiresAt: string;
+  readonly action: WorkerLeaseOutcome;
 }
 
 export interface CreateRunInput {
@@ -669,6 +710,64 @@ export function parseRunTransition(
     ...(checkpoint === undefined ? {} : { checkpoint }),
     idempotencyKey: parseIdempotencyKey(body["idempotencyKey"]),
   };
+}
+
+/**
+ * Parse one lease claim/renewal request.
+ *
+ * `workerId` is deliberately not an allowed field: the worker is the
+ * authenticated `subjectId`. Claiming takes ownership only from the verified
+ * owner/tenant scope; a body assertion is cross-checked by the handler and
+ * never grants access. A renewal must present the exact fencing version it
+ * holds; a claim must not present one.
+ */
+export function parseAcquireWorkerLease(
+  body: Record<string, unknown>,
+): AcquireWorkerLeaseInput {
+  assertKnownKeys(body, [
+    "schemaVersion",
+    "action",
+    "taskId",
+    "durationSeconds",
+    "fencingVersion",
+  ]);
+
+  if (body["schemaVersion"] !== undefined) {
+    const version = body["schemaVersion"];
+    if (version !== "1" && version !== WORKER_LEASE_SCHEMA_VERSION) {
+      throw new ValidationError(
+        `schemaVersion must be "1" or ${WORKER_LEASE_SCHEMA_VERSION}`,
+        "unsupported_api_version",
+      );
+    }
+  }
+
+  const action = body["action"];
+  if (action !== "claim" && action !== "renew") {
+    throw new ValidationError("action must be claim or renew");
+  }
+  const taskId = requireUuid(body["taskId"], "taskId");
+  const durationSeconds = requireSafeInteger(body["durationSeconds"], "durationSeconds", {
+    min: MIN_WORKER_LEASE_SECONDS,
+    max: MAX_WORKER_LEASE_SECONDS,
+  });
+
+  const fencingVersion = optionalSafeInteger(
+    body["fencingVersion"],
+    "fencingVersion",
+    0,
+    { min: 1, max: 2_147_483_647 },
+  );
+  if (action === "renew") {
+    if (fencingVersion === 0) {
+      throw new ValidationError("fencingVersion is required to renew a lease");
+    }
+    return { action, taskId, durationSeconds, fencingVersion };
+  }
+  if (body["fencingVersion"] !== undefined) {
+    throw new ValidationError("fencingVersion must not be supplied when claiming");
+  }
+  return { action, taskId, durationSeconds };
 }
 
 function parseBudget(value: unknown): Record<string, unknown> | undefined {

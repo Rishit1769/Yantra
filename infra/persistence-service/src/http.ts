@@ -20,6 +20,7 @@
  *   POST /v1/runs/{id}/events           append the next per-run event
  *   GET  /v1/runs/{id}/events           list events by sequence cursor
  *   GET  /v1/runs/{id}/checkpoints/{id} read one committed safe-boundary checkpoint
+ *   POST /v1/workers/leases            claim or renew one fenced task lease
  *
  * TLS is terminated by the deployment proxy in front of this handler; the
  * bearer token is only meaningful over an authenticated transport. JSON bodies
@@ -44,6 +45,7 @@ import {
   isUuid,
   parseAppendEvent,
   parseAppendMessage,
+  parseAcquireWorkerLease,
   parseCreateRun,
   parseCreateSession,
   parseCursor,
@@ -278,6 +280,13 @@ export function createServiceHandler(options: HandlerOptions): ServiceHandler {
         return await getCheckpoint(context);
       }
 
+      if (segments.length === 3 && segments[1] === "workers" && segments[2] === "leases") {
+        if (method !== "POST") {
+          throw new MethodNotAllowedError();
+        }
+        return await acquireWorkerLease(context);
+      }
+
       throw new NotFoundError("the requested route does not exist");
     } catch (error) {
       return errorResponse(error);
@@ -399,6 +408,20 @@ async function getCheckpoint(context: RouteContext): Promise<ServiceResponse> {
     checkpointId,
   );
   return json(200, versionEnvelope({ checkpoint }));
+}
+
+async function acquireWorkerLease(context: RouteContext): Promise<ServiceResponse> {
+  // Lease authority is a dedicated grant: session/event scopes do not imply the
+  // right to hold a task. The worker identity is the authenticated subjectId;
+  // the body may assert owner/tenant only for cross-checking.
+  authorize(context.identity, "leases:write");
+  const body = requireBody(context.request);
+  crossCheckIdentity(body, context.identity);
+  const lease = await context.store.acquireWorkerLease(
+    context.identity,
+    parseAcquireWorkerLease(body),
+  );
+  return json(200, versionEnvelope({ lease }));
 }
 
 function requirePathUuid(value: string | undefined, field: string): string {

@@ -53,10 +53,12 @@ const EVENT = "77777777-7777-4777-8777-777777777777";
 const TRANSITION_EVENT = "99999999-9999-4999-8999-999999999991";
 const CHECKPOINT = "99999999-9999-4999-8999-999999999992";
 const ABSENT_CHECKPOINT = "88888888-8888-4888-8888-888888888889";
+const TASK = "aaaaaaa1-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
+const LEASE = "bbbbbbb1-bbbb-4bbb-8bbb-bbbbbbbbbbb1";
 const ISO = "2026-12-02T00:00:00.000Z";
 const DIGEST = "a".repeat(64);
 
-const ALL_SCOPES = ["sessions:read", "sessions:write", "events:read", "events:write"];
+const ALL_SCOPES = ["sessions:read", "sessions:write", "events:read", "events:write", "leases:write"];
 const TOKENS = {
   all: "fixture-token",
   // A token whose single scope is encoded so the check can drive each
@@ -135,6 +137,20 @@ const eventBody = {
   sequence: 3,
   type: "run.progress",
   occurredAt: ISO,
+};
+
+const leaseBody = {
+  schemaVersion: "yantra.worker-lease.v1",
+  action: "claim",
+  taskId: TASK,
+  durationSeconds: 300,
+};
+
+const leaseRenewBody = {
+  action: "renew",
+  taskId: TASK,
+  durationSeconds: 300,
+  fencingVersion: 1,
 };
 
 // ---------------------------------------------------------------------------
@@ -632,6 +648,18 @@ class FixtureStore {
     if (runId !== RUN || checkpointId === ABSENT_CHECKPOINT) throw new NotFoundError();
     return this.#checkpoint(checkpointId);
   }
+
+  async acquireWorkerLease(identity, input) {
+    this.#gate();
+    return {
+      leaseId: LEASE,
+      taskId: input.taskId,
+      workerId: identity.subjectId,
+      fencingVersion: input.fencingVersion ?? 1,
+      expiresAt: "2026-12-02T00:05:00.000Z",
+      action: input.action === "renew" ? "renewed" : "claimed",
+    };
+  }
 }
 
 const handler = createServiceHandler({
@@ -680,6 +708,8 @@ const fixtureFor = (operationId) => {
       return { method: "GET", path: `/v1/runs/${RUN}/events?afterSequence=0&limit=50` };
     case "getCheckpoint":
       return { method: "GET", path: `/v1/runs/${RUN}/checkpoints/${CHECKPOINT}` };
+    case "acquireWorkerLease":
+      return { method: "POST", path: "/v1/workers/leases", body: leaseBody };
     default:
       throw new Error(`no fixture for ${operationId}`);
   }
@@ -894,6 +924,57 @@ const negativeCases = [
     schema: () => document.components.schemas.ErrorEnvelope,
   },
   {
+    label: "absent or foreign task lease",
+    expected: 404,
+    response: async () => {
+      const store = new FixtureStore();
+      store.scenario = "notFound";
+      const scoped = createServiceHandler({ authenticator: new BearerTokenAuthenticator(verifier), store });
+      return scoped({
+        method: "POST",
+        path: "/v1/workers/leases",
+        headers: { authorization: `Bearer ${TOKENS.all}` },
+        body: JSON.stringify(leaseBody),
+      });
+    },
+    check: (response) => {
+      if (JSON.parse(response.body).error?.code !== "not_found") fail("absent lease task code");
+    },
+    schema: () => document.components.schemas.ErrorEnvelope,
+  },
+  {
+    label: "stale, expired or wrong-worker lease renewal",
+    expected: 409,
+    response: async () => {
+      const store = new FixtureStore();
+      store.scenario = "conflict";
+      const scoped = createServiceHandler({ authenticator: new BearerTokenAuthenticator(verifier), store });
+      return scoped({
+        method: "POST",
+        path: "/v1/workers/leases",
+        headers: { authorization: `Bearer ${TOKENS.all}` },
+        body: JSON.stringify(leaseRenewBody),
+      });
+    },
+    check: (response) => {
+      if (JSON.parse(response.body).error?.code !== "conflict") fail("lease conflict code");
+    },
+    schema: () => document.components.schemas.ErrorEnvelope,
+  },
+  {
+    label: "body-supplied worker identity",
+    expected: 400,
+    response: () =>
+      invoke("POST", "/v1/workers/leases", {
+        token: TOKENS.all,
+        body: { ...leaseBody, workerId: "attacker" },
+      }),
+    check: (response) => {
+      if (JSON.parse(response.body).error?.code !== "invalid_request") fail("lease workerId code");
+    },
+    schema: () => document.components.schemas.ErrorEnvelope,
+  },
+  {
     label: "unknown route",
     expected: 404,
     response: () => invoke("GET", "/v1/does-not-exist", { token: TOKENS.all }),
@@ -1026,6 +1107,40 @@ expectInvalid(
     },
   },
   schemas.CapabilitiesEnvelope,
+  document,
+);
+expectInvalid(
+  "lease renewal without a fencing version",
+  { action: "renew", taskId: TASK, durationSeconds: 300 },
+  schemas.WorkerLeaseRequest,
+  document,
+);
+expectInvalid(
+  "lease claim with a fencing version",
+  { ...leaseBody, fencingVersion: 1 },
+  schemas.WorkerLeaseRequest,
+  document,
+);
+expectInvalid(
+  "lease with a zero duration",
+  { ...leaseBody, durationSeconds: 0 },
+  schemas.WorkerLeaseRequest,
+  document,
+);
+expectInvalid(
+  "lease envelope with a negative fencing version",
+  {
+    schemaVersion: "1",
+    lease: {
+      leaseId: LEASE,
+      taskId: TASK,
+      workerId: "fixture-workload",
+      fencingVersion: 0,
+      expiresAt: ISO,
+      action: "claimed",
+    },
+  },
+  schemas.WorkerLeaseEnvelope,
   document,
 );
 
