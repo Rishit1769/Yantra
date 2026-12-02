@@ -1,8 +1,10 @@
 # SQLite Storage
 
 Status: implemented and tested for sessions, messages, execution events and
-atomic run-state transitions with checkpoints and idempotent replay. The
-[local host](local-host-persistence.md) uses this adapter by default.
+atomic run-state transitions with checkpoints and idempotent replay, plus an
+optional verified emergency disk reserve for free-space admission. The
+[local host](local-host-persistence.md) uses this adapter by default without a
+reserve.
 
 This adapter implements the local durable half of the persistence contract in
 the approved specification (dream_build.md §12.1, §12.2, §12.4, §12.7.1,
@@ -24,6 +26,7 @@ storage = await SQLiteStorage.open(
     allow_rollback_journal=False,
     wal_checkpoint_bytes=16 << 20, # passive checkpoint threshold (16 MiB)
     wal_soft_limit_bytes=64 << 20, # ordinary-write pause threshold (64 MiB)
+    emergency_reserve=None,        # optional SQLiteReserveConfig, off by default
 )
 ```
 
@@ -42,6 +45,9 @@ storage = await SQLiteStorage.open(
 * `wal_diagnostics()` returning a cached writer-owned
   `SQLiteWalDiagnostics` snapshot (journal mode, verified autocheckpoint, page
   size, frame counts, physical WAL bytes, pressure state and counters);
+* `emergency_reserve_diagnostics()` returning a cached writer-owned
+  `SQLiteReserveDiagnostics` snapshot when a reserve was configured, or an
+  `unconfigured` snapshot otherwise;
 * `close()` which drains both writer lanes and pending reads, checkpoints WAL
   and closes every connection;
 * `pending_writes`, `writer_capacity`, `critical_writer_capacity`,
@@ -163,6 +169,8 @@ remain separate, as documented in [sqlite-backup.md](sqlite-backup.md).
 | reader pool | at most 4 connections, `query_only=ON` |
 | writer capacity | 128 ordinary commands by default |
 | settlement capacity | 32 reserved critical commands, internal seam only |
+| emergency reserve | off by default; when selected, allocated and verified on the database volume before the writer starts |
+| reserve demand bounds | `ordinary_demand_bytes` / `critical_demand_bytes`, each within the reserve policy bound |
 
 If WAL cannot be enabled, the adapter refuses to open unless the host passes
 `allow_rollback_journal=True`. That fallback activates a rollback journal,
@@ -209,6 +217,36 @@ A slow reader therefore costs checkpoint progress and, past the soft limit,
 temporary ordinary-write rejection — never its own snapshot and never a
 settlement receipt.
 
+## Emergency reserve admission
+
+When the host passes `emergency_reserve=SQLiteReserveConfig(...)`, the adapter
+opens the preallocated reserve described in
+[sqlite-emergency-reserve](sqlite-emergency-reserve.md) with the database's
+parent directory as `expected_volume_of`. A missing primitive, a symlinked or
+relative directory, a reserve on another device or unproven allocation fails the
+open with `SQLiteInitializationError`; the store never claims capacity it did
+not verify. Without this argument the ordinary local mode is unchanged and
+makes no guaranteed effect-durability claim.
+
+Admission runs on the single writer thread for each dequeued command, after the
+WAL-pressure check, and charges a bounded predicted growth bound:
+
+* ordinary writes require `ordinary_demand + safety_margin + reserve` free
+  bytes, otherwise they are rejected with `SQLiteDiskReserveError` and store
+  nothing;
+* a reserved-lane settlement under normal headroom needs `critical_demand + safety_margin`.
+  If free space is short, the writer releases the reserve once for that pressure
+  event, measures the freed space again and admits the settlement only when it
+  genuinely fits; otherwise it refuses with `SQLiteDiskReserveError`;
+* after a release, the next ordinary write attempts a guarded `recreate()`.
+  Until that allocation is proven and normal headroom returns, ordinary writes
+  stay refused. A persistent ENOSPC therefore leaves the store released with
+  nothing new committed, so the host can stop external dispatch and reconcile.
+
+The gate is a space decision only. It does not checkpoint or truncate WAL, bind
+the effect schema, dispatch effects or charge artifact bytes; those remain
+separate units. Queue priority and WAL thresholds never prove disk capacity.
+
 ## Concurrency model
 
 * One dedicated writer thread owns the only write connection. Commands are
@@ -226,7 +264,11 @@ settlement receipt.
 * WAL pressure admission happens on the writer as commands are dequeued: an
   ordinary command first re-runs the bounded PASSIVE checkpoint and is then
   rejected with `SQLiteWalPressureError` if the log is still pinned above the
-  soft limit, while a settlement command is never rejected.
+  soft limit, while a settlement command is never rejected by WAL pressure.
+* When an emergency reserve is configured, the writer next runs its
+  free-space admission on the same thread, so space checks are serialized with
+  the write. Ordinary and settlement commands then share the reserve decision
+  described above instead of assuming queue priority proves capacity.
 * A small bounded pool of reader threads owns read-only connections. Each read
   runs in a short `BEGIN`/`COMMIT` transaction and returns an immutable
   snapshot; readers cannot write.
@@ -314,6 +356,7 @@ mutable references.
 | `SQLiteCorruptError` | SQLite reported a malformed or unreadable database |
 | `SQLiteClosedError` | the engine was closed before the operation ran |
 | `SQLiteWalPressureError` | the WAL is pinned above the soft limit; ordinary writes are paused while critical settlement continues |
+| `SQLiteDiskReserveError` | the emergency reserve does not admit this write or settlement at measured capacity; `reason` carries the typed admission reason |
 | `RecordNotFoundError` | absent or foreign session or checkpoint, identical in both cases |
 | `StorageConflictError` | duplicate session/event/checkpoint, run/session mismatch, wrong sequence or stale run state |
 | `IdempotencyConflictError` | an idempotency key was reused with a changed canonical request |
@@ -411,6 +454,24 @@ admission with a real pinned reader connection:
 * the rollback-journal fallback reports no WAL pressure and keeps writing;
 * inconsistent threshold arguments are rejected.
 
+`tests/unit/test_v1_sqlite_reserve_writer.py` covers emergency-reserve admission
+with a scripted same-volume volume model and a real reserve allocation:
+
+* a store opened without a reserve stays usable and reports an unconfigured
+  snapshot;
+* unsupported directory primitives, a reserve directory on another volume, a
+  relative directory and an oversized predicted demand fail the open closed;
+* a verified same-volume reserve admits ordinary writes and a normal-capacity
+  settlement without releasing the reserve, and a clean close removes only that
+  reserve file before a reopen re-allocates it;
+* low space rejects ordinary writes with `SQLiteDiskReserveError` and stores
+  nothing, while a bounded settlement releases the reserve exactly once, then a
+  second settlement under the same pressure is refused with the release count
+  unchanged;
+* after space recovers, the next ordinary write recreates and re-verifies the
+  reserve before committing; persistent ENOSPC leaves the store released and
+  ordinary writes stopped; unmeasurable space denies both lanes.
+
 The tests use temporary local files only. Linux shares the same stdlib code
 path but has no dedicated run in this repository. Windows is not verified:
 the code checks pragmas, locking and journal behavior at runtime, but this
@@ -427,12 +488,11 @@ This unit deliberately excludes, and does not claim:
 * the durable effect journal and external-effect request/receipt settlement,
   crash reconciliation of ambiguous outcomes and settlement semantics on the
   reserved lane (this unit provides scheduling capacity only);
-* detailed crash recovery beyond loading a committed checkpoint, retention,
-  backup scheduling/rotation and restore wiring of the
-  [verified backup and restore primitives](sqlite-backup.md);
-* the preallocated emergency disk reserve, free-space admission and
-  maintenance-queue priority; queue priority and WAL thresholds are not disk
-  capacity and reserve no space;
+* backup/restore beyond the verified snapshot, retention, backup rotation and
+  restore wiring of the [verified backup and restore primitives](sqlite-backup.md);
+* the durable effect schema binding, external-effect dispatch and artifact byte
+  demand; the emergency reserve gates admission by measured space, but effect
+  settlement integration and artifact demand are separate units;
 * FTS5 keyword search and vector retrieval (neither is implemented in this
   adapter);
 * artifact bytes, manifests, tombstones and orphan sweeps;

@@ -553,6 +553,30 @@ class DiskReserve:
             return DiskPressure.UNKNOWN
         return self._classify(max(0, sample.available_bytes))
 
+    def measure(self) -> SpaceSample | None:
+        """Return a device-verified free-space sample, or ``None`` when unknown.
+
+        Unlike :meth:`admit` this charges no demand and does not change the
+        lifecycle state, so a writer can decide whether a bounded critical
+        commit fits in currently available space and, after a release, whether
+        the freed bytes were enough. ``None`` means the evidence is
+        unavailable, the directory moved to another device or the reserve was
+        closed; callers must treat it as failure, never as free space.
+        """
+        with self._lock:
+            if self._state is ReserveState.CLOSED:
+                return None
+            try:
+                sample = self._probe(str(self._directory))
+            except (DiskReserveUnsupportedError, OSError):
+                return None
+            if int(sample.device) != self._identity.device:
+                return None
+            return SpaceSample(
+                available_bytes=max(0, int(sample.available_bytes)),
+                device=int(sample.device),
+            )
+
     def _classify(self, free: int) -> DiskPressure:
         policy = self._policy
         if free < policy.safety_margin_bytes:

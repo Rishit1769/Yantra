@@ -1,7 +1,8 @@
 # SQLite Emergency Disk Reserve
 
-Status: implemented and tested as a standalone store helper. It is not yet
-wired into the transaction writer, and no backup/restore integration exists.
+Status: implemented and tested as a standalone store helper and wired into the
+SQLite writer's admission. Actual effect-table schema binding, runtime dispatch
+and artifact byte demand remain separate integration units.
 
 This module implements the emergency-reserve mechanics of the approved
 specification (dream_build.md §12.8). It provides one primitive: a preallocated,
@@ -9,9 +10,12 @@ actually allocated reserve file on the same volume as the trusted database
 directory, with admission accounting, a single controlled release under critical
 low space, and guarded recreation before writes may resume.
 
-The SQLite adapter itself (`yantra.storage.sqlite`) does not import this module
-yet. Transactional wiring, WAL/checkpoint ordering and backup/restore remain
-separate units.
+`yantra.storage.sqlite` imports this module and, when the host supplies a
+`SQLiteReserveConfig`, opens the reserve with the database directory as
+`expected_volume_of`. Free-space admission then runs on the single writer
+thread; see [Writer integration](#writer-integration). The reserve is optional:
+ordinary local databases keep working without it and without claiming
+guaranteed effect durability.
 
 ## Public surface
 
@@ -35,7 +39,12 @@ reserve.close()          # terminal, removes only the file this instance created
 ```
 
 `DiskReserve` exposes `state`, `evidence`, `release_count`, `identity`,
-`policy`, `pressure()` and `admit(demand_bytes)`.
+`policy`, `pressure()`, `measure()` and `admit(demand_bytes)`.
+
+`measure()` returns a device-verified free-space sample without charging a
+demand or changing state, or `None` when evidence is unavailable, the volume
+changed or the reserve is closed. The SQLite writer uses it to decide whether a
+bounded critical settlement fits after a release.
 
 ### Lifecycle
 
@@ -136,25 +145,61 @@ both fsync outcomes.
 
 None of these messages contain an absolute host path or file contents.
 
-## Remaining writer integration obligations
+## Writer integration
 
-Wiring this helper into the durable writer is not done here. The follow-up unit
-must:
+`SQLiteStorage.open(..., emergency_reserve=SQLiteReserveConfig(...))` selects
+the reserve. The adapter:
 
-1. Open the reserve in the trusted database workspace and pass the database
-   directory as `expected_volume_of`.
-2. Call `admit(predicted_growth)` before enqueuing each consequential write and
-   deny the request with the decision's reason when it is not admitted, while
-   still allowing bounded critical receipts.
-3. On `critical` pressure: stop ordinary writes, call `release_once()` once,
-   checkpoint only when safe, commit the bounded receipt/unknown state, then
-   `recreate()` before resuming writes.
-4. If recreation fails or ENOSPC persists, stop external dispatch, preserve the
-   existing journal and report the user-visible outcome as unknown pending
-   reconciliation.
-5. Add backup/restore handling so a restarted process never assumes a reserve
-   exists without fresh evidence.
+1. Opens the reserve in the configured absolute directory and passes the
+   database's parent directory as `expected_volume_of`, so a reserve on another
+   device or a host without verified directory operations fails the open with
+   `SQLiteInitializationError` before any writer starts.
+2. Charges one bounded predicted growth allocation per command. The ordinary
+   and critical demand bounds must both fit `DiskReservePolicy.max_demand_bytes`.
+   An ordinary write also needs the normal safety margin and reserve headroom.
+3. Runs every space check on the single writer thread as each command is
+   dequeued, so no `statvfs` call runs on the event loop and admission is
+   serialized with the write itself.
+4. Refuses an ordinary write with `SQLiteDiskReserveError` when the reserve does
+   not admit it. The command stores nothing. While the reserve is `released`,
+   the next ordinary command first attempts a guarded `recreate()`; if that
+   allocation cannot be proven, admission stays refused and the reserve stays
+   released.
+5. Admits a reserved-lane settlement when measured free space covers `demand +
+   safety_margin`. If it does not, the writer calls `release_once()` exactly
+   once for that pressure event and measures again. With the reserve released,
+   measured free space must cover the full predicted settlement demand.
+   A second release requires a verified recreation first.
+
+`SQLiteStorage.emergency_reserve_diagnostics()` returns a cached, writer-owned
+`SQLiteReserveDiagnostics` (`configured`, `verified`, `state`, counts, last
+reason) that never probes the host, so a host can poll it without blocking the
+loop or taking a writer slot. `SQLiteGuarantees.emergency_reserve` is true only
+when an allocation was actually proven at open;
+`emergency_reserve_bytes` reports the configured reserve size.
+
+The private `_run_settlement(operation, demand_bytes=...)` seam accepts an
+optional per-settlement demand so later effect-receipt integration can charge
+the exact bounded growth instead of the configured default. It remains private
+and ordinary callers cannot mark their work critical.
+
+## Remaining obligations
+
+This unit intentionally does not:
+
+* bind the real effect schema, dispatch external effects, or charge artifact
+  byte demand; those are separate integration units;
+* checkpoint or truncate WAL around a release (the WAL-pressure unit owns safe
+  checkpoints), so release ordering with WAL maintenance is a host concern;
+* rotate backups or fence restore;
+* prevent unrelated processes from filling the volume, encrypt the reserve file,
+  or provide cross-platform parity. Linux and Windows remain unverified; hosts
+  without `statvfs`, directory-relative file operations or block accounting fail
+  closed instead of simulating safety.
 
 Admission rechecks the reserve file identity, size and allocated blocks.
 A missing or truncated reserve denies new writes. A failed directory flush
-after unlink leaves the reserve released and reports the failed flush.
+after unlink leaves the reserve released and reports the failed flush. A clean
+`close()` removes only the file this instance created; a replaced file is left
+untouched and a stale reserve from a crashed process fails the next open closed
+rather than being assumed allocated.

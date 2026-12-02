@@ -35,7 +35,14 @@ for sessions, messages, execution events and atomic run-state transitions:
   :class:`~yantra.storage.transitions.PersistenceTransitionPort`: one writer
   transaction compares the expected run-state version, appends the next
   ordered event, stores the optional safe checkpoint and an exact replay
-  receipt, so two requests from the same version can never both commit.
+  receipt, so two requests from the same version can never both commit;
+* optional emergency disk admission: when the host supplies a verified
+  same-volume reserve (:class:`SQLiteReserveConfig`), the single writer charges
+  bounded predicted growth against free space before each write, rejects
+  ordinary writes under pressure, and admits a bounded critical settlement only
+  after measuring that it fits — releasing the reserve at most once when that
+  is the only way to commit, then refusing ordinary writes until the reserve has
+  been recreated and verified.
 
 Two versions are tracked separately: :data:`SCHEMA_VERSION` is the on-disk
 migration-ledger version reported by :attr:`SQLiteGuarantees.schema_version`,
@@ -47,11 +54,11 @@ What this module deliberately does not claim
 * The local host selects this adapter by default. Engine state persistence is
   composed separately.
 * It does not implement the durable effect journal, external-effect
-  request/receipt settlement, detailed crash recovery, the emergency disk
-  reserve, FTS5 search, retention, or artifact storage. The reserved writer
-  lane is a scheduling seam only: later settlement integration uses the
-  private ``_run_settlement`` path, and queue priority never proves disk
-  capacity.
+  request/receipt settlement, detailed crash recovery, FTS5 search, retention,
+  or artifact storage. The reserved writer lane is a scheduling seam only:
+  later settlement integration uses the private ``_run_settlement`` path. The
+  optional emergency reserve gates admission and settlement by measured space,
+  but queue priority and WAL thresholds never prove disk capacity.
 * It cannot encrypt the database file; OS ACLs and disk encryption remain host
   responsibilities.
 * It takes one verified snapshot before an upgrade but does not schedule or
@@ -89,6 +96,14 @@ from yantra.core.identity import Principal
 from yantra.core.messages import Message
 from yantra.core.states import RunState
 from yantra.storage.base import SessionRecord
+from yantra.storage.disk_reserve import (
+    DiskPressure,
+    DiskReserve,
+    DiskReserveError,
+    DiskReservePolicy,
+    ReserveState,
+    SpaceProbe,
+)
 from yantra.storage.transitions import (
     SUPPORTED_BACKEND_SCHEMA_VERSION,
     PersistenceCapabilities,
@@ -122,6 +137,13 @@ _WAL_AUTOCHECKPOINT_PAGES: Final = 1000
 # but still preallocated WAL never blocks progress.
 DEFAULT_WAL_CHECKPOINT_BYTES: Final = 16 * 1024 * 1024
 DEFAULT_WAL_SOFT_LIMIT_BYTES: Final = 64 * 1024 * 1024
+# Bounded predicted database/WAL growth charged against free space for one
+# command when the host selects an emergency reserve. These are conservative
+# per-lane bounds, not measurements of the SQL text; a caller may supply a
+# specific demand for one command through the trusted settlement seam. They
+# must stay within :attr:`DiskReservePolicy.max_demand_bytes`.
+DEFAULT_RESERVE_ORDINARY_DEMAND_BYTES: Final = 4 * 1024 * 1024
+DEFAULT_RESERVE_CRITICAL_DEMAND_BYTES: Final = 16 * 1024 * 1024
 _LOCK_PROBE_TIMEOUT_MS: Final = 250
 _STARTUP_TIMEOUT_SECONDS: Final = 30.0
 _SHUTDOWN_TIMEOUT_SECONDS: Final = 5.0
@@ -182,6 +204,22 @@ class SQLiteWalPressureError(SQLiteStorageError):
     """
 
     code = "sqlite_wal_pressure"
+
+
+class SQLiteDiskReserveError(SQLiteStorageError):
+    """The emergency reserve does not admit this write at measured capacity.
+
+    Ordinary writes are refused while free space minus reserved demand is below
+    the safety margin plus reserve. A bounded critical settlement is refused
+    when even a one-time reserve release cannot be measured to make it fit.
+    ``reason`` carries the typed admission reason for host diagnostics.
+    """
+
+    code = "sqlite_disk_reserve"
+
+    def __init__(self, message: str, *, reason: str = "unknown") -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 # ---------------------------------------------------------------------------
@@ -341,6 +379,76 @@ class SQLiteGuarantees:
     reader_pool_size: int
     schema_version: int
     lock_probe_verified: bool
+    emergency_reserve: bool
+    emergency_reserve_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class SQLiteReserveConfig:
+    """Host-provisioned emergency disk reserve for free-space admission.
+
+    ``directory`` must be an absolute directory the operator trusts. The
+    adapter opens the reserve itself with the database's parent directory as
+    ``expected_volume_of``, so a reserve on another device fails the open. Both
+    demand bounds are conservative predicted database/WAL growth charged for
+    one command and must fit :attr:`DiskReservePolicy.max_demand_bytes`.
+    """
+
+    directory: Path
+    policy: DiskReservePolicy | None = None
+    probe: SpaceProbe | None = None
+    ordinary_demand_bytes: int = DEFAULT_RESERVE_ORDINARY_DEMAND_BYTES
+    critical_demand_bytes: int = DEFAULT_RESERVE_CRITICAL_DEMAND_BYTES
+
+    def __post_init__(self) -> None:
+        if not self.directory.is_absolute():
+            raise ValueError("the emergency reserve directory must be absolute")
+        if self.ordinary_demand_bytes < 1 or self.critical_demand_bytes < 1:
+            raise ValueError("predicted reserve demand must be positive")
+
+
+@dataclass(frozen=True, slots=True)
+class SQLiteReserveDiagnostics:
+    """Writer-owned, cached view of emergency-reserve admission.
+
+    ``verified`` is true only while the reserve is ``ready`` and its allocation
+    evidence still covers the requested bytes. ``free_bytes`` and ``pressure``
+    are the last writer-measured values; the snapshot never probes the host
+    itself, so a host can poll it without costing a filesystem call.
+    """
+
+    configured: bool
+    verified: bool
+    state: str
+    reserve_bytes: int
+    ordinary_demand_bytes: int
+    critical_demand_bytes: int
+    free_bytes: int | None
+    pressure: str
+    release_count: int
+    critical_releases: int
+    ordinary_rejections: int
+    critical_rejections: int
+    last_reason: str | None
+
+    @classmethod
+    def unconfigured(cls) -> SQLiteReserveDiagnostics:
+        """Return the snapshot for a store that did not select a reserve."""
+        return cls(
+            configured=False,
+            verified=False,
+            state="unconfigured",
+            reserve_bytes=0,
+            ordinary_demand_bytes=0,
+            critical_demand_bytes=0,
+            free_bytes=None,
+            pressure=DiskPressure.UNKNOWN.value,
+            release_count=0,
+            critical_releases=0,
+            ordinary_rejections=0,
+            critical_rejections=0,
+            last_reason=None,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1097,6 +1205,7 @@ class _Command[CommandT]:
     loop: asyncio.AbstractEventLoop
     release_slot: Callable[[], None]
     critical: bool = False
+    demand_bytes: int | None = None
 
 
 @dataclass(slots=True)
@@ -1137,6 +1246,162 @@ def _schedule(
         return
 
 
+class _ReserveGate:
+    """Apply emergency-reserve admission on the single writer thread.
+
+    Space checks are blocking filesystem calls, so every admission runs on the
+    writer thread and never on the event loop. The gate keeps a cached
+    ``SQLiteReserveDiagnostics`` snapshot so host polling never competes with an
+    allocation or blocks the loop.
+    """
+
+    def __init__(self, reserve: DiskReserve, config: SQLiteReserveConfig) -> None:
+        self._reserve = reserve
+        self._ordinary_demand = config.ordinary_demand_bytes
+        self._critical_demand = config.critical_demand_bytes
+        self._lock = threading.Lock()
+        self._free: int | None = None
+        self._pressure = DiskPressure.UNKNOWN.value
+        self._last_reason: str | None = None
+        self._critical_releases = 0
+        self._ordinary_rejections = 0
+        self._critical_rejections = 0
+        self._published = self._snapshot()
+
+    def diagnostics(self) -> SQLiteReserveDiagnostics:
+        """Return the last published snapshot without probing or locking."""
+        return self._published
+
+    def close(self) -> None:
+        """Remove the owned reserve file, tolerating an externally replaced one."""
+        try:
+            self._reserve.close()
+        except DiskReserveError:
+            # A reserve whose identity changed is left untouched for the
+            # operator; shutdown must not delete an unrelated file or crash.
+            pass
+        finally:
+            with self._lock:
+                self._published = self._snapshot()
+
+    def admit_ordinary(self, demand_bytes: int | None = None) -> None:
+        """Admit an ordinary write or raise :class:`SQLiteDiskReserveError`.
+
+        A released reserve is recreated and re-verified first; if recreation
+        fails the store stays released and the write is refused until real
+        allocation and pressure both recover.
+        """
+        with self._lock:
+            try:
+                self._recreate_if_released()
+                decision = self._reserve.admit(self._demand(demand_bytes, self._ordinary_demand))
+                self._free = decision.free_bytes
+                self._pressure = decision.pressure.value
+                self._last_reason = decision.reason.value
+                if not decision.admitted:
+                    self._ordinary_rejections += 1
+                    raise SQLiteDiskReserveError(
+                        "sqlite emergency reserve does not admit this write",
+                        reason=decision.reason.value,
+                    )
+            finally:
+                self._published = self._snapshot()
+
+    def admit_critical(self, demand_bytes: int | None = None) -> None:
+        """Admit a bounded critical settlement by measured capacity.
+
+        Normal headroom preserves the safety margin. When that headroom is
+        unavailable, one reserve release allows only measured settlement
+        demand until ordinary admission can restore the reserve.
+        """
+        with self._lock:
+            try:
+                policy = self._reserve.policy
+                demand = self._demand(demand_bytes, self._critical_demand)
+                released = self._reserve.state is ReserveState.RELEASED
+                required = demand if released else demand + policy.safety_margin_bytes
+                sample = self._reserve.measure()
+                if sample is None:
+                    self._critical_rejections += 1
+                    self._last_reason = "probe_unavailable"
+                    raise SQLiteDiskReserveError(
+                        "sqlite emergency reserve cannot measure free space",
+                        reason="probe_unavailable",
+                    )
+                self._free = sample.available_bytes
+                if sample.available_bytes >= required:
+                    self._last_reason = "admitted"
+                    return
+                if self._reserve.state is ReserveState.READY:
+                    try:
+                        self._reserve.release_once()
+                    except DiskReserveError:
+                        self._critical_rejections += 1
+                        self._last_reason = "release_failed"
+                        raise SQLiteDiskReserveError(
+                            "sqlite emergency reserve could not be released",
+                            reason="release_failed",
+                        ) from None
+                    self._critical_releases += 1
+                    self._last_reason = "released"
+                    # Measure again: never assume the unlink freed exactly the
+                    # reserve when another process shares the volume.
+                    after = self._reserve.measure()
+                    if after is not None and after.available_bytes >= demand:
+                        self._free = after.available_bytes
+                        return
+                self._critical_rejections += 1
+                self._last_reason = "insufficient_headroom"
+                raise SQLiteDiskReserveError(
+                    "sqlite emergency reserve cannot fit this settlement",
+                    reason="insufficient_headroom",
+                )
+            finally:
+                self._published = self._snapshot()
+
+    def _recreate_if_released(self) -> None:
+        if self._reserve.state is not ReserveState.RELEASED:
+            return
+        try:
+            self._reserve.recreate()
+        except DiskReserveError:
+            # Stay released; admission below reports ``reserve_released``.
+            return
+
+    def _demand(self, requested: int | None, default: int) -> int:
+        demand = default if requested is None else requested
+        if demand < 1 or demand > self._reserve.policy.max_demand_bytes:
+            raise SQLiteDiskReserveError(
+                "predicted reserve demand is outside the policy bound",
+                reason="demand_out_of_bounds",
+            )
+        return demand
+
+    def _snapshot(self) -> SQLiteReserveDiagnostics:
+        evidence = self._reserve.evidence
+        state = self._reserve.state
+        verified = (
+            state is ReserveState.READY
+            and evidence.allocated_bytes >= evidence.requested_bytes
+            and evidence.size_bytes >= evidence.requested_bytes
+        )
+        return SQLiteReserveDiagnostics(
+            configured=True,
+            verified=verified,
+            state=state.value,
+            reserve_bytes=self._reserve.policy.reserve_bytes,
+            ordinary_demand_bytes=self._ordinary_demand,
+            critical_demand_bytes=self._critical_demand,
+            free_bytes=self._free,
+            pressure=self._pressure,
+            release_count=self._reserve.release_count,
+            critical_releases=self._critical_releases,
+            ordinary_rejections=self._ordinary_rejections,
+            critical_rejections=self._critical_rejections,
+            last_reason=self._last_reason,
+        )
+
+
 class _WriterThread:
     """The single connection and thread allowed to mutate the database.
 
@@ -1158,6 +1423,7 @@ class _WriterThread:
         journal_mode: str,
         checkpoint_bytes: int,
         soft_limit_bytes: int,
+        reserve_gate: _ReserveGate | None,
     ) -> None:
         self._path = path
         self._loop = loop
@@ -1166,6 +1432,7 @@ class _WriterThread:
         self._critical_capacity = critical_capacity
         self._checkpoint_bytes = checkpoint_bytes
         self._soft_limit_bytes = soft_limit_bytes
+        self._reserve_gate = reserve_gate
         self._condition = threading.Condition()
         self._ordinary: deque[_Command[Any]] = deque()
         self._critical: deque[_Command[Any]] = deque()
@@ -1322,6 +1589,18 @@ class _WriterThread:
         if command.future.cancelled():
             _schedule(command.loop, _release_only, command.release_slot)
             return
+        if self._reserve_gate is not None:
+            try:
+                if command.critical:
+                    self._reserve_gate.admit_critical(command.demand_bytes)
+                else:
+                    self._reserve_gate.admit_ordinary(command.demand_bytes)
+            except SQLiteDiskReserveError as exc:
+                _schedule(command.loop, _complete, command.future, None, exc, command.release_slot)
+                return
+            if command.future.cancelled():
+                _schedule(command.loop, _release_only, command.release_slot)
+                return
         try:
             result = command.operation(connection)
         except BaseException as exc:
@@ -1555,6 +1834,7 @@ class _SQLiteEngine:
         guarantees: SQLiteGuarantees,
         checkpoint_bytes: int,
         soft_limit_bytes: int,
+        reserve_gate: _ReserveGate | None,
     ) -> None:
         self.path = Path(path)
         self.guarantees = guarantees
@@ -1562,6 +1842,7 @@ class _SQLiteEngine:
         self._writer_capacity = writer_capacity
         self._critical_capacity = guarantees.critical_writer_capacity
         self._reader_pool_size = reader_pool_size
+        self._reserve_gate = reserve_gate
         self._write_slots = asyncio.Semaphore(writer_capacity)
         self._critical_slots = asyncio.Semaphore(self._critical_capacity)
         self._read_slots = asyncio.Semaphore(reader_pool_size)
@@ -1576,6 +1857,7 @@ class _SQLiteEngine:
             journal_mode=journal_mode,
             checkpoint_bytes=checkpoint_bytes,
             soft_limit_bytes=soft_limit_bytes,
+            reserve_gate=reserve_gate,
         )
         self._readers = _ReaderPool(
             path=path,
@@ -1600,6 +1882,12 @@ class _SQLiteEngine:
         """Return the writer's last write-ahead log checkpoint measurements."""
         return self._writer.diagnostics()
 
+    def reserve_diagnostics(self) -> SQLiteReserveDiagnostics:
+        """Return the cached emergency-reserve admission snapshot."""
+        if self._reserve_gate is None:
+            return SQLiteReserveDiagnostics.unconfigured()
+        return self._reserve_gate.diagnostics()
+
     def start(self) -> None:
         self._writer.start()
         try:
@@ -1609,8 +1897,12 @@ class _SQLiteEngine:
             raise
 
     def stop_blocking(self) -> None:
-        self._readers.stop()
-        self._writer.stop()
+        try:
+            self._readers.stop()
+            self._writer.stop()
+        finally:
+            if self._reserve_gate is not None:
+                self._reserve_gate.close()
 
     async def close(self) -> None:
         if self._close_task is None:
@@ -1631,7 +1923,12 @@ class _SQLiteEngine:
         for _ in range(capacity):
             slots.release()
 
-    async def submit_write(self, operation: Callable[[sqlite3.Connection], _ResultT]) -> _ResultT:
+    async def submit_write(
+        self,
+        operation: Callable[[sqlite3.Connection], _ResultT],
+        *,
+        demand_bytes: int | None = None,
+    ) -> _ResultT:
         """Run one ordinary command in the bounded FIFO writer lane."""
         if self.closed:
             raise SQLiteClosedError("sqlite storage is closed")
@@ -1646,6 +1943,7 @@ class _SQLiteEngine:
                 future=future,
                 loop=loop,
                 release_slot=self._write_slots.release,
+                demand_bytes=demand_bytes,
             )
             self._writer.enqueue(cast("_Command[Any]", command))
         except BaseException:
@@ -1654,7 +1952,10 @@ class _SQLiteEngine:
         return await future
 
     async def submit_critical_write(
-        self, operation: Callable[[sqlite3.Connection], _ResultT]
+        self,
+        operation: Callable[[sqlite3.Connection], _ResultT],
+        *,
+        demand_bytes: int | None = None,
     ) -> _ResultT:
         """Run one reserved settlement command; only the internal seam calls this."""
         if self.closed:
@@ -1671,6 +1972,7 @@ class _SQLiteEngine:
                 loop=loop,
                 release_slot=self._critical_slots.release,
                 critical=True,
+                demand_bytes=demand_bytes,
             )
             self._writer.enqueue(cast("_Command[Any]", command))
         except BaseException:
@@ -1823,6 +2125,7 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
         allow_rollback_journal: bool = False,
         wal_checkpoint_bytes: int = DEFAULT_WAL_CHECKPOINT_BYTES,
         wal_soft_limit_bytes: int = DEFAULT_WAL_SOFT_LIMIT_BYTES,
+        emergency_reserve: SQLiteReserveConfig | None = None,
     ) -> SQLiteStorage:
         """Open or initialize a durable local database without blocking the loop.
 
@@ -1832,6 +2135,11 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
         reader connection. `wal_checkpoint_bytes` and `wal_soft_limit_bytes`
         tune when the writer runs a passive checkpoint and when it pauses
         ordinary writes; both count only outstanding frames.
+
+        `emergency_reserve` is optional and off by default, so the existing
+        ordinary local database mode stays usable without claiming guaranteed
+        effect durability. When supplied, the reserve must allocate and verify
+        on the same volume as the database directory or the open fails closed.
         """
         if writer_capacity < 1:
             raise ValueError("writer_capacity must be at least 1")
@@ -1853,6 +2161,7 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
                 allow_rollback_journal,
                 wal_checkpoint_bytes,
                 wal_soft_limit_bytes,
+                emergency_reserve,
             )
         )
         try:
@@ -1894,8 +2203,21 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
         """
         return self._engine.wal_diagnostics()
 
+    def emergency_reserve_diagnostics(self) -> SQLiteReserveDiagnostics:
+        """Return the cached emergency-reserve admission snapshot.
+
+        The snapshot is writer-owned and never probes the host itself, so a
+        host can poll reserve state, release count and refusal counters without
+        competing for the writer or blocking the event loop. A store opened
+        without a reserve reports ``configured=False``.
+        """
+        return self._engine.reserve_diagnostics()
+
     async def _run_settlement(
-        self, operation: Callable[[sqlite3.Connection], _ResultT]
+        self,
+        operation: Callable[[sqlite3.Connection], _ResultT],
+        *,
+        demand_bytes: int | None = None,
     ) -> _ResultT:
         """Trusted host seam for the reserved settlement lane.
 
@@ -1903,10 +2225,11 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
         surface: ordinary session, message, event and transition callers have
         no argument that can mark their work critical, so they cannot consume
         the reserved settlement slots. Later effect-receipt integration uses
-        this seam; it does not bypass the single writer, FULL synchronous mode
-        or the engine's backpressure.
+        this seam; it does not bypass the single writer, FULL synchronous mode,
+        the emergency reserve or the engine's backpressure. ``demand_bytes``
+        overrides the configured predicted growth for one settlement.
         """
-        return await self._engine.submit_critical_write(operation)
+        return await self._engine.submit_critical_write(operation, demand_bytes=demand_bytes)
 
     @property
     def principal(self) -> Principal:
@@ -1962,6 +2285,31 @@ class BoundSQLiteStorage(_PrincipalBoundSQLiteOperations):
         return self._principal
 
 
+def _open_reserve_gate(
+    config: SQLiteReserveConfig,
+    database_directory: Path,
+) -> _ReserveGate:
+    """Allocate and verify the emergency reserve on the database volume."""
+    policy = config.policy or DiskReservePolicy()
+    for demand in (config.ordinary_demand_bytes, config.critical_demand_bytes):
+        if demand > policy.max_demand_bytes:
+            raise SQLiteInitializationError(
+                "predicted emergency-reserve demand exceeds the reserve policy bound"
+            )
+    try:
+        reserve = DiskReserve.open(
+            config.directory,
+            policy=policy,
+            expected_volume_of=database_directory,
+            probe=config.probe,
+        )
+    except DiskReserveError as exc:
+        raise SQLiteInitializationError(
+            "the emergency disk reserve could not be verified on the database volume"
+        ) from exc
+    return _ReserveGate(reserve, config)
+
+
 def _initialize_engine(
     path: Path,
     loop: asyncio.AbstractEventLoop,
@@ -1970,6 +2318,7 @@ def _initialize_engine(
     allow_rollback_journal: bool,
     wal_checkpoint_bytes: int,
     wal_soft_limit_bytes: int,
+    reserve_config: SQLiteReserveConfig | None,
 ) -> _SQLiteEngine:
     database_path = _validated_database_path(path)
     setup: sqlite3.Connection | None = None
@@ -1993,57 +2342,74 @@ def _initialize_engine(
         _close_quietly(setup)
 
     effective_readers = reader_pool_size if journal_mode == "wal" else 1
-    guarantees = SQLiteGuarantees(
-        sqlite_version=sqlite_version,
-        journal_mode=journal_mode,
-        synchronous=synchronous,
-        foreign_keys=True,
-        busy_timeout_ms=BUSY_TIMEOUT_MS,
-        wal_autocheckpoint_pages=wal_autocheckpoint,
-        wal_checkpoint_bytes=wal_checkpoint_bytes,
-        wal_soft_limit_bytes=wal_soft_limit_bytes,
-        writer_capacity=writer_capacity,
-        critical_writer_capacity=DEFAULT_CRITICAL_WRITER_CAPACITY,
-        reader_pool_size=effective_readers,
-        schema_version=SCHEMA_VERSION,
-        lock_probe_verified=True,
-    )
-    engine = _SQLiteEngine(
-        path=database_path,
-        loop=loop,
-        writer_capacity=writer_capacity,
-        reader_pool_size=effective_readers,
-        journal_mode=journal_mode,
-        guarantees=guarantees,
-        checkpoint_bytes=wal_checkpoint_bytes,
-        soft_limit_bytes=wal_soft_limit_bytes,
-    )
+    reserve_gate: _ReserveGate | None = None
     try:
-        engine.start()
-        # The setup connection above is closed by now; the interval that matters
-        # is the one the writer connection verified for itself.
-        if engine.writer_autocheckpoint_pages != _WAL_AUTOCHECKPOINT_PAGES:
-            raise SQLiteInitializationError(
-                "the writer connection did not keep the required WAL autocheckpoint"
-            )
+        if reserve_config is not None:
+            reserve_gate = _open_reserve_gate(reserve_config, Path(database_path).parent)
+        reserve_bytes = 0 if reserve_gate is None else reserve_gate.diagnostics().reserve_bytes
+        guarantees = SQLiteGuarantees(
+            sqlite_version=sqlite_version,
+            journal_mode=journal_mode,
+            synchronous=synchronous,
+            foreign_keys=True,
+            busy_timeout_ms=BUSY_TIMEOUT_MS,
+            wal_autocheckpoint_pages=wal_autocheckpoint,
+            wal_checkpoint_bytes=wal_checkpoint_bytes,
+            wal_soft_limit_bytes=wal_soft_limit_bytes,
+            writer_capacity=writer_capacity,
+            critical_writer_capacity=DEFAULT_CRITICAL_WRITER_CAPACITY,
+            reader_pool_size=effective_readers,
+            schema_version=SCHEMA_VERSION,
+            lock_probe_verified=True,
+            emergency_reserve=reserve_gate is not None,
+            emergency_reserve_bytes=reserve_bytes,
+        )
+        engine = _SQLiteEngine(
+            path=database_path,
+            loop=loop,
+            writer_capacity=writer_capacity,
+            reader_pool_size=effective_readers,
+            journal_mode=journal_mode,
+            guarantees=guarantees,
+            checkpoint_bytes=wal_checkpoint_bytes,
+            soft_limit_bytes=wal_soft_limit_bytes,
+            reserve_gate=reserve_gate,
+        )
+        try:
+            engine.start()
+            # The setup connection above is closed by now; the interval that
+            # matters is the one the writer connection verified for itself.
+            if engine.writer_autocheckpoint_pages != _WAL_AUTOCHECKPOINT_PAGES:
+                raise SQLiteInitializationError(
+                    "the writer connection did not keep the required WAL autocheckpoint"
+                )
+        except BaseException:
+            engine.stop_blocking()
+            raise
     except BaseException:
-        engine.stop_blocking()
+        if reserve_gate is not None:
+            reserve_gate.close()
         raise
     return engine
 
 
 __all__ = [
     "BoundSQLiteStorage",
+    "DEFAULT_RESERVE_CRITICAL_DEMAND_BYTES",
+    "DEFAULT_RESERVE_ORDINARY_DEMAND_BYTES",
     "DEFAULT_WAL_CHECKPOINT_BYTES",
     "DEFAULT_WAL_SOFT_LIMIT_BYTES",
     "SQLiteBusyError",
     "SQLiteClosedError",
     "SQLiteCorruptError",
+    "SQLiteDiskReserveError",
     "SQLiteFullError",
     "SQLiteGuarantees",
     "SQLiteInitializationError",
     "SQLiteIntegrityError",
     "SQLiteIntegrityReport",
+    "SQLiteReserveConfig",
+    "SQLiteReserveDiagnostics",
     "SQLiteStorage",
     "SQLiteStorageError",
     "SQLiteWalDiagnostics",
