@@ -7,8 +7,12 @@ specification (dream_build.md §12.1, §12.2, §12.4, §12.7.1, §12.8 and §13.
 for sessions, messages, execution events and atomic run-state transitions:
 
 * one dedicated writer thread that owns the only write connection;
-* a bounded number of in-flight write commands with backpressure applied to the
-  caller instead of an unbounded queue;
+* two bounded FIFO writer lanes: ``writer_capacity`` ordinary commands plus a
+  reserved ``DEFAULT_CRITICAL_WRITER_CAPACITY`` settlement lane served fairly,
+  so ordinary work cannot consume settlement capacity and settlement bursts
+  cannot starve ordinary work;
+* bounded in-flight write commands with backpressure applied to the caller
+  instead of an unbounded queue;
 * a small bounded pool of read-only connections with short read transactions;
 * foreign-key enforcement, WAL (or an explicit tested rollback-journal
   fallback), ``synchronous=FULL`` and a busy timeout verified on every
@@ -30,10 +34,14 @@ persistence protocol version this adapter speaks.
 
 What this module deliberately does not claim
 --------------------------------------------
-* It is not the runtime default yet; activation is a separate unit.
+* The local host selects this adapter by default. Engine state persistence is
+  composed separately.
 * It does not implement the durable effect journal, external-effect
   request/receipt settlement, detailed crash recovery, the emergency disk
-  reserve, FTS5 search, retention, or artifact storage.
+  reserve, FTS5 search, retention, or artifact storage. The reserved writer
+  lane is a scheduling seam only: later settlement integration uses the
+  private ``_run_settlement`` path, and queue priority never proves disk
+  capacity.
 * It cannot encrypt the database file; OS ACLs and disk encryption remain host
   responsibilities.
 * Cross-platform behavior is capability-checked per connection. Windows has no
@@ -53,6 +61,7 @@ import os
 import queue
 import sqlite3
 import threading
+from collections import deque
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -81,6 +90,14 @@ from yantra.storage.transitions import (
 # PersistenceCapabilities.schema_version.
 SCHEMA_VERSION: Final = 2
 DEFAULT_WRITER_CAPACITY: Final = 128
+# Reserved settlement capacity (dream_build.md §12.8, "prototype 128 ordinary,
+# 32 settlement slots"). Only the internal settlement seam may use this lane;
+# no public write path can mark itself critical.
+DEFAULT_CRITICAL_WRITER_CAPACITY: Final = 32
+# When a critical command is waiting, at most this many ordinary commands run
+# before the next critical command, so neither bounded lane can starve the
+# other. Queue priority is not disk capacity and reserves no space.
+ORDINARY_BURST_BEFORE_CRITICAL: Final = 16
 DEFAULT_READER_POOL_SIZE: Final = 4
 MAX_READER_POOL_SIZE: Final = 4
 BUSY_TIMEOUT_MS: Final = 2000
@@ -287,6 +304,7 @@ class SQLiteGuarantees:
     busy_timeout_ms: int
     wal_autocheckpoint_pages: int
     writer_capacity: int
+    critical_writer_capacity: int
     reader_pool_size: int
     schema_version: int
     lock_probe_verified: bool
@@ -948,6 +966,8 @@ class _Command[CommandT]:
     operation: Callable[[sqlite3.Connection], CommandT]
     future: asyncio.Future[CommandT]
     loop: asyncio.AbstractEventLoop
+    release_slot: Callable[[], None]
+    critical: bool = False
 
 
 @dataclass(slots=True)
@@ -989,21 +1009,35 @@ def _schedule(
 
 
 class _WriterThread:
-    """The single connection and thread allowed to mutate the database."""
+    """The single connection and thread allowed to mutate the database.
+
+    Two bounded FIFO lanes share the writer. Ordinary commands use the
+    ``writer_capacity`` lane; only the trusted internal settlement seam may
+    enqueue into the reserved ``critical_writer_capacity`` lane. While a
+    critical command waits, the scheduler runs at most
+    ``ORDINARY_BURST_BEFORE_CRITICAL`` ordinary commands before serving it, so
+    a saturated ordinary backlog cannot consume settlement slots and a
+    settlement burst cannot starve ordinary work.
+    """
 
     def __init__(
         self,
         path: str,
         loop: asyncio.AbstractEventLoop,
-        capacity: int,
+        ordinary_capacity: int,
+        critical_capacity: int,
         journal_mode: str,
-        release_slot: Callable[[], None],
     ) -> None:
         self._path = path
         self._loop = loop
         self._journal_mode = journal_mode
-        self._release_slot = release_slot
-        self._queue: queue.Queue[_Command[Any] | _Shutdown] = queue.Queue(maxsize=capacity)
+        self._ordinary_capacity = ordinary_capacity
+        self._critical_capacity = critical_capacity
+        self._condition = threading.Condition()
+        self._ordinary: deque[_Command[Any]] = deque()
+        self._critical: deque[_Command[Any]] = deque()
+        self._ordinary_burst = 0
+        self._closing = False
         self._ready = threading.Event()
         self._startup_error: BaseException | None = None
         self._connection: sqlite3.Connection | None = None
@@ -1012,7 +1046,8 @@ class _WriterThread:
 
     @property
     def pending(self) -> int:
-        return self._queue.qsize()
+        with self._condition:
+            return len(self._ordinary) + len(self._critical)
 
     def start(self) -> None:
         self._started = True
@@ -1023,19 +1058,28 @@ class _WriterThread:
             raise _translate_exception(self._startup_error)
 
     def enqueue(self, command: _Command[Any]) -> None:
-        try:
-            self._queue.put_nowait(command)
-        except queue.Full as exc:
-            raise SQLiteStorageError("sqlite writer queue is full") from exc
+        if command.critical:
+            lane, capacity = self._critical, self._critical_capacity
+        else:
+            lane, capacity = self._ordinary, self._ordinary_capacity
+        with self._condition:
+            if self._closing:
+                raise SQLiteClosedError("sqlite writer is closed")
+            if len(lane) >= capacity:
+                raise SQLiteStorageError("sqlite writer queue is full")
+            lane.append(command)
+            self._condition.notify()
 
     def stop(self) -> None:
+        """Stop after draining both lanes, or fail pending work with a typed error."""
         if not self._started:
             return
-        try:
-            self._queue.put_nowait(_Shutdown())
-        except queue.Full:
-            return
+        with self._condition:
+            self._closing = True
+            self._condition.notify_all()
         self._thread.join(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
+        if self._thread.is_alive():
+            self._fail_pending()
 
     def _run(self) -> None:
         connection: sqlite3.Connection | None = None
@@ -1049,42 +1093,54 @@ class _WriterThread:
             _close_quietly(connection)
             return
         self._ready.set()
-        shutdown = False
         try:
             while True:
-                message = self._queue.get()
-                if isinstance(message, _Shutdown):
-                    shutdown = True
+                command = self._next_command()
+                if command is None:
                     _checkpoint(connection)
                     return
-                self._run_command(connection, message)
+                self._run_command(connection, command)
         finally:
-            if not shutdown:
-                self._fail_pending()
+            self._fail_pending()
             self._connection = None
             _close_quietly(connection)
 
+    def _next_command(self) -> _Command[Any] | None:
+        """Wait for work and pick the next lane fairly under bounded backlogs."""
+        with self._condition:
+            while not self._ordinary and not self._critical and not self._closing:
+                self._condition.wait()
+            if not self._ordinary and not self._critical:
+                return None
+            if self._critical and (
+                not self._ordinary or self._ordinary_burst >= ORDINARY_BURST_BEFORE_CRITICAL
+            ):
+                self._ordinary_burst = 0
+                return self._critical.popleft()
+            self._ordinary_burst = min(self._ordinary_burst + 1, ORDINARY_BURST_BEFORE_CRITICAL)
+            return self._ordinary.popleft()
+
     def _run_command(self, connection: sqlite3.Connection, command: _Command[Any]) -> None:
         if command.future.cancelled():
-            _schedule(command.loop, _release_only, self._release_slot)
+            _schedule(command.loop, _release_only, command.release_slot)
             return
         try:
             result = command.operation(connection)
         except BaseException as exc:
             error = _translate_exception(exc)
-            _schedule(command.loop, _complete, command.future, None, error, self._release_slot)
+            _schedule(command.loop, _complete, command.future, None, error, command.release_slot)
         else:
-            _schedule(command.loop, _complete, command.future, result, None, self._release_slot)
+            _schedule(command.loop, _complete, command.future, result, None, command.release_slot)
 
     def _fail_pending(self) -> None:
         error = SQLiteStorageError("sqlite writer stopped before the operation completed")
-        while True:
-            try:
-                message = self._queue.get_nowait()
-            except queue.Empty:
-                return
-            if isinstance(message, _Command):
-                _schedule(message.loop, _complete, message.future, None, error, self._release_slot)
+        with self._condition:
+            self._closing = True
+            pending = [*self._ordinary, *self._critical]
+            self._ordinary.clear()
+            self._critical.clear()
+        for command in pending:
+            _schedule(command.loop, _complete, command.future, None, error, command.release_slot)
 
 
 class _ReaderThread:
@@ -1096,7 +1152,6 @@ class _ReaderThread:
         path: str,
         journal_mode: str,
         commands: queue.Queue[_Command[Any] | _Shutdown],
-        release_slot: Callable[[], None],
         ready: threading.Event,
         errors: list[BaseException],
         errors_lock: threading.Lock,
@@ -1105,7 +1160,6 @@ class _ReaderThread:
         self._path = path
         self._journal_mode = journal_mode
         self._commands = commands
-        self._release_slot = release_slot
         self._ready = ready
         self._errors = errors
         self._errors_lock = errors_lock
@@ -1147,15 +1201,15 @@ class _ReaderThread:
 
     def _run_command(self, connection: sqlite3.Connection, command: _Command[Any]) -> None:
         if command.future.cancelled():
-            _schedule(command.loop, _release_only, self._release_slot)
+            _schedule(command.loop, _release_only, command.release_slot)
             return
         try:
             result = command.operation(connection)
         except BaseException as exc:
             error = _translate_exception(exc)
-            _schedule(command.loop, _complete, command.future, None, error, self._release_slot)
+            _schedule(command.loop, _complete, command.future, None, error, command.release_slot)
         else:
-            _schedule(command.loop, _complete, command.future, result, None, self._release_slot)
+            _schedule(command.loop, _complete, command.future, result, None, command.release_slot)
 
     def _fail_pending(self) -> None:
         error = SQLiteStorageError("sqlite reader stopped before the operation completed")
@@ -1165,7 +1219,14 @@ class _ReaderThread:
             except queue.Empty:
                 return
             if isinstance(message, _Command):
-                _schedule(message.loop, _complete, message.future, None, error, self._release_slot)
+                _schedule(
+                    message.loop,
+                    _complete,
+                    message.future,
+                    None,
+                    error,
+                    message.release_slot,
+                )
 
 
 class _ReaderPool:
@@ -1176,7 +1237,6 @@ class _ReaderPool:
         path: str,
         journal_mode: str,
         size: int,
-        release_slot: Callable[[], None],
     ) -> None:
         self._size = size
         self._queue: queue.Queue[_Command[Any] | _Shutdown] = queue.Queue(maxsize=size)
@@ -1189,7 +1249,6 @@ class _ReaderPool:
                 path=path,
                 journal_mode=journal_mode,
                 commands=self._queue,
-                release_slot=release_slot,
                 ready=self._ready[index],
                 errors=self._errors,
                 errors_lock=self._errors_lock,
@@ -1247,8 +1306,10 @@ class _SQLiteEngine:
         self.guarantees = guarantees
         self._loop = loop
         self._writer_capacity = writer_capacity
+        self._critical_capacity = guarantees.critical_writer_capacity
         self._reader_pool_size = reader_pool_size
         self._write_slots = asyncio.Semaphore(writer_capacity)
+        self._critical_slots = asyncio.Semaphore(self._critical_capacity)
         self._read_slots = asyncio.Semaphore(reader_pool_size)
         self._close_task: asyncio.Task[None] | None = None
         self._closing = False
@@ -1256,15 +1317,14 @@ class _SQLiteEngine:
         self._writer = _WriterThread(
             path=path,
             loop=loop,
-            capacity=writer_capacity,
+            ordinary_capacity=writer_capacity,
+            critical_capacity=self._critical_capacity,
             journal_mode=journal_mode,
-            release_slot=self._write_slots.release,
         )
         self._readers = _ReaderPool(
             path=path,
             journal_mode=journal_mode,
             size=reader_pool_size,
-            release_slot=self._read_slots.release,
         )
 
     @property
@@ -1295,6 +1355,7 @@ class _SQLiteEngine:
 
     async def _finish_close(self) -> None:
         await self._drain(self._write_slots, self._writer_capacity)
+        await self._drain(self._critical_slots, self._critical_capacity)
         await self._drain(self._read_slots, self._reader_pool_size)
         await asyncio.to_thread(self.stop_blocking)
         self._closed = True
@@ -1306,29 +1367,71 @@ class _SQLiteEngine:
             slots.release()
 
     async def submit_write(self, operation: Callable[[sqlite3.Connection], _ResultT]) -> _ResultT:
+        """Run one ordinary command in the bounded FIFO writer lane."""
         if self.closed:
             raise SQLiteClosedError("sqlite storage is closed")
         await self._write_slots.acquire()
-        if self.closed:
-            self._write_slots.release()
-            raise SQLiteClosedError("sqlite storage is closed")
         loop = asyncio.get_running_loop()
         future: asyncio.Future[_ResultT] = loop.create_future()
-        command: _Command[_ResultT] = _Command(operation=operation, future=future, loop=loop)
-        self._writer.enqueue(cast("_Command[Any]", command))
+        try:
+            if self.closed:
+                raise SQLiteClosedError("sqlite storage is closed")
+            command: _Command[_ResultT] = _Command(
+                operation=operation,
+                future=future,
+                loop=loop,
+                release_slot=self._write_slots.release,
+            )
+            self._writer.enqueue(cast("_Command[Any]", command))
+        except BaseException:
+            self._write_slots.release()
+            raise
+        return await future
+
+    async def submit_critical_write(
+        self, operation: Callable[[sqlite3.Connection], _ResultT]
+    ) -> _ResultT:
+        """Run one reserved settlement command; only the internal seam calls this."""
+        if self.closed:
+            raise SQLiteClosedError("sqlite storage is closed")
+        await self._critical_slots.acquire()
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[_ResultT] = loop.create_future()
+        try:
+            if self.closed:
+                raise SQLiteClosedError("sqlite storage is closed")
+            command: _Command[_ResultT] = _Command(
+                operation=operation,
+                future=future,
+                loop=loop,
+                release_slot=self._critical_slots.release,
+                critical=True,
+            )
+            self._writer.enqueue(cast("_Command[Any]", command))
+        except BaseException:
+            self._critical_slots.release()
+            raise
         return await future
 
     async def submit_read(self, operation: Callable[[sqlite3.Connection], _ResultT]) -> _ResultT:
         if self.closed:
             raise SQLiteClosedError("sqlite storage is closed")
         await self._read_slots.acquire()
-        if self.closed:
-            self._read_slots.release()
-            raise SQLiteClosedError("sqlite storage is closed")
         loop = asyncio.get_running_loop()
         future: asyncio.Future[_ResultT] = loop.create_future()
-        command: _Command[_ResultT] = _Command(operation=operation, future=future, loop=loop)
-        self._readers.enqueue(cast("_Command[Any]", command))
+        try:
+            if self.closed:
+                raise SQLiteClosedError("sqlite storage is closed")
+            command: _Command[_ResultT] = _Command(
+                operation=operation,
+                future=future,
+                loop=loop,
+                release_slot=self._read_slots.release,
+            )
+            self._readers.enqueue(cast("_Command[Any]", command))
+        except BaseException:
+            self._read_slots.release()
+            raise
         return await future
 
 
@@ -1506,6 +1609,20 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
         """Run SQLite's quick check and foreign-key check on the writer."""
         return await self._engine.submit_write(_check_integrity)
 
+    async def _run_settlement(
+        self, operation: Callable[[sqlite3.Connection], _ResultT]
+    ) -> _ResultT:
+        """Trusted host seam for the reserved settlement lane.
+
+        This is deliberately private and is not part of the public persistence
+        surface: ordinary session, message, event and transition callers have
+        no argument that can mark their work critical, so they cannot consume
+        the reserved settlement slots. Later effect-receipt integration uses
+        this seam; it does not bypass the single writer, FULL synchronous mode
+        or the engine's backpressure.
+        """
+        return await self._engine.submit_critical_write(operation)
+
     @property
     def principal(self) -> Principal:
         """Return the immutable principal this adapter was bound to."""
@@ -1533,8 +1650,13 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
 
     @property
     def writer_capacity(self) -> int:
-        """Return the bounded number of in-flight write commands."""
+        """Return the bounded number of in-flight ordinary write commands."""
         return self._engine.guarantees.writer_capacity
+
+    @property
+    def critical_writer_capacity(self) -> int:
+        """Return the reserved in-flight settlement write capacity."""
+        return self._engine.guarantees.critical_writer_capacity
 
     @property
     def reader_pool_size(self) -> int:
@@ -1592,6 +1714,7 @@ def _initialize_engine(
         busy_timeout_ms=BUSY_TIMEOUT_MS,
         wal_autocheckpoint_pages=wal_autocheckpoint,
         writer_capacity=writer_capacity,
+        critical_writer_capacity=DEFAULT_CRITICAL_WRITER_CAPACITY,
         reader_pool_size=effective_readers,
         schema_version=SCHEMA_VERSION,
         lock_probe_verified=True,

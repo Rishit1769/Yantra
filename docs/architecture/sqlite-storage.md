@@ -1,9 +1,8 @@
 # SQLite Storage
 
 Status: implemented and tested for sessions, messages, execution events and
-atomic run-state transitions with checkpoints and idempotent replay. It is not
-yet activated as the runtime default, and it is not a substitute for the
-remaining durability work listed under "Remaining work".
+atomic run-state transitions with checkpoints and idempotent replay. The
+[local host](local-host-persistence.md) uses this adapter by default.
 
 This adapter implements the local durable half of the persistence contract in
 the approved specification (dream_build.md §12.1, §12.2, §12.4, §12.7.1,
@@ -20,7 +19,7 @@ from yantra.storage.sqlite import SQLiteStorage
 storage = await SQLiteStorage.open(
     path,                      # host-supplied local database file
     principal=principal,       # host-authenticated Principal
-    writer_capacity=128,       # bounded in-flight write commands
+    writer_capacity=128,       # bounded in-flight ordinary write commands
     reader_pool_size=4,        # bounded read-only connections (max 4)
     allow_rollback_journal=False,
 )
@@ -38,13 +37,20 @@ storage = await SQLiteStorage.open(
   store for another host-authenticated principal;
 * `guarantees` with the effective settings verified during construction;
 * `check_integrity()` returning SQLite `quick_check` and foreign-key results;
-* `close()` which drains pending work, checkpoints WAL and closes every
-  connection;
-* `pending_writes`, `writer_capacity`, `reader_pool_size` and `closed` for
-  host diagnostics.
+* `close()` which drains both writer lanes and pending reads, checkpoints WAL
+  and closes every connection;
+* `pending_writes`, `writer_capacity`, `critical_writer_capacity`,
+  `reader_pool_size` and `closed` for host diagnostics.
 
 Only trusted host code may call `open` and `bind_principal`. Session metadata
 never overrides the principal's ownership.
+
+The reserved settlement lane is reached only through the private
+`_run_settlement(operation)` seam on `SQLiteStorage`. It is intentionally not
+part of the public persistence surface: no public method or argument can mark
+ordinary work critical, so session, message, event and transition callers
+cannot consume the 32 reserved slots. Later effect-receipt settlement uses this
+seam; it still runs on the single writer connection in `synchronous=FULL`.
 
 ## Two version numbers
 
@@ -98,11 +104,11 @@ Every open revalidates the ledger:
 
 A checksum mismatch, an unknown schema version or a missing ledger fails closed
 with `SQLiteInitializationError`; the adapter never silently repairs or
-downgrades an existing database. Because migration 2 only runs on open, the
-host should take a consistent file copy (with the adapter closed) before
-opening a database written by an older adapter. A v1-only database is upgraded
-in place and keeps its sessions, runs, events and ordering; a database that
-already records version 2 is never re-migrated.
+downgrades an existing database. Because migration 2 only runs on open, take a
+verified snapshot before opening a database written by an older adapter
+(`yantra.storage.sqlite_backup`, documented in `sqlite-backup.md`). A v1-only
+database is upgraded in place and keeps its sessions, runs, events and ordering;
+a database that already records version 2 is never re-migrated.
 
 ## Verified guarantees
 
@@ -117,6 +123,7 @@ already records version 2 is never re-migrated.
 | `wal_autocheckpoint` | 1000 pages, configured and verified |
 | reader pool | at most 4 connections, `query_only=ON` |
 | writer capacity | 128 ordinary commands by default |
+| settlement capacity | 32 reserved critical commands, internal seam only |
 
 If WAL cannot be enabled, the adapter refuses to open unless the host passes
 `allow_rollback_journal=True`. That fallback activates a rollback journal,
@@ -133,10 +140,15 @@ shared SQLite files are not silently accepted.
 * One dedicated writer thread owns the only write connection. Commands are
   typed closures submitted by the asyncio loop and resolved through
   `call_soon_threadsafe`; no SQLite call runs on the event loop.
-* At most `writer_capacity` write commands are in flight. The bound is enforced
-  by an `asyncio.Semaphore` acquired before enqueueing, so excess callers wait
-  instead of growing an unbounded queue. The writer queue itself has the same
-  fixed capacity.
+* The writer has two bounded FIFO lanes: `writer_capacity` ordinary commands
+  (128 by default) and a fixed 32-slot reserved settlement lane. Each lane has
+  its own `asyncio.Semaphore` acquired before enqueueing, so an ordinary
+  backlog can never consume settlement slots and excess callers wait instead of
+  growing an unbounded queue. Each lane's deque has the same fixed capacity.
+* Scheduling is fair and deterministic: while a settlement command waits, at
+  most 16 ordinary commands run before it is served, and a continuous
+  settlement stream still leaves ordinary commands progressing. FIFO order is
+  preserved within each lane.
 * A small bounded pool of reader threads owns read-only connections. Each read
   runs in a short `BEGIN`/`COMMIT` transaction and returns an immutable
   snapshot; readers cannot write.
@@ -144,10 +156,14 @@ shared SQLite files are not silently accepted.
   including domain conflicts. A failed event append therefore leaves no run
   row, no partial sequence and no partially inserted event.
 * Cancellation is truthful: a command cancelled while queued is skipped by the
-  writer and never commits. A command already executing may still commit, and
-  the adapter does not claim otherwise. A cancelled transition stores no
-  receipt, so retrying the same request is a fresh commit rather than a
-  replay.
+  writer and never commits, and the slot returned is the one belonging to that
+  command's lane. A command already executing may still commit, and the adapter
+  does not claim otherwise. A cancelled transition stores no receipt, so
+  retrying the same request is a fresh commit rather than a replay.
+* Close drains the ordinary lane, the settlement lane and the reader pool that
+  were admitted before closing. New submissions after close fail with
+  `SQLiteClosedError`; queued work that cannot be drained by a stopped writer
+  is resolved with a typed `SQLiteStorageError` instead of hanging.
 
 Messages use a per-session append ordinal assigned inside the write
 transaction. Events use a per-session append ordinal for list order plus a
@@ -265,6 +281,22 @@ locked uv environment and SQLite 3.53.1.
   retrying successfully;
 * legacy `append_event` interop sharing the same ordering.
 
+`tests/unit/test_v1_sqlite_critical_queue.py` covers the reserved settlement
+lane with deterministic, gate-blocked backlogs rather than wall-clock races:
+
+* the settlement lane admits and completes 32 commands while the ordinary lane
+  is fully saturated, and a 33rd settlement command waits for a settlement
+  slot rather than borrowing an ordinary slot;
+* no public open or write method accepts a `critical` or `lane` argument, so
+  ordinary callers cannot designate their work critical;
+* saturated lanes make fair progress in FIFO order, with no more than 16
+  ordinary commands between consecutive settlement commands and ordinary work
+  still completing after a settlement burst;
+* cancelling a queued settlement command releases a settlement slot (a
+  replacement settlement command is admitted and runs), not an ordinary slot;
+* `close()` drains both lanes' admitted work, leaves `pending_writes == 0`, and
+  rejects later ordinary and settlement submissions with `SQLiteClosedError`.
+
 The tests use temporary local files only. Linux shares the same stdlib code
 path but has no dedicated run in this repository. Windows is not verified:
 the code checks pragmas, locking and journal behavior at runtime, but this
@@ -277,14 +309,15 @@ not exercised end to end.
 
 This unit deliberately excludes, and does not claim:
 
-* activation as the runtime default and configuration plumbing;
-* the durable effect journal, external-effect request/receipt settlement,
-  crash reconciliation of ambiguous outcomes and reserve/critical-queue
-  integration (later A/B/C transactions);
+* persistence of transitions throughout the engine run loop;
+* the durable effect journal and external-effect request/receipt settlement,
+  crash reconciliation of ambiguous outcomes and settlement semantics on the
+  reserved lane (this unit provides scheduling capacity only);
 * detailed crash recovery beyond loading a committed checkpoint, retention,
-  backup rotation and restore rehearsal;
+  backup rotation and integration of the [verified backup and restore primitives](sqlite-backup.md);
 * the preallocated emergency disk reserve, free-space admission and
-  maintenance-queue priority;
+  maintenance-queue priority; queue priority is not disk capacity and reserves
+  no space;
 * FTS5 keyword search and vector retrieval (neither is implemented in this
   adapter);
 * artifact bytes, manifests, tombstones and orphan sweeps;
