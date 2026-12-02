@@ -9,10 +9,13 @@
  * rejected on mismatch; the assertion can never grant access.
  */
 
-import { ForbiddenError, ValidationError } from "./errors.js";
+import { createHash } from "node:crypto";
+
+import { ConflictError, ForbiddenError, ValidationError } from "./errors.js";
 
 export const API_VERSION = "1" as const;
 export const SERVICE_NAME = "yantra-persistence-service" as const;
+export const RUN_TRANSITION_SCHEMA_VERSION = "yantra.persistence-transition.v1" as const;
 
 /** Hard bound on a JSON request body, measured in UTF-8 bytes. */
 export const MAX_REQUEST_BYTES = 1_048_576;
@@ -21,6 +24,112 @@ export const MAX_PAGE_LIMIT = 200;
 
 /** Scopes a verified workload identity may carry. */
 export type Scope = "sessions:read" | "sessions:write" | "events:read" | "events:write";
+
+/**
+ * Wire run states. The values are the exact lowercase strings serialized by
+ * `yantra.core.states.RunState`; the Prisma enum maps to the same database
+ * labels. The transition table below is a direct port of the Python contract so
+ * the service cannot commit an edge the runtime would reject.
+ */
+export const RUN_STATES = [
+  "created",
+  "queued",
+  "ready",
+  "resource_blocked",
+  "running",
+  "waiting_for_model",
+  "waiting_for_tool",
+  "waiting_for_approval",
+  "waiting_for_children",
+  "waiting_for_retry",
+  "suspended",
+  "completed",
+  "failed",
+  "cancelled",
+  "budget_exhausted",
+  "deadline_exceeded",
+  "outcome_unknown",
+] as const;
+export type RunState = (typeof RUN_STATES)[number];
+
+const TERMINAL_RUN_STATES: ReadonlySet<RunState> = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+  "budget_exhausted",
+  "deadline_exceeded",
+  "outcome_unknown",
+]);
+
+const NONTERMINAL_STOP_TARGETS: readonly RunState[] = [
+  "cancelled",
+  "deadline_exceeded",
+  "outcome_unknown",
+];
+
+const ALLOWED_RUN_TRANSITIONS: Readonly<Record<RunState, readonly RunState[]>> = {
+  created: [
+    "ready",
+    "resource_blocked",
+    "failed",
+    "queued",
+    ...NONTERMINAL_STOP_TARGETS,
+  ],
+  queued: ["running", "failed", ...NONTERMINAL_STOP_TARGETS],
+  ready: ["running", "resource_blocked", ...NONTERMINAL_STOP_TARGETS],
+  resource_blocked: ["ready", "failed", ...NONTERMINAL_STOP_TARGETS],
+  running: [
+    "waiting_for_model",
+    "waiting_for_tool",
+    "waiting_for_approval",
+    "waiting_for_children",
+    "waiting_for_retry",
+    "ready",
+    "suspended",
+    "completed",
+    "failed",
+    "budget_exhausted",
+    ...NONTERMINAL_STOP_TARGETS,
+  ],
+  waiting_for_model: [
+    "ready",
+    "waiting_for_retry",
+    "failed",
+    "running",
+    ...NONTERMINAL_STOP_TARGETS,
+  ],
+  waiting_for_tool: [
+    "ready",
+    "waiting_for_retry",
+    "failed",
+    "running",
+    ...NONTERMINAL_STOP_TARGETS,
+  ],
+  waiting_for_approval: ["ready", "failed", "queued", ...NONTERMINAL_STOP_TARGETS],
+  waiting_for_children: ["ready", ...NONTERMINAL_STOP_TARGETS],
+  waiting_for_retry: ["ready", "failed", ...NONTERMINAL_STOP_TARGETS],
+  suspended: ["queued", "failed", ...NONTERMINAL_STOP_TARGETS],
+  completed: [],
+  failed: [],
+  cancelled: [],
+  budget_exhausted: [],
+  deadline_exceeded: [],
+  outcome_unknown: [],
+};
+
+export function isTerminalRunState(state: RunState): boolean {
+  return TERMINAL_RUN_STATES.has(state);
+}
+
+/** Raise a conflict for an undocumented or terminal-reopening state edge. */
+export function validateRunStateTransition(current: RunState, next: RunState): void {
+  if (isTerminalRunState(current)) {
+    throw new ConflictError(`terminal state ${current} never transitions`);
+  }
+  if (!ALLOWED_RUN_TRANSITIONS[current].includes(next)) {
+    throw new ConflictError(`transition from ${current} to ${next} is invalid`);
+  }
+}
 
 /** An authenticated, host-supplied principal. Never built from caller JSON. */
 export interface WorkloadIdentity {
@@ -93,8 +202,74 @@ export interface AppendEventInput {
   readonly payloadRef?: string;
 }
 
+/** Owner-scoped run snapshot returned by create and state read. */
+export interface StoredRun {
+  readonly runId: string;
+  readonly sessionId: string;
+  readonly ownerId: string;
+  readonly tenantId: string;
+  readonly definitionVersion: string;
+  readonly state: RunState;
+  readonly stateVersion: number;
+  readonly deadline: string | null;
+  readonly budget: Record<string, unknown> | null;
+  readonly eventCursor: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface CreateRunInput {
+  readonly runId: string;
+  readonly sessionId: string;
+  readonly definitionVersion: string;
+  readonly deadline?: string;
+  readonly budget?: Record<string, unknown>;
+  /** Admission event; sequence 1 and type `run.created` are enforced. */
+  readonly event: AppendEventInput;
+}
+
+export interface RunTransitionCheckpointInput {
+  readonly checkpointId: string;
+  /** Optional assertion; when present it must match the path run. */
+  readonly runId?: string;
+  readonly stateVersion: number;
+  readonly eventCursor: number;
+  readonly digest: string;
+  readonly stateRef?: string;
+}
+
+export interface RunTransitionInput {
+  /** Optional assertions; when present they must match the stored run. */
+  readonly sessionId?: string;
+  readonly runId?: string;
+  readonly currentState: RunState;
+  readonly nextState: RunState;
+  readonly expectedVersion: number;
+  readonly expectedEventSequence: number;
+  readonly event: AppendEventInput;
+  readonly checkpoint?: RunTransitionCheckpointInput;
+  readonly idempotencyKey: string;
+}
+
+/** Committed outcome; `replayed` is true only for an exact receipt match. */
+export interface RunTransitionResult {
+  readonly runId: string;
+  readonly sessionId: string;
+  readonly state: RunState;
+  readonly version: number;
+  readonly eventSequence: number;
+  readonly checkpointId: string | null;
+  readonly idempotencyKey: string;
+  readonly requestDigest: string;
+  readonly replayed: boolean;
+  readonly committedAt: string;
+}
+
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EVENT_TYPE_PATTERN = /^[a-z][a-z0-9_.-]{0,127}$/;
+const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const CHECKPOINT_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+const OPAQUE_REFERENCE_PATTERN = /^[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9_.:/-]{1,479}$/;
 const IDENTITY_KEYS = new Set(["ownerId", "tenantId"]);
 
 export function isUuid(value: unknown): value is string {
@@ -135,6 +310,46 @@ export function optionalString(
     return undefined;
   }
   return requireString(value, field, { min, max });
+}
+
+function requireSafeInteger(
+  value: unknown,
+  field: string,
+  { min, max = Number.MAX_SAFE_INTEGER }: { min: number; max?: number },
+): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
+    throw new ValidationError(`${field} must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function optionalSafeInteger(
+  value: unknown,
+  field: string,
+  fallback: number,
+  { min, max = Number.MAX_SAFE_INTEGER }: { min: number; max?: number },
+): number {
+  if (value === undefined || value === null) {
+    return fallback;
+  }
+  return requireSafeInteger(value, field, { min, max });
+}
+
+/** Parse a run state by its exact Python/Prisma wire label. */
+export function parseRunState(value: unknown, field: string): RunState {
+  if (typeof value !== "string" || !(RUN_STATES as readonly string[]).includes(value)) {
+    throw new ValidationError(`${field} must be a known run state`);
+  }
+  return value as RunState;
+}
+
+function parseIdempotencyKey(value: unknown): string {
+  if (typeof value !== "string" || !IDEMPOTENCY_KEY_PATTERN.test(value)) {
+    throw new ValidationError(
+      "idempotencyKey must be 1-128 characters matching [A-Za-z0-9][A-Za-z0-9_.:-]*",
+    );
+  }
+  return value;
 }
 
 export function asObject(value: unknown): Record<string, unknown> {
@@ -263,6 +478,313 @@ export function parseAppendEvent(body: Record<string, unknown>): AppendEventInpu
     ...(actor === undefined ? {} : { actor }),
     ...(payloadRef === undefined ? {} : { payloadRef }),
   };
+}
+
+function assertNoNestedIdentity(body: Record<string, unknown>, field: string): void {
+  if (body["ownerId"] !== undefined || body["tenantId"] !== undefined) {
+    throw new ValidationError(
+      `${field} must not assert ownerId or tenantId; assert identity at the request root`,
+    );
+  }
+}
+
+export function parseCreateRun(body: Record<string, unknown>): CreateRunInput {
+  assertKnownKeys(body, [
+    "runId",
+    "sessionId",
+    "definitionVersion",
+    "deadline",
+    "budget",
+    "event",
+    "eventId",
+    "occurredAt",
+    "actor",
+    "payloadRef",
+  ]);
+  const runId = optionalUuid(body["runId"], "runId") ?? crypto.randomUUID();
+  const sessionId = requireUuid(body["sessionId"], "sessionId");
+  const deadline = parseOptionalTimestamp(body["deadline"], "deadline");
+  const budget = parseBudget(body["budget"]);
+
+  let event: AppendEventInput;
+  if (body["event"] !== undefined) {
+    if (
+      body["eventId"] !== undefined ||
+      body["occurredAt"] !== undefined ||
+      body["actor"] !== undefined ||
+      body["payloadRef"] !== undefined
+    ) {
+      throw new ValidationError("provide the admission event nested or flat, not both");
+    }
+    const nested = asObject(body["event"]);
+    assertNoNestedIdentity(nested, "event");
+    const parsed = parseAppendEvent({
+      ...nested,
+      eventId: optionalUuid(nested["eventId"], "eventId") ?? crypto.randomUUID(),
+      sequence: nested["sequence"] ?? 1,
+      type: nested["type"] ?? "run.created",
+    });
+    if (parsed.sequence !== 1 || parsed.type !== "run.created") {
+      throw new ValidationError("the admission event must be run.created at sequence 1");
+    }
+    event = parsed;
+  } else {
+    event = parseAppendEvent({
+      eventId: optionalUuid(body["eventId"], "eventId") ?? crypto.randomUUID(),
+      sequence: 1,
+      type: "run.created",
+      ...(body["occurredAt"] === undefined ? {} : { occurredAt: body["occurredAt"] }),
+      ...(body["actor"] === undefined ? {} : { actor: body["actor"] }),
+      ...(body["payloadRef"] === undefined ? {} : { payloadRef: body["payloadRef"] }),
+    });
+  }
+
+  return {
+    runId,
+    sessionId,
+    definitionVersion: requireString(body["definitionVersion"], "definitionVersion", {
+      max: 256,
+    }),
+    ...(deadline === undefined ? {} : { deadline }),
+    ...(budget === undefined ? {} : { budget }),
+    event,
+  };
+}
+
+export function parseRunTransition(
+  body: Record<string, unknown>,
+  pathRunId: string,
+): RunTransitionInput {
+  assertKnownKeys(body, [
+    "schemaVersion",
+    "runId",
+    "sessionId",
+    "currentState",
+    "nextState",
+    "expectedVersion",
+    "nextVersion",
+    "expectedEventSequence",
+    "event",
+    "checkpoint",
+    "idempotencyKey",
+  ]);
+
+  if (body["schemaVersion"] !== undefined) {
+    const version = body["schemaVersion"];
+    if (version !== "1" && version !== RUN_TRANSITION_SCHEMA_VERSION) {
+      throw new ValidationError(
+        `schemaVersion must be "1" or ${RUN_TRANSITION_SCHEMA_VERSION}`,
+        "unsupported_api_version",
+      );
+    }
+  }
+
+  const assertedRunId = optionalUuid(body["runId"], "runId");
+  if (assertedRunId !== undefined && assertedRunId !== pathRunId) {
+    throw new ValidationError("runId does not match the path run");
+  }
+  const sessionId = optionalUuid(body["sessionId"], "sessionId");
+
+  const currentState = parseRunState(body["currentState"], "currentState");
+  const nextState = parseRunState(body["nextState"], "nextState");
+  const expectedVersion = requireSafeInteger(body["expectedVersion"], "expectedVersion", {
+    min: 0,
+  });
+  const nextVersion = optionalSafeInteger(
+    body["nextVersion"],
+    "nextVersion",
+    expectedVersion + 1,
+    { min: 1 },
+  );
+  if (!Number.isSafeInteger(nextVersion) || nextVersion !== expectedVersion + 1) {
+    throw new ValidationError("nextVersion must be exactly expectedVersion + 1");
+  }
+  if (expectedVersion === 0 && currentState !== "created") {
+    throw new ValidationError("version 0 is only coherent with the created state");
+  }
+  // Reject an undocumented edge before opening a transaction. Stored-state
+  // equality is checked again inside the CAS transaction.
+  validateRunStateTransition(currentState, nextState);
+
+  const expectedEventSequence = requireSafeInteger(
+    body["expectedEventSequence"],
+    "expectedEventSequence",
+    { min: 1 },
+  );
+  if (body["event"] === undefined) {
+    throw new ValidationError("event is required");
+  }
+  const eventBody = asObject(body["event"]);
+  assertNoNestedIdentity(eventBody, "event");
+  const event = parseAppendEvent(eventBody);
+  if (event.sequence !== expectedEventSequence) {
+    throw new ValidationError("event.sequence must equal expectedEventSequence");
+  }
+
+  const checkpoint = parseTransitionCheckpoint(
+    body["checkpoint"],
+    pathRunId,
+    nextVersion,
+    expectedEventSequence,
+  );
+
+  return {
+    runId: pathRunId,
+    ...(sessionId === undefined ? {} : { sessionId }),
+    currentState,
+    nextState,
+    expectedVersion,
+    expectedEventSequence,
+    event,
+    ...(checkpoint === undefined ? {} : { checkpoint }),
+    idempotencyKey: parseIdempotencyKey(body["idempotencyKey"]),
+  };
+}
+
+function parseBudget(value: unknown): Record<string, unknown> | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  return asObject(value);
+}
+
+function parseTransitionCheckpoint(
+  value: unknown,
+  pathRunId: string,
+  nextVersion: number,
+  expectedEventSequence: number,
+): RunTransitionCheckpointInput | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  const body = asObject(value);
+  assertKnownKeys(body, [
+    "checkpointId",
+    "runId",
+    "stateVersion",
+    "eventCursor",
+    "digest",
+    "stateRef",
+  ]);
+  const assertedRunId = optionalUuid(body["runId"], "checkpoint.runId");
+  if (assertedRunId !== undefined && assertedRunId !== pathRunId) {
+    throw new ValidationError("checkpoint belongs to a different run");
+  }
+  const stateVersion = optionalSafeInteger(
+    body["stateVersion"],
+    "checkpoint.stateVersion",
+    nextVersion,
+    { min: 0 },
+  );
+  if (stateVersion !== nextVersion) {
+    throw new ValidationError("checkpoint.stateVersion must equal the committed state version");
+  }
+  const eventCursor = optionalSafeInteger(
+    body["eventCursor"],
+    "checkpoint.eventCursor",
+    expectedEventSequence,
+    { min: 1 },
+  );
+  if (eventCursor !== expectedEventSequence) {
+    throw new ValidationError("checkpoint.eventCursor must equal the committed event sequence");
+  }
+  const digest = requireString(body["digest"], "checkpoint.digest", { max: 64 });
+  if (!CHECKPOINT_DIGEST_PATTERN.test(digest)) {
+    throw new ValidationError("checkpoint.digest must be 64 lowercase hex characters");
+  }
+  const stateRef = optionalString(body["stateRef"], "checkpoint.stateRef", { max: 480 });
+  if (stateRef !== undefined && !OPAQUE_REFERENCE_PATTERN.test(stateRef)) {
+    throw new ValidationError("checkpoint.stateRef must be a scheme-prefixed reference");
+  }
+  return {
+    checkpointId: requireUuid(body["checkpointId"], "checkpoint.checkpointId"),
+    stateVersion,
+    eventCursor,
+    digest,
+    ...(stateRef === undefined ? {} : { stateRef }),
+  };
+}
+
+function parseOptionalTimestamp(value: unknown, field: string): string | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  return parseTimestamp(value, field);
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null) {
+    return "null";
+  }
+  switch (typeof value) {
+    case "string":
+    case "boolean":
+      return JSON.stringify(value);
+    case "number":
+      if (!Number.isFinite(value)) {
+        throw new ValidationError("the canonical request contains a non-finite number");
+      }
+      return JSON.stringify(value);
+    case "object": {
+      if (Array.isArray(value)) {
+        return `[${value.map(canonicalJson).join(",")}]`;
+      }
+      const entries = Object.entries(value as Record<string, unknown>)
+        .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+        .map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`);
+      return `{${entries.join(",")}}`;
+    }
+    default:
+      throw new ValidationError("the canonical request contains a non-JSON value");
+  }
+}
+
+/**
+ * Digest the exact normalized transition request, including identity and
+ * idempotency key. Two requests replay only when this value is unchanged.
+ */
+export function runTransitionDigest(
+  identity: WorkloadIdentity,
+  runId: string,
+  sessionId: string,
+  input: RunTransitionInput,
+): string {
+  const document = {
+    schemaVersion: RUN_TRANSITION_SCHEMA_VERSION,
+    ownerId: identity.ownerId,
+    tenantId: identity.tenantId,
+    sessionId,
+    runId,
+    currentState: input.currentState,
+    nextState: input.nextState,
+    expectedVersion: input.expectedVersion,
+    nextVersion: input.expectedVersion + 1,
+    expectedEventSequence: input.expectedEventSequence,
+    event: {
+      eventId: input.event.eventId,
+      sessionId,
+      runId,
+      sequence: input.event.sequence,
+      type: input.event.type,
+      schemaVersion: "1",
+      occurredAt: new Date(input.event.occurredAt).toISOString(),
+      actor: input.event.actor ?? null,
+      payloadRef: input.event.payloadRef ?? null,
+    },
+    checkpoint:
+      input.checkpoint === undefined
+        ? null
+        : {
+            checkpointId: input.checkpoint.checkpointId,
+            runId,
+            stateVersion: input.checkpoint.stateVersion,
+            eventCursor: input.checkpoint.eventCursor,
+            digest: input.checkpoint.digest,
+            stateRef: input.checkpoint.stateRef ?? null,
+          },
+    idempotencyKey: input.idempotencyKey,
+  };
+  return createHash("sha256").update(canonicalJson(document)).digest("hex");
 }
 
 /** Validate an optional ISO timestamp and normalize it to a UTC instant. */

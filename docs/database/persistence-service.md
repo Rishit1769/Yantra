@@ -11,12 +11,12 @@ This document covers the optional authenticated HTTP/JSON boundary implemented i
 | Scoped Node package, pinned Prisma 7 toolchain, schema, migration, generated client | Implemented (see [prisma.md](./prisma.md)) |
 | Fixed-route HTTP/JSON handler with bounded request/response | Implemented and unit-tested |
 | Workload-identity authentication and scope authorization | Implemented and unit-tested with fixture identities |
-| Prisma-backed store for session/message/event overlap | Implemented and verified against a disposable PostgreSQL 16.16 instance |
+| Prisma-backed store for session/message/event and run-transition overlap | Implemented; session/message/event and run CAS/replay paths verified against a disposable PostgreSQL 16.16 instance |
 | Bounded Node HTTPS listener (TLS 1.2 floor, loopback default) | Implemented and tested over real loopback TLS with a disposable certificate |
-| Shared CAS/effect-journal endpoints, memory search, leases | Planned, not implemented here |
+| Effect-journal, memory search, leases | Planned, not implemented here |
 | Python client/adapter for this service | Not implemented |
 | mTLS/token introspection, certificate lifecycle, deployment job | Not implemented; deployment responsibility |
-| Live PostgreSQL cross-owner/concurrency tests | Executed on disposable PostgreSQL 16.16; 27 tests passed at that run (before the HTTPS listener tests) |
+| Live PostgreSQL cross-owner/concurrency tests | Executed on disposable PostgreSQL 16.16 with both committed migrations applied; all 49 tests passed, including run CAS, exact replay and their negative cases |
 
 ## Transport comparison
 
@@ -40,10 +40,17 @@ All routes are versioned under `/v1`. Use the transport-neutral `createServiceHa
 | `GET` | `/v1/sessions/{id}` | `sessions:read` | Read an authorized session; `404` for absent **and** foreign |
 | `POST` | `/v1/sessions/{id}/messages` | `sessions:write` | Append one message and allocate its ordinal atomically; `201` |
 | `GET` | `/v1/sessions/{id}/messages` | `sessions:read` | List messages in append order with `afterOrdinal` and `limit` |
+| `POST` | `/v1/runs` | `sessions:write` | Create a run with its immutable definition pointer and `run.created` admission event at sequence 1; `201` |
+| `GET` | `/v1/runs/{id}` | `events:read` | Read authorized state, state version and event cursor; `404` for absent **and** foreign |
+| `POST` | `/v1/runs/{id}/transitions` | `events:write` | Expected version/state CAS + exactly one next event + optional checkpoint + exact replay receipt; `200` |
 | `POST` | `/v1/runs/{id}/events` | `events:write` | Append the exact next per-run event sequence; `409` on non-next or duplicate |
 | `GET` | `/v1/runs/{id}/events` | `events:read` | List events with `afterSequence` and `limit` |
 
-Run/session creation beyond the session record and run admission is handled by the later CAS/transition boundary (dream_build.md 12.4, 12.6); this service only implements the existing session/message/event overlap.
+Run creation is the admission boundary: the new run starts in `created` at version `0`, and the same transaction writes its `run.created` event at sequence `1`. The transition route is the only place that advances state. It compares both `expectedVersion` and `currentState` against the stored row, requires `expectedEventSequence` to be the next per-run sequence, and commits the state update, ordered event, optional checkpoint and replay receipt in one `SERIALIZABLE` transaction. An undocumented or terminal-reopening state edge is `409`.
+
+A transition body is bounded to the same identifiers as the event route plus `idempotencyKey`, `expectedVersion`, optional `nextVersion` (must equal `expectedVersion + 1`), `expectedEventSequence`, an optional `schemaVersion` (`"1"` or the Python transition contract version), and an optional checkpoint whose `stateVersion`/`eventCursor` must describe the commit. The owner and tenant always come from the authenticated identity; an optional body assertion is only cross-checked. A foreign run is `404` before any state or receipt lookup.
+
+The transition receipt is keyed by `(owner_id, tenant_id, idempotency_key)` and stores a canonical request digest beside the original result. Repeating the exact normalized request returns the same result with `replayed: true`; reusing the key with any changed field is `409`. Receipt storage is the additive migration `20261202010000_run_transition_receipts`; the initial migration is unchanged and pinned by checksum.
 
 Responses carry `schemaVersion: "1"`. A request may declare `X-Yantra-Api-Version`; a value other than `1` is rejected with `unsupported_api_version`.
 
@@ -126,9 +133,11 @@ The service uses a local database transaction for atomic state/event updates and
 Within this boundary:
 
 - **Messages.** The next `(session_id, ordinal)` is allocated and inserted in one `SERIALIZABLE` transaction. `UNIQUE(session_id, ordinal)` makes duplicate-ordinal appends a database conflict, not last-write-wins. A duplicate `messageId` is `409`.
+- **Runs.** Creation checks the session owner and inserts the run plus its `run.created` event in one transaction. A duplicate `runId` is `409`; a foreign session is `404`.
+- **Transitions.** The transaction reads the scoped run, resolves an existing receipt first, then compares `currentState`/`expectedVersion`, verifies the next event sequence, performs a typed `updateMany` CAS on state and version, inserts exactly one event, the optional checkpoint and the receipt. A zero-row CAS, stale sequence, duplicate checkpoint or duplicate event rolls the whole transaction back. `UNIQUE(run_id, sequence)` on `event` and `UNIQUE(run_id, state_version)` on `checkpoint` are the database backstops.
 - **Events.** The append reads the run's current maximum sequence inside the transaction and commits only when the request sequence is exactly the next one. `UNIQUE(run_id, sequence)` is the backstop. A non-next sequence or duplicate `eventId` is `409`.
 - **Scope.** Every query filters on the authenticated `ownerId` and `tenantId`; composite foreign keys in the schema are a second line of defence.
-- **Replay.** Message/event IDs are supplied by the caller, so replaying a committed append is detected as a duplicate conflict. These routes do **not** yet implement idempotent result replay; that belongs to the CAS/transition and effect-journal boundary.
+- **Replay.** Transition receipts implement exact replay: the same `(owner, tenant, idempotencyKey)` and canonical digest returns the original result with `replayed: true`, while a changed digest is `409`. Message/event routes do not replay; their caller-supplied IDs turn a repeat into a duplicate conflict.
 
 Service authentication uses workload identity or mTLS plus scoped authorization; caller-supplied tenant IDs are cross-checked. Admin, migration, runtime, and read-only inspector roles are separated. Health endpoints reveal no secrets. See [persistence contract](../specifications/persistence-contract.md).
 
@@ -136,7 +145,7 @@ Service authentication uses workload identity or mTLS plus scoped authorization;
 
 `PersistenceStore` is a narrow interface (`src/store.ts`). Every method takes the authenticated identity and must scope all access by owner and tenant; absent and foreign records raise the same not-found error. The HTTP handler depends only on this interface, which is why tests inject a fake store and never open a database.
 
-`PrismaPersistenceStore` (`src/prisma-store.ts`) is the only module that issues PostgreSQL SQL. A live test against a disposable PostgreSQL 16.16 instance covers cross-owner denial and concurrent ordinal/sequence allocation (`tests/prisma-live.test.mjs`, opt-in through `YANTRA_FIXTURE_POSTGRES_URL`).
+`PrismaPersistenceStore` (`src/prisma-store.ts`) is the only module that issues PostgreSQL SQL. A live test against a disposable PostgreSQL 16.16 instance covers cross-owner denial on the session, run and transition paths, concurrent ordinal/sequence allocation, run creation with its admission event, stale and competing CAS with a single winner, exact replay of a duplicate canonical request, key reuse with a changed digest, and rollback of state/event/checkpoint/receipt on a unique conflict (`tests/prisma-live.test.mjs`, opt-in through `YANTRA_FIXTURE_POSTGRES_URL`).
 
 ## Verification
 
@@ -152,17 +161,17 @@ npm audit
 Observed on macOS arm64, Node 24.20.0, Prisma 7.10.1, TypeScript 5.9.3:
 
 - `npm ci` installed 157 packages from the committed lockfile; `npm audit` reported 0 vulnerabilities (all and `--omit=dev`).
-- `npm run check` passed: schema valid, client generated, `tsc --noEmit` clean, 25 models / 23 owner-scoped relations / 8 ordering tuples, migration reproducible at sha256 `baa2597c…38946c`, build succeeded.
-- `npm run test` (without a database) passed 39 tests and skipped the one opt-in PostgreSQL test across six suites. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts and generic 500 mapping.
+- `npm run check` passed: schema valid, client generated, `tsc --noEmit` clean, 26 models / 25 owner-scoped relations / 9 ordering tuples, both migrations reproducible (initial SHA-256 `baa2597c…38946c`, receipt migration `fc5474a3…842959`), build succeeded.
+- `npm run test` (without a database) passed 47 tests and skipped the two opt-in PostgreSQL tests across seven suites. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts, run creation, state read, checkpoint transitions, stale-version conflicts, exact replay, mismatched-key conflicts, invalid state edges and generic 500 mapping.
 - The HTTPS suite binds real TLS on a loopback ephemeral port with a disposable self-signed certificate generated at test time and removed afterwards. It covers a configured identity creating and reading a session, denial of a missing identity without touching the store, malformed UTF-8, an over-limit chunked request returning `413`, TLS 1.2 as the reported floor, clean listener close, a `503 service_overloaded` at the handler admission ceiling with recovery after the slot releases, the admission slot staying held after a `408` and after a client disconnect until a deferred store promise settles, an oversized `Expect: 100-continue` request rejected without `100 Continue`, invalid timer/admission configuration rejected before binding, concurrent idempotent close, and teardown of a socket that never completes the TLS handshake.
 
-No test asserted mTLS/token introspection, deployment-managed certificate rotation, sustained throughput/load, deployment, or Python interop. The live PostgreSQL and loopback TLS paths are covered.
+No test here asserted mTLS/token introspection, deployment-managed certificate rotation, sustained throughput/load, deployment, or Python interop. The loopback TLS path is covered; the two PostgreSQL tests are opt-in and require a migrated disposable fixture, where the suite passes 49/49.
 
 ## Required follow-on verification
 
-1. Extend the live PostgreSQL test to more of the store surface (events across sessions, retention/deletion) as those routes are added.
+1. Extend the opt-in PostgreSQL test to retention/deletion as those routes are added.
 2. Implement and test the Python client/adapter against the shared storage contract, including owner/tenant propagation and typed error mapping.
-3. Add the CAS/transition, effect-journal, memory-search and lease routes through the same authenticated boundary, with idempotent replay and deadlines.
+3. Add the effect-journal, memory-search and lease routes through the same authenticated boundary, with idempotent replay and deadlines.
 4. Add real token introspection or mTLS verification, certificate rotation, rate limits and correlation IDs at the deployment edge. The listener already provides TLS 1.2, loopback binding, byte/header/time/connection/handler bounds, overload shedding and idempotent graceful close.
 5. Publish a versioned OpenAPI/JSON Schema artifact generated from or checked against the TypeScript contracts so cross-language clients share one request/response agreement.
 6. Rehearse migration/restore and retention/deletion before claiming any production readiness (dream_build.md 12.7).
@@ -171,14 +180,23 @@ No test asserted mTLS/token introspection, deployment-managed certificate rotati
 ## Disposable PostgreSQL verification
 
 On macOS arm64 with Node 24.20.0, the initial migration applied to a disposable
-PostgreSQL 16.16 instance. At that run the suite passed 27 tests (the 26 handler
-tests plus the opt-in live store test), including cross-owner read and write
-denials, ordered concurrent message inserts and rejection of a competing event
-at the same sequence. Set `YANTRA_FIXTURE_POSTGRES_URL` only to a migrated
-disposable database to reproduce the opt-in test; it creates fixture records.
+PostgreSQL 16.16 instance. Before the run-transition routes were added, that run
+passed 27 tests (the 26 handler tests plus the opt-in live store test), including
+cross-owner read and write denials, ordered concurrent message inserts and
+rejection of a competing event at the same sequence.
 
-The combined suite passed all 40 tests against the same disposable fixture,
-including 13 loopback HTTPS listener tests. Without the fixture URL, 39 tests
-pass and the live PostgreSQL test skips. The service still needs a Python
-storage client. Deployments supply certificate lifecycle, verification policy
-and load balancing.
+The additive receipt migration was then applied to the same kind of disposable
+instance and the full suite passed 49 of 49 tests. The second opt-in test covers
+run creation with its admission event, authorized state read, a foreign run
+denied on both read and transition (`404`), stale and competing CAS with exactly
+one winner (`409` for the loser), exact replay of a duplicate canonical request
+(same commit instant and digest), idempotency-key reuse with a changed digest
+(`409`), and rollback of state, event, checkpoint and receipt when a transition
+conflicts, followed by a corrected retry that commits.
+
+Set `YANTRA_FIXTURE_POSTGRES_URL` only to a migrated disposable database with
+both committed migrations applied to reproduce the opt-in tests; they create
+fixture records. Without the fixture URL the suite reports 47 passed and 2
+skipped (49 tests total). The service still needs a Python storage client.
+Deployments supply certificate lifecycle, verification policy and load
+balancing.

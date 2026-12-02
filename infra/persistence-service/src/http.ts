@@ -13,6 +13,9 @@
  *   GET  /v1/sessions/{id}              read an authorized session
  *   POST /v1/sessions/{id}/messages     append one message atomically
  *   GET  /v1/sessions/{id}/messages     list messages by ordinal cursor
+ *   POST /v1/runs                       create a run and its admission event
+ *   GET  /v1/runs/{id}                  read run state, version and cursor
+ *   POST /v1/runs/{id}/transitions      CAS state + event + optional checkpoint
  *   POST /v1/runs/{id}/events           append the next per-run event
  *   GET  /v1/runs/{id}/events           list events by sequence cursor
  *
@@ -38,9 +41,11 @@ import {
   isUuid,
   parseAppendEvent,
   parseAppendMessage,
+  parseCreateRun,
   parseCreateSession,
   parseCursor,
   parsePageLimit,
+  parseRunTransition,
   type Scope,
   type WorkloadIdentity,
 } from "./contracts.js";
@@ -215,6 +220,31 @@ export function createServiceHandler(options: HandlerOptions): ServiceHandler {
         throw new MethodNotAllowedError();
       }
 
+      if (segments.length === 2 && segments[1] === "runs") {
+        if (method !== "POST") {
+          throw new MethodNotAllowedError();
+        }
+        return await createRun(context);
+      }
+
+      if (segments.length === 3 && segments[1] === "runs") {
+        if (method !== "GET") {
+          throw new MethodNotAllowedError();
+        }
+        return await getRun(context);
+      }
+
+      if (
+        segments.length === 4 &&
+        segments[1] === "runs" &&
+        segments[3] === "transitions"
+      ) {
+        if (method !== "POST") {
+          throw new MethodNotAllowedError();
+        }
+        return await transitionRun(context);
+      }
+
       if (segments.length === 4 && segments[1] === "runs" && segments[3] === "events") {
         if (method === "POST") {
           return await appendEvent(context);
@@ -245,6 +275,36 @@ async function getSession(context: RouteContext): Promise<ServiceResponse> {
   const sessionId = requirePathUuid(context.segment, "sessionId");
   const session = await context.store.getSession(context.identity, sessionId);
   return json(200, versionEnvelope({ session }));
+}
+
+async function createRun(context: RouteContext): Promise<ServiceResponse> {
+  // Run creation is a write to the parent session; it needs the same grant as
+  // appending to that session.
+  authorize(context.identity, "sessions:write");
+  const body = requireBody(context.request);
+  crossCheckIdentity(body, context.identity);
+  const run = await context.store.createRun(context.identity, parseCreateRun(body));
+  return json(201, versionEnvelope({ run }));
+}
+
+async function getRun(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "events:read");
+  const runId = requirePathUuid(context.segment, "runId");
+  const run = await context.store.getRun(context.identity, runId);
+  return json(200, versionEnvelope({ run }));
+}
+
+async function transitionRun(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "events:write");
+  const runId = requirePathUuid(context.segment, "runId");
+  const body = requireBody(context.request);
+  crossCheckIdentity(body, context.identity);
+  const transition = await context.store.transitionRun(
+    context.identity,
+    runId,
+    parseRunTransition(body, runId),
+  );
+  return json(200, versionEnvelope({ transition }));
 }
 
 async function appendMessage(context: RouteContext): Promise<ServiceResponse> {

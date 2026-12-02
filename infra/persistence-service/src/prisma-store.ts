@@ -15,22 +15,31 @@
  * before any claim of live correctness.
  */
 
+import { randomUUID } from "node:crypto";
+
 import { Prisma, type PrismaClient } from "../prisma/generated/client.js";
 import {
   MessageRole as DbMessageRole,
   ProvenanceSource as DbProvenanceSource,
+  RunState as DbRunState,
 } from "../prisma/generated/enums.js";
 import type {
   AppendEventInput,
   AppendMessageInput,
+  CreateRunInput,
   CreateSessionInput,
   MessageRole,
   ProvenanceSource,
+  RunState,
+  RunTransitionInput,
+  RunTransitionResult,
   StoredEvent,
   StoredMessage,
+  StoredRun,
   StoredSession,
   WorkloadIdentity,
 } from "./contracts.js";
+import { RUN_STATES, runTransitionDigest } from "./contracts.js";
 import {
   ConflictError,
   NotFoundError,
@@ -70,6 +79,52 @@ const DB_PROVENANCE_TO_WIRE: Record<DbProvenanceSource, ProvenanceSource> = {
   TOOL: "tool",
   EXTERNAL: "external",
 };
+
+const RUN_STATE_TO_DB: Record<RunState, DbRunState> = {
+  created: DbRunState.CREATED,
+  queued: DbRunState.QUEUED,
+  ready: DbRunState.READY,
+  resource_blocked: DbRunState.RESOURCE_BLOCKED,
+  running: DbRunState.RUNNING,
+  waiting_for_model: DbRunState.WAITING_FOR_MODEL,
+  waiting_for_tool: DbRunState.WAITING_FOR_TOOL,
+  waiting_for_approval: DbRunState.WAITING_FOR_APPROVAL,
+  waiting_for_children: DbRunState.WAITING_FOR_CHILDREN,
+  waiting_for_retry: DbRunState.WAITING_FOR_RETRY,
+  suspended: DbRunState.SUSPENDED,
+  completed: DbRunState.COMPLETED,
+  failed: DbRunState.FAILED,
+  cancelled: DbRunState.CANCELLED,
+  budget_exhausted: DbRunState.BUDGET_EXHAUSTED,
+  deadline_exceeded: DbRunState.DEADLINE_EXCEEDED,
+  outcome_unknown: DbRunState.OUTCOME_UNKNOWN,
+};
+
+const DB_RUN_STATE_TO_WIRE: Record<DbRunState, RunState> = {
+  CREATED: "created",
+  QUEUED: "queued",
+  READY: "ready",
+  RESOURCE_BLOCKED: "resource_blocked",
+  RUNNING: "running",
+  WAITING_FOR_MODEL: "waiting_for_model",
+  WAITING_FOR_TOOL: "waiting_for_tool",
+  WAITING_FOR_APPROVAL: "waiting_for_approval",
+  WAITING_FOR_CHILDREN: "waiting_for_children",
+  WAITING_FOR_RETRY: "waiting_for_retry",
+  SUSPENDED: "suspended",
+  COMPLETED: "completed",
+  FAILED: "failed",
+  CANCELLED: "cancelled",
+  BUDGET_EXHAUSTED: "budget_exhausted",
+  DEADLINE_EXCEEDED: "deadline_exceeded",
+  OUTCOME_UNKNOWN: "outcome_unknown",
+};
+
+/** Internal marker: a CAS race is retryable because a competing commit may have
+ * written the replay receipt. Exhausting retries maps to a normal conflict. */
+class RetryableTransitionError extends Error {
+  readonly code = "P2034";
+}
 
 const MAX_WRITE_ATTEMPTS = 3;
 
@@ -111,6 +166,254 @@ export class PrismaPersistenceStore implements PersistenceStore {
       throw new NotFoundError();
     }
     return toStoredSession(row);
+  }
+
+  async createRun(identity: WorkloadIdentity, input: CreateRunInput): Promise<StoredRun> {
+    if (input.event.sequence !== 1 || input.event.type !== "run.created") {
+      throw new ConflictError("the admission event must be run.created at sequence 1");
+    }
+    return this.write("run", async (tx) => {
+      const session = await tx.session.findFirst({
+        where: {
+          sessionId: input.sessionId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+        },
+        select: { sessionId: true },
+      });
+      if (session === null) {
+        throw new NotFoundError();
+      }
+
+      const run = await tx.run.create({
+        data: {
+          runId: input.runId,
+          sessionId: input.sessionId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          definitionVersion: input.definitionVersion,
+          deadline: input.deadline === undefined ? null : new Date(input.deadline),
+          ...(input.budget === undefined
+            ? {}
+            : { budget: input.budget as Prisma.InputJsonValue }),
+        },
+      });
+      await tx.event.create({
+        data: {
+          eventId: input.event.eventId,
+          runId: input.runId,
+          sessionId: input.sessionId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          sequence: 1n,
+          type: "run.created",
+          schemaVersion: "1",
+          occurredAt: new Date(input.event.occurredAt),
+          actor: input.event.actor ?? null,
+          payloadRef: input.event.payloadRef ?? null,
+        },
+      });
+      return toStoredRun(run, 1n);
+    });
+  }
+
+  async getRun(identity: WorkloadIdentity, runId: string): Promise<StoredRun> {
+    // One repeatable-read snapshot keeps the state/version and the event cursor
+    // consistent if a transition commits between the two queries.
+    const found = await this.run(() =>
+      this.#client.$transaction(
+        async (tx) => {
+          const row = await tx.run.findFirst({
+            where: { runId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+          });
+          if (row === null) {
+            return null;
+          }
+          const aggregate = await tx.event.aggregate({
+            _max: { sequence: true },
+            where: { runId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+          });
+          return { row, cursor: aggregate._max.sequence ?? 0n };
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+      ),
+    );
+    if (found === null) {
+      throw new NotFoundError();
+    }
+    return toStoredRun(found.row, found.cursor);
+  }
+
+  async transitionRun(
+    identity: WorkloadIdentity,
+    runId: string,
+    input: RunTransitionInput,
+  ): Promise<RunTransitionResult> {
+    return this.write("run transition", async (tx) => {
+      const run = await tx.run.findFirst({
+        where: { runId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+        select: { sessionId: true, state: true, stateVersion: true },
+      });
+      if (run === null) {
+        throw new NotFoundError();
+      }
+      if (input.runId !== undefined && input.runId !== runId) {
+        throw new ConflictError("runId does not match the path run");
+      }
+      if (input.sessionId !== undefined && input.sessionId !== run.sessionId) {
+        throw new ConflictError("a run cannot be associated with multiple sessions");
+      }
+
+      const requestDigest = runTransitionDigest(identity, runId, run.sessionId, input);
+      const receipt = await tx.transitionReceipt.findUnique({
+        where: {
+          ownerId_tenantId_idempotencyKey: {
+            ownerId: identity.ownerId,
+            tenantId: identity.tenantId,
+            idempotencyKey: input.idempotencyKey,
+          },
+        },
+        select: { requestDigest: true, resultJson: true },
+      });
+      if (receipt !== null) {
+        if (receipt.requestDigest !== requestDigest) {
+          throw new ConflictError("idempotency key was reused with a different request");
+        }
+        return parseTransitionReceiptResult(
+          receipt.resultJson,
+          runId,
+          input.idempotencyKey,
+          requestDigest,
+        );
+      }
+
+      const observedState = DB_RUN_STATE_TO_WIRE[run.state];
+      const observedVersion = bigintToNumber(run.stateVersion, "run state version");
+      if (
+        observedVersion !== input.expectedVersion ||
+        observedState !== input.currentState
+      ) {
+        throw new ConflictError(
+          `run state conflict: expected version ${input.expectedVersion} in state ` +
+            `${input.currentState}, current version ${observedVersion} in state ${observedState}`,
+        );
+      }
+
+      const aggregate = await tx.event.aggregate({
+        _max: { sequence: true },
+        where: { runId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+      });
+      const nextSequence = bigintToNumber(
+        aggregate._max.sequence ?? 0n,
+        "event sequence",
+      ) + 1;
+      if (input.expectedEventSequence !== nextSequence) {
+        throw new ConflictError(
+          `event sequence ${input.expectedEventSequence} is not the next sequence ${nextSequence}`,
+        );
+      }
+
+      const checkpoint = input.checkpoint;
+      if (checkpoint !== undefined) {
+        if (checkpoint.runId !== undefined && checkpoint.runId !== runId) {
+          throw new ConflictError("checkpoint belongs to a different run");
+        }
+        const duplicate = await tx.checkpoint.findFirst({
+          where: {
+            runId,
+            ownerId: identity.ownerId,
+            tenantId: identity.tenantId,
+            OR: [
+              { checkpointId: checkpoint.checkpointId },
+              { stateVersion: BigInt(input.expectedVersion + 1) },
+            ],
+          },
+          select: { checkpointId: true },
+        });
+        if (duplicate !== null) {
+          throw new ConflictError(`checkpoint ${checkpoint.checkpointId} already exists`);
+        }
+      }
+
+      const committedAt = new Date();
+      const result: RunTransitionResult = {
+        runId,
+        sessionId: run.sessionId,
+        state: input.nextState,
+        version: input.expectedVersion + 1,
+        eventSequence: input.expectedEventSequence,
+        checkpointId: checkpoint === undefined ? null : checkpoint.checkpointId,
+        idempotencyKey: input.idempotencyKey,
+        requestDigest,
+        replayed: false,
+        committedAt: committedAt.toISOString(),
+      };
+
+      const updated = await tx.run.updateMany({
+        where: {
+          runId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          state: run.state,
+          stateVersion: BigInt(input.expectedVersion),
+        },
+        data: {
+          state: RUN_STATE_TO_DB[input.nextState],
+          stateVersion: BigInt(result.version),
+        },
+      });
+      if (updated.count !== 1) {
+        // A competing writer advanced the run (or the transaction snapshot is
+        // stale). Retry so an identical idempotency key can observe the winner's
+        // receipt and replay instead of returning a spurious conflict.
+        throw new RetryableTransitionError();
+      }
+
+      await tx.event.create({
+        data: {
+          eventId: input.event.eventId,
+          runId,
+          sessionId: run.sessionId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          sequence: BigInt(input.expectedEventSequence),
+          type: input.event.type,
+          schemaVersion: "1",
+          occurredAt: new Date(input.event.occurredAt),
+          actor: input.event.actor ?? null,
+          payloadRef: input.event.payloadRef ?? null,
+        },
+      });
+
+      if (checkpoint !== undefined) {
+        await tx.checkpoint.create({
+          data: {
+            checkpointId: checkpoint.checkpointId,
+            runId,
+            ownerId: identity.ownerId,
+            tenantId: identity.tenantId,
+            stateVersion: BigInt(checkpoint.stateVersion),
+            eventCursor: BigInt(checkpoint.eventCursor),
+            digest: checkpoint.digest,
+            stateRef: checkpoint.stateRef ?? null,
+          },
+        });
+      }
+
+      await tx.transitionReceipt.create({
+        data: {
+          receiptId: randomUUID(),
+          runId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          idempotencyKey: input.idempotencyKey,
+          requestDigest,
+          resultJson: result as unknown as Prisma.InputJsonValue,
+          committedAt,
+        },
+      });
+      return result;
+    });
   }
 
   async appendMessage(
@@ -331,6 +634,88 @@ function toStoredSession(row: {
     retentionPolicy: row.retentionPolicy,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+function toStoredRun(
+  row: {
+    runId: string;
+    sessionId: string;
+    ownerId: string;
+    tenantId: string;
+    definitionVersion: string;
+    state: DbRunState;
+    stateVersion: bigint;
+    deadline: Date | null;
+    budget: Prisma.JsonValue | null;
+    createdAt: Date;
+    updatedAt: Date;
+  },
+  eventCursor: bigint,
+): StoredRun {
+  const budget =
+    row.budget !== null && typeof row.budget === "object" && !Array.isArray(row.budget)
+      ? (row.budget as Record<string, unknown>)
+      : null;
+  return {
+    runId: row.runId,
+    sessionId: row.sessionId,
+    ownerId: row.ownerId,
+    tenantId: row.tenantId,
+    definitionVersion: row.definitionVersion,
+    state: DB_RUN_STATE_TO_WIRE[row.state],
+    stateVersion: bigintToNumber(row.stateVersion, "run state version"),
+    deadline: row.deadline === null ? null : row.deadline.toISOString(),
+    budget,
+    eventCursor: bigintToNumber(eventCursor, "event cursor"),
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+function parseTransitionReceiptResult(
+  value: Prisma.JsonValue,
+  runId: string,
+  idempotencyKey: string,
+  requestDigest: string,
+): RunTransitionResult {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new PersistenceUnavailableError("the stored transition receipt is invalid");
+  }
+  const record = value as Record<string, unknown>;
+  const state = record["state"];
+  const sessionId = record["sessionId"];
+  const version = record["version"];
+  const eventSequence = record["eventSequence"];
+  const checkpointId = record["checkpointId"];
+  const committedAt = record["committedAt"];
+  if (
+    record["runId"] !== runId ||
+    record["idempotencyKey"] !== idempotencyKey ||
+    record["requestDigest"] !== requestDigest ||
+    typeof sessionId !== "string" ||
+    typeof state !== "string" ||
+    !(RUN_STATES as readonly string[]).includes(state) ||
+    typeof version !== "number" ||
+    !Number.isSafeInteger(version) ||
+    typeof eventSequence !== "number" ||
+    !Number.isSafeInteger(eventSequence) ||
+    (checkpointId !== null && typeof checkpointId !== "string") ||
+    typeof committedAt !== "string"
+  ) {
+    throw new PersistenceUnavailableError("the stored transition receipt is invalid");
+  }
+  return {
+    runId,
+    sessionId,
+    state: state as RunState,
+    version,
+    eventSequence,
+    checkpointId,
+    idempotencyKey,
+    requestDigest,
+    replayed: true,
+    committedAt,
   };
 }
 

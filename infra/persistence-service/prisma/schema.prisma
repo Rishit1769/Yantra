@@ -163,6 +163,7 @@ model Owner {
   remoteBindings  RemoteBinding[]
   artifacts       Artifact[]
   evaluations     Evaluation[]
+  transitionReceipts TransitionReceipt[]
 
   @@unique([ownerId, tenantId])
   @@map("owner")
@@ -256,6 +257,7 @@ model Run {
   invocations         Invocation[]
   effects             Effect[]
   batchContinuations  BatchContinuation[]
+  transitionReceipts  TransitionReceipt[]
 
   @@unique([runId, ownerId, tenantId])
   @@unique([runId, sessionId, ownerId, tenantId])
@@ -697,4 +699,26 @@ model Migration {
   appliedAt DateTime @default(now()) @map("applied_at") @db.Timestamptz(6)
 
   @@map("migration")
+}
+
+/// Exact replay receipt for one committed run transition. The canonical request
+/// digest is stored beside the committed result; a repeated idempotency key
+/// returns the original result only when the digest matches. Keyed by the
+/// authenticated owner and tenant so one workload cannot probe another's keys.
+model TransitionReceipt {
+  receiptId      String   @id @map("receipt_id") @db.Uuid
+  runId          String   @map("run_id") @db.Uuid
+  ownerId        String   @map("owner_id") @db.Uuid
+  tenantId       String   @map("tenant_id") @db.Uuid
+  idempotencyKey String   @map("idempotency_key")
+  requestDigest  String   @map("request_digest")
+  resultJson     Json     @map("result_json")
+  committedAt    DateTime @map("committed_at") @db.Timestamptz(6)
+
+  owner Owner @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Restrict)
+  run   Run   @relation(fields: [runId, ownerId, tenantId], references: [runId, ownerId, tenantId], onDelete: Cascade)
+
+  @@unique([ownerId, tenantId, idempotencyKey])
+  @@index([runId, committedAt])
+  @@map("transition_receipt")
 }

@@ -13,6 +13,7 @@ import {
   ConflictError,
   createServiceHandler,
   NotFoundError,
+  runTransitionDigest,
 } from "../dist/src/index.js";
 
 const OWNER_A = "11111111-1111-4111-8111-111111111111";
@@ -24,6 +25,8 @@ const SESSION_B = "44444444-4444-4444-8444-444444444444";
 const RUN_A = "55555555-5555-4555-8555-555555555555";
 const MESSAGE_ID = "66666666-6666-4666-8666-666666666666";
 const EVENT_ID = "77777777-7777-4777-8777-777777777777";
+const TRANSITION_EVENT_ID = "99999999-9999-4999-8999-999999999991";
+const CHECKPOINT_ID = "99999999-9999-4999-8999-999999999992";
 const UNKNOWN_ID = "88888888-8888-4888-8888-888888888888";
 
 const ALL_SCOPES = [
@@ -49,6 +52,8 @@ class FakeStore {
     this.messages = [];
     this.runs = new Map();
     this.events = [];
+    this.receipts = new Map();
+    this.checkpoints = [];
     this.calls = 0;
   }
 
@@ -56,8 +61,30 @@ class FakeStore {
     return `${ownerId}/${tenantId}/${id}`;
   }
 
-  seedRun(runId, sessionId, ownerId = OWNER_A, tenantId = TENANT_A) {
-    this.runs.set(FakeStore.key(ownerId, tenantId, runId), { runId, sessionId });
+  seedRun(runId, sessionId, ownerId = OWNER_A, tenantId = TENANT_A, overrides = {}) {
+    const now = new Date().toISOString();
+    this.runs.set(FakeStore.key(ownerId, tenantId, runId), {
+      runId,
+      sessionId,
+      ownerId,
+      tenantId,
+      definitionVersion: "fixture.v1",
+      state: "created",
+      stateVersion: 0,
+      deadline: null,
+      budget: null,
+      createdAt: now,
+      updatedAt: now,
+      ...overrides,
+    });
+  }
+
+  runSnapshot(run) {
+    const key = FakeStore.key(run.ownerId, run.tenantId, run.runId);
+    const eventCursor = this.events
+      .filter((row) => row.scope === key)
+      .reduce((max, row) => Math.max(max, row.sequence), 0);
+    return { ...run, eventCursor };
   }
 
   async createSession(identity, input) {
@@ -87,6 +114,128 @@ class FakeStore {
       throw new NotFoundError();
     }
     return stored;
+  }
+
+  async createRun(identity, input) {
+    this.calls += 1;
+    if (!this.sessions.has(FakeStore.key(identity.ownerId, identity.tenantId, input.sessionId))) {
+      throw new NotFoundError();
+    }
+    const key = FakeStore.key(identity.ownerId, identity.tenantId, input.runId);
+    if (this.runs.has(key)) {
+      throw new ConflictError("run already exists");
+    }
+    const now = new Date().toISOString();
+    const run = {
+      runId: input.runId,
+      sessionId: input.sessionId,
+      ownerId: identity.ownerId,
+      tenantId: identity.tenantId,
+      definitionVersion: input.definitionVersion,
+      state: "created",
+      stateVersion: 0,
+      deadline: input.deadline ?? null,
+      budget: input.budget ?? null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.runs.set(key, run);
+    this.events.push({
+      eventId: input.event.eventId,
+      runId: input.runId,
+      sessionId: input.sessionId,
+      sequence: 1,
+      type: "run.created",
+      schemaVersion: "1",
+      occurredAt: input.event.occurredAt,
+      actor: input.event.actor ?? null,
+      payloadRef: input.event.payloadRef ?? null,
+      scope: key,
+    });
+    return this.runSnapshot(run);
+  }
+
+  async getRun(identity, runId) {
+    this.calls += 1;
+    const run = this.runs.get(FakeStore.key(identity.ownerId, identity.tenantId, runId));
+    if (run === undefined) {
+      throw new NotFoundError();
+    }
+    return this.runSnapshot(run);
+  }
+
+  async transitionRun(identity, runId, input) {
+    this.calls += 1;
+    const key = FakeStore.key(identity.ownerId, identity.tenantId, runId);
+    const run = this.runs.get(key);
+    if (run === undefined) {
+      throw new NotFoundError();
+    }
+    if (input.sessionId !== undefined && input.sessionId !== run.sessionId) {
+      throw new ConflictError("a run cannot be associated with multiple sessions");
+    }
+    const digest = runTransitionDigest(identity, runId, run.sessionId, input);
+    const receiptKey = FakeStore.key(identity.ownerId, identity.tenantId, input.idempotencyKey);
+    const receipt = this.receipts.get(receiptKey);
+    if (receipt !== undefined) {
+      if (receipt.requestDigest !== digest) {
+        throw new ConflictError("idempotency key was reused with a different request");
+      }
+      return { ...receipt.result, replayed: true };
+    }
+    if (run.stateVersion !== input.expectedVersion || run.state !== input.currentState) {
+      throw new ConflictError("run state conflict");
+    }
+    const nextSequence =
+      this.events
+        .filter((row) => row.scope === key)
+        .reduce((max, row) => Math.max(max, row.sequence), 0) + 1;
+    if (input.expectedEventSequence !== nextSequence) {
+      throw new ConflictError(`expected event sequence ${nextSequence}`);
+    }
+    if (
+      input.checkpoint !== undefined &&
+      this.checkpoints.some(
+        (row) =>
+          row.checkpointId === input.checkpoint.checkpointId ||
+          (row.scope === key && row.stateVersion === input.checkpoint.stateVersion),
+      )
+    ) {
+      throw new ConflictError("checkpoint already exists");
+    }
+    const committedAt = new Date().toISOString();
+    const result = {
+      runId,
+      sessionId: run.sessionId,
+      state: input.nextState,
+      version: input.expectedVersion + 1,
+      eventSequence: input.expectedEventSequence,
+      checkpointId: input.checkpoint?.checkpointId ?? null,
+      idempotencyKey: input.idempotencyKey,
+      requestDigest: digest,
+      replayed: false,
+      committedAt,
+    };
+    run.state = input.nextState;
+    run.stateVersion = result.version;
+    run.updatedAt = committedAt;
+    this.events.push({
+      eventId: input.event.eventId,
+      runId,
+      sessionId: run.sessionId,
+      sequence: input.expectedEventSequence,
+      type: input.event.type,
+      schemaVersion: "1",
+      occurredAt: input.event.occurredAt,
+      actor: input.event.actor ?? null,
+      payloadRef: input.event.payloadRef ?? null,
+      scope: key,
+    });
+    if (input.checkpoint !== undefined) {
+      this.checkpoints.push({ ...input.checkpoint, runId, scope: key });
+    }
+    this.receipts.set(receiptKey, { requestDigest: digest, result });
+    return result;
   }
 
   async appendMessage(identity, sessionId, input) {
@@ -619,5 +768,344 @@ describe("session, message and event semantics", () => {
     assert.equal(response.status, 500);
     assert.equal(response.payload.error.code, "internal_error");
     assert.equal(response.body.includes("secret"), false);
+  });
+});
+
+async function createSessionAndRun(
+  service,
+  { sessionId = SESSION_A, runId = RUN_A, eventId = EVENT_ID } = {},
+) {
+  const session = await invoke(service, "POST", "/v1/sessions", {
+    headers: auth(),
+    body: { sessionId, retentionPolicy: "standard" },
+  });
+  assert.equal(session.status, 201);
+  const run = await invoke(service, "POST", "/v1/runs", {
+    headers: auth(),
+    body: {
+      runId,
+      sessionId,
+      definitionVersion: "fixture.v1",
+      eventId,
+      occurredAt: "2026-12-02T09:00:00Z",
+    },
+  });
+  assert.equal(run.status, 201);
+  return run.payload.run;
+}
+
+function transitionBody(overrides = {}) {
+  return {
+    schemaVersion: "1",
+    currentState: "created",
+    nextState: "ready",
+    expectedVersion: 0,
+    expectedEventSequence: 2,
+    idempotencyKey: "transition:create:1",
+    event: {
+      eventId: TRANSITION_EVENT_ID,
+      sequence: 2,
+      type: "run.started",
+      occurredAt: "2026-12-02T10:00:00Z",
+    },
+    ...overrides,
+  };
+}
+
+describe("run creation, state read and atomic transitions", () => {
+  it("creates a run with its admission event and reads state/version/cursor", async () => {
+    const store = new FakeStore();
+    const service = freshHandler(store);
+    const run = await createSessionAndRun(service);
+
+    assert.equal(run.runId, RUN_A);
+    assert.equal(run.sessionId, SESSION_A);
+    assert.equal(run.ownerId, OWNER_A);
+    assert.equal(run.tenantId, TENANT_A);
+    assert.equal(run.state, "created");
+    assert.equal(run.stateVersion, 0);
+    assert.equal(run.eventCursor, 1);
+    assert.equal(store.events.length, 1);
+    assert.equal(store.events[0].type, "run.created");
+    assert.equal(store.events[0].sequence, 1);
+
+    const read = await invoke(service, "GET", `/v1/runs/${RUN_A}`, { headers: auth() });
+    assert.equal(read.status, 200);
+    assert.equal(read.payload.run.state, "created");
+    assert.equal(read.payload.run.stateVersion, 0);
+    assert.equal(read.payload.run.eventCursor, 1);
+
+    const nested = await invoke(service, "POST", "/v1/runs", {
+      headers: auth(),
+      body: {
+        runId: UNKNOWN_ID,
+        sessionId: SESSION_A,
+        definitionVersion: "fixture.v1",
+        event: { type: "run.created" },
+      },
+    });
+    assert.equal(nested.status, 201);
+    assert.equal(nested.payload.run.eventCursor, 1);
+
+    const ambiguous = await invoke(service, "POST", "/v1/runs", {
+      headers: auth(),
+      body: {
+        sessionId: SESSION_A,
+        definitionVersion: "fixture.v1",
+        event: { type: "run.created" },
+        eventId: TRANSITION_EVENT_ID,
+      },
+    });
+    assert.equal(ambiguous.status, 400);
+  });
+
+  it("commits state, ordered event and checkpoint atomically", async () => {
+    const store = new FakeStore();
+    const service = freshHandler(store);
+    await createSessionAndRun(service);
+
+    const checkpoint = {
+      checkpointId: CHECKPOINT_ID,
+      digest: "a".repeat(64),
+      stateRef: `artifact:sha256:${"b".repeat(64)}`,
+    };
+    const transition = await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+      headers: auth(),
+      body: transitionBody({ checkpoint }),
+    });
+    assert.equal(transition.status, 200);
+    assert.equal(transition.payload.transition.state, "ready");
+    assert.equal(transition.payload.transition.version, 1);
+    assert.equal(transition.payload.transition.eventSequence, 2);
+    assert.equal(transition.payload.transition.checkpointId, CHECKPOINT_ID);
+    assert.equal(transition.payload.transition.replayed, false);
+    assert.match(transition.payload.transition.requestDigest, /^[0-9a-f]{64}$/);
+
+    const read = await invoke(service, "GET", `/v1/runs/${RUN_A}`, { headers: auth() });
+    assert.equal(read.payload.run.state, "ready");
+    assert.equal(read.payload.run.stateVersion, 1);
+    assert.equal(read.payload.run.eventCursor, 2);
+
+    const listed = await invoke(service, "GET", `/v1/runs/${RUN_A}/events`, {
+      headers: auth(),
+    });
+    assert.equal(listed.payload.count, 2);
+    assert.deepEqual(
+      listed.payload.events.map((row) => row.sequence),
+      [1, 2],
+    );
+    assert.equal(store.checkpoints.length, 1);
+  });
+
+  it("replays the original result only for the same key and digest", async () => {
+    const store = new FakeStore();
+    const service = freshHandler(store);
+    await createSessionAndRun(service);
+    const body = transitionBody();
+
+    const committed = await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+      headers: auth(),
+      body,
+    });
+    assert.equal(committed.status, 200);
+
+    const replayed = await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+      headers: auth(),
+      body,
+    });
+    assert.equal(replayed.status, 200);
+    assert.equal(replayed.payload.transition.replayed, true);
+    assert.equal(replayed.payload.transition.version, committed.payload.transition.version);
+    assert.equal(
+      replayed.payload.transition.committedAt,
+      committed.payload.transition.committedAt,
+    );
+    assert.equal(replayed.payload.transition.requestDigest, committed.payload.transition.requestDigest);
+    assert.equal(
+      (await invoke(service, "GET", `/v1/runs/${RUN_A}/events`, { headers: auth() })).payload
+        .count,
+      2,
+    );
+
+    const mismatched = await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+      headers: auth(),
+      body: transitionBody({
+        event: { ...body.event, eventId: UNKNOWN_ID },
+      }),
+    });
+    assert.equal(mismatched.status, 409);
+    assert.equal(mismatched.payload.error.code, "conflict");
+    assert.equal(
+      (await invoke(service, "GET", `/v1/runs/${RUN_A}/events`, { headers: auth() })).payload
+        .count,
+      2,
+    );
+  });
+
+  it("rejects a stale expected version without changing state or events", async () => {
+    const store = new FakeStore();
+    const service = freshHandler(store);
+    await createSessionAndRun(service);
+    assert.equal(
+      (
+        await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+          headers: auth(),
+          body: transitionBody(),
+        })
+      ).status,
+      200,
+    );
+
+    const stale = await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+      headers: auth(),
+      body: transitionBody({
+        idempotencyKey: "transition:stale:1",
+        event: {
+          ...transitionBody().event,
+          eventId: UNKNOWN_ID,
+        },
+      }),
+    });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.payload.error.code, "conflict");
+
+    const read = await invoke(service, "GET", `/v1/runs/${RUN_A}`, { headers: auth() });
+    assert.equal(read.payload.run.state, "ready");
+    assert.equal(read.payload.run.stateVersion, 1);
+    assert.equal(read.payload.run.eventCursor, 2);
+  });
+
+  it("rejects an undocumented state edge before committing", async () => {
+    const store = new FakeStore();
+    const service = freshHandler(store);
+    await createSessionAndRun(service);
+
+    const invalid = await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+      headers: auth(),
+      body: transitionBody({ nextState: "completed" }),
+    });
+    assert.equal(invalid.status, 409);
+    assert.equal(invalid.payload.error.code, "conflict");
+
+    const read = await invoke(service, "GET", `/v1/runs/${RUN_A}`, { headers: auth() });
+    assert.equal(read.payload.run.state, "created");
+    assert.equal(read.payload.run.stateVersion, 0);
+  });
+
+  it("makes a foreign run indistinguishable from an absent one", async () => {
+    const store = new FakeStore();
+    const service = freshHandler(store);
+    await invoke(service, "POST", "/v1/sessions", {
+      headers: auth("fixture-token-b"),
+      body: { sessionId: SESSION_B, retentionPolicy: "standard" },
+    });
+    await invoke(service, "POST", "/v1/runs", {
+      headers: auth("fixture-token-b"),
+      body: {
+        runId: RUN_A,
+        sessionId: SESSION_B,
+        definitionVersion: "fixture.v1",
+        eventId: EVENT_ID,
+      },
+    });
+
+    const foreign = await invoke(service, "GET", `/v1/runs/${RUN_A}`, { headers: auth() });
+    const absent = await invoke(service, "GET", `/v1/runs/${UNKNOWN_ID}`, { headers: auth() });
+    assert.equal(foreign.status, 404);
+    assert.equal(absent.status, 404);
+    assert.deepEqual(foreign.payload, absent.payload);
+
+    const transition = await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+      headers: auth(),
+      body: transitionBody(),
+    });
+    assert.equal(transition.status, 404);
+    assert.equal(transition.payload.error.code, "not_found");
+  });
+
+  it("enforces scopes for run creation, read and transition", async () => {
+    const store = new FakeStore();
+    const service = freshHandler(store);
+    await createSessionAndRun(service);
+
+    const read = await invoke(service, "GET", `/v1/runs/${RUN_A}`, {
+      headers: auth("fixture-token-read-a"),
+    });
+    assert.equal(read.status, 200);
+
+    const transition = await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+      headers: auth("fixture-token-read-a"),
+      body: transitionBody(),
+    });
+    assert.equal(transition.status, 403);
+    assert.equal(transition.payload.error.code, "insufficient_scope");
+
+    const create = await invoke(service, "POST", "/v1/runs", {
+      headers: auth("fixture-token-read-a"),
+      body: {
+        sessionId: SESSION_A,
+        definitionVersion: "fixture.v1",
+      },
+    });
+    assert.equal(create.status, 403);
+  });
+
+  it("bounds transition fields and checkpoint coherence", async () => {
+    const store = new FakeStore();
+    const service = freshHandler(store);
+    await createSessionAndRun(service);
+
+    const missingEvent = await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+      headers: auth(),
+      body: { ...transitionBody(), event: undefined },
+    });
+    assert.equal(missingEvent.status, 400);
+
+    const sequenceMismatch = await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+      headers: auth(),
+      body: transitionBody({
+        event: { ...transitionBody().event, sequence: 3 },
+      }),
+    });
+    assert.equal(sequenceMismatch.status, 400);
+
+    const badKey = await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+      headers: auth(),
+      body: transitionBody({ idempotencyKey: "not a key" }),
+    });
+    assert.equal(badKey.status, 400);
+
+    const badCheckpoint = await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+      headers: auth(),
+      body: transitionBody({
+        checkpoint: { checkpointId: CHECKPOINT_ID, digest: "not-a-digest" },
+      }),
+    });
+    assert.equal(badCheckpoint.status, 400);
+
+    const badVersion = await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+      headers: auth(),
+      body: transitionBody({ nextVersion: 9 }),
+    });
+    assert.equal(badVersion.status, 400);
+
+    const pathMismatch = await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+      headers: auth(),
+      body: transitionBody({ runId: UNKNOWN_ID }),
+    });
+    assert.equal(pathMismatch.status, 400);
+
+    const badSchema = await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+      headers: auth(),
+      body: transitionBody({ schemaVersion: "2" }),
+    });
+    assert.equal(badSchema.status, 400);
+    assert.equal(badSchema.payload.error.code, "unsupported_api_version");
+
+    assert.equal(
+      (await invoke(service, "GET", `/v1/runs/${RUN_A}`, { headers: auth() })).payload.run
+        .stateVersion,
+      0,
+    );
   });
 });

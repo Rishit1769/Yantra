@@ -1,8 +1,29 @@
 # Persistence Contract
 
-The planned TypeScript persistence service owns the language-neutral PostgreSQL contract. Its operations include create/get session, create/get run, compare-and-set run transition with event append, append/list events by cursor, create/get checkpoint, record model/tool attempt, approval lifecycle, workflow/task records, and retention/deletion requests. Each mutation carries tenant context, request ID, idempotency key where meaningful, expected version, and schema version.
+The TypeScript persistence service owns the language-neutral PostgreSQL contract. Implemented operations are create/get session, create/get run, compare-and-set run transition with event append and optional checkpoint, and append/list events by cursor. Planned operations are create/get checkpoint, model/tool attempt recording, approval lifecycle, workflow/task records, schedules, leases and retention/deletion requests. Each mutation carries tenant context from authentication, request ID and schema version; transitions additionally carry an idempotency key and expected state version.
 
 Service errors normalize to validation, unauthorized, forbidden, not-found, conflict/stale-version, unavailable, deadline, quota, and unknown. The service enforces tenant filters on every query. HTTP request replay is safe only where the endpoint's idempotency semantics explicitly define it. Multi-entity operations use a local PostgreSQL transaction inside the service; no distributed transaction spans Python/provider/tool and database. Contract changes are additive within major version; destructive schema/API migration requires compatibility window. See [service transport](../database/persistence-service.md).
+
+## Run creation, state read and transition
+
+`POST /v1/runs` requires `sessions:write`, takes `sessionId` and `definitionVersion`, and atomically inserts a run in `created` at state version `0` plus its `run.created` event at sequence `1`. `GET /v1/runs/{id}` requires `events:read` and returns the authenticated owner's `state`, `stateVersion`, `eventCursor` and bounded definition/deadline/budget fields. A run outside the verified owner/tenant is indistinguishable from an absent run (`404`).
+
+`POST /v1/runs/{id}/transitions` requires `events:write` and accepts a bounded request:
+
+| Field | Meaning |
+|---|---|
+| `schemaVersion` | Optional; `"1"` or `yantra.persistence-transition.v1`. Any other value is `unsupported_api_version`. |
+| `currentState`, `nextState` | Must be an edge in `yantra.core.states`; terminal states never reopen. Version `0` is only coherent with `created`. |
+| `expectedVersion` | Exact CAS value of `run.state_version`; a stale caller gets `409`. |
+| `nextVersion` | Optional; when present it must equal `expectedVersion + 1`. |
+| `expectedEventSequence` | Must equal the run's next event sequence and the supplied event's `sequence`. |
+| `event` | Bounded event identifier, schema version `1`, UTC timestamp and optional opaque actor/payload references. |
+| `checkpoint` | Optional safe boundary: UUID, digest (64 lowercase hex), optional opaque `stateRef`; `stateVersion`/`eventCursor` must describe the commit. |
+| `idempotencyKey` | Bounded owner-scoped key. |
+
+One transaction resolves an existing receipt, compares both `currentState`/`expectedVersion`, verifies the event cursor, performs a typed `(state, stateVersion)` compare-and-set, inserts exactly one event, the optional checkpoint and the receipt. Any stale version, competing writer, duplicate event/checkpoint or zero-row CAS rolls the transaction back; no partial state, event or checkpoint remains. State, event and checkpoint become visible together or not at all.
+
+The replay receipt is keyed by `(ownerId, tenantId, idempotencyKey)` and stores a canonical SHA-256 digest of the normalized request beside the committed result. Repeating the same canonical request returns the original result with `replayed: true` and the original commit instant; reusing the key with any changed field is `409`. The digest includes identity, run/session, both states, both versions, event cursor, event fields, checkpoint and key, so a replay cannot substitute different evidence. A request that never committed leaves no receipt and may be corrected under the same key.
 
 ## In-memory ownership boundary
 

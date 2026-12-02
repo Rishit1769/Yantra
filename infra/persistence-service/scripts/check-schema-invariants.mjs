@@ -92,6 +92,7 @@ const REQUIRED_UNIQUE_TUPLES = [
   ["ScheduleOccurrence", ["scheduleId", "occurrenceKey"], "unique schedule firing key"],
   ["WorkerLease", ["taskId", "fencingVersion"], "monotonic fencing token"],
   ["Effect", ["ownerId", "idempotencyRef"], "idempotent retry key per owner"],
+  ["TransitionReceipt", ["ownerId", "tenantId", "idempotencyKey"], "exact run-transition replay key"],
 ];
 for (const [model, tuple, why] of REQUIRED_UNIQUE_TUPLES) {
   const body = models.get(model);

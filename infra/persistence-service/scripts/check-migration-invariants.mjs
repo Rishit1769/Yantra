@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-// Migration invariant check for the initial PostgreSQL migration.
+// Migration invariant check for the PostgreSQL migration set.
 //
-// Verifies that the reviewed SQL contains the owner/tenant scoping and ordering
-// constraints required by dream_build.md 12.3-12.5, and that the committed
-// migration is byte-identical to what `prisma migrate diff` regenerates from the
-// schema with the pinned Prisma version.
+// Verifies that the reviewed SQL, across every committed migration in order,
+// contains the owner/tenant scoping and ordering constraints required by
+// dream_build.md 12.3-12.5, pins the immutable initial migration by checksum,
+// and checks that the union of all DDL equals what `prisma migrate diff`
+// regenerates from the current schema with the pinned Prisma version.
 //
 // Usage: node scripts/check-migration-invariants.mjs [migration.sql]
 // Exit 0 = all invariants hold; exit 1 = violation or non-reproducible SQL.
@@ -18,26 +19,63 @@ const root = process.cwd();
 const failures = [];
 const fail = (message) => failures.push(message);
 
-function latestMigration() {
-  if (process.argv[2]) return resolve(process.argv[2]);
+// The initial migration is immutable: later work must add a new directory, not
+// rewrite or regenerate this file. The pinned digest makes an accidental edit a
+// hard failure rather than a silent change to already-applied DDL.
+const INIT_MIGRATION = "20261202000000_init";
+const INIT_SHA256 = "baa2597c4c5d7a9fd1e2b5e0d22ab8c3acc23900222ebd9b0299c358fa38946c";
+
+function migrationFiles() {
+  if (process.argv[2]) return [resolve(process.argv[2])];
   const migrationsDir = join(root, "prisma", "migrations");
   const directories = readdirSync(migrationsDir, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  const latest = directories.at(-1);
-  if (latest === undefined) throw new Error("no migration directories found");
-  return join(migrationsDir, latest, "migration.sql");
+  if (directories.length === 0) throw new Error("no migration directories found");
+  return directories.map((directory) => join(migrationsDir, directory, "migration.sql"));
 }
 
-let sqlPath;
+function splitStatements(source) {
+  // Prisma-generated PostgreSQL DDL has no procedural bodies, so statement
+  // boundaries are semicolons outside comments. Normalize whitespace and
+  // compare as multisets: later additive migrations can be emitted in a
+  // different global order than `migrate diff --from-empty`, but they must
+  // contain exactly the same DDL.
+  const withoutComments = source.replace(/^\s*--.*$/gm, "");
+  return withoutComments
+    .split(";")
+    .map((statement) => statement.replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .sort();
+}
+
+let sqlPaths;
 let sql;
+let sqlSources;
 try {
-  sqlPath = latestMigration();
-  sql = readFileSync(sqlPath, "utf8");
+  sqlPaths = migrationFiles();
+  sqlSources = sqlPaths.map((path) => readFileSync(path, "utf8"));
+  sql = sqlSources.join("\n");
 } catch (error) {
-  console.error(`Cannot read migration: ${error.message}`);
+  console.error(`Cannot read migrations: ${error.message}`);
   process.exit(1);
+}
+
+// When validating the repository's migration set, the initial migration must
+// remain byte-identical. A custom path argument is treated as a focused probe
+// and skips the repository-wide pin.
+if (process.argv[2] === undefined) {
+  const initIndex = sqlPaths.findIndex((path) => path.includes(INIT_MIGRATION));
+  if (initIndex === -1) {
+    fail(`the immutable ${INIT_MIGRATION} migration directory is missing`);
+  } else if (digestOf(sqlSources[initIndex]) !== INIT_SHA256) {
+    fail(`${INIT_MIGRATION}/migration.sql was modified; add a new migration instead`);
+  }
+}
+
+function digestOf(source) {
+  return createHash("sha256").update(source).digest("hex");
 }
 
 const normalize = (list) =>
@@ -126,6 +164,7 @@ const REQUIRED_UNIQUE = [
   ["schedule_occurrence", ["schedule_id", "occurrence_key"], "schedule firing key"],
   ["worker_lease", ["task_id", "fencing_version"], "fencing token"],
   ["effect", ["owner_id", "idempotency_ref"], "owner idempotency key"],
+  ["transition_receipt", ["owner_id", "tenant_id", "idempotency_key"], "exact transition replay key"],
 ];
 for (const [table, tuple, why] of REQUIRED_UNIQUE) {
   if (!hasUnique(table, tuple)) fail(`${table} is missing unique(${tuple.join(", ")}) for ${why}`);
@@ -163,7 +202,10 @@ for (const value of ["'ACCEPTED'", "'CONFIRMED'", "'PARTIAL'", "'FAILED'", "'UNK
   if (!sql.includes(value)) fail(`ReceiptState is missing settlement value ${value}`);
 }
 
-// Reproducibility: the committed SQL must equal a fresh diff from the schema.
+// Reproducibility: the union of all migration DDL must equal a fresh diff from
+// the current schema. Ordering is not compared because `migrate diff
+// --from-empty` may emit additive tables in a different global position than a
+// later migration file, while the resulting schema is identical.
 if (failures.length === 0) {
   const npx = process.platform === "win32" ? "npx.cmd" : "npx";
   const diff = spawnSync(
@@ -187,15 +229,25 @@ if (failures.length === 0) {
   if (diff.error !== undefined || diff.status !== 0) {
     fail(`prisma migrate diff failed: ${diff.error?.message ?? diff.stderr?.trim()}`);
   } else {
-    const regenerated = diff.stdout.replace(/\r\n/g, "\n").trimEnd();
-    const committed = sql.replace(/\r\n/g, "\n").trimEnd();
-    if (regenerated !== committed) {
-      fail("committed migration.sql differs from a fresh `prisma migrate diff` output");
+    const committed = splitStatements(sql);
+    const regenerated = splitStatements(diff.stdout);
+    if (committed.length !== regenerated.length) {
+      fail(
+        `migration set has ${committed.length} DDL statements but a fresh diff has ${regenerated.length}`,
+      );
+    } else {
+      const mismatch = committed.findIndex((statement, index) => statement !== regenerated[index]);
+      if (mismatch !== -1) {
+        fail(
+          "migration set differs from a fresh `prisma migrate diff` output; " +
+            `first differing statement: ${committed[mismatch].slice(0, 160)}`,
+        );
+      }
     }
   }
 }
 
-const digest = createHash("sha256").update(sql).digest("hex");
+const digests = sqlSources.map((source) => createHash("sha256").update(source).digest("hex"));
 
 if (failures.length > 0) {
   console.error(`Migration invariant check failed (${failures.length}):`);
@@ -207,4 +259,6 @@ console.log(
   `Migration invariants hold: ${tables.size} tables, ${foreignKeys.length} composite owner-scoped FKs, ` +
     `${uniqueIndexes.length} unique indexes, ${ordinaryIndexes.length} indexes.`,
 );
-console.log(`migration.sql sha256 ${digest}`);
+for (const [index, path] of sqlPaths.entries()) {
+  console.log(`${path.slice(root.length + 1)} sha256 ${digests[index]}`);
+}

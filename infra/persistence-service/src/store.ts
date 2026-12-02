@@ -17,9 +17,13 @@
 import type {
   AppendEventInput,
   AppendMessageInput,
+  CreateRunInput,
   CreateSessionInput,
+  RunTransitionInput,
+  RunTransitionResult,
   StoredEvent,
   StoredMessage,
+  StoredRun,
   StoredSession,
   WorkloadIdentity,
 } from "./contracts.js";
@@ -38,6 +42,27 @@ export interface PersistenceStore {
   createSession(identity: WorkloadIdentity, input: CreateSessionInput): Promise<StoredSession>;
 
   getSession(identity: WorkloadIdentity, sessionId: string): Promise<StoredSession>;
+
+  /**
+   * Create an owner-scoped run and its `run.created` admission event at
+   * sequence 1 in one transaction. The session must belong to the caller.
+   */
+  createRun(identity: WorkloadIdentity, input: CreateRunInput): Promise<StoredRun>;
+
+  /** Read an authorized run state, version and event cursor. */
+  getRun(identity: WorkloadIdentity, runId: string): Promise<StoredRun>;
+
+  /**
+   * Compare-and-set `expectedVersion`, append exactly one event at
+   * `expectedEventSequence`, optionally store a checkpoint and atomically record
+   * the exact replay receipt. A repeated key with the same digest returns the
+   * original result with `replayed: true`; any mismatch is a conflict.
+   */
+  transitionRun(
+    identity: WorkloadIdentity,
+    runId: string,
+    input: RunTransitionInput,
+  ): Promise<RunTransitionResult>;
 
   /** Allocate the next `(sessionId, ordinal)` and insert in one transaction. */
   appendMessage(
