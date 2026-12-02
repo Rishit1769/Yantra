@@ -34,8 +34,10 @@ Trust boundary
 
 What this module deliberately does not claim
 --------------------------------------------
-* It does not wire backup/restore into the storage lifecycle, rotation,
-  scheduling, encryption or retention; those are separate units.
+* The adapter calls :func:`backup_database` once, as the mandatory verified
+  snapshot before it upgrades an older migration ledger. Backup scheduling,
+  rotation, retention, quarantine directories and restore-rehearsal wiring in
+  the runtime lifecycle are separate units.
 * It does not reconcile external effects, merge post-backup evidence or
   deletion tombstones, or invalidate old leases. A verified restore is still a
   quarantined snapshot that must be reconciled before resumption (§12.8).

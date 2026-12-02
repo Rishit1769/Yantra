@@ -19,6 +19,10 @@ for sessions, messages, execution events and atomic run-state transitions:
   connection;
 * a versioned, checksummed migration ledger revalidated on every open; new
   versions are additive and never rewrite an applied version's statements;
+* a verified pre-migration snapshot: an existing database whose ledger is older
+  than this adapter is snapshotted through the SQLite backup API and fully
+  validated while the exclusive migration writer holds its lock, so no upgrade
+  can run without a readable copy of the committed pre-migration state;
 * owner/tenant scoping where a foreign record is indistinguishable from an
   absent one;
 * ``transition`` on the shared
@@ -44,6 +48,8 @@ What this module deliberately does not claim
   capacity.
 * It cannot encrypt the database file; OS ACLs and disk encryption remain host
   responsibilities.
+* It takes one verified snapshot before an upgrade but does not schedule or
+  rotate backups or wire restore; those remain separate units.
 * Cross-platform behavior is capability-checked per connection. Windows has no
   verification in this repository yet, so no Windows durability claim is made
   beyond the checks the code actually performs.
@@ -59,6 +65,7 @@ import functools
 import hashlib
 import os
 import queue
+import secrets
 import sqlite3
 import threading
 from collections import deque
@@ -546,12 +553,59 @@ def _apply_pending_migrations(connection: sqlite3.Connection, applied: tuple[int
         )
 
 
-def _initialize_schema(connection: sqlite3.Connection) -> None:
-    """Create the schema, apply additive migrations or fail closed on unknown data."""
+def _pre_migration_backup_path(database_path: Path, version: int) -> Path:
+    """Return a fresh, private, sibling snapshot path for the pending upgrade."""
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    token = secrets.token_hex(4)
+    return database_path.with_name(
+        f"{database_path.name}.pre-migration-v{version}-{stamp}-{token}.bak"
+    )
+
+
+def _snapshot_before_migration(database_path: Path, version: int) -> None:
+    """Write and verify the pre-migration snapshot before any migration statement.
+
+    The caller already holds the migration write transaction on its own
+    connection, so no other connection can commit while the snapshot is taken
+    and the snapshot is exactly the committed pre-migration state. The snapshot
+    is produced, validated and published by
+    :func:`yantra.storage.sqlite_backup.backup_database`, which overwrites
+    nothing and fails closed on an unverified or unsafe destination. The import
+    is local because that module imports this module's ledger helpers.
+    """
+    from yantra.storage.sqlite_backup import backup_database
+
+    destination = _pre_migration_backup_path(database_path, version)
     try:
-        connection.execute("BEGIN EXCLUSIVE")
+        backup_database(database_path, destination, expected_schema_version=version)
+    except OSError as exc:
+        raise SQLiteInitializationError("pre-migration backup could not be written") from exc
+
+
+def _begin_migration_transaction(connection: sqlite3.Connection, journal_mode: str) -> None:
+    """Reserve the single migration writer without blocking the snapshot reader.
+
+    WAL keeps the historical ``BEGIN EXCLUSIVE`` because SQLite never blocks WAL
+    readers on a writer, so the pre-migration snapshot can still read the last
+    committed state. A rollback journal would block that reader, so it uses
+    ``BEGIN IMMEDIATE`` instead: every other writer is still denied and the
+    snapshot reader is admitted until the copy finishes.
+    """
+    statement = "BEGIN EXCLUSIVE" if journal_mode == "wal" else "BEGIN IMMEDIATE"
+    try:
+        connection.execute(statement)
     except sqlite3.Error as exc:
         raise _translate_exception(exc) from exc
+
+
+def _initialize_schema(
+    connection: sqlite3.Connection,
+    *,
+    database_path: str,
+    journal_mode: str,
+) -> None:
+    """Create the schema, back up before an upgrade or fail closed on unknown data."""
+    _begin_migration_transaction(connection, journal_mode)
     try:
         tables = _user_table_names(connection)
         if not tables:
@@ -560,6 +614,11 @@ def _initialize_schema(connection: sqlite3.Connection) -> None:
             raise SQLiteInitializationError("database is not initialized by this adapter")
         else:
             applied = _verify_ledger(connection)
+        pending = tuple(version for version in sorted(_MIGRATIONS) if version not in applied)
+        if applied and pending:
+            # An existing schema that still needs an upgrade gets a verified
+            # snapshot first. Initial creation and a current ledger do not.
+            _snapshot_before_migration(Path(database_path), applied[-1])
         _apply_pending_migrations(connection, applied)
         missing = _REQUIRED_TABLES - _user_table_names(connection)
         if missing:
@@ -1691,9 +1750,9 @@ def _initialize_engine(
         _configure_connection(setup, synchronous_full=True)
         journal_mode = _activate_journal_mode(setup, allow_rollback_journal)
         setup.execute(f"PRAGMA wal_autocheckpoint = {_WAL_AUTOCHECKPOINT_PAGES}")
-        _initialize_schema(setup)
         if not _verify_locking(database_path):
             raise SQLiteInitializationError("filesystem locking could not be verified")
+        _initialize_schema(setup, database_path=database_path, journal_mode=journal_mode)
         sqlite_version_row = setup.execute("SELECT sqlite_version()").fetchone()
         sqlite_version = str(sqlite_version_row[0]) if sqlite_version_row is not None else ""
         wal_autocheckpoint = _pragma_int(setup, "PRAGMA wal_autocheckpoint")

@@ -98,17 +98,49 @@ Every open revalidates the ledger:
   rewritten;
 * applied versions must be contiguous from 1, so a gap is rejected rather than
   fabricated;
-* any missing known migration is applied inside the same `BEGIN EXCLUSIVE`
+* any missing known migration is applied inside the migration write
   transaction that verified the ledger, and all required tables must exist
   afterwards.
 
 A checksum mismatch, an unknown schema version or a missing ledger fails closed
 with `SQLiteInitializationError`; the adapter never silently repairs or
-downgrades an existing database. Because migration 2 only runs on open, take a
-verified snapshot before opening a database written by an older adapter
-(`yantra.storage.sqlite_backup`, documented in `sqlite-backup.md`). A v1-only
-database is upgraded in place and keeps its sessions, runs, events and ordering;
-a database that already records version 2 is never re-migrated.
+downgrades an existing database. A v1-only database is upgraded in place and
+keeps its sessions, runs, events and ordering; a database that already records
+version 2 is never re-migrated.
+
+## Pre-migration snapshot
+
+An existing database whose ledger is older than this adapter is never upgraded
+without a verified copy of its committed state. Inside the migration
+transaction, after the ledger has been verified and before the first migration
+statement, the adapter:
+
+1. holds the single migration writer — `BEGIN EXCLUSIVE` in WAL, and `BEGIN
+   IMMEDIATE` with a rollback journal, where `EXCLUSIVE` would block the
+   snapshot reader while still excluding every other writer;
+2. writes a snapshot beside the database with the SQLite backup API
+   (`yantra.storage.sqlite_backup.backup_database`), so committed WAL content is
+   included without copying live `-wal`/`-shm` files;
+3. validates the snapshot fully — `integrity_check`, `foreign_key_check`, the
+   recorded ledger and checksum, per-run event order and payload identity — and
+   requires its ledger version to equal the version being migrated from;
+4. publishes it only after validation, as
+   `<database>.pre-migration-v<from>-<UTC timestamp>-<random>.bak`, with
+   owner-only permissions, no overwrite and no existing journal sidecar.
+
+The snapshot is therefore exactly the committed pre-migration state: the writer
+holds the write lock for the whole operation, so no other connection can commit
+between the copy and the migration. A snapshot that cannot be written, validated
+or published aborts the open; the transaction rolls back, the old ledger and its
+rows stay in place and readable, and no writer or reader thread is started.
+
+Initial creation and a database already at the current ledger version do not
+produce this snapshot. If the database directory cannot prove a private
+destination — a symlinked or (on POSIX) group- or world-writable directory, an
+environment where atomic no-overwrite publication is unavailable, or a source
+that changes identity during the copy — the upgrade fails closed instead of
+proceeding without a backup. Backup scheduling, rotation and restore wiring
+remain separate, as documented in [sqlite-backup.md](sqlite-backup.md).
 
 ## Verified guarantees
 
@@ -281,6 +313,22 @@ locked uv environment and SQLite 3.53.1.
   retrying successfully;
 * legacy `append_event` interop sharing the same ordering.
 
+`tests/unit/test_v1_sqlite_migration_backup.py` covers the mandatory
+pre-migration snapshot gate:
+
+* a v1 database upgraded with exactly one verified
+  `<db>.pre-migration-v1-*.bak` sibling that still records ledger 1, contains
+  only v1 tables, and preserves session, message and event identity and order;
+* a corrupted snapshot aborting the upgrade, leaving the old ledger, tables and
+  rows untouched and independently readable, with nothing published;
+* a database directory that cannot prove a private destination failing closed
+  before any migration statement runs;
+* no snapshot for a fresh database or an already current ledger;
+* two concurrent opens serializing on the migration writer and producing
+  exactly one snapshot;
+* the rollback-journal fallback (`BEGIN IMMEDIATE`) taking and verifying the
+  snapshot before migrating.
+
 `tests/unit/test_v1_sqlite_critical_queue.py` covers the reserved settlement
 lane with deterministic, gate-blocked backlogs rather than wall-clock races:
 
@@ -314,7 +362,8 @@ This unit deliberately excludes, and does not claim:
   crash reconciliation of ambiguous outcomes and settlement semantics on the
   reserved lane (this unit provides scheduling capacity only);
 * detailed crash recovery beyond loading a committed checkpoint, retention,
-  backup rotation and integration of the [verified backup and restore primitives](sqlite-backup.md);
+  backup scheduling/rotation and restore wiring of the
+  [verified backup and restore primitives](sqlite-backup.md);
 * the preallocated emergency disk reserve, free-space admission and
   maintenance-queue priority; queue priority is not disk capacity and reserves
   no space;

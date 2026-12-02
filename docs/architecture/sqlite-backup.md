@@ -1,7 +1,8 @@
 # SQLite Backup and Restore
 
-Status: implemented and tested as standalone primitives. They are not yet wired
-into the storage lifecycle, migration path or runtime default.
+Status: implemented and tested. `backup_database` is wired into the adapter's
+migration path as the mandatory pre-migration snapshot; restore is still a
+standalone primitive with no lifecycle wiring.
 
 This module implements the backup and restore requirements of the approved
 specification (dream_build.md §12.7, §12.7.1 and §12.8): a verified backup
@@ -9,9 +10,10 @@ before migrations, `integrity_check` and `foreign_key_check` on restore,
 quarantine-before-availability, and a truthful statement that a restored
 snapshot is not a reconciled store.
 
-The SQLite adapter (`yantra.storage.sqlite`) does not import this module yet.
-Lifecycle integration, rotation, encryption, retention and effect
-reconciliation remain separate units.
+The SQLite adapter (`yantra.storage.sqlite`) calls `backup_database` from inside
+its migration transaction, exactly once, before it upgrades an older ledger
+(see [sqlite-storage.md](sqlite-storage.md#pre-migration-snapshot)). Restore
+wiring, scheduling, rotation, encryption and retention remain separate units.
 
 ## Public surface
 
@@ -123,6 +125,24 @@ symlinks. Rotation must choose a new name. Restore targets must be on a
 directory that exists and is not group- or world-writable on POSIX; the database file is
 created with mode `0600`.
 
+## Pre-migration snapshot (adapter integration)
+
+When `SQLiteStorage.open` finds an existing database whose migration ledger is
+older than the adapter, it takes one snapshot before the first migration
+statement:
+
+* the migration writer already holds the exclusive write transaction, so no
+  other connection can commit and the copy is the committed pre-migration
+  state; WAL uses `BEGIN EXCLUSIVE`, the rollback-journal fallback uses `BEGIN
+  IMMEDIATE` because `EXCLUSIVE` would also block the snapshot reader;
+* the destination is a fresh sibling named
+  `<database>.pre-migration-v<from>-<UTC timestamp>-<random>.bak`, validated
+  with `expected_schema_version` set to the version being migrated from;
+* a snapshot that cannot be written, validated or published aborts the open
+  before the migration runs; the old ledger, tables and rows remain readable
+  and no runtime writer starts;
+* a fresh database and an already current ledger produce no snapshot.
+
 ## Restore is not reconciliation
 
 A validated restore proves that the database file is internally consistent. It
@@ -189,15 +209,21 @@ Messages contain no SQL text, payloads, credentials or absolute host paths.
 * a missing, directory or in-memory source refused;
 * a v1 pre-migration snapshot verified, restored and upgraded in place on the
   next adapter open while keeping its session;
-* no staging file or journal sidecar left behind after success or failure.
+* no staging file or journal sidecar left behind after success or failure;
+* the adapter's own migration gate
+  (`tests/unit/test_v1_sqlite_migration_backup.py`): one verified sibling
+  snapshot before a v1→v2 upgrade, a corrupted snapshot aborting the upgrade
+  with the old ledger still readable, no snapshot for a fresh or current
+  database, concurrent opens serializing to one snapshot, and the
+  rollback-journal path.
 
 The tests use only temporary local files under `tmp_path`. No production
 database, backup or credential is touched.
 
 ## Remaining work
 
-* lifecycle wiring: pre-migration backup, quarantine directory, restore
-  rehearsal and resumption gating;
+* lifecycle wiring beyond the pre-migration snapshot: quarantine directory,
+  restore rehearsal and resumption gating;
 * backup rotation, scheduling, retention and expiry, with an explicit
   limitation statement for expired backups;
 * snapshot encryption and key management;
