@@ -76,12 +76,13 @@ Two independent versions are reported and must not be confused:
 
 | Report | Meaning |
 |---|---|
-| `storage.guarantees.schema_version` | on-disk migration-ledger version (`3` today) |
+| `storage.guarantees.schema_version` | on-disk migration-ledger version (`4` today) |
 | `(await storage.capabilities()).schema_version` | shared persistence protocol version (`1`), checked against `MIN_SUPPORTED_BACKEND_SCHEMA_VERSION`/`SUPPORTED_BACKEND_SCHEMA_VERSION` |
 
-Migration 2 and migration 3 are local storage details. They add transition and
-effect-journal tables without changing the canonical request, result or
-capability contract, so the shared protocol version stays at 1.
+Migrations 2, 3 and 4 are local storage details. They add transition,
+effect-journal and artifact metadata/lease tables without changing the
+canonical request, result or capability contract, so the shared protocol
+version stays at 1.
 
 ## Schema and migration ledger
 
@@ -125,6 +126,20 @@ effect module's live setup tuple: a later effect-journal change must not alter
 what migration 3 already recorded, and every existing v3 database fails closed
 if the checksum ever stops matching. v1 and v2 statements and checksums are
 unchanged by this migration.
+
+Additive migration version 4 creates the artifact metadata and read-lease
+tables:
+
+| Table | Purpose |
+|---|---|
+| `artifact_metadata` | owner/tenant-scoped artifact identity, content reference, lineage and tombstone evidence |
+| `artifact_leases` | bounded read lease bound to an exact artifact version and digest |
+
+Migration 4's statements are frozen in `sqlite_artifacts.py` as a verbatim copy
+of the reviewed DDL, and v1-v3 statement bodies and checksums are unchanged. A
+v3 database is snapshotted and verified before v4 runs. Artifact byte staging is
+wired through this ledger; see
+[sqlite-artifact-writer.md](sqlite-artifact-writer.md).
 
 Indexes cover owner/tenant/session lookups, session message order,
 `(session_id, run_id, sequence)` event cursors, run-state lookup by session and

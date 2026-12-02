@@ -102,10 +102,12 @@ _V3_EFFECT_TABLES: Final = frozenset(
     }
 )
 _V3_TABLES: Final = _V2_TABLES | _V3_EFFECT_TABLES
+_V4_TABLES: Final = _V3_TABLES | {"artifact_metadata", "artifact_leases"}
 _TABLES_BY_VERSION: Final[Mapping[int, frozenset[str]]] = {
     1: _V1_TABLES,
     2: _V2_TABLES,
     3: _V3_TABLES,
+    4: _V4_TABLES,
 }
 
 

@@ -1,8 +1,11 @@
 # Artifact Metadata and Tombstones
 
-Status: implemented and tested as a standalone primitive. No runtime or main
-SQLite adapter wiring is included; `yantra.storage.sqlite` and its migration
-ledger are owned by a parallel lane.
+Status: implemented and tested as a standalone primitive, and wired into the
+main SQLite adapter by migration 4 through
+`yantra.storage.sqlite_artifacts.SQLiteArtifactStore`. The adapter integration
+is documented in
+[sqlite-artifact-writer.md](sqlite-artifact-writer.md); this document remains
+the contract for the metadata and lease primitives themselves.
 
 `yantra.storage.artifact_metadata` implements the metadata half of the approved
 artifact transaction protocol (dream_build.md §12.1 and §12.8):
@@ -387,6 +390,13 @@ only:
   setup, and tampered lease or reference evidence raising integrity instead of
   producing a verdict.
 
+`tests/unit/test_v1_sqlite_artifact_writer.py` covers the adapter composition
+through the real writer on a temporary database and artifact root: the frozen
+v1-v4 ledger and a v3 upgrade with a verified pre-migration snapshot,
+staged-but-uncommitted invisibility, exact replay, missing/changed bytes,
+owner/tenant scoping, tombstone/lease ordering, fail-closed enablement, reserve
+admission that includes the payload, and a reopen.
+
 Run with:
 
 ```bash
@@ -400,11 +410,41 @@ uv run ruff format --check src/yantra/storage/artifact_metadata.py \
 uv run pyright src/yantra/storage/artifact_metadata.py src/yantra/storage/artifact_leases.py
 ```
 
+## Adapter composition and later coordination
+
+`yantra.storage.sqlite_artifacts.SQLiteArtifactStore`, reached as
+`SQLiteStorage.open(...).artifacts`, composes these primitives with the real
+single-writer adapter (see [sqlite-artifact-writer.md](sqlite-artifact-writer.md)):
+
+* `publish` derives the payload bound, then stages, hashes, validates and
+  flushes bytes and commits the metadata row in one ordinary writer command;
+  that command is admitted for the payload plus the configured ordinary DB/WAL
+  growth, and filesystem staging runs before the metadata transaction opens.
+  The receipt alone is never treated as proof: the stager proves any existing
+  bytes and the commit happens after them.
+* `tombstone`, `acquire_lease` and `release_lease` are ordinary writer commands
+  too, so they serialise with publication and with every other write.
+* `get_artifact` and `get_lease` use the bounded reader pool.
+
+Future work must coordinate through this same composition:
+
+* **Reads.** The verified read path must acquire a lease through
+  `SQLiteArtifactStore.acquire_lease` before returning bytes, and release it
+  through the same store; it must not open its own transaction or read a
+  caller-supplied path. This unit does not wire `ArtifactByteReader`.
+* **Purge.** A purge must call `evaluate_artifact_cleanup_eligibility` under the
+  same trusted clock, then hold the store-level writer exclusion (a command on
+  the shared writer, or an equivalent exclusive lease) across the final check
+  and the unlink. It must journal pending cleanup before unlinking, and never
+  unlink from a reader thread. Tombstones are already retained as that pending
+  cleanup evidence.
+* **Orphan sweep.** A publication that stages bytes but never commits metadata
+  leaves durable orphans. The sweep that collects them is separate from
+  metadata/lease eligibility and must use its own staged-byte evidence and
+  grace.
+
 ## Remaining work
 
-* wire `ensure_artifact_metadata_schema` and `ensure_artifact_lease_schema`
-  into the main adapter's migration ledger and writer queue, including
-  schema-version reporting;
 * runtime wiring of `acquire_artifact_lease` / `release_artifact_lease` into
   the verified read path, so a caller's in-flight use of returned bytes is
   covered by a live lease; the read path currently closes revocation at the end
