@@ -25,6 +25,12 @@ for sessions, messages, execution events and atomic run-state transitions:
   can run without a readable copy of the committed pre-migration state;
 * owner/tenant scoping where a foreign record is indistinguishable from an
   absent one;
+* bounded write-ahead-log maintenance on the writer itself: the page
+  autocheckpoint interval is set and verified on the connection that commits, a
+  non-blocking PASSIVE checkpoint runs at the configured size threshold, and
+  ordinary writes are rejected with a typed :class:`SQLiteWalPressureError`
+  while the log stays pinned above the soft limit, so a slow reader cannot grow
+  the log without bound while critical settlement keeps committing;
 * ``transition`` on the shared
   :class:`~yantra.storage.transitions.PersistenceTransitionPort`: one writer
   transaction compares the expected run-state version, appends the next
@@ -109,6 +115,13 @@ DEFAULT_READER_POOL_SIZE: Final = 4
 MAX_READER_POOL_SIZE: Final = 4
 BUSY_TIMEOUT_MS: Final = 2000
 _WAL_AUTOCHECKPOINT_PAGES: Final = 1000
+# §12.8 candidate: run a bounded passive checkpoint once the write-ahead log
+# carries this much outstanding work, and pause ordinary write admission while
+# the log stays pinned above the soft limit. Frames already copied into the
+# database do not count towards either threshold, so a previously checkpointed
+# but still preallocated WAL never blocks progress.
+DEFAULT_WAL_CHECKPOINT_BYTES: Final = 16 * 1024 * 1024
+DEFAULT_WAL_SOFT_LIMIT_BYTES: Final = 64 * 1024 * 1024
 _LOCK_PROBE_TIMEOUT_MS: Final = 250
 _STARTUP_TIMEOUT_SECONDS: Final = 30.0
 _SHUTDOWN_TIMEOUT_SECONDS: Final = 5.0
@@ -158,6 +171,17 @@ class SQLiteClosedError(SQLiteStorageError):
     """The storage engine was closed before the operation could run."""
 
     code = "sqlite_closed"
+
+
+class SQLiteWalPressureError(SQLiteStorageError):
+    """The write-ahead log is pinned above the soft limit.
+
+    Ordinary writes are paused until a passive checkpoint can copy the
+    outstanding frames into the database. Critical settlement keeps running, so
+    a durable receipt is never lost to a slow reader.
+    """
+
+    code = "sqlite_wal_pressure"
 
 
 # ---------------------------------------------------------------------------
@@ -310,11 +334,39 @@ class SQLiteGuarantees:
     foreign_keys: bool
     busy_timeout_ms: int
     wal_autocheckpoint_pages: int
+    wal_checkpoint_bytes: int
+    wal_soft_limit_bytes: int
     writer_capacity: int
     critical_writer_capacity: int
     reader_pool_size: int
     schema_version: int
     lock_probe_verified: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SQLiteWalDiagnostics:
+    """Writer-owned view of write-ahead log pressure and checkpointing.
+
+    ``log_frames`` and ``checkpointed_frames`` come from the writer connection's
+    last PASSIVE checkpoint (``-1`` when the journal mode is not WAL).
+    ``outstanding_frames`` is the work that is committed but not yet copied into
+    the database, so a large but fully checkpointed WAL reports no pressure.
+    """
+
+    journal_mode: str
+    autocheckpoint_pages: int
+    page_size: int
+    checkpoint_bytes: int
+    soft_limit_bytes: int
+    log_frames: int
+    checkpointed_frames: int
+    outstanding_frames: int
+    outstanding_bytes: int
+    wal_bytes: int
+    checkpoint_busy: bool
+    pressured: bool
+    checkpoint_count: int
+    ordinary_rejections: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,6 +447,11 @@ def _configure_reader_connection(connection: sqlite3.Connection, journal_mode: s
 def _configure_writer_connection(connection: sqlite3.Connection, journal_mode: str) -> None:
     _configure_connection(connection, synchronous_full=True)
     _verify_journal_mode(connection, journal_mode)
+    # The checkpoint interval must be verified on the connection that actually
+    # commits; the short-lived setup connection proves nothing about it.
+    connection.execute(f"PRAGMA wal_autocheckpoint = {_WAL_AUTOCHECKPOINT_PAGES}")
+    if _pragma_int(connection, "PRAGMA wal_autocheckpoint") != _WAL_AUTOCHECKPOINT_PAGES:
+        raise SQLiteInitializationError("WAL autocheckpoint could not be configured")
 
 
 def _verify_journal_mode(connection: sqlite3.Connection, expected: str) -> None:
@@ -477,6 +534,19 @@ def _checkpoint(connection: sqlite3.Connection) -> None:
         connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     except sqlite3.Error:
         pass
+
+
+def _wal_file_size(path: str) -> int:
+    """Return the physical write-ahead log length, or zero when absent.
+
+    The physical length includes frames SQLite keeps for reuse after a
+    checkpoint, so it is only an early trigger; admission decisions use the
+    outstanding logical frames reported by the PASSIVE checkpoint.
+    """
+    try:
+        return os.stat(f"{path}-wal").st_size
+    except FileNotFoundError:
+        return 0
 
 
 @contextmanager
@@ -1086,12 +1156,16 @@ class _WriterThread:
         ordinary_capacity: int,
         critical_capacity: int,
         journal_mode: str,
+        checkpoint_bytes: int,
+        soft_limit_bytes: int,
     ) -> None:
         self._path = path
         self._loop = loop
         self._journal_mode = journal_mode
         self._ordinary_capacity = ordinary_capacity
         self._critical_capacity = critical_capacity
+        self._checkpoint_bytes = checkpoint_bytes
+        self._soft_limit_bytes = soft_limit_bytes
         self._condition = threading.Condition()
         self._ordinary: deque[_Command[Any]] = deque()
         self._critical: deque[_Command[Any]] = deque()
@@ -1101,12 +1175,52 @@ class _WriterThread:
         self._startup_error: BaseException | None = None
         self._connection: sqlite3.Connection | None = None
         self._started = False
+        self._wal_lock = threading.Lock()
+        self._autocheckpoint_pages = 0
+        self._page_size = 0
+        self._wal_bytes = 0
+        self._log_frames = -1
+        self._checkpointed_frames = -1
+        self._checkpoint_busy = False
+        self._pressured = False
+        self._checkpoints = 0
+        self._ordinary_rejections = 0
         self._thread = threading.Thread(target=self._run, name="yantra-sqlite-writer", daemon=True)
 
     @property
     def pending(self) -> int:
         with self._condition:
             return len(self._ordinary) + len(self._critical)
+
+    @property
+    def autocheckpoint_pages(self) -> int:
+        """Return the checkpoint interval verified on the writer connection."""
+        with self._wal_lock:
+            return self._autocheckpoint_pages
+
+    def diagnostics(self) -> SQLiteWalDiagnostics:
+        """Return the last writer-owned write-ahead log measurements."""
+        with self._wal_lock:
+            measured = self._log_frames >= 0 and self._checkpointed_frames >= 0
+            outstanding_frames = (
+                max(self._log_frames - self._checkpointed_frames, 0) if measured else 0
+            )
+            return SQLiteWalDiagnostics(
+                journal_mode=self._journal_mode,
+                autocheckpoint_pages=self._autocheckpoint_pages,
+                page_size=self._page_size,
+                checkpoint_bytes=self._checkpoint_bytes,
+                soft_limit_bytes=self._soft_limit_bytes,
+                log_frames=self._log_frames,
+                checkpointed_frames=self._checkpointed_frames,
+                outstanding_frames=outstanding_frames,
+                outstanding_bytes=outstanding_frames * self._page_size,
+                wal_bytes=self._wal_bytes,
+                checkpoint_busy=self._checkpoint_busy,
+                pressured=self._pressured,
+                checkpoint_count=self._checkpoints,
+                ordinary_rejections=self._ordinary_rejections,
+            )
 
     def start(self) -> None:
         self._started = True
@@ -1145,6 +1259,16 @@ class _WriterThread:
         try:
             connection = _open_connection(self._path)
             _configure_writer_connection(connection, self._journal_mode)
+            page_size = _pragma_int(connection, "PRAGMA page_size")
+            autocheckpoint = _pragma_int(connection, "PRAGMA wal_autocheckpoint")
+            if page_size <= 0 or autocheckpoint != _WAL_AUTOCHECKPOINT_PAGES:
+                raise SQLiteInitializationError(
+                    "the writer connection did not keep the required checkpoint settings"
+                )
+            with self._wal_lock:
+                self._page_size = page_size
+                self._autocheckpoint_pages = autocheckpoint
+            self._maintain_wal_quietly(connection)
             self._connection = connection
         except BaseException as exc:
             self._startup_error = exc
@@ -1183,6 +1307,21 @@ class _WriterThread:
         if command.future.cancelled():
             _schedule(command.loop, _release_only, command.release_slot)
             return
+        if not command.critical and not self._admits_ordinary_write(connection):
+            with self._wal_lock:
+                self._ordinary_rejections += 1
+            _schedule(
+                command.loop,
+                _complete,
+                command.future,
+                None,
+                SQLiteWalPressureError("sqlite write-ahead log is pinned above the soft limit"),
+                command.release_slot,
+            )
+            return
+        if command.future.cancelled():
+            _schedule(command.loop, _release_only, command.release_slot)
+            return
         try:
             result = command.operation(connection)
         except BaseException as exc:
@@ -1190,6 +1329,60 @@ class _WriterThread:
             _schedule(command.loop, _complete, command.future, None, error, command.release_slot)
         else:
             _schedule(command.loop, _complete, command.future, result, None, command.release_slot)
+        finally:
+            self._maintain_wal_quietly(connection)
+
+    def _admits_ordinary_write(self, connection: sqlite3.Connection) -> bool:
+        """Retry a checkpoint while pressured, then admit or reject ordinary work."""
+        with self._wal_lock:
+            if not self._pressured:
+                return True
+        self._maintain_wal_quietly(connection)
+        with self._wal_lock:
+            return not self._pressured
+
+    def _maintain_wal_quietly(self, connection: sqlite3.Connection) -> None:
+        """Preserve the preceding commit and pause ordinary work on probe failure."""
+        try:
+            self._maintain_wal(connection)
+        except (OSError, sqlite3.Error):
+            with self._wal_lock:
+                self._pressured = True
+
+    def _maintain_wal(self, connection: sqlite3.Connection) -> None:
+        """Checkpoint at the size threshold and refresh pressure admission.
+
+        Only ``wal_checkpoint(PASSIVE)`` is used: it never waits for a lock and
+        never truncates frames a reader still needs, so a pinned reader costs a
+        checkpoint opportunity rather than its snapshot. Pressure is measured
+        from outstanding logical frames (committed but not yet copied into the
+        database), not from the physical file length, so a WAL that was
+        checkpointed and kept for reuse does not permanently block writes.
+        """
+        if self._journal_mode != "wal":
+            return
+        wal_bytes = _wal_file_size(self._path)
+        with self._wal_lock:
+            pressured = self._pressured
+            if wal_bytes == 0 or (wal_bytes < self._checkpoint_bytes and not pressured):
+                self._wal_bytes = wal_bytes
+                self._pressured = False
+                return
+        row = connection.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        if row is None:
+            with self._wal_lock:
+                self._pressured = True
+            return
+        busy, log_frames, checkpointed = (int(value) for value in row[:3])
+        measured = log_frames >= 0 and checkpointed >= 0
+        outstanding_bytes = max(log_frames - checkpointed, 0) * self._page_size if measured else 0
+        with self._wal_lock:
+            self._checkpoints += 1
+            self._checkpoint_busy = busy != 0
+            self._log_frames = log_frames
+            self._checkpointed_frames = checkpointed
+            self._wal_bytes = _wal_file_size(self._path)
+            self._pressured = not measured or outstanding_bytes >= self._soft_limit_bytes
 
     def _fail_pending(self) -> None:
         error = SQLiteStorageError("sqlite writer stopped before the operation completed")
@@ -1360,6 +1553,8 @@ class _SQLiteEngine:
         reader_pool_size: int,
         journal_mode: str,
         guarantees: SQLiteGuarantees,
+        checkpoint_bytes: int,
+        soft_limit_bytes: int,
     ) -> None:
         self.path = Path(path)
         self.guarantees = guarantees
@@ -1379,6 +1574,8 @@ class _SQLiteEngine:
             ordinary_capacity=writer_capacity,
             critical_capacity=self._critical_capacity,
             journal_mode=journal_mode,
+            checkpoint_bytes=checkpoint_bytes,
+            soft_limit_bytes=soft_limit_bytes,
         )
         self._readers = _ReaderPool(
             path=path,
@@ -1393,6 +1590,15 @@ class _SQLiteEngine:
     @property
     def pending_writes(self) -> int:
         return self._writer.pending
+
+    @property
+    def writer_autocheckpoint_pages(self) -> int:
+        """Return the checkpoint interval read back from the writer connection."""
+        return self._writer.autocheckpoint_pages
+
+    def wal_diagnostics(self) -> SQLiteWalDiagnostics:
+        """Return the writer's last write-ahead log checkpoint measurements."""
+        return self._writer.diagnostics()
 
     def start(self) -> None:
         self._writer.start()
@@ -1615,18 +1821,26 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
         writer_capacity: int = DEFAULT_WRITER_CAPACITY,
         reader_pool_size: int = DEFAULT_READER_POOL_SIZE,
         allow_rollback_journal: bool = False,
+        wal_checkpoint_bytes: int = DEFAULT_WAL_CHECKPOINT_BYTES,
+        wal_soft_limit_bytes: int = DEFAULT_WAL_SOFT_LIMIT_BYTES,
     ) -> SQLiteStorage:
         """Open or initialize a durable local database without blocking the loop.
 
         The caller must provide a local file path whose parent directory
         already exists. WAL is required unless `allow_rollback_journal` is set,
         in which case a verified rollback journal is accepted with a single
-        reader connection.
+        reader connection. `wal_checkpoint_bytes` and `wal_soft_limit_bytes`
+        tune when the writer runs a passive checkpoint and when it pauses
+        ordinary writes; both count only outstanding frames.
         """
         if writer_capacity < 1:
             raise ValueError("writer_capacity must be at least 1")
         if reader_pool_size < 1:
             raise ValueError("reader_pool_size must be at least 1")
+        if wal_checkpoint_bytes < 1:
+            raise ValueError("wal_checkpoint_bytes must be at least 1")
+        if wal_soft_limit_bytes <= wal_checkpoint_bytes:
+            raise ValueError("wal_soft_limit_bytes must exceed wal_checkpoint_bytes")
         effective_readers = min(reader_pool_size, MAX_READER_POOL_SIZE)
         loop = asyncio.get_running_loop()
         startup = asyncio.create_task(
@@ -1637,6 +1851,8 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
                 writer_capacity,
                 effective_readers,
                 allow_rollback_journal,
+                wal_checkpoint_bytes,
+                wal_soft_limit_bytes,
             )
         )
         try:
@@ -1667,6 +1883,16 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
     async def check_integrity(self) -> SQLiteIntegrityReport:
         """Run SQLite's quick check and foreign-key check on the writer."""
         return await self._engine.submit_write(_check_integrity)
+
+    def wal_diagnostics(self) -> SQLiteWalDiagnostics:
+        """Return the writer's last write-ahead log checkpoint measurements.
+
+        The snapshot is a cached, writer-owned view: it performs no SQLite call,
+        so a host can poll pressure without competing for a reader or a writer
+        slot. It reflects the last PASSIVE checkpoint and the current admission
+        state.
+        """
+        return self._engine.wal_diagnostics()
 
     async def _run_settlement(
         self, operation: Callable[[sqlite3.Connection], _ResultT]
@@ -1742,6 +1968,8 @@ def _initialize_engine(
     writer_capacity: int,
     reader_pool_size: int,
     allow_rollback_journal: bool,
+    wal_checkpoint_bytes: int,
+    wal_soft_limit_bytes: int,
 ) -> _SQLiteEngine:
     database_path = _validated_database_path(path)
     setup: sqlite3.Connection | None = None
@@ -1772,6 +2000,8 @@ def _initialize_engine(
         foreign_keys=True,
         busy_timeout_ms=BUSY_TIMEOUT_MS,
         wal_autocheckpoint_pages=wal_autocheckpoint,
+        wal_checkpoint_bytes=wal_checkpoint_bytes,
+        wal_soft_limit_bytes=wal_soft_limit_bytes,
         writer_capacity=writer_capacity,
         critical_writer_capacity=DEFAULT_CRITICAL_WRITER_CAPACITY,
         reader_pool_size=effective_readers,
@@ -1785,9 +2015,17 @@ def _initialize_engine(
         reader_pool_size=effective_readers,
         journal_mode=journal_mode,
         guarantees=guarantees,
+        checkpoint_bytes=wal_checkpoint_bytes,
+        soft_limit_bytes=wal_soft_limit_bytes,
     )
     try:
         engine.start()
+        # The setup connection above is closed by now; the interval that matters
+        # is the one the writer connection verified for itself.
+        if engine.writer_autocheckpoint_pages != _WAL_AUTOCHECKPOINT_PAGES:
+            raise SQLiteInitializationError(
+                "the writer connection did not keep the required WAL autocheckpoint"
+            )
     except BaseException:
         engine.stop_blocking()
         raise
@@ -1796,6 +2034,8 @@ def _initialize_engine(
 
 __all__ = [
     "BoundSQLiteStorage",
+    "DEFAULT_WAL_CHECKPOINT_BYTES",
+    "DEFAULT_WAL_SOFT_LIMIT_BYTES",
     "SQLiteBusyError",
     "SQLiteClosedError",
     "SQLiteCorruptError",
@@ -1806,4 +2046,6 @@ __all__ = [
     "SQLiteIntegrityReport",
     "SQLiteStorage",
     "SQLiteStorageError",
+    "SQLiteWalDiagnostics",
+    "SQLiteWalPressureError",
 ]

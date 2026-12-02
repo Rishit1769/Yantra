@@ -17,11 +17,13 @@ library `sqlite3` module is used.
 from yantra.storage.sqlite import SQLiteStorage
 
 storage = await SQLiteStorage.open(
-    path,                      # host-supplied local database file
-    principal=principal,       # host-authenticated Principal
-    writer_capacity=128,       # bounded in-flight ordinary write commands
-    reader_pool_size=4,        # bounded read-only connections (max 4)
+    path,                          # host-supplied local database file
+    principal=principal,           # host-authenticated Principal
+    writer_capacity=128,           # bounded in-flight ordinary write commands
+    reader_pool_size=4,            # bounded read-only connections (max 4)
     allow_rollback_journal=False,
+    wal_checkpoint_bytes=16 << 20, # passive checkpoint threshold (16 MiB)
+    wal_soft_limit_bytes=64 << 20, # ordinary-write pause threshold (64 MiB)
 )
 ```
 
@@ -37,6 +39,9 @@ storage = await SQLiteStorage.open(
   store for another host-authenticated principal;
 * `guarantees` with the effective settings verified during construction;
 * `check_integrity()` returning SQLite `quick_check` and foreign-key results;
+* `wal_diagnostics()` returning a cached writer-owned
+  `SQLiteWalDiagnostics` snapshot (journal mode, verified autocheckpoint, page
+  size, frame counts, physical WAL bytes, pressure state and counters);
 * `close()` which drains both writer lanes and pending reads, checkpoints WAL
   and closes every connection;
 * `pending_writes`, `writer_capacity`, `critical_writer_capacity`,
@@ -152,7 +157,9 @@ remain separate, as documented in [sqlite-backup.md](sqlite-backup.md).
 | `journal_mode` | `WAL` on a verified local filesystem |
 | `synchronous` | `FULL` on the writer connection (value 2) |
 | `busy_timeout` | 2000 ms |
-| `wal_autocheckpoint` | 1000 pages, configured and verified |
+| `wal_autocheckpoint` | 1000 pages, set and read back on the writer connection itself |
+| `wal_checkpoint_bytes` | 16 MiB outstanding frames, then a PASSIVE checkpoint |
+| `wal_soft_limit_bytes` | 64 MiB outstanding frames, then ordinary writes pause |
 | reader pool | at most 4 connections, `query_only=ON` |
 | writer capacity | 128 ordinary commands by default |
 | settlement capacity | 32 reserved critical commands, internal seam only |
@@ -166,6 +173,41 @@ Filesystem locking is probed at startup: the adapter holds `BEGIN IMMEDIATE`
 on one connection and verifies that a second connection is rejected. A
 database location that cannot demonstrate real locking is rejected, so network
 shared SQLite files are not silently accepted.
+
+## WAL checkpointing and pressure admission
+
+The writer connection — not the short-lived setup connection — sets
+`PRAGMA wal_autocheckpoint = 1000` and reads the value back; a writer that
+cannot keep that setting fails closed before the engine starts. Two byte
+thresholds bound the log and drive admission (§12.8 candidate values):
+
+* after a command, once the physical `-wal` file reaches
+  `wal_checkpoint_bytes` (16 MiB), the writer runs one bounded
+  `PRAGMA wal_checkpoint(PASSIVE)` and records its result;
+* if the frames that are committed but not yet copied into the database still
+  exceed `wal_soft_limit_bytes` (64 MiB), ordinary writes are rejected with
+  `SQLiteWalPressureError` until a checkpoint can free them; the reserved
+  settlement lane is not subject to admission and keeps committing receipts;
+* the next ordinary command re-runs the checkpoint before admission, so a
+  reader that finished restores ordinary writes without operator action.
+
+Only PASSIVE checkpoints run while the store is open, so SQLite never removes
+frames a live reader still needs and the adapter never truncates a needed log.
+The only TRUNCATE checkpoint runs during `close()`, after the reader pool has
+stopped.
+
+Pressure is measured from outstanding logical frames (`log - checkpointed` in
+the checkpoint result), never from the physical file length: a WAL that was
+fully checkpointed but keeps its preallocated file is reusable, reports zero
+outstanding bytes and never pauses writes. When the result is not measurable
+(the rollback-journal fallback reports `-1`), no pressure is reported and
+admission is unchanged. `wal_diagnostics()` exposes these numbers, the busy
+flag, the physical length and the checkpoint/rejection counters as a cached
+snapshot without issuing SQL, so a host can poll pressure cheaply.
+
+A slow reader therefore costs checkpoint progress and, past the soft limit,
+temporary ordinary-write rejection — never its own snapshot and never a
+settlement receipt.
 
 ## Concurrency model
 
@@ -181,6 +223,10 @@ shared SQLite files are not silently accepted.
   most 16 ordinary commands run before it is served, and a continuous
   settlement stream still leaves ordinary commands progressing. FIFO order is
   preserved within each lane.
+* WAL pressure admission happens on the writer as commands are dequeued: an
+  ordinary command first re-runs the bounded PASSIVE checkpoint and is then
+  rejected with `SQLiteWalPressureError` if the log is still pinned above the
+  soft limit, while a settlement command is never rejected.
 * A small bounded pool of reader threads owns read-only connections. Each read
   runs in a short `BEGIN`/`COMMIT` transaction and returns an immutable
   snapshot; readers cannot write.
@@ -267,6 +313,7 @@ mutable references.
 | `SQLiteFullError` | SQLite reported a full database or disk |
 | `SQLiteCorruptError` | SQLite reported a malformed or unreadable database |
 | `SQLiteClosedError` | the engine was closed before the operation ran |
+| `SQLiteWalPressureError` | the WAL is pinned above the soft limit; ordinary writes are paused while critical settlement continues |
 | `RecordNotFoundError` | absent or foreign session or checkpoint, identical in both cases |
 | `StorageConflictError` | duplicate session/event/checkpoint, run/session mismatch, wrong sequence or stale run state |
 | `IdempotencyConflictError` | an idempotency key was reused with a changed canonical request |
@@ -345,13 +392,32 @@ lane with deterministic, gate-blocked backlogs rather than wall-clock races:
 * `close()` drains both lanes' admitted work, leaves `pending_writes == 0`, and
   rejects later ordinary and settlement submissions with `SQLiteClosedError`.
 
+`tests/unit/test_v1_sqlite_wal_pressure.py` covers checkpointing and pressure
+admission with a real pinned reader connection:
+
+* the writer connection reports the verified 1000-page autocheckpoint, its page
+  size and the configured thresholds, and a writer that loses the setting fails
+  the open closed;
+* a pinned reader pushes outstanding frames past the soft limit, ordinary
+  writes fail with `SQLiteWalPressureError` (storing nothing) while reads still
+  work, and the next ordinary write after the reader closes is re-admitted
+  because it re-runs the PASSIVE checkpoint;
+* critical settlement commits and stays durable through close/reopen while
+  pressure persists, and ordinary writes stay paused;
+* the pinned snapshot is unchanged, the WAL is not truncated and
+  `PRAGMA integrity_check` still reports `ok` during pressure;
+* a fully checkpointed but physically large WAL reports zero outstanding bytes,
+  no pressure and admits further writes;
+* the rollback-journal fallback reports no WAL pressure and keeps writing;
+* inconsistent threshold arguments are rejected.
+
 The tests use temporary local files only. Linux shares the same stdlib code
 path but has no dedicated run in this repository. Windows is not verified:
 the code checks pragmas, locking and journal behavior at runtime, but this
 repository has no Windows test evidence, so no Windows durability claim is
-made here. The rollback-journal fallback is implemented and its fail-closed
-rejection is tested, but this host always supports WAL, so the fallback was
-not exercised end to end.
+made here. The rollback-journal fallback is exercised end to end (open,
+migration gate and writes) with the journal mode forced, because this host
+always supports WAL.
 
 ## Remaining work
 
@@ -365,8 +431,8 @@ This unit deliberately excludes, and does not claim:
   backup scheduling/rotation and restore wiring of the
   [verified backup and restore primitives](sqlite-backup.md);
 * the preallocated emergency disk reserve, free-space admission and
-  maintenance-queue priority; queue priority is not disk capacity and reserves
-  no space;
+  maintenance-queue priority; queue priority and WAL thresholds are not disk
+  capacity and reserve no space;
 * FTS5 keyword search and vector retrieval (neither is implemented in this
   adapter);
 * artifact bytes, manifests, tombstones and orphan sweeps;
@@ -379,3 +445,5 @@ This unit deliberately excludes, and does not claim:
 Cancelled startup waits for initialization to settle so it can release any
 connections and threads that opened. Concurrent close calls share one
 shutdown task while admitted work drains.
+
+The writer checks the existing WAL at startup. If WAL pressure cannot be measured, ordinary writes pause until the probe recovers. Already confirmed writes and reserved settlement admission retain their outcomes.
