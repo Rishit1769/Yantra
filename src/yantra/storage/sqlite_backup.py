@@ -83,9 +83,29 @@ _BACKUP_TIMEOUT_SECONDS: Final = 30
 # §12.7); it is then upgraded in place when the adapter next opens it.
 _V1_TABLES: Final = frozenset({"yantra_schema_migration", "sessions", "runs", "messages", "events"})
 _V2_TABLES: Final = _V1_TABLES | {"run_state", "checkpoints", "transition_receipts"}
+# Migration 3 binds the frozen effect-journal tables. The set is written out
+# here rather than imported from the adapter so a backup keeps validating the
+# exact table set each version owned.
+_V3_EFFECT_TABLES: Final = frozenset(
+    {
+        "effect_journal_effect",
+        "effect_journal_lease",
+        "effect_journal_approval",
+        "effect_journal_retry_authority",
+        "effect_journal_attempt",
+        "effect_journal_outbound_intent",
+        "effect_journal_event",
+        "effect_journal_settlement",
+        "effect_journal_observation",
+        "effect_journal_predispatch_evidence",
+        "effect_journal_batch_continuation",
+    }
+)
+_V3_TABLES: Final = _V2_TABLES | _V3_EFFECT_TABLES
 _TABLES_BY_VERSION: Final[Mapping[int, frozenset[str]]] = {
     1: _V1_TABLES,
     2: _V2_TABLES,
+    3: _V3_TABLES,
 }
 
 
@@ -354,7 +374,10 @@ def _validate_ledger(connection: sqlite3.Connection) -> int:
     later_tables: set[str] = set()
     for later_version, later_set in _TABLES_BY_VERSION.items():
         if later_version > version:
-            later_tables |= later_set - _V1_TABLES
+            # Only the tables a later version adds matter: a v2 snapshot must
+            # not already carry v3's effect tables, but it is expected to carry
+            # v2's own transition tables.
+            later_tables |= later_set - expected_tables
     if tables & later_tables:
         raise SQLiteBackupVerificationError("snapshot ledger does not match its schema")
     return version

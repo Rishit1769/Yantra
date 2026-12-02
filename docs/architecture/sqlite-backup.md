@@ -212,10 +212,10 @@ Messages contain no SQL text, payloads, credentials or absolute host paths.
 * no staging file or journal sidecar left behind after success or failure;
 * the adapter's own migration gate
   (`tests/unit/test_v1_sqlite_migration_backup.py`): one verified sibling
-  snapshot before a v1→v2 upgrade, a corrupted snapshot aborting the upgrade
-  with the old ledger still readable, no snapshot for a fresh or current
-  database, concurrent opens serializing to one snapshot, and the
-  rollback-journal path.
+  snapshot before a v1→v3 upgrade (or any older ledger), a corrupted snapshot
+  aborting the upgrade with the old ledger still readable, no snapshot for a
+  fresh or current database, concurrent opens serializing to one snapshot, and
+  the rollback-journal path.
 
 The tests use only temporary local files under `tmp_path`. No production
 database, backup or credential is touched.

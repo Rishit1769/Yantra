@@ -1,8 +1,9 @@
 # SQLite Emergency Disk Reserve
 
 Status: implemented and tested as a standalone store helper and wired into the
-SQLite writer's admission. Actual effect-table schema binding, runtime dispatch
-and artifact byte demand remain separate integration units.
+SQLite writer's admission, including the durable effect journal's declaration
+and admission gate. Runtime dispatch and artifact byte demand remain separate
+integration units.
 
 This module implements the emergency-reserve mechanics of the approved
 specification (dream_build.md §12.8). It provides one primitive: a preallocated,
@@ -187,8 +188,9 @@ and ordinary callers cannot mark their work critical.
 
 This unit intentionally does not:
 
-* bind the real effect schema, dispatch external effects, or charge artifact
-  byte demand; those are separate integration units;
+* dispatch external effects or charge artifact byte demand; those are separate
+  integration units (the effect journal itself is bound to the main ledger and
+  gates new authorization/redemption on this reserve);
 * checkpoint or truncate WAL around a release (the WAL-pressure unit owns safe
   checkpoints), so release ordering with WAL maintenance is a host concern;
 * rotate backups or fence restore;

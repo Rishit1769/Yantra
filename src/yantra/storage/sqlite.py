@@ -53,12 +53,15 @@ What this module deliberately does not claim
 --------------------------------------------
 * The local host selects this adapter by default. Engine state persistence is
   composed separately.
-* It does not implement the durable effect journal, external-effect
-  request/receipt settlement, detailed crash recovery, FTS5 search, retention,
-  or artifact storage. The reserved writer lane is a scheduling seam only:
-  later settlement integration uses the private ``_run_settlement`` path. The
-  optional emergency reserve gates admission and settlement by measured space,
-  but queue priority and WAL thresholds never prove disk capacity.
+* It implements the durable effect-journal transactions only through
+  :mod:`yantra.storage.sqlite_effects` (typed A/B/C, pre-dispatch proof and
+  trusted approval/lease provisioning). External-effect dispatch, provider
+  reconciliation, detailed crash recovery, retry-authority provisioning, FTS5
+  search, retention and artifact storage stay outside this module. The reserved
+  writer lane is reached only by the private ``_run_settlement`` seam and the
+  journal's settlement/pre-dispatch operations. The optional emergency reserve
+  gates admission and settlement by measured space, and without a configured,
+  verified reserve the journal cannot declare or admit new consequential work.
 * It cannot encrypt the database file; OS ACLs and disk encryption remain host
   responsibilities.
 * It takes one verified snapshot before an upgrade but does not schedule or
@@ -104,6 +107,8 @@ from yantra.storage.disk_reserve import (
     ReserveState,
     SpaceProbe,
 )
+from yantra.storage.sqlite_effect_schema import MIGRATION_3_STATEMENTS
+from yantra.storage.sqlite_effects import EffectAuthoritySource, SQLiteEffectJournal
 from yantra.storage.transitions import (
     SUPPORTED_BACKEND_SCHEMA_VERSION,
     PersistenceCapabilities,
@@ -116,7 +121,7 @@ from yantra.storage.transitions import (
 # Version of the additive migration ledger stored in the database file. It is
 # independent of the shared persistence protocol version reported by
 # PersistenceCapabilities.schema_version.
-SCHEMA_VERSION: Final = 2
+SCHEMA_VERSION: Final = 3
 DEFAULT_WRITER_CAPACITY: Final = 128
 # Reserved settlement capacity (dream_build.md §12.8, "prototype 128 ordinary,
 # 32 settlement slots"). Only the internal settlement seam may use this lane;
@@ -333,27 +338,51 @@ def _statements_checksum(statements: tuple[str, ...]) -> str:
 
 _SCHEMA_CHECKSUM: Final = _statements_checksum(_SCHEMA_STATEMENTS)
 _MIGRATION_2_CHECKSUM: Final = _statements_checksum(_MIGRATION_2_STATEMENTS)
+# The effect-journal tables are frozen in ``sqlite_effect_schema`` rather than
+# imported from the live effect-journal setup tuple: migration 3 records this
+# checksum forever, so a later effect-journal change must never rewrite it.
+_MIGRATION_3_CHECKSUM: Final = _statements_checksum(MIGRATION_3_STATEMENTS)
 
 # version -> (statements, checksum). Applied versions are never rewritten.
 _MIGRATIONS: Final[Mapping[int, tuple[tuple[str, ...], str]]] = {
     1: (_SCHEMA_STATEMENTS, _SCHEMA_CHECKSUM),
     2: (_MIGRATION_2_STATEMENTS, _MIGRATION_2_CHECKSUM),
+    3: (MIGRATION_3_STATEMENTS, _MIGRATION_3_CHECKSUM),
 }
 _MIGRATION_CHECKSUMS: Final[Mapping[int, str]] = {
     version: checksum for version, (_statements, checksum) in _MIGRATIONS.items()
 }
 
-_REQUIRED_TABLES: Final[frozenset[str]] = frozenset(
+_EFFECT_TABLES: Final[frozenset[str]] = frozenset(
     {
-        "yantra_schema_migration",
-        "sessions",
-        "runs",
-        "messages",
-        "events",
-        "run_state",
-        "checkpoints",
-        "transition_receipts",
+        "effect_journal_effect",
+        "effect_journal_lease",
+        "effect_journal_approval",
+        "effect_journal_retry_authority",
+        "effect_journal_attempt",
+        "effect_journal_outbound_intent",
+        "effect_journal_event",
+        "effect_journal_settlement",
+        "effect_journal_observation",
+        "effect_journal_predispatch_evidence",
+        "effect_journal_batch_continuation",
     }
+)
+
+_REQUIRED_TABLES: Final[frozenset[str]] = (
+    frozenset(
+        {
+            "yantra_schema_migration",
+            "sessions",
+            "runs",
+            "messages",
+            "events",
+            "run_state",
+            "checkpoints",
+            "transition_receipts",
+        }
+    )
+    | _EFFECT_TABLES
 )
 
 
@@ -1206,6 +1235,9 @@ class _Command[CommandT]:
     release_slot: Callable[[], None]
     critical: bool = False
     demand_bytes: int | None = None
+    # A consequence-declaring command may not run unless a host-configured,
+    # measured emergency reserve admits it on the writer itself.
+    require_reserve: bool = False
 
 
 @dataclass(slots=True)
@@ -1601,6 +1633,21 @@ class _WriterThread:
             if command.future.cancelled():
                 _schedule(command.loop, _release_only, command.release_slot)
                 return
+        elif command.require_reserve:
+            # No reserve was configured, so measured durability for a new
+            # consequential effect cannot be declared or admitted.
+            _schedule(
+                command.loop,
+                _complete,
+                command.future,
+                None,
+                SQLiteDiskReserveError(
+                    "sqlite emergency reserve is not configured for this write",
+                    reason="reserve_unconfigured",
+                ),
+                command.release_slot,
+            )
+            return
         try:
             result = command.operation(connection)
         except BaseException as exc:
@@ -1835,9 +1882,11 @@ class _SQLiteEngine:
         checkpoint_bytes: int,
         soft_limit_bytes: int,
         reserve_gate: _ReserveGate | None,
+        effect_authority: EffectAuthoritySource | None = None,
     ) -> None:
         self.path = Path(path)
         self.guarantees = guarantees
+        self.effect_authority = effect_authority
         self._loop = loop
         self._writer_capacity = writer_capacity
         self._critical_capacity = guarantees.critical_writer_capacity
@@ -1888,6 +1937,20 @@ class _SQLiteEngine:
             return SQLiteReserveDiagnostics.unconfigured()
         return self._reserve_gate.diagnostics()
 
+    def effect_reserve_ready(self) -> bool:
+        """Whether a configured reserve's allocation is currently proven.
+
+        The answer is read from the writer-owned cached snapshot and never
+        probes the filesystem, so a capability caller cannot block the loop or
+        race a writer admission. It is deliberately false for a released
+        reserve: new consequential work may not be declared until the reserve
+        has been recreated and verified.
+        """
+        if self._reserve_gate is None:
+            return False
+        snapshot = self._reserve_gate.diagnostics()
+        return snapshot.configured and snapshot.verified
+
     def start(self) -> None:
         self._writer.start()
         try:
@@ -1930,6 +1993,35 @@ class _SQLiteEngine:
         demand_bytes: int | None = None,
     ) -> _ResultT:
         """Run one ordinary command in the bounded FIFO writer lane."""
+        return await self._submit_ordinary(
+            operation, demand_bytes=demand_bytes, require_reserve=False
+        )
+
+    async def submit_effect_write(
+        self,
+        operation: Callable[[sqlite3.Connection], _ResultT],
+        *,
+        demand_bytes: int | None = None,
+    ) -> _ResultT:
+        """Run an effect consequence commit only under a measured reserve.
+
+        This is the ordinary lane plus a hard requirement that the host
+        configured the emergency reserve and that the writer measures free
+        space for this command. Without a reserve the command is refused with
+        ``SQLiteDiskReserveError(reason="reserve_unconfigured")`` and the
+        journal transaction never runs.
+        """
+        return await self._submit_ordinary(
+            operation, demand_bytes=demand_bytes, require_reserve=True
+        )
+
+    async def _submit_ordinary(
+        self,
+        operation: Callable[[sqlite3.Connection], _ResultT],
+        *,
+        demand_bytes: int | None,
+        require_reserve: bool,
+    ) -> _ResultT:
         if self.closed:
             raise SQLiteClosedError("sqlite storage is closed")
         await self._write_slots.acquire()
@@ -1944,6 +2036,7 @@ class _SQLiteEngine:
                 loop=loop,
                 release_slot=self._write_slots.release,
                 demand_bytes=demand_bytes,
+                require_reserve=require_reserve,
             )
             self._writer.enqueue(cast("_Command[Any]", command))
         except BaseException:
@@ -2054,16 +2147,21 @@ class _PrincipalBoundSQLiteOperations:
         )
 
     async def capabilities(self) -> PersistenceCapabilities:
-        """Report durable atomic transitions with no effect journal.
+        """Report durable atomic transitions and whether the effect journal is usable.
 
         ``schema_version`` is the shared persistence protocol version this
         adapter implements, not the on-disk migration-ledger version reported
         by :attr:`SQLiteGuarantees.schema_version`.
+
+        ``durable_effect_journal`` is true only while the host-selected
+        emergency reserve is configured and its same-volume allocation is
+        currently verified. A store without a proven reserve keeps committing
+        ordinary data but must not declare, or admit, new consequential work.
         """
         return PersistenceCapabilities(
             durable=True,
             atomic_transitions=True,
-            durable_effect_journal=False,
+            durable_effect_journal=self._engine.effect_reserve_ready(),
             keyword_search=False,
             vector_search=False,
             distributed_leases=False,
@@ -2088,6 +2186,21 @@ class _PrincipalBoundSQLiteOperations:
         return await self._engine.submit_read(
             functools.partial(_get_checkpoint, self._principal, session_id, checkpoint_id)
         )
+
+    @property
+    def effect_journal(self) -> SQLiteEffectJournal:
+        """Return the principal-bound durable effect journal for this view.
+
+        The journal exposes only typed transaction A/B/C, pre-dispatch proof
+        and trusted authority provisioning operations. Grant, lease,
+        authorization and redemption commits use the ordinary writer lane;
+        settlement and pre-dispatch proof use the reserved settlement lane.
+        Authorization and redemption additionally require a host-configured,
+        writer-measured emergency reserve. No operation accepts a callback:
+        the trusted clock/policy/epoch source is bound once by the host at
+        ``open`` and sampled inside each write transaction on the writer.
+        """
+        return SQLiteEffectJournal(self._engine, self._principal, self._engine.effect_authority)
 
 
 async def _wait_after_cancellation[T](task: asyncio.Task[T]) -> None:
@@ -2126,6 +2239,7 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
         wal_checkpoint_bytes: int = DEFAULT_WAL_CHECKPOINT_BYTES,
         wal_soft_limit_bytes: int = DEFAULT_WAL_SOFT_LIMIT_BYTES,
         emergency_reserve: SQLiteReserveConfig | None = None,
+        effect_authority: EffectAuthoritySource | None = None,
     ) -> SQLiteStorage:
         """Open or initialize a durable local database without blocking the loop.
 
@@ -2140,6 +2254,12 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
         ordinary local database mode stays usable without claiming guaranteed
         effect durability. When supplied, the reserve must allocate and verify
         on the same volume as the database directory or the open fails closed.
+
+        `effect_authority` is the host-owned source of the trusted clock, live
+        policy version and authority epoch used by the durable effect journal.
+        It is bound once here, never accepted per operation; when omitted the
+        ordinary data surface still works but every effect operation fails
+        closed with a typed unavailable error.
         """
         if writer_capacity < 1:
             raise ValueError("writer_capacity must be at least 1")
@@ -2162,6 +2282,7 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
                 wal_checkpoint_bytes,
                 wal_soft_limit_bytes,
                 emergency_reserve,
+                effect_authority,
             )
         )
         try:
@@ -2319,6 +2440,7 @@ def _initialize_engine(
     wal_checkpoint_bytes: int,
     wal_soft_limit_bytes: int,
     reserve_config: SQLiteReserveConfig | None,
+    effect_authority: EffectAuthoritySource | None,
 ) -> _SQLiteEngine:
     database_path = _validated_database_path(path)
     setup: sqlite3.Connection | None = None
@@ -2374,6 +2496,7 @@ def _initialize_engine(
             checkpoint_bytes=wal_checkpoint_bytes,
             soft_limit_bytes=wal_soft_limit_bytes,
             reserve_gate=reserve_gate,
+            effect_authority=effect_authority,
         )
         try:
             engine.start()
@@ -2399,10 +2522,12 @@ __all__ = [
     "DEFAULT_RESERVE_ORDINARY_DEMAND_BYTES",
     "DEFAULT_WAL_CHECKPOINT_BYTES",
     "DEFAULT_WAL_SOFT_LIMIT_BYTES",
+    "EffectAuthoritySource",
     "SQLiteBusyError",
     "SQLiteClosedError",
     "SQLiteCorruptError",
     "SQLiteDiskReserveError",
+    "SQLiteEffectJournal",
     "SQLiteFullError",
     "SQLiteGuarantees",
     "SQLiteInitializationError",

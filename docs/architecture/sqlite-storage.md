@@ -1,10 +1,12 @@
 # SQLite Storage
 
-Status: implemented and tested for sessions, messages, execution events and
-atomic run-state transitions with checkpoints and idempotent replay, plus an
-optional verified emergency disk reserve for free-space admission. The
+Status: implemented and tested for sessions, messages, execution events,
+atomic run-state transitions with checkpoints and idempotent replay, an
+optional verified emergency disk reserve for free-space admission, and the
+durable effect journal (transactions A/B/C, pre-dispatch proof and trusted
+approval/lease provisioning) through a principal-bound adapter. The
 [local host](local-host-persistence.md) uses this adapter by default without a
-reserve.
+reserve and therefore does not claim guaranteed effect durability.
 
 This adapter implements the local durable half of the persistence contract in
 the approved specification (dream_build.md §12.1, §12.2, §12.4, §12.7.1,
@@ -27,6 +29,7 @@ storage = await SQLiteStorage.open(
     wal_checkpoint_bytes=16 << 20, # passive checkpoint threshold (16 MiB)
     wal_soft_limit_bytes=64 << 20, # ordinary-write pause threshold (64 MiB)
     emergency_reserve=None,        # optional SQLiteReserveConfig, off by default
+    effect_authority=None,         # optional host EffectAuthoritySource
 )
 ```
 
@@ -48,6 +51,9 @@ storage = await SQLiteStorage.open(
 * `emergency_reserve_diagnostics()` returning a cached writer-owned
   `SQLiteReserveDiagnostics` snapshot when a reserve was configured, or an
   `unconfigured` snapshot otherwise;
+* `effect_journal`, a principal-bound `SQLiteEffectJournal` exposing typed
+  transaction A/B/C, pre-dispatch proof and trusted approval/lease provisioning
+  (see [Durable effect journal wiring](#durable-effect-journal-wiring));
 * `close()` which drains both writer lanes and pending reads, checkpoints WAL
   and closes every connection;
 * `pending_writes`, `writer_capacity`, `critical_writer_capacity`,
@@ -57,11 +63,12 @@ Only trusted host code may call `open` and `bind_principal`. Session metadata
 never overrides the principal's ownership.
 
 The reserved settlement lane is reached only through the private
-`_run_settlement(operation)` seam on `SQLiteStorage`. It is intentionally not
-part of the public persistence surface: no public method or argument can mark
-ordinary work critical, so session, message, event and transition callers
-cannot consume the 32 reserved slots. Later effect-receipt settlement uses this
-seam; it still runs on the single writer connection in `synchronous=FULL`.
+`_run_settlement(operation)` seam on `SQLiteStorage` and through the
+`effect_journal` settlement/pre-dispatch operations. It is intentionally not
+part of the ordinary write surface: no session, message, event or transition
+caller can mark its work critical, so ordinary work cannot consume the 32
+reserved slots. Effect settlement still runs on the single writer connection in
+`synchronous=FULL`.
 
 ## Two version numbers
 
@@ -69,12 +76,12 @@ Two independent versions are reported and must not be confused:
 
 | Report | Meaning |
 |---|---|
-| `storage.guarantees.schema_version` | on-disk migration-ledger version (`2` today) |
+| `storage.guarantees.schema_version` | on-disk migration-ledger version (`3` today) |
 | `(await storage.capabilities()).schema_version` | shared persistence protocol version (`1`), checked against `MIN_SUPPORTED_BACKEND_SCHEMA_VERSION`/`SUPPORTED_BACKEND_SCHEMA_VERSION` |
 
-Migration 2 is a local storage detail. It adds transition tables without
-changing the canonical request, result or capability contract, so the shared
-protocol version stays at 1.
+Migration 2 and migration 3 are local storage details. They add transition and
+effect-journal tables without changing the canonical request, result or
+capability contract, so the shared protocol version stays at 1.
 
 ## Schema and migration ledger
 
@@ -96,6 +103,29 @@ Additive migration version 2 creates:
 | `checkpoints` | committed safe-boundary checkpoints, one per run state version |
 | `transition_receipts` | original committed result per `(owner, tenant, idempotency key)` |
 
+Additive migration version 3 creates the durable effect journal:
+
+| Table | Purpose |
+|---|---|
+| `effect_journal_effect` | logical effect identity, exact binding, state and version |
+| `effect_journal_lease` | live `(owner, run)` fence token with policy/epoch stamp |
+| `effect_journal_approval` | typed, digest-only approval grant and its consumption |
+| `effect_journal_retry_authority` | original bounded retry authority |
+| `effect_journal_attempt` | one claimed/redeemed/settled attempt per sequence |
+| `effect_journal_outbound_intent` | committed intent before the network boundary |
+| `effect_journal_event` | ordered authorization/redemption/settlement events |
+| `effect_journal_settlement` | minimal receipt and committed effect version |
+| `effect_journal_observation` | normalized evidence and uncertainty reason |
+| `effect_journal_predispatch_evidence` | proven non-dispatch proof |
+| `effect_journal_batch_continuation` | one-slot-at-a-time batch cursor |
+
+Migration 3's statements are frozen in `sqlite_effect_schema.py` as a verbatim
+copy of the committed effect-journal DDL. It deliberately does not import the
+effect module's live setup tuple: a later effect-journal change must not alter
+what migration 3 already recorded, and every existing v3 database fails closed
+if the checksum ever stops matching. v1 and v2 statements and checksums are
+unchanged by this migration.
+
 Indexes cover owner/tenant/session lookups, session message order,
 `(session_id, run_id, sequence)` event cursors, run-state lookup by session and
 checkpoint boundaries by run.
@@ -105,8 +135,8 @@ Every open revalidates the ledger:
 * a database with user tables but no ledger is rejected as unmanaged;
 * every applied version must be known; a newer or forged version is rejected;
 * the checksum recorded for each applied version must match that migration's
-  immutable statements; migration 1's statements and checksum are never
-  rewritten;
+  immutable statements; applied v1, v2 and v3 statements and checksums are
+  never rewritten;
 * applied versions must be contiguous from 1, so a gap is rejected rather than
   fabricated;
 * any missing known migration is applied inside the migration write
@@ -115,9 +145,9 @@ Every open revalidates the ledger:
 
 A checksum mismatch, an unknown schema version or a missing ledger fails closed
 with `SQLiteInitializationError`; the adapter never silently repairs or
-downgrades an existing database. A v1-only database is upgraded in place and
-keeps its sessions, runs, events and ordering; a database that already records
-version 2 is never re-migrated.
+downgrades an existing database. A v1-only or v2-only database is upgraded in
+place and keeps its sessions, runs, events, ordering and transition rows; a
+database that already records version 3 is never re-migrated.
 
 ## Pre-migration snapshot
 
@@ -243,9 +273,68 @@ WAL-pressure check, and charges a bounded predicted growth bound:
   stay refused. A persistent ENOSPC therefore leaves the store released with
   nothing new committed, so the host can stop external dispatch and reconcile.
 
-The gate is a space decision only. It does not checkpoint or truncate WAL, bind
-the effect schema, dispatch effects or charge artifact bytes; those remain
-separate units. Queue priority and WAL thresholds never prove disk capacity.
+The gate is a space decision only. It does not checkpoint or truncate WAL,
+dispatch effects or charge artifact bytes; those remain separate units. It does
+gate the new effect-journal work described below: without a configured reserve
+there is no proven capacity to declare a new consequence, while settlement of
+an already-authorized effect still uses the measured critical path.
+
+## Durable effect journal wiring
+
+`storage.effect_journal` returns a principal-bound `SQLiteEffectJournal` over
+the same single writer. It exposes only typed, frozen contract models; no
+operation accepts a connection, SQL text or callable:
+
+| Operation | Commit | Writer lane |
+|---|---|---|
+| `persist_trusted_approval(request, decision, binding=...)` | approval grant | ordinary |
+| `provision_lease_fence(request)` | lease insert/rotation | ordinary |
+| `authorize_effect_attempt(request, invocation_id=..., claim_id=...)` | transaction A | ordinary + required reserve |
+| `redeem_effect_claim(request)` | transaction B | ordinary + required reserve |
+| `settle_effect_attempt(request)` | transaction C | reserved settlement |
+| `record_pre_dispatch_failure(request)` | proven non-dispatch | reserved settlement |
+
+The trusted clock, live policy version and authority epoch come from a
+host-owned `EffectAuthoritySource` passed once to `SQLiteStorage.open`; it is
+sampled by `effect_sql` after `BEGIN IMMEDIATE` on the writer thread, so a
+caller cannot age a pre-lock sample or back-date an expiry. When no source is
+configured, every effect operation fails closed with
+`EffectJournalUnavailableError` and commits nothing.
+
+Every persisted command is also bound to real scope. On the same writer
+connection, and before the journal transaction starts, the adapter joins the
+binding's `run_id` (and, for a trusted approval, its `session_id`) to the
+committed `runs` and `sessions` rows. A run that does not exist, or whose
+session belongs to another owner or tenant, is denied with
+`EffectJournalDenied`; no lease, approval or effect row is written. The proof
+runs inside the synchronous writer command that owns the single write
+connection, so no other writer can insert or remove the run between the check
+and the commit, and a rejection samples no host authority.
+
+Deleting a session or run while an effect is still in flight therefore makes
+further journal writes for that run fail closed; retention must remove
+settled effect rows before the run they reference.
+
+New consequential work requires proven space:
+
+* `capabilities().durable_effect_journal` is true only while a reserve is
+  configured and its same-volume allocation is currently verified; a released
+  reserve reports false;
+* authorization and redemption are ordinary commands with a hard
+  `require_reserve` flag. Without a configured reserve the writer refuses with
+  `SQLiteDiskReserveError(reason="reserve_unconfigured")` before the journal
+  transaction starts; under pressure it refuses with the measured admission
+  reason;
+* settlement and pre-dispatch proof run on the reserved lane, so an effect that
+  was already authorized can still record a truthful receipt or a proven
+  non-dispatch after the reserve has been released once for that pressure
+  event.
+
+Each operation runs entirely inside one synchronous writer command. No
+`await`, external provider call or other blocking I/O happens while a journal
+transaction is open; the asyncio loop only schedules the command and awaits its
+future. External dispatch, provider queries, recovery runs, retry-authority
+provisioning and restore fencing remain separate units.
 
 ## Concurrency model
 
