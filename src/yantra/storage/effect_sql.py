@@ -136,14 +136,36 @@ Both writers sample the host authority after ``BEGIN IMMEDIATE`` and never
 mint retry authority: a retry still requires the retry authority persisted with
 the original authorization.
 
-Scope
------
+Recovery evidence (``read_effect_recovery_evidence``) is the read-only
+companion of those commits. Under one consistent read transaction it loads a
+complete, bounded owner/tenant/run snapshot of the persisted effect, attempt,
+approval, outbound-intent, settlement, observation, pre-dispatch-evidence and
+lease rows, re-derives every stored digest from the persisted metadata, and
+classifies each attempt conservatively:
+
+* a granted, never-consumed approval is the before-A boundary;
+* a ``CLAIMED`` attempt is unresolved until a dedicated non-dispatch proof
+  exists, so a claim is never treated as permission;
+* a committed ``pre_dispatch_failed`` proof is the only resolved "no external
+  request" evidence;
+* a redeemed attempt without a committed receipt stays unknown, and an
+  ``accepted`` receipt stays unreconciled rather than completed;
+* only ``confirmed``, ``partial``, ``failed`` and proven non-dispatch count as
+  resolved outcomes.
+
+The read never writes, never contacts a provider, never replays a claim and
+samples no clock: an expired lease or approval is reported as persisted
+evidence and judged by the recovery caller. A refused, interrupted, over-limit
+or internally inconsistent read raises instead of returning a short or empty
+snapshot, so an inaccessible scope can never be mistaken for "no evidence".
+
 Transactions A, B, C, the pre-dispatch proof and the two trusted authority
-writers only. Provider reconciliation, recovery runs, protected reconciliation
-evidence, restore fencing, journal migrations and the database writer pool are
-not implemented here. The caller supplies SQLite connections and the trusted
-approval/lease inputs; retry authority provisioning and full runtime writer
-integration remain separate obligations.
+writers only, plus the read-only recovery snapshot. Provider reconciliation,
+recovery runs, protected reconciliation evidence, restore fencing, journal
+migrations and the database writer pool are not implemented here. The caller
+supplies SQLite connections and the trusted approval/lease inputs; retry
+authority provisioning, runtime writer integration and mapping the snapshot
+into a recovery proposal remain separate obligations.
 """
 
 from __future__ import annotations
@@ -151,10 +173,11 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from typing import Final, cast
 from uuid import UUID
 
@@ -174,6 +197,7 @@ from yantra.storage.effect_contract import (
     EffectState,
     EvidenceKind,
     LeaseFence,
+    LogicalEffect,
     OutboundIntent,
     ReceiptOutcome,
     RedeemClaimReceipt,
@@ -199,6 +223,7 @@ from yantra.tools.approvals import (
 )
 from yantra.tools.policy import (
     CanonicalResource,
+    EffectClass,
     GrantProposal,
     PolicyEffect,
     ResourceKind,
@@ -212,6 +237,10 @@ CLAIM_LIFETIME: Final = timedelta(seconds=30)
 # Upper bound on a provisioned lease expiry relative to the trusted clock, so a
 # caller cannot mint an effectively permanent fence.
 MAX_LEASE_LIFETIME: Final = timedelta(minutes=15)
+# Bounded recovery snapshot sizes. A run read retrieves at most one row more
+# than the bound so an over-limit scope is refused instead of truncated.
+RECOVERY_EVIDENCE_MAX_EFFECTS: Final = 256
+RECOVERY_EVIDENCE_MAX_APPROVALS: Final = 64
 
 _AUTHORIZED_EVENT_KIND: Final = "effect.authorized"
 _REDEEMED_EVENT_KIND: Final = "effect.redeemed"
@@ -2613,6 +2642,995 @@ def record_pre_dispatch_failure(
         raise EffectJournalError("effect journal storage operation failed") from exc
 
 
+# ---------------------------------------------------------------------------
+# Recovery evidence snapshot (read-only)
+# ---------------------------------------------------------------------------
+
+
+class EffectJournalRecoveryError(EffectJournalError):
+    """Recovery evidence is unavailable: unreadable, incomplete or inconsistent."""
+
+    code = "effect_journal_recovery_error"
+
+
+class RecoveryAttemptEvidenceClass(StrEnum):
+    """Conservative recovery classification of one persisted attempt.
+
+    ``CLAIM_UNRESOLVED`` is neither resolved nor reconcilable: the attempt was
+    authorized but never proven not to have dispatched, so the host must obtain
+    dedicated non-dispatch proof (or treat the outcome as unknown). ``ACCEPTED``
+    is a provider acknowledgment only and needs reconciliation before it counts
+    as completed; ``DISPATCH_UNSETTLED`` and ``UNKNOWN`` stay unknown.
+    """
+
+    CLAIM_UNRESOLVED = "claim_unresolved"
+    NO_EXTERNAL_REQUEST = "no_external_request"
+    DISPATCH_UNSETTLED = "dispatch_unsettled"
+    ACCEPTED = "accepted"
+    CONFIRMED = "confirmed"
+    PARTIAL = "partial"
+    FAILED = "failed"
+    UNKNOWN = "unknown"
+
+    @property
+    def is_resolved(self) -> bool:
+        """True only for a proven, final outcome recovery may build on."""
+        return self in _RESOLVED_RECOVERY_CLASSES
+
+    @property
+    def requires_reconciliation(self) -> bool:
+        """True when only provider evidence or human review can settle the attempt."""
+        return self in _RECONCILING_RECOVERY_CLASSES
+
+
+_RESOLVED_RECOVERY_CLASSES: Final[frozenset[RecoveryAttemptEvidenceClass]] = frozenset(
+    {
+        RecoveryAttemptEvidenceClass.NO_EXTERNAL_REQUEST,
+        RecoveryAttemptEvidenceClass.CONFIRMED,
+        RecoveryAttemptEvidenceClass.PARTIAL,
+        RecoveryAttemptEvidenceClass.FAILED,
+    }
+)
+_RECONCILING_RECOVERY_CLASSES: Final[frozenset[RecoveryAttemptEvidenceClass]] = frozenset(
+    {
+        RecoveryAttemptEvidenceClass.ACCEPTED,
+        RecoveryAttemptEvidenceClass.DISPATCH_UNSETTLED,
+        RecoveryAttemptEvidenceClass.UNKNOWN,
+    }
+)
+_RECOVERY_CLASS_BY_OUTCOME: Final[Mapping[ReceiptOutcome, RecoveryAttemptEvidenceClass]] = {
+    ReceiptOutcome.ACCEPTED: RecoveryAttemptEvidenceClass.ACCEPTED,
+    ReceiptOutcome.CONFIRMED: RecoveryAttemptEvidenceClass.CONFIRMED,
+    ReceiptOutcome.PARTIAL: RecoveryAttemptEvidenceClass.PARTIAL,
+    ReceiptOutcome.FAILED: RecoveryAttemptEvidenceClass.FAILED,
+    ReceiptOutcome.UNKNOWN: RecoveryAttemptEvidenceClass.UNKNOWN,
+}
+# A settled receipt always implies the current attempt reached
+# ``RECEIPT_RECORDED``; the effect row may still be mid-reconciliation.
+_RECOVERY_CLASSES_BY_EFFECT_STATE: Final[
+    Mapping[EffectState, frozenset[RecoveryAttemptEvidenceClass]]
+] = {
+    EffectState.AUTHORIZED: frozenset(
+        {
+            RecoveryAttemptEvidenceClass.CLAIM_UNRESOLVED,
+            RecoveryAttemptEvidenceClass.NO_EXTERNAL_REQUEST,
+        }
+    ),
+    EffectState.IN_PROGRESS: frozenset(
+        {
+            RecoveryAttemptEvidenceClass.DISPATCH_UNSETTLED,
+            RecoveryAttemptEvidenceClass.UNKNOWN,
+        }
+    ),
+    EffectState.ACCEPTED: frozenset({RecoveryAttemptEvidenceClass.ACCEPTED}),
+    EffectState.CONFIRMED: frozenset(
+        {
+            RecoveryAttemptEvidenceClass.CONFIRMED,
+            RecoveryAttemptEvidenceClass.ACCEPTED,
+        }
+    ),
+    EffectState.PARTIAL: frozenset(
+        {
+            RecoveryAttemptEvidenceClass.PARTIAL,
+            RecoveryAttemptEvidenceClass.ACCEPTED,
+        }
+    ),
+    EffectState.FAILED: frozenset(
+        {
+            RecoveryAttemptEvidenceClass.FAILED,
+            RecoveryAttemptEvidenceClass.ACCEPTED,
+        }
+    ),
+    EffectState.UNKNOWN: frozenset(
+        {
+            RecoveryAttemptEvidenceClass.UNKNOWN,
+            RecoveryAttemptEvidenceClass.DISPATCH_UNSETTLED,
+        }
+    ),
+    EffectState.RECONCILING: frozenset(
+        {
+            RecoveryAttemptEvidenceClass.ACCEPTED,
+            RecoveryAttemptEvidenceClass.CONFIRMED,
+            RecoveryAttemptEvidenceClass.PARTIAL,
+            RecoveryAttemptEvidenceClass.FAILED,
+            RecoveryAttemptEvidenceClass.DISPATCH_UNSETTLED,
+            RecoveryAttemptEvidenceClass.UNKNOWN,
+        }
+    ),
+}
+_UNDISPATCHED_EFFECT_STATES: Final[frozenset[EffectState]] = frozenset(
+    {EffectState.PROPOSED, EffectState.DENIED, EffectState.CANCELLED}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryEffectScope:
+    """Explicit authenticated owner/tenant/run scope for one recovery read."""
+
+    owner_id: UUID
+    tenant_id: UUID
+    run_id: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryGrantEvidence:
+    """One approval row for the run, with the exact scope it was granted against.
+
+    Only typed facts and digests are carried; the preview, arguments and
+    credential payloads are never stored in the journal, and the approver
+    identity remains the approval journal's provenance.
+    """
+
+    approval_id: UUID
+    state: ApprovalState
+    version: int
+    run_id: UUID
+    task_id: UUID
+    proposal_digest: str
+    policy_version: str
+    authority_epoch: int
+    effect_id: UUID | None
+    invocation_id: UUID | None
+    expires_at: datetime
+    consumed_at: datetime | None
+    argument_sha256: str | None
+    authorization_sha256: str | None
+    preview_digest: str | None
+    provisioned_at: datetime | None
+
+    @property
+    def awaits_dispatch(self) -> bool:
+        """True for a granted approval that no attempt has consumed yet (before A)."""
+        return self.state is ApprovalState.GRANTED and self.consumed_at is None
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryAttemptEvidence:
+    """One attempt joined with its claim, intent, proof and receipt evidence."""
+
+    effect_id: UUID
+    attempt_sequence: int
+    invocation_id: UUID
+    attempt_state: AttemptState
+    claim_state: DispatchClaimState
+    claim_digest: str
+    proposal_digest: str
+    approval_id: UUID
+    approval_version: int
+    issued_at: datetime
+    expires_at: datetime
+    lease_fence: LeaseFence
+    classification: RecoveryAttemptEvidenceClass
+    outbound_intent: OutboundIntent | None = None
+    predispatch_evidence: EffectEvidence | None = None
+    settlement: SettlementReceipt | None = None
+
+    @property
+    def completion_confirmed(self) -> bool:
+        """True only for a provider-confirmed receipt, never for bare acceptance."""
+        return self.settlement is not None and self.settlement.completion_confirmed
+
+    @property
+    def requires_reconciliation(self) -> bool:
+        return self.classification.requires_reconciliation
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryEffectEvidence:
+    """One logical effect with every persisted attempt in sequence order."""
+
+    effect_id: UUID
+    binding: EffectBinding
+    effect_state: EffectState
+    version: int
+    proposal_digest: str
+    effect_digest: str
+    current_attempt_sequence: int
+    attempts: tuple[RecoveryAttemptEvidence, ...]
+
+    @property
+    def unresolved_attempts(self) -> tuple[RecoveryAttemptEvidence, ...]:
+        return tuple(attempt for attempt in self.attempts if not attempt.classification.is_resolved)
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryLeaseEvidence:
+    """The persisted lease fence row for the run; expiry is not judged here."""
+
+    tenant_id: UUID
+    holder_id: UUID
+    fence: int
+    expires_at: datetime
+    policy_version: str
+    authority_epoch: int
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryJournalSnapshot:
+    """Everything durable one run-scoped recovery decision may rely on.
+
+    A snapshot is returned only after a complete, bounded, internally
+    consistent read; every failure raises ``EffectJournalRecoveryError``
+    instead, so an empty snapshot always means "the journal confirms no
+    evidence for this exact scope".
+    """
+
+    scope: RecoveryEffectScope
+    effects: tuple[RecoveryEffectEvidence, ...]
+    grants: tuple[RecoveryGrantEvidence, ...]
+    lease: RecoveryLeaseEvidence | None
+
+    @property
+    def attempts(self) -> tuple[RecoveryAttemptEvidence, ...]:
+        """Every attempt of the run, ordered by effect and attempt sequence."""
+        return tuple(attempt for effect in self.effects for attempt in effect.attempts)
+
+    @property
+    def awaiting_dispatch(self) -> tuple[RecoveryGrantEvidence, ...]:
+        """Grants recorded but never consumed: the before-A crash boundary."""
+        return tuple(grant for grant in self.grants if grant.awaits_dispatch)
+
+    @property
+    def unresolved_attempts(self) -> tuple[RecoveryAttemptEvidence, ...]:
+        return tuple(attempt for attempt in self.attempts if not attempt.classification.is_resolved)
+
+    @property
+    def requires_reconciliation(self) -> bool:
+        """True when any attempt can only be settled from provider evidence or review."""
+        return any(attempt.classification.requires_reconciliation for attempt in self.attempts)
+
+
+@contextmanager
+def _read_transaction(connection: sqlite3.Connection) -> Generator[None, None, None]:
+    """Hold one consistent SQLite read snapshot; never writes or upgrades."""
+    if connection.in_transaction:
+        raise EffectJournalError("recovery evidence requires an idle connection")
+    try:
+        connection.execute("BEGIN")
+    except sqlite3.OperationalError as exc:
+        raise EffectJournalConflict("effect journal read lock is unavailable") from exc
+    try:
+        yield
+    except BaseException:
+        _rollback_quietly(connection)
+        raise
+    else:
+        try:
+            connection.execute("COMMIT")
+        except BaseException:
+            _rollback_quietly(connection)
+            raise
+
+
+def _fetch_all(
+    connection: sqlite3.Connection, statement: str, parameters: tuple[object, ...]
+) -> list[tuple[object, ...]]:
+    return [tuple(row) for row in connection.execute(statement, parameters).fetchall()]
+
+
+def _recovery_uuid(value: object, label: str) -> UUID:
+    try:
+        return UUID(str(value))
+    except ValueError as exc:
+        raise EffectJournalRecoveryError(f"persisted {label} is invalid") from exc
+
+
+def _recovery_optional_text(value: object) -> str | None:
+    return None if value is None else str(value)
+
+
+def _require_recovery_scope(principal: Principal, scope: RecoveryEffectScope) -> None:
+    if principal.owner_id != scope.owner_id or principal.tenant_id != scope.tenant_id:
+        raise EffectJournalDenied("authenticated principal does not own the recovery scope")
+
+
+def _index_recovery_rows(
+    rows: list[tuple[object, ...]], label: str, *, key_index: int = 0
+) -> dict[int, tuple[object, ...]]:
+    """Index per-attempt rows by sequence and refuse an over-limit join."""
+    if len(rows) > MAX_EFFECT_ATTEMPTS:
+        raise EffectJournalRecoveryError(f"effect exceeds the bounded {label} evidence limit")
+    indexed: dict[int, tuple[object, ...]] = {}
+    for row in rows:
+        sequence = int(str(row[key_index]))
+        if sequence in indexed:
+            raise EffectJournalRecoveryError(f"duplicate {label} evidence for one attempt")
+        indexed[sequence] = row
+    return indexed
+
+
+def _read_recovery_effects(
+    connection: sqlite3.Connection, scope: RecoveryEffectScope
+) -> tuple[RecoveryEffectEvidence, ...]:
+    rows = _fetch_all(
+        connection,
+        "SELECT effect_id, tenant_id, run_id, task_id, account, policy_version,"
+        " authority_epoch, effect_class, target_kind, target_identifier, operation,"
+        " proposal_digest, idempotency_reference, state, current_attempt_sequence,"
+        " version, binding_digest, effect_digest"
+        " FROM effect_journal_effect"
+        " WHERE owner_id = ? AND tenant_id = ? AND run_id = ?"
+        " ORDER BY created_at, effect_id"
+        " LIMIT ?",
+        (
+            str(scope.owner_id),
+            str(scope.tenant_id),
+            str(scope.run_id),
+            RECOVERY_EVIDENCE_MAX_EFFECTS + 1,
+        ),
+    )
+    if len(rows) > RECOVERY_EVIDENCE_MAX_EFFECTS:
+        raise EffectJournalRecoveryError("recovery scope exceeds the bounded effect limit")
+    return tuple(_read_recovery_effect(connection, scope, row) for row in rows)
+
+
+def _read_recovery_effect(
+    connection: sqlite3.Connection,
+    scope: RecoveryEffectScope,
+    row: tuple[object, ...],
+) -> RecoveryEffectEvidence:
+    """Rebuild one effect from persisted metadata and verify its digests."""
+    (
+        effect_text,
+        tenant_text,
+        run_text,
+        task_text,
+        account,
+        policy_version,
+        authority_epoch,
+        effect_class,
+        target_kind,
+        target_identifier,
+        operation,
+        proposal,
+        idempotency,
+        state,
+        current_sequence,
+        version,
+        binding_digest,
+        effect_digest,
+    ) = row
+    if str(tenant_text) != str(scope.tenant_id) or str(run_text) != str(scope.run_id):
+        raise EffectJournalRecoveryError("persisted effect is outside the requested scope")
+    effect_id = _recovery_uuid(effect_text, "effect identifier")
+    try:
+        binding = EffectBinding(
+            owner_id=scope.owner_id,
+            tenant_id=UUID(str(tenant_text)),
+            run_id=UUID(str(run_text)),
+            task_id=UUID(str(task_text)),
+            account=_recovery_optional_text(account),
+            policy_version=str(policy_version),
+            authority_epoch=int(str(authority_epoch)),
+        )
+        effect = LogicalEffect(
+            effect_id=effect_id,
+            binding=binding,
+            effect_class=EffectClass(str(effect_class)),
+            target=CanonicalResource(
+                kind=ResourceKind(str(target_kind)), identifier=str(target_identifier)
+            ),
+            operation=str(operation),
+            proposal_digest=str(proposal),
+            idempotency_reference=_recovery_optional_text(idempotency),
+            state=EffectState(str(state)),
+            current_attempt_sequence=int(str(current_sequence)),
+        )
+    except (ValueError, TypeError) as exc:
+        raise EffectJournalRecoveryError("persisted effect metadata is invalid") from exc
+    if binding.digest() != str(binding_digest):
+        raise EffectJournalRecoveryError(
+            "persisted effect binding digest does not match its metadata"
+        )
+    if effect.digest() != str(effect_digest):
+        raise EffectJournalRecoveryError("persisted effect digest does not match its metadata")
+
+    attempt_sequence = int(str(current_sequence))
+    attempts = _read_recovery_attempts(
+        connection,
+        scope,
+        effect_id,
+        binding,
+        effect.proposal_digest,
+    )
+    _require_recovery_effect_state(effect.state, attempt_sequence, attempts)
+    return RecoveryEffectEvidence(
+        effect_id=effect_id,
+        binding=binding,
+        effect_state=effect.state,
+        version=int(str(version)),
+        proposal_digest=effect.proposal_digest,
+        effect_digest=effect.digest(),
+        current_attempt_sequence=attempt_sequence,
+        attempts=attempts,
+    )
+
+
+def _read_recovery_attempts(
+    connection: sqlite3.Connection,
+    scope: RecoveryEffectScope,
+    effect_id: UUID,
+    binding: EffectBinding,
+    proposal: str,
+) -> tuple[RecoveryAttemptEvidence, ...]:
+    """Load and join every attempt of one effect, in ascending sequence order."""
+    parameters = (str(scope.owner_id), str(scope.tenant_id), str(effect_id))
+    rows = _fetch_all(
+        connection,
+        "SELECT sequence, tenant_id, invocation_id, state, claim_id, claim_digest,"
+        " proposal_digest, claim_issued_at, claim_expires_at, fence_holder_id,"
+        " fence_token, fence_expires_at, approval_id, approval_version,"
+        " evidence_kind, evidence_digest"
+        " FROM effect_journal_attempt"
+        " WHERE owner_id = ? AND tenant_id = ? AND effect_id = ?"
+        " ORDER BY sequence"
+        " LIMIT ?",
+        (*parameters, MAX_EFFECT_ATTEMPTS + 1),
+    )
+    if len(rows) > MAX_EFFECT_ATTEMPTS:
+        raise EffectJournalRecoveryError("effect exceeds the bounded attempt evidence limit")
+    intents = _index_recovery_rows(
+        _fetch_all(
+            connection,
+            "SELECT attempt_sequence, invocation_id, claim_digest, target_kind,"
+            " target_identifier, operation, idempotency_reference, intent_digest,"
+            " created_at"
+            " FROM effect_journal_outbound_intent"
+            " WHERE owner_id = ? AND tenant_id = ? AND effect_id = ?"
+            " ORDER BY attempt_sequence"
+            " LIMIT ?",
+            (*parameters, MAX_EFFECT_ATTEMPTS + 1),
+        ),
+        "outbound intent",
+    )
+    settlements = _index_recovery_rows(
+        _fetch_all(
+            connection,
+            "SELECT invocation_id, attempt_sequence, claim_digest, outcome,"
+            " receipt_digest, settled_at"
+            " FROM effect_journal_settlement"
+            " WHERE owner_id = ? AND tenant_id = ? AND effect_id = ?"
+            " ORDER BY attempt_sequence"
+            " LIMIT ?",
+            (*parameters, MAX_EFFECT_ATTEMPTS + 1),
+        ),
+        "settlement",
+        key_index=1,
+    )
+    observations = _index_recovery_rows(
+        _fetch_all(
+            connection,
+            "SELECT attempt_sequence, evidence_kind, evidence_digest, observed_at,"
+            " provider_reference, trusted_executor, uncertainty_reason"
+            " FROM effect_journal_observation"
+            " WHERE owner_id = ? AND tenant_id = ? AND effect_id = ?"
+            " ORDER BY attempt_sequence"
+            " LIMIT ?",
+            (*parameters, MAX_EFFECT_ATTEMPTS + 1),
+        ),
+        "observation",
+    )
+    predispatch = _index_recovery_rows(
+        _fetch_all(
+            connection,
+            "SELECT attempt_sequence, claim_digest, evidence_kind, evidence_digest,"
+            " observed_at, trusted_executor"
+            " FROM effect_journal_predispatch_evidence"
+            " WHERE owner_id = ? AND tenant_id = ? AND effect_id = ?"
+            " ORDER BY attempt_sequence"
+            " LIMIT ?",
+            (*parameters, MAX_EFFECT_ATTEMPTS + 1),
+        ),
+        "pre-dispatch",
+    )
+
+    sequences = tuple(int(str(row[0])) for row in rows)
+    for label, indexed in (
+        ("outbound intent", intents),
+        ("settlement", settlements),
+        ("observation", observations),
+        ("pre-dispatch", predispatch),
+    ):
+        if any(sequence not in sequences for sequence in indexed):
+            raise EffectJournalRecoveryError(f"{label} evidence references an unrecorded attempt")
+    if set(settlements) != set(observations):
+        raise EffectJournalRecoveryError("a committed settlement is missing its observation")
+
+    attempts: list[RecoveryAttemptEvidence] = []
+    for attempt_row in rows:
+        sequence = int(str(attempt_row[0]))
+        settlement_row = settlements.get(sequence)
+        observation_row = observations.get(sequence)
+        attempts.append(
+            _build_recovery_attempt(
+                binding=binding,
+                effect_id=effect_id,
+                effect_proposal=proposal,
+                row=attempt_row,
+                intent_row=intents.get(sequence),
+                settlement_row=settlement_row,
+                observation_row=observation_row,
+                predispatch_row=predispatch.get(sequence),
+            )
+        )
+    return tuple(attempts)
+
+
+def _build_recovery_attempt(
+    *,
+    binding: EffectBinding,
+    effect_id: UUID,
+    effect_proposal: str,
+    row: tuple[object, ...],
+    intent_row: tuple[object, ...] | None,
+    settlement_row: tuple[object, ...] | None,
+    observation_row: tuple[object, ...] | None,
+    predispatch_row: tuple[object, ...] | None,
+) -> RecoveryAttemptEvidence:
+    """Rebuild one attempt and its evidence; verify every stored digest."""
+    (
+        sequence_text,
+        tenant_text,
+        invocation_text,
+        state_text,
+        claim_id_text,
+        claim_digest,
+        attempt_proposal,
+        issued_text,
+        expires_text,
+        holder_text,
+        fence_token,
+        fence_expiry_text,
+        approval_text,
+        approval_version,
+        _evidence_kind,
+        evidence_digest,
+    ) = row
+    if str(tenant_text) != str(binding.tenant_id):
+        raise EffectJournalRecoveryError("persisted attempt is outside the requested scope")
+    if str(attempt_proposal) != effect_proposal:
+        raise EffectJournalRecoveryError("persisted attempt proposal does not match the effect")
+    sequence = int(str(sequence_text))
+    if not 1 <= sequence <= MAX_EFFECT_ATTEMPTS:
+        raise EffectJournalRecoveryError("persisted attempt sequence is outside the bounded range")
+    claim = _rebuild_persisted_claim(
+        binding=binding,
+        effect_id=effect_id,
+        attempt_sequence=sequence,
+        claim_id=claim_id_text,
+        invocation_id=invocation_text,
+        claim_digest=claim_digest,
+        proposal_digest_value=attempt_proposal,
+        issued_at=issued_text,
+        expires_at=expires_text,
+        fence_holder=holder_text,
+        fence_token=fence_token,
+        fence_expiry=fence_expiry_text,
+    )
+    try:
+        attempt_state = AttemptState(str(state_text))
+    except ValueError as exc:
+        raise EffectJournalRecoveryError("persisted attempt state is invalid") from exc
+
+    intent = _rebuild_recovery_intent(effect_id, claim, intent_row)
+    settlement = _rebuild_recovery_settlement(effect_id, claim, settlement_row, observation_row)
+    predispatch = _rebuild_recovery_predispatch(claim, predispatch_row)
+    if predispatch is not None and predispatch.observed_at < claim.issued_at:
+        raise EffectJournalRecoveryError("persisted pre-dispatch proof predates the claim")
+    if (
+        settlement is not None
+        and intent is not None
+        and (
+            settlement.evidence.observed_at < intent.created_at
+            or settlement.settled_at < settlement.evidence.observed_at
+        )
+    ):
+        raise EffectJournalRecoveryError("persisted settlement timing contradicts its intent")
+    _require_consistent_recovery_attempt(
+        attempt_state=attempt_state,
+        intent=intent,
+        settlement=settlement,
+        predispatch=predispatch,
+        attempt_evidence_digest=_recovery_optional_text(evidence_digest),
+    )
+    if attempt_state is AttemptState.PRE_DISPATCH_FAILED and (
+        predispatch is None
+        or predispatch.evidence_digest != _recovery_optional_text(evidence_digest)
+    ):
+        raise EffectJournalRecoveryError(
+            "persisted attempt pre-dispatch evidence does not match its proof"
+        )
+    classification, claim_state = _classify_recovery_attempt(attempt_state, settlement, predispatch)
+    return RecoveryAttemptEvidence(
+        effect_id=effect_id,
+        attempt_sequence=sequence,
+        invocation_id=claim.invocation_id,
+        attempt_state=attempt_state,
+        claim_state=claim_state,
+        claim_digest=claim.digest(),
+        proposal_digest=claim.proposal_digest,
+        approval_id=_recovery_uuid(approval_text, "approval identifier"),
+        approval_version=int(str(approval_version)),
+        issued_at=claim.issued_at,
+        expires_at=claim.expires_at,
+        lease_fence=claim.lease_fence,
+        classification=classification,
+        outbound_intent=intent,
+        predispatch_evidence=predispatch,
+        settlement=settlement,
+    )
+
+
+def _rebuild_recovery_intent(
+    effect_id: UUID, claim: DispatchClaim, row: tuple[object, ...] | None
+) -> OutboundIntent | None:
+    """Rebuild the committed outbound intent and verify its digest and claim."""
+    if row is None:
+        return None
+    (
+        _sequence,
+        invocation_text,
+        claim_digest,
+        target_kind,
+        target_identifier,
+        operation,
+        idempotency,
+        intent_digest,
+        created_text,
+    ) = row
+    try:
+        intent = OutboundIntent(
+            effect_id=effect_id,
+            invocation_id=UUID(str(invocation_text)),
+            attempt_sequence=claim.attempt_sequence,
+            claim_digest=str(claim_digest),
+            target=CanonicalResource(
+                kind=ResourceKind(str(target_kind)), identifier=str(target_identifier)
+            ),
+            operation=str(operation),
+            idempotency_reference=_recovery_optional_text(idempotency),
+            created_at=_parse_utc(str(created_text)),
+        )
+    except (ValueError, TypeError) as exc:
+        raise EffectJournalRecoveryError("persisted outbound intent is invalid") from exc
+    if intent.digest() != str(intent_digest):
+        raise EffectJournalRecoveryError("persisted outbound intent digest does not match")
+    if intent.claim_digest != claim.digest() or intent.invocation_id != claim.invocation_id:
+        raise EffectJournalRecoveryError("persisted outbound intent does not match the claim")
+    return intent
+
+
+def _rebuild_recovery_settlement(
+    effect_id: UUID,
+    claim: DispatchClaim,
+    settlement_row: tuple[object, ...] | None,
+    observation_row: tuple[object, ...] | None,
+) -> SettlementReceipt | None:
+    """Rebuild the committed receipt from its settlement and observation rows."""
+    if settlement_row is None:
+        return None
+    if observation_row is None:
+        raise EffectJournalRecoveryError("a committed settlement is missing its observation")
+    receipt = _rebuild_settlement_receipt(
+        effect_id=effect_id,
+        settlement_row=settlement_row,
+        observation_row=observation_row[1:],
+    )
+    if receipt.invocation_id != claim.invocation_id:
+        raise EffectJournalRecoveryError("persisted settlement does not match the attempt")
+    if receipt.attempt_sequence != claim.attempt_sequence:
+        raise EffectJournalRecoveryError("persisted settlement does not match the attempt")
+    if receipt.claim_digest != claim.digest():
+        raise EffectJournalRecoveryError("persisted settlement does not match the claim")
+    return receipt
+
+
+def _rebuild_recovery_predispatch(
+    claim: DispatchClaim, row: tuple[object, ...] | None
+) -> EffectEvidence | None:
+    """Rebuild the trusted pre-dispatch proof and verify it belongs to this claim."""
+    if row is None:
+        return None
+    (
+        _sequence,
+        claim_digest,
+        evidence_kind,
+        evidence_digest,
+        observed_text,
+        trusted_executor,
+    ) = row
+    if str(evidence_kind) != EvidenceKind.PRE_DISPATCH_FAILED.value:
+        raise EffectJournalRecoveryError("persisted pre-dispatch proof has an invalid kind")
+    if str(claim_digest) != claim.digest() or int(str(trusted_executor)) != 1:
+        raise EffectJournalRecoveryError("persisted pre-dispatch proof does not match the claim")
+    try:
+        return EffectEvidence(
+            kind=EvidenceKind.PRE_DISPATCH_FAILED,
+            evidence_digest=str(evidence_digest),
+            observed_at=_parse_utc(str(observed_text)),
+            provider_reference=None,
+            trusted_executor=True,
+        )
+    except (ValueError, TypeError) as exc:
+        raise EffectJournalRecoveryError("persisted pre-dispatch proof is invalid") from exc
+
+
+def _require_consistent_recovery_attempt(
+    *,
+    attempt_state: AttemptState,
+    intent: OutboundIntent | None,
+    settlement: SettlementReceipt | None,
+    predispatch: EffectEvidence | None,
+    attempt_evidence_digest: str | None,
+) -> None:
+    """Refuse a join whose rows describe a state the commits cannot produce.
+
+    Only the four commits write these rows, so a missing or contradictory row is
+    an integrity failure rather than recoverable evidence: redemption and the
+    outbound intent commit together, a receipt and its settlement commit
+    together, and only a proven non-dispatch claim carries pre-dispatch proof.
+    """
+    if settlement is not None and attempt_state is not AttemptState.RECEIPT_RECORDED:
+        raise EffectJournalRecoveryError(
+            "a committed settlement is recorded for an attempt that did not record its receipt"
+        )
+    if attempt_state is AttemptState.PRE_DISPATCH_FAILED:
+        if predispatch is None:
+            raise EffectJournalRecoveryError("attempt records no trusted pre-dispatch proof")
+        if intent is not None or settlement is not None:
+            raise EffectJournalRecoveryError(
+                "pre-dispatch proof conflicts with committed outbound evidence"
+            )
+        return
+    if attempt_state is AttemptState.CLAIMED:
+        if intent is not None or settlement is not None or predispatch is not None:
+            raise EffectJournalRecoveryError("a claimed attempt carries later dispatch evidence")
+        return
+    if attempt_state in {
+        AttemptState.REDEEMED,
+        AttemptState.OUTBOUND_STARTED,
+        AttemptState.UNKNOWN,
+    }:
+        if predispatch is not None:
+            raise EffectJournalRecoveryError("pre-dispatch proof conflicts with a redeemed claim")
+        if intent is None:
+            raise EffectJournalRecoveryError(
+                "attempt records outbound dispatch without committed intent"
+            )
+        return
+    if attempt_state is AttemptState.RECEIPT_RECORDED:
+        if intent is None or settlement is None:
+            raise EffectJournalRecoveryError(
+                "attempt records a receipt without its committed evidence"
+            )
+        if predispatch is not None:
+            raise EffectJournalRecoveryError("pre-dispatch proof conflicts with a recorded receipt")
+        if (
+            attempt_evidence_digest is None
+            or attempt_evidence_digest != settlement.evidence.evidence_digest
+        ):
+            raise EffectJournalRecoveryError(
+                "persisted attempt evidence does not match its settlement"
+            )
+        return
+    if intent is not None or settlement is not None or predispatch is not None:
+        raise EffectJournalRecoveryError("a recorded attempt carries claim evidence")
+
+
+def _classify_recovery_attempt(
+    attempt_state: AttemptState,
+    settlement: SettlementReceipt | None,
+    predispatch: EffectEvidence | None,
+) -> tuple[RecoveryAttemptEvidenceClass, DispatchClaimState]:
+    """Map a verified attempt join to a conservative class and claim state.
+
+    The journal stores no separate claim row, so the claim state is derived:
+    a still-claimable attempt is ``ISSUED``, a proven non-dispatch is
+    ``REVOKED`` and every attempt that reached redemption is ``REDEEMED``.
+    """
+    if attempt_state is AttemptState.PRE_DISPATCH_FAILED:
+        if predispatch is None:  # pragma: no cover - guarded by the consistency check
+            raise EffectJournalRecoveryError("attempt records no trusted pre-dispatch proof")
+        return RecoveryAttemptEvidenceClass.NO_EXTERNAL_REQUEST, DispatchClaimState.REVOKED
+    if attempt_state is AttemptState.CLAIMED:
+        return RecoveryAttemptEvidenceClass.CLAIM_UNRESOLVED, DispatchClaimState.ISSUED
+    if attempt_state is AttemptState.RECORDED:
+        return RecoveryAttemptEvidenceClass.UNKNOWN, DispatchClaimState.ISSUED
+    if attempt_state is AttemptState.RECEIPT_RECORDED:
+        if settlement is None:  # pragma: no cover - guarded by the consistency check
+            raise EffectJournalRecoveryError("attempt records no committed settlement")
+        return _RECOVERY_CLASS_BY_OUTCOME[settlement.outcome], DispatchClaimState.REDEEMED
+    if attempt_state is AttemptState.UNKNOWN:
+        return RecoveryAttemptEvidenceClass.UNKNOWN, DispatchClaimState.REDEEMED
+    return RecoveryAttemptEvidenceClass.DISPATCH_UNSETTLED, DispatchClaimState.REDEEMED
+
+
+def _require_recovery_effect_state(
+    effect_state: EffectState,
+    current_attempt_sequence: int,
+    attempts: tuple[RecoveryAttemptEvidence, ...],
+) -> None:
+    """Prove the effect row and its attempt evidence describe one coherent boundary."""
+    sequences = tuple(attempt.attempt_sequence for attempt in attempts)
+    if current_attempt_sequence == 0:
+        if attempts:
+            raise EffectJournalRecoveryError("effect records attempts without a current attempt")
+        if effect_state not in _UNDISPATCHED_EFFECT_STATES:
+            raise EffectJournalRecoveryError("effect state contradicts its missing attempt")
+        return
+    if current_attempt_sequence > MAX_EFFECT_ATTEMPTS:
+        raise EffectJournalRecoveryError("effect current attempt is outside the bounded range")
+    if sequences != tuple(range(1, current_attempt_sequence + 1)):
+        raise EffectJournalRecoveryError("effect attempt evidence is incomplete")
+    current = attempts[-1]
+    allowed = _RECOVERY_CLASSES_BY_EFFECT_STATE.get(effect_state)
+    if allowed is None or current.classification not in allowed:
+        raise EffectJournalRecoveryError("effect state contradicts its recorded attempt")
+
+
+def _read_recovery_grants(
+    connection: sqlite3.Connection, scope: RecoveryEffectScope
+) -> tuple[RecoveryGrantEvidence, ...]:
+    """Load every approval row granted against this exact run and tenant."""
+    rows = _fetch_all(
+        connection,
+        "SELECT approval_id, state, version, tenant_id, run_id, task_id,"
+        " proposal_digest, policy_version, authority_epoch, effect_id,"
+        " invocation_id, expires_at, consumed_at, argument_sha256,"
+        " authorization_sha256, preview_sha256, provisioned_at"
+        " FROM effect_journal_approval"
+        " WHERE owner_id = ? AND tenant_id = ? AND run_id = ?"
+        " ORDER BY approval_id"
+        " LIMIT ?",
+        (
+            str(scope.owner_id),
+            str(scope.tenant_id),
+            str(scope.run_id),
+            RECOVERY_EVIDENCE_MAX_APPROVALS + 1,
+        ),
+    )
+    if len(rows) > RECOVERY_EVIDENCE_MAX_APPROVALS:
+        raise EffectJournalRecoveryError("recovery scope exceeds the bounded approval limit")
+    grants: list[RecoveryGrantEvidence] = []
+    for row in rows:
+        (
+            approval_id,
+            state,
+            version,
+            tenant_text,
+            run_text,
+            task_text,
+            proposal,
+            policy_version,
+            authority_epoch,
+            effect_id,
+            invocation_id,
+            expires_text,
+            consumed_text,
+            argument_sha256,
+            authorization_sha256,
+            preview_digest,
+            provisioned_text,
+        ) = row
+        if str(tenant_text) != str(scope.tenant_id) or str(run_text) != str(scope.run_id):
+            raise EffectJournalRecoveryError("persisted approval is outside the requested scope")
+        try:
+            approval_state = ApprovalState(str(state))
+        except ValueError as exc:
+            raise EffectJournalRecoveryError("persisted approval state is invalid") from exc
+        grants.append(
+            RecoveryGrantEvidence(
+                approval_id=_recovery_uuid(approval_id, "approval identifier"),
+                state=approval_state,
+                version=int(str(version)),
+                run_id=_recovery_uuid(run_text, "run identifier"),
+                task_id=_recovery_uuid(task_text, "task identifier"),
+                proposal_digest=str(proposal),
+                policy_version=str(policy_version),
+                authority_epoch=int(str(authority_epoch)),
+                effect_id=None
+                if effect_id is None
+                else _recovery_uuid(effect_id, "effect identifier"),
+                invocation_id=None
+                if invocation_id is None
+                else _recovery_uuid(invocation_id, "invocation identifier"),
+                expires_at=_parse_utc(str(expires_text)),
+                consumed_at=None if consumed_text is None else _parse_utc(str(consumed_text)),
+                argument_sha256=_recovery_optional_text(argument_sha256),
+                authorization_sha256=_recovery_optional_text(authorization_sha256),
+                preview_digest=_recovery_optional_text(preview_digest),
+                provisioned_at=(
+                    None if provisioned_text is None else _parse_utc(str(provisioned_text))
+                ),
+            )
+        )
+    return tuple(grants)
+
+
+def _read_recovery_lease(
+    connection: sqlite3.Connection, scope: RecoveryEffectScope
+) -> RecoveryLeaseEvidence | None:
+    """Load the persisted lease fence row for the run, if one exists."""
+    row = _fetch_one(
+        connection,
+        "SELECT tenant_id, holder_id, fence, expires_at, policy_version, authority_epoch"
+        " FROM effect_journal_lease WHERE owner_id = ? AND tenant_id = ? AND run_id = ?",
+        (str(scope.owner_id), str(scope.tenant_id), str(scope.run_id)),
+    )
+    if row is None:
+        return None
+    tenant_text, holder_text, fence_token, expires_text, policy_version, authority_epoch = row
+    if str(tenant_text) != str(scope.tenant_id):
+        raise EffectJournalRecoveryError("persisted lease is outside the requested scope")
+    return RecoveryLeaseEvidence(
+        tenant_id=_recovery_uuid(tenant_text, "tenant identifier"),
+        holder_id=_recovery_uuid(holder_text, "lease holder identifier"),
+        fence=int(str(fence_token)),
+        expires_at=_parse_utc(str(expires_text)),
+        policy_version=str(policy_version),
+        authority_epoch=int(str(authority_epoch)),
+    )
+
+
+def read_effect_recovery_evidence(
+    connection: sqlite3.Connection,
+    *,
+    principal: Principal,
+    scope: RecoveryEffectScope,
+) -> RecoveryJournalSnapshot:
+    """Read one complete bounded run-scoped evidence snapshot for recovery.
+
+    The read runs under a single ``BEGIN`` read transaction on an idle
+    caller-supplied connection, so every row belongs to one consistent SQLite
+    snapshot. It never writes, upgrades the lock, samples a clock or contacts a
+    provider, and it returns only typed identifiers, states and digests.
+
+    Only the authenticated principal's owner and the explicit scope's tenant and
+    run are read. Each effect, attempt, outbound intent, settlement and claim
+    digest is re-derived from persisted metadata, so a missing or contradictory
+    row is an integrity failure. A scope that exceeds the bounded effect,
+    approval or per-effect attempt limits is refused rather than truncated, and
+    any unreadable or interrupted read raises ``EffectJournalRecoveryError``:
+    recovery must treat every raise as "unavailable", never as "no evidence".
+    """
+    _require_recovery_scope(principal, scope)
+    try:
+        with _read_transaction(connection):
+            snapshot = RecoveryJournalSnapshot(
+                scope=scope,
+                effects=_read_recovery_effects(connection, scope),
+                grants=_read_recovery_grants(connection, scope),
+                lease=_read_recovery_lease(connection, scope),
+            )
+        return snapshot
+    except (EffectJournalDenied, EffectJournalRecoveryError):
+        raise
+    except EffectJournalError as exc:
+        raise EffectJournalRecoveryError(str(exc)) from exc
+    except (sqlite3.Error, ValueError, TypeError, OverflowError):
+        raise EffectJournalRecoveryError("effect recovery evidence is unavailable") from None
+
+
 __all__ = [
     "CLAIM_LIFETIME",
     "EFFECT_JOURNAL_SCHEMA_VERSION",
@@ -2620,16 +3638,27 @@ __all__ = [
     "EffectJournalDenied",
     "EffectJournalError",
     "EffectJournalInitializationError",
+    "EffectJournalRecoveryError",
     "MAX_LEASE_LIFETIME",
+    "RECOVERY_EVIDENCE_MAX_APPROVALS",
+    "RECOVERY_EVIDENCE_MAX_EFFECTS",
     "LeaseProvisioningRequest",
     "PreDispatchFailureReceipt",
     "PreDispatchFailureRequest",
+    "RecoveryAttemptEvidence",
+    "RecoveryAttemptEvidenceClass",
+    "RecoveryEffectEvidence",
+    "RecoveryEffectScope",
+    "RecoveryGrantEvidence",
+    "RecoveryJournalSnapshot",
+    "RecoveryLeaseEvidence",
     "TrustedApprovalGrant",
     "TrustedAuthority",
     "authorize_effect_attempt",
     "ensure_effect_journal_schema",
     "persist_trusted_approval",
     "provision_lease_fence",
+    "read_effect_recovery_evidence",
     "record_pre_dispatch_failure",
     "redeem_effect_claim",
     "settle_effect_attempt",
