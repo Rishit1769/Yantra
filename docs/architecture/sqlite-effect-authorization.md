@@ -100,7 +100,8 @@ effect insert/update, attempt row and event together.
 
 Six private tables are created by `ensure_effect_journal_schema` (idempotent,
 requires an idle connection; transaction A introduced them at schema version 2,
-and transactions B and C extend the same schema to version 4):
+and transactions B, C and the pre-dispatch proof extend the same schema to
+version 5):
 
 | Table | Contents |
 |---|---|

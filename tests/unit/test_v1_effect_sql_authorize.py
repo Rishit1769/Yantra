@@ -313,8 +313,9 @@ def settle_pre_dispatch_failure(
     *,
     effect_id: UUID = EFFECT,
     sequence: int = 1,
+    include_proof: bool = True,
 ) -> None:
-    """Simulate the committed transaction-C pre-dispatch failure settlement."""
+    """Simulate the committed predecessor revocation and its proof row."""
     connection.execute(
         "UPDATE effect_journal_attempt"
         " SET state = ?, evidence_kind = ?, evidence_digest = ?"
@@ -328,6 +329,18 @@ def settle_pre_dispatch_failure(
             sequence,
         ),
     )
+
+    if include_proof:
+        connection.execute(
+            "INSERT INTO effect_journal_predispatch_evidence"
+            " (owner_id, tenant_id, effect_id, attempt_sequence, claim_digest,"
+            " evidence_kind, evidence_digest, observed_at, trusted_executor,"
+            " request_digest, recorded_at)"
+            " SELECT owner_id, tenant_id, effect_id, sequence, claim_digest,"
+            " evidence_kind, evidence_digest, recorded_at, 1, ?, recorded_at"
+            " FROM effect_journal_attempt WHERE owner_id = ? AND effect_id = ? AND sequence = ?",
+            (DIGEST_A, str(OWNER), str(effect_id), sequence),
+        )
 
 
 def rows(connection: sqlite3.Connection, table: str) -> list[sqlite3.Row]:
@@ -848,8 +861,10 @@ def test_injected_failure_rolls_back_approval_and_journal(
     assert receipt.claim.attempt_sequence == 1
 
 
+@pytest.mark.parametrize("unproven_failure_state", [False, True])
 def test_retry_requires_durable_pre_dispatch_failure_evidence(
     connection: sqlite3.Connection,
+    unproven_failure_state: bool,
 ) -> None:
     seed_lease(connection)
     seed_approval(connection)
@@ -863,7 +878,10 @@ def test_retry_requires_durable_pre_dispatch_failure_evidence(
     )
     seed_retry_authority(connection)
 
-    # The predecessor attempt is still CLAIMED: no settlement proves non-dispatch.
+    if unproven_failure_state:
+        settle_pre_dispatch_failure(connection, include_proof=False)
+
+    # A claim or unsupported state marker cannot prove non-dispatch.
     retry = request(
         effect_model=effect(state=EffectState.AUTHORIZED, sequence=1),
         expected_version=1,

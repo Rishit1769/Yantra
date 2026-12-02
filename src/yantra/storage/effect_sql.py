@@ -91,20 +91,48 @@ no advancement or dispatch is enabled. A partial, failed or unknown receipt
 never advances the batch cursor: the uncertainty is preserved for reconciliation
 instead of letting a batch skip past an effect whose outcome is unproven.
 
+A verified pre-dispatch failure at the after-A/before-B crash boundary is the
+fourth commit (``record_pre_dispatch_failure``). In one ``BEGIN IMMEDIATE``
+transaction it:
+
+* re-checks the authenticated principal against the persisted owner/tenant and
+  rebuilds the exact ``EffectBinding`` from persisted metadata;
+* samples the host-trusted clock, live policy version and authority epoch under
+  the write lock and revalidates the persisted live lease fence;
+* loads the exact attempt, rebuilds its ``DispatchClaim`` from persisted
+  metadata and refuses unless the supplied claim digest, invocation and attempt
+  sequence are the persisted ones;
+* refuses unless the attempt is still ``CLAIMED``, the effect is the current
+  ``AUTHORIZED`` effect at the expected version, and no outbound intent row
+  exists for that attempt — so only the provable after-A/before-B case can be
+  revoked and a redeemed claim can never be relabelled as a non-dispatch;
+* bounds the executor's evidence to the claim's issuance and the trusted clock,
+  flips ``CLAIMED -> PRE_DISPATCH_FAILED`` once by CAS, persists the bounded
+  evidence, advances the effect version without leaving ``AUTHORIZED`` and
+  appends one ordered ``effect.pre_dispatch_failed`` event.
+
+The logical effect stays ``AUTHORIZED`` so a bounded retry can be admitted, but
+this commit mints nothing: the retry still needs the retry authority that was
+persisted with the original authorization, which transaction A revalidates.
+Anything at or after redemption is unknown until a trusted executor proves no
+request left the host, and that classification belongs to the host lifecycle.
+
 Scope
 -----
-Transactions A, B and C only. Provider reconciliation, recovery runs, protected
-reconciliation evidence, restore fencing and the database writer pool are not
-implemented here. The host supplies SQLite connections and seeds the
-``effect_journal_lease``, ``effect_journal_approval`` and
-``effect_journal_retry_authority`` rows from its own lease, approval and retry
-subsystems; this module neither mints leases, approvals nor retry authority.
+Transactions A, B, C and the pre-dispatch proof only. Provider reconciliation,
+recovery runs, protected reconciliation evidence, restore fencing and the
+database writer pool are not implemented here. The host supplies SQLite
+connections and seeds the ``effect_journal_lease``,
+``effect_journal_approval`` and ``effect_journal_retry_authority`` rows from its
+own lease, approval and retry subsystems; this module neither mints leases,
+approvals nor retry authority.
 Writer integration follows once the SQLite foundation is committed.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -139,13 +167,15 @@ from yantra.storage.effect_contract import (
     SettlementReceipt,
     UncertaintyReason,
     canonical_operation,
+    effect_contract_digest,
     require_attempt_transition,
+    require_claim_transition,
     require_effect_transition,
     settlement_is_exact_replay,
 )
 from yantra.tools.policy import CanonicalResource, ResourceKind, proposal_digest
 
-EFFECT_JOURNAL_SCHEMA_VERSION: Final = 4
+EFFECT_JOURNAL_SCHEMA_VERSION: Final = 5
 # Short-lived claim bound; a later redemption must still revalidate fence and
 # policy, so this only limits how long an unredeemed claim stays attemptable.
 CLAIM_LIFETIME: Final = timedelta(seconds=30)
@@ -153,6 +183,13 @@ CLAIM_LIFETIME: Final = timedelta(seconds=30)
 _AUTHORIZED_EVENT_KIND: Final = "effect.authorized"
 _REDEEMED_EVENT_KIND: Final = "effect.redeemed"
 _SETTLED_EVENT_KIND: Final = "effect.settled"
+_PRE_DISPATCH_EVENT_KIND: Final = "effect.pre_dispatch_failed"
+
+# Domain separator for the pre-dispatch proof digest. The immutable contract
+# enum only discriminates transactions A, B and C, so this record carries its
+# own stable tag instead of widening the shared contract.
+_PRE_DISPATCH_TRANSACTION: Final = "pre_dispatch_failure"
+_SHA256_DIGEST_PATTERN: Final = re.compile(r"[0-9a-f]{64}")
 
 # Only a fully accepted or confirmed outcome may advance a batch cursor; a
 # partial, failed or unknown result is preserved for reconciliation instead.
@@ -206,6 +243,81 @@ class TrustedAuthority:
             raise ValueError("trusted authority time must be timezone-aware UTC")
         if self.authority_epoch < 0:
             raise ValueError("trusted authority epoch must be non-negative")
+
+
+@dataclass(frozen=True, slots=True)
+class PreDispatchFailureRequest:
+    """Proof that one claimed effect attempt never crossed the dispatch boundary.
+
+    The request carries the exact persisted authorization identity — binding,
+    effect, invocation, attempt sequence and issued claim digest — plus the
+    effect version the caller observed, the live lease fence and the trusted
+    executor's bounded evidence that no external request left the host. It
+    deliberately carries no retry authority: a bounded retry needs the authority
+    persisted with the original authorization, never a value supplied here.
+    """
+
+    binding: EffectBinding
+    effect_id: UUID
+    invocation_id: UUID
+    attempt_sequence: int
+    claim_digest: str
+    expected_version: int
+    lease_fence: LeaseFence
+    evidence: EffectEvidence
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.attempt_sequence <= MAX_EFFECT_ATTEMPTS:
+            raise ValueError("pre-dispatch attempt sequence is outside the bounded range")
+        if self.expected_version < 1:
+            raise ValueError("pre-dispatch failure requires a committed authorization version")
+        if _SHA256_DIGEST_PATTERN.fullmatch(self.claim_digest) is None:
+            raise ValueError("pre-dispatch claim digest must be a canonical sha256 digest")
+        if self.evidence.kind is not EvidenceKind.PRE_DISPATCH_FAILED:
+            raise ValueError("pre-dispatch failure requires pre-dispatch evidence")
+        if not self.evidence.trusted_executor:
+            raise ValueError("pre-dispatch failure requires a trusted executor proof")
+        if self.evidence.provider_reference is not None:
+            raise ValueError("pre-dispatch failure cannot reference a provider message")
+
+    def digest(self) -> str:
+        """Return the canonical digest of this non-dispatch proof."""
+        return effect_contract_digest(
+            {
+                "attempt_sequence": self.attempt_sequence,
+                "binding_digest": self.binding.digest(),
+                "claim_digest": self.claim_digest,
+                "effect_id": str(self.effect_id),
+                "evidence": {
+                    "evidence_digest": self.evidence.evidence_digest,
+                    "kind": self.evidence.kind.value,
+                    "observed_at": _utc_text(self.evidence.observed_at),
+                    "provider_reference": self.evidence.provider_reference,
+                    "trusted_executor": self.evidence.trusted_executor,
+                },
+                "expected_version": self.expected_version,
+                "invocation_id": str(self.invocation_id),
+                "lease_fence": {
+                    "expires_at": _utc_text(self.lease_fence.expires_at),
+                    "fence": self.lease_fence.fence,
+                    "holder_id": str(self.lease_fence.holder_id),
+                },
+                "transaction": _PRE_DISPATCH_TRANSACTION,
+            }
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PreDispatchFailureReceipt:
+    """Committed proof that one claim was revoked before any dispatch."""
+
+    committed_version: int
+    claim_digest: str
+    event_sequence: int
+    evidence: EffectEvidence
+    effect_state: EffectState
+    attempt_state: AttemptState
+    claim_state: DispatchClaimState
 
 
 _EFFECT_DDL: Final = """
@@ -398,6 +510,25 @@ CREATE TABLE IF NOT EXISTS effect_journal_observation (
 )
 """
 
+_PREDISPATCH_EVIDENCE_DDL: Final = """
+CREATE TABLE IF NOT EXISTS effect_journal_predispatch_evidence (
+    owner_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    effect_id TEXT NOT NULL,
+    attempt_sequence INTEGER NOT NULL CHECK (attempt_sequence >= 1),
+    claim_digest TEXT NOT NULL,
+    evidence_kind TEXT NOT NULL CHECK (evidence_kind = 'pre_dispatch_failed'),
+    evidence_digest TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    trusted_executor INTEGER NOT NULL CHECK (trusted_executor = 1),
+    request_digest TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    PRIMARY KEY (owner_id, effect_id, attempt_sequence),
+    FOREIGN KEY (owner_id, tenant_id, effect_id)
+        REFERENCES effect_journal_effect (owner_id, tenant_id, effect_id)
+)
+"""
+
 _BATCH_CONTINUATION_DDL: Final = """
 CREATE TABLE IF NOT EXISTS effect_journal_batch_continuation (
     owner_id TEXT NOT NULL,
@@ -423,6 +554,7 @@ _SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
     _EVENT_DDL,
     _SETTLEMENT_DDL,
     _OBSERVATION_DDL,
+    _PREDISPATCH_EVIDENCE_DDL,
     _BATCH_CONTINUATION_DDL,
 )
 
@@ -695,9 +827,16 @@ def _require_retry_basis(
     binding = request.effect.binding
     predecessor_row = _fetch_one(
         connection,
-        "SELECT state, evidence_kind, evidence_digest"
-        " FROM effect_journal_attempt"
-        " WHERE owner_id = ? AND tenant_id = ? AND effect_id = ? AND sequence = ?",
+        "SELECT a.state, EXISTS (SELECT 1 FROM effect_journal_predispatch_evidence p"
+        " WHERE p.owner_id = a.owner_id AND p.tenant_id = a.tenant_id"
+        " AND p.effect_id = a.effect_id AND p.attempt_sequence = a.sequence"
+        " AND p.claim_digest = a.claim_digest AND p.evidence_kind = a.evidence_kind"
+        " AND p.evidence_digest = a.evidence_digest AND p.trusted_executor = 1)"
+        " AND NOT EXISTS (SELECT 1 FROM effect_journal_outbound_intent i"
+        " WHERE i.owner_id = a.owner_id AND i.tenant_id = a.tenant_id"
+        " AND i.effect_id = a.effect_id AND i.attempt_sequence = a.sequence)"
+        " FROM effect_journal_attempt a"
+        " WHERE a.owner_id = ? AND a.tenant_id = ? AND a.effect_id = ? AND a.sequence = ?",
         (
             str(binding.owner_id),
             str(binding.tenant_id),
@@ -707,10 +846,8 @@ def _require_retry_basis(
     )
     if predecessor_row is None:
         raise EffectJournalDenied("retry requires a recorded predecessor attempt")
-    predecessor_state, evidence_kind, evidence_digest = predecessor_row
-    if str(predecessor_state) != AttemptState.PRE_DISPATCH_FAILED.value:
-        raise EffectJournalDenied("retry requires durable pre-dispatch failure evidence")
-    if str(evidence_kind) != EvidenceKind.PRE_DISPATCH_FAILED.value or not evidence_digest:
+    predecessor_state, has_proof = predecessor_row
+    if str(predecessor_state) != AttemptState.PRE_DISPATCH_FAILED.value or has_proof != 1:
         raise EffectJournalDenied("retry requires durable pre-dispatch failure evidence")
 
     authority = request.retry_authority
@@ -1854,6 +1991,255 @@ def settle_effect_attempt(
         raise EffectJournalError("effect journal storage operation failed") from exc
 
 
+def record_pre_dispatch_failure(
+    connection: sqlite3.Connection,
+    *,
+    principal: Principal,
+    request: PreDispatchFailureRequest,
+    sample_authority: Callable[[], TrustedAuthority],
+) -> PreDispatchFailureReceipt:
+    """Commit proven non-dispatch for one claimed attempt (after A, before B).
+
+    This is the only path that may revoke a dispatch claim. It proves the exact
+    persisted effect/attempt/claim at the expected effect version, under the
+    live lease fence, live policy and authority epoch sampled after
+    ``BEGIN IMMEDIATE``, and refuses unless the attempt is still ``CLAIMED`` with
+    no committed outbound intent. It then flips ``CLAIMED ->
+    PRE_DISPATCH_FAILED`` by CAS, persists the trusted executor's bounded
+    evidence, advances the effect version while leaving the effect
+    ``AUTHORIZED`` and appends one ordered event.
+
+    The effect stays authorized because ``FAILED`` and ``CANCELLED`` are
+    terminal: a bounded retry must remain admissible, and transaction A grants
+    it only against the retry authority persisted with the original
+    authorization. Nothing here mints retry authority, and a redeemed attempt is
+    never relabelled — a claim that reached transaction B is unknown until a
+    trusted executor classifies it. Any failure rolls the whole commit back.
+    """
+    binding = request.binding
+    if principal.owner_id != binding.owner_id or principal.tenant_id != binding.tenant_id:
+        raise EffectJournalDenied("authenticated principal does not own the effect journal scope")
+    try:
+        with _immediate_transaction(connection):
+            trusted = sample_authority()
+
+            effect_row = _fetch_one(
+                connection,
+                "SELECT tenant_id, run_id, task_id, account, policy_version,"
+                " authority_epoch, proposal_digest, state, current_attempt_sequence, version"
+                " FROM effect_journal_effect WHERE owner_id = ? AND effect_id = ?",
+                (str(binding.owner_id), str(request.effect_id)),
+            )
+            if effect_row is None:
+                raise EffectJournalDenied("effect is not recorded")
+            (
+                stored_tenant,
+                stored_run,
+                stored_task,
+                stored_account,
+                stored_policy,
+                stored_epoch,
+                stored_effect_proposal,
+                stored_effect_state,
+                stored_current_sequence,
+                stored_effect_version,
+            ) = effect_row
+            if str(stored_tenant) != str(binding.tenant_id):
+                raise EffectJournalDenied("effect belongs to a different tenant scope")
+            try:
+                persisted_binding = EffectBinding(
+                    owner_id=binding.owner_id,
+                    tenant_id=UUID(str(stored_tenant)),
+                    run_id=UUID(str(stored_run)),
+                    task_id=UUID(str(stored_task)),
+                    account=str(stored_account) if stored_account is not None else None,
+                    policy_version=str(stored_policy),
+                    authority_epoch=int(str(stored_epoch)),
+                )
+            except (ValueError, TypeError) as exc:
+                raise EffectJournalError("persisted effect binding is invalid") from exc
+            if persisted_binding != binding:
+                raise EffectJournalDenied("pre-dispatch binding does not match the recorded effect")
+
+            if persisted_binding.policy_version != trusted.policy_version:
+                raise EffectJournalDenied("policy version is stale")
+            if persisted_binding.authority_epoch != trusted.authority_epoch:
+                raise EffectJournalDenied("authority epoch is stale")
+            _require_live_lease_for(connection, persisted_binding, request.lease_fence, trusted)
+
+            attempt_row = _fetch_one(
+                connection,
+                "SELECT tenant_id, sequence, invocation_id, state, claim_digest,"
+                " proposal_digest, claim_issued_at, claim_expires_at,"
+                " fence_holder_id, fence_token, fence_expires_at, claim_id"
+                " FROM effect_journal_attempt"
+                " WHERE owner_id = ? AND effect_id = ? AND sequence = ?",
+                (str(binding.owner_id), str(request.effect_id), request.attempt_sequence),
+            )
+            if attempt_row is None:
+                raise EffectJournalDenied("attempt is not recorded")
+            (
+                attempt_tenant,
+                stored_sequence,
+                stored_invocation,
+                stored_attempt_state,
+                stored_claim_digest,
+                stored_attempt_proposal,
+                stored_issued,
+                stored_expires,
+                stored_fence_holder,
+                stored_fence_token,
+                stored_fence_expiry,
+                stored_claim_id,
+            ) = attempt_row
+            if str(attempt_tenant) != str(binding.tenant_id):
+                raise EffectJournalDenied("attempt belongs to a different tenant scope")
+            if str(stored_attempt_proposal) != str(stored_effect_proposal):
+                raise EffectJournalError("stored attempt proposal does not match the effect")
+            if int(str(stored_sequence)) != request.attempt_sequence:
+                raise EffectJournalConflict("attempt does not match the persisted attempt")
+            if str(stored_invocation) != str(request.invocation_id):
+                raise EffectJournalConflict("attempt invocation does not match the request")
+
+            persisted_claim = _rebuild_persisted_claim(
+                binding=persisted_binding,
+                effect_id=request.effect_id,
+                attempt_sequence=int(str(stored_sequence)),
+                claim_id=stored_claim_id,
+                invocation_id=stored_invocation,
+                claim_digest=stored_claim_digest,
+                proposal_digest_value=stored_attempt_proposal,
+                issued_at=stored_issued,
+                expires_at=stored_expires,
+                fence_holder=stored_fence_holder,
+                fence_token=stored_fence_token,
+                fence_expiry=stored_fence_expiry,
+            )
+            if persisted_claim.digest() != request.claim_digest:
+                raise EffectJournalConflict("claim does not match the persisted claim")
+
+            if str(stored_attempt_state) == AttemptState.REDEEMED.value:
+                raise EffectJournalConflict(
+                    "claim has already been redeemed; non-dispatch cannot be proven"
+                )
+            if str(stored_attempt_state) != AttemptState.CLAIMED.value:
+                raise EffectJournalConflict("claim is not revocable in its current state")
+
+            intent_row = _fetch_one(
+                connection,
+                "SELECT 1 FROM effect_journal_outbound_intent"
+                " WHERE owner_id = ? AND effect_id = ? AND attempt_sequence = ?",
+                (str(binding.owner_id), str(request.effect_id), request.attempt_sequence),
+            )
+            if intent_row is not None:
+                raise EffectJournalConflict("outbound intent is already recorded for this attempt")
+
+            if str(stored_effect_state) != EffectState.AUTHORIZED.value:
+                raise EffectJournalConflict("effect state conflict")
+            if int(str(stored_current_sequence)) != request.attempt_sequence:
+                raise EffectJournalConflict("attempt is not the current effect attempt")
+            if int(str(stored_effect_version)) != request.expected_version:
+                raise EffectJournalConflict("effect version conflict")
+
+            if request.evidence.observed_at > trusted.now:
+                raise EffectJournalDenied("evidence was observed ahead of the trusted clock")
+            if request.evidence.observed_at < persisted_claim.issued_at:
+                raise EffectJournalDenied("evidence predates the dispatch claim")
+
+            try:
+                require_attempt_transition(AttemptState.CLAIMED, AttemptState.PRE_DISPATCH_FAILED)
+                require_claim_transition(DispatchClaimState.ISSUED, DispatchClaimState.REVOKED)
+            except ValueError as exc:
+                raise EffectJournalConflict("pre-dispatch revocation is not permitted") from exc
+
+            now_text = _utc_text(trusted.now)
+            attempt_cursor = connection.execute(
+                "UPDATE effect_journal_attempt SET state = ?, evidence_kind = ?,"
+                " evidence_digest = ?, updated_at = ?"
+                " WHERE owner_id = ? AND tenant_id = ? AND effect_id = ? AND sequence = ?"
+                " AND state = ? AND claim_digest = ?",
+                (
+                    AttemptState.PRE_DISPATCH_FAILED.value,
+                    request.evidence.kind.value,
+                    request.evidence.evidence_digest,
+                    now_text,
+                    str(binding.owner_id),
+                    str(persisted_binding.tenant_id),
+                    str(request.effect_id),
+                    request.attempt_sequence,
+                    AttemptState.CLAIMED.value,
+                    request.claim_digest,
+                ),
+            )
+            if attempt_cursor.rowcount != 1:
+                raise EffectJournalConflict("claim is not revocable in its current state")
+
+            # The logical effect must stay AUTHORIZED: FAILED and CANCELLED are
+            # terminal, and only an authorized effect can admit a bounded retry.
+            effect_cursor = connection.execute(
+                "UPDATE effect_journal_effect SET version = version + 1, updated_at = ?"
+                " WHERE owner_id = ? AND tenant_id = ? AND effect_id = ?"
+                " AND state = ? AND current_attempt_sequence = ? AND version = ?",
+                (
+                    now_text,
+                    str(binding.owner_id),
+                    str(persisted_binding.tenant_id),
+                    str(request.effect_id),
+                    EffectState.AUTHORIZED.value,
+                    request.attempt_sequence,
+                    request.expected_version,
+                ),
+            )
+            if effect_cursor.rowcount != 1:
+                raise EffectJournalConflict("effect version conflict")
+
+            connection.execute(
+                "INSERT INTO effect_journal_predispatch_evidence ("
+                " owner_id, tenant_id, effect_id, attempt_sequence, claim_digest,"
+                " evidence_kind, evidence_digest, observed_at, trusted_executor,"
+                " request_digest, recorded_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(binding.owner_id),
+                    str(persisted_binding.tenant_id),
+                    str(request.effect_id),
+                    request.attempt_sequence,
+                    request.claim_digest,
+                    request.evidence.kind.value,
+                    request.evidence.evidence_digest,
+                    _utc_text(request.evidence.observed_at),
+                    1,
+                    request.digest(),
+                    now_text,
+                ),
+            )
+            event_sequence = _append_event(
+                connection,
+                binding=persisted_binding,
+                effect_id=request.effect_id,
+                invocation_id=request.invocation_id,
+                kind=_PRE_DISPATCH_EVENT_KIND,
+                evidence_digest=request.digest(),
+                created_at=trusted.now,
+            )
+            receipt = PreDispatchFailureReceipt(
+                committed_version=request.expected_version + 1,
+                claim_digest=persisted_claim.digest(),
+                event_sequence=event_sequence,
+                evidence=request.evidence,
+                effect_state=EffectState.AUTHORIZED,
+                attempt_state=AttemptState.PRE_DISPATCH_FAILED,
+                claim_state=DispatchClaimState.REVOKED,
+            )
+        return receipt
+    except sqlite3.IntegrityError as exc:
+        raise EffectJournalConflict("effect journal integrity conflict") from exc
+    except sqlite3.OperationalError as exc:
+        raise EffectJournalError("effect journal storage operation failed") from exc
+    except sqlite3.Error as exc:
+        raise EffectJournalError("effect journal storage operation failed") from exc
+
+
 __all__ = [
     "CLAIM_LIFETIME",
     "EFFECT_JOURNAL_SCHEMA_VERSION",
@@ -1861,9 +2247,12 @@ __all__ = [
     "EffectJournalDenied",
     "EffectJournalError",
     "EffectJournalInitializationError",
+    "PreDispatchFailureReceipt",
+    "PreDispatchFailureRequest",
     "TrustedAuthority",
     "authorize_effect_attempt",
     "ensure_effect_journal_schema",
+    "record_pre_dispatch_failure",
     "redeem_effect_claim",
     "settle_effect_attempt",
 ]
