@@ -36,8 +36,22 @@ are tracked in P13. The next phase covers trusted authorization and tools.
 ## v1.0.0 authorization and tools (P04)
 
 Versioned registrations and bounded invocation have local coverage for the
-trusted in-process and restricted subprocess paths. See the
-[implemented tool contract](docs/architecture/tool-contract.md).
+trusted in-process and restricted subprocess paths. The runtime intersects
+exact grants, binds trusted previews to signed claims, and checks the
+authenticated owner before advertising or dispatching workspace and HTTPS
+reads. Mail adapter registration admits explicitly classified reads and
+quarantines draft writes pending durable dispatch.
+
+Local tests cover the worker and controlled-interaction admission contracts.
+Native Windows workspace support, live isolation and browser or desktop
+controls still require platform evidence. Durable effects and cross-feature
+draft-only verification remain open.
+
+- [Tool contracts](docs/architecture/tool-contract.md)
+- [Exact tool dispatch](docs/architecture/exact-tool-dispatch.md)
+- [Scoped workspace](docs/architecture/scoped-workspace.md)
+- [Scoped HTTPS reads](docs/architecture/scoped-http-read.md)
+- [Draft-only mail](docs/security/draft-only-mail.md)
 
 ## YANTRA-004 Secure Tool Runtime — V05 Engineering Closure
 

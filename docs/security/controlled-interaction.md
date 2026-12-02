@@ -10,9 +10,10 @@ operator/controller is sufficient to admit one interaction request. It does
 hold credentials, open a socket or read a live profile, and it is not wired
 into the runtime.
 
-Status: implemented and unit-tested as an admission contract. Positive cases
-use trusted-host fixtures only. No browser backend, desktop adapter or
-platform capability is implemented or claimed.
+Status: implemented and unit-tested as an admission contract with two explicit
+observation tool registrations. Positive cases use trusted-host fixtures only.
+No browser backend, desktop adapter or platform capability is implemented or
+claimed.
 
 ## Scope and non-claims
 
@@ -219,6 +220,73 @@ approval = host.record_approval(preview, approver_id=approver_id)
 # decide() then yields at most a prepared outcome; dispatch stays false until P05.
 ```
 
+## Registered observation tools
+
+`yantra.tools.interaction_tools` wires the observation half of this contract to
+ordinary read-only tool registrations. It exposes exactly two tools and
+nothing else:
+
+| Tool | Scope | Surface | Operation |
+|---|---|---|---|
+| `browser.observe_page` | `browser.observe` | `browser` | `observe_page` |
+| `desktop.observe_window` | `desktop.observe` | `desktop` | `observe_window` |
+
+No navigation, click, form, upload, download, message or mail tool is built or
+registered. Consequential interaction remains disabled until the P05 durable
+dispatch journal, exactly as in the admission contract.
+
+Construction is an explicit, trusted host step. `build_interaction_observation_tool`
+requires an active `verified` controller record for the selected surface whose
+owner equals the host-supplied owner, and it fixes the canonical target and
+state fingerprint from that record. The input model is empty: owner, surface,
+backend, target, state, controls and limits are host facts and never appear in
+the schema, so a model cannot select or widen any of them. The definition is
+registered with an explicit `ToolRegistry.register` call and carries the own
+scope and the fixed `owner_id`, so the engine's existing owner/scope ceiling
+still applies before the executor runs.
+
+The host supplies an `ObservationBackend` for one surface:
+
+```python
+class ObservationBackend(Protocol):
+    surface: InteractionSurface
+
+    def observe(
+        self, *, target: InteractionTarget, max_text_bytes: int, deadline: float
+    ) -> BackendObservation: ...
+```
+
+`BackendObservation` carries the text and the target/state the backend
+*actually* observed. A backend for one surface cannot serve the other; a
+missing, wrong-surface or non-conforming backend is rejected at construction,
+so there is no useful runtime action without a real platform backend.
+
+Per invocation the tool:
+
+1. rejects a changed backend surface;
+2. builds the admission request from the fixed target, the host's current
+   configuration generation and authority epoch, and a bounded deadline;
+3. requires an `allow` observation decision with dispatch permitted;
+4. revalidates immediately before calling the backend;
+5. calls `observe(target=..., max_text_bytes=..., deadline=...)`;
+6. rejects any result that is not a `BackendObservation` or whose reported
+   target/state differs from the admitted target, before reading its text;
+7. revalidates the controller again, so a deactivation, replacement, state
+   change or deadline expiry during the call denies the result;
+8. accepts only strict UTF-8 text without NUL/control characters, within both
+   the text byte ceiling and the declared canonical-JSON output ceiling, and
+   returns it with a SHA-256 digest and byte count.
+
+Every denial is one fixed code and message. No owner, context, target, evidence
+identifier, backend name, credential, cookie, header, browser profile data or
+raw OS/backend exception text is returned. Text is untrusted data; it is never
+parsed, followed or treated as instructions.
+
+Because the target and state are fixed at construction, a navigation or window
+change makes the observation fail closed with `target_changed` until the host
+re-probes the controller and rebuilds the registration. Restarting either side
+does not restore authority.
+
 ## Integration prerequisites
 
 This contract is not wired into the runtime. Before any adapter treats a
@@ -226,10 +294,12 @@ consequence as dispatchable or claims a platform capability:
 
 * A real browser adapter (isolated Playwright context, per-surface resource
   bounds, download quarantine, egress enforcement for every subresource) that
-  produces the evidence records described here.
+  produces the evidence records described here and implements
+  `ObservationBackend` with actual post-observation target reporting.
 * A real desktop adapter per OS that verifies the concrete app/window, checks
-  the actual OS permissions before each action, excludes protected content and
-  fails explicitly when the platform has no supported control.
+  the actual OS permissions before each action and observation, excludes
+  protected content, reports the actually observed window and fails explicitly
+  when the platform has no supported control.
 * The P05 durable effect journal and single-use dispatch claim, plus a later
   contract version that permits consequential dispatch. Nothing in this module
   debits an occurrence, issues a claim or records an effect.
@@ -240,30 +310,47 @@ consequence as dispatchable or claims a platform capability:
 
 ## Verification
 
-Focused suite: `uv run pytest tests/unit/test_v1_interaction.py` (59 tests:
-observation admission for both surfaces, absent/deactivated/candidate/revoked
-evidence, surface-operation mismatch, every mandatory browser and desktop
-control, generation/authority/expiry/deadline denial, owner/context/target/
-state substitution, model hint and coordinate non-authority, preview and
-approval provenance, changed state, expiry, fabricated and cross-preview
-evidence, durability unavailability, no consequential dispatch, prohibited
-delivery precedence, revalidation, redacted diagnostics and strict data-
-contract rejection). Static checks: `uv run ruff check`, `uv run ruff format
---check` and `uv run pyright` (strict) over the module.
+Focused suites:
+
+* `uv run pytest tests/unit/test_v1_interaction.py` — 59 tests covering
+  observation admission for both surfaces, absent/deactivated/candidate/revoked
+  evidence, surface-operation mismatch, every mandatory browser and desktop
+  control, generation/authority/expiry/deadline denial, owner/context/target/
+  state substitution, model hint and coordinate non-authority, preview and
+  approval provenance, changed state, expiry, fabricated and cross-preview
+  evidence, durability unavailability, no consequential dispatch, prohibited
+  delivery precedence, revalidation, redacted diagnostics and strict data-
+  contract rejection.
+* `uv run pytest tests/unit/test_v1_interaction_tools.py` — 29 tests covering a
+  normal engine-dispatched observation for both surfaces, empty input schema,
+  foreign-owner and missing-scope denial before dispatch, absent/deactivated
+  backend, changed target and state, missing control, expired evidence and
+  authority rotation, non-conforming backend results, target mismatch, backend
+  exception redaction, oversized and control-character text, output ceiling,
+  deadline enforcement around the backend call, evidence change during the
+  call, constructor/backend validation, explicit registration and the
+  observation-only tool surface.
+
+Static checks: `uv run ruff check`, `uv run ruff format --check` and
+`uv run pyright` (strict) over the source modules.
 
 ## Known limitations
 
-* Admission is only as sound as the trusted controller probe; this module
-  cannot detect a false probe report.
+* Admission is only as sound as the trusted controller probe and backend
+  report; this module cannot detect a false probe or a backend that lies about
+  the target it observed. Returned text is whatever the trusted backend
+  observed, so the backend must exclude credentials, headers, profile data and
+  protected content; this contract cannot redact page-rendered secrets.
 * Previews, approvals and evidence are process-local. A restarted process has
   no active capability until a new probe is recorded, which is intentional.
+* A registered tool is pinned to the target/state observed at construction;
+  any change requires a fresh probe and a rebuilt registration.
 * Sequence-level mail-send detection is not modelled: a delivery operation is
   denied, but a chain of generic clicks that ends in a provider send UI is a
   residual adapter risk documented by §8.5.
 * No browser backend, desktop driver, OS permission check, journal or runtime
-  integration is implemented, so no macOS, Windows or Linux capability claim
-  is made.
+  composition is implemented, so no macOS, Windows or Linux capability claim
+  is made. The tests use fixture backends only.
 
-The trusted adapter supplies a canonical action digest for each consequential
-preview. A changed action digest invalidates approval. The host binds approval
-to the preview owner.
+A registered observation tool pins the evidence ID and activation revision.
+Replacing or reactivating controller evidence requires a fresh registration.
