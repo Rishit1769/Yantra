@@ -55,6 +55,52 @@ response headers, `content_type`, body, `sha256`, `byte_count`,
 `redirect_count`, the `pinned_address` actually connected to, and the
 `tls_server_name` used for SNI.
 
+## Registered read tool (`http.read_text`)
+
+`yantra.tools.http_read_tool` exposes one narrow, opt-in capability over an
+application-constructed `HttpReadClient`. Building or importing the module
+opens no socket, resolves no name, probes no capability, and registers nothing.
+
+* **Host binding.** The application passes the verified `owner_id` and a client
+  whose `HttpEndpoint` set and exact request targets were already approved. The
+  registered definition carries that owner and the explicit `network.read`
+  permission scope. The engine hides the schema from a foreign owner or a run
+  without the scope, and refuses direct dispatch in both cases.
+* **Input.** Exactly one field, `url`, with the primitive's 2048-byte URL
+  ceiling. Endpoints, ports, paths, roots, owners, limits, and policy are not
+  model input and do not appear in the provider schema.
+* **Output.** `HttpReadTextObservation` contains only the observation status
+  (`ok`/`denied`), the HTTP status code, the media type, the text, the SHA-256
+  digest, and the byte count. Response headers, cookies, `Set-Cookie`,
+  authorization-like values, the final URL, the pinned address, the TLS server
+  name, redirect counts, and endpoint internals are never forwarded. A denial
+  carries one stable code and a fixed message; it never echoes the URL, host,
+  body, or OS text.
+* **Content policy.** Only a `2xx` response whose media type is `text/plain` and
+  whose body is strict UTF-8 without NUL or control characters (tab, newline,
+  and carriage return excepted) is delivered as untrusted text. HTML, other media types and missing media types,
+  non-2xx statuses, binary bodies, and undecodable text fail closed without
+  returning the body.
+* **Bounds.** `HttpReadToolLimits` adds a per-response `max_text_bytes` (default
+  64 KiB) and a declared `max_output_bytes` ceiling (default 256 KiB) that is
+  checked against the exact canonical-JSON envelope before delivery, so an
+  oversized observation becomes a bounded denial instead of a late executor
+  failure. The client's own URL, header, body, redirect, and total-deadline
+  bounds continue to apply unchanged.
+* **Transport.** The handler calls the existing `HttpReadClient.read`, so exact
+  target matching, public-address validation, address pinning, SNI and
+  certificate verification, redirect revalidation, and the absolute deadline
+  are the committed primitive's behavior, not a reimplementation.
+* **Untrusted data.** Delivered text is an observation, never an instruction or
+  authority. Nothing here follows links, executes content, or injects
+  credentials.
+
+```python
+client = HttpReadClient([HttpEndpoint("docs.example", targets=("/guide",))])
+tool = build_http_read_tool(client, owner_id=verified_owner)
+registry.register(tool)  # explicit opt-in; nothing is auto-registered
+```
+
 ## Enforcement points
 
 | Control | Where | Behavior |
@@ -114,6 +160,23 @@ DNS and a scripted `httpcore` backend:
 * a resolver that blocks forever is bounded by the caller's remaining deadline,
   and a second read fails closed without starting a second resolver thread;
 * no ambient credential or proxy header reaches the wire.
+
+The registered-tool integration (`tests/unit/test_v1_http_read_tool.py`) adds
+fixture-backed evidence that:
+
+* normal mock model → tool → model engine dispatch delivers the bounded typed
+  observation with status, media type, text, digest, and byte count;
+* a foreign owner or a run missing `network.read` sees no provider schema and
+  receives a bounded `tool_not_permitted` result; a direct executor call
+  without an engine claim is likewise denied;
+* response headers, `Set-Cookie`, API-key-like headers, server banners, and
+  binary or non-2xx bodies never reach the observation;
+* a URL outside the exact approved path or host is denied before the resolver
+  or scripted transport is called;
+* non-UTF-8 bodies and observations above the declared text or output ceiling
+  become bounded denials with no content;
+* building the tool registers nothing; explicit registration adds exactly one
+  `READ_ONLY` definition.
 
 **Not verified here, and not claimed:**
 
