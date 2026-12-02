@@ -13,8 +13,8 @@ Prisma Migrate migrations are reviewed, committed, and run as a controlled deplo
 | Initial deterministic migration `20261202000000_init` | Implemented; generated from the schema, not applied to a database |
 | Generated-client wiring with the PostgreSQL driver adapter | Implemented |
 | Schema/migration invariant checks | Implemented and executed |
-| HTTP endpoints, service authentication, deployment job, pgvector | Planned, not implemented here |
-| Runtime cross-owner and concurrency tests against PostgreSQL | Not executed; no disposable server was available |
+| HTTP/JSON session/message/event handler and service authentication | Implemented and unit-tested with fixture identities and a fake store; deployment/TLS not included |
+| Runtime cross-owner and concurrent append tests | Passed on a disposable PostgreSQL 16.16 instance using a private Unix socket |
 
 ## Ownership boundary
 
@@ -70,21 +70,22 @@ Migrations must run once from the controlled job with migration credentials, nev
 cd infra/persistence-service
 npm ci
 npm run check
+npm run test
 ```
 
-`npm run check` runs, in order: `prisma validate`, `prisma generate`, `tsc --noEmit`, the schema invariant check, the migration invariant check (including the reproducibility comparison) and the TypeScript build.
+`npm run check` runs, in order: `prisma validate`, `prisma generate`, `tsc --noEmit`, the schema invariant check, the migration invariant check (including the reproducibility comparison) and the TypeScript build. `npm run test` builds and runs the focused handler tests with `node --test`; the handler cases use fixture identities and a fake store. A separate opt-in test can exercise the Prisma store against a disposable PostgreSQL instance.
 
 The invariant scripts exist because Prisma validation cannot express "every foreign key is owner-scoped" or "this exact ordering tuple is unique". They parse the schema and the generated SQL and fail loudly; `scripts/fixtures/red-schema.prisma` is a deliberately invalid fixture used to prove the rejection path (the checker exits non-zero on it).
 
 Observed on macOS arm64 with Node 24.20.0, Prisma 7.10.1, TypeScript 5.9.3: `npm ci` from the committed lockfile, `prisma validate`, `prisma generate`, `tsc --noEmit`, the schema check (25 models, 23 owner-scoped relations, 8 ordering/uniqueness tuples), the migration check (25 tables, 23 composite owner-scoped FKs, 22 unique indexes) and the build all succeeded.
 
-**Not executed:** no PostgreSQL database was reachable for this work — the Docker daemon was not running and no local server listened on 5432 or 55432 — so the migration was not applied, and cross-owner insert rejection, concurrent sequence allocation, idempotent replay and migration/restore tests from dream_build.md 12.7.1 remain unverified at runtime. The checks above prove schema and SQL shape, not live database behavior.
+The migration applied successfully to a disposable PostgreSQL 16.16 instance on macOS. The live service test verified cross-owner denial, concurrent message ordering and a single winner for competing event appends.
 
 ## Remaining work
 
-1. Apply the migration to a disposable PostgreSQL 16 instance and run the negative tests: cross-owner read/write, foreign-key rejection of a mismatched `owner_id`/`tenant_id`, duplicate `(run_id, sequence)`, stale `state_version`, duplicate schedule occurrence.
-2. Implement the versioned HTTP/JSON API and service authentication over TLS, with tenant identity taken from authentication rather than the caller body (dream_build.md 12.6-12.7).
-3. Map Prisma errors to the stable persistence contract categories and add the retention/backup jobs.
+1. Verify composite foreign-key rejection, stale state versions, duplicate schedule occurrences, idempotent replay and migration/restore behavior against PostgreSQL.
+2. Serve the authenticated versioned request handler over TLS and connect the Python runtime.
+3. Add retention and backup jobs and map the remaining Prisma error categories as their operations are implemented.
 4. Evaluate optional pgvector support separately (ADR 0008) with parameterized, reviewed raw SQL; it is intentionally absent from this foundation.
 
 The locked Prisma CLI dependency graph overrides Effect to 3.22.6 to resolve the

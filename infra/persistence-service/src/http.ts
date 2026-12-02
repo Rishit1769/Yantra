@@ -1,0 +1,318 @@
+/**
+ * Fixed-route, transport-neutral HTTP/JSON handler for the persistence service.
+ *
+ * The handler owns routing, authentication, bounded JSON decoding, scope
+ * authorization, identity cross-checking and error/status mapping. It performs
+ * no I/O beyond delegating to the injected store, so the exact production code
+ * path is exercised by tests with fixture identity and a fake store.
+ *
+ * Routes (all versioned under `/v1`):
+ *
+ *   GET  /v1/health                     unauthenticated readiness, no secrets
+ *   POST /v1/sessions                   create an owner-scoped session
+ *   GET  /v1/sessions/{id}              read an authorized session
+ *   POST /v1/sessions/{id}/messages     append one message atomically
+ *   GET  /v1/sessions/{id}/messages     list messages by ordinal cursor
+ *   POST /v1/runs/{id}/events           append the next per-run event
+ *   GET  /v1/runs/{id}/events           list events by sequence cursor
+ *
+ * TLS is terminated by the deployment proxy in front of this handler; the
+ * bearer token is only meaningful over an authenticated transport. JSON bodies
+ * are bounded by {@link MAX_REQUEST_BYTES}; list responses are bounded by
+ * `MAX_PAGE_LIMIT`.
+ */
+
+import {
+  BearerTokenAuthenticator,
+  getHeader,
+  hasScope,
+  type Authenticator,
+  type TokenVerifier,
+} from "./auth.js";
+import {
+  API_VERSION,
+  MAX_REQUEST_BYTES,
+  SERVICE_NAME,
+  asObject,
+  crossCheckIdentity,
+  isUuid,
+  parseAppendEvent,
+  parseAppendMessage,
+  parseCreateSession,
+  parseCursor,
+  parsePageLimit,
+  type Scope,
+  type WorkloadIdentity,
+} from "./contracts.js";
+import {
+  ForbiddenError,
+  MethodNotAllowedError,
+  NotFoundError,
+  PayloadTooLargeError,
+  PersistenceServiceError,
+  UnsupportedVersionError,
+  ValidationError,
+} from "./errors.js";
+import type { PersistenceStore } from "./store.js";
+
+export interface ServiceRequest {
+  readonly method: string;
+  readonly path: string;
+  readonly headers: Readonly<Record<string, string | undefined>>;
+  readonly body?: string;
+}
+
+export interface ServiceResponse {
+  readonly status: number;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: string;
+}
+
+export interface HandlerOptions {
+  readonly authenticator: Authenticator;
+  readonly store: PersistenceStore;
+  readonly maxRequestBytes?: number;
+}
+
+export type ServiceHandler = (request: ServiceRequest) => Promise<ServiceResponse>;
+
+interface RouteContext {
+  readonly identity: WorkloadIdentity;
+  readonly store: PersistenceStore;
+  readonly request: ServiceRequest;
+  readonly query: URLSearchParams;
+  readonly segment: string | undefined;
+}
+
+const JSON_HEADERS: Readonly<Record<string, string>> = {
+  "content-type": "application/json; charset=utf-8",
+  "cache-control": "no-store",
+};
+
+function json(status: number, payload: unknown, extra: Record<string, string> = {}): ServiceResponse {
+  return {
+    status,
+    headers: { ...JSON_HEADERS, ...extra },
+    body: JSON.stringify(payload),
+  };
+}
+
+function versionEnvelope(payload: Record<string, unknown>): Record<string, unknown> {
+  return { schemaVersion: API_VERSION, ...payload };
+}
+
+function errorResponse(error: unknown): ServiceResponse {
+  if (error instanceof PersistenceServiceError) {
+    const extra: Record<string, string> = {};
+    if (error.status === 401) {
+      extra["www-authenticate"] = "Bearer";
+    }
+    if (error.status === 405) {
+      extra["allow"] = "GET, POST";
+    }
+    return json(
+      error.status,
+      { error: { code: error.code, message: error.message } },
+      extra,
+    );
+  }
+  // Never surface internal errors, SQL or row contents to the caller.
+  return json(500, {
+    error: { code: "internal_error", message: "the persistence service failed to process the request" },
+  });
+}
+
+function requireBody(request: ServiceRequest): Record<string, unknown> {
+  if (request.body === undefined || request.body.trim().length === 0) {
+    throw new ValidationError("a JSON body is required");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(request.body);
+  } catch {
+    throw new ValidationError("the request body is not valid JSON");
+  }
+  return asObject(parsed);
+}
+
+function authorize(identity: WorkloadIdentity, scope: Scope): void {
+  if (!hasScope(identity, scope)) {
+    throw new ForbiddenError("insufficient_scope", `the workload identity lacks scope ${scope}`);
+  }
+}
+
+function splitPath(path: string): { pathname: string; query: URLSearchParams } {
+  const index = path.indexOf("?");
+  if (index === -1) {
+    return { pathname: path, query: new URLSearchParams() };
+  }
+  return {
+    pathname: path.slice(0, index),
+    query: new URLSearchParams(path.slice(index + 1)),
+  };
+}
+
+/** Build the request handler over an injected authenticator and store. */
+export function createServiceHandler(options: HandlerOptions): ServiceHandler {
+  const maxRequestBytes = options.maxRequestBytes ?? MAX_REQUEST_BYTES;
+
+  return async (request: ServiceRequest): Promise<ServiceResponse> => {
+    try {
+      const method = request.method.toUpperCase();
+      const { pathname, query } = splitPath(request.path);
+
+      const declaredVersion = getHeader(request.headers, "x-yantra-api-version");
+      if (declaredVersion !== undefined && declaredVersion.trim() !== API_VERSION) {
+        throw new UnsupportedVersionError();
+      }
+
+      const segments = pathname.split("/").filter((part) => part.length > 0);
+
+      // Readiness is deliberately unauthenticated and reveals no secrets.
+      if (method === "GET" && segments.length === 2 && segments[0] === "v1" && segments[1] === "health") {
+        return json(200, { status: "ok", service: SERVICE_NAME, schemaVersion: Number(API_VERSION) });
+      }
+
+      const body = request.body;
+      if (body !== undefined && Buffer.byteLength(body, "utf8") > maxRequestBytes) {
+        throw new PayloadTooLargeError();
+      }
+
+      const identity = await options.authenticator.authenticate(request.headers);
+      const context: RouteContext = {
+        identity,
+        store: options.store,
+        request,
+        query,
+        segment: segments[2],
+      };
+
+      if (segments[0] !== "v1") {
+        throw new NotFoundError("the requested route does not exist");
+      }
+
+      if (segments.length === 2 && segments[1] === "sessions") {
+        if (method !== "POST") {
+          throw new MethodNotAllowedError();
+        }
+        return await createSession(context);
+      }
+
+      if (segments.length === 3 && segments[1] === "sessions") {
+        if (method !== "GET") {
+          throw new MethodNotAllowedError();
+        }
+        return await getSession(context);
+      }
+
+      if (segments.length === 4 && segments[1] === "sessions" && segments[3] === "messages") {
+        if (method === "POST") {
+          return await appendMessage(context);
+        }
+        if (method === "GET") {
+          return await listMessages(context);
+        }
+        throw new MethodNotAllowedError();
+      }
+
+      if (segments.length === 4 && segments[1] === "runs" && segments[3] === "events") {
+        if (method === "POST") {
+          return await appendEvent(context);
+        }
+        if (method === "GET") {
+          return await listEvents(context);
+        }
+        throw new MethodNotAllowedError();
+      }
+
+      throw new NotFoundError("the requested route does not exist");
+    } catch (error) {
+      return errorResponse(error);
+    }
+  };
+}
+
+async function createSession(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "sessions:write");
+  const body = requireBody(context.request);
+  crossCheckIdentity(body, context.identity);
+  const session = await context.store.createSession(context.identity, parseCreateSession(body));
+  return json(201, versionEnvelope({ session }));
+}
+
+async function getSession(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "sessions:read");
+  const sessionId = requirePathUuid(context.segment, "sessionId");
+  const session = await context.store.getSession(context.identity, sessionId);
+  return json(200, versionEnvelope({ session }));
+}
+
+async function appendMessage(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "sessions:write");
+  const sessionId = requirePathUuid(context.segment, "sessionId");
+  const body = requireBody(context.request);
+  crossCheckIdentity(body, context.identity);
+  const message = await context.store.appendMessage(
+    context.identity,
+    sessionId,
+    parseAppendMessage(body),
+  );
+  return json(201, versionEnvelope({ message }));
+}
+
+async function listMessages(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "sessions:read");
+  const sessionId = requirePathUuid(context.segment, "sessionId");
+  const afterOrdinal = parseCursor(context.query.get("afterOrdinal"), "afterOrdinal");
+  const limit = parsePageLimit(context.query.get("limit"));
+  const messages = await context.store.listMessages(context.identity, sessionId, {
+    afterOrdinal,
+    limit,
+  });
+  return json(200, versionEnvelope({ sessionId, messages, count: messages.length }));
+}
+
+async function appendEvent(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "events:write");
+  const runId = requirePathUuid(context.segment, "runId");
+  const body = requireBody(context.request);
+  crossCheckIdentity(body, context.identity);
+  const event = await context.store.appendEvent(
+    context.identity,
+    runId,
+    parseAppendEvent(body),
+  );
+  return json(201, versionEnvelope({ event }));
+}
+
+async function listEvents(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "events:read");
+  const runId = requirePathUuid(context.segment, "runId");
+  const afterSequence = parseCursor(context.query.get("afterSequence"), "afterSequence");
+  const limit = parsePageLimit(context.query.get("limit"));
+  const events = await context.store.listEvents(context.identity, runId, {
+    afterSequence,
+    limit,
+  });
+  return json(200, versionEnvelope({ runId, events, count: events.length }));
+}
+
+function requirePathUuid(value: string | undefined, field: string): string {
+  if (!isUuid(value)) {
+    throw new ValidationError(`${field} path segment must be a UUID`);
+  }
+  return value;
+}
+
+/** Convenience factory for the common bearer-token deployment. */
+export function createBearerHandler(
+  verifier: TokenVerifier,
+  store: PersistenceStore,
+  maxRequestBytes?: number,
+): ServiceHandler {
+  return createServiceHandler({
+    authenticator: new BearerTokenAuthenticator(verifier),
+    store,
+    ...(maxRequestBytes === undefined ? {} : { maxRequestBytes }),
+  });
+}
