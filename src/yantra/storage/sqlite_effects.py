@@ -63,6 +63,7 @@ from yantra.storage.effect_sql import (
     EffectJournalDenied,
     EffectJournalError,
     LeaseProvisioningRequest,
+    OriginalRetryGrant,
     PreDispatchFailureReceipt,
     PreDispatchFailureRequest,
     TrustedApprovalGrant,
@@ -274,6 +275,7 @@ class SQLiteEffectJournal:
         *,
         invocation_id: UUID,
         claim_id: UUID,
+        original_retry_grant: OriginalRetryGrant | None = None,
     ) -> AuthorizeAttemptReceipt:
         """Commit transaction A under a measured reserve (ordinary lane)."""
         return await self._engine.submit_effect_write(
@@ -285,6 +287,7 @@ class SQLiteEffectJournal:
                     invocation_id=invocation_id,
                     claim_id=claim_id,
                     sample_authority=self._sample_authority,
+                    original_retry_grant=original_retry_grant,
                 ),
                 run_id=request.effect.binding.run_id,
             )
