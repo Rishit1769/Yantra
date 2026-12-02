@@ -79,18 +79,30 @@ All statements run inside one `BEGIN IMMEDIATE` transaction:
    retry authority to match the original authority persisted in
    `effect_journal_retry_authority`. A caller-inflated budget, a still-issued
    claim or an unsettled attempt is refused.
-8. **Effect and attempt.** The logical effect becomes `AUTHORIZED` with the new
+8. **Original retry grant.** The optional `original_retry_grant` argument is
+   the only way a retry budget enters the journal. It is a host/boundary seam:
+   the runtime authenticates the original approved grant outside the journal,
+   and transaction A accepts it **only on the first attempt**. Under the same
+   write lock it must name the exact owner/tenant/effect scope, bind the
+   immutable proposal digest and the live policy version, sit inside the
+   contract's attempt ceiling and expire after the sampled clock but no later
+   than the persisted approval expiry. It is then inserted once, in the same
+   commit as the first approval debit and attempt, so an approval rollback
+   removes the grant too. A grant presented on a later attempt (late) or one
+   that is stale, mismatched, expired, outliving the approval or already
+   recorded is refused, and a retry can never widen or replace it.
+9. **Effect and attempt.** The logical effect becomes `AUTHORIZED` with the new
    attempt sequence and `version + 1`. The attempt row stores the claim id,
    claim digest, proposal digest, claim/fence timestamps, approval reference and
    the canonical authorization digest. Every persisted timestamp
    (`created_at`, `updated_at`, `recorded_at`, claim `issued_at`) comes from the
    sampled clock, while the caller-authored `authorized_at` remains inside the
    request digest used as authorization evidence.
-9. **Claim derivation check.** The claim is derived from the trusted
+10. **Claim derivation check.** The claim is derived from the trusted
    `invocation_id`/`claim_id` plus request fields and bounded by the persisted
    approval expiry, then read back from the attempt row and compared
    field-by-field and by digest. Any mismatch aborts the transaction.
-10. **Authorization event.** One `effect.authorized` event is appended with the
+11. **Authorization event.** One `effect.authorized` event is appended with the
     next `(owner_id, run_id)` sequence and the authorization digest as evidence.
 
 `COMMIT` returns the receipt. Any exception rolls back the approval update,
@@ -109,7 +121,7 @@ version 6):
 | `effect_journal_attempt` | Invocation/claim IDs, claim digest, proposal digest, fence metadata, approval reference, authorization digest, optional settlement evidence |
 | `effect_journal_approval` | Host-provisioned approvals, their exact proposal/run/task/policy/epoch binding and single consumption |
 | `effect_journal_lease` | Host-provided live fence snapshot per `(owner, run)` with policy/epoch stamp |
-| `effect_journal_retry_authority` | Host-provided original bounded retry authority per effect |
+| `effect_journal_retry_authority` | Host-verified original bounded retry authority per effect, written once by transaction A with the first authorization |
 | `effect_journal_event` | Ordered authorization evidence per `(owner, run)` |
 
 The attempt and event tables reference the effect through a composite
@@ -150,6 +162,16 @@ absent.
   matching original authority permits the next attempt, which consumes no
   second approval, advances the effect sequence and version, and appends a
   second event.
+- The first authorization can persist a host-verified original retry grant
+  atomically with the approval debit; the stored digest, policy version,
+  ceiling and expiry equal the grant. An expired, stale-policy, foreign-scope,
+  wrong-digest or approval-outliving grant is refused with no debit, and an
+  injected grant-insert failure rolls back the approval and every journal row.
+- An effect authorized without a grant can never retry (even after a proven
+  non-dispatch), a grant present without a `PRE_DISPATCH_FAILED` proof cannot
+  retry, and a grant presented on a retry is refused without widening or
+  replacing the persisted row. The persisted grant alone admits exactly one
+  bounded retry that reuses the original approval invocation.
 - Invocation/claim identifier reuse conflicts via owner-scoped uniqueness.
 - A child journal row presenting a different tenant than its effect fails the
   composite foreign key.
@@ -161,12 +183,11 @@ absent.
 
 - Transaction B (claim redemption and outbound intent), transaction C (receipt
   settlement), reconciliation and recovery.
-- Approval, lease and retry-authority minting: the host seeds
-  `effect_journal_approval`, `effect_journal_lease` and
-  `effect_journal_retry_authority` from its own subsystems. This module never
-  invents a grant, a lease or a retry budget. The retry-authority row references
-  an existing effect, so it is seeded after the first attempt commits and before
-  any retry.
+- Approval and lease minting: the host provisions `effect_journal_approval` and
+  `effect_journal_lease` from its own subsystems. This module never invents an
+  approval or a lease. Retry authority is likewise minted outside the journal:
+  transaction A only persists a grant the host has already authenticated, once,
+  with the first authorization, and never derives one from a retry request.
 - The database writer pool, WAL/synchronous configuration and migration
   ledger. Callers supply an already configured connection (for example the
   foundation's single writer); integration follows when that foundation is
@@ -189,3 +210,9 @@ absent.
   a consumed approval.
 - Writer integration must route this function through the single durable writer
   and keep the fixture schema in the migration ledger.
+- The runtime trust source must authenticate the original retry grant (who
+  mints it, what approves it and when it may be passed) before calling
+  transaction A; the journal only refuses anything that is not exact and
+  bounded.
+
+When an original retry grant is present, the attempt and authorization event carry a shared digest covering both the canonical request and the scoped retry grant.

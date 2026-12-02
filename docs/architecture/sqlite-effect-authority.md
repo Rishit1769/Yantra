@@ -1,8 +1,8 @@
 # SQLite effect authority provisioning (trusted approval and lease writes)
 
 Status: implemented and tested on local SQLite fixture databases. Journal
-migrations, retry-authority provisioning, the runtime approval/lease lifecycle
-and the database writer pool are not implemented.
+migrations, the runtime trust source for retry authority, the runtime
+approval/lease lifecycle and the database writer pool are not implemented.
 
 This document describes the two trusted internal writers in
 `yantra.storage.effect_sql` that persist the authority transactions A and B
@@ -158,8 +158,10 @@ ledger remains an integration obligation and is not implemented here.
   transaction A;
 - lease expiry must be live and within `MAX_LEASE_LIFETIME`, and owner-scope or
   stale-policy requests are refused before writing;
-- provisioning never writes `effect_journal_retry_authority`, and a retry with
-  caller-supplied authority but no persisted original authority is denied;
+- provisioning never writes `effect_journal_retry_authority` (only transaction A
+  persists an authenticated original grant, and only with the first
+  authorization), and a retry with caller-supplied authority but no persisted
+  original authority is denied;
 - two connections racing to provision the same approval commit exactly once,
   and two racing rotations produce exactly one fence advance.
 
@@ -183,7 +185,10 @@ ledger remains an integration obligation and is not implemented here.
 ## Deliberately out of scope
 
 - Journal migration tooling and the migration ledger (version 5 → 6).
-- Retry-authority provisioning; transaction A continues to require the
+- The runtime trust source that authenticates an original retry grant before
+  transaction A persists it, and retry-authority provisioning outside the first
+  authorization (for example re-issuing a budget for an effect already
+  authorized without one). Transaction A otherwise continues to require the
   authority persisted with the original authorization.
 - The runtime approval/lease lifecycle (who calls these writers, when, and how
   a suspended run resumes), and the single-writer integration.

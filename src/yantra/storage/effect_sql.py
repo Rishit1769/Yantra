@@ -19,6 +19,9 @@ its dispatch claim. In one ``BEGIN IMMEDIATE`` transaction it:
 * for a bounded retry, requires a predecessor attempt carrying durable
   pre-dispatch failure evidence and an independently persisted original retry
   authority, never a still-issued claim or a caller-invented retry budget;
+* persists a host-verified original retry grant only with the first attempt,
+  atomically with the approval debit, and refuses a late, stale, inflated or
+  mismatched grant;
 * inserts or advances the logical effect, records the attempt whose claim
   digest is derived from the supplied invocation and claim identifiers, and
   appends one ordered authorization event;
@@ -134,7 +137,12 @@ Two narrow internal writers provision the authority those transactions consume:
 
 Both writers sample the host authority after ``BEGIN IMMEDIATE`` and never
 mint retry authority: a retry still requires the retry authority persisted with
-the original authorization.
+the original authorization. That grant enters the journal only through the
+optional ``original_retry_grant`` argument of transaction A: the host
+authenticates it independently and transaction A persists it once, atomically
+with the first approval debit, so a later verified non-dispatch can retry. A
+grant presented for any later attempt, or one that is stale, inflated,
+mismatched or already recorded, is refused.
 
 Recovery evidence (``read_effect_recovery_evidence``) is the read-only
 companion of those commits. Under one consistent read transaction it loads a
@@ -163,9 +171,10 @@ Transactions A, B, C, the pre-dispatch proof and the two trusted authority
 writers only, plus the read-only recovery snapshot. Provider reconciliation,
 recovery runs, protected reconciliation evidence, restore fencing, journal
 migrations and the database writer pool are not implemented here. The caller
-supplies SQLite connections and the trusted approval/lease inputs; retry
-authority provisioning, runtime writer integration and mapping the snapshot
-into a recovery proposal remain separate obligations.
+supplies SQLite connections and the trusted approval/lease inputs; the runtime
+trust source that authenticates an original retry grant, retry-authority
+provisioning outside transaction A, runtime writer integration and mapping the
+snapshot into a recovery proposal remain separate obligations.
 """
 
 from __future__ import annotations
@@ -202,6 +211,7 @@ from yantra.storage.effect_contract import (
     ReceiptOutcome,
     RedeemClaimReceipt,
     RedeemClaimRequest,
+    RetryAuthority,
     SettleAttemptReceipt,
     SettleAttemptRequest,
     SettlementConflict,
@@ -393,6 +403,30 @@ class TrustedApprovalGrant:
     preview_digest: str
     expires_at: datetime
     provisioned_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class OriginalRetryGrant:
+    """Host-verified retry authority to persist with the first authorization.
+
+    This is a host/boundary seam, like the trusted approval and lease writers:
+    the runtime authenticates the original approved retry budget outside the
+    journal (for example from the exact policy decision that authorized the
+    effect) and passes it here. Transaction A never derives a grant from a retry
+    request, never mints one, and never widens one; it only persists the
+    supplied value once, under the exact owner/tenant/effect scope, and every
+    later retry must equal the persisted row.
+
+    ``authority.max_attempts`` is the finite attempt ceiling,
+    ``authority.expires_at`` is the last usable instant, and
+    ``authority.proposal_digest`` / ``authority.policy_version`` bind the
+    immutable original authorization.
+    """
+
+    owner_id: UUID
+    tenant_id: UUID
+    effect_id: UUID
+    authority: RetryAuthority
 
 
 @dataclass(frozen=True, slots=True)
@@ -908,6 +942,79 @@ def _prepare_effect(
     return next_sequence
 
 
+def _require_initial_retry_grant(
+    request: AuthorizeAttemptRequest,
+    grant: OriginalRetryGrant,
+    trusted: TrustedAuthority,
+) -> None:
+    """Refuse a grant that is not the exact bounded authority for this effect.
+
+    The grant must name the same owner/tenant/effect scope, bind the immutable
+    proposal digest and the live policy version, fit inside the contract's
+    attempt ceiling and expire after the sampled clock. It is judged under the
+    write lock, so a stale policy version or an already-expired grant cannot be
+    persisted by back-dating ``authorized_at``.
+    """
+    binding = request.effect.binding
+    if grant.owner_id != binding.owner_id or grant.tenant_id != binding.tenant_id:
+        raise EffectJournalDenied("retry authority belongs to a different owner scope")
+    if grant.effect_id != request.effect.effect_id:
+        raise EffectJournalDenied("retry authority belongs to a different effect")
+    authority = grant.authority
+    bound_digest = proposal_digest(request.proposal, binding.policy_version)
+    if authority.proposal_digest != bound_digest:
+        raise EffectJournalDenied("retry authority does not bind the exact proposal")
+    if authority.policy_version != binding.policy_version:
+        raise EffectJournalDenied("retry authority policy version does not match the authorization")
+    if authority.policy_version != trusted.policy_version:
+        raise EffectJournalDenied("retry authority policy version is stale")
+    if authority.max_attempts > MAX_EFFECT_ATTEMPTS:
+        raise EffectJournalDenied("retry authority exceeds the attempt ceiling")
+    if authority.expires_at <= trusted.now:
+        raise EffectJournalDenied("retry authority has expired")
+
+
+def _persist_original_retry_grant(
+    connection: sqlite3.Connection,
+    request: AuthorizeAttemptRequest,
+    grant: OriginalRetryGrant,
+    approval_expires_at: datetime,
+) -> None:
+    """Insert the one original grant row for this effect, or refuse.
+
+    The grant may not outlive the approval it was bound into: a retry is only
+    admissible while the original approval is still live, so a later expiry is
+    an inflated grant rather than a usable one. Exactly one row is stored per
+    effect, so a second insertion conflicts instead of widening the budget.
+    """
+    binding = request.effect.binding
+    authority = grant.authority
+    if authority.expires_at > approval_expires_at:
+        raise EffectJournalDenied("retry authority outlives the original approval")
+    existing = _fetch_one(
+        connection,
+        "SELECT 1 FROM effect_journal_retry_authority WHERE owner_id = ? AND effect_id = ?",
+        (str(binding.owner_id), str(request.effect.effect_id)),
+    )
+    if existing is not None:
+        raise EffectJournalConflict("retry authority is already recorded for this effect")
+    connection.execute(
+        "INSERT INTO effect_journal_retry_authority ("
+        " owner_id, tenant_id, effect_id, proposal_digest, policy_version,"
+        " max_attempts, expires_at"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            str(binding.owner_id),
+            str(binding.tenant_id),
+            str(request.effect.effect_id),
+            authority.proposal_digest,
+            authority.policy_version,
+            authority.max_attempts,
+            _utc_text(authority.expires_at),
+        ),
+    )
+
+
 def _require_retry_basis(
     connection: sqlite3.Connection,
     request: AuthorizeAttemptRequest,
@@ -1408,6 +1515,7 @@ def _insert_attempt(
     request: AuthorizeAttemptRequest,
     claim: DispatchClaim,
     now: datetime,
+    authorization_digest: str,
 ) -> None:
     binding = request.effect.binding
     connection.execute(
@@ -1434,7 +1542,7 @@ def _insert_attempt(
             _utc_text(claim.lease_fence.expires_at),
             str(request.approval.approval_id),
             request.approval.version,
-            request.digest(),
+            authorization_digest,
             _utc_text(now),
             _utc_text(now),
         ),
@@ -1530,6 +1638,7 @@ def _append_authorization_event(
     request: AuthorizeAttemptRequest,
     invocation_id: UUID,
     now: datetime,
+    authorization_digest: str,
 ) -> int:
     return _append_event(
         connection,
@@ -1537,8 +1646,31 @@ def _append_authorization_event(
         effect_id=request.effect.effect_id,
         invocation_id=invocation_id,
         kind=_AUTHORIZED_EVENT_KIND,
-        evidence_digest=request.digest(),
+        evidence_digest=authorization_digest,
         created_at=now,
+    )
+
+
+def _authorization_evidence_digest(
+    request: AuthorizeAttemptRequest, grant: OriginalRetryGrant | None
+) -> str:
+    request_digest = request.digest()
+    if grant is None:
+        return request_digest
+    authority = grant.authority
+    return effect_contract_digest(
+        {
+            "authorization_request_digest": request_digest,
+            "original_retry_grant": {
+                "owner_id": str(grant.owner_id),
+                "tenant_id": str(grant.tenant_id),
+                "effect_id": str(grant.effect_id),
+                "proposal_digest": authority.proposal_digest,
+                "policy_version": authority.policy_version,
+                "max_attempts": authority.max_attempts,
+                "expires_at": _utc_text(authority.expires_at),
+            },
+        }
     )
 
 
@@ -1550,6 +1682,7 @@ def authorize_effect_attempt(
     invocation_id: UUID,
     claim_id: UUID,
     sample_authority: Callable[[], TrustedAuthority],
+    original_retry_grant: OriginalRetryGrant | None = None,
 ) -> AuthorizeAttemptReceipt:
     """Commit transaction A and return the authorized attempt and claim shape.
 
@@ -1564,11 +1697,23 @@ def authorize_effect_attempt(
     trusted host-generated identifiers; the persisted claim digest is re-derived
     from them and must match before commit. On any failure nothing is consumed
     and no journal row is written.
+
+    ``original_retry_grant`` is the host-verified original retry authority. It
+    is accepted only on the first attempt, validated under the same write lock,
+    and persisted once in the same commit as the first approval debit and
+    attempt, so an approval failure rolls the grant back with everything else.
+    A retry still has to present its own matching ``RetryAuthority`` and carry
+    durable pre-dispatch failure evidence; this argument never authorizes a
+    dispatch by itself.
     """
     binding = request.effect.binding
     if principal.owner_id != binding.owner_id or principal.tenant_id != binding.tenant_id:
         raise EffectJournalDenied("authenticated principal does not own the effect journal scope")
     _require_exact_effect_binding(request)
+    if original_retry_grant is not None and request.effect.current_attempt_sequence != 0:
+        raise EffectJournalDenied(
+            "retry authority can only be recorded with the first authorization"
+        )
 
     try:
         with _immediate_transaction(connection):
@@ -1576,6 +1721,8 @@ def authorize_effect_attempt(
             _require_trusted_authority(request, trusted)
             now = trusted.now
             _require_live_lease(connection, request, trusted)
+            if original_retry_grant is not None:
+                _require_initial_retry_grant(request, original_retry_grant, trusted)
             if request.effect.current_attempt_sequence >= 1:
                 _require_retry_basis(
                     connection,
@@ -1587,6 +1734,10 @@ def authorize_effect_attempt(
             approval_expires_at = _consume_or_confirm_approval(
                 connection, request, attempt_sequence, invocation_id, trusted
             )
+            if original_retry_grant is not None:
+                _persist_original_retry_grant(
+                    connection, request, original_retry_grant, approval_expires_at
+                )
             claim = _build_claim(
                 request,
                 invocation_id,
@@ -1595,9 +1746,12 @@ def authorize_effect_attempt(
                 now,
                 approval_expires_at,
             )
-            _insert_attempt(connection, request, claim, now)
+            authorization_digest = _authorization_evidence_digest(request, original_retry_grant)
+            _insert_attempt(connection, request, claim, now, authorization_digest)
             _verify_persisted_claim(connection, request, claim)
-            event_sequence = _append_authorization_event(connection, request, invocation_id, now)
+            event_sequence = _append_authorization_event(
+                connection, request, invocation_id, now, authorization_digest
+            )
             receipt = AuthorizeAttemptReceipt(
                 committed_version=request.expected_version + 1,
                 effect_state=EffectState.AUTHORIZED,
