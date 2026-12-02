@@ -1,0 +1,700 @@
+// YANTRA optional persistence schema (dream_build.md 12.1, 12.3-12.5, 12.7, 12.9).
+//
+// The TypeScript service is the sole owner of PostgreSQL DDL and migrations.
+// Every private row carries its owning principal (owner_id) and tenant
+// (tenant_id); every foreign key is composite over that scope so a relation
+// cannot point at another owner's or tenant's row. Enum values map onto the
+// lowercase JSON strings already used by the Python contracts where one exists
+// (run state, message role, provenance, receipt states).
+//
+// Identifiers are supplied explicitly by the service; no database default
+// generates them so replaying a request can preserve a known ID.
+// Digests are lowercase hex SHA-256 strings.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "./generated"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum OwnerStatus {
+  ACTIVE
+  SUSPENDED
+  DISABLED
+}
+
+// Mirrors yantra.core.states.RunState; values are the serialized contract.
+enum RunState {
+  CREATED            @map("created")
+  QUEUED             @map("queued")
+  READY              @map("ready")
+  RESOURCE_BLOCKED   @map("resource_blocked")
+  RUNNING            @map("running")
+  WAITING_FOR_MODEL  @map("waiting_for_model")
+  WAITING_FOR_TOOL   @map("waiting_for_tool")
+  WAITING_FOR_APPROVAL @map("waiting_for_approval")
+  WAITING_FOR_CHILDREN @map("waiting_for_children")
+  WAITING_FOR_RETRY  @map("waiting_for_retry")
+  SUSPENDED          @map("suspended")
+  COMPLETED          @map("completed")
+  FAILED             @map("failed")
+  CANCELLED          @map("cancelled")
+  BUDGET_EXHAUSTED   @map("budget_exhausted")
+  DEADLINE_EXCEEDED  @map("deadline_exceeded")
+  OUTCOME_UNKNOWN    @map("outcome_unknown")
+}
+
+// Mirrors yantra.core.messages.MessageRole.
+enum MessageRole {
+  SYSTEM    @map("system")
+  DEVELOPER @map("developer")
+  USER      @map("user")
+  ASSISTANT @map("assistant")
+  TOOL      @map("tool")
+}
+
+// Mirrors yantra.core.messages.ProvenanceSource.
+enum ProvenanceSource {
+  HOST     @map("host")
+  USER     @map("user")
+  MODEL    @map("model")
+  TOOL     @map("tool")
+  EXTERNAL @map("external")
+}
+
+enum TaskStatus {
+  PENDING
+  RUNNING
+  WAITING_FOR_CHILDREN
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum InvocationKind {
+  MODEL
+  TOOL
+  RETRIEVAL
+  WORKFLOW
+  OTHER
+}
+
+enum InvocationOutcome {
+  PENDING
+  SUCCEEDED
+  FAILED
+  UNKNOWN
+}
+
+enum ToolExecutionStatus {
+  PROPOSED
+  AUTHORIZED
+  DISPATCHED
+  SUCCEEDED
+  FAILED
+  UNKNOWN
+}
+
+enum EffectState {
+  PROPOSED
+  AUTHORIZED
+  IN_PROGRESS
+  ACCEPTED
+  CONFIRMED
+  PARTIAL
+  FAILED
+  UNKNOWN
+  RECONCILING
+  DENIED
+  CANCELLED
+}
+
+// Distinct settlement outcomes from dream_build.md 12.5.
+enum ReceiptState {
+  ACCEPTED
+  CONFIRMED
+  PARTIAL
+  FAILED
+  UNKNOWN
+}
+
+enum ReviewState {
+  DRAFT
+  APPROVED
+  REJECTED
+}
+
+enum BindingState {
+  ACTIVE
+  REVOKED
+  EXPIRED
+}
+
+enum ScheduleOccurrenceStatus {
+  PENDING
+  CLAIMED
+  COMPLETED
+  SKIPPED
+  FAILED
+}
+
+/// Root ownership scope. A principal is identified by owner_id and always
+/// belongs to exactly one tenant; the pair is the anchor every composite key
+/// references.
+model Owner {
+  ownerId   String      @id @map("owner_id") @db.Uuid
+  tenantId  String      @map("tenant_id") @db.Uuid
+  display   String      @map("display")
+  status    OwnerStatus @default(ACTIVE) @map("status")
+  createdAt DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  sessions        Session[]
+  agentVersions   AgentVersion[]
+  skillVersions   SkillVersion[]
+  memoryRecords   MemoryRecord[]
+  workflows       Workflow[]
+  accountBindings AccountBinding[]
+  remoteBindings  RemoteBinding[]
+  artifacts       Artifact[]
+  evaluations     Evaluation[]
+
+  @@unique([ownerId, tenantId])
+  @@map("owner")
+}
+
+/// Immutable agent definition version; runs point at the snapshot they used.
+model AgentVersion {
+  agentId          String   @map("agent_id") @db.Uuid
+  version          Int      @map("version")
+  ownerId          String   @map("owner_id") @db.Uuid
+  tenantId         String   @map("tenant_id") @db.Uuid
+  definitionDigest String   @map("definition_digest")
+  configRef        String   @map("config_ref")
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  owner Owner @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Restrict)
+
+  @@id([agentId, version])
+  @@index([ownerId, agentId])
+  @@map("agent_version")
+}
+
+/// Conversation grouping. `version` is the optimistic state counter for the
+/// session record itself.
+model Session {
+  sessionId       String   @id @map("session_id") @db.Uuid
+  ownerId         String   @map("owner_id") @db.Uuid
+  tenantId        String   @map("tenant_id") @db.Uuid
+  version         Int      @default(1) @map("version")
+  retentionPolicy String   @map("retention_policy")
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  owner    Owner     @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Restrict)
+  messages Message[]
+  runs     Run[]
+
+  @@unique([sessionId, ownerId, tenantId])
+  @@index([ownerId, updatedAt])
+  @@map("session")
+}
+
+/// Immutable message. Ordering is the append ordinal within one session; the
+/// unique (session_id, ordinal) index is the authority for "append order" and
+/// makes a duplicate ordinal a database conflict rather than last-write-wins.
+/// `run_id` is a provenance pointer, not a foreign key: adding a second
+/// composite relation over owner_id/tenant_id is not expressible without
+/// duplicating the scope columns, so the service verifies it belongs to the
+/// same session inside the appending transaction.
+model Message {
+  messageId   String            @id @map("message_id") @db.Uuid
+  sessionId   String            @map("session_id") @db.Uuid
+  runId       String?           @map("run_id") @db.Uuid
+  ownerId     String            @map("owner_id") @db.Uuid
+  tenantId    String            @map("tenant_id") @db.Uuid
+  ordinal     Int               @map("ordinal")
+  role        MessageRole       @map("role")
+  contentRef  String            @map("content_ref")
+  provenance  ProvenanceSource? @map("provenance")
+  sensitivity String            @map("sensitivity")
+  createdAt   DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  session Session @relation(fields: [sessionId, ownerId, tenantId], references: [sessionId, ownerId, tenantId], onDelete: Cascade)
+
+  @@unique([sessionId, ordinal])
+  @@index([sessionId, createdAt])
+  @@index([runId])
+  @@map("message")
+}
+
+/// Execution of one session. `state_version` is the compare-and-set counter:
+/// a transition must match the expected version exactly. `definition_version`
+/// is an opaque pointer to the immutable AgentVersion snapshot.
+model Run {
+  runId             String    @id @map("run_id") @db.Uuid
+  sessionId         String    @map("session_id") @db.Uuid
+  ownerId           String    @map("owner_id") @db.Uuid
+  tenantId          String    @map("tenant_id") @db.Uuid
+  definitionVersion String    @map("definition_version")
+  state             RunState  @default(CREATED) @map("state")
+  stateVersion      BigInt    @default(0) @map("state_version")
+  deadline          DateTime? @map("deadline") @db.Timestamptz(6)
+  budget            Json?     @map("budget")
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  session             Session              @relation(fields: [sessionId, ownerId, tenantId], references: [sessionId, ownerId, tenantId], onDelete: Restrict)
+  tasks               Task[]
+  events              Event[]
+  checkpoints         Checkpoint[]
+  invocations         Invocation[]
+  effects             Effect[]
+  batchContinuations  BatchContinuation[]
+
+  @@unique([runId, ownerId, tenantId])
+  @@unique([runId, sessionId, ownerId, tenantId])
+  @@index([sessionId, createdAt])
+  @@index([ownerId, state])
+  @@index([state, updatedAt])
+  @@map("run")
+}
+
+/// Bounded work unit. `depth` bounds delegation; cycles are rejected by the
+/// service inside the same transaction that inserts the task because a parent
+/// reference cannot be made recursive by a PostgreSQL constraint alone.
+model Task {
+  taskId       String     @id @map("task_id") @db.Uuid
+  runId        String     @map("run_id") @db.Uuid
+  ownerId      String     @map("owner_id") @db.Uuid
+  tenantId     String     @map("tenant_id") @db.Uuid
+  parentTaskId String?    @map("parent_task_id") @db.Uuid
+  status       TaskStatus @default(PENDING) @map("status")
+  allocation   Json?      @map("allocation")
+  depth        Int        @default(0) @map("depth")
+  createdAt    DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime   @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  run       Run          @relation(fields: [runId, ownerId, tenantId], references: [runId, ownerId, tenantId], onDelete: Cascade)
+  leases    WorkerLease[]
+
+  @@unique([taskId, ownerId, tenantId])
+  @@index([runId, status])
+  @@index([parentTaskId])
+  @@map("task")
+}
+
+/// Append-only observation. The next per-run sequence is allocated by the
+/// committing transaction; the unique (run_id, sequence) index rejects a stale
+/// or duplicate append. (run_id, session_id, owner_id, tenant_id) also pins the
+/// event to its run's session, so an event cannot cross into another session.
+model Event {
+  eventId       String   @id @map("event_id") @db.Uuid
+  runId         String   @map("run_id") @db.Uuid
+  sessionId     String   @map("session_id") @db.Uuid
+  ownerId       String   @map("owner_id") @db.Uuid
+  tenantId      String   @map("tenant_id") @db.Uuid
+  sequence      BigInt   @map("sequence")
+  type          String   @map("type")
+  schemaVersion String   @default("1") @map("schema_version")
+  occurredAt    DateTime @map("occurred_at") @db.Timestamptz(6)
+  actor         String?  @map("actor")
+  payloadRef    String?  @map("payload_ref")
+
+  run Run @relation(fields: [runId, sessionId, ownerId, tenantId], references: [runId, sessionId, ownerId, tenantId], onDelete: Cascade)
+
+  @@unique([runId, sequence])
+  @@index([sessionId, sequence])
+  @@index([runId, type, occurredAt])
+  @@map("event")
+}
+
+/// One external or model attempt record. Every attempt has its own ID; retries
+/// never reuse an attempt row. `task_id` is an optional pointer validated by the
+/// service; the owner-scoped foreign key on the run already prevents the
+/// invocation from leaving its owner's scope.
+model Invocation {
+  invocationId  String            @id @map("invocation_id") @db.Uuid
+  runId         String            @map("run_id") @db.Uuid
+  ownerId       String            @map("owner_id") @db.Uuid
+  tenantId      String            @map("tenant_id") @db.Uuid
+  taskId        String?           @map("task_id") @db.Uuid
+  kind          InvocationKind    @map("kind")
+  requestDigest String            @map("request_digest")
+  attempt       Int               @default(1) @map("attempt")
+  outcome       InvocationOutcome @default(PENDING) @map("outcome")
+  startedAt     DateTime          @default(now()) @map("started_at") @db.Timestamptz(6)
+  endedAt       DateTime?         @map("ended_at") @db.Timestamptz(6)
+
+  run           Run              @relation(fields: [runId, ownerId, tenantId], references: [runId, ownerId, tenantId], onDelete: Cascade)
+  toolExecution ToolExecution[]
+
+  @@unique([invocationId, ownerId, tenantId])
+  @@index([runId, startedAt])
+  @@index([taskId])
+  @@map("invocation")
+}
+
+/// Tool outcome record. There is no success state without a validated receipt
+/// reference; ambiguous outcomes stay in UNKNOWN until reconciled.
+model ToolExecution {
+  executionId  String              @id @map("execution_id") @db.Uuid
+  invocationId String              @map("invocation_id") @db.Uuid
+  ownerId      String              @map("owner_id") @db.Uuid
+  tenantId     String              @map("tenant_id") @db.Uuid
+  toolRef      String              @map("tool_ref")
+  accountRef   String?             @map("account_ref")
+  status       ToolExecutionStatus @default(PROPOSED) @map("status")
+  receiptRef   String?             @map("receipt_ref")
+  startedAt    DateTime?           @map("started_at") @db.Timestamptz(6)
+  endedAt      DateTime?           @map("ended_at") @db.Timestamptz(6)
+  createdAt    DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  invocation Invocation @relation(fields: [invocationId, ownerId, tenantId], references: [invocationId, ownerId, tenantId], onDelete: Cascade)
+  approvals  Approval[]
+
+  @@unique([executionId, ownerId, tenantId])
+  @@index([invocationId, status])
+  @@map("tool_execution")
+}
+
+/// Single-use authorization bound to one exact execution and proposal digest.
+/// Consumption is a compare-and-set on consumed_at: the update only succeeds
+/// while consumed_at is NULL and the caller's expected version still matches.
+model Approval {
+  approvalId   String    @id @map("approval_id") @db.Uuid
+  executionId  String    @map("execution_id") @db.Uuid
+  ownerId      String    @map("owner_id") @db.Uuid
+  tenantId     String    @map("tenant_id") @db.Uuid
+  proposalHash String    @map("proposal_hash")
+  principalRef String    @map("principal_ref")
+  expiresAt    DateTime  @map("expires_at") @db.Timestamptz(6)
+  consumedAt   DateTime? @map("consumed_at") @db.Timestamptz(6)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  execution ToolExecution @relation(fields: [executionId, ownerId, tenantId], references: [executionId, ownerId, tenantId], onDelete: Restrict)
+
+  @@unique([executionId, proposalHash])
+  @@index([expiresAt])
+  @@index([ownerId, expiresAt])
+  @@map("approval")
+}
+
+/// Safe resume boundary. There is at most one checkpoint per run and state
+/// version; recovery loads the highest verified checkpoint below the current
+/// state version.
+model Checkpoint {
+  checkpointId String   @id @map("checkpoint_id") @db.Uuid
+  runId        String   @map("run_id") @db.Uuid
+  ownerId      String   @map("owner_id") @db.Uuid
+  tenantId     String   @map("tenant_id") @db.Uuid
+  stateVersion BigInt   @map("state_version")
+  eventCursor  BigInt   @map("event_cursor")
+  digest       String   @map("digest")
+  stateRef     String?  @map("state_ref")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  run Run @relation(fields: [runId, ownerId, tenantId], references: [runId, ownerId, tenantId], onDelete: Cascade)
+
+  @@unique([runId, stateVersion])
+  @@index([runId, createdAt])
+  @@map("checkpoint")
+}
+
+/// Immutable skill release. Review state is metadata; the digest identifies the
+/// exact reviewed content.
+model SkillVersion {
+  skillId     String      @map("skill_id") @db.Uuid
+  version     Int         @map("version")
+  ownerId     String      @map("owner_id") @db.Uuid
+  tenantId    String      @map("tenant_id") @db.Uuid
+  digest      String      @map("digest")
+  manifestRef String      @map("manifest_ref")
+  reviewState ReviewState @default(DRAFT) @map("review_state")
+  createdAt   DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  owner Owner @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Restrict)
+
+  @@id([skillId, version])
+  @@index([ownerId, skillId])
+  @@map("skill_version")
+}
+
+/// Owner-filtered memory. `content_ref` points at protected storage; no raw
+/// credential or token is a column. Sensitivity and retention are policy
+/// identifiers resolved by the service.
+model MemoryRecord {
+  memoryId    String   @id @map("memory_id") @db.Uuid
+  ownerId     String   @map("owner_id") @db.Uuid
+  tenantId    String   @map("tenant_id") @db.Uuid
+  type        String   @map("type")
+  sourceRefs  String[] @map("source_refs")
+  sensitivity String   @map("sensitivity")
+  contentRef  String   @map("content_ref")
+  retention   String   @map("retention")
+  confidence  Float?   @map("confidence")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  owner Owner @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Cascade)
+
+  @@index([ownerId, type])
+  @@index([ownerId, sensitivity])
+  @@index([ownerId, createdAt])
+  @@map("memory_record")
+}
+
+/// Immutable workflow plan version; schedules pin the exact version they fire.
+model Workflow {
+  workflowId String   @map("workflow_id") @db.Uuid
+  version    Int      @map("version")
+  ownerId    String   @map("owner_id") @db.Uuid
+  tenantId   String   @map("tenant_id") @db.Uuid
+  dagRef     String   @map("dag_ref")
+  policyRef  String   @map("policy_ref")
+  digest     String   @map("digest")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  owner     Owner      @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Restrict)
+  schedules Schedule[]
+
+  @@id([workflowId, version])
+  @@unique([workflowId, version, ownerId, tenantId])
+  @@index([ownerId])
+  @@map("workflow")
+}
+
+/// Durable schedule. The unique firing key lives on ScheduleOccurrence, so a
+/// replayed occurrence cannot create a second run for the same due instant.
+model Schedule {
+  scheduleId      String   @id @map("schedule_id") @db.Uuid
+  ownerId         String   @map("owner_id") @db.Uuid
+  tenantId        String   @map("tenant_id") @db.Uuid
+  workflowId      String   @map("workflow_id") @db.Uuid
+  workflowVersion Int      @map("workflow_version")
+  timezone        String   @map("timezone")
+  nextDue         DateTime @map("next_due") @db.Timestamptz(6)
+  enabled         Boolean  @default(true) @map("enabled")
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  workflow   Workflow             @relation(fields: [workflowId, workflowVersion, ownerId, tenantId], references: [workflowId, version, ownerId, tenantId], onDelete: Restrict)
+  occurrences ScheduleOccurrence[]
+
+  @@unique([scheduleId, ownerId, tenantId])
+  @@index([enabled, nextDue])
+  @@index([ownerId, nextDue])
+  @@map("schedule")
+}
+
+/// One firing of a schedule. status/due_at is the claim index; the unique
+/// (schedule_id, occurrence_key) key makes a duplicate firing impossible.
+/// `run_id` is a provenance pointer validated by the service.
+model ScheduleOccurrence {
+  occurrenceId  String                   @id @map("occurrence_id") @db.Uuid
+  scheduleId    String                   @map("schedule_id") @db.Uuid
+  ownerId       String                   @map("owner_id") @db.Uuid
+  tenantId      String                   @map("tenant_id") @db.Uuid
+  occurrenceKey String                   @map("occurrence_key")
+  dueAt         DateTime                 @map("due_at") @db.Timestamptz(6)
+  status        ScheduleOccurrenceStatus @default(PENDING) @map("status")
+  runId         String?                  @map("run_id") @db.Uuid
+  createdAt     DateTime                 @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime                 @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  schedule Schedule @relation(fields: [scheduleId, ownerId, tenantId], references: [scheduleId, ownerId, tenantId], onDelete: Cascade)
+
+  @@unique([scheduleId, occurrenceKey])
+  @@index([scheduleId, status, dueAt])
+  @@index([status, dueAt])
+  @@map("schedule_occurrence")
+}
+
+/// Linked account metadata. `credential_ref` names a secret stored outside the
+/// database; no token, password or key is ever a column.
+model AccountBinding {
+  accountId     String       @id @map("account_id") @db.Uuid
+  ownerId       String       @map("owner_id") @db.Uuid
+  tenantId      String       @map("tenant_id") @db.Uuid
+  issuer        String       @map("issuer")
+  subject       String       @map("subject")
+  tenantHint    String?      @map("tenant_hint")
+  alias         String?      @map("alias")
+  scopes        String[]     @map("scopes")
+  credentialRef String       @map("credential_ref")
+  state         BindingState @default(ACTIVE) @map("state")
+  createdAt     DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  owner Owner @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Cascade)
+
+  @@unique([ownerId, issuer, subject])
+  @@index([ownerId, state])
+  @@map("account_binding")
+}
+
+/// Revocable remote channel binding; holds routing metadata only.
+model RemoteBinding {
+  bindingId     String       @id @map("binding_id") @db.Uuid
+  ownerId       String       @map("owner_id") @db.Uuid
+  tenantId      String       @map("tenant_id") @db.Uuid
+  instanceId    String       @map("instance_id") @db.Uuid
+  channel       String       @map("channel")
+  channelUserId String       @map("channel_user_id")
+  scope         String       @map("scope")
+  state         BindingState @default(ACTIVE) @map("state")
+  createdAt     DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  owner Owner @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Cascade)
+
+  @@unique([ownerId, instanceId, channel, channelUserId])
+  @@index([ownerId, state])
+  @@map("remote_binding")
+}
+
+/// Bounded payload metadata. Access is validated on every fetch; deletion is a
+/// tombstone plus deferred byte removal, never an immediate unlogged delete.
+model Artifact {
+  artifactId String    @id @map("artifact_id") @db.Uuid
+  ownerId    String    @map("owner_id") @db.Uuid
+  tenantId   String    @map("tenant_id") @db.Uuid
+  digest     String    @map("digest")
+  size       BigInt    @map("size")
+  mediaType  String    @map("media_type")
+  locator    String    @map("locator")
+  expiresAt  DateTime? @map("expires_at") @db.Timestamptz(6)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  owner Owner @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Cascade)
+
+  @@index([ownerId, expiresAt])
+  @@index([digest])
+  @@map("artifact")
+}
+
+/// Versioned, reproducible evaluation evidence.
+model Evaluation {
+  evaluationId   String   @id @map("evaluation_id") @db.Uuid
+  ownerId        String   @map("owner_id") @db.Uuid
+  tenantId       String   @map("tenant_id") @db.Uuid
+  suiteVersion   String   @map("suite_version")
+  candidateVersion String @map("candidate_version")
+  metricsRef     String   @map("metrics_ref")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  owner Owner @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Restrict)
+
+  @@index([ownerId, createdAt])
+  @@map("evaluation")
+}
+
+/// Fenced distributed lease. A writer must present the highest fencing_version
+/// for the task; expired leases are rejected after expiry, not assumed alive.
+model WorkerLease {
+  leaseId        String   @id @map("lease_id") @db.Uuid
+  taskId         String   @map("task_id") @db.Uuid
+  ownerId        String   @map("owner_id") @db.Uuid
+  tenantId       String   @map("tenant_id") @db.Uuid
+  workerId       String   @map("worker_id")
+  expiresAt      DateTime @map("expires_at") @db.Timestamptz(6)
+  fencingVersion Int      @map("fencing_version")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  task Task @relation(fields: [taskId, ownerId, tenantId], references: [taskId, ownerId, tenantId], onDelete: Cascade)
+
+  @@unique([taskId, fencingVersion])
+  @@index([taskId, expiresAt])
+  @@index([expiresAt])
+  @@map("worker_lease")
+}
+
+/// Durable logical effect. The logical effect survives retries; each external
+/// attempt is a separate EffectAttempt with a new invocation ID. Pending work
+/// is indexed by (owner_id, state). `task_id` is a pointer validated by the
+/// service; the run foreign key already fixes owner scope.
+model Effect {
+  effectId        String      @id @map("effect_id") @db.Uuid
+  ownerId         String      @map("owner_id") @db.Uuid
+  tenantId        String      @map("tenant_id") @db.Uuid
+  runId           String      @map("run_id") @db.Uuid
+  taskId          String?     @map("task_id") @db.Uuid
+  proposalDigest  String      @map("proposal_digest")
+  accountRef      String?     @map("account_ref")
+  target          String      @map("target")
+  operation       String      @map("operation")
+  state           EffectState @default(PROPOSED) @map("state")
+  currentAttempt  Int         @default(0) @map("current_attempt")
+  policyVersion   String      @map("policy_version")
+  idempotencyRef  String      @map("idempotency_ref")
+  createdAt       DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  run      Run             @relation(fields: [runId, ownerId, tenantId], references: [runId, ownerId, tenantId], onDelete: Restrict)
+  attempts EffectAttempt[]
+
+  @@unique([effectId, ownerId, tenantId])
+  @@unique([ownerId, idempotencyRef])
+  @@index([ownerId, state])
+  @@index([runId, state])
+  @@map("effect")
+}
+
+/// One dispatch attempt for an effect. The invocation ID is unique per attempt,
+/// and (effect_id, attempt_number) makes a duplicated attempt number a conflict.
+model EffectAttempt {
+  attemptId         String        @id @map("attempt_id") @db.Uuid
+  effectId          String        @map("effect_id") @db.Uuid
+  ownerId           String        @map("owner_id") @db.Uuid
+  tenantId          String        @map("tenant_id") @db.Uuid
+  attemptNumber     Int           @map("attempt_number")
+  invocationId      String        @unique @map("invocation_id") @db.Uuid
+  dispatchClaimHash String        @map("dispatch_claim_hash")
+  dispatchedAt      DateTime?     @map("dispatched_at") @db.Timestamptz(6)
+  settledAt         DateTime?     @map("settled_at") @db.Timestamptz(6)
+  outcome           ReceiptState? @map("outcome")
+  receiptRef        String?       @map("receipt_ref")
+  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  effect Effect @relation(fields: [effectId, ownerId, tenantId], references: [effectId, ownerId, tenantId], onDelete: Cascade)
+
+  @@unique([effectId, attemptNumber])
+  @@index([ownerId, outcome])
+  @@map("effect_attempt")
+}
+
+/// Continuation state for a batched external response: which proposal position
+/// is next and whether a pending approval still blocks progress.
+model BatchContinuation {
+  continuationId  String   @id @map("continuation_id") @db.Uuid
+  runId           String   @map("run_id") @db.Uuid
+  ownerId         String   @map("owner_id") @db.Uuid
+  tenantId        String   @map("tenant_id") @db.Uuid
+  responseDigest  String   @map("response_digest")
+  proposalList    Json     @map("proposal_list")
+  nextPosition    Int      @default(0) @map("next_position")
+  pendingApproval String?  @map("pending_approval")
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  run Run @relation(fields: [runId, ownerId, tenantId], references: [runId, ownerId, tenantId], onDelete: Cascade)
+
+  @@unique([runId, responseDigest])
+  @@index([runId])
+  @@map("batch_continuation")
+}
+
+/// Service-visible migration ledger row (version + checksum). Prisma Migrate's
+/// own table remains the authority for applied migration state.
+model Migration {
+  version   String   @id @map("version")
+  checksum  String   @map("checksum")
+  appliedAt DateTime @default(now()) @map("applied_at") @db.Timestamptz(6)
+
+  @@map("migration")
+}

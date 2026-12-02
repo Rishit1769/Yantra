@@ -1,0 +1,22 @@
+// Intentionally wrong fixture for scripts/check-schema-invariants.mjs.
+// It exists so the checker's rejection path is reproducible:
+//   node scripts/check-schema-invariants.mjs scripts/fixtures/red-schema.prisma
+// must exit non-zero. This file is not a Prisma project schema and is never
+// loaded by the CLI.
+
+model Owner {
+  ownerId String @id
+}
+
+model Message {
+  messageId String @id
+  sessionId String
+  ordinal   Int
+
+  session Session @relation(fields: [sessionId], references: [sessionId])
+}
+
+model Session {
+  sessionId String @id
+  messages  Message[]
+}

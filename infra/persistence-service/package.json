@@ -1,0 +1,36 @@
+{
+  "name": "@yantra/persistence-service",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Optional TypeScript/Prisma/PostgreSQL persistence service foundation for YANTRA.",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "prisma:validate": "prisma validate",
+    "prisma:generate": "prisma generate",
+    "prisma:migration:diff": "prisma migrate diff --from-empty --to-schema prisma/schema.prisma --script",
+    "check:schema": "node scripts/check-schema-invariants.mjs",
+    "check:migration": "node scripts/check-migration-invariants.mjs",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "check": "npm run prisma:validate && npm run prisma:generate && npm run typecheck && npm run check:schema && npm run check:migration && npm run build"
+  },
+  "dependencies": {
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "@types/pg": "8.23.1",
+    "prisma": "7.10.1",
+    "typescript": "5.9.3"
+  },
+  "overrides": {
+    "@prisma/config": {
+      "effect": "3.22.6"
+    }
+  }
+}
