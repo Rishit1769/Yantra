@@ -10,6 +10,7 @@ This document covers the optional authenticated HTTP/JSON boundary implemented i
 |---|---|
 | Scoped Node package, pinned Prisma 7 toolchain, schema, migration, generated client | Implemented (see [prisma.md](./prisma.md)) |
 | Fixed-route HTTP/JSON handler with bounded request/response | Implemented and unit-tested |
+| Versioned OpenAPI 3.1 artifact for the implemented routes | Published at `contracts/openapi.v1.json`; drift-checked against the handler, route/scope tables and status fixtures |
 | Workload-identity authentication and scope authorization | Implemented and unit-tested with fixture identities |
 | Prisma-backed store for session/message/event and run-transition overlap | Implemented; session/message/event and run CAS/replay paths verified against a disposable PostgreSQL 16.16 instance |
 | Bounded Node HTTPS listener (TLS 1.2 floor, loopback default) | Implemented and tested over real loopback TLS with a disposable certificate |
@@ -53,6 +54,23 @@ A transition body is bounded to the same identifiers as the event route plus `id
 The transition receipt is keyed by `(owner_id, tenant_id, idempotency_key)` and stores a canonical request digest beside the original result. Repeating the exact normalized request returns the same result with `replayed: true`; reusing the key with any changed field is `409`. Receipt storage is the additive migration `20261202010000_run_transition_receipts`; the initial migration is unchanged and pinned by checksum.
 
 Responses carry `schemaVersion: "1"`. A request may declare `X-Yantra-Api-Version`; a value other than `1` is rejected with `unsupported_api_version`.
+
+## Published contract artifact
+
+`contracts/openapi.v1.json` is the machine-readable agreement for exactly the routes above (OpenAPI 3.1, `info.version` `1.0.0`, bearer security, `application/json` only). It is written by hand from the implemented contracts and is not a generated projection of the Prisma schema; it publishes only behaviour the handler implements today.
+
+- Every operation declares its method, path, `operationId`, the optional `X-Yantra-Api-Version` header, its `x-yantra-scope`, bounded request schema and one success response. Health is the only unauthenticated operation and the only one whose `schemaVersion` is a number.
+- Error responses share one `ErrorEnvelope` whose `code` enum is the handler's complete taxonomy (`invalid_request`, `unsupported_api_version`, `payload_too_large`, `unauthenticated`, `insufficient_scope`, `identity_mismatch`, `forbidden`, `not_found`, `conflict`, `persistence_unavailable`, `internal_error`, `method_not_allowed`). `401` documents `WWW-Authenticate: Bearer`; `405` documents `Allow: GET, POST`.
+- Transition requests document the canonical replay contract: `idempotencyKey`, `expectedVersion`/`nextVersion`, `expectedEventSequence`, the exact event and the optional checkpoint. The result documents `replayed`, `requestDigest` and `committedAt`, so a client can rely on exact replay rather than guessing.
+- Deliberately absent: a `servers` origin (the deployment owns the address and TLS termination), credentials or token formats, retention/deletion, effect-journal, memory-search and lease routes. The artifact is versioned by path (`/v1`) and by `info.version`; a breaking change needs a new major artifact rather than an edit in place.
+
+`npm run check:contract` runs `scripts/check-contract.mjs` after the TypeScript build and enforces three layers:
+
+1. **Structure and drift.** Every `$ref` resolves; the artifact's path/method set equals the routes listed in the `src/http.ts` header; the router's resource and leaf segment literals equal the artifact's; the `authorize(...)` scope set equals the artifact's `x-yantra-scope` values; every path parameter is declared; health stays unauthenticated; bodied operations declare a request schema.
+2. **Scope coverage.** Each operation is driven through the real handler with a fixture identity whose only scope is the one the artifact declares (asserting the documented success status), then with one different scope (asserting `403 insufficient_scope`).
+3. **Fixture conformance.** Request and response fixtures for every documented status are validated against the artifact's schemas, including absent/foreign (`404`), stale or competing conflict (`409`), key mismatch (`409`), undocumented edge and terminal reopen (`409`), unsupported version, page-limit, method-not-allowed (`405` with `Allow`), oversized (`413`), unavailable (`503`), unhandled (`500`) and exact replay (`replayed: true` with unchanged `committedAt`). Five schema-negative fixtures and two validator self-tests prove the artifact rejects malformed payloads rather than accepting everything. All fixtures use fixed identifiers, a fake store and a fixture token verifier; no database, socket or real credential is used.
+
+Layers 1 and 2 are the drift guard: adding a route or route scope without updating the artifact (or vice versa) fails the check. Layer 3 is the client-facing guarantee: future Python clients can generate or validate against the artifact and get the same shapes the tests see.
 
 ## HTTPS listener
 
@@ -153,16 +171,16 @@ From `infra/persistence-service`:
 
 ```bash
 npm ci
-npm run check      # prisma validate/generate, tsc --noEmit, schema + migration invariants, build
-npm run test       # builds, then runs the focused handler tests under node --test
+npm run check      # prisma validate/generate, tsc --noEmit, schema + migration + contract checks, build
+npm run test       # builds, runs the focused handler tests, then the contract check
 npm audit
 ```
 
 Observed on macOS arm64, Node 24.20.0, Prisma 7.10.1, TypeScript 5.9.3:
 
 - `npm ci` installed 157 packages from the committed lockfile; `npm audit` reported 0 vulnerabilities (all and `--omit=dev`).
-- `npm run check` passed: schema valid, client generated, `tsc --noEmit` clean, 26 models / 25 owner-scoped relations / 9 ordering tuples, both migrations reproducible (initial SHA-256 `baa2597c…38946c`, receipt migration `fc5474a3…842959`), build succeeded.
-- `npm run test` (without a database) passed 47 tests and skipped the two opt-in PostgreSQL tests across seven suites. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts, run creation, state read, checkpoint transitions, stale-version conflicts, exact replay, mismatched-key conflicts, invalid state edges and generic 500 mapping.
+- `npm run check` passed: schema valid, client generated, `tsc --noEmit` clean, 26 models / 25 owner-scoped relations / 9 ordering tuples, both migrations reproducible (initial SHA-256 `baa2597c…38946c`, receipt migration `fc5474a3…842959`), build succeeded, and the contract check passed for 10 operations, 10 documented routes, 4 scopes, 14 error fixtures and 7 schema-negative fixtures.
+- `npm run test` (without a database) passed 47 tests and skipped the two opt-in PostgreSQL tests across seven suites, then passed the contract check. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts, run creation, state read, checkpoint transitions, stale-version conflicts, exact replay, mismatched-key conflicts, invalid state edges and generic 500 mapping.
 - The HTTPS suite binds real TLS on a loopback ephemeral port with a disposable self-signed certificate generated at test time and removed afterwards. It covers a configured identity creating and reading a session, denial of a missing identity without touching the store, malformed UTF-8, an over-limit chunked request returning `413`, TLS 1.2 as the reported floor, clean listener close, a `503 service_overloaded` at the handler admission ceiling with recovery after the slot releases, the admission slot staying held after a `408` and after a client disconnect until a deferred store promise settles, an oversized `Expect: 100-continue` request rejected without `100 Continue`, invalid timer/admission configuration rejected before binding, concurrent idempotent close, and teardown of a socket that never completes the TLS handshake.
 
 No test here asserted mTLS/token introspection, deployment-managed certificate rotation, sustained throughput/load, deployment, or Python interop. The loopback TLS path is covered; the two PostgreSQL tests are opt-in and require a migrated disposable fixture, where the suite passes 49/49.
@@ -173,7 +191,7 @@ No test here asserted mTLS/token introspection, deployment-managed certificate r
 2. Implement and test the Python client/adapter against the shared storage contract, including owner/tenant propagation and typed error mapping.
 3. Add the effect-journal, memory-search and lease routes through the same authenticated boundary, with idempotent replay and deadlines.
 4. Add real token introspection or mTLS verification, certificate rotation, rate limits and correlation IDs at the deployment edge. The listener already provides TLS 1.2, loopback binding, byte/header/time/connection/handler bounds, overload shedding and idempotent graceful close.
-5. Publish a versioned OpenAPI/JSON Schema artifact generated from or checked against the TypeScript contracts so cross-language clients share one request/response agreement.
+5. Keep `contracts/openapi.v1.json` in step as the effect-journal, memory-search and lease routes land, and generate the Python client from it rather than from hand-written models. The artifact currently covers only the implemented v1 routes.
 6. Rehearse migration/restore and retention/deletion before claiming any production readiness (dream_build.md 12.7).
 
 

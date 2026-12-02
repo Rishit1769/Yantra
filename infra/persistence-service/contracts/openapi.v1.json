@@ -1,0 +1,915 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "YANTRA Persistence Service",
+    "version": "1.0.0",
+    "summary": "Versioned, authenticated HTTP/JSON contract for implemented v1 persistence routes.",
+    "description": "Machine-readable agreement for the optional TypeScript/Prisma persistence service (dream_build.md 12.6-12.7). It publishes only behaviour implemented in infra/persistence-service: health, session create/read, message append/list, run create/read, run transition with checkpoint and exact replay, and event append/list. Identity is never read from a body; the bearer credential is verified by the deployment and its owner/tenant scope the request. An optional ownerId/tenantId body assertion is only cross-checked and never grants access. Requests are bounded by 1 MiB of UTF-8 body; list responses are bounded by limit=200. The transport origin, TLS termination and token verification policy are deployment responsibilities; see docs/database/persistence-service.md.",
+    "contact": { "name": "YANTRA maintainers" },
+    "license": { "name": "Apache License 2.0", "identifier": "Apache-2.0" }
+  },
+  "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+  "security": [{ "bearerAuth": [] }],
+  "tags": [
+    { "name": "health", "description": "Unauthenticated readiness." },
+    { "name": "sessions", "description": "Owner-scoped session and message records." },
+    { "name": "runs", "description": "Owner-scoped run state, transitions and ordered events." }
+  ],
+  "paths": {
+    "/v1/health": {
+      "get": {
+        "operationId": "getHealth",
+        "tags": ["health"],
+        "summary": "Readiness probe.",
+        "description": "Unauthenticated and deliberately reveals no secrets. The response schemaVersion is the numeric API version, unlike the string schemaVersion of the data envelopes.",
+        "security": [],
+        "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
+        "responses": {
+          "200": {
+            "description": "Service is ready.",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Health" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/UnsupportedVersion" }
+        }
+      }
+    },
+    "/v1/sessions": {
+      "post": {
+        "operationId": "createSession",
+        "tags": ["sessions"],
+        "summary": "Create an owner-scoped session.",
+        "x-yantra-scope": "sessions:write",
+        "description": "The sessionId may be supplied or generated. A repeated sessionId is a conflict.",
+        "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/CreateSessionRequest" } }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Session created.",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/SessionEnvelope" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/sessions/{sessionId}": {
+      "get": {
+        "operationId": "getSession",
+        "tags": ["sessions"],
+        "summary": "Read an authorized session.",
+        "x-yantra-scope": "sessions:read",
+        "description": "A session outside the authenticated owner/tenant is indistinguishable from an absent one.",
+        "parameters": [
+          { "$ref": "#/components/parameters/XVersionHeader" },
+          { "$ref": "#/components/parameters/SessionIdPath" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized session.",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/SessionEnvelope" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/sessions/{sessionId}/messages": {
+      "post": {
+        "operationId": "appendMessage",
+        "tags": ["sessions"],
+        "summary": "Append one message atomically.",
+        "x-yantra-scope": "sessions:write",
+        "description": "Allocates the next (sessionId, ordinal) and inserts in one transaction. A duplicate messageId is a conflict; a runId must belong to the same session.",
+        "parameters": [
+          { "$ref": "#/components/parameters/XVersionHeader" },
+          { "$ref": "#/components/parameters/SessionIdPath" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/AppendMessageRequest" } }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Message appended.",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/MessageEnvelope" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      },
+      "get": {
+        "operationId": "listMessages",
+        "tags": ["sessions"],
+        "summary": "List messages in append order.",
+        "x-yantra-scope": "sessions:read",
+        "description": "Cursor pagination over the unique (sessionId, ordinal) ordering.",
+        "parameters": [
+          { "$ref": "#/components/parameters/XVersionHeader" },
+          { "$ref": "#/components/parameters/SessionIdPath" },
+          { "$ref": "#/components/parameters/AfterOrdinal" },
+          { "$ref": "#/components/parameters/Limit" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bounded message page.",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/MessageListEnvelope" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/runs": {
+      "post": {
+        "operationId": "createRun",
+        "tags": ["runs"],
+        "summary": "Create a run and its admission event.",
+        "x-yantra-scope": "sessions:write",
+        "description": "Atomically inserts a run in the created state at stateVersion 0 plus its run.created event at sequence 1. The admission event may be provided nested under event or as flat eventId/occurredAt/actor/payloadRef fields, never both.",
+        "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/CreateRunRequest" } }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Run created with admission event.",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RunEnvelope" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/runs/{runId}": {
+      "get": {
+        "operationId": "getRun",
+        "tags": ["runs"],
+        "summary": "Read run state, version and event cursor.",
+        "x-yantra-scope": "events:read",
+        "description": "A run outside the authenticated owner/tenant is indistinguishable from an absent one.",
+        "parameters": [
+          { "$ref": "#/components/parameters/XVersionHeader" },
+          { "$ref": "#/components/parameters/RunIdPath" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized run snapshot.",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RunEnvelope" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/runs/{runId}/transitions": {
+      "post": {
+        "operationId": "transitionRun",
+        "tags": ["runs"],
+        "summary": "Compare-and-set run state with event, checkpoint and replay receipt.",
+        "x-yantra-scope": "events:write",
+        "description": "One SERIALIZABLE transaction resolves an existing receipt, compares currentState and expectedVersion against the stored row, requires expectedEventSequence to be the next per-run sequence, updates (state, stateVersion) with an exact predicate, and inserts exactly one event, the optional checkpoint and the receipt. Repeating the same canonical request under the same idempotencyKey returns the original result with replayed=true; reusing the key with any changed field is a conflict. An undocumented or terminal-reopening edge is rejected before any transaction opens.",
+        "parameters": [
+          { "$ref": "#/components/parameters/XVersionHeader" },
+          { "$ref": "#/components/parameters/RunIdPath" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/RunTransitionRequest" } }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Committed transition, or the original result for an exact replay.",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TransitionEnvelope" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/runs/{runId}/events": {
+      "post": {
+        "operationId": "appendEvent",
+        "tags": ["runs"],
+        "summary": "Append the next per-run event.",
+        "x-yantra-scope": "events:write",
+        "description": "Commits only when sequence is exactly the run's next sequence; a non-next sequence or duplicate eventId is a conflict.",
+        "parameters": [
+          { "$ref": "#/components/parameters/XVersionHeader" },
+          { "$ref": "#/components/parameters/RunIdPath" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/AppendEventRequest" } }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Event appended.",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/EventEnvelope" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      },
+      "get": {
+        "operationId": "listEvents",
+        "tags": ["runs"],
+        "summary": "List events by sequence cursor.",
+        "x-yantra-scope": "events:read",
+        "description": "Cursor pagination over the unique (runId, sequence) ordering.",
+        "parameters": [
+          { "$ref": "#/components/parameters/XVersionHeader" },
+          { "$ref": "#/components/parameters/RunIdPath" },
+          { "$ref": "#/components/parameters/AfterSequence" },
+          { "$ref": "#/components/parameters/Limit" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bounded event page.",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/EventListEnvelope" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "opaque",
+        "description": "Opaque workload token verified by the deployment's token verifier over an authenticated transport. The verified identity supplies ownerId, tenantId and scopes; no body field can grant access."
+      }
+    },
+    "parameters": {
+      "XVersionHeader": {
+        "name": "X-Yantra-Api-Version",
+        "in": "header",
+        "required": false,
+        "description": "Optional declared API version. When present it must be exactly 1; any other value is 400 unsupported_api_version.",
+        "schema": { "type": "string", "enum": ["1"] }
+      },
+      "SessionIdPath": {
+        "name": "sessionId",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+      },
+      "RunIdPath": {
+        "name": "runId",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+      },
+      "AfterOrdinal": {
+        "name": "afterOrdinal",
+        "in": "query",
+        "required": false,
+        "description": "Return messages with ordinal greater than this value.",
+        "schema": { "type": "integer", "minimum": 0, "default": 0 }
+      },
+      "AfterSequence": {
+        "name": "afterSequence",
+        "in": "query",
+        "required": false,
+        "description": "Return events with sequence greater than this value.",
+        "schema": { "type": "integer", "minimum": 0, "default": 0 }
+      },
+      "Limit": {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "description": "Maximum records returned in one page.",
+        "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+      }
+    },
+    "headers": {
+      "CacheControl": {
+        "description": "JSON responses are never cached.",
+        "schema": { "type": "string", "const": "no-store" }
+      },
+      "WwwAuthenticate": {
+        "description": "Bearer challenge.",
+        "schema": { "type": "string", "const": "Bearer" }
+      },
+      "Allow": {
+        "description": "Methods accepted by this route.",
+        "schema": { "type": "string", "const": "GET, POST" }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Structurally invalid request: bad JSON, unknown field, malformed UUID/timestamp/enum, invalid state edge, out-of-range number or cursor.",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
+      },
+      "UnsupportedVersion": {
+        "description": "The declared API or payload schema version is not understood.",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
+      },
+      "Unauthorized": {
+        "description": "No usable workload identity was presented.",
+        "headers": { "WWW-Authenticate": { "$ref": "#/components/headers/WwwAuthenticate" } },
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
+      },
+      "Forbidden": {
+        "description": "The verified identity lacks the route scope (insufficient_scope) or asserted a different owner/tenant (identity_mismatch).",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
+      },
+      "NotFound": {
+        "description": "The record is absent in the authenticated owner/tenant scope, or the route does not exist.",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
+      },
+      "MethodNotAllowed": {
+        "description": "The route exists but not for this method.",
+        "headers": { "Allow": { "$ref": "#/components/headers/Allow" } },
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
+      },
+      "Conflict": {
+        "description": "The write conflicts with committed state: stale state version, competing writer, duplicate identifier, duplicate checkpoint, duplicated admission event, or idempotency-key reuse with a different canonical request.",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
+      },
+      "PayloadTooLarge": {
+        "description": "The request body exceeds 1 MiB of UTF-8.",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
+      },
+      "InternalError": {
+        "description": "Unhandled failure. No SQL, row content or internal detail is surfaced.",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
+      },
+      "Unavailable": {
+        "description": "The persistence backend is unreachable or failed.",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
+        }
+      }
+    },
+    "schemas": {
+      "ErrorEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code", "message"],
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "invalid_request",
+                  "payload_too_large",
+                  "unsupported_api_version",
+                  "method_not_allowed",
+                  "unauthenticated",
+                  "forbidden",
+                  "insufficient_scope",
+                  "identity_mismatch",
+                  "not_found",
+                  "conflict",
+                  "persistence_unavailable",
+                  "internal_error"
+                ]
+              },
+              "message": { "type": "string", "minLength": 1, "maxLength": 512 }
+            }
+          }
+        }
+      },
+      "Health": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status", "service", "schemaVersion"],
+        "properties": {
+          "status": { "type": "string", "const": "ok" },
+          "service": { "type": "string", "const": "yantra-persistence-service" },
+          "schemaVersion": { "type": "integer", "const": 1 }
+        }
+      },
+      "IdentityAssertion": {
+        "type": "object",
+        "description": "Optional assertion cross-checked against the verified identity. It never grants access.",
+        "properties": {
+          "ownerId": { "type": "string", "format": "uuid" },
+          "tenantId": { "type": "string", "format": "uuid" }
+        }
+      },
+      "CreateSessionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["retentionPolicy"],
+        "properties": {
+          "sessionId": { "type": "string", "format": "uuid" },
+          "retentionPolicy": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "ownerId": { "type": "string", "format": "uuid" },
+          "tenantId": { "type": "string", "format": "uuid" }
+        }
+      },
+      "Session": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sessionId",
+          "ownerId",
+          "tenantId",
+          "version",
+          "retentionPolicy",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "sessionId": { "type": "string", "format": "uuid" },
+          "ownerId": { "type": "string", "format": "uuid" },
+          "tenantId": { "type": "string", "format": "uuid" },
+          "version": { "type": "integer", "minimum": 0 },
+          "retentionPolicy": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "SessionEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schemaVersion", "session"],
+        "properties": {
+          "schemaVersion": { "type": "string", "const": "1" },
+          "session": { "$ref": "#/components/schemas/Session" }
+        }
+      },
+      "AppendMessageRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["messageId", "role", "contentRef", "sensitivity"],
+        "properties": {
+          "messageId": { "type": "string", "format": "uuid" },
+          "role": { "$ref": "#/components/schemas/MessageRole" },
+          "contentRef": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "sensitivity": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "provenance": { "$ref": "#/components/schemas/ProvenanceSource" },
+          "runId": { "type": "string", "format": "uuid" },
+          "ownerId": { "type": "string", "format": "uuid" },
+          "tenantId": { "type": "string", "format": "uuid" }
+        }
+      },
+      "MessageRole": {
+        "type": "string",
+        "enum": ["system", "developer", "user", "assistant", "tool"]
+      },
+      "ProvenanceSource": {
+        "type": "string",
+        "enum": ["host", "user", "model", "tool", "external"]
+      },
+      "Message": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "messageId",
+          "sessionId",
+          "runId",
+          "ordinal",
+          "role",
+          "contentRef",
+          "provenance",
+          "sensitivity",
+          "createdAt"
+        ],
+        "properties": {
+          "messageId": { "type": "string", "format": "uuid" },
+          "sessionId": { "type": "string", "format": "uuid" },
+          "runId": { "type": ["string", "null"], "format": "uuid" },
+          "ordinal": { "type": "integer", "minimum": 1 },
+          "role": { "$ref": "#/components/schemas/MessageRole" },
+          "contentRef": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "provenance": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/ProvenanceSource" },
+              { "type": "null" }
+            ]
+          },
+          "sensitivity": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "createdAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "MessageEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schemaVersion", "message"],
+        "properties": {
+          "schemaVersion": { "type": "string", "const": "1" },
+          "message": { "$ref": "#/components/schemas/Message" }
+        }
+      },
+      "MessageListEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schemaVersion", "sessionId", "messages", "count"],
+        "properties": {
+          "schemaVersion": { "type": "string", "const": "1" },
+          "sessionId": { "type": "string", "format": "uuid" },
+          "messages": {
+            "type": "array",
+            "maxItems": 200,
+            "items": { "$ref": "#/components/schemas/Message" }
+          },
+          "count": { "type": "integer", "minimum": 0, "maximum": 200 }
+        }
+      },
+      "AdmissionEvent": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "eventId": { "type": "string", "format": "uuid" },
+          "sequence": { "type": "integer", "const": 1 },
+          "type": { "type": "string", "const": "run.created" },
+          "schemaVersion": { "type": "string", "const": "1" },
+          "occurredAt": { "type": "string", "format": "date-time" },
+          "actor": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "payloadRef": { "type": "string", "minLength": 1, "maxLength": 512 }
+        },
+        "description": "Optional nested admission event. eventId is generated when absent; sequence defaults 1 and type defaults run.created."
+      },
+      "CreateRunRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sessionId", "definitionVersion"],
+        "properties": {
+          "runId": { "type": "string", "format": "uuid" },
+          "sessionId": { "type": "string", "format": "uuid" },
+          "definitionVersion": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "deadline": { "type": "string", "format": "date-time" },
+          "budget": { "type": "object", "additionalProperties": true },
+          "event": { "$ref": "#/components/schemas/AdmissionEvent" },
+          "eventId": { "type": "string", "format": "uuid" },
+          "occurredAt": { "type": "string", "format": "date-time" },
+          "actor": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "payloadRef": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "ownerId": { "type": "string", "format": "uuid" },
+          "tenantId": { "type": "string", "format": "uuid" }
+        },
+        "oneOf": [
+          {
+            "required": ["event"],
+            "not": {
+              "anyOf": [
+                { "required": ["eventId"] },
+                { "required": ["occurredAt"] },
+                { "required": ["actor"] },
+                { "required": ["payloadRef"] }
+              ]
+            }
+          },
+          { "not": { "required": ["event"] } }
+        ],
+        "description": "Provide the admission event either nested under event (with eventId) or flattened (eventId/occurredAt/actor/payloadRef), never both. Omitting both is accepted: the service generates the eventId and defaults sequence 1 and type run.created."
+      },
+      "Run": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "runId",
+          "sessionId",
+          "ownerId",
+          "tenantId",
+          "definitionVersion",
+          "state",
+          "stateVersion",
+          "deadline",
+          "budget",
+          "eventCursor",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "runId": { "type": "string", "format": "uuid" },
+          "sessionId": { "type": "string", "format": "uuid" },
+          "ownerId": { "type": "string", "format": "uuid" },
+          "tenantId": { "type": "string", "format": "uuid" },
+          "definitionVersion": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "state": { "$ref": "#/components/schemas/RunState" },
+          "stateVersion": { "type": "integer", "minimum": 0 },
+          "deadline": {
+            "anyOf": [
+              { "type": "string", "format": "date-time" },
+              { "type": "null" }
+            ]
+          },
+          "budget": {
+            "anyOf": [
+              { "type": "object", "additionalProperties": true },
+              { "type": "null" }
+            ]
+          },
+          "eventCursor": { "type": "integer", "minimum": 0 },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "RunState": {
+        "type": "string",
+        "description": "Exact lowercase wire labels of yantra.core.states.RunState and the Prisma enum.",
+        "enum": [
+          "created",
+          "queued",
+          "ready",
+          "resource_blocked",
+          "running",
+          "waiting_for_model",
+          "waiting_for_tool",
+          "waiting_for_approval",
+          "waiting_for_children",
+          "waiting_for_retry",
+          "suspended",
+          "completed",
+          "failed",
+          "cancelled",
+          "budget_exhausted",
+          "deadline_exceeded",
+          "outcome_unknown"
+        ]
+      },
+      "RunEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schemaVersion", "run"],
+        "properties": {
+          "schemaVersion": { "type": "string", "const": "1" },
+          "run": { "$ref": "#/components/schemas/Run" }
+        }
+      },
+      "AppendEventRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["eventId", "sequence", "type"],
+        "properties": {
+          "eventId": { "type": "string", "format": "uuid" },
+          "sequence": { "type": "integer", "minimum": 1 },
+          "type": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,127}$" },
+          "schemaVersion": { "type": "string", "const": "1" },
+          "occurredAt": { "type": "string", "format": "date-time" },
+          "actor": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "payloadRef": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "ownerId": { "type": "string", "format": "uuid" },
+          "tenantId": { "type": "string", "format": "uuid" }
+        }
+      },
+      "Event": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "eventId",
+          "runId",
+          "sessionId",
+          "sequence",
+          "type",
+          "schemaVersion",
+          "occurredAt",
+          "actor",
+          "payloadRef"
+        ],
+        "properties": {
+          "eventId": { "type": "string", "format": "uuid" },
+          "runId": { "type": "string", "format": "uuid" },
+          "sessionId": { "type": "string", "format": "uuid" },
+          "sequence": { "type": "integer", "minimum": 1 },
+          "type": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,127}$" },
+          "schemaVersion": { "type": "string", "const": "1" },
+          "occurredAt": { "type": "string", "format": "date-time" },
+          "actor": { "type": ["string", "null"], "maxLength": 256 },
+          "payloadRef": { "type": ["string", "null"], "maxLength": 512 }
+        }
+      },
+      "EventEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schemaVersion", "event"],
+        "properties": {
+          "schemaVersion": { "type": "string", "const": "1" },
+          "event": { "$ref": "#/components/schemas/Event" }
+        }
+      },
+      "EventListEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schemaVersion", "runId", "events", "count"],
+        "properties": {
+          "schemaVersion": { "type": "string", "const": "1" },
+          "runId": { "type": "string", "format": "uuid" },
+          "events": {
+            "type": "array",
+            "maxItems": 200,
+            "items": { "$ref": "#/components/schemas/Event" }
+          },
+          "count": { "type": "integer", "minimum": 0, "maximum": 200 }
+        }
+      },
+      "TransitionCheckpoint": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["checkpointId", "digest"],
+        "properties": {
+          "checkpointId": { "type": "string", "format": "uuid" },
+          "runId": { "type": "string", "format": "uuid" },
+          "stateVersion": { "type": "integer", "minimum": 0 },
+          "eventCursor": { "type": "integer", "minimum": 1 },
+          "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "stateRef": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9_.:/-]{1,479}$"
+          }
+        },
+        "description": "Optional safe boundary. When stateVersion/eventCursor are present they must equal the committed state version and event sequence."
+      },
+      "RunTransitionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "currentState",
+          "nextState",
+          "expectedVersion",
+          "expectedEventSequence",
+          "event",
+          "idempotencyKey"
+        ],
+        "properties": {
+          "schemaVersion": {
+            "type": "string",
+            "enum": ["1", "yantra.persistence-transition.v1"]
+          },
+          "runId": { "type": "string", "format": "uuid" },
+          "sessionId": { "type": "string", "format": "uuid" },
+          "currentState": { "$ref": "#/components/schemas/RunState" },
+          "nextState": { "$ref": "#/components/schemas/RunState" },
+          "expectedVersion": { "type": "integer", "minimum": 0 },
+          "nextVersion": { "type": "integer", "minimum": 1 },
+          "expectedEventSequence": { "type": "integer", "minimum": 1 },
+          "event": { "$ref": "#/components/schemas/AppendEventRequest" },
+          "checkpoint": { "$ref": "#/components/schemas/TransitionCheckpoint" },
+          "idempotencyKey": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+          },
+          "ownerId": { "type": "string", "format": "uuid" },
+          "tenantId": { "type": "string", "format": "uuid" }
+        },
+        "description": "nextVersion, when present, must equal expectedVersion + 1. event.sequence must equal expectedEventSequence. expectedVersion 0 is only coherent with currentState created. RunId/sessionId assertions, when present, must match the stored run."
+      },
+      "RunTransitionResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "runId",
+          "sessionId",
+          "state",
+          "version",
+          "eventSequence",
+          "checkpointId",
+          "idempotencyKey",
+          "requestDigest",
+          "replayed",
+          "committedAt"
+        ],
+        "properties": {
+          "runId": { "type": "string", "format": "uuid" },
+          "sessionId": { "type": "string", "format": "uuid" },
+          "state": { "$ref": "#/components/schemas/RunState" },
+          "version": { "type": "integer", "minimum": 1 },
+          "eventSequence": { "type": "integer", "minimum": 1 },
+          "checkpointId": { "type": ["string", "null"], "format": "uuid" },
+          "idempotencyKey": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+          },
+          "requestDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "replayed": { "type": "boolean" },
+          "committedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "TransitionEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schemaVersion", "transition"],
+        "properties": {
+          "schemaVersion": { "type": "string", "const": "1" },
+          "transition": { "$ref": "#/components/schemas/RunTransitionResult" }
+        }
+      }
+    }
+  }
+}
