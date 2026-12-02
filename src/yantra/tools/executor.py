@@ -198,6 +198,10 @@ class ToolExecutor:
                 "tool_worker_limit",
                 "maximum concurrent worker capacity was reached",
             ),
+            ExecutionResultStatus.CLEANUP_FAILURE: (
+                "tool_worker_cleanup_failed",
+                "tool worker temporary resources could not be removed",
+            ),
             ExecutionResultStatus.TOOL_ERROR: ("tool_exception", "tool execution failed"),
         }
         code, message = errors.get(status, ("tool_worker_failed", "tool worker execution failed"))

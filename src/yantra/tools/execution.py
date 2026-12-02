@@ -43,6 +43,7 @@ class ExecutionResultStatus(StrEnum):
     REQUEST_TOO_LARGE = "request_too_large"
     RESPONSE_TOO_LARGE = "response_too_large"
     WORKER_LIMIT = "worker_limit"
+    CLEANUP_FAILURE = "cleanup_failure"
 
 
 class ExecutionResult(BaseModel):

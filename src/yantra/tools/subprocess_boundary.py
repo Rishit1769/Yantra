@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -13,6 +14,7 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
+from yantra.tools._worker import WORKER_HANDLER_IDS
 from yantra.tools.base import ToolDefinition
 from yantra.tools.execution import (
     ExecutionLimits,
@@ -53,7 +55,7 @@ class SubprocessExecutionBoundary:
         if definition.execution_boundary != ToolExecutionBoundaryMode.SUBPROCESS:
             return ExecutionResult(status=ExecutionResultStatus.PROTOCOL_FAILURE)
         handler_id = definition.worker_handler_id
-        if handler_id is None:
+        if handler_id is None or handler_id not in WORKER_HANDLER_IDS:
             return ExecutionResult(status=ExecutionResultStatus.STARTUP_FAILURE)
         try:
             json_arguments = (
@@ -98,7 +100,54 @@ class SubprocessExecutionBoundary:
             self._workers.release()
 
     async def _run_worker(self, request: bytes, invocation_id: UUID) -> ExecutionResult:
-        spawn_task = asyncio.create_task(self._spawn_worker())
+        try:
+            workspace = self._create_worker_workspace()
+        except OSError:
+            return ExecutionResult(status=ExecutionResultStatus.STARTUP_FAILURE)
+        try:
+            result = await self._run_worker_child(workspace, request, invocation_id)
+        finally:
+            removed = await self._discard_worker_workspace(workspace)
+        if not removed:
+            return ExecutionResult(status=ExecutionResultStatus.CLEANUP_FAILURE)
+        return result
+
+    def _create_worker_workspace(self) -> Path:
+        """Create a private, per-invocation working directory for one child."""
+        return Path(tempfile.mkdtemp(prefix="yantra-worker-"))
+
+    def _remove_worker_workspace(self, workspace: Path) -> None:
+        """Remove one invocation workspace; raising reports unconfirmed cleanup."""
+        shutil.rmtree(workspace, ignore_errors=False)
+        if workspace.exists():
+            raise OSError("worker workspace survived removal")
+
+    async def _discard_worker_workspace(self, workspace: Path) -> bool:
+        """Remove the workspace off the event loop; report whether it is gone.
+
+        The removal task is shielded so repeated cancellation cannot abandon a
+        temporary directory, and a fresh cancellation is re-raised only after
+        removal settles.
+        """
+        removal = asyncio.create_task(asyncio.to_thread(self._remove_worker_workspace, workspace))
+        cancelled_again = False
+        while not removal.done():
+            try:
+                await asyncio.shield(removal)
+            except asyncio.CancelledError:
+                cancelled_again = True
+            except Exception:
+                # Removal failed; the outcome below reports it explicitly.
+                break
+        removed = not removal.cancelled() and removal.exception() is None
+        if cancelled_again:
+            raise asyncio.CancelledError
+        return removed
+
+    async def _run_worker_child(
+        self, workspace: Path, request: bytes, invocation_id: UUID
+    ) -> ExecutionResult:
+        spawn_task = asyncio.create_task(self._spawn_worker(workspace))
         try:
             process = await asyncio.shield(spawn_task)
         except asyncio.CancelledError:
@@ -175,7 +224,7 @@ class SubprocessExecutionBoundary:
             cleanup = asyncio.create_task(self._cleanup_worker(process, readers))
             await self._await_cleanup(cleanup)
 
-    async def _spawn_worker(self) -> asyncio.subprocess.Process:
+    async def _spawn_worker(self, workspace: Path) -> asyncio.subprocess.Process:
         env = {
             key: os.environ[key]
             for key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR")
@@ -192,7 +241,7 @@ class SubprocessExecutionBoundary:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            cwd=tempfile.gettempdir(),
+            cwd=workspace,
             env=env,
             close_fds=True,
             limit=max(self.limits.max_response_bytes, self.limits.max_diagnostic_bytes) + 1,

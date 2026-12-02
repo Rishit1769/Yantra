@@ -92,13 +92,25 @@ expiry, cancellation, mismatch, replay rejection, consumption, and dispatch.
 
 Approval is required before handler dispatch. Tools may use either a trusted
 in-process callable or the fixed YANTRA worker subprocess. Subprocess handlers
-must use a statically registered identifier; the model cannot choose a module,
-executable, source string, shell command, or worker path. The worker is started
-with the current interpreter in isolated/no-site mode, receives only a
+must use an identifier from the source-controlled worker allowlist; the parent
+rejects any other identifier before it creates a workspace or starts a process,
+including when the boundary object is invoked directly. The model cannot choose
+a module, executable, source string, shell command, or worker path. The worker is
+started with the current interpreter in isolated/no-site mode, receives only a
 versioned bounded JSON request (never approval data), and returns bounded JSON.
 The parent applies request/response/diagnostic byte limits, an execution
 deadline, and a concurrent-worker cap. Errors are normalized and worker stderr
 is not returned as tool output.
+
+Each invocation runs in a newly created private temporary directory that is
+used as the child's working directory. After the direct child is reaped, the
+parent removes that directory off the event loop and verifies it is gone. If
+removal cannot be confirmed, the invocation outcome becomes
+`tool_worker_cleanup_failed` instead of a success that would imply the
+temporary resources were released. A cancelled invocation still attempts the
+same removal but, by design, has no result channel to report a failure.
+Removing this directory is not descendant cleanup, filesystem isolation, or an
+OS sandbox.
 
 This is a restricted execution boundary, **not an OS sandbox**. The child still
 runs as the same user and may access filesystem, network, OS credentials, and
@@ -108,6 +120,9 @@ reaps the direct child; descendants are not tracked or guaranteed to stop.
 Process termination cannot roll back external effects. In-process synchronous
 handlers run in a thread and cannot be forcibly stopped. `SideEffect` and risk
 labels remain metadata unless trusted policy uses them to restrict access.
+None of this satisfies the platform isolation contract in the specification:
+a restricted subprocess is lifecycle separation only, so untrusted code remains
+refused while no verified isolation backend is wired to launch.
 
 ## V01–V04 security review
 
@@ -166,6 +181,7 @@ explicit migration/deprecation decision; V05 does not silently change it.
 | Name/scope policy, approvals, exact-call HMAC authorization | Implemented and tested | RR-004 local regression suites pass on macOS/Python 3.12–3.14; public standalone executor calls fail closed. This is regression verification, not an independent security certification. |
 | JSON protocol, static handlers, byte/time/concurrency limits | Implemented and tested | Full suite and offline worker tests pass locally on macOS/Python 3.12–3.14; hosted CI also passed the configured matrix. |
 | Direct-child timeout/cancellation cleanup, including startup and repeated cancellation | Implemented and tested | Execution-boundary tests pass locally on macOS/Python 3.12–3.14 and in the hosted OS/Python matrix. Descendant cleanup is not guaranteed. |
+| Fixed-handler pre-launch allowlist, per-invocation temporary working directory, reduced child environment, reported cleanup failure | Implemented and tested | `tests/unit/test_v1_restricted_worker.py` exercises real children locally on macOS/Python 3.12: unknown handlers never spawn, concurrent invocations use distinct removed directories, timeout/cancellation remove the directory, and simulated removal failure surfaces `tool_worker_cleanup_failed`. Windows behavior was not revalidated in this change; this remains lifecycle separation, not isolation. |
 | Subprocess startup, termination, handles, and environment behavior on Windows | CI-tested for the covered suite | RR-003 Actions run [39114896871](https://github.com/Rishit1769/Yantra/actions/runs/39114896871), commit `2f07ec9`: Windows Python 3.12/3.13/3.14 test/build/CLI jobs passed. This is not a process-tree or Windows Job Object guarantee. |
 | Python 3.13 and 3.14 | Verified in hosted CI and RR-004 macOS tests | RR-004 full suite passed on macOS/Python 3.13.15 and 3.14.7; RR-003 hosted matrix passed those interpreters on Ubuntu, macOS, and Windows. |
 | Descendant/process-tree cleanup | Planned, not implemented | No process groups or Windows Job Objects; direct-child guarantee only. |

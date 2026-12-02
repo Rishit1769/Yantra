@@ -441,7 +441,8 @@ async def test_worker_startup_protocol_crash_and_tool_failures_are_safe(tmp_path
     boundary = SubprocessExecutionBoundary()
 
     class StartupFailureBoundary(SubprocessExecutionBoundary):
-        async def _spawn_worker(self):
+        async def _spawn_worker(self, workspace: Path):
+            del workspace
             raise FileNotFoundError("fixture startup failure")
 
     missing_boundary = StartupFailureBoundary()
@@ -590,10 +591,10 @@ async def test_repeated_cancellation_during_worker_startup_reaps_spawned_child()
     class PausedStartupBoundary(SubprocessExecutionBoundary):
         process: asyncio.subprocess.Process | None = None
 
-        async def _spawn_worker(self) -> asyncio.subprocess.Process:
+        async def _spawn_worker(self, workspace: Path) -> asyncio.subprocess.Process:
             started.set()
             await continue_startup.wait()
-            self.process = await super()._spawn_worker()
+            self.process = await super()._spawn_worker(workspace)
             return self.process
 
     boundary = PausedStartupBoundary()
