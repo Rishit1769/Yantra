@@ -102,11 +102,12 @@ back-date it to extend a claim, because claim expiry, lease expiry, policy and
 epoch are all judged against the trusted clock. A `redeemed_at` in the future of
 the trusted clock is refused outright.
 
-Transaction A already samples its lease inside its own write transaction, so the
-two halves share the same discipline: an out-of-band lease or state change that
-commits between a read and the transaction cannot be smuggled into either
-commit. Transaction A is otherwise unchanged by transaction B; only the shared
-lease helper and event helper were factored out.
+Transaction A already samples its clock, policy, epoch and lease inside its own
+write transaction, so the two halves share the same discipline: an out-of-band
+lease or state change that commits between a read and the transaction cannot be
+smuggled into either commit, and lock contention cannot age a pre-lock clock or
+policy sample. Transaction A is otherwise unchanged by transaction B; only the
+shared lease helper and event helper were factored out.
 
 ## Guarantees verified by tests
 

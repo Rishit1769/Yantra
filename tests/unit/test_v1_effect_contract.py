@@ -39,6 +39,7 @@ from yantra.storage.effect_contract import (
     UncertaintyReason,
     approval_transition_allowed,
     attempt_transition_allowed,
+    canonical_operation,
     claim_transition_allowed,
     effect_contract_digest,
     effect_transition_allowed,
@@ -69,7 +70,7 @@ OTHER_ID = UUID("00000000-0000-4000-8000-0000000000b1")
 
 POLICY = "v1"
 ACCOUNT = "synthetic-account"
-SCOPE = "mail.send"
+SCOPE = "mail.draft.create"
 DIGEST_A = "a" * 64
 DIGEST_B = "b" * 64
 EVIDENCE = "c" * 64
@@ -96,7 +97,7 @@ def binding(**overrides: object) -> EffectBinding:
 
 def proposal(**overrides: object) -> GrantProposal:
     values: dict[str, object] = {
-        "tool_name": "mail.send",
+        "tool_name": "mail.create_draft",
         "tool_version": 1,
         "effect_class": EffectClass.EXTERNAL_WRITE,
         "required_scopes": frozenset({SCOPE}),
@@ -139,7 +140,7 @@ def logical_effect(**overrides: object) -> LogicalEffect:
         "binding": binding(),
         "effect_class": EffectClass.EXTERNAL_WRITE,
         "target": RESOURCE,
-        "operation": "send_draft",
+        "operation": "mail.create_draft",
         "proposal_digest": proposal_digest(candidate, POLICY),
         "idempotency_reference": None,
         "state": EffectState.PROPOSED,
@@ -618,7 +619,7 @@ def test_authorize_receipt_and_transaction_shapes_are_consistent() -> None:
             attempt_sequence=1,
             claim_digest=issued.digest(),
             target=RESOURCE,
-            operation="send_draft",
+            operation="mail.create_draft",
             idempotency_reference=DIGEST_B,
             created_at=T0,
         ),
@@ -659,6 +660,24 @@ def test_retry_beyond_bounded_attempts_is_rejected() -> None:
     )
     with pytest.raises(ValidationError, match="retry authority"):
         authorize_request(effect=retrying, retry_authority=authority)
+
+
+def test_canonical_operation_is_the_exact_proposal_tool_name() -> None:
+    assert canonical_operation(proposal()) == "mail.create_draft"
+    # No alias table or enum translation: a send-like tool stays send-like and
+    # never maps onto the draft-creation operation.
+    assert canonical_operation(proposal(tool_name="mail.send")) == "mail.send"
+
+
+def test_authorize_request_rejects_a_target_outside_the_proposal() -> None:
+    other = CanonicalResource(kind=ResourceKind.MAIL_DRAFT, identifier="draft-0002")
+    with pytest.raises(ValidationError, match="target does not match"):
+        authorize_request(effect=logical_effect(target=other))
+
+
+def test_authorize_request_rejects_a_translated_operation() -> None:
+    with pytest.raises(ValidationError, match="operation does not match"):
+        authorize_request(effect=logical_effect(operation="send_draft"))
 
 
 def test_batch_continuation_is_bounded_to_known_positions() -> None:

@@ -61,7 +61,7 @@ APPROVAL = UUID("00000000-0000-4000-8000-0000000000a9")
 
 POLICY = "v1"
 ACCOUNT = "synthetic-account"
-SCOPE = "mail.send"
+SCOPE = "mail.draft.create"
 DIGEST_A = "a" * 64
 DIGEST_B = "b" * 64
 T0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
@@ -109,7 +109,7 @@ def binding(**overrides: object) -> EffectBinding:
 
 def proposal(**overrides: object) -> GrantProposal:
     values: dict[str, object] = {
-        "tool_name": "mail.send",
+        "tool_name": "mail.create_draft",
         "tool_version": 1,
         "effect_class": EffectClass.EXTERNAL_WRITE,
         "required_scopes": frozenset({SCOPE}),
@@ -149,7 +149,7 @@ def effect() -> LogicalEffect:
         binding=binding(),
         effect_class=EffectClass.EXTERNAL_WRITE,
         target=RESOURCE,
-        operation="send_draft",
+        operation="mail.create_draft",
         proposal_digest=proposal_digest(candidate, POLICY),
         idempotency_reference=DIGEST_B,
         state=EffectState.PROPOSED,
@@ -264,7 +264,7 @@ def authorize(
         ),
         invocation_id=INVOCATION,
         claim_id=CLAIM_ID,
-        trusted=trusted(now=authorized_at),
+        sample_authority=lambda: trusted(now=authorized_at),
     )
 
 

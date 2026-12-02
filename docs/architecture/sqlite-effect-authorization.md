@@ -16,16 +16,26 @@ and store the dispatch claim digest, and append the authorization event. The
 network boundary is never inside this transaction, and a failure at any point
 must leave no approval debit and no journal rows.
 
-`authorize_effect_attempt(connection, principal=..., request=...,
-invocation_id=..., claim_id=..., trusted=...)` performs the whole commit on a
+`authorize_effect_attempt(connection, principal=..., request=..., invocation_id=...,
+claim_id=..., sample_authority=...)` performs the whole commit on a
 caller-supplied `sqlite3.Connection` and returns the committed
 `AuthorizeAttemptReceipt` only after `COMMIT`.
 
-`trusted` is a `TrustedAuthority(now, policy_version, authority_epoch)` supplied
-by the host from its own clock and live policy state. The request's
-`authorized_at`, `policy_version` and `authority_epoch` are compared against
-these trusted values, so a caller cannot back-date an expiry or claim an
-obsolete epoch.
+`sample_authority` is a host-local, bounded callable that returns
+`TrustedAuthority(now, policy_version, authority_epoch)` from the host's own
+clock and live policy state. Transaction A calls it after `BEGIN IMMEDIATE`
+acquires the write lock, so a snapshot taken before lock contention cannot be
+aged past an approval or lease expiry. The request's `authorized_at` is kept in
+the canonical request digest for audit, but it is never trusted for expiry: a
+value ahead of the sampled clock is refused, and a back-dated value cannot
+revive an expired approval or lease or a stale policy version.
+
+The trusted `GrantProposal` is also the authority for *what* may be dispatched:
+`LogicalEffect.target` must equal `GrantProposal.resource`, and
+`LogicalEffect.operation` must equal `canonical_operation(proposal)`, which is
+the proposal's `tool_name` verbatim. There is no enum, alias or caller-input
+translation, so an effect can never name a different resource or a neighbouring
+operation (for example a send-like name when the approved tool creates a draft).
 
 ## Transaction contents
 
@@ -34,42 +44,54 @@ All statements run inside one `BEGIN IMMEDIATE` transaction:
 1. **Principal binding.** The authenticated `Principal.owner_id` and
    `tenant_id` must equal the owner/tenant of the request's `EffectBinding`.
    Foreign or mismatched principals are denied before any read.
-2. **Trusted authority.** `request.authorized_at` must equal the trusted host
-   clock, and the binding's `policy_version` / `authority_epoch` must equal the
-   live trusted values. Any drift or stale authority is denied.
-3. **Live lease fence.** `effect_journal_lease` must hold a row for
+2. **Exact proposal binding.** `LogicalEffect.target` must equal
+   `GrantProposal.resource` and `LogicalEffect.operation` must equal
+   `canonical_operation(proposal)` (the proposal's `tool_name` verbatim). A
+   mismatched or translated target/operation is denied before the write
+   transaction starts, so no approval is consumed and no outbound intent can
+   ever be built from it.
+3. **Trusted authority.** `sample_authority()` is called under the write lock
+   and returns the host clock plus live policy version and authority epoch. A
+   request `authorized_at` ahead of the sampled clock is denied; the binding's
+   `policy_version` / `authority_epoch` must equal the sampled values. Any
+   stale authority is denied.
+4. **Live lease fence.** `effect_journal_lease` must hold a row for
    `(owner_id, run_id)` whose tenant, holder, fence token and expiry exactly
    match the request's `LeaseFence`, whose policy version and authority epoch
-   equal the trusted values, and whose fence is not expired as of the trusted
-   clock. A stale persisted lease is refused.
-4. **Effect scope and version.** The stored effect digest (which covers owner,
+   equal the sampled values, and whose fence is not expired as of the sampled
+   clock. A stale persisted lease is refused, even when the caller back-dates
+   `authorized_at`.
+5. **Effect scope and version.** The stored effect digest (which covers owner,
    tenant, run, task, account, policy version and authority epoch), state,
    attempt sequence and record version must match the request. A new effect
    requires `PROPOSED`, sequence 0 and `expected_version == 0`.
-5. **Approval binding and debit.** The persisted approval must bind the same
+6. **Approval binding and debit.** The persisted approval must bind the same
    owner/tenant, `run_id`/`task_id`, immutable proposal digest (which includes
    the account), policy version, authority epoch and an unexpired `expires_at`
-   (against the trusted clock). A first attempt consumes one `GRANTED` approval
-   with the expected version (`state -> CONSUMED`, `version + 1`) and records
-   the effect, the **actual `invocation_id`** that consumed it and the trusted
-   consume time. A consumed approval is never returned to `GRANTED` and is never
-   replayed.
-6. **Retry basis.** A retry does not debit again: it requires the same approval
+   (against the sampled clock, never `authorized_at`). A first attempt consumes
+   one `GRANTED` approval with the expected version (`state -> CONSUMED`,
+   `version + 1`) and records the effect, the **actual `invocation_id`** that
+   consumed it and the sampled consume time. A consumed approval is never
+   returned to `GRANTED` and is never replayed.
+7. **Retry basis.** A retry does not debit again: it requires the same approval
    to have been consumed by this effect, the immediately preceding attempt to
    carry durable `PRE_DISPATCH_FAILED` settlement evidence, and the request's
    retry authority to match the original authority persisted in
    `effect_journal_retry_authority`. A caller-inflated budget, a still-issued
    claim or an unsettled attempt is refused.
-7. **Effect and attempt.** The logical effect becomes `AUTHORIZED` with the new
+8. **Effect and attempt.** The logical effect becomes `AUTHORIZED` with the new
    attempt sequence and `version + 1`. The attempt row stores the claim id,
    claim digest, proposal digest, claim/fence timestamps, approval reference and
-   the canonical authorization digest.
-8. **Claim derivation check.** The claim is derived from the trusted
+   the canonical authorization digest. Every persisted timestamp
+   (`created_at`, `updated_at`, `recorded_at`, claim `issued_at`) comes from the
+   sampled clock, while the caller-authored `authorized_at` remains inside the
+   request digest used as authorization evidence.
+9. **Claim derivation check.** The claim is derived from the trusted
    `invocation_id`/`claim_id` plus request fields and bounded by the persisted
    approval expiry, then read back from the attempt row and compared
    field-by-field and by digest. Any mismatch aborts the transaction.
-9. **Authorization event.** One `effect.authorized` event is appended with the
-   next `(owner_id, run_id)` sequence and the authorization digest as evidence.
+10. **Authorization event.** One `effect.authorized` event is appended with the
+    next `(owner_id, run_id)` sequence and the authorization digest as evidence.
 
 `COMMIT` returns the receipt. Any exception rolls back the approval update,
 effect insert/update, attempt row and event together.
@@ -77,7 +99,8 @@ effect insert/update, attempt row and event together.
 ## Persisted metadata
 
 Six private tables are created by `ensure_effect_journal_schema` (idempotent,
-requires an idle connection, schema version 2):
+requires an idle connection; transaction A introduced them at schema version 2,
+and transactions B and C extend the same schema to version 4):
 
 | Table | Contents |
 |---|---|
@@ -104,10 +127,19 @@ absent.
   attempt, one consumed approval and one ordered event, and the returned claim
   digest equals the persisted digest. The consumed approval records the actual
   invocation identifier, not the approval identifier.
-- Owner or tenant mismatch, caller-authored clock drift, stale live authority
-  epoch or policy, stale lease epoch, lease fence mismatch, expired approval,
-  approval bound to another run/task/proposal/account, stale attempt version,
-  and consumed-approval replay are refused without changing committed state.
+- The authority sample is taken inside the write transaction; persisted
+  timestamps and the claim issuance time equal the sampled clock, while the
+  caller-authored `authorized_at` stays in the request digest used as evidence.
+- A caller time ahead of the sampled clock is refused. A back-dated
+  `authorized_at` cannot revive an expired approval, an expired lease fence or a
+  stale live policy.
+- A logical effect whose target differs from the proposal resource, or whose
+  operation is any translated/aliased name instead of the proposal's exact
+  `tool_name`, is refused before any approval is consumed.
+- Owner or tenant mismatch, stale live authority epoch or policy, stale lease
+  epoch, lease fence mismatch, expired approval, approval bound to another
+  run/task/proposal/account, stale attempt version, and consumed-approval replay
+  are refused without changing committed state.
 - An injected failure on the event insert rolls back the approval debit and all
   journal rows; retrying after removing the fault succeeds with the same
   approval.

@@ -162,13 +162,26 @@ UtcTimestamp = Annotated[datetime, AfterValidator(_require_utc)]
 
 OperationName = Annotated[
     str,
-    Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$"),
+    Field(pattern=r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$"),
 ]
 
 ProviderReference = Annotated[
     str,
     Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$"),
 ]
+
+
+def canonical_operation(proposal: GrantProposal) -> OperationName:
+    """Return the exact operation an approved proposal authorizes.
+
+    The binding is the trusted proposal's ``tool_name`` verbatim. YANTRA never
+    translates, aliases or maps an operation from caller input or from an enum,
+    so the logical effect's ``operation`` must equal this string byte-for-byte
+    before transaction A may persist it. A proposal naming ``mail.create_draft``
+    authorizes exactly that operation and nothing adjacent such as
+    ``mail.send``.
+    """
+    return proposal.tool_name
 
 
 _EFFECT_TRANSITIONS: Final[Mapping[EffectState, frozenset[EffectState]]] = {
@@ -740,6 +753,10 @@ class AuthorizeAttemptRequest(BaseModel):
             raise ValueError("proposal account does not match the effect binding")
         if self.proposal.effect_class is not self.effect.effect_class:
             raise ValueError("proposal effect class does not match the logical effect")
+        if self.effect.target != self.proposal.resource:
+            raise ValueError("logical effect target does not match the approved proposal resource")
+        if self.effect.operation != canonical_operation(self.proposal):
+            raise ValueError("logical effect operation does not match the approved proposal tool")
         if self.authorized_at >= self.lease_fence.expires_at:
             raise ValueError("lease fence is expired at authorization")
         if self.authorized_at >= self.approval.expires_at:

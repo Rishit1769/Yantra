@@ -47,6 +47,11 @@ they reference the same attempt.
   denied decision, an account mismatch, an expired fence or approval, a
   non-`GRANTED` approval (including `CONSUMED`), and retries without explicit
   bounded `RetryAuthority`.
+- `LogicalEffect.target` must equal `GrantProposal.resource` and
+  `LogicalEffect.operation` must equal `canonical_operation(proposal)` — the
+  proposal's `tool_name` verbatim. Operations are never translated from caller
+  input, an enum, or an alias table, so the approved tool and the persisted
+  operation are byte-identical.
 
 ## Receipt evidence
 

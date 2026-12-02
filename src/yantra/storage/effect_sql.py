@@ -1,11 +1,14 @@
 """Durable SQLite transactions A, B and C for the effect journal (spec 12.5 / 13.4).
 
-Transaction A is the only commit that happens before a consequential external
-call. In one ``BEGIN IMMEDIATE`` transaction it:
+Transaction A records the authorized attempt before transaction B redeems
+its dispatch claim. In one ``BEGIN IMMEDIATE`` transaction it:
 
 * verifies the authenticated principal against the owner/tenant effect binding;
-* rejects caller-authored clock drift and a stale policy version or authority
-  epoch by comparing the request with a host-trusted ``TrustedAuthority``;
+* samples the host clock and live policy/version inside the write transaction and
+  rejects a caller clock ahead of it, so a pre-lock snapshot cannot be aged and a
+  caller cannot back-date an expiry;
+* rejects a logical effect whose target or operation is not the exact approved
+  proposal resource and tool name before any approval is consumed;
 * verifies the supplied lease fence against the host-recorded live lease,
   including its policy/epoch stamp and expiry relative to the trusted clock;
 * compares the stored effect digest, policy version, authority epoch, attempt
@@ -42,11 +45,15 @@ The external network call stays outside the transaction. A repeated redemption
 never mints a second dispatch permit: the attempt CAS loses and the caller gets
 a typed conflict, while the already-persisted outbound intent remains readable
 for recovery. Every authoritative read (lease, effect, attempt) is sampled
-inside the one write transaction; transaction A samples its lease the same way,
-so a lease or state change committed between an out-of-band read and the
-transaction cannot be smuggled in. The trusted clock is injected for tests and
-is the authority for every expiry decision; ``redeemed_at`` may not be in the
-future relative to it.
+inside the one write transaction; transaction A also samples its clock,
+policy and epoch under the same ``BEGIN IMMEDIATE`` lock, so a snapshot taken
+before the lock cannot be aged by lock contention and a state change committed
+between an out-of-band read and the transaction cannot be smuggled in. Both
+samplers must be host-local and bounded: they read process state only and never
+perform I/O, so sampling cannot stall the write lock. The trusted clock is
+injected for tests and is the authority for every expiry decision; the
+caller-supplied ``authorized_at`` / ``redeemed_at`` may not be in the future
+relative to it and never extends an expiry.
 
 Only typed metadata and canonical digests are persisted. The raw claim, raw
 arguments and credential payloads never reach the database. A failure at any
@@ -131,6 +138,7 @@ from yantra.storage.effect_contract import (
     SettlementConflict,
     SettlementReceipt,
     UncertaintyReason,
+    canonical_operation,
     require_attempt_transition,
     require_effect_transition,
     settlement_is_exact_replay,
@@ -180,10 +188,13 @@ class TrustedAuthority:
     """Host-trusted clock plus live policy version and authority epoch.
 
     ``now`` must come from the host clock and ``policy_version`` /
-    ``authority_epoch`` from the host's live policy state. Transaction A never
-    trusts the timestamps or authority values carried inside a caller-built
-    ``AuthorizeAttemptRequest``, so a caller cannot back-date an expiry or claim
-    an obsolete epoch.
+    ``authority_epoch`` from the host's live policy state. Transactions A and B
+    call a host-local, bounded sampler for this value *after* acquiring the
+    write lock, so a sample taken before lock contention cannot be aged past an
+    approval, lease or claim expiry. The caller-authored ``authorized_at`` /
+    ``redeemed_at`` values are never trusted for expiry: a back-dated request
+    time cannot extend an expiry, and a time ahead of the sampled clock is
+    refused outright.
     """
 
     now: datetime
@@ -480,10 +491,31 @@ def _immediate_transaction(connection: sqlite3.Connection) -> Generator[None, No
             raise
 
 
+def _require_exact_effect_binding(request: AuthorizeAttemptRequest) -> None:
+    """Refuse an effect whose target or operation is not the approved proposal.
+
+    The trusted ``GrantProposal`` is the authority for what may be dispatched:
+    its ``resource`` is the exact target and its ``tool_name`` (through
+    ``canonical_operation``) is the exact operation. Any other target, or an
+    operation reached by translating caller input, is denied before the
+    transaction starts, so no approval is consumed and no intent is ever built.
+    """
+    effect = request.effect
+    if effect.target != request.proposal.resource:
+        raise EffectJournalDenied("effect target does not match the approved proposal resource")
+    if effect.operation != canonical_operation(request.proposal):
+        raise EffectJournalDenied("effect operation does not match the approved proposal tool")
+
+
 def _require_trusted_authority(request: AuthorizeAttemptRequest, trusted: TrustedAuthority) -> None:
-    """Reject caller-authored time drift and a stale policy version or epoch."""
-    if request.authorized_at != trusted.now:
-        raise EffectJournalDenied("authorization time does not match the trusted clock")
+    """Reject a caller clock ahead of the host clock and a stale policy or epoch.
+
+    ``authorized_at`` is preserved in the request digest for audit, but it is
+    never trusted for expiry: a back-dated caller time cannot satisfy the
+    approval, fence or live-policy checks below, which all use ``trusted.now``.
+    """
+    if request.authorized_at > trusted.now:
+        raise EffectJournalDenied("authorization time is ahead of the trusted clock")
     binding = request.effect.binding
     if binding.policy_version != trusted.policy_version:
         raise EffectJournalDenied("effect policy version is stale")
@@ -556,6 +588,7 @@ def _prepare_effect(
     request: AuthorizeAttemptRequest,
     invocation_id: UUID,
     claim_id: UUID,
+    now: datetime,
 ) -> int:
     """Insert a new effect or advance an existing one; return the attempt sequence."""
     expected = request.effect
@@ -566,7 +599,7 @@ def _prepare_effect(
         " FROM effect_journal_effect WHERE owner_id = ? AND effect_id = ?",
         (str(binding.owner_id), str(expected.effect_id)),
     )
-    now_text = _utc_text(request.authorized_at)
+    now_text = _utc_text(now)
 
     if row is None:
         if request.expected_version != 0 or expected.state is not EffectState.PROPOSED:
@@ -835,6 +868,7 @@ def _insert_attempt(
     connection: sqlite3.Connection,
     request: AuthorizeAttemptRequest,
     claim: DispatchClaim,
+    now: datetime,
 ) -> None:
     binding = request.effect.binding
     connection.execute(
@@ -862,8 +896,8 @@ def _insert_attempt(
             str(request.approval.approval_id),
             request.approval.version,
             request.digest(),
-            _utc_text(request.authorized_at),
-            _utc_text(request.authorized_at),
+            _utc_text(now),
+            _utc_text(now),
         ),
     )
 
@@ -956,6 +990,7 @@ def _append_authorization_event(
     connection: sqlite3.Connection,
     request: AuthorizeAttemptRequest,
     invocation_id: UUID,
+    now: datetime,
 ) -> int:
     return _append_event(
         connection,
@@ -964,7 +999,7 @@ def _append_authorization_event(
         invocation_id=invocation_id,
         kind=_AUTHORIZED_EVENT_KIND,
         evidence_digest=request.digest(),
-        created_at=request.authorized_at,
+        created_at=now,
     )
 
 
@@ -975,23 +1010,32 @@ def authorize_effect_attempt(
     request: AuthorizeAttemptRequest,
     invocation_id: UUID,
     claim_id: UUID,
-    trusted: TrustedAuthority,
+    sample_authority: Callable[[], TrustedAuthority],
 ) -> AuthorizeAttemptReceipt:
     """Commit transaction A and return the authorized attempt and claim shape.
 
-    ``trusted`` supplies the host clock and live policy/epoch so caller-authored
-    timestamps or authority values cannot weaken expiry or staleness checks.
-    ``invocation_id`` and ``claim_id`` are trusted host-generated identifiers;
-    the persisted claim digest is re-derived from them and must match before
-    commit. On any failure nothing is consumed and no journal row is written.
+    ``sample_authority`` is a host-local, bounded sampler returning the current
+    ``TrustedAuthority`` (clock, live policy version and authority epoch). It is
+    called after ``BEGIN IMMEDIATE`` acquires the write lock, so a sample taken
+    before lock contention cannot be aged past an approval or lease expiry. The
+    caller's ``authorized_at`` is kept in the request digest for audit but is
+    only checked against the sampled clock (never in its future); every persisted
+    timestamp and the claim expiry derive from the sampled clock and the
+    persisted approval/lease bounds. ``invocation_id`` and ``claim_id`` are
+    trusted host-generated identifiers; the persisted claim digest is re-derived
+    from them and must match before commit. On any failure nothing is consumed
+    and no journal row is written.
     """
     binding = request.effect.binding
     if principal.owner_id != binding.owner_id or principal.tenant_id != binding.tenant_id:
         raise EffectJournalDenied("authenticated principal does not own the effect journal scope")
-    _require_trusted_authority(request, trusted)
+    _require_exact_effect_binding(request)
 
     try:
         with _immediate_transaction(connection):
+            trusted = sample_authority()
+            _require_trusted_authority(request, trusted)
+            now = trusted.now
             _require_live_lease(connection, request, trusted)
             if request.effect.current_attempt_sequence >= 1:
                 _require_retry_basis(
@@ -1000,7 +1044,7 @@ def authorize_effect_attempt(
                     trusted,
                     request.effect.current_attempt_sequence + 1,
                 )
-            attempt_sequence = _prepare_effect(connection, request, invocation_id, claim_id)
+            attempt_sequence = _prepare_effect(connection, request, invocation_id, claim_id, now)
             approval_expires_at = _consume_or_confirm_approval(
                 connection, request, attempt_sequence, invocation_id, trusted
             )
@@ -1009,12 +1053,12 @@ def authorize_effect_attempt(
                 invocation_id,
                 claim_id,
                 attempt_sequence,
-                trusted.now,
+                now,
                 approval_expires_at,
             )
-            _insert_attempt(connection, request, claim)
+            _insert_attempt(connection, request, claim, now)
             _verify_persisted_claim(connection, request, claim)
-            event_sequence = _append_authorization_event(connection, request, invocation_id)
+            event_sequence = _append_authorization_event(connection, request, invocation_id, now)
             receipt = AuthorizeAttemptReceipt(
                 committed_version=request.expected_version + 1,
                 effect_state=EffectState.AUTHORIZED,
@@ -1024,8 +1068,8 @@ def authorize_effect_attempt(
                     sequence=claim.attempt_sequence,
                     state=AttemptState.CLAIMED,
                     claim_digest=claim.digest(),
-                    recorded_at=request.authorized_at,
-                    updated_at=request.authorized_at,
+                    recorded_at=now,
+                    updated_at=now,
                 ),
                 claim=claim,
                 event_sequence=event_sequence,

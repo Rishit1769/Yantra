@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
@@ -60,15 +60,17 @@ APPROVAL = UUID("00000000-0000-4000-8000-0000000000a9")
 
 POLICY = "v1"
 ACCOUNT = "synthetic-account"
-SCOPE = "mail.send"
+SCOPE = "mail.draft.create"
 DIGEST_A = "a" * 64
 DIGEST_B = "b" * 64
 DIGEST_C = "c" * 64
 T0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 T_EXPIRES = datetime(2026, 1, 1, 12, 5, tzinfo=UTC)
 T_LATER = datetime(2026, 1, 1, 12, 10, tzinfo=UTC)
+T_END = datetime(2026, 1, 1, 12, 30, tzinfo=UTC)
 
 RESOURCE = CanonicalResource(kind=ResourceKind.MAIL_DRAFT, identifier="draft-0001")
+OTHER_RESOURCE = CanonicalResource(kind=ResourceKind.MAIL_DRAFT, identifier="draft-0002")
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -109,7 +111,7 @@ def binding(**overrides: object) -> EffectBinding:
 
 def proposal(**overrides: object) -> GrantProposal:
     values: dict[str, object] = {
-        "tool_name": "mail.send",
+        "tool_name": "mail.create_draft",
         "tool_version": 1,
         "effect_class": EffectClass.EXTERNAL_WRITE,
         "required_scopes": frozenset({SCOPE}),
@@ -147,6 +149,8 @@ def effect(
     effect_id: UUID = EFFECT,
     state: EffectState = EffectState.PROPOSED,
     sequence: int = 0,
+    target: CanonicalResource = RESOURCE,
+    operation: str = "mail.create_draft",
     binding_overrides: dict[str, object] | None = None,
 ) -> LogicalEffect:
     candidate = proposal()
@@ -154,8 +158,8 @@ def effect(
         effect_id=effect_id,
         binding=binding(**(binding_overrides or {})),
         effect_class=EffectClass.EXTERNAL_WRITE,
-        target=RESOURCE,
-        operation="send_draft",
+        target=target,
+        operation=operation,
         proposal_digest=proposal_digest(candidate, POLICY),
         idempotency_reference=DIGEST_B,
         state=state,
@@ -331,6 +335,10 @@ def rows(connection: sqlite3.Connection, table: str) -> list[sqlite3.Row]:
     return list(connection.execute(f"SELECT * FROM {table}").fetchall())
 
 
+def timestamp(value: str) -> datetime:
+    return datetime.fromisoformat(value)
+
+
 def test_successful_authorization_persists_typed_metadata_only(
     connection: sqlite3.Connection, db_path: Path
 ) -> None:
@@ -343,7 +351,7 @@ def test_successful_authorization_persists_typed_metadata_only(
         request=request(),
         invocation_id=INVOCATION,
         claim_id=CLAIM_ID,
-        trusted=trusted(),
+        sample_authority=trusted,
     )
 
     assert isinstance(receipt, AuthorizeAttemptReceipt)
@@ -395,7 +403,7 @@ def test_consumed_approval_records_the_actual_invocation(
         request=request(),
         invocation_id=INVOCATION,
         claim_id=CLAIM_ID,
-        trusted=trusted(),
+        sample_authority=trusted,
     )
 
     approval_row = rows(connection, "effect_journal_approval")[0]
@@ -414,7 +422,7 @@ def test_owner_mismatch_is_denied_without_writes(connection: sqlite3.Connection)
             request=request(),
             invocation_id=INVOCATION,
             claim_id=CLAIM_ID,
-            trusted=trusted(),
+            sample_authority=trusted,
         )
     assert rows(connection, "effect_journal_effect") == []
     assert rows(connection, "effect_journal_approval")[0]["state"] == "granted"
@@ -431,7 +439,7 @@ def test_tenant_mismatch_is_denied_without_writes(connection: sqlite3.Connection
             request=request(),
             invocation_id=INVOCATION,
             claim_id=CLAIM_ID,
-            trusted=trusted(),
+            sample_authority=trusted,
         )
     assert rows(connection, "effect_journal_attempt") == []
     assert rows(connection, "effect_journal_approval")[0]["state"] == "granted"
@@ -448,7 +456,7 @@ def test_stale_live_authority_epoch_is_denied(connection: sqlite3.Connection) ->
             request=request(),
             invocation_id=INVOCATION,
             claim_id=CLAIM_ID,
-            trusted=trusted(epoch=4),
+            sample_authority=lambda: trusted(epoch=4),
         )
     assert rows(connection, "effect_journal_effect") == []
     assert rows(connection, "effect_journal_approval")[0]["state"] == "granted"
@@ -463,7 +471,7 @@ def test_stale_authority_epoch_on_retry_is_denied(connection: sqlite3.Connection
         request=request(),
         invocation_id=INVOCATION,
         claim_id=CLAIM_ID,
-        trusted=trusted(),
+        sample_authority=trusted,
     )
     settle_pre_dispatch_failure(connection)
     seed_retry_authority(connection)
@@ -480,25 +488,172 @@ def test_stale_authority_epoch_on_retry_is_denied(connection: sqlite3.Connection
             request=request(effect_model=stale, expected_version=1, retry=retry_authority()),
             invocation_id=SECOND_INVOCATION,
             claim_id=SECOND_CLAIM_ID,
-            trusted=trusted(),
+            sample_authority=trusted,
         )
     assert len(rows(connection, "effect_journal_attempt")) == 1
 
 
-def test_caller_authored_time_drift_is_denied(connection: sqlite3.Connection) -> None:
+def test_authority_is_sampled_inside_the_write_transaction(
+    connection: sqlite3.Connection,
+) -> None:
+    seed_lease(connection, expires_at=T_END)
+    seed_approval(connection)
+    sampled_at = T0 + timedelta(seconds=1)
+
+    def sample() -> TrustedAuthority:
+        assert connection.in_transaction
+        return trusted(now=sampled_at)
+
+    candidate = request().model_copy(update={"lease_fence": fence(expires_at=T_END)})
+    receipt = authorize_effect_attempt(
+        connection,
+        principal=principal(),
+        request=candidate,
+        invocation_id=INVOCATION,
+        claim_id=CLAIM_ID,
+        sample_authority=sample,
+    )
+
+    assert receipt.claim.issued_at == sampled_at
+    assert receipt.attempt.recorded_at == sampled_at
+    effect_row = rows(connection, "effect_journal_effect")[0]
+    assert timestamp(effect_row["created_at"]) == sampled_at
+    assert timestamp(effect_row["updated_at"]) == sampled_at
+    attempt_row = rows(connection, "effect_journal_attempt")[0]
+    assert timestamp(attempt_row["recorded_at"]) == sampled_at
+    assert timestamp(attempt_row["claim_issued_at"]) == sampled_at
+    event_row = rows(connection, "effect_journal_event")[0]
+    assert timestamp(event_row["created_at"]) == sampled_at
+
+    # The caller-authored request time stays inside the request digest for
+    # audit, even though persisted timing comes from the sampled clock.
+    assert candidate.authorized_at == T0
+    assert attempt_row["authorization_digest"] == candidate.digest()
+    assert event_row["evidence_digest"] == candidate.digest()
+
+
+def test_caller_time_ahead_of_the_trusted_clock_is_denied(
+    connection: sqlite3.Connection,
+) -> None:
     seed_lease(connection)
     seed_approval(connection)
+    future = request().model_copy(update={"authorized_at": T_LATER})
 
-    with pytest.raises(EffectJournalDenied, match="trusted clock"):
+    with pytest.raises(EffectJournalDenied, match="ahead of the trusted clock"):
         authorize_effect_attempt(
             connection,
             principal=principal(),
-            request=request(authorized_at=T0),
+            request=future,
             invocation_id=INVOCATION,
             claim_id=CLAIM_ID,
-            trusted=trusted(now=T_LATER),
+            sample_authority=trusted,
         )
     assert rows(connection, "effect_journal_effect") == []
+    assert rows(connection, "effect_journal_approval")[0]["state"] == "granted"
+
+
+def test_backdated_request_cannot_revive_an_expired_approval(
+    connection: sqlite3.Connection,
+) -> None:
+    seed_lease(connection, expires_at=T_END)
+    seed_approval(connection, expires_at=T_EXPIRES)
+    backdated = request().model_copy(update={"lease_fence": fence(expires_at=T_END)})
+
+    with pytest.raises(EffectJournalDenied, match="approval has expired"):
+        authorize_effect_attempt(
+            connection,
+            principal=principal(),
+            request=backdated,
+            invocation_id=INVOCATION,
+            claim_id=CLAIM_ID,
+            sample_authority=lambda: trusted(now=T_LATER),
+        )
+    assert rows(connection, "effect_journal_effect") == []
+    assert rows(connection, "effect_journal_attempt") == []
+    approval_rows = rows(connection, "effect_journal_approval")
+    assert approval_rows[0]["state"] == "granted"
+    assert approval_rows[0]["version"] == 1
+
+
+def test_backdated_request_cannot_revive_an_expired_lease(
+    connection: sqlite3.Connection,
+) -> None:
+    seed_lease(connection, expires_at=T_EXPIRES)
+    seed_approval(connection)
+    backdated = request().model_copy(update={"lease_fence": fence(expires_at=T_EXPIRES)})
+
+    with pytest.raises(EffectJournalDenied, match="lease fence has expired"):
+        authorize_effect_attempt(
+            connection,
+            principal=principal(),
+            request=backdated,
+            invocation_id=INVOCATION,
+            claim_id=CLAIM_ID,
+            sample_authority=lambda: trusted(now=T_LATER),
+        )
+    assert rows(connection, "effect_journal_effect") == []
+    assert rows(connection, "effect_journal_approval")[0]["state"] == "granted"
+
+
+def test_backdated_request_cannot_bypass_live_policy(
+    connection: sqlite3.Connection,
+) -> None:
+    seed_lease(connection)
+    seed_approval(connection)
+
+    with pytest.raises(EffectJournalDenied, match="policy version is stale"):
+        authorize_effect_attempt(
+            connection,
+            principal=principal(),
+            request=request(),
+            invocation_id=INVOCATION,
+            claim_id=CLAIM_ID,
+            sample_authority=lambda: trusted(policy="v2"),
+        )
+    assert rows(connection, "effect_journal_effect") == []
+    assert rows(connection, "effect_journal_approval")[0]["state"] == "granted"
+
+
+def test_effect_target_must_match_the_approved_proposal_resource(
+    connection: sqlite3.Connection,
+) -> None:
+    seed_lease(connection)
+    seed_approval(connection)
+    tampered = request().model_copy(update={"effect": effect(target=OTHER_RESOURCE)})
+
+    with pytest.raises(EffectJournalDenied, match="target does not match"):
+        authorize_effect_attempt(
+            connection,
+            principal=principal(),
+            request=tampered,
+            invocation_id=INVOCATION,
+            claim_id=CLAIM_ID,
+            sample_authority=trusted,
+        )
+    assert rows(connection, "effect_journal_effect") == []
+    assert rows(connection, "effect_journal_attempt") == []
+    assert rows(connection, "effect_journal_approval")[0]["state"] == "granted"
+
+
+def test_effect_operation_must_be_exactly_the_approved_tool_name(
+    connection: sqlite3.Connection,
+) -> None:
+    seed_lease(connection)
+    seed_approval(connection)
+    translated = request().model_copy(update={"effect": effect(operation="send_draft")})
+
+    with pytest.raises(EffectJournalDenied, match="operation does not match"):
+        authorize_effect_attempt(
+            connection,
+            principal=principal(),
+            request=translated,
+            invocation_id=INVOCATION,
+            claim_id=CLAIM_ID,
+            sample_authority=trusted,
+        )
+    assert rows(connection, "effect_journal_effect") == []
+    assert rows(connection, "effect_journal_attempt") == []
+    assert rows(connection, "effect_journal_approval")[0]["state"] == "granted"
 
 
 def test_lease_fence_mismatch_is_denied(connection: sqlite3.Connection) -> None:
@@ -513,7 +668,7 @@ def test_lease_fence_mismatch_is_denied(connection: sqlite3.Connection) -> None:
             request=wrong_fence,
             invocation_id=INVOCATION,
             claim_id=CLAIM_ID,
-            trusted=trusted(),
+            sample_authority=trusted,
         )
     assert rows(connection, "effect_journal_effect") == []
 
@@ -529,7 +684,7 @@ def test_stale_lease_epoch_is_denied(connection: sqlite3.Connection) -> None:
             request=request(),
             invocation_id=INVOCATION,
             claim_id=CLAIM_ID,
-            trusted=trusted(),
+            sample_authority=trusted,
         )
     assert rows(connection, "effect_journal_effect") == []
 
@@ -547,7 +702,7 @@ def test_expired_approval_is_denied_and_not_consumed(
             request=request(),
             invocation_id=INVOCATION,
             claim_id=CLAIM_ID,
-            trusted=trusted(),
+            sample_authority=trusted,
         )
     approval_rows = rows(connection, "effect_journal_approval")
     assert approval_rows[0]["state"] == "granted"
@@ -568,7 +723,7 @@ def test_approval_bound_to_another_run_is_denied(
             request=request(),
             invocation_id=INVOCATION,
             claim_id=CLAIM_ID,
-            trusted=trusted(),
+            sample_authority=trusted,
         )
     assert rows(connection, "effect_journal_effect") == []
     assert rows(connection, "effect_journal_approval")[0]["state"] == "granted"
@@ -587,7 +742,7 @@ def test_approval_bound_to_another_proposal_is_denied(
             request=request(),
             invocation_id=INVOCATION,
             claim_id=CLAIM_ID,
-            trusted=trusted(),
+            sample_authority=trusted,
         )
     assert rows(connection, "effect_journal_effect") == []
     assert rows(connection, "effect_journal_approval")[0]["state"] == "granted"
@@ -604,7 +759,7 @@ def test_consumed_approval_cannot_be_replayed_for_another_effect(
         request=request(),
         invocation_id=INVOCATION,
         claim_id=CLAIM_ID,
-        trusted=trusted(),
+        sample_authority=trusted,
     )
 
     replay = request(effect_model=effect(effect_id=SECOND_EFFECT))
@@ -615,7 +770,7 @@ def test_consumed_approval_cannot_be_replayed_for_another_effect(
             request=replay,
             invocation_id=SECOND_INVOCATION,
             claim_id=SECOND_CLAIM_ID,
-            trusted=trusted(),
+            sample_authority=trusted,
         )
     assert len(rows(connection, "effect_journal_effect")) == 1
 
@@ -629,7 +784,7 @@ def test_stale_attempt_version_conflicts(connection: sqlite3.Connection) -> None
         request=request(),
         invocation_id=INVOCATION,
         claim_id=CLAIM_ID,
-        trusted=trusted(),
+        sample_authority=trusted,
     )
     settle_pre_dispatch_failure(connection)
     seed_retry_authority(connection)
@@ -646,7 +801,7 @@ def test_stale_attempt_version_conflicts(connection: sqlite3.Connection) -> None
             request=retry,
             invocation_id=SECOND_INVOCATION,
             claim_id=SECOND_CLAIM_ID,
-            trusted=trusted(),
+            sample_authority=trusted,
         )
     effect_rows = rows(connection, "effect_journal_effect")
     assert effect_rows[0]["version"] == 1
@@ -671,7 +826,7 @@ def test_injected_failure_rolls_back_approval_and_journal(
             request=request(),
             invocation_id=INVOCATION,
             claim_id=CLAIM_ID,
-            trusted=trusted(),
+            sample_authority=trusted,
         )
 
     approval_rows = rows(connection, "effect_journal_approval")
@@ -688,7 +843,7 @@ def test_injected_failure_rolls_back_approval_and_journal(
         request=request(),
         invocation_id=INVOCATION,
         claim_id=CLAIM_ID,
-        trusted=trusted(),
+        sample_authority=trusted,
     )
     assert receipt.claim.attempt_sequence == 1
 
@@ -704,7 +859,7 @@ def test_retry_requires_durable_pre_dispatch_failure_evidence(
         request=request(),
         invocation_id=INVOCATION,
         claim_id=CLAIM_ID,
-        trusted=trusted(),
+        sample_authority=trusted,
     )
     seed_retry_authority(connection)
 
@@ -721,7 +876,7 @@ def test_retry_requires_durable_pre_dispatch_failure_evidence(
             request=retry,
             invocation_id=SECOND_INVOCATION,
             claim_id=SECOND_CLAIM_ID,
-            trusted=trusted(),
+            sample_authority=trusted,
         )
     assert len(rows(connection, "effect_journal_attempt")) == 1
     effect_rows = rows(connection, "effect_journal_effect")
@@ -740,7 +895,7 @@ def test_retry_rejects_mismatched_retry_authority(
         request=request(),
         invocation_id=INVOCATION,
         claim_id=CLAIM_ID,
-        trusted=trusted(),
+        sample_authority=trusted,
     )
     settle_pre_dispatch_failure(connection)
     seed_retry_authority(connection, max_attempts=3)
@@ -757,7 +912,7 @@ def test_retry_rejects_mismatched_retry_authority(
             request=inflated,
             invocation_id=SECOND_INVOCATION,
             claim_id=SECOND_CLAIM_ID,
-            trusted=trusted(),
+            sample_authority=trusted,
         )
     assert len(rows(connection, "effect_journal_attempt")) == 1
 
@@ -773,7 +928,7 @@ def test_retry_uses_retry_authority_without_replaying_approval(
         request=request(),
         invocation_id=INVOCATION,
         claim_id=CLAIM_ID,
-        trusted=trusted(),
+        sample_authority=trusted,
     )
     settle_pre_dispatch_failure(connection)
     seed_retry_authority(connection)
@@ -789,7 +944,7 @@ def test_retry_uses_retry_authority_without_replaying_approval(
         request=retry,
         invocation_id=SECOND_INVOCATION,
         claim_id=SECOND_CLAIM_ID,
-        trusted=trusted(),
+        sample_authority=trusted,
     )
 
     assert second.attempt.sequence == 2
@@ -816,7 +971,7 @@ def test_claim_identifier_reuse_conflicts(connection: sqlite3.Connection) -> Non
         request=request(),
         invocation_id=INVOCATION,
         claim_id=CLAIM_ID,
-        trusted=trusted(),
+        sample_authority=trusted,
     )
 
     with pytest.raises(EffectJournalConflict):
@@ -826,7 +981,7 @@ def test_claim_identifier_reuse_conflicts(connection: sqlite3.Connection) -> Non
             request=request(effect_model=effect(effect_id=SECOND_EFFECT)),
             invocation_id=SECOND_INVOCATION,
             claim_id=CLAIM_ID,
-            trusted=trusted(),
+            sample_authority=trusted,
         )
     assert len(rows(connection, "effect_journal_attempt")) == 1
 
@@ -840,7 +995,7 @@ def test_cross_tenant_foreign_key_is_rejected(connection: sqlite3.Connection) ->
         request=request(),
         invocation_id=INVOCATION,
         claim_id=CLAIM_ID,
-        trusted=trusted(),
+        sample_authority=trusted,
     )
 
     # The effect belongs to TENANT; a child row claiming OTHER_TENANT must fail
@@ -888,7 +1043,7 @@ def test_competing_connections_cannot_both_consume_the_approval(db_path: Path) -
                         request=request(),
                         invocation_id=invocation,
                         claim_id=claim,
-                        trusted=trusted(),
+                        sample_authority=trusted,
                     )
                 )
             except (EffectJournalConflict, EffectJournalDenied) as error:
