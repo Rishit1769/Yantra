@@ -21,6 +21,7 @@ import type {
   CreateSessionInput,
   RunTransitionInput,
   RunTransitionResult,
+  StoredCheckpoint,
   StoredEvent,
   StoredMessage,
   StoredRun,
@@ -63,6 +64,17 @@ export interface PersistenceStore {
     runId: string,
     input: RunTransitionInput,
   ): Promise<RunTransitionResult>;
+
+  /**
+   * Read exactly one committed checkpoint under the caller's run scope. A
+   * checkpoint that is absent, owned by another principal or belongs to a
+   * different run is the same not-found error.
+   */
+  getCheckpoint(
+    identity: WorkloadIdentity,
+    runId: string,
+    checkpointId: string,
+  ): Promise<StoredCheckpoint>;
 
   /** Allocate the next `(sessionId, ordinal)` and insert in one transaction. */
   appendMessage(

@@ -95,6 +95,63 @@ function transitionInput({
   };
 }
 
+test("PostgreSQL returns only the exact owner-scoped checkpoint boundary", {
+  skip: !fixtureUrl,
+}, async () => {
+  const client = createPersistenceClient({ connectionString: fixtureUrl });
+  const identity = { subjectId: "fixture", ownerId: randomUUID(), tenantId: randomUUID(), scopes: [] };
+  const foreign = { ...identity, ownerId: randomUUID(), tenantId: randomUUID() };
+  const sessionId = randomUUID();
+  const runId = randomUUID();
+  const otherRunId = randomUUID();
+  const checkpointId = randomUUID();
+  const store = new PrismaPersistenceStore(client);
+
+  try {
+    await client.owner.create({
+      data: { ownerId: identity.ownerId, tenantId: identity.tenantId, display: "fixture" },
+    });
+    await store.createSession(identity, { sessionId, retentionPolicy: "fixture" });
+    for (const id of [runId, otherRunId]) {
+      await store.createRun(identity, {
+        runId: id,
+        sessionId,
+        definitionVersion: "fixture.v1",
+        event: {
+          eventId: randomUUID(),
+          sequence: 1,
+          type: "run.created",
+          occurredAt: new Date().toISOString(),
+        },
+      });
+    }
+
+    const committed = await store.transitionRun(
+      identity,
+      runId,
+      transitionInput({ runId, idempotencyKey: "fixture:checkpoint:1", checkpointId }),
+    );
+    assert.equal(committed.checkpointId, checkpointId);
+
+    const boundary = await store.getCheckpoint(identity, runId, checkpointId);
+    assert.equal(boundary.checkpointId, checkpointId);
+    assert.equal(boundary.runId, runId);
+    assert.equal(boundary.stateVersion, 1);
+    assert.equal(boundary.eventCursor, 2);
+    assert.equal(boundary.digest, "a".repeat(64));
+    assert.equal(boundary.stateRef, `artifact:sha256:${"b".repeat(64)}`);
+    assert.equal(typeof boundary.createdAt, "string");
+
+    // A foreign principal, a different run boundary and an absent identifier
+    // must be indistinguishable.
+    await assert.rejects(store.getCheckpoint(foreign, runId, checkpointId), { status: 404 });
+    await assert.rejects(store.getCheckpoint(identity, otherRunId, checkpointId), { status: 404 });
+    await assert.rejects(store.getCheckpoint(identity, runId, randomUUID()), { status: 404 });
+  } finally {
+    await closePersistenceClient(client);
+  }
+});
+
 test("PostgreSQL commits run transitions with exact replay, CAS and rollback", {
   skip: !fixtureUrl,
 }, async () => {

@@ -17,6 +17,25 @@ export const API_VERSION = "1" as const;
 export const SERVICE_NAME = "yantra-persistence-service" as const;
 export const RUN_TRANSITION_SCHEMA_VERSION = "yantra.persistence-transition.v1" as const;
 
+/**
+ * The persistence guarantees this service actually implements, advertised to
+ * an authenticated caller so a runtime can negotiate before admission
+ * (dream_build.md 12.1, 12.6). Effect-journal, keyword/vector search and
+ * distributed leases are not implemented here and stay false; change a value
+ * only together with the code and tests that prove it.
+ */
+export const PERSISTENCE_CAPABILITIES = Object.freeze({
+  durable: true,
+  atomicTransitions: true,
+  durableEffectJournal: false,
+  keywordSearch: false,
+  vectorSearch: false,
+  distributedLeases: false,
+  schemaVersion: Number(API_VERSION),
+});
+
+export type PersistenceCapabilities = typeof PERSISTENCE_CAPABILITIES;
+
 /** Hard bound on a JSON request body, measured in UTF-8 bytes. */
 export const MAX_REQUEST_BYTES = 1_048_576;
 export const DEFAULT_PAGE_LIMIT = 50;
@@ -216,6 +235,17 @@ export interface StoredRun {
   readonly eventCursor: number;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+/** One committed safe-boundary checkpoint, scoped to its run. */
+export interface StoredCheckpoint {
+  readonly checkpointId: string;
+  readonly runId: string;
+  readonly stateVersion: number;
+  readonly eventCursor: number;
+  readonly digest: string;
+  readonly stateRef: string | null;
+  readonly createdAt: string;
 }
 
 export interface CreateRunInput {

@@ -33,6 +33,7 @@ import type {
   RunState,
   RunTransitionInput,
   RunTransitionResult,
+  StoredCheckpoint,
   StoredEvent,
   StoredMessage,
   StoredRun,
@@ -416,6 +417,30 @@ export class PrismaPersistenceStore implements PersistenceStore {
     });
   }
 
+  async getCheckpoint(
+    identity: WorkloadIdentity,
+    runId: string,
+    checkpointId: string,
+  ): Promise<StoredCheckpoint> {
+    // A checkpoint outside the authenticated owner/tenant, or one attached to a
+    // different run, is returned as the same not-found error so a caller cannot
+    // probe for foreign boundaries.
+    const row = await this.run(() =>
+      this.#client.checkpoint.findFirst({
+        where: {
+          checkpointId,
+          runId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+        },
+      }),
+    );
+    if (row === null) {
+      throw new NotFoundError();
+    }
+    return toStoredCheckpoint(row);
+  }
+
   async appendMessage(
     identity: WorkloadIdentity,
     sessionId: string,
@@ -716,6 +741,26 @@ function parseTransitionReceiptResult(
     requestDigest,
     replayed: true,
     committedAt,
+  };
+}
+
+function toStoredCheckpoint(row: {
+  checkpointId: string;
+  runId: string;
+  stateVersion: bigint;
+  eventCursor: bigint;
+  digest: string;
+  stateRef: string | null;
+  createdAt: Date;
+}): StoredCheckpoint {
+  return {
+    checkpointId: row.checkpointId,
+    runId: row.runId,
+    stateVersion: bigintToNumber(row.stateVersion, "checkpoint state version"),
+    eventCursor: bigintToNumber(row.eventCursor, "checkpoint event cursor"),
+    digest: row.digest,
+    stateRef: row.stateRef,
+    createdAt: row.createdAt.toISOString(),
   };
 }
 

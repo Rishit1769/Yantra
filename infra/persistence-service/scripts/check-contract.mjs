@@ -52,6 +52,7 @@ const MESSAGE = "66666666-6666-4666-8666-666666666666";
 const EVENT = "77777777-7777-4777-8777-777777777777";
 const TRANSITION_EVENT = "99999999-9999-4999-8999-999999999991";
 const CHECKPOINT = "99999999-9999-4999-8999-999999999992";
+const ABSENT_CHECKPOINT = "88888888-8888-4888-8888-888888888889";
 const ISO = "2026-12-02T00:00:00.000Z";
 const DIGEST = "a".repeat(64);
 
@@ -365,7 +366,7 @@ const artifactResources = new Set(
 const artifactLeaves = new Set(
   [...artifactRoutes]
     .map((route) => route.split(" ")[1].split("/").filter(Boolean))
-    .filter((segments) => segments.length === 4)
+    .filter((segments) => segments.length >= 4)
     .map((segments) => segments[3]),
 );
 const setEqual = (left, right) =>
@@ -522,6 +523,18 @@ class FixtureStore {
     };
   }
 
+  #checkpoint(checkpointId = CHECKPOINT) {
+    return {
+      checkpointId,
+      runId: RUN,
+      stateVersion: 1,
+      eventCursor: 2,
+      digest: DIGEST,
+      stateRef: `artifact:sha256:${"b".repeat(64)}`,
+      createdAt: ISO,
+    };
+  }
+
   async createSession(identity, input) {
     this.#gate();
     return this.#session(input.sessionId, input.retentionPolicy);
@@ -613,6 +626,12 @@ class FixtureStore {
       this.#event(TRANSITION_EVENT, 2, "run.started"),
     ];
   }
+
+  async getCheckpoint(identity, runId, checkpointId) {
+    this.#gate();
+    if (runId !== RUN || checkpointId === ABSENT_CHECKPOINT) throw new NotFoundError();
+    return this.#checkpoint(checkpointId);
+  }
 }
 
 const handler = createServiceHandler({
@@ -639,6 +658,8 @@ const fixtureFor = (operationId) => {
   switch (operationId) {
     case "getHealth":
       return { method: "GET", path: "/v1/health" };
+    case "getCapabilities":
+      return { method: "GET", path: "/v1/capabilities" };
     case "createSession":
       return { method: "POST", path: "/v1/sessions", body: sessionBody };
     case "getSession":
@@ -657,6 +678,8 @@ const fixtureFor = (operationId) => {
       return { method: "POST", path: `/v1/runs/${RUN}/events`, body: eventBody };
     case "listEvents":
       return { method: "GET", path: `/v1/runs/${RUN}/events?afterSequence=0&limit=50` };
+    case "getCheckpoint":
+      return { method: "GET", path: `/v1/runs/${RUN}/checkpoints/${CHECKPOINT}` };
     default:
       throw new Error(`no fixture for ${operationId}`);
   }
@@ -859,6 +882,18 @@ const negativeCases = [
     schema: () => document.components.schemas.ErrorEnvelope,
   },
   {
+    label: "absent checkpoint",
+    expected: 404,
+    response: () =>
+      invoke("GET", `/v1/runs/${RUN}/checkpoints/${ABSENT_CHECKPOINT}`, {
+        token: TOKENS.all,
+      }),
+    check: (response) => {
+      if (JSON.parse(response.body).error?.code !== "not_found") fail("absent checkpoint code");
+    },
+    schema: () => document.components.schemas.ErrorEnvelope,
+  },
+  {
     label: "unknown route",
     expected: 404,
     response: () => invoke("GET", "/v1/does-not-exist", { token: TOKENS.all }),
@@ -957,6 +992,40 @@ expectInvalid(
   "transition missing the required event",
   { currentState: "created", nextState: "ready", expectedVersion: 0, expectedEventSequence: 2, idempotencyKey: "fixture:missing-event" },
   schemas.RunTransitionRequest,
+  document,
+);
+expectInvalid(
+  "checkpoint response with a short digest",
+  {
+    schemaVersion: "1",
+    checkpoint: {
+      checkpointId: CHECKPOINT,
+      runId: RUN,
+      stateVersion: 1,
+      eventCursor: 2,
+      digest: "abc",
+      stateRef: null,
+      createdAt: ISO,
+    },
+  },
+  schemas.CheckpointEnvelope,
+  document,
+);
+expectInvalid(
+  "capabilities with a boolean backend schemaVersion",
+  {
+    schemaVersion: "1",
+    capabilities: {
+      durable: true,
+      atomicTransitions: true,
+      durableEffectJournal: false,
+      keywordSearch: false,
+      vectorSearch: false,
+      distributedLeases: false,
+      schemaVersion: true,
+    },
+  },
+  schemas.CapabilitiesEnvelope,
   document,
 );
 

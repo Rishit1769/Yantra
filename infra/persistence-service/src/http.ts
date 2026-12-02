@@ -9,6 +9,7 @@
  * Routes (all versioned under `/v1`):
  *
  *   GET  /v1/health                     unauthenticated readiness, no secrets
+ *   GET  /v1/capabilities               authenticated, implemented persistence guarantees
  *   POST /v1/sessions                   create an owner-scoped session
  *   GET  /v1/sessions/{id}              read an authorized session
  *   POST /v1/sessions/{id}/messages     append one message atomically
@@ -18,6 +19,7 @@
  *   POST /v1/runs/{id}/transitions      CAS state + event + optional checkpoint
  *   POST /v1/runs/{id}/events           append the next per-run event
  *   GET  /v1/runs/{id}/events           list events by sequence cursor
+ *   GET  /v1/runs/{id}/checkpoints/{id} read one committed safe-boundary checkpoint
  *
  * TLS is terminated by the deployment proxy in front of this handler; the
  * bearer token is only meaningful over an authenticated transport. JSON bodies
@@ -35,6 +37,7 @@ import {
 import {
   API_VERSION,
   MAX_REQUEST_BYTES,
+  PERSISTENCE_CAPABILITIES,
   SERVICE_NAME,
   asObject,
   crossCheckIdentity,
@@ -87,6 +90,7 @@ interface RouteContext {
   readonly request: ServiceRequest;
   readonly query: URLSearchParams;
   readonly segment: string | undefined;
+  readonly segments: readonly string[];
 }
 
 const JSON_HEADERS: Readonly<Record<string, string>> = {
@@ -190,10 +194,18 @@ export function createServiceHandler(options: HandlerOptions): ServiceHandler {
         request,
         query,
         segment: segments[2],
+        segments,
       };
 
       if (segments[0] !== "v1") {
         throw new NotFoundError("the requested route does not exist");
+      }
+
+      if (segments.length === 2 && segments[1] === "capabilities") {
+        if (method !== "GET") {
+          throw new MethodNotAllowedError();
+        }
+        return await getCapabilities(context);
       }
 
       if (segments.length === 2 && segments[1] === "sessions") {
@@ -255,6 +267,17 @@ export function createServiceHandler(options: HandlerOptions): ServiceHandler {
         throw new MethodNotAllowedError();
       }
 
+      if (
+        segments.length === 5 &&
+        segments[1] === "runs" &&
+        segments[3] === "checkpoints"
+      ) {
+        if (method !== "GET") {
+          throw new MethodNotAllowedError();
+        }
+        return await getCheckpoint(context);
+      }
+
       throw new NotFoundError("the requested route does not exist");
     } catch (error) {
       return errorResponse(error);
@@ -275,6 +298,15 @@ async function getSession(context: RouteContext): Promise<ServiceResponse> {
   const sessionId = requirePathUuid(context.segment, "sessionId");
   const session = await context.store.getSession(context.identity, sessionId);
   return json(200, versionEnvelope({ session }));
+}
+
+async function getCapabilities(context: RouteContext): Promise<ServiceResponse> {
+  // Capability negotiation is a read over the same durable run evidence, so it
+  // requires the run-read scope. The payload is the static, verified feature
+  // set; it is not a liveness probe (health covers readiness) and mentions no
+  // store, deployment or credential detail.
+  authorize(context.identity, "events:read");
+  return json(200, versionEnvelope({ capabilities: PERSISTENCE_CAPABILITIES }));
 }
 
 async function createRun(context: RouteContext): Promise<ServiceResponse> {
@@ -355,6 +387,18 @@ async function listEvents(context: RouteContext): Promise<ServiceResponse> {
     limit,
   });
   return json(200, versionEnvelope({ runId, events, count: events.length }));
+}
+
+async function getCheckpoint(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "events:read");
+  const runId = requirePathUuid(context.segment, "runId");
+  const checkpointId = requirePathUuid(context.segments[4], "checkpointId");
+  const checkpoint = await context.store.getCheckpoint(
+    context.identity,
+    runId,
+    checkpointId,
+  );
+  return json(200, versionEnvelope({ checkpoint }));
 }
 
 function requirePathUuid(value: string | undefined, field: string): string {

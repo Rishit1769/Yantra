@@ -4,7 +4,7 @@
     "title": "YANTRA Persistence Service",
     "version": "1.0.0",
     "summary": "Versioned, authenticated HTTP/JSON contract for implemented v1 persistence routes.",
-    "description": "Machine-readable agreement for the optional TypeScript/Prisma persistence service (dream_build.md 12.6-12.7). It publishes only behaviour implemented in infra/persistence-service: health, session create/read, message append/list, run create/read, run transition with checkpoint and exact replay, and event append/list. Identity is never read from a body; the bearer credential is verified by the deployment and its owner/tenant scope the request. An optional ownerId/tenantId body assertion is only cross-checked and never grants access. Requests are bounded by 1 MiB of UTF-8 body; list responses are bounded by limit=200. The transport origin, TLS termination and token verification policy are deployment responsibilities; see docs/database/persistence-service.md.",
+    "description": "Machine-readable agreement for the optional TypeScript/Prisma persistence service (dream_build.md 12.6-12.7). It publishes only behaviour implemented in infra/persistence-service: health, authenticated capability negotiation, session create/read, message append/list, run create/read, run transition with checkpoint and exact replay, event append/list, and exact owner-scoped checkpoint read. Identity is never read from a body; the bearer credential is verified by the deployment and its owner/tenant scope the request. An optional ownerId/tenantId body assertion is only cross-checked and never grants access. Requests are bounded by 1 MiB of UTF-8 body; list responses are bounded by limit=200. The transport origin, TLS termination and token verification policy are deployment responsibilities; see docs/database/persistence-service.md.",
     "contact": { "name": "YANTRA maintainers" },
     "license": { "name": "Apache License 2.0", "identifier": "Apache-2.0" }
   },
@@ -12,8 +12,9 @@
   "security": [{ "bearerAuth": [] }],
   "tags": [
     { "name": "health", "description": "Unauthenticated readiness." },
+    { "name": "capabilities", "description": "Authenticated advertisement of implemented persistence guarantees." },
     { "name": "sessions", "description": "Owner-scoped session and message records." },
-    { "name": "runs", "description": "Owner-scoped run state, transitions and ordered events." }
+    { "name": "runs", "description": "Owner-scoped run state, transitions, ordered events and checkpoints." }
   ],
   "paths": {
     "/v1/health": {
@@ -33,6 +34,31 @@
             }
           },
           "400": { "$ref": "#/components/responses/UnsupportedVersion" }
+        }
+      }
+    },
+    "/v1/capabilities": {
+      "get": {
+        "operationId": "getCapabilities",
+        "tags": ["capabilities"],
+        "summary": "Read the implemented persistence guarantees.",
+        "x-yantra-scope": "events:read",
+        "description": "Authenticated capability advertisement for a runtime negotiating the durable persistence surface before admission (dream_build.md 12.1). The payload is a static description of implemented behaviour, not a liveness probe: use /v1/health for readiness. durable and atomicTransitions are true because state, ordered event, optional checkpoint and replay receipt commit in one database transaction. durableEffectJournal, keywordSearch, vectorSearch and distributedLeases are false because those routes are not implemented.",
+        "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
+        "responses": {
+          "200": {
+            "description": "Implemented capability set.",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/CapabilitiesEnvelope" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/UnsupportedVersion" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
         }
       }
     },
@@ -329,6 +355,36 @@
           "503": { "$ref": "#/components/responses/Unavailable" }
         }
       }
+    },
+    "/v1/runs/{runId}/checkpoints/{checkpointId}": {
+      "get": {
+        "operationId": "getCheckpoint",
+        "tags": ["runs"],
+        "summary": "Read one committed safe-boundary checkpoint.",
+        "x-yantra-scope": "events:read",
+        "description": "Returns the exact committed checkpoint under the authenticated owner/tenant and the path run. A checkpoint that is absent, owned by another principal, or attached to a different run is the same 404. The response carries only the safe boundary needed to resume: stateVersion, eventCursor, digest, optional stateRef and createdAt.",
+        "parameters": [
+          { "$ref": "#/components/parameters/XVersionHeader" },
+          { "$ref": "#/components/parameters/RunIdPath" },
+          { "$ref": "#/components/parameters/CheckpointIdPath" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized checkpoint boundary.",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/CheckpointEnvelope" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
     }
   },
   "components": {
@@ -356,6 +412,12 @@
       },
       "RunIdPath": {
         "name": "runId",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+      },
+      "CheckpointIdPath": {
+        "name": "checkpointId",
         "in": "path",
         "required": true,
         "schema": { "type": "string", "format": "uuid" }
@@ -501,6 +563,38 @@
           "status": { "type": "string", "const": "ok" },
           "service": { "type": "string", "const": "yantra-persistence-service" },
           "schemaVersion": { "type": "integer", "const": 1 }
+        }
+      },
+      "PersistenceCapabilities": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "durable",
+          "atomicTransitions",
+          "durableEffectJournal",
+          "keywordSearch",
+          "vectorSearch",
+          "distributedLeases",
+          "schemaVersion"
+        ],
+        "properties": {
+          "durable": { "type": "boolean" },
+          "atomicTransitions": { "type": "boolean" },
+          "durableEffectJournal": { "type": "boolean" },
+          "keywordSearch": { "type": "boolean" },
+          "vectorSearch": { "type": "boolean" },
+          "distributedLeases": { "type": "boolean" },
+          "schemaVersion": { "type": "integer", "const": 1 }
+        },
+        "description": "Implemented persistence guarantees. The nested backend schemaVersion is numeric; the surrounding envelope schemaVersion is the string API version."
+      },
+      "CapabilitiesEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schemaVersion", "capabilities"],
+        "properties": {
+          "schemaVersion": { "type": "string", "const": "1" },
+          "capabilities": { "$ref": "#/components/schemas/PersistenceCapabilities" }
         }
       },
       "IdentityAssertion": {
@@ -908,6 +1002,45 @@
         "properties": {
           "schemaVersion": { "type": "string", "const": "1" },
           "transition": { "$ref": "#/components/schemas/RunTransitionResult" }
+        }
+      },
+      "Checkpoint": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "checkpointId",
+          "runId",
+          "stateVersion",
+          "eventCursor",
+          "digest",
+          "stateRef",
+          "createdAt"
+        ],
+        "properties": {
+          "checkpointId": { "type": "string", "format": "uuid" },
+          "runId": { "type": "string", "format": "uuid" },
+          "stateVersion": { "type": "integer", "minimum": 0 },
+          "eventCursor": { "type": "integer", "minimum": 1 },
+          "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "stateRef": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9_.:/-]{1,479}$"
+              },
+              { "type": "null" }
+            ]
+          },
+          "createdAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "CheckpointEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schemaVersion", "checkpoint"],
+        "properties": {
+          "schemaVersion": { "type": "string", "const": "1" },
+          "checkpoint": { "$ref": "#/components/schemas/Checkpoint" }
         }
       }
     }

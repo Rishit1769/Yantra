@@ -232,10 +232,39 @@ class FakeStore {
       scope: key,
     });
     if (input.checkpoint !== undefined) {
-      this.checkpoints.push({ ...input.checkpoint, runId, scope: key });
+      this.checkpoints.push({
+        ...input.checkpoint,
+        runId,
+        createdAt: committedAt,
+        scope: key,
+      });
     }
     this.receipts.set(receiptKey, { requestDigest: digest, result });
     return result;
+  }
+
+  async getCheckpoint(identity, runId, checkpointId) {
+    this.calls += 1;
+    const key = FakeStore.key(identity.ownerId, identity.tenantId, runId);
+    const row = this.checkpoints.find(
+      (entry) =>
+        entry.scope === key &&
+        entry.runId === runId &&
+        entry.checkpointId === checkpointId,
+    );
+    if (row === undefined) {
+      throw new NotFoundError();
+    }
+    // Deliberately the minimized wire shape: no owner/tenant echo.
+    return {
+      checkpointId: row.checkpointId,
+      runId: row.runId,
+      stateVersion: row.stateVersion,
+      eventCursor: row.eventCursor,
+      digest: row.digest,
+      stateRef: row.stateRef ?? null,
+      createdAt: row.createdAt,
+    };
   }
 
   async appendMessage(identity, sessionId, input) {
@@ -1107,5 +1136,138 @@ describe("run creation, state read and atomic transitions", () => {
         .stateVersion,
       0,
     );
+  });
+});
+
+describe("capability negotiation and checkpoint retrieval", () => {
+  it("advertises only the guarantees this service implements", async () => {
+    const response = await call("GET", "/v1/capabilities", { headers: auth() });
+    assert.equal(response.status, 200);
+    assert.equal(response.payload.schemaVersion, "1");
+    assert.deepEqual(response.payload.capabilities, {
+      durable: true,
+      atomicTransitions: true,
+      durableEffectJournal: false,
+      keywordSearch: false,
+      vectorSearch: false,
+      distributedLeases: false,
+      schemaVersion: 1,
+    });
+    assert.equal(response.headers["cache-control"], "no-store");
+
+    const wrongMethod = await call("POST", "/v1/capabilities", { headers: auth() });
+    assert.equal(wrongMethod.status, 405);
+    assert.equal(wrongMethod.payload.error.code, "method_not_allowed");
+  });
+
+  it("requires the run-read scope for capabilities and checkpoints", async () => {
+    const capabilities = await call("GET", "/v1/capabilities", {
+      headers: auth("fixture-token-none-a"),
+    });
+    assert.equal(capabilities.status, 403);
+    assert.equal(capabilities.payload.error.code, "insufficient_scope");
+
+    const checkpoint = await call(
+      "GET",
+      `/v1/runs/${RUN_A}/checkpoints/${CHECKPOINT_ID}`,
+      { headers: auth("fixture-token-none-a") },
+    );
+    assert.equal(checkpoint.status, 403);
+    assert.equal(checkpoint.payload.error.code, "insufficient_scope");
+  });
+
+  it("reads the exact committed safe boundary without an identity echo", async () => {
+    const store = new FakeStore();
+    const service = freshHandler(store);
+    await createSessionAndRun(service);
+    const transition = await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+      headers: auth(),
+      body: transitionBody({
+        checkpoint: { checkpointId: CHECKPOINT_ID, digest: "a".repeat(64) },
+      }),
+    });
+    assert.equal(transition.status, 200);
+
+    const read = await invoke(
+      service,
+      "GET",
+      `/v1/runs/${RUN_A}/checkpoints/${CHECKPOINT_ID}`,
+      { headers: auth() },
+    );
+    assert.equal(read.status, 200);
+    assert.equal(read.payload.schemaVersion, "1");
+    assert.equal(read.payload.checkpoint.checkpointId, CHECKPOINT_ID);
+    assert.equal(read.payload.checkpoint.runId, RUN_A);
+    assert.equal(read.payload.checkpoint.stateVersion, 1);
+    assert.equal(read.payload.checkpoint.eventCursor, 2);
+    assert.equal(read.payload.checkpoint.digest, "a".repeat(64));
+    assert.equal(read.payload.checkpoint.stateRef, null);
+    assert.equal(typeof read.payload.checkpoint.createdAt, "string");
+    assert.equal("ownerId" in read.payload.checkpoint, false);
+    assert.equal("tenantId" in read.payload.checkpoint, false);
+
+    // The same identifier under a different run boundary is not found.
+    const wrongRun = await invoke(
+      service,
+      "GET",
+      `/v1/runs/${UNKNOWN_ID}/checkpoints/${CHECKPOINT_ID}`,
+      { headers: auth() },
+    );
+    assert.equal(wrongRun.status, 404);
+
+    // A non-UUID path segment is a structural error, not a lookup.
+    const malformed = await invoke(
+      service,
+      "GET",
+      `/v1/runs/${RUN_A}/checkpoints/not-a-uuid`,
+      { headers: auth() },
+    );
+    assert.equal(malformed.status, 400);
+    assert.equal(malformed.payload.error.code, "invalid_request");
+  });
+
+  it("makes a foreign checkpoint indistinguishable from an absent one", async () => {
+    const store = new FakeStore();
+    const service = freshHandler(store);
+    await invoke(service, "POST", "/v1/sessions", {
+      headers: auth("fixture-token-b"),
+      body: { sessionId: SESSION_B, retentionPolicy: "standard" },
+    });
+    await invoke(service, "POST", "/v1/runs", {
+      headers: auth("fixture-token-b"),
+      body: {
+        runId: RUN_A,
+        sessionId: SESSION_B,
+        definitionVersion: "fixture.v1",
+        eventId: EVENT_ID,
+      },
+    });
+    const committed = await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+      headers: auth("fixture-token-b"),
+      body: transitionBody({
+        checkpoint: {
+          checkpointId: CHECKPOINT_ID,
+          digest: "a".repeat(64),
+          stateRef: `artifact:sha256:${"b".repeat(64)}`,
+        },
+      }),
+    });
+    assert.equal(committed.status, 200);
+
+    const foreign = await invoke(
+      service,
+      "GET",
+      `/v1/runs/${RUN_A}/checkpoints/${CHECKPOINT_ID}`,
+      { headers: auth() },
+    );
+    const absent = await invoke(
+      service,
+      "GET",
+      `/v1/runs/${UNKNOWN_ID}/checkpoints/${CHECKPOINT_ID}`,
+      { headers: auth() },
+    );
+    assert.equal(foreign.status, 404);
+    assert.equal(absent.status, 404);
+    assert.deepEqual(foreign.payload, absent.payload);
   });
 });
