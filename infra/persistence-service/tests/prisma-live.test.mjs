@@ -481,6 +481,203 @@ for (const action of ["claim", "renew"]) {
   });
 }
 
+test("PostgreSQL settles a dispatched tool execution with exact replay and preserved unknown", {
+  skip: !fixtureUrl,
+}, async () => {
+  const client = createPersistenceClient({ connectionString: fixtureUrl });
+  const secondClient = createPersistenceClient({ connectionString: fixtureUrl });
+  const identity = { subjectId: "fixture-worker-a", ownerId: randomUUID(), tenantId: randomUUID(), scopes: [] };
+  const foreign = { ...identity, ownerId: randomUUID(), tenantId: randomUUID() };
+  const store = new PrismaPersistenceStore(client);
+  const secondStore = new PrismaPersistenceStore(secondClient);
+
+  try {
+    await client.owner.create({
+      data: { ownerId: identity.ownerId, tenantId: identity.tenantId, display: "fixture" },
+    });
+    const execution = await provisionExecution(client, store, identity);
+
+    const settled = await store.recordExecutionOutcome(identity, execution.executionId, {
+      outcome: "unknown",
+      expectedVersion: 0,
+      idempotencyKey: "fixture:outcome:1",
+    });
+    assert.equal(settled.status, "unknown");
+    assert.equal(settled.version, 1);
+    assert.equal(settled.replayed, false);
+    assert.equal(settled.evidenceRef, null);
+    assert.equal(settled.invocationId, execution.invocationId);
+
+    const executionRow = await client.toolExecution.findUnique({
+      where: {
+        executionId_ownerId_tenantId: {
+          executionId: execution.executionId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+        },
+      },
+    });
+    assert.equal(executionRow.status, "UNKNOWN");
+    assert.ok(executionRow.endedAt instanceof Date);
+    const invocationRow = await client.invocation.findUnique({
+      where: {
+        invocationId_ownerId_tenantId: {
+          invocationId: execution.invocationId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+        },
+      },
+    });
+    assert.equal(invocationRow.outcome, "UNKNOWN");
+    assert.ok(invocationRow.endedAt instanceof Date);
+
+    // Exact replay returns the original result and does not insert a second row.
+    const replay = await store.recordExecutionOutcome(identity, execution.executionId, {
+      outcome: "unknown",
+      expectedVersion: 0,
+      idempotencyKey: "fixture:outcome:1",
+    });
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.committedAt, settled.committedAt);
+    assert.equal(replay.requestDigest, settled.requestDigest);
+    assert.equal(
+      await client.executionReceipt.count({
+        where: { executionId: execution.executionId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+      }),
+      1,
+    );
+
+    await assert.rejects(
+      store.recordExecutionOutcome(identity, execution.executionId, {
+        outcome: "failed",
+        expectedVersion: 0,
+        idempotencyKey: "fixture:outcome:1",
+      }),
+      { status: 409 },
+    );
+    await assert.rejects(
+      store.recordExecutionOutcome(identity, execution.executionId, {
+        outcome: "failed",
+        expectedVersion: 0,
+        idempotencyKey: "fixture:outcome:2",
+      }),
+      { status: 409 },
+    );
+
+    // Success is refused even with a bounded evidence pointer; nothing changes.
+    const fresh = await provisionExecution(client, store, identity);
+    await assert.rejects(
+      store.recordExecutionOutcome(identity, fresh.executionId, {
+        outcome: "succeeded",
+        expectedVersion: 0,
+        idempotencyKey: "fixture:outcome:success",
+        evidenceRef: `artifact:sha256:${"a".repeat(64)}`,
+      }),
+      { status: 409 },
+    );
+    assert.equal(
+      await client.executionReceipt.count({ where: { executionId: fresh.executionId } }),
+      0,
+    );
+    const freshRow = await client.toolExecution.findUnique({
+      where: {
+        executionId_ownerId_tenantId: {
+          executionId: fresh.executionId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+        },
+      },
+    });
+    assert.equal(freshRow.status, "DISPATCHED");
+
+    await assert.rejects(
+      store.recordExecutionOutcome(identity, fresh.executionId, {
+        outcome: "failed",
+        expectedVersion: 1,
+        idempotencyKey: "fixture:outcome:stale",
+      }),
+      { status: 409 },
+    );
+    await assert.rejects(
+      store.recordExecutionOutcome(foreign, fresh.executionId, {
+        outcome: "failed",
+        expectedVersion: 0,
+        idempotencyKey: "fixture:outcome:foreign",
+      }),
+      { status: 404 },
+    );
+
+    // Two independent connections with different keys race for one execution:
+    // exactly one settlement commits.
+    const raced = await provisionExecution(client, store, identity);
+    const outcomes = await Promise.allSettled([
+      store.recordExecutionOutcome(identity, raced.executionId, {
+        outcome: "failed",
+        expectedVersion: 0,
+        idempotencyKey: "fixture:outcome:race-a",
+      }),
+      secondStore.recordExecutionOutcome(identity, raced.executionId, {
+        outcome: "unknown",
+        expectedVersion: 0,
+        idempotencyKey: "fixture:outcome:race-b",
+      }),
+    ]);
+    assert.equal(outcomes.filter(({ status }) => status === "fulfilled").length, 1);
+    assert.equal(outcomes.find(({ status }) => status === "rejected")?.reason.status, 409);
+    assert.equal(
+      await client.executionReceipt.count({ where: { executionId: raced.executionId } }),
+      1,
+    );
+  } finally {
+    await closePersistenceClient(client);
+    await closePersistenceClient(secondClient);
+  }
+});
+
+/**
+ * Provision a dispatched tool execution and its linked tool invocation.
+ */
+async function provisionExecution(client, store, identity) {
+  const sessionId = randomUUID();
+  const runId = randomUUID();
+  const invocationId = randomUUID();
+  const executionId = randomUUID();
+  await store.createSession(identity, { sessionId, retentionPolicy: "fixture" });
+  await store.createRun(identity, {
+    runId,
+    sessionId,
+    definitionVersion: "fixture.v1",
+    event: {
+      eventId: randomUUID(),
+      sequence: 1,
+      type: "run.created",
+      occurredAt: new Date().toISOString(),
+    },
+  });
+  await client.invocation.create({
+    data: {
+      invocationId,
+      runId,
+      ownerId: identity.ownerId,
+      tenantId: identity.tenantId,
+      kind: "TOOL",
+      requestDigest: "a".repeat(64),
+    },
+  });
+  await client.toolExecution.create({
+    data: {
+      executionId,
+      invocationId,
+      ownerId: identity.ownerId,
+      tenantId: identity.tenantId,
+      toolRef: "fixture.tool",
+      status: "DISPATCHED",
+      startedAt: new Date(),
+    },
+  });
+  return { executionId, invocationId, runId };
+}
+
 /**
  * Provision an owner-scoped task under a fresh session and run. The task row is
  * created directly because the service exposes no task-creation route yet.

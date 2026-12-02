@@ -13,6 +13,7 @@ import {
   BearerTokenAuthenticator,
   ConflictError,
   createServiceHandler,
+  executionOutcomeDigest,
   NotFoundError,
   runTransitionDigest,
 } from "../dist/src/index.js";
@@ -36,6 +37,7 @@ const ALL_SCOPES = [
   "events:read",
   "events:write",
   "leases:write",
+  "executions:write",
 ];
 
 function identity(overrides = {}) {
@@ -58,6 +60,8 @@ class FakeStore {
     this.checkpoints = [];
     this.tasks = new Map();
     this.leases = [];
+    this.executions = new Map();
+    this.executionReceipts = new Map();
     this.calls = 0;
   }
 
@@ -346,6 +350,91 @@ class FakeStore {
       expiresAt: lease.expiresAt,
       action: "claimed",
     };
+  }
+
+  seedExecution(
+    executionId,
+    invocationId,
+    { ownerId = OWNER_A, tenantId = TENANT_A, status = "DISPATCHED", kind = "TOOL", invocationOutcome = "PENDING" } = {},
+  ) {
+    const key = FakeStore.key(ownerId, tenantId, executionId);
+    this.executions.set(key, {
+      executionId,
+      invocationId,
+      ownerId,
+      tenantId,
+      status,
+      scope: key,
+    });
+    this.executions.set(
+      FakeStore.key(ownerId, tenantId, invocationId),
+      {
+        invocationId,
+        ownerId,
+        tenantId,
+        kind,
+        outcome: invocationOutcome,
+        scope: FakeStore.key(ownerId, tenantId, invocationId),
+      },
+    );
+  }
+
+  async recordExecutionOutcome(identity, executionId, input) {
+    this.calls += 1;
+    const key = FakeStore.key(identity.ownerId, identity.tenantId, executionId);
+    const execution = this.executions.get(key);
+    if (execution === undefined || execution.executionId === undefined) {
+      throw new NotFoundError();
+    }
+    const receiptKey = `${identity.ownerId}|${identity.tenantId}|${input.idempotencyKey}`;
+    const digest = executionOutcomeDigest(
+      identity,
+      executionId,
+      execution.invocationId,
+      input,
+    );
+    const stored = this.executionReceipts.get(receiptKey);
+    if (stored !== undefined) {
+      if (stored.digest !== digest || stored.executionId !== executionId) {
+        throw new ConflictError("idempotency key was reused with a different outcome");
+      }
+      return { ...stored.result, replayed: true };
+    }
+    if (input.outcome === "succeeded") {
+      throw new ConflictError("success requires a trusted outcome recorder");
+    }
+    if (execution.status !== "DISPATCHED") {
+      throw new ConflictError("the execution is already terminal");
+    }
+    if (input.expectedVersion !== 0) {
+      throw new ConflictError("stale execution version");
+    }
+    const invocation = this.executions.get(
+      FakeStore.key(identity.ownerId, identity.tenantId, execution.invocationId),
+    );
+    if (
+      invocation === undefined ||
+      invocation.kind !== "TOOL" ||
+      invocation.outcome !== "PENDING"
+    ) {
+      throw new ConflictError("the linked invocation cannot be settled");
+    }
+    const status = input.outcome.toUpperCase();
+    execution.status = status;
+    invocation.outcome = status;
+    const result = {
+      executionId,
+      invocationId: execution.invocationId,
+      status: input.outcome,
+      version: 1,
+      evidenceRef: input.evidenceRef ?? null,
+      idempotencyKey: input.idempotencyKey,
+      requestDigest: digest,
+      replayed: false,
+      committedAt: new Date().toISOString(),
+    };
+    this.executionReceipts.set(receiptKey, { digest, executionId, result });
+    return result;
   }
 
   async appendMessage(identity, sessionId, input) {
@@ -1517,6 +1606,201 @@ describe("fenced worker leases", () => {
 
     const foreign = await claim(service, "fixture-token-b");
     const absent = await claim(service, "fixture-token-full-a", { taskId: ABSENT_TASK });
+    assert.equal(foreign.status, 404);
+    assert.equal(absent.status, 404);
+    assert.deepEqual(foreign.payload, absent.payload);
+  });
+});
+
+describe("tool execution outcome settlement", () => {
+  const EXECUTION_A = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1";
+  const INVOCATION_A = "ffffffff-ffff-4fff-8fff-fffffffffff1";
+  const ABSENT_EXECUTION = "dddddddd-dddd-4ddd-8ddd-ddddddddddd3";
+
+  function outcomeBody(overrides = {}) {
+    return {
+      schemaVersion: "yantra.execution-outcome.v1",
+      outcome: "failed",
+      expectedVersion: 0,
+      idempotencyKey: "fixture:outcome:failed",
+      ...overrides,
+    };
+  }
+
+  async function settle(service, token = "fixture-token-full-a", overrides = {}, executionId = EXECUTION_A) {
+    return invoke(service, "POST", `/v1/executions/${executionId}/outcome`, {
+      headers: auth(token),
+      body: outcomeBody(overrides),
+    });
+  }
+
+  it("requires the dedicated settlement scope and refuses unproven success", async () => {
+    const store = new FakeStore();
+    store.seedExecution(EXECUTION_A, INVOCATION_A);
+    const service = freshHandler(store);
+
+    const denied = await settle(service, "fixture-token-read-a");
+    assert.equal(denied.status, 403);
+    assert.equal(denied.payload.error.code, "insufficient_scope");
+
+    const foreignOwner = await settle(service, "fixture-token-full-a", { ownerId: OWNER_B });
+    assert.equal(foreignOwner.status, 403);
+    assert.equal(foreignOwner.payload.error.code, "identity_mismatch");
+
+    // A raw success flag or payload path is not a settlement contract.
+    const smuggled = await settle(service, "fixture-token-full-a", {
+      success: true,
+      payload: { raw: "evidence" },
+    });
+    assert.equal(smuggled.status, 400);
+    assert.equal(smuggled.payload.error.code, "invalid_request");
+
+    const noEvidence = await settle(service, "fixture-token-full-a", {
+      outcome: "succeeded",
+    });
+    assert.equal(noEvidence.status, 400);
+    assert.equal(noEvidence.payload.error.code, "invalid_request");
+
+    // Even a bounded evidence pointer cannot prove success without a trusted
+    // outcome recorder, so the store fails closed and leaves it dispatched.
+    const unproven = await settle(service, "fixture-token-full-a", {
+      outcome: "succeeded",
+      evidenceRef: `artifact:sha256:${"a".repeat(64)}`,
+      idempotencyKey: "fixture:outcome:unproven",
+    });
+    assert.equal(unproven.status, 409);
+    assert.equal(unproven.payload.error.code, "conflict");
+    assert.equal(store.executions.get(FakeStore.key(OWNER_A, TENANT_A, EXECUTION_A)).status, "DISPATCHED");
+  });
+
+  it("settles failed and unknown distinctly, replays exactly and rejects changes", async () => {
+    const store = new FakeStore();
+    store.seedExecution(EXECUTION_A, INVOCATION_A);
+    const service = freshHandler(store);
+
+    const first = await settle(service);
+    assert.equal(first.status, 200);
+    assert.equal(first.payload.schemaVersion, "1");
+    assert.deepEqual(Object.keys(first.payload.outcome).sort(), [
+      "committedAt",
+      "evidenceRef",
+      "executionId",
+      "idempotencyKey",
+      "invocationId",
+      "replayed",
+      "requestDigest",
+      "status",
+      "version",
+    ]);
+    assert.equal(first.payload.outcome.status, "failed");
+    assert.equal(first.payload.outcome.version, 1);
+    assert.equal(first.payload.outcome.replayed, false);
+    assert.equal(first.payload.outcome.evidenceRef, null);
+    assert.equal(store.executions.get(FakeStore.key(OWNER_A, TENANT_A, INVOCATION_A)).outcome, "FAILED");
+
+    const replay = await settle(service);
+    assert.equal(replay.status, 200);
+    assert.equal(replay.payload.outcome.replayed, true);
+    assert.equal(replay.payload.outcome.committedAt, first.payload.outcome.committedAt);
+    assert.equal(replay.payload.outcome.requestDigest, first.payload.outcome.requestDigest);
+
+    // Same key, changed outcome/digest: conflict.
+    const changed = await settle(service, "fixture-token-full-a", { outcome: "unknown" });
+    assert.equal(changed.status, 409);
+
+    // A new key cannot reopen the terminal settlement.
+    const reopen = await settle(service, "fixture-token-full-a", {
+      idempotencyKey: "fixture:outcome:reopen",
+      outcome: "unknown",
+    });
+    assert.equal(reopen.status, 409);
+
+    // Unknown is its own terminal outcome, distinguishable from failed.
+    const otherExecution = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee2";
+    const otherInvocation = "ffffffff-ffff-4fff-8fff-fffffffffff2";
+    store.seedExecution(otherExecution, otherInvocation);
+    const unknown = await settle(
+      service,
+      "fixture-token-full-a",
+      { idempotencyKey: "fixture:outcome:unknown", outcome: "unknown" },
+      otherExecution,
+    );
+    assert.equal(unknown.status, 200);
+    assert.equal(unknown.payload.outcome.status, "unknown");
+    assert.equal(unknown.payload.outcome.version, 1);
+    assert.equal(store.executions.get(FakeStore.key(OWNER_A, TENANT_A, otherInvocation)).outcome, "UNKNOWN");
+  });
+
+  it("rejects stale versions, non-tool invocations and terminal executions", async () => {
+    const store = new FakeStore();
+    store.seedExecution(EXECUTION_A, INVOCATION_A);
+    const service = freshHandler(store);
+
+    const stale = await settle(service, "fixture-token-full-a", { expectedVersion: 1 });
+    assert.equal(stale.status, 409);
+
+    const notToolExecution = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee3";
+    store.seedExecution(notToolExecution, "ffffffff-ffff-4fff-8fff-fffffffffff3", { kind: "MODEL" });
+    const notTool = await settle(
+      service,
+      "fixture-token-full-a",
+      { idempotencyKey: "fixture:outcome:not-tool" },
+      notToolExecution,
+    );
+    assert.equal(notTool.status, 409);
+
+    const terminalExecution = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee4";
+    store.seedExecution(terminalExecution, "ffffffff-ffff-4fff-8fff-fffffffffff4", { status: "SUCCEEDED" });
+    const terminal = await settle(
+      service,
+      "fixture-token-full-a",
+      { idempotencyKey: "fixture:outcome:terminal" },
+      terminalExecution,
+    );
+    assert.equal(terminal.status, 409);
+  });
+
+  it("bounds the outcome, version and identity fields", async () => {
+    const store = new FakeStore();
+    store.seedExecution(EXECUTION_A, INVOCATION_A);
+    const service = freshHandler(store);
+
+    const cases = [
+      { label: "unknown outcome", body: outcomeBody({ outcome: "maybe" }) },
+      { label: "negative version", body: outcomeBody({ expectedVersion: -1 }) },
+      { label: "missing key", body: outcomeBody({ idempotencyKey: undefined }) },
+      {
+        label: "evidence on failure",
+        body: outcomeBody({ evidenceRef: `artifact:sha256:${"a".repeat(64)}` }),
+      },
+      { label: "unsupported version", body: outcomeBody({ schemaVersion: "2" }) },
+    ];
+    for (const testCase of cases) {
+      const response = await invoke(service, "POST", `/v1/executions/${EXECUTION_A}/outcome`, {
+        headers: auth(),
+        body: testCase.body,
+      });
+      assert.equal(response.status, 400, testCase.label);
+    }
+
+    const wrongMethod = await invoke(service, "GET", `/v1/executions/${EXECUTION_A}/outcome`, {
+      headers: auth(),
+    });
+    assert.equal(wrongMethod.status, 405);
+  });
+
+  it("makes a foreign and an absent execution indistinguishable", async () => {
+    const store = new FakeStore();
+    store.seedExecution(EXECUTION_A, INVOCATION_A);
+    const service = freshHandler(store);
+
+    const foreign = await settle(service, "fixture-token-b", { idempotencyKey: "fixture:outcome:foreign" });
+    const absent = await settle(
+      service,
+      "fixture-token-full-a",
+      { idempotencyKey: "fixture:outcome:absent" },
+      ABSENT_EXECUTION,
+    );
     assert.equal(foreign.status, 404);
     assert.equal(absent.status, 404);
     assert.deepEqual(foreign.payload, absent.payload);

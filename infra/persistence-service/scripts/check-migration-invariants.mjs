@@ -165,6 +165,8 @@ const REQUIRED_UNIQUE = [
   ["worker_lease", ["task_id", "fencing_version"], "fencing token"],
   ["effect", ["owner_id", "idempotency_ref"], "owner idempotency key"],
   ["transition_receipt", ["owner_id", "tenant_id", "idempotency_key"], "exact transition replay key"],
+  ["execution_receipt", ["execution_id", "owner_id", "tenant_id"], "one settlement per tool execution"],
+  ["execution_receipt", ["owner_id", "tenant_id", "idempotency_key"], "exact execution-outcome replay key"],
 ];
 for (const [table, tuple, why] of REQUIRED_UNIQUE) {
   if (!hasUnique(table, tuple)) fail(`${table} is missing unique(${tuple.join(", ")}) for ${why}`);

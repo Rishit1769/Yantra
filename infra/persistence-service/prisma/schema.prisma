@@ -359,10 +359,38 @@ model ToolExecution {
 
   invocation Invocation @relation(fields: [invocationId, ownerId, tenantId], references: [invocationId, ownerId, tenantId], onDelete: Cascade)
   approvals  Approval[]
+  outcomeReceipts ExecutionReceipt[]
 
   @@unique([executionId, ownerId, tenantId])
   @@index([invocationId, status])
   @@map("tool_execution")
+}
+
+/// Exactly one durable settlement receipt per tool execution. `version` is 1
+/// for the single committed settlement; an execution is version 0 while it is
+/// still DISPATCHED. The unique execution tuple makes a second settlement
+/// impossible, and the unique idempotency tuple lets an identical retry return
+/// the original result.
+model ExecutionReceipt {
+  receiptId      String              @id @map("receipt_id") @db.Uuid
+  executionId    String              @map("execution_id") @db.Uuid
+  invocationId   String              @map("invocation_id") @db.Uuid
+  ownerId        String              @map("owner_id") @db.Uuid
+  tenantId       String              @map("tenant_id") @db.Uuid
+  version        Int                 @map("version")
+  status         ToolExecutionStatus @map("status")
+  evidenceRef    String?             @map("evidence_ref")
+  idempotencyKey String              @map("idempotency_key")
+  requestDigest  String              @map("request_digest")
+  resultJson     Json                @map("result_json")
+  committedAt    DateTime            @map("committed_at") @db.Timestamptz(6)
+
+  execution ToolExecution @relation(fields: [executionId, ownerId, tenantId], references: [executionId, ownerId, tenantId], onDelete: Restrict)
+
+  @@unique([executionId, ownerId, tenantId])
+  @@unique([ownerId, tenantId, idempotencyKey])
+  @@index([executionId, committedAt])
+  @@map("execution_receipt")
 }
 
 /// Single-use authorization bound to one exact execution and proposal digest.

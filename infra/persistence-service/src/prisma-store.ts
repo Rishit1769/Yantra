@@ -19,9 +19,12 @@ import { randomUUID } from "node:crypto";
 
 import { Prisma, type PrismaClient } from "../prisma/generated/client.js";
 import {
+  InvocationKind as DbInvocationKind,
+  InvocationOutcome as DbInvocationOutcome,
   MessageRole as DbMessageRole,
   ProvenanceSource as DbProvenanceSource,
   RunState as DbRunState,
+  ToolExecutionStatus as DbToolExecutionStatus,
 } from "../prisma/generated/enums.js";
 import type {
   AcquireWorkerLeaseInput,
@@ -29,13 +32,16 @@ import type {
   AppendMessageInput,
   CreateRunInput,
   CreateSessionInput,
+  ExecutionOutcome,
   MessageRole,
   ProvenanceSource,
+  RecordExecutionOutcomeInput,
   RunState,
   RunTransitionInput,
   RunTransitionResult,
   StoredCheckpoint,
   StoredEvent,
+  StoredExecutionOutcome,
   StoredMessage,
   StoredRun,
   StoredSession,
@@ -43,7 +49,11 @@ import type {
   WorkerLeaseOutcome,
   WorkloadIdentity,
 } from "./contracts.js";
-import { RUN_STATES, runTransitionDigest } from "./contracts.js";
+import {
+  RUN_STATES,
+  executionOutcomeDigest,
+  runTransitionDigest,
+} from "./contracts.js";
 import {
   ConflictError,
   NotFoundError,
@@ -66,6 +76,19 @@ const DB_ROLE_TO_WIRE: Record<DbMessageRole, MessageRole> = {
   USER: "user",
   ASSISTANT: "assistant",
   TOOL: "tool",
+};
+
+/** Wire outcome names map to the stored ToolExecution/Invocation enums. */
+const OUTCOME_TO_EXECUTION: Record<ExecutionOutcome, DbToolExecutionStatus> = {
+  succeeded: DbToolExecutionStatus.SUCCEEDED,
+  failed: DbToolExecutionStatus.FAILED,
+  unknown: DbToolExecutionStatus.UNKNOWN,
+};
+
+const OUTCOME_TO_INVOCATION: Record<ExecutionOutcome, DbInvocationOutcome> = {
+  succeeded: DbInvocationOutcome.SUCCEEDED,
+  failed: DbInvocationOutcome.FAILED,
+  unknown: DbInvocationOutcome.UNKNOWN,
 };
 
 const PROVENANCE_TO_DB: Record<ProvenanceSource, DbProvenanceSource> = {
@@ -459,6 +482,173 @@ export class PrismaPersistenceStore implements PersistenceStore {
       throw new NotFoundError();
     }
     return toStoredCheckpoint(row);
+  }
+
+  async recordExecutionOutcome(
+    identity: WorkloadIdentity,
+    executionId: string,
+    input: RecordExecutionOutcomeInput,
+  ): Promise<StoredExecutionOutcome> {
+    return this.write("execution outcome", async (tx) => {
+      // Lock the execution row first. This serializes concurrent settlements of
+      // the same execution across independent connections; a competing key then
+      // observes the committed terminal state instead of racing it.
+      const rows = await tx.$queryRaw<
+        Array<{ invocation_id: string; status: string }>
+      >`
+        SELECT "invocation_id"::text AS "invocation_id", "status"::text AS "status"
+        FROM "tool_execution"
+        WHERE "execution_id" = ${executionId}::uuid
+          AND "owner_id" = ${identity.ownerId}::uuid
+          AND "tenant_id" = ${identity.tenantId}::uuid
+        FOR UPDATE
+      `;
+      const execution = rows[0];
+      if (execution === undefined) {
+        // Absent and foreign are indistinguishable.
+        throw new NotFoundError();
+      }
+
+      const requestDigest = executionOutcomeDigest(
+        identity,
+        executionId,
+        execution.invocation_id,
+        input,
+      );
+      const receipt = await tx.executionReceipt.findUnique({
+        where: {
+          ownerId_tenantId_idempotencyKey: {
+            ownerId: identity.ownerId,
+            tenantId: identity.tenantId,
+            idempotencyKey: input.idempotencyKey,
+          },
+        },
+        select: {
+          executionId: true,
+          requestDigest: true,
+          resultJson: true,
+        },
+      });
+      if (receipt !== null) {
+        if (receipt.executionId !== executionId || receipt.requestDigest !== requestDigest) {
+          throw new ConflictError(
+            "idempotency key was reused with a different execution outcome",
+          );
+        }
+        return parseExecutionReceiptResult(
+          receipt.resultJson,
+          executionId,
+          input.idempotencyKey,
+          requestDigest,
+        );
+      }
+
+      // Success is never granted from an unvalidated claim. No trusted scoped
+      // outcome recorder exists yet, so even a bounded evidence pointer is
+      // insufficient; fail closed and leave the execution DISPATCHED.
+      if (input.outcome === "succeeded") {
+        throw new ConflictError(
+          "a succeeded tool outcome requires validated evidence from a trusted " +
+            "outcome recorder, which is not implemented in this service",
+        );
+      }
+
+      if (execution.status !== DbToolExecutionStatus.DISPATCHED) {
+        throw new ConflictError(
+          `a tool execution in state ${execution.status} cannot be settled again`,
+        );
+      }
+      const currentVersion = 0;
+      if (input.expectedVersion !== currentVersion) {
+        throw new ConflictError(
+          `stale execution version: expected ${input.expectedVersion}, current ${currentVersion}`,
+        );
+      }
+
+      const invocation = await tx.invocation.findFirst({
+        where: {
+          invocationId: execution.invocation_id,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+        },
+        select: { kind: true, outcome: true },
+      });
+      if (invocation === null) {
+        throw new ConflictError("the linked invocation is missing from this scope");
+      }
+      if (invocation.kind !== DbInvocationKind.TOOL) {
+        throw new ConflictError("the linked invocation is not a tool invocation");
+      }
+      if (invocation.outcome !== DbInvocationOutcome.PENDING) {
+        throw new ConflictError("the linked invocation already has an outcome");
+      }
+
+      const committedAt = await readDatabaseNow(tx);
+      const result: StoredExecutionOutcome = {
+        executionId,
+        invocationId: execution.invocation_id,
+        status: input.outcome,
+        version: currentVersion + 1,
+        evidenceRef: input.evidenceRef ?? null,
+        idempotencyKey: input.idempotencyKey,
+        requestDigest,
+        replayed: false,
+        committedAt: committedAt.toISOString(),
+      };
+
+      const updated = await tx.toolExecution.updateMany({
+        where: {
+          executionId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          status: DbToolExecutionStatus.DISPATCHED,
+        },
+        data: {
+          status: OUTCOME_TO_EXECUTION[input.outcome],
+          endedAt: committedAt,
+        },
+      });
+      if (updated.count !== 1) {
+        // A competing settlement won; retry so an identical key can replay and
+        // a different key observes a clean terminal conflict.
+        throw new RetryableTransitionError();
+      }
+
+      const invocationUpdated = await tx.invocation.updateMany({
+        where: {
+          invocationId: execution.invocation_id,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          kind: DbInvocationKind.TOOL,
+          outcome: DbInvocationOutcome.PENDING,
+        },
+        data: {
+          outcome: OUTCOME_TO_INVOCATION[input.outcome],
+          endedAt: committedAt,
+        },
+      });
+      if (invocationUpdated.count !== 1) {
+        throw new ConflictError("the linked invocation changed while settling");
+      }
+
+      await tx.executionReceipt.create({
+        data: {
+          receiptId: randomUUID(),
+          executionId,
+          invocationId: execution.invocation_id,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          version: result.version,
+          status: OUTCOME_TO_EXECUTION[input.outcome],
+          evidenceRef: result.evidenceRef,
+          idempotencyKey: input.idempotencyKey,
+          requestDigest,
+          resultJson: result as unknown as Prisma.InputJsonValue,
+          committedAt,
+        },
+      });
+      return result;
+    });
   }
 
   async acquireWorkerLease(
@@ -878,6 +1068,48 @@ function parseTransitionReceiptResult(
     version,
     eventSequence,
     checkpointId,
+    idempotencyKey,
+    requestDigest,
+    replayed: true,
+    committedAt,
+  };
+}
+
+/** Validate a stored exact-replay receipt before returning it verbatim. */
+function parseExecutionReceiptResult(
+  value: Prisma.JsonValue,
+  executionId: string,
+  idempotencyKey: string,
+  requestDigest: string,
+): StoredExecutionOutcome {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new PersistenceUnavailableError("the stored execution receipt is invalid");
+  }
+  const record = value as Record<string, unknown>;
+  const invocationId = record["invocationId"];
+  const status = record["status"];
+  const version = record["version"];
+  const evidenceRef = record["evidenceRef"];
+  const committedAt = record["committedAt"];
+  if (
+    record["executionId"] !== executionId ||
+    record["idempotencyKey"] !== idempotencyKey ||
+    record["requestDigest"] !== requestDigest ||
+    typeof invocationId !== "string" ||
+    typeof status !== "string" ||
+    !["succeeded", "failed", "unknown"].includes(status) ||
+    version !== 1 ||
+    (evidenceRef !== null && typeof evidenceRef !== "string") ||
+    typeof committedAt !== "string"
+  ) {
+    throw new PersistenceUnavailableError("the stored execution receipt is invalid");
+  }
+  return {
+    executionId,
+    invocationId,
+    status: status as ExecutionOutcome,
+    version,
+    evidenceRef,
     idempotencyKey,
     requestDigest,
     replayed: true,

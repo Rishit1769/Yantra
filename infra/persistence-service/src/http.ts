@@ -21,6 +21,7 @@
  *   GET  /v1/runs/{id}/events           list events by sequence cursor
  *   GET  /v1/runs/{id}/checkpoints/{id} read one committed safe-boundary checkpoint
  *   POST /v1/workers/leases            claim or renew one fenced task lease
+ *   POST /v1/executions/{id}/outcome    settle one dispatched tool execution
  *
  * TLS is terminated by the deployment proxy in front of this handler; the
  * bearer token is only meaningful over an authenticated transport. JSON bodies
@@ -50,6 +51,7 @@ import {
   parseCreateSession,
   parseCursor,
   parsePageLimit,
+  parseRecordExecutionOutcome,
   parseRunTransition,
   type Scope,
   type WorkloadIdentity,
@@ -287,6 +289,17 @@ export function createServiceHandler(options: HandlerOptions): ServiceHandler {
         return await acquireWorkerLease(context);
       }
 
+      if (
+        segments.length === 4 &&
+        segments[1] === "executions" &&
+        segments[3] === "outcome"
+      ) {
+        if (method !== "POST") {
+          throw new MethodNotAllowedError();
+        }
+        return await recordExecutionOutcome(context);
+      }
+
       throw new NotFoundError("the requested route does not exist");
     } catch (error) {
       return errorResponse(error);
@@ -422,6 +435,22 @@ async function acquireWorkerLease(context: RouteContext): Promise<ServiceRespons
     parseAcquireWorkerLease(body),
   );
   return json(200, versionEnvelope({ lease }));
+}
+
+async function recordExecutionOutcome(context: RouteContext): Promise<ServiceResponse> {
+  // Settlement is a dedicated grant: session/event/lease scopes do not imply the
+  // right to declare an external effect's outcome. Identity is authenticated;
+  // the body may assert owner/tenant only for cross-checking.
+  authorize(context.identity, "executions:write");
+  const executionId = requirePathUuid(context.segment, "executionId");
+  const body = requireBody(context.request);
+  crossCheckIdentity(body, context.identity);
+  const outcome = await context.store.recordExecutionOutcome(
+    context.identity,
+    executionId,
+    parseRecordExecutionOutcome(body),
+  );
+  return json(200, versionEnvelope({ outcome }));
 }
 
 function requirePathUuid(value: string | undefined, field: string): string {

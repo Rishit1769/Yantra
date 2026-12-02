@@ -15,7 +15,8 @@
     { "name": "capabilities", "description": "Authenticated advertisement of implemented persistence guarantees." },
     { "name": "sessions", "description": "Owner-scoped session and message records." },
     { "name": "runs", "description": "Owner-scoped run state, transitions, ordered events and checkpoints." },
-    { "name": "workers", "description": "Authenticated fenced task lease claim and renewal." }
+    { "name": "workers", "description": "Authenticated fenced task lease claim and renewal." },
+    { "name": "executions", "description": "Authenticated settlement of a dispatched tool execution." }
   ],
   "paths": {
     "/v1/health": {
@@ -419,6 +420,43 @@
           "503": { "$ref": "#/components/responses/Unavailable" }
         }
       }
+    },
+    "/v1/executions/{executionId}/outcome": {
+      "post": {
+        "operationId": "recordExecutionOutcome",
+        "tags": ["executions"],
+        "summary": "Settle one dispatched tool execution with exact replay.",
+        "x-yantra-scope": "executions:write",
+        "description": "Records the normalized result of a pre-admitted, already DISPATCHED tool execution in the authenticated owner/tenant scope (dream_build.md 12.4). One SERIALIZABLE transaction locks the execution row, resolves an existing receipt, CASes DISPATCHED to the terminal status, updates the linked kind=TOOL invocation from PENDING, and inserts the durable exact-replay receipt. expectedVersion must be 0 while the execution is dispatched (the single settlement is version 1); a stale version, an already terminal execution, a non-tool/missing invocation, a foreign/absent execution and a reused key with a changed digest all conflict. Repeating the same canonical request under the same idempotencyKey returns the original result with replayed=true. unknown is a distinct terminal outcome from failed and succeeded; a terminal execution cannot reopen. succeeded is refused because no trusted scoped outcome recorder exists to validate its evidenceRef, so success is never inferred from a caller flag or path. No raw payload is accepted or stored; only a bounded opaque evidence reference is modeled.",
+        "parameters": [
+          { "$ref": "#/components/parameters/XVersionHeader" },
+          { "$ref": "#/components/parameters/ExecutionIdPath" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/ExecutionOutcomeRequest" } }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The committed settlement, or the original result for an exact replay.",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/ExecutionOutcomeEnvelope" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
     }
   },
   "components": {
@@ -452,6 +490,12 @@
       },
       "CheckpointIdPath": {
         "name": "checkpointId",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+      },
+      "ExecutionIdPath": {
+        "name": "executionId",
         "in": "path",
         "required": true,
         "schema": { "type": "string", "format": "uuid" }
@@ -1122,6 +1166,56 @@
         "properties": {
           "schemaVersion": { "type": "string", "const": "1" },
           "lease": { "$ref": "#/components/schemas/WorkerLease" }
+        }
+      },
+      "ExecutionOutcomeRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["outcome", "expectedVersion", "idempotencyKey"],
+        "properties": {
+          "schemaVersion": { "type": "string", "enum": ["1", "yantra.execution-outcome.v1"] },
+          "outcome": { "type": "string", "enum": ["succeeded", "failed", "unknown"] },
+          "expectedVersion": { "type": "integer", "minimum": 0 },
+          "evidenceRef": { "type": "string", "minLength": 3, "maxLength": 480 },
+          "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "ownerId": { "type": "string", "format": "uuid" },
+          "tenantId": { "type": "string", "format": "uuid" }
+        },
+        "description": "Normalized settlement of one dispatched execution. expectedVersion is 0 while the execution is dispatched; the committed settlement is version 1. evidenceRef is required only for succeeded and is a bounded scheme-prefixed pointer, never a raw payload or model-supplied success flag. No worker/invocation identity is accepted from the body."
+      },
+      "ExecutionOutcome": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "executionId",
+          "invocationId",
+          "status",
+          "version",
+          "evidenceRef",
+          "idempotencyKey",
+          "requestDigest",
+          "replayed",
+          "committedAt"
+        ],
+        "properties": {
+          "executionId": { "type": "string", "format": "uuid" },
+          "invocationId": { "type": "string", "format": "uuid" },
+          "status": { "type": "string", "enum": ["succeeded", "failed", "unknown"] },
+          "version": { "type": "integer", "const": 1 },
+          "evidenceRef": { "type": ["string", "null"], "maxLength": 480 },
+          "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "requestDigest": { "type": "string", "minLength": 64, "maxLength": 64 },
+          "replayed": { "type": "boolean" },
+          "committedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ExecutionOutcomeEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schemaVersion", "outcome"],
+        "properties": {
+          "schemaVersion": { "type": "string", "const": "1" },
+          "outcome": { "$ref": "#/components/schemas/ExecutionOutcome" }
         }
       }
     }

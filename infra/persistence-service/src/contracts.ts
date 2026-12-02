@@ -49,7 +49,8 @@ export type Scope =
   | "sessions:write"
   | "events:read"
   | "events:write"
-  | "leases:write";
+  | "leases:write"
+  | "executions:write";
 
 /**
  * Wire run states. The values are the exact lowercase strings serialized by
@@ -287,6 +288,40 @@ export interface StoredWorkerLease {
   readonly fencingVersion: number;
   readonly expiresAt: string;
   readonly action: WorkerLeaseOutcome;
+}
+
+/** Versioned execution-outcome payload label, accepted beside `"1"`. */
+export const EXECUTION_OUTCOME_SCHEMA_VERSION = "yantra.execution-outcome.v1" as const;
+
+/**
+ * Normalized attempt result. `unknown` is distinct from `failed`: an ambiguous
+ * external outcome must never be recorded as a proven failure or success.
+ */
+export const EXECUTION_OUTCOMES = ["succeeded", "failed", "unknown"] as const;
+export type ExecutionOutcome = (typeof EXECUTION_OUTCOMES)[number];
+
+export interface RecordExecutionOutcomeInput {
+  readonly outcome: ExecutionOutcome;
+  readonly expectedVersion: number;
+  readonly idempotencyKey: string;
+  /** Bounded opaque evidence reference; required for `succeeded`. */
+  readonly evidenceRef?: string;
+}
+
+/**
+ * Committed settlement. `version` is 1 for the single terminal settlement; an
+ * execution is version 0 while still DISPATCHED.
+ */
+export interface StoredExecutionOutcome {
+  readonly executionId: string;
+  readonly invocationId: string;
+  readonly status: ExecutionOutcome;
+  readonly version: number;
+  readonly evidenceRef: string | null;
+  readonly idempotencyKey: string;
+  readonly requestDigest: string;
+  readonly replayed: boolean;
+  readonly committedAt: string;
 }
 
 export interface CreateRunInput {
@@ -770,6 +805,61 @@ export function parseAcquireWorkerLease(
   return { action, taskId, durationSeconds };
 }
 
+/**
+ * Parse one execution-outcome request.
+ *
+ * The success claim is never trusted from the payload: `evidenceRef` is only a
+ * bounded opaque pointer and the store refuses a `succeeded` outcome until a
+ * trusted scoped outcome recorder can validate it. `failed` and `unknown` are
+ * recordable because they assert no positive external effect.
+ */
+export function parseRecordExecutionOutcome(
+  body: Record<string, unknown>,
+): RecordExecutionOutcomeInput {
+  assertKnownKeys(body, [
+    "schemaVersion",
+    "outcome",
+    "expectedVersion",
+    "evidenceRef",
+    "idempotencyKey",
+  ]);
+
+  if (body["schemaVersion"] !== undefined) {
+    const version = body["schemaVersion"];
+    if (version !== "1" && version !== EXECUTION_OUTCOME_SCHEMA_VERSION) {
+      throw new ValidationError(
+        `schemaVersion must be "1" or ${EXECUTION_OUTCOME_SCHEMA_VERSION}`,
+        "unsupported_api_version",
+      );
+    }
+  }
+
+  const outcome = body["outcome"];
+  if (typeof outcome !== "string" || !(EXECUTION_OUTCOMES as readonly string[]).includes(outcome)) {
+    throw new ValidationError("outcome must be succeeded, failed or unknown");
+  }
+  const expectedVersion = requireSafeInteger(
+    body["expectedVersion"],
+    "expectedVersion",
+    { min: 0 },
+  );
+  const idempotencyKey = parseIdempotencyKey(body["idempotencyKey"]);
+
+  const evidenceRef = optionalString(body["evidenceRef"], "evidenceRef", { max: 480 });
+  if (outcome === "succeeded") {
+    if (evidenceRef === undefined || !OPAQUE_REFERENCE_PATTERN.test(evidenceRef)) {
+      throw new ValidationError(
+        "a succeeded outcome requires a scheme-prefixed evidenceRef",
+      );
+    }
+    return { outcome: "succeeded", expectedVersion, idempotencyKey, evidenceRef };
+  }
+  if (evidenceRef !== undefined) {
+    throw new ValidationError("evidenceRef is only valid with a succeeded outcome");
+  }
+  return { outcome: outcome as ExecutionOutcome, expectedVersion, idempotencyKey };
+}
+
 function parseBudget(value: unknown): Record<string, unknown> | undefined {
   if (value === undefined || value === null) {
     return undefined;
@@ -911,6 +1001,31 @@ export function runTransitionDigest(
             digest: input.checkpoint.digest,
             stateRef: input.checkpoint.stateRef ?? null,
           },
+    idempotencyKey: input.idempotencyKey,
+  };
+  return createHash("sha256").update(canonicalJson(document)).digest("hex");
+}
+
+/**
+ * Digest the exact normalized execution-outcome request, including identity,
+ * execution, linked invocation and idempotency key. A retry replays only when
+ * this value is unchanged; a changed outcome/version/evidence path conflicts.
+ */
+export function executionOutcomeDigest(
+  identity: WorkloadIdentity,
+  executionId: string,
+  invocationId: string,
+  input: RecordExecutionOutcomeInput,
+): string {
+  const document = {
+    schemaVersion: EXECUTION_OUTCOME_SCHEMA_VERSION,
+    ownerId: identity.ownerId,
+    tenantId: identity.tenantId,
+    executionId,
+    invocationId,
+    outcome: input.outcome,
+    expectedVersion: input.expectedVersion,
+    evidenceRef: input.evidenceRef ?? null,
     idempotencyKey: input.idempotencyKey,
   };
   return createHash("sha256").update(canonicalJson(document)).digest("hex");

@@ -28,6 +28,7 @@ import {
   NotFoundError,
   PersistenceUnavailableError,
   createServiceHandler,
+  executionOutcomeDigest,
   runTransitionDigest,
 } from "../dist/src/index.js";
 
@@ -55,10 +56,13 @@ const CHECKPOINT = "99999999-9999-4999-8999-999999999992";
 const ABSENT_CHECKPOINT = "88888888-8888-4888-8888-888888888889";
 const TASK = "aaaaaaa1-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
 const LEASE = "bbbbbbb1-bbbb-4bbb-8bbb-bbbbbbbbbbb1";
+const EXECUTION = "aaaaaaa2-aaaa-4aaa-8aaa-aaaaaaaaaaa2";
+const INVOCATION = "bbbbbbb2-bbbb-4bbb-8bbb-bbbbbbbbbbb2";
+const ABSENT_EXECUTION = "ccccccc2-cccc-4ccc-8ccc-ccccccccccc2";
 const ISO = "2026-12-02T00:00:00.000Z";
 const DIGEST = "a".repeat(64);
 
-const ALL_SCOPES = ["sessions:read", "sessions:write", "events:read", "events:write", "leases:write"];
+const ALL_SCOPES = ["sessions:read", "sessions:write", "events:read", "events:write", "leases:write", "executions:write"];
 const TOKENS = {
   all: "fixture-token",
   // A token whose single scope is encoded so the check can drive each
@@ -151,6 +155,20 @@ const leaseRenewBody = {
   taskId: TASK,
   durationSeconds: 300,
   fencingVersion: 1,
+};
+
+const outcomeBody = {
+  schemaVersion: "yantra.execution-outcome.v1",
+  outcome: "failed",
+  expectedVersion: 0,
+  idempotencyKey: "fixture:outcome:1",
+};
+
+const outcomeSuccessBody = {
+  outcome: "succeeded",
+  expectedVersion: 0,
+  evidenceRef: `artifact:sha256:${"c".repeat(64)}`,
+  idempotencyKey: "fixture:outcome:success",
 };
 
 // ---------------------------------------------------------------------------
@@ -660,6 +678,35 @@ class FixtureStore {
       action: input.action === "renew" ? "renewed" : "claimed",
     };
   }
+
+  async recordExecutionOutcome(identity, executionId, input) {
+    this.#gate();
+    if (executionId === ABSENT_EXECUTION) throw new NotFoundError();
+    if (input.outcome === "succeeded") {
+      throw new ConflictError("fixture refuses unvalidated success");
+    }
+    if (input.expectedVersion !== 0) throw new ConflictError("fixture stale version");
+    const digest = executionOutcomeDigest(identity, executionId, INVOCATION, input);
+    const key = `${identity.ownerId}|${identity.tenantId}|${input.idempotencyKey}`;
+    const stored = this.receipts.get(key);
+    if (stored !== undefined) {
+      if (stored.digest !== digest) throw new ConflictError("fixture key reuse");
+      return { ...stored.result, replayed: true };
+    }
+    const result = {
+      executionId,
+      invocationId: INVOCATION,
+      status: input.outcome,
+      version: 1,
+      evidenceRef: input.evidenceRef ?? null,
+      idempotencyKey: input.idempotencyKey,
+      requestDigest: digest,
+      replayed: false,
+      committedAt: ISO,
+    };
+    this.receipts.set(key, { digest, result });
+    return result;
+  }
 }
 
 const handler = createServiceHandler({
@@ -710,6 +757,8 @@ const fixtureFor = (operationId) => {
       return { method: "GET", path: `/v1/runs/${RUN}/checkpoints/${CHECKPOINT}` };
     case "acquireWorkerLease":
       return { method: "POST", path: "/v1/workers/leases", body: leaseBody };
+    case "recordExecutionOutcome":
+      return { method: "POST", path: `/v1/executions/${EXECUTION}/outcome`, body: outcomeBody };
     default:
       throw new Error(`no fixture for ${operationId}`);
   }
@@ -782,6 +831,28 @@ for (const { path, method, op } of operations) {
     "transition replay response",
     JSON.parse(second.body),
     document.components.schemas.TransitionEnvelope,
+    document,
+  );
+}
+
+// Replay: an identical execution-outcome request must return the original
+// settlement; a changed key send against the same fixture store conflicts.
+{
+  const replayBody = { ...outcomeBody, idempotencyKey: "fixture:outcome:replay" };
+  const first = await invoke("POST", `/v1/executions/${EXECUTION}/outcome`, { token: TOKENS.all, body: replayBody });
+  const second = await invoke("POST", `/v1/executions/${EXECUTION}/outcome`, { token: TOKENS.all, body: replayBody });
+  const firstPayload = JSON.parse(first.body).outcome;
+  const secondPayload = JSON.parse(second.body).outcome;
+  if (firstPayload.replayed !== false || secondPayload.replayed !== true) {
+    fail("execution-outcome fixture did not replay: first must be replayed=false, second replayed=true");
+  }
+  if (firstPayload.committedAt !== secondPayload.committedAt || firstPayload.requestDigest !== secondPayload.requestDigest) {
+    fail("execution-outcome replay changed committedAt or requestDigest");
+  }
+  expectValid(
+    "execution-outcome replay response",
+    JSON.parse(second.body),
+    document.components.schemas.ExecutionOutcomeEnvelope,
     document,
   );
 }
@@ -975,6 +1046,64 @@ const negativeCases = [
     schema: () => document.components.schemas.ErrorEnvelope,
   },
   {
+    label: "absent or foreign execution outcome",
+    expected: 404,
+    response: async () => {
+      const store = new FixtureStore();
+      store.scenario = "notFound";
+      const scoped = createServiceHandler({ authenticator: new BearerTokenAuthenticator(verifier), store });
+      return scoped({
+        method: "POST",
+        path: `/v1/executions/${EXECUTION}/outcome`,
+        headers: { authorization: `Bearer ${TOKENS.all}` },
+        body: JSON.stringify({ ...outcomeBody, idempotencyKey: "fixture:outcome:absent" }),
+      });
+    },
+    check: (response) => {
+      if (JSON.parse(response.body).error?.code !== "not_found") fail("absent execution code");
+    },
+    schema: () => document.components.schemas.ErrorEnvelope,
+  },
+  {
+    label: "unvalidated success claim",
+    expected: 409,
+    response: () =>
+      invoke("POST", `/v1/executions/${EXECUTION}/outcome`, {
+        token: TOKENS.all,
+        body: outcomeSuccessBody,
+      }),
+    check: (response) => {
+      if (JSON.parse(response.body).error?.code !== "conflict") fail("unvalidated success code");
+    },
+    schema: () => document.components.schemas.ErrorEnvelope,
+  },
+  {
+    label: "stale execution version",
+    expected: 409,
+    response: () =>
+      invoke("POST", `/v1/executions/${EXECUTION}/outcome`, {
+        token: TOKENS.all,
+        body: { ...outcomeBody, expectedVersion: 1, idempotencyKey: "fixture:outcome:stale" },
+      }),
+    check: (response) => {
+      if (JSON.parse(response.body).error?.code !== "conflict") fail("stale execution version code");
+    },
+    schema: () => document.components.schemas.ErrorEnvelope,
+  },
+  {
+    label: "raw outcome payload or success flag",
+    expected: 400,
+    response: () =>
+      invoke("POST", `/v1/executions/${EXECUTION}/outcome`, {
+        token: TOKENS.all,
+        body: { ...outcomeBody, success: true, payload: { raw: "evidence" } },
+      }),
+    check: (response) => {
+      if (JSON.parse(response.body).error?.code !== "invalid_request") fail("raw payload code");
+    },
+    schema: () => document.components.schemas.ErrorEnvelope,
+  },
+  {
     label: "unknown route",
     expected: 404,
     response: () => invoke("GET", "/v1/does-not-exist", { token: TOKENS.all }),
@@ -1141,6 +1270,37 @@ expectInvalid(
     },
   },
   schemas.WorkerLeaseEnvelope,
+  document,
+);
+expectInvalid(
+  "execution outcome with an unknown status",
+  { ...outcomeBody, outcome: "maybe" },
+  schemas.ExecutionOutcomeRequest,
+  document,
+);
+expectInvalid(
+  "execution outcome without an expected version",
+  { outcome: "failed", idempotencyKey: "fixture:outcome:invalid" },
+  schemas.ExecutionOutcomeRequest,
+  document,
+);
+expectInvalid(
+  "execution outcome envelope with version zero",
+  {
+    schemaVersion: "1",
+    outcome: {
+      executionId: EXECUTION,
+      invocationId: INVOCATION,
+      status: "failed",
+      version: 0,
+      evidenceRef: null,
+      idempotencyKey: "fixture:outcome:invalid",
+      requestDigest: DIGEST,
+      replayed: false,
+      committedAt: ISO,
+    },
+  },
+  schemas.ExecutionOutcomeEnvelope,
   document,
 );
 
