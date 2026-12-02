@@ -12,6 +12,12 @@ What the port guarantees, and what it does not
 * Owner and tenant always come from the host-supplied
   :class:`~yantra.core.identity.Principal` bound to the client. A request that
   does not bind that exact owner/tenant is refused before any network call.
+* The backend is negotiated through the authenticated ``GET /v1/capabilities``
+  route before any mutation. The route describes the guarantees the deployment
+  actually implements — it is not a readiness probe — so a service that reports
+  itself non-durable, non-atomic or on a schema this client does not know is
+  refused *before* the write is sent and before a payload producer runs. There
+  is no fallback and no silent downgrade.
 * The request's run, session, current/next state, expected/next version, expected
   event cursor and event identity (id, sequence, type, occurred at) are sent
   unchanged. Nothing is shifted, synthesized or reinterpreted, and the returned
@@ -55,8 +61,9 @@ import re
 from collections.abc import Awaitable
 from datetime import UTC
 from typing import Final, Protocol, cast
+from uuid import UUID
 
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 
 from yantra.core.errors import RecordNotFoundError, StorageConflictError
 from yantra.core.events import ExecutionEvent
@@ -79,8 +86,10 @@ from yantra.storage.postgres_client import (
 )
 from yantra.storage.transitions import (
     PersistenceCapabilities,
+    PersistenceCapabilityError,
     PersistenceSchemaError,
     PersistenceTransitionError,
+    TransitionCheckpoint,
     TransitionRequest,
     TransitionResult,
 )
@@ -192,14 +201,16 @@ class PostgresTransitionPort:
     """Atomic transition port over one authenticated persistence-service client.
 
     The port is bound to the client's trusted :class:`Principal`; it never
-    accepts identity from the transition request. Every transition re-verifies
-    the service's advertised schema through the unauthenticated health route
-    before sending the mutation, because the service is the authority on the
-    negotiated persistence schema and a stale assumption must not silently
-    commit against an unexpected version.
+    accepts identity from the transition request. Every transition negotiates
+    the authenticated ``GET /v1/capabilities`` advertisement before sending the
+    mutation, because the service is the authority on the guarantees and schema
+    it actually implements and a stale assumption must not silently commit
+    against an unexpected version.
 
-    The port is not a ``Storage`` adapter and does not negotiate search, effect
-    journal or lease capabilities; :meth:`capabilities` reports them as absent.
+    The port is not a ``Storage`` adapter and reports the effect journal,
+    keyword/vector search and leases exactly as the service does, which for this
+    deployment is ``False``. Exact committed checkpoints can be read back as
+    typed safe boundaries with :meth:`read_checkpoint`.
     """
 
     def __init__(
@@ -229,43 +240,117 @@ class PostgresTransitionPort:
         return f"PostgresTransitionPort(base_url={self._client.base_url!r})"
 
     async def capabilities(self) -> PersistenceCapabilities:
-        """Report the guarantees this service-backed port actually provides.
+        """Negotiate the guarantees this service-backed port actually provides.
 
-        ``durable`` and ``atomic_transitions`` are true because the service
-        commits the state change, ordered event, optional checkpoint and
-        idempotency receipt in one database transaction. The effect journal,
-        keyword/vector search and distributed leases are **not** implemented by
-        this port and are reported ``False``.
+        Reads the **authenticated** ``GET /v1/capabilities`` route, which
+        advertises implemented behaviour rather than readiness (``/v1/health``
+        remains the liveness probe). The deployment must report durability and
+        atomicity. This adapter advertises only guarantees it can carry through
+        the shared transition contract.
 
-        The schema version is the service's negotiated persistence schema. An
-        unsupported or unreadable version raises
-        :class:`~yantra.storage.transitions.PersistenceSchemaError`; an
-        unreachable backend raises :class:`PersistenceBackendUnavailableError`.
+        The advertised schema version is the service's negotiated persistence
+        schema. An unreadable or contract-violating advertisement raises
+        :class:`~yantra.storage.transitions.PersistenceSchemaError`; a rejected
+        workload identity or scope raises
+        :class:`~yantra.storage.transitions.PersistenceTransitionError`; an
+        unreachable or unavailable backend raises
+        :class:`PersistenceBackendUnavailableError`; a report that is readable
+        but not durable or not atomic raises
+        :class:`~yantra.storage.transitions.PersistenceCapabilityError`.
         """
         try:
-            health = await self._client.health()
+            reported = await self._client.get_capabilities()
         except PostgresProtocolError:
-            # The health model pins the numeric schema version. Anything else is
-            # an expired or unknown schema we must not commit against.
+            # A malformed, wrongly-versioned or non-conforming advertisement is
+            # an unknown schema we must not commit against.
             raise PersistenceSchemaError(
-                "persistence service did not report a supported schema version"
+                "persistence service did not report supported capabilities"
+            ) from None
+        except PostgresAuthorizationError:
+            raise PersistenceTransitionError(
+                "persistence backend rejected the workload identity or scope"
             ) from None
         except PostgresClientError:
             raise PersistenceBackendUnavailableError(
-                "persistence backend capability probe failed"
+                "persistence backend capability negotiation failed"
             ) from None
 
         capabilities = PersistenceCapabilities(
-            durable=True,
-            atomic_transitions=True,
+            durable=reported.durable,
+            atomic_transitions=reported.atomic_transitions,
             durable_effect_journal=False,
             keyword_search=False,
             vector_search=False,
             distributed_leases=False,
-            schema_version=health.schema_version,
+            schema_version=reported.schema_version,
         )
-        capabilities.require_transition_support()
+        self._require_transition_guarantees(capabilities)
         return capabilities
+
+    async def read_checkpoint(self, run_id: UUID, checkpoint_id: UUID) -> TransitionCheckpoint:
+        """Read one exact committed safe boundary as a typed checkpoint.
+
+        The read is scoped by the authenticated principal, the requested run and
+        the requested checkpoint; the service returns the same 404 for an
+        absent, foreign or differently-owned boundary, which surfaces as the
+        shared :class:`~yantra.core.errors.RecordNotFoundError`. A reply that
+        does not describe exactly the requested run/checkpoint, or whose
+        boundary cannot be represented as a
+        :class:`~yantra.storage.transitions.TransitionCheckpoint`, raises
+        :class:`~yantra.storage.transitions.PersistenceSchemaError` rather than
+        a plausible-looking boundary. An unavailable backend raises
+        :class:`PersistenceBackendUnavailableError`; this is a read, so no
+        outcome is ambiguous.
+        """
+        # Annotated as UUID, still checked defensively: an untyped caller must
+        # not be able to put an arbitrary string into the fixed route.
+        if not isinstance(cast("object", run_id), UUID) or not isinstance(
+            cast("object", checkpoint_id), UUID
+        ):
+            raise PersistenceTransitionError("checkpoint identifiers must be UUIDs")
+        try:
+            remote = await self._client.get_checkpoint(run_id, checkpoint_id)
+        except PostgresNotFoundError:
+            raise RecordNotFoundError("persistence checkpoint was not found") from None
+        except PostgresAuthorizationError:
+            raise PersistenceTransitionError(
+                "persistence backend rejected the workload identity or scope"
+            ) from None
+        except PostgresRequestError:
+            raise PersistenceTransitionError(
+                "persistence backend rejected the checkpoint request"
+            ) from None
+        except PostgresProtocolError:
+            raise PersistenceSchemaError(
+                "persistence checkpoint did not match the v1 contract"
+            ) from None
+        except PostgresClientError:
+            raise PersistenceBackendUnavailableError(
+                "persistence backend checkpoint read failed"
+            ) from None
+
+        try:
+            return TransitionCheckpoint(
+                checkpoint_id=remote.checkpoint_id,
+                run_id=remote.run_id,
+                state_version=remote.state_version,
+                event_cursor=remote.event_cursor,
+                digest=remote.digest,
+                state_ref=remote.state_ref,
+            )
+        except ValidationError:
+            raise PersistenceSchemaError(
+                "persistence checkpoint is not a representable safe boundary"
+            ) from None
+
+    @staticmethod
+    def _require_transition_guarantees(capabilities: PersistenceCapabilities) -> None:
+        """Refuse a readable capability report that cannot back a transition."""
+        if not capabilities.durable:
+            raise PersistenceCapabilityError(
+                "backend does not report durable persistence for admitted transitions"
+            )
+        capabilities.require_transition_support()
 
     async def transition(self, request: TransitionRequest) -> TransitionResult:
         """Commit one atomic transition through the service or raise typed.
@@ -293,11 +378,12 @@ class PostgresTransitionPort:
                 "transitions at sequence 2"
             )
 
-        payload_ref = await self._event_reference(request.event)
-        # Negotiate the backend schema before admitting the mutation, so an
-        # unknown version is refused instead of being written and discovered
-        # later.
+        # Negotiate the backend guarantees before admitting the mutation and
+        # before any trusted payload producer runs, so a service that reports
+        # itself non-durable, non-atomic or on an unknown schema is refused
+        # instead of being written to and discovered later.
         await self.capabilities()
+        payload_ref = await self._event_reference(request.event)
 
         checkpoint = None
         if request.checkpoint is not None:

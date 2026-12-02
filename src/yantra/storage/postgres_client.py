@@ -2,9 +2,9 @@
 
 The optional TypeScript/Prisma service owns PostgreSQL. This module is only a
 transport-faithful client for the operations published in
-``infra/persistence-service/contracts/openapi.v1.json``: health, session
-create/read, message reference append/list, run create/read, run transition and
-event reference append/list.
+``infra/persistence-service/contracts/openapi.v1.json``: health, capability
+negotiation, session create/read, message reference append/list, run create/read,
+run transition, event reference append/list and exact checkpoint read.
 
 It is deliberately not a ``Storage`` adapter. Wire messages are reference-only
 (``contentRef``/``payloadRef``), so a client of this boundary cannot claim the
@@ -414,6 +414,44 @@ class ServiceTransitionResult(_WireModel):
         return _require_aware(value)
 
 
+class ServiceCapabilities(_WireModel):
+    """Authenticated advertisement of the guarantees the backend implements.
+
+    This is a description of implemented behaviour, not a readiness probe:
+    ``GET /v1/health`` remains the liveness route. ``schema_version`` is the
+    backend persistence schema the service reports; this client does not pin it
+    here because compatibility (expired or unknown) is a caller decision made by
+    :class:`~yantra.storage.transitions.PersistenceCapabilities`.
+    """
+
+    durable: bool
+    atomic_transitions: bool
+    durable_effect_journal: bool
+    keyword_search: bool
+    vector_search: bool
+    distributed_leases: bool
+    # Strict: the advertisement is a machine-negotiated contract, so a string
+    # "1" is a contract violation rather than something to coerce.
+    schema_version: int = Field(strict=True, ge=0, le=2**63 - 1)
+
+
+class ServiceCheckpoint(_WireModel):
+    """One committed safe-boundary checkpoint, already scoped to its run."""
+
+    checkpoint_id: UUID
+    run_id: UUID
+    state_version: int = Field(ge=0, le=2**63 - 1)
+    event_cursor: int = Field(ge=1, le=2**63 - 1)
+    digest: str = Field(pattern=_SHA256_HEX_PATTERN)
+    state_ref: str | None = Field(default=None, pattern=_OPAQUE_REFERENCE_PATTERN)
+    created_at: datetime
+
+    @field_validator("created_at")
+    @classmethod
+    def _timestamp_is_aware(cls, value: datetime) -> datetime:
+        return _require_aware(value)
+
+
 class _SessionEnvelope(_WireModel):
     schema_version: str
     session: ServiceSession
@@ -493,6 +531,26 @@ class _EventListEnvelope(_WireModel):
 class _TransitionEnvelope(_WireModel):
     schema_version: str
     transition: ServiceTransitionResult
+
+    @field_validator("schema_version")
+    @classmethod
+    def _version_is_supported(cls, value: str) -> str:
+        return _require_wire_version(value)
+
+
+class _CapabilitiesEnvelope(_WireModel):
+    schema_version: str
+    capabilities: ServiceCapabilities
+
+    @field_validator("schema_version")
+    @classmethod
+    def _version_is_supported(cls, value: str) -> str:
+        return _require_wire_version(value)
+
+
+class _CheckpointEnvelope(_WireModel):
+    schema_version: str
+    checkpoint: ServiceCheckpoint
 
     @field_validator("schema_version")
     @classmethod
@@ -806,6 +864,40 @@ class PostgresServiceClient:
         """Read the unauthenticated readiness payload without sending a token."""
         payload = await self._request("GET", "/v1/health", authenticated=False)
         return _validate_response(ServiceHealth, payload)
+
+    # -- capabilities ---------------------------------------------------
+
+    async def get_capabilities(self) -> ServiceCapabilities:
+        """Read the authenticated advertisement of implemented guarantees.
+
+        This is a distinct route from readiness: ``/v1/health`` stays
+        unauthenticated and only says the service is up, while this route
+        requires ``events:read`` and describes the durable surface a runtime may
+        negotiate before admission (dream_build.md 12.1). Nothing here caches
+        the answer; a deployment change is observed on the next call.
+        """
+        payload = await self._request("GET", "/v1/capabilities")
+        return _validate_response(_CapabilitiesEnvelope, payload).capabilities
+
+    # -- checkpoints ----------------------------------------------------
+
+    async def get_checkpoint(self, run_id: UUID, checkpoint_id: UUID) -> ServiceCheckpoint:
+        """Read one committed safe boundary scoped to this run and checkpoint.
+
+        The service applies owner/tenant scoping and returns the same 404 for a
+        checkpoint that is absent, foreign or attached to another run, so the
+        client cannot probe for boundaries it may not see. The returned
+        identifiers are still re-checked against the request: a reply describing
+        any other boundary is a protocol error and never mapped as this one.
+        """
+        payload = await self._request(
+            "GET",
+            f"/v1/runs/{_path_id(run_id)}/checkpoints/{_path_id(checkpoint_id)}",
+        )
+        checkpoint = _validate_response(_CheckpointEnvelope, payload).checkpoint
+        if checkpoint.run_id != run_id or checkpoint.checkpoint_id != checkpoint_id:
+            raise PostgresProtocolError("persistence service returned a different checkpoint")
+        return checkpoint
 
     # -- sessions -------------------------------------------------------
 
@@ -1367,6 +1459,8 @@ __all__ = [
     "PostgresTimeoutError",
     "PostgresTransportError",
     "PostgresUnavailableError",
+    "ServiceCapabilities",
+    "ServiceCheckpoint",
     "ServiceEvent",
     "ServiceHealth",
     "ServiceMessage",

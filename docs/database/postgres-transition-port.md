@@ -4,8 +4,9 @@
 backend-neutral `PersistenceTransitionPort` contract
 (`yantra.storage.transitions`) to the optional authenticated Python wire client
 (`yantra.storage.postgres_client`). It is the only place where a shared
-`TransitionRequest` becomes the service's `/v1/runs/{id}/transitions` call, and
-the only place where the service's reply becomes a shared `TransitionResult`.
+`TransitionRequest` becomes the service's `/v1/runs/{id}/transitions` call, where
+the service's reply becomes a shared `TransitionResult`, and where a committed
+`/v1/runs/{id}/checkpoints/{id}` reply becomes a shared `TransitionCheckpoint`.
 
 It adds no route, SQL, migration or engine. The TypeScript/Prisma service stays
 the sole owner of PostgreSQL and of its migrations (dream_build.md 12.1, 12.9);
@@ -16,10 +17,12 @@ the default runtime never imports this module.
 | Part | State |
 |---|---|
 | Typed `capabilities()` / `transition()` over the v1 wire client | Implemented in `src/yantra/storage/postgres_transitions.py` |
+| Authenticated capability negotiation (`GET /v1/capabilities`) | Implemented; non-durable, non-atomic, unknown-schema and unavailable reports are refused before any write |
+| Exact committed checkpoint read (`read_checkpoint`) | Implemented; scoped to the requested run/checkpoint and mapped to `TransitionCheckpoint` |
 | Exact principal, run/session, state, version, cursor and event-identity mapping | Implemented |
 | Admission-boundary validation (sequence 1 is reserved) | Implemented; remote runs must be provisioned through `create_run` |
 | Payload reference bound to the canonical event document | Implemented; default content address, optional trusted producer |
-| Backend schema re-verified before every mutation | Implemented through the unauthenticated health route |
+| Backend guarantees re-negotiated before every mutation | Implemented; negotiation precedes the payload producer and the write |
 | Returned-result verification before mapping | Implemented |
 | Typed rejection mapping and unconfirmed-outcome preservation | Implemented |
 | Full `Storage` adapter | Not implemented; separate task |
@@ -55,6 +58,9 @@ result = await port.transition(
         idempotency_key="run-42-step-7",
     )
 )
+
+# Read the exact committed boundary back (maps to TransitionCheckpoint).
+checkpoint = await port.read_checkpoint(result.run_id, result.checkpoint_id)
 ```
 
 The port is not a `Storage` adapter and returns reference-only transitions. It
@@ -76,6 +82,17 @@ uses the client's bound principal; identity is never accepted from the request.
 
 The event actor is not synthesized: local `ExecutionEvent` records carry no
 actor, so `actor` is omitted rather than fabricated.
+
+A checkpoint read is the reverse direction for one boundary:
+
+| `read_checkpoint(run_id, checkpoint_id)` | Wire |
+|---|---|
+| path | `GET /v1/runs/{runId}/checkpoints/{checkpointId}` |
+| returned `checkpointId`, `runId`, `stateVersion`, `eventCursor`, `digest`, `stateRef` | `TransitionCheckpoint` fields of the same names |
+
+The service's `createdAt` and owner/tenant scoping are not part of
+`TransitionCheckpoint`; ownership is enforced by the authenticated service and
+the identifier re-check, and no timestamp is invented locally.
 
 ## Run provisioning and the admission boundary
 
@@ -129,23 +146,63 @@ the returned result against the request field by field.
 
 ## Capability and schema validation
 
-`capabilities()` reads the unauthenticated health route and reports:
+`capabilities()` reads the **authenticated** `GET /v1/capabilities` route
+(`events:read`) and reports exactly what the service advertises:
 
 ```
-durable=True, atomic_transitions=True, durable_effect_journal=False,
-keyword_search=False, vector_search=False, distributed_leases=False,
-schema_version=<service schema>
+durable=<reported>, atomic_transitions=<reported>, durable_effect_journal=<reported>,
+keyword_search=<reported>, vector_search=<reported>, distributed_leases=<reported>,
+schema_version=<reported>
 ```
 
-`transition()` re-reads that probe before every mutation, so a request is never
-committed against an unexpected or unknown schema. An unknown numeric version (or
-unreadable health payload) raises `PersistenceSchemaError`; an unreachable or
-unavailable backend raises `PersistenceBackendUnavailableError`. There is no
-fallback backend and no silent downgrade: a failed probe never yields a result.
+None of these values is assumed locally. The port then requires, in order:
 
-The cost is one extra unauthenticated `GET /v1/health` per transition. That is
-deliberate: the service is the authority on its schema, and a cached assumption
-could outlive a deployment.
+1. `durable` — a backend that does not report durable persistence cannot back an
+   admitted transition (`PersistenceCapabilityError`);
+2. `atomic_transitions` (`PersistenceCapabilityError`);
+3. a schema version within the client's supported range
+   (`PersistenceSchemaError`).
+
+`transition()` runs that negotiation before the mutation **and before the event
+reference producer runs**, so a report the port cannot honour never causes a
+write and never causes trusted host code to stage a payload for a commit that
+cannot happen. Failures are typed:
+
+| Condition | Exception |
+|---|---|
+| Advertisement is malformed, wrongly versioned or non-conforming | `PersistenceSchemaError` |
+| Service rejected the identity/scope for the route (401/403) | `PersistenceTransitionError` |
+| Backend unreachable or unavailable during negotiation | `PersistenceBackendUnavailableError` |
+| Readable report without `durable` or `atomicTransitions`, or an unsupported schema | `PersistenceCapabilityError` / `PersistenceSchemaError` |
+
+There is no fallback backend and no silent downgrade: a failed negotiation never
+yields a result and never writes. The cost is one extra authenticated `GET
+/v1/capabilities` per transition. That is deliberate: the service is the
+authority on what it implements, and a cached assumption could outlive a
+deployment.
+
+Readiness (`GET /v1/health`) is a different question and is no longer used as a
+capability source: it is unauthenticated and says nothing about durability or
+atomicity.
+
+## Exact checkpoint reads
+
+`read_checkpoint(run_id, checkpoint_id)` returns the committed safe boundary as
+`yantra.storage.transitions.TransitionCheckpoint` (checkpoint id, run id, state
+version, event cursor, digest, optional `stateRef`). The read is scoped three
+ways by the service — authenticated owner/tenant, path run and path checkpoint —
+and the client re-checks both returned identifiers, so a boundary for a foreign
+principal or another run can never be mapped as this one.
+
+| Condition | Exception |
+|---|---|
+| Checkpoint absent, foreign or attached to another run (404) | `RecordNotFoundError` |
+| Reply describes another boundary, or cannot be represented as a `TransitionCheckpoint` | `PersistenceSchemaError` |
+| Service rejected the identity/scope (401/403) | `PersistenceTransitionError` |
+| Backend unavailable / transport failure | `PersistenceBackendUnavailableError` |
+
+This is a read: no outcome is ambiguous, so it never raises
+`PersistenceTransitionOutcomeUnknownError`.
 
 ## Errors
 
@@ -161,8 +218,10 @@ noted. Rejections the service reports are mapped to shared storage classes.
 | Service rejected the request as invalid (400/405/413/422) | `PersistenceTransitionError` |
 | Run absent in the authenticated scope (404) | `RecordNotFoundError` |
 | Stale version, stale cursor, duplicate id/checkpoint, or reused idempotency key (409) | `StorageConflictError` |
-| Backend unavailable (503 or failed probe) | `PersistenceBackendUnavailableError` |
-| Deadline, transport failure or unusable reply | `PersistenceTransitionOutcomeUnknownError` |
+| Backend unavailable (503 or failed negotiation) | `PersistenceBackendUnavailableError` |
+| Readable capability report without `durable` or `atomicTransitions` | `PersistenceCapabilityError` |
+| Malformed or non-conforming capability advertisement / checkpoint reply | `PersistenceSchemaError` |
+| Deadline, transport failure or unusable transition reply | `PersistenceTransitionOutcomeUnknownError` |
 | Internal service failure (5xx) | `PersistenceTransitionOutcomeUnknownError` |
 
 `PersistenceTransitionOutcomeUnknownError.operation_may_have_committed` is
@@ -184,8 +243,6 @@ as one redacted 409, so the port cannot distinguish them and raises the shared
 - No durable effect journal, keyword/vector search or distributed leases; the
   service contract does not expose them here and the port reports `False`.
 - No automatic retry, reconciliation loop or idempotency-key minting.
-- No live PostgreSQL or cross-language interop was exercised; every test uses
-  `httpx.MockTransport`.
 - The service's request digest is not recomputed locally; replay safety depends
   on the service digest plus the content-bound payload reference.
 - Owner identity is not repeated in the transition result, so the port relies on
@@ -193,7 +250,7 @@ as one redacted 409, so the port cannot distinguish them and raises the shared
 
 ## Verification
 
-Offline only; no service, PostgreSQL instance or real credential is used.
+The repository unit tests use `httpx.MockTransport`.
 
 ```bash
 uv run pytest tests/unit/test_v1_postgres_transition_port.py -q
@@ -206,16 +263,26 @@ uv run pyright src/yantra/storage/postgres_transitions.py
 
 Observed on macOS arm64 with Python 3.12.15, HTTPX 0.28.1 and Pydantic 2.14.0:
 
-- Focused port suite: **23 passed**.
+- Focused port suite: **33 passed**.
 - Ruff check and format check: clean.
-- Strict Pyright on the new module: **0 errors, 0 warnings**.
+- Strict Pyright on the two modules and both focused suites: **0 errors, 0 warnings**.
+- Full unit suite (`uv run pytest tests/unit -q`): **1957 passed**.
 
-The focused suite covers capability reporting without over-claiming, unknown
-schema refusal before mutation, exact request/result mapping, checkpoint
-preservation, foreign-principal and sequence-1 refusal, stale version and stale
-cursor conflicts sent unchanged, missing runs, exact replay, changed canonical
-payload producing a different reference and a conflict, remote result mismatches,
-unavailable backends without downgrade, timeout/connect/malformed-reply outcome
-ambiguity, and trusted/invalid producer references.
+The focused suite covers authenticated negotiation instead of the readiness
+route, a malformed advertisement, non-durable and non-atomic reports refused
+before the write *and* before the trusted payload producer, an unavailable
+backend and a rejected scope during negotiation, unknown-schema refusal before
+mutation, exact request/result mapping, checkpoint preservation, foreign
+principal and sequence-1 refusal, stale version and stale cursor conflicts sent
+unchanged, missing runs, exact replay, changed canonical payload producing a
+different reference and a conflict, remote result mismatches, timeout/connect/
+malformed-reply outcome ambiguity, trusted/invalid producer references, and exact
+checkpoint reads (mapped boundary, foreign-run reply, not-found, rejected scope,
+unavailable, malformed reply, and a non-UUID route identifier refused locally).
 
-The shared port also passed a loopback integration with verified TLS and disposable PostgreSQL 16.16 on macOS. The adapter committed and replayed a transition after the admission event. A changed canonical event with the same locator and idempotency key returned a conflict.
+A loopback integration with verified TLS and disposable PostgreSQL 16.16 on
+macOS exercised authenticated capability negotiation, a committed transition
+and exact checkpoint read, exact replay, a conflict for changed canonical
+content under the same locator and key, and foreign-owner denial.
+
+The transition adapter reports only capabilities implemented on both sides. A server advertisement for effect journaling, search or distributed leases does not make those operations available through this adapter.

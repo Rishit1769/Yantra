@@ -35,6 +35,7 @@ from yantra.storage.postgres_transitions import (
 )
 from yantra.storage.transitions import (
     IdempotencyConflictError,
+    PersistenceCapabilityError,
     PersistenceSchemaError,
     PersistenceTransitionError,
     PersistenceTransitionPort,
@@ -79,11 +80,51 @@ OTHER_PRINCIPAL = Principal(
 TransitionBehavior = Callable[[dict[str, Any]], httpx.Response]
 
 
-def _health_payload(schema_version: int = 1) -> dict[str, Any]:
+def _capabilities_payload(
+    *,
+    durable: bool = True,
+    atomic_transitions: bool = True,
+    durable_effect_journal: bool = False,
+    keyword_search: bool = False,
+    vector_search: bool = False,
+    distributed_leases: bool = False,
+    schema_version: int = 1,
+    envelope_version: str = "1",
+) -> dict[str, Any]:
     return {
-        "status": "ok",
-        "service": "yantra-persistence-service",
-        "schemaVersion": schema_version,
+        "schemaVersion": envelope_version,
+        "capabilities": {
+            "durable": durable,
+            "atomicTransitions": atomic_transitions,
+            "durableEffectJournal": durable_effect_journal,
+            "keywordSearch": keyword_search,
+            "vectorSearch": vector_search,
+            "distributedLeases": distributed_leases,
+            "schemaVersion": schema_version,
+        },
+    }
+
+
+def _checkpoint_payload(
+    *,
+    checkpoint_id: UUID = CHECKPOINT_ID,
+    run_id: UUID = RUN_ID,
+    state_version: int = 1,
+    event_cursor: int = 2,
+    digest: str = CHECKPOINT_DIGEST,
+    state_ref: str | None = "artifact:sha256:" + "d" * 64,
+) -> dict[str, Any]:
+    return {
+        "schemaVersion": "1",
+        "checkpoint": {
+            "checkpointId": str(checkpoint_id),
+            "runId": str(run_id),
+            "stateVersion": state_version,
+            "eventCursor": event_cursor,
+            "digest": digest,
+            "stateRef": state_ref,
+            "createdAt": RECORDED_AT,
+        },
     }
 
 
@@ -115,25 +156,44 @@ def _transition_payload(
 
 
 class _Service:
-    """Minimal mock of the two routes the port uses."""
+    """Minimal mock of the routes the port uses."""
 
     def __init__(self, *, schema_version: int = 1) -> None:
         self.schema_version = schema_version
-        self.health_status = 200
-        self.health_calls = 0
+        self.capabilities_status = 200
+        self.capabilities_calls = 0
+        self.capabilities_body: dict[str, Any] | None = None
+        self.capabilities_authorization: list[str | None] = []
         self.transition_bodies: list[dict[str, Any]] = []
+        self.checkpoint_status = 200
+        self.checkpoint_body: dict[str, Any] | None = None
+        self.checkpoint_paths: list[str] = []
         self.behavior: TransitionBehavior | None = None
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/health":
-            self.health_calls += 1
-            if self.health_status != 200:
+        path = request.url.path
+        if path == "/v1/capabilities":
+            self.capabilities_calls += 1
+            self.capabilities_authorization.append(request.headers.get("authorization"))
+            if self.capabilities_status != 200:
                 return httpx.Response(
-                    self.health_status,
+                    self.capabilities_status,
                     json={"error": {"code": "persistence_unavailable"}},
                 )
-            return httpx.Response(200, json=_health_payload(self.schema_version))
-        if request.url.path.endswith("/transitions"):
+            return httpx.Response(
+                200,
+                json=self.capabilities_body
+                or _capabilities_payload(schema_version=self.schema_version),
+            )
+        if "/checkpoints/" in path:
+            self.checkpoint_paths.append(path)
+            if self.checkpoint_status != 200:
+                return httpx.Response(
+                    self.checkpoint_status,
+                    json={"error": {"code": "not_found"}},
+                )
+            return httpx.Response(200, json=self.checkpoint_body or _checkpoint_payload())
+        if path.endswith("/transitions"):
             body = cast("dict[str, Any]", json.loads(request.content))
             self.transition_bodies.append(body)
             if self.behavior is not None:
@@ -224,6 +284,10 @@ async def test_capabilities_report_only_verified_transition_guarantees() -> None
         capabilities = await port.capabilities()
     finally:
         await client.aclose()
+    # A server may expose features this adapter does not implement.
+    service.capabilities_body = _capabilities_payload()
+    for feature in ("durableEffectJournal", "keywordSearch", "vectorSearch", "distributedLeases"):
+        service.capabilities_body["capabilities"][feature] = True
 
     assert capabilities.durable is True
     assert capabilities.atomic_transitions is True
@@ -234,7 +298,10 @@ async def test_capabilities_report_only_verified_transition_guarantees() -> None
     assert capabilities.keyword_search is False
     assert capabilities.vector_search is False
     assert capabilities.distributed_leases is False
-    assert service.health_calls == 1
+    # Negotiation is authenticated: the workload token is presented, and the
+    # unauthenticated readiness route is not used as a capability source.
+    assert service.capabilities_calls == 1
+    assert service.capabilities_authorization == [f"Bearer {TOKEN}"]
 
 
 async def test_unknown_schema_is_refused_before_the_mutation() -> None:
@@ -252,6 +319,174 @@ async def test_unknown_schema_is_refused_before_the_mutation() -> None:
     assert service.transition_bodies == []
 
 
+async def test_malformed_capability_report_is_a_schema_error() -> None:
+    service = _Service()
+    service.capabilities_body = {"schemaVersion": "1", "capabilities": {"durable": True}}
+    client = _client(service)
+    port = PostgresTransitionPort(client)
+    try:
+        with pytest.raises(PersistenceSchemaError):
+            await port.capabilities()
+        with pytest.raises(PersistenceSchemaError):
+            await port.transition(_request())
+    finally:
+        await client.aclose()
+
+    assert service.transition_bodies == []
+
+
+@pytest.mark.parametrize(
+    "reported",
+    [
+        {"durable": False},
+        {"atomic_transitions": False},
+        {"durable": False, "atomic_transitions": False},
+    ],
+)
+async def test_non_durable_or_non_atomic_reports_are_refused_before_the_write(
+    reported: dict[str, Any],
+) -> None:
+    service = _Service()
+    service.capabilities_body = _capabilities_payload(**reported)
+    produced: list[Any] = []
+
+    def producer(event: Any) -> str:
+        produced.append(event)
+        return "artifact:fixture"
+
+    client = _client(service)
+    port = PostgresTransitionPort(client, event_reference_producer=producer)
+    try:
+        with pytest.raises(PersistenceCapabilityError):
+            await port.capabilities()
+        with pytest.raises(PersistenceCapabilityError):
+            await port.transition(_request())
+    finally:
+        await client.aclose()
+
+    # Neither the mutation nor the trusted payload producer was reached: a
+    # report this port cannot honour is refused before admission.
+    assert service.transition_bodies == []
+    assert produced == []
+
+
+async def test_unavailable_capabilities_block_the_write_and_the_producer() -> None:
+    service = _Service()
+    service.capabilities_status = 503
+    produced: list[Any] = []
+
+    def producer(event: Any) -> str:
+        produced.append(event)
+        return "artifact:fixture"
+
+    client = _client(service)
+    port = PostgresTransitionPort(client, event_reference_producer=producer)
+    try:
+        with pytest.raises(PersistenceBackendUnavailableError):
+            await port.transition(_request())
+    finally:
+        await client.aclose()
+
+    assert service.transition_bodies == []
+    assert produced == []
+
+
+async def test_rejected_capability_scope_is_not_reported_as_unavailable() -> None:
+    service = _Service()
+    service.capabilities_status = 403
+    client = _client(service)
+    port = PostgresTransitionPort(client)
+    try:
+        with pytest.raises(PersistenceTransitionError) as raised:
+            await port.capabilities()
+    finally:
+        await client.aclose()
+
+    assert not isinstance(raised.value, PersistenceBackendUnavailableError)
+    assert service.transition_bodies == []
+
+
+# -- exact checkpoint reads -------------------------------------------------
+
+
+async def test_read_checkpoint_maps_the_exact_committed_boundary() -> None:
+    service = _Service()
+    client = _client(service)
+    port = PostgresTransitionPort(client)
+    try:
+        checkpoint = await port.read_checkpoint(RUN_ID, CHECKPOINT_ID)
+    finally:
+        await client.aclose()
+
+    assert service.checkpoint_paths == [f"/v1/runs/{RUN_ID}/checkpoints/{CHECKPOINT_ID}"]
+    assert checkpoint == TransitionCheckpoint(
+        checkpoint_id=CHECKPOINT_ID,
+        run_id=RUN_ID,
+        state_version=1,
+        event_cursor=2,
+        digest=CHECKPOINT_DIGEST,
+        state_ref="artifact:sha256:" + "d" * 64,
+    )
+
+
+async def test_read_checkpoint_rejects_a_boundary_outside_the_requested_scope() -> None:
+    service = _Service()
+    service.checkpoint_body = _checkpoint_payload(run_id=OTHER_OWNER_ID)
+    client = _client(service)
+    port = PostgresTransitionPort(client)
+    try:
+        with pytest.raises(PersistenceSchemaError):
+            await port.read_checkpoint(RUN_ID, CHECKPOINT_ID)
+    finally:
+        await client.aclose()
+
+
+async def test_read_checkpoint_preserves_typed_failures() -> None:
+    service = _Service()
+    client = _client(service)
+    port = PostgresTransitionPort(client)
+    try:
+        service.checkpoint_status = 404
+        with pytest.raises(RecordNotFoundError):
+            await port.read_checkpoint(RUN_ID, CHECKPOINT_ID)
+
+        service.checkpoint_status = 403
+        with pytest.raises(PersistenceTransitionError) as denied:
+            await port.read_checkpoint(RUN_ID, CHECKPOINT_ID)
+        assert not isinstance(denied.value, PersistenceBackendUnavailableError)
+
+        service.checkpoint_status = 503
+        with pytest.raises(PersistenceBackendUnavailableError):
+            await port.read_checkpoint(RUN_ID, CHECKPOINT_ID)
+
+        service.checkpoint_status = 200
+        service.checkpoint_body = {
+            "schemaVersion": "1",
+            "checkpoint": {"checkpointId": str(CHECKPOINT_ID), "runId": str(RUN_ID)},
+        }
+        with pytest.raises(PersistenceSchemaError):
+            await port.read_checkpoint(RUN_ID, CHECKPOINT_ID)
+
+        service.checkpoint_body = _checkpoint_payload(digest="not-a-digest")
+        with pytest.raises(PersistenceSchemaError):
+            await port.read_checkpoint(RUN_ID, CHECKPOINT_ID)
+    finally:
+        await client.aclose()
+
+
+async def test_read_checkpoint_refuses_a_non_uuid_route_identifier() -> None:
+    service = _Service()
+    client = _client(service)
+    port = PostgresTransitionPort(client)
+    try:
+        with pytest.raises(PersistenceTransitionError):
+            await port.read_checkpoint(cast(Any, "../../sessions"), CHECKPOINT_ID)
+    finally:
+        await client.aclose()
+
+    assert service.checkpoint_paths == []
+
+
 # -- happy path -------------------------------------------------------------
 
 
@@ -265,7 +500,7 @@ async def test_transition_sends_the_exact_request_and_maps_the_result() -> None:
     finally:
         await client.aclose()
 
-    assert service.health_calls == 1
+    assert service.capabilities_calls == 1
     assert len(service.transition_bodies) == 1
     body = service.transition_bodies[0]
     assert body["ownerId"] == str(OWNER_ID)
@@ -334,7 +569,7 @@ async def test_foreign_principal_is_refused_before_any_request() -> None:
     finally:
         await client.aclose()
 
-    assert service.health_calls == 0
+    assert service.capabilities_calls == 0
     assert service.transition_bodies == []
 
 
@@ -349,7 +584,7 @@ async def test_sequence_one_is_refused_without_shifting_the_cursor() -> None:
         await client.aclose()
 
     assert "admission" in str(raised.value)
-    assert service.health_calls == 0
+    assert service.capabilities_calls == 0
     assert service.transition_bodies == []
 
 
@@ -531,7 +766,7 @@ async def test_remote_state_mismatch_is_an_unconfirmed_outcome() -> None:
 
 async def test_unavailable_backend_is_typed_and_not_downgraded() -> None:
     service = _Service()
-    service.health_status = 503
+    service.capabilities_status = 503
     client = _client(service)
     port = PostgresTransitionPort(client)
     try:
@@ -636,7 +871,7 @@ async def test_static_locator_does_not_hide_a_changed_canonical_payload() -> Non
     service = _Service()
     client = _client(service)
     locator = "artifact:fixture"
-    port = PostgresTransitionPort(client, event_reference_producer=lambda _event: locator)
+    port = PostgresTransitionPort(client, event_reference_producer=lambda event: locator)
     try:
         await port.transition(_request(activity="start"))
         await port.transition(_request(activity="resume"))
@@ -671,5 +906,7 @@ async def test_unsupported_producer_reference_is_refused_before_any_request(
     finally:
         await client.aclose()
 
-    assert service.health_calls == 0
+    # Negotiation succeeded before the producer was consulted; the invalid
+    # reference is then refused without any mutation.
+    assert service.capabilities_calls == 1
     assert service.transition_bodies == []

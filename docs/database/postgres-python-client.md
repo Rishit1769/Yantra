@@ -17,14 +17,16 @@ lifecycle management remain separate work (dream_build.md 12.1, 12.6–12.7).
 
 | Part | State |
 |---|---|
-| Typed client for current v1 session, message, run, transition and event routes | Implemented in `src/yantra/storage/postgres_client.py` |
+| Typed client for current v1 session, message, run, transition, event, capability and checkpoint routes | Implemented in `src/yantra/storage/postgres_client.py` |
 | Offline contract tests over `httpx.MockTransport` | Implemented in `tests/unit/test_v1_postgres_client.py` |
 | TLS verification, redirect denial and ambient-proxy opt-out | Implemented through the internally owned HTTPX client |
 | Injected per-request workload token supplier | Implemented; the token is never stored, logged or placed in a URL |
 | Bounded ASCII bearer-token validation | Implemented; invalid tokens fail locally with a generic redacted error |
 | Principal owner/tenant assertions and returned-scope checks | Implemented |
 | Typed error mapping, response schema/version validation and bounds | Implemented |
-| Full `Storage` adapter, capability negotiation, lifecycle | Not implemented; separate task |
+| Authenticated capability read (`get_capabilities`) | Implemented; describes implemented guarantees, not readiness |
+| Exact scoped checkpoint read (`get_checkpoint`) | Implemented; both identifiers re-checked against the reply |
+| Full `Storage` adapter, runtime admission/lifecycle negotiation | Not implemented; separate task |
 | Live cross-language interop against a running service | Verified on macOS against a disposable PostgreSQL 16.16 service |
 | Effect-journal, memory-search and lease routes | Not present in the service contract; not implemented |
 | Custom/private trust roots | Not implemented; the optional `transport=` parameter is a trusted in-process fixture seam, not a user-facing CA setting |
@@ -42,6 +44,10 @@ client = PostgresServiceClient(
 )
 
 async with client:
+    capabilities = await client.get_capabilities()
+    if not (capabilities.durable and capabilities.atomic_transitions):
+        raise RuntimeError("backend cannot admit durable atomic transitions")
+
     session = await client.create_session(retention_policy="standard")
     run = await client.create_run(
         session_id=session.session_id,
@@ -56,7 +62,15 @@ async with client:
         event_id=event_id,
         event_type="run.transition",
         idempotency_key="run-42-step-7",
+        checkpoint=TransitionCheckpointReference(
+            checkpoint_id=checkpoint_id,
+            run_id=run.run_id,
+            state_version=1,
+            event_cursor=2,
+            digest=checkpoint_digest,
+        ),
     )
+    boundary = await client.get_checkpoint(result.run_id, result.checkpoint_id)
 ```
 
 `load_token` is host code. It may read a workload credential from memory, a
@@ -78,6 +92,7 @@ path. No method accepts a caller-supplied URL or path fragment.
 | Method | Wire route | Kind |
 |---|---|---|
 | `health()` | `GET /v1/health` | Unauthenticated readiness; no token sent |
+| `get_capabilities()` | `GET /v1/capabilities` | Authenticated read of implemented guarantees (`events:read`) |
 | `create_session(retention_policy=..., session_id=...)` | `POST /v1/sessions` | Mutation |
 | `get_session(session_id)` | `GET /v1/sessions/{id}` | Read |
 | `append_message(session_id, ...)` | `POST /v1/sessions/{id}/messages` | Mutation (reference only) |
@@ -87,6 +102,7 @@ path. No method accepts a caller-supplied URL or path fragment.
 | `transition_run(run_id, ...)` | `POST /v1/runs/{id}/transitions` | Mutation |
 | `append_event(run_id, ...)` | `POST /v1/runs/{id}/events` | Mutation (reference only) |
 | `list_events(run_id, after_sequence=..., limit=...)` | `GET /v1/runs/{id}/events` | Read |
+| `get_checkpoint(run_id, checkpoint_id)` | `GET /v1/runs/{id}/checkpoints/{id}` | Read (exact safe boundary) |
 
 Messages and events are passed and returned as references/summaries
 (`contentRef`, `payloadRef`, role, provenance, sensitivity, sequence, actor),
@@ -95,6 +111,39 @@ expectation, one event reference, an optional checkpoint reference and an
 idempotency key. The service owns the receipt, canonical request digest and
 exact-replay decision; the client validates that a returned result describes the
 commit it requested but does not recompute the service digest.
+
+### Capability negotiation
+
+`get_capabilities()` is deliberately separate from `health()`. Health is an
+unauthenticated readiness probe that says the process is up; capabilities is an
+authenticated (`events:read`) description of what the deployment can actually
+do:
+
+```
+schemaVersion: "1"
+capabilities: {durable, atomicTransitions, durableEffectJournal,
+               keywordSearch, vectorSearch, distributedLeases, schemaVersion}
+```
+
+The client validates the envelope version and every field, and treats the
+numeric `capabilities.schemaVersion` strictly — a JSON string is a contract
+violation, not something to coerce. It does **not** decide whether that schema
+is acceptable: the caller (for example
+`yantra.storage.postgres_transitions.PostgresTransitionPort`) applies its own
+minimum/maximum and required-guarantee policy. Nothing is cached, so a
+deployment change is observed on the next call. A 401/403 on this route is
+`PostgresAuthorizationError`, never an availability error.
+
+### Exact checkpoint reads
+
+`get_checkpoint(run_id, checkpoint_id)` reads one committed safe boundary on the
+fixed route `/v1/runs/{runId}/checkpoints/{checkpointId}`. The service scopes by
+the authenticated owner/tenant and the path run, and returns the *same* 404 for
+an absent, foreign or differently-run checkpoint, so this client cannot probe
+for boundaries it may not see. The reply is still verified locally: the returned
+`checkpointId` and `runId` must equal the requested ones, and `digest`/`stateRef`
+must satisfy the published patterns. Any mismatch is `PostgresProtocolError`
+with `operation_may_have_committed=False` — a read never commits.
 
 ## Security posture
 
@@ -195,17 +244,21 @@ numeric API version `1`. Models use strict camelCase aliases, reject unknown
 fields, validate UUID/timestamp/enum/pattern bounds, require timezone-aware
 times, and check that a page's `count` equals the returned item count. A
 transition result must match the requested run, session (when supplied), state,
-version, event sequence, idempotency key and checkpoint. Any mismatch or schema
-drift is `PostgresProtocolError`, never a partially trusted result. Compressed
-responses are refused before decoding and bodies are bounded on the raw bytes
-received, not on a post-decompression size.
+version, event sequence, idempotency key and checkpoint. A checkpoint read must
+match the requested `runId` and `checkpointId` and carry a bounded digest and
+opaque `stateRef`. Any mismatch or schema drift is `PostgresProtocolError`, never
+a partially trusted result. Compressed responses are refused before decoding and
+bodies are bounded on the raw bytes received, not on a post-decompression size.
 
 ## Limitations
 
 - Reference-only: wire messages/events do not carry full content and cannot be
   used as a drop-in `Storage` implementation.
-- No adapter layer, capability negotiation, connection lifecycle, pooling
-  policy, or automatic retry.
+- No adapter layer, runtime admission policy, connection lifecycle, pooling
+  policy, or automatic retry. `get_capabilities()` reports the service's claims;
+  deciding whether to admit work against them is the caller's policy.
+- Capabilities are not cached and checkpoint reads are single-boundary only: no
+  event-list replay of a whole run through one call.
 - No streaming, effect-journal, memory-search or lease operations; those routes
   do not exist in the current service contract.
 - Token introspection/mTLS, certificate lifecycle, rate limits and correlation
@@ -229,7 +282,7 @@ uv run pytest -q
 Observed on macOS arm64 with Python 3.12.15, HTTPX 0.28.1, Pydantic 2.14.0 and
 the project `uv` environment:
 
-- Focused client suite: **65 passed**.
+- Focused client suite: **77 passed**.
 - Ruff check and format check: clean.
 - Strict Pyright: **0 errors, 0 warnings**.
 
@@ -246,6 +299,10 @@ maximum accepted token length, identity-encoding requests, compressed-response
 rejection before decoding (with the stable 409 mapping preserved for an
 undecodable error body), raw-byte bounds on a streamed response, and
 post-transmit uncertainty for malformed, oversized or invalid-JSON mutation
-responses.
+responses. Capability coverage checks authentication on the route, the reported
+field set, strict numeric schema rejection, non-conforming envelopes/fields and
+the 503/403 mapping; checkpoint coverage checks the exact scoped path, bearer
+presentation, the mapped boundary, identifier-mismatch rejection, malformed
+digest/`stateRef` rejection, 404/503 preservation and the raw response bound.
 
 Live verification on macOS used an ephemeral HTTPS listener with a verified local certificate, backed by disposable PostgreSQL 16.16. The Python client created a session and run, committed and replayed a transition, listed ordered events, rejected a changed replay, and denied another owner access to the run.

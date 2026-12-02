@@ -32,6 +32,8 @@ from yantra.storage.postgres_client import (
     PostgresTimeoutError,
     PostgresTransportError,
     PostgresUnavailableError,
+    ServiceCapabilities,
+    ServiceCheckpoint,
     ServiceEvent,
     ServiceHealth,
     ServiceMessage,
@@ -186,6 +188,54 @@ def _transition_payload(
             "requestDigest": "c" * 64,
             "replayed": replayed,
             "committedAt": RECORDED_AT,
+        },
+    }
+
+
+def _checkpoint_payload(
+    *,
+    checkpoint_id: UUID = CHECKPOINT_ID,
+    run_id: UUID = RUN_ID,
+    state_version: int = 1,
+    event_cursor: int = 2,
+    digest: str = "a" * 64,
+    state_ref: str | None = "artifact:sha256:" + "b" * 64,
+) -> dict[str, Any]:
+    return {
+        "schemaVersion": "1",
+        "checkpoint": {
+            "checkpointId": str(checkpoint_id),
+            "runId": str(run_id),
+            "stateVersion": state_version,
+            "eventCursor": event_cursor,
+            "digest": digest,
+            "stateRef": state_ref,
+            "createdAt": RECORDED_AT,
+        },
+    }
+
+
+def _capabilities_payload(
+    *,
+    durable: bool = True,
+    atomic_transitions: bool = True,
+    durable_effect_journal: bool = False,
+    keyword_search: bool = False,
+    vector_search: bool = False,
+    distributed_leases: bool = False,
+    schema_version: Any = 1,
+    envelope_version: str = "1",
+) -> dict[str, Any]:
+    return {
+        "schemaVersion": envelope_version,
+        "capabilities": {
+            "durable": durable,
+            "atomicTransitions": atomic_transitions,
+            "durableEffectJournal": durable_effect_journal,
+            "keywordSearch": keyword_search,
+            "vectorSearch": vector_search,
+            "distributedLeases": distributed_leases,
+            "schemaVersion": schema_version,
         },
     }
 
@@ -1290,6 +1340,217 @@ async def test_malformed_read_response_is_not_reported_as_possible_commit() -> N
         await client.aclose()
 
     assert raised.value.operation_may_have_committed is False
+
+
+# -- authenticated capability negotiation ----------------------------------
+
+
+async def test_capabilities_are_authenticated_and_validated() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["path"] = request.url.path
+        seen["method"] = request.method
+        seen["authorization"] = request.headers.get("authorization")
+        seen["api_version"] = request.headers.get("x-yantra-api-version")
+        return httpx.Response(200, json=_capabilities_payload())
+
+    client = _client(handler)
+    try:
+        capabilities = await client.get_capabilities()
+    finally:
+        await client.aclose()
+
+    assert isinstance(capabilities, ServiceCapabilities)
+    assert seen == {
+        "path": "/v1/capabilities",
+        "method": "GET",
+        "authorization": f"Bearer {TOKEN}",
+        "api_version": "1",
+    }
+    assert capabilities.durable is True
+    assert capabilities.atomic_transitions is True
+    assert capabilities.durable_effect_journal is False
+    assert capabilities.keyword_search is False
+    assert capabilities.vector_search is False
+    assert capabilities.distributed_leases is False
+    assert capabilities.schema_version == 1
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        _capabilities_payload(envelope_version="2"),
+        _capabilities_payload(schema_version="1"),
+        _capabilities_payload(schema_version=-1),
+        {**_capabilities_payload(), "extra": True},
+        {
+            "schemaVersion": "1",
+            "capabilities": {"durable": True, "atomicTransitions": True},
+        },
+    ],
+)
+async def test_malformed_capability_reports_are_protocol_errors(payload: dict[str, Any]) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    client = _client(handler)
+    try:
+        with pytest.raises(PostgresProtocolError):
+            await client.get_capabilities()
+    finally:
+        await client.aclose()
+
+
+async def test_capability_negotiation_preserves_the_typed_status_mapping() -> None:
+    def unavailable(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            503, json={"error": {"code": "persistence_unavailable", "message": CANARY}}
+        )
+
+    client = _client(unavailable)
+    try:
+        with pytest.raises(PostgresUnavailableError) as raised:
+            await client.get_capabilities()
+    finally:
+        await client.aclose()
+
+    assert raised.value.service_error_code == "persistence_unavailable"
+    assert CANARY not in f"{raised.value!s} {raised.value!r}"
+
+    def forbidden(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"error": {"code": "insufficient_scope"}})
+
+    client = _client(forbidden)
+    try:
+        with pytest.raises(PostgresAuthorizationError) as denied:
+            await client.get_capabilities()
+    finally:
+        await client.aclose()
+
+    # The authenticated route (events:read) can be refused: that is an
+    # authorization failure, never an availability one.
+    assert denied.value.http_status == 403
+
+
+# -- exact checkpoint reads -------------------------------------------------
+
+
+async def test_get_checkpoint_uses_the_fixed_scoped_route() -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["method"] = request.method
+        seen["path"] = request.url.path
+        seen["authorization"] = request.headers.get("authorization")
+        seen["content"] = request.content
+        return httpx.Response(200, json=_checkpoint_payload())
+
+    client = _client(handler)
+    try:
+        checkpoint = await client.get_checkpoint(RUN_ID, CHECKPOINT_ID)
+    finally:
+        await client.aclose()
+
+    assert isinstance(checkpoint, ServiceCheckpoint)
+    assert seen["method"] == "GET"
+    assert seen["path"] == f"/v1/runs/{RUN_ID}/checkpoints/{CHECKPOINT_ID}"
+    assert seen["authorization"] == f"Bearer {TOKEN}"
+    assert seen["content"] == b""
+    assert checkpoint.checkpoint_id == CHECKPOINT_ID
+    assert checkpoint.run_id == RUN_ID
+    assert checkpoint.state_version == 1
+    assert checkpoint.event_cursor == 2
+    assert checkpoint.digest == "a" * 64
+    assert checkpoint.state_ref == "artifact:sha256:" + "b" * 64
+    assert checkpoint.created_at == datetime(2026, 12, 2, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        _checkpoint_payload(run_id=UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")),
+        _checkpoint_payload(checkpoint_id=UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")),
+    ],
+)
+async def test_get_checkpoint_rejects_a_reply_for_another_boundary(
+    payload: dict[str, Any],
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    client = _client(handler)
+    try:
+        with pytest.raises(PostgresProtocolError) as raised:
+            await client.get_checkpoint(RUN_ID, CHECKPOINT_ID)
+    finally:
+        await client.aclose()
+
+    # A checkpoint read is never ambiguous: nothing was written.
+    assert raised.value.operation_may_have_committed is False
+
+
+async def test_get_checkpoint_rejects_unrepresentable_boundaries() -> None:
+    def not_hex(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_checkpoint_payload(digest="z" * 64))
+
+    client = _client(not_hex)
+    try:
+        with pytest.raises(PostgresProtocolError):
+            await client.get_checkpoint(RUN_ID, CHECKPOINT_ID)
+    finally:
+        await client.aclose()
+
+    def bad_ref(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_checkpoint_payload(state_ref="../../escape"))
+
+    client = _client(bad_ref)
+    try:
+        with pytest.raises(PostgresProtocolError):
+            await client.get_checkpoint(RUN_ID, CHECKPOINT_ID)
+    finally:
+        await client.aclose()
+
+
+async def test_get_checkpoint_preserves_not_found_unavailable_and_bounds() -> None:
+    def missing(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"error": {"code": "not_found", "message": CANARY}})
+
+    client = _client(missing)
+    try:
+        with pytest.raises(PostgresNotFoundError) as raised:
+            await client.get_checkpoint(RUN_ID, CHECKPOINT_ID)
+    finally:
+        await client.aclose()
+
+    assert raised.value.service_error_code == "not_found"
+    assert CANARY not in f"{raised.value!s} {raised.value!r}"
+
+    def unavailable(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"error": {"code": "persistence_unavailable"}})
+
+    client = _client(unavailable)
+    try:
+        with pytest.raises(PostgresUnavailableError):
+            await client.get_checkpoint(RUN_ID, CHECKPOINT_ID)
+    finally:
+        await client.aclose()
+
+    def oversized(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_checkpoint_payload())
+
+    client = PostgresServiceClient(
+        BASE_URL,
+        principal=PRINCIPAL,
+        token_supplier=lambda: TOKEN,
+        transport=httpx.MockTransport(oversized),
+        max_response_bytes=32,
+    )
+    try:
+        with pytest.raises(PostgresProtocolError):
+            await client.get_checkpoint(RUN_ID, CHECKPOINT_ID)
+    finally:
+        await client.aclose()
 
 
 def test_wire_client_is_opt_in_and_models_are_reference_only() -> None:
