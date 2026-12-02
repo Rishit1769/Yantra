@@ -8,9 +8,13 @@ user action in the provider UI.
 
 Status of this document: the policy contract and its offline tests are
 implemented and tested in `src/yantra/tools/draft_policy.py` and
-`tests/unit/test_v1_draft_policy.py`. Connector transport, atomic durable
-occurrence debit and dispatch claims are not implemented here and remain P05/P08
-work. No connector adapter is wired to this contract yet.
+`tests/unit/test_v1_draft_policy.py`. Registry admission is implemented in
+`ToolRegistry.register_mail_adapter` (`src/yantra/tools/registry.py`) with
+focused coverage in `tests/unit/test_v1_draft_registry.py`; it refuses
+prohibited and unclassified operations before mutation and quarantines draft
+writes. Connector transport, atomic durable occurrence debit and dispatch claims
+are not implemented here and remain P05/P08 work. No connector adapter is wired
+to this contract yet.
 
 ## Non-overridable denial
 
@@ -54,6 +58,49 @@ unclassified unless an adapter registered that exact name.
 `reported_tool_name` is nevertheless included in the operation digest, so a
 dispatch binding cannot be replayed against a different tool identity than the
 one that was evaluated.
+
+## Registry admission
+
+`ToolRegistry.register_mail_adapter` is the only entry point that gives a tool
+mail semantics. It takes one `MailAdapterRegistration`, the definitions the
+adapter supplies and the exact account this host is configured to connect, and
+admits the batch atomically:
+
+- a definition whose exact name the registration did not classify is refused as
+  unclassified, even when the name looks like a draft, search or send method;
+- a definition the registration classifies as any prohibited kind is refused, so
+  delivery, alternate delivery, mailbox mutation, calendar invitation and
+  ambiguous writes can never be registered, listed or exported;
+- a classified read must declare `read_only`; a classified draft write must
+  declare `reversible` and at least one permission scope. `unknown`,
+  `irreversible` or mismatched declarations are refused, so undeclared external
+  write semantics deny instead of passing as a read or a draft;
+- the registration account must equal the configured account exactly, so an
+  adapter cannot widen the account surface by being registered against the wrong
+  host configuration.
+
+Every definition in a batch is validated before the registry is mutated, so one
+refused entry leaves the registry unchanged: nothing is half-registered and
+nothing is advertised. `export_provider_schemas()` therefore never contains a
+prohibited operation.
+
+Admitted reads are registered normally and become executable and visible.
+Admitted **draft writes are quarantined**: the definition is recorded in
+`mail_admissions()` as `QUARANTINED`, but `get()` raises `ToolNotFoundError`,
+`list()` omits it, and neither the provider schema export nor the local executor
+can reach it. Durable occurrence debit, single-use dispatch claims and journal
+reconciliation (P05/P08) do not exist yet, so no process-local path may dispatch
+a draft write. Registering the same name through the ordinary `register()` entry
+point is refused as a duplicate, so quarantine cannot be bypassed that way. The
+definition is retained only so a later journal-mediated adapter can be wired to
+the same declared name.
+
+`register()` remains the ordinary trusted-code entry point for local callables. A
+trusted adapter that never calls `register_mail_adapter` is outside this
+classification entirely; that is the documented trusted-code residual below, not
+something this registry can close on its own. Skills, schedules, MCP servers and
+connector integrations must reach mail through `register_mail_adapter` to
+inherit these rules.
 
 ## Admitted operations
 
@@ -134,9 +181,18 @@ mediations are implemented in this module.
 Open integration work:
 
 - Gmail and Microsoft Graph adapters that supply the trusted registration and
-  bind `MailOperation` to an exact account and draft object (P05/P06).
+  bind `MailOperation` to an exact account and draft object (P05/P06). No adapter
+  calls `register_mail_adapter` yet.
 - Durable occurrence debit, single-use claims, journal and reconciliation of
-  ambiguous draft creation (P05/P08).
+  ambiguous draft creation (P05/P08). Until they exist, registered draft writes
+  stay quarantined and cannot be resolved for execution.
 - Connector-level rejection of delivery endpoints and non-draft mailbox routes.
-- Export of the mail contracts from `yantra.tools` once the adapter surface
-  lands; only the module-level import path exists today.
+- Skills, schedules, MCP servers and other tool sources that expose mail must be
+  validated through the same `register_mail_adapter` entry rather than the plain
+  trusted-code `register()` path; that wiring does not exist yet.
+- Export of the mail contracts and registry admission types from `yantra.tools`
+  once the adapter surface lands; only the module-level import paths exist
+  today.
+
+Each admitted adapter definition binds the same explicit owner for the
+registration. The runtime checks that owner before advertising or dispatching it.
