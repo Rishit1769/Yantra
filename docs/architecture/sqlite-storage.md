@@ -1,15 +1,16 @@
 # SQLite Storage
 
-Status: implemented and tested for sessions, messages and execution events.
-It is not yet activated as the runtime default, and it is not a substitute for
-the remaining durability work listed under "Remaining work".
+Status: implemented and tested for sessions, messages, execution events and
+atomic run-state transitions with checkpoints and idempotent replay. It is not
+yet activated as the runtime default, and it is not a substitute for the
+remaining durability work listed under "Remaining work".
 
 This adapter implements the local durable half of the persistence contract in
-the approved specification (dream_build.md §12.1, §12.2, §12.7.1, §12.8). It
-owns its SQL and migrations in Python; the optional TypeScript/Prisma service
-still owns the PostgreSQL schema. No external database, driver package or
-credential is required: only the Python standard library `sqlite3` module is
-used.
+the approved specification (dream_build.md §12.1, §12.2, §12.4, §12.7.1,
+§12.8 and §13.1). It owns its SQL and migrations in Python; the optional
+TypeScript/Prisma service still owns the PostgreSQL schema. No external
+database, driver package or credential is required: only the Python standard
+library `sqlite3` module is used.
 
 ## Public surface
 
@@ -27,8 +28,12 @@ storage = await SQLiteStorage.open(
 
 `SQLiteStorage` implements the same `Storage` methods as `InMemoryStorage`:
 `create_session`, `get_session`, `append_message`, `list_messages`,
-`append_event` and `list_events`. It additionally exposes:
+`append_event` and `list_events`. It additionally implements
+`PersistenceTransitionPort` and exposes:
 
+* `transition(request)` to commit one atomic run-state transition;
+* `capabilities()` reporting the negotiated persistence guarantees;
+* `get_checkpoint(session_id, checkpoint_id)` for a committed safe boundary;
 * `bind_principal(principal)` returning a `BoundSQLiteStorage` view of the same
   store for another host-authenticated principal;
 * `guarantees` with the effective settings verified during construction;
@@ -40,6 +45,19 @@ storage = await SQLiteStorage.open(
 
 Only trusted host code may call `open` and `bind_principal`. Session metadata
 never overrides the principal's ownership.
+
+## Two version numbers
+
+Two independent versions are reported and must not be confused:
+
+| Report | Meaning |
+|---|---|
+| `storage.guarantees.schema_version` | on-disk migration-ledger version (`2` today) |
+| `(await storage.capabilities()).schema_version` | shared persistence protocol version (`1`), checked against `MIN_SUPPORTED_BACKEND_SCHEMA_VERSION`/`SUPPORTED_BACKEND_SCHEMA_VERSION` |
+
+Migration 2 is a local storage detail. It adds transition tables without
+changing the canonical request, result or capability contract, so the shared
+protocol version stays at 1.
 
 ## Schema and migration ledger
 
@@ -53,21 +71,38 @@ Initial schema version 1 creates:
 | `messages` | per-session append ordinal plus the immutable message payload |
 | `events` | per-session append ordinal, global event ID, per-run sequence |
 
-Indexes cover owner/tenant/session lookups, session message order and
-`(session_id, run_id, sequence)` event cursors.
+Additive migration version 2 creates:
+
+| Table | Purpose |
+|---|---|
+| `run_state` | the last committed run state and `state_version` (CAS value) |
+| `checkpoints` | committed safe-boundary checkpoints, one per run state version |
+| `transition_receipts` | original committed result per `(owner, tenant, idempotency key)` |
+
+Indexes cover owner/tenant/session lookups, session message order,
+`(session_id, run_id, sequence)` event cursors, run-state lookup by session and
+checkpoint boundaries by run.
 
 Every open revalidates the ledger:
 
 * a database with user tables but no ledger is rejected as unmanaged;
-* every applied version must be known and its checksum must match the current
-  schema statements;
-* a newer or incomplete ledger is rejected;
-* required tables must exist after the check.
+* every applied version must be known; a newer or forged version is rejected;
+* the checksum recorded for each applied version must match that migration's
+  immutable statements; migration 1's statements and checksum are never
+  rewritten;
+* applied versions must be contiguous from 1, so a gap is rejected rather than
+  fabricated;
+* any missing known migration is applied inside the same `BEGIN EXCLUSIVE`
+  transaction that verified the ledger, and all required tables must exist
+  afterwards.
 
-The initial schema is applied under `BEGIN EXCLUSIVE` in one transaction. A
-checksum mismatch, an unknown schema version or a missing ledger fails closed
+A checksum mismatch, an unknown schema version or a missing ledger fails closed
 with `SQLiteInitializationError`; the adapter never silently repairs or
-downgrades an existing database.
+downgrades an existing database. Because migration 2 only runs on open, the
+host should take a consistent file copy (with the adapter closed) before
+opening a database written by an older adapter. A v1-only database is upgraded
+in place and keeps its sessions, runs, events and ordering; a database that
+already records version 2 is never re-migrated.
 
 ## Verified guarantees
 
@@ -110,15 +145,52 @@ shared SQLite files are not silently accepted.
   row, no partial sequence and no partially inserted event.
 * Cancellation is truthful: a command cancelled while queued is skipped by the
   writer and never commits. A command already executing may still commit, and
-  the adapter does not claim otherwise.
-* `close()` stops new operations, drains and releases all capacity slots,
-  checkpoints WAL with `TRUNCATE`, and then stops the readers and writer.
+  the adapter does not claim otherwise. A cancelled transition stores no
+  receipt, so retrying the same request is a fresh commit rather than a
+  replay.
 
 Messages use a per-session append ordinal assigned inside the write
 transaction. Events use a per-session append ordinal for list order plus a
 unique `(run_id, sequence)` constraint; the next sequence must be exactly the
 current maximum plus one. Event IDs are unique across the database, and a run
 cannot be associated with two sessions, matching `InMemoryStorage`.
+
+## Atomic run-state transitions
+
+`transition(request)` and `append_event(event)` share the same writer and the
+same event-ordering rules, so a transition can follow legacy appends and vice
+versa. One `BEGIN IMMEDIATE` transaction performs, in order:
+
+1. the `require_principal` binding check and the owner/tenant session lookup,
+   where a foreign session is indistinguishable from an absent one;
+2. the idempotency receipt lookup for the authenticated owner/tenant;
+3. the run/session binding check;
+4. the compare-and-set against `run_state.state` and `run_state.state_version`
+   (an absent row means `created` at version 0);
+5. the duplicate-checkpoint check;
+6. the ordered event append at the next sequence;
+7. the optional checkpoint insert, the new run state and the receipt.
+
+If any step fails, the transaction rolls back and nothing from the request is
+stored. Two requests that expect the same version therefore cannot both
+commit: the writer serializes them and the second observes the committed
+version and raises `StorageConflictError`.
+
+A repeated request with the same owner, tenant and idempotency key whose
+canonical digest matches returns the original `TransitionResult` with
+`replayed=True`, including its original commit time. The same key with a
+different digest raises `IdempotencyConflictError` and appends nothing. The
+receipt is scoped to the authenticated owner and tenant, so a foreign principal
+cannot observe or collide with another owner's key. The stored result is
+durable, so replay still works after close and reopen.
+
+A checkpoint is stored only when the request commits, and only at the state
+version and event cursor of that commit; checkpoints are unique per run state
+version. `get_checkpoint` requires both the session scope and a run belonging
+to that session. This supports §13.1 recovery: load a committed checkpoint,
+validate policy and owner, and never resume from a partial stream or an
+in-flight external call. It does not itself implement recovery or effect
+reconciliation.
 
 ## Ownership and privacy
 
@@ -127,13 +199,15 @@ Every read and write includes both columns in the lookup, so an absent session
 and a session owned by another principal or tenant are indistinguishable: both
 raise `RecordNotFoundError` with the same message. Session IDs are globally
 unique, so a duplicate creation attempt from another principal raises
-`StorageConflictError` exactly as the in-memory adapter does.
+`StorageConflictError` exactly as the in-memory adapter does. Transition
+receipts are keyed by the request's owner and tenant, which the port requires
+to equal the bound principal's.
 
-Stored payloads are the versioned public message, event and session encodings.
-Messages and events are decoded through the shared canonical readers, so
-corrupt payloads fail closed with `SQLiteIntegrityError` rather than becoming
-executable events. Returned objects are fresh decodes, never shared mutable
-references.
+Stored payloads are the versioned public message, event, checkpoint and
+session encodings. Messages and events are decoded through the shared canonical
+readers, so corrupt payloads fail closed with `SQLiteIntegrityError` rather than
+becoming executable events. Returned objects are fresh decodes, never shared
+mutable references.
 
 ## Error taxonomy
 
@@ -145,8 +219,10 @@ references.
 | `SQLiteFullError` | SQLite reported a full database or disk |
 | `SQLiteCorruptError` | SQLite reported a malformed or unreadable database |
 | `SQLiteClosedError` | the engine was closed before the operation ran |
-| `RecordNotFoundError` | absent or foreign session, identical in both cases |
-| `StorageConflictError` | duplicate session/event, run/session mismatch or wrong sequence |
+| `RecordNotFoundError` | absent or foreign session or checkpoint, identical in both cases |
+| `StorageConflictError` | duplicate session/event/checkpoint, run/session mismatch, wrong sequence or stale run state |
+| `IdempotencyConflictError` | an idempotency key was reused with a changed canonical request |
+| `PersistenceTransitionError` | the request does not bind the authenticated principal |
 
 Messages never contain SQL text, payloads, credentials or absolute host paths.
 
@@ -155,7 +231,7 @@ Messages never contain SQL text, payloads, credentials or absolute host paths.
 Run on the development host: macOS 26.5.1 (arm64), CPython 3.12.15 from the
 locked uv environment and SQLite 3.53.1.
 
-`tests/unit/test_v1_sqlite_storage.py` covers:
+`tests/unit/test_v1_sqlite_storage.py` covers the baseline surface:
 
 * committed sessions, messages and events surviving close and reopen;
 * verified WAL, `synchronous=FULL`, foreign keys, busy timeout and lock probe;
@@ -168,25 +244,45 @@ locked uv environment and SQLite 3.53.1.
 * closed-engine rejection and rejected open arguments;
 * `quick_check`/`foreign_key_check` success.
 
+`tests/unit/test_v1_sqlite_transitions.py` covers the additive transition work:
+
+* durable/atomic capability reporting and the two version numbers;
+* state, event and checkpoint committed together in one transaction;
+* eight concurrent writers from one expected version yielding exactly one
+  winner and seven typed conflicts;
+* concurrent identical requests committing once and replaying the rest;
+* same-key/same-digest replay returning the original commit time, including
+  after close and reopen;
+* same-key/changed-digest rejection without a second event;
+* stale-version conflicts leaving committed state untouched;
+* cross-owner transitions not found, borrowed requests rejected, and no
+  receipt written;
+* rollback of state, checkpoint and receipt when the event sequence fails;
+* a v1-only database (built from the frozen v1 statements) upgraded in place
+  with a consistent pre-migration backup that remains a valid v1 file;
+* unknown, gapped and checksum-mismatched ledgers failing closed;
+* a queued transition cancelled before execution committing nothing and
+  retrying successfully;
+* legacy `append_event` interop sharing the same ordering.
+
 The tests use temporary local files only. Linux shares the same stdlib code
 path but has no dedicated run in this repository. Windows is not verified:
 the code checks pragmas, locking and journal behavior at runtime, but this
 repository has no Windows test evidence, so no Windows durability claim is
 made here. The rollback-journal fallback is implemented and its fail-closed
 rejection is tested, but this host always supports WAL, so the fallback was
-not exercised end to end. A separate host-level probe also committed a
-session, message and event and then terminated the process with `os._exit(0)`
-before `close()`; a new process reopened the file and read all three back.
+not exercised end to end.
 
 ## Remaining work
 
 This unit deliberately excludes, and does not claim:
 
 * activation as the runtime default and configuration plumbing;
-* run state transitions, compare-and-set versions, checkpoints and the
-  durable effect journal with settlement receipts;
-* detailed crash recovery, reconciliation of ambiguous outcomes, retention,
-  backups and restore rehearsal;
+* the durable effect journal, external-effect request/receipt settlement,
+  crash reconciliation of ambiguous outcomes and reserve/critical-queue
+  integration (later A/B/C transactions);
+* detailed crash recovery beyond loading a committed checkpoint, retention,
+  backup rotation and restore rehearsal;
 * the preallocated emergency disk reserve, free-space admission and
   maintenance-queue priority;
 * FTS5 keyword search and vector retrieval (neither is implemented in this

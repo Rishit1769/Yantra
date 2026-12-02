@@ -119,7 +119,9 @@ async def test_committed_data_survives_close_and_reopen(tmp_path: Path) -> None:
         assert guarantees.foreign_keys is True
         assert guarantees.busy_timeout_ms == 2000
         assert guarantees.wal_autocheckpoint_pages == 1000
-        assert guarantees.schema_version == 1
+        # On-disk migration ledger: baseline v1 plus the additive transition
+        # migration (v2). The shared persistence protocol version is separate.
+        assert guarantees.schema_version == 2
         assert guarantees.lock_probe_verified is True
         assert guarantees.writer_capacity == 128
         assert guarantees.reader_pool_size == 4
