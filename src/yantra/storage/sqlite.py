@@ -188,6 +188,12 @@ class SQLiteInitializationError(SQLiteStorageError):
     code = "sqlite_initialization_error"
 
 
+class SQLiteQuarantinedError(SQLiteInitializationError):
+    """The database is a restored snapshot that is still under quarantine."""
+
+    code = "sqlite_quarantined"
+
+
 class SQLiteIntegrityError(SQLiteStorageError):
     """Stored content or schema metadata failed validation."""
 
@@ -2525,6 +2531,33 @@ def _open_reserve_gate(
     return _ReserveGate(reserve, config)
 
 
+def _refuse_quarantined_database(database_path: Path) -> None:
+    """Refuse a restored snapshot before any writer, migration or reserve work.
+
+    The durable quarantine marker lives in the database file. Inspecting it
+    read-only here means a marked destination never starts a writer, never runs
+    a migration and never allocates reserve capacity, including through
+    ``LocalHost.open``. A marker that is present but malformed is a hard
+    failure rather than an unmarked database.
+    """
+    if not database_path.exists():
+        return
+    # Local import keeps the marker module independent of this module's ledger.
+    from yantra.storage.sqlite_restore_quarantine import (
+        SQLiteQuarantineMarkerError,
+        inspect_quarantine_path,
+    )
+
+    try:
+        marker = inspect_quarantine_path(os.fspath(database_path))
+    except SQLiteQuarantineMarkerError as exc:
+        raise SQLiteInitializationError("database restore quarantine marker is not valid") from exc
+    if marker is not None:
+        raise SQLiteQuarantinedError(
+            "database is a quarantined restore and must be reconciled before use"
+        )
+
+
 def _initialize_engine(
     path: Path,
     loop: asyncio.AbstractEventLoop,
@@ -2539,6 +2572,7 @@ def _initialize_engine(
     artifact_clock: ArtifactClockSource | None,
 ) -> _SQLiteEngine:
     database_path = _validated_database_path(path)
+    _refuse_quarantined_database(Path(database_path))
     if artifact_stager is not None and reserve_config is not None:
         # The reserve admits bytes by free space on the database volume. A
         # staged blob on another volume would not be covered by that measurement,
@@ -2648,6 +2682,7 @@ __all__ = [
     "SQLiteInitializationError",
     "SQLiteIntegrityError",
     "SQLiteIntegrityReport",
+    "SQLiteQuarantinedError",
     "SQLiteReserveConfig",
     "SQLiteReserveDiagnostics",
     "SQLiteStorage",

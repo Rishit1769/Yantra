@@ -161,6 +161,25 @@ quarantined until reconciliation is possible. The report's
 `requires_effect_reconciliation` flag exists so this cannot be forgotten
 silently.
 
+### Durable restore quarantine
+
+`restore_database` writes a one-row `yantra_restore_quarantine` marker into the
+staged copy, after comparing it with the trusted backup and before publishing.
+It records a format version, the backup's SHA-256, the backup's ledger version
+and an integrity digest. It holds no paths, payloads or credentials, and the
+migration ledger and its checksums are unchanged.
+
+* `SQLiteStorage.open` and `LocalHost.open` refuse a marked file with
+  `SQLiteQuarantinedError` before any writer, migration or reserve admission. A
+  malformed or uninspectable marker raises `SQLiteInitializationError`.
+* `verify_snapshot` and `backup_database` still read a marked file, and report
+  it through `SQLiteSnapshotReport.quarantine`. Restoring a backup of a marked
+  file keeps the original marker.
+* There is no unquarantine operation. A restored store therefore cannot be
+  resumed until authorized reconciliation is implemented.
+* The marker is cooperative state, not tamper protection: anyone who can rewrite
+  the database file can remove it.
+
 ## Error taxonomy
 
 | Error | Meaning |
@@ -207,8 +226,10 @@ Messages contain no SQL text, payloads, credentials or absolute host paths.
 * existing, symlinked and group- or world-writable-directory destinations refused
   without modifying the target;
 * a missing, directory or in-memory source refused;
-* a v1 pre-migration snapshot verified, restored and upgraded in place on the
-  next adapter open while keeping its session;
+* a v1 pre-migration snapshot verified and restored, then refused by the
+  adapter and left unmigrated;
+* quarantine refusal across repeated opens, with URI metacharacters in the path,
+  across a second backup and restore, and with a tampered marker;
 * no staging file or journal sidecar left behind after success or failure;
 * the adapter's own migration gate
   (`tests/unit/test_v1_sqlite_migration_backup.py`): one verified sibling
@@ -222,8 +243,8 @@ database, backup or credential is touched.
 
 ## Remaining work
 
-* lifecycle wiring beyond the pre-migration snapshot: quarantine directory,
-  restore rehearsal and resumption gating;
+* lifecycle wiring beyond the pre-migration snapshot: restore rehearsal and
+  authorized release from quarantine;
 * backup rotation, scheduling, retention and expiry, with an explicit
   limitation statement for expired backups;
 * snapshot encryption and key management;

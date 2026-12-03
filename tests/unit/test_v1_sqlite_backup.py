@@ -140,6 +140,28 @@ async def _assert_restored_contents(
         assert storage.guarantees.schema_version == sqlite_module.SCHEMA_VERSION
 
 
+async def _assert_quarantined(path: Path) -> None:
+    for _ in range(2):
+        with pytest.raises(sqlite_module.SQLiteQuarantinedError):
+            async with _opened(path):
+                pass
+
+
+def _assert_offline_contents(
+    path: Path, session: SessionRecord, event_ids: tuple[UUID, ...]
+) -> None:
+    connection = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    try:
+        sessions = connection.execute("SELECT session_id FROM sessions").fetchall()
+        events = connection.execute("SELECT event_id FROM events ORDER BY sequence").fetchall()
+        messages = connection.execute("SELECT COUNT(*) FROM messages").fetchone()
+    finally:
+        connection.close()
+    assert sessions == [(str(session.session_id),)]
+    assert [row[0] for row in events] == [str(event_id) for event_id in event_ids]
+    assert messages == (3,)
+
+
 # ---------------------------------------------------------------------------
 # Backup: WAL content, verification and publication
 # ---------------------------------------------------------------------------
@@ -207,7 +229,9 @@ async def test_restore_publishes_verified_snapshot_and_requires_reconciliation(
         assert stat.S_IMODE(restored_path.stat().st_mode) == 0o600
     _assert_no_staging_leftovers(tmp_path)
 
-    await _assert_restored_contents(restored_path, session, event_ids)
+    assert report.snapshot.quarantined
+    await _assert_quarantined(restored_path)
+    _assert_offline_contents(restored_path, session, event_ids)
 
 
 async def test_backup_refuses_existing_destination_and_preserves_it(tmp_path: Path) -> None:
@@ -455,6 +479,62 @@ async def test_verified_v1_snapshot_restores_then_upgrades_on_open(tmp_path: Pat
     assert restored.snapshot.schema_version == 1
     assert restored.requires_effect_reconciliation is True
 
-    async with _opened(restored_path) as storage:
-        assert storage.guarantees.schema_version == sqlite_module.SCHEMA_VERSION
-        assert (await storage.get_session(session.session_id)).metadata == session.metadata
+    # The restored v1 copy is neither opened nor migrated while quarantined.
+    await _assert_quarantined(restored_path)
+    after = await asyncio.to_thread(verify_snapshot, restored_path)
+    assert after.schema_version == 1
+    assert after.session_count == 1
+    assert after.quarantine is not None
+    assert after.quarantine.provenance_sha256 == report.sha256
+    assert (await asyncio.to_thread(verify_snapshot, v1_path)).sha256 == report.sha256
+
+
+@pytest.mark.parametrize("name", ["restored#1.sqlite", "restored?x.sqlite", "re%41.sqlite"])
+@pytest.mark.skipif(os.name != "posix", reason="these file names are POSIX-specific")
+async def test_quarantine_survives_uri_metacharacters_in_the_path(
+    tmp_path: Path, name: str
+) -> None:
+    _, backup, _, _, _ = await _make_backup(tmp_path)
+    restored_path = tmp_path / name
+    await asyncio.to_thread(restore_database, backup, restored_path)
+
+    await _assert_quarantined(restored_path)
+
+
+async def test_quarantine_marker_survives_backup_and_second_restore(tmp_path: Path) -> None:
+    _, backup, _, _, _ = await _make_backup(tmp_path)
+    first = tmp_path / "first.sqlite"
+    restored = await asyncio.to_thread(restore_database, backup, first)
+    copied = tmp_path / "copy.sqlite"
+    await asyncio.to_thread(backup_database, first, copied)
+    second = tmp_path / "second.sqlite"
+
+    again = await asyncio.to_thread(restore_database, copied, second)
+
+    assert again.snapshot.quarantine == restored.snapshot.quarantine
+    await _assert_quarantined(second)
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "UPDATE yantra_restore_quarantine SET provenance_sha256 = 'f'",
+        "DELETE FROM yantra_restore_quarantine",
+        "ALTER TABLE yantra_restore_quarantine ADD COLUMN extra TEXT",
+    ],
+)
+async def test_tampered_quarantine_marker_fails_closed(tmp_path: Path, tamper: str) -> None:
+    _, backup, _, _, _ = await _make_backup(tmp_path)
+    restored_path = tmp_path / "restored.sqlite"
+    await asyncio.to_thread(restore_database, backup, restored_path)
+    connection = sqlite3.connect(restored_path, isolation_level=None)
+    try:
+        connection.execute(tamper)
+    finally:
+        connection.close()
+
+    with pytest.raises(sqlite_module.SQLiteInitializationError):
+        async with _opened(restored_path):
+            pass
+    with pytest.raises(SQLiteBackupVerificationError):
+        await asyncio.to_thread(verify_snapshot, restored_path)

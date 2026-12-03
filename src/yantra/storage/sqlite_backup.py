@@ -73,6 +73,12 @@ from yantra.storage.sqlite import (
     _validated_database_path,  # pyright: ignore[reportPrivateUsage]
     _verify_ledger,  # pyright: ignore[reportPrivateUsage]
 )
+from yantra.storage.sqlite_restore_quarantine import (
+    RestoreQuarantineMarker,
+    SQLiteQuarantineMarkerError,
+    install_quarantine_marker,
+    read_quarantine_marker,
+)
 
 _STAGING_PREFIX: Final = ".yantra-sqlite-backup-"
 _HASH_CHUNK_BYTES: Final = 1024 * 1024
@@ -159,11 +165,17 @@ class SQLiteSnapshotReport:
     event_count: int
     size_bytes: int
     sha256: str
+    quarantine: RestoreQuarantineMarker | None = None
 
     @property
     def ok(self) -> bool:
         """Whether SQLite reported a healthy database and no orphan rows."""
         return self.integrity_check == ("ok",) and self.foreign_key_violations == 0
+
+    @property
+    def quarantined(self) -> bool:
+        """Whether this snapshot carries a durable restore-quarantine marker."""
+        return self.quarantine is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -458,6 +470,12 @@ def _validate_snapshot(path: Path, expected_schema_version: int | None) -> SQLit
             raise SQLiteBackupVerificationError("snapshot schema version does not match")
         _validate_event_order(connection)
         _validate_identity(connection)
+        try:
+            quarantine = read_quarantine_marker(connection)
+        except SQLiteQuarantineMarkerError as exc:
+            raise SQLiteBackupVerificationError(
+                "snapshot restore quarantine marker is not valid"
+            ) from exc
         counts = (
             _scalar(connection, "SELECT COUNT(*) FROM sessions"),
             _scalar(connection, "SELECT COUNT(*) FROM runs"),
@@ -479,6 +497,7 @@ def _validate_snapshot(path: Path, expected_schema_version: int | None) -> SQLit
         event_count=counts[3],
         size_bytes=path.stat().st_size,
         sha256=_sha256(path),
+        quarantine=quarantine,
     )
 
 
@@ -567,6 +586,48 @@ def _copy_into_staging(source: Path, staging: Path) -> None:
     for sidecar in _sidecar_paths(staging):
         if sidecar.exists():
             raise SQLiteBackupVerificationError("snapshot left a journal sidecar behind")
+
+
+def _install_quarantine(
+    staging: Path,
+    *,
+    provenance_sha256: str,
+    source_schema_version: int,
+) -> RestoreQuarantineMarker:
+    """Write the durable quarantine marker into a validated staging copy.
+
+    The staging file is self-contained and offline. The marker is installed
+    after the trusted backup has been validated and compared, and before the
+    destination is published, so a published restore is always marked.
+    """
+    connection: sqlite3.Connection | None = None
+    try:
+        try:
+            connection = sqlite3.connect(
+                os.fspath(staging),
+                timeout=BUSY_TIMEOUT_MS / 1000,
+                isolation_level=None,
+            )
+        except sqlite3.Error as exc:
+            raise SQLiteBackupVerificationError(
+                "quarantine marker could not be written to the staged copy"
+            ) from exc
+        try:
+            marker = install_quarantine_marker(
+                connection,
+                provenance_sha256=provenance_sha256,
+                source_schema_version=source_schema_version,
+            )
+        except (sqlite3.Error, SQLiteQuarantineMarkerError) as exc:
+            raise SQLiteBackupVerificationError(
+                "quarantine marker could not be committed to the staged copy"
+            ) from exc
+    finally:
+        _close_quietly(connection)
+    for sidecar in _sidecar_paths(staging):
+        if sidecar.exists():
+            raise SQLiteBackupVerificationError("quarantine marker left a journal sidecar behind")
+    return marker
 
 
 def _produce_snapshot(source: Path, staging: Path) -> None:
@@ -660,6 +721,33 @@ def restore_database(
             source_report.event_count,
         ):
             raise SQLiteBackupVerificationError("restored snapshot differs from the backup")
+        # The trusted copy is compared; now persist quarantine inside the
+        # staged database so the published file refuses ordinary opens until an
+        # authorized reconciliation exists.
+        # A backup taken from an already quarantined restore keeps its original
+        # marker; restoring it again must not replace that evidence.
+        if source_report.quarantine is None:
+            _install_quarantine(
+                staging,
+                provenance_sha256=source_report.sha256,
+                source_schema_version=source_report.schema_version,
+            )
+            _fsync_file(staging)
+        final = _validate_snapshot(staging, expected_schema_version)
+        if final.quarantine is None:
+            raise SQLiteBackupVerificationError("restored snapshot was not quarantined")
+        if (
+            final.session_count,
+            final.run_count,
+            final.message_count,
+            final.event_count,
+        ) != (
+            source_report.session_count,
+            source_report.run_count,
+            source_report.message_count,
+            source_report.event_count,
+        ):
+            raise SQLiteBackupVerificationError("restored snapshot differs from the backup")
         _publish(staging, destination_path)
         published = True
     finally:
@@ -668,7 +756,7 @@ def restore_database(
     return SQLiteRestoreReport(
         backup=backup_path,
         destination=destination_path,
-        snapshot=_snapshot_at(snapshot, destination_path),
+        snapshot=_snapshot_at(final, destination_path),
         restored_at=datetime.now(UTC),
     )
 
