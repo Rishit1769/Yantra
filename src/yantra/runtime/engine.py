@@ -36,6 +36,12 @@ from yantra.runtime.admission import (
     AdmissionScheduler,
     ResourceVector,
 )
+from yantra.runtime.engine_durable_effects import (
+    DurableEffectAuthority,
+    DurableEffectDispatch,
+    EffectDispatchTracker,
+    run_durable_effect,
+)
 from yantra.runtime.host_capacity import HostCapacityController
 from yantra.runtime.models import (
     AgentRunConfig,
@@ -108,6 +114,18 @@ class CancellationToken:
 
 class _CancellationRequested(Exception):
     pass
+
+
+class _EffectUnresolved(_CancellationRequested):
+    """Stop the run here; terminal settlement records the effect as unknown."""
+
+
+class _RunEffectTracker(EffectDispatchTracker):
+    __slots__ = ()
+
+    def require_resolved(self) -> None:
+        if self.unresolved:
+            raise _EffectUnresolved
 
 
 def _canonical_digest(value: object) -> str:
@@ -228,6 +246,7 @@ _DURABLE_ERROR_CODES: Final = frozenset(
         "token_budget_exhausted",
         "token_budget_unverifiable",
         "tool_budget_exhausted",
+        "tool_effect_uncertain",
         "unsupported_capability",
     }
 )
@@ -434,6 +453,7 @@ class AgentExecutionEngine:
         provider_admission: bool = False,
         worker_admission: bool = False,
         exact_grant_resolver: ExactGrantResolver | None = None,
+        durable_effect_dispatch: DurableEffectDispatch | None = None,
         terminal_settlement_allowance_seconds: float = (
             DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS
         ),
@@ -494,6 +514,10 @@ class AgentExecutionEngine:
             )
         self.policy_evaluator = policy_evaluator or DefaultPolicyEvaluator()
         self.exact_grant_resolver = exact_grant_resolver
+        # The single explicit host seam allowed to dispatch a consequential
+        # effect through the durable A/B/C journal. Without it such calls fail
+        # closed before dispatch; no other path widens durability.
+        self.durable_effect_dispatch = durable_effect_dispatch
         self.approval_provider = approval_provider
         self.approval_store = approval_store or InMemoryApprovalStore()
         if not 0 < approval_ttl_seconds <= 3600:
@@ -564,12 +588,23 @@ class AgentExecutionEngine:
             terminal_settlement_allowance=self.terminal_settlement_allowance_seconds,
         )
         await journal.ensure_session()
+        # Only this run's own host can prove a durable effect journal; a memory
+        # host or one opened without effect support leaves consequential calls
+        # denied before dispatch.
+        from yantra.runtime.host import LocalHostEffectUnavailableError
+
+        try:
+            effect_authority: DurableEffectAuthority | None = host.effects
+        except (AttributeError, LocalHostEffectUnavailableError):
+            # An embedding host without an effect surface proves nothing either.
+            effect_authority = None
         return await self._run(
             config,
             cancellation,
             principal=host.principal,
             journal=journal,
             deadline=deadline,
+            effect_authority=effect_authority,
         )
 
     @property
@@ -652,6 +687,7 @@ class AgentExecutionEngine:
         principal: Principal | None = None,
         journal: _RunTransitionJournal | None = None,
         deadline: float | None = None,
+        effect_authority: DurableEffectAuthority | None = None,
     ) -> AgentRunResult:
         scheduler = self.admission
         scheduled = scheduler is not None
@@ -680,6 +716,8 @@ class AgentExecutionEngine:
         # that interrupts such an attempt is ambiguous, so it is not settled as
         # DEADLINE_EXCEEDED; the effect journal owns that settlement later.
         effect_in_flight = False
+        effect_tracker = _RunEffectTracker()
+        durable_available = self._durable_available(effect_authority)
 
         async def set_state(
             target: RunState,
@@ -739,6 +777,11 @@ class AgentExecutionEngine:
             """
             if is_terminal_state(state):
                 return state
+            # However the run is ending, an effect that may have left the host
+            # without a confirmed receipt can only be recorded as unknown.
+            if effect_tracker.unresolved:
+                target = RunState.OUTCOME_UNKNOWN
+                event, error_code = "effect_outcome_unknown", "tool_effect_uncertain"
             if state != target:
                 if state == RunState.READY and target == RunState.FAILED:
                     await set_state(
@@ -823,7 +866,8 @@ class AgentExecutionEngine:
             """
             nonlocal lease, retained_lease
             admitted = scheduler
-            if admitted is None or lease is not None:
+            # A run about to stop on an unresolved effect needs no further slice.
+            if admitted is None or lease is not None or effect_tracker.unresolved:
                 return
             loop = asyncio.get_running_loop()
             if deadline <= loop.time():
@@ -1245,7 +1289,11 @@ class AgentExecutionEngine:
                             )
                         else:
                             decision, exact_binding = self._dispatch_authorization(
-                                config, active_principal, definition, call
+                                config,
+                                active_principal,
+                                definition,
+                                call,
+                                durable_available=durable_available,
                             )
 
                         async def execute_tool(
@@ -1268,7 +1316,17 @@ class AgentExecutionEngine:
                                 )
                             approved = False
                             approved_request: ApprovalRequest | None = None
+                            approved_decision_object: ApprovalDecision | None = None
                             approved_arguments_digest: str | None = None
+                            # A consequential effect is governed by the durable
+                            # A/B/C journal and only the explicit host seam may
+                            # dispatch it. A is the authoritative consumption, so
+                            # the in-memory approval store is not consumed here.
+                            durable_required = (
+                                current_binding is not None
+                                and GrantCondition.VERIFIED_DURABILITY
+                                in current_binding.decision.conditions
+                            )
                             if current_decision.effect == PolicyEffect.APPROVAL_REQUIRED:
                                 approval_provider = self.approval_provider
                                 if approval_provider is None:
@@ -1408,6 +1466,7 @@ class AgentExecutionEngine:
                                             active_principal,
                                             current_definition,
                                             current_call,
+                                            durable_available=durable_available,
                                         )
                                     )
                                     if (
@@ -1431,7 +1490,7 @@ class AgentExecutionEngine:
                                             "tool_approval_mismatched",
                                             "approval no longer matches the authorized invocation",
                                         )
-                                    if not self.approval_store.consume(
+                                    if not durable_required and not self.approval_store.consume(
                                         request, current_definition, decision
                                     ):
                                         add_trace(
@@ -1444,7 +1503,16 @@ class AgentExecutionEngine:
                                         )
                                     approved = True
                                     approved_request = request
-                                    add_trace("approval_consumed", outcome="approved")
+                                    approved_decision_object = decision
+                                    # A consumes the approval for a durable
+                                    # effect; the in-memory store is not the
+                                    # authority there.
+                                    add_trace(
+                                        "approval_consumed"
+                                        if not durable_required
+                                        else "approval_verified",
+                                        outcome="approved" if not durable_required else "durable",
+                                    )
                                     if cancellation is not None and cancellation.is_cancelled:
                                         add_trace(
                                             "approval_cancelled", outcome="consumed_before_dispatch"
@@ -1475,6 +1543,7 @@ class AgentExecutionEngine:
                                         active_principal,
                                         current_definition,
                                         current_call,
+                                        durable_available=durable_available,
                                     )
                                 )
                                 if (
@@ -1495,6 +1564,90 @@ class AgentExecutionEngine:
                                     "tool arguments cannot be serialized safely",
                                 )
                             worker_lease: AdmissionLease | None = None
+
+                            def dispatch_is_stale() -> bool:
+                                """Re-check every bound fact immediately before the claim."""
+                                # Exact bindings are re-resolved after approval
+                                # and any scheduler or worker wait; approved
+                                # invocations also recheck their expiry here,
+                                # immediately before the claim is minted.
+                                if (
+                                    current_binding is None
+                                    and worker_lease is None
+                                    and approved_request is None
+                                ):
+                                    return False
+                                try:
+                                    registered = self.tool_executor.registry.get(current_call.name)
+                                except ToolNotFoundError:
+                                    return True
+                                if registered is not current_definition:
+                                    return True
+                                try:
+                                    observed_digest = _canonical_digest(current_call.arguments)
+                                except (TypeError, ValueError):
+                                    return True
+                                if observed_digest != arguments_digest:
+                                    return True
+                                reauthorized_decision, reauthorized_binding = (
+                                    self._dispatch_authorization(
+                                        config,
+                                        active_principal,
+                                        current_definition,
+                                        current_call,
+                                        durable_available=durable_available,
+                                    )
+                                )
+                                if (
+                                    reauthorized_decision != current_decision
+                                    or reauthorized_binding != current_binding
+                                ):
+                                    return True
+                                return approved_request is not None and (
+                                    datetime.now(UTC) >= approved_request.expires_at
+                                    or approved_request.arguments_sha256 != arguments_digest
+                                    or _authorization_digest(
+                                        config,
+                                        current_definition,
+                                        reauthorized_decision,
+                                        reauthorized_binding,
+                                    )
+                                    != approved_request.authorization_sha256
+                                )
+
+                            if durable_required and current_binding is not None:
+                                # The single trusted path for a consequential
+                                # effect: A/B/C plus the sealed executor. It never
+                                # falls through to the direct tool executor.
+                                def durable_is_current() -> bool:
+                                    if dispatch_is_stale():
+                                        return False
+                                    try:
+                                        snapshot = current_definition.validate_input(
+                                            current_call.model_copy(deep=True).arguments
+                                        )
+                                        observed = _canonical_digest(
+                                            snapshot.model_dump(mode="json")
+                                        )
+                                    except (TypeError, ValueError, YantraError):
+                                        return False
+                                    return observed == approved_arguments_digest
+
+                                return await self._dispatch_durable_effect(
+                                    effect_authority,
+                                    principal=active_principal,
+                                    definition=current_definition,
+                                    call=current_call,
+                                    binding=current_binding,
+                                    approval_request=approved_request,
+                                    approval_decision=approved_decision_object,
+                                    approved_arguments_digest=approved_arguments_digest,
+                                    still_current=durable_is_current,
+                                    tracker=effect_tracker,
+                                    run_id=config.run_id,
+                                    deadline=deadline,
+                                    cancellation=cancellation,
+                                )
                             if (
                                 self.worker_admission
                                 and current_definition.execution_boundary
@@ -1510,57 +1663,6 @@ class AgentExecutionEngine:
                             try:
                                 if deadline <= asyncio.get_running_loop().time():
                                     raise TimeoutError
-
-                                def dispatch_is_stale() -> bool:
-                                    """Re-check every bound fact immediately before the claim."""
-                                    # Exact bindings are re-resolved after approval
-                                    # and any scheduler or worker wait; approved
-                                    # invocations also recheck their expiry here,
-                                    # immediately before the claim is minted.
-                                    if (
-                                        current_binding is None
-                                        and worker_lease is None
-                                        and approved_request is None
-                                    ):
-                                        return False
-                                    try:
-                                        registered = self.tool_executor.registry.get(
-                                            current_call.name
-                                        )
-                                    except ToolNotFoundError:
-                                        return True
-                                    if registered is not current_definition:
-                                        return True
-                                    try:
-                                        observed_digest = _canonical_digest(current_call.arguments)
-                                    except (TypeError, ValueError):
-                                        return True
-                                    if observed_digest != arguments_digest:
-                                        return True
-                                    reauthorized_decision, reauthorized_binding = (
-                                        self._dispatch_authorization(
-                                            config,
-                                            active_principal,
-                                            current_definition,
-                                            current_call,
-                                        )
-                                    )
-                                    if (
-                                        reauthorized_decision != current_decision
-                                        or reauthorized_binding != current_binding
-                                    ):
-                                        return True
-                                    return approved_request is not None and (
-                                        datetime.now(UTC) >= approved_request.expires_at
-                                        or approved_request.arguments_sha256 != arguments_digest
-                                        or _authorization_digest(
-                                            config,
-                                            current_definition,
-                                            reauthorized_decision,
-                                            reauthorized_binding,
-                                        )
-                                        != approved_request.authorization_sha256
-                                    )
 
                                 if dispatch_is_stale():
                                     return self.tool_executor.failure(
@@ -1629,6 +1731,9 @@ class AgentExecutionEngine:
                         call_id=call.call_id,
                         outcome="error" if result.is_error else "success",
                     )
+                    # No sibling tool call or further model turn may follow an
+                    # effect whose outcome is not known.
+                    effect_tracker.require_resolved()
                 if scheduled:
                     await set_state(RunState.READY, event="tools_settled")
                 await set_state(RunState.RUNNING, event="tools_completed")
@@ -1834,12 +1939,18 @@ class AgentExecutionEngine:
             )
         return decision
 
+    def _durable_available(self, authority: DurableEffectAuthority | None) -> bool:
+        """A consequential effect needs this run's durable host and a dispatch seam."""
+        return authority is not None and self.durable_effect_dispatch is not None
+
     def _dispatch_authorization(
         self,
         config: AgentRunConfig,
         principal: Principal,
         definition: ToolDefinition,
         call: ToolCall,
+        *,
+        durable_available: bool,
     ) -> tuple[PolicyDecision, ExactDispatchBinding | None]:
         """Combine legacy run authority with optional exact grant resolution.
 
@@ -1891,10 +2002,9 @@ class AgentExecutionEngine:
         if proposal.effect_class is EffectClass.PRIVILEGED:
             # This engine can dispatch only the trusted in-process/fixed-worker paths.
             return _denied(PolicyReason.UNSAFE_BOUNDARY), None
-        if GrantCondition.VERIFIED_DURABILITY in exact.conditions:
-            # The engine has no durable dispatch claim or effect journal yet,
-            # so an external or destructive effect cannot be recorded before
-            # dispatch and must fail closed even when the host claims storage.
+        if GrantCondition.VERIFIED_DURABILITY in exact.conditions and not durable_available:
+            # A consequential effect needs both this run's durable host and an
+            # explicit dispatch seam; otherwise it is denied before approval.
             return _denied(PolicyReason.DURABILITY_UNAVAILABLE), None
         if (
             legacy.effect is PolicyEffect.APPROVAL_REQUIRED
@@ -1918,6 +2028,81 @@ class AgentExecutionEngine:
             decision=exact,
         )
         return decision, binding
+
+    async def _dispatch_durable_effect(
+        self,
+        authority: DurableEffectAuthority | None,
+        *,
+        principal: Principal,
+        definition: ToolDefinition,
+        call: ToolCall,
+        binding: ExactDispatchBinding,
+        approval_request: ApprovalRequest | None,
+        approval_decision: ApprovalDecision | None,
+        approved_arguments_digest: str | None,
+        still_current: Callable[[], bool],
+        tracker: EffectDispatchTracker,
+        run_id: UUID,
+        deadline: float,
+        cancellation: CancellationToken | None,
+    ) -> ToolResult:
+        """Dispatch one consequential effect through the trusted A/B/C seam.
+
+        Fails closed without invoking the executor when the seam or host support
+        is absent, the live capability is withdrawn, or any step contradicts the
+        approved effect. ``tracker`` tells the run loop whether the effect may
+        have left the host, whatever result or error comes back here.
+        """
+
+        def unavailable() -> ToolResult:
+            return self.tool_executor.failure(
+                call,
+                "tool_effect_unavailable",
+                "durable effect dispatch failed closed before a known outcome",
+            )
+
+        seam = self.durable_effect_dispatch
+        if (
+            seam is None
+            or authority is None
+            or approval_request is None
+            or approval_decision is None
+        ):
+            return unavailable()
+        try:
+            validated = definition.validate_input(call.model_copy(deep=True).arguments)
+            arguments = validated.model_dump(mode="json")
+            if _canonical_digest(arguments) != approved_arguments_digest:
+                return unavailable()
+            outcome = await run_durable_effect(
+                seam,
+                authority,
+                principal=principal,
+                run_id=run_id,
+                approval_request=approval_request,
+                approval_decision=approval_decision,
+                exact_binding=binding,
+                arguments=arguments,
+                still_current=still_current,
+                tracker=tracker,
+                deadline=deadline,
+                cancellation=(None if cancellation is None else lambda: cancellation.is_cancelled),
+                settlement_allowance_seconds=self.terminal_settlement_allowance_seconds,
+            )
+        except TimeoutError:
+            raise
+        except Exception:
+            return unavailable()
+        payload = outcome.as_tool_payload()
+        if outcome.is_error:
+            payload["error_code"] = outcome.error_code
+            payload["message"] = outcome.message
+        return ToolResult(
+            call_id=call.call_id,
+            name=definition.name,
+            result=payload,
+            is_error=outcome.is_error,
+        )
 
     async def _await(
         self,
@@ -1993,6 +2178,11 @@ class AgentExecutionEngine:
         *,
         final_message: Message | None = None,
     ) -> AgentRunResult:
+        if state is RunState.OUTCOME_UNKNOWN:
+            # The recorded state is authoritative over whichever stop reached it.
+            reason = AgentTerminationReason.TOOL_FAILURE
+            error_code = "tool_effect_uncertain"
+            error_message = "effect outcome is unresolved and requires reconciliation"
         return AgentRunResult(
             run_id=config.run_id,
             session_id=config.session_id,
