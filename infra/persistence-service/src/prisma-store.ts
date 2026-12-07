@@ -94,7 +94,12 @@ import {
   PersistenceServiceError,
   PersistenceUnavailableError,
 } from "./errors.js";
-import type { EventPage, MessagePage, PersistenceStore } from "./store.js";
+import type {
+  EffectAuthorizationStore,
+  EventPage,
+  MessagePage,
+  PersistenceStore,
+} from "./store.js";
 
 const ROLE_TO_DB: Record<MessageRole, DbMessageRole> = {
   system: DbMessageRole.SYSTEM,
@@ -249,7 +254,7 @@ const MAX_FENCING_VERSION = 2_147_483_647;
 
 type Transaction = Prisma.TransactionClient;
 
-export class PrismaPersistenceStore implements PersistenceStore {
+export class PrismaPersistenceStore implements PersistenceStore, EffectAuthorizationStore {
   readonly #client: PrismaClient;
   readonly #effectAuthority: TrustedEffectAuthority | null;
 

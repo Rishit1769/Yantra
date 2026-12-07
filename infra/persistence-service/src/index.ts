@@ -159,4 +159,9 @@ export { PrismaPersistenceStore } from "./prisma-store.js";
 
 export { TrustedOutcomeRecorder } from "./outcome-recorder.js";
 
-export type { EventPage, MessagePage, PersistenceStore } from "./store.js";
+export type {
+  EffectAuthorizationStore,
+  EventPage,
+  MessagePage,
+  PersistenceStore,
+} from "./store.js";

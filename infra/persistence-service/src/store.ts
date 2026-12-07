@@ -18,11 +18,13 @@ import type {
   AcquireWorkerLeaseInput,
   AppendEventInput,
   AppendMessageInput,
+  AuthorizeEffectAttemptInput,
   CreateRunInput,
   CreateSessionInput,
   RecordExecutionOutcomeInput,
   RunTransitionInput,
   RunTransitionResult,
+  StoredAuthorizedEffectAttempt,
   StoredCheckpoint,
   StoredEvent,
   StoredExecutionOutcome,
@@ -140,4 +142,34 @@ export interface PersistenceStore {
     runId: string,
     page: EventPage,
   ): Promise<readonly StoredEvent[]>;
+}
+
+/**
+ * Optional effect-journal capability over the same authenticated store.
+ *
+ * It is separate from {@link PersistenceStore} because the durable effect
+ * journal is optional: the base service keeps working without it, while a
+ * deployment that exposes `POST /v1/effects/authorize-attempt` must inject a
+ * store that implements it. The handler resolves this capability at request
+ * time and fails closed when it is absent, so no host adapter can silently
+ * admit an effect attempt without the verified transaction-A authority.
+ *
+ * Implementations must hold the live-policy authority themselves; there is no
+ * caller-supplied fallback and no configuration that turns authority off.
+ */
+export interface EffectAuthorizationStore {
+  /**
+   * Commit transaction A for one pre-provisioned first effect attempt.
+   *
+   * Inside one serializable transaction the store locks the exact scoped run,
+   * task, tool execution and linked invocation, effect, latest lease and
+   * approval; samples the database clock and live policy after the locks; and
+   * revalidates the immutable binding before consuming the approval, recording
+   * the attempt and appending the ordered event together. Nothing external is
+   * dispatched.
+   */
+  authorizeEffectAttempt(
+    identity: WorkloadIdentity,
+    input: AuthorizeEffectAttemptInput,
+  ): Promise<StoredAuthorizedEffectAttempt>;
 }

@@ -22,6 +22,7 @@
  *   GET  /v1/runs/{id}/checkpoints/{id} read one committed safe-boundary checkpoint
  *   POST /v1/workers/leases            claim or renew one fenced task lease
  *   POST /v1/executions/{id}/outcome    settle one dispatched tool execution
+ *   POST /v1/effects/authorize-attempt  admit one pre-provisioned first effect attempt
  *
  * TLS is terminated by the deployment proxy in front of this handler; the
  * bearer token is only meaningful over an authenticated transport. JSON bodies
@@ -47,6 +48,7 @@ import {
   parseAppendEvent,
   parseAppendMessage,
   parseAcquireWorkerLease,
+  parseAuthorizeEffectAttempt,
   parseCreateRun,
   parseCreateSession,
   parseCursor,
@@ -54,6 +56,7 @@ import {
   parseRecordExecutionOutcome,
   parseRunTransition,
   type Scope,
+  type StoredAuthorizedEffectAttempt,
   type WorkloadIdentity,
 } from "./contracts.js";
 import {
@@ -62,10 +65,11 @@ import {
   NotFoundError,
   PayloadTooLargeError,
   PersistenceServiceError,
+  PersistenceUnavailableError,
   UnsupportedVersionError,
   ValidationError,
 } from "./errors.js";
-import type { PersistenceStore } from "./store.js";
+import type { EffectAuthorizationStore, PersistenceStore } from "./store.js";
 
 export interface ServiceRequest {
   readonly method: string;
@@ -300,6 +304,17 @@ export function createServiceHandler(options: HandlerOptions): ServiceHandler {
         return await recordExecutionOutcome(context);
       }
 
+      if (
+        segments.length === 3 &&
+        segments[1] === "effects" &&
+        segments[2] === "authorize-attempt"
+      ) {
+        if (method !== "POST") {
+          throw new MethodNotAllowedError();
+        }
+        return await authorizeEffectAttempt(context);
+      }
+
       throw new NotFoundError("the requested route does not exist");
     } catch (error) {
       return errorResponse(error);
@@ -451,6 +466,73 @@ async function recordExecutionOutcome(context: RouteContext): Promise<ServiceRes
     parseRecordExecutionOutcome(body),
   );
   return json(200, versionEnvelope({ outcome }));
+}
+
+/**
+ * Admit one pre-provisioned first effect attempt (dream_build.md 12.5, 12.6).
+ *
+ * Effect admission is a dedicated write grant: session, event, lease and
+ * execution scopes do not imply the right to consume an approval or mint a
+ * dispatch claim. The route is a thin transport over the verified transaction-A
+ * store method: it authenticates, requires `effects:write`, validates the exact
+ * bounded payload, and delegates. Owner and tenant come only from the verified
+ * identity; a body assertion is cross-checked and ignored.
+ *
+ * The store owns the live-policy authority and the database clock, so a store
+ * without a trusted authority fails closed (503) and no caller can supply a
+ * policy version that the store has not sampled inside the admission
+ * transaction. Nothing here dispatches: transaction A records authorization,
+ * consumes the single-use approval and commits the ordered event only.
+ *
+ * The response is a minimal confirmation. Claim material, the claim digest and
+ * private journal/evidence rows are never echoed, so no caller can turn this
+ * response into a usable dispatch permit.
+ */
+async function authorizeEffectAttempt(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "effects:write");
+  const body = requireBody(context.request);
+  crossCheckIdentity(body, context.identity);
+  const authorized = await requireEffectAuthorization(context.store).authorizeEffectAttempt(
+    context.identity,
+    parseAuthorizeEffectAttempt(body),
+  );
+  return json(200, versionEnvelope({ authorization: effectAuthorizationConfirmation(authorized) }));
+}
+
+/** Public confirmation of a committed transaction A. No claim material. */
+function effectAuthorizationConfirmation(authorized: StoredAuthorizedEffectAttempt) {
+  return {
+    effectId: authorized.effectId,
+    effectState: authorized.effectState,
+    attemptNumber: authorized.attemptNumber,
+    executionId: authorized.executionId,
+    approvalId: authorized.approvalId,
+    approvalConsumedAt: authorized.approvalConsumedAt,
+    policyVersion: authorized.policyVersion,
+    proposalDigest: authorized.proposalDigest,
+    idempotencyRef: authorized.idempotencyRef,
+    eventId: authorized.eventId,
+    eventSequence: authorized.eventSequence,
+    committedVersion: authorized.committedVersion,
+    committedAt: authorized.committedAt,
+  };
+}
+
+/**
+ * Resolve the optional effect-authorization capability on the injected store.
+ *
+ * The base `PersistenceStore` port deliberately excludes the effect journal, so
+ * a host adapter that does not implement it must fail closed rather than fall
+ * back to caller-supplied authority.
+ */
+function requireEffectAuthorization(store: PersistenceStore): EffectAuthorizationStore {
+  const candidate = store as Partial<EffectAuthorizationStore>;
+  if (typeof candidate.authorizeEffectAttempt !== "function") {
+    throw new PersistenceUnavailableError(
+      "effect authorization is not available for this deployment",
+    );
+  }
+  return candidate as EffectAuthorizationStore;
 }
 
 function requirePathUuid(value: string | undefined, field: string): string {

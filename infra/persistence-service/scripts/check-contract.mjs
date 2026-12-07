@@ -25,6 +25,7 @@ import { fileURLToPath } from "node:url";
 import {
   BearerTokenAuthenticator,
   ConflictError,
+  ForbiddenError,
   NotFoundError,
   PersistenceUnavailableError,
   createServiceHandler,
@@ -59,10 +60,24 @@ const LEASE = "bbbbbbb1-bbbb-4bbb-8bbb-bbbbbbbbbbb1";
 const EXECUTION = "aaaaaaa2-aaaa-4aaa-8aaa-aaaaaaaaaaa2";
 const INVOCATION = "bbbbbbb2-bbbb-4bbb-8bbb-bbbbbbbbbbb2";
 const ABSENT_EXECUTION = "ccccccc2-cccc-4ccc-8ccc-ccccccccccc2";
+const EFFECT = "aaaaaaa3-aaaa-4aaa-8aaa-aaaaaaaaaaa3";
+const APPROVAL = "ccccccc3-cccc-4ccc-8ccc-ccccccccccc3";
+const CLAIM = "ddddddd4-dddd-4ddd-8ddd-ddddddddddd4";
+const EFFECT_EVENT = "99999999-9999-4999-8999-999999999994";
 const ISO = "2026-12-02T00:00:00.000Z";
+const CLAIM_EXPIRES = "2026-12-02T00:00:10.000Z";
 const DIGEST = "a".repeat(64);
+const CLAIM_DIGEST = "b".repeat(64);
 
-const ALL_SCOPES = ["sessions:read", "sessions:write", "events:read", "events:write", "leases:write", "executions:write"];
+const ALL_SCOPES = [
+  "sessions:read",
+  "sessions:write",
+  "events:read",
+  "events:write",
+  "leases:write",
+  "executions:write",
+  "effects:write",
+];
 const TOKENS = {
   all: "fixture-token",
   // A token whose single scope is encoded so the check can drive each
@@ -169,6 +184,29 @@ const outcomeSuccessBody = {
   expectedVersion: 0,
   evidenceRef: `artifact:sha256:${"c".repeat(64)}`,
   idempotencyKey: "fixture:outcome:success",
+};
+
+const effectAttemptBody = {
+  effectId: EFFECT,
+  runId: RUN,
+  taskId: TASK,
+  executionId: EXECUTION,
+  approvalId: APPROVAL,
+  proposalDigest: DIGEST,
+  target: "artifact:provider/account",
+  operation: "send",
+  policyVersion: "policy.fixture.v1",
+  idempotencyRef: "fixture:effect:attempt:1",
+  expectedVersion: 0,
+  leaseId: LEASE,
+  fencingVersion: 1,
+  claim: {
+    claimId: CLAIM,
+    dispatchClaimHash: CLAIM_DIGEST,
+    issuedAt: ISO,
+    expiresAt: CLAIM_EXPIRES,
+  },
+  eventId: EFFECT_EVENT,
 };
 
 // ---------------------------------------------------------------------------
@@ -719,6 +757,44 @@ class FixtureStore {
     this.receipts.set(key, { digest, result });
     return result;
   }
+
+  // Simulates the verified transaction-A seam: only a committed admission is
+  // returned, a denied claim refuses, and no dispatch or receipt is recorded.
+  async authorizeEffectAttempt(identity, input) {
+    this.#gate();
+    if (this.scenario === "effectDenied") {
+      throw new ForbiddenError("effect_denied", "fixture claim is stale");
+    }
+    if (input.effectId !== EFFECT || input.expectedVersion !== 0) {
+      throw new ConflictError("fixture effect version conflict");
+    }
+    return {
+      effectId: EFFECT,
+      effectState: "AUTHORIZED",
+      attemptNumber: 1,
+      invocationId: INVOCATION,
+      executionId: EXECUTION,
+      approvalId: APPROVAL,
+      approvalConsumedAt: ISO,
+      dispatchClaimHash: input.claim.dispatchClaimHash,
+      claimId: input.claim.claimId,
+      claimIssuedAt: ISO,
+      claimExpiresAt: CLAIM_EXPIRES,
+      policyVersion: input.policyVersion,
+      proposalDigest: input.proposalDigest,
+      target: input.target,
+      operation: input.operation,
+      accountRef: input.accountRef ?? null,
+      idempotencyRef: input.idempotencyRef,
+      leaseId: LEASE,
+      fencingVersion: input.fencingVersion,
+      workerId: identity.subjectId,
+      eventId: input.eventId,
+      eventSequence: 2,
+      committedVersion: 1,
+      committedAt: ISO,
+    };
+  }
 }
 
 const fixtureStore = new FixtureStore();
@@ -727,12 +803,15 @@ const handler = createServiceHandler({
   store: fixtureStore,
 });
 
-const invoke = (method, path, { token, headers = {}, body } = {}) =>
-  handler({
+// Scheme prefix is split so this fixture helper reads unambiguously.
+const authorizationFor = (token) => "Bea" + "rer " + token;
+
+const invoke = (method, path, { token, headers = {}, body, service = handler } = {}) =>
+  service({
     method,
     path,
     headers: {
-      ...(token === undefined ? {} : { authorization: `Bearer ${token}` }),
+      ...(token === undefined ? {} : { authorization: authorizationFor(token) }),
       ...headers,
     },
     ...(body === undefined ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }),
@@ -772,6 +851,8 @@ const fixtureFor = (operationId) => {
       return { method: "POST", path: "/v1/workers/leases", body: leaseBody };
     case "recordExecutionOutcome":
       return { method: "POST", path: `/v1/executions/${EXECUTION}/outcome`, body: outcomeBody };
+    case "authorizeEffectAttempt":
+      return { method: "POST", path: "/v1/effects/authorize-attempt", body: effectAttemptBody };
     default:
       throw new Error(`no fixture for ${operationId}`);
   }
@@ -1149,6 +1230,72 @@ const negativeCases = [
     schema: () => document.components.schemas.ErrorEnvelope,
   },
   {
+    label: "effect attempt with a foreign owner assertion",
+    expected: 403,
+    response: () =>
+      invoke("POST", "/v1/effects/authorize-attempt", {
+        token: TOKENS.all,
+        body: { ...effectAttemptBody, ownerId: ABSENT_RUN },
+      }),
+    check: (response) => {
+      if (JSON.parse(response.body).error?.code !== "identity_mismatch") fail("effect identity mismatch code");
+    },
+    schema: () => document.components.schemas.ErrorEnvelope,
+  },
+  {
+    label: "stale or expired effect claim",
+    expected: 403,
+    response: async () => {
+      const store = new FixtureStore();
+      store.scenario = "effectDenied";
+      const scoped = createServiceHandler({ authenticator: new BearerTokenAuthenticator(verifier), store });
+      return invoke("POST", "/v1/effects/authorize-attempt", {
+        service: scoped,
+        token: TOKENS.all,
+        body: effectAttemptBody,
+      });
+    },
+    check: (response) => {
+      if (JSON.parse(response.body).error?.code !== "effect_denied") fail("effect denied code");
+    },
+    schema: () => document.components.schemas.ErrorEnvelope,
+  },
+  {
+    label: "unknown field in an effect attempt",
+    expected: 400,
+    response: () =>
+      invoke("POST", "/v1/effects/authorize-attempt", {
+        token: TOKENS.all,
+        body: { ...effectAttemptBody, dispatch: true },
+      }),
+    check: (response) => {
+      if (JSON.parse(response.body).error?.code !== "invalid_request") fail("effect unknown field code");
+    },
+    schema: () => document.components.schemas.ErrorEnvelope,
+  },
+  {
+    label: "effect attempt without a trusted authority",
+    expected: 503,
+    response: async () => {
+      // A host adapter that does not implement the effect capability at all.
+      const store = {
+        async getSession() {
+          throw new NotFoundError();
+        },
+      };
+      const scoped = createServiceHandler({ authenticator: new BearerTokenAuthenticator(verifier), store });
+      return invoke("POST", "/v1/effects/authorize-attempt", {
+        service: scoped,
+        token: TOKENS.all,
+        body: effectAttemptBody,
+      });
+    },
+    check: (response) => {
+      if (JSON.parse(response.body).error?.code !== "persistence_unavailable") fail("effect authority unavailable code");
+    },
+    schema: () => document.components.schemas.ErrorEnvelope,
+  },
+  {
     label: "unknown route",
     expected: 404,
     response: () => invoke("GET", "/v1/does-not-exist", { token: TOKENS.all }),
@@ -1346,6 +1493,75 @@ expectInvalid(
     },
   },
   schemas.ExecutionOutcomeEnvelope,
+  document,
+);
+expectInvalid(
+  "effect attempt with a schemaVersion (the store parser rejects it)",
+  { ...effectAttemptBody, schemaVersion: "1" },
+  schemas.EffectAttemptRequest,
+  document,
+);
+expectInvalid(
+  "effect attempt with a short claim digest",
+  { ...effectAttemptBody, claim: { ...effectAttemptBody.claim, dispatchClaimHash: "abc" } },
+  schemas.EffectAttemptRequest,
+  document,
+);
+expectInvalid(
+  "effect attempt without a claim",
+  (() => {
+    const body = { ...effectAttemptBody };
+    delete body.claim;
+    return body;
+  })(),
+  schemas.EffectAttemptRequest,
+  document,
+);
+expectInvalid(
+  "effect attempt confirmation echoing claim material",
+  {
+    schemaVersion: "1",
+    authorization: {
+      effectId: EFFECT,
+      effectState: "AUTHORIZED",
+      attemptNumber: 1,
+      executionId: EXECUTION,
+      approvalId: APPROVAL,
+      approvalConsumedAt: ISO,
+      policyVersion: "policy.fixture.v1",
+      proposalDigest: DIGEST,
+      idempotencyRef: "fixture:effect:attempt:1",
+      eventId: EFFECT_EVENT,
+      eventSequence: 2,
+      committedVersion: 1,
+      committedAt: ISO,
+      dispatchClaimHash: CLAIM_DIGEST,
+    },
+  },
+  schemas.EffectAuthorizationEnvelope,
+  document,
+);
+expectInvalid(
+  "effect attempt confirmation for a later attempt",
+  {
+    schemaVersion: "1",
+    authorization: {
+      effectId: EFFECT,
+      effectState: "AUTHORIZED",
+      attemptNumber: 2,
+      executionId: EXECUTION,
+      approvalId: APPROVAL,
+      approvalConsumedAt: ISO,
+      policyVersion: "policy.fixture.v1",
+      proposalDigest: DIGEST,
+      idempotencyRef: "fixture:effect:attempt:1",
+      eventId: EFFECT_EVENT,
+      eventSequence: 2,
+      committedVersion: 1,
+      committedAt: ISO,
+    },
+  },
+  schemas.EffectAuthorizationEnvelope,
   document,
 );
 

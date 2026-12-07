@@ -4,7 +4,7 @@
     "title": "YANTRA Persistence Service",
     "version": "1.0.0",
     "summary": "Versioned, authenticated HTTP/JSON contract for implemented v1 persistence routes.",
-    "description": "Machine-readable agreement for the optional TypeScript/Prisma persistence service (dream_build.md 12.6-12.7). It publishes only behaviour implemented in infra/persistence-service: health, authenticated capability negotiation, session create/read, message append/list, run create/read, run transition with checkpoint and exact replay, event append/list, exact owner-scoped checkpoint read, and authenticated fenced task lease claim/renewal. Identity is never read from a body; the bearer credential is verified by the deployment and its owner/tenant scope the request. An optional ownerId/tenantId body assertion is only cross-checked and never grants access. Requests are bounded by 1 MiB of UTF-8 body; list responses are bounded by limit=200. The transport origin, TLS termination and token verification policy are deployment responsibilities; see docs/database/persistence-service.md.",
+    "description": "Machine-readable agreement for the optional TypeScript/Prisma persistence service (dream_build.md 12.6-12.7). It publishes only behaviour implemented in infra/persistence-service: health, authenticated capability negotiation, session create/read, message append/list, run create/read, run transition with checkpoint and exact replay, event append/list, exact owner-scoped checkpoint read, authenticated fenced task lease claim/renewal, and exact effect-attempt authorization from a host-minted single-use claim. Identity is never read from a body; the bearer credential is verified by the deployment and its owner/tenant scope the request. An optional ownerId/tenantId body assertion is only cross-checked and never grants access. Requests are bounded by 1 MiB of UTF-8 body; list responses are bounded by limit=200. The transport origin, TLS termination and token verification policy are deployment responsibilities; see docs/database/persistence-service.md.",
     "contact": { "name": "YANTRA maintainers" },
     "license": { "name": "Apache License 2.0", "identifier": "Apache-2.0" }
   },
@@ -16,7 +16,8 @@
     { "name": "sessions", "description": "Owner-scoped session and message records." },
     { "name": "runs", "description": "Owner-scoped run state, transitions, ordered events and checkpoints." },
     { "name": "workers", "description": "Authenticated fenced task lease claim and renewal." },
-    { "name": "executions", "description": "Authenticated settlement of a dispatched tool execution." }
+    { "name": "executions", "description": "Authenticated settlement of a dispatched tool execution." },
+    { "name": "effects", "description": "Authenticated admission of one pre-provisioned effect attempt; no dispatch." }
   ],
   "paths": {
     "/v1/health": {
@@ -457,6 +458,40 @@
           "503": { "$ref": "#/components/responses/Unavailable" }
         }
       }
+    },
+    "/v1/effects/authorize-attempt": {
+      "post": {
+        "operationId": "authorizeEffectAttempt",
+        "tags": ["effects"],
+        "summary": "Admit one pre-provisioned effect attempt from a host-minted claim.",
+        "x-yantra-scope": "effects:write",
+        "description": "Commits durable effect-journal transaction A for one pre-provisioned first attempt (dream_build.md 12.5-12.6). Inside one SERIALIZABLE transaction the store locks the exact scoped run, task, tool execution and linked TOOL invocation, the pre-provisioned effect, the latest worker lease and the approval; samples the database clock and the host-owned live policy after the locks; revalidates the immutable proposal digest, target/operation/account, expectedVersion 0, latest worker fence, unconsumed and unexpired approval, claim lifetime and the canonical claim digest; then consumes the approval, records the attempt and appends one ordered event together. expectedVersion is 0 because this route admits only the first attempt. The route never dispatches, never settles a receipt, never mints evidence and has no executor: transaction B (redemption) and transaction C (settlement) are not reachable from it. An absent or foreign effect, run, task, execution or approval is 404; a stale version, consumed approval or competing admission is 409; a stale policy, expired claim, expired lease/approval/run deadline, mismatched claim digest or foreign lease fence is 403 effect_denied. A store injected without the effect-authorization capability, or without a live trusted policy authority, is 503 and writes nothing. The response is a minimal scoped confirmation of the committed admission; claim material, the claim digest and private journal or evidence rows are never echoed.",
+        "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/EffectAttemptRequest" } }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The committed effect-attempt authorization, or a refusal.",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/EffectAuthorizationEnvelope" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
     }
   },
   "components": {
@@ -557,7 +592,7 @@
         }
       },
       "Forbidden": {
-        "description": "The verified identity lacks the route scope (insufficient_scope) or asserted a different owner/tenant (identity_mismatch).",
+        "description": "The verified identity lacks the route scope (insufficient_scope) or asserted a different owner/tenant (identity_mismatch). The effect-attempt route additionally returns effect_denied when the proposal, claim, live policy or current fence no longer authorizes the attempt.",
         "content": {
           "application/json": { "schema": { "$ref": "#/components/schemas/ErrorEnvelope" } }
         }
@@ -624,6 +659,7 @@
                   "identity_mismatch",
                   "not_found",
                   "conflict",
+                  "effect_denied",
                   "persistence_unavailable",
                   "internal_error"
                 ]
@@ -1216,6 +1252,109 @@
         "properties": {
           "schemaVersion": { "type": "string", "const": "1" },
           "outcome": { "$ref": "#/components/schemas/ExecutionOutcome" }
+        }
+      },
+      "EffectAttemptClaim": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["claimId", "dispatchClaimHash", "issuedAt", "expiresAt"],
+        "properties": {
+          "claimId": { "type": "string", "format": "uuid" },
+          "dispatchClaimHash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "issuedAt": { "type": "string", "format": "date-time" },
+          "expiresAt": { "type": "string", "format": "date-time" }
+        },
+        "description": "Host-minted single-use dispatch claim material. The store recomputes the canonical digest over the exact scope and attempt and refuses a hash that binds fewer fields; the claim is bounded to 30 seconds and may not outlive the lease fence, approval or run deadline."
+      },
+      "EffectAttemptRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "effectId",
+          "runId",
+          "taskId",
+          "executionId",
+          "approvalId",
+          "proposalDigest",
+          "target",
+          "operation",
+          "policyVersion",
+          "idempotencyRef",
+          "expectedVersion",
+          "leaseId",
+          "fencingVersion",
+          "claim",
+          "eventId"
+        ],
+        "properties": {
+          "effectId": { "type": "string", "format": "uuid" },
+          "runId": { "type": "string", "format": "uuid" },
+          "taskId": { "type": "string", "format": "uuid" },
+          "executionId": { "type": "string", "format": "uuid" },
+          "approvalId": { "type": "string", "format": "uuid" },
+          "proposalDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "target": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "operation": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "accountRef": {
+            "anyOf": [
+              { "type": "string", "minLength": 1, "maxLength": 256 },
+              { "type": "null" }
+            ]
+          },
+          "policyVersion": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "idempotencyRef": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "expectedVersion": { "type": "integer", "minimum": 0 },
+          "leaseId": { "type": "string", "format": "uuid" },
+          "fencingVersion": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+          "claim": { "$ref": "#/components/schemas/EffectAttemptClaim" },
+          "eventId": { "type": "string", "format": "uuid" },
+          "ownerId": { "type": "string", "format": "uuid" },
+          "tenantId": { "type": "string", "format": "uuid" }
+        },
+        "description": "Exact transaction-A admission payload for one pre-provisioned first attempt. No schemaVersion is accepted, matching the store parser. Only expectedVersion 0 can be admitted: the store rejects any later attempt index with 409 because retry authority is a separate unit. owner/tenant are never taken from the body: an assertion is cross-checked and ignored. The effect, run, task, execution, approval and lease must already exist in the authenticated scope; this route never creates them and never accepts a raw payload or success flag."
+      },
+      "EffectAuthorization": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "effectId",
+          "effectState",
+          "attemptNumber",
+          "executionId",
+          "approvalId",
+          "approvalConsumedAt",
+          "policyVersion",
+          "proposalDigest",
+          "idempotencyRef",
+          "eventId",
+          "eventSequence",
+          "committedVersion",
+          "committedAt"
+        ],
+        "properties": {
+          "effectId": { "type": "string", "format": "uuid" },
+          "effectState": { "type": "string", "const": "AUTHORIZED" },
+          "attemptNumber": { "type": "integer", "const": 1 },
+          "executionId": { "type": "string", "format": "uuid" },
+          "approvalId": { "type": "string", "format": "uuid" },
+          "approvalConsumedAt": { "type": "string", "format": "date-time" },
+          "policyVersion": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "proposalDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "idempotencyRef": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "eventId": { "type": "string", "format": "uuid" },
+          "eventSequence": { "type": "integer", "minimum": 1 },
+          "committedVersion": { "type": "integer", "minimum": 1 },
+          "committedAt": { "type": "string", "format": "date-time" }
+        },
+        "description": "Minimal confirmation of one committed transaction A. It deliberately omits claim material (claimId, dispatchClaimHash, claim issue/expiry), the lease/worker binding, target/account details and every private journal or evidence row, so no response can be turned into a usable dispatch permit."
+      },
+      "EffectAuthorizationEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schemaVersion", "authorization"],
+        "properties": {
+          "schemaVersion": { "type": "string", "const": "1" },
+          "authorization": { "$ref": "#/components/schemas/EffectAuthorization" }
         }
       }
     }

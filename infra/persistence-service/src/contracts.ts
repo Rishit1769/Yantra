@@ -50,7 +50,8 @@ export type Scope =
   | "events:read"
   | "events:write"
   | "leases:write"
-  | "executions:write";
+  | "executions:write"
+  | "effects:write";
 
 /**
  * Wire run states. The values are the exact lowercase strings serialized by
