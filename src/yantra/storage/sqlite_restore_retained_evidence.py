@@ -48,7 +48,10 @@ derives the complete effect scope of the restored file with
 :func:`inspect_restore_effect_inventory`, requires evidence that answers that
 inventory run for run, accepts typed post-backup-only attempts that exist solely
 in retained host records, and runs every run's merge in one writer transaction.
-It still never releases the store.
+It also accepts :class:`RetainedPostBackupRun` entries for runs the host created
+after the snapshot: those runs have no row in the file, so only their retained
+claims and a conservative disposition are recorded — the merge never invents a
+session, run, task or effect row. It still never releases the store.
 
 Trust boundary
 --------------
@@ -432,6 +435,27 @@ class RetainedPostBackupAttempt:
 
 
 @dataclass(frozen=True, slots=True)
+class RetainedPostBackupRun:
+    """A run that exists only in retained host records, never in the snapshot.
+
+    A verified backup is a point-in-time copy. A run started after the snapshot
+    was taken leaves no ``sessions``/``runs`` row and no effect row inside the
+    restored file, so the snapshot inventory cannot see it at all. The host may
+    still hold the claims it authorized for that run, and those claims must be
+    fenced before anything resumes. This type declares that exact run and the
+    exact attempts the host retained for it.
+
+    The merge never fabricates snapshot rows for such a run: no session, run,
+    task or effect row is inserted. Only the restore ledger records the claim
+    invalidations and a conservative disposition, so the file stays a truthful
+    copy of the backup while the retained claims are durably fenced.
+    """
+
+    scope: RecoveryEffectScope
+    attempts: tuple[RetainedPostBackupAttempt, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class RestoreUnresolvedAttempt:
     """One attempt the quarantined snapshot left without a final outcome."""
 
@@ -479,11 +503,16 @@ class RestoreReconciliationEvidence:
 
     ``inventory_digest`` binds the evidence to the exact inventory of the
     restored file; ``runs`` must answer that inventory run for run.
+    ``post_backup_runs`` covers runs the host created after the snapshot was
+    taken: they have no row in the file, so they can only be reconciled from
+    trusted retained records, and the merge never invents snapshot rows for
+    them.
     """
 
     inventory_digest: str
     runs: tuple[RestoreRunReconciliationEvidence, ...]
     generated_at: datetime
+    post_backup_runs: tuple[RetainedPostBackupRun, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -540,6 +569,7 @@ class RestoreReconciliationReport:
     outstanding: tuple[OutstandingRestoreEffect, ...]
     first_merge: bool
     changed: bool
+    post_backup_run_count: int = 0
 
 
 class _PersistedAttempt:
@@ -1235,18 +1265,54 @@ def _merge_in_transaction(
             attempt.disposition.resolved,
         )
         classes_by_effect.setdefault(attempt.effect_id, []).append(attempt.disposition)
-    incoming_dispositions: dict[UUID, str] = {}
-    unresolved_counts: dict[UUID, int] = {}
-    for effect_id, classes in classes_by_effect.items():
-        disposition, open_attempts = _effect_disposition(classes)
-        incoming_dispositions[effect_id] = disposition
-        unresolved_counts[effect_id] = open_attempts
     incoming_tombstones = {
         (tombstone.kind.value, tombstone.resource_digest): (
             f"{tombstone.tombstone_digest}\x00{_utc_text(tombstone.revoked_at)}"
         )
         for tombstone in evidence.tombstones
     }
+    return _persist_merge(
+        connection,
+        scope=scope,
+        marker=marker,
+        provenance=provenance,
+        evidence_digest=bundle_digest,
+        incoming_claims=incoming_claims,
+        classes_by_effect=classes_by_effect,
+        incoming_tombstones=incoming_tombstones,
+        outcome_count=len(evidence.outcomes) + len(post_backup),
+        tombstones=evidence.tombstones,
+        now=now,
+    )
+
+
+def _persist_merge(
+    connection: sqlite3.Connection,
+    *,
+    scope: RecoveryEffectScope,
+    marker: RestoreQuarantineMarker,
+    provenance: str,
+    evidence_digest: str,
+    incoming_claims: dict[tuple[UUID, int], tuple[UUID, str, str, bool]],
+    classes_by_effect: dict[UUID, list[RetainedEffectDisposition]],
+    incoming_tombstones: dict[tuple[str, str], str],
+    outcome_count: int,
+    tombstones: tuple[RetainedTombstone, ...],
+    now: datetime,
+) -> RestoreEvidenceMergeReport:
+    """Write one scope's validated evidence inside the enclosing transaction.
+
+    Shared by the snapshot-run merge and the retained post-backup-run merge. It
+    reads only the restore ledger for this exact scope, enforces monotonicity
+    against what was already merged, and never touches ``sessions``, ``runs``,
+    ``tasks`` or the effect journal.
+    """
+    incoming_dispositions: dict[UUID, str] = {}
+    unresolved_counts: dict[UUID, int] = {}
+    for effect_id, classes in classes_by_effect.items():
+        disposition, open_attempts = _effect_disposition(classes)
+        incoming_dispositions[effect_id] = disposition
+        unresolved_counts[effect_id] = open_attempts
 
     existing_merge = _Rows.merge_row(connection, scope)
     existing_claims = _Rows.existing_invalidations(connection, scope)
@@ -1272,7 +1338,6 @@ def _merge_in_transaction(
             incoming_dispositions=incoming_dispositions,
         )
 
-    evidence_digest = bundle_digest
     if existing_merge is not None and existing_merge[3] == evidence_digest:
         return RestoreEvidenceMergeReport(
             provenance_sha256=provenance,
@@ -1315,7 +1380,7 @@ def _merge_in_transaction(
                 now_text,
             ),
         )
-    for tombstone in evidence.tombstones:
+    for tombstone in tombstones:
         connection.execute(
             "INSERT OR IGNORE INTO yantra_restore_tombstone"
             " (owner_id, tenant_id, run_id, kind, resource_digest, tombstone_digest, revoked_at)"
@@ -1356,7 +1421,6 @@ def _merge_in_transaction(
     claim_count = _count(connection, _CLAIM_TABLE, scope)
     tombstone_count = _count(connection, _TOMBSTONE_TABLE, scope)
     disposition_count = _count(connection, _DISPOSITION_TABLE, scope)
-    retained_outcome_count = len(evidence.outcomes) + len(post_backup)
     if existing_merge is None:
         connection.execute(
             "INSERT INTO yantra_restore_evidence_merge"
@@ -1372,7 +1436,7 @@ def _merge_in_transaction(
                 marker.source_schema_version,
                 marker.marker_digest,
                 evidence_digest,
-                retained_outcome_count,
+                outcome_count,
                 claim_count,
                 tombstone_count,
                 disposition_count,
@@ -1388,7 +1452,7 @@ def _merge_in_transaction(
             " WHERE owner_id = ? AND tenant_id = ? AND run_id = ?",
             (
                 evidence_digest,
-                retained_outcome_count,
+                outcome_count,
                 claim_count,
                 tombstone_count,
                 disposition_count,
@@ -1617,6 +1681,22 @@ def _run_evidence_digest(entry: RestoreRunReconciliationEvidence) -> str:
     return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()
 
 
+def _post_backup_run_digest(run: RetainedPostBackupRun) -> str:
+    """Digest one retained post-backup run: its exact scope and attempts."""
+    scope = run.scope
+    parts: list[str] = [
+        "yantra-restore-post-backup-run",
+        str(scope.owner_id),
+        str(scope.tenant_id),
+        str(scope.run_id),
+    ]
+    for attempt in sorted(
+        run.attempts, key=lambda item: (str(item.effect_id), item.attempt_sequence)
+    ):
+        parts.extend(_post_backup_digest_parts(attempt))
+    return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()
+
+
 def canonical_restore_reconciliation_digest(evidence: RestoreReconciliationEvidence) -> str:
     """Return the canonical digest of one whole-snapshot reconciliation bundle."""
     parts: list[str] = [
@@ -1635,6 +1715,17 @@ def canonical_restore_reconciliation_digest(evidence: RestoreReconciliationEvide
                 _run_evidence_digest(entry),
             )
         )
+    for run in sorted(evidence.post_backup_runs, key=lambda item: str(item.scope.run_id)):
+        scope = run.scope
+        parts.extend(
+            (
+                "post-backup-run",
+                str(scope.owner_id),
+                str(scope.tenant_id),
+                str(scope.run_id),
+                _post_backup_run_digest(run),
+            )
+        )
     return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()
 
 
@@ -1643,8 +1734,15 @@ def _require_reconciliation_authority(
     *,
     evidence_digest: str,
     inventory: RestoreSnapshotInventory,
+    run_ids: tuple[UUID, ...],
 ) -> None:
-    """Require a host verdict over the exact whole-snapshot bundle and inventory."""
+    """Require a host verdict over the exact whole-snapshot bundle and inventory.
+
+    ``run_ids`` is every run the bundle answers: the restored runs in inventory
+    order, then any retained post-backup-only runs. A verdict that omits a
+    post-backup run the host did not actually retain is refused, so later-only
+    evidence cannot be smuggled in under an attestation for the snapshot alone.
+    """
     if authority is None:
         raise RestoreEvidenceRefused(
             "retained evidence requires a host-owned attestation authority"
@@ -1663,7 +1761,7 @@ def _require_reconciliation_authority(
         or attestation.inventory_digest != inventory.digest
         or attestation.marker_digest != marker.marker_digest
         or attestation.provenance_sha256 != marker.provenance_sha256
-        or attestation.run_ids != tuple(run.scope.run_id for run in inventory.runs)
+        or attestation.run_ids != run_ids
     ):
         raise RestoreEvidenceRefused(
             "host evidence authority attested a different bundle, marker or scope"
@@ -1724,11 +1822,151 @@ def _require_run_coverage(
     return by_run
 
 
+def _require_post_backup_runs(
+    evidence: RestoreReconciliationEvidence,
+    *,
+    principal: Principal,
+    inventory: RestoreSnapshotInventory,
+) -> tuple[RetainedPostBackupRun, ...]:
+    """Validate runs the host says existed only after the backup.
+
+    These runs are not in the restored file and must never be invented there.
+    The checks are structural and happen before the writer lock; the exact
+    time/trust validation of their attempts runs inside the transaction. A
+    later-only run must:
+    * be owned by the authenticated principal;
+    * be absent from the restored inventory and carry at least one attempt;
+    * be declared once, with no duplicate attempt key and no effect id that
+      belongs to the snapshot or to a different later-only run (several distinct
+      attempt sequences for one effect inside the same run are allowed);
+    * carry each exact claim digest at most once, so one authorization is never
+      fenced twice under different attempts.
+    """
+    expected_runs = {run.scope.run_id: run for run in inventory.runs}
+    # Every effect id already spoken for maps to the one run that owns it. A
+    # later-only run may add more attempt sequences for an effect it already
+    # owns, but never claim an effect that belongs to the snapshot or to a
+    # different later-only run: the disposition ledger is keyed per effect.
+    effect_owner: dict[UUID, UUID] = {
+        effect_id: run_id for run_id, run in expected_runs.items() for effect_id in run.effect_ids
+    }
+    snapshot_claims = {attempt.claim_digest for run in inventory.runs for attempt in run.unresolved}
+    for entry in evidence.runs:
+        for attempt in entry.post_backup_attempts:
+            effect_owner.setdefault(attempt.effect_id, entry.bundle.scope.run_id)
+            snapshot_claims.add(attempt.claim_digest)
+    seen_runs: set[UUID] = set()
+    seen_attempts: set[tuple[UUID, int]] = set()
+    seen_claims: set[str] = snapshot_claims
+    declared: list[RetainedPostBackupRun] = []
+    for run in evidence.post_backup_runs:
+        _require_scope(principal, run.scope)
+        run_id = run.scope.run_id
+        if run_id in seen_runs:
+            raise RestoreEvidenceRefused(
+                "retained evidence holds duplicate coverage for one post-backup run"
+            )
+        seen_runs.add(run_id)
+        if run_id in expected_runs:
+            raise RestoreEvidenceRefused(
+                "a retained post-backup run is already present in the restored snapshot"
+            )
+        if not run.attempts:
+            raise RestoreEvidenceRefused("a retained post-backup run carries no retained attempts")
+        for attempt in run.attempts:
+            if attempt.attempt_sequence < 1:
+                raise RestoreEvidenceRefused("retained post-backup attempt sequence is invalid")
+            key = (attempt.effect_id, attempt.attempt_sequence)
+            if key in seen_attempts:
+                raise RestoreEvidenceRefused(
+                    "retained evidence holds duplicate post-backup attempts"
+                )
+            seen_attempts.add(key)
+            owner = effect_owner.get(attempt.effect_id)
+            if owner is None:
+                effect_owner[attempt.effect_id] = run_id
+            elif owner != run_id:
+                if owner in expected_runs:
+                    raise RestoreEvidenceRefused(
+                        "a retained post-backup effect is already known to the restored snapshot"
+                    )
+                raise RestoreEvidenceRefused(
+                    "a retained post-backup effect belongs to another post-backup run"
+                )
+            claim_digest = _require_digest(attempt.claim_digest, "claim digest")
+            if claim_digest in seen_claims:
+                raise RestoreEvidenceRefused(
+                    "retained evidence reuses one claim for more than one attempt"
+                )
+            seen_claims.add(claim_digest)
+        declared.append(run)
+    return tuple(sorted(declared, key=lambda item: str(item.scope.run_id)))
+
+
+def _require_durable_scope_coverage(
+    connection: sqlite3.Connection,
+    *,
+    inventory: RestoreSnapshotInventory,
+    post_backup_runs: tuple[RetainedPostBackupRun, ...],
+    marker: RestoreQuarantineMarker,
+) -> None:
+    """Refuse a bundle that would withdraw a scope already merged in this file.
+
+    The snapshot inventory cannot see the restore ledger, so a host that only
+    reads the file would compute an inventory that a re-merge of live later-only
+    runs also answers. Without this check a newer, fully attested bundle could
+    omit a previously merged later-only run and quietly drop its claims and its
+    ``outstanding`` entry. The durable scopes are read under the writer lock,
+    before any mutation, and every scope that is not a snapshot run must still
+    be declared with its exact owner/tenant/run.
+    """
+    if not _table_present(connection, _MERGE_TABLE):
+        return
+    rows = connection.execute(
+        "SELECT owner_id, tenant_id, run_id, provenance_sha256, marker_digest"
+        " FROM yantra_restore_evidence_merge"
+    ).fetchall()
+    inventory_scopes = {run.scope.run_id: run.scope for run in inventory.runs}
+    declared_later = {run.scope.run_id: run.scope for run in post_backup_runs}
+    for owner_text, tenant_text, run_text, provenance, marker_digest in rows:
+        try:
+            owner_id = UUID(str(owner_text))
+            tenant_id = UUID(str(tenant_text))
+            run_id = UUID(str(run_text))
+        except (ValueError, TypeError) as exc:
+            raise RestoreEvidenceRefused("persisted restore merge rows are not readable") from exc
+        if str(provenance) != marker.provenance_sha256:
+            raise RestoreEvidenceConflict(
+                "the restored file holds merge state from another restore provenance"
+            )
+        if str(marker_digest) != marker.marker_digest:
+            raise RestoreEvidenceConflict(
+                "the restored file holds merge state for another quarantine marker"
+            )
+        scope = inventory_scopes.get(run_id)
+        if scope is not None:
+            if scope.owner_id != owner_id or scope.tenant_id != tenant_id:
+                raise RestoreEvidenceConflict(
+                    "a previously merged snapshot scope no longer matches the inventory"
+                )
+            continue
+        declared = declared_later.get(run_id)
+        if declared is None:
+            raise RestoreEvidenceConflict(
+                "retained evidence cannot withdraw a previously merged post-backup run"
+            )
+        if declared.owner_id != owner_id or declared.tenant_id != tenant_id:
+            raise RestoreEvidenceConflict(
+                "retained evidence contradicts a previously merged post-backup scope"
+            )
+
+
 def _outstanding_effects(
     evidence: RestoreReconciliationEvidence,
 ) -> tuple[OutstandingRestoreEffect, ...]:
     """List every effect whose retained evidence is still not final."""
     outstanding: list[OutstandingRestoreEffect] = []
+    effects: list[tuple[RecoveryEffectScope, UUID, list[RetainedEffectDisposition]]] = []
     for entry in evidence.runs:
         classes: dict[UUID, list[RetainedEffectDisposition]] = {}
         for outcome in entry.bundle.outcomes:
@@ -1736,15 +1974,23 @@ def _outstanding_effects(
         for attempt in entry.post_backup_attempts:
             classes.setdefault(attempt.effect_id, []).append(attempt.disposition)
         for effect_id, dispositions in classes.items():
-            disposition, unresolved = _effect_disposition(dispositions)
-            if disposition == _RECONCILING_DISPOSITION:
-                outstanding.append(
-                    OutstandingRestoreEffect(
-                        scope=entry.bundle.scope,
-                        effect_id=effect_id,
-                        unresolved_attempts=unresolved,
-                    )
+            effects.append((entry.bundle.scope, effect_id, dispositions))
+    for run in evidence.post_backup_runs:
+        classes: dict[UUID, list[RetainedEffectDisposition]] = {}
+        for attempt in run.attempts:
+            classes.setdefault(attempt.effect_id, []).append(attempt.disposition)
+        for effect_id, dispositions in classes.items():
+            effects.append((run.scope, effect_id, dispositions))
+    for scope, effect_id, dispositions in effects:
+        disposition, unresolved = _effect_disposition(dispositions)
+        if disposition == _RECONCILING_DISPOSITION:
+            outstanding.append(
+                OutstandingRestoreEffect(
+                    scope=scope,
+                    effect_id=effect_id,
+                    unresolved_attempts=unresolved,
                 )
+            )
     outstanding.sort(key=lambda item: (str(item.scope.run_id), str(item.effect_id)))
     return tuple(outstanding)
 
@@ -1781,6 +2027,10 @@ def reconcile_restored_effect_evidence(
             "retained evidence does not answer the current restore inventory"
         )
     by_run = _require_run_coverage(evidence, principal=principal, inventory=inventory)
+    post_backup_runs = _require_post_backup_runs(evidence, principal=principal, inventory=inventory)
+    attested_run_ids = tuple(run.scope.run_id for run in inventory.runs) + tuple(
+        run.scope.run_id for run in post_backup_runs
+    )
     evidence_digest = canonical_restore_reconciliation_digest(evidence)
 
     connection = _open_writer(path)
@@ -1789,7 +2039,10 @@ def reconcile_restored_effect_evidence(
         try:
             now = _sample_clock(clock)
             _require_reconciliation_authority(
-                authority, evidence_digest=evidence_digest, inventory=inventory
+                authority,
+                evidence_digest=evidence_digest,
+                inventory=inventory,
+                run_ids=attested_run_ids,
             )
             durable_marker = read_quarantine_marker(connection)
             if durable_marker is None:
@@ -1809,6 +2062,7 @@ def reconcile_restored_effect_evidence(
                 inventory=inventory,
                 evidence=evidence,
                 by_run=by_run,
+                post_backup_runs=post_backup_runs,
                 marker=marker,
                 evidence_digest=evidence_digest,
                 now=now,
@@ -1836,10 +2090,17 @@ def _reconcile_in_transaction(
     inventory: RestoreSnapshotInventory,
     evidence: RestoreReconciliationEvidence,
     by_run: dict[UUID, RestoreRunReconciliationEvidence],
+    post_backup_runs: tuple[RetainedPostBackupRun, ...],
     marker: RestoreQuarantineMarker,
     evidence_digest: str,
     now: datetime,
 ) -> RestoreReconciliationReport:
+    _require_durable_scope_coverage(
+        connection,
+        inventory=inventory,
+        post_backup_runs=post_backup_runs,
+        marker=marker,
+    )
     first_merge = False
     changed = False
     claim_count = 0
@@ -1862,6 +2123,19 @@ def _reconcile_in_transaction(
         claim_count += report.claim_count
         tombstone_count += report.tombstone_count
         post_backup_count += len(entry.post_backup_attempts)
+    for later_run in post_backup_runs:
+        report = _merge_post_backup_run_in_transaction(
+            connection,
+            marker=marker,
+            principal=principal,
+            run=later_run,
+            now=now,
+        )
+        first_merge = first_merge or report.first_merge
+        changed = changed or report.changed
+        claim_count += report.claim_count
+        tombstone_count += report.tombstone_count
+        post_backup_count += len(later_run.attempts)
     return RestoreReconciliationReport(
         marker_digest=marker.marker_digest,
         inventory_digest=inventory.digest,
@@ -1875,6 +2149,94 @@ def _reconcile_in_transaction(
         outstanding=_outstanding_effects(evidence),
         first_merge=first_merge,
         changed=changed,
+        post_backup_run_count=len(post_backup_runs),
+    )
+
+
+def _require_run_absent(connection: sqlite3.Connection, scope: RecoveryEffectScope) -> None:
+    """Refuse a later-only run that the restored snapshot actually contains.
+
+    The post-backup path must never be a shortcut past snapshot validation, and
+    it must never write into ``runs`` or ``sessions``. If the run is already
+    present, its evidence has to answer the inventory instead.
+    """
+    row = connection.execute("SELECT 1 FROM runs WHERE run_id = ?", (str(scope.run_id),)).fetchone()
+    if row is not None:
+        raise RestoreEvidenceRefused(
+            "a retained post-backup run is already present in the restored snapshot"
+        )
+
+
+def _require_claims_not_in_snapshot(
+    connection: sqlite3.Connection,
+    *,
+    scope: RecoveryEffectScope,
+    attempts: tuple[RetainedPostBackupAttempt, ...],
+) -> None:
+    """Refuse a retained claim digest the restored journal already carries."""
+    for attempt in attempts:
+        row = connection.execute(
+            "SELECT 1 FROM effect_journal_attempt"
+            " WHERE owner_id = ? AND tenant_id = ? AND claim_digest = ?",
+            (str(scope.owner_id), str(scope.tenant_id), attempt.claim_digest),
+        ).fetchone()
+        if row is not None:
+            raise RestoreEvidenceRefused(
+                "retained post-backup evidence reuses a claim recorded in the snapshot"
+            )
+
+
+def _merge_post_backup_run_in_transaction(
+    connection: sqlite3.Connection,
+    *,
+    marker: RestoreQuarantineMarker,
+    principal: Principal,
+    run: RetainedPostBackupRun,
+    now: datetime,
+) -> RestoreEvidenceMergeReport:
+    """Record one later-only run's retained claims without inventing snapshot rows.
+
+    The run has no ``sessions``/``runs`` row and never gains one here. Only the
+    restore ledger is written: one durable invalidation per exact claim and one
+    conservative disposition per effect. A run that is nevertheless present in
+    the file, or a claim digest the journal already stores, is refused.
+    """
+    scope = run.scope
+    _require_scope(principal, scope)
+    try:
+        durable_marker = read_quarantine_marker(connection)
+    except SQLiteQuarantineMarkerError as exc:
+        raise RestoreEvidenceRefused("restore quarantine marker is not valid") from exc
+    if durable_marker is None:
+        raise RestoreEvidenceRefused("database is not a quarantined restored snapshot")
+    if durable_marker != marker:
+        raise RestoreEvidenceRefused("supplied quarantine marker does not match the durable marker")
+    _require_run_absent(connection, scope)
+    _validate_post_backup(run.attempts, persisted={}, now=now)
+    _require_claims_not_in_snapshot(connection, scope=scope, attempts=run.attempts)
+
+    incoming_claims: dict[tuple[UUID, int], tuple[UUID, str, str, bool]] = {}
+    classes_by_effect: dict[UUID, list[RetainedEffectDisposition]] = {}
+    for attempt in run.attempts:
+        incoming_claims[(attempt.effect_id, attempt.attempt_sequence)] = (
+            attempt.invocation_id,
+            attempt.claim_digest,
+            attempt.disposition.value,
+            attempt.disposition.resolved,
+        )
+        classes_by_effect.setdefault(attempt.effect_id, []).append(attempt.disposition)
+    return _persist_merge(
+        connection,
+        scope=scope,
+        marker=marker,
+        provenance=marker.provenance_sha256,
+        evidence_digest=_post_backup_run_digest(run),
+        incoming_claims=incoming_claims,
+        classes_by_effect=classes_by_effect,
+        incoming_tombstones={},
+        outcome_count=len(run.attempts),
+        tombstones=(),
+        now=now,
     )
 
 
@@ -1953,6 +2315,7 @@ __all__ = [
     "RetainedEffectOutcome",
     "RetainedEvidenceAttestation",
     "RetainedPostBackupAttempt",
+    "RetainedPostBackupRun",
     "RetainedRestoreEvidence",
     "RetainedTombstone",
     "RetainedTombstoneKind",

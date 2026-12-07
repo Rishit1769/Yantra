@@ -251,6 +251,26 @@ transaction.
   post-backup attempt that is still potentially completed is recorded as
   `reconciling` and listed in `RestoreReconciliationReport.outstanding`; its
   claim is durably invalidated so nothing can replay it.
+* `RetainedPostBackupRun` covers a run the host created entirely after the
+  snapshot. Such a run has no session, run, task or effect row in the restored
+  file, so its evidence cannot answer the snapshot inventory. The host declares
+  the exact owner/tenant/run scope and the exact retained attempts instead, and
+  the merge records only restore-ledger rows: one durable claim invalidation per
+  attempt and one conservative disposition per effect. It never inserts a
+  session, run, task or effect row, so the file stays a faithful copy of the
+  backup. A later-only run must belong to the authenticated principal, be
+  absent from the snapshot, be declared once, carry at least one attempt, and
+  not reuse a snapshot effect id, an attempt key or a claim digest. Several
+  distinct attempt sequences for one effect inside the same run are allowed;
+  the same effect id in a different run is refused, as is a duplicate exact
+  attempt. Because the snapshot inventory cannot see the restore ledger, a
+  newer bundle that omits a previously merged later-only run is refused as an
+  attempted withdrawal: the durable merge scopes are re-read under the writer
+  lock before any mutation, so a re-merge cannot drop claims or make the
+  outstanding report falsely empty. Any attempt still possibly completed
+  leaves its effect `reconciling` and listed as outstanding. Tombstones for a
+  later-only run are not merged here; artifact revocation remains a separate
+  unit.
 * `RestoreReconciliationAuthority` attests one exact
   `canonical_restore_reconciliation_digest` over the whole bundle and inventory.
   The verdict is sampled after the write lock is held. An absent authority, a
@@ -270,9 +290,12 @@ resumed. Authorized release remains a separate unit.
 Limits: completeness of the host's revocation/deletion record is attested by the
 authority over the exact bundle; this seam can reject malformed, expired,
 withdrawn or foreign tombstones but cannot independently re-derive the host's
-artifact store. A run created entirely after the backup is not part of the
-restored snapshot and is refused here rather than merged. Artifact-manifest
-reconciliation alongside the database snapshot remains open.
+artifact store. A run created entirely after the backup is reconciled only from
+the typed retained record the host attests: the merge can fence its claims and
+keep its effects outstanding, but it cannot prove the run's session or task
+metadata, which the restored file does not contain. Nothing creates those rows,
+and ordinary opens keep refusing the file. Artifact-manifest reconciliation
+alongside the database snapshot remains open.
 
 ## Error taxonomy
 
@@ -345,7 +368,18 @@ unreadable revocation, a missing or negative host authority, a post-backup
 attempt that contradicts the snapshot and a post-backup attempt that belongs to
 another run. A post-backup-only attempt that is still potentially completed is
 recorded as `reconciling`, listed as outstanding, and its claim is denied on
-redemption.
+redemption. The same file covers a run created only after the backup: an
+attested later-only run with an ambiguous attempt is recorded as `reconciling`,
+listed as outstanding, has its exact claim fenced, leaves the session/run/effect
+row counts unchanged and keeps the file quarantined; replay is idempotent; and
+it refuses a later-only run from another owner, one duplicating a snapshot run,
+one reusing a snapshot effect id or claim digest, a duplicate declaration, an
+attempt-free declaration, and an attestation that echoes only the snapshot runs.
+The later-only path also accepts several distinct attempt sequences for one
+effect inside the same run while refusing the same effect in another run and a
+duplicate exact attempt, and it refuses an otherwise valid attested bundle that
+omits an already merged later-only run (proving the withdrawal refusal is atomic
+and the outstanding report is unchanged).
 
 ## Remaining work
 
@@ -361,6 +395,10 @@ redemption.
   snapshot, but nothing acts on them and nothing can resume the store;
   authorized release, artifact-manifest merging and host wiring of the
   reconciliation authority remain open;
+* later-only runs are reconciled as retained claims only: their session/task
+  metadata does not exist in the restored file and this unit never fabricates
+  it, so how such a run is re-provisioned or retired, and how its artifact
+  tombstones are merged, remains host policy outside this seam;
 * dedicated Windows and Linux verification.
 
 Backup copying has a 30-second watchdog between SQLite page batches. Publication rejects an existing database or journal sidecar at the destination. Restore requires a self-contained snapshot and checks that its source digest stays unchanged during copying.

@@ -12,7 +12,7 @@ marker is never removed here.
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
@@ -57,6 +57,7 @@ from yantra.storage.sqlite_restore_quarantine import (
 )
 from yantra.storage.sqlite_restore_retained_evidence import (
     OutstandingRestoreEffect,
+    RestoreEvidenceConflict,
     RestoreEvidenceRefused,
     RestoreReconciliationAttestation,
     RestoreReconciliationEvidence,
@@ -66,6 +67,7 @@ from yantra.storage.sqlite_restore_retained_evidence import (
     RetainedEffectDisposition,
     RetainedEffectOutcome,
     RetainedPostBackupAttempt,
+    RetainedPostBackupRun,
     RetainedRestoreEvidence,
     RetainedTombstone,
     RetainedTombstoneKind,
@@ -158,6 +160,17 @@ RUN_B = Ids(
     holder=UUID("00000000-0000-4000-8000-0000000000b7"),
     approval=UUID("00000000-0000-4000-8000-0000000000b8"),
     session=UUID("00000000-0000-4000-8000-0000000000b9"),
+)
+# A run the host created after the snapshot: it has no row in the restored file.
+LATER = Ids(
+    run=UUID("00000000-0000-4000-8000-0000000000d1"),
+    task=UUID("00000000-0000-4000-8000-0000000000d2"),
+    effect=UUID("00000000-0000-4000-8000-0000000000d3"),
+    invocation=UUID("00000000-0000-4000-8000-0000000000d4"),
+    claim=UUID("00000000-0000-4000-8000-0000000000d5"),
+    holder=UUID("00000000-0000-4000-8000-0000000000d6"),
+    approval=UUID("00000000-0000-4000-8000-0000000000d7"),
+    session=UUID("00000000-0000-4000-8000-0000000000d8"),
 )
 
 
@@ -496,11 +509,13 @@ def _evidence(
     runs: tuple[RestoreRunReconciliationEvidence, ...],
     *,
     inventory_digest: str | None = None,
+    post_backup_runs: tuple[RetainedPostBackupRun, ...] = (),
 ) -> RestoreReconciliationEvidence:
     return RestoreReconciliationEvidence(
         inventory_digest=inventory.digest if inventory_digest is None else inventory_digest,
         runs=runs,
         generated_at=T0,
+        post_backup_runs=post_backup_runs,
     )
 
 
@@ -517,7 +532,12 @@ class HostReconciliationAuthority:
         self._digest = canonical_restore_reconciliation_digest(evidence)
         self._inventory_digest = inventory.digest
         self._marker = inventory.marker
-        self._run_ids = tuple(run.scope.run_id for run in inventory.runs)
+        self._run_ids = tuple(run.scope.run_id for run in inventory.runs) + tuple(
+            sorted(
+                (run.scope.run_id for run in evidence.post_backup_runs),
+                key=str,
+            )
+        )
         self._trusted = trusted
 
     def attest(
@@ -535,6 +555,18 @@ class HostReconciliationAuthority:
             inventory_digest=inventory.digest,
             run_ids=self._run_ids,
         )
+
+
+class _SnapshotOnlyAuthority(HostReconciliationAuthority):
+    """Vouches for the bundle but echoes only the snapshot runs."""
+
+    def attest(
+        self, *, evidence_digest: str, inventory: RestoreSnapshotInventory
+    ) -> RestoreReconciliationAttestation | None:
+        base = super().attest(evidence_digest=evidence_digest, inventory=inventory)
+        if base is None:
+            return None
+        return replace(base, run_ids=tuple(run.scope.run_id for run in inventory.runs))
 
 
 def _reconcile(
@@ -990,6 +1022,358 @@ async def test_post_backup_attempt_for_another_run_is_refused(
     )
 
     with pytest.raises(RestoreEvidenceRefused, match="belongs to another restored run"):
+        _reconcile(restore, inventory, evidence)
+
+    assert _merge_tables(restore.path) == set()
+
+
+def _snapshot_counts(path: Path) -> tuple[int, int, int]:
+    """Row counts of the tables a merge must never write into."""
+    connection = sqlite3.connect(path)
+    try:
+        return tuple(
+            int(str(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]))
+            for table in ("sessions", "runs", "effect_journal_effect")
+        )  # type: ignore[return-value]
+    finally:
+        connection.close()
+
+
+def _complete_run_a(restore: _Restored) -> RestoreRunReconciliationEvidence:
+    return RestoreRunReconciliationEvidence(
+        bundle=_bundle(
+            restore.marker, RUN_A, (_resolved(restore.claims[RUN_A.run].digest(), RUN_A),)
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# Runs created only after the backup: retained claims, never snapshot rows
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_post_backup_run_claim_is_fenced_and_remains_outstanding(
+    tmp_path: Path,
+) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    inventory = inspect_restore_effect_inventory(restore.path)
+    later_claim = DIGEST_D
+    later_run = RetainedPostBackupRun(
+        scope=RecoveryEffectScope(owner_id=OWNER, tenant_id=TENANT, run_id=LATER.run),
+        attempts=(_post_backup(LATER, later_claim, attempt_sequence=1),),
+    )
+    evidence = _evidence(inventory, (_complete_run_a(restore),), post_backup_runs=(later_run,))
+    before = _snapshot_counts(restore.path)
+
+    report = _reconcile(restore, inventory, evidence)
+
+    assert report.post_backup_run_count == 1
+    assert report.post_backup_count == 1
+    assert report.run_count == 1
+    assert report.outstanding == (
+        OutstandingRestoreEffect(
+            scope=later_run.scope, effect_id=LATER.effect, unresolved_attempts=1
+        ),
+    )
+    assert _disposition(restore.path, LATER) == "reconciling"
+    # The exact later-only claim is durably denied, so it cannot be replayed.
+    _assert_replay_denied(restore.path, LATER, later_claim)
+    # No session, run or effect row was invented for the later-only run.
+    assert _snapshot_counts(restore.path) == before
+    await _assert_still_quarantined(restore.path, restore.marker)
+
+    # Replaying the identical bundle is idempotent, not a second write.
+    second = _reconcile(restore, inventory, evidence)
+    assert second.changed is False
+    assert second.first_merge is False
+    assert second.post_backup_run_count == 1
+    assert second.outstanding == report.outstanding
+
+
+@pytest.mark.asyncio
+async def test_post_backup_run_from_another_owner_is_refused(tmp_path: Path) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    inventory = inspect_restore_effect_inventory(restore.path)
+    foreign = RetainedPostBackupRun(
+        scope=RecoveryEffectScope(
+            owner_id=UUID("00000000-0000-4000-8000-0000000000e1"),
+            tenant_id=TENANT,
+            run_id=LATER.run,
+        ),
+        attempts=(_post_backup(LATER, DIGEST_D, attempt_sequence=1),),
+    )
+    evidence = _evidence(inventory, (_complete_run_a(restore),), post_backup_runs=(foreign,))
+
+    with pytest.raises(RestoreEvidenceRefused, match="does not own"):
+        _reconcile(restore, inventory, evidence)
+
+    assert _merge_tables(restore.path) == set()
+    await _assert_still_quarantined(restore.path, restore.marker)
+
+
+@pytest.mark.asyncio
+async def test_post_backup_run_reusing_a_snapshot_effect_is_refused(tmp_path: Path) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    inventory = inspect_restore_effect_inventory(restore.path)
+    later_run = RetainedPostBackupRun(
+        scope=RecoveryEffectScope(owner_id=OWNER, tenant_id=TENANT, run_id=LATER.run),
+        attempts=(_post_backup(LATER, DIGEST_D, attempt_sequence=1, effect_id=RUN_A.effect),),
+    )
+    evidence = _evidence(inventory, (_complete_run_a(restore),), post_backup_runs=(later_run,))
+
+    with pytest.raises(RestoreEvidenceRefused, match="already known to the restored snapshot"):
+        _reconcile(restore, inventory, evidence)
+
+    assert _merge_tables(restore.path) == set()
+
+
+@pytest.mark.asyncio
+async def test_post_backup_run_reusing_a_declared_post_backup_effect_is_refused(
+    tmp_path: Path,
+) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    inventory = inspect_restore_effect_inventory(restore.path)
+    declared_effect = UUID("00000000-0000-4000-8000-0000000000e4")
+    run_a_entry = RestoreRunReconciliationEvidence(
+        bundle=_bundle(
+            restore.marker, RUN_A, (_resolved(restore.claims[RUN_A.run].digest(), RUN_A),)
+        ),
+        post_backup_attempts=(_post_backup(RUN_A, DIGEST_C, effect_id=declared_effect),),
+    )
+    later_run = RetainedPostBackupRun(
+        scope=RecoveryEffectScope(owner_id=OWNER, tenant_id=TENANT, run_id=LATER.run),
+        attempts=(_post_backup(LATER, DIGEST_D, attempt_sequence=1, effect_id=declared_effect),),
+    )
+    evidence = _evidence(inventory, (run_a_entry,), post_backup_runs=(later_run,))
+
+    with pytest.raises(RestoreEvidenceRefused, match="already known to the restored snapshot"):
+        _reconcile(restore, inventory, evidence)
+
+    assert _merge_tables(restore.path) == set()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_post_backup_run_is_refused(tmp_path: Path) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    inventory = inspect_restore_effect_inventory(restore.path)
+    later_run = RetainedPostBackupRun(
+        scope=RecoveryEffectScope(owner_id=OWNER, tenant_id=TENANT, run_id=LATER.run),
+        attempts=(_post_backup(LATER, DIGEST_D, attempt_sequence=1),),
+    )
+    evidence = _evidence(
+        inventory,
+        (_complete_run_a(restore),),
+        post_backup_runs=(later_run, later_run),
+    )
+
+    with pytest.raises(RestoreEvidenceRefused, match="duplicate coverage"):
+        _reconcile(restore, inventory, evidence)
+
+    assert _merge_tables(restore.path) == set()
+
+
+@pytest.mark.asyncio
+async def test_post_backup_run_reusing_one_claim_is_refused(tmp_path: Path) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    inventory = inspect_restore_effect_inventory(restore.path)
+    later_run = RetainedPostBackupRun(
+        scope=RecoveryEffectScope(owner_id=OWNER, tenant_id=TENANT, run_id=LATER.run),
+        attempts=(
+            _post_backup(LATER, DIGEST_D, attempt_sequence=1),
+            _post_backup(
+                LATER,
+                DIGEST_D,
+                attempt_sequence=2,
+                effect_id=UUID("00000000-0000-4000-8000-0000000000e2"),
+            ),
+        ),
+    )
+    evidence = _evidence(inventory, (_complete_run_a(restore),), post_backup_runs=(later_run,))
+
+    with pytest.raises(RestoreEvidenceRefused, match="reuses one claim"):
+        _reconcile(restore, inventory, evidence)
+
+    assert _merge_tables(restore.path) == set()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_run_declared_as_post_backup_is_refused(tmp_path: Path) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    inventory = inspect_restore_effect_inventory(restore.path)
+    disguised = RetainedPostBackupRun(
+        scope=RecoveryEffectScope(owner_id=OWNER, tenant_id=TENANT, run_id=RUN_A.run),
+        attempts=(
+            _post_backup(
+                RUN_A,
+                DIGEST_D,
+                attempt_sequence=2,
+                effect_id=UUID("00000000-0000-4000-8000-0000000000e3"),
+            ),
+        ),
+    )
+    evidence = _evidence(inventory, (_complete_run_a(restore),), post_backup_runs=(disguised,))
+
+    with pytest.raises(RestoreEvidenceRefused, match="already present in the restored snapshot"):
+        _reconcile(restore, inventory, evidence)
+
+    assert _merge_tables(restore.path) == set()
+
+
+@pytest.mark.asyncio
+async def test_post_backup_run_without_attempts_is_refused(tmp_path: Path) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    inventory = inspect_restore_effect_inventory(restore.path)
+    empty = RetainedPostBackupRun(
+        scope=RecoveryEffectScope(owner_id=OWNER, tenant_id=TENANT, run_id=LATER.run),
+        attempts=(),
+    )
+    evidence = _evidence(inventory, (_complete_run_a(restore),), post_backup_runs=(empty,))
+
+    with pytest.raises(RestoreEvidenceRefused, match="no retained attempts"):
+        _reconcile(restore, inventory, evidence)
+
+    assert _merge_tables(restore.path) == set()
+
+
+@pytest.mark.asyncio
+async def test_post_backup_run_requires_attestation_and_authority(tmp_path: Path) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    inventory = inspect_restore_effect_inventory(restore.path)
+    later_run = RetainedPostBackupRun(
+        scope=RecoveryEffectScope(owner_id=OWNER, tenant_id=TENANT, run_id=LATER.run),
+        attempts=(_post_backup(LATER, DIGEST_D, attempt_sequence=1),),
+    )
+    evidence = _evidence(inventory, (_complete_run_a(restore),), post_backup_runs=(later_run,))
+
+    with pytest.raises(RestoreEvidenceRefused, match="attestation authority"):
+        reconcile_restored_effect_evidence(
+            restore.path,
+            marker=restore.marker,
+            principal=_principal(),
+            evidence=evidence,
+            clock=FixedClock(),
+            authority=None,
+        )
+
+    # An authority that vouches only for the snapshot runs cannot admit a
+    # later-only run the host never echoed.
+    snapshot_only = _SnapshotOnlyAuthority(evidence, inventory)
+    with pytest.raises(RestoreEvidenceRefused, match="different bundle, marker or scope"):
+        _reconcile(restore, inventory, evidence, authority=snapshot_only)
+
+    assert _merge_tables(restore.path) == set()
+    await _assert_still_quarantined(restore.path, restore.marker)
+
+
+@pytest.mark.asyncio
+async def test_withdrawing_a_merged_post_backup_run_is_refused_atomically(
+    tmp_path: Path,
+) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    inventory = inspect_restore_effect_inventory(restore.path)
+    later_run = RetainedPostBackupRun(
+        scope=RecoveryEffectScope(owner_id=OWNER, tenant_id=TENANT, run_id=LATER.run),
+        attempts=(_post_backup(LATER, DIGEST_D, attempt_sequence=1),),
+    )
+    full = _evidence(inventory, (_complete_run_a(restore),), post_backup_runs=(later_run,))
+    first = _reconcile(restore, inventory, full)
+    assert first.outstanding == (
+        OutstandingRestoreEffect(
+            scope=later_run.scope, effect_id=LATER.effect, unresolved_attempts=1
+        ),
+    )
+
+    # The snapshot inventory cannot see the retained ledger, so this bundle is
+    # otherwise valid and fully attested. It must still not withdraw the merged
+    # later-only run, and the refusal must leave every durable row untouched.
+    omitted = _evidence(inventory, (_complete_run_a(restore),))
+    with pytest.raises(RestoreEvidenceConflict, match="cannot withdraw"):
+        _reconcile(restore, inventory, omitted)
+
+    assert _disposition(restore.path, LATER) == "reconciling"
+    _assert_replay_denied(restore.path, LATER, DIGEST_D)
+    assert inspect_quarantine_path(str(restore.path)) == restore.marker
+    # The outstanding later-only effect is still reported, not silently empty.
+    again = _reconcile(restore, inventory, full)
+    assert again.outstanding == first.outstanding
+    assert again.changed is False
+
+
+@pytest.mark.asyncio
+async def test_post_backup_run_allows_distinct_attempts_for_one_effect(
+    tmp_path: Path,
+) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    inventory = inspect_restore_effect_inventory(restore.path)
+    later_run = RetainedPostBackupRun(
+        scope=RecoveryEffectScope(owner_id=OWNER, tenant_id=TENANT, run_id=LATER.run),
+        attempts=(
+            _post_backup(LATER, DIGEST_D, attempt_sequence=1),
+            _post_backup(
+                LATER,
+                DIGEST_C,
+                attempt_sequence=2,
+                disposition=RetainedEffectDisposition.NO_EXTERNAL_REQUEST,
+                kind=EvidenceKind.PRE_DISPATCH_FAILED,
+                trusted=True,
+            ),
+        ),
+    )
+    evidence = _evidence(inventory, (_complete_run_a(restore),), post_backup_runs=(later_run,))
+
+    report = _reconcile(restore, inventory, evidence)
+
+    assert report.post_backup_run_count == 1
+    assert report.post_backup_count == 2
+    # One attempt is still ambiguous, so the effect stays outstanding.
+    assert report.outstanding == (
+        OutstandingRestoreEffect(
+            scope=later_run.scope, effect_id=LATER.effect, unresolved_attempts=1
+        ),
+    )
+    assert _disposition(restore.path, LATER) == "reconciling"
+    _assert_replay_denied(restore.path, LATER, DIGEST_D, sequence=1)
+    _assert_replay_denied(restore.path, LATER, DIGEST_C, sequence=2)
+    await _assert_still_quarantined(restore.path, restore.marker)
+
+
+@pytest.mark.asyncio
+async def test_same_effect_in_two_post_backup_runs_is_refused(tmp_path: Path) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    inventory = inspect_restore_effect_inventory(restore.path)
+    other_scope = RecoveryEffectScope(owner_id=OWNER, tenant_id=TENANT, run_id=RUN_B.run)
+    first_run = RetainedPostBackupRun(
+        scope=RecoveryEffectScope(owner_id=OWNER, tenant_id=TENANT, run_id=LATER.run),
+        attempts=(_post_backup(LATER, DIGEST_D, attempt_sequence=1),),
+    )
+    second_run = RetainedPostBackupRun(
+        scope=other_scope,
+        attempts=(_post_backup(RUN_B, DIGEST_C, attempt_sequence=2, effect_id=LATER.effect),),
+    )
+    evidence = _evidence(
+        inventory, (_complete_run_a(restore),), post_backup_runs=(first_run, second_run)
+    )
+
+    with pytest.raises(RestoreEvidenceRefused, match="belongs to another post-backup run"):
+        _reconcile(restore, inventory, evidence)
+
+    assert _merge_tables(restore.path) == set()
+    await _assert_still_quarantined(restore.path, restore.marker)
+
+
+@pytest.mark.asyncio
+async def test_duplicate_exact_post_backup_attempt_is_refused(tmp_path: Path) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    inventory = inspect_restore_effect_inventory(restore.path)
+    attempt = _post_backup(LATER, DIGEST_D, attempt_sequence=1)
+    duplicated = RetainedPostBackupRun(
+        scope=RecoveryEffectScope(owner_id=OWNER, tenant_id=TENANT, run_id=LATER.run),
+        attempts=(attempt, attempt),
+    )
+    evidence = _evidence(inventory, (_complete_run_a(restore),), post_backup_runs=(duplicated,))
+
+    with pytest.raises(RestoreEvidenceRefused, match="duplicate post-backup attempts"):
         _reconcile(restore, inventory, evidence)
 
     assert _merge_tables(restore.path) == set()
