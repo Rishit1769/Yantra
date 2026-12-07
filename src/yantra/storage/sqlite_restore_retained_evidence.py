@@ -40,6 +40,16 @@ What it deliberately does not do
   canonical bundle and a host-owned clock; the evidence itself is typed and
   structurally validated against the restored rows.
 
+Whole-snapshot entry point
+--------------------------
+:func:`merge_restored_effect_evidence` reconciles one run the caller names.
+:func:`reconcile_restored_effect_evidence` is the host entry point above it: it
+derives the complete effect scope of the restored file with
+:func:`inspect_restore_effect_inventory`, requires evidence that answers that
+inventory run for run, accepts typed post-backup-only attempts that exist solely
+in retained host records, and runs every run's merge in one writer transaction.
+It still never releases the store.
+
 Trust boundary
 --------------
 * The restored file path is host-supplied and must be a local regular file. The
@@ -392,6 +402,146 @@ class RestoreEvidenceAuthority(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class RetainedPostBackupAttempt:
+    """One attempt that exists only in retained host records, not in the snapshot.
+
+    A verified backup is a point-in-time copy. Work that was authorized (and
+    possibly dispatched) after the snapshot was taken leaves no row inside the
+    restored file, so a host that only looks at the snapshot cannot see it and
+    cannot tell whether it completed. This type is the typed, exact declaration
+    of such an attempt: the effect, attempt sequence, invocation and claim
+    digest the host retained, the conservative disposition of what happened, and
+    the window in which the host still considers that evidence current.
+
+    Attempts are keyed by the run they belong to (via the enclosing
+    :class:`RestoreRunReconciliationEvidence`). An attempt that is present in
+    the snapshot is not a post-backup attempt and is refused here.
+    """
+
+    effect_id: UUID
+    attempt_sequence: int
+    invocation_id: UUID
+    claim_digest: str
+    disposition: RetainedEffectDisposition
+    evidence_kind: EvidenceKind
+    evidence_digest: str
+    trusted_executor: bool
+    observed_at: datetime
+    expires_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreUnresolvedAttempt:
+    """One attempt the quarantined snapshot left without a final outcome."""
+
+    effect_id: UUID
+    attempt_sequence: int
+    invocation_id: UUID
+    claim_digest: str
+    state: str
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreRunInventory:
+    """What one run inside the quarantined snapshot requires to be reconciled."""
+
+    scope: RecoveryEffectScope
+    effect_ids: tuple[UUID, ...]
+    unresolved: tuple[RestoreUnresolvedAttempt, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreSnapshotInventory:
+    """The complete effect-journal scope of one quarantined restored file.
+
+    Derived from the restored file itself, never from the caller's belief about
+    it. ``digest`` is the exact value retained evidence must echo, so evidence
+    assembled for a different or older snapshot cannot be admitted.
+    """
+
+    marker: RestoreQuarantineMarker
+    runs: tuple[RestoreRunInventory, ...]
+    digest: str
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreRunReconciliationEvidence:
+    """Retained evidence answering one run of the restored file."""
+
+    bundle: RetainedRestoreEvidence
+    post_backup_attempts: tuple[RetainedPostBackupAttempt, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreReconciliationEvidence:
+    """Complete retained evidence for every run of one quarantined snapshot.
+
+    ``inventory_digest`` binds the evidence to the exact inventory of the
+    restored file; ``runs`` must answer that inventory run for run.
+    """
+
+    inventory_digest: str
+    runs: tuple[RestoreRunReconciliationEvidence, ...]
+    generated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreReconciliationAttestation:
+    """A host verdict over one exact whole-snapshot evidence bundle."""
+
+    evidence_digest: str
+    marker_digest: str
+    provenance_sha256: str
+    inventory_digest: str
+    run_ids: tuple[UUID, ...]
+
+
+class RestoreReconciliationAuthority(Protocol):
+    """Host-owned verifier of a whole-snapshot reconciliation bundle."""
+
+    def attest(
+        self,
+        *,
+        evidence_digest: str,
+        inventory: RestoreSnapshotInventory,
+    ) -> RestoreReconciliationAttestation | None:
+        """Return the host attestation, or ``None`` when this host cannot vouch."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class OutstandingRestoreEffect:
+    """One effect whose outcome still requires provider evidence or review."""
+
+    scope: RecoveryEffectScope
+    effect_id: UUID
+    unresolved_attempts: int
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreReconciliationReport:
+    """What one whole-snapshot reconciliation transaction recorded.
+
+    An empty ``outstanding`` tuple means every restored effect now has a final
+    disposition; it is not a release. The quarantine marker is never removed
+    here, ordinary opens keep failing closed, and authorized release remains a
+    separate unit.
+    """
+
+    marker_digest: str
+    inventory_digest: str
+    evidence_digest: str
+    run_count: int
+    outcome_count: int
+    claim_count: int
+    tombstone_count: int
+    post_backup_count: int
+    outstanding: tuple[OutstandingRestoreEffect, ...]
+    first_merge: bool
+    changed: bool
+
+
 class _PersistedAttempt:
     """One attempt row read from the quarantined snapshot inside the write lock."""
 
@@ -642,6 +792,75 @@ def canonical_retained_evidence_digest(evidence: RetainedRestoreEvidence) -> str
     return digest.hexdigest()
 
 
+def _validate_evidence_fields(
+    *,
+    disposition: RetainedEffectDisposition,
+    evidence_kind: EvidenceKind,
+    trusted_executor: bool,
+    evidence_digest: str,
+    observed_at: datetime,
+    expires_at: datetime,
+    now: datetime,
+) -> None:
+    """Validate the time and trust fields that any retained outcome carries."""
+    _require_digest(evidence_digest, "evidence digest")
+    observed = _require_utc(observed_at, "observation time")
+    expiry = _require_utc(expires_at, "evidence expiry")
+    if observed > now:
+        raise RestoreEvidenceRefused("retained outcome was observed after the trusted clock")
+    if now >= expiry:
+        raise RestoreEvidenceRefused("retained outcome evidence has expired")
+    if observed > expiry:
+        raise RestoreEvidenceRefused("retained outcome evidence expires before it was observed")
+    expected_kind, expected_trust = _DISPOSITION_RULES[disposition]
+    if evidence_kind is not expected_kind:
+        raise RestoreEvidenceRefused(
+            "retained outcome disposition is not supported by its evidence kind"
+        )
+    if expected_trust is not None and trusted_executor is not expected_trust:
+        raise RestoreEvidenceRefused(
+            "retained outcome disposition requires the matching executor trust"
+        )
+    if disposition is RetainedEffectDisposition.DISPATCH_CONFIRMED and not trusted_executor:
+        raise RestoreEvidenceRefused("a confirmed outcome requires a trusted executor")
+
+
+def _validate_post_backup(
+    attempts: tuple[RetainedPostBackupAttempt, ...],
+    *,
+    persisted: dict[UUID, dict[int, _PersistedAttempt]],
+    now: datetime,
+) -> None:
+    """Validate attempts that exist only in retained host records.
+
+    Such an attempt must not also be in the snapshot (that would contradict the
+    file), must be unique, and must carry the same exact digests, trust and
+    validity window as any other retained outcome.
+    """
+    seen: set[tuple[UUID, int]] = set()
+    for attempt in attempts:
+        if attempt.attempt_sequence < 1:
+            raise RestoreEvidenceRefused("retained post-backup attempt sequence is invalid")
+        key = (attempt.effect_id, attempt.attempt_sequence)
+        if key in seen:
+            raise RestoreEvidenceRefused("retained evidence holds duplicate post-backup attempts")
+        seen.add(key)
+        if attempt.attempt_sequence in persisted.get(attempt.effect_id, {}):
+            raise RestoreEvidenceRefused(
+                "retained post-backup attempt is already recorded in the snapshot"
+            )
+        _require_digest(attempt.claim_digest, "claim digest")
+        _validate_evidence_fields(
+            disposition=attempt.disposition,
+            evidence_kind=attempt.evidence_kind,
+            trusted_executor=attempt.trusted_executor,
+            evidence_digest=attempt.evidence_digest,
+            observed_at=attempt.observed_at,
+            expires_at=attempt.expires_at,
+            now=now,
+        )
+
+
 def _validate_outcome(
     outcome: RetainedEffectOutcome,
     *,
@@ -660,28 +879,15 @@ def _validate_outcome(
         raise RestoreEvidenceRefused("retained outcome invocation does not match the snapshot")
     if _require_digest(outcome.claim_digest, "claim digest") != attempt.claim_digest:
         raise RestoreEvidenceRefused("retained outcome claim does not match the snapshot")
-    _require_digest(outcome.evidence_digest, "evidence digest")
-    observed_at = _require_utc(outcome.observed_at, "observation time")
-    expires_at = _require_utc(outcome.expires_at, "evidence expiry")
-    if observed_at > now:
-        raise RestoreEvidenceRefused("retained outcome was observed after the trusted clock")
-    if now >= expires_at:
-        raise RestoreEvidenceRefused("retained outcome evidence has expired")
-    if observed_at > expires_at:
-        raise RestoreEvidenceRefused("retained outcome evidence expires before it was observed")
-    expected_kind, expected_trust = _DISPOSITION_RULES[outcome.disposition]
-    if outcome.evidence_kind is not expected_kind:
-        raise RestoreEvidenceRefused(
-            "retained outcome disposition is not supported by its evidence kind"
-        )
-    if expected_trust is not None and outcome.trusted_executor is not expected_trust:
-        raise RestoreEvidenceRefused(
-            "retained outcome disposition requires the matching executor trust"
-        )
-    if outcome.disposition is RetainedEffectDisposition.DISPATCH_CONFIRMED and (
-        not outcome.trusted_executor
-    ):
-        raise RestoreEvidenceRefused("a confirmed outcome requires a trusted executor")
+    _validate_evidence_fields(
+        disposition=outcome.disposition,
+        evidence_kind=outcome.evidence_kind,
+        trusted_executor=outcome.trusted_executor,
+        evidence_digest=outcome.evidence_digest,
+        observed_at=outcome.observed_at,
+        expires_at=outcome.expires_at,
+        now=now,
+    )
 
 
 def _validate_tombstone(tombstone: RetainedTombstone, *, now: datetime) -> None:
@@ -978,6 +1184,7 @@ def _merge_in_transaction(
     provenance: str,
     bundle_digest: str,
     now: datetime,
+    post_backup: tuple[RetainedPostBackupAttempt, ...] = (),
 ) -> RestoreEvidenceMergeReport:
     scope = evidence.scope
     try:
@@ -1008,6 +1215,7 @@ def _merge_in_transaction(
         )
     for tombstone in evidence.tombstones:
         _validate_tombstone(tombstone, now=now)
+    _validate_post_backup(post_backup, persisted=attempts, now=now)
 
     incoming_claims: dict[tuple[UUID, int], tuple[UUID, str, str, bool]] = {}
     classes_by_effect: dict[UUID, list[RetainedEffectDisposition]] = {}
@@ -1019,6 +1227,14 @@ def _merge_in_transaction(
             outcome.disposition.resolved,
         )
         classes_by_effect.setdefault(outcome.effect_id, []).append(outcome.disposition)
+    for attempt in post_backup:
+        incoming_claims[(attempt.effect_id, attempt.attempt_sequence)] = (
+            attempt.invocation_id,
+            attempt.claim_digest,
+            attempt.disposition.value,
+            attempt.disposition.resolved,
+        )
+        classes_by_effect.setdefault(attempt.effect_id, []).append(attempt.disposition)
     incoming_dispositions: dict[UUID, str] = {}
     unresolved_counts: dict[UUID, int] = {}
     for effect_id, classes in classes_by_effect.items():
@@ -1140,6 +1356,7 @@ def _merge_in_transaction(
     claim_count = _count(connection, _CLAIM_TABLE, scope)
     tombstone_count = _count(connection, _TOMBSTONE_TABLE, scope)
     disposition_count = _count(connection, _DISPOSITION_TABLE, scope)
+    retained_outcome_count = len(evidence.outcomes) + len(post_backup)
     if existing_merge is None:
         connection.execute(
             "INSERT INTO yantra_restore_evidence_merge"
@@ -1155,7 +1372,7 @@ def _merge_in_transaction(
                 marker.source_schema_version,
                 marker.marker_digest,
                 evidence_digest,
-                len(evidence.outcomes),
+                retained_outcome_count,
                 claim_count,
                 tombstone_count,
                 disposition_count,
@@ -1171,7 +1388,7 @@ def _merge_in_transaction(
             " WHERE owner_id = ? AND tenant_id = ? AND run_id = ?",
             (
                 evidence_digest,
-                len(evidence.outcomes),
+                retained_outcome_count,
                 claim_count,
                 tombstone_count,
                 disposition_count,
@@ -1199,6 +1416,466 @@ def _count(connection: sqlite3.Connection, table: str, scope: RecoveryEffectScop
         (str(scope.owner_id), str(scope.tenant_id), str(scope.run_id)),
     ).fetchone()
     return 0 if row is None else int(str(row[0]))
+
+
+def _open_reader(path: Path) -> sqlite3.Connection:
+    connection = sqlite3.connect(
+        f"{path.as_uri()}?mode=ro",
+        uri=True,
+        timeout=_BUSY_TIMEOUT_MS / 1000,
+        isolation_level=None,
+    )
+    try:
+        connection.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+    except sqlite3.Error:
+        connection.close()
+        raise
+    return connection
+
+
+def _inventory_digest(
+    marker: RestoreQuarantineMarker, runs: tuple[RestoreRunInventory, ...]
+) -> str:
+    parts: list[str] = [
+        "yantra-restore-inventory",
+        marker.provenance_sha256,
+        str(marker.source_schema_version),
+        marker.marker_digest,
+    ]
+    for run in runs:
+        scope = run.scope
+        parts.extend(("run", str(scope.owner_id), str(scope.tenant_id), str(scope.run_id)))
+        for effect_id in run.effect_ids:
+            parts.extend(("effect", str(effect_id)))
+        for attempt in run.unresolved:
+            parts.extend(
+                (
+                    "attempt",
+                    str(attempt.effect_id),
+                    str(attempt.attempt_sequence),
+                    str(attempt.invocation_id),
+                    attempt.claim_digest,
+                    attempt.state,
+                )
+            )
+    return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()
+
+
+def _read_inventory(
+    connection: sqlite3.Connection, *, marker: RestoreQuarantineMarker
+) -> RestoreSnapshotInventory:
+    """Read the complete effect-journal scope of one quarantined snapshot."""
+    _require_effect_journal(connection)
+    rows = connection.execute(
+        "SELECT e.owner_id, e.tenant_id, e.run_id, e.effect_id,"
+        " a.sequence, a.invocation_id, a.state, a.claim_digest"
+        " FROM effect_journal_effect AS e"
+        " LEFT JOIN effect_journal_attempt AS a"
+        "   ON a.owner_id = e.owner_id AND a.tenant_id = e.tenant_id"
+        "  AND a.effect_id = e.effect_id"
+        " ORDER BY e.owner_id, e.tenant_id, e.run_id, e.effect_id, a.sequence"
+    ).fetchall()
+
+    runs: dict[tuple[UUID, UUID, UUID], tuple[list[UUID], list[RestoreUnresolvedAttempt]]] = {}
+    for (
+        owner_text,
+        tenant_text,
+        run_text,
+        effect_text,
+        sequence,
+        invocation_text,
+        state,
+        claim_digest,
+    ) in rows:
+        try:
+            owner_id = UUID(str(owner_text))
+            tenant_id = UUID(str(tenant_text))
+            run_id = UUID(str(run_text))
+            effect_id = UUID(str(effect_text))
+        except (ValueError, TypeError) as exc:
+            raise RestoreEvidenceRefused(
+                "restored effect journal metadata is not readable"
+            ) from exc
+        key = (owner_id, tenant_id, run_id)
+        effects, unresolved = runs.setdefault(key, ([], []))
+        if effect_id not in effects:
+            effects.append(effect_id)
+        if sequence is None:
+            continue
+        try:
+            attempt_sequence = int(str(sequence))
+            invocation_id = UUID(str(invocation_text))
+        except (ValueError, TypeError) as exc:
+            raise RestoreEvidenceRefused(
+                "restored effect attempt metadata is not readable"
+            ) from exc
+        if attempt_sequence < 1:
+            raise RestoreEvidenceRefused("restored effect attempt sequence is invalid")
+        state_text = str(state)
+        if state_text not in _UNRESOLVED_ATTEMPT_STATES:
+            if state_text in _RESOLVED_ATTEMPT_STATES:
+                continue
+            raise RestoreEvidenceRefused(
+                "restored snapshot records an attempt state that cannot be classified"
+            )
+        unresolved.append(
+            RestoreUnresolvedAttempt(
+                effect_id=effect_id,
+                attempt_sequence=attempt_sequence,
+                invocation_id=invocation_id,
+                claim_digest=str(claim_digest),
+                state=state_text,
+            )
+        )
+
+    inventory_runs: list[RestoreRunInventory] = []
+    for owner_id, tenant_id, run_id in sorted(
+        runs, key=lambda item: (str(item[0]), str(item[1]), str(item[2]))
+    ):
+        effects, unresolved = runs[(owner_id, tenant_id, run_id)]
+        inventory_runs.append(
+            RestoreRunInventory(
+                scope=RecoveryEffectScope(owner_id=owner_id, tenant_id=tenant_id, run_id=run_id),
+                effect_ids=tuple(sorted(effects, key=str)),
+                unresolved=tuple(
+                    sorted(
+                        unresolved,
+                        key=lambda item: (str(item.effect_id), item.attempt_sequence),
+                    )
+                ),
+            )
+        )
+    frozen = tuple(inventory_runs)
+    return RestoreSnapshotInventory(
+        marker=marker,
+        runs=frozen,
+        digest=_inventory_digest(marker, frozen),
+    )
+
+
+def inspect_restore_effect_inventory(
+    database: str | os.PathLike[str],
+) -> RestoreSnapshotInventory:
+    """Read the reconciliation scope of a quarantined restored file, read-only.
+
+    The inventory comes from the restored file itself: every run that has an
+    effect row, every effect id, and every attempt that is still unresolved.
+    Evidence must echo :attr:`RestoreSnapshotInventory.digest`, so a bundle
+    assembled for another snapshot (or for an incomplete view of this one)
+    cannot be admitted. A file without the durable quarantine marker, without an
+    effect journal, or with an unreadable attempt state is refused.
+    """
+    path = _validate_path(database)
+    connection = _open_reader(path)
+    try:
+        try:
+            marker = read_quarantine_marker(connection)
+        except SQLiteQuarantineMarkerError as exc:
+            raise RestoreEvidenceRefused("restore quarantine marker is not valid") from exc
+        if marker is None:
+            raise RestoreEvidenceRefused("database is not a quarantined restored snapshot")
+        return _read_inventory(connection, marker=marker)
+    finally:
+        try:
+            connection.close()
+        except sqlite3.Error:
+            pass
+
+
+def _post_backup_digest_parts(attempt: RetainedPostBackupAttempt) -> tuple[str, ...]:
+    return (
+        "post-backup",
+        str(attempt.effect_id),
+        str(attempt.attempt_sequence),
+        str(attempt.invocation_id),
+        attempt.claim_digest,
+        attempt.disposition.value,
+        attempt.evidence_kind.value,
+        attempt.evidence_digest,
+        "trusted" if attempt.trusted_executor else "untrusted",
+        _utc_text(attempt.observed_at),
+        _utc_text(attempt.expires_at),
+    )
+
+
+def _run_evidence_digest(entry: RestoreRunReconciliationEvidence) -> str:
+    """Digest one run's answer, including any post-backup-only attempts.
+
+    With no post-backup attempts this is exactly
+    :func:`canonical_retained_evidence_digest` over the bundle, so a run-level
+    merge keeps the established evidence identity.
+    """
+    bundle_digest = canonical_retained_evidence_digest(entry.bundle)
+    if not entry.post_backup_attempts:
+        return bundle_digest
+    parts: list[str] = ["yantra-restore-run-reconciliation", bundle_digest]
+    for attempt in sorted(
+        entry.post_backup_attempts,
+        key=lambda item: (str(item.effect_id), item.attempt_sequence),
+    ):
+        parts.extend(_post_backup_digest_parts(attempt))
+    return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()
+
+
+def canonical_restore_reconciliation_digest(evidence: RestoreReconciliationEvidence) -> str:
+    """Return the canonical digest of one whole-snapshot reconciliation bundle."""
+    parts: list[str] = [
+        "yantra-restore-reconciliation-evidence",
+        evidence.inventory_digest,
+        _utc_text(evidence.generated_at),
+    ]
+    for entry in sorted(evidence.runs, key=lambda item: str(item.bundle.scope.run_id)):
+        scope = entry.bundle.scope
+        parts.extend(
+            (
+                "run",
+                str(scope.owner_id),
+                str(scope.tenant_id),
+                str(scope.run_id),
+                _run_evidence_digest(entry),
+            )
+        )
+    return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()
+
+
+def _require_reconciliation_authority(
+    authority: RestoreReconciliationAuthority | None,
+    *,
+    evidence_digest: str,
+    inventory: RestoreSnapshotInventory,
+) -> None:
+    """Require a host verdict over the exact whole-snapshot bundle and inventory."""
+    if authority is None:
+        raise RestoreEvidenceRefused(
+            "retained evidence requires a host-owned attestation authority"
+        )
+    try:
+        attestation = authority.attest(evidence_digest=evidence_digest, inventory=inventory)
+    except Exception as exc:
+        raise RestoreEvidenceRefused(
+            "host evidence authority could not attest the retained bundle"
+        ) from exc
+    if attestation is None:
+        raise RestoreEvidenceRefused("host evidence authority did not attest the retained bundle")
+    marker = inventory.marker
+    if (
+        attestation.evidence_digest != evidence_digest
+        or attestation.inventory_digest != inventory.digest
+        or attestation.marker_digest != marker.marker_digest
+        or attestation.provenance_sha256 != marker.provenance_sha256
+        or attestation.run_ids != tuple(run.scope.run_id for run in inventory.runs)
+    ):
+        raise RestoreEvidenceRefused(
+            "host evidence authority attested a different bundle, marker or scope"
+        )
+
+
+def _require_run_coverage(
+    evidence: RestoreReconciliationEvidence,
+    *,
+    principal: Principal,
+    inventory: RestoreSnapshotInventory,
+) -> dict[UUID, RestoreRunReconciliationEvidence]:
+    """Require evidence that answers the snapshot run for run, exactly once."""
+    expected = {run.scope.run_id: run for run in inventory.runs}
+    by_run: dict[UUID, RestoreRunReconciliationEvidence] = {}
+    for entry in evidence.runs:
+        scope = entry.bundle.scope
+        _require_scope(principal, scope)
+        if scope.run_id in by_run:
+            raise RestoreEvidenceRefused(
+                "retained evidence holds duplicate coverage for one restored run"
+            )
+        expected_run = expected.get(scope.run_id)
+        if expected_run is None:
+            raise RestoreEvidenceRefused(
+                "retained evidence covers a run that is not in the restored snapshot"
+            )
+        if expected_run.scope != scope:
+            raise RestoreEvidenceRefused(
+                "retained evidence scope does not match the restored snapshot"
+            )
+        if entry.bundle.provenance_sha256 != inventory.marker.provenance_sha256:
+            raise RestoreEvidenceRefused(
+                "retained evidence provenance does not match the quarantine marker"
+            )
+        if len(
+            {
+                (attempt.effect_id, attempt.attempt_sequence)
+                for attempt in entry.post_backup_attempts
+            }
+        ) != len(entry.post_backup_attempts):
+            raise RestoreEvidenceRefused("retained evidence holds duplicate post-backup attempts")
+        by_run[scope.run_id] = entry
+    missing = set(expected) - set(by_run)
+    if missing:
+        raise RestoreEvidenceRefused(
+            "retained evidence does not cover every run in the restored snapshot"
+        )
+    effect_runs = {
+        effect_id: run_id for run_id, run in expected.items() for effect_id in run.effect_ids
+    }
+    for run_id, entry in by_run.items():
+        for attempt in entry.post_backup_attempts:
+            if effect_runs.setdefault(attempt.effect_id, run_id) != run_id:
+                raise RestoreEvidenceRefused(
+                    "retained post-backup attempt belongs to another restored run"
+                )
+    return by_run
+
+
+def _outstanding_effects(
+    evidence: RestoreReconciliationEvidence,
+) -> tuple[OutstandingRestoreEffect, ...]:
+    """List every effect whose retained evidence is still not final."""
+    outstanding: list[OutstandingRestoreEffect] = []
+    for entry in evidence.runs:
+        classes: dict[UUID, list[RetainedEffectDisposition]] = {}
+        for outcome in entry.bundle.outcomes:
+            classes.setdefault(outcome.effect_id, []).append(outcome.disposition)
+        for attempt in entry.post_backup_attempts:
+            classes.setdefault(attempt.effect_id, []).append(attempt.disposition)
+        for effect_id, dispositions in classes.items():
+            disposition, unresolved = _effect_disposition(dispositions)
+            if disposition == _RECONCILING_DISPOSITION:
+                outstanding.append(
+                    OutstandingRestoreEffect(
+                        scope=entry.bundle.scope,
+                        effect_id=effect_id,
+                        unresolved_attempts=unresolved,
+                    )
+                )
+    outstanding.sort(key=lambda item: (str(item.scope.run_id), str(item.effect_id)))
+    return tuple(outstanding)
+
+
+def reconcile_restored_effect_evidence(
+    database: str | os.PathLike[str],
+    *,
+    marker: RestoreQuarantineMarker,
+    principal: Principal,
+    evidence: RestoreReconciliationEvidence,
+    clock: RestoreEvidenceClock,
+    authority: RestoreReconciliationAuthority | None = None,
+) -> RestoreReconciliationReport:
+    """Reconcile the whole effect journal of one quarantined restored file.
+
+    This is the host entry point that follows the per-run merge. It derives the
+    complete restore scope from the file, requires retained evidence that
+    answers that scope run for run, and runs every run's merge plus any
+    post-backup-only attempts in exactly one ``BEGIN IMMEDIATE`` transaction.
+    Anything missing, stale, contradictory, foreign or expired refuses the
+    whole call and leaves the file byte-for-byte quarantined.
+
+    The quarantine marker is never removed here. A report with no
+    ``outstanding`` effects is evidence that reconciliation is complete; it is
+    not a release, and authorized release remains a separate unit.
+    """
+    path = _validate_path(database)
+    inventory = inspect_restore_effect_inventory(path)
+    if inventory.marker != marker:
+        raise RestoreEvidenceRefused("supplied quarantine marker does not match the durable marker")
+    _require_utc(evidence.generated_at, "generation time")
+    if _require_digest(evidence.inventory_digest, "inventory digest") != inventory.digest:
+        raise RestoreEvidenceRefused(
+            "retained evidence does not answer the current restore inventory"
+        )
+    by_run = _require_run_coverage(evidence, principal=principal, inventory=inventory)
+    evidence_digest = canonical_restore_reconciliation_digest(evidence)
+
+    connection = _open_writer(path)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            now = _sample_clock(clock)
+            _require_reconciliation_authority(
+                authority, evidence_digest=evidence_digest, inventory=inventory
+            )
+            durable_marker = read_quarantine_marker(connection)
+            if durable_marker is None:
+                raise RestoreEvidenceRefused("database is not a quarantined restored snapshot")
+            if durable_marker != marker:
+                raise RestoreEvidenceRefused(
+                    "supplied quarantine marker does not match the durable marker"
+                )
+            durable_inventory = _read_inventory(connection, marker=durable_marker)
+            if durable_inventory.digest != inventory.digest:
+                raise RestoreEvidenceRefused(
+                    "the restored snapshot changed while its inventory was examined"
+                )
+            report = _reconcile_in_transaction(
+                connection,
+                principal=principal,
+                inventory=inventory,
+                evidence=evidence,
+                by_run=by_run,
+                marker=marker,
+                evidence_digest=evidence_digest,
+                now=now,
+            )
+        except BaseException:
+            try:
+                connection.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        else:
+            connection.execute("COMMIT")
+            return report
+    finally:
+        try:
+            connection.close()
+        except sqlite3.Error:
+            pass
+
+
+def _reconcile_in_transaction(
+    connection: sqlite3.Connection,
+    *,
+    principal: Principal,
+    inventory: RestoreSnapshotInventory,
+    evidence: RestoreReconciliationEvidence,
+    by_run: dict[UUID, RestoreRunReconciliationEvidence],
+    marker: RestoreQuarantineMarker,
+    evidence_digest: str,
+    now: datetime,
+) -> RestoreReconciliationReport:
+    first_merge = False
+    changed = False
+    claim_count = 0
+    tombstone_count = 0
+    post_backup_count = 0
+    for run in inventory.runs:
+        entry = by_run[run.scope.run_id]
+        report = _merge_in_transaction(
+            connection,
+            marker=marker,
+            principal=principal,
+            evidence=entry.bundle,
+            provenance=marker.provenance_sha256,
+            bundle_digest=_run_evidence_digest(entry),
+            now=now,
+            post_backup=entry.post_backup_attempts,
+        )
+        first_merge = first_merge or report.first_merge
+        changed = changed or report.changed
+        claim_count += report.claim_count
+        tombstone_count += report.tombstone_count
+        post_backup_count += len(entry.post_backup_attempts)
+    return RestoreReconciliationReport(
+        marker_digest=marker.marker_digest,
+        inventory_digest=inventory.digest,
+        evidence_digest=evidence_digest,
+        run_count=len(inventory.runs),
+        outcome_count=sum(len(entry.bundle.outcomes) for entry in evidence.runs)
+        + post_backup_count,
+        claim_count=claim_count,
+        tombstone_count=tombstone_count,
+        post_backup_count=post_backup_count,
+        outstanding=_outstanding_effects(evidence),
+        first_merge=first_merge,
+        changed=changed,
+    )
 
 
 def read_effect_disposition(
@@ -1259,20 +1936,33 @@ def require_restore_claim_admissible(
 
 
 __all__ = [
+    "OutstandingRestoreEffect",
+    "RestoreEvidenceConflict",
+    "RestoreEvidenceError",
+    "RestoreEvidenceMergeReport",
+    "RestoreEvidenceRefused",
+    "RestoreReconciliationAttestation",
+    "RestoreReconciliationAuthority",
+    "RestoreReconciliationEvidence",
+    "RestoreReconciliationReport",
+    "RestoreRunInventory",
+    "RestoreRunReconciliationEvidence",
+    "RestoreSnapshotInventory",
+    "RestoreUnresolvedAttempt",
     "RetainedEffectDisposition",
     "RetainedEffectOutcome",
     "RetainedEvidenceAttestation",
+    "RetainedPostBackupAttempt",
     "RetainedRestoreEvidence",
     "RetainedTombstone",
     "RetainedTombstoneKind",
     "RestoreEvidenceAuthority",
     "RestoreEvidenceClock",
-    "RestoreEvidenceConflict",
-    "RestoreEvidenceError",
-    "RestoreEvidenceMergeReport",
-    "RestoreEvidenceRefused",
+    "canonical_restore_reconciliation_digest",
     "canonical_retained_evidence_digest",
+    "inspect_restore_effect_inventory",
     "merge_restored_effect_evidence",
     "read_effect_disposition",
+    "reconcile_restored_effect_evidence",
     "require_restore_claim_admissible",
 ]

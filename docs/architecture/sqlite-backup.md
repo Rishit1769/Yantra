@@ -225,8 +225,54 @@ claim even after a restart. A store that was never restored has no such table
 and is unaffected.
 
 The authority/source and clock are host wiring; this unit does not choose or
-construct them. Authorized release from quarantine, verified backup rotation and
-restore reconciliation itself remain separate units.
+construct them. Authorized release from quarantine and verified backup rotation
+remain separate units.
+
+### Whole-snapshot host reconciliation
+
+`reconcile_restored_effect_evidence` is the host entry point above the per-run
+merge. A per-run call can reconcile one run the caller names; it cannot show
+that the rest of the restored file was considered. This entry point derives the
+complete restore scope from the file and reconciles all of it in one writer
+transaction.
+
+* `inspect_restore_effect_inventory` reads the quarantined file read-only and
+  reports every run that has an effect row, every effect id it knows, and every
+  attempt still unresolved (with its exact invocation and claim digest). The
+  inventory carries a canonical digest; inspection creates nothing.
+* `RestoreReconciliationEvidence` must echo that inventory digest and answer the
+  inventory run for run: one `RestoreRunReconciliationEvidence` per run, no
+  duplicates, no foreign run, no missing run. A bundle assembled for a different
+  or older snapshot, or for an incomplete view of this one, is refused.
+* `RetainedPostBackupAttempt` covers work that happened after the snapshot was
+  taken and therefore has no row inside it. Each is bound to its run, must be
+  absent from the snapshot's attempt rows, and carries the same exact digests,
+  executor trust and validity window as any other retained outcome. A
+  post-backup attempt that is still potentially completed is recorded as
+  `reconciling` and listed in `RestoreReconciliationReport.outstanding`; its
+  claim is durably invalidated so nothing can replay it.
+* `RestoreReconciliationAuthority` attests one exact
+  `canonical_restore_reconciliation_digest` over the whole bundle and inventory.
+  The verdict is sampled after the write lock is held. An absent authority, a
+  negative verdict or an attestation for another bundle, marker, inventory or
+  run set is refused.
+* Every run's merge, plus any post-backup attempt rows, commits in a single
+  `BEGIN IMMEDIATE` transaction. The file is re-inventoried under that lock and
+  must still match the inventory the evidence answers, so a snapshot that
+  changed between inspection and merge is refused. Any refusal rolls back to the
+  unchanged quarantined file.
+
+The report is a statement of what was recorded, not a release: the quarantine
+marker is untouched, ordinary opens still fail closed, and an empty
+`outstanding` tuple means reconciliation is complete, not that the store may be
+resumed. Authorized release remains a separate unit.
+
+Limits: completeness of the host's revocation/deletion record is attested by the
+authority over the exact bundle; this seam can reject malformed, expired,
+withdrawn or foreign tombstones but cannot independently re-derive the host's
+artifact store. A run created entirely after the backup is not part of the
+restored snapshot and is refused here rather than merged. Artifact-manifest
+reconciliation alongside the database snapshot remains open.
 
 ## Error taxonomy
 
@@ -289,6 +335,18 @@ Messages contain no SQL text, payloads, credentials or absolute host paths.
 The tests use only temporary local files under `tmp_path`. No production
 database, backup or credential is touched.
 
+`tests/unit/test_v1_sqlite_restore_retained_evidence.py` covers the per-run
+merge; `tests/unit/test_v1_sqlite_restore_host_reconciliation.py` covers the
+whole-snapshot entry point: a read-only inventory of two runs, complete coverage
+merging both in one transaction while the marker survives, idempotent replay of
+identical evidence, and refusal (with no table created) for missing run
+coverage, a foreign run, a stale inventory digest, a stale claim digest, an
+unreadable revocation, a missing or negative host authority, a post-backup
+attempt that contradicts the snapshot and a post-backup attempt that belongs to
+another run. A post-backup-only attempt that is still potentially completed is
+recorded as `reconciling`, listed as outstanding, and its claim is denied on
+redemption.
+
 ## Remaining work
 
 * lifecycle wiring beyond the pre-migration snapshot: restore rehearsal and
@@ -298,8 +356,11 @@ database, backup or credential is touched.
   limitation statement for expired backups;
 * snapshot encryption and key management;
 * artifact manifest and hash references alongside the database snapshot;
-* effect reconciliation and resumption after a merge (the merge records
-  dispositions and invalidations but does not act on them);
+* effect reconciliation and resumption after a merge: the merge records
+  dispositions, invalidations and post-backup evidence across the whole restored
+  snapshot, but nothing acts on them and nothing can resume the store;
+  authorized release, artifact-manifest merging and host wiring of the
+  reconciliation authority remain open;
 * dedicated Windows and Linux verification.
 
 Backup copying has a 30-second watchdog between SQLite page batches. Publication rejects an existing database or journal sidecar at the destination. Restore requires a self-contained snapshot and checks that its source digest stays unchanged during copying.
