@@ -104,3 +104,21 @@ Record Docker Engine/Compose versions, host OS/kernel, PostgreSQL image digest a
 - The host had four CPUs, 2.2 GiB available memory, and 8.6 GiB free disk at 82% usage. PostgreSQL used about 50 MiB of its 768 MiB container limit. No YANTRA user cron entry or named system timer was observed. Schedule the existing protected backup procedure once the deployment identity and scheduler scope are established.
 
 No staging schema, role grants or service units changed during this recovery verification. A future rollback of a failed deployment should stop the persistence service and preserve the original volume. Verify the selected backup in isolation before any separately authorized staging restore.
+
+## Staging credential rotation and backup schedule
+
+On 2026-12-07, no active consumers were found for the three YANTRA database roles. Each role received an independent 256-bit password stored with SCRAM-SHA-256. The published staging TCP listener accepted all three new credentials and rejected a wrong password for each role. The MacBook authenticated as `yantra_app` through its loopback SSH forward.
+
+Staging stores the Compose settings in `/home/rishit/yantra-postgres/.env` and the separate runtime and migration URLs in `.env.runtime` and `.env.migration` in the same directory. Each file is mode `0600`. The MacBook uses the ignored `infra/persistence-service/.env.staging` runtime file with local port `15433`. No service uses the administrative role.
+
+The post-rotation database and roles backups are in `/home/rishit/yantra-logical-backups/predeploy-cbLCfjOw`. Both SHA-256 checks passed, and both backups restored successfully on the exact PostgreSQL 16.13 image in isolation. The earlier logical and physical recovery backups remain separate.
+
+The `rishit` crontab runs `/home/rishit/yantra-postgres/bin/postgres-backup-staging.sh` daily at 03:25 server time. The script uses a lock, logs failures to syslog under `yantra-postgres-backup`, verifies the archive inventory and SHA-256, and retains seven daily and four ISO-weekly copies under `/home/rishit/yantra-logical-backups/scheduled`. Retention applies only inside that managed directory. The scheduled database dump uses the migration role over the local container socket to preserve ownership and grants.
+
+To rehearse a restore, verify the chosen directory with `sha256sum -c SHA256SUMS`, check the archive with `pg_restore --list yantra.dump`, then restore to an isolated matching PostgreSQL instance with the required roles provisioned. Use the separate protected pre-deployment role export only when restoring roles is necessary. Same-machine backups do not protect against total disk or server failure.
+
+### Four-migration deployment gate
+
+Prisma fresh deployment and a three-to-four migration upgrade succeeded on the exact staging image. The upgrade preserved a seeded application record. All four ledger checksums matched the SQL files, with 28 application tables plus the ledger, 95 indexes, and 56 constraints. A concurrent settlement regression exposed PostgreSQL serialization failures wrapped as Prisma raw-query errors. Mapping those failures to the existing retry path restored the expected conflict response in the live suite.
+
+Staging schema deployment remains paused. The candidate's runtime grants allow update and delete on evidence that the recorder contract treats as write-once. The repository also lacks a production host caller that verifies evidence, a Python settlement operation, and a configured staging workload verifier. Fixture identities and evidence insertion do not establish those runtime guarantees. Approve the recorder authority and workload authentication before deploying the matching service revision and migration chain.
