@@ -26,8 +26,11 @@ from yantra.runtime.recovery import (
     ApprovalEvidence,
     ApprovalStatus,
     BudgetEnvelope,
+    EffectDisposition,
+    EffectReconciliation,
     ObservationKind,
     ObservationRef,
+    ReconciliationSource,
     RecoveryApprovalError,
     RecoveryAuthority,
     RecoveryPolicyDriftError,
@@ -38,8 +41,13 @@ from yantra.runtime.recovery import (
 )
 from yantra.runtime.recovery_journal import (
     JournalRecoveryRequest,
+    RecoveryAttestationError,
     RecoveryJournalEvidenceError,
+    RecoveryReconciliationAttestation,
+    RecoveryReconciliationError,
+    RecoveryReconciliationScope,
     propose_journal_recovery,
+    recovery_journal_snapshot_digest,
 )
 from yantra.storage.effect_contract import (
     ApprovalConsumption,
@@ -370,6 +378,26 @@ def _snapshot(
     )
 
 
+def _reconciliation(**updates: object) -> EffectReconciliation:
+    fields: dict[str, object] = {
+        "owner_id": OWNER,
+        "tenant_id": TENANT,
+        "run_id": RUN,
+        "task_id": TASK,
+        "effect_id": EFFECT,
+        "attempt_id": INVOCATION,
+        "attempt_sequence": 1,
+        "claim_digest": CLAIM_DIGEST,
+        "source": ReconciliationSource.PROVIDER_RECEIPT,
+        "disposition": EffectDisposition.CONFIRMED,
+        "evidence_digest": "5" * 64,
+        "observed_at": NOW,
+        "expires_at": NOW + timedelta(hours=1),
+    }
+    fields.update(updates)
+    return EffectReconciliation.model_validate(fields)
+
+
 def _request(
     *,
     retained: RetainedCheckpoint | None = None,
@@ -378,6 +406,7 @@ def _request(
     snapshot: RecoveryJournalSnapshot | None = None,
     approvals: tuple[ApprovalEvidence, ...] = (),
     retained_evidence: tuple[str, ...] = (),
+    reconciliations: tuple[EffectReconciliation, ...] = (),
     allocation: BudgetEnvelope | None = None,
 ) -> JournalRecoveryRequest:
     retained = retained or _retained()
@@ -390,9 +419,111 @@ def _request(
         snapshot=snapshot or _snapshot(),
         approvals=approvals,
         retained_evidence=retained_evidence,
+        reconciliations=reconciliations,
         new_run_id=NEW_RUN,
         allocation=allocation or _allocation(),
         now=NOW,
+    )
+
+
+class ReconciliationAuthority:
+    """Host-owned verifier attesting one exact snapshot and reconciliation set.
+
+    It vouches only for the snapshot and reconciliation models it was built
+    from, for the exact scope and authority epoch it kept. A foreign snapshot,
+    another reconciliation set, a different scope or a negative verdict is a
+    ``None`` result, as it would be for a real host that never verified those
+    claims.
+    """
+
+    def __init__(
+        self,
+        snapshot: RecoveryJournalSnapshot,
+        reconciliations: tuple[EffectReconciliation, ...],
+        *,
+        scope: RecoveryReconciliationScope | None = None,
+        authority_epoch: int = 3,
+        trusted: bool = True,
+    ) -> None:
+        self._snapshot_digest = recovery_journal_snapshot_digest(snapshot)
+        self._digests = tuple(item.digest for item in reconciliations)
+        self._scope = scope or RecoveryReconciliationScope(
+            owner_id=OWNER, tenant_id=TENANT, run_id=RUN, task_id=TASK
+        )
+        self._authority_epoch = authority_epoch
+        self._trusted = trusted
+
+    def attest(
+        self,
+        *,
+        snapshot: RecoveryJournalSnapshot,
+        snapshot_digest: str,
+        scope: RecoveryReconciliationScope,
+        reconciliations: tuple[EffectReconciliation, ...],
+        reconciliation_digests: tuple[str, ...],
+        authority_epoch: int,
+    ) -> RecoveryReconciliationAttestation | None:
+        del snapshot, reconciliations
+        if not self._trusted:
+            return None
+        if (
+            snapshot_digest != self._snapshot_digest
+            or scope != self._scope
+            or authority_epoch != self._authority_epoch
+            or reconciliation_digests != self._digests
+        ):
+            return None
+        return RecoveryReconciliationAttestation(
+            snapshot_digest=snapshot_digest,
+            owner_id=scope.owner_id,
+            tenant_id=scope.tenant_id,
+            run_id=scope.run_id,
+            task_id=scope.task_id,
+            authority_epoch=authority_epoch,
+            reconciliation_digests=reconciliation_digests,
+        )
+
+
+class DigestOnlyReconciliationAuthority:
+    """A verifier that answers with a well-formed but unrelated attestation."""
+
+    def attest(
+        self,
+        *,
+        snapshot: RecoveryJournalSnapshot,
+        snapshot_digest: str,
+        scope: RecoveryReconciliationScope,
+        reconciliations: tuple[EffectReconciliation, ...],
+        reconciliation_digests: tuple[str, ...],
+        authority_epoch: int,
+    ) -> RecoveryReconciliationAttestation | None:
+        del snapshot, snapshot_digest, reconciliations, reconciliation_digests
+        return RecoveryReconciliationAttestation(
+            snapshot_digest="0" * 64,
+            owner_id=scope.owner_id,
+            tenant_id=scope.tenant_id,
+            run_id=scope.run_id,
+            task_id=scope.task_id,
+            authority_epoch=authority_epoch,
+            reconciliation_digests=(),
+        )
+
+
+def _host(
+    request: JournalRecoveryRequest,
+    *,
+    trusted: bool = True,
+    scope: RecoveryReconciliationScope | None = None,
+    authority_epoch: int | None = None,
+) -> ReconciliationAuthority:
+    return ReconciliationAuthority(
+        request.snapshot,
+        request.reconciliations,
+        trusted=trusted,
+        scope=scope,
+        authority_epoch=(
+            request.authority.authority_epoch if authority_epoch is None else authority_epoch
+        ),
     )
 
 
@@ -544,6 +675,294 @@ def test_unresolved_attempt_outcomes_deny_recovery(
     classification: RecoveryAttemptEvidenceClass,
 ) -> None:
     effect = _effect((_attempt(classification),), state=EffectState.IN_PROGRESS)
+
+    with pytest.raises(RecoveryUnresolvedEffectError) as raised:
+        propose_journal_recovery(_request(snapshot=_snapshot(effects=(effect,))))
+
+    assert raised.value.attempt_ids == (INVOCATION,)
+
+
+def test_reconciliation_settles_an_accepted_receipt_into_a_linked_run() -> None:
+    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.ACCEPTED),), state=EffectState.ACCEPTED)
+    reconciliation = _reconciliation()
+    request = _request(snapshot=_snapshot(effects=(effect,)), reconciliations=(reconciliation,))
+
+    proposal = propose_journal_recovery(request, reconciliation_authority=_host(request))
+
+    assert proposal.new_run_id == NEW_RUN
+    assert proposal.original_run_id == RUN
+    assert proposal.reopens_original is False
+
+
+def test_human_review_settles_an_unknown_attempt_without_authorizing_replay() -> None:
+    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+    reconciliation = _reconciliation(
+        source=ReconciliationSource.HUMAN_REVIEW, disposition=EffectDisposition.FAILED
+    )
+    request = _request(snapshot=_snapshot(effects=(effect,)), reconciliations=(reconciliation,))
+
+    proposal = propose_journal_recovery(request, reconciliation_authority=_host(request))
+
+    assert proposal.reopens_original is False
+    assert "reconciliations" not in type(proposal).model_fields
+    assert not hasattr(proposal, "retry_authority")
+
+
+def test_reconciliation_reference_satisfies_required_evidence() -> None:
+    reference = f"effect-reconciliation:sha256:{_reconciliation().digest}"
+    retained = _retained(
+        observations=(ObservationRef(kind=ObservationKind.RECEIPT, ref=reference),),
+        required_evidence=(reference,),
+    )
+    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.ACCEPTED),), state=EffectState.ACCEPTED)
+    request = _request(
+        retained=retained,
+        checkpoint=_checkpoint(retained),
+        snapshot=_snapshot(effects=(effect,)),
+        reconciliations=(_reconciliation(),),
+    )
+
+    proposal = propose_journal_recovery(request, reconciliation_authority=_host(request))
+
+    assert reference not in proposal.unavailable_observations
+    assert [item.ref for item in proposal.observations] == [reference]
+
+
+def test_reconciliation_has_no_caller_trust_flag() -> None:
+    assert "trusted" not in EffectReconciliation.model_fields
+
+    with pytest.raises(ValidationError):
+        EffectReconciliation.model_validate({**dict(_reconciliation()), "trusted": True})
+
+
+def test_forged_reconciliation_without_host_attestation_is_refused() -> None:
+    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+    forged = _reconciliation(
+        source=ReconciliationSource.HUMAN_REVIEW,
+        disposition=EffectDisposition.CONFIRMED,
+        evidence_digest="5" * 64,
+    )
+    request = _request(snapshot=_snapshot(effects=(effect,)), reconciliations=(forged,))
+
+    with pytest.raises(RecoveryAttestationError):
+        propose_journal_recovery(request)
+
+
+def test_negative_host_attestation_is_refused() -> None:
+    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+    request = _request(snapshot=_snapshot(effects=(effect,)), reconciliations=(_reconciliation(),))
+
+    with pytest.raises(RecoveryAttestationError):
+        propose_journal_recovery(request, reconciliation_authority=_host(request, trusted=False))
+
+
+def test_attestation_for_another_scope_is_refused() -> None:
+    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+    request = _request(snapshot=_snapshot(effects=(effect,)), reconciliations=(_reconciliation(),))
+    foreign = RecoveryReconciliationScope(
+        owner_id=OWNER, tenant_id=TENANT, run_id=RUN, task_id=OTHER_TASK
+    )
+
+    with pytest.raises(RecoveryAttestationError):
+        propose_journal_recovery(request, reconciliation_authority=_host(request, scope=foreign))
+
+
+def test_attestation_for_another_authority_epoch_is_refused() -> None:
+    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+    request = _request(snapshot=_snapshot(effects=(effect,)), reconciliations=(_reconciliation(),))
+
+    with pytest.raises(RecoveryAttestationError):
+        propose_journal_recovery(
+            request, reconciliation_authority=_host(request, authority_epoch=2)
+        )
+
+
+def test_attestation_for_another_reconciliation_set_is_refused() -> None:
+    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+    request = _request(snapshot=_snapshot(effects=(effect,)), reconciliations=(_reconciliation(),))
+    stale = ReconciliationAuthority(request.snapshot, ())
+
+    with pytest.raises(RecoveryAttestationError):
+        propose_journal_recovery(request, reconciliation_authority=stale)
+
+
+def test_digest_shaped_verdict_is_not_proof() -> None:
+    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+    request = _request(snapshot=_snapshot(effects=(effect,)), reconciliations=(_reconciliation(),))
+
+    with pytest.raises(RecoveryAttestationError):
+        propose_journal_recovery(
+            request, reconciliation_authority=DigestOnlyReconciliationAuthority()
+        )
+
+
+def test_attestation_authority_is_not_a_request_field() -> None:
+    assert "reconciliation_authority" not in JournalRecoveryRequest.model_fields
+    request = _request()
+    with pytest.raises(ValidationError):
+        JournalRecoveryRequest.model_validate(
+            {
+                **dict(request),
+                "reconciliation_authority": ReconciliationAuthority(request.snapshot, ()),
+            }
+        )
+
+
+def test_no_reconciliation_request_needs_no_attestation() -> None:
+    effect = _effect(
+        (_attempt(RecoveryAttemptEvidenceClass.CONFIRMED),), state=EffectState.CONFIRMED
+    )
+
+    proposal = propose_journal_recovery(_request(snapshot=_snapshot(effects=(effect,))))
+
+    assert proposal.original_run_id == RUN
+
+
+@pytest.mark.parametrize(
+    "disposition",
+    [
+        EffectDisposition.NO_EXTERNAL_REQUEST,
+        EffectDisposition.UNKNOWN,
+        EffectDisposition.ACCEPTED,
+    ],
+)
+def test_reconciliation_cannot_assert_a_nonterminal_or_nondispatch_outcome(
+    disposition: EffectDisposition,
+) -> None:
+    with pytest.raises(ValidationError):
+        _reconciliation(disposition=disposition)
+
+
+def test_reconciliation_for_a_foreign_owner_is_denied() -> None:
+    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+    request = _request(
+        snapshot=_snapshot(effects=(effect,)),
+        reconciliations=(_reconciliation(owner_id=OTHER_OWNER),),
+    )
+
+    with pytest.raises(RecoveryScopeDeniedError):
+        propose_journal_recovery(request, reconciliation_authority=_host(request))
+
+
+def test_reconciliation_for_an_unheld_attempt_is_refused() -> None:
+    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+    request = _request(
+        snapshot=_snapshot(effects=(effect,)),
+        reconciliations=(_reconciliation(attempt_id=SECOND_INVOCATION),),
+    )
+
+    with pytest.raises(RecoveryReconciliationError):
+        propose_journal_recovery(request, reconciliation_authority=_host(request))
+
+
+def test_reconciliation_must_match_the_persisted_claim_digest() -> None:
+    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+    request = _request(
+        snapshot=_snapshot(effects=(effect,)),
+        reconciliations=(_reconciliation(claim_digest="0" * 64),),
+    )
+
+    with pytest.raises(RecoveryReconciliationError):
+        propose_journal_recovery(request, reconciliation_authority=_host(request))
+
+
+def test_reconciliation_must_match_the_persisted_attempt_sequence() -> None:
+    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+    request = _request(
+        snapshot=_snapshot(effects=(effect,)),
+        reconciliations=(_reconciliation(attempt_sequence=2),),
+    )
+
+    with pytest.raises(RecoveryReconciliationError):
+        propose_journal_recovery(request, reconciliation_authority=_host(request))
+
+
+def test_reconciliation_cannot_relabel_a_settled_attempt() -> None:
+    effect = _effect(
+        (_attempt(RecoveryAttemptEvidenceClass.CONFIRMED),), state=EffectState.CONFIRMED
+    )
+    request = _request(
+        snapshot=_snapshot(effects=(effect,)),
+        reconciliations=(_reconciliation(disposition=EffectDisposition.FAILED),),
+    )
+
+    with pytest.raises(RecoveryReconciliationError):
+        propose_journal_recovery(request, reconciliation_authority=_host(request))
+
+
+def test_reconciliation_cannot_settle_a_claim_that_never_persisted_intent() -> None:
+    effect = _effect(
+        (_attempt(RecoveryAttemptEvidenceClass.CLAIM_UNRESOLVED),), state=EffectState.AUTHORIZED
+    )
+    request = _request(snapshot=_snapshot(effects=(effect,)), reconciliations=(_reconciliation(),))
+
+    with pytest.raises(RecoveryReconciliationError):
+        propose_journal_recovery(request, reconciliation_authority=_host(request))
+
+
+def test_reconciliation_observed_before_the_attempt_is_refused() -> None:
+    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+    request = _request(
+        snapshot=_snapshot(effects=(effect,)),
+        reconciliations=(
+            _reconciliation(
+                observed_at=NOW - timedelta(seconds=1),
+                expires_at=NOW + timedelta(hours=1),
+            ),
+        ),
+    )
+
+    with pytest.raises(RecoveryReconciliationError):
+        propose_journal_recovery(request, reconciliation_authority=_host(request))
+
+
+def test_reconciliation_observed_after_the_trusted_clock_is_refused() -> None:
+    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+    request = _request(
+        snapshot=_snapshot(effects=(effect,)),
+        reconciliations=(
+            _reconciliation(
+                observed_at=NOW + timedelta(seconds=1),
+                expires_at=NOW + timedelta(hours=1),
+            ),
+        ),
+    )
+
+    with pytest.raises(RecoveryReconciliationError):
+        propose_journal_recovery(request, reconciliation_authority=_host(request))
+
+
+def test_expired_reconciliation_is_refused() -> None:
+    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+    request = _request(
+        snapshot=_snapshot(effects=(effect,)),
+        reconciliations=(
+            _reconciliation(
+                observed_at=NOW - timedelta(hours=2),
+                expires_at=NOW,
+            ),
+        ),
+    )
+
+    with pytest.raises(RecoveryReconciliationError):
+        propose_journal_recovery(request, reconciliation_authority=_host(request))
+
+
+def test_duplicate_reconciliations_for_one_attempt_are_refused() -> None:
+    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+
+    with pytest.raises(ValidationError):
+        _request(
+            snapshot=_snapshot(effects=(effect,)),
+            reconciliations=(
+                _reconciliation(),
+                _reconciliation(source=ReconciliationSource.HUMAN_REVIEW),
+            ),
+        )
+
+
+def test_unresolved_attempt_without_reconciliation_still_denies_recovery() -> None:
+    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
 
     with pytest.raises(RecoveryUnresolvedEffectError) as raised:
         propose_journal_recovery(_request(snapshot=_snapshot(effects=(effect,))))
@@ -792,7 +1211,10 @@ def _sql_settle(
 
 
 def _sql_journal_request(
-    connection: sqlite3.Connection, outcome: ReceiptOutcome
+    connection: sqlite3.Connection,
+    outcome: ReceiptOutcome,
+    *,
+    reconciling: bool = False,
 ) -> JournalRecoveryRequest:
     authorized = _sql_authorize(connection)
     _sql_redeem(connection, authorized)
@@ -803,6 +1225,18 @@ def _sql_journal_request(
         scope=RecoveryEffectScope(owner_id=OWNER, tenant_id=TENANT, run_id=RUN),
     )
     retained = _retained()
+    attempt = snapshot.effects[0].attempts[0]
+    reconciliations: tuple[EffectReconciliation, ...] = ()
+    if reconciling:
+        reconciliations = (
+            _reconciliation(
+                attempt_id=attempt.invocation_id,
+                attempt_sequence=attempt.attempt_sequence,
+                claim_digest=attempt.claim_digest,
+                observed_at=attempt.issued_at,
+                expires_at=NOW + timedelta(hours=1),
+            ),
+        )
     return JournalRecoveryRequest(
         principal=_principal(),
         checkpoint=_checkpoint(retained),
@@ -810,6 +1244,7 @@ def _sql_journal_request(
         authority=_authority(),
         original_state=RunState.FAILED,
         snapshot=snapshot,
+        reconciliations=reconciliations,
         new_run_id=NEW_RUN,
         allocation=_allocation(),
         now=NOW,
@@ -845,3 +1280,33 @@ def test_real_sqlite_accepted_receipt_still_denies_recovery(
         propose_journal_recovery(request)
 
     assert raised.value.attempt_ids == (INVOCATION,)
+
+
+def test_real_sqlite_accepted_receipt_admits_recovery_with_reconciliation(
+    journal_connection: sqlite3.Connection,
+) -> None:
+    request = _sql_journal_request(journal_connection, ReceiptOutcome.ACCEPTED, reconciling=True)
+
+    proposal = propose_journal_recovery(request, reconciliation_authority=_host(request))
+
+    assert proposal.original_run_id == RUN
+    assert proposal.new_run_id == NEW_RUN
+    assert proposal.reopens_original is False
+
+
+def test_real_sqlite_accepted_receipt_denies_recovery_without_attestation(
+    journal_connection: sqlite3.Connection,
+) -> None:
+    request = _sql_journal_request(journal_connection, ReceiptOutcome.ACCEPTED, reconciling=True)
+
+    with pytest.raises(RecoveryAttestationError):
+        propose_journal_recovery(request)
+
+
+def test_real_sqlite_confirmed_receipt_is_not_relabelled_by_reconciliation(
+    journal_connection: sqlite3.Connection,
+) -> None:
+    request = _sql_journal_request(journal_connection, ReceiptOutcome.CONFIRMED, reconciling=True)
+
+    with pytest.raises(RecoveryReconciliationError):
+        propose_journal_recovery(request, reconciliation_authority=_host(request))

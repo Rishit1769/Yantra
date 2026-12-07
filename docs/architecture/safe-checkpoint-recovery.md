@@ -29,7 +29,7 @@ The caller supplies every input; the module never infers one. Documented sources
 | `retained` | Canonical `RetainedCheckpoint` metadata written by the committing transition writer in the same atomic commit that stored the checkpoint digest. It is derived from persisted facts, never from model output. |
 | `authority` | The host's verified current definition, policy identity and authority epoch (the same authority the runtime uses at admission). |
 | `approvals` | The approval journal's current decision for each required approval, including its exact scope digest and expiry. |
-| `effects` | Reconciled attempt outcomes from the trusted effect executor, provider receipts/idempotency evidence, or explicit human review. An unreconciled attempt is `unknown`/`unreconciled`, never assumed successful. |
+| `effects` | Reconciled attempt outcomes from the trusted effect executor, provider receipts/idempotency evidence, or explicit human review. An unreconciled attempt is `accepted`, `unknown` or `unreconciled`, never assumed successful. |
 | `retained_evidence` | The set of opaque references the trusted store still retains. A required reference absent from it means the evidence is gone. |
 | `original_state` | The committed run state read from persistence. |
 
@@ -83,9 +83,10 @@ All refusals are typed errors carrying a stable `code`.
    is no longer the verified current definition.
 5. `RecoveryPolicyDriftError` — the retained policy reference or digest is no
    longer the current verified policy.
-6. `RecoveryUnresolvedEffectError` — any external attempt is `unknown` or
-   `unreconciled`. The error lists the attempt identifiers; recovery never
-   guesses at an in-flight effect.
+6. `RecoveryUnresolvedEffectError` — any external attempt is `accepted`,
+   `unknown` or `unreconciled`. The error lists the attempt identifiers;
+   recovery never guesses at an in-flight effect and never treats a provider
+   acknowledgment as completion.
 7. `RecoveryApprovalError` — a required approval is expired (including an
    unexpired record whose `expires_at` is at or before the supplied clock),
    revoked, consumed, or recorded against a different scope digest.
@@ -123,7 +124,12 @@ canonical digest a caller can bind to the new-run request or idempotency key.
 
 - Restoring run state, messages or tool results from the checkpoint.
 - Automatically replaying or re-granting approvals.
-- Provider reconciliation, compensation tools or effect re-execution.
+- Querying a provider, compensating an effect or re-executing it. The pure API
+  accepts reconciliation evidence a trusted host already obtained; it never
+  fetches it. `EffectReconciliation` carries no caller trust flag: a
+  self-consistent model is evidence only, and the journal seam applies one only
+  when a separate host-owned verifier attests the exact snapshot, scope,
+  authority epoch and reconciliation digests.
 - New persistent schema or changes to `TransitionCheckpoint`.
 - Engine/`LocalHost` wiring or dispatching the proposed run.
 - Returning raw model buffers or secrets as observations.

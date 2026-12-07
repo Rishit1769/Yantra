@@ -21,9 +21,15 @@ Implements the declarative half of dream_build.md 13.1 and the recovery row of
 
 A terminal run is never reopened: the proposal always names a caller-supplied
 ``new_run_id`` distinct from the original run and records
-``reopens_original=False``. Restoration of state, automatic approval replay,
-provider reconciliation implementation, persistent schema changes, engine
-wiring and dispatch remain outside this module.
+``reopens_original=False``. :class:`EffectReconciliation` is the only input
+that may settle an unresolved attempt into ``confirmed``, ``partial`` or
+``failed``; obtaining provider evidence or a human decision and mapping
+retained storage evidence into it remain host obligations. A reconciliation
+model is inert on its own: the journal seam applies one only behind a separate
+host-owned attestation over the exact snapshot and reconciliation scope.
+Restoration of state, automatic approval replay, network reconciliation,
+persistent schema changes, engine wiring and dispatch remain outside this
+module.
 
 Every refusal is typed. Denials raise a :class:`RecoveryError` subclass;
 missing retained evidence raises :class:`RecoveryUserInputRequired`, which
@@ -60,6 +66,8 @@ from yantra.storage.transitions import TransitionCheckpoint
 SAFE_CHECKPOINT_SCHEMA_VERSION: Final = "yantra.safe-checkpoint.v1"
 # Versioned payload contract covered by the proposal digest.
 RECOVERY_PROPOSAL_SCHEMA_VERSION: Final = "yantra.recovery-proposal.v1"
+# Versioned payload contract covered by a reconciliation-evidence digest.
+EFFECT_RECONCILIATION_SCHEMA_VERSION: Final = "yantra.effect-reconciliation.v2"
 
 MAX_OBSERVATION_REFS: Final = 256
 MAX_REQUIRED_EVIDENCE: Final = 256
@@ -209,12 +217,19 @@ class ApprovalStatus(StrEnum):
 
 
 class EffectDisposition(StrEnum):
-    """Reconciled outcome of one external attempt."""
+    """Reconciled outcome of one external attempt.
+
+    ``ACCEPTED`` is deliberately distinct from ``CONFIRMED``: provider
+    acknowledgment is not verified completion and never admits recovery on its
+    own. ``UNRECONCILED`` covers an attempt whose claim never produced a
+    persisted outbound intent, so no provider identity exists to reconcile.
+    """
 
     NO_EXTERNAL_REQUEST = "no_external_request"
     CONFIRMED = "confirmed"
     PARTIAL = "partial"
     FAILED = "failed"
+    ACCEPTED = "accepted"
     UNKNOWN = "unknown"
     UNRECONCILED = "unreconciled"
 
@@ -227,6 +242,32 @@ _TERMINAL_EFFECT_DISPOSITIONS: Final[frozenset[EffectDisposition]] = frozenset(
         EffectDisposition.FAILED,
     }
 )
+
+
+class ReconciliationSource(StrEnum):
+    """Trusted provenance of one attempt reconciliation (§13.3).
+
+    The three values are exactly the evidence channels the specification
+    allows: a provider receipt, a deterministic external identifier, or an
+    explicit human review decision. Nothing else may settle an unknown effect.
+    """
+
+    PROVIDER_RECEIPT = "provider_receipt"
+    DETERMINISTIC_EXTERNAL_ID = "deterministic_external_id"
+    HUMAN_REVIEW = "human_review"
+
+
+# Only these terminal dispositions may be asserted by reconciliation evidence.
+# ``NO_EXTERNAL_REQUEST`` is excluded: only the trusted executor's pre-dispatch
+# proof may claim that no request crossed the boundary.
+_RECONCILABLE_DISPOSITIONS: Final[frozenset[EffectDisposition]] = frozenset(
+    {
+        EffectDisposition.CONFIRMED,
+        EffectDisposition.PARTIAL,
+        EffectDisposition.FAILED,
+    }
+)
+
 _BUDGET_DIMENSIONS: Final[tuple[str, ...]] = ("tokens", "cost_usd", *DIMENSIONS)
 
 
@@ -402,6 +443,92 @@ class EffectAttemptEvidence(BaseModel):
     def is_resolved(self) -> bool:
         """True only for a reconciled terminal disposition."""
         return self.disposition in _TERMINAL_EFFECT_DISPOSITIONS
+
+
+class EffectReconciliation(BaseModel):
+    """Host-attested settlement of one attempt whose outcome is not yet final.
+
+    A reconciliation is the only runtime input that may turn a persisted
+    ``accepted``, ``unknown`` or outbound-unsettled attempt into a terminal
+    disposition. It is exact and single-attempt: owner, tenant, run, task,
+    effect, attempt identity, attempt sequence and claim digest must all name a
+    row the verified journal snapshot already holds, and it may never target an
+    attempt that already carries a terminal receipt.
+
+    This model carries evidence only; it grants no authority on its own. A
+    caller can construct one with any well-formed source enum and digest, so
+    the journal seam refuses to apply it unless a separate host-owned verifier
+    attests the exact canonical reconciliation and snapshot scope at the current
+    authority epoch. Digest-only evidence is carried as ``evidence_digest`` plus
+    ``source``; no provider payload, message body, argument or credential is
+    representable here. ``expires_at`` bounds how long the host treats the
+    evidence as authoritative, and ``observed_at`` must be no earlier than the
+    attempt's issue time and no later than the trusted admission clock.
+
+    This model performs no I/O. Obtaining the provider receipt or the human
+    decision, and converting retained storage evidence into this shape, remain
+    host obligations.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    owner_id: UUID
+    tenant_id: UUID
+    run_id: UUID
+    task_id: UUID
+    effect_id: UUID
+    attempt_id: UUID
+    attempt_sequence: int = Field(strict=True, ge=1, le=2**31 - 1)
+    claim_digest: Sha256Digest
+    source: ReconciliationSource
+    disposition: EffectDisposition
+    evidence_digest: Sha256Digest
+    observed_at: datetime
+    expires_at: datetime
+
+    @field_validator("disposition")
+    @classmethod
+    def disposition_is_settleable(cls, value: EffectDisposition) -> EffectDisposition:
+        if value not in _RECONCILABLE_DISPOSITIONS:
+            raise ValueError("reconciliation evidence may only settle confirmed, partial or failed")
+        return value
+
+    @field_validator("observed_at", "expires_at")
+    @classmethod
+    def timestamps_are_timezone_aware(cls, value: datetime) -> datetime:
+        return _require_timezone_aware(value)
+
+    @model_validator(mode="after")
+    def window_is_ordered(self) -> EffectReconciliation:
+        if self.expires_at <= self.observed_at:
+            raise ValueError("reconciliation evidence must expire after it was observed")
+        return self
+
+    def canonical_document(self) -> dict[str, JsonValue]:
+        """Return the deterministic JSON view covered by :attr:`digest`."""
+        return {
+            "schema_version": EFFECT_RECONCILIATION_SCHEMA_VERSION,
+            "owner_id": str(self.owner_id),
+            "tenant_id": str(self.tenant_id),
+            "run_id": str(self.run_id),
+            "task_id": str(self.task_id),
+            "effect_id": str(self.effect_id),
+            "attempt_id": str(self.attempt_id),
+            "attempt_sequence": self.attempt_sequence,
+            "claim_digest": self.claim_digest,
+            "source": self.source.value,
+            "disposition": self.disposition.value,
+            "evidence_digest": self.evidence_digest,
+            "observed_at": self.observed_at.astimezone(UTC).isoformat(),
+            "expires_at": self.expires_at.astimezone(UTC).isoformat(),
+        }
+
+    @property
+    def digest(self) -> str:
+        """Return the SHA-256 digest naming this exact reconciliation."""
+        return canonical_json_digest(
+            self.canonical_document(), schema_version=EFFECT_RECONCILIATION_SCHEMA_VERSION
+        )
 
 
 class RetainedCheckpoint(BaseModel):
@@ -856,6 +983,7 @@ def _missing_evidence(request: RecoveryRequest) -> tuple[str, ...]:
 
 
 __all__ = [
+    "EFFECT_RECONCILIATION_SCHEMA_VERSION",
     "MAX_APPROVALS",
     "MAX_EFFECT_ATTEMPTS",
     "MAX_EVIDENCE_REFS",
@@ -869,8 +997,10 @@ __all__ = [
     "BudgetEnvelope",
     "EffectAttemptEvidence",
     "EffectDisposition",
+    "EffectReconciliation",
     "ObservationKind",
     "ObservationRef",
+    "ReconciliationSource",
     "RecoveryApprovalError",
     "RecoveryAuthority",
     "RecoveryBudgetError",
