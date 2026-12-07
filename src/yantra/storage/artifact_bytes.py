@@ -78,11 +78,13 @@ import asyncio
 import errno as errno_module
 import hashlib
 import os
+import re
 import stat as stat_module
 import threading
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final, NoReturn
+from typing import Final, NoReturn, Protocol, cast
 from uuid import uuid4
 
 from yantra.core.errors import YantraError
@@ -100,12 +102,20 @@ BLOB_DIRNAME: Final = "artifacts"
 STAGING_PREFIX: Final = ".stage-"
 STAGING_SUFFIX: Final = ".partial"
 STAGING_ATTEMPTS: Final = 4
+# Each bounded sweep pass consumes at most ``limit * _SWEEP_SCAN_WINDOW_FACTOR``
+# directory entries from a retained iterator, so a pass never materialises a
+# whole directory and later passes continue where the previous one stopped.
+_SWEEP_SCAN_WINDOW_FACTOR: Final = 8
 
 DIRECTORY_MODE: Final = 0o700
 FILE_MODE: Final = 0o600
 _HEX_DIGITS: Final = frozenset("0123456789abcdef")
 _DIGEST_LENGTH: Final = 64
 _PRIVATE_WRITE_BITS: Final = 0o022
+_PRIVATE_ENTRY_BITS: Final = 0o077
+_STAGE_NAME: Final = re.compile(r"\.stage-[0-9a-f]{32}\.partial")
+_DIGEST_ENTRY: Final = re.compile(r"[0-9a-f]{64}")
+_PARTITION_ENTRY: Final = re.compile(r"[0-9a-f]{2}")
 
 
 # ---------------------------------------------------------------------------
@@ -208,6 +218,7 @@ _fsync = os.fsync
 _link = os.link
 _mkdir = os.mkdir
 _unlink = os.unlink
+_scandir = os.scandir
 
 
 # ---------------------------------------------------------------------------
@@ -886,6 +897,355 @@ class ArtifactByteReader:
                 os.close(root_fd)
 
 
+# ---------------------------------------------------------------------------
+# Sweeper: read/remove-only companion for bounded physical cleanup.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class StagedFileEntry:
+    """One validated staging file an unfinished publication left behind."""
+
+    name: str
+    size_bytes: int
+    modified_at: datetime
+    device: int
+    inode: int
+
+
+@dataclass(frozen=True, slots=True)
+class ContentFileEntry:
+    """One validated content-addressed blob file, identified by exact digest."""
+
+    digest: str
+    size_bytes: int
+    modified_at: datetime
+    device: int
+    inode: int
+
+
+@dataclass(frozen=True, slots=True)
+class StagedListing:
+    """Bounded staging-directory observation; ``deferred`` names were skipped."""
+
+    entries: tuple[StagedFileEntry, ...]
+    deferred: int
+
+
+@dataclass(frozen=True, slots=True)
+class ContentListing:
+    """Bounded content-store observation; ``deferred`` entries were skipped."""
+
+    entries: tuple[ContentFileEntry, ...]
+    deferred: int
+
+
+class ArtifactByteSweeper:
+    """Bounded enumeration and unlink companion for one protected artifact root.
+
+    This is a trusted-host cleanup primitive, not an authority decision. It
+    never enumerates recursively by path, never follows a symlink, never
+    removes an unknown name, side file, non-regular entry or directory, and
+    never creates, writes or replaces bytes. Every removal revalidates the
+    recorded root, store and partition identities plus the exact node identity
+    (device, inode, type, privacy, link count) immediately before the unlink.
+
+    It exposes only exact staging names (``.stage-<hex>.partial``) and exact
+    content-address names (64 lowercase hex characters inside a two-character
+    partition). Anything else is counted as deferred and left untouched.
+
+    Listing keeps one descriptor-relative iterator per directory and consumes at
+    most one bounded scan window per call, so repeated small passes eventually
+    examine every name behind recent, malformed or already-removed candidates
+    without materialising a directory or rescanning from an offset that grows
+    without bound. The iterators and the opaque tombstone keyset cursor are
+    host-local to this instance; ``close`` releases them, and they are also
+    released on wrap and on any failure.
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        identity: DirectoryIdentity,
+        blob_identity: DirectoryIdentity,
+        staging_identity: DirectoryIdentity,
+    ) -> None:
+        self._root = root
+        self._identity = identity
+        self._blob_identity = blob_identity
+        self._staging_identity = staging_identity
+        self._closed = False
+        self._lock = threading.Lock()
+        # Retained, descriptor-relative iterators. Each carries its own open
+        # directory descriptors, so a later pass resumes where the previous one
+        # stopped instead of rescanning from the first name. They are closed on
+        # wrap, close and any failure.
+        self._staged_scan: _StagedScan | None = None
+        self._content_scan: _ContentScan | None = None
+        # Opaque host-local keyset cursor over tombstone candidates. Only the
+        # cleanup module reads or advances it; it is never included in a report.
+        self._tombstone_cursor: tuple[str, str] | None = None
+
+    @classmethod
+    def open(cls, root: str | os.PathLike[str]) -> ArtifactByteSweeper:
+        """Validate an existing protected store without creating anything."""
+        capabilities = artifact_byte_capabilities()
+        if not (capabilities.dir_relative and capabilities.no_follow):
+            raise ArtifactByteUnsupportedError(
+                "the host lacks directory-relative no-follow operations"
+            )
+        path = Path(root)
+        if not path.is_absolute():
+            raise ArtifactBytePathRejectedError("the artifact root must be an absolute path")
+        identity = _inspect_root(path)
+        root_fd = _open_root_verified(path, identity)
+        try:
+            blob_identity = _existing_directory_identity(root_fd, BLOB_DIRNAME, identity.device)
+            staging_identity = _existing_directory_identity(
+                root_fd, STAGING_DIRNAME, identity.device
+            )
+        finally:
+            os.close(root_fd)
+        return cls(
+            path,
+            identity=identity,
+            blob_identity=blob_identity,
+            staging_identity=staging_identity,
+        )
+
+    @property
+    def directory(self) -> str:
+        """Operator-facing root path; never embedded in an error message."""
+        return str(self._root)
+
+    @property
+    def identity(self) -> DirectoryIdentity:
+        return self._identity
+
+    # -- lifecycle ----------------------------------------------------------
+
+    def close(self) -> None:
+        """Close the sweeper and any retained scan iterators. Idempotent."""
+        with self._lock:
+            self._closed = True
+            self._reset_staged_scan()
+            self._reset_content_scan()
+
+    def __enter__(self) -> ArtifactByteSweeper:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    # -- opaque tombstone keyset progress ----------------------------------
+
+    @property
+    def tombstone_cursor(self) -> tuple[str, str] | None:
+        """Return the host-local keyset cursor over tombstone candidates."""
+        with self._lock:
+            return self._tombstone_cursor
+
+    def set_tombstone_cursor(self, cursor: tuple[str, str] | None) -> None:
+        """Record the next tombstone candidate position; ``None`` wraps."""
+        with self._lock:
+            self._tombstone_cursor = cursor
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise ArtifactByteStateError("the artifact byte sweeper is closed")
+
+    # -- listing ------------------------------------------------------------
+
+    def list_staged(self, *, limit: int) -> StagedListing:
+        """Consume at most one scan window of staging entries, resuming later.
+
+        A retained iterator resumes where the previous pass stopped, so entries
+        behind recent, malformed or already-removed names are still reached by
+        repeated bounded passes. Nothing is materialised beyond the window.
+        """
+        bound = _require_sweep_limit(limit)
+        window = bound * _SWEEP_SCAN_WINDOW_FACTOR
+        with self._lock:
+            self._require_open()
+            scan = self._staged_scan
+            if scan is None:
+                scan = self._open_staged_scan()
+                self._staged_scan = scan
+            try:
+                _verify_root_identity(self._root, self._identity)
+                entries, deferred, wrapped = _consume_staged(
+                    scan, self._identity.device, window, bound
+                )
+            except BaseException:
+                self._reset_staged_scan()
+                raise
+            if wrapped:
+                self._reset_staged_scan()
+            return StagedListing(entries=tuple(entries), deferred=deferred)
+
+    def list_content(self, *, limit: int) -> ContentListing:
+        """Consume at most one scan window of content entries, resuming later."""
+        bound = _require_sweep_limit(limit)
+        window = bound * _SWEEP_SCAN_WINDOW_FACTOR
+        with self._lock:
+            self._require_open()
+            scan = self._content_scan
+            if scan is None:
+                scan = self._open_content_scan()
+                self._content_scan = scan
+            try:
+                _verify_root_identity(self._root, self._identity)
+                entries, deferred, wrapped = _consume_content(
+                    scan, self._identity.device, window, bound
+                )
+            except BaseException:
+                self._reset_content_scan()
+                raise
+            if wrapped:
+                self._reset_content_scan()
+            return ContentListing(entries=tuple(entries), deferred=deferred)
+
+    def _open_staged_scan(self) -> _StagedScan:
+        root_fd = _open_root_verified(self._root, self._identity)
+        try:
+            staging_fd = _open_verified_directory(
+                STAGING_DIRNAME,
+                dir_fd=root_fd,
+                expected=self._staging_identity,
+                context="opening the staging directory for cleanup",
+            )
+        finally:
+            os.close(root_fd)
+        try:
+            iterator = cast("_ScanIterator", _scandir(staging_fd))
+        except BaseException:
+            os.close(staging_fd)
+            raise
+        return _StagedScan(staging_fd, iterator)
+
+    def _open_content_scan(self) -> _ContentScan:
+        root_fd = _open_root_verified(self._root, self._identity)
+        try:
+            blob_fd = _open_verified_directory(
+                BLOB_DIRNAME,
+                dir_fd=root_fd,
+                expected=self._blob_identity,
+                context="opening the artifact store directory for cleanup",
+            )
+        finally:
+            os.close(root_fd)
+        try:
+            iterator = cast("_ScanIterator", _scandir(blob_fd))
+        except BaseException:
+            os.close(blob_fd)
+            raise
+        return _ContentScan(blob_fd, iterator)
+
+    def _reset_staged_scan(self) -> None:
+        scan = self._staged_scan
+        self._staged_scan = None
+        if scan is not None:
+            scan.close()
+
+    def _reset_content_scan(self) -> None:
+        scan = self._content_scan
+        self._content_scan = None
+        if scan is not None:
+            scan.close()
+
+    def remove_staged(self, entry: StagedFileEntry) -> bool:
+        """Remove exactly one revalidated staging file; false when already gone.
+
+        The recorder identity is rechecked before the unlink and the staging
+        directory is flushed afterwards, so a crash leaves either the file or a
+        durable absence, never a partially applied rename.
+        """
+        self._require_open()
+        root_fd = _open_root_verified(self._root, self._identity)
+        try:
+            staging_fd = _open_verified_directory(
+                STAGING_DIRNAME,
+                dir_fd=root_fd,
+                expected=self._staging_identity,
+                context="opening the staging directory for cleanup",
+            )
+            try:
+                removed = _remove_verified_entry(
+                    staging_fd,
+                    entry.name,
+                    device=entry.device,
+                    inode=entry.inode,
+                    context="removing a staged orphan",
+                )
+                _flush_directory(staging_fd, "flushing the staging directory after cleanup")
+                return removed
+            finally:
+                os.close(staging_fd)
+        finally:
+            os.close(root_fd)
+
+    def remove_content(self, entry: ContentFileEntry) -> bool:
+        """Remove exactly one revalidated blob; false when already gone.
+
+        Only the exact digest name inside its two-character partition can be
+        removed. Partition, store and root directories are flushed before the
+        call returns; a missing entry is reported, not recreated.
+        """
+        return self._remove_digest(entry.digest, expected=(entry.device, entry.inode))
+
+    def remove_content_digest(self, digest: str) -> bool:
+        """Remove one blob by exact digest after revalidating its node.
+
+        Used when cleanup selected a digest from committed metadata rather
+        than from a prior directory listing. The entry is still revalidated
+        (type, privacy, device, link count) immediately before the unlink; no
+        caller-supplied path or name is accepted.
+        """
+        return self._remove_digest(digest, expected=None)
+
+    def _remove_digest(self, digest: str, *, expected: tuple[int, int] | None) -> bool:
+        self._require_open()
+        canonical = _require_digest(digest)
+        root_fd = _open_root_verified(self._root, self._identity)
+        try:
+            blob_fd = _open_verified_directory(
+                BLOB_DIRNAME,
+                dir_fd=root_fd,
+                expected=self._blob_identity,
+                context="opening the artifact store directory for cleanup",
+            )
+            try:
+                partition_fd = _open_existing_partition(
+                    blob_fd, canonical[:2], self._identity.device
+                )
+                if partition_fd is None:
+                    return False
+                try:
+                    removed = _remove_verified_entry(
+                        partition_fd,
+                        canonical,
+                        device=self._identity.device,
+                        inode=None if expected is None else expected[1],
+                        context="removing an artifact blob",
+                    )
+                    if removed:
+                        _flush_directory(
+                            partition_fd, "flushing the content-address partition after cleanup"
+                        )
+                        _flush_directory(
+                            blob_fd, "flushing the artifact store directory after cleanup"
+                        )
+                        _flush_directory(root_fd, "flushing the artifact root after cleanup")
+                    return removed
+                finally:
+                    os.close(partition_fd)
+            finally:
+                os.close(blob_fd)
+        finally:
+            os.close(root_fd)
+
+
 async def stage_artifact_bytes_async(
     stager: ArtifactByteStager,
     payload: bytes | bytearray | memoryview,
@@ -923,12 +1283,18 @@ def _inspect_root(path: Path) -> DirectoryIdentity:
     return DirectoryIdentity(int(observed.st_dev), int(observed.st_ino))
 
 
-def _open_root_verified(root: Path, identity: DirectoryIdentity) -> int:
-    """Revalidate a recorded root identity and open it without following links."""
+def _verify_root_identity(root: Path, identity: DirectoryIdentity) -> None:
+    """Revalidate a recorded root path identity without opening anything.
+
+    Used between retained scan passes so a replaced, relinked or removed root is
+    detected rather than followed; a missing root is a fail-closed change.
+    """
     try:
         observed = _lstat(os.fspath(root))
-    except OSError as exc:
-        _raise_os_error(exc, "revalidating the artifact root")
+    except FileNotFoundError:
+        raise ArtifactByteChangedError("the artifact root disappeared") from None
+    except OSError:
+        raise ArtifactBytePathRejectedError("the artifact root cannot be inspected") from None
     if stat_module.S_ISLNK(observed.st_mode):
         raise ArtifactBytePathRejectedError("the artifact root was replaced by a symlink")
     if not stat_module.S_ISDIR(observed.st_mode):
@@ -937,6 +1303,11 @@ def _open_root_verified(root: Path, identity: DirectoryIdentity) -> int:
         raise ArtifactBytePathRejectedError("the artifact root became group or world writable")
     if (int(observed.st_dev), int(observed.st_ino)) != (identity.device, identity.inode):
         raise ArtifactByteChangedError("the artifact root identity changed")
+
+
+def _open_root_verified(root: Path, identity: DirectoryIdentity) -> int:
+    """Revalidate a recorded root identity and open it without following links."""
+    _verify_root_identity(root, identity)
     return _open_verified_directory(
         root,
         dir_fd=None,
@@ -1247,6 +1618,298 @@ def _require_read_limit(limit: int) -> int:
     return limit
 
 
+def _require_sweep_limit(limit: int) -> int:
+    if isinstance(limit, bool) or limit < 1 or limit > 4096:
+        raise ArtifactByteInvalidRequestError("sweep limit must be between 1 and 4096")
+    return limit
+
+
+def _sweep_mtime(observed: os.stat_result) -> datetime:
+    return datetime.fromtimestamp(observed.st_mtime_ns / 1_000_000_000, tz=UTC)
+
+
+def _validate_sweep_file(observed: os.stat_result, device: int, context: str) -> None:
+    """Require one exact private single-link regular file on the store device."""
+    if stat_module.S_ISLNK(observed.st_mode):
+        raise ArtifactBytePathRejectedError(f"{context} refused a symlink")
+    if not stat_module.S_ISREG(observed.st_mode):
+        raise ArtifactByteChangedError(f"{context} found a non-regular file")
+    if int(observed.st_dev) != device:
+        raise ArtifactByteChangedError(f"{context} found a cross-device entry")
+    if observed.st_mode & _PRIVATE_ENTRY_BITS:
+        raise ArtifactBytePathRejectedError(f"{context} found a non-private file")
+    if int(observed.st_nlink) != 1:
+        raise ArtifactByteChangedError(f"{context} found a shared or linked file")
+
+
+class _ScanIterator(Protocol):
+    """Structural view of a retained ``os.scandir`` iterator.
+
+    Only what the bounded sweep needs: pull the next name and release the
+    underlying directory stream when wrapping, closing or failing.
+    """
+
+    def __next__(self) -> os.DirEntry[str]: ...
+
+    def __iter__(self) -> _ScanIterator: ...
+
+    def close(self) -> None: ...
+
+
+class _StagedScan:
+    """Retained, descriptor-relative iterator over the staging directory.
+
+    The directory descriptor is owned by this object so a pass can resume from
+    the exact name the previous pass stopped at without re-listing. ``close`` is
+    idempotent and closes the iterator and the descriptor exactly once.
+    """
+
+    __slots__ = ("fd", "iterator", "_closed")
+
+    def __init__(self, fd: int, iterator: _ScanIterator) -> None:
+        self.fd = fd
+        self.iterator = iterator
+        self._closed = False
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.iterator.close()
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+class _ContentScan:
+    """Retained iterator over partitions and their blob entries.
+
+    Holds the store descriptor, the retained partition-list iterator and, when
+    mid-partition, the open partition descriptor plus its retained entry
+    iterator. The state is advanced one bounded window at a time and is torn
+    down on wrap, close and failure, closing every open descriptor exactly once.
+    """
+
+    __slots__ = (
+        "blob_fd",
+        "partition_iterator",
+        "partition_fd",
+        "entry_iterator",
+        "prefix",
+        "_closed",
+    )
+
+    def __init__(self, blob_fd: int, partition_iterator: _ScanIterator) -> None:
+        self.blob_fd = blob_fd
+        self.partition_iterator = partition_iterator
+        self.partition_fd = -1
+        self.entry_iterator: _ScanIterator | None = None
+        self.prefix: str | None = None
+        self._closed = False
+
+    def current_partition(self) -> tuple[int, str] | None:
+        if self.entry_iterator is None or self.prefix is None:
+            return None
+        return self.partition_fd, self.prefix
+
+    def open_partition(self, prefix: str, partition_fd: int, iterator: _ScanIterator) -> None:
+        self.close_partition()
+        self.partition_fd = partition_fd
+        self.prefix = prefix
+        self.entry_iterator = iterator
+
+    def close_partition(self) -> None:
+        if self.entry_iterator is not None:
+            self.entry_iterator.close()
+            self.entry_iterator = None
+        if self.partition_fd >= 0:
+            try:
+                os.close(self.partition_fd)
+            except OSError:
+                pass
+            self.partition_fd = -1
+        self.prefix = None
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.close_partition()
+        self.partition_iterator.close()
+        try:
+            os.close(self.blob_fd)
+        except OSError:
+            pass
+
+
+def _consume_staged(
+    scan: _StagedScan, device: int, window: int, limit: int
+) -> tuple[list[StagedFileEntry], int, bool]:
+    """Consume at most ``window`` staging names, resuming the retained iterator.
+
+    Returns the validated entries found (at most ``limit``), the deferred count
+    seen in this window and whether the iterator wrapped (exhausted) so the
+    caller can reset it for a later, repeatable pass.
+    """
+    entries: list[StagedFileEntry] = []
+    deferred = 0
+    consumed = 0
+    wrapped = False
+    while consumed < window and len(entries) < limit:
+        try:
+            entry = next(scan.iterator)
+        except StopIteration:
+            wrapped = True
+            break
+        consumed += 1
+        name = entry.name
+        if _STAGE_NAME.fullmatch(name) is None:
+            deferred += 1
+            continue
+        try:
+            observed = _stat(name, dir_fd=scan.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            _raise_os_error(exc, "inspecting a staged orphan")
+        try:
+            _validate_sweep_file(observed, device, "staged orphan cleanup")
+        except ArtifactByteError:
+            deferred += 1
+            continue
+        entries.append(
+            StagedFileEntry(
+                name=name,
+                size_bytes=int(observed.st_size),
+                modified_at=_sweep_mtime(observed),
+                device=int(observed.st_dev),
+                inode=int(observed.st_ino),
+            )
+        )
+    return entries, deferred, wrapped
+
+
+def _consume_content(
+    scan: _ContentScan, device: int, window: int, limit: int
+) -> tuple[list[ContentFileEntry], int, bool]:
+    """Consume at most ``window`` content names across exact partitions.
+
+    A partition-list entry counts toward the window as does each blob entry, so
+    the total directory work of one pass is bounded regardless of nesting depth.
+    """
+    entries: list[ContentFileEntry] = []
+    deferred = 0
+    consumed = 0
+    wrapped = False
+    while consumed < window and len(entries) < limit:
+        current = scan.current_partition()
+        if current is not None:
+            partition_fd, prefix = current
+            assert scan.entry_iterator is not None
+            try:
+                entry = next(scan.entry_iterator)
+            except StopIteration:
+                scan.close_partition()
+                continue
+            consumed += 1
+            name = entry.name
+            if _DIGEST_ENTRY.fullmatch(name) is None or name[:2] != prefix:
+                deferred += 1
+                continue
+            try:
+                observed = _stat(name, dir_fd=partition_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                _raise_os_error(exc, "inspecting a content-address entry")
+            try:
+                _validate_sweep_file(observed, device, "artifact blob cleanup")
+            except ArtifactByteError:
+                deferred += 1
+                continue
+            entries.append(
+                ContentFileEntry(
+                    digest=name,
+                    size_bytes=int(observed.st_size),
+                    modified_at=_sweep_mtime(observed),
+                    device=int(observed.st_dev),
+                    inode=int(observed.st_ino),
+                )
+            )
+            continue
+        try:
+            partition = next(scan.partition_iterator)
+        except StopIteration:
+            wrapped = True
+            break
+        consumed += 1
+        prefix_name = partition.name
+        if _PARTITION_ENTRY.fullmatch(prefix_name) is None:
+            deferred += 1
+            continue
+        partition_fd = _open_existing_partition(scan.blob_fd, prefix_name, device)
+        if partition_fd is None:
+            continue
+        try:
+            iterator = cast("_ScanIterator", _scandir(partition_fd))
+        except BaseException:
+            os.close(partition_fd)
+            raise
+        scan.open_partition(prefix_name, partition_fd, iterator)
+    return entries, deferred, wrapped
+
+
+def _flush_directory(fd: int, context: str) -> None:
+    try:
+        _fsync(fd)
+    except OSError:
+        raise ArtifactByteIOError(f"{context} failed") from None
+
+
+def _remove_verified_entry(
+    dir_fd: int,
+    name: str,
+    *,
+    device: int,
+    inode: int | None,
+    context: str,
+) -> bool:
+    """Unlink one exact, revalidated node; false when it is already absent."""
+    try:
+        observed = _stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        _raise_os_error(exc, context)
+    _validate_sweep_file(observed, device, context)
+    if inode is not None and int(observed.st_ino) != inode:
+        raise ArtifactByteChangedError(f"{context} refused a replaced entry")
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    try:
+        opened_fd = _open(name, flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        _raise_os_error(exc, context)
+    try:
+        opened = _fstat(opened_fd)
+        _validate_sweep_file(opened, device, context)
+        if inode is not None and int(opened.st_ino) != inode:
+            raise ArtifactByteChangedError(f"{context} refused a replaced entry")
+    finally:
+        os.close(opened_fd)
+    try:
+        _unlink(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        _raise_os_error(exc, context)
+    return True
+
+
 def _content_ref(digest: str) -> str:
     return f"{BLOB_DIRNAME}/{digest[:2]}/{digest}"
 
@@ -1282,9 +1945,14 @@ __all__ = [
     "ArtifactByteSizeMismatchError",
     "ArtifactByteStager",
     "ArtifactByteStateError",
-    "ArtifactByteUnavailableError",
+    "ArtifactByteSweeper",
     "ArtifactByteUnsupportedError",
+    "ArtifactByteUnavailableError",
+    "ContentFileEntry",
+    "ContentListing",
     "DirectoryIdentity",
+    "StagedFileEntry",
+    "StagedListing",
     "artifact_byte_capabilities",
     "stage_artifact_bytes_async",
 ]

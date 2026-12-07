@@ -83,6 +83,11 @@ from yantra.storage.artifact_bytes import (
     ArtifactByteReader,
     ArtifactByteReceipt,
     ArtifactByteStager,
+    ArtifactByteSweeper,
+)
+from yantra.storage.artifact_cleanup import (
+    ArtifactSweepReport,
+    sweep_artifact_bytes,
 )
 from yantra.storage.artifact_leases import (
     ArtifactLease,
@@ -495,6 +500,7 @@ class SQLiteArtifactStore:
         clock: ArtifactClockSource | None,
         reader: ArtifactByteReader | None = None,
         authority_sampler: ArtifactAuthoritySampler | None = None,
+        sweeper: ArtifactByteSweeper | None = None,
     ) -> None:
         self._engine = engine
         self._principal = principal
@@ -502,6 +508,7 @@ class SQLiteArtifactStore:
         self._clock = clock
         self._reader = reader
         self._authority_sampler = authority_sampler
+        self._sweeper = sweeper
 
     def bind_verified_read(
         self,
@@ -527,6 +534,25 @@ class SQLiteArtifactStore:
             authority_sampler=(
                 self._authority_sampler if authority_sampler is None else authority_sampler
             ),
+            sweeper=self._sweeper,
+        )
+
+    def bind_sweep(self, *, sweeper: ArtifactByteSweeper) -> SQLiteArtifactStore:
+        """Return a copy with the host-trusted cleanup primitive bound.
+
+        This is a trusted host-composition entry point. The sweeper must be
+        opened over the same protected artifact root the host bound with the
+        stager; ``sweep`` refuses a mismatched root. No sweep input accepts a
+        path, principal, digest, callback or database handle.
+        """
+        return SQLiteArtifactStore(
+            self._engine,
+            self._principal,
+            stager=self._stager,
+            clock=self._clock,
+            reader=self._reader,
+            authority_sampler=self._authority_sampler,
+            sweeper=sweeper,
         )
 
     @property
@@ -730,6 +756,53 @@ class SQLiteArtifactStore:
                     owned.close()
 
         return await self._engine.submit_read(operation)
+
+    async def sweep(
+        self,
+        *,
+        orphan_grace: timedelta,
+        limit: int,
+    ) -> ArtifactSweepReport:
+        """Run one bounded physical cleanup pass on the shared writer lane.
+
+        The trusted clock is sampled inside the writer command. Bytes are
+        removed only after a store-wide eligibility recheck under an exclusive
+        transaction that also excludes every compliant publication, tombstone
+        and lease write; tombstones themselves stay durable. The result carries
+        aggregate counts only, never paths, digests or another owner's data.
+        """
+        sweeper = self._sweeper
+        if sweeper is None:
+            raise ArtifactStoreUnavailableError(
+                "no host artifact sweeper is configured for this store"
+            )
+        if self._clock is None:
+            raise ArtifactStoreUnavailableError(
+                "no host artifact clock is configured for this store"
+            )
+        # Recheck the exact directory device/inode the host bound with the
+        # stager, not merely the path string: a root replaced at the same path
+        # (a new inode) is refused, and a missing writer root fails closed.
+        stager = self._stager
+        if stager is None:
+            raise ArtifactStoreUnavailableError(
+                "no host artifact root is configured for this store"
+            )
+        if sweeper.identity != stager.identity:
+            raise ArtifactStoreUnavailableError(
+                "the artifact sweeper root identity differs from the configured artifact root"
+            )
+
+        def operation(connection: sqlite3.Connection) -> ArtifactSweepReport:
+            return sweep_artifact_bytes(
+                connection,
+                sweeper=sweeper,
+                orphan_grace=orphan_grace,
+                now=_trusted_now(self._clock),
+                limit=limit,
+            )
+
+        return await self._engine.submit_write(operation)
 
     async def get_artifact(self, artifact_id: UUID) -> ArtifactMetadataRecord:
         """Return one active, scoped metadata record from the reader pool."""

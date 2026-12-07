@@ -510,32 +510,89 @@ def evaluate_artifact_cleanup_eligibility(
     no reference declares an unproven deletion dependency. Returns a bounded
     verdict plus an evidence digest; never removes bytes and never discloses
     another principal's references or counts.
+
+    A sweep that already holds a stronger writer transaction should call
+    :func:`evaluate_artifact_cleanup_eligibility_in_transaction` instead, so
+    the same evidence is rechecked inside that exclusive boundary.
     """
     canonical = _require_digest(digest)
     grace = _require_grace(orphan_grace)
     observed_at = _require_utc("now", now)
     try:
         with _immediate_transaction(connection, "evaluating artifact cleanup eligibility"):
-            references = _fetch_reference_rows(connection, canonical)
-            leases = _fetch_lease_rows(connection, canonical)
-            blockers = _blockers(references, leases, now=observed_at, grace=grace)
-            return ArtifactCleanupEligibility(
+            return evaluate_artifact_cleanup_eligibility_in_transaction(
+                connection,
                 digest=canonical,
-                observed_at=observed_at,
-                blockers=blockers,
-                evidence_digest=_evidence_digest(
-                    digest=canonical,
-                    observed_at=observed_at,
-                    grace=grace,
-                    references=references,
-                    leases=leases,
-                    blockers=blockers,
-                ),
+                orphan_grace=grace,
+                now=observed_at,
             )
     except sqlite3.OperationalError:
         raise ArtifactLeaseError("artifact cleanup eligibility is unavailable") from None
     except sqlite3.Error:
         raise ArtifactLeaseError("artifact cleanup eligibility failed") from None
+
+
+def evaluate_artifact_cleanup_eligibility_in_transaction(
+    connection: sqlite3.Connection,
+    *,
+    digest: str,
+    orphan_grace: timedelta,
+    now: datetime,
+) -> ArtifactCleanupEligibility:
+    """Recompute the cleanup verdict inside a caller-held writer transaction.
+
+    The caller must already hold an exclusive write boundary that prevents a
+    compliant publication, tombstone or lease write from committing. This
+    function performs no writes and starts no transaction of its own; it is the
+    exact same evidence calculation as
+    :func:`evaluate_artifact_cleanup_eligibility`. Undecodable stored evidence
+    raises :class:`ArtifactLeaseIntegrityError` so cleanup defers rather than
+    treating a corrupt row as absent.
+    """
+    canonical = _require_digest(digest)
+    grace = _require_grace(orphan_grace)
+    observed_at = _require_utc("now", now)
+    try:
+        references = _fetch_reference_rows(connection, canonical)
+        leases = _fetch_lease_rows(connection, canonical)
+        blockers = _blockers(references, leases, now=observed_at, grace=grace)
+        return ArtifactCleanupEligibility(
+            digest=canonical,
+            observed_at=observed_at,
+            blockers=blockers,
+            evidence_digest=_evidence_digest(
+                digest=canonical,
+                observed_at=observed_at,
+                grace=grace,
+                references=references,
+                leases=leases,
+                blockers=blockers,
+            ),
+        )
+    except sqlite3.Error:
+        raise ArtifactLeaseError("artifact cleanup eligibility failed") from None
+
+
+def artifact_digest_has_live_lease(
+    connection: sqlite3.Connection,
+    *,
+    digest: str,
+    now: datetime,
+) -> bool:
+    """Return whether any owner or tenant holds a live lease for ``digest``.
+
+    Store-wide and privileged: this is a yes/no observation for orphan
+    cleanup, so no owner, tenant, lease id or count is exposed. Undecodable
+    stored lease evidence raises :class:`ArtifactLeaseIntegrityError`, which a
+    sweep must treat as a blocker or defer.
+    """
+    canonical = _require_digest(digest)
+    observed_at = _require_utc("now", now)
+    try:
+        leases = _fetch_lease_rows(connection, canonical)
+    except sqlite3.Error:
+        raise ArtifactLeaseError("artifact lease evidence is unavailable") from None
+    return any(lease.is_live(observed_at) for lease in leases)
 
 
 # ---------------------------------------------------------------------------
@@ -816,7 +873,9 @@ __all__ = [
     "MAX_ORPHAN_GRACE",
     "acquire_artifact_lease",
     "ensure_artifact_lease_schema",
+    "artifact_digest_has_live_lease",
     "evaluate_artifact_cleanup_eligibility",
+    "evaluate_artifact_cleanup_eligibility_in_transaction",
     "get_artifact_lease",
     "release_artifact_lease",
 ]
