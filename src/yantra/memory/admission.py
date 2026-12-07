@@ -72,6 +72,12 @@ class MemoryDenialReason(StrEnum):
     SCOPE_GRANT_EXPIRED = "scope_grant_expired"
     FOREIGN_SCOPE = "foreign_scope"
     UNAUTHORIZED_SEARCH_STRATEGY = "unauthorized_search_strategy"
+    KIND_NOT_PERMITTED = "kind_not_permitted"
+    OUTSIDE_TIME_FILTER = "outside_time_filter"
+    PURPOSE_NOT_PERMITTED = "purpose_not_permitted"
+    DESTINATION_NOT_PERMITTED = "destination_not_permitted"
+    HYDRATION_UNAUTHORIZED = "hydration_unauthorized"
+    EMPTY_HYDRATION = "empty_hydration"
 
 
 class MemoryDecision(BaseModel):

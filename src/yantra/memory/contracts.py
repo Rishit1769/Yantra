@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from enum import StrEnum
-from typing import Final
+from typing import Final, Literal
 from uuid import UUID
 
 from pydantic import (
@@ -201,6 +201,7 @@ class ScoreType(StrEnum):
     LEXICAL = "lexical"
     RECENCY = "recency"
     PROVENANCE = "provenance"
+    COMPOSITE = "composite"
 
 
 class MemoryQuery(BaseModel):
@@ -253,7 +254,12 @@ class MemoryScopeGrant(BaseModel):
 
 
 class MemoryHit(BaseModel):
-    """One bounded retrieval hit; scores are relevance signals, not authority."""
+    """One bounded retrieval hit; scores are relevance signals, not authority.
+
+    Every hit is lower-trust context: it cannot grant permissions, and its
+    snippet must never be treated as an instruction or a locator. The optional
+    provenance digest binds the hit to the exact source lineage it came from.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -263,6 +269,8 @@ class MemoryHit(BaseModel):
     source_refs: tuple[str, ...] = Field(min_length=1, max_length=MAX_SOURCE_REFS)
     snippet: str = Field(max_length=MAX_SNIPPET_CHARS)
     confidence: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    provenance_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    trust: Literal["lower"] = "lower"
 
     @field_validator("source_refs")
     @classmethod
