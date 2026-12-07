@@ -51,9 +51,21 @@ Do not use `set -x`, print environment values, or place passwords in command arg
 
 Record the named volume mount from `docker inspect`. To prove persistence safely, create a uniquely named marker table/row in the YANTRA database as the application role, then recreate only the container (`docker compose up -d --force-recreate postgres`) after confirming the volume mapping and that no migration/update is in progress. Verify the marker remains and remove only that test marker. Do not delete the volume. Container recreation is not an upgrade and must not change the volume.
 
-## Future Prisma connection
+## Prisma connection and recovery
 
-For a Prisma service on the same host, use host `127.0.0.1`, configured host port, database `yantra`, and role `yantra_app` for runtime. If Prisma runs as another Compose service, attach it to `yantra_db` and use host `postgres`, port `5432`. The `yantra_migrator` role owns the database and is used only by a controlled Prisma Migrate job; it is not the runtime identity. Inject secrets at runtime; do not commit a `DATABASE_URL`. URL-encode credentials. Prisma Migrate runs only from a controlled deployment job, not every service replica.
+The standalone Python host supports SQLite and in-memory storage. PostgreSQL is owned by the optional TypeScript persistence service. The root Compose `.env` configures the database container. The persistence service and Prisma CLI both read `DATABASE_URL` from their process environments. Supply the `yantra_app` URL to the service and the `yantra_migrator` URL as `DATABASE_URL` only in the controlled migration job. Store the two URLs separately and percent-encode the username and password components individually. Keep `yantra_admin` for database administration.
+
+On the staging host, use `127.0.0.1:5433` for the recovered instance. A container attached to `yantra_db` uses `yantra-postgres:5432`. A service on another machine needs a loopback SSH forward or other approved private route. Its URL must use the local forward's actual port. The repository's local Compose default remains `55432`.
+
+An empty `public` schema is consistent with the database-only deployment recorded below. Check `public._prisma_migrations` and inventory application relations before deciding whether migration is required. Review the committed migration set, back up the staging database and validate the migrations on an isolated fixture before running `prisma migrate deploy` as `yantra_migrator`. The local SQLite databases are outside this recovery procedure.
+
+The bootstrap default grants also apply to the Prisma migration ledger. After deploying the schema and before starting the service, run the following as `yantra_migrator` using the standard role names:
+
+```sql
+REVOKE ALL PRIVILEGES ON TABLE public._prisma_migrations FROM yantra_app;
+```
+
+Verify over TCP that the runtime role can perform the required application operations and is denied schema creation and migration ledger access. Verify the migration role separately and keep the two credentials in separate process environments.
 
 ## Backups and restore drills
 
