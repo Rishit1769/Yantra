@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Final, Protocol, TypeVar
+from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict
@@ -36,6 +36,11 @@ from yantra.runtime.admission import (
     AdmissionScheduler,
     ResourceVector,
 )
+from yantra.runtime.checkpoint_runtime import (
+    CheckpointBoundaryObservation,
+    CheckpointRuntimeError,
+    LocalCheckpointRuntime,
+)
 from yantra.runtime.engine_durable_effects import (
     DurableEffectAuthority,
     DurableEffectDispatch,
@@ -50,6 +55,7 @@ from yantra.runtime.models import (
     AgentTerminationReason,
     ExecutionTraceEntry,
 )
+from yantra.runtime.recovery import BudgetEnvelope
 from yantra.storage.base import SessionRecord
 from yantra.storage.transitions import TransitionRequest, TransitionResult
 from yantra.tools.approvals import (
@@ -130,6 +136,79 @@ class _RunEffectTracker(EffectDispatchTracker):
 
 def _canonical_digest(value: object) -> str:
     return canonical_json_digest(value)
+
+
+def _resolved_checkpoint_runtime(
+    checkpoint_runtime: LocalCheckpointRuntime | None,
+    host: LocalHost,
+) -> LocalCheckpointRuntime | None:
+    """Return the checkpoint runtime a persisted run may use.
+
+    A host-backed run is the only caller. The runtime must be bound to the same
+    trusted principal *and* to the exact open storage view this run commits
+    through. A runtime composed for a different host — even one opened for the
+    same principal — would write checkpoints the journal can never reload, so it
+    is a host configuration error rather than a silent refusal.
+    """
+    if checkpoint_runtime is None:
+        return None
+    if checkpoint_runtime.principal != host.principal:
+        raise ConfigurationError(
+            "checkpoint runtime principal must match the host principal for persisted runs"
+        )
+    if checkpoint_runtime.storage is not cast(object, host.storage):
+        raise ConfigurationError(
+            "checkpoint runtime must share the exact local host storage view for persisted runs"
+        )
+    return checkpoint_runtime
+
+
+def _checkpoint_observation(
+    checkpoint_runtime: LocalCheckpointRuntime | None,
+    *,
+    pending_external_attempts: int,
+    config: AgentRunConfig,
+    total_usage: TokenUsage | None,
+    usage_complete: bool,
+    total_cost: Decimal | None,
+    cost_known: bool,
+) -> CheckpointBoundaryObservation | None:
+    """Return the settled-boundary observation an opt-in run should checkpoint."""
+    if checkpoint_runtime is None:
+        return None
+    return CheckpointBoundaryObservation(
+        pending_external_attempts=pending_external_attempts,
+        model_stream_open=False,
+        remaining_budget=_remaining_budget(
+            config, total_usage, total_cost, cost_known, usage_complete
+        ),
+    )
+
+
+def _remaining_budget(
+    config: AgentRunConfig,
+    total_usage: TokenUsage | None,
+    total_cost: Decimal | None,
+    cost_known: bool,
+    usage_complete: bool,
+) -> BudgetEnvelope:
+    """Return the remaining bounded budget a checkpoint may retain.
+
+    A budget the run does not enforce is reported as "not retained" (``None``)
+    rather than as an unbounded or zero allowance, so recovery can never
+    mistake a missing limit for a measured one. A token budget whose spent usage
+    is missing or incomplete is likewise reported as unknown: the unmeasured
+    allowance is never claimed as remaining, because recovery may not allocate
+    against a figure the run could not measure.
+    """
+    tokens: int | None = None
+    if config.token_budget is not None and usage_complete:
+        used = 0 if total_usage is None else total_usage.total_tokens
+        tokens = max(0, config.token_budget - used)
+    cost: Decimal | None = None
+    if config.cost_budget_usd is not None and cost_known and total_cost is not None:
+        cost = max(Decimal("0"), config.cost_budget_usd - total_cost)
+    return BudgetEnvelope(tokens=tokens, cost_usd=cost)
 
 
 def _authorization_digest(
@@ -300,6 +379,7 @@ class _RunTransitionJournal:
         *,
         deadline: float,
         terminal_settlement_allowance: float,
+        checkpoint_runtime: LocalCheckpointRuntime | None = None,
     ) -> None:
         self._storage = storage
         self._principal = principal
@@ -307,6 +387,7 @@ class _RunTransitionJournal:
         self._run_id = config.run_id
         self._deadline = deadline
         self._terminal_settlement_allowance = terminal_settlement_allowance
+        self._checkpoint = checkpoint_runtime
         self._state: RunState = RunState.CREATED
         self._version: int = 0
         self._sequence: int = 0
@@ -345,12 +426,20 @@ class _RunTransitionJournal:
         error_code: str | None,
         *,
         settlement: bool = False,
-    ) -> None:
+        checkpoint: CheckpointBoundaryObservation | None = None,
+    ) -> bool:
         """Commit one CAS-guarded transition and its sanitized event.
 
         ``settlement`` marks a transition that is part of a terminal
         settlement sequence, so it may use the settlement allowance even though
         the intermediate state itself is not terminal.
+
+        ``checkpoint`` asks the host-composed checkpoint runtime to persist
+        bounded retained metadata for this exact boundary and bind it to the
+        same commit. The write is bounded by the run deadline. A refused,
+        failed or over-budget write leaves the transition on its ordinary
+        un-checkpointed path and returns ``False``; the caller still commits,
+        and no uncommitted checkpoint becomes visible.
         """
         sequence = self._sequence + 1
         request = TransitionRequest.for_principal(
@@ -372,6 +461,9 @@ class _RunTransitionJournal:
             ),
             idempotency_key=f"run-transition:{self._run_id}:{sequence}",
         )
+        checkpointed = False
+        if checkpoint is not None:
+            request, checkpointed = await self._attach_checkpoint(request, checkpoint)
         terminal = settlement or is_terminal_state(next_state)
         bound = self._deadline
         if terminal:
@@ -384,6 +476,41 @@ class _RunTransitionJournal:
         self._state = result.state
         self._version = result.version
         self._sequence = result.event_sequence
+        return checkpointed
+
+    async def _attach_checkpoint(
+        self,
+        request: TransitionRequest,
+        observation: CheckpointBoundaryObservation,
+    ) -> tuple[TransitionRequest, bool]:
+        """Bind retained metadata to the request inside the run deadline.
+
+        Once an opt-in runtime has selected this boundary, the checkpoint is
+        part of the same commit: a refused attach, a failed protected write or
+        an exhausted deadline fails closed with a typed storage or deadline
+        error instead of silently committing the transition without the
+        checkpoint. A non-opted-in run never reaches this method.
+        """
+        runtime = self._checkpoint
+        if runtime is None:
+            return request, False
+        remaining = self._deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise TimeoutError
+        try:
+            async with asyncio.timeout(remaining):
+                bound = await runtime.attach(request, observation=observation)
+        except TimeoutError:
+            raise
+        except StorageError:
+            # Already typed by the boundary/store; the journal re-raises it so
+            # no ordinary transition is committed without its checkpoint.
+            raise
+        except Exception as exc:
+            raise CheckpointRuntimeError(
+                "the opted-in checkpoint could not be attached to the transition"
+            ) from exc
+        return bound, True
 
     async def _commit_bounded(
         self,
@@ -454,6 +581,7 @@ class AgentExecutionEngine:
         worker_admission: bool = False,
         exact_grant_resolver: ExactGrantResolver | None = None,
         durable_effect_dispatch: DurableEffectDispatch | None = None,
+        checkpoint_runtime: LocalCheckpointRuntime | None = None,
         terminal_settlement_allowance_seconds: float = (
             DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS
         ),
@@ -518,6 +646,14 @@ class AgentExecutionEngine:
         # effect through the durable A/B/C journal. Without it such calls fail
         # closed before dispatch; no other path widens durability.
         self.durable_effect_dispatch = durable_effect_dispatch
+        # An explicit, host-composed checkpoint runtime. Without it a host run
+        # commits exactly the transitions it committed before, with no
+        # checkpoint rows and no artifact writes.
+        if checkpoint_runtime is not None and not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance]
+            checkpoint_runtime, LocalCheckpointRuntime
+        ):
+            raise TypeError("checkpoint_runtime must be a host-composed LocalCheckpointRuntime")
+        self.checkpoint_runtime = checkpoint_runtime
         self.approval_provider = approval_provider
         self.approval_store = approval_store or InMemoryApprovalStore()
         if not 0 < approval_ttl_seconds <= 3600:
@@ -580,12 +716,17 @@ class AgentExecutionEngine:
             )
         storage = host.storage
         deadline = asyncio.get_running_loop().time() + config.timeout_seconds
+        # An opt-in checkpoint runtime is accepted only when this run is
+        # host-backed and bound to the same principal and exact storage view; a
+        # mismatched one is a host error.
+        checkpoint_runtime = _resolved_checkpoint_runtime(self.checkpoint_runtime, host)
         journal = _RunTransitionJournal(
             storage,
             host.principal,
             config,
             deadline=deadline,
             terminal_settlement_allowance=self.terminal_settlement_allowance_seconds,
+            checkpoint_runtime=checkpoint_runtime,
         )
         await journal.ensure_session()
         # Only this run's own host can prove a durable effect journal; a memory
@@ -605,6 +746,7 @@ class AgentExecutionEngine:
             journal=journal,
             deadline=deadline,
             effect_authority=effect_authority,
+            checkpoint_runtime=checkpoint_runtime,
         )
 
     @property
@@ -688,6 +830,7 @@ class AgentExecutionEngine:
         journal: _RunTransitionJournal | None = None,
         deadline: float | None = None,
         effect_authority: DurableEffectAuthority | None = None,
+        checkpoint_runtime: LocalCheckpointRuntime | None = None,
     ) -> AgentRunResult:
         scheduler = self.admission
         scheduled = scheduler is not None
@@ -725,13 +868,32 @@ class AgentExecutionEngine:
             event: str,
             error_code: str | None = None,
             settlement: bool = False,
+            checkpoint_boundary: bool = False,
         ) -> None:
             nonlocal state
             validate_transition(state, target)
             # A host-backed run advances only after the transition commit is
             # confirmed; a failed commit raises before state or trace changes.
+            # ``checkpoint_boundary`` marks the one settled point this loop may
+            # checkpoint; a refused or failed write still commits the
+            # transition and exposes no uncommitted checkpoint.
+            checkpoint = (
+                _checkpoint_observation(
+                    checkpoint_runtime,
+                    pending_external_attempts=int(effect_tracker.unresolved),
+                    config=config,
+                    total_usage=total_usage,
+                    usage_complete=usage_complete,
+                    total_cost=total_cost,
+                    cost_known=cost_known,
+                )
+                if checkpoint_boundary
+                else None
+            )
             if journal is not None:
-                await journal.commit(target, event, error_code, settlement=settlement)
+                await journal.commit(
+                    target, event, error_code, settlement=settlement, checkpoint=checkpoint
+                )
             state = target
             trace.append(
                 ExecutionTraceEntry(
@@ -1028,7 +1190,15 @@ class AgentExecutionEngine:
                             "token_budget_exhausted",
                             "token budget exhausted",
                         )
-                await set_state(RunState.WAITING_FOR_MODEL, event="model_waiting")
+                # One settled boundary per model turn: no invocation is
+                # pending, no model stream is open and every prior effect is
+                # resolved. The retained metadata is committed against exactly
+                # this state/version/cursor before the provider is contacted.
+                await set_state(
+                    RunState.WAITING_FOR_MODEL,
+                    event="model_waiting",
+                    checkpoint_boundary=True,
+                )
                 await release_execution_lease()
                 remaining_tokens = None
                 if config.token_budget is not None:
