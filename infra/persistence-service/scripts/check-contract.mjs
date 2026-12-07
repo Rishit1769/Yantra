@@ -505,6 +505,13 @@ class FixtureStore {
   constructor() {
     this.scenario = "ok";
     this.receipts = new Map();
+    // Simulates the host-owned trusted recorder: only a marked, exact
+    // (scope, execution, reference) triple authorizes a succeeded settlement.
+    this.confirmedEvidence = new Map();
+  }
+
+  markConfirmedEvidence(executionId, evidenceRef, ownerId = OWNER, tenantId = TENANT) {
+    this.confirmedEvidence.set(`${ownerId}|${tenantId}|${executionId}`, evidenceRef);
   }
 
   #gate() {
@@ -683,7 +690,12 @@ class FixtureStore {
     this.#gate();
     if (executionId === ABSENT_EXECUTION) throw new NotFoundError();
     if (input.outcome === "succeeded") {
-      throw new ConflictError("fixture refuses unvalidated success");
+      const confirmed = this.confirmedEvidence.get(
+        `${identity.ownerId}|${identity.tenantId}|${executionId}`,
+      );
+      if (confirmed !== input.evidenceRef) {
+        throw new ConflictError("fixture has no matching confirmed evidence");
+      }
     }
     if (input.expectedVersion !== 0) throw new ConflictError("fixture stale version");
     const digest = executionOutcomeDigest(identity, executionId, INVOCATION, input);
@@ -709,9 +721,10 @@ class FixtureStore {
   }
 }
 
+const fixtureStore = new FixtureStore();
 const handler = createServiceHandler({
   authenticator: new BearerTokenAuthenticator(verifier),
-  store: new FixtureStore(),
+  store: fixtureStore,
 });
 
 const invoke = (method, path, { token, headers = {}, body } = {}) =>
@@ -855,6 +868,38 @@ for (const { path, method, op } of operations) {
     document.components.schemas.ExecutionOutcomeEnvelope,
     document,
   );
+}
+
+// Trusted success: a succeeded settlement is accepted only when the store
+// reports matching host-recorded confirmed evidence for this scope/execution/
+// reference. The response must satisfy the published schema.
+{
+  const trustedRef = `artifact:sha256:${"d".repeat(64)}`;
+  fixtureStore.markConfirmedEvidence(EXECUTION, trustedRef);
+  const response = await invoke("POST", `/v1/executions/${EXECUTION}/outcome`, {
+    token: TOKENS.all,
+    body: {
+      ...outcomeSuccessBody,
+      evidenceRef: trustedRef,
+      idempotencyKey: "fixture:outcome:trusted",
+    },
+  });
+  if (response.status !== 200) {
+    fail(
+      `trusted success expected 200, got ${response.status} ${response.body.slice(0, 160)}`,
+    );
+  } else {
+    const payload = JSON.parse(response.body);
+    expectValid(
+      "execution trusted success response",
+      payload,
+      document.components.schemas.ExecutionOutcomeEnvelope,
+      document,
+    );
+    if (payload.outcome?.status !== "succeeded") {
+      fail("trusted success must report status succeeded");
+    }
+  }
 }
 
 // Negative fixtures. Each documents the status the artifact publishes.

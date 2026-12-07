@@ -23,6 +23,7 @@ import {
   InvocationOutcome as DbInvocationOutcome,
   MessageRole as DbMessageRole,
   ProvenanceSource as DbProvenanceSource,
+  ReceiptState as DbReceiptState,
   RunState as DbRunState,
   ToolExecutionStatus as DbToolExecutionStatus,
 } from "../prisma/generated/enums.js";
@@ -51,6 +52,7 @@ import type {
 } from "./contracts.js";
 import {
   RUN_STATES,
+  executionEvidenceDigest,
   executionOutcomeDigest,
   runTransitionDigest,
 } from "./contracts.js";
@@ -543,13 +545,18 @@ export class PrismaPersistenceStore implements PersistenceStore {
         );
       }
 
-      // Success is never granted from an unvalidated claim. No trusted scoped
-      // outcome recorder exists yet, so even a bounded evidence pointer is
-      // insufficient; fail closed and leave the execution DISPATCHED.
+      // Success is never granted from an unvalidated claim. It requires a
+      // write-once, host-recorded evidence row in this exact owner/tenant scope
+      // that binds this execution, the linked TOOL invocation, the same bounded
+      // reference and a CONFIRMED state, and whose canonical digest still
+      // matches. Anything else fails closed and leaves the execution DISPATCHED.
       if (input.outcome === "succeeded") {
-        throw new ConflictError(
-          "a succeeded tool outcome requires validated evidence from a trusted " +
-            "outcome recorder, which is not implemented in this service",
+        await requireConfirmedEvidence(
+          tx,
+          identity,
+          executionId,
+          execution.invocation_id,
+          input.evidenceRef,
         );
       }
 
@@ -1115,6 +1122,56 @@ function parseExecutionReceiptResult(
     replayed: true,
     committedAt,
   };
+}
+
+/**
+ * Require a durable, write-once evidence row that authorizes `succeeded`.
+ *
+ * Runs inside the settlement transaction under SERIALIZABLE isolation, so the
+ * authority is revalidated atomically with the execution CAS. Absent, foreign,
+ * wrong-invocation, non-CONFIRMED and digest-mismatched evidence are the same
+ * conflict and write nothing.
+ */
+async function requireConfirmedEvidence(
+  tx: Transaction,
+  identity: WorkloadIdentity,
+  executionId: string,
+  invocationId: string,
+  evidenceRef: string | undefined,
+): Promise<void> {
+  if (evidenceRef === undefined) {
+    throw new ConflictError("a succeeded tool outcome requires trusted evidence");
+  }
+  const row = await tx.executionEvidence.findFirst({
+    where: {
+      executionId,
+      ownerId: identity.ownerId,
+      tenantId: identity.tenantId,
+      evidenceRef,
+    },
+    select: { invocationId: true, evidenceDigest: true, state: true },
+  });
+  if (row === null) {
+    throw new ConflictError(
+      "a succeeded tool outcome requires matching confirmed evidence from the " +
+        "trusted outcome recorder",
+    );
+  }
+  const expected = executionEvidenceDigest(identity, {
+    executionId,
+    invocationId,
+    evidenceRef,
+    state: "confirmed",
+  });
+  if (
+    row.state !== DbReceiptState.CONFIRMED ||
+    row.invocationId !== invocationId ||
+    row.evidenceDigest !== expected
+  ) {
+    throw new ConflictError(
+      "the stored evidence does not bind this exact confirmed execution outcome",
+    );
+  }
 }
 
 /** Read the committing transaction's wall clock; never trust the client.

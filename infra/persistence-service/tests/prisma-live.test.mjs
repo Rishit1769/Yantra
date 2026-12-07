@@ -4,7 +4,9 @@ import test from "node:test";
 import {
   closePersistenceClient,
   createPersistenceClient,
+  executionEvidenceDigest,
   PrismaPersistenceStore,
+  TrustedOutcomeRecorder,
 } from "../dist/src/index.js";
 
 const fixtureUrl = process.env["YANTRA_FIXTURE_POSTGRES_URL"];
@@ -634,10 +636,160 @@ test("PostgreSQL settles a dispatched tool execution with exact replay and prese
   }
 });
 
+test("PostgreSQL settles success only against matching host-recorded evidence", {
+  skip: !fixtureUrl,
+}, async () => {
+  const client = createPersistenceClient({ connectionString: fixtureUrl });
+  const identity = { subjectId: "fixture-worker-a", ownerId: randomUUID(), tenantId: randomUUID(), scopes: [] };
+  const foreign = { ...identity, ownerId: randomUUID(), tenantId: randomUUID() };
+  const store = new PrismaPersistenceStore(client);
+  const recorder = new TrustedOutcomeRecorder(client);
+  const evidenceRef = `artifact:sha256:${"b".repeat(64)}`;
+  const otherRef = `artifact:sha256:${"c".repeat(64)}`;
+  const success = (idempotencyKey, ref = evidenceRef) => ({
+    outcome: "succeeded",
+    expectedVersion: 0,
+    idempotencyKey,
+    evidenceRef: ref,
+  });
+  const record = (execution, overrides = {}, as = identity) =>
+    recorder.recordConfirmedEvidence(as, {
+      executionId: execution.executionId,
+      invocationId: execution.invocationId,
+      evidenceRef,
+      recorderRef: "fixture.recorder",
+      ...overrides,
+    });
+  const executionKey = (execution) => ({
+    executionId_ownerId_tenantId: {
+      executionId: execution.executionId,
+      ownerId: identity.ownerId,
+      tenantId: identity.tenantId,
+    },
+  });
+  const assertUnsettled = async (execution) => {
+    const row = await client.toolExecution.findUnique({ where: executionKey(execution) });
+    assert.equal(row.status, "DISPATCHED");
+    assert.equal(
+      await client.executionReceipt.count({ where: { executionId: execution.executionId } }),
+      0,
+    );
+  };
+
+  try {
+    await client.owner.create({
+      data: { ownerId: identity.ownerId, tenantId: identity.tenantId, display: "fixture" },
+    });
+    const execution = await provisionExecution(client, store, identity);
+    const sibling = await provisionExecution(client, store, identity);
+
+    // Evidence for a sibling execution authorizes nothing here.
+    await record(sibling);
+    await assert.rejects(
+      store.recordExecutionOutcome(identity, execution.executionId, success("fixture:trusted:none")),
+      { status: 409 },
+    );
+    await assert.rejects(record(execution, {}, foreign), { status: 404 });
+    await assert.rejects(record(execution, { invocationId: sibling.invocationId }), { status: 409 });
+    const model = await provisionExecution(client, store, identity, { kind: "MODEL" });
+    await assert.rejects(record(model), { status: 409 });
+    await assertUnsettled(execution);
+
+    const evidence = await record(execution);
+    assert.equal(evidence.state, "confirmed");
+    assert.equal(
+      evidence.evidenceDigest,
+      executionEvidenceDigest(identity, {
+        executionId: execution.executionId,
+        invocationId: execution.invocationId,
+        evidenceRef,
+        state: "confirmed",
+      }),
+    );
+    // Evidence is write-once.
+    await assert.rejects(record(execution, { evidenceRef: otherRef }), { status: 409 });
+    await assert.rejects(
+      store.recordExecutionOutcome(identity, execution.executionId, success("fixture:trusted:ref", otherRef)),
+      { status: 409 },
+    );
+    await assert.rejects(
+      store.recordExecutionOutcome(foreign, execution.executionId, success("fixture:trusted:foreign")),
+      { status: 404 },
+    );
+
+    // A stored row that is not confirmed, or no longer matches its digest, is refused.
+    const where = { evidenceId: evidence.evidenceId };
+    for (const state of ["ACCEPTED", "PARTIAL", "FAILED", "UNKNOWN"]) {
+      await client.executionEvidence.update({ where, data: { state } });
+      await assert.rejects(
+        store.recordExecutionOutcome(identity, execution.executionId, success("fixture:trusted:state")),
+        { status: 409 },
+      );
+    }
+    await client.executionEvidence.update({
+      where,
+      data: { state: "CONFIRMED", evidenceDigest: "0".repeat(64) },
+    });
+    await assert.rejects(
+      store.recordExecutionOutcome(identity, execution.executionId, success("fixture:trusted:digest")),
+      { status: 409 },
+    );
+    await assertUnsettled(execution);
+    await client.executionEvidence.update({
+      where,
+      data: { evidenceDigest: evidence.evidenceDigest },
+    });
+
+    const settled = await store.recordExecutionOutcome(
+      identity, execution.executionId, success("fixture:trusted:ok"),
+    );
+    assert.equal(settled.status, "succeeded");
+    assert.equal(settled.evidenceRef, evidenceRef);
+    assert.equal(settled.replayed, false);
+    const row = await client.toolExecution.findUnique({ where: executionKey(execution) });
+    assert.equal(row.status, "SUCCEEDED");
+    const invocation = await client.invocation.findUnique({
+      where: {
+        invocationId_ownerId_tenantId: {
+          invocationId: execution.invocationId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+        },
+      },
+    });
+    assert.equal(invocation.outcome, "SUCCEEDED");
+
+    const replay = await store.recordExecutionOutcome(
+      identity, execution.executionId, success("fixture:trusted:ok"),
+    );
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.committedAt, settled.committedAt);
+    await assert.rejects(
+      store.recordExecutionOutcome(identity, execution.executionId, success("fixture:trusted:ok", otherRef)),
+      { status: 409 },
+    );
+    await assert.rejects(
+      store.recordExecutionOutcome(identity, execution.executionId, success("fixture:trusted:again")),
+      { status: 409 },
+    );
+
+    // A settled execution cannot receive new evidence.
+    const failed = await provisionExecution(client, store, identity);
+    await store.recordExecutionOutcome(identity, failed.executionId, {
+      outcome: "failed",
+      expectedVersion: 0,
+      idempotencyKey: "fixture:trusted:failed",
+    });
+    await assert.rejects(record(failed), { status: 409 });
+  } finally {
+    await closePersistenceClient(client);
+  }
+});
+
 /**
  * Provision a dispatched tool execution and its linked tool invocation.
  */
-async function provisionExecution(client, store, identity) {
+async function provisionExecution(client, store, identity, { kind = "TOOL" } = {}) {
   const sessionId = randomUUID();
   const runId = randomUUID();
   const invocationId = randomUUID();
@@ -660,7 +812,7 @@ async function provisionExecution(client, store, identity) {
       runId,
       ownerId: identity.ownerId,
       tenantId: identity.tenantId,
-      kind: "TOOL",
+      kind,
       requestDigest: "a".repeat(64),
     },
   });

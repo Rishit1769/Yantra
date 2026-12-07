@@ -21,6 +21,8 @@ export {
 export {
   API_VERSION,
   DEFAULT_PAGE_LIMIT,
+  EVIDENCE_STATES,
+  EXECUTION_EVIDENCE_SCHEMA_VERSION,
   EXECUTION_OUTCOMES,
   EXECUTION_OUTCOME_SCHEMA_VERSION,
   MAX_PAGE_LIMIT,
@@ -35,7 +37,9 @@ export {
   SERVICE_NAME,
   WORKER_LEASE_SCHEMA_VERSION,
   asObject,
+  executionEvidenceDigest,
   executionOutcomeDigest,
+  isEvidenceRef,
   isTerminalRunState,
   isUuid,
   parseAcquireWorkerLease,
@@ -46,6 +50,7 @@ export {
   parseRecordExecutionOutcome,
   parseRunState,
   parseRunTransition,
+  requireRecorderRef,
   runTransitionDigest,
   validateRunStateTransition,
   type AppendEventInput,
@@ -53,10 +58,12 @@ export {
   type AcquireWorkerLeaseInput,
   type CreateRunInput,
   type CreateSessionInput,
+  type EvidenceState,
   type ExecutionOutcome,
   type MessageRole,
   type PersistenceCapabilities,
   type ProvenanceSource,
+  type RecordConfirmedExecutionEvidenceInput,
   type RecordExecutionOutcomeInput,
   type RunState,
   type RunTransitionCheckpointInput,
@@ -65,6 +72,7 @@ export {
   type Scope,
   type StoredCheckpoint,
   type StoredEvent,
+  type StoredExecutionEvidence,
   type StoredExecutionOutcome,
   type StoredMessage,
   type StoredRun,
@@ -106,5 +114,7 @@ export {
 } from "./https-server.js";
 
 export { PrismaPersistenceStore } from "./prisma-store.js";
+
+export { TrustedOutcomeRecorder } from "./outcome-recorder.js";
 
 export type { EventPage, MessagePage, PersistenceStore } from "./store.js";

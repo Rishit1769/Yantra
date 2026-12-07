@@ -84,11 +84,11 @@ One `SERIALIZABLE` Prisma interactive transaction:
    state checks. The same key with the same canonical digest returns the
    original result with `replayed = true`; the same key with any changed field
    is a conflict.
-3. Refuse `succeeded` (see the limitation below).
+3. For `succeeded`, require matching trusted evidence (see below).
 4. Require `status = DISPATCHED` and `expectedVersion = 0`. A terminal execution
    never reopens and a stale version conflicts.
 5. Require the linked invocation to be `kind = TOOL` with `outcome = PENDING`.
-6. CAS `DISPATCHED → FAILED|UNKNOWN`, update the invocation outcome and
+6. CAS `DISPATCHED → SUCCEEDED|FAILED|UNKNOWN`, update the invocation outcome and
    `ended_at`, and insert one `execution_receipt` row with the same database
    clock value. A failed CAS retries or conflicts; nothing partially commits.
 
@@ -105,21 +105,24 @@ Additionality and replay are enforced in the database:
 - the receipt stores the exact canonical result and digest, so a replay cannot
   change `committedAt` or the returned status.
 
-## Success authority limitation
+## Success authority
 
-The approved risk decision is to **fail closed for `succeeded`**. The schema has
-a `receipt_ref` column and this route accepts a bounded `evidenceRef`, but the
-service has no trusted scoped outcome recorder that can verify an evidence
-reference against committed external evidence. Accepting a caller- or
-model-supplied success flag or arbitrary path would fabricate authority, so any
-`succeeded` request is a 409 and leaves the execution `DISPATCHED` with no
-receipt. `failed` and `unknown` are recordable because they assert no positive
-external effect.
+`succeeded` is accepted only against a row in `execution_evidence`. The only
+writer is `TrustedOutcomeRecorder.recordConfirmedEvidence`, a host-owned
+TypeScript seam with its own database client. No HTTP route issues evidence.
 
-Implementing success later requires a separate, reviewed evidence-recording
-authority (table, writer and validation contract) plus tests proving that the
-reference is authenticated, scoped and bounded. Do not relax this route until
-that authority exists.
+The recorder locks the scoped execution, requires it to be `DISPATCHED` and
+linked to the named `TOOL` invocation, derives a canonical digest over owner,
+tenant, execution, invocation, reference and state, and inserts one write-once
+`CONFIRMED` row. The recorder's caller is trusted to have verified the external
+result; the service does not contact a provider.
+
+Settlement re-reads the row in the same `SERIALIZABLE` transaction and requires
+the same scope, execution, invocation and `evidenceRef`, state `CONFIRMED` and a
+matching digest. Anything else is a 409 that writes nothing. The digest detects
+inconsistent rows; it is not a signature and does not defend against a writer
+with direct database access. An exact committed replay returns the original
+result.
 
 ## Migration and freeze
 
@@ -129,7 +132,9 @@ table, enum or column is altered. The immutable init migration digest
 `baa2597c4c5d7a9fd1e2b5e0d22ab8c3acc23900222ebd9b0299c358fa38946c` and the
 run-transition receipt migration are unchanged, and
 `npm run check:migration` reproduces the full schema from a fresh
-`prisma migrate diff`.
+`prisma migrate diff`. The additive migration
+`20261202030000_execution_outcome_evidence` only creates `execution_evidence`
+with its indexes and owner-scoped foreign key.
 
 ## Capability negotiation
 
@@ -152,8 +157,8 @@ Unit and contract coverage:
 - dedicated scope enforcement and refusal of body owner/worker/success fields;
 - failed and unknown settlement, exact replay and changed-digest conflict;
 - stale version, terminal reopen, non-tool invocation and foreign/absent 404;
-- success without evidence (400) and success with a bounded evidence pointer
-  (409, no state change);
+- success without evidence (400), success with an unrecorded pointer (409, no
+  state change) and, in the contract fixture, success with matching evidence;
 - OpenAPI request/response fixtures, exact replay and schema-negative cases.
 
 Live PostgreSQL coverage is opt-in and skipped without a fixture URL:
@@ -170,7 +175,9 @@ instance:
 - exact replay returns the original result and inserts no second receipt;
 - changed key/digest, stale version, terminal reopen and non-tool invocations
   conflict without partial writes;
-- success with evidence is refused and leaves the row `DISPATCHED`;
+- success without recorded evidence is refused and leaves the row `DISPATCHED`;
+- wrong scope, execution, invocation, reference, state or digest are refused;
+  matching evidence settles `succeeded` once and replays exactly;
 - foreign owner/tenant is the same 404 as an absent execution;
 - two independent connections settling one execution produce exactly one
   committed receipt.
@@ -183,7 +190,7 @@ network beyond the configured local database.
 
 - There is no read route for a past settlement and no reconciliation or
   reopen operation; `unknown` stays terminal in this version.
-- Success recording is intentionally unavailable until a trusted outcome
-  recorder exists.
+- No host component calls the recorder yet; verifying external evidence is the
+  embedding host's responsibility.
 - No Python `Storage` client consumes this route yet.
 - The durable-effect-journal and distributed-lease capabilities stay false.

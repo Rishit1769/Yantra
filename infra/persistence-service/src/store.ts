@@ -85,8 +85,11 @@ export interface PersistenceStore {
    * tool execution. The execution and its linked `kind=TOOL` invocation are
    * updated with durable exact-replay evidence in one transaction; a stale
    * version, terminal execution, foreign/absent execution or changed
-   * key/digest conflicts. A `succeeded` outcome is refused until a trusted
-   * scoped outcome recorder can validate its evidence reference.
+   * key/digest conflicts. A `succeeded` outcome additionally requires a
+   * write-once, host-recorded `execution_evidence` row in the same scope that
+   * binds this execution, the linked TOOL invocation, the same bounded
+   * evidence reference and a CONFIRMED state; absent or mismatched authority
+   * conflicts and writes nothing.
    */
   recordExecutionOutcome(
     identity: WorkloadIdentity,

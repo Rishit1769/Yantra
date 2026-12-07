@@ -401,7 +401,7 @@ class FakeStore {
       return { ...stored.result, replayed: true };
     }
     if (input.outcome === "succeeded") {
-      throw new ConflictError("success requires a trusted outcome recorder");
+      throw new ConflictError("this fake store holds no trusted evidence");
     }
     if (execution.status !== "DISPATCHED") {
       throw new ConflictError("the execution is already terminal");

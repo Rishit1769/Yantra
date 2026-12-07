@@ -293,6 +293,9 @@ export interface StoredWorkerLease {
 /** Versioned execution-outcome payload label, accepted beside `"1"`. */
 export const EXECUTION_OUTCOME_SCHEMA_VERSION = "yantra.execution-outcome.v1" as const;
 
+/** Versioned label for the canonical trusted-evidence digest document. */
+export const EXECUTION_EVIDENCE_SCHEMA_VERSION = "yantra.execution-evidence.v1" as const;
+
 /**
  * Normalized attempt result. `unknown` is distinct from `failed`: an ambiguous
  * external outcome must never be recorded as a proven failure or success.
@@ -322,6 +325,47 @@ export interface StoredExecutionOutcome {
   readonly requestDigest: string;
   readonly replayed: boolean;
   readonly committedAt: string;
+}
+
+/**
+ * Distinct trusted-evidence states, mirroring the stored `ReceiptState` values.
+ * Only `confirmed` authorizes a `succeeded` settlement: provider acknowledgment
+ * (`accepted`), a partial result, a proven failure and an ambiguous (`unknown`)
+ * result never establish confirmed success (dream_build.md 12.5).
+ */
+export const EVIDENCE_STATES = [
+  "accepted",
+  "confirmed",
+  "partial",
+  "failed",
+  "unknown",
+] as const;
+export type EvidenceState = (typeof EVIDENCE_STATES)[number];
+
+/**
+ * What a host-owned trusted outcome recorder independently validated for one
+ * tool execution. Every field is a bounded identifier; the recorder derives the
+ * digest itself and no raw payload or credential is carried. This input is
+ * accepted only by the recorder seam, never by the outcome HTTP route.
+ */
+export interface RecordConfirmedExecutionEvidenceInput {
+  readonly executionId: string;
+  readonly invocationId: string;
+  readonly evidenceRef: string;
+  /** Bounded identifier of the host-owned recorder that verified the evidence. */
+  readonly recorderRef: string;
+}
+
+/** One write-once, host-owned evidence row returned by the recorder. */
+export interface StoredExecutionEvidence {
+  readonly evidenceId: string;
+  readonly executionId: string;
+  readonly invocationId: string;
+  readonly evidenceRef: string;
+  readonly evidenceDigest: string;
+  readonly state: "confirmed";
+  readonly recorderRef: string;
+  readonly recordedAt: string;
 }
 
 export interface CreateRunInput {
@@ -377,9 +421,25 @@ const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const CHECKPOINT_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
 const OPAQUE_REFERENCE_PATTERN = /^[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9_.:/-]{1,479}$/;
 const IDENTITY_KEYS = new Set(["ownerId", "tenantId"]);
+const RECORDER_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 
 export function isUuid(value: unknown): value is string {
   return typeof value === "string" && UUID_PATTERN.test(value);
+}
+
+/** A bounded, scheme-prefixed opaque evidence pointer; never a raw payload. */
+export function isEvidenceRef(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 480 && OPAQUE_REFERENCE_PATTERN.test(value);
+}
+
+/** A bounded identifier for one host-owned trusted evidence recorder. */
+export function requireRecorderRef(value: unknown, field: string): string {
+  if (typeof value !== "string" || !RECORDER_REF_PATTERN.test(value)) {
+    throw new ValidationError(
+      `${field} must be 1-128 characters matching [A-Za-z0-9][A-Za-z0-9_.:-]*`,
+    );
+  }
+  return value;
 }
 
 export function requireUuid(value: unknown, field: string): string {
@@ -847,7 +907,7 @@ export function parseRecordExecutionOutcome(
 
   const evidenceRef = optionalString(body["evidenceRef"], "evidenceRef", { max: 480 });
   if (outcome === "succeeded") {
-    if (evidenceRef === undefined || !OPAQUE_REFERENCE_PATTERN.test(evidenceRef)) {
+    if (!isEvidenceRef(evidenceRef)) {
       throw new ValidationError(
         "a succeeded outcome requires a scheme-prefixed evidenceRef",
       );
@@ -1027,6 +1087,33 @@ export function executionOutcomeDigest(
     expectedVersion: input.expectedVersion,
     evidenceRef: input.evidenceRef ?? null,
     idempotencyKey: input.idempotencyKey,
+  };
+  return createHash("sha256").update(canonicalJson(document)).digest("hex");
+}
+
+/**
+ * Digest the exact trusted-evidence binding: identity scope, execution, linked
+ * TOOL invocation, bounded evidence reference and evidence state. The recorder
+ * stores this value and settlement recomputes it, so a row that was re-pointed
+ * or had its state changed no longer matches and cannot authorize success.
+ */
+export function executionEvidenceDigest(
+  identity: WorkloadIdentity,
+  input: {
+    readonly executionId: string;
+    readonly invocationId: string;
+    readonly evidenceRef: string;
+    readonly state: EvidenceState;
+  },
+): string {
+  const document = {
+    schemaVersion: EXECUTION_EVIDENCE_SCHEMA_VERSION,
+    ownerId: identity.ownerId,
+    tenantId: identity.tenantId,
+    executionId: input.executionId,
+    invocationId: input.invocationId,
+    evidenceRef: input.evidenceRef,
+    state: input.state,
   };
   return createHash("sha256").update(canonicalJson(document)).digest("hex");
 }

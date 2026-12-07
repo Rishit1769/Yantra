@@ -360,10 +360,39 @@ model ToolExecution {
   invocation Invocation @relation(fields: [invocationId, ownerId, tenantId], references: [invocationId, ownerId, tenantId], onDelete: Cascade)
   approvals  Approval[]
   outcomeReceipts ExecutionReceipt[]
+  outcomeEvidence ExecutionEvidence[]
 
   @@unique([executionId, ownerId, tenantId])
   @@index([invocationId, status])
   @@map("tool_execution")
+}
+
+/// Host-owned evidence that a trusted outcome recorder independently validated
+/// for one exact tool execution. Write-once: the unique
+/// (execution_id, owner_id, tenant_id) tuple makes replacement impossible, so a
+/// settlement cannot be re-pointed at different evidence. Only `CONFIRMED`
+/// authorizes a `succeeded` settlement; ACCEPTED, PARTIAL, FAILED and UNKNOWN
+/// remain distinct and never establish success. `evidence_digest` is the
+/// canonical digest of the bound owner/tenant/execution/invocation/ref/state,
+/// recomputed during settlement so a row that no longer matches its binding is
+/// refused. No raw payload or credential is a column.
+model ExecutionEvidence {
+  evidenceId     String       @id @map("evidence_id") @db.Uuid
+  executionId    String       @map("execution_id") @db.Uuid
+  invocationId   String       @map("invocation_id") @db.Uuid
+  ownerId        String       @map("owner_id") @db.Uuid
+  tenantId       String       @map("tenant_id") @db.Uuid
+  evidenceRef    String       @map("evidence_ref")
+  evidenceDigest String       @map("evidence_digest")
+  state          ReceiptState @map("state")
+  recorderRef    String       @map("recorder_ref")
+  recordedAt     DateTime     @default(now()) @map("recorded_at") @db.Timestamptz(6)
+
+  execution ToolExecution @relation(fields: [executionId, ownerId, tenantId], references: [executionId, ownerId, tenantId], onDelete: Restrict)
+
+  @@unique([executionId, ownerId, tenantId])
+  @@index([ownerId, tenantId, state])
+  @@map("execution_evidence")
 }
 
 /// Exactly one durable settlement receipt per tool execution. `version` is 1
