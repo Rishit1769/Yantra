@@ -1118,6 +1118,228 @@ export function executionEvidenceDigest(
   return createHash("sha256").update(canonicalJson(document)).digest("hex");
 }
 
+/**
+ * Durable effect-journal transaction A (dream_build.md 12.4-12.5).
+ *
+ * The trusted runtime authorizes exactly one first effect attempt before any
+ * consequential network call. Identity, scope, immutable proposal digest,
+ * approval, live lease fence and a bounded single-use claim are revalidated and
+ * committed together with the approval debit and the authorization event. Only
+ * the host process supplies {@link TrustedEffectAuthority} and
+ * {@link AuthorizeEffectAttemptInput}; nothing here is reachable from the HTTP
+ * handler, the model or a provider callback.
+ */
+export const EFFECT_AUTHORIZATION_SCHEMA_VERSION = "yantra.effect-authorization.v1" as const;
+export const EFFECT_CLAIM_SCHEMA_VERSION = "yantra.effect-claim.v1" as const;
+export const EFFECT_AUTHORIZED_EVENT_TYPE = "effect.authorized" as const;
+
+/** A dispatch claim is single-use and may never outlive these bounds. */
+export const MAX_EFFECT_CLAIM_SECONDS = 30;
+
+/**
+ * Host-owned live policy version. It is sampled synchronously by the store
+ * *inside* the admission transaction after every row lock, so the policy that
+ * authorized the attempt is the one live at the admission instant. Timing never
+ * comes from the host: the same database `clock_timestamp()` authority used by
+ * lease acquisition is read after the locks.
+ */
+export interface TrustedEffectAuthoritySample {
+  readonly policyVersion: string;
+}
+
+export interface TrustedEffectAuthority {
+  sample(): TrustedEffectAuthoritySample;
+}
+
+/** Claim material minted by the trusted runtime before it is bound. */
+export interface EffectClaimMaterial {
+  readonly claimId: string;
+  /** Canonical digest of the exact binding; the store recomputes and compares. */
+  readonly dispatchClaimHash: string;
+  readonly issuedAt: string;
+  readonly expiresAt: string;
+}
+
+/**
+ * Exact values a dispatch claim is bound to. The stored `dispatch_claim_hash`
+ * is the canonical digest of this document, so a claim can only name one claim
+ * UUID, owner/tenant scope, effect, execution, invocation, approval, attempt,
+ * proposal, policy version, target/operation/account, immutable idempotency
+ * reference, lease fence, worker and lifetime.
+ */
+export interface EffectClaimBinding {
+  readonly claimId: string;
+  readonly ownerId: string;
+  readonly tenantId: string;
+  readonly effectId: string;
+  readonly runId: string;
+  readonly taskId: string;
+  readonly executionId: string;
+  readonly invocationId: string;
+  readonly approvalId: string;
+  readonly attemptNumber: number;
+  readonly proposalDigest: string;
+  readonly policyVersion: string;
+  readonly target: string;
+  readonly operation: string;
+  readonly accountRef: string | null;
+  readonly idempotencyRef: string;
+  readonly leaseId: string;
+  readonly fencingVersion: number;
+  readonly workerId: string;
+  readonly issuedAt: string;
+  readonly expiresAt: string;
+}
+
+export interface AuthorizeEffectAttemptInput {
+  /** Exact pre-provisioned logical effect; absent is refused, never created. */
+  readonly effectId: string;
+  readonly runId: string;
+  readonly taskId: string;
+  /** Pre-provisioned tool execution whose PROPOSED state is the admission intent. */
+  readonly executionId: string;
+  readonly approvalId: string;
+  readonly proposalDigest: string;
+  readonly target: string;
+  readonly operation: string;
+  readonly accountRef?: string;
+  readonly policyVersion: string;
+  readonly idempotencyRef: string;
+  /** Effect version / next-attempt index; transaction A only admits `0`. */
+  readonly expectedVersion: number;
+  readonly leaseId: string;
+  readonly fencingVersion: number;
+  readonly claim: EffectClaimMaterial;
+  readonly eventId: string;
+}
+
+/** Committed transaction-A result. No external call has started. */
+export interface StoredAuthorizedEffectAttempt {
+  readonly effectId: string;
+  readonly effectState: "AUTHORIZED";
+  readonly attemptNumber: number;
+  readonly invocationId: string;
+  readonly executionId: string;
+  readonly approvalId: string;
+  readonly approvalConsumedAt: string;
+  readonly dispatchClaimHash: string;
+  readonly claimId: string;
+  readonly claimIssuedAt: string;
+  readonly claimExpiresAt: string;
+  readonly policyVersion: string;
+  readonly proposalDigest: string;
+  readonly target: string;
+  readonly operation: string;
+  readonly accountRef: string | null;
+  readonly idempotencyRef: string;
+  readonly leaseId: string;
+  readonly fencingVersion: number;
+  readonly workerId: string;
+  readonly eventId: string;
+  readonly eventSequence: number;
+  readonly committedVersion: number;
+  readonly committedAt: string;
+}
+
+/**
+ * Canonical digest of one claim binding. The trusted runtime mints the claim
+ * over exactly this document and the store recomputes it under the admission
+ * lock; a hash that covers fewer fields is refused rather than trusted.
+ */
+export function effectClaimDigest(binding: EffectClaimBinding): string {
+  const document = {
+    schemaVersion: EFFECT_CLAIM_SCHEMA_VERSION,
+    claimId: binding.claimId,
+    ownerId: binding.ownerId,
+    tenantId: binding.tenantId,
+    effectId: binding.effectId,
+    runId: binding.runId,
+    taskId: binding.taskId,
+    executionId: binding.executionId,
+    invocationId: binding.invocationId,
+    approvalId: binding.approvalId,
+    attemptNumber: binding.attemptNumber,
+    proposalDigest: binding.proposalDigest,
+    policyVersion: binding.policyVersion,
+    target: binding.target,
+    operation: binding.operation,
+    accountRef: binding.accountRef,
+    idempotencyRef: binding.idempotencyRef,
+    leaseId: binding.leaseId,
+    fencingVersion: binding.fencingVersion,
+    workerId: binding.workerId,
+    issuedAt: new Date(binding.issuedAt).toISOString(),
+    expiresAt: new Date(binding.expiresAt).toISOString(),
+  };
+  return createHash("sha256").update(canonicalJson(document)).digest("hex");
+}
+
+function requireDigest(value: unknown, field: string): string {
+  if (typeof value !== "string" || !CHECKPOINT_DIGEST_PATTERN.test(value)) {
+    throw new ValidationError(`${field} must be a lowercase 64-character SHA-256 digest`);
+  }
+  return value;
+}
+
+function requireTimestamp(value: unknown, field: string): string {
+  if (typeof value !== "string") {
+    throw new ValidationError(`${field} must be an ISO-8601 timestamp`);
+  }
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new ValidationError(`${field} must be an ISO-8601 timestamp`);
+  }
+  return parsed.toISOString();
+}
+
+/** Validate the trusted host payload before any database access. */
+export function parseAuthorizeEffectAttempt(body: unknown): AuthorizeEffectAttemptInput {
+  const record = asObject(body);
+  assertKnownKeys(record, [
+    "effectId",
+    "runId",
+    "taskId",
+    "executionId",
+    "approvalId",
+    "proposalDigest",
+    "target",
+    "operation",
+    "accountRef",
+    "policyVersion",
+    "idempotencyRef",
+    "expectedVersion",
+    "leaseId",
+    "fencingVersion",
+    "claim",
+    "eventId",
+  ]);
+  const claim = asObject(record["claim"]);
+  assertKnownKeys(claim, ["claimId", "dispatchClaimHash", "issuedAt", "expiresAt"]);
+  return {
+    effectId: requireUuid(record["effectId"], "effectId"),
+    runId: requireUuid(record["runId"], "runId"),
+    taskId: requireUuid(record["taskId"], "taskId"),
+    executionId: requireUuid(record["executionId"], "executionId"),
+    approvalId: requireUuid(record["approvalId"], "approvalId"),
+    proposalDigest: requireDigest(record["proposalDigest"], "proposalDigest"),
+    target: requireString(record["target"], "target", { max: 512 }),
+    operation: requireString(record["operation"], "operation", { max: 128 }),
+    accountRef: optionalString(record["accountRef"], "accountRef", { max: 256 }),
+    policyVersion: requireString(record["policyVersion"], "policyVersion", { max: 128 }),
+    idempotencyRef: requireString(record["idempotencyRef"], "idempotencyRef", { max: 128 }),
+    expectedVersion: requireSafeInteger(record["expectedVersion"], "expectedVersion", { min: 0 }),
+    leaseId: requireUuid(record["leaseId"], "leaseId"),
+    fencingVersion: requireSafeInteger(record["fencingVersion"], "fencingVersion", { min: 1 }),
+    claim: {
+      claimId: requireUuid(claim["claimId"], "claim.claimId"),
+      dispatchClaimHash: requireDigest(claim["dispatchClaimHash"], "claim.dispatchClaimHash"),
+      issuedAt: requireTimestamp(claim["issuedAt"], "claim.issuedAt"),
+      expiresAt: requireTimestamp(claim["expiresAt"], "claim.expiresAt"),
+    },
+    eventId: requireUuid(record["eventId"], "eventId"),
+  };
+}
+
 /** Validate an optional ISO timestamp and normalize it to a UTC instant. */
 function parseTimestamp(value: unknown, field: string): string {
   if (value === undefined || value === null) {

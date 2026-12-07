@@ -27,12 +27,15 @@ import {
   RunState as DbRunState,
   ToolExecutionStatus as DbToolExecutionStatus,
 } from "../prisma/generated/enums.js";
+import { EffectState as DbEffectState } from "../prisma/generated/enums.js";
 import type {
   AcquireWorkerLeaseInput,
   AppendEventInput,
   AppendMessageInput,
+  AuthorizeEffectAttemptInput,
   CreateRunInput,
   CreateSessionInput,
+  EffectClaimBinding,
   ExecutionOutcome,
   MessageRole,
   ProvenanceSource,
@@ -40,6 +43,7 @@ import type {
   RunState,
   RunTransitionInput,
   RunTransitionResult,
+  StoredAuthorizedEffectAttempt,
   StoredCheckpoint,
   StoredEvent,
   StoredExecutionOutcome,
@@ -47,17 +51,24 @@ import type {
   StoredRun,
   StoredSession,
   StoredWorkerLease,
+  TrustedEffectAuthority,
   WorkerLeaseOutcome,
   WorkloadIdentity,
 } from "./contracts.js";
 import {
+  EFFECT_AUTHORIZED_EVENT_TYPE,
+  MAX_EFFECT_CLAIM_SECONDS,
   RUN_STATES,
+  effectClaimDigest,
   executionEvidenceDigest,
   executionOutcomeDigest,
+  isTerminalRunState,
+  parseAuthorizeEffectAttempt,
   runTransitionDigest,
 } from "./contracts.js";
 import {
   ConflictError,
+  ForbiddenError,
   NotFoundError,
   PersistenceServiceError,
   PersistenceUnavailableError,
@@ -178,9 +189,17 @@ type Transaction = Prisma.TransactionClient;
 
 export class PrismaPersistenceStore implements PersistenceStore {
   readonly #client: PrismaClient;
+  readonly #effectAuthority: TrustedEffectAuthority | null;
 
-  constructor(client: PrismaClient) {
+  /**
+   * `effectAuthority` is the host-owned live policy source for the durable
+   * effect journal; timing always comes from the database clock. Without it,
+   * transaction A is explicitly unavailable and nothing is written; there is no
+   * caller-supplied fallback.
+   */
+  constructor(client: PrismaClient, effectAuthority?: TrustedEffectAuthority) {
     this.#client = client;
+    this.#effectAuthority = effectAuthority ?? null;
   }
 
   async createSession(
@@ -776,6 +795,478 @@ export class PrismaPersistenceStore implements PersistenceStore {
         },
       });
       return toStoredWorkerLease(created, "claimed");
+    });
+  }
+
+  /**
+   * Commit transaction A for one pre-provisioned first effect attempt.
+   *
+   * This is a host-owned seam, deliberately absent from {@link PersistenceStore}
+   * and the HTTP route table: only the trusted runtime can present the minted
+   * single-use claim. Inside one SERIALIZABLE transaction it locks the exact
+   * scoped run, task, tool execution/linked invocation, pre-provisioned effect,
+   * latest lease and approval; reads the database clock and synchronous live
+   * policy *after* the locks; revalidates scope, immutable proposal digest,
+   * idempotency reference, target/operation/account, expected version, live
+   * latest worker fence, unconsumed and unexpired approval, claim lifetime and a
+   * bounded claim hash; then consumes the approval, records the attempt and
+   * appends the authorization event together. An absent effect is refused, never
+   * constructed from caller data. Any failure (including a forced unique
+   * violation on the event or attempt) rolls the whole transaction back, so no
+   * approval is consumed and no claim becomes usable. Nothing external is
+   * called.
+   */
+  async authorizeEffectAttempt(
+    identity: WorkloadIdentity,
+    input: AuthorizeEffectAttemptInput,
+  ): Promise<StoredAuthorizedEffectAttempt> {
+    const parsed = parseAuthorizeEffectAttempt(input);
+    if (parsed.expectedVersion !== 0) {
+      // This unit admits the first attempt only; later attempts need the
+      // verified pre-dispatch-failure retry authority from a separate unit.
+      throw new ConflictError("transaction A admits only the first effect attempt");
+    }
+    const authority = this.#effectAuthority;
+    if (authority === null) {
+      throw new PersistenceUnavailableError(
+        "no trusted effect authority is configured for this store",
+      );
+    }
+
+    return this.write("effect authorization", async (tx) => {
+      // Lock order is run -> task -> execution -> effect -> lease -> approval so
+      // two admissions for one run serialize on the run row first.
+      const runs = await tx.$queryRaw<
+        Array<{ session_id: string; state: string; deadline: Date | null }>
+      >`
+        SELECT "session_id"::text AS "session_id", "state"::text AS "state", "deadline"
+        FROM "run"
+        WHERE "run_id" = ${parsed.runId}::uuid
+          AND "owner_id" = ${identity.ownerId}::uuid
+          AND "tenant_id" = ${identity.tenantId}::uuid
+        FOR UPDATE
+      `;
+      const run = runs[0];
+      if (run === undefined) {
+        throw new NotFoundError();
+      }
+      // Raw SQL returns the mapped PostgreSQL labels, which match wire states.
+      if (!Object.hasOwn(RUN_STATE_TO_DB, run.state)) {
+        throw new PersistenceUnavailableError();
+      }
+      if (isTerminalRunState(run.state as RunState)) {
+        throw new ForbiddenError(
+          "effect_denied",
+          "a terminal run cannot authorize a new effect attempt",
+        );
+      }
+
+      const tasks = await tx.$queryRaw<Array<{ run_id: string; status: string }>>`
+        SELECT "run_id"::text AS "run_id", "status"::text AS "status"
+        FROM "task"
+        WHERE "task_id" = ${parsed.taskId}::uuid
+          AND "owner_id" = ${identity.ownerId}::uuid
+          AND "tenant_id" = ${identity.tenantId}::uuid
+        FOR UPDATE
+      `;
+      const task = tasks[0];
+      if (task === undefined) {
+        throw new NotFoundError();
+      }
+      if (task.run_id !== parsed.runId) {
+        throw new ConflictError("the task belongs to a different run");
+      }
+      if (TERMINAL_TASK_STATUSES.has(task.status)) {
+        throw new ForbiddenError(
+          "effect_denied",
+          `a task in state ${task.status} cannot authorize an effect attempt`,
+        );
+      }
+
+      // The tool execution is the pre-dispatch intent; its linked TOOL
+      // invocation is the only invocation this attempt can bind.
+      const executions = await tx.$queryRaw<
+        Array<{
+          invocation_id: string;
+          status: string;
+          account_ref: string | null;
+        }>
+      >`
+        SELECT "invocation_id"::text AS "invocation_id", "status"::text AS "status",
+               "account_ref"::text AS "account_ref"
+        FROM "tool_execution"
+        WHERE "execution_id" = ${parsed.executionId}::uuid
+          AND "owner_id" = ${identity.ownerId}::uuid
+          AND "tenant_id" = ${identity.tenantId}::uuid
+        FOR UPDATE
+      `;
+      const execution = executions[0];
+      if (execution === undefined) {
+        throw new NotFoundError();
+      }
+      if (execution.status !== DbToolExecutionStatus.PROPOSED) {
+        throw new ConflictError(
+          `a tool execution in state ${execution.status} cannot be authorized`,
+        );
+      }
+      if (execution.account_ref !== (parsed.accountRef ?? null)) {
+        throw new ForbiddenError(
+          "effect_denied",
+          "the execution account does not match the authorized effect",
+        );
+      }
+
+      const invocation = await tx.invocation.findFirst({
+        where: {
+          invocationId: execution.invocation_id,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+        },
+        select: { runId: true, taskId: true, kind: true },
+      });
+      if (invocation === null) {
+        throw new ConflictError("the linked invocation is missing from this scope");
+      }
+      if (invocation.kind !== DbInvocationKind.TOOL) {
+        throw new ConflictError("effect authorization requires a tool invocation");
+      }
+      if (invocation.runId !== parsed.runId || invocation.taskId !== parsed.taskId) {
+        throw new ConflictError("the linked invocation belongs to a different run or task");
+      }
+
+      const effects = await tx.$queryRaw<
+        Array<{
+          run_id: string;
+          task_id: string | null;
+          proposal_digest: string;
+          account_ref: string | null;
+          target: string;
+          operation: string;
+          state: string;
+          current_attempt: number;
+          policy_version: string;
+          idempotency_ref: string;
+        }>
+      >`
+        SELECT "run_id"::text AS "run_id", "task_id"::text AS "task_id",
+               "proposal_digest", "account_ref"::text AS "account_ref",
+               "target", "operation", "state"::text AS "state",
+               "current_attempt", "policy_version", "idempotency_ref"
+        FROM "effect"
+        WHERE "effect_id" = ${parsed.effectId}::uuid
+          AND "owner_id" = ${identity.ownerId}::uuid
+          AND "tenant_id" = ${identity.tenantId}::uuid
+        FOR UPDATE
+      `;
+      const effect = effects[0];
+      if (effect === undefined) {
+        // Transaction A never invents authority: the logical effect and its
+        // immutable tuple are pre-provisioned with the admission intent. Absent
+        // and foreign scope are indistinguishable.
+        throw new NotFoundError();
+      }
+      // A pre-provisioned logical effect may only be authorized once, and every
+      // caller field must be its exact immutable binding.
+      if (
+        effect.run_id !== parsed.runId ||
+        effect.task_id !== parsed.taskId ||
+        effect.target !== parsed.target ||
+        effect.operation !== parsed.operation ||
+        effect.account_ref !== (parsed.accountRef ?? null) ||
+        effect.proposal_digest !== parsed.proposalDigest ||
+        effect.policy_version !== parsed.policyVersion ||
+        effect.idempotency_ref !== parsed.idempotencyRef
+      ) {
+        throw new ForbiddenError(
+          "effect_denied",
+          "the effect binding does not match the authorized proposal",
+        );
+      }
+      if (
+        effect.state !== DbEffectState.PROPOSED ||
+        effect.current_attempt !== parsed.expectedVersion
+      ) {
+        throw new ConflictError("effect version conflict");
+      }
+
+      const leases = await tx.$queryRaw<
+        Array<{
+          lease_id: string;
+          worker_id: string;
+          fencing_version: number;
+          expires_at: Date;
+        }>
+      >`
+        SELECT "lease_id"::text AS "lease_id", "worker_id"::text AS "worker_id",
+               "fencing_version", "expires_at"
+        FROM "worker_lease"
+        WHERE "task_id" = ${parsed.taskId}::uuid
+          AND "owner_id" = ${identity.ownerId}::uuid
+          AND "tenant_id" = ${identity.tenantId}::uuid
+        ORDER BY "fencing_version" DESC
+        LIMIT 1
+        FOR UPDATE
+      `;
+      const lease = leases[0];
+      if (lease === undefined) {
+        throw new ForbiddenError("effect_denied", "the task has no lease fence");
+      }
+      if (
+        lease.lease_id !== parsed.leaseId ||
+        lease.fencing_version !== parsed.fencingVersion ||
+        lease.worker_id !== identity.subjectId
+      ) {
+        throw new ForbiddenError(
+          "effect_denied",
+          "the lease fence is not the active latest worker generation",
+        );
+      }
+
+      const approvals = await tx.$queryRaw<
+        Array<{
+          proposal_hash: string;
+          principal_ref: string;
+          expires_at: Date;
+          consumed_at: Date | null;
+        }>
+      >`
+        SELECT "proposal_hash", "principal_ref", "expires_at", "consumed_at"
+        FROM "approval"
+        WHERE "approval_id" = ${parsed.approvalId}::uuid
+          AND "execution_id" = ${parsed.executionId}::uuid
+          AND "owner_id" = ${identity.ownerId}::uuid
+          AND "tenant_id" = ${identity.tenantId}::uuid
+        FOR UPDATE
+      `;
+      const approval = approvals[0];
+      if (approval === undefined) {
+        throw new NotFoundError();
+      }
+      if (
+        approval.proposal_hash !== parsed.proposalDigest ||
+        approval.principal_ref !== identity.ownerId
+      ) {
+        throw new ForbiddenError(
+          "effect_denied",
+          "the approval does not bind this exact proposal and principal",
+        );
+      }
+      if (approval.consumed_at !== null) {
+        throw new ConflictError("the approval has already been consumed");
+      }
+
+      // Read the committing transaction's database clock only now, after every
+      // row lock, using the same `clock_timestamp()` authority as lease
+      // acquisition: a request that waited on a lock measures freshness from the
+      // instant it can commit, not from transaction start. Only the live policy
+      // version comes from the synchronous host source, also sampled after the
+      // locks.
+      const now = await readDatabaseNow(tx);
+      let livePolicyVersion: string;
+      try {
+        const sample = authority.sample();
+        if (
+          typeof sample.policyVersion !== "string" ||
+          sample.policyVersion.length === 0
+        ) {
+          throw new PersistenceUnavailableError();
+        }
+        livePolicyVersion = sample.policyVersion;
+      } catch (error) {
+        if (error instanceof PersistenceServiceError) {
+          throw error;
+        }
+        throw new PersistenceUnavailableError();
+      }
+      if (parsed.policyVersion !== livePolicyVersion) {
+        throw new ForbiddenError(
+          "effect_denied",
+          "the proposed policy version is not the current live policy",
+        );
+      }
+      if (effect.policy_version !== livePolicyVersion) {
+        throw new ForbiddenError(
+          "effect_denied",
+          "the stored effect policy version is stale",
+        );
+      }
+      if (run.deadline !== null && run.deadline.getTime() <= now.getTime()) {
+        throw new ForbiddenError("effect_denied", "the run deadline has passed");
+      }
+      if (lease.expires_at.getTime() <= now.getTime()) {
+        throw new ForbiddenError("effect_denied", "the lease fence has expired");
+      }
+      if (approval.expires_at.getTime() <= now.getTime()) {
+        throw new ForbiddenError("effect_denied", "the approval has expired");
+      }
+
+      const issuedAt = new Date(parsed.claim.issuedAt);
+      const claimExpiresAt = new Date(parsed.claim.expiresAt);
+      if (issuedAt.getTime() > now.getTime()) {
+        throw new ForbiddenError(
+          "effect_denied",
+          "the dispatch claim was issued ahead of the database clock",
+        );
+      }
+      if (claimExpiresAt.getTime() <= now.getTime()) {
+        throw new ForbiddenError("effect_denied", "the dispatch claim has expired");
+      }
+      if (claimExpiresAt.getTime() <= issuedAt.getTime()) {
+        throw new ForbiddenError("effect_denied", "the dispatch claim expiry is not after issuance");
+      }
+      if (
+        claimExpiresAt.getTime() - issuedAt.getTime() >
+        MAX_EFFECT_CLAIM_SECONDS * 1_000
+      ) {
+        throw new ForbiddenError(
+          "effect_denied",
+          `the dispatch claim outlives its ${MAX_EFFECT_CLAIM_SECONDS}-second bound`,
+        );
+      }
+      if (claimExpiresAt.getTime() > lease.expires_at.getTime()) {
+        throw new ForbiddenError("effect_denied", "the dispatch claim outlives the lease fence");
+      }
+      if (claimExpiresAt.getTime() > approval.expires_at.getTime()) {
+        throw new ForbiddenError("effect_denied", "the dispatch claim outlives the approval");
+      }
+      if (run.deadline !== null && claimExpiresAt.getTime() > run.deadline.getTime()) {
+        throw new ForbiddenError("effect_denied", "the dispatch claim outlives the run deadline");
+      }
+
+      const claimBinding: EffectClaimBinding = {
+        claimId: parsed.claim.claimId,
+        ownerId: identity.ownerId,
+        tenantId: identity.tenantId,
+        effectId: parsed.effectId,
+        runId: parsed.runId,
+        taskId: parsed.taskId,
+        executionId: parsed.executionId,
+        invocationId: execution.invocation_id,
+        approvalId: parsed.approvalId,
+        attemptNumber: 1,
+        proposalDigest: parsed.proposalDigest,
+        policyVersion: livePolicyVersion,
+        target: parsed.target,
+        operation: parsed.operation,
+        accountRef: parsed.accountRef ?? null,
+        idempotencyRef: parsed.idempotencyRef,
+        leaseId: lease.lease_id,
+        fencingVersion: lease.fencing_version,
+        workerId: identity.subjectId,
+        issuedAt: issuedAt.toISOString(),
+        expiresAt: claimExpiresAt.toISOString(),
+      };
+      const dispatchClaimHash = effectClaimDigest(claimBinding);
+      if (dispatchClaimHash !== parsed.claim.dispatchClaimHash) {
+        throw new ForbiddenError(
+          "effect_denied",
+          "the dispatch claim hash does not bind this exact scope and attempt",
+        );
+      }
+
+      // The effect is pre-provisioned; authorize it with an exact compare-and-set
+      // over its immutable tuple and version. A missing or differing row never
+      // becomes authority from the caller's target/operation/approval data.
+      const advanced = await tx.effect.updateMany({
+        where: {
+          effectId: parsed.effectId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          state: DbEffectState.PROPOSED,
+          currentAttempt: parsed.expectedVersion,
+          proposalDigest: parsed.proposalDigest,
+          policyVersion: livePolicyVersion,
+        },
+        data: {
+          state: DbEffectState.AUTHORIZED,
+          currentAttempt: 1,
+        },
+      });
+      if (advanced.count !== 1) {
+        throw new ConflictError("effect version conflict");
+      }
+
+      // Consume the single-use approval with an exact predicate. It is under
+      // the row lock above, so a zero-row result is a real authority change,
+      // not a race to retry.
+      const consumed = await tx.approval.updateMany({
+        where: {
+          approvalId: parsed.approvalId,
+          executionId: parsed.executionId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          proposalHash: parsed.proposalDigest,
+          principalRef: identity.ownerId,
+          consumedAt: null,
+          expiresAt: { gt: now },
+        },
+        data: { consumedAt: now },
+      });
+      if (consumed.count !== 1) {
+        throw new ConflictError("the approval could not be consumed exactly once");
+      }
+
+      await tx.effectAttempt.create({
+        data: {
+          attemptId: randomUUID(),
+          effectId: parsed.effectId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          attemptNumber: 1,
+          invocationId: execution.invocation_id,
+          dispatchClaimHash,
+          createdAt: now,
+        },
+      });
+
+      const aggregate = await tx.event.aggregate({
+        _max: { sequence: true },
+        where: { runId: parsed.runId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+      });
+      const eventSequence =
+        bigintToNumber(aggregate._max.sequence ?? 0n, "event sequence") + 1;
+      await tx.event.create({
+        data: {
+          eventId: parsed.eventId,
+          runId: parsed.runId,
+          sessionId: run.session_id,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          sequence: BigInt(eventSequence),
+          type: EFFECT_AUTHORIZED_EVENT_TYPE,
+          schemaVersion: "1",
+          occurredAt: now,
+          actor: identity.subjectId,
+          payloadRef: null,
+        },
+      });
+
+      return {
+        effectId: parsed.effectId,
+        effectState: "AUTHORIZED" as const,
+        attemptNumber: 1,
+        invocationId: execution.invocation_id,
+        executionId: parsed.executionId,
+        approvalId: parsed.approvalId,
+        approvalConsumedAt: now.toISOString(),
+        dispatchClaimHash,
+        claimId: parsed.claim.claimId,
+        claimIssuedAt: issuedAt.toISOString(),
+        claimExpiresAt: claimExpiresAt.toISOString(),
+        policyVersion: livePolicyVersion,
+        proposalDigest: parsed.proposalDigest,
+        target: parsed.target,
+        operation: parsed.operation,
+        accountRef: parsed.accountRef ?? null,
+        idempotencyRef: parsed.idempotencyRef,
+        leaseId: lease.lease_id,
+        fencingVersion: lease.fencing_version,
+        workerId: identity.subjectId,
+        eventId: parsed.eventId,
+        eventSequence,
+        committedVersion: 1,
+        committedAt: now.toISOString(),
+      };
     });
   }
 
