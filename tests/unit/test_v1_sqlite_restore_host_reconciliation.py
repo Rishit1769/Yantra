@@ -11,6 +11,7 @@ marker is never removed here.
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -21,6 +22,19 @@ import pytest
 
 from yantra.core.events import RunCreatedEvent
 from yantra.core.identity import Principal, TrustLevel
+from yantra.core.lineage import Classification, Lineage, SourceKind
+from yantra.storage.artifact_bytes import ArtifactByteReceipt
+from yantra.storage.artifact_metadata import (
+    ArtifactMetadataNotFound,
+    ArtifactRegistrationRequest,
+    ArtifactTombstoneReason,
+    ArtifactTombstoneRequest,
+    ensure_artifact_metadata_schema,
+    get_artifact_metadata,
+    normalize_content_ref,
+    register_artifact_metadata,
+    tombstone_artifact_metadata,
+)
 from yantra.storage.base import SessionRecord
 from yantra.storage.disk_reserve import (
     DEFAULT_RESERVE_FILENAME,
@@ -57,6 +71,8 @@ from yantra.storage.sqlite_restore_quarantine import (
 )
 from yantra.storage.sqlite_restore_retained_evidence import (
     OutstandingRestoreEffect,
+    RestoreArtifactDeletionAttestation,
+    RestoreArtifactDeletionAuthority,
     RestoreEvidenceConflict,
     RestoreEvidenceRefused,
     RestoreReconciliationAttestation,
@@ -64,6 +80,7 @@ from yantra.storage.sqlite_restore_retained_evidence import (
     RestoreReconciliationReport,
     RestoreRunReconciliationEvidence,
     RestoreSnapshotInventory,
+    RetainedArtifactDeletion,
     RetainedEffectDisposition,
     RetainedEffectOutcome,
     RetainedPostBackupAttempt,
@@ -102,6 +119,11 @@ OWNER = UUID("00000000-0000-4000-8000-0000000000a1")
 TENANT = UUID("00000000-0000-4000-8000-0000000000a2")
 INSTANCE = UUID("00000000-0000-4000-8000-0000000000c1")
 FOREIGN_RUN = UUID("00000000-0000-4000-8000-0000000000f1")
+ARTIFACT_A = UUID("00000000-0000-4000-8000-0000000000e1")
+ARTIFACT_B = UUID("00000000-0000-4000-8000-0000000000e2")
+ARTIFACT_C = UUID("00000000-0000-4000-8000-0000000000e3")
+ARTIFACT_SAMPLE = b"yantra restored artifact metadata fixture"
+ARTIFACT_DIGEST = hashlib.sha256(ARTIFACT_SAMPLE).hexdigest()
 
 POLICY = "v1"
 ACCOUNT = "synthetic-account"
@@ -510,12 +532,14 @@ def _evidence(
     *,
     inventory_digest: str | None = None,
     post_backup_runs: tuple[RetainedPostBackupRun, ...] = (),
+    artifact_deletions: tuple[RetainedArtifactDeletion, ...] = (),
 ) -> RestoreReconciliationEvidence:
     return RestoreReconciliationEvidence(
         inventory_digest=inventory.digest if inventory_digest is None else inventory_digest,
         runs=runs,
         generated_at=T0,
         post_backup_runs=post_backup_runs,
+        artifact_deletions=artifact_deletions,
     )
 
 
@@ -569,12 +593,58 @@ class _SnapshotOnlyAuthority(HostReconciliationAuthority):
         return replace(base, run_ids=tuple(run.scope.run_id for run in inventory.runs))
 
 
+class HostArtifactDeletionAuthority:
+    """Host-owned source that vouches for the exact artifact deletion set."""
+
+    def __init__(
+        self,
+        evidence: RestoreReconciliationEvidence,
+        inventory: RestoreSnapshotInventory,
+        *,
+        trusted: bool = True,
+        artifact_ids: tuple[UUID, ...] | None = None,
+    ) -> None:
+        self._bundle_digest = canonical_restore_reconciliation_digest(evidence)
+        self._inventory_digest = inventory.digest
+        self._marker = inventory.marker
+        self._artifact_ids = (
+            tuple(sorted((item.artifact_id for item in evidence.artifact_deletions), key=str))
+            if artifact_ids is None
+            else artifact_ids
+        )
+        self._trusted = trusted
+
+    def attest(
+        self,
+        *,
+        bundle_digest: str,
+        marker: RestoreQuarantineMarker,
+        inventory: RestoreSnapshotInventory,
+        deletions: tuple[RetainedArtifactDeletion, ...],
+    ) -> RestoreArtifactDeletionAttestation | None:
+        del deletions
+        if not self._trusted:
+            return None
+        if bundle_digest != self._bundle_digest or inventory.digest != self._inventory_digest:
+            return None
+        if marker != self._marker:
+            return None
+        return RestoreArtifactDeletionAttestation(
+            bundle_digest=self._bundle_digest,
+            marker_digest=marker.marker_digest,
+            provenance_sha256=marker.provenance_sha256,
+            inventory_digest=inventory.digest,
+            artifact_ids=self._artifact_ids,
+        )
+
+
 def _reconcile(
     restore: _Restored,
     inventory: RestoreSnapshotInventory,
     evidence: RestoreReconciliationEvidence,
     *,
     authority: HostReconciliationAuthority | None = None,
+    artifact_authority: RestoreArtifactDeletionAuthority | None = None,
 ) -> RestoreReconciliationReport:
     return reconcile_restored_effect_evidence(
         restore.path,
@@ -585,6 +655,7 @@ def _reconcile(
         authority=(
             authority if authority is not None else HostReconciliationAuthority(evidence, inventory)
         ),
+        artifact_authority=artifact_authority,
     )
 
 
@@ -636,6 +707,105 @@ async def _assert_still_quarantined(path: Path, marker: RestoreQuarantineMarker)
     assert inspect_quarantine_path(str(path)) == marker
     with pytest.raises(SQLiteQuarantinedError):
         await SQLiteStorage.open(path, principal=_principal())
+
+
+def _artifact_lineage() -> Lineage:
+    return Lineage(
+        owner_id=OWNER,
+        source_kind=SourceKind.LOCAL,
+        source_ref="restore-artifact-source",
+        source_version="v1",
+        classification=Classification.USER_PRIVATE,
+        provider_policy_version=1,
+        purposes=("artifact.store",),
+        destinations=("local",),
+        content_digest=None,
+        deletion_dependency_ids=(),
+    )
+
+
+def _register_restored_artifact(
+    path: Path,
+    artifact_id: UUID,
+    *,
+    digest: str = ARTIFACT_DIGEST,
+) -> tuple[str, str, str]:
+    """Commit real artifact metadata into the restored file before reconciliation."""
+    connection = sqlite3.connect(path, timeout=5.0, isolation_level=None)
+    try:
+        ensure_artifact_metadata_schema(connection)
+        receipt = ArtifactByteReceipt(
+            digest=digest,
+            size_bytes=len(ARTIFACT_SAMPLE),
+            content_ref=normalize_content_ref(digest),
+            deduplicated=False,
+            file_fsynced=True,
+            directory_fsynced=True,
+        )
+        committed = register_artifact_metadata(
+            connection,
+            principal=_principal(),
+            request=ArtifactRegistrationRequest(
+                artifact_id=artifact_id,
+                receipt=receipt,
+                lineage=_artifact_lineage(),
+                registered_at=T0,
+            ),
+        )
+        return (committed.digest, committed.content_ref, committed.evidence_digest)
+    finally:
+        connection.close()
+
+
+def _deletion(
+    artifact: tuple[str, str, str],
+    *,
+    artifact_id: UUID = ARTIFACT_A,
+    expected_version: int = 1,
+    owner_id: UUID = OWNER,
+    tenant_id: UUID = TENANT,
+    reason: ArtifactTombstoneReason = ArtifactTombstoneReason.USER_DELETED,
+    tombstoned_at: datetime = T_LATER,
+    expires_at: datetime | None = T_EVIDENCE_EXPIRY,
+) -> RetainedArtifactDeletion:
+    digest, content_ref, evidence_digest = artifact
+    return RetainedArtifactDeletion(
+        owner_id=owner_id,
+        tenant_id=tenant_id,
+        artifact_id=artifact_id,
+        expected_version=expected_version,
+        digest=digest,
+        content_ref=content_ref,
+        evidence_digest=evidence_digest,
+        reason=reason,
+        tombstoned_at=tombstoned_at,
+        expires_at=expires_at,
+    )
+
+
+def _artifact_row(path: Path, artifact_id: UUID) -> tuple[object, ...]:
+    connection = sqlite3.connect(path)
+    try:
+        row = connection.execute(
+            "SELECT state, version, digest, content_ref, evidence_digest,"
+            " tombstoned_at, tombstone_reason FROM artifact_metadata"
+            " WHERE owner_id = ? AND artifact_id = ?",
+            (str(OWNER), str(artifact_id)),
+        ).fetchone()
+        assert row is not None
+        return tuple(row)
+    finally:
+        connection.close()
+
+
+def _artifact_deletion_ledger(path: Path) -> int:
+    connection = sqlite3.connect(path)
+    try:
+        row = connection.execute("SELECT COUNT(*) FROM yantra_restore_artifact_deletion").fetchone()
+        assert row is not None
+        return int(str(row[0]))
+    finally:
+        connection.close()
 
 
 def _resolved(claim_digest: str, ids: Ids) -> RetainedEffectOutcome:
@@ -1420,3 +1590,254 @@ async def test_a_run_left_unresolved_blocks_a_whole_snapshot_report(tmp_path: Pa
             clock=FixedClock(),
             authority=None,
         )
+
+
+# ---------------------------------------------------------------------------
+# Exact attested artifact deletions (bounded, atomic, metadata-only)
+# ---------------------------------------------------------------------------
+
+
+def _open_artifact_connection(path: Path) -> sqlite3.Connection:
+    return sqlite3.connect(path, timeout=5.0, isolation_level=None)
+
+
+@pytest.mark.asyncio
+async def test_attested_artifact_deletion_revokes_exact_metadata_and_keeps_quarantine(
+    tmp_path: Path,
+) -> None:
+    restore = await _quarantined_restore(tmp_path, ())
+    artifact = _register_restored_artifact(restore.path, ARTIFACT_A)
+    inventory = inspect_restore_effect_inventory(restore.path)
+    deletion = _deletion(artifact)
+    evidence = _evidence(inventory, (), artifact_deletions=(deletion,))
+
+    report = _reconcile(
+        restore,
+        inventory,
+        evidence,
+        artifact_authority=HostArtifactDeletionAuthority(evidence, inventory),
+    )
+
+    assert report.run_count == 0
+    assert report.artifact_deletion_count == 1
+    assert report.changed is True
+    stored = _artifact_row(restore.path, ARTIFACT_A)
+    assert stored[0] == "tombstoned"
+    assert int(str(stored[1])) == 2
+    assert str(stored[2]) == artifact[0]
+    assert str(stored[5]) == T_LATER.isoformat()
+    assert str(stored[6]) == ArtifactTombstoneReason.USER_DELETED.value
+    assert _artifact_deletion_ledger(restore.path) == 1
+    connection = _open_artifact_connection(restore.path)
+    try:
+        with pytest.raises(ArtifactMetadataNotFound):
+            get_artifact_metadata(connection, principal=_principal(), artifact_id=ARTIFACT_A)
+    finally:
+        connection.close()
+    await _assert_still_quarantined(restore.path, restore.marker)
+
+
+@pytest.mark.asyncio
+async def test_deletion_of_one_content_alias_leaves_the_sibling_active(tmp_path: Path) -> None:
+    restore = await _quarantined_restore(tmp_path, ())
+    first = _register_restored_artifact(restore.path, ARTIFACT_A)
+    second = _register_restored_artifact(restore.path, ARTIFACT_B)
+    assert first[0] == second[0]  # same immutable content
+    inventory = inspect_restore_effect_inventory(restore.path)
+    evidence = _evidence(
+        inventory, (), artifact_deletions=(_deletion(first, artifact_id=ARTIFACT_A),)
+    )
+
+    _reconcile(
+        restore,
+        inventory,
+        evidence,
+        artifact_authority=HostArtifactDeletionAuthority(evidence, inventory),
+    )
+
+    connection = _open_artifact_connection(restore.path)
+    try:
+        with pytest.raises(ArtifactMetadataNotFound):
+            get_artifact_metadata(connection, principal=_principal(), artifact_id=ARTIFACT_A)
+        sibling = get_artifact_metadata(connection, principal=_principal(), artifact_id=ARTIFACT_B)
+        assert sibling.digest == second[0]
+    finally:
+        connection.close()
+    assert int(str(_artifact_row(restore.path, ARTIFACT_B)[1])) == 1
+
+
+@pytest.mark.asyncio
+async def test_stale_artifact_deletion_rolls_back_the_effect_merge_too(tmp_path: Path) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    artifact = _register_restored_artifact(restore.path, ARTIFACT_A)
+    inventory = inspect_restore_effect_inventory(restore.path)
+    evidence = _evidence(
+        inventory,
+        (_complete_run_a(restore),),
+        artifact_deletions=(_deletion(artifact, expected_version=2),),
+    )
+
+    with pytest.raises(RestoreEvidenceRefused, match="version does not match"):
+        _reconcile(
+            restore,
+            inventory,
+            evidence,
+            artifact_authority=HostArtifactDeletionAuthority(evidence, inventory),
+        )
+
+    assert _merge_tables(restore.path) == set()
+    assert _artifact_row(restore.path, ARTIFACT_A)[0] == "active"
+    await _assert_still_quarantined(restore.path, restore.marker)
+
+
+@pytest.mark.asyncio
+async def test_foreign_artifact_deletion_is_refused_without_writes(tmp_path: Path) -> None:
+    restore = await _quarantined_restore(tmp_path, ())
+    artifact = _register_restored_artifact(restore.path, ARTIFACT_A)
+    inventory = inspect_restore_effect_inventory(restore.path)
+    evidence = _evidence(
+        inventory,
+        (),
+        artifact_deletions=(
+            _deletion(artifact, owner_id=UUID("00000000-0000-4000-8000-0000000000f9")),
+        ),
+    )
+
+    with pytest.raises(RestoreEvidenceRefused, match="outside the authenticated"):
+        _reconcile(
+            restore,
+            inventory,
+            evidence,
+            artifact_authority=HostArtifactDeletionAuthority(evidence, inventory),
+        )
+
+    assert _merge_tables(restore.path) == set()
+    assert _artifact_row(restore.path, ARTIFACT_A)[0] == "active"
+
+
+@pytest.mark.asyncio
+async def test_artifact_deletion_requires_its_own_attestation(tmp_path: Path) -> None:
+    restore = await _quarantined_restore(tmp_path, ())
+    artifact = _register_restored_artifact(restore.path, ARTIFACT_A)
+    inventory = inspect_restore_effect_inventory(restore.path)
+    evidence = _evidence(inventory, (), artifact_deletions=(_deletion(artifact),))
+
+    with pytest.raises(RestoreEvidenceRefused, match="artifact deletions require"):
+        _reconcile(restore, inventory, evidence)
+
+    assert _merge_tables(restore.path) == set()
+    assert _artifact_row(restore.path, ARTIFACT_A)[0] == "active"
+
+
+@pytest.mark.asyncio
+async def test_artifact_attestation_for_another_artifact_set_is_refused(tmp_path: Path) -> None:
+    restore = await _quarantined_restore(tmp_path, ())
+    artifact = _register_restored_artifact(restore.path, ARTIFACT_A)
+    inventory = inspect_restore_effect_inventory(restore.path)
+    evidence = _evidence(inventory, (), artifact_deletions=(_deletion(artifact),))
+    wrong = HostArtifactDeletionAuthority(evidence, inventory, artifact_ids=(ARTIFACT_B,))
+
+    with pytest.raises(RestoreEvidenceRefused, match="different bundle, marker or artifact set"):
+        _reconcile(restore, inventory, evidence, artifact_authority=wrong)
+
+    assert _merge_tables(restore.path) == set()
+    assert _artifact_row(restore.path, ARTIFACT_A)[0] == "active"
+
+
+@pytest.mark.asyncio
+async def test_missing_artifact_and_duplicate_deletion_are_refused(tmp_path: Path) -> None:
+    restore = await _quarantined_restore(tmp_path, ())
+    artifact = _register_restored_artifact(restore.path, ARTIFACT_A)
+    inventory = inspect_restore_effect_inventory(restore.path)
+    missing = _deletion(artifact, artifact_id=ARTIFACT_C)
+    missing_evidence = _evidence(inventory, (), artifact_deletions=(missing,))
+
+    with pytest.raises(RestoreEvidenceRefused, match="not in the restored snapshot"):
+        _reconcile(
+            restore,
+            inventory,
+            missing_evidence,
+            artifact_authority=HostArtifactDeletionAuthority(missing_evidence, inventory),
+        )
+
+    duplicate = _deletion(artifact)
+    duplicate_evidence = _evidence(inventory, (), artifact_deletions=(duplicate, duplicate))
+    with pytest.raises(RestoreEvidenceRefused, match="duplicate deletions"):
+        _reconcile(
+            restore,
+            inventory,
+            duplicate_evidence,
+            artifact_authority=HostArtifactDeletionAuthority(duplicate_evidence, inventory),
+        )
+
+    assert _merge_tables(restore.path) == set()
+    assert _artifact_row(restore.path, ARTIFACT_A)[0] == "active"
+
+
+@pytest.mark.asyncio
+async def test_identical_artifact_deletion_is_idempotent_and_cannot_be_withdrawn(
+    tmp_path: Path,
+) -> None:
+    restore = await _quarantined_restore(tmp_path, ())
+    artifact = _register_restored_artifact(restore.path, ARTIFACT_A)
+    inventory = inspect_restore_effect_inventory(restore.path)
+    evidence = _evidence(inventory, (), artifact_deletions=(_deletion(artifact),))
+
+    first = _reconcile(
+        restore,
+        inventory,
+        evidence,
+        artifact_authority=HostArtifactDeletionAuthority(evidence, inventory),
+    )
+    second = _reconcile(
+        restore,
+        inventory,
+        evidence,
+        artifact_authority=HostArtifactDeletionAuthority(evidence, inventory),
+    )
+    assert first.changed is True and first.artifact_deletion_count == 1
+    assert second.changed is False and second.artifact_deletion_count == 1
+    assert _artifact_deletion_ledger(restore.path) == 1
+
+    withdrawal = _evidence(inventory, ())
+    with pytest.raises(RestoreEvidenceConflict, match="cannot withdraw a previously applied"):
+        _reconcile(restore, inventory, withdrawal)
+
+    assert _artifact_row(restore.path, ARTIFACT_A)[0] == "tombstoned"
+    assert _artifact_deletion_ledger(restore.path) == 1
+    await _assert_still_quarantined(restore.path, restore.marker)
+
+
+@pytest.mark.asyncio
+async def test_artifact_already_tombstoned_without_a_restore_record_is_refused(
+    tmp_path: Path,
+) -> None:
+    restore = await _quarantined_restore(tmp_path, ())
+    artifact = _register_restored_artifact(restore.path, ARTIFACT_A)
+    connection = _open_artifact_connection(restore.path)
+    try:
+        tombstone_artifact_metadata(
+            connection,
+            principal=_principal(),
+            request=ArtifactTombstoneRequest(
+                artifact_id=ARTIFACT_A,
+                expected_version=1,
+                reason=ArtifactTombstoneReason.USER_DELETED,
+                tombstoned_at=T_LATER,
+            ),
+        )
+    finally:
+        connection.close()
+    inventory = inspect_restore_effect_inventory(restore.path)
+    evidence = _evidence(inventory, (), artifact_deletions=(_deletion(artifact),))
+
+    with pytest.raises(RestoreEvidenceRefused, match="already tombstoned"):
+        _reconcile(
+            restore,
+            inventory,
+            evidence,
+            artifact_authority=HostArtifactDeletionAuthority(evidence, inventory),
+        )
+
+    assert _merge_tables(restore.path) == set()
+    assert _artifact_row(restore.path, ARTIFACT_A)[0] == "tombstoned"

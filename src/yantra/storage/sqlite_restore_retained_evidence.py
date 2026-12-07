@@ -80,6 +80,17 @@ from typing import Final, Protocol
 from uuid import UUID
 
 from yantra.core.identity import Principal
+from yantra.storage.artifact_metadata import (
+    ArtifactMetadataError,
+    ArtifactMetadataIntegrityError,
+    ArtifactMetadataNotFound,
+    ArtifactMetadataState,
+    ArtifactTombstoneReason,
+    ArtifactTombstoneRequest,
+    load_artifact_metadata_record,
+    normalize_content_ref,
+    tombstone_artifact_metadata_in_transaction,
+)
 from yantra.storage.effect_contract import EvidenceKind
 from yantra.storage.effect_sql import (
     RecoveryEffectScope,
@@ -95,6 +106,7 @@ _MERGE_TABLE: Final = "yantra_restore_evidence_merge"
 _CLAIM_TABLE: Final = "yantra_restore_claim_invalidation"
 _TOMBSTONE_TABLE: Final = "yantra_restore_tombstone"
 _DISPOSITION_TABLE: Final = "yantra_restore_effect_disposition"
+_ARTIFACT_DELETION_TABLE: Final = "yantra_restore_artifact_deletion"
 
 _DIGEST_PATTERN: Final = re.compile(r"[0-9a-f]{64}\Z")
 _BUSY_TIMEOUT_MS: Final = 2000
@@ -160,6 +172,24 @@ _CREATE_STATEMENTS: Final[tuple[str, ...]] = (
     ")",
 )
 
+_ARTIFACT_DELETION_CREATE: Final = (
+    "CREATE TABLE IF NOT EXISTS yantra_restore_artifact_deletion ("
+    " owner_id TEXT NOT NULL,"
+    " tenant_id TEXT NOT NULL,"
+    " artifact_id TEXT NOT NULL,"
+    " expected_version INTEGER NOT NULL CHECK (expected_version >= 1),"
+    " resulting_version INTEGER NOT NULL CHECK (resulting_version = expected_version + 1),"
+    " content_ref TEXT NOT NULL,"
+    " digest TEXT NOT NULL,"
+    " evidence_digest TEXT NOT NULL,"
+    " reason TEXT NOT NULL,"
+    " tombstoned_at TEXT NOT NULL,"
+    " marker_digest TEXT NOT NULL,"
+    " applied_at TEXT NOT NULL,"
+    " PRIMARY KEY (owner_id, tenant_id, artifact_id)"
+    ")"
+)
+
 _EXPECTED_COLUMNS: Final[dict[str, tuple[str, ...]]] = {
     _MERGE_TABLE: (
         "owner_id",
@@ -207,6 +237,20 @@ _EXPECTED_COLUMNS: Final[dict[str, tuple[str, ...]]] = {
         "unresolved_attempts",
         "evidence_digest",
         "classified_at",
+    ),
+    _ARTIFACT_DELETION_TABLE: (
+        "owner_id",
+        "tenant_id",
+        "artifact_id",
+        "expected_version",
+        "resulting_version",
+        "content_ref",
+        "digest",
+        "evidence_digest",
+        "reason",
+        "tombstoned_at",
+        "marker_digest",
+        "applied_at",
     ),
 }
 
@@ -329,6 +373,35 @@ class RetainedTombstone:
     resource_digest: str
     revoked_at: datetime
     tombstone_digest: str
+    expires_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RetainedArtifactDeletion:
+    """One exact artifact revocation the host retained after the backup.
+
+    The generic :class:`RetainedTombstone` carries only a resource digest, which
+    cannot distinguish two owner-scoped artifacts that alias the same content.
+    This type instead names the exact metadata row: owner, tenant, artifact id,
+    current version, content digest, normalized content reference and the
+    immutable evidence digest that covers the stored lineage. The restore merge
+    applies it only to that row, through the established metadata tombstone CAS,
+    and never to another artifact that happens to share the content digest.
+
+    ``expires_at`` bounds how long the host treats this deletion as current.
+    Physical bytes are not removed: revocation is immediate through the
+    metadata state, and cleanup remains a later host sweep.
+    """
+
+    owner_id: UUID
+    tenant_id: UUID
+    artifact_id: UUID
+    expected_version: int
+    digest: str
+    content_ref: str
+    evidence_digest: str
+    reason: ArtifactTombstoneReason
+    tombstoned_at: datetime
     expires_at: datetime | None = None
 
 
@@ -513,6 +586,7 @@ class RestoreReconciliationEvidence:
     runs: tuple[RestoreRunReconciliationEvidence, ...]
     generated_at: datetime
     post_backup_runs: tuple[RetainedPostBackupRun, ...] = ()
+    artifact_deletions: tuple[RetainedArtifactDeletion, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -536,6 +610,38 @@ class RestoreReconciliationAuthority(Protocol):
         inventory: RestoreSnapshotInventory,
     ) -> RestoreReconciliationAttestation | None:
         """Return the host attestation, or ``None`` when this host cannot vouch."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreArtifactDeletionAttestation:
+    """A host verdict over one exact bundle and its exact artifact deletions.
+
+    ``artifact_ids`` is the complete sorted set of artifact ids the host
+    actually retained deletion evidence for. It keeps an attestation for the
+    effect bundle from being silently reused to authorize artifact deletions
+    the host never reviewed.
+    """
+
+    bundle_digest: str
+    marker_digest: str
+    provenance_sha256: str
+    inventory_digest: str
+    artifact_ids: tuple[UUID, ...]
+
+
+class RestoreArtifactDeletionAuthority(Protocol):
+    """Host-owned verifier of the artifact-deletion half of a restore bundle."""
+
+    def attest(
+        self,
+        *,
+        bundle_digest: str,
+        marker: RestoreQuarantineMarker,
+        inventory: RestoreSnapshotInventory,
+        deletions: tuple[RetainedArtifactDeletion, ...],
+    ) -> RestoreArtifactDeletionAttestation | None:
+        """Return the host verdict, or ``None`` when this host cannot vouch."""
         ...
 
 
@@ -570,6 +676,7 @@ class RestoreReconciliationReport:
     first_merge: bool
     changed: bool
     post_backup_run_count: int = 0
+    artifact_deletion_count: int = 0
 
 
 class _PersistedAttempt:
@@ -1726,6 +1833,22 @@ def canonical_restore_reconciliation_digest(evidence: RestoreReconciliationEvide
                 _post_backup_run_digest(run),
             )
         )
+    for deletion in sorted(evidence.artifact_deletions, key=lambda item: str(item.artifact_id)):
+        parts.extend(
+            (
+                "artifact-deletion",
+                str(deletion.owner_id),
+                str(deletion.tenant_id),
+                str(deletion.artifact_id),
+                str(deletion.expected_version),
+                deletion.digest,
+                deletion.content_ref,
+                deletion.evidence_digest,
+                deletion.reason.value,
+                _utc_text(deletion.tombstoned_at),
+                "" if deletion.expires_at is None else _utc_text(deletion.expires_at),
+            )
+        )
     return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()
 
 
@@ -1766,6 +1889,313 @@ def _require_reconciliation_authority(
         raise RestoreEvidenceRefused(
             "host evidence authority attested a different bundle, marker or scope"
         )
+
+
+def _require_artifact_deletion_authority(
+    authority: RestoreArtifactDeletionAuthority | None,
+    *,
+    bundle_digest: str,
+    marker: RestoreQuarantineMarker,
+    inventory: RestoreSnapshotInventory,
+    deletions: tuple[RetainedArtifactDeletion, ...],
+) -> None:
+    """Require a host verdict over the exact bundle and exact artifact ids.
+
+    A bundle without artifact deletions needs no artifact authority. A bundle
+    with deletions refuses an absent authority, a negative verdict, or a verdict
+    that echoes different artifact ids, so effect reconciliation alone can never
+    authorize a revocation.
+    """
+    if not deletions:
+        return
+    if authority is None:
+        raise RestoreEvidenceRefused(
+            "retained artifact deletions require a host-owned attestation authority"
+        )
+    expected_ids = tuple(sorted((deletion.artifact_id for deletion in deletions), key=str))
+    try:
+        attestation = authority.attest(
+            bundle_digest=bundle_digest,
+            marker=marker,
+            inventory=inventory,
+            deletions=deletions,
+        )
+    except Exception as exc:
+        raise RestoreEvidenceRefused(
+            "host artifact authority could not attest the retained deletions"
+        ) from exc
+    if attestation is None:
+        raise RestoreEvidenceRefused(
+            "host artifact authority did not attest the retained deletions"
+        )
+    if (
+        attestation.bundle_digest != bundle_digest
+        or attestation.marker_digest != marker.marker_digest
+        or attestation.provenance_sha256 != marker.provenance_sha256
+        or attestation.inventory_digest != inventory.digest
+        or attestation.artifact_ids != expected_ids
+    ):
+        raise RestoreEvidenceRefused(
+            "host artifact authority attested a different bundle, marker or artifact set"
+        )
+
+
+def _existing_artifact_deletions(
+    connection: sqlite3.Connection,
+    *,
+    owner_id: UUID,
+    tenant_id: UUID,
+) -> dict[UUID, tuple[object, ...]]:
+    """Read this principal's durable deletion ledger, if one was applied."""
+    if not _table_present(connection, _ARTIFACT_DELETION_TABLE):
+        return {}
+    _require_table_shape(connection, _ARTIFACT_DELETION_TABLE)
+    rows = connection.execute(
+        "SELECT artifact_id, expected_version, resulting_version, content_ref, digest,"
+        " evidence_digest, reason, tombstoned_at, marker_digest"
+        " FROM yantra_restore_artifact_deletion"
+        " WHERE owner_id = ? AND tenant_id = ?",
+        (str(owner_id), str(tenant_id)),
+    ).fetchall()
+    result: dict[UUID, tuple[object, ...]] = {}
+    for row in rows:
+        try:
+            artifact_id = UUID(str(row[0]))
+        except (ValueError, TypeError) as exc:
+            raise RestoreEvidenceRefused(
+                "persisted restore artifact deletion rows are not readable"
+            ) from exc
+        result[artifact_id] = tuple(row)
+    return result
+
+
+def _artifact_deletion_matches(
+    existing: tuple[object, ...],
+    *,
+    deletion: RetainedArtifactDeletion,
+    marker_digest: str,
+) -> bool:
+    return (
+        int(str(existing[1])) == deletion.expected_version
+        and int(str(existing[2])) == deletion.expected_version + 1
+        and str(existing[3]) == deletion.content_ref
+        and str(existing[4]) == deletion.digest
+        and str(existing[5]) == deletion.evidence_digest
+        and str(existing[6]) == deletion.reason.value
+        and str(existing[7]) == _utc_text(deletion.tombstoned_at)
+        and str(existing[8]) == marker_digest
+    )
+
+
+def _apply_artifact_deletions(
+    connection: sqlite3.Connection,
+    *,
+    marker: RestoreQuarantineMarker,
+    principal: Principal,
+    deletions: tuple[RetainedArtifactDeletion, ...],
+    now: datetime,
+) -> tuple[int, bool]:
+    """Validate and apply exact attested artifact revocations atomically.
+
+    Every proposal must match one current ``artifact_metadata`` row on owner,
+    tenant, artifact id, version, content digest, normalized reference and the
+    immutable evidence digest that covers its lineage. A mismatch, a missing or
+    foreign artifact, an expired proposal, a duplicate or an unreadable ledger
+    refuses before any write; the enclosing transaction then rolls back every
+    other change too. Only the exact row is tombstoned, so another artifact
+    aliasing the same content stays active and readable. No bytes are removed.
+    """
+    existing = _existing_artifact_deletions(
+        connection, owner_id=principal.owner_id, tenant_id=principal.tenant_id
+    )
+    if not deletions:
+        if existing:
+            raise RestoreEvidenceConflict(
+                "retained evidence cannot withdraw a previously applied artifact deletion"
+            )
+        return 0, False
+    if not _table_present(connection, "artifact_metadata"):
+        raise RestoreEvidenceRefused(
+            "restored snapshot has no artifact metadata to revoke; quarantine is preserved"
+        )
+
+    seen: set[UUID] = set()
+    to_apply: list[RetainedArtifactDeletion] = []
+    for deletion in deletions:
+        if deletion.owner_id != principal.owner_id or deletion.tenant_id != principal.tenant_id:
+            raise RestoreEvidenceRefused(
+                "retained artifact deletion is outside the authenticated owner/tenant scope"
+            )
+        if deletion.artifact_id in seen:
+            raise RestoreEvidenceRefused(
+                "retained evidence holds duplicate deletions for one artifact"
+            )
+        seen.add(deletion.artifact_id)
+        digest = _require_digest(deletion.digest, "artifact digest")
+        evidence_digest = _require_digest(deletion.evidence_digest, "artifact evidence digest")
+        if digest != deletion.digest or evidence_digest != deletion.evidence_digest:
+            raise RestoreEvidenceRefused(
+                "retained artifact digests must be lowercase SHA-256 hex values"
+            )
+        try:
+            expected_ref = normalize_content_ref(digest)
+            # Reuse the metadata request's bounded validation; the tombstone is
+            # applied only after every proposal has been validated.
+            ArtifactTombstoneRequest(
+                artifact_id=deletion.artifact_id,
+                expected_version=deletion.expected_version,
+                reason=deletion.reason,
+                tombstoned_at=deletion.tombstoned_at,
+                expected_digest=digest,
+                expected_evidence_digest=evidence_digest,
+            )
+        except (ValueError, TypeError) as exc:
+            raise RestoreEvidenceRefused(
+                "retained artifact deletion is not a valid tombstone request"
+            ) from exc
+        if deletion.content_ref != expected_ref:
+            raise RestoreEvidenceRefused(
+                "retained artifact content reference is not the exact normalized form"
+            )
+        tombstoned_at = _require_utc(deletion.tombstoned_at, "artifact tombstone time")
+        if tombstoned_at > now:
+            raise RestoreEvidenceRefused(
+                "retained artifact deletion was recorded after the trusted clock"
+            )
+        if deletion.expires_at is not None:
+            expires_at = _require_utc(deletion.expires_at, "artifact deletion expiry")
+            if now >= expires_at:
+                raise RestoreEvidenceRefused("retained artifact deletion evidence has expired")
+            if tombstoned_at > expires_at:
+                raise RestoreEvidenceRefused(
+                    "retained artifact deletion expires before it was recorded"
+                )
+
+        try:
+            record = load_artifact_metadata_record(
+                connection,
+                owner_id=deletion.owner_id,
+                tenant_id=deletion.tenant_id,
+                artifact_id=deletion.artifact_id,
+            )
+        except ArtifactMetadataNotFound:
+            raise RestoreEvidenceRefused(
+                "retained artifact deletion names an artifact that is not in the restored snapshot"
+            ) from None
+        except ArtifactMetadataIntegrityError:
+            raise RestoreEvidenceRefused(
+                "restored artifact metadata does not match its immutable evidence"
+            ) from None
+        except ArtifactMetadataError:
+            raise RestoreEvidenceRefused("restored artifact metadata is not readable") from None
+
+        if (
+            record.digest != digest
+            or record.content_ref != expected_ref
+            or record.evidence_digest != evidence_digest
+        ):
+            raise RestoreEvidenceRefused(
+                "retained artifact deletion does not match the restored artifact evidence"
+            )
+
+        previous = existing.get(deletion.artifact_id)
+        if previous is not None:
+            if not _artifact_deletion_matches(
+                previous, deletion=deletion, marker_digest=marker.marker_digest
+            ):
+                raise RestoreEvidenceConflict(
+                    "retained evidence contradicts a previously applied artifact deletion"
+                )
+            if (
+                record.state != ArtifactMetadataState.TOMBSTONED
+                or record.version != deletion.expected_version + 1
+            ):
+                raise RestoreEvidenceRefused(
+                    "the restored artifact does not match its recorded deletion"
+                )
+            row = connection.execute(
+                "SELECT tombstoned_at, tombstone_reason FROM artifact_metadata"
+                " WHERE owner_id = ? AND tenant_id = ? AND artifact_id = ?",
+                (
+                    str(deletion.owner_id),
+                    str(deletion.tenant_id),
+                    str(deletion.artifact_id),
+                ),
+            ).fetchone()
+            if (
+                row is None
+                or str(row[0]) != _utc_text(deletion.tombstoned_at)
+                or str(row[1]) != deletion.reason.value
+            ):
+                raise RestoreEvidenceRefused(
+                    "the restored artifact does not match its recorded deletion"
+                )
+            continue
+
+        if record.state != ArtifactMetadataState.ACTIVE:
+            raise RestoreEvidenceRefused(
+                "restored artifact is already tombstoned without a matching deletion record"
+            )
+        if record.version != deletion.expected_version:
+            raise RestoreEvidenceRefused(
+                "retained artifact deletion version does not match the restored artifact"
+            )
+        if tombstoned_at < record.registered_at:
+            raise RestoreEvidenceRefused(
+                "retained artifact deletion precedes the restored artifact registration"
+            )
+        to_apply.append(deletion)
+
+    if set(existing) - seen:
+        raise RestoreEvidenceConflict(
+            "retained evidence cannot withdraw a previously applied artifact deletion"
+        )
+    if not to_apply:
+        return len(deletions), False
+
+    connection.execute(_ARTIFACT_DELETION_CREATE)
+    _require_table_shape(connection, _ARTIFACT_DELETION_TABLE)
+    now_text = _utc_text(now)
+    for deletion in to_apply:
+        try:
+            tombstone_artifact_metadata_in_transaction(
+                connection,
+                principal=principal,
+                request=ArtifactTombstoneRequest(
+                    artifact_id=deletion.artifact_id,
+                    expected_version=deletion.expected_version,
+                    reason=deletion.reason,
+                    tombstoned_at=deletion.tombstoned_at,
+                    expected_digest=deletion.digest,
+                    expected_evidence_digest=deletion.evidence_digest,
+                ),
+            )
+        except ArtifactMetadataError as exc:
+            raise RestoreEvidenceRefused(
+                "restored artifact could not be revoked atomically"
+            ) from exc
+        connection.execute(
+            "INSERT INTO yantra_restore_artifact_deletion"
+            " (owner_id, tenant_id, artifact_id, expected_version, resulting_version,"
+            "  content_ref, digest, evidence_digest, reason, tombstoned_at,"
+            "  marker_digest, applied_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                str(deletion.owner_id),
+                str(deletion.tenant_id),
+                str(deletion.artifact_id),
+                deletion.expected_version,
+                deletion.expected_version + 1,
+                deletion.content_ref,
+                deletion.digest,
+                deletion.evidence_digest,
+                deletion.reason.value,
+                _utc_text(deletion.tombstoned_at),
+                marker.marker_digest,
+                now_text,
+            ),
+        )
+    return len(deletions), True
 
 
 def _require_run_coverage(
@@ -2003,6 +2433,7 @@ def reconcile_restored_effect_evidence(
     evidence: RestoreReconciliationEvidence,
     clock: RestoreEvidenceClock,
     authority: RestoreReconciliationAuthority | None = None,
+    artifact_authority: RestoreArtifactDeletionAuthority | None = None,
 ) -> RestoreReconciliationReport:
     """Reconcile the whole effect journal of one quarantined restored file.
 
@@ -2012,6 +2443,14 @@ def reconcile_restored_effect_evidence(
     post-backup-only attempts in exactly one ``BEGIN IMMEDIATE`` transaction.
     Anything missing, stale, contradictory, foreign or expired refuses the
     whole call and leaves the file byte-for-byte quarantined.
+
+    A bundle may also carry exact :class:`RetainedArtifactDeletion` proposals.
+    They require their own host-owned ``RestoreArtifactDeletionAuthority``
+    verdict over the same bundle, marker and inventory, and are applied to the
+    exact ``artifact_metadata`` rows through the established tombstone CAS in
+    the same transaction. A stale or foreign proposal rolls back the effect
+    merges too. Deletion is metadata revocation only: physical bytes are not
+    removed and the quarantine marker is never removed here.
 
     The quarantine marker is never removed here. A report with no
     ``outstanding`` effects is evidence that reconciliation is complete; it is
@@ -2043,6 +2482,13 @@ def reconcile_restored_effect_evidence(
                 evidence_digest=evidence_digest,
                 inventory=inventory,
                 run_ids=attested_run_ids,
+            )
+            _require_artifact_deletion_authority(
+                artifact_authority,
+                bundle_digest=evidence_digest,
+                marker=marker,
+                inventory=inventory,
+                deletions=evidence.artifact_deletions,
             )
             durable_marker = read_quarantine_marker(connection)
             if durable_marker is None:
@@ -2136,6 +2582,14 @@ def _reconcile_in_transaction(
         claim_count += report.claim_count
         tombstone_count += report.tombstone_count
         post_backup_count += len(later_run.attempts)
+    artifact_deletion_count, artifacts_changed = _apply_artifact_deletions(
+        connection,
+        marker=marker,
+        principal=principal,
+        deletions=evidence.artifact_deletions,
+        now=now,
+    )
+    changed = changed or artifacts_changed
     return RestoreReconciliationReport(
         marker_digest=marker.marker_digest,
         inventory_digest=inventory.digest,
@@ -2150,6 +2604,7 @@ def _reconcile_in_transaction(
         first_merge=first_merge,
         changed=changed,
         post_backup_run_count=len(post_backup_runs),
+        artifact_deletion_count=artifact_deletion_count,
     )
 
 
@@ -2299,6 +2754,8 @@ def require_restore_claim_admissible(
 
 __all__ = [
     "OutstandingRestoreEffect",
+    "RestoreArtifactDeletionAttestation",
+    "RestoreArtifactDeletionAuthority",
     "RestoreEvidenceConflict",
     "RestoreEvidenceError",
     "RestoreEvidenceMergeReport",
@@ -2311,6 +2768,7 @@ __all__ = [
     "RestoreRunReconciliationEvidence",
     "RestoreSnapshotInventory",
     "RestoreUnresolvedAttempt",
+    "RetainedArtifactDeletion",
     "RetainedEffectDisposition",
     "RetainedEffectOutcome",
     "RetainedEvidenceAttestation",

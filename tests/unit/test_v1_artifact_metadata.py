@@ -23,6 +23,7 @@ from yantra.storage.artifact_bytes import ArtifactByteReceipt, ArtifactByteStage
 from yantra.storage.artifact_metadata import (
     ArtifactMetadataConflict,
     ArtifactMetadataDenied,
+    ArtifactMetadataError,
     ArtifactMetadataInitializationError,
     ArtifactMetadataIntegrityError,
     ArtifactMetadataNotFound,
@@ -32,9 +33,11 @@ from yantra.storage.artifact_metadata import (
     ArtifactTombstoneRequest,
     ensure_artifact_metadata_schema,
     get_artifact_metadata,
+    load_artifact_metadata_record,
     normalize_content_ref,
     register_artifact_metadata,
     tombstone_artifact_metadata,
+    tombstone_artifact_metadata_in_transaction,
 )
 
 SAMPLE = b"yantra protected artifact metadata fixture bytes"
@@ -638,3 +641,87 @@ def test_concurrent_register_and_tombstone_never_revive(tmp_path: Path) -> None:
                 get_artifact_metadata(verifier, principal=principal(), artifact_id=artifact_id)
         finally:
             verifier.close()
+
+
+def test_load_record_returns_a_tombstoned_row_for_reconciliation(
+    database: sqlite3.Connection,
+) -> None:
+    committed = register_artifact_metadata(database, principal=principal(), request=registration())
+    active = load_artifact_metadata_record(
+        database, owner_id=OWNER, tenant_id=TENANT, artifact_id=ARTIFACT
+    )
+    assert active.state is ArtifactMetadataState.ACTIVE
+    assert active.evidence_digest == committed.evidence_digest
+
+    tombstone_artifact_metadata(database, principal=principal(), request=tombstone_request())
+    revoked = load_artifact_metadata_record(
+        database, owner_id=OWNER, tenant_id=TENANT, artifact_id=ARTIFACT
+    )
+    assert revoked.state is ArtifactMetadataState.TOMBSTONED
+    assert revoked.version == 2
+    with pytest.raises(ArtifactMetadataNotFound):
+        load_artifact_metadata_record(
+            database, owner_id=OWNER, tenant_id=OTHER_TENANT, artifact_id=ARTIFACT
+        )
+
+
+def test_in_transaction_tombstone_reuses_the_exact_cas(database: sqlite3.Connection) -> None:
+    committed = register_artifact_metadata(database, principal=principal(), request=registration())
+    with pytest.raises(ArtifactMetadataError):
+        tombstone_artifact_metadata_in_transaction(
+            database, principal=principal(), request=tombstone_request()
+        )
+
+    database.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(ArtifactMetadataConflict):
+            tombstone_artifact_metadata_in_transaction(
+                database,
+                principal=principal(),
+                request=ArtifactTombstoneRequest(
+                    artifact_id=ARTIFACT,
+                    expected_version=1,
+                    reason=ArtifactTombstoneReason.USER_DELETED,
+                    tombstoned_at=TOMBSTONED_AT,
+                    expected_digest="f" * 64,
+                ),
+            )
+        with pytest.raises(ArtifactMetadataConflict):
+            tombstone_artifact_metadata_in_transaction(
+                database,
+                principal=principal(),
+                request=ArtifactTombstoneRequest(
+                    artifact_id=ARTIFACT,
+                    expected_version=1,
+                    reason=ArtifactTombstoneReason.USER_DELETED,
+                    tombstoned_at=TOMBSTONED_AT,
+                    expected_digest=committed.digest,
+                    expected_evidence_digest="0" * 64,
+                ),
+            )
+    finally:
+        database.execute("ROLLBACK")
+    assert get_artifact_metadata(database, principal=principal(), artifact_id=ARTIFACT).version == 1
+
+    database.execute("BEGIN IMMEDIATE")
+    try:
+        revoked = tombstone_artifact_metadata_in_transaction(
+            database,
+            principal=principal(),
+            request=ArtifactTombstoneRequest(
+                artifact_id=ARTIFACT,
+                expected_version=1,
+                reason=ArtifactTombstoneReason.USER_DELETED,
+                tombstoned_at=TOMBSTONED_AT,
+                expected_digest=committed.digest,
+                expected_evidence_digest=committed.evidence_digest,
+            ),
+        )
+    except BaseException:
+        database.execute("ROLLBACK")
+        raise
+    else:
+        database.execute("COMMIT")
+    assert revoked.version == 2
+    with pytest.raises(ArtifactMetadataNotFound):
+        get_artifact_metadata(database, principal=principal(), artifact_id=ARTIFACT)

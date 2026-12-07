@@ -247,18 +247,34 @@ class ArtifactRegistrationRequest:
 
 @dataclass(frozen=True, slots=True)
 class ArtifactTombstoneRequest:
-    """One compare-and-set revocation of committed artifact metadata."""
+    """One compare-and-set revocation of committed artifact metadata.
+
+    ``expected_digest`` and ``expected_evidence_digest`` are optional exactness
+    bindings for host reconciliation: when supplied, the row's content digest
+    and immutable evidence digest must equal them as well as the version. A
+    restore merge supplies both, so it cannot tombstone a different artifact
+    that happens to share an id or a version.
+    """
 
     artifact_id: UUID
     expected_version: int
     reason: ArtifactTombstoneReason
     tombstoned_at: datetime
+    expected_digest: str | None = None
+    expected_evidence_digest: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.expected_version) is not int or not 1 <= self.expected_version <= 2**63 - 1:
             raise ValueError("expected_version must be a positive SQLite integer")
         if self.tombstoned_at.tzinfo is None or self.tombstoned_at.utcoffset() != timedelta(0):
             raise ValueError("tombstone time must be timezone-aware UTC")
+        if self.expected_digest is not None and _SHA256_HEX.fullmatch(self.expected_digest) is None:
+            raise ValueError("expected artifact digest must be 64 lowercase hexadecimal characters")
+        if (
+            self.expected_evidence_digest is not None
+            and _SHA256_HEX.fullmatch(self.expected_evidence_digest) is None
+        ):
+            raise ValueError("expected evidence digest must be 64 lowercase hexadecimal characters")
 
 
 @dataclass(frozen=True, slots=True)
@@ -479,6 +495,33 @@ def get_artifact_metadata(
     return _decode_row(row)
 
 
+def load_artifact_metadata_record(
+    connection: sqlite3.Connection,
+    *,
+    owner_id: UUID,
+    tenant_id: UUID,
+    artifact_id: UUID,
+) -> ArtifactMetadataRecord:
+    """Read one committed row regardless of its state, for host reconciliation.
+
+    Unlike :func:`get_artifact_metadata` this returns a tombstoned row as well,
+    because a restore merge must be able to prove that an attested deletion was
+    already applied. It is still owner/tenant-scoped: a foreign tenant is
+    reported as missing, and a row that no longer matches its immutable
+    evidence digest raises ``ArtifactMetadataIntegrityError``. This is a
+    blocking read for trusted host code; it grants no access to the artifact.
+    """
+    try:
+        row = _fetch_artifact_row(connection, owner_id, artifact_id)
+    except sqlite3.Error:
+        raise ArtifactMetadataError("artifact metadata read failed") from None
+    if row is None:
+        raise ArtifactMetadataNotFound("artifact metadata is not available")
+    if str(row[1]) != str(tenant_id):
+        raise ArtifactMetadataNotFound("artifact metadata is not available")
+    return _decode_row(row)
+
+
 def tombstone_artifact_metadata(
     connection: sqlite3.Connection,
     *,
@@ -495,51 +538,94 @@ def tombstone_artifact_metadata(
     """
     try:
         with _immediate_transaction(connection, "tombstoning artifact metadata"):
-            row = _fetch_artifact_row(connection, principal.owner_id, request.artifact_id)
-            if row is None:
-                raise ArtifactMetadataNotFound("artifact metadata is not available")
-            _require_principal_tenant(row, principal)
-            if str(row[6]) != ArtifactMetadataState.ACTIVE.value:
-                raise ArtifactMetadataConflict("artifact metadata is already tombstoned")
-            stored = _decode_row(row)
-            if request.expected_version != stored.version:
-                raise ArtifactMetadataConflict("artifact metadata version is stale")
-            if request.tombstoned_at < stored.registered_at:
-                raise ArtifactMetadataDenied("tombstone time precedes artifact registration")
-            updated = connection.execute(
-                "UPDATE artifact_metadata SET state = 'tombstoned', version = version + 1,"
-                " tombstoned_at = ?, tombstone_reason = ?"
-                " WHERE owner_id = ? AND tenant_id = ? AND artifact_id = ?"
-                " AND state = 'active' AND version = ?",
-                (
-                    _utc_text(request.tombstoned_at),
-                    request.reason.value,
-                    str(principal.owner_id),
-                    str(principal.tenant_id),
-                    str(request.artifact_id),
-                    stored.version,
-                ),
-            )
-            if updated.rowcount != 1:
-                raise ArtifactMetadataConflict("artifact metadata changed before the tombstone")
-            return ArtifactTombstoneReceipt(
-                artifact_id=stored.artifact_id,
-                owner_id=stored.owner_id,
-                tenant_id=stored.tenant_id,
-                content_ref=stored.content_ref,
-                digest=stored.digest,
-                size_bytes=stored.size_bytes,
-                version=stored.version + 1,
-                tombstoned_at=request.tombstoned_at,
-                reason=request.reason,
-                evidence_digest=stored.evidence_digest,
-            )
+            return _tombstone_in_transaction(connection, principal=principal, request=request)
     except sqlite3.IntegrityError:
         raise ArtifactMetadataConflict("artifact metadata tombstone conflicted") from None
     except sqlite3.OperationalError:
         raise ArtifactMetadataError("artifact metadata write is unavailable") from None
     except sqlite3.Error:
         raise ArtifactMetadataError("artifact metadata tombstone failed") from None
+
+
+def tombstone_artifact_metadata_in_transaction(
+    connection: sqlite3.Connection,
+    *,
+    principal: Principal,
+    request: ArtifactTombstoneRequest,
+) -> ArtifactTombstoneReceipt:
+    """Apply one exact tombstone inside a caller-owned write transaction.
+
+    The caller must already hold an immediate write transaction (for example
+    the quarantined restore writer). Validation and the compare-and-set are the
+    same ones used by :func:`tombstone_artifact_metadata`; a refusal writes
+    nothing, and rolling back the caller's transaction restores the prior row.
+    """
+    if not connection.in_transaction:
+        raise ArtifactMetadataError("in-transaction tombstone requires an active write transaction")
+    try:
+        return _tombstone_in_transaction(connection, principal=principal, request=request)
+    except sqlite3.IntegrityError:
+        raise ArtifactMetadataConflict("artifact metadata tombstone conflicted") from None
+    except sqlite3.OperationalError:
+        raise ArtifactMetadataError("artifact metadata write is unavailable") from None
+    except sqlite3.Error:
+        raise ArtifactMetadataError("artifact metadata tombstone failed") from None
+
+
+def _tombstone_in_transaction(
+    connection: sqlite3.Connection,
+    *,
+    principal: Principal,
+    request: ArtifactTombstoneRequest,
+) -> ArtifactTombstoneReceipt:
+    row = _fetch_artifact_row(connection, principal.owner_id, request.artifact_id)
+    if row is None:
+        raise ArtifactMetadataNotFound("artifact metadata is not available")
+    _require_principal_tenant(row, principal)
+    if str(row[6]) != ArtifactMetadataState.ACTIVE.value:
+        raise ArtifactMetadataConflict("artifact metadata is already tombstoned")
+    stored = _decode_row(row)
+    if request.expected_version != stored.version:
+        raise ArtifactMetadataConflict("artifact metadata version is stale")
+    if request.expected_digest is not None and request.expected_digest != stored.digest:
+        raise ArtifactMetadataConflict("artifact metadata digest does not match the expected value")
+    if (
+        request.expected_evidence_digest is not None
+        and request.expected_evidence_digest != stored.evidence_digest
+    ):
+        raise ArtifactMetadataConflict(
+            "artifact metadata evidence does not match the expected value"
+        )
+    if request.tombstoned_at < stored.registered_at:
+        raise ArtifactMetadataDenied("tombstone time precedes artifact registration")
+    updated = connection.execute(
+        "UPDATE artifact_metadata SET state = 'tombstoned', version = version + 1,"
+        " tombstoned_at = ?, tombstone_reason = ?"
+        " WHERE owner_id = ? AND tenant_id = ? AND artifact_id = ?"
+        " AND state = 'active' AND version = ?",
+        (
+            _utc_text(request.tombstoned_at),
+            request.reason.value,
+            str(principal.owner_id),
+            str(principal.tenant_id),
+            str(request.artifact_id),
+            stored.version,
+        ),
+    )
+    if updated.rowcount != 1:
+        raise ArtifactMetadataConflict("artifact metadata changed before the tombstone")
+    return ArtifactTombstoneReceipt(
+        artifact_id=stored.artifact_id,
+        owner_id=stored.owner_id,
+        tenant_id=stored.tenant_id,
+        content_ref=stored.content_ref,
+        digest=stored.digest,
+        size_bytes=stored.size_bytes,
+        version=stored.version + 1,
+        tombstoned_at=request.tombstoned_at,
+        reason=request.reason,
+        evidence_digest=stored.evidence_digest,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -766,7 +852,9 @@ __all__ = [
     "EVIDENCE_SCHEMA_VERSION",
     "ensure_artifact_metadata_schema",
     "get_artifact_metadata",
+    "load_artifact_metadata_record",
     "normalize_content_ref",
     "register_artifact_metadata",
     "tombstone_artifact_metadata",
+    "tombstone_artifact_metadata_in_transaction",
 ]

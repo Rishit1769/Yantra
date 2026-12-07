@@ -268,9 +268,9 @@ transaction.
   attempted withdrawal: the durable merge scopes are re-read under the writer
   lock before any mutation, so a re-merge cannot drop claims or make the
   outstanding report falsely empty. Any attempt still possibly completed
-  leaves its effect `reconciling` and listed as outstanding. Tombstones for a
-  later-only run are not merged here; artifact revocation remains a separate
-  unit.
+  leaves its effect `reconciling` and listed as outstanding. Generic tombstones
+  declared on a later-only run are not merged here; exact artifact revocations
+  go through the whole-snapshot bundle described below.
 * `RestoreReconciliationAuthority` attests one exact
   `canonical_restore_reconciliation_digest` over the whole bundle and inventory.
   The verdict is sampled after the write lock is held. An absent authority, a
@@ -287,15 +287,53 @@ marker is untouched, ordinary opens still fail closed, and an empty
 `outstanding` tuple means reconciliation is complete, not that the store may be
 resumed. Authorized release remains a separate unit.
 
+### Retained artifact deletions
+
+A generic digest tombstone cannot distinguish two owner-scoped artifact ids
+that alias the same content, so the whole-snapshot bundle also accepts exact
+`RetainedArtifactDeletion` proposals. Each names the owner, tenant, artifact
+id, current version, content digest, normalized content reference and the
+immutable evidence digest that covers the stored lineage, plus the tombstone
+reason, time and optional expiry. The host constructs them from its retained
+deletion record; the merge never derives an artifact id from a digest.
+
+* The bundle's canonical digest covers every deletion field, so one
+  whole-bundle attestation cannot be reused for a different deletion set.
+  Deletions additionally require a host-owned
+  `RestoreArtifactDeletionAuthority`. Its verdict must echo the exact bundle
+  digest, marker, inventory and the complete sorted artifact-id set. An absent
+  authority, a negative verdict or an attestation for another set is refused;
+  effect reconciliation alone never authorizes a revocation.
+* Every proposal must match one current `artifact_metadata` row exactly on
+  owner, tenant, id, version, digest, content reference and immutable evidence
+  digest. A missing or foreign artifact, a stale version or digest, a duplicate
+  proposal, a future-dated or expired record and a malformed content reference
+  are refused before any write.
+* Deletion uses the established metadata compare-and-set: the exact row moves
+  `active -> tombstoned` with `version + 1`, and normal retrieval denies it
+  immediately. Only that artifact id is touched. Another artifact aliasing the
+  same content digest stays active and readable, and no deletion is inferred
+  from content or from a cross-reference.
+* The durable `yantra_restore_artifact_deletion` ledger records the applied
+  evidence. An identical replay is idempotent (`changed = false`); a bundle that
+  withdraws or contradicts a previously applied deletion is refused. A row that
+  is already tombstoned without a matching restore record is refused rather
+  than silently accepted.
+* Deletions are applied inside the same `BEGIN IMMEDIATE` transaction as the
+  effect merges. A stale or foreign artifact proposal rolls back the effect
+  ledger too, leaving the quarantined file unchanged.
+* This is metadata revocation only. Physical bytes are not unlinked, no cleanup
+  is scheduled here, no network call is made and the quarantine marker is never
+  removed. Ordinary `SQLiteStorage.open` continues to fail closed.
+
 Limits: completeness of the host's revocation/deletion record is attested by the
-authority over the exact bundle; this seam can reject malformed, expired,
-withdrawn or foreign tombstones but cannot independently re-derive the host's
-artifact store. A run created entirely after the backup is reconciled only from
-the typed retained record the host attests: the merge can fence its claims and
-keep its effects outstanding, but it cannot prove the run's session or task
-metadata, which the restored file does not contain. Nothing creates those rows,
-and ordinary opens keep refusing the file. Artifact-manifest reconciliation
-alongside the database snapshot remains open.
+authority over the exact bundle; this seam cannot independently re-derive the
+host's artifact store. Artifact-manifest reconciliation, physical cleanup and
+authorized release remain open. A run created entirely after the backup is
+reconciled only from the typed retained record the host attests: the merge can
+fence its claims and keep its effects outstanding, but it cannot prove the run's
+session or task metadata, which the restored file does not contain. Nothing
+creates those rows, and ordinary opens keep refusing the file.
 
 ## Error taxonomy
 
@@ -379,7 +417,16 @@ The later-only path also accepts several distinct attempt sequences for one
 effect inside the same run while refusing the same effect in another run and a
 duplicate exact attempt, and it refuses an otherwise valid attested bundle that
 omits an already merged later-only run (proving the withdrawal refusal is atomic
-and the outstanding report is unchanged).
+and the outstanding report is unchanged). The same file covers exact retained
+artifact deletions: an attested deletion tombstones only the named metadata row,
+denies normal retrieval and keeps the quarantine marker; one content alias can
+be deleted while a sibling with the same digest stays active; a stale version
+rolls back the effect merge as well; a foreign owner, a missing artifact, a
+duplicate proposal, a missing or mismatched artifact attestation are refused
+without writes; identical evidence is idempotent; a later bundle cannot withdraw
+an applied deletion; and an artifact already tombstoned without a restore record
+is refused. `tests/unit/test_v1_artifact_metadata.py` covers the exact-digest
+compare-and-set and the tombstoned-row read used by that path.
 
 ## Remaining work
 
@@ -397,8 +444,10 @@ and the outstanding report is unchanged).
   reconciliation authority remain open;
 * later-only runs are reconciled as retained claims only: their session/task
   metadata does not exist in the restored file and this unit never fabricates
-  it, so how such a run is re-provisioned or retired, and how its artifact
-  tombstones are merged, remains host policy outside this seam;
+  it, so how such a run is re-provisioned or retired remains host policy outside
+  this seam. Exact artifact deletions are applied from the whole-snapshot
+  bundle; physical cleanup of revoked bytes and artifact-manifest reconciliation
+  remain open;
 * dedicated Windows and Linux verification.
 
 Backup copying has a 30-second watchdog between SQLite page batches. Publication rejects an existing database or journal sidecar at the destination. Restore requires a self-contained snapshot and checks that its source digest stays unchanged during copying.
