@@ -64,6 +64,10 @@ const EFFECT = "aaaaaaa3-aaaa-4aaa-8aaa-aaaaaaaaaaa3";
 const APPROVAL = "ccccccc3-cccc-4ccc-8ccc-ccccccccccc3";
 const CLAIM = "ddddddd4-dddd-4ddd-8ddd-ddddddddddd4";
 const EFFECT_EVENT = "99999999-9999-4999-8999-999999999994";
+const MEMORY_RECORD = "aaaaaaa5-aaaa-4aaa-8aaa-aaaaaaaaaaa5";
+const OWNER_B = "22222222-2222-4222-8222-222222222222";
+const TENANT_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const MEMORY_EXPIRES = "2027-01-01T00:00:00.000Z";
 const ISO = "2026-12-02T00:00:00.000Z";
 const CLAIM_EXPIRES = "2026-12-02T00:00:10.000Z";
 const DIGEST = "a".repeat(64);
@@ -77,6 +81,7 @@ const ALL_SCOPES = [
   "leases:write",
   "executions:write",
   "effects:write",
+  "memory:read",
 ];
 const TOKENS = {
   all: "fixture-token",
@@ -207,6 +212,17 @@ const effectAttemptBody = {
     expiresAt: CLAIM_EXPIRES,
   },
   eventId: EFFECT_EVENT,
+};
+
+const memorySearchBody = {
+  schemaVersion: "yantra.memory-search.v1",
+  query: "fixture query",
+  allowedKinds: ["fact"],
+  scopeRefs: [`session:${SESSION}`],
+  maxResults: 10,
+  tokenBudget: 1024,
+  timeFilter: { after: "2026-01-01T00:00:00.000Z", before: "2026-12-31T00:00:00.000Z" },
+  searchStrategy: "keyword",
 };
 
 // ---------------------------------------------------------------------------
@@ -795,6 +811,42 @@ class FixtureStore {
       committedAt: ISO,
     };
   }
+
+  // Simulates the host-owned protected retrieval port. The default returns one
+  // verified in-scope candidate; the memory* scenarios return a candidate the
+  // handler must reject without leaking the query or content.
+  #memoryHit(overrides = {}) {
+    return {
+      recordId: MEMORY_RECORD,
+      ownerId: OWNER,
+      tenantId: TENANT,
+      score: 0.75,
+      scoreType: "keyword",
+      sourceRefs: [`session:${SESSION}`],
+      snippet: "fixture snippet",
+      confidence: 0.8,
+      retentionActive: true,
+      expiresAt: MEMORY_EXPIRES,
+      ...overrides,
+    };
+  }
+
+  async searchMemory(identity, input) {
+    this.#gate();
+    if (this.scenario === "memoryForeign") {
+      return { purpose: "fixture.retrieval", hits: [this.#memoryHit({ ownerId: OWNER_B, tenantId: TENANT_B })] };
+    }
+    if (this.scenario === "memoryExpired") {
+      return { purpose: "fixture.retrieval", hits: [this.#memoryHit({ expiresAt: "2020-01-01T00:00:00.000Z" })] };
+    }
+    if (this.scenario === "memoryRetentionDisabled") {
+      return { purpose: "fixture.retrieval", hits: [this.#memoryHit({ retentionActive: false })] };
+    }
+    if (this.scenario === "memoryUnverified") {
+      return { purpose: "fixture.retrieval", hits: [this.#memoryHit({ score: 2 })] };
+    }
+    return { purpose: "fixture.retrieval", hits: [this.#memoryHit()] };
+  }
 }
 
 const fixtureStore = new FixtureStore();
@@ -853,6 +905,8 @@ const fixtureFor = (operationId) => {
       return { method: "POST", path: `/v1/executions/${EXECUTION}/outcome`, body: outcomeBody };
     case "authorizeEffectAttempt":
       return { method: "POST", path: "/v1/effects/authorize-attempt", body: effectAttemptBody };
+    case "searchMemory":
+      return { method: "POST", path: "/v1/memory/search", body: memorySearchBody };
     default:
       throw new Error(`no fixture for ${operationId}`);
   }
@@ -1296,6 +1350,152 @@ const negativeCases = [
     schema: () => document.components.schemas.ErrorEnvelope,
   },
   {
+    label: "memory search without a protected retrieval port",
+    expected: 503,
+    response: async () => {
+      // A base store that cannot resolve current protected content must fail
+      // closed; it must not search the protected contentRef as text.
+      const store = {};
+      const scoped = createServiceHandler({
+        authenticator: new BearerTokenAuthenticator(verifier),
+        store,
+      });
+      return invoke("POST", "/v1/memory/search", {
+        service: scoped,
+        token: TOKENS.all,
+        body: memorySearchBody,
+      });
+    },
+    check: (response) => {
+      if (JSON.parse(response.body).error?.code !== "persistence_unavailable") {
+        fail("memory retrieval unavailable code");
+      }
+    },
+    schema: () => document.components.schemas.ErrorEnvelope,
+  },
+  {
+    label: "memory search candidate from a foreign scope",
+    expected: 503,
+    response: async () => {
+      const store = new FixtureStore();
+      store.scenario = "memoryForeign";
+      const scoped = createServiceHandler({
+        authenticator: new BearerTokenAuthenticator(verifier),
+        store,
+      });
+      return invoke("POST", "/v1/memory/search", {
+        service: scoped,
+        token: TOKENS.all,
+        body: memorySearchBody,
+      });
+    },
+    check: (response) => {
+      if (JSON.parse(response.body).error?.code !== "persistence_unavailable") {
+        fail("memory foreign candidate code");
+      }
+    },
+    schema: () => document.components.schemas.ErrorEnvelope,
+  },
+  {
+    label: "memory search candidate already expired",
+    expected: 503,
+    response: async () => {
+      const store = new FixtureStore();
+      store.scenario = "memoryExpired";
+      const scoped = createServiceHandler({
+        authenticator: new BearerTokenAuthenticator(verifier),
+        store,
+      });
+      return invoke("POST", "/v1/memory/search", {
+        service: scoped,
+        token: TOKENS.all,
+        body: memorySearchBody,
+      });
+    },
+    check: (response) => {
+      if (JSON.parse(response.body).error?.code !== "persistence_unavailable") {
+        fail("memory expired candidate code");
+      }
+    },
+    schema: () => document.components.schemas.ErrorEnvelope,
+  },
+  {
+    label: "memory search candidate with disabled retention",
+    expected: 503,
+    response: async () => {
+      const store = new FixtureStore();
+      store.scenario = "memoryRetentionDisabled";
+      const scoped = createServiceHandler({
+        authenticator: new BearerTokenAuthenticator(verifier),
+        store,
+      });
+      return invoke("POST", "/v1/memory/search", {
+        service: scoped,
+        token: TOKENS.all,
+        body: memorySearchBody,
+      });
+    },
+    check: (response) => {
+      if (JSON.parse(response.body).error?.code !== "persistence_unavailable") {
+        fail("memory disabled retention code");
+      }
+    },
+    schema: () => document.components.schemas.ErrorEnvelope,
+  },
+  {
+    label: "memory search candidate with an unverified score",
+    expected: 503,
+    response: async () => {
+      const store = new FixtureStore();
+      store.scenario = "memoryUnverified";
+      const scoped = createServiceHandler({
+        authenticator: new BearerTokenAuthenticator(verifier),
+        store,
+      });
+      return invoke("POST", "/v1/memory/search", {
+        service: scoped,
+        token: TOKENS.all,
+        body: memorySearchBody,
+      });
+    },
+    check: (response) => {
+      if (JSON.parse(response.body).error?.code !== "persistence_unavailable") {
+        fail("memory unverified candidate code");
+      }
+    },
+    schema: () => document.components.schemas.ErrorEnvelope,
+  },
+  {
+    label: "memory search with an overlong query",
+    expected: 400,
+    response: () =>
+      invoke("POST", "/v1/memory/search", {
+        token: TOKENS.all,
+        body: { ...memorySearchBody, query: "x".repeat(600) },
+      }),
+    check: (response) => {
+      if (JSON.parse(response.body).error?.code !== "invalid_request") {
+        fail("memory overlong query code");
+      }
+    },
+    schema: () => document.components.schemas.ErrorEnvelope,
+  },
+  {
+    label: "memory search requesting vector retrieval",
+    expected: 400,
+    response: () =>
+      invoke("POST", "/v1/memory/search", {
+        token: TOKENS.all,
+        body: { ...memorySearchBody, searchStrategy: "vector" },
+      }),
+    check: (response) => {
+      if (JSON.parse(response.body).error?.code !== "invalid_request") {
+        fail("memory vector strategy code");
+      }
+    },
+    schema: () => document.components.schemas.ErrorEnvelope,
+  },
+  {
     label: "unknown route",
     expected: 404,
     response: () => invoke("GET", "/v1/does-not-exist", { token: TOKENS.all }),
@@ -1562,6 +1762,68 @@ expectInvalid(
     },
   },
   schemas.EffectAuthorizationEnvelope,
+  document,
+);
+
+// Memory-search schema negatives: the artifact must reject a query that the
+// handler bounds, a vector strategy, a leaking hit and an out-of-range score.
+expectInvalid(
+  "memory search with an overlong query",
+  { ...memorySearchBody, query: "x".repeat(600) },
+  schemas.MemorySearchRequest,
+  document,
+);
+expectInvalid(
+  "memory search requesting vector retrieval",
+  { ...memorySearchBody, searchStrategy: "vector" },
+  schemas.MemorySearchRequest,
+  document,
+);
+expectInvalid(
+  "memory search hit leaking a contentRef",
+  {
+    schemaVersion: "1",
+    search: {
+      strategy: "keyword",
+      purpose: "fixture.retrieval",
+      count: 1,
+      hits: [
+        {
+          recordId: MEMORY_RECORD,
+          score: 0.5,
+          scoreType: "keyword",
+          sourceRefs: [`session:${SESSION}`],
+          snippet: "fixture snippet",
+          confidence: null,
+          contentRef: "memory:secret",
+        },
+      ],
+    },
+  },
+  schemas.MemorySearchEnvelope,
+  document,
+);
+expectInvalid(
+  "memory search envelope with an out-of-range score",
+  {
+    schemaVersion: "1",
+    search: {
+      strategy: "keyword",
+      purpose: "fixture.retrieval",
+      count: 1,
+      hits: [
+        {
+          recordId: MEMORY_RECORD,
+          score: 2,
+          scoreType: "keyword",
+          sourceRefs: [`session:${SESSION}`],
+          snippet: "fixture snippet",
+          confidence: null,
+        },
+      ],
+    },
+  },
+  schemas.MemorySearchEnvelope,
   document,
 );
 

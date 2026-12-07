@@ -20,11 +20,17 @@ export const RUN_TRANSITION_SCHEMA_VERSION = "yantra.persistence-transition.v1" 
 /**
  * The persistence guarantees this service actually implements, advertised to
  * an authenticated caller so a runtime can negotiate before admission
- * (dream_build.md 12.1, 12.6). Effect-journal, keyword/vector search and
- * distributed leases stay false; change a value only together with the code and
- * tests that prove it. A fenced claim/renew port exists for a single task, but
- * `distributedLeases` also implies that every protected write is fenced, which
- * is not yet true, so it stays false.
+ * (dream_build.md 12.1, 12.6). Effect-journal and search stay false; change a
+ * value only together with the code and tests that prove it. A fenced
+ * claim/renew port exists for a single task, but `distributedLeases` also
+ * implies that every protected write is fenced, which is not yet true, so it
+ * stays false.
+ *
+ * `keywordSearch` stays false even though `POST /v1/memory/search` is routed:
+ * the metadata schema stores only a protected `contentRef`, and the route is a
+ * fail-closed seam that requires a host-injected protected retrieval port. The
+ * capability may only turn true once protected indexing, scoped retrieval and
+ * derived-deletion are implemented and verified for the deployed store.
  */
 export const PERSISTENCE_CAPABILITIES = Object.freeze({
   durable: true,
@@ -43,6 +49,23 @@ export const MAX_REQUEST_BYTES = 1_048_576;
 export const DEFAULT_PAGE_LIMIT = 50;
 export const MAX_PAGE_LIMIT = 200;
 
+/**
+ * Bounds for the bounded keyword memory search seam (dream_build.md 12.6,
+ * 14.2-14.4). These are wire limits, not storage limits: a host-owned retrieval
+ * port may impose tighter ones, never looser.
+ */
+export const MEMORY_SEARCH_SCHEMA_VERSION = "yantra.memory-search.v1" as const;
+export const MAX_MEMORY_QUERY_CHARS = 512;
+export const MAX_MEMORY_RESULTS = 50;
+export const MIN_MEMORY_TOKEN_BUDGET = 8;
+export const MAX_MEMORY_TOKEN_BUDGET = 4_096;
+/** Approximate characters per token used to bound the returned snippet budget. */
+export const MEMORY_SNIPPET_CHARS_PER_TOKEN = 4;
+export const MAX_MEMORY_SNIPPET_CHARS = 512;
+export const MAX_MEMORY_KINDS = 32;
+export const MAX_MEMORY_SCOPE_REFS = 32;
+export const MAX_MEMORY_PURPOSE_CHARS = 128;
+
 /** Scopes a verified workload identity may carry. */
 export type Scope =
   | "sessions:read"
@@ -51,7 +74,8 @@ export type Scope =
   | "events:write"
   | "leases:write"
   | "executions:write"
-  | "effects:write";
+  | "effects:write"
+  | "memory:read";
 
 /**
  * Wire run states. The values are the exact lowercase strings serialized by
@@ -1948,4 +1972,195 @@ export function parseCursor(value: string | null, field: string): number {
     throw new ValidationError(`${field} is too large`);
   }
   return parsed;
+}
+
+/**
+ * Bounded keyword memory search (dream_build.md 12.6, 14.2-14.4).
+ *
+ * The metadata schema stores only a protected `contentRef`; it is never a
+ * searchable corpus. This wire contract therefore carries a query and bounded
+ * filters but no content, locator or authority. A host-owned retrieval port
+ * (see `MemorySearchStore`) is the only thing that can resolve *current*
+ * protected content, and the handler fails closed when that port is absent.
+ * Only the portable keyword strategy is accepted; optional vectors and any
+ * external embedding call are deliberately out of scope.
+ */
+export interface MemorySearchTimeFilter {
+  readonly after?: string;
+  readonly before?: string;
+}
+
+export interface MemorySearchInput {
+  readonly query: string;
+  readonly allowedKinds?: readonly string[];
+  readonly scopeRefs?: readonly string[];
+  readonly maxResults: number;
+  readonly tokenBudget: number;
+  readonly timeFilter?: MemorySearchTimeFilter;
+  readonly searchStrategy: "keyword";
+}
+
+/** Wire hit shape. It never carries a locator, owner/tenant or raw metadata. */
+export interface MemorySearchHit {
+  readonly recordId: string;
+  readonly score: number;
+  readonly scoreType: "keyword";
+  readonly sourceRefs: readonly string[];
+  readonly snippet: string;
+  readonly confidence: number | null;
+}
+
+/**
+ * One host-verified candidate from the protected retrieval port.
+ *
+ * `ownerId`, `tenantId`, `retentionActive` and `expiresAt` are internal scope
+ * and policy evidence the handler re-checks against the authenticated identity;
+ * they are never echoed on the wire. A port that cannot prove current scope,
+ * provenance, retention and expiry for a hit must omit it or fail.
+ */
+export interface StoredMemorySearchHit {
+  readonly recordId: string;
+  readonly ownerId: string;
+  readonly tenantId: string;
+  readonly score: number;
+  readonly scoreType: "keyword";
+  readonly sourceRefs: readonly string[];
+  readonly snippet: string;
+  readonly confidence: number | null;
+  readonly retentionActive: boolean;
+  readonly expiresAt: string | null;
+}
+
+/** Result of one protected keyword retrieval. `purpose` is informational only. */
+export interface StoredMemorySearchResult {
+  readonly hits: readonly StoredMemorySearchHit[];
+  readonly purpose: string;
+}
+
+const MEMORY_KIND_PATTERN = /^[a-z][a-z0-9_.-]{0,63}$/;
+const MEMORY_QUERY_CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
+
+function parseMemoryQuery(value: unknown): string {
+  const query = requireString(value, "query", { max: MAX_MEMORY_QUERY_CHARS });
+  if (query.trim().length === 0) {
+    throw new ValidationError("query must contain at least one non-whitespace character");
+  }
+  if (MEMORY_QUERY_CONTROL_PATTERN.test(query)) {
+    throw new ValidationError("query must not contain control characters");
+  }
+  return query;
+}
+
+function parseMemoryKinds(value: unknown): readonly string[] | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_MEMORY_KINDS) {
+    throw new ValidationError(`allowedKinds must be a non-empty list of at most ${MAX_MEMORY_KINDS}`);
+  }
+  const kinds = new Set<string>();
+  for (const entry of value) {
+    if (typeof entry !== "string" || !MEMORY_KIND_PATTERN.test(entry)) {
+      throw new ValidationError("allowedKinds entries must be bounded lowercase identifiers");
+    }
+    kinds.add(entry);
+  }
+  return [...kinds];
+}
+
+function parseMemoryScopeRefs(value: unknown): readonly string[] | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_MEMORY_SCOPE_REFS) {
+    throw new ValidationError(
+      `scopeRefs must be a non-empty list of at most ${MAX_MEMORY_SCOPE_REFS}`,
+    );
+  }
+  const refs = new Set<string>();
+  for (const entry of value) {
+    if (!isEvidenceRef(entry)) {
+      throw new ValidationError("scopeRefs entries must be bounded scheme-prefixed references");
+    }
+    refs.add(entry);
+  }
+  return [...refs];
+}
+
+function parseMemoryTimeFilter(value: unknown): MemorySearchTimeFilter | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  const body = asObject(value);
+  assertKnownKeys(body, ["after", "before"]);
+  const after = parseOptionalTimestamp(body["after"], "timeFilter.after");
+  const before = parseOptionalTimestamp(body["before"], "timeFilter.before");
+  if (after === undefined && before === undefined) {
+    throw new ValidationError("timeFilter must declare after and/or before");
+  }
+  if (after !== undefined && before !== undefined && Date.parse(after) > Date.parse(before)) {
+    throw new ValidationError("timeFilter.after must not be later than timeFilter.before");
+  }
+  return {
+    ...(after === undefined ? {} : { after }),
+    ...(before === undefined ? {} : { before }),
+  };
+}
+
+/**
+ * Parse one bounded owner-scoped keyword search request.
+ *
+ * Identity is never accepted here: owner and tenant come from the verified
+ * credential. A body assertion is cross-checked by the handler and only ever
+ * rejects. Unknown fields are rejected so a caller cannot smuggle an unintended
+ * content, embedding or authority field.
+ */
+export function parseMemorySearch(body: Record<string, unknown>): MemorySearchInput {
+  assertKnownKeys(body, [
+    "schemaVersion",
+    "query",
+    "allowedKinds",
+    "scopeRefs",
+    "maxResults",
+    "tokenBudget",
+    "timeFilter",
+    "searchStrategy",
+  ]);
+
+  if (body["schemaVersion"] !== undefined) {
+    const version = body["schemaVersion"];
+    if (version !== "1" && version !== MEMORY_SEARCH_SCHEMA_VERSION) {
+      throw new ValidationError(
+        `schemaVersion must be "1" or ${MEMORY_SEARCH_SCHEMA_VERSION}`,
+        "unsupported_api_version",
+      );
+    }
+  }
+
+  const searchStrategy = body["searchStrategy"] ?? "keyword";
+  if (searchStrategy !== "keyword") {
+    throw new ValidationError(
+      "searchStrategy must be keyword; vector and external retrieval are not implemented",
+    );
+  }
+
+  const allowedKinds = parseMemoryKinds(body["allowedKinds"]);
+  const scopeRefs = parseMemoryScopeRefs(body["scopeRefs"]);
+  const timeFilter = parseMemoryTimeFilter(body["timeFilter"]);
+
+  return {
+    query: parseMemoryQuery(body["query"]),
+    ...(allowedKinds === undefined ? {} : { allowedKinds }),
+    ...(scopeRefs === undefined ? {} : { scopeRefs }),
+    maxResults: requireSafeInteger(body["maxResults"], "maxResults", {
+      min: 1,
+      max: MAX_MEMORY_RESULTS,
+    }),
+    tokenBudget: requireSafeInteger(body["tokenBudget"], "tokenBudget", {
+      min: MIN_MEMORY_TOKEN_BUDGET,
+      max: MAX_MEMORY_TOKEN_BUDGET,
+    }),
+    ...(timeFilter === undefined ? {} : { timeFilter }),
+    searchStrategy: "keyword",
+  };
 }

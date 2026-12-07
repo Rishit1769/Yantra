@@ -4,7 +4,7 @@
     "title": "YANTRA Persistence Service",
     "version": "1.0.0",
     "summary": "Versioned, authenticated HTTP/JSON contract for implemented v1 persistence routes.",
-    "description": "Machine-readable agreement for the optional TypeScript/Prisma persistence service (dream_build.md 12.6-12.7). It publishes only behaviour implemented in infra/persistence-service: health, authenticated capability negotiation, session create/read, message append/list, run create/read, run transition with checkpoint and exact replay, event append/list, exact owner-scoped checkpoint read, authenticated fenced task lease claim/renewal, and exact effect-attempt authorization from a host-minted single-use claim. Identity is never read from a body; the bearer credential is verified by the deployment and its owner/tenant scope the request. An optional ownerId/tenantId body assertion is only cross-checked and never grants access. Requests are bounded by 1 MiB of UTF-8 body; list responses are bounded by limit=200. The transport origin, TLS termination and token verification policy are deployment responsibilities; see docs/database/persistence-service.md.",
+    "description": "Machine-readable agreement for the optional TypeScript/Prisma persistence service (dream_build.md 12.6-12.7). It publishes only behaviour implemented in infra/persistence-service: health, authenticated capability negotiation, session create/read, message append/list, run create/read, run transition with checkpoint and exact replay, event append/list, exact owner-scoped checkpoint read, authenticated fenced task lease claim/renewal, exact effect-attempt authorization from a host-minted single-use claim, and a bounded owner-scoped keyword memory search seam over a host-owned protected retrieval port that fails closed when the port is absent. Identity is never read from a body; the bearer credential is verified by the deployment and its owner/tenant scope the request. An optional ownerId/tenantId body assertion is only cross-checked and never grants access. Requests are bounded by 1 MiB of UTF-8 body; list responses are bounded by limit=200. The transport origin, TLS termination and token verification policy are deployment responsibilities; see docs/database/persistence-service.md.",
     "contact": { "name": "YANTRA maintainers" },
     "license": { "name": "Apache License 2.0", "identifier": "Apache-2.0" }
   },
@@ -17,7 +17,8 @@
     { "name": "runs", "description": "Owner-scoped run state, transitions, ordered events and checkpoints." },
     { "name": "workers", "description": "Authenticated fenced task lease claim and renewal." },
     { "name": "executions", "description": "Authenticated settlement of a dispatched tool execution." },
-    { "name": "effects", "description": "Authenticated admission of one pre-provisioned effect attempt; no dispatch." }
+    { "name": "effects", "description": "Authenticated admission of one pre-provisioned effect attempt; no dispatch." },
+    { "name": "memory", "description": "Bounded owner-scoped keyword memory search over host-owned protected retrieval; fail-closed by default." }
   ],
   "paths": {
     "/v1/health": {
@@ -46,7 +47,7 @@
         "tags": ["capabilities"],
         "summary": "Read the implemented persistence guarantees.",
         "x-yantra-scope": "events:read",
-        "description": "Authenticated capability advertisement for a runtime negotiating the durable persistence surface before admission (dream_build.md 12.1). The payload is a static description of implemented behaviour, not a liveness probe: use /v1/health for readiness. durable and atomicTransitions are true because state, ordered event, optional checkpoint and replay receipt commit in one database transaction. distributedLeases stays false because it implies every protected write is fenced, which is not yet implemented; a single fenced claim/renew port exists at POST /v1/workers/leases. durableEffectJournal, keywordSearch and vectorSearch are false because those routes are not implemented.",
+        "description": "Authenticated capability advertisement for a runtime negotiating the durable persistence surface before admission (dream_build.md 12.1). The payload is a static description of implemented behaviour, not a liveness probe: use /v1/health for readiness. durable and atomicTransitions are true because state, ordered event, optional checkpoint and replay receipt commit in one database transaction. distributedLeases stays false because it implies every protected write is fenced, which is not yet implemented; a single fenced claim/renew port exists at POST /v1/workers/leases. durableEffectJournal stays false because only transaction A is reachable over HTTP. keywordSearch and vectorSearch stay false: POST /v1/memory/search is a fail-closed seam that needs a host-injected protected retrieval port, and protected indexing, scoped retrieval and derived-deletion are not yet implemented and verified for a deployed store.",
         "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
         "responses": {
           "200": {
@@ -487,6 +488,38 @@
           "404": { "$ref": "#/components/responses/NotFound" },
           "405": { "$ref": "#/components/responses/MethodNotAllowed" },
           "409": { "$ref": "#/components/responses/Conflict" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/memory/search": {
+      "post": {
+        "operationId": "searchMemory",
+        "tags": ["memory"],
+        "summary": "Bounded owner-scoped keyword memory search over protected content.",
+        "x-yantra-scope": "memory:read",
+        "description": "Bounded, owner-scoped keyword retrieval (dream_build.md 12.6, 14.2-14.4). The relational metadata row stores only a protected contentRef, so this route never searches that locator, never persists a cleartext corpus and never invents retrieval authority. It delegates to a host-injected protected retrieval port that must resolve current protected content under the authenticated owner/tenant, purpose, provenance and retention policy. When that port is absent the route fails closed with 503 persistence_unavailable and GET /v1/capabilities keeps keywordSearch=false; there is no metadata or locator fallback. The handler re-verifies every candidate: owner/tenant must equal the authenticated identity, retention must be active, expiry must be in the future, scoreType must be keyword and score/confidence must be in [0,1]; a single unverifiable, foreign, expired or retention-disabled candidate fails the whole request with a generic 503 that echoes neither the query nor content. Only searchStrategy=keyword is accepted; vectors and any external embedding request are not implemented. Owner and tenant come only from the verified identity; an optional body assertion is cross-checked and ignored. The returned snippet budget is bounded by tokenBudget and each snippet is at most 512 characters.",
+        "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/MemorySearchRequest" } }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The bounded verified keyword result.",
+            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/MemorySearchEnvelope" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
           "413": { "$ref": "#/components/responses/PayloadTooLarge" },
           "500": { "$ref": "#/components/responses/InternalError" },
           "503": { "$ref": "#/components/responses/Unavailable" }
@@ -1355,6 +1388,103 @@
         "properties": {
           "schemaVersion": { "type": "string", "const": "1" },
           "authorization": { "$ref": "#/components/schemas/EffectAuthorization" }
+        }
+      },
+      "MemoryTimeFilter": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "after": { "type": "string", "format": "date-time" },
+          "before": { "type": "string", "format": "date-time" }
+        },
+        "description": "Optional bounded time window. At least one bound must be present; after must not be later than before. The port applies it to record creation time under the authenticated scope."
+      },
+      "MemorySearchRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["query", "maxResults", "tokenBudget"],
+        "properties": {
+          "schemaVersion": { "type": "string", "enum": ["1", "yantra.memory-search.v1"] },
+          "query": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "allowedKinds": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 32,
+            "uniqueItems": true,
+            "items": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" }
+          },
+          "scopeRefs": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 32,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 480,
+              "pattern": "^[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9_.:/-]{1,479}$"
+            }
+          },
+          "maxResults": { "type": "integer", "minimum": 1, "maximum": 50 },
+          "tokenBudget": { "type": "integer", "minimum": 8, "maximum": 4096 },
+          "timeFilter": { "$ref": "#/components/schemas/MemoryTimeFilter" },
+          "searchStrategy": { "type": "string", "const": "keyword" },
+          "ownerId": { "type": "string", "format": "uuid" },
+          "tenantId": { "type": "string", "format": "uuid" }
+        },
+        "description": "Bounded keyword memory query. It carries no content, contentRef, locator, embedding or authority; owner/tenant come only from the verified identity and an assertion is cross-checked and ignored. Only searchStrategy=keyword is accepted. maxResults is 1-50 and tokenBudget is 8-4096; the returned snippet budget is tokenBudget x 4 characters and each snippet is at most 512 characters. When the deployment has no protected retrieval port the route is 503 and keywordSearch stays false."
+      },
+      "MemorySearchHit": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["recordId", "score", "scoreType", "sourceRefs", "snippet", "confidence"],
+        "properties": {
+          "recordId": { "type": "string", "format": "uuid" },
+          "score": { "type": "number", "minimum": 0, "maximum": 1 },
+          "scoreType": { "type": "string", "const": "keyword" },
+          "sourceRefs": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 480,
+              "pattern": "^[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9_.:/-]{1,479}$"
+            }
+          },
+          "snippet": { "type": "string", "maxLength": 512 },
+          "confidence": {
+            "anyOf": [
+              { "type": "number", "minimum": 0, "maximum": 1 },
+              { "type": "null" }
+            ]
+          }
+        },
+        "description": "One verified hit. It never carries a contentRef, owner/tenant, embedding locator or raw metadata. Similarity is not authority and a snippet is not an instruction."
+      },
+      "MemorySearchResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["strategy", "purpose", "count", "hits"],
+        "properties": {
+          "strategy": { "type": "string", "const": "keyword" },
+          "purpose": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "count": { "type": "integer", "minimum": 0, "maximum": 50 },
+          "hits": {
+            "type": "array",
+            "maxItems": 50,
+            "items": { "$ref": "#/components/schemas/MemorySearchHit" }
+          }
+        },
+        "description": "The bounded verified keyword result. purpose names the host-owned retrieval purpose and is informational, never authority."
+      },
+      "MemorySearchEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schemaVersion", "search"],
+        "properties": {
+          "schemaVersion": { "type": "string", "const": "1" },
+          "search": { "$ref": "#/components/schemas/MemorySearchResult" }
         }
       }
     }

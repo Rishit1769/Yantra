@@ -21,6 +21,7 @@ import type {
   AuthorizeEffectAttemptInput,
   CreateRunInput,
   CreateSessionInput,
+  MemorySearchInput,
   RecordExecutionOutcomeInput,
   RunTransitionInput,
   RunTransitionResult,
@@ -28,6 +29,7 @@ import type {
   StoredCheckpoint,
   StoredEvent,
   StoredExecutionOutcome,
+  StoredMemorySearchResult,
   StoredMessage,
   StoredRun,
   StoredSession,
@@ -172,4 +174,34 @@ export interface EffectAuthorizationStore {
     identity: WorkloadIdentity,
     input: AuthorizeEffectAttemptInput,
   ): Promise<StoredAuthorizedEffectAttempt>;
+}
+
+/**
+ * Optional host-owned protected memory retrieval capability.
+ *
+ * The relational metadata row stores only a protected `contentRef`, never
+ * searchable content. This port is therefore the *only* seam that may resolve
+ * current protected content for a bounded keyword query, and a deployment that
+ * cannot satisfy it must not inject it: the HTTP route fails closed with 503
+ * and `keywordSearch` stays false.
+ *
+ * Implementations must:
+ *  - enforce owner/tenant from the verified identity on the candidate query and
+ *    on every hydrated hit (a foreign candidate is a scope bug, never a result);
+ *  - return provenance (`sourceRefs`), a bounded snippet, a deterministic
+ *    keyword score and the record confidence;
+ *  - set `retentionActive` from the live retention/deletion policy and
+ *    `expiresAt` from the record deadline, so the handler can fail closed on a
+ *    record that is no longer retrievable;
+ *  - never return a `contentRef`, raw metadata blob or embedding locator as
+ *    content, and never perform an external request.
+ *
+ * It is optional, exactly like {@link EffectAuthorizationStore}, so the base
+ * service keeps working without it.
+ */
+export interface MemorySearchStore {
+  searchMemory(
+    identity: WorkloadIdentity,
+    input: MemorySearchInput,
+  ): Promise<StoredMemorySearchResult>;
 }

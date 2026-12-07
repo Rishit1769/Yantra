@@ -23,6 +23,7 @@
  *   POST /v1/workers/leases            claim or renew one fenced task lease
  *   POST /v1/executions/{id}/outcome    settle one dispatched tool execution
  *   POST /v1/effects/authorize-attempt  admit one pre-provisioned first effect attempt
+ *   POST /v1/memory/search              bounded owner-scoped keyword memory search
  *
  * TLS is terminated by the deployment proxy in front of this handler; the
  * bearer token is only meaningful over an authenticated transport. JSON bodies
@@ -39,11 +40,16 @@ import {
 } from "./auth.js";
 import {
   API_VERSION,
+  MAX_MEMORY_PURPOSE_CHARS,
+  MAX_MEMORY_SCOPE_REFS,
+  MAX_MEMORY_SNIPPET_CHARS,
   MAX_REQUEST_BYTES,
+  MEMORY_SNIPPET_CHARS_PER_TOKEN,
   PERSISTENCE_CAPABILITIES,
   SERVICE_NAME,
   asObject,
   crossCheckIdentity,
+  isEvidenceRef,
   isUuid,
   parseAppendEvent,
   parseAppendMessage,
@@ -52,11 +58,15 @@ import {
   parseCreateRun,
   parseCreateSession,
   parseCursor,
+  parseMemorySearch,
   parsePageLimit,
   parseRecordExecutionOutcome,
   parseRunTransition,
+  type MemorySearchHit,
+  type MemorySearchInput,
   type Scope,
   type StoredAuthorizedEffectAttempt,
+  type StoredMemorySearchResult,
   type WorkloadIdentity,
 } from "./contracts.js";
 import {
@@ -69,7 +79,11 @@ import {
   UnsupportedVersionError,
   ValidationError,
 } from "./errors.js";
-import type { EffectAuthorizationStore, PersistenceStore } from "./store.js";
+import type {
+  EffectAuthorizationStore,
+  MemorySearchStore,
+  PersistenceStore,
+} from "./store.js";
 
 export interface ServiceRequest {
   readonly method: string;
@@ -315,6 +329,13 @@ export function createServiceHandler(options: HandlerOptions): ServiceHandler {
         return await authorizeEffectAttempt(context);
       }
 
+      if (segments.length === 3 && segments[1] === "memory" && segments[2] === "search") {
+        if (method !== "POST") {
+          throw new MethodNotAllowedError();
+        }
+        return await searchMemory(context);
+      }
+
       throw new NotFoundError("the requested route does not exist");
     } catch (error) {
       return errorResponse(error);
@@ -533,6 +554,167 @@ function requireEffectAuthorization(store: PersistenceStore): EffectAuthorizatio
     );
   }
   return candidate as EffectAuthorizationStore;
+}
+
+/**
+ * Bounded, owner-scoped keyword memory search (dream_build.md 12.6, 14.2-14.4).
+ *
+ * The metadata row stores only a protected `contentRef`, so this route does not
+ * search that locator and does not persist a cleartext corpus. It delegates to
+ * an optional host-owned protected retrieval port that must resolve *current*
+ * content under the authenticated owner/tenant, purpose, provenance and
+ * retention policy. When that port is absent the route fails closed with 503
+ * and `keywordSearch` remains false: there is no fallback that searches
+ * metadata, reads a locator as text or invents retrieval authority.
+ *
+ * The handler re-verifies every returned candidate against the verified
+ * identity (owner/tenant), live retention, expiry, score/type and the request's
+ * result and snippet budgets. Any unverifiable, foreign, expired or
+ * retention-disabled candidate fails the whole request with a generic 503 that
+ * echoes neither the query nor any content, rather than returning a partial or
+ * leaked result. Only the portable keyword strategy is accepted.
+ */
+async function searchMemory(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "memory:read");
+  const body = requireBody(context.request);
+  crossCheckIdentity(body, context.identity);
+  const input = parseMemorySearch(body);
+  const result = await requireMemorySearch(context.store).searchMemory(context.identity, input);
+  const search = verifyMemorySearchResult(context.identity, input, result);
+  return json(200, versionEnvelope({ search }));
+}
+
+/**
+ * Resolve the optional protected-retrieval capability on the injected store.
+ * A store without it cannot search memory safely, so it fails closed instead of
+ * treating the protected `contentRef` as content.
+ */
+function requireMemorySearch(store: PersistenceStore): MemorySearchStore {
+  const candidate = store as Partial<MemorySearchStore>;
+  if (typeof candidate.searchMemory !== "function") {
+    throw new PersistenceUnavailableError(
+      "protected memory retrieval is not available for this deployment",
+    );
+  }
+  return candidate as MemorySearchStore;
+}
+
+/**
+ * Re-check every candidate the protected port returned before any of it can
+ * reach the wire. A violation is treated as an integrity failure (503) so the
+ * caller learns nothing about which scope, record or policy check failed.
+ */
+function verifyMemorySearchResult(
+  identity: WorkloadIdentity,
+  input: MemorySearchInput,
+  result: StoredMemorySearchResult,
+): {
+  readonly strategy: "keyword";
+  readonly purpose: string;
+  readonly count: number;
+  readonly hits: readonly MemorySearchHit[];
+} {
+  const failed = (): never => {
+    throw new PersistenceUnavailableError(
+      "protected memory retrieval returned an unverifiable result",
+    );
+  };
+
+  if (typeof result !== "object" || result === null) {
+    return failed();
+  }
+  if (
+    typeof result.purpose !== "string" ||
+    result.purpose.length === 0 ||
+    result.purpose.length > MAX_MEMORY_PURPOSE_CHARS
+  ) {
+    return failed();
+  }
+  if (!Array.isArray(result.hits) || result.hits.length > input.maxResults) {
+    return failed();
+  }
+
+  const now = Date.now();
+  const maxSnippetChars = input.tokenBudget * MEMORY_SNIPPET_CHARS_PER_TOKEN;
+  const seen = new Set<string>();
+  let snippetChars = 0;
+  const hits: MemorySearchHit[] = [];
+
+  for (const hit of result.hits) {
+    if (typeof hit !== "object" || hit === null) {
+      return failed();
+    }
+    if (!isUuid(hit.recordId) || seen.has(hit.recordId)) {
+      return failed();
+    }
+    // Scope is re-derived from the verified identity, never trusted from the
+    // retrieval port alone.
+    if (hit.ownerId !== identity.ownerId || hit.tenantId !== identity.tenantId) {
+      return failed();
+    }
+    if (hit.retentionActive !== true) {
+      return failed();
+    }
+    if (hit.expiresAt !== null) {
+      if (typeof hit.expiresAt !== "string") {
+        return failed();
+      }
+      const expiresAt = Date.parse(hit.expiresAt);
+      if (Number.isNaN(expiresAt) || expiresAt <= now) {
+        return failed();
+      }
+    }
+    if (hit.scoreType !== "keyword") {
+      return failed();
+    }
+    if (typeof hit.score !== "number" || !Number.isFinite(hit.score) || hit.score < 0 || hit.score > 1) {
+      return failed();
+    }
+    if (
+      hit.confidence !== null &&
+      (typeof hit.confidence !== "number" ||
+        !Number.isFinite(hit.confidence) ||
+        hit.confidence < 0 ||
+        hit.confidence > 1)
+    ) {
+      return failed();
+    }
+    if (typeof hit.snippet !== "string" || hit.snippet.length > MAX_MEMORY_SNIPPET_CHARS) {
+      return failed();
+    }
+    if (!Array.isArray(hit.sourceRefs) || hit.sourceRefs.length > MAX_MEMORY_SCOPE_REFS) {
+      return failed();
+    }
+    const sourceRefs: string[] = [];
+    for (const ref of hit.sourceRefs) {
+      if (!isEvidenceRef(ref)) {
+        return failed();
+      }
+      sourceRefs.push(ref);
+    }
+
+    snippetChars += hit.snippet.length;
+    if (snippetChars > maxSnippetChars) {
+      return failed();
+    }
+
+    seen.add(hit.recordId);
+    hits.push({
+      recordId: hit.recordId,
+      score: hit.score,
+      scoreType: "keyword",
+      sourceRefs,
+      snippet: hit.snippet,
+      confidence: hit.confidence,
+    });
+  }
+
+  return {
+    strategy: input.searchStrategy,
+    purpose: result.purpose,
+    count: hits.length,
+    hits,
+  };
 }
 
 function requirePathUuid(value: string | undefined, field: string): string {
