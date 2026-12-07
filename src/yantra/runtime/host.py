@@ -67,6 +67,7 @@ from yantra.storage.sqlite import (
     SQLiteReserveConfig,
     SQLiteStorage,
 )
+from yantra.storage.sqlite_artifacts import ArtifactClockSource
 from yantra.storage.sqlite_effects import EffectAuthoritySource, SQLiteEffectJournal
 from yantra.storage.transitions import (
     PersistenceCapabilities,
@@ -614,6 +615,44 @@ def _require_sample(target: object, method: str, label: str) -> None:
         raise LocalHostRecoveryUnavailableError(f"{label} must provide {method}()")
 
 
+class _SQLiteRecoveryLifecycle:
+    """Host-owned lifecycle read over the host's own SQLite storage.
+
+    It delegates to the adapter's scoped, pooled ``read_run_state``; the caller
+    cannot supply a connection, SQL or principal, so recovery never opens an
+    independent read path. The adapter enforces owner/tenant and run/session
+    scope for the same principal the host was opened with.
+    """
+
+    __slots__ = ("_storage",)
+
+    def __init__(self, storage: SQLiteStorage) -> None:
+        self._storage = storage
+
+    async def read_run_state(self, *, session_id: UUID, run_id: UUID) -> RunState:
+        return await self._storage.read_run_state(session_id=session_id, run_id=run_id)
+
+
+class _SQLiteRecoveryJournalEvidence:
+    """Host-owned journal evidence read over the host's own SQLite storage.
+
+    It delegates to the adapter's pooled ``read_recovery_evidence``, which runs
+    ``read_effect_recovery_evidence`` inside one bounded read transaction. The
+    adapter re-derives every digest and checks the principal's owner/tenant
+    against the scope, so a forged or partial snapshot cannot enter recovery.
+    """
+
+    __slots__ = ("_storage",)
+
+    def __init__(self, storage: SQLiteStorage) -> None:
+        self._storage = storage
+
+    async def read_recovery_evidence(
+        self, *, scope: RecoveryEffectScope
+    ) -> RecoveryJournalSnapshot:
+        return await self._storage.read_recovery_evidence(scope=scope)
+
+
 class LocalHost:
     """One composed local runtime host.
 
@@ -657,6 +696,8 @@ class LocalHost:
         reader_pool_size: int = DEFAULT_READER_POOL_SIZE,
         allow_rollback_journal: bool = False,
         effects: LocalHostEffectConfig | None = None,
+        artifact_root: str | os.PathLike[str] | None = None,
+        artifact_clock: ArtifactClockSource | None = None,
     ) -> LocalHost:
         """Acquire one storage adapter and negotiate its capabilities.
 
@@ -674,11 +715,27 @@ class LocalHost:
         unless the adapter reports a durable effect journal with the reserve
         currently verified. Model and transport parameters have no way to
         express this option.
+
+        ``artifact_root`` and ``artifact_clock`` expose the existing protected
+        checkpoint-artifact opt-in through the host. Both default to ``None``,
+        leaving the ordinary data surface unchanged. Supplying a root together
+        with a trusted clock lets a verified checkpoint store be built over
+        ``host.storage.artifacts``; supplying one without the other, or either
+        in memory mode, is refused rather than partially configured.
         """
         resolved_mode = _resolve_mode(mode)
         if effects is not None and resolved_mode is LocalPersistenceMode.MEMORY:
             raise LocalHostEffectUnavailableError(
                 "memory mode cannot provide a durable effect journal"
+            )
+        if resolved_mode is LocalPersistenceMode.MEMORY:
+            if artifact_root is not None or artifact_clock is not None:
+                raise LocalHostConfigurationError(
+                    "memory mode cannot provide protected checkpoint artifacts"
+                )
+        elif (artifact_root is None) != (artifact_clock is None):
+            raise LocalHostConfigurationError(
+                "protected checkpoint artifacts require both a root and a trusted clock"
             )
         storage, release, database_path, journal = await _acquire(
             resolved_mode,
@@ -689,6 +746,8 @@ class LocalHost:
             reader_pool_size=reader_pool_size,
             allow_rollback_journal=allow_rollback_journal,
             effects=effects,
+            artifact_root=artifact_root,
+            artifact_clock=artifact_clock,
         )
         try:
             capabilities = await storage.capabilities()
@@ -765,9 +824,9 @@ class LocalHost:
         self,
         *,
         checkpoints: LocalCheckpointRuntime,
-        lifecycle: RecoveryRunLifecyclePort,
-        evidence: RecoveryJournalEvidencePort,
         authority: RecoveryAuthoritySource,
+        lifecycle: RecoveryRunLifecyclePort | None = None,
+        evidence: RecoveryJournalEvidencePort | None = None,
         current_evidence: RecoveryCurrentEvidenceSource | None = None,
         reconciliation_authority: RecoveryReconciliationAuthority | None = None,
     ) -> LocalHostRecovery:
@@ -778,6 +837,13 @@ class LocalHost:
         principal, so a checkpoint written elsewhere can never be admitted here.
         Recovery also requires the durable effect seam, because the journal
         evidence it consumes lives behind that seam.
+
+        ``lifecycle`` and ``evidence`` default to host-created adapters over
+        this host's own SQLite storage: the scoped pooled ``read_run_state`` and
+        the bounded pooled ``read_recovery_evidence``. A caller may still supply
+        an explicit port (the previous behaviour), but no request can. The
+        host-created adapters reuse the adapter's reader pool and principal
+        scope, so recovery never opens an independent or raw read path.
 
         ``current_evidence`` is the host-owned reader for current approvals,
         retained references and settlement evidence. It is optional for
@@ -806,11 +872,22 @@ class LocalHost:
             raise LocalHostRecoveryUnavailableError(
                 "the checkpoint reader must be bound to this host's storage"
             )
+        if not isinstance(self._storage, SQLiteStorage):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise LocalHostRecoveryUnavailableError(
+                "host-owned recovery reads require the SQLite adapter"
+            )
+        durable = self._storage
+        resolved_lifecycle = (
+            lifecycle if lifecycle is not None else _SQLiteRecoveryLifecycle(durable)
+        )
+        resolved_evidence = (
+            evidence if evidence is not None else _SQLiteRecoveryJournalEvidence(durable)
+        )
         recovery = LocalHostRecovery(
             principal=self._principal,
             checkpoints=checkpoints,
-            lifecycle=lifecycle,
-            evidence=evidence,
+            lifecycle=resolved_lifecycle,
+            evidence=resolved_evidence,
             authority=authority,
             current_evidence=current_evidence,
             reconciliation_authority=reconciliation_authority,
@@ -885,6 +962,8 @@ async def _acquire(
     reader_pool_size: int,
     allow_rollback_journal: bool,
     effects: LocalHostEffectConfig | None,
+    artifact_root: str | os.PathLike[str] | None = None,
+    artifact_clock: ArtifactClockSource | None = None,
 ) -> tuple[HostStorage, _StorageRelease, Path | None, SQLiteEffectJournal | None]:
     """Acquire the adapter for the selected mode without negotiating it."""
     if mode is LocalPersistenceMode.MEMORY:
@@ -908,6 +987,8 @@ async def _acquire(
         allow_rollback_journal=allow_rollback_journal,
         emergency_reserve=effects.reserve if effects is not None else None,
         effect_authority=effects.authority if effects is not None else None,
+        artifact_root=artifact_root,
+        artifact_clock=artifact_clock,
     )
     journal = durable.effect_journal if effects is not None else None
     return durable, durable.close, database_path, journal

@@ -120,6 +120,11 @@ from yantra.storage.disk_reserve import (
     ReserveState,
     SpaceProbe,
 )
+from yantra.storage.effect_sql import (
+    RecoveryEffectScope,
+    RecoveryJournalSnapshot,
+    read_effect_recovery_evidence,
+)
 from yantra.storage.sqlite_artifacts import (
     MIGRATION_4_STATEMENTS,
     ArtifactClockSource,
@@ -1112,6 +1117,32 @@ def _read_run_state(connection: sqlite3.Connection, run_id: UUID) -> tuple[RunSt
     except ValueError as exc:
         raise SQLiteIntegrityError("stored run state is not recognized") from exc
     return (state, int(row[1]))
+
+
+def _read_scoped_run_state(
+    principal: Principal,
+    session_id: UUID,
+    run_id: UUID,
+    connection: sqlite3.Connection,
+) -> RunState:
+    """Return one run's committed state inside the caller's owner/tenant scope.
+
+    A foreign or unknown session is indistinguishable from an absent one, and a
+    run bound to another session is refused, so this host read cannot be used to
+    probe run state outside the authenticated principal. The read is a single
+    short read transaction over the pooled reader connection; a run that has not
+    committed a ``run_state`` row reports ``CREATED`` at version zero, exactly
+    as the transition path treats it.
+    """
+    with _read_transaction(connection):
+        _require_scope(connection, session_id, principal.owner_id, principal.tenant_id)
+        row = connection.execute(
+            "SELECT session_id FROM runs WHERE run_id = ?", (str(run_id),)
+        ).fetchone()
+        if row is None or str(row[0]) != str(session_id):
+            raise RecordNotFoundError(f"run {run_id} was not found")
+        state, _ = _read_run_state(connection, run_id)
+    return state
 
 
 def _transition(
@@ -2200,6 +2231,35 @@ class _PrincipalBoundSQLiteOperations:
             raise ValueError("after_sequence cannot be negative")
         return await self._engine.submit_read(
             functools.partial(_list_events, self._principal, session_id, run_id, after_sequence)
+        )
+
+    async def read_run_state(self, *, session_id: UUID, run_id: UUID) -> RunState:
+        """Return one run's committed state inside the bound principal scope.
+
+        This is the host lifecycle read used by recovery. It runs on the shared
+        bounded reader pool, requires the session to belong to the bound
+        owner/tenant, and refuses a run bound to another session. A foreign or
+        absent session is reported as not found; no caller argument can widen
+        the scope.
+        """
+        return await self._engine.submit_read(
+            functools.partial(_read_scoped_run_state, self._principal, session_id, run_id)
+        )
+
+    async def read_recovery_evidence(
+        self, *, scope: RecoveryEffectScope
+    ) -> RecoveryJournalSnapshot:
+        """Return one complete bounded journal snapshot for recovery.
+
+        The read reuses the shared pooled reader connection and
+        ``read_effect_recovery_evidence``'s single read transaction, so every
+        effect, attempt, intent, settlement, grant and lease row belongs to one
+        consistent snapshot. The scope must match the bound principal's owner
+        and tenant; an unreadable or contradictory journal raises rather than
+        returning partial evidence.
+        """
+        return await self._engine.submit_read(
+            functools.partial(read_effect_recovery_evidence, principal=self._principal, scope=scope)
         )
 
     async def capabilities(self) -> PersistenceCapabilities:

@@ -29,6 +29,7 @@ from uuid import UUID, uuid4
 import pytest
 from pydantic import ValidationError
 
+from yantra.core.errors import RecordNotFoundError
 from yantra.core.events import RunCreatedEvent, RunTransitionEvent
 from yantra.core.identity import Principal, TrustLevel
 from yantra.core.lineage import ConfigEpoch, DisclosureSurface
@@ -46,6 +47,8 @@ from yantra.runtime.checkpoint_runtime import (
 from yantra.runtime.host import (
     HostRecoveryEvidenceError,
     LocalHost,
+    LocalHostClosedError,
+    LocalHostEffectConfig,
     LocalHostEffectSupport,
     LocalHostRecoveryRequest,
     LocalHostRecoveryUnavailableError,
@@ -416,6 +419,70 @@ async def _opened(
             current_evidence=scripted_current,
             reconciliation_authority=verifier,
         )
+    try:
+        yield opened
+    finally:
+        await store.aclose()
+        await host.close()
+
+
+@asynccontextmanager
+async def _public_opened(
+    tmp_path: Path,
+    *,
+    principal: Principal | None = None,
+    with_effects: bool = True,
+    compose: bool = True,
+) -> AsyncGenerator[_Opened]:
+    """Open the public ``LocalHost`` entry over real temporary SQLite.
+
+    The host creates the lifecycle and journal-evidence read ports itself; this
+    fixture never hands recovery a raw connection or an alternative principal.
+    A verified checkpoint store is still composed from the host's own artifact
+    surface, because retention and the protected boundary are host inputs.
+    """
+    who = principal or _principal()
+    root = _private_root(tmp_path)
+    effects = (
+        LocalHostEffectConfig(authority=_EffectAuthority(), reserve=_reserve_config(tmp_path))
+        if with_effects
+        else None
+    )
+    host = await LocalHost.open(
+        principal=who,
+        data_directory=tmp_path,
+        effects=effects,
+        artifact_root=root,
+        artifact_clock=_FixedClock(),
+    )
+    storage = host.storage
+    assert isinstance(storage, SQLiteStorage)
+    store = LocalCheckpointStore(
+        storage.artifacts,
+        reader=ArtifactByteReader.open(root),
+        sampler=_FixedSampler(),
+        access=_access(),
+    )
+    runtime = LocalCheckpointRuntime(
+        principal=who,
+        storage=storage,
+        store=store,
+        retention=_retention(),
+    )
+    opened = _Opened(
+        host=host,
+        storage=storage,
+        runtime=runtime,
+        store=store,
+        database_path=tmp_path / "yantra.db",
+        root=root,
+        lifecycle=_Lifecycle(),
+        evidence=_SqlJournalEvidence(tmp_path / "yantra.db", who),
+        authority=_Authority(),
+        current_evidence=_CurrentEvidence(),
+    )
+    if compose:
+        host.compose_recovery(checkpoints=runtime, authority=opened.authority)
     try:
         yield opened
     finally:
@@ -876,4 +943,84 @@ def test_request_rejects_reusing_the_original_run_id() -> None:
             checkpoint_id=uuid4(),
             new_run_id=run_id,
             allocation=BudgetEnvelope(),
+        )
+
+
+async def test_public_host_creates_real_sqlite_recovery_reads(tmp_path: Path) -> None:
+    """The public entry binds scoped lifecycle and bounded journal reads itself."""
+    async with _public_opened(tmp_path) as opened:
+        session_id, run_id, checkpoint_id = await _seed_terminal_run(opened, opened.host.principal)
+        storage = opened.host.storage
+        assert isinstance(storage, SQLiteStorage)
+
+        # The host-created lifecycle port reads the exact committed state...
+        assert await storage.read_run_state(session_id=session_id, run_id=run_id) is RunState.FAILED
+        # ...and refuses a session outside the bound principal scope.
+        with pytest.raises(RecordNotFoundError):
+            await storage.read_run_state(session_id=uuid4(), run_id=run_id)
+        # ...and refuses a run bound to another session.
+        with pytest.raises(RecordNotFoundError):
+            await storage.read_run_state(session_id=uuid4(), run_id=uuid4())
+
+        scope = RecoveryEffectScope(
+            owner_id=opened.host.principal.owner_id,
+            tenant_id=opened.host.principal.tenant_id,
+            run_id=run_id,
+        )
+        snapshot = await storage.read_recovery_evidence(scope=scope)
+        assert isinstance(snapshot, RecoveryJournalSnapshot)
+        assert (snapshot.scope.owner_id, snapshot.scope.tenant_id) == (
+            scope.owner_id,
+            scope.tenant_id,
+        )
+        assert snapshot.effects == ()
+
+        before_runs = _query(opened.database_path, "SELECT count(*) FROM run_state")
+        proposal = await opened.host.propose_recovery(_request(session_id, run_id, checkpoint_id))
+        assert isinstance(proposal, RecoveryProposal)
+        assert proposal.original_run_id == run_id
+        assert proposal.checkpoint_id == checkpoint_id
+        assert proposal.source_state is RunState.WAITING_FOR_MODEL
+        assert proposal.reopens_original is False
+        assert _query(opened.database_path, "SELECT count(*) FROM run_state") == before_runs
+
+
+async def test_public_host_denies_foreign_scope(tmp_path: Path) -> None:
+    async with _public_opened(tmp_path) as opened:
+        _, run_id, _ = await _seed_terminal_run(opened, opened.host.principal)
+        # A request naming another session cannot read this principal's journal
+        # or lifecycle; the host reads refuse it rather than substituting data.
+        with pytest.raises(HostRecoveryEvidenceError):
+            await opened.host.propose_recovery(_request(uuid4(), run_id, uuid4()))
+
+
+async def test_public_host_denies_absent_run(tmp_path: Path) -> None:
+    async with _public_opened(tmp_path) as opened:
+        session_id, _, checkpoint_id = await _seed_terminal_run(opened, opened.host.principal)
+        with pytest.raises(HostRecoveryEvidenceError):
+            await opened.host.propose_recovery(_request(session_id, uuid4(), checkpoint_id))
+
+
+async def test_closed_host_refuses_host_created_composition(tmp_path: Path) -> None:
+    async with _public_opened(tmp_path, compose=False) as opened:
+        await opened.host.close()
+        with pytest.raises(LocalHostClosedError):
+            opened.host.compose_recovery(checkpoints=opened.runtime, authority=opened.authority)
+
+
+async def test_public_host_without_effects_refuses_composition(tmp_path: Path) -> None:
+    async with _public_opened(tmp_path, with_effects=False, compose=False) as opened:
+        with pytest.raises(LocalHostRecoveryUnavailableError):
+            opened.host.compose_recovery(checkpoints=opened.runtime, authority=opened.authority)
+
+
+async def test_artifact_root_requires_a_trusted_clock(tmp_path: Path) -> None:
+    """Partial checkpoint-artifact configuration is refused, not inferred."""
+    from yantra.runtime.host import LocalHostConfigurationError
+
+    with pytest.raises(LocalHostConfigurationError):
+        await LocalHost.open(
+            principal=_principal(),
+            data_directory=tmp_path,
+            artifact_root=_private_root(tmp_path),
         )
