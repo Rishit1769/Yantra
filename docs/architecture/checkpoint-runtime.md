@@ -29,6 +29,8 @@ LocalCheckpointRuntime.from_host(host, store=..., retention=...) -> LocalCheckpo
 LocalCheckpointRuntime.attach(request, observation=...)          -> TransitionRequest
 LocalCheckpointRuntime.reload(session_id=..., run_id=..., checkpoint_id=..., expected_state=...)
                                                                  -> RetainedCheckpoint
+LocalCheckpointRuntime.read_committed(session_id=..., run_id=..., checkpoint_id=...)
+                                                                 -> (TransitionCheckpoint, RetainedCheckpoint)
 
 LocalCheckpointStore.publish_metadata(retained, artifact_id=...)  -> str   # state_ref
 LocalCheckpointStore.read_retained_metadata(checkpoint_id=..., state_ref=...) -> bytes
@@ -155,3 +157,11 @@ checkpoints the run can never reload.
   the artifact sweep; this module writes no cleanup record of its own.
 - The reload takes the boundary state from the caller; the committed digest,
   not the caller, proves the state value.
+- `read_committed` is the recovery-shaped read: it returns the committed row
+  together with the verified retained document and derives the expected
+  boundary state from the digest-covered metadata instead of the caller, because
+  the live run has usually settled to a terminal state after the checkpoint was
+  written. The boundary still re-reads the bytes and re-verifies digest, scope,
+  locator, version and cursor, so nothing unverified reaches a recovery
+  proposal. It is exposed through `LocalHost.compose_recovery`; see
+  [journal snapshot to recovery admission](recovery-journal-admission.md).

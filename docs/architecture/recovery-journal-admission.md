@@ -15,9 +15,10 @@ proposal is still only a plan; the caller must perform a fresh scoped lifecycle
 read and admission CAS before creating the new run.
 
 Status: implemented and unit-tested
-(`tests/unit/test_v1_recovery_journal_admission.py`), including a real SQLite
-journal read. Engine wiring, provider reconciliation, restore fencing and
-recovery-run dispatch are not part of this module.
+(`tests/unit/test_v1_recovery_journal_admission.py` and
+`tests/unit/test_v1_host_recovery.py`), including a real SQLite journal read and
+a real protected-checkpoint host entry. Engine wiring, provider reconciliation,
+restore fencing and recovery-run dispatch are not part of this module.
 
 ## Trust boundary
 
@@ -27,9 +28,9 @@ recovery-run dispatch are not part of this module.
 | `checkpoint` | The row returned by the authenticated checkpoint read. |
 | `retained` | Canonical metadata written with the checkpoint digest. |
 | `authority` | The host's current verified definition, policy and authority epoch. |
-| `approvals` | The current explicit decision for each retained approval. The snapshot's grants are **not** used. |
-| `retained_evidence` | The current set of references the trusted store still holds. |
-| `reconciliations` | Exact settlement evidence for attempts the snapshot cannot resolve. The model carries no trust flag: source enums and digests are caller-writable, so this evidence is inert unless the separate verifier below attests it. |
+| `approvals` | Current explicit decisions read by the host-owned current-evidence reader for exactly this owner/tenant/run/task scope. The snapshot's grants are **not** used, and a request has no field to assert one. |
+| `retained_evidence` | The current set of references the host-owned reader confirms the trusted store still holds for the same scope. |
+| `reconciliations` | Exact settlement evidence read by the host-owned reader at the sampled authority epoch. The model carries no trust flag: source enums and digests are caller-writable, so this evidence is inert unless the separate verifier below attests it. |
 | `reconciliation_authority` (keyword argument, never a request field) | A host-owned verifier that attests the exact canonical reconciliation digests, the exact journal snapshot digest, the owner/tenant/run/task scope and the current authority epoch. Absent, negative, raising or mismatched verdicts are refused. |
 | `original_state` | The committed terminal state of the old run. |
 | `new_run_id`, `allocation`, `now` | Caller-supplied new allocation, foreign clock is never read here. |
@@ -146,20 +147,79 @@ verified snapshot:
 - `effect-predispatch:sha256:<proof digest>` for a trusted pre-dispatch
   non-dispatch.
 
-Those references are merged with the caller's current `retained_evidence`; raw
-provider payloads, arguments and credentials are never present. Required
-checkpoint evidence that the caller does not name still produces
-`RecoveryUserInputRequired`, as does a pending approval.
+Those references are merged with the host reader's current
+`retained_evidence`; raw provider payloads, arguments and credentials are never
+present. Required checkpoint evidence that the host reader does not name still
+produces `RecoveryUserInputRequired`, as does a pending approval.
 
 ## Grants are not permits
 
 Snapshot grant rows describe what the old run recorded. They are scope-checked
 but never turned into approvals for the proposal. `proposal.approvals` is
-populated only from current explicit `ApprovalEvidence` that
-`propose_recovery` validates against the retained approval's exact scope digest
-and expiry. A `GRANTED` unconsumed row in the snapshot therefore produces a hold
-when no current decision is supplied, and a current `DENIED` decision denies
-recovery regardless of the snapshot row.
+populated only from the current explicit `ApprovalEvidence` read by the
+host-owned current-evidence source, which `propose_recovery` then validates
+against the retained approval's exact scope digest and expiry. A `GRANTED`
+unconsumed row in the snapshot therefore produces a hold when the host reads no
+current decision, and a current `DENIED` decision denies recovery regardless of
+the snapshot row.
+
+## Host-composed entry
+
+`LocalHost.compose_recovery(...)` binds one `LocalHostRecovery` to an open
+host; `LocalHost.propose_recovery(request)` is the entry an embedding
+application calls. Composition is a host act, performed exactly once, and every
+member is a live capability rather than a string or mapping:
+
+| Member | Required source |
+| --- | --- |
+| `checkpoints` | A `LocalCheckpointRuntime` bound to *this* host's storage instance and principal. Its new `read_committed` returns the committed checkpoint row plus the verified retained document. |
+| `lifecycle` | `RecoveryRunLifecyclePort.read_run_state`, a committed, principal-scoped read of the old run's state. |
+| `evidence` | `RecoveryJournalEvidencePort.read_recovery_evidence`, a local, bounded adapter over `read_effect_recovery_evidence` for one exact owner/tenant/run scope. |
+| `authority` | `RecoveryAuthoritySource.sample`, returning one fresh `TrustedRecoveryAuthority` (current definition id/digest, current policy ref/digest, epoch and clock). |
+| `current_evidence` | Optional `RecoveryCurrentEvidenceSource.read_current_evidence`, a local, bounded host reader that returns `TrustedRecoveryEvidence` for exactly one owner/tenant/run/task scope at the epoch sampled for this admission. Without it the entry binds a host-owned empty reader, so approvals and settlements fail closed. |
+| `reconciliation_authority` | Optional host verifier, forwarded unchanged to `propose_journal_recovery`. |
+
+`LocalHostRecoveryRequest` carries only caller choices: the exact committed
+checkpoint being recovered, the identifier and explicit budget of the new run.
+It has no `snapshot`, `checkpoint`, `retained`, `authority`, `original_state`,
+`now`, `principal`, `approvals`, `retained_evidence` or `reconciliations` field,
+so a deserialized request can neither substitute a lifecycle view, a clock or a
+journal snapshot nor fabricate an approval or settlement. A request that reuses
+the original run identifier is rejected by the model itself.
+
+The entry reads the committed lifecycle state, the exact scoped checkpoint and
+the journal snapshot, samples the clock and authority, then asks the
+current-evidence reader for approvals, references and settlements at that
+sampled epoch. It samples again after the async read and refuses drift before
+using the latest clock for admission. Current evidence naming another scope is refused with
+`HostRecoveryEvidenceError`, and evidence naming another authority epoch is
+refused with `RecoveryPolicyDriftError`. The host liveness probe is checked
+after those async reads, so a host that began closing mid-admission refuses
+with `LocalHostClosedError` instead of returning a proposal. An unreadable
+lifecycle, checkpoint, journal or current-evidence input raises
+`HostRecoveryEvidenceError`.
+
+The entry refuses, without producing a proposal and without writing anything,
+when the host is closed, in memory mode, opened without durable effect support,
+already composed, given a checkpoint reader bound to another storage instance
+or principal, or when the lifecycle read, the checkpoint read or the journal
+read cannot be completed (`HostRecoveryEvidenceError` for an unreadable trusted
+input). Recovery policy — terminal-but-not-completed source state, definition
+and policy drift, unresolved effects, bounded allocation and pending approvals
+— is applied by the shared admission contract, so the host entry adds no second
+rule.
+
+`read_committed` exists because recovery cannot know the retained boundary state
+before reading the document, and the live run has usually settled to a terminal
+state after the checkpoint was written. The expected boundary state is taken
+from the digest-covered metadata; the boundary then re-reads the protected bytes
+and verifies the committed digest, scope, locator, state version and cursor. The
+committed checkpoint row and the retained document returned to a proposal are
+therefore both verified facts, not caller assertions.
+
+The returned proposal is still only a linked plan: `reopens_original` is false,
+the old run keeps its terminal state and version, no new run row is written and
+repeated admission of the same request yields the same proposal digest.
 
 ## Remaining obligations
 
@@ -169,6 +229,14 @@ This module intentionally does not:
 - query a provider, obtain a human decision, retry, compensate or otherwise
   reconcile an effect itself — it only applies exact evidence the host already
   holds;
+- provide a production `RecoveryCurrentEvidenceSource`. The protocol fixes only
+  the contract; no concrete store in this repository reads current approvals,
+  retained references and settlement evidence for one exact scope today. Until
+  an embedding application injects one through `compose_recovery`, the entry
+  binds a host-owned empty reader, so every checkpoint that needs a current
+  approval or a reconciliation holds rather than being fabricated. Injecting a
+  reader is therefore the only supported composition; there is no
+  request-supplied or process-global fallback;
 - provide a production `RecoveryReconciliationAuthority`. The protocol fixes
   only the contract; the host must implement provider/human verification, live
   epoch sampling and mapping of trusted retained evidence into
@@ -179,6 +247,22 @@ This module intentionally does not:
   exists the host must construct the reconciliation from its own trusted source;
 - obtain or provision approval/retry authority for the new run;
 - change the journal schema or the main writer;
-- replace the required fresh lifecycle read and admission CAS.
+- replace the required fresh lifecycle read and admission CAS;
+- provide a production `RecoveryJournalEvidencePort`. `SQLiteEffectJournal` and
+  `SQLiteStorage` expose no public, scoped call that runs
+  `read_effect_recovery_evidence` on a bounded reader connection, so the host
+  cannot currently serve journal evidence from the storage it owns. Until that
+  read port exists, `compose_recovery` is only usable when trusted embedding
+  code supplies an adapter over its own durable journal, and a host with no such
+  adapter fails closed with `LocalHostRecoveryUnavailableError`;
+- provide a production `RecoveryRunLifecyclePort`. The local adapter reads
+  `run_state` only through a private helper, so a committed local run state is
+  not reachable through a public port today; the Postgres client's `get_run` is
+  the only public equivalent;
+- let `LocalHost.open` configure the artifact root and artifact clock. It
+  forwards neither today, so a checkpoint-capable storage must be opened
+  directly and handed to `LocalHost` before `compose_recovery` can accept a
+  verified checkpoint reader. Adding that passthrough is a host-lane change;
+- create the new run, restore state or admit the proposal.
 
 Those remain separate integration obligations.

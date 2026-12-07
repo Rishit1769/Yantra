@@ -37,12 +37,16 @@ from datetime import timedelta
 from typing import Final
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from yantra.core.errors import StorageError
 from yantra.core.identity import BoundedIdentifier, Principal
 from yantra.core.lineage import Classification, Lineage, SourceKind
-from yantra.core.serialization import canonical_json_dumps
+from yantra.core.serialization import (
+    CanonicalJSONError,
+    canonical_json_dumps,
+    canonical_json_loads,
+)
 from yantra.core.states import RunState, is_terminal_state
 from yantra.runtime.checkpoint_boundary import (
     CheckpointBoundaryError,
@@ -473,9 +477,7 @@ class LocalCheckpointRuntime:
         then the boundary verifies the committed digest, locator, scope and
         every version/cursor field against freshly read protected metadata.
         """
-        committed: TransitionCheckpoint = await self._storage.get_checkpoint(
-            session_id, checkpoint_id
-        )
+        committed = await self._storage.get_checkpoint(session_id, checkpoint_id)
         if committed.run_id != run_id:
             raise CheckpointRuntimeError("the committed checkpoint belongs to a different run")
         if committed.state_ref is None:
@@ -491,6 +493,67 @@ class LocalCheckpointRuntime:
             metadata_digest=committed.digest,
         )
         return await self._boundary.reload(expectation)
+
+    async def read_committed(
+        self,
+        *,
+        session_id: UUID,
+        run_id: UUID,
+        checkpoint_id: UUID,
+    ) -> tuple[TransitionCheckpoint, RetainedCheckpoint]:
+        """Return one committed checkpoint row and its verified retained metadata.
+
+        Recovery cannot know the retained boundary state before it reads the
+        document, and the live run may have settled to a terminal state long
+        after the checkpoint was written. The expected boundary state is
+        therefore taken from the digest-covered metadata, never from the
+        caller; the boundary still reads the protected bytes a second time and
+        verifies the committed digest, principal scope, locator, state version
+        and event cursor. Nothing is written and no execution authority is
+        granted.
+        """
+        committed = await self._storage.get_checkpoint(session_id, checkpoint_id)
+        if committed.run_id != run_id:
+            raise CheckpointRuntimeError("the committed checkpoint belongs to a different run")
+        if committed.state_ref is None:
+            raise CheckpointRuntimeError("the committed checkpoint has no protected state locator")
+        boundary_state = await self._probe_retained_state(checkpoint_id, committed)
+        expectation = SafeBoundaryExpectation(
+            checkpoint_id=committed.checkpoint_id,
+            session_id=session_id,
+            run_id=committed.run_id,
+            state=boundary_state,
+            state_version=committed.state_version,
+            event_cursor=committed.event_cursor,
+            state_ref=committed.state_ref,
+            metadata_digest=committed.digest,
+        )
+        retained = await self._boundary.reload(expectation)
+        return committed, retained
+
+    async def _probe_retained_state(
+        self, checkpoint_id: UUID, committed: TransitionCheckpoint
+    ) -> RunState:
+        """Return the boundary state the committed digest actually covers.
+
+        This is only used to form the reload expectation. The value is not
+        trusted on its own: the boundary re-reads the same locator and refuses
+        unless the verified document matches the committed digest and every
+        boundary field.
+        """
+        state_ref = committed.state_ref
+        if state_ref is None:  # pragma: no cover - guarded by the caller
+            raise CheckpointRuntimeError("the committed checkpoint has no protected state locator")
+        raw = await self._store.read_retained_metadata(
+            checkpoint_id=checkpoint_id, state_ref=state_ref
+        )
+        try:
+            document = canonical_json_loads(raw)
+            if not isinstance(document, dict):
+                raise CheckpointRuntimeError("retained checkpoint metadata is not a JSON object")
+            return RetainedCheckpoint.model_validate(document).state
+        except (CanonicalJSONError, ValidationError):
+            raise CheckpointRuntimeError("retained checkpoint metadata is malformed") from None
 
     def _require_request_scope(self, request: TransitionRequest) -> None:
         if (request.owner_id, request.tenant_id) != (

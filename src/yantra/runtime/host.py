@@ -11,9 +11,12 @@ that cannot commit atomic domain transitions, or that contradicts the requested
 mode, fails closed with a typed persistence error after the acquired adapter is
 released. Durable effect support is an explicit host option that pairs a trusted
 authority source with a measured emergency reserve; without it the journal
-surface is unreachable and fails closed. Event sourcing inside the run loop,
-external effect dispatch and the optional remote backend remain separate
-concerns.
+surface is unreachable and fails closed. Runtime recovery is a second explicit
+host act: ``compose_recovery`` binds verified checkpoint, lifecycle, journal
+evidence, current approval/settlement evidence and authority ports once, and
+``propose_recovery`` returns a linked plan without writing, replaying or
+reopening the old run. Event sourcing inside the run loop, external effect
+dispatch and the optional remote backend remain separate concerns.
 
 See ``docs/architecture/local-host-persistence.md`` for the public contract.
 """
@@ -25,14 +28,38 @@ import os
 import re
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Final, Protocol, runtime_checkable
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from yantra.core.errors import ConfigurationError, StorageError
 from yantra.core.identity import Principal
+from yantra.core.states import RunState
+from yantra.runtime.checkpoint_runtime import LocalCheckpointRuntime
+from yantra.runtime.recovery import (
+    MAX_APPROVALS,
+    MAX_EFFECT_ATTEMPTS,
+    MAX_EVIDENCE_REFS,
+    ApprovalEvidence,
+    BudgetEnvelope,
+    EffectReconciliation,
+    OpaqueReference,
+    RecoveryAuthority,
+    RecoveryPolicyDriftError,
+    RecoveryProposal,
+)
+from yantra.runtime.recovery_journal import (
+    JournalRecoveryRequest,
+    RecoveryReconciliationAuthority,
+    propose_journal_recovery,
+)
 from yantra.storage.base import Storage
+from yantra.storage.effect_sql import RecoveryEffectScope, RecoveryJournalSnapshot
 from yantra.storage.memory import InMemoryStorage
 from yantra.storage.sqlite import (
     DEFAULT_READER_POOL_SIZE,
@@ -147,6 +174,446 @@ class HostStorage(Storage, PersistenceTransitionPort, Protocol):
     """
 
 
+class LocalHostRecoveryUnavailableError(LocalHostConfigurationError):
+    """Runtime recovery was not composed, or the host refuses to compose it."""
+
+    code = "local_host_recovery_unavailable"
+
+
+class HostRecoveryEvidenceError(StorageError):
+    """A trusted recovery input could not be read; no proposal is produced."""
+
+    code = "host_recovery_evidence_unavailable"
+
+
+class RecoveryRunLifecyclePort(Protocol):
+    """Host-owned read of the committed state of one run.
+
+    The port must return the durable, authenticated lifecycle state for exactly
+    this principal's session and run. A local adapter cannot serve this from a
+    caller argument: the host composes it once from its own store. Recovery
+    treats a nonterminal state as a refusal, so the old run is never reopened.
+    """
+
+    async def read_run_state(self, *, session_id: UUID, run_id: UUID) -> RunState:
+        """Return the committed state of one run, or raise."""
+        ...
+
+
+class RecoveryJournalEvidencePort(Protocol):
+    """Host-owned read of one complete, bounded, scoped journal snapshot.
+
+    A conforming adapter wraps ``read_effect_recovery_evidence`` over the
+    host's own durable journal, so the snapshot is already digest-verified and
+    ordered inside one SQLite read transaction. Implementations must be local
+    and bounded and must raise rather than return a partial snapshot.
+    """
+
+    async def read_recovery_evidence(
+        self, *, scope: RecoveryEffectScope
+    ) -> RecoveryJournalSnapshot:
+        """Return the verified snapshot for exactly this scope, or raise."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedRecoveryAuthority:
+    """One fresh host-sampled recovery authority and trusted clock.
+
+    The host samples before and after the current evidence read, so an
+    admission never relies on authority that changed during the read.
+    Sampled values are current host state, not values read from the checkpoint:
+    admission compares them against the retained identity and refuses drift.
+    """
+
+    definition_id: str
+    definition_digest: str
+    policy_ref: str
+    policy_digest: str
+    authority_epoch: int
+    now: datetime
+
+    def __post_init__(self) -> None:
+        if self.now.tzinfo is None or self.now.utcoffset() is None:
+            raise LocalHostRecoveryUnavailableError("trusted recovery time must be timezone-aware")
+        if self.authority_epoch < 0:
+            raise LocalHostRecoveryUnavailableError(
+                "trusted recovery authority epoch must be non-negative"
+            )
+
+    def to_authority(self) -> RecoveryAuthority:
+        """Return the current admission authority this sample supports."""
+        return RecoveryAuthority(
+            definition_id=self.definition_id,
+            definition_digest=self.definition_digest,
+            policy_ref=self.policy_ref,
+            policy_digest=self.policy_digest,
+            authority_epoch=self.authority_epoch,
+        )
+
+
+class RecoveryAuthoritySource(Protocol):
+    """Host-owned source of the current recovery definition, policy and clock.
+
+    ``sample`` must be local and bounded: it reads process state only and never
+    performs I/O. It is bound once when recovery is composed and is never
+    accepted per operation, so a deserializable request cannot supply one.
+    """
+
+    def sample(self) -> TrustedRecoveryAuthority:
+        """Return the current trusted recovery authority for one admission."""
+        ...
+
+
+class LocalHostRecoveryRequest(BaseModel):
+    """Caller-supplied choices for one host-composed recovery admission.
+
+    Only choices remain here: which committed checkpoint is being recovered,
+    the identifier and explicit budget of the new linked run. Current approvals,
+    retained references, settlement evidence, the snapshot, checkpoint row,
+    retained metadata, original run state, authority and clock are all read
+    from host-owned capabilities and have no field here, so an instance can
+    neither fabricate missing evidence nor replay a stale grant by parsing a
+    request. A deserializable request cannot assert that an approval is
+    available or that an effect is settled.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    session_id: UUID
+    run_id: UUID
+    checkpoint_id: UUID
+    new_run_id: UUID
+    allocation: BudgetEnvelope
+
+    @model_validator(mode="after")
+    def coherent(self) -> LocalHostRecoveryRequest:
+        if self.new_run_id == self.run_id:
+            raise ValueError("a recovery run identifier must be new, never the original run")
+        return self
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryEvidenceScope:
+    """Exact owner/tenant/run/task scope one current-evidence read must cover."""
+
+    owner_id: UUID
+    tenant_id: UUID
+    run_id: UUID
+    task_id: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedRecoveryEvidence:
+    """One bounded, exact-scope snapshot of current recovery evidence.
+
+    ``approvals`` are current explicit decisions, ``retained_evidence`` are the
+    references the trusted store still holds and ``reconciliations`` are exact
+    settlement evidence for attempts the journal cannot resolve. Every member
+    is read by the host for one exact scope at the authority epoch that was
+    sampled for this admission; a payload from another scope or epoch is
+    refused rather than applied. This object carries evidence only: it grants
+    no retry right, and journal grants never become current approvals.
+    """
+
+    scope: RecoveryEvidenceScope
+    authority_epoch: int
+    approvals: tuple[ApprovalEvidence, ...] = ()
+    retained_evidence: tuple[OpaqueReference, ...] = ()
+    reconciliations: tuple[EffectReconciliation, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.scope, RecoveryEvidenceScope):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise LocalHostRecoveryUnavailableError(
+                "current recovery evidence must name one exact scope"
+            )
+        if self.authority_epoch < 0:
+            raise LocalHostRecoveryUnavailableError(
+                "current recovery evidence must name a non-negative authority epoch"
+            )
+        if len(self.approvals) > MAX_APPROVALS:
+            raise LocalHostRecoveryUnavailableError(
+                "current recovery evidence exceeds the bounded approval limit"
+            )
+        if len(self.retained_evidence) > MAX_EVIDENCE_REFS:
+            raise LocalHostRecoveryUnavailableError(
+                "current recovery evidence exceeds the bounded reference limit"
+            )
+        if len(self.reconciliations) > MAX_EFFECT_ATTEMPTS:
+            raise LocalHostRecoveryUnavailableError(
+                "current recovery evidence exceeds the bounded reconciliation limit"
+            )
+        approval_ids = [item.approval_id for item in self.approvals]
+        if len(set(approval_ids)) != len(approval_ids):
+            raise LocalHostRecoveryUnavailableError(
+                "current recovery evidence repeats an approval decision"
+            )
+        if len(set(self.retained_evidence)) != len(self.retained_evidence):
+            raise LocalHostRecoveryUnavailableError(
+                "current recovery evidence repeats a retained reference"
+            )
+        attempt_ids = [item.attempt_id for item in self.reconciliations]
+        if len(set(attempt_ids)) != len(attempt_ids):
+            raise LocalHostRecoveryUnavailableError(
+                "current recovery evidence names an attempt more than once"
+            )
+
+
+class RecoveryCurrentEvidenceSource(Protocol):
+    """Host-owned reader of current approvals, references and settlements.
+
+    ``read_current_evidence`` must be local and bounded, read only state this
+    host already holds for exactly ``scope``, and raise rather than return a
+    partial payload. It is bound once through :meth:`LocalHost.compose_recovery`
+    and is never accepted from a request, so a deserializable instance cannot
+    supply approvals or settlement evidence. The bound ``authority_epoch`` is
+    the one sampled for this admission; a reader that cannot speak for the
+    current epoch must raise or return a payload naming a different epoch,
+    which the host refuses as drift.
+    """
+
+    async def read_current_evidence(
+        self, *, scope: RecoveryEvidenceScope, authority_epoch: int
+    ) -> TrustedRecoveryEvidence:
+        """Return current evidence for exactly this scope and epoch, or raise."""
+        ...
+
+
+class _AbsentRecoveryEvidence:
+    """Fail-closed default when no current-evidence reader was composed.
+
+    It returns no approvals, references or reconciliations, so a checkpoint
+    that needs a current approval or a settlement still holds. This is a host
+    object, not a request field, and it never invents availability.
+    """
+
+    async def read_current_evidence(
+        self, *, scope: RecoveryEvidenceScope, authority_epoch: int
+    ) -> TrustedRecoveryEvidence:
+        return TrustedRecoveryEvidence(scope=scope, authority_epoch=authority_epoch)
+
+
+_ABSENT_RECOVERY_EVIDENCE: Final = _AbsentRecoveryEvidence()
+
+
+class LocalHostRecovery:
+    """Host-composed recovery admission over one open durable effect host.
+
+    Construct through :meth:`LocalHost.compose_recovery`. Every member is a
+    live host capability fixed once: the verified checkpoint reader, the
+    committed lifecycle read, the scoped journal evidence read, the authority
+    sampler and the optional reconciliation verifier. Nothing here writes,
+    retries, dispatches, reconciles an effect or creates a run; the returned
+    proposal is still only a linked plan that a later admission CAS must
+    consume.
+    """
+
+    __slots__ = (
+        "_authority",
+        "_checkpoints",
+        "_current_evidence",
+        "_evidence",
+        "_is_open",
+        "_lifecycle",
+        "_principal",
+        "_verifier",
+    )
+
+    def __init__(
+        self,
+        *,
+        principal: Principal,
+        checkpoints: LocalCheckpointRuntime,
+        lifecycle: RecoveryRunLifecyclePort,
+        evidence: RecoveryJournalEvidencePort,
+        authority: RecoveryAuthoritySource,
+        current_evidence: RecoveryCurrentEvidenceSource | None = None,
+        reconciliation_authority: RecoveryReconciliationAuthority | None = None,
+        is_open: Callable[[], bool] | None = None,
+    ) -> None:
+        if not isinstance(principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise LocalHostRecoveryUnavailableError(
+                "runtime recovery requires a trusted host principal"
+            )
+        if not isinstance(checkpoints, LocalCheckpointRuntime):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise LocalHostRecoveryUnavailableError(
+                "runtime recovery requires the verified protected checkpoint reader"
+            )
+        if checkpoints.principal != principal:
+            raise LocalHostRecoveryUnavailableError(
+                "the checkpoint reader must be bound to the same principal"
+            )
+        _require_sample(lifecycle, "read_run_state", "recovery lifecycle port")
+        _require_sample(evidence, "read_recovery_evidence", "journal evidence port")
+        _require_sample(authority, "sample", "recovery authority source")
+        if current_evidence is not None:
+            _require_sample(
+                current_evidence, "read_current_evidence", "current recovery evidence source"
+            )
+        if reconciliation_authority is not None:
+            _require_sample(
+                reconciliation_authority, "attest", "reconciliation attestation authority"
+            )
+        if is_open is not None and not callable(is_open):
+            raise LocalHostRecoveryUnavailableError("the host liveness probe must be callable")
+        self._principal = principal
+        self._checkpoints = checkpoints
+        self._lifecycle = lifecycle
+        self._evidence = evidence
+        self._authority = authority
+        self._current_evidence = current_evidence or _ABSENT_RECOVERY_EVIDENCE
+        self._verifier = reconciliation_authority
+        self._is_open = is_open
+
+    @property
+    def checkpoints(self) -> LocalCheckpointRuntime:
+        """Return the verified checkpoint reader admissions are bound to."""
+        return self._checkpoints
+
+    async def propose(self, request: LocalHostRecoveryRequest) -> RecoveryProposal:
+        """Load trusted evidence, sample authority, then run pure admission.
+
+        Order is deliberate: the committed lifecycle state is read first, the
+        exact scoped checkpoint is loaded through the protected reader, the
+        bounded journal snapshot is read for the same run, the host clock and
+        current authority are sampled, and only then is the current-evidence
+        reader asked for approvals, references and settlements at that sampled
+        epoch. Recovery policy is applied by the shared admission contract
+        afterwards, so an active, completed or drifted run is refused there
+        rather than by a second local rule. Any unreadable trusted input raises
+        a typed refusal and no proposal exists. If the host closed while an
+        async read was in flight, or the evidence names another scope or epoch,
+        the admission refuses instead of returning a proposal.
+        """
+        state = await self._read_run_state(request)
+        checkpoint, retained = await self._checkpoints.read_committed(
+            session_id=request.session_id,
+            run_id=request.run_id,
+            checkpoint_id=request.checkpoint_id,
+        )
+        snapshot = await self._read_snapshot(request)
+        sampled = self._sample_authority()
+        current = await self._read_current_evidence(request, retained.task_id, sampled)
+        self._require_open()
+        latest = self._sample_authority()
+        authority = latest.to_authority()
+        if authority != sampled.to_authority():
+            raise RecoveryPolicyDriftError(
+                "recovery authority changed while reading current evidence"
+            )
+        if latest.now < sampled.now:
+            raise HostRecoveryEvidenceError("the trusted clock moved backwards during recovery")
+        return propose_journal_recovery(
+            JournalRecoveryRequest(
+                principal=self._principal,
+                checkpoint=checkpoint,
+                retained=retained,
+                authority=authority,
+                original_state=state,
+                snapshot=snapshot,
+                approvals=current.approvals,
+                retained_evidence=current.retained_evidence,
+                reconciliations=current.reconciliations,
+                new_run_id=request.new_run_id,
+                allocation=request.allocation,
+                now=latest.now,
+            ),
+            reconciliation_authority=self._verifier,
+        )
+
+    def _require_open(self) -> None:
+        """Refuse after an async read if the host has begun closing."""
+        if self._is_open is not None and not self._is_open():
+            raise LocalHostClosedError("local host storage was closed during recovery admission")
+
+    async def _read_run_state(self, request: LocalHostRecoveryRequest) -> RunState:
+        try:
+            state = await self._lifecycle.read_run_state(
+                session_id=request.session_id, run_id=request.run_id
+            )
+        except Exception as exc:
+            raise HostRecoveryEvidenceError(
+                "the committed run lifecycle state is unavailable"
+            ) from exc
+        if not isinstance(state, RunState):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise HostRecoveryEvidenceError(
+                "the lifecycle port returned something other than a run state"
+            )
+        return state
+
+    async def _read_snapshot(self, request: LocalHostRecoveryRequest) -> RecoveryJournalSnapshot:
+        scope = RecoveryEffectScope(
+            owner_id=self._principal.owner_id,
+            tenant_id=self._principal.tenant_id,
+            run_id=request.run_id,
+        )
+        try:
+            snapshot = await self._evidence.read_recovery_evidence(scope=scope)
+        except Exception as exc:
+            raise HostRecoveryEvidenceError("durable journal evidence is unavailable") from exc
+        if not isinstance(snapshot, RecoveryJournalSnapshot):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise HostRecoveryEvidenceError(
+                "the journal evidence port returned something other than a snapshot"
+            )
+        return snapshot
+
+    def _sample_authority(self) -> TrustedRecoveryAuthority:
+        sampled = self._authority.sample()
+        if not isinstance(sampled, TrustedRecoveryAuthority):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise LocalHostRecoveryUnavailableError(
+                "the recovery authority source must return one trusted sample"
+            )
+        return sampled
+
+    async def _read_current_evidence(
+        self,
+        request: LocalHostRecoveryRequest,
+        task_id: UUID,
+        sampled: TrustedRecoveryAuthority,
+    ) -> TrustedRecoveryEvidence:
+        """Read bounded current evidence for exactly this scope and epoch.
+
+        The scope is derived from the trusted principal and the verified
+        retained checkpoint, never from the request, and the sampled epoch is
+        passed so a reader cannot silently answer for an authority that has
+        already changed. A payload naming another scope or epoch, a partial
+        snapshot, a wrong type or any read failure is a typed refusal.
+        """
+        scope = RecoveryEvidenceScope(
+            owner_id=self._principal.owner_id,
+            tenant_id=self._principal.tenant_id,
+            run_id=request.run_id,
+            task_id=task_id,
+        )
+        try:
+            current = await self._current_evidence.read_current_evidence(
+                scope=scope, authority_epoch=sampled.authority_epoch
+            )
+        except Exception as exc:
+            raise HostRecoveryEvidenceError(
+                "current recovery approvals and settlement evidence are unavailable"
+            ) from exc
+        if not isinstance(current, TrustedRecoveryEvidence):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise HostRecoveryEvidenceError(
+                "the current-evidence source returned something other than trusted evidence"
+            )
+        if current.scope != scope:
+            raise HostRecoveryEvidenceError(
+                "current recovery evidence belongs to another owner, tenant, run or task"
+            )
+        if current.authority_epoch != sampled.authority_epoch:
+            raise RecoveryPolicyDriftError(
+                "current recovery evidence was read under a different authority epoch"
+            )
+        return current
+
+
+def _require_sample(target: object, method: str, label: str) -> None:
+    """Refuse a composed member that cannot perform its one bound operation."""
+    if not callable(getattr(target, method, None)):
+        raise LocalHostRecoveryUnavailableError(f"{label} must provide {method}()")
+
+
 class LocalHost:
     """One composed local runtime host.
 
@@ -165,6 +632,7 @@ class LocalHost:
         database_path: Path | None,
         release: _StorageRelease,
         effects: LocalHostEffectSupport | None = None,
+        recovery: LocalHostRecovery | None = None,
     ) -> None:
         self._principal = principal
         self._mode = mode
@@ -172,6 +640,7 @@ class LocalHost:
         self._capabilities = capabilities
         self._database_path = database_path
         self._effects = effects
+        self._recovery = recovery
         self._release: _StorageRelease | None = release
         self._closed = False
         self._close_lock = asyncio.Lock()
@@ -291,6 +760,80 @@ class LocalHost:
     def database_path(self) -> Path | None:
         """Return the durable database file, or ``None`` in memory mode."""
         return self._database_path
+
+    def compose_recovery(
+        self,
+        *,
+        checkpoints: LocalCheckpointRuntime,
+        lifecycle: RecoveryRunLifecyclePort,
+        evidence: RecoveryJournalEvidencePort,
+        authority: RecoveryAuthoritySource,
+        current_evidence: RecoveryCurrentEvidenceSource | None = None,
+        reconciliation_authority: RecoveryReconciliationAuthority | None = None,
+    ) -> LocalHostRecovery:
+        """Bind one runtime recovery entry to this open host, exactly once.
+
+        Composition is a host act: every member is a live capability, and the
+        checkpoint reader must be bound to this host's own storage instance and
+        principal, so a checkpoint written elsewhere can never be admitted here.
+        Recovery also requires the durable effect seam, because the journal
+        evidence it consumes lives behind that seam.
+
+        ``current_evidence`` is the host-owned reader for current approvals,
+        retained references and settlement evidence. It is optional for
+        compatibility: without it the entry uses a host-owned empty reader, so a
+        checkpoint that needs a current approval or settlement still holds.
+        It is never supplied through a request.
+
+        A closed, memory-mode, effect-less or already-composed host refuses
+        instead of degrading.
+        """
+        if self._closed:
+            raise LocalHostClosedError("local host storage is closed")
+        if self._mode is not LocalPersistenceMode.SQLITE or self._effects is None:
+            raise LocalHostRecoveryUnavailableError(
+                "runtime recovery requires durable effect support"
+            )
+        if self._recovery is not None:
+            raise LocalHostRecoveryUnavailableError(
+                "runtime recovery is already composed for this host"
+            )
+        if not isinstance(checkpoints, LocalCheckpointRuntime):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise LocalHostRecoveryUnavailableError(
+                "runtime recovery requires the verified protected checkpoint reader"
+            )
+        if checkpoints.storage is not self._storage:  # pyright: ignore[reportUnnecessaryComparison]
+            raise LocalHostRecoveryUnavailableError(
+                "the checkpoint reader must be bound to this host's storage"
+            )
+        recovery = LocalHostRecovery(
+            principal=self._principal,
+            checkpoints=checkpoints,
+            lifecycle=lifecycle,
+            evidence=evidence,
+            authority=authority,
+            current_evidence=current_evidence,
+            reconciliation_authority=reconciliation_authority,
+            is_open=lambda: not self._closed,
+        )
+        self._recovery = recovery
+        return recovery
+
+    @property
+    def recovery(self) -> LocalHostRecovery:
+        """Return the composed recovery entry or raise when it is unavailable."""
+        if self._closed:
+            raise LocalHostClosedError("local host storage is closed")
+        if self._recovery is None:
+            raise LocalHostRecoveryUnavailableError(
+                "this host was opened without a composed runtime recovery entry"
+            )
+        return self._recovery
+
+    async def propose_recovery(self, request: LocalHostRecoveryRequest) -> RecoveryProposal:
+        """Return one linked recovery proposal from the composed host entry."""
+        recovery = self.recovery
+        return await recovery.propose(request)
 
     @property
     def closed(self) -> bool:
@@ -462,6 +1005,7 @@ async def _close_owned(release: _StorageRelease) -> None:
 
 __all__ = [
     "DEFAULT_DATABASE_NAME",
+    "HostRecoveryEvidenceError",
     "HostStorage",
     "LocalHost",
     "LocalHostClosedError",
@@ -469,5 +1013,15 @@ __all__ = [
     "LocalHostEffectConfig",
     "LocalHostEffectSupport",
     "LocalHostEffectUnavailableError",
+    "LocalHostRecovery",
+    "LocalHostRecoveryRequest",
+    "LocalHostRecoveryUnavailableError",
     "LocalPersistenceMode",
+    "RecoveryAuthoritySource",
+    "RecoveryCurrentEvidenceSource",
+    "RecoveryEvidenceScope",
+    "RecoveryJournalEvidencePort",
+    "RecoveryRunLifecyclePort",
+    "TrustedRecoveryAuthority",
+    "TrustedRecoveryEvidence",
 ]
