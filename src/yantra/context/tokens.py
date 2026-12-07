@@ -1,10 +1,10 @@
 """Pre-tokenization size caps and a conservative default token estimator.
 
 Provider tokenizers differ, so the compiler never assumes an exact count. The
-default estimator deliberately over-estimates (~3 UTF-8 bytes per token, rounded
-up) and every estimate is labelled by the strategy version recorded in the
-compiled context. A provider-specific estimator can be injected later; it must
-implement :class:`TokenEstimator`.
+default estimator deliberately over-estimates: one token per UTF-8 byte, which
+is never below the real count for normal text. Every estimate is labelled by
+the strategy version recorded in the compiled context. A provider-specific
+estimator can be injected later; it must implement :class:`TokenEstimator`.
 
 Sizes are capped here, before any estimator runs, so hostile or accidental
 multi-megabyte payloads are rejected instead of being walked character by

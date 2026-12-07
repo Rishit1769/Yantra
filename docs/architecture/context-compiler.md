@@ -1,8 +1,8 @@
 # Bounded Context Compiler
 
-Status: implemented and unit-tested (`YANTRA-002`-era F04 slice). Runtime wiring, caches and retrieval remain separate work.
+Status: implemented and unit-tested (`YANTRA-002`-era F04 slice). The local runtime request boundary now composes it behind an explicit opt-in; remote retrieval, caches and provider-aware tokenizers remain separate work.
 
-The compiler in `yantra.context` turns caller-described segments into one frozen, digest-bound `CompiledContext`. It implements dream_build 7.1-7.5 for the *pure* part of context assembly only: no I/O, no retrieval, no provider call, no credential access and no secret fields.
+The compiler in `yantra.context` turns caller-described segments into one frozen, digest-bound `CompiledContext`. It implements dream_build 7.1-7.5 for the *pure* part of context assembly only: no I/O, no retrieval, no provider call, no credential access and no secret fields. `yantra.context.assembly` is the narrow host bridge that derives segments from typed runtime messages.
 
 ## Contract
 
@@ -40,9 +40,27 @@ Tool schemas are validated canonical JSON (`ToolSchemaContent`) and are indivisi
 
 ## Errors
 
-- `ContextContractError` — invalid segment, duplicate id, trust/role violation, invalid or oversized schema, oversize text.
+- `ContextContractError` — invalid segment, duplicate id, trust/role violation, invalid or oversized schema, oversize text, no active user objective.
 - `ContextBudgetExceededError` — mandatory material plus output reserve exceeds capacity. Raised before any provider call.
+- `ContextModelLimitUnavailableError` — the selected model's real context window is unknown while compilation is explicitly enabled.
+
+## Runtime assembly (local request boundary)
+
+`AgentExecutionEngine(context_settings=RuntimeContextSettings(...))` is an explicit opt-in. Without it the engine sends exactly the requests it sent before; `estimated_input_tokens` stays unset.
+
+When enabled, every model turn is assembled from the typed messages already held by the loop:
+
+- host `system`/`developer` messages become trusted mandatory policy segments;
+- the most recent user message becomes the mandatory active objective;
+- every other message becomes optional history, grouped so an assistant tool-call message and its tool results are one indivisible unit; a unit with an unanswered call is marked required so pending evidence cannot be dropped;
+- authorized tool schemas from the existing `_schemas` selection become mandatory schema segments for budgeting only and are forwarded unchanged through the gateway's typed `tools` channel.
+
+Capacity is the smaller of the model context window and any remaining run token budget. `ModelGateway.describe` reads local model metadata. The configured output reserve is capped by the model's known output limit, and the gateway request uses that reserve or any tighter scheduler limit. An unknown context window refuses the request.
+
+A refusal settles the run as `FAILED` with `error_code` `context_budget_exceeded`, `context_window_unavailable` or `context_contract_error` and termination reason `TOKEN_BUDGET`, before any provider call. Admitted requests pass the compiled message list and its input-token estimate to the gateway; tool schemas are not repeated as message text.
+
+Known limits: one history unit must fit the inline 65 536-byte segment cap (larger host content must be split or referenced by a pagination layer); message framing is covered by the optional safety margin; no retrieval, summarization, redaction or provider-aware tokenizer is performed here.
 
 ## Not in this slice
 
-Runtime assembly from a session, provider-aware tokenizers, caches, memory/history retrieval, summaries, redaction and provider request rendering. The compiler is pure so those layers can compose it without changing these contracts.
+Provider-aware tokenizers, caches, memory/history retrieval, summaries, redaction and provider request rendering. The compiler is pure so those layers can compose it without changing these contracts.

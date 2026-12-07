@@ -11,6 +11,12 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict
 
+from yantra.context.assembly import (
+    AssembledRequest,
+    RuntimeContextSettings,
+    assemble_request_context,
+)
+from yantra.context.errors import ContextCompilationError, ContextModelLimitUnavailableError
 from yantra.core.contracts import TokenUsage
 from yantra.core.errors import (
     ConfigurationError,
@@ -278,6 +284,16 @@ class ExactGrantResolver(Protocol):
         run_id: UUID,
         call_id: str,
     ) -> ExactGrantResolution | None: ...
+
+
+def _failure_reason(exc: BaseException) -> AgentTerminationReason:
+    """Map a bounded loop failure to its public termination reason."""
+    if isinstance(exc, ContextCompilationError):
+        # A refused request is a budget/capacity outcome: the provider was never called.
+        return AgentTerminationReason.TOKEN_BUDGET
+    if isinstance(exc, ValueError):
+        return AgentTerminationReason.INVALID_RESPONSE
+    return AgentTerminationReason.TOOL_FAILURE
 
 
 def _denied(reason: PolicyReason) -> PolicyDecision:
@@ -582,6 +598,7 @@ class AgentExecutionEngine:
         exact_grant_resolver: ExactGrantResolver | None = None,
         durable_effect_dispatch: DurableEffectDispatch | None = None,
         checkpoint_runtime: LocalCheckpointRuntime | None = None,
+        context_settings: RuntimeContextSettings | None = None,
         terminal_settlement_allowance_seconds: float = (
             DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS
         ),
@@ -654,6 +671,13 @@ class AgentExecutionEngine:
         ):
             raise TypeError("checkpoint_runtime must be a host-composed LocalCheckpointRuntime")
         self.checkpoint_runtime = checkpoint_runtime
+        # Explicit opt-in to compiler-bounded model requests. Without it the
+        # engine sends exactly the messages it sent before.
+        if context_settings is not None and not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance]
+            context_settings, RuntimeContextSettings
+        ):
+            raise TypeError("context_settings must be host-composed RuntimeContextSettings")
+        self.context_settings = context_settings
         self.approval_provider = approval_provider
         self.approval_store = approval_store or InMemoryApprovalStore()
         if not 0 < approval_ttl_seconds <= 3600:
@@ -1208,13 +1232,17 @@ class AgentExecutionEngine:
                         else max(1, config.token_budget - total_usage.total_tokens)
                     )
 
-                async def request_model(output_token_limit: int | None) -> GatewayResponse:
-                    return await self.gateway.generate(
-                        model=config.model,
+                async def request_model(
+                    output_token_limit: int | None,
+                    *,
+                    context_limit: int | None = remaining_tokens,
+                ) -> GatewayResponse:
+                    return await self._generate_request(
+                        config=config,
                         messages=messages,
-                        tools=self._schemas(config, active_principal),
-                        generation=GenerationSettings(max_output_tokens=output_token_limit),
-                        timeout_seconds=config.timeout_seconds,
+                        principal=active_principal,
+                        remaining_tokens=context_limit,
+                        output_token_limit=output_token_limit,
                     )
 
                 provider_lease: AdmissionLease | None = None
@@ -1987,11 +2015,7 @@ class AgentExecutionEngine:
             return self._result(
                 config,
                 failed,
-                (
-                    AgentTerminationReason.INVALID_RESPONSE
-                    if isinstance(exc, ValueError)
-                    else AgentTerminationReason.TOOL_FAILURE
-                ),
+                _failure_reason(exc),
                 steps,
                 tool_results,
                 total_usage,
@@ -2034,6 +2058,80 @@ class AgentExecutionEngine:
             finally:
                 self._active_runs -= 1
                 await self._stop_maintenance_if_idle()
+
+    async def _generate_request(
+        self,
+        *,
+        config: AgentRunConfig,
+        messages: Sequence[Message],
+        principal: Principal,
+        remaining_tokens: int | None,
+        output_token_limit: int | None,
+    ) -> GatewayResponse:
+        """Send one request; with compilation enabled it is bounded first.
+
+        Compilation failures raise a typed :class:`ContextCompilationError`
+        before the gateway is contacted, so the caller's existing failure
+        handling records the run without any provider call.
+        """
+        tool_schemas = self._schemas(config, principal)
+        generation = GenerationSettings(max_output_tokens=output_token_limit)
+        if self.context_settings is None:
+            return await self.gateway.generate(
+                model=config.model,
+                messages=messages,
+                tools=tool_schemas,
+                generation=generation,
+                timeout_seconds=config.timeout_seconds,
+            )
+        assembled = await self._assemble_context(config, messages, tool_schemas, remaining_tokens)
+        reserved_output = assembled.compiled.reserved_output
+        bounded_output = (
+            reserved_output
+            if output_token_limit is None
+            else min(output_token_limit, reserved_output)
+        )
+        return await self.gateway.generate(
+            model=config.model,
+            messages=assembled.messages,
+            tools=assembled.tool_schemas,
+            generation=GenerationSettings(max_output_tokens=bounded_output),
+            timeout_seconds=config.timeout_seconds,
+            estimated_input_tokens=assembled.input_tokens,
+        )
+
+    async def _assemble_context(
+        self,
+        config: AgentRunConfig,
+        messages: Sequence[Message],
+        tool_schemas: Sequence[ProviderToolSchema],
+        remaining_tokens: int | None,
+    ) -> AssembledRequest:
+        """Compile the outgoing request from real model metadata, or fail closed.
+
+        The capacity is the smaller of the model's declared context window and
+        the run's remaining token budget. An unknown context window is refused
+        rather than replaced by an invented provider limit.
+        """
+        settings = self.context_settings
+        assert settings is not None
+        description = await self.gateway.describe(config.model)
+        window = description.context_window_tokens
+        if window is None:
+            raise ContextModelLimitUnavailableError(
+                "the model context window is unknown; refusing an unbounded request"
+            )
+        capacity = window if remaining_tokens is None else min(window, remaining_tokens)
+        reserved = settings.default_output_reserve_tokens
+        if description.max_output_tokens is not None:
+            reserved = min(reserved, description.max_output_tokens)
+        return assemble_request_context(
+            messages,
+            model_context_tokens=capacity,
+            reserved_output_tokens=reserved,
+            tool_schemas=tool_schemas,
+            settings=settings,
+        )
 
     def _schemas(
         self, config: AgentRunConfig, principal: Principal

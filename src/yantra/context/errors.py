@@ -26,3 +26,13 @@ class ContextBudgetExceededError(ContextCompilationError):
     """Mandatory context plus output reserve does not fit the model budget."""
 
     code = "context_budget_exceeded"
+
+
+class ContextModelLimitUnavailableError(ContextCompilationError):
+    """The selected model's real context window is unknown.
+
+    Explicitly enabled compilation fails closed rather than inventing a provider
+    limit or sending an unbounded request.
+    """
+
+    code = "context_window_unavailable"
