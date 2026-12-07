@@ -9,6 +9,12 @@ private byte store. One call:
   active, owner- and tenant-scoped metadata row (``get_artifact_metadata``), so
   a missing row, a foreign row, another tenant and a tombstone all stay in the
   shared ``record_not_found`` category;
+* when a lease id is supplied, requires one exact live lease issued by the
+  artifact writer against the same owner, tenant, artifact version and digest.
+  The lease is re-read after the bytes in a fresh snapshot and must still be
+  live and unchanged. It is not an authority of its own: it never authorizes a
+  read and never defeats a tombstone, a revoked lineage, an epoch change or its
+  own expiry;
 * takes a fresh, caller-supplied trusted authority sample *before* touching
   bytes: the live configuration epoch, the live provider policy version, the
   trusted current time and one proof per declared deletion dependency. The
@@ -54,11 +60,13 @@ Trust boundary
 
 What this module deliberately does not claim
 --------------------------------------------
-* It does not take a lease. Revocation is enforced at the end of this call; a
-  tombstone or dependency revocation committed after the final sample and
-  metadata recheck but before the caller uses the returned bytes is a residual
-  in-flight window that a later read/lease lifecycle unit must close. Bytes
-  that were already returned cannot be recalled.
+* It does not itself take or release a lease. The composed SQLite surface
+  issues one existing lease through the writer and passes its id here, so
+  revocation is enforced before and after the byte read; a tombstone or
+  dependency revocation committed after the final sample and metadata recheck
+  but before the caller uses the returned bytes is a residual in-flight window
+  that a later purge/lease lifecycle unit must close. Bytes that were already
+  returned cannot be recalled.
 * It does not write, move, unlink, sweep, encrypt or back up artifact bytes, and
   it does not integrate the main SQLite writer, migration ledger or connection
   pool. The connection is caller-owned and must be idle with autocommit
@@ -96,6 +104,12 @@ from yantra.storage.artifact_bytes import (
     MAX_ARTIFACT_BYTES,
     ArtifactByteError,
     ArtifactByteReader,
+)
+from yantra.storage.artifact_leases import (
+    ArtifactLease,
+    ArtifactLeaseError,
+    ArtifactLeaseState,
+    get_artifact_lease,
 )
 from yantra.storage.artifact_metadata import (
     ArtifactMetadataError,
@@ -177,6 +191,17 @@ class ArtifactReadRevoked(ArtifactReadError):
     """Access was revoked or could not be revalidated after the bytes were read."""
 
     code = "artifact_read_revoked"
+
+
+class ArtifactReadLeaseUnavailable(ArtifactReadError):
+    """The required in-flight read lease is absent, foreign, stale or mismatched.
+
+    A lease protects bytes for one in-flight read against cleanup; it never
+    authorizes a read and never defeats a tombstone, a revoked lineage or an
+    epoch change. This error is raised before any byte is read.
+    """
+
+    code = "artifact_read_lease_unavailable"
 
 
 # ---------------------------------------------------------------------------
@@ -370,6 +395,12 @@ def _require_artifact_id(value: object) -> None:
         raise ValueError("artifact_id must be a UUID")
 
 
+def _require_lease_id(value: object) -> UUID:
+    if not isinstance(value, UUID):
+        raise ValueError("lease_id must be a UUID")
+    return value
+
+
 def _require_limit(value: object) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= MAX_ARTIFACT_BYTES:
         raise ValueError(f"max_bytes must be between 1 and {MAX_ARTIFACT_BYTES}")
@@ -416,21 +447,32 @@ def read_artifact_bytes(
     reader: ArtifactByteReader,
     sampler: ArtifactAuthoritySampler,
     request: ArtifactReadRequest,
+    lease_id: UUID | None = None,
 ) -> ArtifactReadResult:
     """Return one artifact's verified bytes after scoped, current authorization.
 
     Order is deliberate: active scoped metadata, a fresh trusted authority
-    sample, lineage authorization against immutable requested terms, a bounded
-    verified byte read, a second fresh sample that must agree with the first,
-    and then a metadata re-read plus access decision on an idle connection
-    before anything is returned.
+    sample, lineage authorization against immutable requested terms, an exact
+    live in-flight lease when one is required, a bounded verified byte read, a
+    second fresh sample that must agree with the first, a lease re-read that
+    must still be live and unchanged, and then a metadata re-read plus access
+    decision on an idle connection before anything is returned.
+
+    ``lease_id`` binds the read to one lease already issued by the artifact
+    writer against the exact active owner/tenant/version/digest. It protects
+    the bytes for this call only: it never authorizes the read, never survives
+    a tombstone, a revoked lineage, an epoch change or its own expiry, and any
+    post-read difference discards the bytes. A caller that does not supply a
+    lease gets the strictly weaker unleased read seam.
 
     A missing/foreign/tombstoned row raises ``ArtifactMetadataNotFound``; a
     denial raises ``ArtifactReadDenied``; unavailable bytes raise
     ``ArtifactReadUnavailable``; unprovable or revoked dependency evidence
-    before the read raises ``ArtifactReadAuthorityUnavailable``; a non-idle
-    connection raises ``ArtifactReadSnapshotError``; any change observed after
-    the read raises ``ArtifactReadRevoked`` and returns no bytes.
+    before the read raises ``ArtifactReadAuthorityUnavailable``; a missing,
+    foreign or expired lease raises ``ArtifactReadLeaseUnavailable``; a
+    non-idle connection raises ``ArtifactReadSnapshotError``; any change
+    observed after the read raises ``ArtifactReadRevoked`` and returns no
+    bytes.
 
     Blocking: run it on a worker thread with a caller-owned idle connection.
     """
@@ -438,6 +480,7 @@ def read_artifact_bytes(
     byte_reader = _require_reader(reader)
     authority = _require_sampler(sampler)
     resolved = _require_request(request)
+    bound_lease = None if lease_id is None else _require_lease_id(lease_id)
 
     _require_idle_connection(connection)
     record = get_artifact_metadata(
@@ -462,6 +505,17 @@ def read_artifact_bytes(
         terms=resolved.access,
         sample=before,
     )
+    if bound_lease is not None:
+        before_lease = _require_read_lease(
+            connection,
+            principal=authenticated,
+            record=record,
+            lease_id=bound_lease,
+            now=before.now,
+            error=ArtifactReadLeaseUnavailable,
+        )
+    else:
+        before_lease = None
 
     if record.size_bytes > resolved.max_bytes:
         raise ArtifactReadLimitExceeded(
@@ -480,6 +534,15 @@ def read_artifact_bytes(
         key="after",
         error=ArtifactReadRevoked,
     )
+    if bound_lease is not None:
+        _confirm_read_lease(
+            connection,
+            principal=authenticated,
+            record=record,
+            lease=before_lease,
+            lease_id=bound_lease,
+            now=after.now,
+        )
     _confirm_unchanged_authorization(
         connection,
         principal=authenticated,
@@ -618,6 +681,91 @@ def _require_idle_connection(connection: sqlite3.Connection) -> None:
         )
 
 
+def _fetch_read_lease(
+    connection: sqlite3.Connection,
+    *,
+    principal: Principal,
+    record: ArtifactMetadataRecord,
+    lease_id: UUID,
+    now: datetime,
+    error: type[ArtifactReadError],
+) -> ArtifactLease:
+    """Load one scoped lease and require an exact live match for this record.
+
+    A missing lease, another owner's or tenant's lease, a stale version, a
+    different digest and an expired or released lease are all collapsed into
+    one typed read failure without disclosing which condition applied.
+    """
+    try:
+        lease = get_artifact_lease(connection, principal=principal, lease_id=lease_id)
+    except ArtifactLeaseError:
+        raise error("artifact read lease is not available") from None
+    if (
+        lease.owner_id != principal.owner_id
+        or lease.tenant_id != principal.tenant_id
+        or lease.artifact_id != record.artifact_id
+        or lease.artifact_version != record.version
+        or lease.digest != record.digest
+        or lease.state is not ArtifactLeaseState.LIVE
+        or now < lease.issued_at
+        or not lease.is_live(now)
+    ):
+        raise error("artifact read lease does not cover this read")
+    return lease
+
+
+def _require_read_lease(
+    connection: sqlite3.Connection,
+    *,
+    principal: Principal,
+    record: ArtifactMetadataRecord,
+    lease_id: UUID,
+    now: datetime,
+    error: type[ArtifactReadError],
+) -> ArtifactLease:
+    """Require the in-flight lease before any byte is read."""
+    return _fetch_read_lease(
+        connection,
+        principal=principal,
+        record=record,
+        lease_id=lease_id,
+        now=now,
+        error=error,
+    )
+
+
+def _confirm_read_lease(
+    connection: sqlite3.Connection,
+    *,
+    principal: Principal,
+    record: ArtifactMetadataRecord,
+    lease: ArtifactLease | None,
+    lease_id: UUID,
+    now: datetime,
+) -> None:
+    """Re-read the lease in a fresh snapshot and discard bytes on any change.
+
+    The lease must still be live at the post-read trusted time and must be the
+    exact same committed evidence observed before the read. Release, expiry,
+    reassignment or a replaced lease all revoke the result.
+    """
+    if lease is None:
+        raise ArtifactReadRevoked("artifact access could not be revalidated during the read")
+    try:
+        current = _fetch_read_lease(
+            connection,
+            principal=principal,
+            record=record,
+            lease_id=lease_id,
+            now=now,
+            error=ArtifactReadRevoked,
+        )
+    except ArtifactReadError:
+        raise ArtifactReadRevoked("artifact read lease was revoked during the read") from None
+    if current != lease:
+        raise ArtifactReadRevoked("artifact read lease changed during the read")
+
+
 def _confirm_unchanged_authorization(
     connection: sqlite3.Connection,
     *,
@@ -658,6 +806,7 @@ __all__ = [
     "ArtifactReadAuthorityUnavailable",
     "ArtifactReadDenied",
     "ArtifactReadError",
+    "ArtifactReadLeaseUnavailable",
     "ArtifactReadLimitExceeded",
     "ArtifactReadRequest",
     "ArtifactReadResult",

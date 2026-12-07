@@ -54,9 +54,12 @@ What this module deliberately does not claim
 * A tombstone revokes metadata access immediately and is retained as pending
   cleanup evidence, but the physical bytes stay until a later purge proves
   eligibility.
-* ``ArtifactByteReader`` and ``read_artifact_bytes`` are not wired here. The
-  authorized read seam still requires its own host sampler and in-flight lease
-  coverage.
+* ``ArtifactByteReader`` and ``read_artifact_bytes`` are composed here only
+  when the host binds an authority sampler and a protected reader (or the
+  artifact root). A read additionally requires a live lease the writer issued
+  for the exact active owner/tenant/version/digest; the lease is re-verified
+  after the bytes and never authorizes the read. Hosts that bind neither still
+  have metadata and lease reads but fail closed on read.
 * Disaster recovery is unchanged: the pre-migration snapshot covers the
   database file only, and this module does not add an artifact manifest.
 """
@@ -75,7 +78,9 @@ from yantra.core.errors import StorageError
 from yantra.core.identity import Principal
 from yantra.core.lineage import Lineage
 from yantra.storage.artifact_bytes import (
+    ArtifactByteError,
     ArtifactByteInvalidRequestError,
+    ArtifactByteReader,
     ArtifactByteReceipt,
     ArtifactByteStager,
 )
@@ -98,6 +103,12 @@ from yantra.storage.artifact_metadata import (
     get_artifact_metadata,
     register_artifact_metadata,
     tombstone_artifact_metadata,
+)
+from yantra.storage.artifact_read import (
+    ArtifactAuthoritySampler,
+    ArtifactReadRequest,
+    ArtifactReadResult,
+    read_artifact_bytes,
 )
 
 _ResultT = TypeVar("_ResultT")
@@ -330,6 +341,12 @@ def _require_expected_version(value: object) -> int:
     return value
 
 
+def _require_read_request(value: object) -> ArtifactReadRequest:
+    if not isinstance(value, ArtifactReadRequest):
+        raise TypeError("request must be an ArtifactReadRequest")
+    return value
+
+
 def _require_lineage(value: object) -> Lineage:
     if not isinstance(value, Lineage):
         raise TypeError("lineage must be a validated Lineage")
@@ -476,11 +493,41 @@ class SQLiteArtifactStore:
         *,
         stager: ArtifactByteStager | None,
         clock: ArtifactClockSource | None,
+        reader: ArtifactByteReader | None = None,
+        authority_sampler: ArtifactAuthoritySampler | None = None,
     ) -> None:
         self._engine = engine
         self._principal = principal
         self._stager = stager
         self._clock = clock
+        self._reader = reader
+        self._authority_sampler = authority_sampler
+
+    def bind_verified_read(
+        self,
+        *,
+        reader: ArtifactByteReader | None = None,
+        authority_sampler: ArtifactAuthoritySampler | None = None,
+    ) -> SQLiteArtifactStore:
+        """Return a copy with the host-trusted verified-read seams bound.
+
+        This is a trusted host-composition entry point: the reader must be an
+        already-open reader over the same protected store, and the sampler must
+        be the host's live authority source. Neither is ever accepted from a
+        request or model surface, and neither widens what a read may request.
+        The bound reader stays host-owned; when it is omitted the read opens
+        the verified root that was host-bound with the stager.
+        """
+        return SQLiteArtifactStore(
+            self._engine,
+            self._principal,
+            stager=self._stager,
+            clock=self._clock,
+            reader=self._reader if reader is None else reader,
+            authority_sampler=(
+                self._authority_sampler if authority_sampler is None else authority_sampler
+            ),
+        )
 
     @property
     def principal(self) -> Principal:
@@ -614,6 +661,75 @@ class SQLiteArtifactStore:
                 clock=self._clock,
             )
         )
+
+    async def read(
+        self,
+        *,
+        request: ArtifactReadRequest,
+        lease_id: UUID,
+    ) -> ArtifactReadResult:
+        """Return one artifact's verified bytes under a live in-flight lease.
+
+        Runs on one bounded reader-pool connection in autocommit mode, which is
+        what makes the post-read metadata and lease rechecks see fresh
+        committed state. The request carries only the artifact id, an explicit
+        byte limit and pinned access terms; the lease id names a lease the
+        writer already issued against the exact active owner/tenant/version and
+        digest. The lease protects the bytes for this call and is re-verified
+        after the read, but it never authorizes the read: a tombstoned,
+        revoked, expired or foreign artifact fails closed exactly as it does
+        without a lease.
+
+        Fails closed with ``ArtifactStoreUnavailableError`` when the host did
+        not bind an authority sampler or any protected root/reader.
+        """
+        resolved = _require_read_request(request)
+        target = _require_lease_id(lease_id)
+        sampler = self._authority_sampler
+        if sampler is None:
+            raise ArtifactStoreUnavailableError(
+                "no host artifact authority sampler is configured for this store"
+            )
+        bound_reader = self._reader
+        if bound_reader is None and self._stager is None:
+            raise ArtifactStoreUnavailableError(
+                "no host artifact root is configured for this store"
+            )
+
+        def operation(connection: sqlite3.Connection) -> ArtifactReadResult:
+            reader = bound_reader
+            owned: ArtifactByteReader | None = None
+            if reader is None:
+                stager = self._stager
+                if stager is None:  # pragma: no cover - guarded before submit
+                    raise ArtifactStoreUnavailableError(
+                        "no host artifact root is configured for this store"
+                    )
+                try:
+                    owned = ArtifactByteReader.open(stager.directory)
+                except ArtifactByteError:
+                    raise ArtifactStoreUnavailableError(
+                        "the host artifact root is not readable"
+                    ) from None
+                reader = owned
+            try:
+                if self._stager is not None and reader.identity != self._stager.identity:
+                    raise ArtifactStoreUnavailableError(
+                        "the reader does not match the host artifact root"
+                    )
+                return read_artifact_bytes(
+                    connection,
+                    principal=self._principal,
+                    reader=reader,
+                    sampler=sampler,
+                    request=resolved,
+                    lease_id=target,
+                )
+            finally:
+                if owned is not None:
+                    owned.close()
+
+        return await self._engine.submit_read(operation)
 
     async def get_artifact(self, artifact_id: UUID) -> ArtifactMetadataRecord:
         """Return one active, scoped metadata record from the reader pool."""
