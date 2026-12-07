@@ -1509,6 +1509,403 @@ export function parseRedeemEffectClaim(body: unknown): RedeemEffectClaimInput {
   };
 }
 
+/**
+ * Durable effect-journal transaction C (dream_build.md 12.5, 13.4).
+ *
+ * Transaction B committed the exact outbound intent but proved nothing about the
+ * external effect. Transaction C is the receipt commit after the boundary: it
+ * re-reads the persisted B intent, requires durable host-owned evidence, and
+ * atomically stores the minimal receipt, attempt/effect settlement, one ordered
+ * event and the batch cursor/CAS. A byte-identical retry returns the committed
+ * result; a distinct disposition for the same attempt is a conflict. Unknown is
+ * never advanced. No external call, executor, retry or HTTP route lives here.
+ */
+export const EFFECT_EVIDENCE_SCHEMA_VERSION = "yantra.effect-evidence.v1" as const;
+export const EFFECT_SETTLEMENT_SCHEMA_VERSION = "yantra.effect-settlement.v1" as const;
+export const EFFECT_SETTLED_EVENT_TYPE = "effect.settled" as const;
+
+/** What a bounded receipt can prove; acceptance is not confirmation. */
+export const EFFECT_EVIDENCE_KINDS = [
+  "provider_acknowledged",
+  "provider_confirmed",
+  "provider_rejected",
+  "pre_dispatch_failed",
+  "dispatch_uncertain",
+] as const;
+export type EffectEvidenceKind = (typeof EFFECT_EVIDENCE_KINDS)[number];
+
+/** Distinct settlement dispositions from dream_build.md 12.5. */
+export const EFFECT_OUTCOMES = ["accepted", "confirmed", "partial", "failed", "unknown"] as const;
+export type EffectOutcome = (typeof EFFECT_OUTCOMES)[number];
+
+/** Bounded reason an outcome remains unknown and requires reconciliation. */
+export const EFFECT_UNCERTAINTY_REASONS = [
+  "outbound_acceptance_unknown",
+  "receipt_not_recorded",
+  "reconciliation_unavailable",
+  "fence_lost_during_dispatch",
+] as const;
+export type EffectUncertaintyReason = (typeof EFFECT_UNCERTAINTY_REASONS)[number];
+
+/** Direct port of the Python `_OUTCOME_EVIDENCE` table. */
+export const EFFECT_OUTCOME_EVIDENCE: Readonly<Record<EffectOutcome, readonly EffectEvidenceKind[]>> =
+  Object.freeze({
+    accepted: ["provider_acknowledged"],
+    confirmed: ["provider_confirmed"],
+    partial: ["provider_acknowledged", "provider_confirmed"],
+    failed: ["pre_dispatch_failed", "provider_rejected"],
+    unknown: ["dispatch_uncertain"],
+  });
+
+/** The stored enum label for each wire outcome; never caller-chosen. */
+export const EFFECT_OUTCOME_EFFECT_STATE: Readonly<
+  Record<EffectOutcome, "ACCEPTED" | "CONFIRMED" | "PARTIAL" | "FAILED" | "UNKNOWN">
+> = Object.freeze({
+  accepted: "ACCEPTED",
+  confirmed: "CONFIRMED",
+  partial: "PARTIAL",
+  failed: "FAILED",
+  unknown: "UNKNOWN",
+});
+
+const PROVIDER_REFERENCE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$/;
+
+/**
+ * Host-owned input for one piece of durable effect evidence. Only the host
+ * process can call the recorder; the store derives the canonical digest itself,
+ * so a caller can neither invent a trust flag nor re-point an evidence row.
+ */
+export interface RecordEffectEvidenceInput {
+  readonly effectId: string;
+  readonly attemptNumber: number;
+  readonly invocationId: string;
+  readonly kind: EffectEvidenceKind;
+  /** Bounded scheme-prefixed reference; never raw provider payload. */
+  readonly evidenceRef: string;
+  readonly providerReference?: string;
+  readonly observedAt: string;
+  readonly recorderRef: string;
+}
+
+export interface StoredEffectEvidence {
+  readonly evidenceId: string;
+  readonly effectId: string;
+  readonly attemptNumber: number;
+  readonly invocationId: string;
+  readonly kind: EffectEvidenceKind;
+  readonly evidenceRef: string;
+  readonly evidenceDigest: string;
+  readonly providerReference: string | null;
+  readonly observedAt: string;
+  readonly recorderRef: string;
+  readonly recordedAt: string;
+}
+
+/** One batch-continuation CAS declared with a settlement. */
+export interface EffectBatchContinuationInput {
+  readonly runId: string;
+  readonly responseDigest: string;
+  readonly proposalDigests: readonly string[];
+  readonly nextPosition: number;
+  readonly pendingApprovalId?: string;
+}
+
+/** Trusted transaction-C input for one known attempt. */
+export interface SettleEffectAttemptInput {
+  readonly effectId: string;
+  readonly runId: string;
+  readonly taskId: string;
+  readonly attemptNumber: number;
+  readonly invocationId: string;
+  /** The exact claim / outbound-intent digest committed by transaction B. */
+  readonly claimDigest: string;
+  readonly outcome: EffectOutcome;
+  readonly settledAt: string;
+  readonly uncertaintyReason?: EffectUncertaintyReason;
+  readonly continuation?: EffectBatchContinuationInput;
+  readonly eventId: string;
+}
+
+export interface StoredEffectSettlementEvidence {
+  readonly kind: EffectEvidenceKind;
+  readonly evidenceRef: string;
+  readonly evidenceDigest: string;
+  readonly providerReference: string | null;
+  readonly observedAt: string;
+}
+
+/** Committed transaction-C result: receipt, settlement and cursor. */
+export interface StoredEffectSettlement {
+  readonly effectId: string;
+  readonly effectState: "ACCEPTED" | "CONFIRMED" | "PARTIAL" | "FAILED" | "UNKNOWN";
+  readonly attemptNumber: number;
+  readonly invocationId: string;
+  readonly outcome: EffectOutcome;
+  readonly evidence: StoredEffectSettlementEvidence;
+  readonly uncertaintyReason: EffectUncertaintyReason | null;
+  readonly settledAt: string;
+  readonly receiptDigest: string;
+  readonly requestDigest: string;
+  readonly eventId: string;
+  readonly eventSequence: number;
+  readonly cursor: number;
+  readonly committedAt: string;
+  /** True only when a byte-identical settlement was already committed. */
+  readonly replayed: boolean;
+}
+
+/**
+ * Canonical digest of one evidence row. It pins the scope, effect attempt,
+ * invocation, kind, bounded reference, provider reference and observed instant.
+ */
+export function effectEvidenceDigest(
+  identity: WorkloadIdentity,
+  input: {
+    readonly effectId: string;
+    readonly attemptNumber: number;
+    readonly invocationId: string;
+    readonly kind: EffectEvidenceKind;
+    readonly evidenceRef: string;
+    readonly providerReference: string | null;
+    readonly observedAt: string;
+  },
+): string {
+  const document = {
+    schemaVersion: EFFECT_EVIDENCE_SCHEMA_VERSION,
+    ownerId: identity.ownerId,
+    tenantId: identity.tenantId,
+    effectId: input.effectId,
+    attemptNumber: input.attemptNumber,
+    invocationId: input.invocationId,
+    kind: input.kind,
+    evidenceRef: input.evidenceRef,
+    providerReference: input.providerReference,
+    observedAt: new Date(input.observedAt).toISOString(),
+  };
+  return createHash("sha256").update(canonicalJson(document)).digest("hex");
+}
+
+/** Canonical digest of one settlement receipt, independent of the request. */
+export function effectSettlementReceiptDigest(input: {
+  readonly effectId: string;
+  readonly invocationId: string;
+  readonly attemptNumber: number;
+  readonly claimDigest: string;
+  readonly outcome: EffectOutcome;
+  readonly evidence: {
+    readonly kind: EffectEvidenceKind;
+    readonly evidenceDigest: string;
+    readonly observedAt: string;
+    readonly providerReference: string | null;
+  };
+  readonly uncertaintyReason: EffectUncertaintyReason | null;
+  readonly settledAt: string;
+}): string {
+  const document = {
+    schemaVersion: EFFECT_SETTLEMENT_SCHEMA_VERSION,
+    effectId: input.effectId,
+    invocationId: input.invocationId,
+    attemptNumber: input.attemptNumber,
+    claimDigest: input.claimDigest,
+    outcome: input.outcome,
+    evidence: {
+      kind: input.evidence.kind,
+      evidenceDigest: input.evidence.evidenceDigest,
+      observedAt: new Date(input.evidence.observedAt).toISOString(),
+      providerReference: input.evidence.providerReference,
+    },
+    uncertaintyReason: input.uncertaintyReason,
+    settledAt: new Date(input.settledAt).toISOString(),
+  };
+  return createHash("sha256").update(canonicalJson(document)).digest("hex");
+}
+
+/**
+ * Canonical digest of the whole settlement request, including the persisted
+ * binding and the optional continuation CAS. It is stored beside the committed
+ * receipt so a repeated call can only return its own original result.
+ */
+export function effectSettlementRequestDigest(
+  identity: WorkloadIdentity,
+  input: {
+    readonly effectId: string;
+    readonly runId: string;
+    readonly taskId: string;
+    readonly attemptNumber: number;
+    readonly invocationId: string;
+    readonly claimDigest: string;
+    readonly outcome: EffectOutcome;
+    readonly settledAt: string;
+    readonly uncertaintyReason?: EffectUncertaintyReason;
+    readonly continuation?: EffectBatchContinuationInput;
+    readonly eventId: string;
+  },
+  binding: {
+    readonly target: string;
+    readonly operation: string;
+    readonly accountRef: string | null;
+    readonly policyVersion: string;
+    readonly idempotencyRef: string;
+  },
+  receiptDigest: string,
+): string {
+  const continuation = input.continuation;
+  const document = {
+    schemaVersion: EFFECT_SETTLEMENT_SCHEMA_VERSION,
+    transaction: "settle_attempt",
+    ownerId: identity.ownerId,
+    tenantId: identity.tenantId,
+    effectId: input.effectId,
+    runId: input.runId,
+    taskId: input.taskId,
+    attemptNumber: input.attemptNumber,
+    invocationId: input.invocationId,
+    claimDigest: input.claimDigest,
+    binding,
+    receiptDigest,
+    continuation:
+      continuation === undefined
+        ? null
+        : {
+            runId: continuation.runId,
+            responseDigest: continuation.responseDigest,
+            proposalDigests: [...continuation.proposalDigests],
+            nextPosition: continuation.nextPosition,
+            pendingApprovalId: continuation.pendingApprovalId ?? null,
+          },
+    eventId: input.eventId,
+  };
+  return createHash("sha256").update(canonicalJson(document)).digest("hex");
+}
+
+/** Validate the trusted evidence payload before any database access. */
+export function parseRecordEffectEvidence(body: unknown): RecordEffectEvidenceInput {
+  const record = asObject(body);
+  assertKnownKeys(record, [
+    "effectId",
+    "attemptNumber",
+    "invocationId",
+    "kind",
+    "evidenceRef",
+    "providerReference",
+    "observedAt",
+    "recorderRef",
+  ]);
+  const kind = record["kind"];
+  if (typeof kind !== "string" || !(EFFECT_EVIDENCE_KINDS as readonly string[]).includes(kind)) {
+    throw new ValidationError("kind must be a known effect evidence kind");
+  }
+  if (!isEvidenceRef(record["evidenceRef"])) {
+    throw new ValidationError("evidenceRef must be a bounded scheme-prefixed reference");
+  }
+  const providerReference = optionalString(record["providerReference"], "providerReference", {
+    max: 128,
+  });
+  if (providerReference !== undefined && !PROVIDER_REFERENCE_PATTERN.test(providerReference)) {
+    throw new ValidationError("providerReference must be a bounded provider-safe reference");
+  }
+  if (kind === "pre_dispatch_failed" && providerReference !== undefined) {
+    throw new ValidationError("pre-dispatch failure evidence cannot reference a provider message");
+  }
+  return {
+    effectId: requireUuid(record["effectId"], "effectId"),
+    attemptNumber: requireSafeInteger(record["attemptNumber"], "attemptNumber", {
+      min: 1,
+      max: MAX_EFFECT_ATTEMPTS,
+    }),
+    invocationId: requireUuid(record["invocationId"], "invocationId"),
+    kind: kind as EffectEvidenceKind,
+    evidenceRef: record["evidenceRef"],
+    providerReference,
+    observedAt: requireTimestamp(record["observedAt"], "observedAt"),
+    recorderRef: requireRecorderRef(record["recorderRef"], "recorderRef"),
+  };
+}
+
+/** Validate the trusted transaction-C payload before any database access. */
+export function parseSettleEffectAttempt(body: unknown): SettleEffectAttemptInput {
+  const record = asObject(body);
+  assertKnownKeys(record, [
+    "effectId",
+    "runId",
+    "taskId",
+    "attemptNumber",
+    "invocationId",
+    "claimDigest",
+    "outcome",
+    "settledAt",
+    "uncertaintyReason",
+    "continuation",
+    "eventId",
+  ]);
+  const outcome = record["outcome"];
+  if (typeof outcome !== "string" || !(EFFECT_OUTCOMES as readonly string[]).includes(outcome)) {
+    throw new ValidationError("outcome must be a known settlement disposition");
+  }
+  const reason = record["uncertaintyReason"];
+  if (reason !== undefined) {
+    if (
+      typeof reason !== "string" ||
+      !(EFFECT_UNCERTAINTY_REASONS as readonly string[]).includes(reason)
+    ) {
+      throw new ValidationError("uncertaintyReason must be a known bounded reason");
+    }
+  }
+  if (outcome === "unknown" && reason === undefined) {
+    throw new ValidationError("unknown outcomes require an uncertainty reason");
+  }
+  if (outcome !== "unknown" && reason !== undefined) {
+    throw new ValidationError("only unknown outcomes carry an uncertainty reason");
+  }
+
+  let continuation: EffectBatchContinuationInput | undefined;
+  if (record["continuation"] !== undefined) {
+    const raw = asObject(record["continuation"]);
+    assertKnownKeys(raw, [
+      "runId",
+      "responseDigest",
+      "proposalDigests",
+      "nextPosition",
+      "pendingApprovalId",
+    ]);
+    const proposals = raw["proposalDigests"];
+    if (!Array.isArray(proposals) || proposals.length === 0 || proposals.length > 64) {
+      throw new ValidationError("continuation.proposalDigests must be a bounded non-empty list");
+    }
+    const digests = proposals.map((value, index) =>
+      requireDigest(value, `continuation.proposalDigests[${index}]`),
+    );
+    const nextPosition = requireSafeInteger(raw["nextPosition"], "continuation.nextPosition", {
+      min: 1,
+      max: digests.length,
+    });
+    continuation = {
+      runId: requireUuid(raw["runId"], "continuation.runId"),
+      responseDigest: requireDigest(raw["responseDigest"], "continuation.responseDigest"),
+      proposalDigests: digests,
+      nextPosition,
+      pendingApprovalId: optionalUuid(raw["pendingApprovalId"], "continuation.pendingApprovalId"),
+    };
+  }
+
+  return {
+    effectId: requireUuid(record["effectId"], "effectId"),
+    runId: requireUuid(record["runId"], "runId"),
+    taskId: requireUuid(record["taskId"], "taskId"),
+    attemptNumber: requireSafeInteger(record["attemptNumber"], "attemptNumber", {
+      min: 1,
+      max: MAX_EFFECT_ATTEMPTS,
+    }),
+    invocationId: requireUuid(record["invocationId"], "invocationId"),
+    claimDigest: requireDigest(record["claimDigest"], "claimDigest"),
+    outcome: outcome as EffectOutcome,
+    settledAt: requireTimestamp(record["settledAt"], "settledAt"),
+    uncertaintyReason: reason as EffectUncertaintyReason | undefined,
+    continuation,
+    eventId: requireUuid(record["eventId"], "eventId"),
+  };
+}
+
 /** Validate an optional ISO timestamp and normalize it to a UTC instant. */
 function parseTimestamp(value: unknown, field: string): string {
   if (value === undefined || value === null) {

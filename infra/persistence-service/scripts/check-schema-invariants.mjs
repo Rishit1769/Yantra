@@ -96,6 +96,9 @@ const REQUIRED_UNIQUE_TUPLES = [
   ["ExecutionReceipt", ["executionId", "ownerId", "tenantId"], "one settlement per tool execution"],
   ["ExecutionReceipt", ["ownerId", "tenantId", "idempotencyKey"], "exact execution-outcome replay key"],
   ["ExecutionEvidence", ["executionId", "ownerId", "tenantId"], "write-once trusted evidence per execution"],
+  ["EffectEvidence", ["effectId", "attemptNumber"], "write-once host-owned evidence per effect attempt"],
+  ["EffectSettlement", ["effectId", "attemptNumber"], "exactly-once settlement per effect attempt"],
+  ["EffectObservation", ["effectId", "attemptNumber"], "one committed observation per effect attempt"],
 ];
 for (const [model, tuple, why] of REQUIRED_UNIQUE_TUPLES) {
   const body = models.get(model);

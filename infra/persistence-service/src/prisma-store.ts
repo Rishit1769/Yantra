@@ -28,6 +28,7 @@ import {
   ToolExecutionStatus as DbToolExecutionStatus,
 } from "../prisma/generated/enums.js";
 import { EffectState as DbEffectState } from "../prisma/generated/enums.js";
+import { EffectEvidenceKind as DbEffectEvidenceKind } from "../prisma/generated/enums.js";
 import type {
   AcquireWorkerLeaseInput,
   AppendEventInput,
@@ -36,16 +37,23 @@ import type {
   CreateRunInput,
   CreateSessionInput,
   EffectClaimBinding,
+  EffectBatchContinuationInput,
+  EffectEvidenceKind,
+  EffectOutcome,
   ExecutionOutcome,
   MessageRole,
   ProvenanceSource,
+  RecordEffectEvidenceInput,
   RecordExecutionOutcomeInput,
   RedeemEffectClaimInput,
   RunState,
   RunTransitionInput,
   RunTransitionResult,
+  SettleEffectAttemptInput,
   StoredAuthorizedEffectAttempt,
   StoredCheckpoint,
+  StoredEffectEvidence,
+  StoredEffectSettlement,
   StoredEvent,
   StoredExecutionOutcome,
   StoredMessage,
@@ -59,16 +67,24 @@ import type {
 } from "./contracts.js";
 import {
   EFFECT_AUTHORIZED_EVENT_TYPE,
+  EFFECT_OUTCOME_EFFECT_STATE,
+  EFFECT_OUTCOME_EVIDENCE,
   EFFECT_REDEEMED_EVENT_TYPE,
+  EFFECT_SETTLED_EVENT_TYPE,
   MAX_EFFECT_CLAIM_SECONDS,
   RUN_STATES,
   effectClaimDigest,
+  effectEvidenceDigest,
   effectOutboundIntentDigest,
+  effectSettlementReceiptDigest,
+  effectSettlementRequestDigest,
   executionEvidenceDigest,
   executionOutcomeDigest,
   isTerminalRunState,
   parseAuthorizeEffectAttempt,
+  parseRecordEffectEvidence,
   parseRedeemEffectClaim,
+  parseSettleEffectAttempt,
   runTransitionDigest,
 } from "./contracts.js";
 import {
@@ -101,6 +117,47 @@ const OUTCOME_TO_EXECUTION: Record<ExecutionOutcome, DbToolExecutionStatus> = {
   succeeded: DbToolExecutionStatus.SUCCEEDED,
   failed: DbToolExecutionStatus.FAILED,
   unknown: DbToolExecutionStatus.UNKNOWN,
+};
+
+/** Wire settlement dispositions map to the stored ReceiptState/EffectState. */
+const EFFECT_OUTCOME_TO_DB_STATE: Record<EffectOutcome, DbEffectState> = {
+  accepted: DbEffectState.ACCEPTED,
+  confirmed: DbEffectState.CONFIRMED,
+  partial: DbEffectState.PARTIAL,
+  failed: DbEffectState.FAILED,
+  unknown: DbEffectState.UNKNOWN,
+};
+
+const EFFECT_OUTCOME_TO_RECEIPT: Record<EffectOutcome, DbReceiptState> = {
+  accepted: DbReceiptState.ACCEPTED,
+  confirmed: DbReceiptState.CONFIRMED,
+  partial: DbReceiptState.PARTIAL,
+  failed: DbReceiptState.FAILED,
+  unknown: DbReceiptState.UNKNOWN,
+};
+
+const DB_RECEIPT_TO_EFFECT_OUTCOME: Record<DbReceiptState, EffectOutcome> = {
+  ACCEPTED: "accepted",
+  CONFIRMED: "confirmed",
+  PARTIAL: "partial",
+  FAILED: "failed",
+  UNKNOWN: "unknown",
+};
+
+const EFFECT_EVIDENCE_TO_DB: Record<EffectEvidenceKind, DbEffectEvidenceKind> = {
+  provider_acknowledged: DbEffectEvidenceKind.PROVIDER_ACKNOWLEDGED,
+  provider_confirmed: DbEffectEvidenceKind.PROVIDER_CONFIRMED,
+  provider_rejected: DbEffectEvidenceKind.PROVIDER_REJECTED,
+  pre_dispatch_failed: DbEffectEvidenceKind.PRE_DISPATCH_FAILED,
+  dispatch_uncertain: DbEffectEvidenceKind.DISPATCH_UNCERTAIN,
+};
+
+const DB_EFFECT_EVIDENCE_TO_WIRE: Record<DbEffectEvidenceKind, EffectEvidenceKind> = {
+  PROVIDER_ACKNOWLEDGED: "provider_acknowledged",
+  PROVIDER_CONFIRMED: "provider_confirmed",
+  PROVIDER_REJECTED: "provider_rejected",
+  PRE_DISPATCH_FAILED: "pre_dispatch_failed",
+  DISPATCH_UNCERTAIN: "dispatch_uncertain",
 };
 
 const OUTCOME_TO_INVOCATION: Record<ExecutionOutcome, DbInvocationOutcome> = {
@@ -1789,6 +1846,694 @@ export class PrismaPersistenceStore implements PersistenceStore {
     });
   }
 
+  /**
+   * Record one write-once piece of host-owned evidence for a redeemed effect
+   * attempt (between transactions B and C).
+   *
+   * This is a host-only seam: it is absent from the `PersistenceStore`
+   * interface, the HTTP handler and the route table, so no transport can mint
+   * evidence. The store derives the canonical evidence digest itself; a caller
+   * cannot supply a digest or a trust flag. Evidence is refused unless the
+   * effect is `IN_PROGRESS`, the attempt is the current redeemed attempt with a
+   * committed outbound intent, and the observation instant lies between that
+   * intent and the database clock read after the locks. A second evidence row
+   * for the same attempt is a conflict.
+   */
+  async recordEffectEvidence(
+    identity: WorkloadIdentity,
+    input: RecordEffectEvidenceInput,
+  ): Promise<StoredEffectEvidence> {
+    const parsed = parseRecordEffectEvidence(input);
+    return this.write("effect evidence", async (tx) => {
+      const effects = await tx.$queryRaw<
+        Array<{
+          run_id: string;
+          state: string;
+          current_attempt: number;
+          proposal_digest: string;
+        }>
+      >`
+        SELECT "run_id"::text AS "run_id", "state"::text AS "state",
+               "current_attempt", "proposal_digest"
+        FROM "effect"
+        WHERE "effect_id" = ${parsed.effectId}::uuid
+          AND "owner_id" = ${identity.ownerId}::uuid
+          AND "tenant_id" = ${identity.tenantId}::uuid
+        FOR UPDATE
+      `;
+      const effect = effects[0];
+      if (effect === undefined) {
+        throw new NotFoundError();
+      }
+      if (
+        String(effect.state).toUpperCase() !== DbEffectState.IN_PROGRESS ||
+        effect.current_attempt !== parsed.attemptNumber
+      ) {
+        throw new ConflictError("effect state conflict");
+      }
+
+      const attempts = await tx.$queryRaw<
+        Array<{ invocation_id: string; dispatched_at: Date | null; outcome: string | null }>
+      >`
+        SELECT "invocation_id"::text AS "invocation_id", "dispatched_at",
+               "outcome"::text AS "outcome"
+        FROM "effect_attempt"
+        WHERE "effect_id" = ${parsed.effectId}::uuid
+          AND "attempt_number" = ${parsed.attemptNumber}
+          AND "owner_id" = ${identity.ownerId}::uuid
+          AND "tenant_id" = ${identity.tenantId}::uuid
+        FOR UPDATE
+      `;
+      const attempt = attempts[0];
+      if (attempt === undefined) {
+        throw new NotFoundError();
+      }
+      if (attempt.invocation_id !== parsed.invocationId) {
+        throw new ConflictError("the evidence invocation does not own this attempt");
+      }
+      if (attempt.dispatched_at === null) {
+        throw new ConflictError("effect evidence requires a redeemed claim");
+      }
+      if (attempt.outcome !== null) {
+        throw new ConflictError("the attempt is already settled");
+      }
+
+      const intents = await tx.$queryRaw<Array<{ invocation_id: string; created_at: Date }>>`
+        SELECT "invocation_id"::text AS "invocation_id", "created_at"
+        FROM "effect_outbound_intent"
+        WHERE "effect_id" = ${parsed.effectId}::uuid
+          AND "attempt_number" = ${parsed.attemptNumber}
+          AND "owner_id" = ${identity.ownerId}::uuid
+          AND "tenant_id" = ${identity.tenantId}::uuid
+        FOR UPDATE
+      `;
+      const intent = intents[0];
+      if (intent === undefined) {
+        throw new ConflictError("effect evidence requires a committed outbound intent");
+      }
+      if (intent.invocation_id !== parsed.invocationId) {
+        throw new ConflictError("the outbound intent does not belong to this attempt");
+      }
+
+      const observedAt = new Date(parsed.observedAt);
+      const now = await readDatabaseNow(tx);
+      if (observedAt.getTime() < intent.created_at.getTime()) {
+        throw new ForbiddenError(
+          "effect_denied",
+          "evidence predates the committed outbound intent",
+        );
+      }
+      if (observedAt.getTime() > now.getTime()) {
+        throw new ForbiddenError("effect_denied", "evidence is ahead of the database clock");
+      }
+
+      const existing = await tx.effectEvidence.findFirst({
+        where: {
+          effectId: parsed.effectId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          attemptNumber: parsed.attemptNumber,
+        },
+        select: { evidenceId: true },
+      });
+      if (existing !== null) {
+        throw new ConflictError("effect evidence is already recorded for this attempt");
+      }
+
+      const providerReference = parsed.providerReference ?? null;
+      const evidenceDigest = effectEvidenceDigest(identity, {
+        effectId: parsed.effectId,
+        attemptNumber: parsed.attemptNumber,
+        invocationId: parsed.invocationId,
+        kind: parsed.kind,
+        evidenceRef: parsed.evidenceRef,
+        providerReference,
+        observedAt: observedAt.toISOString(),
+      });
+      const row = await tx.effectEvidence.create({
+        data: {
+          evidenceId: randomUUID(),
+          effectId: parsed.effectId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          attemptNumber: parsed.attemptNumber,
+          invocationId: parsed.invocationId,
+          kind: EFFECT_EVIDENCE_TO_DB[parsed.kind],
+          evidenceRef: parsed.evidenceRef,
+          evidenceDigest,
+          providerReference,
+          observedAt,
+          recorderRef: parsed.recorderRef,
+        },
+      });
+      return {
+        evidenceId: row.evidenceId,
+        effectId: row.effectId,
+        attemptNumber: row.attemptNumber,
+        invocationId: row.invocationId,
+        kind: parsed.kind,
+        evidenceRef: row.evidenceRef,
+        evidenceDigest: row.evidenceDigest,
+        providerReference: row.providerReference,
+        observedAt: row.observedAt.toISOString(),
+        recorderRef: row.recorderRef,
+        recordedAt: row.recordedAt.toISOString(),
+      };
+    });
+  }
+
+  /**
+   * Commit transaction C: receipt, attempt/effect settlement, one ordered event
+   * and the batch cursor/CAS in a single SERIALIZABLE transaction.
+   *
+   * The receipt is built from the persisted B outbound intent and a durable,
+   * host-owned evidence row; the caller supplies no trust flag. A byte-identical
+   * retry of an already-committed settlement returns that result with
+   * `replayed: true`; any changed receipt, claim or continuation is a conflict.
+   * Evidence commits even under a stale policy, but the batch cursor only
+   * advances while the effect's original policy binding is still live and the
+   * outcome is `accepted` or `confirmed`; `partial`, `failed` and `unknown`
+   * never advance the cursor.
+   */
+  async settleEffectAttempt(
+    identity: WorkloadIdentity,
+    input: SettleEffectAttemptInput,
+  ): Promise<StoredEffectSettlement> {
+    const parsed = parseSettleEffectAttempt(input);
+    const authority = this.#effectAuthority;
+    if (authority === null) {
+      throw new PersistenceUnavailableError(
+        "no trusted effect authority is configured for this store",
+      );
+    }
+
+    return this.write("effect settlement", async (tx) => {
+      // Same lock order as transactions A and B: run first, then effect,
+      // attempt, outbound intent and evidence.
+      const runs = await tx.$queryRaw<Array<{ session_id: string }>>`
+        SELECT "session_id"::text AS "session_id"
+        FROM "run"
+        WHERE "run_id" = ${parsed.runId}::uuid
+          AND "owner_id" = ${identity.ownerId}::uuid
+          AND "tenant_id" = ${identity.tenantId}::uuid
+        FOR UPDATE
+      `;
+      const run = runs[0];
+      if (run === undefined) {
+        throw new NotFoundError();
+      }
+
+      const effects = await tx.$queryRaw<
+        Array<{
+          run_id: string;
+          task_id: string | null;
+          proposal_digest: string;
+          account_ref: string | null;
+          target: string;
+          operation: string;
+          policy_version: string;
+          idempotency_ref: string;
+          state: string;
+          current_attempt: number;
+        }>
+      >`
+        SELECT "run_id"::text AS "run_id", "task_id"::text AS "task_id",
+               "proposal_digest", "account_ref"::text AS "account_ref",
+               "target", "operation", "policy_version", "idempotency_ref",
+               "state"::text AS "state", "current_attempt"
+        FROM "effect"
+        WHERE "effect_id" = ${parsed.effectId}::uuid
+          AND "owner_id" = ${identity.ownerId}::uuid
+          AND "tenant_id" = ${identity.tenantId}::uuid
+        FOR UPDATE
+      `;
+      const effect = effects[0];
+      if (effect === undefined) {
+        throw new NotFoundError();
+      }
+      if (effect.run_id !== parsed.runId || effect.task_id !== parsed.taskId) {
+        throw new ForbiddenError(
+          "effect_denied",
+          "the settlement binding does not match the recorded effect",
+        );
+      }
+
+      const attempts = await tx.$queryRaw<
+        Array<{
+          invocation_id: string;
+          dispatch_claim_hash: string;
+          dispatched_at: Date | null;
+          outcome: string | null;
+        }>
+      >`
+        SELECT "invocation_id"::text AS "invocation_id", "dispatch_claim_hash",
+               "dispatched_at", "outcome"::text AS "outcome"
+        FROM "effect_attempt"
+        WHERE "effect_id" = ${parsed.effectId}::uuid
+          AND "attempt_number" = ${parsed.attemptNumber}
+          AND "owner_id" = ${identity.ownerId}::uuid
+          AND "tenant_id" = ${identity.tenantId}::uuid
+        FOR UPDATE
+      `;
+      const attempt = attempts[0];
+      if (attempt === undefined) {
+        throw new NotFoundError();
+      }
+      if (attempt.invocation_id !== parsed.invocationId) {
+        throw new ConflictError("the attempt invocation does not match the settlement");
+      }
+      if (attempt.dispatch_claim_hash !== parsed.claimDigest) {
+        throw new ConflictError("the settlement claim does not match the recorded attempt");
+      }
+      if (attempt.dispatched_at === null) {
+        throw new ConflictError("the settlement requires a redeemed claim");
+      }
+
+      const intents = await tx.$queryRaw<
+        Array<{
+          invocation_id: string;
+          claim_digest: string;
+          target: string;
+          operation: string;
+          idempotency_ref: string | null;
+          intent_digest: string;
+          created_at: Date;
+        }>
+      >`
+        SELECT "invocation_id"::text AS "invocation_id", "claim_digest",
+               "target", "operation", "idempotency_ref", "intent_digest",
+               "created_at"
+        FROM "effect_outbound_intent"
+        WHERE "effect_id" = ${parsed.effectId}::uuid
+          AND "attempt_number" = ${parsed.attemptNumber}
+          AND "owner_id" = ${identity.ownerId}::uuid
+          AND "tenant_id" = ${identity.tenantId}::uuid
+        FOR UPDATE
+      `;
+      const intent = intents[0];
+      if (intent === undefined) {
+        throw new ConflictError("the settlement requires a committed outbound intent");
+      }
+      if (
+        intent.invocation_id !== parsed.invocationId ||
+        intent.claim_digest !== parsed.claimDigest
+      ) {
+        throw new ConflictError("the settlement requires a committed outbound intent");
+      }
+      // Integrity check: the stored intent digest must still describe the row.
+      const recomputedIntentDigest = effectOutboundIntentDigest({
+        effectId: parsed.effectId,
+        invocationId: intent.invocation_id,
+        attemptNumber: parsed.attemptNumber,
+        claimDigest: intent.claim_digest,
+        target: intent.target,
+        operation: intent.operation,
+        idempotencyRef: intent.idempotency_ref,
+        createdAt: intent.created_at.toISOString(),
+      });
+      if (recomputedIntentDigest !== intent.intent_digest) {
+        throw new PersistenceUnavailableError("the committed outbound intent is invalid");
+      }
+
+      const evidenceRows = await tx.$queryRaw<
+        Array<{
+          evidence_id: string;
+          invocation_id: string;
+          kind: string;
+          evidence_ref: string;
+          evidence_digest: string;
+          provider_reference: string | null;
+          observed_at: Date;
+        }>
+      >`
+        SELECT "evidence_id"::text AS "evidence_id",
+               "invocation_id"::text AS "invocation_id", "kind"::text AS "kind",
+               "evidence_ref", "evidence_digest",
+               "provider_reference", "observed_at"
+        FROM "effect_evidence"
+        WHERE "effect_id" = ${parsed.effectId}::uuid
+          AND "attempt_number" = ${parsed.attemptNumber}
+          AND "owner_id" = ${identity.ownerId}::uuid
+          AND "tenant_id" = ${identity.tenantId}::uuid
+        FOR UPDATE
+      `;
+      const evidenceRow = evidenceRows[0];
+      if (evidenceRow === undefined) {
+        throw new ConflictError(
+          "settlement requires matching host-owned evidence for this exact attempt",
+        );
+      }
+      if (evidenceRow.invocation_id !== parsed.invocationId) {
+        throw new ConflictError("the evidence invocation does not match the settlement");
+      }
+      const storedKind = String(evidenceRow.kind).toUpperCase();
+      const evidenceKind = Object.hasOwn(DB_EFFECT_EVIDENCE_TO_WIRE, storedKind)
+        ? DB_EFFECT_EVIDENCE_TO_WIRE[storedKind as DbEffectEvidenceKind]
+        : undefined;
+      if (evidenceKind === undefined) {
+        throw new PersistenceUnavailableError("the stored effect evidence kind is invalid");
+      }
+      if (!EFFECT_OUTCOME_EVIDENCE[parsed.outcome].includes(evidenceKind)) {
+        throw new ConflictError("the stored evidence does not support the requested outcome");
+      }
+
+      const receiptDigest = effectSettlementReceiptDigest({
+        effectId: parsed.effectId,
+        invocationId: parsed.invocationId,
+        attemptNumber: parsed.attemptNumber,
+        claimDigest: parsed.claimDigest,
+        outcome: parsed.outcome,
+        evidence: {
+          kind: evidenceKind,
+          evidenceDigest: evidenceRow.evidence_digest,
+          observedAt: evidenceRow.observed_at.toISOString(),
+          providerReference: evidenceRow.provider_reference,
+        },
+        uncertaintyReason: parsed.uncertaintyReason ?? null,
+        settledAt: parsed.settledAt,
+      });
+      const requestDigest = effectSettlementRequestDigest(
+        identity,
+        parsed,
+        {
+          target: effect.target,
+          operation: effect.operation,
+          accountRef: effect.account_ref,
+          policyVersion: effect.policy_version,
+          idempotencyRef: effect.idempotency_ref,
+        },
+        receiptDigest,
+      );
+
+      const settlements = await tx.$queryRaw<
+        Array<{
+          settlement_id: string;
+          outcome: string;
+          evidence_id: string;
+          receipt_digest: string;
+          request_digest: string;
+          event_sequence: number;
+          cursor: number;
+          settled_at: Date;
+          created_at: Date;
+        }>
+      >`
+        SELECT "settlement_id"::text AS "settlement_id", "outcome"::text AS "outcome",
+               "evidence_id"::text AS "evidence_id", "receipt_digest",
+               "request_digest", "event_sequence", "cursor", "settled_at",
+               "created_at"
+        FROM "effect_settlement"
+        WHERE "effect_id" = ${parsed.effectId}::uuid
+          AND "attempt_number" = ${parsed.attemptNumber}
+          AND "owner_id" = ${identity.ownerId}::uuid
+          AND "tenant_id" = ${identity.tenantId}::uuid
+        FOR UPDATE
+      `;
+      const existing = settlements[0];
+      if (existing !== undefined) {
+        const storedOutcomeLabel = String(existing.outcome).toUpperCase();
+        const storedOutcome = Object.hasOwn(DB_RECEIPT_TO_EFFECT_OUTCOME, storedOutcomeLabel)
+          ? DB_RECEIPT_TO_EFFECT_OUTCOME[storedOutcomeLabel as DbReceiptState]
+          : undefined;
+        if (storedOutcome === undefined) {
+          throw new PersistenceUnavailableError("the stored settlement outcome is invalid");
+        }
+        const storedReceiptDigest = effectSettlementReceiptDigest({
+          effectId: parsed.effectId,
+          invocationId: parsed.invocationId,
+          attemptNumber: parsed.attemptNumber,
+          claimDigest: parsed.claimDigest,
+          outcome: storedOutcome,
+          evidence: {
+            kind: evidenceKind,
+            evidenceDigest: evidenceRow.evidence_digest,
+            observedAt: evidenceRow.observed_at.toISOString(),
+            providerReference: evidenceRow.provider_reference,
+          },
+          uncertaintyReason: parsed.uncertaintyReason ?? null,
+          settledAt: existing.settled_at.toISOString(),
+        });
+        if (
+          storedReceiptDigest !== existing.receipt_digest ||
+          existing.receipt_digest !== receiptDigest ||
+          existing.request_digest !== requestDigest
+        ) {
+          throw new ConflictError("a different settlement is already recorded for this attempt");
+        }
+        // A committed settlement is only valid with its exact observation; a
+        // missing or re-pointed observation means the journal is inconsistent.
+        const observations = await tx.$queryRaw<
+          Array<{
+            kind: string;
+            evidence_digest: string;
+            observed_at: Date;
+            provider_reference: string | null;
+            trusted_executor: boolean;
+            uncertainty_reason: string | null;
+          }>
+        >`
+          SELECT "kind"::text AS "kind", "evidence_digest", "observed_at",
+                 "provider_reference", "trusted_executor", "uncertainty_reason"
+          FROM "effect_observation"
+          WHERE "effect_id" = ${parsed.effectId}::uuid
+            AND "attempt_number" = ${parsed.attemptNumber}
+            AND "owner_id" = ${identity.ownerId}::uuid
+            AND "tenant_id" = ${identity.tenantId}::uuid
+          FOR UPDATE
+        `;
+        const observation = observations[0];
+        if (observation === undefined) {
+          throw new PersistenceUnavailableError(
+            "the committed settlement is missing its observation",
+          );
+        }
+        const observationKind = String(observation.kind).toUpperCase();
+        if (
+          observationKind !== storedKind ||
+          observation.evidence_digest !== evidenceRow.evidence_digest ||
+          observation.observed_at.getTime() !== evidenceRow.observed_at.getTime() ||
+          observation.provider_reference !== evidenceRow.provider_reference ||
+          observation.trusted_executor !== true ||
+          observation.uncertainty_reason !== (parsed.uncertaintyReason ?? null)
+        ) {
+          throw new PersistenceUnavailableError(
+            "the committed observation does not match the settlement",
+          );
+        }
+        return {
+          effectId: parsed.effectId,
+          effectState: EFFECT_OUTCOME_EFFECT_STATE[storedOutcome],
+          attemptNumber: parsed.attemptNumber,
+          invocationId: parsed.invocationId,
+          outcome: storedOutcome,
+          evidence: {
+            kind: evidenceKind,
+            evidenceRef: evidenceRow.evidence_ref,
+            evidenceDigest: evidenceRow.evidence_digest,
+            providerReference: evidenceRow.provider_reference,
+            observedAt: evidenceRow.observed_at.toISOString(),
+          },
+          uncertaintyReason: parsed.uncertaintyReason ?? null,
+          settledAt: existing.settled_at.toISOString(),
+          receiptDigest: existing.receipt_digest,
+          requestDigest: existing.request_digest,
+          eventId: parsed.eventId,
+          eventSequence: existing.event_sequence,
+          cursor: existing.cursor,
+          committedAt: existing.created_at.toISOString(),
+          replayed: true,
+        };
+      }
+
+      if (
+        String(effect.state).toUpperCase() !== DbEffectState.IN_PROGRESS ||
+        effect.current_attempt !== parsed.attemptNumber
+      ) {
+        throw new ConflictError("effect state conflict");
+      }
+      if (attempt.outcome !== null) {
+        throw new ConflictError("attempt state conflict");
+      }
+
+      const settledAt = new Date(parsed.settledAt);
+      const now = await readDatabaseNow(tx);
+      if (settledAt.getTime() < evidenceRow.observed_at.getTime()) {
+        throw new ForbiddenError(
+          "effect_denied",
+          "settlement time cannot precede the observed evidence",
+        );
+      }
+      if (settledAt.getTime() > now.getTime()) {
+        throw new ForbiddenError("effect_denied", "settlement time is ahead of the database clock");
+      }
+      if (evidenceRow.observed_at.getTime() > now.getTime()) {
+        throw new ForbiddenError("effect_denied", "evidence is ahead of the database clock");
+      }
+      if (evidenceRow.observed_at.getTime() < intent.created_at.getTime()) {
+        throw new ForbiddenError(
+          "effect_denied",
+          "evidence predates the committed outbound intent",
+        );
+      }
+
+      let livePolicyVersion: string;
+      try {
+        const sample = authority.sample();
+        if (typeof sample.policyVersion !== "string" || sample.policyVersion.length === 0) {
+          throw new PersistenceUnavailableError();
+        }
+        livePolicyVersion = sample.policyVersion;
+      } catch (error) {
+        if (error instanceof PersistenceServiceError) {
+          throw error;
+        }
+        throw new PersistenceUnavailableError();
+      }
+      // A stale policy freezes the cursor but never discards evidence that
+      // already occurred: the receipt commits under the original binding.
+      const liveAuthority = effect.policy_version === livePolicyVersion;
+      const advancesCursor =
+        parsed.outcome === "accepted" || parsed.outcome === "confirmed";
+
+      let cursor: number;
+      if (liveAuthority && advancesCursor && parsed.continuation !== undefined) {
+        cursor = await advanceBatchContinuation(
+          tx,
+          identity,
+          parsed.continuation,
+          parsed.runId,
+          effect.proposal_digest,
+          now,
+        );
+      } else {
+        cursor = await readCommittedBatchCursor(tx, identity, parsed.runId);
+      }
+
+      const settledEffectState = EFFECT_OUTCOME_TO_DB_STATE[parsed.outcome];
+      const attemptUpdate = await tx.effectAttempt.updateMany({
+        where: {
+          effectId: parsed.effectId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          attemptNumber: parsed.attemptNumber,
+          invocationId: parsed.invocationId,
+          dispatchClaimHash: parsed.claimDigest,
+          dispatchedAt: { not: null },
+          outcome: null,
+        },
+        data: {
+          outcome: EFFECT_OUTCOME_TO_RECEIPT[parsed.outcome],
+          settledAt,
+          receiptRef: evidenceRow.evidence_digest,
+        },
+      });
+      if (attemptUpdate.count !== 1) {
+        throw new ConflictError("attempt state conflict");
+      }
+
+      const effectUpdate = await tx.effect.updateMany({
+        where: {
+          effectId: parsed.effectId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          state: DbEffectState.IN_PROGRESS,
+          currentAttempt: parsed.attemptNumber,
+          proposalDigest: effect.proposal_digest,
+          policyVersion: effect.policy_version,
+        },
+        data: { state: settledEffectState },
+      });
+      if (effectUpdate.count !== 1) {
+        throw new ConflictError("effect state conflict");
+      }
+
+      // Persist the minimal scoped observation in the same transaction. A
+      // rollback after this point (a forced event conflict, for example)
+      // leaves no observation behind; an exact replay returns above without
+      // writing a second one.
+      await tx.effectObservation.create({
+        data: {
+          observationId: randomUUID(),
+          effectId: parsed.effectId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          attemptNumber: parsed.attemptNumber,
+          kind: EFFECT_EVIDENCE_TO_DB[evidenceKind],
+          evidenceDigest: evidenceRow.evidence_digest,
+          observedAt: evidenceRow.observed_at,
+          providerReference: evidenceRow.provider_reference,
+          trustedExecutor: true,
+          uncertaintyReason: parsed.uncertaintyReason ?? null,
+        },
+      });
+
+      const aggregate = await tx.event.aggregate({
+        _max: { sequence: true },
+        where: { runId: parsed.runId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+      });
+      const eventSequence =
+        bigintToNumber(aggregate._max.sequence ?? 0n, "event sequence") + 1;
+      await tx.event.create({
+        data: {
+          eventId: parsed.eventId,
+          runId: parsed.runId,
+          sessionId: run.session_id,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          sequence: BigInt(eventSequence),
+          type: EFFECT_SETTLED_EVENT_TYPE,
+          schemaVersion: "1",
+          occurredAt: now,
+          actor: identity.subjectId,
+          payloadRef: receiptDigest,
+        },
+      });
+
+      await tx.effectSettlement.create({
+        data: {
+          settlementId: randomUUID(),
+          effectId: parsed.effectId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          attemptNumber: parsed.attemptNumber,
+          invocationId: parsed.invocationId,
+          claimDigest: parsed.claimDigest,
+          outcome: EFFECT_OUTCOME_TO_RECEIPT[parsed.outcome],
+          evidenceId: evidenceRow.evidence_id,
+          receiptDigest,
+          requestDigest,
+          eventSequence,
+          cursor,
+          settledAt,
+        },
+      });
+
+      return {
+        effectId: parsed.effectId,
+        effectState: EFFECT_OUTCOME_EFFECT_STATE[parsed.outcome],
+        attemptNumber: parsed.attemptNumber,
+        invocationId: parsed.invocationId,
+        outcome: parsed.outcome,
+        evidence: {
+          kind: evidenceKind,
+          evidenceRef: evidenceRow.evidence_ref,
+          evidenceDigest: evidenceRow.evidence_digest,
+          providerReference: evidenceRow.provider_reference,
+          observedAt: evidenceRow.observed_at.toISOString(),
+        },
+        uncertaintyReason: parsed.uncertaintyReason ?? null,
+        settledAt: settledAt.toISOString(),
+        receiptDigest,
+        requestDigest,
+        eventId: parsed.eventId,
+        eventSequence,
+        cursor,
+        committedAt: now.toISOString(),
+        replayed: false,
+      };
+    });
+  }
+
   async appendMessage(
     identity: WorkloadIdentity,
     sessionId: string,
@@ -2132,6 +2877,139 @@ function parseExecutionReceiptResult(
     replayed: true,
     committedAt,
   };
+}
+
+/** Read the committed batch position for a run without changing it. */
+async function readCommittedBatchCursor(
+  tx: Transaction,
+  identity: WorkloadIdentity,
+  runId: string,
+): Promise<number> {
+  const rows = await tx.$queryRaw<Array<{ next_position: number }>>`
+    SELECT "next_position"
+    FROM "batch_continuation"
+    WHERE "run_id" = ${runId}::uuid
+      AND "owner_id" = ${identity.ownerId}::uuid
+      AND "tenant_id" = ${identity.tenantId}::uuid
+  `;
+  if (rows.length > 1) {
+    throw new PersistenceUnavailableError("ambiguous batch continuation for this run");
+  }
+  return rows[0]?.next_position ?? 0;
+}
+
+function storedProposalDigests(value: Prisma.JsonValue): readonly string[] | null {
+  const decoded = typeof value === "string" ? (JSON.parse(value) as unknown) : value;
+  if (!Array.isArray(decoded)) {
+    return null;
+  }
+  return decoded.every((item) => typeof item === "string") ? (decoded as string[]) : null;
+}
+
+/**
+ * Consume exactly one batch slot bound to the settled effect's proposal.
+ *
+ * The cursor may move only from its committed position to the next one, and the
+ * proposal digest recorded at the prior position must equal the proposal digest
+ * of the effect actually settled. A jump, a repeated position, a different
+ * batch or a digest for a different proposal is a typed conflict.
+ */
+async function advanceBatchContinuation(
+  tx: Transaction,
+  identity: WorkloadIdentity,
+  continuation: EffectBatchContinuationInput,
+  effectRunId: string,
+  settledProposalDigest: string,
+  now: Date,
+): Promise<number> {
+  if (continuation.runId !== effectRunId) {
+    throw new ForbiddenError(
+      "effect_denied",
+      "the batch continuation belongs to a different run",
+    );
+  }
+  const rows = await tx.$queryRaw<
+    Array<{
+      continuation_id: string;
+      response_digest: string;
+      proposal_list: Prisma.JsonValue;
+      next_position: number;
+    }>
+  >`
+    SELECT "continuation_id"::text AS "continuation_id", "response_digest",
+           "proposal_list", "next_position"
+    FROM "batch_continuation"
+    WHERE "run_id" = ${continuation.runId}::uuid
+      AND "owner_id" = ${identity.ownerId}::uuid
+      AND "tenant_id" = ${identity.tenantId}::uuid
+    FOR UPDATE
+  `;
+  if (rows.length > 1) {
+    throw new PersistenceUnavailableError("ambiguous batch continuation for this run");
+  }
+  const prior = rows[0];
+  let priorPosition = 0;
+  if (prior !== undefined) {
+    if (prior.response_digest !== continuation.responseDigest) {
+      throw new ConflictError("the batch continuation does not match the recorded batch");
+    }
+    const storedDigests = storedProposalDigests(prior.proposal_list);
+    if (
+      storedDigests === null ||
+      storedDigests.length !== continuation.proposalDigests.length ||
+      storedDigests.some((digest, index) => digest !== continuation.proposalDigests[index])
+    ) {
+      throw new ConflictError("the batch continuation does not match the recorded batch");
+    }
+    priorPosition = prior.next_position;
+  }
+  if (continuation.nextPosition !== priorPosition + 1) {
+    throw new ConflictError("the batch cursor must advance exactly one slot");
+  }
+  if (priorPosition >= continuation.proposalDigests.length) {
+    throw new ConflictError("the batch cursor position is not recorded in the batch");
+  }
+  if (continuation.proposalDigests[priorPosition] !== settledProposalDigest) {
+    throw new ConflictError("the batch slot does not match the settled effect");
+  }
+
+  const pendingApproval = continuation.pendingApprovalId ?? null;
+  if (prior === undefined) {
+    await tx.batchContinuation.create({
+      data: {
+        continuationId: randomUUID(),
+        runId: continuation.runId,
+        ownerId: identity.ownerId,
+        tenantId: identity.tenantId,
+        responseDigest: continuation.responseDigest,
+        proposalList: [...continuation.proposalDigests],
+        nextPosition: continuation.nextPosition,
+        pendingApproval,
+        updatedAt: now,
+      },
+    });
+    return continuation.nextPosition;
+  }
+
+  const updated = await tx.batchContinuation.updateMany({
+    where: {
+      continuationId: prior.continuation_id,
+      ownerId: identity.ownerId,
+      tenantId: identity.tenantId,
+      responseDigest: continuation.responseDigest,
+      nextPosition: priorPosition,
+    },
+    data: {
+      proposalList: [...continuation.proposalDigests],
+      nextPosition: continuation.nextPosition,
+      pendingApproval,
+      updatedAt: now,
+    },
+  });
+  if (updated.count !== 1) {
+    throw new ConflictError("the batch cursor is stale");
+  }
+  return continuation.nextPosition;
 }
 
 /**

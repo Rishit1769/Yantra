@@ -16,7 +16,7 @@
     "check:contract": "node scripts/check-contract.mjs",
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
-    "test": "npm run build && node --test tests/*.test.mjs && npm run check:contract",
+    "test": "npm run build && node --test --test-concurrency=1 tests/*.test.mjs && npm run check:contract",
     "check": "npm run prisma:validate && npm run prisma:generate && npm run typecheck && npm run check:schema && npm run check:migration && npm run build && npm run check:contract"
   },
   "dependencies": {

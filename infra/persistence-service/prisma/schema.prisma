@@ -123,6 +123,16 @@ enum ReceiptState {
   UNKNOWN
 }
 
+// What a bounded piece of trusted executor/provider evidence can prove. Mirrors
+// the Python `EvidenceKind`; acceptance and completion stay distinct.
+enum EffectEvidenceKind {
+  PROVIDER_ACKNOWLEDGED
+  PROVIDER_CONFIRMED
+  PROVIDER_REJECTED
+  PRE_DISPATCH_FAILED
+  DISPATCH_UNCERTAIN
+}
+
 enum ReviewState {
   DRAFT
   APPROVED
@@ -697,6 +707,9 @@ model Effect {
   run      Run             @relation(fields: [runId, ownerId, tenantId], references: [runId, ownerId, tenantId], onDelete: Restrict)
   attempts EffectAttempt[]
   outboundIntents EffectOutboundIntent[]
+  evidence EffectEvidence[]
+  settlements EffectSettlement[]
+  observations EffectObservation[]
 
   @@unique([effectId, ownerId, tenantId])
   @@unique([ownerId, idempotencyRef])
@@ -752,6 +765,89 @@ model EffectOutboundIntent {
   @@unique([ownerId, invocationId])
   @@index([ownerId, createdAt])
   @@map("effect_outbound_intent")
+}
+
+/// Host-owned evidence for one effect attempt, written once by the trusted
+/// executor/provider recorder between transactions B and C. Transaction C
+/// re-reads this durable row and never accepts a caller-supplied trust flag.
+/// `evidence_digest` pins the bounded tuple so evidence cannot be re-pointed.
+model EffectEvidence {
+  evidenceId        String             @id @map("evidence_id") @db.Uuid
+  effectId          String             @map("effect_id") @db.Uuid
+  ownerId           String             @map("owner_id") @db.Uuid
+  tenantId          String             @map("tenant_id") @db.Uuid
+  attemptNumber     Int                @map("attempt_number")
+  invocationId      String             @map("invocation_id") @db.Uuid
+  kind              EffectEvidenceKind @map("kind")
+  evidenceRef       String             @map("evidence_ref")
+  evidenceDigest    String             @map("evidence_digest")
+  providerReference String?            @map("provider_reference")
+  observedAt        DateTime           @map("observed_at") @db.Timestamptz(6)
+  recorderRef       String             @map("recorder_ref")
+  recordedAt        DateTime           @default(now()) @map("recorded_at") @db.Timestamptz(6)
+
+  effect      Effect            @relation(fields: [effectId, ownerId, tenantId], references: [effectId, ownerId, tenantId], onDelete: Cascade)
+  settlements EffectSettlement[]
+
+  @@unique([effectId, attemptNumber])
+  @@unique([evidenceId, ownerId, tenantId])
+  @@index([ownerId, tenantId, kind])
+  @@map("effect_evidence")
+}
+
+/// One committed settlement receipt for one effect attempt (transaction C).
+/// `request_digest` makes a byte-identical retry return the committed result
+/// and any changed receipt/claim/cursor a typed conflict; the unique attempt
+/// tuple means an attempt can never be settled twice.
+model EffectSettlement {
+  settlementId    String       @id @map("settlement_id") @db.Uuid
+  effectId        String       @map("effect_id") @db.Uuid
+  ownerId         String       @map("owner_id") @db.Uuid
+  tenantId        String       @map("tenant_id") @db.Uuid
+  attemptNumber   Int          @map("attempt_number")
+  invocationId    String       @map("invocation_id") @db.Uuid
+  claimDigest     String       @map("claim_digest")
+  outcome         ReceiptState @map("outcome")
+  evidenceId      String       @map("evidence_id") @db.Uuid
+  receiptDigest   String       @map("receipt_digest")
+  requestDigest   String       @map("request_digest")
+  eventSequence   Int          @map("event_sequence")
+  cursor          Int          @default(0) @map("cursor")
+  settledAt       DateTime     @map("settled_at") @db.Timestamptz(6)
+  createdAt       DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  effect   Effect         @relation(fields: [effectId, ownerId, tenantId], references: [effectId, ownerId, tenantId], onDelete: Cascade)
+  evidence EffectEvidence @relation(fields: [evidenceId, ownerId, tenantId], references: [evidenceId, ownerId, tenantId], onDelete: Restrict)
+
+  @@unique([effectId, attemptNumber])
+  @@index([ownerId, createdAt])
+  @@map("effect_settlement")
+}
+
+/// The minimal, normalized observation transaction C commits with the receipt:
+/// what the trusted recorder saw for one attempt, without copying provider
+/// payloads. It is written exactly once in the settlement transaction, so a
+/// failed commit leaves none and an exact replay never duplicates it. Mirrors
+/// the SQLite `effect_journal_observation` row.
+model EffectObservation {
+  observationId     String             @id @map("observation_id") @db.Uuid
+  effectId          String             @map("effect_id") @db.Uuid
+  ownerId           String             @map("owner_id") @db.Uuid
+  tenantId          String             @map("tenant_id") @db.Uuid
+  attemptNumber     Int                @map("attempt_number")
+  kind              EffectEvidenceKind @map("kind")
+  evidenceDigest    String             @map("evidence_digest")
+  observedAt        DateTime           @map("observed_at") @db.Timestamptz(6)
+  providerReference String?            @map("provider_reference")
+  trustedExecutor   Boolean            @map("trusted_executor")
+  uncertaintyReason String?            @map("uncertainty_reason")
+  createdAt         DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  effect Effect @relation(fields: [effectId, ownerId, tenantId], references: [effectId, ownerId, tenantId], onDelete: Cascade)
+
+  @@unique([effectId, attemptNumber])
+  @@index([ownerId, tenantId, kind])
+  @@map("effect_observation")
 }
 
 /// Continuation state for a batched external response: which proposal position
