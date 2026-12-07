@@ -69,6 +69,16 @@ from yantra.storage.sqlite_restore_quarantine import (
     RestoreQuarantineMarker,
     inspect_quarantine_path,
 )
+from yantra.storage.sqlite_restore_release import (
+    RestoreReleaseAttestation,
+    RestoreReleaseAuthority,
+    RestoreReleaseConflict,
+    RestoreReleaseRefused,
+    RestoreReleaseReport,
+    RestoreReleaseState,
+    inspect_restore_release_state,
+    release_restored_database,
+)
 from yantra.storage.sqlite_restore_retained_evidence import (
     OutstandingRestoreEffect,
     RestoreArtifactDeletionAttestation,
@@ -1841,3 +1851,509 @@ async def test_artifact_already_tombstoned_without_a_restore_record_is_refused(
 
     assert _merge_tables(restore.path) == set()
     assert _artifact_row(restore.path, ARTIFACT_A)[0] == "tombstoned"
+
+
+# ---------------------------------------------------------------------------
+# Explicit host-authorized release (retires quarantine only on exact evidence)
+# ---------------------------------------------------------------------------
+
+
+class HostReleaseAuthority:
+    """Host-owned source that authorizes one exact durable release state."""
+
+    def __init__(
+        self,
+        state: RestoreReleaseState,
+        *,
+        trusted: bool = True,
+        valid_until: datetime = T_EVIDENCE_EXPIRY,
+        state_digest: str | None = None,
+        marker_digest: str | None = None,
+        inventory_digest: str | None = None,
+        provenance_sha256: str | None = None,
+        run_ids: tuple[UUID, ...] | None = None,
+        artifact_ids: tuple[UUID, ...] | None = None,
+        enforced_tombstone_digests: tuple[str, ...] | None = None,
+    ) -> None:
+        self._state_digest = state.digest if state_digest is None else state_digest
+        self._marker_digest = state.marker.marker_digest if marker_digest is None else marker_digest
+        self._inventory_digest = (
+            state.inventory.digest if inventory_digest is None else inventory_digest
+        )
+        self._provenance = (
+            state.marker.provenance_sha256 if provenance_sha256 is None else provenance_sha256
+        )
+        self._run_ids = state.run_ids if run_ids is None else run_ids
+        self._artifact_ids = state.artifact_ids if artifact_ids is None else artifact_ids
+        self._enforced = (
+            state.tombstone_digests
+            if enforced_tombstone_digests is None
+            else enforced_tombstone_digests
+        )
+        self._valid_until = valid_until
+        self._trusted = trusted
+
+    def attest(self, *, state: RestoreReleaseState) -> RestoreReleaseAttestation | None:
+        del state
+        if not self._trusted:
+            return None
+        return RestoreReleaseAttestation(
+            marker_digest=self._marker_digest,
+            provenance_sha256=self._provenance,
+            inventory_digest=self._inventory_digest,
+            state_digest=self._state_digest,
+            run_ids=self._run_ids,
+            artifact_ids=self._artifact_ids,
+            enforced_tombstone_digests=self._enforced,
+            valid_until=self._valid_until,
+        )
+
+
+class _ExplodingReleaseAuthority:
+    def attest(self, *, state: RestoreReleaseState) -> RestoreReleaseAttestation | None:
+        del state
+        raise RuntimeError("host authority failed")
+
+
+def _release(
+    restore: _Restored,
+    state: RestoreReleaseState,
+    *,
+    authority: RestoreReleaseAuthority | None = None,
+    clock: FixedClock | None = None,
+) -> RestoreReleaseReport:
+    return release_restored_database(
+        restore.path,
+        marker=restore.marker,
+        principal=_principal(),
+        state_digest=state.digest,
+        clock=clock if clock is not None else FixedClock(),
+        authority=HostReleaseAuthority(state) if authority is None else authority,
+    )
+
+
+def _reconcile_resolved(restore: _Restored, ids: tuple[Ids, ...]) -> RestoreReleaseState:
+    inventory = inspect_restore_effect_inventory(restore.path)
+    evidence = _evidence(
+        inventory,
+        tuple(
+            RestoreRunReconciliationEvidence(
+                bundle=_bundle(
+                    restore.marker,
+                    item,
+                    (_resolved(restore.claims[item.run].digest(), item),),
+                )
+            )
+            for item in ids
+        ),
+    )
+    report = _reconcile(restore, inventory, evidence)
+    assert report.outstanding == ()
+    return inspect_restore_release_state(restore.path)
+
+
+def _release_rows(path: Path) -> list[tuple[object, ...]]:
+    connection = sqlite3.connect(path)
+    try:
+        present = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'yantra_restore_release'"
+        ).fetchone()
+        if present is None:
+            return []
+        return [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT owner_id, tenant_id, state_digest, run_count, released_at"
+                " FROM yantra_restore_release"
+            ).fetchall()
+        ]
+    finally:
+        connection.close()
+
+
+def _execute(path: Path, statement: str, parameters: tuple[object, ...] = ()) -> None:
+    connection = sqlite3.connect(path, timeout=5.0, isolation_level=None)
+    try:
+        connection.execute(statement, parameters)
+    finally:
+        connection.close()
+
+
+def _tombstone_token(kind: RetainedTombstoneKind, resource: str, digest: str) -> str:
+    return f"{kind.value}:{resource}:{digest}"
+
+
+@pytest.mark.asyncio
+async def test_authorized_release_retires_quarantine_only_after_durable_commit(
+    tmp_path: Path,
+) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A, RUN_B))
+    future_expiry = datetime(2026, 1, 1, 13, 5, tzinfo=UTC)
+    _execute(
+        restore.path,
+        "UPDATE effect_journal_lease SET expires_at = ?",
+        (future_expiry.isoformat(),),
+    )
+    state = _reconcile_resolved(restore, (RUN_A, RUN_B))
+
+    assert state.pending_effect_ids == ()
+    assert state.run_ids == (RUN_A.run, RUN_B.run)
+    await _assert_still_quarantined(restore.path, restore.marker)
+
+    report = _release(restore, state)
+
+    assert report.marker_digest == restore.marker.marker_digest
+    assert report.run_count == 2
+    assert inspect_quarantine_path(str(restore.path)) is None
+    rows = _release_rows(restore.path)
+    assert len(rows) == 1
+    assert str(rows[0][2]) == state.digest
+    assert int(str(rows[0][3])) == 2
+    connection = sqlite3.connect(restore.path)
+    try:
+        leases = connection.execute(
+            "SELECT fence, expires_at FROM effect_journal_lease ORDER BY run_id"
+        ).fetchall()
+    finally:
+        connection.close()
+    assert leases == [(1, T_NOW.isoformat()), (1, T_NOW.isoformat())]
+
+    # A normal open now succeeds, and the durable claim invalidations still deny
+    # every redeemed or older restored claim across restart.
+    storage = await SQLiteStorage.open(restore.path, principal=_principal())
+    await storage.close()
+    storage = await SQLiteStorage.open(restore.path, principal=_principal())
+    await storage.close()
+    _assert_replay_denied(restore.path, RUN_A, restore.claims[RUN_A.run].digest())
+    _assert_replay_denied(restore.path, RUN_B, restore.claims[RUN_B.run].digest())
+
+    # A second release has no marker to retire and is refused.
+    with pytest.raises(RestoreReleaseRefused):
+        _release(restore, state)
+    assert _release_rows(restore.path) == rows
+
+
+@pytest.mark.asyncio
+async def test_release_refuses_an_absent_or_failed_authority(tmp_path: Path) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    state = _reconcile_resolved(restore, (RUN_A,))
+
+    with pytest.raises(RestoreReleaseRefused, match="host-owned release authority"):
+        release_restored_database(
+            restore.path,
+            marker=restore.marker,
+            principal=_principal(),
+            state_digest=state.digest,
+            clock=FixedClock(),
+            authority=None,
+        )
+    with pytest.raises(RestoreReleaseRefused, match="could not attest"):
+        _release(restore, state, authority=_ExplodingReleaseAuthority())
+
+    await _assert_still_quarantined(restore.path, restore.marker)
+    assert _release_rows(restore.path) == []
+
+
+@pytest.mark.asyncio
+async def test_release_refuses_an_expired_or_mismatched_attestation(
+    tmp_path: Path,
+) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    state = _reconcile_resolved(restore, (RUN_A,))
+
+    for authority in (
+        HostReleaseAuthority(state, trusted=False),
+        HostReleaseAuthority(state, valid_until=T_NOW),
+        HostReleaseAuthority(state, state_digest="0" * 64),
+        HostReleaseAuthority(state, marker_digest="0" * 64),
+        HostReleaseAuthority(state, inventory_digest="0" * 64),
+        HostReleaseAuthority(state, provenance_sha256="0" * 64),
+        HostReleaseAuthority(state, run_ids=()),
+        HostReleaseAuthority(state, enforced_tombstone_digests=("x",)),
+    ):
+        with pytest.raises(RestoreReleaseRefused):
+            _release(restore, state, authority=authority)
+        await _assert_still_quarantined(restore.path, restore.marker)
+
+    assert _release_rows(restore.path) == []
+
+
+@pytest.mark.asyncio
+async def test_release_refuses_an_effect_still_awaiting_reconciliation(
+    tmp_path: Path,
+) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    inventory = inspect_restore_effect_inventory(restore.path)
+    evidence = _evidence(
+        inventory,
+        (
+            RestoreRunReconciliationEvidence(
+                bundle=_bundle(
+                    restore.marker,
+                    RUN_A,
+                    (_outcome(restore.claims[RUN_A.run].digest()),),
+                )
+            ),
+        ),
+    )
+    report = _reconcile(restore, inventory, evidence)
+    assert report.outstanding != ()
+    state = inspect_restore_release_state(restore.path)
+    assert state.pending_effect_ids == (RUN_A.effect,)
+
+    with pytest.raises(RestoreReleaseRefused, match="awaits reconciliation"):
+        _release(restore, state)
+
+    await _assert_still_quarantined(restore.path, restore.marker)
+    assert _release_rows(restore.path) == []
+
+
+@pytest.mark.asyncio
+async def test_release_refuses_a_generic_revocation_without_proof_of_enforcement(
+    tmp_path: Path,
+) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    inventory = inspect_restore_effect_inventory(restore.path)
+    tombstone = RetainedTombstone(
+        kind=RetainedTombstoneKind.REVOCATION,
+        resource_digest=DIGEST_D,
+        revoked_at=T0,
+        tombstone_digest=DIGEST_C,
+    )
+    evidence = _evidence(
+        inventory,
+        (
+            RestoreRunReconciliationEvidence(
+                bundle=_bundle(
+                    restore.marker,
+                    RUN_A,
+                    (_resolved(restore.claims[RUN_A.run].digest(), RUN_A),),
+                    tombstones=(tombstone,),
+                )
+            ),
+        ),
+    )
+    _reconcile(restore, inventory, evidence)
+    state = inspect_restore_release_state(restore.path)
+    token = _tombstone_token(tombstone.kind, tombstone.resource_digest, tombstone.tombstone_digest)
+    assert state.tombstone_digests == (token,)
+
+    with pytest.raises(RestoreReleaseRefused, match="revocation"):
+        _release(
+            restore,
+            state,
+            authority=HostReleaseAuthority(state, enforced_tombstone_digests=()),
+        )
+    await _assert_still_quarantined(restore.path, restore.marker)
+
+    # The same host can release once it proves the exact revocation is enforced.
+    report = _release(
+        restore,
+        state,
+        authority=HostReleaseAuthority(state, enforced_tombstone_digests=(token,)),
+    )
+    assert report.enforced_tombstone_count == 1
+    assert inspect_quarantine_path(str(restore.path)) is None
+
+
+@pytest.mark.asyncio
+async def test_release_refuses_missing_and_unknown_effect_rows(tmp_path: Path) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    _reconcile_resolved(restore, (RUN_A,))
+
+    _execute(
+        restore.path,
+        "DELETE FROM yantra_restore_effect_disposition"
+        " WHERE owner_id = ? AND tenant_id = ? AND effect_id = ?",
+        (str(OWNER), str(TENANT), str(RUN_A.effect)),
+    )
+    state = inspect_restore_release_state(restore.path)
+    assert state.pending_effect_ids == (RUN_A.effect,)
+    with pytest.raises(RestoreReleaseRefused, match="no final disposition"):
+        _release(restore, state)
+    await _assert_still_quarantined(restore.path, restore.marker)
+
+    _execute(
+        restore.path,
+        "INSERT INTO yantra_restore_effect_disposition"
+        " (owner_id, tenant_id, run_id, effect_id, disposition, unresolved_attempts,"
+        "  evidence_digest, classified_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            str(OWNER),
+            str(TENANT),
+            str(RUN_A.run),
+            str(FOREIGN_RUN),
+            "no_external_request",
+            0,
+            DIGEST_C,
+            T0.isoformat(),
+        ),
+    )
+    state = inspect_restore_release_state(restore.path)
+    with pytest.raises(RestoreReleaseRefused, match="unknown effect"):
+        _release(restore, state)
+    await _assert_still_quarantined(restore.path, restore.marker)
+
+
+@pytest.mark.asyncio
+async def test_release_refuses_a_state_digest_from_before_the_last_change(
+    tmp_path: Path,
+) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    state = _reconcile_resolved(restore, (RUN_A,))
+
+    _execute(
+        restore.path,
+        "INSERT INTO yantra_restore_tombstone"
+        " (owner_id, tenant_id, run_id, kind, resource_digest, tombstone_digest, revoked_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            str(OWNER),
+            str(TENANT),
+            str(RUN_A.run),
+            "revocation",
+            DIGEST_D,
+            DIGEST_C,
+            T0.isoformat(),
+        ),
+    )
+
+    with pytest.raises(RestoreReleaseRefused, match="changed after it was inspected"):
+        _release(restore, state)
+    await _assert_still_quarantined(restore.path, restore.marker)
+
+
+@pytest.mark.asyncio
+async def test_release_refuses_a_restored_artifact_that_no_longer_matches(
+    tmp_path: Path,
+) -> None:
+    restore = await _quarantined_restore(tmp_path, ())
+    artifact = _register_restored_artifact(restore.path, ARTIFACT_A)
+    inventory = inspect_restore_effect_inventory(restore.path)
+    deletion = _deletion(artifact)
+    evidence = _evidence(inventory, (), artifact_deletions=(deletion,))
+    _reconcile(
+        restore,
+        inventory,
+        evidence,
+        artifact_authority=HostArtifactDeletionAuthority(evidence, inventory),
+    )
+    state = inspect_restore_release_state(restore.path)
+    assert state.artifact_ids == (ARTIFACT_A,)
+
+    with pytest.raises(RestoreReleaseRefused, match="artifact set"):
+        _release(
+            restore,
+            state,
+            authority=HostReleaseAuthority(state, artifact_ids=()),
+        )
+
+    _execute(
+        restore.path,
+        "UPDATE artifact_metadata SET digest = ?"
+        " WHERE owner_id = ? AND tenant_id = ? AND artifact_id = ?",
+        ("e" * 64, str(OWNER), str(TENANT), str(ARTIFACT_A)),
+    )
+    state = inspect_restore_release_state(restore.path)
+    with pytest.raises(RestoreReleaseRefused):
+        _release(restore, state)
+
+    await _assert_still_quarantined(restore.path, restore.marker)
+    assert _release_rows(restore.path) == []
+
+
+@pytest.mark.asyncio
+async def test_release_refuses_a_file_that_is_not_quarantined(tmp_path: Path) -> None:
+    source = tmp_path / "plain.db"
+    probe = VolumeModelProbe(tmp_path, pool=8 * MIB)
+    storage = await SQLiteStorage.open(
+        source,
+        principal=_principal(),
+        emergency_reserve=_reserve_config(tmp_path, probe),
+        effect_authority=FixedAuthority(),
+    )
+    await storage.close()
+
+    with pytest.raises(RestoreReleaseRefused):
+        inspect_restore_release_state(source)
+    assert _release_rows(source) == []
+
+
+@pytest.mark.asyncio
+async def test_release_accepts_a_fully_resolved_post_backup_run(tmp_path: Path) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    inventory = inspect_restore_effect_inventory(restore.path)
+    later = RetainedPostBackupRun(
+        scope=RecoveryEffectScope(owner_id=OWNER, tenant_id=TENANT, run_id=LATER.run),
+        attempts=(
+            _post_backup(
+                LATER,
+                DIGEST_D,
+                disposition=RetainedEffectDisposition.NO_EXTERNAL_REQUEST,
+                kind=EvidenceKind.PRE_DISPATCH_FAILED,
+                trusted=True,
+            ),
+        ),
+    )
+    evidence = _evidence(
+        inventory,
+        (
+            RestoreRunReconciliationEvidence(
+                bundle=_bundle(
+                    restore.marker,
+                    RUN_A,
+                    (_resolved(restore.claims[RUN_A.run].digest(), RUN_A),),
+                )
+            ),
+        ),
+        post_backup_runs=(later,),
+    )
+    report = _reconcile(restore, inventory, evidence)
+    assert report.post_backup_run_count == 1
+    assert report.outstanding == ()
+    state = inspect_restore_release_state(restore.path)
+    assert state.run_ids == (RUN_A.run, LATER.run)
+
+    released = _release(restore, state)
+
+    assert released.run_count == 2
+    assert inspect_quarantine_path(str(restore.path)) is None
+    _assert_replay_denied(restore.path, LATER, DIGEST_D, sequence=2)
+
+
+@pytest.mark.asyncio
+async def test_release_refuses_a_disposition_that_contradicts_its_claims(
+    tmp_path: Path,
+) -> None:
+    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+    _reconcile_resolved(restore, (RUN_A,))
+    scope = (str(OWNER), str(TENANT), str(RUN_A.effect))
+
+    _execute(
+        restore.path,
+        "UPDATE yantra_restore_effect_disposition SET disposition = 'confirmed'"
+        " WHERE owner_id = ? AND tenant_id = ? AND effect_id = ?",
+        scope,
+    )
+    state = inspect_restore_release_state(restore.path)
+    with pytest.raises(RestoreReleaseConflict, match="does not match"):
+        _release(restore, state)
+    await _assert_still_quarantined(restore.path, restore.marker)
+
+    _execute(
+        restore.path,
+        "UPDATE yantra_restore_effect_disposition SET disposition = 'no_external_request'"
+        " WHERE owner_id = ? AND tenant_id = ? AND effect_id = ?",
+        scope,
+    )
+    _execute(
+        restore.path,
+        "UPDATE yantra_restore_claim_invalidation SET classification = 'unknown'"
+        " WHERE owner_id = ? AND tenant_id = ? AND effect_id = ?",
+        scope,
+    )
+    state = inspect_restore_release_state(restore.path)
+    with pytest.raises(RestoreReleaseRefused, match="ambiguous classification"):
+        _release(restore, state)
+    await _assert_still_quarantined(restore.path, restore.marker)
+    assert _release_rows(restore.path) == []

@@ -1724,6 +1724,18 @@ def _read_inventory(
     )
 
 
+def read_restore_snapshot_inventory(
+    connection: sqlite3.Connection, *, marker: RestoreQuarantineMarker
+) -> RestoreSnapshotInventory:
+    """Read the restore inventory over an already-open connection.
+
+    Companion modules that already hold a writer lock (for example authorized
+    release) use this to re-derive the inventory inside their own transaction.
+    The caller owns the connection; this function only reads.
+    """
+    return _read_inventory(connection, marker=marker)
+
+
 def inspect_restore_effect_inventory(
     database: str | os.PathLike[str],
 ) -> RestoreSnapshotInventory:
@@ -2784,6 +2796,7 @@ __all__ = [
     "inspect_restore_effect_inventory",
     "merge_restored_effect_evidence",
     "read_effect_disposition",
+    "read_restore_snapshot_inventory",
     "reconcile_restored_effect_evidence",
     "require_restore_claim_admissible",
 ]

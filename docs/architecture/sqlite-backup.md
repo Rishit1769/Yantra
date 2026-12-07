@@ -175,8 +175,9 @@ migration ledger and its checksums are unchanged.
 * `verify_snapshot` and `backup_database` still read a marked file, and report
   it through `SQLiteSnapshotReport.quarantine`. Restoring a backup of a marked
   file keeps the original marker.
-* There is no unquarantine operation. A restored store therefore cannot be
-  resumed until authorized reconciliation is implemented.
+* There is no unquarantine switch and no configuration flag. Only the explicit
+  host-authorized release described below retires the marker, and it does so
+  only inside one protected writer transaction over a fully reconciled file.
 * The marker is cooperative state, not tamper protection: anyone who can rewrite
   the database file can remove it.
 
@@ -225,7 +226,7 @@ claim even after a restart. A store that was never restored has no such table
 and is unaffected.
 
 The authority/source and clock are host wiring; this unit does not choose or
-construct them. Authorized release from quarantine and verified backup rotation
+construct them. Verified backup rotation and host construction of those sources
 remain separate units.
 
 ### Whole-snapshot host reconciliation
@@ -285,7 +286,8 @@ transaction.
 The report is a statement of what was recorded, not a release: the quarantine
 marker is untouched, ordinary opens still fail closed, and an empty
 `outstanding` tuple means reconciliation is complete, not that the store may be
-resumed. Authorized release remains a separate unit.
+resumed. Authorized release is a separate, explicitly attested transaction (see
+below) and is not implied by an empty `outstanding` report.
 
 ### Retained artifact deletions
 
@@ -329,11 +331,64 @@ deletion record; the merge never derives an artifact id from a digest.
 Limits: completeness of the host's revocation/deletion record is attested by the
 authority over the exact bundle; this seam cannot independently re-derive the
 host's artifact store. Artifact-manifest reconciliation, physical cleanup and
-authorized release remain open. A run created entirely after the backup is
+authorized release is now implemented as the separately attested transaction
+described above; artifact-manifest reconciliation and physical cleanup remain
+open. A run created entirely after the backup is
 reconciled only from the typed retained record the host attests: the merge can
 fence its claims and keep its effects outstanding, but it cannot prove the run's
 session or task metadata, which the restored file does not contain. Nothing
 creates those rows, and ordinary opens keep refusing the file.
+
+## Authorized release from quarantine
+
+`src/yantra/storage/sqlite_restore_release.py` is the only seam that retires the
+marker. It runs after reconciliation and requires an explicit host decision; a
+path, a reconciliation report or a boolean is never enough.
+
+* `inspect_restore_release_state` reads the quarantined file read-only and
+  returns `RestoreReleaseState`: the exact marker, the exact snapshot inventory,
+  the exact run ids, the applied artifact-deletion ids, the generic revocation
+  tokens, the effects still pending, and a canonical `digest` over every durable
+  merge, invalidation, disposition, tombstone and artifact-deletion row.
+* The host returns a `RestoreReleaseAttestation` from a
+  `RestoreReleaseAuthority`. The verdict must echo the exact state digest,
+  marker digest, provenance, inventory digest, run set and artifact-id set, and
+  must name the complete set of generic revocations an existing consumer can
+  prove it enforces. It also carries `valid_until`. An absent authority, a
+  negative verdict, an exception, an expired verdict or any echoed mismatch is
+  refused, including a revocation the host cannot prove is enforced.
+* Inside one `BEGIN IMMEDIATE` transaction the marker, inventory and whole
+  durable ledger are re-read and must still match the attested state digest.
+  Every snapshot run must have a merge row bound to the same marker; every
+  unresolved attempt must have its exact durable invalidation; every
+  invalidation must be resolved; every effect disposition must be final with
+  zero unresolved attempts; a snapshot run with no effect attempts still needs
+  its merge row; every later-only scope must have at least one resolved
+  invalidation, must be absent from `sessions`/`runs`, and must have no
+  disposition for an effect its claims do not name; no orphan ledger row may
+  exist without a merge record.
+* Every applied artifact deletion is re-proved against the live
+  `artifact_metadata` row: same owner, tenant, id, resulting version, digest,
+  normalized reference, immutable evidence digest, tombstone time and reason.
+  A row that was reactivated or altered refuses the release.
+* On success the transaction expires any still-live restored worker leases
+  without resetting their fencing generations, inserts one
+  `yantra_restore_release` audit row, and
+  drops the `yantra_restore_quarantine` table. Only after that commit can
+  ordinary `SQLiteStorage.open` succeed. A refusal, exception or crash before
+  the commit rolls back: the marker stays readable, no release row exists and
+  every reconciliation row survives.
+* Claim invalidations are never deleted. `require_restore_claim_admissible`
+  and `redeem_effect_claim` keep denying an old restored claim after the
+  release and across every restart, so a released store cannot replay a
+  redeemed or pre-restore claim.
+
+The release is a local host act: it contacts no provider, dispatches no effect,
+removes no artifact bytes and performs no cleanup. The host constructs the
+authority, clock and retained records; this unit only revalidates the durable
+store against them. A store with an effect still awaiting provider evidence or
+review, a generic revocation whose enforcement cannot be proven, or an artifact
+whose metadata no longer matches its deletion remains quarantined.
 
 ## Error taxonomy
 
@@ -428,26 +483,36 @@ an applied deletion; and an artifact already tombstoned without a restore record
 is refused. `tests/unit/test_v1_artifact_metadata.py` covers the exact-digest
 compare-and-set and the tombstoned-row read used by that path.
 
+The same file covers authorized release. A fully reconciled two-run restore
+releases only after an attested state: the marker disappears, the release audit
+row is durable, ordinary opens succeed on repeated restarts, and every restored
+claim remains denied. Release refuses an absent, negative, raising, expired or
+mismatched authority; a state digest from before the last ledger change; an
+effect still `reconciling` or an effect whose disposition was removed; an
+unknown effect row; a generic revocation the host cannot prove is enforced (and
+accepts the same state once it can); an artifact-id set the host did not review
+and an artifact whose metadata no longer matches its deletion; a later-only run
+with no resolved invalidation; and a database that is not quarantined. Every
+refusal leaves the marker readable, creates no release row and preserves the
+claim invalidations.
+
 ## Remaining work
 
 * lifecycle wiring beyond the pre-migration snapshot: restore rehearsal and
-  authorized release from quarantine, plus host construction of the retained
-  evidence authority and clock used by the merge seam;
+  host construction of the release authority, retained-evidence authority and
+  clocks used by the reconciliation and release seams;
 * backup rotation, scheduling, retention and expiry, with an explicit
   limitation statement for expired backups;
 * snapshot encryption and key management;
 * artifact manifest and hash references alongside the database snapshot;
-* effect reconciliation and resumption after a merge: the merge records
-  dispositions, invalidations and post-backup evidence across the whole restored
-  snapshot, but nothing acts on them and nothing can resume the store;
-  authorized release, artifact-manifest merging and host wiring of the
-  reconciliation authority remain open;
+* resumption policy after a release: release proves reconciliation and retires
+  quarantine, but how a host chooses to resume runs, and how it re-provisions or
+  retires later-only runs, remains host policy outside this seam; host wiring of
+  the reconciliation authority, artifact-manifest merging and physical cleanup
+  of revoked bytes remain open;
 * later-only runs are reconciled as retained claims only: their session/task
   metadata does not exist in the restored file and this unit never fabricates
-  it, so how such a run is re-provisioned or retired remains host policy outside
-  this seam. Exact artifact deletions are applied from the whole-snapshot
-  bundle; physical cleanup of revoked bytes and artifact-manifest reconciliation
-  remain open;
+  it. Exact artifact deletions are applied from the whole-snapshot bundle;
 * dedicated Windows and Linux verification.
 
 Backup copying has a 30-second watchdog between SQLite page batches. Publication rejects an existing database or journal sidecar at the destination. Restore requires a self-contained snapshot and checks that its source digest stays unchanged during copying.
