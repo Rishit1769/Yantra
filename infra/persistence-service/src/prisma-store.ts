@@ -1229,6 +1229,16 @@ function bigintToNumber(value: bigint, field: string): number {
 
 function prismaCode(error: unknown): string | undefined {
   if (error instanceof Prisma.PrismaClientKnownRequestError) {
+    if (error.code === "P2010") {
+      // A raw query can expose the PostgreSQL serialization failure through
+      // the driver adapter instead of Prisma's transaction-conflict code.
+      const driverError = error.meta?.["driverAdapterError"] as
+        | { cause?: { originalCode?: unknown } }
+        | undefined;
+      if (error.meta?.["code"] === "40001" || driverError?.cause?.originalCode === "40001") {
+        return "P2034";
+      }
+    }
     return error.code;
   }
   if (typeof error === "object" && error !== null && "code" in error) {
