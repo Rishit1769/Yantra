@@ -168,6 +168,8 @@ const REQUIRED_UNIQUE = [
   ["execution_receipt", ["execution_id", "owner_id", "tenant_id"], "one settlement per tool execution"],
   ["execution_receipt", ["owner_id", "tenant_id", "idempotency_key"], "exact execution-outcome replay key"],
   ["execution_evidence", ["execution_id", "owner_id", "tenant_id"], "write-once trusted evidence per execution"],
+  ["effect_outbound_intent", ["effect_id", "attempt_number"], "one outbound intent per attempt"],
+  ["effect_outbound_intent", ["owner_id", "invocation_id"], "one outbound intent per invocation"],
 ];
 for (const [table, tuple, why] of REQUIRED_UNIQUE) {
   if (!hasUnique(table, tuple)) fail(`${table} is missing unique(${tuple.join(", ")}) for ${why}`);

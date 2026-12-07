@@ -696,6 +696,7 @@ model Effect {
 
   run      Run             @relation(fields: [runId, ownerId, tenantId], references: [runId, ownerId, tenantId], onDelete: Restrict)
   attempts EffectAttempt[]
+  outboundIntents EffectOutboundIntent[]
 
   @@unique([effectId, ownerId, tenantId])
   @@unique([ownerId, idempotencyRef])
@@ -725,6 +726,32 @@ model EffectAttempt {
   @@unique([effectId, attemptNumber])
   @@index([ownerId, outcome])
   @@map("effect_attempt")
+}
+
+/// Durable outbound intent committed by transaction B before the external
+/// boundary is crossed. One row per attempt: the unique attempt tuple makes a
+/// second redemption impossible even if two callers race, and `intent_digest`
+/// pins the canonical tuple so the intent cannot be re-pointed after commit.
+model EffectOutboundIntent {
+  outboundIntentId String   @id @map("outbound_intent_id") @db.Uuid
+  effectId         String   @map("effect_id") @db.Uuid
+  ownerId          String   @map("owner_id") @db.Uuid
+  tenantId         String   @map("tenant_id") @db.Uuid
+  attemptNumber    Int      @map("attempt_number")
+  invocationId     String   @map("invocation_id") @db.Uuid
+  claimDigest      String   @map("claim_digest")
+  target           String   @map("target")
+  operation        String   @map("operation")
+  idempotencyRef   String?  @map("idempotency_ref")
+  intentDigest     String   @map("intent_digest")
+  createdAt        DateTime @map("created_at") @db.Timestamptz(6)
+
+  effect Effect @relation(fields: [effectId, ownerId, tenantId], references: [effectId, ownerId, tenantId], onDelete: Cascade)
+
+  @@unique([effectId, attemptNumber])
+  @@unique([ownerId, invocationId])
+  @@index([ownerId, createdAt])
+  @@map("effect_outbound_intent")
 }
 
 /// Continuation state for a batched external response: which proposal position

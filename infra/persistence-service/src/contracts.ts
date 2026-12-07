@@ -1340,6 +1340,175 @@ export function parseAuthorizeEffectAttempt(body: unknown): AuthorizeEffectAttem
   };
 }
 
+/**
+ * Durable effect-journal transaction B (dream_build.md 12.5, 13.4).
+ *
+ * Transaction A proves that one attempt was authorized; it never proves that
+ * anything was dispatched. Transaction B binds the exact persisted A claim by
+ * recomputing its canonical digest, revalidates the live policy, latest worker
+ * fence, approval consumption and run/claim deadlines against the database clock
+ * after every row lock, then redeems the single-use claim once and commits the
+ * durable outbound intent with one ordered event. The external network call is
+ * a separate step after this method returns; no executor, receipt or HTTP route
+ * lives here.
+ */
+export const EFFECT_OUTBOUND_INTENT_SCHEMA_VERSION = "yantra.effect-outbound-intent.v1" as const;
+export const EFFECT_REDEEMED_EVENT_TYPE = "effect.redeemed" as const;
+/** Mirrors the Python effect contract's bounded attempt count. */
+export const MAX_EFFECT_ATTEMPTS = 8;
+
+/**
+ * Trusted host input for one claim redemption. Every field is checked against
+ * the persisted A rows; the claim material is bound by the stored digest, so a
+ * changed claim UUID or lifetime cannot redeem.
+ */
+export interface RedeemEffectClaimInput {
+  readonly effectId: string;
+  readonly runId: string;
+  readonly taskId: string;
+  /** Pre-provisioned tool execution whose PROPOSED state is the A intent. */
+  readonly executionId: string;
+  readonly invocationId: string;
+  readonly approvalId: string;
+  /** This unit redeems only attempt 1; later attempts need separate authority. */
+  readonly attemptNumber: number;
+  readonly proposalDigest: string;
+  readonly policyVersion: string;
+  readonly target: string;
+  readonly operation: string;
+  readonly accountRef?: string;
+  readonly idempotencyRef: string;
+  readonly leaseId: string;
+  readonly fencingVersion: number;
+  readonly workerId: string;
+  readonly claim: EffectClaimMaterial;
+  readonly eventId: string;
+}
+
+/** Durable outbound intent committed before the external boundary is crossed. */
+export interface StoredEffectOutboundIntent {
+  readonly effectId: string;
+  readonly invocationId: string;
+  readonly attemptNumber: number;
+  readonly claimDigest: string;
+  readonly target: string;
+  readonly operation: string;
+  readonly idempotencyRef: string | null;
+  readonly digest: string;
+  readonly createdAt: string;
+}
+
+/** Committed transaction-B result. No external call has started. */
+export interface StoredRedeemedEffectClaim {
+  readonly effectId: string;
+  readonly effectState: "IN_PROGRESS";
+  readonly attemptNumber: number;
+  readonly invocationId: string;
+  readonly executionId: string;
+  readonly approvalId: string;
+  readonly claimId: string;
+  readonly dispatchClaimHash: string;
+  readonly claimIssuedAt: string;
+  readonly claimExpiresAt: string;
+  readonly policyVersion: string;
+  readonly proposalDigest: string;
+  readonly target: string;
+  readonly operation: string;
+  readonly accountRef: string | null;
+  readonly idempotencyRef: string;
+  readonly leaseId: string;
+  readonly fencingVersion: number;
+  readonly workerId: string;
+  readonly dispatchedAt: string;
+  readonly outboundIntent: StoredEffectOutboundIntent;
+  readonly eventId: string;
+  readonly eventSequence: number;
+}
+
+/**
+ * Canonical digest of one outbound intent. It pins the attempt, invocation,
+ * claim digest, destination, operation, immutable idempotency reference and the
+ * committing database instant, so the persisted intent cannot be re-pointed.
+ */
+export function effectOutboundIntentDigest(intent: {
+  readonly effectId: string;
+  readonly invocationId: string;
+  readonly attemptNumber: number;
+  readonly claimDigest: string;
+  readonly target: string;
+  readonly operation: string;
+  readonly idempotencyRef: string | null;
+  readonly createdAt: string;
+}): string {
+  const document = {
+    schemaVersion: EFFECT_OUTBOUND_INTENT_SCHEMA_VERSION,
+    effectId: intent.effectId,
+    invocationId: intent.invocationId,
+    attemptNumber: intent.attemptNumber,
+    claimDigest: intent.claimDigest,
+    target: intent.target,
+    operation: intent.operation,
+    idempotencyRef: intent.idempotencyRef,
+    createdAt: new Date(intent.createdAt).toISOString(),
+  };
+  return createHash("sha256").update(canonicalJson(document)).digest("hex");
+}
+
+/** Validate the trusted transaction-B payload before any database access. */
+export function parseRedeemEffectClaim(body: unknown): RedeemEffectClaimInput {
+  const record = asObject(body);
+  assertKnownKeys(record, [
+    "effectId",
+    "runId",
+    "taskId",
+    "executionId",
+    "invocationId",
+    "approvalId",
+    "attemptNumber",
+    "proposalDigest",
+    "policyVersion",
+    "target",
+    "operation",
+    "accountRef",
+    "idempotencyRef",
+    "leaseId",
+    "fencingVersion",
+    "workerId",
+    "claim",
+    "eventId",
+  ]);
+  const claim = asObject(record["claim"]);
+  assertKnownKeys(claim, ["claimId", "dispatchClaimHash", "issuedAt", "expiresAt"]);
+  return {
+    effectId: requireUuid(record["effectId"], "effectId"),
+    runId: requireUuid(record["runId"], "runId"),
+    taskId: requireUuid(record["taskId"], "taskId"),
+    executionId: requireUuid(record["executionId"], "executionId"),
+    invocationId: requireUuid(record["invocationId"], "invocationId"),
+    approvalId: requireUuid(record["approvalId"], "approvalId"),
+    attemptNumber: requireSafeInteger(record["attemptNumber"], "attemptNumber", {
+      min: 1,
+      max: MAX_EFFECT_ATTEMPTS,
+    }),
+    proposalDigest: requireDigest(record["proposalDigest"], "proposalDigest"),
+    policyVersion: requireString(record["policyVersion"], "policyVersion", { max: 128 }),
+    target: requireString(record["target"], "target", { max: 512 }),
+    operation: requireString(record["operation"], "operation", { max: 128 }),
+    accountRef: optionalString(record["accountRef"], "accountRef", { max: 256 }),
+    idempotencyRef: requireString(record["idempotencyRef"], "idempotencyRef", { max: 128 }),
+    leaseId: requireUuid(record["leaseId"], "leaseId"),
+    fencingVersion: requireSafeInteger(record["fencingVersion"], "fencingVersion", { min: 1 }),
+    workerId: requireString(record["workerId"], "workerId", { max: 256 }),
+    claim: {
+      claimId: requireUuid(claim["claimId"], "claim.claimId"),
+      dispatchClaimHash: requireDigest(claim["dispatchClaimHash"], "claim.dispatchClaimHash"),
+      issuedAt: requireTimestamp(claim["issuedAt"], "claim.issuedAt"),
+      expiresAt: requireTimestamp(claim["expiresAt"], "claim.expiresAt"),
+    },
+    eventId: requireUuid(record["eventId"], "eventId"),
+  };
+}
+
 /** Validate an optional ISO timestamp and normalize it to a UTC instant. */
 function parseTimestamp(value: unknown, field: string): string {
   if (value === undefined || value === null) {
