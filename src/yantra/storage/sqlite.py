@@ -2209,15 +2209,16 @@ class _PrincipalBoundSQLiteOperations:
         adapter implements, not the on-disk migration-ledger version reported
         by :attr:`SQLiteGuarantees.schema_version`.
 
-        ``durable_effect_journal`` is true only while the host-selected
-        emergency reserve is configured and its same-volume allocation is
-        currently verified. A store without a proven reserve keeps committing
-        ordinary data but must not declare, or admit, new consequential work.
+        ``durable_effect_journal`` requires a bound trusted authority and a
+        currently verified same-volume emergency reserve. Ordinary data
+        transitions retain their own admission rules.
         """
         return PersistenceCapabilities(
             durable=True,
             atomic_transitions=True,
-            durable_effect_journal=self._engine.effect_reserve_ready(),
+            durable_effect_journal=(
+                self._engine.effect_authority is not None and self._engine.effect_reserve_ready()
+            ),
             keyword_search=False,
             vector_search=False,
             distributed_leases=False,

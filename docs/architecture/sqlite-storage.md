@@ -332,9 +332,8 @@ settled effect rows before the run they reference.
 
 New consequential work requires proven space:
 
-* `capabilities().durable_effect_journal` is true only while a reserve is
-  configured and its same-volume allocation is currently verified; a released
-  reserve reports false;
+* `capabilities().durable_effect_journal` requires host-bound trusted authority
+  and a currently verified same-volume reserve.
 * authorization and redemption are ordinary commands with a hard
   `require_reserve` flag. Without a configured reserve the writer refuses with
   `SQLiteDiskReserveError(reason="reserve_unconfigured")` before the journal

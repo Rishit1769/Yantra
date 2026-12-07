@@ -714,7 +714,8 @@ async def test_capability_and_new_work_require_a_proven_configured_reserve(
     probe = VolumeModelProbe(tmp_path, pool=8 * MIB)
     guarded = tmp_path / "no-authority.db"
     async with _opened(guarded, reserve=_reserve_config(tmp_path, probe)) as storage:
-        assert (await storage.capabilities()).durable_effect_journal is True
+        assert storage.emergency_reserve_diagnostics().verified
+        assert not (await storage.capabilities()).durable_effect_journal
         with pytest.raises(EffectJournalUnavailableError):
             await storage.effect_journal.provision_lease_fence(_lease_request())
         assert _count(guarded, "effect_journal_lease") == 0
