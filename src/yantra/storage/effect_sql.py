@@ -37,6 +37,9 @@ boundary is crossed. In one ``BEGIN IMMEDIATE`` transaction it:
 * loads the persisted effect and attempt, rebuilds the exact ``DispatchClaim``
   from persisted metadata and refuses unless its digest and every field match
   the request's claim, so a changed claim cannot redeem;
+* refuses a claim that a restore reconciliation already invalidated, re-reading
+  the durable invalidation row inside the same write transaction so a stale
+  worker cannot reuse it after the restored snapshot is reconciled;
 * revalidates the persisted live lease fence and the claim expiry against the
   trusted clock;
 * conditionally flips the attempt ``CLAIMED -> REDEEMED`` exactly once and
@@ -1843,6 +1846,49 @@ def _insert_outbound_intent(
     )
 
 
+_RESTORE_CLAIM_INVALIDATION_TABLE: Final = "yantra_restore_claim_invalidation"
+
+
+def invalidated_restore_claim_digest(
+    connection: sqlite3.Connection,
+    *,
+    owner_id: UUID,
+    tenant_id: UUID,
+    run_id: UUID,
+    effect_id: UUID,
+    attempt_sequence: int,
+) -> str | None:
+    """Return the exact claim digest a restore reconciliation invalidated.
+
+    A quarantined snapshot reconciles post-backup evidence by recording one
+    durable invalidation per attempt it left unresolved. Those rows live in
+    ``yantra_restore_claim_invalidation``, which exists only in a restored
+    store; an ordinary store without that table returns ``None``. The lookup is
+    read-only, owner/tenant/run scoped, and is repeated inside the redemption
+    transaction so a worker that survived the restore cannot reuse a claim the
+    reconciliation already invalidated.
+    """
+    present = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (_RESTORE_CLAIM_INVALIDATION_TABLE,),
+    ).fetchone()
+    if present is None:
+        return None
+    row = connection.execute(
+        "SELECT claim_digest FROM yantra_restore_claim_invalidation"
+        " WHERE owner_id = ? AND tenant_id = ? AND run_id = ? AND effect_id = ?"
+        "   AND attempt_sequence = ?",
+        (
+            str(owner_id),
+            str(tenant_id),
+            str(run_id),
+            str(effect_id),
+            attempt_sequence,
+        ),
+    ).fetchone()
+    return None if row is None else str(row[0])
+
+
 def redeem_effect_claim(
     connection: sqlite3.Connection,
     *,
@@ -1957,6 +2003,25 @@ def redeem_effect_claim(
             )
             if claim != persisted:
                 raise EffectJournalConflict("claim does not match the persisted claim")
+
+            # A restore reconciliation invalidates every claim the snapshot left
+            # unresolved. The durable row is re-read inside this write
+            # transaction, so a worker that survived the restore and still holds
+            # the old claim cannot redeem it even after a restart.
+            if (
+                invalidated_restore_claim_digest(
+                    connection,
+                    owner_id=binding.owner_id,
+                    tenant_id=persisted_binding.tenant_id,
+                    run_id=persisted_binding.run_id,
+                    effect_id=request.effect_id,
+                    attempt_sequence=request.attempt_sequence,
+                )
+                is not None
+            ):
+                raise EffectJournalDenied(
+                    "claim was invalidated by restore reconciliation and cannot be redeemed"
+                )
 
             if request.expected_policy_version != trusted.policy_version:
                 raise EffectJournalDenied("claim policy version is stale")
@@ -3810,6 +3875,7 @@ __all__ = [
     "TrustedAuthority",
     "authorize_effect_attempt",
     "ensure_effect_journal_schema",
+    "invalidated_restore_claim_digest",
     "persist_trusted_approval",
     "provision_lease_fence",
     "read_effect_recovery_evidence",

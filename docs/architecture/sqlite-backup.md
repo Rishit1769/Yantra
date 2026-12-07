@@ -180,6 +180,54 @@ migration ledger and its checksums are unchanged.
 * The marker is cooperative state, not tamper protection: anyone who can rewrite
   the database file can remove it.
 
+### Retained-evidence merge
+
+`src/yantra/storage/sqlite_restore_retained_evidence.py` implements the
+reconciliation seam over a quarantined file. It is not a release operation: the
+marker is never removed, and ordinary `SQLiteStorage.open` keeps refusing the
+file before migration or writer admission.
+
+One merge runs a single `BEGIN IMMEDIATE` transaction on the restored file and:
+
+* opens the existing database in read-write mode without permitting creation
+  and requires the protected destination directory used by restore;
+* requires a host-owned `RestoreEvidenceAuthority`. The authority receives the
+  canonical digest of the exact evidence bundle (scope, provenance, every
+  outcome field including executor trust, every tombstone), the exact quarantine
+  marker and the exact owner/tenant/run scope, and returns a
+  `RetainedEvidenceAttestation` only when the host actually retained that bundle
+  for that marker and scope. An absent authority, a `None` verdict, an exception
+  or an attestation for a different bundle is refused, so a caller cannot
+  manufacture a trusted confirmation by setting a boolean or supplying a
+  well-formed SHA-256 string. `canonical_retained_evidence_digest` is public so a
+  host can compute the same digest over its own retained records.
+* samples the host clock after the write lock is held and refuses evidence
+  generated, observed or revoked after it; expired evidence is refused.
+* re-reads the durable quarantine marker and requires the caller's exact marker;
+  requires the run to exist in the authenticated owner/tenant scope.
+* requires every attempt the snapshot left unresolved to be covered by exactly
+  one retained outcome keyed by the exact effect, attempt, invocation and claim
+  digest. Missing, duplicate, contradictory or unclassifiable evidence refuses
+  the merge and writes nothing.
+* classifies each outcome conservatively: only trusted provider confirmation,
+  trusted rejection, trusted pre-dispatch failure or a proven partial outcome is
+  final. A bare provider acknowledgment, a dispatch-uncertain report or an
+  untrusted rejection leaves the effect `reconciling`; an effect with any
+  unresolved attempt is never recorded as `confirmed`.
+* records a durable per-claim invalidation and applies only monotone tombstones,
+  refusing an incoming set that would withdraw evidence already merged.
+
+Ordinary claim redemption enforces the invalidation. `redeem_effect_claim`
+re-reads `yantra_restore_claim_invalidation` inside its own write transaction
+through `invalidated_restore_claim_digest` and denies the redemption with
+`EffectJournalDenied`, so a worker that survived the restore cannot reuse an old
+claim even after a restart. A store that was never restored has no such table
+and is unaffected.
+
+The authority/source and clock are host wiring; this unit does not choose or
+construct them. Authorized release from quarantine, verified backup rotation and
+restore reconciliation itself remain separate units.
+
 ## Error taxonomy
 
 | Error | Meaning |
@@ -244,13 +292,14 @@ database, backup or credential is touched.
 ## Remaining work
 
 * lifecycle wiring beyond the pre-migration snapshot: restore rehearsal and
-  authorized release from quarantine;
+  authorized release from quarantine, plus host construction of the retained
+  evidence authority and clock used by the merge seam;
 * backup rotation, scheduling, retention and expiry, with an explicit
   limitation statement for expired backups;
 * snapshot encryption and key management;
 * artifact manifest and hash references alongside the database snapshot;
-* tombstone and post-backup effect merging, claim invalidation and effect
-  reconciliation before resumption;
+* effect reconciliation and resumption after a merge (the merge records
+  dispositions and invalidations but does not act on them);
 * dedicated Windows and Linux verification.
 
 Backup copying has a 30-second watchdog between SQLite page batches. Publication rejects an existing database or journal sidecar at the destination. Restore requires a self-contained snapshot and checks that its source digest stays unchanged during copying.
