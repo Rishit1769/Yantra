@@ -66,8 +66,8 @@ from yantra.skills.manifest import (
     require_safe_skill_path,
 )
 from yantra.skills.package import SkillFile, SkillPackage
-from yantra.skills.registry import MAX_AVAILABLE_TOOLS, SkillRegistry
-from yantra.tools.policy import PolicyContext
+from yantra.skills.registry import MAX_AVAILABLE_TOOLS, SkillRegistry, SkillResolution
+from yantra.tools.policy import PolicyContext, PolicyDecision, PolicyEffect, PolicyReason
 
 # ---------------------------------------------------------------------------
 # Public constants.
@@ -186,13 +186,7 @@ class SkillSupplementAdapter:
         self._principal = principal
         self._registry = registry
         self._selections = _configured_selections(selections)
-        if not isinstance(runtime_version, str) or not runtime_version:
-            raise SkillSupplementInvalidError("runtime_version must be a dotted version")
-        try:
-            parse_runtime_version(runtime_version)
-        except SkillManifestInvalidError:
-            raise SkillSupplementInvalidError("runtime_version must be a dotted version") from None
-        self._runtime_version = runtime_version
+        self._runtime_version = _require_runtime_version(runtime_version)
         if not callable(policy_provider):
             raise SkillSupplementInvalidError("policy_provider must be callable")
         if not callable(available_tools_provider):
@@ -269,32 +263,16 @@ class SkillSupplementAdapter:
         policy: PolicyContext,
         available_tools: frozenset[str],
     ) -> SkillPackage:
-        """Re-resolve one pinned root and require both captured digests."""
-        resolution = self._registry.resolve(
+        """Re-resolve one pinned root and require every captured digest."""
+        resolution = _resolve_pinned(
+            self._registry,
             self._principal,
+            selection,
             policy,
-            selection.skill_id,
-            selection.version,
-            runtime_version=self._runtime_version,
-            available_tools=available_tools,
+            available_tools,
+            self._runtime_version,
         )
         root = resolution.root
-        if root.skill_id != selection.skill_id or root.version != selection.version:
-            raise SkillSupplementPinMismatchError(
-                "the resolved root identity is not the pinned one"
-            )
-        if not hmac.compare_digest(root.package_digest, selection.package_digest):
-            raise SkillSupplementPinMismatchError(
-                "the resolved package digest does not match the captured run pin"
-            )
-        if not hmac.compare_digest(root.manifest_digest, selection.manifest_digest):
-            raise SkillSupplementPinMismatchError(
-                "the resolved manifest digest does not match the captured run pin"
-            )
-        if not hmac.compare_digest(resolution.resolution_digest, selection.resolution_digest):
-            raise SkillSupplementPinMismatchError(
-                "the resolved dependency graph or capability set changed under the run pin"
-            )
         for lock, package in zip(resolution.locks, resolution.packages, strict=True):
             if (
                 lock.skill_id == root.skill_id
@@ -305,6 +283,131 @@ class SkillSupplementAdapter:
         raise SkillSupplementPinMismatchError("the resolved package is absent from the resolution")
 
 
+class PinnedSkillDispatchGuard:
+    """Explicit host guard that narrows dispatch for pinned skill contributions.
+
+    Construction resolves every pinned root under the live policy and host
+    catalogue to capture exactly which tools the contribution requires. Each
+    authorization re-resolves the same exact pins; if any root no longer
+    resolves (revoked, unapproved, incompatible, or lost scope/tool authority)
+    the contributed tools are denied. Tools outside the contribution yield no
+    opinion, so base run permissions are preserved and no package text or
+    declaration can widen access.
+    """
+
+    def __init__(
+        self,
+        *,
+        registry: object,
+        principal: object,
+        selections: object,
+        runtime_version: object,
+        policy_provider: Callable[[], PolicyContext],
+        available_tools_provider: Callable[[], set[str] | frozenset[str]],
+    ) -> None:
+        if not isinstance(registry, SkillRegistry):
+            raise SkillSupplementInvalidError("a SkillRegistry is required")
+        if not isinstance(principal, Principal):
+            raise SkillSupplementInvalidError("an authenticated Principal is required")
+        self._registry = registry
+        self._principal = principal
+        self._selections = _configured_selections(selections)
+        self._runtime_version = _require_runtime_version(runtime_version)
+        if not callable(policy_provider):
+            raise SkillSupplementInvalidError("policy_provider must be callable")
+        if not callable(available_tools_provider):
+            raise SkillSupplementInvalidError("available_tools_provider must be callable")
+        self._policy_provider = policy_provider
+        self._available_tools_provider = available_tools_provider
+        # Fail composition early if the pins cannot resolve under current
+        # authority; the host must not install a guard it cannot justify.
+        self._contributed_tools = self._required_tools_now()
+
+    @property
+    def contributed_tools(self) -> frozenset[str]:
+        """The tools the pinned contribution required when it was captured."""
+        return self._contributed_tools
+
+    def authorize_dispatch(self, *, principal: Principal, tool_name: str) -> PolicyDecision | None:
+        """Return a denial only when this exact pinned contribution has lapsed.
+
+        ``None`` means the guard has no opinion; the engine's own run authority
+        and policy still decide. A denial is never an approval and never widens
+        anything.
+        """
+        if tool_name not in self._contributed_tools:
+            return None
+        if (
+            principal.owner_id != self._principal.owner_id
+            or principal.tenant_id != self._principal.tenant_id
+            or principal.instance_id != self._principal.instance_id
+        ):
+            return _dispatch_denied(PolicyReason.MISSING_BINDING)
+        try:
+            required = self._required_tools_now()
+        except Exception:
+            # Missing, malformed or failing live authority fails closed.
+            return _dispatch_denied(PolicyReason.POLICY_RESTRICTED)
+        if tool_name not in required:
+            return _dispatch_denied(PolicyReason.POLICY_RESTRICTED)
+        return None
+
+    def _required_tools_now(self) -> frozenset[str]:
+        policy = _require_policy(self._policy_provider())
+        available = _require_available_tools(self._available_tools_provider())
+        required: set[str] = set()
+        for selection in self._selections:
+            resolution = _resolve_pinned(
+                self._registry,
+                self._principal,
+                selection,
+                policy,
+                available,
+                self._runtime_version,
+            )
+            required.update(resolution.effective_tools)
+        return frozenset(required)
+
+
+def _resolve_pinned(
+    registry: SkillRegistry,
+    principal: Principal,
+    selection: SkillResourceSelection,
+    policy: PolicyContext,
+    available_tools: frozenset[str],
+    runtime_version: str,
+) -> SkillResolution:
+    """Resolve one pinned root and require every captured digest to match."""
+    resolution = registry.resolve(
+        principal,
+        policy,
+        selection.skill_id,
+        selection.version,
+        runtime_version=runtime_version,
+        available_tools=available_tools,
+    )
+    root = resolution.root
+    if root.skill_id != selection.skill_id or root.version != selection.version:
+        raise SkillSupplementPinMismatchError("the resolved root identity is not the pinned one")
+    if not hmac.compare_digest(root.package_digest, selection.package_digest):
+        raise SkillSupplementPinMismatchError(
+            "the resolved package digest does not match the captured run pin"
+        )
+    if not hmac.compare_digest(root.manifest_digest, selection.manifest_digest):
+        raise SkillSupplementPinMismatchError(
+            "the resolved manifest digest does not match the captured run pin"
+        )
+    if not hmac.compare_digest(resolution.resolution_digest, selection.resolution_digest):
+        raise SkillSupplementPinMismatchError(
+            "the resolved dependency graph or capability set changed under the run pin"
+        )
+    return resolution
+
+
+def _dispatch_denied(reason: PolicyReason) -> PolicyDecision:
+    return PolicyDecision(effect=PolicyEffect.DENY, reason=reason)
+
+
 # ---------------------------------------------------------------------------
 # Validation helpers.
 # ---------------------------------------------------------------------------
@@ -313,6 +416,16 @@ class SkillSupplementAdapter:
 def _require_selection_identifier(value: object, name: str, pattern: re.Pattern[str]) -> str:
     if not isinstance(value, str) or pattern.fullmatch(value) is None:
         raise SkillSupplementInvalidError(f"a selected {name} is malformed")
+    return value
+
+
+def _require_runtime_version(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        raise SkillSupplementInvalidError("runtime_version must be a dotted version")
+    try:
+        parse_runtime_version(value)
+    except SkillManifestInvalidError:
+        raise SkillSupplementInvalidError("runtime_version must be a dotted version") from None
     return value
 
 
@@ -459,6 +572,7 @@ def _source_ref(selection: SkillResourceSelection, path: str) -> str:
 __all__ = [
     "MAX_PATHS_PER_SELECTION_CEILING",
     "MAX_SELECTIONS_CEILING",
+    "PinnedSkillDispatchGuard",
     "SkillResourceSelection",
     "SkillSupplementAdapter",
     "SkillSupplementError",

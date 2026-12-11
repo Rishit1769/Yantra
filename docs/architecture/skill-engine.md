@@ -167,5 +167,27 @@ Cases are configured by the trusted host at builder construction, never derived 
 ### Guarantees and limitations
 
 - The adapter has no approve, revoke, resolve, install, register or grant operation. It never adds a tool, scope or permission, never executes package content and never talks to a provider.
-- Revoking a skill or withdrawing policy/tool authority fails the next turn closed rather than serving stale text. Tool dispatch revocation after selection is a separate runtime integration and is not claimed here.
+- Revoking a skill or withdrawing policy/tool authority fails the next turn closed rather than serving stale text. Dispatch-time revocation is covered by the guard below.
 - Focused evidence lives in `tests/unit/test_v1_skill_supplements.py`; macOS/POSIX behaviour is exercised, and Windows parity is not claimed.
+
+## Dispatch revocation for a pinned contribution (implemented)
+
+`yantra.skills.supplements.PinnedSkillDispatchGuard` is an optional host composition that closes the gap between per-turn resource selection and tool dispatch. It implements the engine's `SkillContributionGuard` port and is never installed by default.
+
+### Construction and captured contribution
+
+- The host binds one authenticated principal, one or more exact `SkillResourceSelection` pins, the runtime version and live policy/tool providers. Construction resolves every pinned root under current authority and records the union of effective required tools; if the pins cannot resolve now, composition fails.
+- The captured tool set is only a narrowing boundary. The guard is not a loader, does not read package content, and never becomes a source of scopes or permissions.
+
+### Per-authorization behaviour
+
+- The engine asks the guard from its single `_authorize` path, so every authorization site is covered: provider tool-schema exposure, initial dispatch authorization, the reauthorization after an approval wait, and the stale-dispatch check before an irreversible effect.
+- A tool outside the captured contribution yields no opinion. The run's configured tool allowlist, legacy scope policy, exact-grant resolver and approval machinery are unchanged.
+- A contributed tool re-resolves the same exact pins under live policy and the current host catalogue. Revocation of the root or any pinned dependency, loss of a scope or tool, a malformed provider, or a failing provider denies that tool with `policy_restricted` (or `missing_binding` for a foreign principal). Failures fail closed before the handler runs; no partial dispatch occurs.
+- The guard never returns `allow` or `approval_required`: denial is its only effect. The engine ignores any non-denial, so a contribution cannot grant, escalate or widen access. An approval obtained during a wait is invalidated by reauthorization if the contribution lapsed.
+
+### Limits
+
+- This is explicit host opt-in. Without the guard, dispatch behaviour is exactly as before; the adapter alone still cannot revoke a call that was already authorized.
+- The guard rechecks synchronously before each authorization; it does not interrupt a handler already executing. Bounded in-memory registries and the existing effect journal/playback boundaries are reused unchanged.
+- Focused evidence lives in `tests/unit/test_v1_skill_dispatch_revocation.py`; macOS/POSIX behaviour is exercised, and Windows parity is not claimed.

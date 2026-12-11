@@ -294,6 +294,22 @@ class ExactGrantResolver(Protocol):
     ) -> ExactGrantResolution | None: ...
 
 
+class SkillContributionGuard(Protocol):
+    """Trusted host hook that can only narrow dispatch for a skill contribution.
+
+    An explicit host composition installs a guard bound to one authenticated
+    principal and one exact pinned skill graph. The engine asks it at every
+    tool authorization point, including schema evaluation, reauthorization
+    after an approval wait and the stale-dispatch check before an irreversible
+    effect. A returned denial is final; ``None`` means no opinion; any other
+    effect is ignored because a guard can never grant or escalate authority.
+    """
+
+    def authorize_dispatch(
+        self, *, principal: Principal, tool_name: str
+    ) -> PolicyDecision | None: ...
+
+
 def _failure_reason(exc: BaseException) -> AgentTerminationReason:
     """Map a bounded loop failure to its public termination reason."""
     if isinstance(exc, ContextCompilationError):
@@ -604,6 +620,7 @@ class AgentExecutionEngine:
         provider_admission: bool = False,
         worker_admission: bool = False,
         exact_grant_resolver: ExactGrantResolver | None = None,
+        skill_contribution_guard: SkillContributionGuard | None = None,
         durable_effect_dispatch: DurableEffectDispatch | None = None,
         checkpoint_runtime: LocalCheckpointRuntime | None = None,
         context_settings: RuntimeContextSettings | None = None,
@@ -668,6 +685,14 @@ class AgentExecutionEngine:
             )
         self.policy_evaluator = policy_evaluator or DefaultPolicyEvaluator()
         self.exact_grant_resolver = exact_grant_resolver
+        # An explicit, host-composed guard for one exact pinned skill
+        # contribution. It can only deny; without one every authorization path
+        # behaves exactly as before.
+        if skill_contribution_guard is not None and not callable(
+            getattr(skill_contribution_guard, "authorize_dispatch", None)
+        ):
+            raise TypeError("skill_contribution_guard must expose a callable authorize_dispatch")
+        self.skill_contribution_guard = skill_contribution_guard
         # The single explicit host seam allowed to dispatch a consequential
         # effect through the durable A/B/C journal. Without it such calls fail
         # closed before dispatch; no other path widens durability.
@@ -1792,6 +1817,7 @@ class AgentExecutionEngine:
                                     current_binding is None
                                     and worker_lease is None
                                     and approved_request is None
+                                    and self.skill_contribution_guard is None
                                 ):
                                     return False
                                 try:
@@ -2213,6 +2239,9 @@ class AgentExecutionEngine:
         """Apply run authority before consulting a policy that can only restrict it."""
         if definition.owner_id is not None and definition.owner_id != principal.owner_id:
             return _denied(PolicyReason.MISSING_BINDING)
+        narrowed = self._skill_dispatch_narrowing(principal, definition.name)
+        if narrowed is not None:
+            return narrowed
         required = definition.permission_scopes
         context = config.permission_context
         if not required:
@@ -2265,6 +2294,32 @@ class AgentExecutionEngine:
                 reason=PolicyReason.LEGACY_UNSCOPED,
             )
         return decision
+
+    def _skill_dispatch_narrowing(
+        self, principal: Principal, tool_name: str
+    ) -> PolicyDecision | None:
+        """Ask the host's explicit skill guard, which may only deny.
+
+        Failures and malformed returns fail closed. A non-denial is ignored:
+        the guard can never add, approve or widen anything beyond the run's
+        configured authority.
+        """
+        guard = self.skill_contribution_guard
+        if guard is None:
+            return None
+        try:
+            candidate = guard.authorize_dispatch(principal=principal, tool_name=tool_name)
+        except Exception:
+            return _denied(PolicyReason.INVALID_POLICY)
+        if candidate is None:
+            return None
+        try:
+            decision = PolicyDecision.model_validate(candidate)
+        except Exception:
+            return _denied(PolicyReason.INVALID_POLICY)
+        if decision.effect is PolicyEffect.DENY:
+            return decision
+        return None
 
     def _durable_available(self, authority: DurableEffectAuthority | None) -> bool:
         """A consequential effect needs this run's durable host and a dispatch seam."""
