@@ -96,11 +96,20 @@ Manifest schema and `SKILL.md` convention are specified in [skill manifest](../s
 - Ordering is deterministic by `(skill_id, numeric version)` and independent of import order. `limit` (default 50, ceiling 256) bounds the page; `truncated` and an opaque `next_cursor` of the form `skill_id@version` continue strictly after the last returned entry. Walking the pages yields exactly the single-page listing.
 - Review state is exposed as status only. Quarantined and revoked versions remain discoverable (so a caller can see *why* something is unavailable) but carry no authority; use still requires `resolve` against current policy.
 
+### Metadata-only index and lazy resource loading
+
+- `index_candidate(principal, SkillPackageIndex(...))` registers an exact version from a validated bounded `SkillManifest`, the host-pinned canonical package digest and an opaque `SkillPackageHolder`. Indexing reads no instruction or resource byte; discovery and review-state reads never call a loader. An optional host-pinned instruction SHA-256 and size let a selected instruction be verified without materialising the whole package.
+- Deferred records store only bounded metadata and the opaque holder. Approval still requires the independently installed review verifier and exact digest. A `generated` candidate must be materialised so the independent `SkillCandidateEvaluator` can re-run its current cases; the registry refuses to approve an unevaluated deferred generated candidate.
+- `load_selected_resources(principal, policy, skill_id, version, runtime_version=..., paths=(...), available_tools=...)` rechecks the complete exact graph, approval/revocation, runtime compatibility, dependency pins, scope intersection and available tools from stored metadata *before* asking the host loader for anything. If any check fails, the loader is never called.
+- Only the explicitly selected declared paths are requested from `SkillPackageLoader.load(holder, manifest, paths)`. Extra, missing, foreign, non-bytes or digest/size-mismatched output raises `SkillRegistryIntegrityError`; a raising loader or a selected instruction without a pinned digest raises `SkillPackageUnavailableError`. Returned bytes are inert lower-trust content and add no authority.
+- `resolve(...)` keeps its existing return contract: for a deferred record it materialises every declared path after the same graph and policy checks and requires the re-derived canonical package digest to equal the pinned digest. Hosts that must avoid reading unselected resources use `load_selected_resources` instead.
+- The loader is host-owned, optional and read-only. The registry never fetches over a network, installs a dependency, expands an archive or infers a scope/tool grant from loaded content.
+
 ### Limits and known limitations
 
-- Defaults: 16 versions per skill, 128 records, depth 8 and 32 resolved skills, all with explicit ceilings. Manifests remain bounded by the package seam.
+- Defaults: 16 versions per skill, 128 records, depth 8 and 32 resolved skills, all with explicit ceilings. Manifests remain bounded by the package seam; one lazy selection is bounded to 32 declared paths.
 - This unit is in-process only. Records are lost on restart; persistence, CLI, reviewer authentication, durable audit events and context integration are separate units. Discovery is implemented here as a bounded metadata read over the same in-process records.
-- The in-process registry retains the already-validated `SkillPackage` object so it can return exact bytes. A persistent adapter should index only metadata and digests and fetch bounded artifacts separately.
+- The in-process registry may retain an already-validated `SkillPackage` for fixtures and explicit temporary use, or index only metadata plus an opaque holder and lazily load/verify bytes for an authorized selection. A persistent adapter must still supply exact bytes and cannot rely on process-local state.
 - Version ranges, prereleases, automatic upgrades and rollback-to-prior selection are not implemented. Callers select an exact approved version.
 - No package content is executed or installed, and no external marketplace exists. Instructions and resources remain inert lower-trust inputs for a future context compiler.
 - Focused evidence lives in `tests/unit/test_v1_skill_registry.py`; macOS/POSIX behaviour is exercised, and Windows parity is not claimed.

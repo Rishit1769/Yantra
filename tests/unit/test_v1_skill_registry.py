@@ -32,6 +32,9 @@ from yantra.skills import (
     SkillEvaluationUnverifiedError,
     SkillManifestInvalidError,
     SkillNotApprovedError,
+    SkillPackageHolder,
+    SkillPackageIndex,
+    SkillPackageUnavailableError,
     SkillProhibitedCapabilityError,
     SkillRegistry,
     SkillRegistryIntegrityError,
@@ -1361,3 +1364,291 @@ def test_rehashed_manifest_cannot_bypass_tag_validation(tags: tuple[str, ...]) -
     forged = replace(manifest, digest=manifest_digest(manifest))
     with pytest.raises(SkillManifestInvalidError):
         load_skill_package(forged, {"SKILL.md": b"Instructions"}, runtime_version=RUNTIME)
+
+
+# ---------------------------------------------------------------------------
+# Metadata-only index and lazy exact resource loading (§10.3).
+# ---------------------------------------------------------------------------
+
+
+class _ExplodingLoader:
+    """A loader that must never be called by a metadata-only operation."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def load(self, holder: SkillPackageHolder, manifest: Any, paths: frozenset[str]) -> Any:
+        self.calls += 1
+        raise AssertionError("the deferred loader must not be called here")
+
+
+class _RecordingLoader:
+    """Host loader double that records the exact requested paths."""
+
+    def __init__(self, files: dict[str, bytes]) -> None:
+        self.files = files
+        self.calls: list[tuple[object, frozenset[str]]] = []
+
+    def load(
+        self, holder: SkillPackageHolder, manifest: Any, paths: frozenset[str]
+    ) -> dict[str, bytes]:
+        self.calls.append((holder.token, frozenset(paths)))
+        return {path: self.files[path] for path in paths}
+
+
+class _StaticLoader:
+    """Loader double that returns a fixed result or raises a fixed error."""
+
+    def __init__(self, result: object) -> None:
+        self.result = result
+        self.calls = 0
+
+    def load(self, holder: SkillPackageHolder, manifest: Any, paths: frozenset[str]) -> Any:
+        self.calls += 1
+        if isinstance(self.result, BaseException):
+            raise self.result
+        return self.result
+
+
+def _resource_package(
+    skill_id: str = "alpha",
+    version: str = "1.0.0",
+    *,
+    dependencies: tuple[dict[str, Any], ...] = (),
+) -> Any:
+    """A package with one instruction and two declarative text resources."""
+    resources = {"notes.md": b"notes body\n", "data.json": b'{"a": 1}'}
+    files = {"SKILL.md": f"# {skill_id} {version}\n".encode()}
+    entries: list[dict[str, Any]] = []
+    for path, data in resources.items():
+        entries.append(
+            {
+                "path": path,
+                "media_type": "application/json" if path.endswith(".json") else "text/markdown",
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "size_bytes": len(data),
+            }
+        )
+        files[path] = data
+    document: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "skill_id": skill_id,
+        "version": version,
+        "runtime_compatibility": ">=1.0,<2",
+        "instructions": "SKILL.md",
+        "resources": entries,
+        "requires_tools": [],
+        "requested_scopes": ["workspace.read"],
+        "dependencies": list(dependencies),
+        "provenance": "local",
+    }
+    manifest = parse_skill_manifest(document)
+    return load_skill_package(manifest, files, runtime_version=RUNTIME)
+
+
+def _package_files(package: Any) -> dict[str, bytes]:
+    files = {package.instructions.path: package.instructions.content}
+    files.update({resource.path: resource.content for resource in package.resources})
+    return files
+
+
+def _deferred_index(
+    package: Any,
+    token: object,
+    *,
+    pin_instruction: bool = True,
+) -> SkillPackageIndex:
+    options: dict[str, Any] = {}
+    if pin_instruction:
+        options["instruction_sha256"] = package.instructions.sha256
+        options["instruction_size_bytes"] = package.instructions.size_bytes
+    return SkillPackageIndex(
+        manifest=package.manifest,
+        package_digest=package.package_digest,
+        holder=SkillPackageHolder(token=token),
+        **options,
+    )
+
+
+def _approve(registry: SkillRegistry, package: Any) -> None:
+    registry.approve(
+        _principal(),
+        _authority(),
+        package.manifest.skill_id,
+        package.manifest.version,
+        expected_package_digest=package.package_digest,
+    )
+
+
+def test_metadata_only_index_and_discovery_read_zero_resource_bytes() -> None:
+    package = _resource_package()
+    loader = _ExplodingLoader()
+    registry = SkillRegistry(package_loader=loader)
+
+    record = registry.index_candidate(_principal(), _deferred_index(package, "alpha@1"))
+    assert record.state is SkillReviewState.QUARANTINED
+    assert record.package is None
+    assert record.manifest_digest == package.manifest.digest
+    assert record.package_digest == package.package_digest
+
+    result = registry.discover(_principal())
+    assert len(result.entries) == 1
+    assert result.entries[0].package_digest == package.package_digest
+    assert result.entries[0].state is SkillReviewState.QUARANTINED
+    assert loader.calls == 0
+
+
+def test_unresolved_graph_fails_before_any_deferred_read() -> None:
+    dependency = _package("dep")
+    root = _package("alpha", dependencies=(_dependency("dep"),))
+    loader = _RecordingLoader({})
+    registry = _registry(root, dependency, package_loader=loader)
+    registry.index_candidate(_principal(), _deferred_index(root, "root"))
+    registry.index_candidate(_principal(), _deferred_index(dependency, "dep"))
+    _approve(registry, root)
+
+    with pytest.raises(SkillNotApprovedError):
+        _resolve(registry)
+    assert loader.calls == []
+
+
+def test_dependency_pin_mismatch_fails_before_any_deferred_read() -> None:
+    dependency = _package("dep")
+    root = _package("alpha", dependencies=(_dependency("dep", sha256="0" * 64),))
+    loader = _RecordingLoader({})
+    registry = _registry(root, dependency, package_loader=loader)
+    registry.index_candidate(_principal(), _deferred_index(root, "root"))
+    registry.index_candidate(_principal(), _deferred_index(dependency, "dep"))
+    _approve(registry, root)
+    _approve(registry, dependency)
+
+    with pytest.raises(SkillDependencyError):
+        _resolve(registry)
+    assert loader.calls == []
+
+
+def test_selected_load_reads_only_authorized_paths_and_verifies_digest() -> None:
+    package = _resource_package()
+    loader = _RecordingLoader(_package_files(package))
+    registry = _registry(package, package_loader=loader)
+    registry.index_candidate(_principal(), _deferred_index(package, "alpha@1"))
+    _approve(registry, package)
+
+    selected = registry.load_selected_resources(
+        _principal(),
+        _policy(),
+        "alpha",
+        "1.0.0",
+        runtime_version=RUNTIME,
+        paths=("notes.md",),
+    )
+
+    assert loader.calls == [("alpha@1", frozenset({"notes.md"}))]
+    assert len(selected.files) == 1
+    assert selected.files[0].path == "notes.md"
+    assert selected.files[0].content == b"notes body\n"
+    assert selected.root.package_digest == package.package_digest
+    assert selected.effective_scopes == frozenset({"workspace.read"})
+
+
+def test_deferred_full_resolve_loads_and_verifies_exact_package() -> None:
+    package = _resource_package()
+    loader = _RecordingLoader(_package_files(package))
+    registry = _registry(package, package_loader=loader)
+    registry.index_candidate(_principal(), _deferred_index(package, "alpha@1"))
+    _approve(registry, package)
+
+    resolution = _resolve(registry)
+
+    assert loader.calls[0][1] == frozenset({"SKILL.md", "notes.md", "data.json"})
+    assert resolution.packages[0].package_digest == package.package_digest
+    assert resolution.locks[0].package_digest == package.package_digest
+
+
+def test_selected_instruction_requires_a_pinned_digest_before_reading() -> None:
+    package = _resource_package()
+    loader = _RecordingLoader(_package_files(package))
+    registry = _registry(package, package_loader=loader)
+    registry.index_candidate(
+        _principal(), _deferred_index(package, "alpha@1", pin_instruction=False)
+    )
+    _approve(registry, package)
+
+    with pytest.raises(SkillPackageUnavailableError):
+        registry.load_selected_resources(
+            _principal(),
+            _policy(),
+            "alpha",
+            "1.0.0",
+            runtime_version=RUNTIME,
+            paths=("SKILL.md",),
+        )
+    assert loader.calls == []
+
+
+def test_index_without_a_loader_cannot_materialize_deferred_content() -> None:
+    package = _package()
+    registry = _registry(package)
+    registry.index_candidate(_principal(), _deferred_index(package, "alpha@1"))
+    _approve(registry, package)
+
+    with pytest.raises(SkillPackageUnavailableError):
+        _resolve(registry)
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"notes.md": b"tampered\n"},
+        {},
+        {"notes.md": b"notes body\n", "data.json": b'{"a": 1}'},
+        {"notes.md": "not bytes"},
+        b"not a mapping",
+    ],
+)
+def test_corrupt_loader_output_fails_closed(result: object) -> None:
+    package = _resource_package()
+    loader = _StaticLoader(result)
+    registry = _registry(package, package_loader=loader)
+    registry.index_candidate(_principal(), _deferred_index(package, "alpha@1"))
+    _approve(registry, package)
+
+    with pytest.raises(SkillRegistryIntegrityError):
+        registry.load_selected_resources(
+            _principal(),
+            _policy(),
+            "alpha",
+            "1.0.0",
+            runtime_version=RUNTIME,
+            paths=("notes.md",),
+        )
+
+
+def test_raising_loader_fails_closed_without_partial_content() -> None:
+    package = _resource_package()
+    loader = _StaticLoader(OSError("host read failed"))
+    registry = _registry(package, package_loader=loader)
+    registry.index_candidate(_principal(), _deferred_index(package, "alpha@1"))
+    _approve(registry, package)
+
+    with pytest.raises(SkillPackageUnavailableError):
+        registry.load_selected_resources(
+            _principal(),
+            _policy(),
+            "alpha",
+            "1.0.0",
+            runtime_version=RUNTIME,
+            paths=("notes.md",),
+        )
+
+
+def test_in_memory_import_keeps_materialized_package_contract() -> None:
+    package = _package()
+    registry = _registry(package)
+    record = registry.import_candidate(_principal(), package)
+    _approve(registry, package)
+
+    resolution = _resolve(registry)
+    assert record.package is package
+    assert record.holder is None
+    assert resolution.packages == (package,)
