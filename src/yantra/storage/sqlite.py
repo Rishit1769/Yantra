@@ -138,6 +138,12 @@ from yantra.storage.sqlite_artifacts import (
 )
 from yantra.storage.sqlite_effect_schema import MIGRATION_3_STATEMENTS
 from yantra.storage.sqlite_effects import EffectAuthoritySource, SQLiteEffectJournal
+from yantra.storage.sqlite_memory import (
+    MemoryClockSource,
+    MemoryPayloadAuthority,
+    MemoryWriteAuthoritySource,
+    SQLiteMemoryStore,
+)
 from yantra.storage.sqlite_memory_schema import MEMORY_TABLES, MIGRATION_5_STATEMENTS
 from yantra.storage.transitions import (
     SUPPORTED_BACKEND_SCHEMA_VERSION,
@@ -1967,12 +1973,18 @@ class _SQLiteEngine:
         effect_authority: EffectAuthoritySource | None = None,
         artifact_stager: ArtifactByteStager | None = None,
         artifact_clock: ArtifactClockSource | None = None,
+        memory_clock: MemoryClockSource | None = None,
+        memory_authority: MemoryWriteAuthoritySource | None = None,
+        memory_payload_authority: MemoryPayloadAuthority | None = None,
     ) -> None:
         self.path = Path(path)
         self.guarantees = guarantees
         self.effect_authority = effect_authority
         self.artifact_stager = artifact_stager
         self.artifact_clock = artifact_clock
+        self.memory_clock = memory_clock
+        self.memory_authority = memory_authority
+        self.memory_payload_authority = memory_payload_authority
         self._loop = loop
         self._writer_capacity = writer_capacity
         self._critical_capacity = guarantees.critical_writer_capacity
@@ -2355,6 +2367,27 @@ class _PrincipalBoundSQLiteOperations:
             clock=self._engine.artifact_clock,
         )
 
+    @property
+    def memory(self) -> SQLiteMemoryStore:
+        """Return the principal-bound durable memory write surface for this view.
+
+        Only the host binds the trusted clock, live policy/retention authority
+        and independent payload authorization, once at ``open``. Each write
+        samples the clock and authority on the writer thread after the write
+        lock is held, re-runs admission against the exact record, requires the
+        payload authority to approve the exact snippet bytes, and commits the
+        metadata, bounded content and keyword index in one ordinary writer
+        command. No read, hydration or retrieval path is exposed here; when the
+        host has not bound all three seams every write fails closed.
+        """
+        return SQLiteMemoryStore(
+            self._engine,
+            self._principal,
+            clock=self._engine.memory_clock,
+            authority=self._engine.memory_authority,
+            payload_authority=self._engine.memory_payload_authority,
+        )
+
 
 async def _wait_after_cancellation[T](task: asyncio.Task[T]) -> None:
     while not task.done():
@@ -2395,6 +2428,9 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
         effect_authority: EffectAuthoritySource | None = None,
         artifact_root: str | os.PathLike[str] | None = None,
         artifact_clock: ArtifactClockSource | None = None,
+        memory_clock: MemoryClockSource | None = None,
+        memory_authority: MemoryWriteAuthoritySource | None = None,
+        memory_payload_authority: MemoryPayloadAuthority | None = None,
     ) -> SQLiteStorage:
         """Open or initialize a durable local database without blocking the loop.
 
@@ -2423,6 +2459,15 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
         clock is sampled on the writer thread inside each artifact write. When
         either is omitted the data surface is unchanged and every mutating
         artifact operation fails closed.
+
+        `memory_clock`, `memory_authority` and `memory_payload_authority` enable
+        the durable retained-memory write surface. They are the host's trusted
+        time source, live policy/retention authorization and independent
+        authorization of the exact retained snippet; the clock and policy
+        authority are sampled on the writer thread after the write lock is
+        held, inside each write. When any is omitted the data surface is
+        unchanged and every memory write fails closed; durable memory retrieval
+        stays unavailable regardless.
         """
         if writer_capacity < 1:
             raise ValueError("writer_capacity must be at least 1")
@@ -2454,6 +2499,9 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
                     effect_authority,
                     artifact_stager,
                     artifact_clock,
+                    memory_clock,
+                    memory_authority,
+                    memory_payload_authority,
                 )
             )
             try:
@@ -2645,6 +2693,9 @@ def _initialize_engine(
     effect_authority: EffectAuthoritySource | None,
     artifact_stager: ArtifactByteStager | None,
     artifact_clock: ArtifactClockSource | None,
+    memory_clock: MemoryClockSource | None = None,
+    memory_authority: MemoryWriteAuthoritySource | None = None,
+    memory_payload_authority: MemoryPayloadAuthority | None = None,
 ) -> _SQLiteEngine:
     database_path = _validated_database_path(path)
     _refuse_quarantined_database(Path(database_path))
@@ -2719,6 +2770,9 @@ def _initialize_engine(
             effect_authority=effect_authority,
             artifact_stager=artifact_stager,
             artifact_clock=artifact_clock,
+            memory_clock=memory_clock,
+            memory_authority=memory_authority,
+            memory_payload_authority=memory_payload_authority,
         )
         try:
             engine.start()
@@ -2746,6 +2800,9 @@ __all__ = [
     "DEFAULT_WAL_CHECKPOINT_BYTES",
     "DEFAULT_WAL_SOFT_LIMIT_BYTES",
     "EffectAuthoritySource",
+    "MemoryClockSource",
+    "MemoryPayloadAuthority",
+    "MemoryWriteAuthoritySource",
     "SQLiteArtifactStore",
     "SQLiteBusyError",
     "SQLiteClosedError",
@@ -2757,6 +2814,7 @@ __all__ = [
     "SQLiteInitializationError",
     "SQLiteIntegrityError",
     "SQLiteIntegrityReport",
+    "SQLiteMemoryStore",
     "SQLiteQuarantinedError",
     "SQLiteReserveConfig",
     "SQLiteReserveDiagnostics",

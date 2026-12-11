@@ -39,7 +39,6 @@ against further writes rather than forgetting a revocation.
 
 from __future__ import annotations
 
-import re
 from datetime import datetime
 from threading import Lock
 from typing import Final
@@ -59,15 +58,13 @@ from yantra.memory.contracts import (
     SearchStrategy,
 )
 from yantra.memory.retrieval import HydratedMemory, RetrievalContext
+from yantra.memory.tokenizer import keyword_tokens, utf8_size
 
 #: Hard ceilings for one ephemeral store; constructors may only narrow them.
 MAX_LOCAL_RECORDS: Final = 256
 MAX_LOCAL_BYTES: Final = 1_048_576
 MAX_LOCAL_TEXT_BYTES: Final = MAX_SNIPPET_CHARS * 4
 MAX_LOCAL_TOMBSTONES: Final = MAX_LOCAL_RECORDS
-
-#: Unicode word tokens; underscores are separators, matching is casefolded.
-_TOKEN_PATTERN: Final = re.compile(r"[^\W_]+", re.UNICODE)
 
 
 class MemoryStoreError(YantraError):
@@ -90,14 +87,14 @@ def _require_positive(value: object, label: str) -> int:
 
 def _utf8_size(text: str) -> int:
     try:
-        return len(text.encode("utf-8"))
+        return utf8_size(text)
     except UnicodeEncodeError as exc:
         raise MemoryStoreError("memory text must be valid UTF-8") from exc
 
 
 def _tokenize(text: str) -> frozenset[str]:
     """Return the deterministic casefolded word-token set for ``text``."""
-    return frozenset(_TOKEN_PATTERN.findall(text.casefold()))
+    return keyword_tokens(text)
 
 
 class _Entry:
