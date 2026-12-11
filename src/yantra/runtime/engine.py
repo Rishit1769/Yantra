@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict
 from yantra.context.assembly import (
     AssembledRequest,
     RuntimeContextSettings,
+    assemble_host_request_context,
     assemble_request_context,
 )
 from yantra.context.errors import ContextCompilationError, ContextModelLimitUnavailableError
@@ -62,6 +63,13 @@ from yantra.runtime.models import (
     ExecutionTraceEntry,
 )
 from yantra.runtime.recovery import BudgetEnvelope
+from yantra.runtime.supplements import (
+    HostSupplementPort,
+    SupplementPurpose,
+    SupplementRequest,
+    require_supplement_port,
+    select_turn_supplements,
+)
 from yantra.storage.base import SessionRecord
 from yantra.storage.transitions import TransitionRequest, TransitionResult
 from yantra.tools.approvals import (
@@ -599,6 +607,7 @@ class AgentExecutionEngine:
         durable_effect_dispatch: DurableEffectDispatch | None = None,
         checkpoint_runtime: LocalCheckpointRuntime | None = None,
         context_settings: RuntimeContextSettings | None = None,
+        supplement_port: HostSupplementPort | None = None,
         terminal_settlement_allowance_seconds: float = (
             DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS
         ),
@@ -678,6 +687,15 @@ class AgentExecutionEngine:
         ):
             raise TypeError("context_settings must be host-composed RuntimeContextSettings")
         self.context_settings = context_settings
+        # An explicit host port for already-authorized supplemental skill,
+        # memory or summary records. Without one the engine performs no
+        # retrieval of any kind; with one it looks up at most once per turn
+        # and only when compiler-backed assembly is enabled.
+        if supplement_port is not None:
+            if context_settings is None:
+                raise ValueError("supplement_port requires context_settings")
+            supplement_port = require_supplement_port(supplement_port)
+        self.supplement_port = supplement_port
         self.approval_provider = approval_provider
         self.approval_store = approval_store or InMemoryApprovalStore()
         if not 0 < approval_ttl_seconds <= 3600:
@@ -1243,6 +1261,7 @@ class AgentExecutionEngine:
                         principal=active_principal,
                         remaining_tokens=context_limit,
                         output_token_limit=output_token_limit,
+                        step_index=len(steps),
                     )
 
                 provider_lease: AdmissionLease | None = None
@@ -2067,6 +2086,7 @@ class AgentExecutionEngine:
         principal: Principal,
         remaining_tokens: int | None,
         output_token_limit: int | None,
+        step_index: int = 0,
     ) -> GatewayResponse:
         """Send one request; with compilation enabled it is bounded first.
 
@@ -2084,7 +2104,14 @@ class AgentExecutionEngine:
                 generation=generation,
                 timeout_seconds=config.timeout_seconds,
             )
-        assembled = await self._assemble_context(config, messages, tool_schemas, remaining_tokens)
+        assembled = await self._assemble_context(
+            config,
+            messages,
+            tool_schemas,
+            remaining_tokens,
+            principal=principal,
+            step_index=step_index,
+        )
         reserved_output = assembled.compiled.reserved_output
         bounded_output = (
             reserved_output
@@ -2106,12 +2133,17 @@ class AgentExecutionEngine:
         messages: Sequence[Message],
         tool_schemas: Sequence[ProviderToolSchema],
         remaining_tokens: int | None,
+        *,
+        principal: Principal,
+        step_index: int,
     ) -> AssembledRequest:
         """Compile the outgoing request from real model metadata, or fail closed.
 
         The capacity is the smaller of the model's declared context window and
         the run's remaining token budget. An unknown context window is refused
-        rather than replaced by an invented provider limit.
+        rather than replaced by an invented provider limit. Host supplements,
+        when an explicit port is composed, are selected only after capacity is
+        known and before the provider is contacted.
         """
         settings = self.context_settings
         assert settings is not None
@@ -2125,8 +2157,34 @@ class AgentExecutionEngine:
         reserved = settings.default_output_reserve_tokens
         if description.max_output_tokens is not None:
             reserved = min(reserved, description.max_output_tokens)
-        return assemble_request_context(
+        port = self.supplement_port
+        input_capacity = capacity - reserved - settings.safety_margin_tokens
+        if port is None or input_capacity <= 0:
+            return assemble_request_context(
+                messages,
+                model_context_tokens=capacity,
+                reserved_output_tokens=reserved,
+                tool_schemas=tool_schemas,
+                required_tool_names=tuple(sorted(settings.required_tool_names)),
+                settings=settings,
+            )
+        supplements = await select_turn_supplements(
+            port,
+            SupplementRequest(
+                purpose=SupplementPurpose.AGENT_MODEL_TURN,
+                owner_id=principal.owner_id,
+                tenant_id=principal.tenant_id,
+                instance_id=principal.instance_id,
+                model=config.model,
+                step_index=step_index,
+                authorized_tool_names=tuple(schema.name for schema in tool_schemas),
+                remaining_input_tokens=input_capacity,
+            ),
+        )
+        return assemble_host_request_context(
             messages,
+            principal=principal,
+            supplements=supplements,
             model_context_tokens=capacity,
             reserved_output_tokens=reserved,
             tool_schemas=tool_schemas,

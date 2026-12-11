@@ -22,6 +22,11 @@ from yantra.runtime.models import (
     AgentTerminationReason,
     ExecutionTraceEntry,
 )
+from yantra.runtime.supplements import (
+    HostSupplementPort,
+    SupplementPurpose,
+    SupplementRequest,
+)
 
 __all__ = [
     "DEFAULT_DATABASE_NAME",
@@ -34,10 +39,13 @@ __all__ = [
     "CancellationToken",
     "ExecutionTraceEntry",
     "HostStorage",
+    "HostSupplementPort",
     "LocalHost",
     "LocalHostClosedError",
     "LocalHostConfigurationError",
     "LocalPersistenceMode",
     "RunSettlementUncertainError",
+    "SupplementPurpose",
+    "SupplementRequest",
     "format_run_result",
 ]

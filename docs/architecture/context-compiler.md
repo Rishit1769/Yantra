@@ -64,6 +64,17 @@ Tool schemas are validated canonical JSON (`ToolSchemaContent`) and are indivisi
 - The frozen segment preserves resource id/version, owner (`UUID`), retrieval timestamp, source type (`kind`), sensitivity and provenance-derived trust, so all of these participate in `context_hash`. A repeated identical input yields the same digest; changing provenance or omissions changes it.
 - With no supplements the entry returns exactly the same `AssembledRequest` as `assemble_request_context`, preserving existing standalone and runtime call shapes. Actual memory/skill composition and fetching remain later work.
 
+## Host supplement port (runtime wiring)
+
+`AgentExecutionEngine(context_settings=..., supplement_port=...)` is the explicit host composition port for bounded, already-authorized supplemental records. It is an optional constructor seam; it is never discovered, never configured by the model or user, and performs no durable-memory retrieval of its own.
+
+- `HostSupplementPort.supplements_for_turn(request)` is awaited at most once per model turn, and only when compiler-backed assembly is enabled. Composing a port without `context_settings` is refused with `ValueError` before any run, so no lookup can happen while assembly is disabled.
+- `SupplementRequest` carries only authenticated scope and selected step facts: the fixed `SupplementPurpose.AGENT_MODEL_TURN`, the principal's `owner_id`/`tenant_id`/`instance_id`, the selected model, the zero-based `step_index`, the tool names authorized for that turn, and the input capacity after subtracting the output reserve and safety margin. No message text, tool payload, credential or approval value crosses the record.
+- Selection requires a known context window and positive input capacity. An unknown window or an exhausted input budget refuses the turn before the port runs.
+- Returned records must be `HostSupplement` values. Ownership, provenance, kind, credential rejection and byte/count bounds are revalidated by `assemble_host_request_context` before any provider call. A port that raises, returns a non-sequence, returns a foreign or credential-class record, or exceeds `MAX_HOST_SUPPLEMENTS` fails the turn closed with `ContextContractError` (`error_code` `context_contract_error`, termination reason `TOKEN_BUDGET`) and makes zero provider calls.
+- Retained supplements stay optional lowest-priority segments: mandatory policy, the active objective, pending call evidence and required tool schemas are preserved, and trimming removes supplement bodies first.
+- Without a port the engine calls the plain `assemble_request_context`, producing byte-identical requests to the previous runtime slice.
+
 ## Errors
 
 - `ContextContractError` — invalid segment, duplicate id, trust/role violation, invalid or oversized schema, oversize text, no active user objective.
@@ -89,4 +100,4 @@ Known limits: one history unit must fit the inline 65 536-byte segment cap (larg
 
 ## Not in this slice
 
-Provider-aware tokenizers, memory/history retrieval, summaries, redaction, vector caches and provider request rendering. The definition cache is a standalone seam; runtime assembly does not consume it yet, and `assemble_host_request_context` accepts host-supplied records rather than composing memory or skills itself. The compiler is pure so those layers can compose it without changing these contracts.
+Provider-aware tokenizers, memory/history retrieval, summaries, redaction, vector caches and provider request rendering. The definition cache is a standalone seam; runtime assembly does not consume it yet, and `assemble_host_request_context` accepts host-supplied records rather than composing memory or skills itself. The runtime supplement port selects those records per turn, but concrete skill/memory adapters, default admission and any durable retrieval remain separate work. The compiler is pure so those layers can compose it without changing these contracts.
