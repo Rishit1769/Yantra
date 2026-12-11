@@ -67,6 +67,7 @@ Manifest schema and `SKILL.md` convention are specified in [skill manifest](../s
 - `approve` and `revoke` require a separate `SkillReviewAuthority` supplied by the trusted host and the exact package digest the reviewer inspected. A mismatch raises `SkillReviewMismatchError`; a revoked version cannot be re-approved in this unit.
 - The verifier is installed on the `SkillRegistry` at construction, not carried by the per-call authority. The authority supplies only bounded reviewer/policy labels and cannot bring its own permissive check. Before any state change the registry builds a `SkillReviewRequest` from its own record and the authenticated principal — the exact `SkillReviewAction` (`approve`/`revoke`), owner, tenant, reviewer and policy references, `skill_id`, version, package digest, declared scopes and declared tool requirements — and requires the host verifier to return `True` for exactly those facts. A refusal, a non-`True` result or a verifier exception raises `SkillReviewUnverifiedError` and leaves the record unchanged.
 - Because the request binds the actual owner and tenant, the same skill identity, version and digest reviewed for one principal cannot authorize another principal, even when the package bytes and review labels are identical. A registry built without a verifier still accepts quarantined imports but fails approval and revocation closed.
+- A `generated` candidate additionally requires a trusted `SkillCandidateEvaluator` installed on the registry at construction, separate from the human review verifier. Before approval the registry builds a `SkillCandidateEvaluationRequest` from its own record and principal and requires the evaluator to return `True` after re-running its own bounded, deterministic cases over that exact package. A missing, raising or non-confirming evaluator raises `SkillEvaluationUnverifiedError` and leaves the version `QUARANTINED`, even when review is complete. A report, label or digest supplied by the operation, the model or the package itself is never accepted as evaluation. Local and imported candidates keep the review-only path.
 - Review state is registry metadata, never a package field. The manifest still has no representable approval, trust or grant field.
 - Records are scoped to the authenticated `Principal` owner and tenant. A foreign principal receives the same answer as a missing record, so ownership cannot be probed.
 
@@ -103,3 +104,43 @@ Manifest schema and `SKILL.md` convention are specified in [skill manifest](../s
 - Version ranges, prereleases, automatic upgrades and rollback-to-prior selection are not implemented. Callers select an exact approved version.
 - No package content is executed or installed, and no external marketplace exists. Instructions and resources remain inert lower-trust inputs for a future context compiler.
 - Focused evidence lives in `tests/unit/test_v1_skill_registry.py`; macOS/POSIX behaviour is exercised, and Windows parity is not claimed.
+
+## Builder and offline evaluation (implemented)
+
+`yantra.skills.builder.SkillBuilder` is the developer-facing seam for the ordinary and generated candidate paths. It reuses the manifest parser and package loader, and it never approves, activates, registers a tool or widens a scope.
+
+### Create and edit
+
+- `build(manifest, files)` parses a bounded manifest and binds it to an exact file mapping or local directory through `load_skill_package`, returning an immutable `SkillPackage`.
+- `edit(previous, manifest=..., files=...)` re-verifies `previous` against its own manifest, file digests and package digest first, then returns a new immutable package. Omitting `manifest` or `files` reuses the prior validated value, so an ordinary instruction or resource edit yields a new package digest while leaving the prior package untouched. Updating a declared version is the caller's decision; the registry still pins one digest per `(owner, tenant, skill_id, version)`.
+- `verify(package)` re-derives the manifest, every file digest/size, the package total and the canonical package digest, and requires an exact match. A tampered prior package cannot be used as an edit base.
+- `skill_package_files(package)` returns a fresh `{path: bytes}` copy for preparing an explicit edit. It is inert data.
+
+### Bounded offline evaluation cases
+
+Cases are configured by the trusted host at builder construction, never derived from package bytes, model output or a per-call request.
+
+- Each `SkillEvaluationCase` has a bounded `case_id`, an optional bounded description and one to sixteen `SkillCaseExpectation` items. A case set is sorted by `case_id`, duplicate identifiers are refused, and the count is bounded (`max_cases`, ceiling 128).
+- The fixed checks are inert: `instructions_contains`, `resource_contains`, `resource_present`, `manifest_field_equals` over an allow-list of immutable fields (`schema_version`, `skill_id`, `version`, `runtime_compatibility`, `instructions`, `provenance`), and `tag_declared`. A check can never name review state, a grant, a tool or a scope.
+- `evaluate(package)` re-verifies the package, runs every case independently (one failing case does not hide the others) and decodes only UTF-8 text. A missing or non-text resource fails that case; nothing is executed, imported, fetched or invoked.
+- A report carries the exact package digest, manifest digest, case-set digest, every outcome and a canonical `skill.evaluation/1` digest. The case set is digested canonically as `skill.evaluation.cases/1` and is independent of configuration order. An empty case set never passes.
+
+### Evidence-bound quarantine import
+
+- `import_candidate(registry, principal, package, evidence=...)` verifies the package again and delegates to `SkillRegistry.import_candidate`, so the candidate always starts `QUARANTINED`.
+- A `generated` candidate must present a report whose package and manifest digests match exactly, whose case-set digest matches the builder's current configuration, whose report digest is self-consistent and whose current re-evaluation passes. A missing, stale, failing or foreign report raises `SkillEvaluationEvidenceError` and nothing is imported.
+- Evidence supplied for a `local` or `imported` candidate is held to the same exact standard. A local or imported candidate may still be hand-imported directly through the registry, which keeps existing callers working.
+- The builder exposes no `approve`, `revoke` or resolution method. Approval still requires the separate host verifier and authority, and resolution still intersects declared scopes and tools with current policy, so evidence is never a grant.
+
+### Trusted approval-time evaluation
+
+- `SkillBuilder.confirm(request)` implements the registry's `SkillCandidateEvaluator` port, so a host may install the same builder on the `SkillRegistry`. It accepts only a registry-built `SkillCandidateEvaluationRequest`, requires `generated` provenance and exact package/manifest digests, then calls `evaluate` itself and returns `True` only when every currently configured case passes.
+- The port never reads an operation-supplied report, reviewer label or self-declared digest. Consequently direct `SkillRegistry.import_candidate` of a generated package cannot be approved by human review alone: without the installed evaluator, or with a failing or stale case set, approval raises `SkillEvaluationUnverifiedError` and the candidate remains quarantined.
+- Evaluation at approval is a test result, not an authority. It cannot add a scope, tool or grant; resolution still applies the same host policy intersection.
+
+### Limits and known limitations
+
+- Case sets, expectations, identifiers, descriptions and expectation text are bounded; the canonical case and report documents have a fixed size ceiling. Package byte/file/resource bounds are the loader's existing `SkillPackageLimits`.
+- Cases check only static package facts and UTF-8 resources. There is no model-behaviour evaluation, no tool execution, no network access and no provider call.
+- Draft synthesis from retained workflows is a separate unit and is not implemented here.
+- Focused evidence lives in `tests/unit/test_v1_skill_builder.py`; macOS/POSIX behaviour is exercised, and Windows parity is not claimed.

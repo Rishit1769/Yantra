@@ -22,9 +22,14 @@ from yantra.skills import (
     MANIFEST_DIGEST_SCHEMA,
     MAX_MANIFEST_BYTES_CEILING,
     SCHEMA_VERSION,
+    SkillBuilder,
+    SkillCaseCheck,
+    SkillCaseExpectation,
     SkillDependencyCycleError,
     SkillDependencyError,
     SkillDiscoveryQuery,
+    SkillEvaluationCase,
+    SkillEvaluationUnverifiedError,
     SkillManifestInvalidError,
     SkillNotApprovedError,
     SkillProhibitedCapabilityError,
@@ -114,10 +119,12 @@ def _review_store(*packages: Any) -> _HostReviewStore:
 def _registry(
     *packages: Any,
     verifier: SkillReviewVerifier | None = None,
+    candidate_evaluator: Any = None,
     **bounds: Any,
 ) -> SkillRegistry:
     return SkillRegistry(
         verifier=_review_store(*packages) if verifier is None else verifier,
+        candidate_evaluator=candidate_evaluator,
         **bounds,
     )
 
@@ -561,6 +568,195 @@ def test_revoke_requires_the_exact_reviewed_digest() -> None:
             "1.0.0",
             expected_package_digest="f" * 64,
         )
+
+
+# ---------------------------------------------------------------------------
+# Generated candidates require exact evaluation as well as review.
+# ---------------------------------------------------------------------------
+
+
+def _generated_package(*, body: bytes | None = None) -> Any:
+    return _package(body=body, provenance="generated")
+
+
+def _passing_builder() -> SkillBuilder:
+    return SkillBuilder(
+        runtime_version=RUNTIME,
+        cases=(
+            SkillEvaluationCase(
+                case_id="heading",
+                expectations=(
+                    SkillCaseExpectation(
+                        check=SkillCaseCheck.INSTRUCTIONS_CONTAINS,
+                        expected="# alpha",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+def _failing_builder() -> SkillBuilder:
+    return SkillBuilder(
+        runtime_version=RUNTIME,
+        cases=(
+            SkillEvaluationCase(
+                case_id="absent",
+                expectations=(
+                    SkillCaseExpectation(
+                        check=SkillCaseCheck.INSTRUCTIONS_CONTAINS,
+                        expected="text that is not present",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+class _RecordingEvaluator:
+    """Trusted evaluator stub that records the exact registry-built request."""
+
+    def __init__(self, *, confirmed: bool = True) -> None:
+        self.confirmed = confirmed
+        self.observed: list[Any] = []
+
+    def confirm(self, request: Any) -> bool:
+        self.observed.append(request)
+        return self.confirmed
+
+
+class _DigestBoundEvaluator:
+    """Evaluator that only confirms one exact package digest."""
+
+    def __init__(self, digest: str) -> None:
+        self.digest = digest
+
+    def confirm(self, request: Any) -> bool:
+        return request.package_digest == self.digest
+
+
+class _ExplodingEvaluator:
+    def confirm(self, request: Any) -> bool:
+        raise RuntimeError("evaluation backend unavailable")
+
+
+def test_generated_candidate_imported_directly_cannot_be_approved_by_review_alone() -> None:
+    package = _generated_package()
+    registry = _registry(package)  # human review store confirms this package
+    registry.import_candidate(_principal(), package)
+
+    with pytest.raises(SkillEvaluationUnverifiedError):
+        _approve_and_return(registry, _principal(), package)
+
+    assert registry.discover(_principal()).entries[0].state is SkillReviewState.QUARANTINED
+    with pytest.raises(SkillNotApprovedError):
+        _resolve(registry)
+
+
+def test_generated_candidate_with_failing_current_evaluation_stays_quarantined() -> None:
+    package = _generated_package()
+    registry = _registry(package, candidate_evaluator=_failing_builder())
+    registry.import_candidate(_principal(), package)
+
+    with pytest.raises(SkillEvaluationUnverifiedError):
+        _approve_and_return(registry, _principal(), package)
+    with pytest.raises(SkillNotApprovedError):
+        _resolve(registry)
+
+
+def test_generated_candidate_with_passing_current_evaluation_and_review_approves() -> None:
+    package = _generated_package()
+    builder = _passing_builder()
+    registry = _registry(package, candidate_evaluator=builder)
+    registry.import_candidate(_principal(), package)
+
+    record = _approve_and_return(registry, _principal(), package)
+    assert record.state is SkillReviewState.APPROVED
+    assert record.reviewer_ref == "reviewer-1"
+
+    resolution = _resolve(registry)
+    assert resolution.root.package_digest == package.package_digest
+    # Evaluation is not a grant: declared scopes remain exactly the package's.
+    assert resolution.effective_scopes == frozenset({"workspace.read"})
+    assert resolution.effective_tools == frozenset()
+
+
+def test_registry_built_evaluation_request_binds_exact_registered_identity() -> None:
+    package = _generated_package()
+    evaluator = _RecordingEvaluator()
+    registry = _registry(package, candidate_evaluator=evaluator)
+    registry.import_candidate(_principal(), package)
+    _approve_and_return(registry, _principal(), package)
+
+    request = evaluator.observed[-1]
+    assert request.owner_id == OWNER
+    assert request.tenant_id == TENANT
+    assert request.skill_id == "alpha"
+    assert request.version == "1.0.0"
+    assert request.package_digest == package.package_digest
+    assert request.manifest_digest == package.manifest.digest
+    assert request.provenance == "generated"
+    assert request.package.package_digest == package.package_digest
+
+
+def test_generated_candidate_requires_the_exact_evaluated_digest() -> None:
+    package = _generated_package()
+    other = _generated_package(body=b"# alpha\n\nchanged\n")
+    assert other.package_digest != package.package_digest
+    registry = _registry(package, candidate_evaluator=_DigestBoundEvaluator(other.package_digest))
+    registry.import_candidate(_principal(), package)
+
+    with pytest.raises(SkillEvaluationUnverifiedError):
+        _approve_and_return(registry, _principal(), package)
+    with pytest.raises(SkillNotApprovedError):
+        _resolve(registry)
+
+
+def test_evaluator_exception_fails_closed() -> None:
+    package = _generated_package()
+    registry = _registry(package, candidate_evaluator=_ExplodingEvaluator())
+    registry.import_candidate(_principal(), package)
+
+    with pytest.raises(SkillEvaluationUnverifiedError):
+        _approve_and_return(registry, _principal(), package)
+    with pytest.raises(SkillNotApprovedError):
+        _resolve(registry)
+
+
+def test_local_candidate_approval_does_not_consult_a_candidate_evaluator() -> None:
+    package = _package()
+    registry = _registry(package, candidate_evaluator=_ExplodingEvaluator())
+    registry.import_candidate(_principal(), package)
+
+    record = _approve_and_return(registry, _principal(), package)
+    assert record.state is SkillReviewState.APPROVED
+
+
+def test_supplied_evaluation_labels_cannot_substitute_for_the_current_evaluation() -> None:
+    package = _generated_package()
+    store = _review_store(package)
+    registry = _registry(
+        verifier=store,
+        candidate_evaluator=_failing_builder(),
+    )
+    registry.import_candidate(_principal(), package)
+
+    # Even a correctly configured human reviewer cannot authorize a generated
+    # package whose current offline evaluation does not pass.
+    with pytest.raises(SkillEvaluationUnverifiedError):
+        registry.approve(
+            _principal(),
+            _authority(),
+            "alpha",
+            "1.0.0",
+            expected_package_digest=package.package_digest,
+        )
+    assert registry.discover(_principal()).entries[0].state is SkillReviewState.QUARANTINED
+
+
+def test_registry_rejects_a_malformed_candidate_evaluator() -> None:
+    with pytest.raises(SkillRegistryInvalidError):
+        SkillRegistry(candidate_evaluator=object())  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------

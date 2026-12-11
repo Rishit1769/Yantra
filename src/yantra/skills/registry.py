@@ -18,6 +18,14 @@ This module is the registry half of the skill engine described by
   action, owner, tenant, skill identity, version, digest, declared scopes,
   tool requirements and policy reference; a per-call label object cannot
   supply its own verifier, and request labels alone never authorize anything;
+* a ``generated`` candidate additionally requires a separate trusted
+  :class:`SkillCandidateEvaluator` installed on the registry at construction.
+  Approval asks it to confirm the exact registered package by running its own
+  bounded, deterministic current-case evaluation. A missing, raising or
+  non-confirming evaluator leaves the candidate quarantined even when human
+  review is complete. Supplied reports, labels and self-declared digests are
+  never accepted as evaluation evidence, and ordinary local or imported
+  candidates are unaffected;
 * every record is scoped to the authenticated :class:`~yantra.core.identity.Principal`
   owner and tenant. A foreign principal sees the same answer as a missing
   record, so ownership cannot be used as an existence oracle;
@@ -186,6 +194,12 @@ class SkillReviewUnverifiedError(SkillReviewMismatchError):
     code = "skill_review_unverified"
 
 
+class SkillEvaluationUnverifiedError(SkillRegistryError):
+    """A generated candidate has no confirmed exact offline evaluation."""
+
+    code = "skill_evaluation_unverified"
+
+
 class SkillToolUnavailableError(SkillRegistryError):
     """A declared tool requirement is not currently available to the host."""
 
@@ -283,6 +297,46 @@ class SkillReviewVerifier(Protocol):
 
     def verify(self, request: SkillReviewRequest) -> bool:
         """Return whether the exact review request is independently confirmed."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class SkillCandidateEvaluationRequest:
+    """The exact registered candidate presented to a trusted evaluator.
+
+    The registry builds this from its own immutable record and the
+    authenticated principal. It carries no caller-supplied report, label or
+    digest, so a caller cannot present self-declared evidence as evaluation.
+    """
+
+    owner_id: UUID
+    tenant_id: UUID
+    skill_id: str
+    version: str
+    package_digest: str
+    manifest_digest: str
+    provenance: str
+    package: SkillPackage
+
+    def __post_init__(self) -> None:
+        _require_identifier(self.skill_id, "skill_id", _SKILL_ID_PATTERN)
+        _require_identifier(self.version, "version", _VERSION_PATTERN)
+        _require_sha256(self.package_digest, "package_digest")
+        _require_sha256(self.manifest_digest, "manifest_digest")
+
+
+class SkillCandidateEvaluator(Protocol):
+    """Trusted registry-construction authority for generated-candidate tests.
+
+    Implementations re-run their own bounded, deterministic offline evaluation
+    over the exact package in the request and return ``True`` only when that
+    current evaluation passes for this exact package and case set. A report or
+    digest supplied by an operation, a model or the package itself must never
+    be treated as confirmation. Exceptions fail closed.
+    """
+
+    def confirm(self, request: SkillCandidateEvaluationRequest) -> bool:
+        """Return whether the exact current candidate evaluation passes."""
         ...
 
 
@@ -423,10 +477,18 @@ class SkillRegistry:
         max_resolution_depth: int = DEFAULT_MAX_RESOLUTION_DEPTH,
         max_resolved_skills: int = DEFAULT_MAX_RESOLVED_SKILLS,
         verifier: SkillReviewVerifier | None = None,
+        candidate_evaluator: SkillCandidateEvaluator | None = None,
     ) -> None:
         if verifier is not None and not callable(getattr(verifier, "verify", None)):
             raise SkillRegistryInvalidError("verifier must expose a callable verify method")
+        if candidate_evaluator is not None and not callable(
+            getattr(candidate_evaluator, "confirm", None)
+        ):
+            raise SkillRegistryInvalidError(
+                "candidate_evaluator must expose a callable confirm method"
+            )
         self._verifier = verifier
+        self._candidate_evaluator = candidate_evaluator
         self._max_versions_per_skill = _require_bound(
             "max_versions_per_skill",
             max_versions_per_skill,
@@ -487,7 +549,13 @@ class SkillRegistry:
         *,
         expected_package_digest: str,
     ) -> SkillVersionRecord:
-        """Approve exactly the digest the independent reviewer inspected."""
+        """Approve exactly the digest the independent reviewer inspected.
+
+        A ``generated`` candidate must additionally be confirmed by the exact
+        trusted evaluator installed on this registry; a missing or failed
+        evaluation raises :class:`SkillEvaluationUnverifiedError` and the
+        version stays quarantined. Local and imported candidates are unaffected.
+        """
         owner = _require_principal(principal)
         review = _require_authority(authority)
         identifier = _require_identifier(skill_id, "skill_id", _SKILL_ID_PATTERN)
@@ -506,6 +574,7 @@ class SkillRegistry:
                 raise SkillReviewMismatchError(
                     "the reviewed package digest does not match the registered version"
                 )
+            _require_candidate_evaluation(self._candidate_evaluator, owner, record)
             _require_verification(self._verifier, review, SkillReviewAction.APPROVE, record, owner)
             if record.state is SkillReviewState.APPROVED:
                 return record
@@ -727,6 +796,46 @@ def _require_authority(value: object) -> SkillReviewAuthority:
     if not isinstance(value, SkillReviewAuthority):
         raise SkillRegistryInvalidError("a SkillReviewAuthority is required")
     return value
+
+
+def _require_candidate_evaluation(
+    evaluator: SkillCandidateEvaluator | None,
+    owner: Principal,
+    record: SkillVersionRecord,
+) -> None:
+    """Require a trusted, current, exact evaluation for a generated candidate.
+
+    Ordinary local and imported candidates keep the existing review-only path.
+    A generated candidate is confirmed only by the evaluator installed on the
+    registry at construction, which re-runs its own bounded cases over the
+    exact registered package. Nothing the operation supplied is consulted.
+    """
+    if record.package.manifest.provenance != "generated":
+        return
+    if evaluator is None:
+        raise SkillEvaluationUnverifiedError(
+            "no independent candidate evaluator is installed for a generated candidate"
+        )
+    request = SkillCandidateEvaluationRequest(
+        owner_id=owner.owner_id,
+        tenant_id=owner.tenant_id,
+        skill_id=record.skill_id,
+        version=record.version,
+        package_digest=record.package_digest,
+        manifest_digest=record.manifest_digest,
+        provenance=record.package.manifest.provenance,
+        package=record.package,
+    )
+    try:
+        confirmed = evaluator.confirm(request)
+    except Exception:
+        raise SkillEvaluationUnverifiedError(
+            "the candidate evaluation could not complete"
+        ) from None
+    if confirmed is not True:
+        raise SkillEvaluationUnverifiedError(
+            "the exact candidate evaluation did not pass for this generated version"
+        )
 
 
 def _require_verification(
@@ -1093,10 +1202,13 @@ __all__ = [
     "MAX_TOOL_NAME_LENGTH",
     "MAX_VERSIONS_PER_SKILL_CEILING",
     "RESOLUTION_DIGEST_SCHEMA",
+    "SkillCandidateEvaluationRequest",
+    "SkillCandidateEvaluator",
     "SkillDependencyCycleError",
     "SkillDependencyError",
     "SkillDiscoveryQuery",
     "SkillDiscoveryResult",
+    "SkillEvaluationUnverifiedError",
     "SkillMetadataEntry",
     "SkillNotApprovedError",
     "SkillProhibitedCapabilityError",
