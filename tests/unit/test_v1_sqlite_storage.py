@@ -120,10 +120,11 @@ async def test_committed_data_survives_close_and_reopen(tmp_path: Path) -> None:
         assert guarantees.busy_timeout_ms == 2000
         assert guarantees.wal_autocheckpoint_pages == 1000
         # On-disk migration ledger: baseline v1, the additive transition
-        # migration (v2), the additive effect-journal migration (v3) and the
-        # additive artifact metadata/lease migration (v4). The shared
+        # migration (v2), the additive effect-journal migration (v3), the
+        # additive artifact metadata/lease migration (v4) and the additive
+        # durable retained-memory schema migration (v5). The shared
         # persistence protocol version is separate.
-        assert guarantees.schema_version == 4
+        assert guarantees.schema_version == 5
         assert guarantees.lock_probe_verified is True
         assert guarantees.writer_capacity == 128
         assert guarantees.reader_pool_size == 4

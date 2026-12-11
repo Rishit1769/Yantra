@@ -109,11 +109,22 @@ _V3_EFFECT_TABLES: Final = frozenset(
 )
 _V3_TABLES: Final = _V2_TABLES | _V3_EFFECT_TABLES
 _V4_TABLES: Final = _V3_TABLES | {"artifact_metadata", "artifact_leases"}
+# Migration 5 binds the durable retained-memory tables. As above, the set is
+# written out here instead of imported so a backup keeps validating the exact
+# table set each version owned.
+_V5_TABLES: Final = _V4_TABLES | {
+    "memory_record",
+    "memory_content",
+    "memory_keyword",
+    "memory_tombstone",
+    "memory_epoch",
+}
 _TABLES_BY_VERSION: Final[Mapping[int, frozenset[str]]] = {
     1: _V1_TABLES,
     2: _V2_TABLES,
     3: _V3_TABLES,
     4: _V4_TABLES,
+    5: _V5_TABLES,
 }
 
 

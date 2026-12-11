@@ -82,6 +82,7 @@ V1_CHECKSUM = "2debc76c585816f302de265ab2f999c33a5974e06284ee727f44a7f3556bb517"
 V2_CHECKSUM = "a986b58317355966adedf475336c2dcb8b5fd5d15f1bec4e60b59217b4949422"
 V3_CHECKSUM = "0b10e589a0d6e859a16d41acbe1a963ad3c602073764bf9d9d829c653de50647"
 V4_CHECKSUM = "b10dde88dd8871fc213376127aac0c4a4ee77c9037076a14c0d8539b36a5e39a"
+V5_CHECKSUM = "95b6c4c185f2f3101604aca39f43bf0a8af7a3f23a7b93444034c49794d7c88f"
 
 ARTIFACT_TABLES = {"artifact_metadata", "artifact_leases"}
 
@@ -260,31 +261,34 @@ async def test_fresh_database_applies_the_frozen_artifact_migration(tmp_path: Pa
     path = tmp_path / "fresh.db"
     root = _private_root(tmp_path)
     async with _opened(path, root=root, clock=FixedClock()) as storage:
-        assert storage.guarantees.schema_version == 4
+        assert storage.guarantees.schema_version == 5
         assert storage.artifacts.enabled is True
 
     assert sqlite_module._SCHEMA_CHECKSUM == V1_CHECKSUM
     assert sqlite_module._MIGRATION_2_CHECKSUM == V2_CHECKSUM
     assert sqlite_module._MIGRATION_3_CHECKSUM == V3_CHECKSUM
     assert sqlite_module._MIGRATION_4_CHECKSUM == V4_CHECKSUM
+    assert sqlite_module._MIGRATION_5_CHECKSUM == V5_CHECKSUM
     assert _ledger(path) == [
         (1, V1_CHECKSUM),
         (2, V2_CHECKSUM),
         (3, V3_CHECKSUM),
         (4, V4_CHECKSUM),
+        (5, V5_CHECKSUM),
     ]
     assert ARTIFACT_TABLES <= _tables(path)
 
     # Reopening an already current ledger is not a migration.
     async with _opened(path, root=root, clock=FixedClock()) as reopened:
-        assert reopened.guarantees.schema_version == 4
+        assert reopened.guarantees.schema_version == 5
     assert _ledger(path) == [
         (1, V1_CHECKSUM),
         (2, V2_CHECKSUM),
         (3, V3_CHECKSUM),
         (4, V4_CHECKSUM),
+        (5, V5_CHECKSUM),
     ]
-    assert sorted(tmp_path.glob("*.pre-migration-v4-*.bak")) == []
+    assert sorted(tmp_path.glob("*.pre-migration-v5-*.bak")) == []
 
 
 @pytest.mark.asyncio
@@ -302,7 +306,7 @@ async def test_v3_database_upgrades_additively_with_a_pre_migration_backup(
     assert ARTIFACT_TABLES.isdisjoint(_tables(path))
 
     async with _opened(path, root=root, clock=FixedClock()) as storage:
-        assert storage.guarantees.schema_version == 4
+        assert storage.guarantees.schema_version == 5
 
     snapshots = sorted(tmp_path.glob("*.pre-migration-v3-*.bak"))
     assert len(snapshots) == 1
@@ -322,6 +326,7 @@ async def test_v3_database_upgrades_additively_with_a_pre_migration_backup(
         (2, V2_CHECKSUM),
         (3, V3_CHECKSUM),
         (4, V4_CHECKSUM),
+        (5, V5_CHECKSUM),
     ]
     assert ARTIFACT_TABLES <= _tables(path)
 
@@ -630,8 +635,8 @@ async def test_artifact_surface_fails_closed_without_host_enablement(
                 lifetime=timedelta(minutes=5),
             )
 
-    # The ordinary data surface still migrated to v4 without artifact enablement.
-    assert _ledger(path)[-1] == (4, V4_CHECKSUM)
+    # The ordinary data surface still migrated to v5 without artifact enablement.
+    assert _ledger(path)[-1] == (5, V5_CHECKSUM)
     assert ARTIFACT_TABLES <= _tables(path)
 
 

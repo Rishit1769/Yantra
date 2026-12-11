@@ -228,7 +228,7 @@ async def test_sqlite_reports_durable_atomic_transitions(tmp_path: Path) -> None
         # Shared persistence protocol version, not the on-disk ledger version.
         assert capabilities.schema_version == SUPPORTED_BACKEND_SCHEMA_VERSION
         assert storage.guarantees.schema_version == sqlite.SCHEMA_VERSION  # pyright: ignore[reportPrivateUsage]
-        assert storage.guarantees.schema_version == 4
+        assert storage.guarantees.schema_version == 5
 
 
 @pytest.mark.asyncio
@@ -641,12 +641,13 @@ async def test_v1_database_migrates_additively_with_a_pre_migration_backup(
     shutil.copyfile(path, backup)
 
     async with _opened(path, principal=principal) as storage:
-        assert storage.guarantees.schema_version == 4
+        assert storage.guarantees.schema_version == 5
         assert _ledger(path) == [
             (1, sqlite._SCHEMA_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
             (2, sqlite._MIGRATION_2_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
             (3, sqlite._MIGRATION_3_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
             (4, sqlite._MIGRATION_4_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+            (5, sqlite._MIGRATION_5_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
         ]
         assert await storage.get_session(session.session_id) == session
         assert await storage.list_events(session.session_id, run_id=run_id) == (
@@ -708,7 +709,7 @@ async def test_corrupt_or_unknown_migration_ledger_fails_closed(tmp_path: Path) 
     connection = sqlite3.connect(tampered)
     try:
         connection.execute(
-            "INSERT INTO yantra_schema_migration (version, checksum, applied_at) VALUES (5, ?, ?)",
+            "INSERT INTO yantra_schema_migration (version, checksum, applied_at) VALUES (6, ?, ?)",
             ("0" * 64, datetime.now(UTC).isoformat()),
         )
         connection.commit()

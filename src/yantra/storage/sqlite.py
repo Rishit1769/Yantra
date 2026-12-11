@@ -48,7 +48,13 @@ for sessions, messages, execution events and atomic run-state transitions:
   ``artifact_metadata`` and ``artifact_leases`` tables, and the bound
   :class:`~yantra.storage.sqlite_artifacts.SQLiteArtifactStore` stages and
   flushes bytes before one ordinary writer command commits the scoped metadata
-  row.
+  row;
+* durable retained-memory schema through
+  :mod:`yantra.storage.sqlite_memory_schema`: migration 5 binds the frozen
+  ``memory_record``, ``memory_content``, bounded ``memory_keyword`` index,
+  ``memory_tombstone`` evidence and ``memory_epoch`` tables. This slice is
+  schema only; no memory serving, ranking, tombstone enforcement or restore
+  release is wired here.
 
 Two versions are tracked separately: :data:`SCHEMA_VERSION` is the on-disk
 migration-ledger version reported by :attr:`SQLiteGuarantees.schema_version`,
@@ -132,6 +138,7 @@ from yantra.storage.sqlite_artifacts import (
 )
 from yantra.storage.sqlite_effect_schema import MIGRATION_3_STATEMENTS
 from yantra.storage.sqlite_effects import EffectAuthoritySource, SQLiteEffectJournal
+from yantra.storage.sqlite_memory_schema import MEMORY_TABLES, MIGRATION_5_STATEMENTS
 from yantra.storage.transitions import (
     SUPPORTED_BACKEND_SCHEMA_VERSION,
     PersistenceCapabilities,
@@ -144,7 +151,7 @@ from yantra.storage.transitions import (
 # Version of the additive migration ledger stored in the database file. It is
 # independent of the shared persistence protocol version reported by
 # PersistenceCapabilities.schema_version.
-SCHEMA_VERSION: Final = 4
+SCHEMA_VERSION: Final = 5
 DEFAULT_WRITER_CAPACITY: Final = 128
 # Reserved settlement capacity (dream_build.md §12.8, "prototype 128 ordinary,
 # 32 settlement slots"). Only the internal settlement seam may use this lane;
@@ -375,6 +382,11 @@ _MIGRATION_3_CHECKSUM: Final = _statements_checksum(MIGRATION_3_STATEMENTS)
 # are frozen in ``sqlite_artifacts`` for the same reason: the recorded checksum
 # must describe exactly what an existing database already applied.
 _MIGRATION_4_CHECKSUM: Final = _statements_checksum(MIGRATION_4_STATEMENTS)
+# Migration 5 adds the durable retained-memory metadata, bounded keyword index,
+# tombstone ledger and deletion epoch. The statements live in a frozen schema
+# module for the same reason as migrations 3 and 4: the recorded checksum must
+# describe exactly what an existing database already applied.
+_MIGRATION_5_CHECKSUM: Final = _statements_checksum(MIGRATION_5_STATEMENTS)
 
 # version -> (statements, checksum). Applied versions are never rewritten.
 _MIGRATIONS: Final[Mapping[int, tuple[tuple[str, ...], str]]] = {
@@ -382,6 +394,7 @@ _MIGRATIONS: Final[Mapping[int, tuple[tuple[str, ...], str]]] = {
     2: (_MIGRATION_2_STATEMENTS, _MIGRATION_2_CHECKSUM),
     3: (MIGRATION_3_STATEMENTS, _MIGRATION_3_CHECKSUM),
     4: (MIGRATION_4_STATEMENTS, _MIGRATION_4_CHECKSUM),
+    5: (MIGRATION_5_STATEMENTS, _MIGRATION_5_CHECKSUM),
 }
 _MIGRATION_CHECKSUMS: Final[Mapping[int, str]] = {
     version: checksum for version, (_statements, checksum) in _MIGRATIONS.items()
@@ -420,6 +433,7 @@ _REQUIRED_TABLES: Final[frozenset[str]] = (
     )
     | _EFFECT_TABLES
     | _ARTIFACT_TABLES
+    | MEMORY_TABLES
 )
 
 
