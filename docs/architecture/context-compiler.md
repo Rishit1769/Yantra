@@ -51,6 +51,19 @@ Tool schemas are validated canonical JSON (`ToolSchemaContent`) and are indivisi
 - `max_entries`, `max_bytes` and a per-entry `max_entry_bytes` are enforced before insertion. Oversized payloads are refused before an entry is allocated, and eviction removes the least recently used entry first in a deterministic access order.
 - The cache is pure in-memory state: no I/O, persistence, retrieval or provider call. It is not yet wired into runtime assembly, which does not currently receive definition entries.
 
+## Host-supplied supplemental segments (7.1-7.4)
+
+`assemble_host_request_context` is the explicit host-owned entry for optional skill, memory and summary bodies. It is a seam, not a loader: the host has already resolved, authorized and bounded each source, and passes a `HostSupplement` record. No retrieval, persistence, ambient call or SDK route is added.
+
+- `HostSupplement` carries `kind` (only `skill`, `memory` or `summary`), `owner_id`, `tenant_id`, `source_ref`, `source_version`, `retrieved_at`, `sensitivity`, `provenance` and `text`.
+- The authenticated `Principal` is required. A supplement whose owner or tenant differs is refused with `ContextContractError` before any segment or message is built.
+- The assembly boundary revalidates supplements and rejects credential-class content before provider rendering.
+- Provenance is restricted to `user`, `tool` or `external`. `host` and `model` provenance are rejected, so supplemental data can never become trusted host instruction or reuse private model reasoning. Text is always rendered as a plain `user` message with no tool calls or results.
+- Bytes and count are bounded before tokenization: at most `MAX_HOST_SUPPLEMENTS` records, `MAX_SUPPLEMENT_TEXT_BYTES` per body and `MAX_SUPPLEMENT_TOTAL_TEXT_BYTES` in total, using the existing UTF-8 length check.
+- Supplements compile as optional, lowest-priority segments. They are trimmed before mandatory policy, the active objective, linked protocol evidence, tool schemas or higher-priority history. Only retained bodies are rendered, placed immediately before the active objective so the objective stays the last instruction.
+- The frozen segment preserves resource id/version, owner (`UUID`), retrieval timestamp, source type (`kind`), sensitivity and provenance-derived trust, so all of these participate in `context_hash`. A repeated identical input yields the same digest; changing provenance or omissions changes it.
+- With no supplements the entry returns exactly the same `AssembledRequest` as `assemble_request_context`, preserving existing standalone and runtime call shapes. Actual memory/skill composition and fetching remain later work.
+
 ## Errors
 
 - `ContextContractError` — invalid segment, duplicate id, trust/role violation, invalid or oversized schema, oversize text, no active user objective.
@@ -76,4 +89,4 @@ Known limits: one history unit must fit the inline 65 536-byte segment cap (larg
 
 ## Not in this slice
 
-Provider-aware tokenizers, memory/history retrieval, summaries, redaction, vector caches and provider request rendering. The definition cache is a standalone seam; runtime assembly does not consume it yet. The compiler is pure so those layers can compose it without changing these contracts.
+Provider-aware tokenizers, memory/history retrieval, summaries, redaction, vector caches and provider request rendering. The definition cache is a standalone seam; runtime assembly does not consume it yet, and `assemble_host_request_context` accepts host-supplied records rather than composing memory or skills itself. The compiler is pure so those layers can compose it without changing these contracts.

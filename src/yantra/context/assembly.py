@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from datetime import datetime
 from typing import cast
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 
@@ -43,7 +45,9 @@ from yantra.context.tokens import (
     MAX_SEGMENT_CONTENT_BYTES,
     ConservativeTokenEstimator,
     TokenEstimator,
+    utf8_length,
 )
+from yantra.core.identity import Principal
 from yantra.core.lineage import Classification
 from yantra.core.messages import Message, MessageRole, ProvenanceSource, TextContent
 from yantra.core.serialization import CanonicalJSONError, canonical_json_dumps
@@ -54,7 +58,138 @@ MESSAGE_UNIT_SCHEMA_VERSION = "yantra.context.message-unit.v1"
 _TRUSTED_ROLES = frozenset({MessageRole.SYSTEM, MessageRole.DEVELOPER})
 _MAX_STRATEGY_VERSION_LENGTH = 64
 _TOOL_NAME_PATTERN = r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$"
+_SOURCE_REF_PATTERN = r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$"
+_SOURCE_VERSION_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,127}$"
 _WORD_PATTERN = re.compile(r"[a-z0-9]+")
+
+#: Maximum number of host-supplied supplemental segments per request.
+MAX_HOST_SUPPLEMENTS = 32
+#: Maximum UTF-8 bytes of one supplemental body, checked before tokenization.
+MAX_SUPPLEMENT_TEXT_BYTES = 16_384
+#: Maximum combined UTF-8 bytes of supplemental bodies per request.
+MAX_SUPPLEMENT_TOTAL_TEXT_BYTES = 131_072
+
+_SUPPLEMENT_KINDS = frozenset({SegmentKind.SKILL, SegmentKind.MEMORY, SegmentKind.SUMMARY})
+#: Supplemental data never carries host trust or private model reasoning.
+_ALLOWED_SUPPLEMENT_PROVENANCE = frozenset(
+    {ProvenanceSource.USER, ProvenanceSource.TOOL, ProvenanceSource.EXTERNAL}
+)
+
+
+class HostSupplement(BaseModel):
+    """One explicitly host-supplied optional skill, memory or summary body.
+
+    This is a boundary record, not a loader: the host has already resolved,
+    authorized and bounded the source. The assembler only re-checks ownership,
+    provenance, kind and size before placing the body as untrusted user data.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, hide_input_in_errors=True, revalidate_instances="always"
+    )
+
+    kind: SegmentKind
+    owner_id: UUID
+    tenant_id: UUID
+    source_ref: str = Field(pattern=_SOURCE_REF_PATTERN)
+    source_version: str = Field(pattern=_SOURCE_VERSION_PATTERN)
+    retrieved_at: datetime
+    sensitivity: Classification = Classification.USER_PRIVATE
+    provenance: ProvenanceSource
+    text: str = Field(min_length=1)
+
+    @field_validator("kind")
+    @classmethod
+    def _kind_is_supplemental(cls, value: SegmentKind) -> SegmentKind:
+        if value not in _SUPPLEMENT_KINDS:
+            raise ValueError("supplements may only be skill, memory or summary segments")
+        return value
+
+    @field_validator("provenance")
+    @classmethod
+    def _provenance_is_untrusted(cls, value: ProvenanceSource) -> ProvenanceSource:
+        if value not in _ALLOWED_SUPPLEMENT_PROVENANCE:
+            raise ValueError("supplemental data must carry user, tool or external provenance")
+        return value
+
+    @field_validator("sensitivity")
+    @classmethod
+    def _sensitivity_is_disclosable(cls, value: Classification) -> Classification:
+        if value is Classification.CREDENTIAL:
+            raise ValueError("credential-class supplements cannot enter model context")
+        return value
+
+    @field_validator("retrieved_at")
+    @classmethod
+    def _retrieved_at_is_aware(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("retrieved_at must be timezone-aware")
+        return value
+
+    @field_validator("text")
+    @classmethod
+    def _text_is_bounded(cls, value: str) -> str:
+        if utf8_length(value) > MAX_SUPPLEMENT_TEXT_BYTES:
+            raise ValueError(f"supplement text exceeds the {MAX_SUPPLEMENT_TEXT_BYTES}-byte cap")
+        return value
+
+
+class _PreparedSupplement(BaseModel):
+    """A validated supplement with its deterministic segment identity."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    segment_id: str
+    kind: SegmentKind
+    owner_id: UUID
+    source_ref: str
+    source_version: str
+    retrieved_at: datetime
+    sensitivity: Classification
+    provenance: ProvenanceSource
+    text: str
+
+
+def _require_principal(value: object) -> Principal:
+    if not isinstance(value, Principal):
+        raise ContextContractError("an authenticated Principal is required")
+    return value
+
+
+def _prepare_supplements(
+    supplements: Sequence[HostSupplement], principal: Principal
+) -> tuple[_PreparedSupplement, ...]:
+    """Validate count, ownership and size before any segment or message exists."""
+    if len(supplements) > MAX_HOST_SUPPLEMENTS:
+        raise ContextContractError(
+            f"at most {MAX_HOST_SUPPLEMENTS} supplemental segments may be assembled"
+        )
+    prepared: list[_PreparedSupplement] = []
+    total_bytes = 0
+    for position, supplement in enumerate(supplements):
+        try:
+            supplement = HostSupplement.model_validate(supplement)
+        except ValidationError:
+            raise ContextContractError("supplemental content is not context-compatible") from None
+        if supplement.owner_id != principal.owner_id or supplement.tenant_id != principal.tenant_id:
+            raise ContextContractError("supplemental content is outside the principal scope")
+        total_bytes += utf8_length(supplement.text)
+        if total_bytes > MAX_SUPPLEMENT_TOTAL_TEXT_BYTES:
+            raise ContextContractError("supplemental content exceeds the request byte cap")
+        prepared.append(
+            _PreparedSupplement(
+                segment_id=f"c{position:04d}",
+                kind=supplement.kind,
+                owner_id=supplement.owner_id,
+                source_ref=supplement.source_ref,
+                source_version=supplement.source_version,
+                retrieved_at=supplement.retrieved_at,
+                sensitivity=supplement.sensitivity,
+                provenance=supplement.provenance,
+                text=supplement.text,
+            )
+        )
+    return tuple(prepared)
 
 
 class RuntimeContextSettings(BaseModel):
@@ -271,7 +406,22 @@ def _optional_schema_key(
     return (-match, cost, schema.name)
 
 
-def assemble_request_context(
+def _supplement_message(supplement: _PreparedSupplement) -> Message:
+    """Render one retained supplement as untrusted user data.
+
+    Role is always ``user`` with plain text: the representation cannot create a
+    system/developer instruction or a tool call/result. ``created_at`` reuses the
+    host retrieval timestamp so the rendered request is deterministic.
+    """
+    return Message(
+        role=MessageRole.USER,
+        content=(TextContent(text=supplement.text),),
+        provenance=supplement.provenance,
+        created_at=supplement.retrieved_at,
+    )
+
+
+def _assemble_request_context(
     messages: Sequence[Message],
     *,
     model_context_tokens: int,
@@ -281,16 +431,9 @@ def assemble_request_context(
     settings: RuntimeContextSettings | None = None,
     safety_margin_tokens: int | None = None,
     estimator: TokenEstimator | None = None,
+    supplements: tuple[_PreparedSupplement, ...] = (),
 ) -> AssembledRequest:
-    """Compile a bounded provider-ready request or raise a typed context error.
-
-    ``required_tool_names`` selects which supplied schemas must fit. When it is
-    ``None`` every supplied schema is required, preserving the standalone
-    assembler contract. When it is a sequence, only those names that are also
-    present in ``tool_schemas`` are required; the rest of the already-authorized
-    schemas are optional and ranked by task match and cost. A required name that
-    policy excluded is never fabricated or revealed.
-    """
+    """Shared implementation for the plain and host-supplemented entry points."""
     resolved_settings = settings or RuntimeContextSettings()
     margin = (
         resolved_settings.safety_margin_tokens
@@ -377,6 +520,26 @@ def assemble_request_context(
                     required=is_required,
                 )
             )
+
+        for supplement in supplements:
+            specs.append(
+                SegmentSpec(
+                    segment_id=supplement.segment_id,
+                    kind=supplement.kind,
+                    role=MessageRole.USER,
+                    provenance=supplement.provenance,
+                    sensitivity=supplement.sensitivity,
+                    source_ref=supplement.source_ref,
+                    source_version=supplement.source_version,
+                    owner_id=supplement.owner_id,
+                    retrieved_at=supplement.retrieved_at,
+                    content_ref_or_text=SegmentText(text=supplement.text),
+                    # Optional, lowest priority: trimmed before any mandatory or
+                    # higher-priority history/tool material.
+                    priority=100,
+                    required=False,
+                )
+            )
     except ValidationError:
         raise ContextContractError(
             "a runtime message or tool schema is not context-compatible"
@@ -394,14 +557,24 @@ def assemble_request_context(
     )
 
     retained = {segment.segment_id for segment in compiled.ordered_segments}
-    rendered: list[tuple[int, tuple[Message, ...]]] = sorted(
-        (value for key, value in order.items() if key in retained), key=lambda item: item[0]
-    )
+    rendered = [value for key, value in order.items() if key in retained]
     if not rendered:
         raise ContextContractError("compiled context retained no provider messages")
-    compiled_messages = tuple(
-        message for _index, unit_messages in rendered for message in unit_messages
+    objective_index = max(
+        index for index, message in enumerate(messages) if message.role is MessageRole.USER
     )
+    # Placements sort before rendering: retained supplement bodies go immediately
+    # before the active objective so the objective stays the last instruction,
+    # and every supplement is plain untrusted user text.
+    placements: list[tuple[tuple[int, int, int], Message]] = []
+    for index, unit_messages in rendered:
+        for message in unit_messages:
+            placements.append(((index, 1, 0), message))
+    for position, supplement in enumerate(supplements):
+        if supplement.segment_id in retained:
+            placements.append(((objective_index, 0, position), _supplement_message(supplement)))
+    placements.sort(key=lambda item: item[0])
+    compiled_messages = tuple(message for _key, message in placements)
     retained_schemas = tuple(
         schema for schema in tool_schemas if schema_ids[schema.name] in retained
     )
@@ -417,9 +590,89 @@ def assemble_request_context(
     )
 
 
+def assemble_request_context(
+    messages: Sequence[Message],
+    *,
+    model_context_tokens: int,
+    reserved_output_tokens: int,
+    tool_schemas: Sequence[ProviderToolSchema] = (),
+    required_tool_names: Sequence[str] | None = None,
+    settings: RuntimeContextSettings | None = None,
+    safety_margin_tokens: int | None = None,
+    estimator: TokenEstimator | None = None,
+) -> AssembledRequest:
+    """Compile a bounded provider-ready request or raise a typed context error.
+
+    ``required_tool_names`` selects which supplied schemas must fit. When it is
+    ``None`` every supplied schema is required, preserving the standalone
+    assembler contract. When it is a sequence, only those names that are also
+    present in ``tool_schemas`` are required; the rest of the already-authorized
+    schemas are optional and ranked by task match and cost. A required name that
+    policy excluded is never fabricated or revealed.
+
+    This entry accepts no supplemental content and is byte-for-byte the previous
+    contract; use :func:`assemble_host_request_context` for host-supplied skills,
+    memory or summaries.
+    """
+    return _assemble_request_context(
+        messages,
+        model_context_tokens=model_context_tokens,
+        reserved_output_tokens=reserved_output_tokens,
+        tool_schemas=tool_schemas,
+        required_tool_names=required_tool_names,
+        settings=settings,
+        safety_margin_tokens=safety_margin_tokens,
+        estimator=estimator,
+    )
+
+
+def assemble_host_request_context(
+    messages: Sequence[Message],
+    *,
+    principal: Principal,
+    supplements: Sequence[HostSupplement] = (),
+    model_context_tokens: int,
+    reserved_output_tokens: int,
+    tool_schemas: Sequence[ProviderToolSchema] = (),
+    required_tool_names: Sequence[str] | None = None,
+    settings: RuntimeContextSettings | None = None,
+    safety_margin_tokens: int | None = None,
+    estimator: TokenEstimator | None = None,
+) -> AssembledRequest:
+    """Host-owned entry adding bounded optional skill/memory/summary segments.
+
+    ``principal`` is the authenticated host principal. Every supplement must
+    belong to its owner and tenant; foreign records are refused. Supplements are
+    validated (count, kind, provenance, bytes) before any segment or message is
+    built, then compiled as optional lowest-priority segments so they are trimmed
+    before mandatory policy, the active objective, linked protocol evidence or
+    higher-priority history. Only retained bodies are rendered, always as plain
+    untrusted ``user`` messages. With no supplements this returns exactly the
+    same request as :func:`assemble_request_context`.
+    """
+    scope = _require_principal(principal)
+    prepared = _prepare_supplements(supplements, scope)
+    return _assemble_request_context(
+        messages,
+        model_context_tokens=model_context_tokens,
+        reserved_output_tokens=reserved_output_tokens,
+        tool_schemas=tool_schemas,
+        required_tool_names=required_tool_names,
+        settings=settings,
+        safety_margin_tokens=safety_margin_tokens,
+        estimator=estimator,
+        supplements=prepared,
+    )
+
+
 __all__ = [
     "AssembledRequest",
+    "HostSupplement",
+    "MAX_HOST_SUPPLEMENTS",
+    "MAX_SUPPLEMENT_TEXT_BYTES",
+    "MAX_SUPPLEMENT_TOTAL_TEXT_BYTES",
     "MESSAGE_UNIT_SCHEMA_VERSION",
     "RuntimeContextSettings",
+    "assemble_host_request_context",
     "assemble_request_context",
 ]

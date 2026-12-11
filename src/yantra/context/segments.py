@@ -18,9 +18,11 @@ This module performs no I/O, retrieval, provider call or secret access.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Literal, Self
+from uuid import UUID
 
 from pydantic import (
     BaseModel,
@@ -47,6 +49,7 @@ SEGMENT_SCHEMA_VERSION = "yantra.context.segment.v1"
 TOOL_SCHEMA_VERSION = "yantra.context.tool-schema.v1"
 
 _IDENTIFIER_PATTERN = r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$"
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$")
 _REFERENCE_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,255}$"
 _MEDIA_TYPE_PATTERN = r"^[a-z][a-z0-9.+-]{0,63}/[A-Za-z0-9.+-]{1,127}$"
 
@@ -105,6 +108,15 @@ def expected_trust(provenance: ProvenanceSource) -> ContextTrust:
     if provenance is ProvenanceSource.HOST:
         return ContextTrust.TRUSTED
     return ContextTrust.UNTRUSTED
+
+
+def _bounded_owner_id(value: UUID | str | None) -> UUID | str | None:
+    """Accept an authenticated UUID or the legacy bounded identifier label."""
+    if value is None or isinstance(value, UUID):
+        return value
+    if not _IDENTIFIER_RE.fullmatch(value):
+        raise ValueError("owner_id must be a UUID or a bounded identifier")
+    return value
 
 
 class SegmentText(BaseModel):
@@ -241,11 +253,16 @@ class SegmentSpec(BaseModel):
     sensitivity: Classification = Classification.PUBLIC
     source_ref: str | None = Field(default=None, pattern=_IDENTIFIER_PATTERN)
     source_version: str | None = Field(default=None, max_length=128)
-    owner_id: str | None = Field(default=None, pattern=_IDENTIFIER_PATTERN)
+    owner_id: UUID | str | None = None
     retrieved_at: datetime | None = None
     content_ref_or_text: SegmentContent
     priority: int = Field(default=100, ge=0, le=100)
     required: bool = False
+
+    @field_validator("owner_id")
+    @classmethod
+    def _owner_id_is_bounded(cls, value: UUID | str | None) -> UUID | str | None:
+        return _bounded_owner_id(value)
 
     @field_validator("retrieved_at")
     @classmethod
@@ -278,12 +295,17 @@ class ContextSegment(BaseModel):
     sensitivity: Classification = Classification.PUBLIC
     source_ref: str | None = Field(default=None, pattern=_IDENTIFIER_PATTERN)
     source_version: str | None = Field(default=None, max_length=128)
-    owner_id: str | None = Field(default=None, pattern=_IDENTIFIER_PATTERN)
+    owner_id: UUID | str | None = None
     retrieved_at: datetime | None = None
     content_ref_or_text: SegmentContent
     estimated_tokens: int = Field(ge=0)
     priority: int = Field(ge=0, le=100)
     required: bool
+
+    @field_validator("owner_id")
+    @classmethod
+    def _owner_id_is_bounded(cls, value: UUID | str | None) -> UUID | str | None:
+        return _bounded_owner_id(value)
 
     @model_validator(mode="after")
     def _contract_is_satisfied(self) -> ContextSegment:

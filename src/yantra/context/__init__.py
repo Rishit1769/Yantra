@@ -10,7 +10,9 @@ from __future__ import annotations
 
 from yantra.context.assembly import (
     AssembledRequest,
+    HostSupplement,
     RuntimeContextSettings,
+    assemble_host_request_context,
     assemble_request_context,
 )
 from yantra.context.budget import ContextBudget
@@ -69,6 +71,7 @@ __all__ = [
     "DefinitionKey",
     "DefinitionKind",
     "DefinitionPayload",
+    "HostSupplement",
     "RuntimeContextSettings",
     "SegmentKind",
     "SegmentReference",
@@ -76,6 +79,7 @@ __all__ = [
     "SegmentText",
     "TokenEstimator",
     "ToolSchemaContent",
+    "assemble_host_request_context",
     "assemble_request_context",
     "compile_context",
     "conservative_token_estimate",
