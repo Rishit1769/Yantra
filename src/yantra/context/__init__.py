@@ -20,6 +20,15 @@ from yantra.context.compiler import (
     CompiledContext,
     compile_context,
 )
+from yantra.context.definitions import (
+    DEFINITION_SCHEMA_VERSION,
+    DefinitionCache,
+    DefinitionEntry,
+    DefinitionKey,
+    DefinitionKind,
+    DefinitionPayload,
+    definition_digest,
+)
 from yantra.context.errors import (
     ContextBudgetExceededError,
     ContextCompilationError,
@@ -44,6 +53,7 @@ from yantra.context.tokens import (
 __all__ = [
     "CONTEXT_SCHEMA_VERSION",
     "CONTEXT_STRATEGY_VERSION",
+    "DEFINITION_SCHEMA_VERSION",
     "AssembledRequest",
     "CompiledContext",
     "ConservativeTokenEstimator",
@@ -54,6 +64,11 @@ __all__ = [
     "ContextModelLimitUnavailableError",
     "ContextSegment",
     "ContextTrust",
+    "DefinitionCache",
+    "DefinitionEntry",
+    "DefinitionKey",
+    "DefinitionKind",
+    "DefinitionPayload",
     "RuntimeContextSettings",
     "SegmentKind",
     "SegmentReference",
@@ -64,4 +79,5 @@ __all__ = [
     "assemble_request_context",
     "compile_context",
     "conservative_token_estimate",
+    "definition_digest",
 ]

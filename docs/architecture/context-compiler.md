@@ -1,6 +1,6 @@
 # Bounded Context Compiler
 
-Status: implemented and unit-tested (`YANTRA-002`-era F04 slice). The local runtime request boundary now composes it behind an explicit opt-in; remote retrieval, caches and provider-aware tokenizers remain separate work.
+Status: implemented and unit-tested (`YANTRA-002`-era F04 slice). The local runtime request boundary now composes it behind an explicit opt-in; the bounded host-definition cache covers the 7.3 reuse line. Remote retrieval, vector/memory caches and provider-aware tokenizers remain separate work.
 
 The compiler in `yantra.context` turns caller-described segments into one frozen, digest-bound `CompiledContext`. It implements dream_build 7.1-7.5 for the *pure* part of context assembly only: no I/O, no retrieval, no provider call, no credential access and no secret fields. `yantra.context.assembly` is the narrow host bridge that derives segments from typed runtime messages.
 
@@ -38,6 +38,17 @@ Tool schemas are validated canonical JSON (`ToolSchemaContent`) and are indivisi
 
 `context_hash` is the canonical SHA-256 digest over the strategy version, the budget, the retained segments, their schema refs, the omissions, the token estimate and the output reserve. Any change to content, trust, ordering, estimation or omissions changes the digest.
 
+## Definition cache (7.3)
+
+`yantra.context.definitions` implements the specified reuse of immutable host definitions. `DefinitionCache(principal)` is bound at construction to the authenticated host `Principal` and retains `DefinitionPayload` values (agent or skill kind, name and bounded body) under a `DefinitionKey` of `(owner_id, tenant_id, version, digest)`.
+
+- The cache is scoped to the principal's owner and tenant. A key outside that scope is treated exactly like a missing key: `get` returns `None`, `discard` returns `False`, and `put` raises `ContextContractError` before any digest work or storage. Retained keys are all inside the bound scope, so `keys()` cannot enumerate another owner or tenant.
+- Within scope, `get` only returns the exact `(version, digest)` identity, so no cross-version reuse is possible.
+- `put` recomputes the canonical SHA-256 digest from the payload and compares it with the supplied key. A mismatch raises `ContextContractError` and leaves the cache untouched: the key is never rewritten and no substitute entry is stored.
+- Only `ProvenanceSource.HOST` definitions are accepted; user, model, tool and external content, caller request text and authorization decisions are never cached.
+- `max_entries`, `max_bytes` and a per-entry `max_entry_bytes` are enforced before insertion. Oversized payloads are refused before an entry is allocated, and eviction removes the least recently used entry first in a deterministic access order.
+- The cache is pure in-memory state: no I/O, persistence, retrieval or provider call. It is not yet wired into runtime assembly, which does not currently receive definition entries.
+
 ## Errors
 
 - `ContextContractError` — invalid segment, duplicate id, trust/role violation, invalid or oversized schema, oversize text, no active user objective.
@@ -63,4 +74,4 @@ Known limits: one history unit must fit the inline 65 536-byte segment cap (larg
 
 ## Not in this slice
 
-Provider-aware tokenizers, caches, memory/history retrieval, summaries, redaction and provider request rendering. The compiler is pure so those layers can compose it without changing these contracts.
+Provider-aware tokenizers, memory/history retrieval, summaries, redaction, vector caches and provider request rendering. The definition cache is a standalone seam; runtime assembly does not consume it yet. The compiler is pure so those layers can compose it without changing these contracts.
