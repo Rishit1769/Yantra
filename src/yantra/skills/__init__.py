@@ -9,6 +9,8 @@ from yantra.skills.manifest import (
     MAX_MANIFEST_BYTES_CEILING,
     MAX_PATH_LENGTH,
     MAX_RESOURCES,
+    MAX_TAG_LENGTH,
+    MAX_TAGS,
     PROVENANCE_VALUES,
     SCHEMA_VERSION,
     RuntimeRange,
@@ -28,6 +30,7 @@ from yantra.skills.manifest import (
     require_manifest_integrity,
     require_safe_media_type,
     require_safe_skill_path,
+    require_safe_tag,
 )
 from yantra.skills.package import (
     DEFAULT_MAX_FILE_BYTES,
@@ -55,6 +58,7 @@ from yantra.skills.package import (
     verify_skill_package,
 )
 from yantra.skills.registry import (
+    DEFAULT_MAX_DISCOVERY_RESULTS,
     DEFAULT_MAX_REGISTRY_RECORDS,
     DEFAULT_MAX_RESOLUTION_DEPTH,
     DEFAULT_MAX_RESOLVED_SKILLS,
@@ -68,6 +72,9 @@ from yantra.skills.registry import (
     RESOLUTION_DIGEST_SCHEMA,
     SkillDependencyCycleError,
     SkillDependencyError,
+    SkillDiscoveryQuery,
+    SkillDiscoveryResult,
+    SkillMetadataEntry,
     SkillNotApprovedError,
     SkillProhibitedCapabilityError,
     SkillRegistry,
@@ -94,6 +101,7 @@ from yantra.skills.registry import (
 
 __all__ = [
     "DEFAULT_MANIFEST_BYTES",
+    "DEFAULT_MAX_DISCOVERY_RESULTS",
     "DEFAULT_MAX_FILES",
     "DEFAULT_MAX_FILE_BYTES",
     "DEFAULT_MAX_INSTRUCTIONS_BYTES",
@@ -117,6 +125,8 @@ __all__ = [
     "MAX_RESOLUTION_DEPTH_CEILING",
     "MAX_RESOLVED_SKILLS_CEILING",
     "MAX_RESOURCES",
+    "MAX_TAGS",
+    "MAX_TAG_LENGTH",
     "MAX_TOOL_NAME_LENGTH",
     "MAX_VERSIONS_PER_SKILL_CEILING",
     "PACKAGE_DIGEST_SCHEMA",
@@ -128,12 +138,15 @@ __all__ = [
     "SkillDependencyCycleError",
     "SkillDependencyError",
     "SkillDirectoryCapabilities",
+    "SkillDiscoveryQuery",
+    "SkillDiscoveryResult",
     "SkillError",
     "SkillFile",
     "SkillManifest",
     "SkillManifestError",
     "SkillManifestInvalidError",
     "SkillManifestUnsupportedError",
+    "SkillMetadataEntry",
     "SkillNotApprovedError",
     "SkillPackage",
     "SkillPackageError",
@@ -176,6 +189,7 @@ __all__ = [
     "require_manifest_integrity",
     "require_safe_media_type",
     "require_safe_skill_path",
+    "require_safe_tag",
     "skill_directory_capabilities",
     "verify_skill_package",
 ]

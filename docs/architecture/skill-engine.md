@@ -28,6 +28,7 @@ Manifest schema and `SKILL.md` convention are specified in [skill manifest](../s
 - `skill_id`, semantic-numeric `version`, `runtime_compatibility`, `instructions` and `provenance` are required. `requires_tools`, `requested_scopes` and `dependencies` default to empty and are declarations only.
 - `runtime_compatibility` is a bounded comparator list (`>=`, `<=`, `>`, `<`, `==`, `!=`; at most eight clauses) over a dotted runtime version. An unmet range raises an explicit incompatible-skill error.
 - Dependencies must be exact numeric versions and are bounded in count; self-dependency and duplicate declarations are refused. Cross-package cycle detection and digest locking remain the registry's responsibility.
+- `tags` is optional discovery metadata: at most eight lowercase tags of at most 32 characters, duplicates refused and stored sorted. The key is omitted from the digest document when absent, so every already-valid tagless manifest keeps its exact prior manifest and package digest.
 - Every resource declares a lowercase SHA-256, an allowed static media type (`text/*`, `application/json`, and small image types) and an optional exact size.
 - The manifest digest is a canonical JSON SHA-256 (`skill.manifest/1`) over all normalized fields, so equal manifests digest identically on every host.
 
@@ -84,10 +85,20 @@ Manifest schema and `SKILL.md` convention are specified in [skill manifest](../s
 - `effective_scopes` is exactly the intersection. Resolution never returns a grant, approval token or scope beyond what the graph declared, so a skill cannot elevate authority.
 - A `requested_scopes` or `requires_tools` token that denotes mail delivery (for example `email.send`, `mail.delivery`, `smtp.submit`, or a prefixed form such as `connector.email.send`) raises `SkillProhibitedCapabilityError` before any policy field is consulted, even when the policy grants it or the package was approved.
 
+### Bounded metadata discovery
+
+`discover(principal, query=SkillDiscoveryQuery(...))` returns one bounded page of metadata for the authenticated principal. It is read-only and deliberately narrower than resolution:
+
+- Records are filtered by the principal's owner and tenant before any other work. A foreign principal sees neither entries nor a count, so discovery cannot be used as an existence oracle.
+- Each `SkillMetadataEntry` carries only `skill_id`, `version`, `tags`, declared scopes and tools, provenance, the compatibility text, review **state**, and the package/manifest digests. It never carries package bytes, instruction text, reviewer or policy references, a grant or an approval token, and it never activates or resolves a skill.
+- Filters are bounded and typed: `name` is a case-insensitive substring of `skill_id`, `tags` and `capabilities` are all-required (AND) filters over declared metadata, and `version` is an exact match. A malformed name, tag, capability token, version, cursor or limit raises `SkillRegistryInvalidError`; oversized filter sets raise `SkillRegistryLimitExceededError`.
+- Ordering is deterministic by `(skill_id, numeric version)` and independent of import order. `limit` (default 50, ceiling 256) bounds the page; `truncated` and an opaque `next_cursor` of the form `skill_id@version` continue strictly after the last returned entry. Walking the pages yields exactly the single-page listing.
+- Review state is exposed as status only. Quarantined and revoked versions remain discoverable (so a caller can see *why* something is unavailable) but carry no authority; use still requires `resolve` against current policy.
+
 ### Limits and known limitations
 
 - Defaults: 16 versions per skill, 128 records, depth 8 and 32 resolved skills, all with explicit ceilings. Manifests remain bounded by the package seam.
-- This unit is in-process only. Records are lost on restart; persistence, discovery, CLI, reviewer authentication, durable audit events and context integration are separate units. The registry enforces that its installed verifier confirms the exact scoped review facts, but it does not authenticate the reviewer or prove that the verifier is the host's authoritative store; that construction remains the trusted host's responsibility.
+- This unit is in-process only. Records are lost on restart; persistence, CLI, reviewer authentication, durable audit events and context integration are separate units. Discovery is implemented here as a bounded metadata read over the same in-process records.
 - The in-process registry retains the already-validated `SkillPackage` object so it can return exact bytes. A persistent adapter should index only metadata and digests and fetch bounded artifacts separately.
 - Version ranges, prereleases, automatic upgrades and rollback-to-prior selection are not implemented. Callers select an exact approved version.
 - No package content is executed or installed, and no external marketplace exists. Instructions and resources remain inert lower-trust inputs for a future context compiler.

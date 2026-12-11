@@ -13,12 +13,19 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+from pydantic import JsonValue
 
 from yantra.core.identity import Principal, TrustLevel
+from yantra.core.serialization import canonical_json_digest
 from yantra.skills import (
+    DEFAULT_MAX_DISCOVERY_RESULTS,
+    MANIFEST_DIGEST_SCHEMA,
+    MAX_MANIFEST_BYTES_CEILING,
     SCHEMA_VERSION,
     SkillDependencyCycleError,
     SkillDependencyError,
+    SkillDiscoveryQuery,
+    SkillManifestInvalidError,
     SkillNotApprovedError,
     SkillProhibitedCapabilityError,
     SkillRegistry,
@@ -40,6 +47,7 @@ from yantra.skills import (
     SkillVersionConflictError,
     SkillVersionRevokedError,
     load_skill_package,
+    manifest_digest,
     parse_skill_manifest,
 )
 from yantra.tools.policy import PolicyContext
@@ -154,9 +162,11 @@ def _package(
     dependencies: tuple[dict[str, Any], ...] = (),
     runtime: str = ">=1.0,<2",
     body: bytes | None = None,
+    tags: tuple[str, ...] = (),
+    provenance: str = "local",
 ):
     instructions = body if body is not None else f"# {skill_id} {version}\n".encode()
-    document = {
+    document: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "skill_id": skill_id,
         "version": version,
@@ -166,8 +176,10 @@ def _package(
         "requires_tools": list(tools),
         "requested_scopes": list(scopes),
         "dependencies": list(dependencies),
-        "provenance": "local",
+        "provenance": provenance,
     }
+    if tags:
+        document["tags"] = list(tags)
     manifest = parse_skill_manifest(document)
     return load_skill_package(manifest, {"SKILL.md": instructions}, runtime_version=RUNTIME)
 
@@ -863,3 +875,293 @@ def test_manifest_instruction_bytes_are_rehashed() -> None:
 
     # Sanity check that the helper is comparing real SHA-256 values.
     assert hashlib.sha256(package.instructions.content).hexdigest() == package.instructions.sha256
+
+
+# ---------------------------------------------------------------------------
+# Bounded metadata discovery (dream_build.md §10.3-10.4).
+# ---------------------------------------------------------------------------
+
+
+def _discover(
+    registry: SkillRegistry,
+    principal: Principal | None = None,
+    **query: Any,
+):
+    if query:
+        return registry.discover(principal or _principal(), query=SkillDiscoveryQuery(**query))
+    return registry.discover(principal or _principal())
+
+
+def _import_all(registry: SkillRegistry, principal: Principal, *packages: Any) -> None:
+    for package in packages:
+        registry.import_candidate(principal, package)
+
+
+def test_discovery_returns_bounded_metadata_without_bytes_or_authority() -> None:
+    package = _package(
+        "alpha",
+        scopes=("workspace.read",),
+        tools=("filesystem.read",),
+        tags=("review", "repo"),
+        provenance="imported",
+    )
+    registry = _registry(package)
+    registry.import_candidate(_principal(), package)
+
+    result = _discover(registry)
+    assert result.truncated is False
+    assert result.next_cursor is None
+    assert len(result.entries) == 1
+    entry = result.entries[0]
+
+    assert entry.skill_id == "alpha"
+    assert entry.version == "1.0.0"
+    assert entry.tags == ("repo", "review")
+    assert entry.declared_scopes == frozenset({"workspace.read"})
+    assert entry.required_tools == frozenset({"filesystem.read"})
+    assert entry.provenance == "imported"
+    assert entry.runtime_compatibility == ">=1.0,<2"
+    assert entry.state is SkillReviewState.QUARANTINED
+    assert entry.package_digest == package.package_digest
+    assert entry.manifest_digest == package.manifest.digest
+
+    # Discovery exposes metadata and digests only: no package object, bytes or
+    # review labels that could be mistaken for authority.
+    assert not hasattr(entry, "package")
+    assert not hasattr(entry, "instructions")
+    assert not hasattr(entry, "resources")
+    assert not hasattr(entry, "reviewer_ref")
+    assert not hasattr(result, "packages")
+
+
+def test_discovery_excludes_other_owner_and_tenant() -> None:
+    package = _package("alpha")
+    registry = _registry(package)
+    registry.import_candidate(_principal(), package)
+    registry.import_candidate(_principal(owner=FOREIGN_OWNER), package)
+    registry.import_candidate(_principal(tenant=UUID(int=4)), package)
+
+    own = _discover(registry)
+    assert [entry.skill_id for entry in own.entries] == ["alpha"]
+
+    # A foreign principal sees only its own record, never the first principal's.
+    foreign = _discover(registry, _principal(owner=FOREIGN_OWNER))
+    assert len(foreign.entries) == 1
+
+    other_tenant = _discover(registry, _principal(tenant=UUID(int=5)))
+    assert other_tenant.entries == ()
+    assert other_tenant.truncated is False
+
+
+def test_discovery_filters_by_name_tags_capability_and_exact_version() -> None:
+    review = _package(
+        "repo-review",
+        "1.0.0",
+        scopes=("workspace.read",),
+        tools=("workspace.test",),
+        tags=("review", "repo"),
+    )
+    review_next = _package("repo-review", "1.1.0", tags=("review", "repo"))
+    audit = _package("repo-audit", "2.0.0", scopes=("workspace.read",), tags=("audit",))
+    notes = _package("notes", "0.1.0", scopes=("docs.read",), tags=("review", "writing"))
+    registry = _registry(review, review_next, audit, notes)
+    _import_all(registry, _principal(), review, review_next, audit, notes)
+
+    by_name = _discover(registry, name="REPO")
+    assert [entry.skill_id for entry in by_name.entries] == [
+        "repo-audit",
+        "repo-review",
+        "repo-review",
+    ]
+
+    by_tag = _discover(registry, tags=frozenset({"review", "repo"}))
+    assert [(entry.skill_id, entry.version) for entry in by_tag.entries] == [
+        ("repo-review", "1.0.0"),
+        ("repo-review", "1.1.0"),
+    ]
+
+    by_capability = _discover(registry, capabilities=frozenset({"workspace.read"}))
+    assert [entry.skill_id for entry in by_capability.entries] == [
+        "repo-audit",
+        "repo-review",
+        "repo-review",
+    ]
+
+    by_tool = _discover(registry, capabilities=frozenset({"workspace.test"}))
+    assert [entry.skill_id for entry in by_tool.entries] == ["repo-review"]
+    assert [entry.version for entry in by_tool.entries] == ["1.0.0"]
+
+    by_version = _discover(registry, version="1.1.0")
+    assert [(entry.skill_id, entry.version) for entry in by_version.entries] == [
+        ("repo-review", "1.1.0")
+    ]
+
+    combined = _discover(
+        registry,
+        name="repo-review",
+        tags=frozenset({"review"}),
+        capabilities=frozenset({"workspace.read"}),
+        version="1.0.0",
+    )
+    assert [(entry.skill_id, entry.version) for entry in combined.entries] == [
+        ("repo-review", "1.0.0")
+    ]
+
+    assert _discover(registry, name="absent").entries == ()
+
+
+def test_discovery_shows_quarantine_and_revocation_only_as_status() -> None:
+    approved = _package("alpha")
+    revoked = _package("bravo")
+    registry = _registry(approved, revoked)
+    _import_all(registry, _principal(), approved, revoked)
+    _approve_and_return(registry, _principal(), approved)
+    _approve_and_return(registry, _principal(), revoked)
+    registry.revoke(
+        _principal(),
+        _authority(),
+        "bravo",
+        "1.0.0",
+        expected_package_digest=revoked.package_digest,
+    )
+
+    states = {entry.skill_id: entry.state for entry in _discover(registry).entries}
+    assert states == {
+        "alpha": SkillReviewState.APPROVED,
+        "bravo": SkillReviewState.REVOKED,
+    }
+    # Status is visible, but no reviewer or policy reference leaks out.
+    assert all(not hasattr(entry, "reviewer_ref") for entry in _discover(registry).entries)
+
+
+def test_discovery_paging_is_bounded_deterministic_and_cursor_driven() -> None:
+    packages = [_package(f"skill-{index:02d}", "1.0.0") for index in range(5)]
+    registry = _registry(*packages)
+    _import_all(registry, _principal(), *packages)
+
+    first = _discover(registry, limit=2)
+    assert [entry.skill_id for entry in first.entries] == ["skill-00", "skill-01"]
+    assert first.truncated is True
+    assert first.next_cursor is not None
+
+    second = _discover(registry, limit=2, cursor=first.next_cursor)
+    assert [entry.skill_id for entry in second.entries] == ["skill-02", "skill-03"]
+    assert second.truncated is True
+    assert second.next_cursor is not None
+
+    third = _discover(registry, limit=2, cursor=second.next_cursor)
+    assert [entry.skill_id for entry in third.entries] == ["skill-04"]
+    assert third.truncated is False
+    assert third.next_cursor is None
+
+    # Full bounded listing is identical to walking the pages, and import order
+    # cannot change the order.
+    whole = _discover(registry, limit=DEFAULT_MAX_DISCOVERY_RESULTS)
+    walked = (*first.entries, *second.entries, *third.entries)
+    assert whole.entries == walked
+
+    reordered = _registry(*reversed(packages))
+    _import_all(reordered, _principal(), *packages)
+    assert [entry.skill_id for entry in _discover(reordered).entries] == [
+        entry.skill_id for entry in whole.entries
+    ]
+
+
+def test_discovery_rejects_invalid_filters_and_principals() -> None:
+    registry = _registry()
+    with pytest.raises(SkillRegistryInvalidError):
+        registry.discover("principal")  # type: ignore[arg-type]
+    with pytest.raises(SkillRegistryInvalidError):
+        registry.discover(_principal(), query={"name": "alpha"})  # type: ignore[arg-type]
+    with pytest.raises(SkillRegistryInvalidError):
+        _discover(registry, name="")
+    with pytest.raises(SkillRegistryInvalidError):
+        _discover(registry, name="bad name")
+    with pytest.raises(SkillRegistryInvalidError):
+        _discover(registry, tags=frozenset({"Bad-Tag"}))
+    with pytest.raises(SkillRegistryInvalidError):
+        _discover(registry, capabilities=frozenset({"not a capability"}))
+    with pytest.raises(SkillRegistryInvalidError):
+        _discover(registry, version="1.0")
+    with pytest.raises(SkillRegistryInvalidError):
+        _discover(registry, limit=0)
+    with pytest.raises(SkillRegistryInvalidError):
+        _discover(registry, limit=10_000)
+    with pytest.raises(SkillRegistryInvalidError):
+        _discover(registry, cursor="not a cursor")
+
+
+def test_optional_tags_preserve_the_tagless_manifest_digest() -> None:
+    tagless = _package("alpha")
+
+    # The exact prior digest document (no ``tags`` key) still matches, so
+    # already-valid tagless manifests keep their identity and package digest.
+    prior_document: dict[str, JsonValue] = {
+        "skill_id": "alpha",
+        "version": "1.0.0",
+        "manifest_schema_version": SCHEMA_VERSION,
+        "runtime_compatibility": ">=1.0,<2",
+        "instructions": "SKILL.md",
+        "resources": [],
+        "requires_tools": [],
+        "requested_scopes": ["workspace.read"],
+        "dependencies": [],
+        "provenance": "local",
+    }
+    expected = canonical_json_digest(
+        prior_document,
+        schema_version=MANIFEST_DIGEST_SCHEMA,
+        max_bytes=MAX_MANIFEST_BYTES_CEILING,
+    )
+    assert tagless.manifest.digest == expected
+    assert tagless.manifest.tags == ()
+
+    tagged = _package("alpha", tags=("review",))
+    assert tagged.manifest.tags == ("review",)
+    assert tagged.manifest.digest != tagless.manifest.digest
+    assert tagged.package_digest != tagless.package_digest
+
+    # Re-parsing the same tagged document is stable.
+    document = {
+        "schema_version": SCHEMA_VERSION,
+        "skill_id": "alpha",
+        "version": "1.0.0",
+        "runtime_compatibility": ">=1.0,<2",
+        "instructions": "SKILL.md",
+        "resources": [],
+        "requires_tools": [],
+        "requested_scopes": ["workspace.read"],
+        "dependencies": [],
+        "provenance": "local",
+        "tags": ["review"],
+    }
+    assert parse_skill_manifest(document).digest == tagged.manifest.digest
+
+
+def test_tags_are_bounded_and_deduplicated() -> None:
+    base = {
+        "schema_version": SCHEMA_VERSION,
+        "skill_id": "alpha",
+        "version": "1.0.0",
+        "runtime_compatibility": ">=1.0,<2",
+        "instructions": "SKILL.md",
+        "provenance": "local",
+    }
+    with pytest.raises(SkillManifestInvalidError):
+        parse_skill_manifest({**base, "tags": ["review", "review"]})
+    with pytest.raises(SkillManifestInvalidError):
+        parse_skill_manifest({**base, "tags": ["UPPER"]})
+    with pytest.raises(SkillManifestInvalidError):
+        parse_skill_manifest({**base, "tags": ["-leading"]})
+    with pytest.raises(SkillManifestInvalidError):
+        parse_skill_manifest({**base, "tags": [f"tag{index}" for index in range(32)]})
+    with pytest.raises(SkillManifestInvalidError):
+        parse_skill_manifest({**base, "tags": "review"})
+
+
+@pytest.mark.parametrize("tags", [("UPPER",), ("beta", "alpha"), ("review", "review")])
+def test_rehashed_manifest_cannot_bypass_tag_validation(tags: tuple[str, ...]) -> None:
+    manifest = replace(_package("alpha").manifest, tags=tags)
+    forged = replace(manifest, digest=manifest_digest(manifest))
+    with pytest.raises(SkillManifestInvalidError):
+        load_skill_package(forged, {"SKILL.md": b"Instructions"}, runtime_version=RUNTIME)

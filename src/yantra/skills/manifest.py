@@ -76,6 +76,10 @@ MAX_SCOPE_REQUESTS: Final = 32
 MAX_DEPENDENCIES: Final = 32
 MAX_COMPATIBILITY_CLAUSES: Final = 8
 
+#: Bounds on optional discovery tags (backwards compatible: absent is empty).
+MAX_TAGS: Final = 8
+MAX_TAG_LENGTH: Final = 32
+
 #: Bounds on a single portable relative path.
 MAX_PATH_LENGTH: Final = 512
 MAX_PATH_SEGMENTS: Final = 16
@@ -143,6 +147,7 @@ _ALLOWED_MANIFEST_FIELDS: Final = frozenset(
         "requested_scopes",
         "dependencies",
         "provenance",
+        "tags",
     }
 )
 
@@ -157,6 +162,7 @@ _MEDIA_TYPE_PATTERN: Final = re.compile(
     r"^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$"
 )
 _COMPARATOR_PATTERN: Final = re.compile(r"^(>=|<=|==|!=|>|<)\s*([0-9][0-9.]{0,20})$")
+_TAG_PATTERN: Final = re.compile(r"^[a-z](?:[a-z0-9._-]{0,30}[a-z0-9])?$")
 _RUNTIME_VERSION_PATTERN: Final = re.compile(r"^[0-9][0-9.]{0,20}$")
 _FIELD_NAME_PATTERN: Final = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
@@ -284,6 +290,7 @@ class SkillManifest:
     dependencies: tuple[SkillDependency, ...]
     provenance: str
     digest: str
+    tags: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -328,6 +335,7 @@ def parse_skill_manifest(
         _SCOPE_TOKEN_PATTERN,
     )
     dependencies = _parse_dependencies(fields, skill_id)
+    tags = _parse_tags(fields)
 
     draft = SkillManifest(
         schema_version=schema_version,
@@ -342,6 +350,7 @@ def parse_skill_manifest(
         dependencies=dependencies,
         provenance=provenance,
         digest="",
+        tags=tags,
     )
     return SkillManifest(
         schema_version=draft.schema_version,
@@ -356,6 +365,7 @@ def parse_skill_manifest(
         dependencies=draft.dependencies,
         provenance=draft.provenance,
         digest=manifest_digest(draft),
+        tags=draft.tags,
     )
 
 
@@ -369,9 +379,11 @@ def manifest_digest(manifest: SkillManifest) -> str:
 
 
 def require_manifest_integrity(manifest: object) -> SkillManifest:
-    """Return ``manifest`` when its digest matches its fields."""
+    """Return a digest-matching manifest with bounded canonical tags."""
     if not isinstance(manifest, SkillManifest):
         raise SkillManifestInvalidError("manifest must be a SkillManifest")
+    if len(manifest.tags) > MAX_TAGS or manifest.tags != _parse_tags({"tags": list(manifest.tags)}):
+        raise SkillManifestInvalidError("the skill manifest tags are not canonical")
     if manifest_digest(manifest) != manifest.digest:
         raise SkillManifestInvalidError("the skill manifest does not match its own digest")
     return manifest
@@ -663,6 +675,38 @@ def _parse_tokens(
     return tuple(values)
 
 
+def require_safe_tag(value: object) -> str:
+    """Return a normalized discovery tag or raise a manifest error.
+
+    Tags are optional, lowercase, bounded and stable so discovery filters and
+    the manifest surface agree on one grammar. A tag is metadata only; it
+    grants nothing.
+    """
+    if not isinstance(value, str) or not _TAG_PATTERN.fullmatch(value):
+        raise SkillManifestInvalidError("a skill tag is malformed")
+    if len(value) > MAX_TAG_LENGTH:
+        raise SkillManifestInvalidError("a skill tag exceeds the length bound")
+    return value
+
+
+def _parse_tags(fields: Mapping[str, JsonValue]) -> tuple[str, ...]:
+    raw = fields.get("tags", [])
+    if not isinstance(raw, list):
+        raise SkillManifestInvalidError("the skill manifest tags must be a list")
+    if len(raw) > MAX_TAGS:
+        raise SkillManifestInvalidError("the skill manifest declares too many tags")
+    tags: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        tag = require_safe_tag(item)
+        if tag in seen:
+            raise SkillManifestInvalidError("the skill manifest declares a duplicate tag")
+        seen.add(tag)
+        tags.append(tag)
+    # Sorted and de-duplicated so equal tag sets digest identically.
+    return tuple(sorted(tags))
+
+
 def _parse_dependencies(
     fields: Mapping[str, JsonValue], skill_id: str
 ) -> tuple[SkillDependency, ...]:
@@ -723,7 +767,7 @@ def _require_optional_size(value: object) -> int | None:
 
 
 def _manifest_document(manifest: SkillManifest) -> dict[str, JsonValue]:
-    return {
+    document: dict[str, JsonValue] = {
         "skill_id": manifest.skill_id,
         "version": manifest.version,
         "manifest_schema_version": manifest.schema_version,
@@ -750,6 +794,11 @@ def _manifest_document(manifest: SkillManifest) -> dict[str, JsonValue]:
         ],
         "provenance": manifest.provenance,
     }
+    # Tags are optional. Omitting the key when absent preserves the exact
+    # digest of every already-valid tagless manifest.
+    if manifest.tags:
+        document["tags"] = list(manifest.tags)
+    return document
 
 
 __all__ = [
@@ -761,6 +810,8 @@ __all__ = [
     "MAX_MANIFEST_BYTES_CEILING",
     "MAX_PATH_LENGTH",
     "MAX_RESOURCES",
+    "MAX_TAGS",
+    "MAX_TAG_LENGTH",
     "PROVENANCE_VALUES",
     "SCHEMA_VERSION",
     "RuntimeRange",
@@ -780,4 +831,5 @@ __all__ = [
     "require_manifest_integrity",
     "require_safe_media_type",
     "require_safe_skill_path",
+    "require_safe_tag",
 ]

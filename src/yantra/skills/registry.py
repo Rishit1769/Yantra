@@ -66,9 +66,11 @@ from yantra.skills.manifest import (
     SkillDependency,
     SkillError,
     SkillManifest,
+    SkillManifestInvalidError,
     SkillRuntimeIncompatibleError,
     parse_runtime_version,
     require_manifest_integrity,
+    require_safe_tag,
 )
 from yantra.skills.package import SkillFile, SkillPackage, package_digest
 from yantra.tools.policy import PolicyContext
@@ -92,6 +94,13 @@ MAX_RESOLVED_SKILLS_CEILING: Final = 128
 MAX_AVAILABLE_TOOLS: Final = 256
 MAX_TOOL_NAME_LENGTH: Final = 128
 
+#: Bounds for one bounded metadata discovery request.
+DEFAULT_MAX_DISCOVERY_RESULTS: Final = 50
+MAX_DISCOVERY_RESULTS_CEILING: Final = 256
+MAX_DISCOVERY_FILTER_TERMS: Final = 16
+MAX_DISCOVERY_NAME_LENGTH: Final = 64
+MAX_DISCOVERY_CURSOR_LENGTH: Final = 192
+
 _RESOLUTION_DIGEST_MAX_BYTES: Final = 256 * 1024
 
 _SKILL_ID_PATTERN: Final = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$")
@@ -100,6 +109,11 @@ _VERSION_PATTERN: Final = re.compile(
 )
 _SHA256_PATTERN: Final = re.compile(r"^[0-9a-f]{64}$")
 _LABEL_PATTERN: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_DISCOVERY_NAME_PATTERN: Final = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_CAPABILITY_PATTERN: Final = re.compile(r"^[a-z][a-z0-9]*(?:[.:][a-z][a-z0-9_-]*){1,4}$")
+_DISCOVERY_CURSOR_PATTERN: Final = re.compile(
+    r"^(?P<skill_id>[a-z0-9][a-z0-9._-]{0,62})@(?P<version>[0-9]{1,6}(?:\.[0-9]{1,6}){2})$"
+)
 
 #: Scope/tool segments that denote mail transport at a boundary.
 _MAIL_TRANSPORT_SEGMENTS: Final = frozenset(
@@ -340,6 +354,59 @@ class SkillResolution:
     resolution_digest: str
 
 
+@dataclass(frozen=True, slots=True)
+class SkillMetadataEntry:
+    """Bounded, inert metadata for one registered skill version.
+
+    This is discovery output only: it carries digests, declared requirements and
+    review *status*, never package bytes, reviewer identity or any grant. A
+    caller must still resolve and authorize before use.
+    """
+
+    skill_id: str
+    version: str
+    tags: tuple[str, ...]
+    declared_scopes: frozenset[str]
+    required_tools: frozenset[str]
+    provenance: str
+    runtime_compatibility: str
+    state: SkillReviewState
+    package_digest: str
+    manifest_digest: str
+
+    @property
+    def capabilities(self) -> frozenset[str]:
+        """Declared capabilities as the union of requested scopes and tools."""
+        return self.declared_scopes | self.required_tools
+
+
+@dataclass(frozen=True, slots=True)
+class SkillDiscoveryQuery:
+    """Bounded filters for one metadata discovery request.
+
+    ``name`` is a case-insensitive substring of ``skill_id``. ``tags`` and
+    ``capabilities`` are all-required (AND) filters over declared metadata.
+    ``version`` is an exact match. Filters select metadata only and confer no
+    authority.
+    """
+
+    name: str | None = None
+    tags: frozenset[str] = frozenset()
+    capabilities: frozenset[str] = frozenset()
+    version: str | None = None
+    limit: int = DEFAULT_MAX_DISCOVERY_RESULTS
+    cursor: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SkillDiscoveryResult:
+    """One bounded, deterministically ordered page of skill metadata."""
+
+    entries: tuple[SkillMetadataEntry, ...]
+    truncated: bool
+    next_cursor: str | None
+
+
 # ---------------------------------------------------------------------------
 # Public surface.
 # ---------------------------------------------------------------------------
@@ -562,6 +629,42 @@ class SkillRegistry:
                 resolution_digest=digest,
             )
 
+    # -- discovery ---------------------------------------------------------
+
+    def discover(
+        self,
+        principal: Principal,
+        *,
+        query: SkillDiscoveryQuery | None = None,
+    ) -> SkillDiscoveryResult:
+        """Return one bounded page of metadata for this principal only.
+
+        Discovery is read-only. It never returns package bytes, review labels or
+        authority, never activates a skill and never widens scope. Records owned
+        by another owner or tenant are invisible, so a foreign principal cannot
+        probe existence through this call. Ordering is by ``(skill_id,
+        version)`` and paging is a stable cursor over that order.
+        """
+        owner = _require_principal(principal)
+        checked = _require_discovery_query(query)
+        with self._lock:
+            entries = [
+                _entry_of(record)
+                for key, record in self._records.items()
+                if key[0] == owner.owner_id and key[1] == owner.tenant_id
+            ]
+        matched = [entry for entry in entries if _entry_matches(entry, checked)]
+        ordered = sorted(matched, key=_entry_sort_key)
+        if checked.cursor is not None:
+            after = _cursor_sort_key(checked.cursor)
+            ordered = [entry for entry in ordered if _entry_sort_key(entry) > after]
+        page = ordered[: checked.limit]
+        truncated = len(ordered) > checked.limit
+        next_cursor = _entry_cursor(page[-1]) if truncated and page else None
+        return SkillDiscoveryResult(
+            entries=tuple(page), truncated=truncated, next_cursor=next_cursor
+        )
+
     # -- internals ---------------------------------------------------------
 
     def _visit_dependency(
@@ -766,6 +869,119 @@ def _sorted_dependencies(manifest: SkillManifest) -> tuple[SkillDependency, ...]
 
 
 # ---------------------------------------------------------------------------
+# Discovery helpers.
+# ---------------------------------------------------------------------------
+
+
+def _entry_of(record: SkillVersionRecord) -> SkillMetadataEntry:
+    manifest = record.package.manifest
+    return SkillMetadataEntry(
+        skill_id=record.skill_id,
+        version=record.version,
+        tags=tuple(manifest.tags),
+        declared_scopes=frozenset(manifest.requested_scopes),
+        required_tools=frozenset(manifest.requires_tools),
+        provenance=manifest.provenance,
+        runtime_compatibility=manifest.runtime_compatibility,
+        state=record.state,
+        package_digest=record.package_digest,
+        manifest_digest=record.manifest_digest,
+    )
+
+
+def _entry_sort_key(entry: SkillMetadataEntry) -> tuple[str, tuple[int, int, int, int]]:
+    return (entry.skill_id, parse_runtime_version(entry.version))
+
+
+def _entry_matches(entry: SkillMetadataEntry, query: SkillDiscoveryQuery) -> bool:
+    if query.name is not None and query.name.casefold() not in entry.skill_id:
+        return False
+    if query.version is not None and entry.version != query.version:
+        return False
+    if not query.tags <= frozenset(entry.tags):
+        return False
+    if not query.capabilities <= entry.capabilities:
+        return False
+    return True
+
+
+def _entry_cursor(entry: SkillMetadataEntry) -> str:
+    return f"{entry.skill_id}@{entry.version}"
+
+
+def _cursor_sort_key(cursor: str) -> tuple[str, tuple[int, int, int, int]]:
+    match = _DISCOVERY_CURSOR_PATTERN.fullmatch(cursor)
+    if match is None:
+        raise SkillRegistryInvalidError("the discovery cursor is malformed")
+    return (match.group("skill_id"), parse_runtime_version(match.group("version")))
+
+
+def _require_discovery_query(value: object) -> SkillDiscoveryQuery:
+    """Validate and normalize one bounded discovery query."""
+    if value is None:
+        return SkillDiscoveryQuery()
+    if not isinstance(value, SkillDiscoveryQuery):
+        raise SkillRegistryInvalidError("query must be a SkillDiscoveryQuery")
+    name = _require_optional_discovery_text(
+        value.name, "name", _DISCOVERY_NAME_PATTERN, MAX_DISCOVERY_NAME_LENGTH
+    )
+    version = _require_optional_discovery_text(
+        value.version, "version", _VERSION_PATTERN, MAX_DISCOVERY_CURSOR_LENGTH
+    )
+    cursor = _require_optional_discovery_text(
+        value.cursor, "cursor", _DISCOVERY_CURSOR_PATTERN, MAX_DISCOVERY_CURSOR_LENGTH
+    )
+    return SkillDiscoveryQuery(
+        name=name,
+        tags=_require_tag_filter(value.tags),
+        capabilities=_require_capability_filter(value.capabilities),
+        version=version,
+        limit=_require_bound("limit", value.limit, MAX_DISCOVERY_RESULTS_CEILING),
+        cursor=cursor,
+    )
+
+
+def _require_optional_discovery_text(
+    value: object, label: str, pattern: re.Pattern[str], maximum: int
+) -> str | None:
+    """Validate one optional bounded discovery filter against its grammar."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > maximum or pattern.fullmatch(value) is None:
+        raise SkillRegistryInvalidError(f"the discovery {label} filter is malformed")
+    return value
+
+
+def _require_tag_filter(value: object) -> frozenset[str]:
+    if not isinstance(value, (set, frozenset)):
+        raise SkillRegistryInvalidError("discovery tags must be a set of tags")
+    candidates = cast("set[object] | frozenset[object]", value)
+    if len(candidates) > MAX_DISCOVERY_FILTER_TERMS:
+        raise SkillRegistryLimitExceededError("the discovery tag filter exceeds its bound")
+    tags: set[str] = set()
+    for item in candidates:
+        try:
+            tags.add(require_safe_tag(item))
+        except SkillManifestInvalidError:
+            raise SkillRegistryInvalidError("the discovery tag filter is malformed") from None
+    return frozenset(tags)
+
+
+def _require_capability_filter(value: object) -> frozenset[str]:
+    if not isinstance(value, (set, frozenset)):
+        raise SkillRegistryInvalidError("discovery capabilities must be a set of tokens")
+    candidates = cast("set[object] | frozenset[object]", value)
+    if len(candidates) > MAX_DISCOVERY_FILTER_TERMS:
+        raise SkillRegistryLimitExceededError("the discovery capability filter exceeds its bound")
+    capabilities: set[str] = set()
+    for item in candidates:
+        if not isinstance(item, str) or not _CAPABILITY_PATTERN.fullmatch(item):
+            raise SkillRegistryInvalidError("the discovery capability filter is malformed")
+        capabilities.add(item)
+    return frozenset(capabilities)
+
+
+# ---------------------------------------------------------------------------
 # Scope intersection and prohibited capabilities.
 # ---------------------------------------------------------------------------
 
@@ -862,11 +1078,15 @@ def _lock_document(lock: SkillVersionLock) -> dict[str, JsonValue]:
 
 
 __all__ = [
+    "DEFAULT_MAX_DISCOVERY_RESULTS",
     "DEFAULT_MAX_REGISTRY_RECORDS",
     "DEFAULT_MAX_RESOLUTION_DEPTH",
     "DEFAULT_MAX_RESOLVED_SKILLS",
     "DEFAULT_MAX_VERSIONS_PER_SKILL",
     "MAX_AVAILABLE_TOOLS",
+    "MAX_DISCOVERY_FILTER_TERMS",
+    "MAX_DISCOVERY_NAME_LENGTH",
+    "MAX_DISCOVERY_RESULTS_CEILING",
     "MAX_REGISTRY_RECORDS_CEILING",
     "MAX_RESOLUTION_DEPTH_CEILING",
     "MAX_RESOLVED_SKILLS_CEILING",
@@ -875,6 +1095,9 @@ __all__ = [
     "RESOLUTION_DIGEST_SCHEMA",
     "SkillDependencyCycleError",
     "SkillDependencyError",
+    "SkillDiscoveryQuery",
+    "SkillDiscoveryResult",
+    "SkillMetadataEntry",
     "SkillNotApprovedError",
     "SkillProhibitedCapabilityError",
     "SkillRegistry",
