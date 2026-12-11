@@ -90,12 +90,13 @@ where `source_refs` and the protected payload are re-read under the same scope.
 
 ## Not implemented (pending)
 
-- Trusted hydration: reading `content_ref`/protected storage, building bounded
-  snippets, re-checking current source/purpose/expiry/revocation *after*
-  hydration and the handler's result verification.
-- The `MemorySearchStore` adapter that would wrap this selector plus hydration.
-- Any advertised memory capability, any new route and any change to base route
-  behaviour. `keywordSearch`, vector search and `distributedLeases` stay false.
+- Protected payload storage/retrieval and the deployment composition that
+  injects the private hydration adapter (`src/memory-hydration.ts`, see
+  `docs/database/postgres-memory-hydration.md`) plus its purpose/destination
+  authority and protected content resolver.
+- Enabling `keywordSearch`, vector search or any advertised memory capability,
+  any new route and any change to base route behaviour. `keywordSearch`, vector
+  search and `distributedLeases` stay false.
 - Writer/epoch-bump and tombstone-append paths.
 
 ## Verification
