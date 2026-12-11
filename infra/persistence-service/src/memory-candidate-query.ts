@@ -18,8 +18,9 @@
  *    legacy row or an unrestorable backup is unavailable, not empty-but-served);
  *  - both expiry fences (index-entry defensive expiry and authoritative
  *    retention expiry) are compared against a single database clock sample;
- *  - any current applicable tombstone — record-scoped or scope-wide — denies the
- *    candidate;
+ *  - any current applicable tombstone denies the candidate: a record-scoped
+ *    tombstone matches its `memory_id` permanently at any epoch, and a
+ *    scope-wide tombstone matches entries at or below its `source_epoch`;
  *  - only parameterized values reach the statement; the keyword query is
  *    normalized by PostgreSQL's pinned `pg_catalog.simple` parser, so no term,
  *    snippet, `content_ref` or payload is ever rendered into SQL text, returned
@@ -285,8 +286,10 @@ export class PostgresMemoryCandidateQuery {
              SELECT 1 FROM "memory_revocation" v
               WHERE v."owner_id" = e."owner_id"
                 AND v."tenant_id" = e."tenant_id"
-                AND (v."memory_id" IS NULL OR v."memory_id" = e."memory_id")
-                AND v."source_epoch" >= e."source_epoch"
+                AND (
+                  v."memory_id" = e."memory_id"
+                  OR (v."memory_id" IS NULL AND v."source_epoch" >= e."source_epoch")
+                )
            )
          ORDER BY "score" DESC, m."created_at" DESC, e."memory_id" ASC
          LIMIT ${query.limit}

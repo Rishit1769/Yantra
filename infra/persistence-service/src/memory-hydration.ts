@@ -570,8 +570,10 @@ export class PostgresMemorySearchStore implements MemorySearchStore {
              SELECT 1 FROM "memory_revocation" v
               WHERE v."owner_id" = e."owner_id"
                 AND v."tenant_id" = e."tenant_id"
-                AND (v."memory_id" IS NULL OR v."memory_id" = e."memory_id")
-                AND v."source_epoch" >= e."source_epoch"
+                AND (
+                  v."memory_id" = e."memory_id"
+                  OR (v."memory_id" IS NULL AND v."source_epoch" >= e."source_epoch")
+                )
            )
       `);
     } catch {
