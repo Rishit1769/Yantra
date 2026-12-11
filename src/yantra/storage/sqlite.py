@@ -140,11 +140,13 @@ from yantra.storage.sqlite_effect_schema import MIGRATION_3_STATEMENTS
 from yantra.storage.sqlite_effects import EffectAuthoritySource, SQLiteEffectJournal
 from yantra.storage.sqlite_memory import (
     MemoryClockSource,
+    MemoryHydrationAuthoritySource,
     MemoryInvalidationAuthoritySource,
     MemoryPayloadAuthority,
     MemoryQueryAuthoritySource,
     MemoryWriteAuthoritySource,
     SQLiteMemoryCandidateReader,
+    SQLiteMemoryHydrator,
     SQLiteMemoryStore,
 )
 from yantra.storage.sqlite_memory_schema import MEMORY_TABLES, MIGRATION_5_STATEMENTS
@@ -1981,6 +1983,7 @@ class _SQLiteEngine:
         memory_payload_authority: MemoryPayloadAuthority | None = None,
         memory_query_authority: MemoryQueryAuthoritySource | None = None,
         memory_deletion_authority: MemoryInvalidationAuthoritySource | None = None,
+        memory_hydration_authority: MemoryHydrationAuthoritySource | None = None,
     ) -> None:
         self.path = Path(path)
         self.guarantees = guarantees
@@ -1992,6 +1995,7 @@ class _SQLiteEngine:
         self.memory_payload_authority = memory_payload_authority
         self.memory_query_authority = memory_query_authority
         self.memory_deletion_authority = memory_deletion_authority
+        self.memory_hydration_authority = memory_hydration_authority
         self._loop = loop
         self._writer_capacity = writer_capacity
         self._critical_capacity = guarantees.critical_writer_capacity
@@ -2417,6 +2421,27 @@ class _PrincipalBoundSQLiteOperations:
             authority=self._engine.memory_query_authority,
         )
 
+    @property
+    def memory_hydrator(self) -> SQLiteMemoryHydrator:
+        """Return the private, principal-bound protected memory hydrator.
+
+        This surface returns a bounded snippet for one exact candidate that the
+        host approval currently authorizes. It is never advertised in
+        ``PersistenceCapabilities``, re-admits the query against the host-bound
+        clock and policy before reading, requires an independent approval of
+        the exact scope, purpose, destination and lineage before any content
+        row is read, verifies the snippet's own SHA-256 and byte length, then
+        rechecks the approval, tombstone ledger and live clock. When the host
+        did not bind the clock and hydration authority every hydration fails
+        closed.
+        """
+        return SQLiteMemoryHydrator(
+            self._engine,
+            self._principal,
+            clock=self._engine.memory_clock,
+            authority=self._engine.memory_hydration_authority,
+        )
+
 
 async def _wait_after_cancellation[T](task: asyncio.Task[T]) -> None:
     while not task.done():
@@ -2462,6 +2487,7 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
         memory_payload_authority: MemoryPayloadAuthority | None = None,
         memory_query_authority: MemoryQueryAuthoritySource | None = None,
         memory_deletion_authority: MemoryInvalidationAuthoritySource | None = None,
+        memory_hydration_authority: MemoryHydrationAuthoritySource | None = None,
     ) -> SQLiteStorage:
         """Open or initialize a durable local database without blocking the loop.
 
@@ -2511,6 +2537,15 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
         cleared embedding references and one scope-epoch increment commit
         atomically. Omitting it leaves writes and candidate selection unchanged
         and makes every invalidation fail closed.
+
+        `memory_hydration_authority` enables the private protected hydrator
+        (one exact selected candidate, at most one bounded snippet). It samples
+        the same trusted clock and the live hydration approval on the reader
+        thread per hydration; the approval must authorize the exact scope,
+        purpose, destination and lineage before any content row is read and
+        again after the exact bytes are verified. Omitting it leaves every
+        other memory surface unchanged and makes every hydration fail closed.
+        Durable memory retrieval is still not advertised as a public capability.
         """
         if writer_capacity < 1:
             raise ValueError("writer_capacity must be at least 1")
@@ -2547,6 +2582,7 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
                     memory_payload_authority,
                     memory_query_authority,
                     memory_deletion_authority,
+                    memory_hydration_authority,
                 )
             )
             try:
@@ -2743,6 +2779,7 @@ def _initialize_engine(
     memory_payload_authority: MemoryPayloadAuthority | None = None,
     memory_query_authority: MemoryQueryAuthoritySource | None = None,
     memory_deletion_authority: MemoryInvalidationAuthoritySource | None = None,
+    memory_hydration_authority: MemoryHydrationAuthoritySource | None = None,
 ) -> _SQLiteEngine:
     database_path = _validated_database_path(path)
     _refuse_quarantined_database(Path(database_path))
@@ -2822,6 +2859,7 @@ def _initialize_engine(
             memory_payload_authority=memory_payload_authority,
             memory_query_authority=memory_query_authority,
             memory_deletion_authority=memory_deletion_authority,
+            memory_hydration_authority=memory_hydration_authority,
         )
         try:
             engine.start()
@@ -2850,6 +2888,7 @@ __all__ = [
     "DEFAULT_WAL_SOFT_LIMIT_BYTES",
     "EffectAuthoritySource",
     "MemoryClockSource",
+    "MemoryHydrationAuthoritySource",
     "MemoryPayloadAuthority",
     "MemoryQueryAuthoritySource",
     "MemoryWriteAuthoritySource",
@@ -2864,6 +2903,7 @@ __all__ = [
     "SQLiteInitializationError",
     "SQLiteIntegrityError",
     "SQLiteIntegrityReport",
+    "SQLiteMemoryHydrator",
     "SQLiteMemoryStore",
     "SQLiteQuarantinedError",
     "SQLiteReserveConfig",

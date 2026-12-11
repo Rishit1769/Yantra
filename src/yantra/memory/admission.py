@@ -78,6 +78,9 @@ class MemoryDenialReason(StrEnum):
     DESTINATION_NOT_PERMITTED = "destination_not_permitted"
     HYDRATION_UNAUTHORIZED = "hydration_unauthorized"
     EMPTY_HYDRATION = "empty_hydration"
+    STALE_CANDIDATE = "stale_candidate"
+    RECORD_INVALIDATED = "record_invalidated"
+    CONTENT_INTEGRITY_MISMATCH = "content_integrity_mismatch"
 
 
 class MemoryDecision(BaseModel):

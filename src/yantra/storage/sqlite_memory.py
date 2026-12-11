@@ -4,17 +4,22 @@ Scope
 -----
 This module wires the durable *write* of one already-admitted retained-memory
 record to migration 5, plus a *private* keyword candidate selector over the
-same tables. The write creates the metadata row, the bounded content snippet
+same tables and a *private* protected hydrator for one exact selected
+candidate. The write creates the metadata row, the bounded content snippet
 and the deterministic keyword index in one ordinary writer command, so the
 three tables become visible together or not at all. The candidate selector runs
 one bounded statement on the shared reader pool and returns only minimal
-metadata — never snippets — for a later, separately reviewed hydration unit. The
-store also invalidates one exact record: a current host deletion authority is
-sampled under the write lock, and the tombstone, cleared embedding references,
-removed keyword and content rows and one scope-epoch increment commit
-atomically. No hydration, serving, ranking-for-hits, restore or backup path is
-implemented here, and ``PersistenceCapabilities.keyword_search`` stays false
-until the retrieval and restore units are verified.
+metadata — never snippets — for the hydrator. The hydrator re-admits the query,
+binds the candidate to the exact record digest and scope epoch, requires a
+host-bound approval of the exact scope, purpose, destination and lineage before
+the content row is read, verifies the snippet's own SHA-256 and byte length,
+then rechecks the authority, tombstone ledger and live clock before returning a
+bounded snippet. The store also invalidates one exact record: a current host
+deletion authority is sampled under the write lock, and the tombstone, cleared
+embedding references, removed keyword and content rows and one scope-epoch
+increment commit atomically. No serving, ranking-for-hits, restore or backup
+path is implemented here, and ``PersistenceCapabilities.keyword_search`` stays
+false until the retrieval and restore units are verified.
 
 Trust boundary
 --------------
@@ -66,8 +71,20 @@ from uuid import UUID
 
 from yantra.core.errors import StorageError
 from yantra.core.identity import Principal
+from yantra.core.lineage import (
+    MAX_DEPENDENCIES,
+    MAX_DESTINATIONS,
+    MAX_PURPOSES,
+    Classification,
+    DisclosureSurface,
+    Lineage,
+    SourceKind,
+    classification_rank,
+)
+from yantra.core.serialization import canonical_json_digest
 from yantra.memory.admission import (
     MemoryDecision,
+    MemoryDenialReason,
     RetentionAuthority,
     ScopeAuthority,
     admit_memory_query,
@@ -75,10 +92,17 @@ from yantra.memory.admission import (
 )
 from yantra.memory.contracts import (
     MAX_RETENTION_DAYS,
+    MAX_SOURCE_REFS,
     MemoryKind,
     MemoryQuery,
     MemoryRecord,
     MemoryScopeGrant,
+    RetentionConsent,
+)
+from yantra.memory.retrieval import (
+    PROVENANCE_SCHEMA_VERSION,
+    HydratedMemory,
+    RetrievalContext,
 )
 from yantra.memory.tokenizer import bounded_keyword_tokens
 from yantra.storage.sqlite_memory_schema import (
@@ -199,6 +223,24 @@ class MemoryInvalidationConflict(SQLiteMemoryError):
     code = "memory_invalidation_conflict"
 
 
+class MemoryHydrationUnavailableError(SQLiteMemoryError):
+    """The host did not bind the trusted clock and hydration authority."""
+
+    code = "memory_hydration_unavailable"
+
+
+class MemoryHydrationInvalidRequest(SQLiteMemoryError):
+    """The candidate, query, context or snippet bound is structurally invalid."""
+
+    code = "memory_hydration_invalid_request"
+
+
+class MemoryHydrationQueryError(SQLiteMemoryError):
+    """A stored record or content row cannot be read as bounded evidence."""
+
+    code = "memory_hydration_query_error"
+
+
 # ---------------------------------------------------------------------------
 # Host seams.
 # ---------------------------------------------------------------------------
@@ -252,6 +294,76 @@ class MemoryQueryAuthoritySource(Protocol):
 
     def sample(self) -> MemoryQueryAuthority:
         """Return the current trusted query authority for one lookup."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryHydrationEvidence:
+    """Exact evidence one hydration approval must independently authorize.
+
+    ``owner_id``/``tenant_id`` come from the bound ``Principal`` and the record
+    identity, metadata digest, scope epoch and lineage from the committed row,
+    all read inside the hydration command. The requested ``purpose``,
+    ``destination`` and ``surface`` come from the caller's typed
+    :class:`~yantra.memory.retrieval.RetrievalContext`. ``content_sha256`` and
+    ``content_bytes`` stay ``None`` for the pre-read approval and are populated
+    only when the exact snippet bytes have been read; a caller can never widen
+    the authorization with its own evidence.
+    """
+
+    owner_id: UUID
+    tenant_id: UUID
+    memory_id: UUID
+    record_digest: str
+    epoch: int
+    source_refs: tuple[str, ...]
+    purposes: tuple[str, ...]
+    destinations: tuple[str, ...]
+    purpose: str
+    destination: str
+    surface: DisclosureSurface
+    classification: Classification
+    provenance_digest: str
+    content_sha256: str | None = None
+    content_bytes: int | None = None
+
+
+@runtime_checkable
+class MemoryHydrationApproval(Protocol):
+    """Host-owned, current approval of one exact retained-memory disclosure.
+
+    ``authorize_hydration`` runs on the reader thread inside the hydration
+    command, once before any content row is read and again after the exact
+    bytes are read. It must be a bounded, local decision (no I/O and no SQLite
+    call through the reader connection) and must return exactly ``True``; any
+    other value, an exception or a missing approval suppresses disclosure.
+    """
+
+    def authorize_hydration(self, evidence: MemoryHydrationEvidence) -> bool:
+        """Return ``True`` only for the exact scope, context, purpose and lineage."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryHydrationAuthority:
+    """One sampled, trusted authorization for a single protected hydration."""
+
+    current_policy_version: int
+    approval: MemoryHydrationApproval
+    scope_authority: ScopeAuthority | None = None
+
+
+class MemoryHydrationAuthoritySource(Protocol):
+    """Host-owned source of the live hydration authorization.
+
+    ``sample`` must be local and bounded and is invoked on the reader thread
+    inside one hydration command. It is supplied once at ``SQLiteStorage.open``;
+    a caller can never supply a clock, policy version, purpose, destination or
+    approval.
+    """
+
+    def sample(self) -> MemoryHydrationAuthority:
+        """Return the current trusted hydration authority for one hydration."""
         ...
 
 
@@ -392,7 +504,12 @@ class MemoryInvalidationReceipt:
 
 @dataclass(frozen=True, slots=True)
 class MemoryCandidate:
-    """Minimal metadata for one indexed candidate; never content or a snippet."""
+    """Minimal metadata for one indexed candidate; never content or a snippet.
+
+    ``record_digest`` and ``epoch`` bind this candidate to the exact metadata
+    row and owner/tenant scope epoch observed during selection, so a later
+    hydration can reject a stale, replaced or invalidated record.
+    """
 
     memory_id: UUID
     kind: MemoryKind
@@ -401,6 +518,8 @@ class MemoryCandidate:
     updated_at: datetime
     expiry: datetime
     match_count: int
+    record_digest: str
+    epoch: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -411,6 +530,31 @@ class MemoryCandidateSelection:
     candidates: tuple[MemoryCandidate, ...] = ()
     terms_used: int = 0
     truncated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryHydrationReceipt:
+    """Committed disclosure evidence; never carries the snippet itself."""
+
+    memory_id: UUID
+    owner_id: UUID
+    tenant_id: UUID
+    record_digest: str
+    content_sha256: str
+    content_bytes: int
+    epoch: int
+    snippet_chars: int
+    snippet_bytes: int
+    truncated: bool
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryHydrationResult:
+    """Typed hydration outcome; a denial always carries no content."""
+
+    decision: MemoryDecision
+    hydrated: HydratedMemory | None = None
+    receipt: MemoryHydrationReceipt | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -536,7 +680,9 @@ def _candidate_statement(
     where = "\n  AND ".join(conditions)
     return (
         "SELECT r.memory_id, r.kind, r.confidence, r.created_at, r.updated_at, "
-        "r.expiry, COUNT(*) AS match_count\n"
+        "r.expiry, COUNT(*) AS match_count, r.record_digest,\n"
+        "  COALESCE((SELECT e.epoch FROM memory_epoch AS e\n"
+        "    WHERE e.owner_id = r.owner_id AND e.tenant_id = r.tenant_id), 0)\n"
         "FROM (\n"
         "  SELECT k.memory_id AS memory_id, k.token AS token\n"
         "  FROM memory_keyword AS k INDEXED BY memory_keyword_lookup\n"
@@ -564,10 +710,14 @@ def _candidate_from_row(row: tuple[object, ...]) -> MemoryCandidate:
         updated_at = datetime.fromisoformat(str(row[4]))
         expiry = datetime.fromisoformat(str(row[5]))
         match_count = int(cast(int, row[6]))
+        record_digest = str(row[7])
+        epoch = int(cast(int, row[8]))
     except (IndexError, TypeError, ValueError) as exc:
         raise MemoryCandidateQueryError("stored candidate metadata is not readable") from exc
     if not 0.0 <= confidence <= 1.0 or match_count < 1:
         raise MemoryCandidateQueryError("stored candidate metadata is out of bounds")
+    if epoch < 0 or not record_digest:
+        raise MemoryCandidateQueryError("stored candidate evidence is out of bounds")
     if created_at.tzinfo is None or updated_at.tzinfo is None or expiry.tzinfo is None:
         raise MemoryCandidateQueryError("stored candidate timestamps are not timezone-aware")
     return MemoryCandidate(
@@ -578,6 +728,8 @@ def _candidate_from_row(row: tuple[object, ...]) -> MemoryCandidate:
         updated_at=updated_at,
         expiry=expiry,
         match_count=match_count,
+        record_digest=record_digest,
+        epoch=epoch,
     )
 
 
@@ -1309,6 +1461,671 @@ class SQLiteMemoryCandidateReader:
         )
 
 
+# ---------------------------------------------------------------------------
+# Protected exact-candidate hydration.
+# ---------------------------------------------------------------------------
+
+_METADATA_SELECT: Final = """
+SELECT r.record_digest, r.kind, r.created_at, r.updated_at, r.expiry,
+       r.state, r.sensitivity, r.confidence, r.retention_consent,
+       r.retention_policy_ref, r.retention_policy_version, r.source_refs,
+       r.provenance_owner_id, r.provenance_account_id,
+       r.provenance_source_kind, r.provenance_source_ref,
+       r.provenance_source_version, r.provenance_classification,
+       r.provider_policy_version, r.purposes, r.destinations,
+       r.provenance_expires_at, r.provenance_content_digest,
+       r.deletion_dependency_ids,
+       COALESCE((SELECT e.epoch FROM memory_epoch AS e
+         WHERE e.owner_id = r.owner_id AND e.tenant_id = r.tenant_id), 0),
+       EXISTS (SELECT 1 FROM memory_tombstone AS t
+         WHERE t.owner_id = r.owner_id AND t.tenant_id = r.tenant_id
+           AND t.memory_id = r.memory_id)
+FROM memory_record AS r
+WHERE r.owner_id = ? AND r.tenant_id = ? AND r.memory_id = ?
+"""
+
+_CONTENT_SELECT: Final = """
+SELECT r.state, r.record_digest, r.expiry, r.provenance_expires_at,
+       COALESCE((SELECT e.epoch FROM memory_epoch AS e
+         WHERE e.owner_id = r.owner_id AND e.tenant_id = r.tenant_id), 0),
+       EXISTS (SELECT 1 FROM memory_tombstone AS t
+         WHERE t.owner_id = r.owner_id AND t.tenant_id = r.tenant_id
+           AND t.memory_id = r.memory_id),
+       c.content_text, c.content_bytes, c.content_sha256
+FROM memory_record AS r
+LEFT JOIN memory_content AS c
+  ON c.owner_id = r.owner_id AND c.tenant_id = r.tenant_id
+     AND c.memory_id = r.memory_id
+WHERE r.owner_id = ? AND r.tenant_id = ? AND r.memory_id = ?
+"""
+
+# DB-only form of the post-read recheck: it re-reads scoped exact metadata,
+# scope epoch, tombstone presence and the stored content digest/byte evidence
+# on a fresh reader snapshot, but never the raw payload text.
+_FINAL_SELECT: Final = """
+SELECT r.state, r.record_digest, r.expiry, r.provenance_expires_at,
+       COALESCE((SELECT e.epoch FROM memory_epoch AS e
+         WHERE e.owner_id = r.owner_id AND e.tenant_id = r.tenant_id), 0),
+       EXISTS (SELECT 1 FROM memory_tombstone AS t
+         WHERE t.owner_id = r.owner_id AND t.tenant_id = r.tenant_id
+           AND t.memory_id = r.memory_id),
+       c.content_sha256, c.content_bytes
+FROM memory_record AS r
+LEFT JOIN memory_content AS c
+  ON c.owner_id = r.owner_id AND c.tenant_id = r.tenant_id
+     AND c.memory_id = r.memory_id
+WHERE r.owner_id = ? AND r.tenant_id = ? AND r.memory_id = ?
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class _StoredMetadata:
+    """Bounded, typed view of one retained record row observed for hydration."""
+
+    record_digest: str
+    kind: MemoryKind
+    created_at: datetime
+    updated_at: datetime
+    expiry: datetime | None
+    tombstoned: bool
+    sensitivity: Classification
+    retention_consent: str
+    retention_policy_ref: str
+    retention_policy_version: int
+    source_refs: tuple[str, ...]
+    lineage: Lineage
+    epoch: int
+
+
+@dataclass(frozen=True, slots=True)
+class _StoredContent:
+    """Verified snippet bytes read from one content row."""
+
+    text: str
+    sha256: str
+    byte_count: int
+
+
+def _aware_text(value: object, label: str) -> datetime:
+    parsed = datetime.fromisoformat(str(value))
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"stored {label} is not timezone-aware")
+    return parsed
+
+
+def _optional_aware_text(value: object, label: str) -> datetime | None:
+    return None if value is None else _aware_text(value, label)
+
+
+def _decoded_terms(value: object, label: str, limit: int) -> tuple[str, ...]:
+    """Decode one bounded JSON string list, refusing anything unexpected."""
+    decoded = json.loads(str(value))
+    if not isinstance(decoded, list):
+        raise ValueError(f"stored {label} is malformed")
+    items = cast(list[object], decoded)
+    if len(items) > limit:
+        raise ValueError(f"stored {label} is out of bounds")
+    result: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            raise ValueError(f"stored {label} is malformed")
+        result.append(item)
+    return tuple(result)
+
+
+def _stored_metadata(row: tuple[object, ...]) -> _StoredMetadata:
+    """Parse one metadata row, failing closed on unreadable stored evidence."""
+    try:
+        record_digest = str(row[0])
+        kind = MemoryKind(str(row[1]))
+        created_at = _aware_text(row[2], "created_at")
+        updated_at = _aware_text(row[3], "updated_at")
+        expiry = _optional_aware_text(row[4], "expiry")
+        state = str(row[5])
+        sensitivity = Classification(str(row[6]))
+        confidence = float(cast(float, row[7]))
+        retention_consent = str(row[8])
+        retention_policy_ref = str(row[9])
+        retention_policy_version = int(cast(int, row[10]))
+        source_refs = _decoded_terms(row[11], "source refs", MAX_SOURCE_REFS)
+        lineage = Lineage.model_validate(
+            {
+                "owner_id": UUID(str(row[12])),
+                "account_id": None if row[13] is None else str(row[13]),
+                "source_kind": SourceKind(str(row[14])),
+                "source_ref": str(row[15]),
+                "source_version": str(row[16]),
+                "classification": Classification(str(row[17])),
+                "provider_policy_version": int(cast(int, row[18])),
+                "purposes": _decoded_terms(row[19], "purposes", MAX_PURPOSES),
+                "destinations": _decoded_terms(row[20], "destinations", MAX_DESTINATIONS),
+                "expires_at": _optional_aware_text(row[21], "provenance expiry"),
+                "content_digest": None if row[22] is None else str(row[22]),
+                "deletion_dependency_ids": _decoded_terms(
+                    row[23], "deletion dependencies", MAX_DEPENDENCIES
+                ),
+            }
+        )
+        epoch = int(cast(int, row[24]))
+        tombstone_row = int(cast(int, row[25]))
+    except (IndexError, TypeError, ValueError) as exc:
+        raise MemoryHydrationQueryError("stored memory metadata is not readable") from exc
+    if not record_digest or epoch < 0:
+        raise MemoryHydrationQueryError("stored memory metadata is out of bounds")
+    if not 0.0 <= confidence <= 1.0 or not source_refs:
+        raise MemoryHydrationQueryError("stored memory metadata is out of bounds")
+    return _StoredMetadata(
+        record_digest=record_digest,
+        kind=kind,
+        created_at=created_at,
+        updated_at=updated_at,
+        expiry=expiry,
+        tombstoned=state != "active" or bool(tombstone_row),
+        sensitivity=sensitivity,
+        retention_consent=retention_consent,
+        retention_policy_ref=retention_policy_ref,
+        retention_policy_version=retention_policy_version,
+        source_refs=source_refs,
+        lineage=lineage,
+        epoch=epoch,
+    )
+
+
+def _verified_content(row: tuple[object, ...]) -> _StoredContent | None:
+    """Return snippet bytes only when both derived and stored evidence agree."""
+    try:
+        raw_text = row[6]
+        declared_bytes = int(cast(int, row[7]))
+        declared_sha = str(row[8])
+    except (IndexError, TypeError, ValueError):
+        return None
+    if not isinstance(raw_text, str) or not raw_text:
+        return None
+    if len(raw_text) > MAX_MEMORY_SNIPPET_CHARS:
+        return None
+    try:
+        encoded = raw_text.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if not 1 <= declared_bytes <= MAX_MEMORY_SNIPPET_BYTES or declared_bytes != len(encoded):
+        return None
+    if hashlib.sha256(encoded).hexdigest() != declared_sha:
+        return None
+    return _StoredContent(text=raw_text, sha256=declared_sha, byte_count=declared_bytes)
+
+
+def _hydration_evidence(
+    principal: Principal,
+    candidate: MemoryCandidate,
+    context: RetrievalContext,
+    metadata: _StoredMetadata,
+    content: _StoredContent | None = None,
+) -> MemoryHydrationEvidence:
+    """Bind the exact scope, lineage and (after reading) snippet to one approval."""
+    provenance_digest = canonical_json_digest(
+        {
+            "source_refs": list(metadata.source_refs),
+            "provenance": metadata.lineage.model_dump(mode="json"),
+        },
+        schema_version=PROVENANCE_SCHEMA_VERSION,
+    )
+    return MemoryHydrationEvidence(
+        owner_id=principal.owner_id,
+        tenant_id=principal.tenant_id,
+        memory_id=candidate.memory_id,
+        record_digest=metadata.record_digest,
+        epoch=metadata.epoch,
+        source_refs=metadata.source_refs,
+        purposes=metadata.lineage.purposes,
+        destinations=metadata.lineage.destinations,
+        purpose=context.purpose,
+        destination=context.destination,
+        surface=context.surface,
+        classification=metadata.lineage.classification,
+        provenance_digest=provenance_digest,
+        content_sha256=None if content is None else content.sha256,
+        content_bytes=None if content is None else content.byte_count,
+    )
+
+
+def _metadata_reasons(
+    metadata: _StoredMetadata,
+    candidate: MemoryCandidate,
+    query: MemoryQuery,
+    context: RetrievalContext,
+    *,
+    now: datetime,
+    policy_version: int,
+    principal: Principal,
+) -> tuple[MemoryDenialReason, ...]:
+    """Return every reason this exact stored record may not be disclosed now."""
+    reasons: list[MemoryDenialReason] = []
+
+    if metadata.tombstoned:
+        reasons.append(MemoryDenialReason.RECORD_INVALIDATED)
+    if metadata.record_digest != candidate.record_digest or metadata.epoch != candidate.epoch:
+        reasons.append(MemoryDenialReason.STALE_CANDIDATE)
+    if metadata.kind not in query.allowed_kinds:
+        reasons.append(MemoryDenialReason.KIND_NOT_PERMITTED)
+    if metadata.retention_consent != RetentionConsent.EXPLICIT_OPT_IN.value:
+        reasons.append(MemoryDenialReason.CONSENT_REQUIRED)
+    if metadata.retention_policy_ref != principal.policy_ref:
+        reasons.append(MemoryDenialReason.POLICY_REF_MISMATCH)
+    if metadata.retention_policy_version != policy_version:
+        reasons.append(MemoryDenialReason.POLICY_VERSION_MISMATCH)
+
+    lineage = metadata.lineage
+    if lineage.provider_policy_version != policy_version:
+        reasons.append(MemoryDenialReason.POLICY_VERSION_MISMATCH)
+    if lineage.owner_id != principal.owner_id:
+        reasons.append(MemoryDenialReason.PROVENANCE_OWNER_MISMATCH)
+    if lineage.source_kind is SourceKind.UNKNOWN:
+        reasons.append(MemoryDenialReason.UNKNOWN_PROVENANCE)
+
+    if metadata.expiry is None:
+        reasons.append(MemoryDenialReason.EXPIRY_REQUIRED)
+    elif now >= metadata.expiry:
+        reasons.append(MemoryDenialReason.EXPIRED)
+    if lineage.expires_at is not None and now >= lineage.expires_at:
+        reasons.append(MemoryDenialReason.EXPIRED)
+
+    if context.purpose not in lineage.purposes:
+        reasons.append(MemoryDenialReason.PURPOSE_NOT_PERMITTED)
+    if context.destination not in lineage.destinations:
+        reasons.append(MemoryDenialReason.DESTINATION_NOT_PERMITTED)
+
+    if metadata.sensitivity is Classification.CREDENTIAL:
+        reasons.append(MemoryDenialReason.CREDENTIAL_SENSITIVITY)
+    if classification_rank(metadata.sensitivity) < classification_rank(lineage.classification):
+        reasons.append(MemoryDenialReason.CLASSIFICATION_DOWNGRADED)
+    if (
+        lineage.classification is Classification.CREDENTIAL
+        and context.surface is not DisclosureSurface.LOCAL
+    ):
+        reasons.append(MemoryDenialReason.CREDENTIAL_SENSITIVITY)
+
+    if metadata.created_at > now or metadata.updated_at > now:
+        reasons.append(MemoryDenialReason.FUTURE_TIMESTAMP)
+
+    time_filter = query.time_filter
+    if time_filter is not None:
+        if time_filter.start is not None and metadata.updated_at < time_filter.start:
+            reasons.append(MemoryDenialReason.OUTSIDE_TIME_FILTER)
+        if time_filter.end is not None and metadata.updated_at > time_filter.end:
+            reasons.append(MemoryDenialReason.OUTSIDE_TIME_FILTER)
+
+    if query.scope_refs and not set(metadata.source_refs) & set(query.scope_refs):
+        reasons.append(MemoryDenialReason.UNAUTHORIZED_SCOPE)
+
+    return tuple(dict.fromkeys(reasons))
+
+
+def _denied_hydration(*reasons: MemoryDenialReason) -> MemoryHydrationResult:
+    """Build a typed denial that can never carry content."""
+    return MemoryHydrationResult(
+        decision=MemoryDecision(allowed=False, reasons=tuple(dict.fromkeys(reasons)))
+    )
+
+
+class SQLiteMemoryHydrator:
+    """Private protected hydration of one exact selected SQLite candidate.
+
+    This is *not* a public serving capability. The caller supplies a
+    :class:`MemoryCandidate` previously selected by
+    :class:`SQLiteMemoryCandidateReader` plus the typed query and retrieval
+    context; the hydrator re-admits the query against the host-bound clock and
+    policy, re-reads the exact metadata row and rejects any candidate whose
+    record digest, scope epoch, owner/tenant, lineage purpose/destination,
+    expiry or policy has changed. Only after a host-bound
+    :class:`MemoryHydrationApproval` approves the exact scope, context, purpose,
+    destination and lineage is the content row read. The trusted policy and
+    authority are then re-sampled, the exact bytes are verified against their
+    declared SHA-256 and length and the live clock is rechecked before the
+    approval is consulted again. A DB-only recheck of the scoped metadata, epoch,
+    tombstone and stored content digest runs after that final callback, so a
+    revocation committed while the host decided is observed without re-reading
+    the payload. Every denial returns a typed :class:`MemoryDecision` with no
+    content, and no stored snippet is ever logged.
+    """
+
+    def __init__(
+        self,
+        engine: MemoryReader,
+        principal: Principal,
+        *,
+        clock: MemoryClockSource | None,
+        authority: MemoryHydrationAuthoritySource | None,
+    ) -> None:
+        self._engine = engine
+        self._principal = principal
+        self._clock = clock
+        self._authority = authority
+
+    @property
+    def principal(self) -> Principal:
+        """Return the immutable principal this hydrator was bound to."""
+        return self._principal
+
+    @property
+    def enabled(self) -> bool:
+        """Whether the host bound both the trusted clock and hydration authority."""
+        return self._clock is not None and self._authority is not None
+
+    async def hydrate(
+        self,
+        candidate: MemoryCandidate,
+        *,
+        query: MemoryQuery,
+        context: RetrievalContext,
+        scope_grant: MemoryScopeGrant | None = None,
+        max_chars: int | None = None,
+    ) -> MemoryHydrationResult:
+        """Return the bounded snippet for one exact, currently authorized candidate.
+
+        A stale, foreign, invalidated, expired, policy-superseded or corrupt
+        candidate yields a typed denial and no content. The query is admitted
+        against the host-sampled time and policy before any row is read.
+        """
+        if not self.enabled:
+            raise MemoryHydrationUnavailableError(
+                "no host memory clock and hydration authority are configured for this store"
+            )
+        if not isinstance(cast(object, candidate), MemoryCandidate):
+            raise MemoryHydrationInvalidRequest("candidate must be a validated MemoryCandidate")
+        if not isinstance(cast(object, query), MemoryQuery):
+            raise MemoryHydrationInvalidRequest("query must be a validated MemoryQuery")
+        if not isinstance(cast(object, context), RetrievalContext):
+            raise MemoryHydrationInvalidRequest("context must be a validated RetrievalContext")
+        if scope_grant is not None and not isinstance(cast(object, scope_grant), MemoryScopeGrant):
+            raise MemoryHydrationInvalidRequest("scope_grant must be a validated MemoryScopeGrant")
+        if max_chars is None:
+            char_bound = MAX_MEMORY_SNIPPET_CHARS
+        else:
+            if isinstance(max_chars, bool) or max_chars < 1:
+                raise MemoryHydrationInvalidRequest("max_chars must be a positive integer")
+            char_bound = min(max_chars, MAX_MEMORY_SNIPPET_CHARS)
+        return await self._engine.submit_read(
+            lambda connection: self._hydrate(
+                connection, candidate, query, context, scope_grant, char_bound
+            )
+        )
+
+    def _trusted_now(self) -> datetime:
+        clock = self._clock
+        if clock is None:
+            raise MemoryHydrationUnavailableError("no host memory clock is configured")
+        value = cast(object, clock.now())
+        if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+            raise MemoryHydrationUnavailableError(
+                "the host memory clock did not return timezone-aware time"
+            )
+        return value.astimezone(UTC)
+
+    def _sample_authority(self) -> MemoryHydrationAuthority:
+        source = self._authority
+        if source is None:
+            raise MemoryHydrationUnavailableError(
+                "no host memory hydration authority is configured for this store"
+            )
+        try:
+            value = cast(object, source.sample())
+        except Exception:
+            raise MemoryHydrationUnavailableError(
+                "host memory hydration authority sampling failed"
+            ) from None
+        if not isinstance(value, MemoryHydrationAuthority):
+            raise MemoryHydrationUnavailableError(
+                "the host memory hydration authority source returned an invalid sample"
+            )
+        policy_version = cast(object, value.current_policy_version)
+        if (
+            isinstance(policy_version, bool)
+            or not isinstance(policy_version, int)
+            or policy_version < 1
+        ):
+            raise MemoryHydrationUnavailableError(
+                "the live memory policy version is not a positive integer"
+            )
+        if cast(object, value.approval) is None:
+            raise MemoryHydrationUnavailableError(
+                "the host memory hydration authority sample has no approval"
+            )
+        return value
+
+    def _authorize(
+        self,
+        authority: MemoryHydrationAuthority,
+        evidence: MemoryHydrationEvidence,
+    ) -> bool:
+        """Consult the host approval; an exception fails the hydration closed."""
+        try:
+            approved = cast(object, authority.approval.authorize_hydration(evidence))
+        except Exception:
+            raise MemoryHydrationUnavailableError(
+                "host memory hydration authorization failed"
+            ) from None
+        return approved is True
+
+    def _hydrate(
+        self,
+        connection: sqlite3.Connection,
+        candidate: MemoryCandidate,
+        query: MemoryQuery,
+        context: RetrievalContext,
+        scope_grant: MemoryScopeGrant | None,
+        char_bound: int,
+    ) -> MemoryHydrationResult:
+        now = self._trusted_now()
+        authority = self._sample_authority()
+        decision = admit_memory_query(
+            query,
+            principal=self._principal,
+            current_policy_version=authority.current_policy_version,
+            now=now,
+            scope_grant=scope_grant,
+            authority=authority.scope_authority,
+        )
+        if not decision.allowed:
+            return MemoryHydrationResult(decision=decision)
+
+        identity = (
+            str(self._principal.owner_id),
+            str(self._principal.tenant_id),
+            str(candidate.memory_id),
+        )
+        row = connection.execute(_METADATA_SELECT, identity).fetchone()
+        if row is None:
+            return _denied_hydration(MemoryDenialReason.STALE_CANDIDATE)
+        metadata = _stored_metadata(row)
+        reasons = _metadata_reasons(
+            metadata,
+            candidate,
+            query,
+            context,
+            now=now,
+            policy_version=authority.current_policy_version,
+            principal=self._principal,
+        )
+        if reasons:
+            return _denied_hydration(*reasons)
+
+        # No content row may be read until the host approval has authorized the
+        # exact scope, context, purpose, destination and lineage.
+        if not self._authorize(
+            authority, _hydration_evidence(self._principal, candidate, context, metadata)
+        ):
+            return _denied_hydration(MemoryDenialReason.HYDRATION_UNAUTHORIZED)
+
+        content_row = connection.execute(_CONTENT_SELECT, identity).fetchone()
+        if content_row is None:
+            return _denied_hydration(MemoryDenialReason.RECORD_INVALIDATED)
+        # Sample the live policy/authority again after the content row is read,
+        # so a policy superseded since the first sample is observed before any
+        # exact payload is trusted.
+        live_authority = self._sample_authority()
+        reasons = list(
+            _metadata_reasons(
+                metadata,
+                candidate,
+                query,
+                context,
+                now=self._trusted_now(),
+                policy_version=live_authority.current_policy_version,
+                principal=self._principal,
+            )
+        )
+        reasons.extend(self._recheck(metadata, content_row))
+        if content_row[6] is None:
+            # Invalidation removes the content row; the record is no longer
+            # disclosable regardless of its remaining metadata.
+            reasons.append(MemoryDenialReason.RECORD_INVALIDATED)
+            return _denied_hydration(*reasons)
+        content = _verified_content(content_row)
+        if content is None:
+            reasons.append(MemoryDenialReason.CONTENT_INTEGRITY_MISMATCH)
+            return _denied_hydration(*reasons)
+        if reasons:
+            return _denied_hydration(*reasons)
+
+        # The exact bytes are now bound into the evidence; the re-sampled live
+        # authority is consulted and the query re-admitted on the current clock
+        # before use.
+        if not self._authorize(
+            live_authority,
+            _hydration_evidence(self._principal, candidate, context, metadata, content),
+        ):
+            return _denied_hydration(MemoryDenialReason.HYDRATION_UNAUTHORIZED)
+        recheck = admit_memory_query(
+            query,
+            principal=self._principal,
+            current_policy_version=live_authority.current_policy_version,
+            now=self._trusted_now(),
+            scope_grant=scope_grant,
+            authority=live_authority.scope_authority,
+        )
+        if not recheck.allowed:
+            return MemoryHydrationResult(decision=recheck)
+
+        # After the final approval callback, re-read only the scoped metadata,
+        # epoch, tombstone and stored content digest on a fresh reader snapshot.
+        # A revocation committed inside the callback is observed here without
+        # reading the raw payload a second time.
+        final_reasons = self._final_recheck(connection, identity, metadata, content)
+        if final_reasons:
+            return _denied_hydration(*final_reasons)
+
+        truncated = len(content.text) > char_bound
+        snippet = content.text[:char_bound]
+        if not snippet:
+            return _denied_hydration(MemoryDenialReason.EMPTY_HYDRATION)
+        return MemoryHydrationResult(
+            decision=MemoryDecision(allowed=True),
+            hydrated=HydratedMemory(text=snippet),
+            receipt=MemoryHydrationReceipt(
+                memory_id=candidate.memory_id,
+                owner_id=self._principal.owner_id,
+                tenant_id=self._principal.tenant_id,
+                record_digest=metadata.record_digest,
+                content_sha256=content.sha256,
+                content_bytes=content.byte_count,
+                epoch=metadata.epoch,
+                snippet_chars=len(snippet),
+                snippet_bytes=len(snippet.encode("utf-8")),
+                truncated=truncated,
+            ),
+        )
+
+    def _recheck(
+        self,
+        metadata: _StoredMetadata,
+        content_row: tuple[object, ...],
+    ) -> list[MemoryDenialReason]:
+        """Recheck tombstone, digest, epoch and live expiry after reading."""
+        try:
+            state = str(content_row[0])
+            record_digest = str(content_row[1])
+            expiry_text = None if content_row[2] is None else str(content_row[2])
+            epoch = int(cast(int, content_row[4]))
+            tombstone_row = int(cast(int, content_row[5]))
+        except (IndexError, TypeError, ValueError) as exc:
+            raise MemoryHydrationQueryError("stored hydration evidence is not readable") from exc
+
+        reasons: list[MemoryDenialReason] = []
+        if state != "active" or tombstone_row:
+            reasons.append(MemoryDenialReason.RECORD_INVALIDATED)
+        expected_expiry = None if metadata.expiry is None else _utc_text(metadata.expiry)
+        if record_digest != metadata.record_digest or epoch != metadata.epoch:
+            reasons.append(MemoryDenialReason.STALE_CANDIDATE)
+        if expiry_text != expected_expiry:
+            reasons.append(MemoryDenialReason.STALE_CANDIDATE)
+
+        # The clock is sampled again after reading, so a record that expired
+        # while the content row was being read is never disclosed.
+        now = self._trusted_now()
+        if metadata.expiry is not None and now >= metadata.expiry:
+            reasons.append(MemoryDenialReason.EXPIRED)
+        if metadata.lineage.expires_at is not None and now >= metadata.lineage.expires_at:
+            reasons.append(MemoryDenialReason.EXPIRED)
+        return reasons
+
+    def _final_recheck(
+        self,
+        connection: sqlite3.Connection,
+        identity: tuple[str, str, str],
+        metadata: _StoredMetadata,
+        content: _StoredContent,
+    ) -> list[MemoryDenialReason]:
+        """DB-only exact recheck after the last approval callback.
+
+        The reader connection runs in autocommit mode, so this statement takes a
+        fresh read snapshot and observes a tombstone, epoch bump or replacement
+        committed while the host callback ran. It never re-reads the raw payload;
+        only the stored digest/byte evidence is compared against the bytes that
+        were already verified.
+        """
+        row = connection.execute(_FINAL_SELECT, identity).fetchone()
+        if row is None:
+            return [MemoryDenialReason.STALE_CANDIDATE]
+        try:
+            state = str(row[0])
+            record_digest = str(row[1])
+            expiry_text = None if row[2] is None else str(row[2])
+            provenance_expiry_text = None if row[3] is None else str(row[3])
+            epoch = int(cast(int, row[4]))
+            tombstone_row = int(cast(int, row[5]))
+            content_sha = None if row[6] is None else str(row[6])
+            content_bytes = None if row[7] is None else int(cast(int, row[7]))
+        except (IndexError, TypeError, ValueError) as exc:
+            raise MemoryHydrationQueryError("stored hydration evidence is not readable") from exc
+
+        reasons: list[MemoryDenialReason] = []
+        if state != "active" or tombstone_row or content_sha is None or content_bytes is None:
+            reasons.append(MemoryDenialReason.RECORD_INVALIDATED)
+        if record_digest != metadata.record_digest or epoch != metadata.epoch:
+            reasons.append(MemoryDenialReason.STALE_CANDIDATE)
+        expected_expiry = None if metadata.expiry is None else _utc_text(metadata.expiry)
+        if expiry_text != expected_expiry:
+            reasons.append(MemoryDenialReason.STALE_CANDIDATE)
+        expected_provenance_expiry = (
+            None if metadata.lineage.expires_at is None else _utc_text(metadata.lineage.expires_at)
+        )
+        if provenance_expiry_text != expected_provenance_expiry:
+            reasons.append(MemoryDenialReason.STALE_CANDIDATE)
+        if (content_sha is not None and content_sha != content.sha256) or (
+            content_bytes is not None and content_bytes != content.byte_count
+        ):
+            reasons.append(MemoryDenialReason.CONTENT_INTEGRITY_MISMATCH)
+
+        # The clock is sampled after the final callback, so a record that
+        # expired while the host was deciding is never disclosed.
+        now = self._trusted_now()
+        if metadata.expiry is not None and now >= metadata.expiry:
+            reasons.append(MemoryDenialReason.EXPIRED)
+        if metadata.lineage.expires_at is not None and now >= metadata.lineage.expires_at:
+            reasons.append(MemoryDenialReason.EXPIRED)
+        return reasons
+
+
 __all__ = [
     "MAX_CANDIDATE_SAMPLE",
     "MAX_CANDIDATE_TERMS",
@@ -1318,6 +2135,15 @@ __all__ = [
     "MemoryCandidateQueryError",
     "MemoryCandidateSelection",
     "MemoryClockSource",
+    "MemoryHydrationApproval",
+    "MemoryHydrationAuthority",
+    "MemoryHydrationAuthoritySource",
+    "MemoryHydrationEvidence",
+    "MemoryHydrationInvalidRequest",
+    "MemoryHydrationQueryError",
+    "MemoryHydrationReceipt",
+    "MemoryHydrationResult",
+    "MemoryHydrationUnavailableError",
     "MemoryInvalidationAuthority",
     "MemoryInvalidationAuthoritySource",
     "MemoryInvalidationConflict",
@@ -1342,5 +2168,6 @@ __all__ = [
     "MemoryWriter",
     "SQLiteMemoryCandidateReader",
     "SQLiteMemoryError",
+    "SQLiteMemoryHydrator",
     "SQLiteMemoryStore",
 ]
