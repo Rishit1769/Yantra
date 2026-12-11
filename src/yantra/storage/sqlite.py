@@ -140,6 +140,7 @@ from yantra.storage.sqlite_effect_schema import MIGRATION_3_STATEMENTS
 from yantra.storage.sqlite_effects import EffectAuthoritySource, SQLiteEffectJournal
 from yantra.storage.sqlite_memory import (
     MemoryClockSource,
+    MemoryInvalidationAuthoritySource,
     MemoryPayloadAuthority,
     MemoryQueryAuthoritySource,
     MemoryWriteAuthoritySource,
@@ -1979,6 +1980,7 @@ class _SQLiteEngine:
         memory_authority: MemoryWriteAuthoritySource | None = None,
         memory_payload_authority: MemoryPayloadAuthority | None = None,
         memory_query_authority: MemoryQueryAuthoritySource | None = None,
+        memory_deletion_authority: MemoryInvalidationAuthoritySource | None = None,
     ) -> None:
         self.path = Path(path)
         self.guarantees = guarantees
@@ -1989,6 +1991,7 @@ class _SQLiteEngine:
         self.memory_authority = memory_authority
         self.memory_payload_authority = memory_payload_authority
         self.memory_query_authority = memory_query_authority
+        self.memory_deletion_authority = memory_deletion_authority
         self._loop = loop
         self._writer_capacity = writer_capacity
         self._critical_capacity = guarantees.critical_writer_capacity
@@ -2373,16 +2376,19 @@ class _PrincipalBoundSQLiteOperations:
 
     @property
     def memory(self) -> SQLiteMemoryStore:
-        """Return the principal-bound durable memory write surface for this view.
+        """Return the principal-bound durable memory write/deletion surface.
 
-        Only the host binds the trusted clock, live policy/retention authority
-        and independent payload authorization, once at ``open``. Each write
-        samples the clock and authority on the writer thread after the write
-        lock is held, re-runs admission against the exact record, requires the
-        payload authority to approve the exact snippet bytes, and commits the
-        metadata, bounded content and keyword index in one ordinary writer
-        command. No read, hydration or retrieval path is exposed here; when the
-        host has not bound all three seams every write fails closed.
+        Only the host binds the trusted clock, live policy/retention authority,
+        independent payload authorization and current deletion authority, once
+        at ``open``. Each write samples the clock and authority on the writer
+        thread after the write lock is held, re-runs admission against the exact
+        record, requires the payload authority to approve the exact snippet
+        bytes, and commits the metadata, bounded content and keyword index in
+        one ordinary writer command. An invalidation likewise samples the clock
+        and deletion authority only under the write lock and atomically
+        tombstones one exact record, clears its derived references and bumps the
+        scope epoch. No read, hydration or retrieval path is exposed here; a
+        missing seam makes the affected operation fail closed.
         """
         return SQLiteMemoryStore(
             self._engine,
@@ -2390,6 +2396,7 @@ class _PrincipalBoundSQLiteOperations:
             clock=self._engine.memory_clock,
             authority=self._engine.memory_authority,
             payload_authority=self._engine.memory_payload_authority,
+            deletion_authority=self._engine.memory_deletion_authority,
         )
 
     @property
@@ -2454,6 +2461,7 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
         memory_authority: MemoryWriteAuthoritySource | None = None,
         memory_payload_authority: MemoryPayloadAuthority | None = None,
         memory_query_authority: MemoryQueryAuthoritySource | None = None,
+        memory_deletion_authority: MemoryInvalidationAuthoritySource | None = None,
     ) -> SQLiteStorage:
         """Open or initialize a durable local database without blocking the loop.
 
@@ -2494,6 +2502,15 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
         policy/scope authorization on the reader thread per lookup. When a
         needed seam is omitted its surface fails closed; durable memory retrieval
         stays unavailable regardless.
+
+        `memory_deletion_authority` enables the durable invalidation operation on
+        the same `storage.memory` surface. It is the host's current deletion
+        authority, sampled on the writer thread only after the write lock is
+        held; it approves the exact principal scope, record digest, reason and
+        evidence before one tombstone, the removed keyword/content rows, the
+        cleared embedding references and one scope-epoch increment commit
+        atomically. Omitting it leaves writes and candidate selection unchanged
+        and makes every invalidation fail closed.
         """
         if writer_capacity < 1:
             raise ValueError("writer_capacity must be at least 1")
@@ -2529,6 +2546,7 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
                     memory_authority,
                     memory_payload_authority,
                     memory_query_authority,
+                    memory_deletion_authority,
                 )
             )
             try:
@@ -2724,6 +2742,7 @@ def _initialize_engine(
     memory_authority: MemoryWriteAuthoritySource | None = None,
     memory_payload_authority: MemoryPayloadAuthority | None = None,
     memory_query_authority: MemoryQueryAuthoritySource | None = None,
+    memory_deletion_authority: MemoryInvalidationAuthoritySource | None = None,
 ) -> _SQLiteEngine:
     database_path = _validated_database_path(path)
     _refuse_quarantined_database(Path(database_path))
@@ -2802,6 +2821,7 @@ def _initialize_engine(
             memory_authority=memory_authority,
             memory_payload_authority=memory_payload_authority,
             memory_query_authority=memory_query_authority,
+            memory_deletion_authority=memory_deletion_authority,
         )
         try:
             engine.start()

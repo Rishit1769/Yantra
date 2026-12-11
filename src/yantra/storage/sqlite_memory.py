@@ -8,10 +8,13 @@ same tables. The write creates the metadata row, the bounded content snippet
 and the deterministic keyword index in one ordinary writer command, so the
 three tables become visible together or not at all. The candidate selector runs
 one bounded statement on the shared reader pool and returns only minimal
-metadata — never snippets — for a later, separately reviewed hydration unit. No
-hydration, serving, ranking-for-hits, restore or backup path is implemented
-here, and ``PersistenceCapabilities.keyword_search`` stays false until the
-retrieval and restore units are verified.
+metadata — never snippets — for a later, separately reviewed hydration unit. The
+store also invalidates one exact record: a current host deletion authority is
+sampled under the write lock, and the tombstone, cleared embedding references,
+removed keyword and content rows and one scope-epoch increment commit
+atomically. No hydration, serving, ranking-for-hits, restore or backup path is
+implemented here, and ``PersistenceCapabilities.keyword_search`` stays false
+until the retrieval and restore units are verified.
 
 Trust boundary
 --------------
@@ -52,12 +55,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Final, Protocol, TypeVar, cast
+from typing import Final, Protocol, TypeVar, cast, runtime_checkable
 from uuid import UUID
 
 from yantra.core.errors import StorageError
@@ -81,6 +85,7 @@ from yantra.storage.sqlite_memory_schema import (
     MAX_MEMORY_SNIPPET_BYTES,
     MAX_MEMORY_SNIPPET_CHARS,
     MAX_MEMORY_TOKEN_CHARS,
+    MAX_MEMORY_TOMBSTONE_REASON_CHARS,
 )
 
 #: Hard ceiling on one record's distinct keyword tokens; only admitted content
@@ -101,6 +106,13 @@ MAX_MEMORY_CANDIDATES: Final = 200
 #: ``memory_id ASC, token ASC``, so it is deterministic and independent of the
 #: result cap; it may underfill the result cap when many records match.
 MAX_CANDIDATE_SAMPLE: Final = 512
+
+#: Bounded deletion declaration patterns; the schema caps a tombstone reason at
+#: 64 characters, and evidence is an opaque lower-case hexadecimal digest.
+_INVALIDATION_REASON_RE: Final = re.compile(
+    rf"^[a-z][a-z0-9_.:-]{{0,{MAX_MEMORY_TOMBSTONE_REASON_CHARS - 1}}}$"
+)
+_EVIDENCE_DIGEST_RE: Final = re.compile(r"^[0-9a-f]{32,128}$")
 
 _ResultT = TypeVar("_ResultT")
 
@@ -161,6 +173,30 @@ class MemoryCandidateQueryError(SQLiteMemoryError):
     """A candidate lookup request or stored candidate row is not readable."""
 
     code = "memory_candidate_query_error"
+
+
+class MemoryInvalidationUnavailableError(SQLiteMemoryError):
+    """The host did not bind the trusted clock and deletion authority."""
+
+    code = "memory_invalidation_unavailable"
+
+
+class MemoryInvalidationInvalidRequest(SQLiteMemoryError):
+    """The invalidation identity, reason or evidence digest is malformed."""
+
+    code = "memory_invalidation_invalid_request"
+
+
+class MemoryInvalidationDenied(SQLiteMemoryError):
+    """No active record matched, or the host authority refused the deletion."""
+
+    code = "memory_invalidation_denied"
+
+
+class MemoryInvalidationConflict(SQLiteMemoryError):
+    """The id is not active or was already invalidated with other evidence."""
+
+    code = "memory_invalidation_conflict"
 
 
 # ---------------------------------------------------------------------------
@@ -270,6 +306,55 @@ class MemoryPayloadAuthority(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class MemoryInvalidationEvidence:
+    """Exact evidence the host must independently approve for one invalidation.
+
+    ``owner_id``/``tenant_id`` come from the bound ``Principal`` and
+    ``memory_id`` plus ``record_digest`` from the committed record row, all read
+    inside the writer transaction; the caller supplies only the bounded
+    ``reason`` and ``evidence_digest``. The authority therefore approves one
+    exact record in one exact scope for one exact deletion declaration, and a
+    caller can never widen or redirect it.
+    """
+
+    owner_id: UUID
+    tenant_id: UUID
+    memory_id: UUID
+    record_digest: str
+    reason: str
+    evidence_digest: str
+
+
+@runtime_checkable
+class MemoryInvalidationAuthority(Protocol):
+    """Host-owned, current authorization of one exact retained-memory deletion.
+
+    The host binds a source at ``SQLiteStorage.open``; the authority is sampled
+    on the writer thread only after ``BEGIN IMMEDIATE`` is held, so a consent
+    revoked between write and deletion is observed. ``authorize_deletion`` must
+    be a bounded, local decision (no I/O and no SQLite call through the writer
+    connection) and must return exactly ``True``; any other value, an exception
+    or a missing authority fails the invalidation closed.
+    """
+
+    def authorize_deletion(self, evidence: MemoryInvalidationEvidence) -> bool:
+        """Return ``True`` only for the exact scope, record, reason and evidence."""
+        ...
+
+
+class MemoryInvalidationAuthoritySource(Protocol):
+    """Host-owned source of the current deletion authority.
+
+    ``sample`` is local and bounded and is invoked on the writer thread inside
+    one invalidation command, after the write lock is held.
+    """
+
+    def sample(self) -> MemoryInvalidationAuthority:
+        """Return the current trusted deletion authority for one invalidation."""
+        ...
+
+
 # ---------------------------------------------------------------------------
 # Public result.
 # ---------------------------------------------------------------------------
@@ -288,6 +373,20 @@ class MemoryWriteReceipt:
     keyword_tokens: int
     created_at: datetime
     expiry: datetime
+    created: bool
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryInvalidationReceipt:
+    """Committed invalidation evidence; contains no content and no payload."""
+
+    memory_id: UUID
+    owner_id: UUID
+    tenant_id: UUID
+    reason: str
+    evidence_digest: str
+    tombstoned_at: datetime
+    epoch: int
     created: bool
 
 
@@ -339,6 +438,26 @@ def _json_list(values: tuple[str, ...]) -> str:
 def _require_record(value: object) -> MemoryRecord:
     if not isinstance(value, MemoryRecord):
         raise MemoryWriteInvalidRequest("record must be a validated MemoryRecord")
+    return value
+
+
+def _require_invalidation_id(value: object) -> UUID:
+    if not isinstance(value, UUID):
+        raise MemoryInvalidationInvalidRequest("memory_id must be a UUID")
+    return value
+
+
+def _require_invalidation_reason(value: object) -> str:
+    """Accept only a bounded, lower-case deletion reason label."""
+    if not isinstance(value, str) or not _INVALIDATION_REASON_RE.fullmatch(value):
+        raise MemoryInvalidationInvalidRequest("reason must be a bounded deletion label")
+    return value
+
+
+def _require_evidence_digest(value: object) -> str:
+    """Accept only a bounded lower-case hexadecimal evidence digest."""
+    if not isinstance(value, str) or not _EVIDENCE_DIGEST_RE.fullmatch(value):
+        raise MemoryInvalidationInvalidRequest("evidence_digest must be a bounded hex digest")
     return value
 
 
@@ -514,12 +633,14 @@ class SQLiteMemoryStore:
         clock: MemoryClockSource | None,
         authority: MemoryWriteAuthoritySource | None,
         payload_authority: MemoryPayloadAuthority | None = None,
+        deletion_authority: MemoryInvalidationAuthoritySource | None = None,
     ) -> None:
         self._engine = engine
         self._principal = principal
         self._clock = clock
         self._authority = authority
         self._payload_authority = payload_authority
+        self._deletion_authority = deletion_authority
 
     @property
     def principal(self) -> Principal:
@@ -534,6 +655,11 @@ class SQLiteMemoryStore:
             and self._authority is not None
             and self._payload_authority is not None
         )
+
+    @property
+    def invalidation_enabled(self) -> bool:
+        """Whether the host bound the trusted clock and deletion authority."""
+        return self._clock is not None and self._deletion_authority is not None
 
     async def write(self, record: MemoryRecord, text: str) -> MemoryWriteReceipt:
         """Admit, bind and durably retain one record and its bounded content.
@@ -619,6 +745,196 @@ class SQLiteMemoryStore:
         if approved is not True:
             raise MemoryPayloadDenied(
                 "the host payload authority refused the exact record digest and snippet"
+            )
+
+    async def invalidate(
+        self,
+        memory_id: UUID,
+        *,
+        reason: str,
+        evidence_digest: str,
+    ) -> MemoryInvalidationReceipt:
+        """Atomically tombstone one exact retained record under the current policy.
+
+        The trusted clock and the host deletion authority are sampled only after
+        ``BEGIN IMMEDIATE`` is held. The authority receives the bound principal's
+        exact owner/tenant, the committed record's own digest and the caller's
+        bounded reason/evidence; it approves or refuses the deletion as a whole.
+        On approval the record is marked ``tombstoned``, its embedding references
+        are cleared, its keyword and content rows are deleted, the scope epoch is
+        incremented and minimal tombstone evidence is appended in the same
+        transaction. Replaying the exact same reason and evidence returns
+        ``created=False``; a different declaration for an already-invalidated id
+        raises :class:`MemoryInvalidationConflict`. A foreign, unknown, inactive
+        or unauthorized record is refused and nothing changes.
+        """
+        if not self.invalidation_enabled:
+            raise MemoryInvalidationUnavailableError(
+                "no host memory clock and deletion authority are configured for this store"
+            )
+        identity = _require_invalidation_id(memory_id)
+        declared_reason = _require_invalidation_reason(reason)
+        declared_evidence = _require_evidence_digest(evidence_digest)
+        return await self._engine.submit_write(
+            lambda connection: self._invalidate(
+                connection, identity, declared_reason, declared_evidence
+            )
+        )
+
+    def _sample_deletion_authority(self) -> MemoryInvalidationAuthority:
+        source = self._deletion_authority
+        if source is None:
+            raise MemoryInvalidationUnavailableError(
+                "no host memory deletion authority is configured for this store"
+            )
+        try:
+            value = cast(object, source.sample())
+        except Exception:
+            raise MemoryInvalidationUnavailableError(
+                "host memory deletion authority sampling failed"
+            ) from None
+        if not isinstance(value, MemoryInvalidationAuthority):
+            raise MemoryInvalidationUnavailableError(
+                "the host memory deletion authority source returned an invalid sample"
+            )
+        return value
+
+    def _authorize_deletion(
+        self,
+        authority: MemoryInvalidationAuthority,
+        evidence: MemoryInvalidationEvidence,
+    ) -> None:
+        try:
+            approved = cast(object, authority.authorize_deletion(evidence))
+        except Exception:
+            raise MemoryInvalidationUnavailableError(
+                "host memory deletion authorization failed"
+            ) from None
+        if approved is not True:
+            raise MemoryInvalidationDenied(
+                "the host deletion authority refused the exact record and reason"
+            )
+
+    def _invalidate(
+        self,
+        connection: sqlite3.Connection,
+        memory_id: UUID,
+        reason: str,
+        evidence_digest: str,
+    ) -> MemoryInvalidationReceipt:
+        owner_id = self._principal.owner_id
+        tenant_id = self._principal.tenant_id
+        owner = str(owner_id)
+        tenant = str(tenant_id)
+        identity = str(memory_id)
+
+        with _immediate_transaction(connection, "invalidating memory"):
+            # Time and current deletion consent are sampled only while the write
+            # lock is held, so a revocation racing this deletion is observed.
+            now = self._trusted_now()
+            authority = self._sample_deletion_authority()
+
+            existing = connection.execute(
+                "SELECT tombstoned_at, reason, evidence_digest, source_epoch "
+                "FROM memory_tombstone "
+                "WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
+                (owner, tenant, identity),
+            ).fetchone()
+            record_row = connection.execute(
+                "SELECT record_digest, state FROM memory_record "
+                "WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
+                (owner, tenant, identity),
+            ).fetchone()
+
+            if record_row is None:
+                raise MemoryInvalidationDenied(
+                    "no retained record matches this principal and memory id"
+                )
+            self._authorize_deletion(
+                authority,
+                MemoryInvalidationEvidence(
+                    owner_id=owner_id,
+                    tenant_id=tenant_id,
+                    memory_id=memory_id,
+                    record_digest=str(record_row[0]),
+                    reason=reason,
+                    evidence_digest=evidence_digest,
+                ),
+            )
+
+            if existing is not None:
+                stored_reason = str(existing[1])
+                stored_evidence = str(existing[2])
+                if stored_reason != reason or stored_evidence != evidence_digest:
+                    raise MemoryInvalidationConflict(
+                        "memory_id was already invalidated with different evidence"
+                    )
+                return MemoryInvalidationReceipt(
+                    memory_id=memory_id,
+                    owner_id=owner_id,
+                    tenant_id=tenant_id,
+                    reason=stored_reason,
+                    evidence_digest=stored_evidence,
+                    tombstoned_at=datetime.fromisoformat(str(existing[0])),
+                    epoch=int(cast(int, existing[3])),
+                    created=False,
+                )
+
+            if str(record_row[1]) != "active":
+                raise MemoryInvalidationConflict("memory_id is not active")
+
+            now_text = _utc_text(now)
+            # The scope epoch is monotonic per owner/tenant and is bumped in the
+            # same transaction as the tombstone and revocation.
+            advanced = connection.execute(
+                "INSERT INTO memory_epoch (owner_id, tenant_id, epoch, updated_at) "
+                "VALUES (?, ?, 1, ?) "
+                "ON CONFLICT(owner_id, tenant_id) DO UPDATE SET "
+                "epoch = memory_epoch.epoch + 1, updated_at = excluded.updated_at "
+                "WHERE typeof(memory_epoch.epoch) = 'integer' AND memory_epoch.epoch < ?",
+                (owner, tenant, now_text, 2**63 - 1),
+            )
+            if advanced.rowcount != 1:
+                raise MemoryInvalidationConflict("scope epoch cannot advance")
+            epoch_row = connection.execute(
+                "SELECT epoch FROM memory_epoch WHERE owner_id = ? AND tenant_id = ?",
+                (owner, tenant),
+            ).fetchone()
+            if epoch_row is None:
+                raise MemoryInvalidationConflict("scope epoch could not be read back")
+            epoch = int(cast(int, epoch_row[0]))
+
+            updated = connection.execute(
+                "UPDATE memory_record SET state = 'tombstoned', tombstoned_at = ?, "
+                "tombstone_reason = ?, embedding_ref = NULL, embedding_model = NULL "
+                "WHERE owner_id = ? AND tenant_id = ? AND memory_id = ? AND state = 'active'",
+                (now_text, reason, owner, tenant, identity),
+            )
+            if updated.rowcount != 1:
+                raise MemoryInvalidationConflict("record state changed during invalidation")
+            connection.execute(
+                "DELETE FROM memory_keyword WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
+                (owner, tenant, identity),
+            )
+            connection.execute(
+                "DELETE FROM memory_content WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
+                (owner, tenant, identity),
+            )
+            connection.execute(
+                "INSERT INTO memory_tombstone "
+                "(owner_id, tenant_id, memory_id, tombstoned_at, reason, "
+                "evidence_digest, source_epoch) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (owner, tenant, identity, now_text, reason, evidence_digest, epoch),
+            )
+            return MemoryInvalidationReceipt(
+                memory_id=memory_id,
+                owner_id=owner_id,
+                tenant_id=tenant_id,
+                reason=reason,
+                evidence_digest=evidence_digest,
+                tombstoned_at=now,
+                epoch=epoch,
+                created=True,
             )
 
     def _commit(
@@ -1002,6 +1318,14 @@ __all__ = [
     "MemoryCandidateQueryError",
     "MemoryCandidateSelection",
     "MemoryClockSource",
+    "MemoryInvalidationAuthority",
+    "MemoryInvalidationAuthoritySource",
+    "MemoryInvalidationConflict",
+    "MemoryInvalidationDenied",
+    "MemoryInvalidationEvidence",
+    "MemoryInvalidationInvalidRequest",
+    "MemoryInvalidationReceipt",
+    "MemoryInvalidationUnavailableError",
     "MemoryPayloadAuthorization",
     "MemoryPayloadAuthority",
     "MemoryPayloadDenied",
