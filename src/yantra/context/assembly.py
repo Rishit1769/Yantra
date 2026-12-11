@@ -23,10 +23,11 @@ the host must split or reference them (pagination parity work).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import cast
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 
 from yantra.context.budget import ContextBudget
 from yantra.context.compiler import CONTEXT_STRATEGY_VERSION, CompiledContext, compile_context
@@ -36,10 +37,15 @@ from yantra.context.segments import (
     SegmentSpec,
     SegmentText,
     ToolSchemaContent,
+    content_estimate_text,
 )
-from yantra.context.tokens import MAX_SEGMENT_CONTENT_BYTES, TokenEstimator
+from yantra.context.tokens import (
+    MAX_SEGMENT_CONTENT_BYTES,
+    ConservativeTokenEstimator,
+    TokenEstimator,
+)
 from yantra.core.lineage import Classification
-from yantra.core.messages import Message, MessageRole, ProvenanceSource
+from yantra.core.messages import Message, MessageRole, ProvenanceSource, TextContent
 from yantra.core.serialization import CanonicalJSONError, canonical_json_dumps
 from yantra.core.tools_schema import ProviderToolSchema
 
@@ -47,6 +53,8 @@ MESSAGE_UNIT_SCHEMA_VERSION = "yantra.context.message-unit.v1"
 
 _TRUSTED_ROLES = frozenset({MessageRole.SYSTEM, MessageRole.DEVELOPER})
 _MAX_STRATEGY_VERSION_LENGTH = 64
+_TOOL_NAME_PATTERN = r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$"
+_WORD_PATTERN = re.compile(r"[a-z0-9]+")
 
 
 class RuntimeContextSettings(BaseModel):
@@ -59,6 +67,17 @@ class RuntimeContextSettings(BaseModel):
     )
     default_output_reserve_tokens: int = Field(default=1024, ge=1)
     safety_margin_tokens: int = Field(default=0, ge=0)
+    #: Host-designated tool names that must fit the request. Authorized schemas
+    #: not listed here are optional and ranked by task match and cost.
+    required_tool_names: frozenset[str] = frozenset()
+
+    @field_validator("required_tool_names")
+    @classmethod
+    def _required_tool_names_are_bounded(cls, values: frozenset[str]) -> frozenset[str]:
+        for name in values:
+            if re.fullmatch(_TOOL_NAME_PATTERN, name) is None:
+                raise ValueError("required tool names must be bounded tool identifiers")
+        return values
 
 
 class AssembledRequest(BaseModel):
@@ -213,17 +232,65 @@ def _units(messages: Sequence[Message]) -> tuple[_Unit, ...]:
     return (*policy_units, *((objective_unit,) if objective_unit else ()), *normalized)
 
 
+def _objective_tokens(messages: Sequence[Message]) -> frozenset[str]:
+    """Return the trusted-as-data word set of the active user objective."""
+    for message in reversed(messages):
+        if message.role is MessageRole.USER:
+            text = " ".join(
+                block.text for block in message.content if isinstance(block, TextContent)
+            )
+            return frozenset(_WORD_PATTERN.findall(text.casefold()))
+    return frozenset()
+
+
+def _schema_content(schema: ProviderToolSchema) -> ToolSchemaContent:
+    return ToolSchemaContent(
+        name=schema.name,
+        description=schema.description,
+        parameters=schema.parameters,
+    )
+
+
+def _optional_schema_key(
+    schema: ProviderToolSchema,
+    objective_tokens: frozenset[str],
+    estimator: TokenEstimator,
+) -> tuple[int, int, str]:
+    """Deterministic ranking: task match, then cost, then name.
+
+    Task match is the count of shared words between the trusted catalogue
+    metadata (name and host description) and the current objective. Cost is the
+    complete-schema token estimate. Neither dimension reads retrieved or model
+    text for authority; the objective only orders optional disclosure.
+    """
+    metadata_tokens = frozenset(
+        _WORD_PATTERN.findall(f"{schema.name} {schema.description}".casefold())
+    )
+    match = len(metadata_tokens & objective_tokens)
+    cost = estimator.estimate(content_estimate_text(_schema_content(schema)))
+    return (-match, cost, schema.name)
+
+
 def assemble_request_context(
     messages: Sequence[Message],
     *,
     model_context_tokens: int,
     reserved_output_tokens: int,
     tool_schemas: Sequence[ProviderToolSchema] = (),
+    required_tool_names: Sequence[str] | None = None,
     settings: RuntimeContextSettings | None = None,
     safety_margin_tokens: int | None = None,
     estimator: TokenEstimator | None = None,
 ) -> AssembledRequest:
-    """Compile a bounded provider-ready request or raise a typed context error."""
+    """Compile a bounded provider-ready request or raise a typed context error.
+
+    ``required_tool_names`` selects which supplied schemas must fit. When it is
+    ``None`` every supplied schema is required, preserving the standalone
+    assembler contract. When it is a sequence, only those names that are also
+    present in ``tool_schemas`` are required; the rest of the already-authorized
+    schemas are optional and ranked by task match and cost. A required name that
+    policy excluded is never fabricated or revealed.
+    """
     resolved_settings = settings or RuntimeContextSettings()
     margin = (
         resolved_settings.safety_margin_tokens
@@ -238,6 +305,34 @@ def assemble_request_context(
         raise ContextBudgetExceededError(
             "output reserve plus safety margin leaves no input capacity"
         )
+
+    names = [schema.name for schema in tool_schemas]
+    if len(names) != len(set(names)):
+        raise ContextContractError("tool schema names must be unique")
+    available_names = frozenset(names)
+    if required_tool_names is None:
+        # Legacy standalone callers: every supplied schema is required.
+        required_names = available_names
+    else:
+        requested = frozenset(required_tool_names)
+        for name in requested:
+            if re.fullmatch(_TOOL_NAME_PATTERN, name) is None:
+                raise ContextContractError("required tool names must be bounded tool identifiers")
+        # Policy wins: a required name that was not authorized stays undisclosed.
+        required_names = requested & available_names
+
+    resolved_estimator: TokenEstimator = estimator or ConservativeTokenEstimator()
+    objective_tokens = _objective_tokens(tuple(messages))
+    optional = tuple(schema for schema in tool_schemas if schema.name not in required_names)
+    try:
+        optional_order = sorted(
+            optional,
+            key=lambda schema: _optional_schema_key(schema, objective_tokens, resolved_estimator),
+        )
+    except ValidationError:
+        raise ContextContractError("a tool schema is not context-compatible") from None
+    optional_rank = {schema.name: position for position, schema in enumerate(optional_order)}
+    schema_ids: dict[str, str] = {}
 
     units = _units(tuple(messages))
     specs: list[SegmentSpec] = []
@@ -264,7 +359,12 @@ def assemble_request_context(
             order[unit.segment_id] = (unit.index, unit.messages)
 
         for schema_index, schema in enumerate(tool_schemas):
-            segment_id = f"s{schema_index:04d}"
+            is_required = schema.name in required_names
+            rank = schema_index if is_required else optional_rank[schema.name]
+            # Segment IDs break admission ties after priority reaches its ceiling.
+            prefix = "r" if is_required and required_tool_names is not None else "s"
+            segment_id = f"{prefix}{rank:04d}"
+            schema_ids[schema.name] = segment_id
             specs.append(
                 SegmentSpec(
                     segment_id=segment_id,
@@ -272,13 +372,9 @@ def assemble_request_context(
                     role=MessageRole.SYSTEM,
                     provenance=ProvenanceSource.HOST,
                     sensitivity=Classification.SENSITIVE,
-                    content_ref_or_text=ToolSchemaContent(
-                        name=schema.name,
-                        description=schema.description,
-                        parameters=schema.parameters,
-                    ),
-                    priority=0,
-                    required=True,
+                    content_ref_or_text=_schema_content(schema),
+                    priority=0 if is_required else min(100, rank),
+                    required=is_required,
                 )
             )
     except ValidationError:
@@ -307,12 +403,11 @@ def assemble_request_context(
         message for _index, unit_messages in rendered for message in unit_messages
     )
     retained_schemas = tuple(
-        schema
-        for schema_index, schema in enumerate(tool_schemas)
-        if f"s{schema_index:04d}" in retained
+        schema for schema in tool_schemas if schema_ids[schema.name] in retained
     )
-    if len(retained_schemas) != len(tool_schemas):
-        # Tool schemas are mandatory and individually required.
+    retained_names = {schema.name for schema in retained_schemas}
+    if not required_names <= retained_names:
+        # Mandatory schemas are admitted or the compiler already raised.
         raise ContextContractError("a required tool schema was not retained")
     return AssembledRequest(
         messages=compiled_messages,

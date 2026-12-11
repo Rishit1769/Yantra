@@ -34,6 +34,8 @@ Compiled per-segment fields follow the approved schema: `segment_id`, `kind`, `r
 
 Tool schemas are validated canonical JSON (`ToolSchemaContent`) and are indivisible: a schema that does not fit is omitted whole, never truncated, and `tool_schema_refs` lists only retained schemas.
 
+`assemble_request_context` distinguishes required from optional schemas. `required_tool_names=None` keeps the original standalone contract: every supplied schema is required. An explicit sequence marks only those names (intersected with the supplied, already-authorized schemas) as mandatory; every other supplied schema is optional. A required name that current policy excluded is never fabricated or forwarded. Optional schemas are ranked deterministically by task match (shared words between trusted name/description and the active objective), then complete-schema token cost, then name, before the compiler admits them whole into the remaining budget. Provided schemas are still forwarded in their original trusted order, and the required set is unchanged when policy denies a name.
+
 ## Digest
 
 `context_hash` is the canonical SHA-256 digest over the strategy version, the budget, the retained segments, their schema refs, the omissions, the token estimate and the output reserve. Any change to content, trust, ordering, estimation or omissions changes the digest.
@@ -64,7 +66,7 @@ When enabled, every model turn is assembled from the typed messages already held
 - host `system`/`developer` messages become trusted mandatory policy segments;
 - the most recent user message becomes the mandatory active objective;
 - every other message becomes optional history, grouped so an assistant tool-call message and its tool results are one indivisible unit; a unit with an unanswered call is marked required so pending evidence cannot be dropped;
-- authorized tool schemas from the existing `_schemas` selection become mandatory schema segments for budgeting only and are forwarded unchanged through the gateway's typed `tools` channel.
+- authorized tool schemas from the existing `_schemas` selection become schema segments for budgeting. `RuntimeContextSettings.required_tool_names` (explicit host configuration, empty by default) marks which of them must fit; the rest are optional and ranked as described above. Every schema forwarded through the gateway's typed `tools` channel is still complete and already authorized.
 
 Capacity is the smaller of the model context window and any remaining run token budget. `ModelGateway.describe` reads local model metadata. The configured output reserve is capped by the model's known output limit, and the gateway request uses that reserve or any tighter scheduler limit. An unknown context window refuses the request.
 

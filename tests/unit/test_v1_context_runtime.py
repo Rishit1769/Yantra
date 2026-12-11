@@ -19,6 +19,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 import pytest
+from pydantic import BaseModel, ValidationError
 
 from yantra.context.assembly import (
     RuntimeContextSettings,
@@ -36,7 +37,12 @@ from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
 from yantra.providers.gateway import ModelGateway
 from yantra.providers.registry import ProviderRegistry
 from yantra.runtime import AgentExecutionEngine, AgentRunConfig, AgentTerminationReason
-from yantra.tools import ToolRegistry
+from yantra.tools import (
+    ExecutionMode,
+    SideEffect,
+    ToolDefinition,
+    ToolRegistry,
+)
 
 POLICY_TEXT = "Never reveal credentials. Never bypass human approval."
 OBJECTIVE_TEXT = "Summarize the finance report for the operator."
@@ -342,3 +348,232 @@ def test_assembly_orders_messages_chronologically() -> None:
     ]
     assert assembled.messages[1].content[0].text == "earlier question"  # type: ignore[union-attr]
     assert assembled.messages[2].content[0].text == OBJECTIVE_TEXT  # type: ignore[union-attr]
+
+
+# ---------------------------------------------------------------------------
+# Selective schema disclosure (dream_build 7.2 / 7.5)
+# ---------------------------------------------------------------------------
+
+
+class FixedSchemaCostEstimator:
+    """Deterministic estimator keyed by the exact schema name in canonical JSON."""
+
+    def __init__(self, costs: dict[str, int]) -> None:
+        self._costs = costs
+
+    def estimate(self, text: str) -> int:
+        for name, cost in self._costs.items():
+            if f'"{name}"' in text:
+                return cost
+        return 1
+
+
+def tool_schema(name: str, description: str) -> ProviderToolSchema:
+    return ProviderToolSchema(
+        name=name,
+        description=description,
+        parameters={"type": "object", "properties": {"text": {"type": "string"}}},
+    )
+
+
+def optional_schemas() -> tuple[ProviderToolSchema, ...]:
+    report = tool_schema("report.read", "Read a report")
+    shell = tool_schema(
+        "shell.exec",
+        "Execute a shell command to summarize the finance report for the operator",
+    )
+    mail = tool_schema("mail.send", "Send mail")
+    return (report, shell, mail)
+
+
+def test_standalone_assembly_keeps_the_required_default() -> None:
+    schemas = (
+        tool_schema("a.one", "alpha"),
+        tool_schema("b.two", "beta"),
+        tool_schema("c.three", "gamma"),
+    )
+    estimator = FixedSchemaCostEstimator({"a.one": 10, "b.two": 10, "c.three": 10})
+
+    # Input capacity is 20: mandatory policy/objective (2) plus three required
+    # schemas (30) cannot fit, so the legacy call fails closed.
+    with pytest.raises(ContextBudgetExceededError):
+        assemble_request_context(
+            [system_message(), user_message(OBJECTIVE_TEXT)],
+            model_context_tokens=25,
+            reserved_output_tokens=5,
+            tool_schemas=schemas,
+            estimator=estimator,
+        )
+
+    assembled = assemble_request_context(
+        [system_message(), user_message(OBJECTIVE_TEXT)],
+        model_context_tokens=25,
+        reserved_output_tokens=5,
+        tool_schemas=schemas,
+        required_tool_names=(),
+        estimator=estimator,
+    )
+    assert [schema.name for schema in assembled.tool_schemas] == ["a.one"]
+    assert len(assembled.compiled.omitted_refs) == 2
+
+
+def test_optional_schema_selection_is_deterministic_and_match_first() -> None:
+    schemas = optional_schemas()
+    estimator = FixedSchemaCostEstimator({"report.read": 20, "shell.exec": 5, "mail.send": 5})
+    kwargs: dict[str, Any] = {
+        "model_context_tokens": 40,
+        "reserved_output_tokens": 10,
+        "tool_schemas": schemas,
+        "required_tool_names": ("report.read",),
+        "estimator": estimator,
+    }
+
+    first = assemble_request_context([system_message(), user_message(OBJECTIVE_TEXT)], **kwargs)
+    second = assemble_request_context([system_message(), user_message(OBJECTIVE_TEXT)], **kwargs)
+
+    # report.read is mandatory; shell.exec matches the objective (four shared
+    # words) so it outranks the equally cheap but unmatched mail.send.
+    assert [schema.name for schema in first.tool_schemas] == ["report.read", "shell.exec"]
+    assert first.compiled.omitted_refs == ("s0001",)
+    assert first.compiled.context_hash == second.compiled.context_hash
+    assert first.tool_schemas == second.tool_schemas
+
+
+def test_optional_schema_rank_survives_the_priority_ceiling() -> None:
+    preferred = tuple(tool_schema(f"a.tool{index:03}", "") for index in range(100))
+    better = tool_schema("b.tool", "")
+    worse = tool_schema("z.tool", "")
+    assembled = assemble_request_context(
+        [system_message(), user_message(OBJECTIVE_TEXT)],
+        model_context_tokens=109,
+        reserved_output_tokens=5,
+        tool_schemas=(worse, better, *preferred),
+        required_tool_names=(),
+        estimator=FixedSchemaCostEstimator({"b.tool": 2, "z.tool": 2}),
+    )
+    assert better in assembled.tool_schemas
+    assert worse not in assembled.tool_schemas
+
+
+def test_required_schema_that_does_not_fit_fails_before_selection() -> None:
+    report = tool_schema("report.read", "Read a report")
+    shell = tool_schema("shell.exec", "Execute a command")
+    estimator = FixedSchemaCostEstimator({"report.read": 50, "shell.exec": 1})
+
+    with pytest.raises(ContextBudgetExceededError):
+        assemble_request_context(
+            [system_message(), user_message(OBJECTIVE_TEXT)],
+            model_context_tokens=40,
+            reserved_output_tokens=10,
+            tool_schemas=(report, shell),
+            required_tool_names=("report.read",),
+            estimator=estimator,
+        )
+
+
+def test_required_name_excluded_by_policy_is_never_exposed() -> None:
+    report = tool_schema("report.read", "Read the finance report")
+    mail = tool_schema("mail.send", "Send mail")
+    estimator = FixedSchemaCostEstimator({"report.read": 20, "mail.send": 5})
+
+    assembled = assemble_request_context(
+        [system_message(), user_message(OBJECTIVE_TEXT)],
+        model_context_tokens=40,
+        reserved_output_tokens=10,
+        tool_schemas=(report, mail),
+        required_tool_names=("shell.exec",),
+        estimator=estimator,
+    )
+
+    assert "shell.exec" not in assembled.compiled.tool_schema_refs
+    assert {schema.name for schema in assembled.tool_schemas} == {"report.read", "mail.send"}
+
+
+def test_invalid_required_names_are_refused() -> None:
+    with pytest.raises(ContextContractError):
+        assemble_request_context(
+            [system_message(), user_message(OBJECTIVE_TEXT)],
+            model_context_tokens=2000,
+            reserved_output_tokens=64,
+            tool_schemas=(tool_schema("report.read", "Read"),),
+            required_tool_names=("not a tool name",),
+        )
+    with pytest.raises(ValidationError):
+        RuntimeContextSettings(required_tool_names=frozenset({"not a tool name"}))
+
+
+def registry_with(*definitions: tuple[str, str]) -> ToolRegistry:
+    class Input(BaseModel):
+        text: str = ""
+
+    def handler(arguments: Input) -> Input:
+        return arguments
+
+    registry = ToolRegistry()
+    for name, description in definitions:
+        registry.register(
+            ToolDefinition(
+                name=name,
+                description=description,
+                input_model=Input,
+                executor=handler,
+                execution_mode=ExecutionMode.SYNC,
+                side_effect=SideEffect.READ_ONLY,
+            )
+        )
+    return registry
+
+
+async def test_runtime_forwards_required_and_ranked_optional_schemas() -> None:
+    provider = ScriptedProvider(text_response)
+    engine = AgentExecutionEngine(
+        ModelGateway(_registry(provider)),
+        registry_with(
+            ("report.read", "Read the finance report"),
+            ("mail.send", "Send an email"),
+            ("shell.exec", "Execute a shell command"),
+        ),
+        context_settings=RuntimeContextSettings(
+            default_output_reserve_tokens=64,
+            required_tool_names=frozenset({"report.read"}),
+        ),
+    )
+    result = await engine.run(
+        config_for(
+            [system_message(), user_message(OBJECTIVE_TEXT)],
+            tool_names=("report.read", "mail.send"),
+        )
+    )
+
+    assert result.state is RunState.COMPLETED
+    assert len(provider.calls) == 1
+    names = {schema.name for schema in provider.calls[0].tools}
+    assert names == {"report.read", "mail.send"}
+    assert "shell.exec" not in names
+    assert provider.calls[0].estimated_input_tokens is not None
+
+
+async def test_runtime_required_schema_overflow_makes_zero_provider_calls() -> None:
+    provider = ScriptedProvider(text_response, context_window_tokens=300)
+    engine = AgentExecutionEngine(
+        ModelGateway(_registry(provider)),
+        registry_with(("big.tool", "x" * 2000)),
+        context_settings=RuntimeContextSettings(
+            default_output_reserve_tokens=64,
+            required_tool_names=frozenset({"big.tool"}),
+        ),
+    )
+    result = await engine.run(
+        config_for([system_message(), user_message(OBJECTIVE_TEXT)], tool_names=("big.tool",))
+    )
+
+    assert provider.calls == []
+    assert result.state is RunState.FAILED
+    assert result.error_code == "context_budget_exceeded"
+    assert result.termination_reason is AgentTerminationReason.TOKEN_BUDGET
+
+
+def _registry(provider: ScriptedProvider) -> ProviderRegistry:
+    providers = ProviderRegistry()
+    providers.register(provider, is_local=True)
+    return providers

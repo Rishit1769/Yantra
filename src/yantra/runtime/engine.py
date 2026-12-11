@@ -2130,6 +2130,7 @@ class AgentExecutionEngine:
             model_context_tokens=capacity,
             reserved_output_tokens=reserved,
             tool_schemas=tool_schemas,
+            required_tool_names=tuple(sorted(settings.required_tool_names)),
             settings=settings,
         )
 
