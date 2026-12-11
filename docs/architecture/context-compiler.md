@@ -56,6 +56,19 @@ Tool schemas are validated canonical JSON (`ToolSchemaContent`) and are indivisi
 - `max_entries`, `max_bytes` and a per-entry `max_entry_bytes` are enforced before insertion. Oversized payloads are refused before an entry is allocated, and eviction removes the least recently used entry first in a deterministic access order.
 - The cache is pure in-memory state: no I/O, persistence, retrieval or provider call. It is not yet wired into runtime assembly, which does not currently receive definition entries.
 
+### Scoped reuse with live authorization (7.5)
+
+`ScopedDefinitionCache` is the host accessor layered over that same bounded cache; it adds no second store. It binds one `DefinitionCache` and one host `DefinitionAccessAuthority`.
+
+- Insertion requires a `DefinitionAdmission` naming the exact grant ref/digest, source revision, model/tokenizer version, purpose/destination and an absolute `expires_at`. It is metadata, never authority: the accessor stores it with the entry and nothing is inferred from it.
+- Every served hit must present an admission identical to the stored one and is checked in this order: owner/tenant scope, exact binding match, expiry against the injected host clock, canonical digest recomputation, then the host authority. A wrong scope, stale grant/revision/model/purpose, expiry, digest mismatch, authority refusal or authority error all look exactly like a miss. The guarded API accepts no per-call `now`, so a caller cannot defeat expiry; only the clock injected at construction is consulted.
+- The authority is consulted on every hit, including repeats; it is never cached. A refusal or an exception discards the entry, so a revoked definition can be served by neither a later hit nor the accessor listing, and it also disappears from the underlying cache keys. Authority messages and exception text are never surfaced; the caller sees only absence.
+- `keys()` applies the same expiry, canonical digest and live authority checks as `fetch()`, so an independently revoked or tampered definition is absent from listing even before any fetch observes it. The accessor exposes no handle to the underlying `DefinitionCache`; there is no way to enumerate or read around expiry, lineage or authorization.
+- Because the committed primitive keys entries by exact definition identity `(owner_id, tenant_id, version, digest)`, at most one live admission is retained per identity. Inserting the same identity under a different admission deterministically replaces the prior admission rather than introducing a second store; a fetch with the replaced admission is a miss.
+- TTL is bounded at insertion: an already-expired admission is refused, and an expiry further than `max_ttl_seconds` (default `DEFAULT_DEFINITION_TTL_SECONDS`, ceiling `MAX_DEFINITION_TTL_SECONDS`) is refused.
+- Explicit invalidation by exact key or by grant/source-revision/model-version/purpose filter removes matching admitted entries; an empty invalidation call is refused. `prune()` drops expired entries. Plain entries inserted through `DefinitionCache.put` are untouched and are never served by the accessor.
+- Entry/byte caps, LRU eviction and digest verification are inherited unchanged; only host-authored immutable definitions are admitted, so no authorization decision, credential or protected retrieved payload enters the cache.
+
 ## Host-supplied supplemental segments (7.1-7.4)
 
 `assemble_host_request_context` is the explicit host-owned entry for optional skill, memory and summary bodies. It is a seam, not a loader: the host has already resolved, authorized and bounded each source, and passes a `HostSupplement` record. No retrieval, persistence, ambient call or SDK route is added.

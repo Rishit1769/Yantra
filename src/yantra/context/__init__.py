@@ -24,11 +24,14 @@ from yantra.context.compiler import (
 )
 from yantra.context.definitions import (
     DEFINITION_SCHEMA_VERSION,
+    DefinitionAccessAuthority,
+    DefinitionAdmission,
     DefinitionCache,
     DefinitionEntry,
     DefinitionKey,
     DefinitionKind,
     DefinitionPayload,
+    ScopedDefinitionCache,
     definition_digest,
 )
 from yantra.context.errors import (
@@ -66,6 +69,8 @@ __all__ = [
     "ContextModelLimitUnavailableError",
     "ContextSegment",
     "ContextTrust",
+    "DefinitionAccessAuthority",
+    "DefinitionAdmission",
     "DefinitionCache",
     "DefinitionEntry",
     "DefinitionKey",
@@ -73,6 +78,7 @@ __all__ = [
     "DefinitionPayload",
     "HostSupplement",
     "RuntimeContextSettings",
+    "ScopedDefinitionCache",
     "SegmentKind",
     "SegmentReference",
     "SegmentSpec",

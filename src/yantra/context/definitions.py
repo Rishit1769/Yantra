@@ -29,8 +29,10 @@ access.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -54,6 +56,10 @@ MAX_DEFINITION_ENTRIES = 128
 MAX_DEFINITION_CACHE_BYTES = 1_048_576
 #: Inline definition body cap, applied before canonical encoding.
 MAX_DEFINITION_TEXT_BYTES = 16_384
+#: Default upper bound on how far ahead a reusable admission may expire.
+DEFAULT_DEFINITION_TTL_SECONDS = 900
+#: Absolute ceiling for any single admission TTL.
+MAX_DEFINITION_TTL_SECONDS = 3600
 
 _IDENTIFIER_PATTERN = r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$"
 _VERSION_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,127}$"
@@ -153,6 +159,33 @@ class DefinitionKey(BaseModel):
         return self.owner_id == principal.owner_id and self.tenant_id == principal.tenant_id
 
 
+class DefinitionAdmission(BaseModel):
+    """Trusted host binding under which one verified definition may be reused.
+
+    This record is *not* authority. It names the exact grant, source revision,
+    model/tokenizer version, purpose/destination and expiry the host attached to
+    an insertion. Every served hit must present an identical admission and must
+    additionally pass the host's live authorization check; the cache itself
+    never stores or infers an access decision.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    grant_ref: str = Field(pattern=_IDENTIFIER_PATTERN)
+    grant_digest: str = Field(pattern=_DIGEST_PATTERN)
+    source_revision: str = Field(pattern=_VERSION_PATTERN)
+    model_version: str = Field(pattern=_VERSION_PATTERN)
+    purpose: str = Field(pattern=_IDENTIFIER_PATTERN)
+    expires_at: datetime
+
+    @field_validator("expires_at")
+    @classmethod
+    def _expires_at_is_aware(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("expires_at must be timezone-aware")
+        return value
+
+
 class DefinitionEntry(BaseModel):
     """One retained definition, frozen and tied to its verified identity."""
 
@@ -161,6 +194,9 @@ class DefinitionEntry(BaseModel):
     key: DefinitionKey
     payload: DefinitionPayload
     size_bytes: int = Field(ge=1)
+    #: Present only for entries admitted through :class:`ScopedDefinitionCache`;
+    #: plain primitive insertions stay reusable by the direct cache API alone.
+    admission: DefinitionAdmission | None = None
 
 
 class DefinitionCache:
@@ -222,6 +258,14 @@ class DefinitionCache:
         """
         return tuple(entry.key for entry in self._entries.values())
 
+    def entries(self) -> tuple[DefinitionEntry, ...]:
+        """Return retained entries from least to most recently used.
+
+        Read-only view for a host accessor that must inspect admission metadata.
+        It does not change access order and cannot span the bound scope.
+        """
+        return tuple(self._entries.values())
+
     def get(self, key: DefinitionKey) -> DefinitionEntry | None:
         """Return the exact verified definition, marking it most recently used.
 
@@ -239,14 +283,21 @@ class DefinitionCache:
         self._entries[identity] = entry
         return entry
 
-    def put(self, key: DefinitionKey, payload: DefinitionPayload) -> DefinitionEntry:
+    def put(
+        self,
+        key: DefinitionKey,
+        payload: DefinitionPayload,
+        *,
+        admission: DefinitionAdmission | None = None,
+    ) -> DefinitionEntry:
         """Verify and retain a definition, evicting least recently used entries.
 
         The key must be inside the bound principal's owner/tenant scope; a
         foreign key is refused before any digest work or storage. The digest is
         recomputed from the canonical payload. On any mismatch the cache is left
         untouched: the supplied key is never rewritten and no substitute entry is
-        stored.
+        stored. ``admission`` is opaque host metadata; the primitive cache never
+        evaluates it.
         """
         if not key.belongs_to(self._principal):
             raise ContextContractError("definition key is outside the bound principal scope")
@@ -259,7 +310,9 @@ class DefinitionCache:
         if size_bytes > self._max_bytes:
             raise ContextContractError("definition exceeds the cache byte capacity")
 
-        entry = DefinitionEntry(key=key, payload=payload, size_bytes=size_bytes)
+        entry = DefinitionEntry(
+            key=key, payload=payload, size_bytes=size_bytes, admission=admission
+        )
         identity = key.as_tuple()
         existing = self._entries.pop(identity, None)
         if existing is not None:
@@ -293,16 +346,257 @@ class DefinitionCache:
             self._total_bytes -= evicted.size_bytes
 
 
+@runtime_checkable
+class DefinitionAccessAuthority(Protocol):
+    """Host-owned live authorization and lineage check for one reuse.
+
+    Implementations must consult current host state (grant status, source
+    revision, provider/model policy) and return whether this exact principal,
+    identity and admission may still be served. They are called on every hit,
+    never cached, and must not trust caller-supplied booleans.
+    """
+
+    def is_authorized(
+        self,
+        *,
+        principal: Principal,
+        key: DefinitionKey,
+        admission: DefinitionAdmission,
+    ) -> bool:
+        """Return whether this exact reuse is currently authorized."""
+        ...
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class ScopedDefinitionCache:
+    """Host accessor adding live authorization, scoping and expiry to reuse.
+
+    It wraps one :class:`DefinitionCache` instead of introducing a second store,
+    so entry/byte caps, digest verification, owner/tenant scope binding and LRU
+    eviction keep their existing semantics. On top of that it enforces:
+
+    * every served hit presents an admission identical to the one stored at
+      insertion (grant ref/digest, source revision, model version, purpose and
+      expiry), and re-verifies the canonical payload digest;
+    * the host :class:`DefinitionAccessAuthority` is asked on every hit, even a
+      repeat hit; a refusal discards the entry immediately;
+    * listing (:meth:`keys`) applies the same expiry, digest lineage and live
+      authority checks as a fetch, so a revoked or tampered definition is
+      invisible to enumeration even before any fetch observes it;
+    * expiry is evaluated against the injected host clock alone; the guarded API
+      never accepts a caller-supplied ``now`` that could defeat expiry;
+    * TTL is bounded by ``max_ttl_seconds`` at insertion time;
+    * explicit invalidation by exact key or by grant/source/model/purpose
+      dimensions removes matching entries, so revoked items also disappear from
+      listing.
+
+    The accessor never stores an authorization decision, credential material or
+    protected retrieved payload: only host-authored immutable definitions can be
+    admitted, exactly as the underlying cache already requires. The underlying
+    :class:`DefinitionCache` is an implementation detail, not a public handle:
+    callers cannot reach around expiry or authorization through it.
+
+    The committed primitive keys entries by exact definition identity (owner,
+    tenant, version, digest) only, so at most one live admission is retained per
+    identity. ``put`` under a different admission replaces the previous admission
+    for that identity (deterministic replacement rather than a second store);
+    fetching with the replaced admission then looks like a miss.
+    """
+
+    def __init__(
+        self,
+        cache: object,
+        authority: object,
+        *,
+        clock: Callable[[], datetime] | None = None,
+        max_ttl_seconds: int = DEFAULT_DEFINITION_TTL_SECONDS,
+    ) -> None:
+        if not isinstance(cache, DefinitionCache):
+            raise ContextContractError("a DefinitionCache is required for scoped reuse")
+        if not isinstance(authority, DefinitionAccessAuthority):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ContextContractError("a host DefinitionAccessAuthority is required")
+        if not 1 <= max_ttl_seconds <= MAX_DEFINITION_TTL_SECONDS:
+            raise ContextContractError(
+                f"max_ttl_seconds must be between 1 and {MAX_DEFINITION_TTL_SECONDS}"
+            )
+        self._cache = cache
+        self._authority = authority
+        self._clock = clock or _utc_now
+        self._max_ttl_seconds = max_ttl_seconds
+
+    @property
+    def principal(self) -> Principal:
+        return self._cache.principal
+
+    @property
+    def max_ttl_seconds(self) -> int:
+        return self._max_ttl_seconds
+
+    def put(
+        self,
+        key: DefinitionKey,
+        payload: DefinitionPayload,
+        *,
+        admission: DefinitionAdmission,
+    ) -> DefinitionEntry:
+        """Admit a verified definition for reuse under one bounded admission."""
+        current = self._current_time()
+        if admission.expires_at <= current:
+            raise ContextContractError("definition admission is already expired")
+        if admission.expires_at - current > timedelta(seconds=self._max_ttl_seconds):
+            raise ContextContractError("definition admission exceeds the bounded TTL")
+        return self._cache.put(key, payload, admission=admission)
+
+    def fetch(
+        self,
+        key: DefinitionKey,
+        *,
+        admission: DefinitionAdmission,
+    ) -> DefinitionEntry | None:
+        """Serve one admitted definition or return ``None`` exactly like a miss.
+
+        A wrong scope, a stale revision/grant/model/purpose binding, an expired
+        admission, a digest mismatch, an authority refusal or an authority error
+        all look identical to a missing entry. Refused, expired, tampered or
+        undeclinable entries are removed, so they cannot be served or listed
+        later. No authority message or exception text reaches the caller.
+        """
+        if not key.belongs_to(self._cache.principal):
+            return None
+        entry = self._cache.get(key)
+        if entry is None:
+            return None
+        stored = entry.admission
+        if stored is None or stored != admission:
+            return None
+        if stored.expires_at <= self._current_time():
+            self._cache.discard(key)
+            return None
+        if definition_digest(entry.payload) != key.digest:
+            self._cache.discard(key)
+            return None
+        if not self._is_live(key, stored):
+            self._cache.discard(key)
+            return None
+        return entry
+
+    def keys(self) -> tuple[DefinitionKey, ...]:
+        """Return live admitted identities from least to most recently used.
+
+        Every listed entry passes the same expiry, canonical digest and live
+        authority checks as a fetch, in that order, so an independently revoked
+        grant is absent from listing before any fetch observes it. Expired,
+        tampered, refused or undeclinable entries are pruned. Entries inserted
+        through the plain primitive API (no admission) are not exposed here.
+        """
+        self._prune()
+        retained: list[DefinitionKey] = []
+        for entry in self._cache.entries():
+            stored = entry.admission
+            if stored is None:
+                continue
+            if definition_digest(entry.payload) != entry.key.digest:
+                self._cache.discard(entry.key)
+                continue
+            if not self._is_live(entry.key, stored):
+                self._cache.discard(entry.key)
+                continue
+            retained.append(entry.key)
+        return tuple(retained)
+
+    def invalidate(
+        self,
+        key: DefinitionKey | None = None,
+        *,
+        grant_ref: str | None = None,
+        source_revision: str | None = None,
+        model_version: str | None = None,
+        purpose: str | None = None,
+    ) -> int:
+        """Discard admitted entries matching every provided selector.
+
+        At least one selector is required, so a mistaken empty call cannot drop
+        the whole cache. Plain primitive entries are never touched.
+        """
+        filters = (grant_ref, source_revision, model_version, purpose)
+        if key is None and all(value is None for value in filters):
+            raise ContextContractError("explicit invalidation requires a key or scope filter")
+        removed = 0
+        for entry in self._cache.entries():
+            stored = entry.admission
+            if stored is None:
+                continue
+            if key is not None and entry.key != key:
+                continue
+            if grant_ref is not None and stored.grant_ref != grant_ref:
+                continue
+            if source_revision is not None and stored.source_revision != source_revision:
+                continue
+            if model_version is not None and stored.model_version != model_version:
+                continue
+            if purpose is not None and stored.purpose != purpose:
+                continue
+            if self._cache.discard(entry.key):
+                removed += 1
+        return removed
+
+    def prune(self) -> int:
+        """Discard every expired admitted entry; return how many were removed."""
+        return self._prune()
+
+    def _prune(self) -> int:
+        current = self._current_time()
+        removed = 0
+        for entry in self._cache.entries():
+            stored = entry.admission
+            if stored is None or stored.expires_at > current:
+                continue
+            if self._cache.discard(entry.key):
+                removed += 1
+        return removed
+
+    def _is_live(self, key: DefinitionKey, admission: DefinitionAdmission) -> bool:
+        """Ask the host authority once; any denial or error means no content.
+
+        A raising authority is treated as a refusal rather than propagated, so a
+        host message, stack detail or authorization reason never reaches the
+        caller. The caller then behaves exactly as for a missing entry.
+        """
+        try:
+            return (
+                self._authority.is_authorized(
+                    principal=self._cache.principal, key=key, admission=admission
+                )
+                is True
+            )
+        except Exception:  # noqa: BLE001 - failures must fail closed, not leak
+            return False
+
+    def _current_time(self) -> datetime:
+        value = self._clock()
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ContextContractError("the definition cache clock must be timezone-aware")
+        return value
+
+
 __all__ = [
+    "DEFAULT_DEFINITION_TTL_SECONDS",
     "DEFINITION_SCHEMA_VERSION",
     "MAX_DEFINITION_BYTES",
     "MAX_DEFINITION_CACHE_BYTES",
     "MAX_DEFINITION_ENTRIES",
     "MAX_DEFINITION_TEXT_BYTES",
+    "MAX_DEFINITION_TTL_SECONDS",
+    "DefinitionAccessAuthority",
+    "DefinitionAdmission",
     "DefinitionCache",
     "DefinitionEntry",
     "DefinitionKey",
     "DefinitionKind",
     "DefinitionPayload",
+    "ScopedDefinitionCache",
     "definition_digest",
 ]
