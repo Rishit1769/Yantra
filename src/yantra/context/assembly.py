@@ -43,6 +43,7 @@ from yantra.context.segments import (
 )
 from yantra.context.tokens import (
     MAX_SEGMENT_CONTENT_BYTES,
+    MAX_SEGMENTS,
     ConservativeTokenEstimator,
     TokenEstimator,
     utf8_length,
@@ -68,6 +69,14 @@ MAX_HOST_SUPPLEMENTS = 32
 MAX_SUPPLEMENT_TEXT_BYTES = 16_384
 #: Maximum combined UTF-8 bytes of supplemental bodies per request.
 MAX_SUPPLEMENT_TOTAL_TEXT_BYTES = 131_072
+#: Hard pre-render ceiling on the total UTF-8 text of one raw message list.
+#: Canonical rendering only adds transport framing, so a list above the product
+#: of the inline segment cap and the segment cap can never compile; refusing it
+#: early keeps hostile payloads away from rendering and estimation.
+MAX_INPUT_TEXT_BYTES = MAX_SEGMENT_CONTENT_BYTES * MAX_SEGMENTS
+# A raw window can have more messages than compiled segments because linked
+# tool calls and their results occupy one segment.
+MAX_INPUT_MESSAGES = MAX_SEGMENTS * 16
 
 _SUPPLEMENT_KINDS = frozenset({SegmentKind.SKILL, SegmentKind.MEMORY, SegmentKind.SUMMARY})
 #: Supplemental data never carries host trust or private model reasoning.
@@ -367,6 +376,52 @@ def _units(messages: Sequence[Message]) -> tuple[_Unit, ...]:
     return (*policy_units, *((objective_unit,) if objective_unit else ()), *normalized)
 
 
+def _bounded_units(
+    messages: Sequence[Message],
+    *,
+    tool_schema_count: int,
+    supplement_count: int,
+) -> tuple[_Unit, ...]:
+    """Classify raw messages into bounded units before any expensive work.
+
+    The returned tuple is the explicit bounded history shape: trusted policy,
+    the mandatory recent objective and indivisible assistant/tool groups, with
+    no truncation. It refuses, with typed errors, any input that could never
+    compile:
+
+    * classified units plus supplied schemas plus supplements above
+      ``MAX_SEGMENTS`` — the compiler would reject the same request after
+      rendering and estimation;
+    * one message body above ``MAX_SEGMENT_CONTENT_BYTES`` — its rendered unit
+      could never fit the inline segment cap;
+    * total raw text above ``MAX_INPUT_TEXT_BYTES``.
+
+    Counting characters/bytes is cheap and allocation-light; canonical JSON
+    rendering, regex tokenization and estimator calls happen only after this
+    guard passes.
+    """
+    units = _units(messages)
+    if len(units) + tool_schema_count + supplement_count > MAX_SEGMENTS:
+        raise ContextContractError(f"at most {MAX_SEGMENTS} segments may be compiled")
+    total_text = 0
+    for message in messages:
+        message_text = 0
+        for block in message.content:
+            if not isinstance(block, TextContent):
+                continue
+            # Characters never outnumber UTF-8 bytes, so oversized strings are
+            # refused before they are encoded.
+            if len(block.text) > MAX_SEGMENT_CONTENT_BYTES:
+                raise ContextContractError("a message body exceeds the inline context cap")
+            message_text += utf8_length(block.text)
+        if message_text > MAX_SEGMENT_CONTENT_BYTES:
+            raise ContextContractError("a message body exceeds the inline context cap")
+        total_text += message_text
+        if total_text > MAX_INPUT_TEXT_BYTES:
+            raise ContextContractError("raw context exceeds the pre-render byte cap")
+    return units
+
+
 def _objective_tokens(messages: Sequence[Message]) -> frozenset[str]:
     """Return the trusted-as-data word set of the active user objective."""
     for message in reversed(messages):
@@ -449,6 +504,12 @@ def _assemble_request_context(
             "output reserve plus safety margin leaves no input capacity"
         )
 
+    if len(messages) > MAX_INPUT_MESSAGES:
+        raise ContextContractError("raw message window exceeds the context count cap")
+    if len(tool_schemas) + len(supplements) >= MAX_SEGMENTS:
+        raise ContextContractError(f"at most {MAX_SEGMENTS} segments may be compiled")
+    bounded_messages = tuple(messages)
+
     names = [schema.name for schema in tool_schemas]
     if len(names) != len(set(names)):
         raise ContextContractError("tool schema names must be unique")
@@ -464,8 +525,15 @@ def _assemble_request_context(
         # Policy wins: a required name that was not authorized stays undisclosed.
         required_names = requested & available_names
 
+    # Bounded history is classified and checked before estimator injection,
+    # objective tokenization, schema ranking or canonical rendering.
+    units = _bounded_units(
+        bounded_messages,
+        tool_schema_count=len(tool_schemas),
+        supplement_count=len(supplements),
+    )
     resolved_estimator: TokenEstimator = estimator or ConservativeTokenEstimator()
-    objective_tokens = _objective_tokens(tuple(messages))
+    objective_tokens = _objective_tokens(bounded_messages)
     optional = tuple(schema for schema in tool_schemas if schema.name not in required_names)
     try:
         optional_order = sorted(
@@ -477,7 +545,6 @@ def _assemble_request_context(
     optional_rank = {schema.name: position for position, schema in enumerate(optional_order)}
     schema_ids: dict[str, str] = {}
 
-    units = _units(tuple(messages))
     specs: list[SegmentSpec] = []
     order: dict[str, tuple[int, tuple[Message, ...]]] = {}
     try:
@@ -669,6 +736,7 @@ __all__ = [
     "AssembledRequest",
     "HostSupplement",
     "MAX_HOST_SUPPLEMENTS",
+    "MAX_INPUT_TEXT_BYTES",
     "MAX_SUPPLEMENT_TEXT_BYTES",
     "MAX_SUPPLEMENT_TOTAL_TEXT_BYTES",
     "MESSAGE_UNIT_SCHEMA_VERSION",

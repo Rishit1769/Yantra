@@ -27,6 +27,11 @@ Compiled per-segment fields follow the approved schema: `segment_id`, `kind`, `r
 ## Sizes and estimation
 
 - Text is capped at 65 536 UTF-8 bytes, tool schemas at 32 768 bytes and a compilation at 256 segments, before any estimation runs.
+- `assembly` adds earlier raw-input guards than the pure compiler, so hostile or accidental payloads are refused before canonical JSON rendering, regex tokenization, schema ranking or any estimator call:
+  - the classified units plus supplied schemas plus supplements may not exceed `MAX_SEGMENTS`; this reproduces the compiler's cap exactly, so every previously compilable request still compiles;
+  - one message body above `MAX_SEGMENT_CONTENT_BYTES` (checked per text block, and in UTF-8 bytes per message) is refused, because its rendered unit could never fit the inline segment cap;
+  - the raw window is capped before iteration at `MAX_INPUT_MESSAGES` (`MAX_SEGMENTS * 16`) and total raw message text at `MAX_INPUT_TEXT_BYTES` (`MAX_SEGMENT_CONTENT_BYTES * MAX_SEGMENTS`).
+- These guards never truncate: policy, the active objective and indivisible assistant/tool groups are classified first and either fit whole or the request fails with `ContextContractError`.
 - The default `ConservativeTokenEstimator` counts one token per UTF-8 byte. Configure a safety margin for message framing. A provider-aware `TokenEstimator` can be injected and the resulting estimate is covered by the digest.
 - References are never dereferenced: the estimator scores the reference string only.
 
@@ -77,7 +82,7 @@ Tool schemas are validated canonical JSON (`ToolSchemaContent`) and are indivisi
 
 ## Errors
 
-- `ContextContractError` — invalid segment, duplicate id, trust/role violation, invalid or oversized schema, oversize text, no active user objective.
+- `ContextContractError` — invalid segment, duplicate id, trust/role violation, invalid or oversized schema, oversize text, raw input over the pre-render count/byte ceiling, no active user objective.
 - `ContextBudgetExceededError` — mandatory material plus output reserve exceeds capacity. Raised before any provider call.
 - `ContextModelLimitUnavailableError` — the selected model's real context window is unknown while compilation is explicitly enabled.
 
