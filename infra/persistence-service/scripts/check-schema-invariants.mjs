@@ -99,6 +99,11 @@ const REQUIRED_UNIQUE_TUPLES = [
   ["EffectEvidence", ["effectId", "attemptNumber"], "write-once host-owned evidence per effect attempt"],
   ["EffectSettlement", ["effectId", "attemptNumber"], "exactly-once settlement per effect attempt"],
   ["EffectObservation", ["effectId", "attemptNumber"], "one committed observation per effect attempt"],
+  ["MemoryIndexEntry", ["memoryId", "ownerId", "tenantId", "sourceEpoch"], "one index entry per memory and epoch"],
+  ["MemoryIndexEpoch", ["ownerId", "tenantId"], "one authoritative retrieval epoch per scope"],
+  ["MemoryRetentionEvidence", ["memoryId", "ownerId", "tenantId", "sourceEpoch"], "one retention evidence per memory and epoch"],
+  ["MemoryRevocation", ["revocationId", "ownerId", "tenantId"], "addressable revocation evidence"],
+  ["MemoryRecord", ["memoryId", "ownerId", "tenantId"], "scoped exact memory tuple for evidence binding"],
 ];
 for (const [model, tuple, why] of REQUIRED_UNIQUE_TUPLES) {
   const body = models.get(model);
@@ -122,6 +127,41 @@ const eventRunScoped = [...eventBody.matchAll(/@relation\(([^)]*)\)/g)].some((ma
   return ["runId", "sessionId"].every((field) => relationFields.includes(field));
 });
 if (!eventRunScoped) fail("Event must reference Run through (runId, sessionId, ownerId, tenantId)");
+
+// Protected keyword memory (dream_build.md 14.2-14.5): the derived lexical
+// column needs a GIN index for scoped containment, and the existing memory
+// metadata must not grow a plaintext corpus column.
+const memoryIndexEntryBody = models.get("MemoryIndexEntry") ?? "";
+if (!/@@index\(\[lexemes\],\s*type:\s*Gin\)/.test(memoryIndexEntryBody)) {
+  fail("MemoryIndexEntry.lexemes needs a GIN index for bounded keyword search");
+}
+if (!/@@index\(\[ownerId,\s*tenantId,\s*sourceEpoch\]\)/.test(memoryIndexEntryBody)) {
+  fail("MemoryIndexEntry needs a scoped (ownerId, tenantId, sourceEpoch) index");
+}
+const memoryRecordBody = models.get("MemoryRecord") ?? "";
+for (const field of ["content", "text", "body", "snippet", "plaintext"]) {
+  if (new RegExp(`^\\s*${field}\\s+[A-Za-z]`, "m").test(memoryRecordBody)) {
+    fail(`MemoryRecord must not store plaintext ${field}; use a protected locator and derived index`);
+  }
+}
+
+// Index and retention evidence must bind the exact scoped memory tuple so the
+// database refuses a forged pointer; revocation evidence stays independent of
+// the payload it deletes.
+for (const model of ["MemoryIndexEntry", "MemoryRetentionEvidence"]) {
+  const body = models.get(model) ?? "";
+  const scopedMemoryRelation = [...body.matchAll(/@relation\(([^)]*)\)/g)].some((match) => {
+    const fieldsMatch = match[1].match(/fields:\s*\[([^\]]+)\]/);
+    return fieldsMatch !== null && normalize(fieldsMatch[1]).includes("memoryId");
+  });
+  if (!scopedMemoryRelation) {
+    fail(`${model} must relate to MemoryRecord through (memoryId, ownerId, tenantId)`);
+  }
+}
+const revocationBody = models.get("MemoryRevocation") ?? "";
+if (/@relation\([^)]*fields:\s*\[[^\]]*memoryId/.test(revocationBody)) {
+  fail("MemoryRevocation must not reference the payload row; tombstones outlive deletion");
+}
 
 // Serialized enum values shared with the Python contracts.
 const runStateValues = ["created", "queued", "ready", "resource_blocked", "running"];

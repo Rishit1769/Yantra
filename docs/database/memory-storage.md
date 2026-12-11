@@ -14,9 +14,36 @@ The handler re-verifies every returned candidate before it reaches the wire: own
 
 When no protected-retrieval port is injected, the route fails closed with `503 persistence_unavailable` and `GET /v1/capabilities` continues to report `keywordSearch: false`. Vectors, pgvector, external embedding calls and an embedding provider are deliberately not implemented; similarity is never authorization and a returned snippet is never an instruction.
 
+### Schema foundations for protected keyword memory
+
+Migration `20261202060000_memory_protected_index` adds the durable PostgreSQL foundations the later protected-retrieval adapter needs. It is additive: no existing table, column or enum is altered, the frozen `20261202000000_init` migration is untouched, and no HTTP route, capability or Python storage changes with it.
+
+- `memory_index_entry` is a separately protected derived lexical index. `lexemes` are **sensitive derived data**: bounded, normalized terms derived from protected content, themselves protected, and covered by the same retention/revocation/purge path as the record they came from. They are never a full payload, snippet or embedding. A `search_vector` generated column, derived through the pinned `yantra_memory_lexemes_tsv(text[])` immutable helper (`to_tsvector('pg_catalog.simple'::regconfig, array_to_string(terms, ' '))`), plus a GIN index is the actual PostgreSQL full-text access path, alongside a GIN index on `lexemes` for containment; `(owner_id, tenant_id, source_epoch)` and `(owner_id, tenant_id, expires_at)` are indexed. `memory_id` is bound to `memory_record` through the exact `(memory_id, owner_id, tenant_id)` tuple, so the database refuses evidence that points at another owner's or tenant's record. The existing `MemoryRecord` metadata is unchanged and gains no plaintext column.
+- `memory_index_epoch` is the authoritative per-scope retrieval epoch (one row per owner/tenant). A correction, deletion or revocation bumps `epoch`; an entry written at an older epoch is unreachable even while its row survives.
+- `memory_retention_evidence` is the authoritative expiry for one memory record at one exact epoch (`retention`, `expires_at`, `evidence_digest`), also bound by the composite memory foreign key.
+- `memory_revocation` is the append-only tombstone ledger. A `memory_id` row denies that record; a `NULL` `memory_id` is a scope-wide revocation. It deliberately has **no** foreign key to `memory_record`, so the tombstone survives physical deletion of the payload; the owner/tenant foreign key and the scope columns still fence it.
+
+All four tables are owner/tenant scoped with composite foreign keys to `owner` (`ON DELETE CASCADE`) and `owner_id`/`tenant_id` are `NOT NULL`. Availability is fail-closed: a record is served only when an epoch row exists at the entry's exact epoch, retention evidence exists for the same tuple, `expires_at` is absent or after database time, and no revocation covers the entry. Legacy `memory_record` rows and rows restored without matching epoch/retention evidence are therefore unavailable rather than implicitly trusted; a scope with no epoch row serves nothing.
+
+The migration enforces bounded derivations at insertion with database CHECK constraints (Prisma cannot express these declaratively, so they live in the migration's marked custom-DDL block along with the generated column and the GIN vector index): `term_count` is 0..512, exactly `cardinality(lexemes)`, total lexeme bytes are at most 8192, the array is present and contains neither null nor empty lexemes, `source_digest`/`evidence_digest` are lowercase hex SHA-256, epochs are non-negative, and revocation/epoch reason codes are 1..128 bytes. The pinned query shape a later adapter must use is:
+
+```
+WHERE e.owner_id = $1 AND e.tenant_id = $2
+  AND e.search_vector @@ websearch_to_tsquery('pg_catalog.simple'::regconfig, $3)
+  AND (r.expires_at IS NULL OR r.expires_at > clock_timestamp())
+  AND NOT EXISTS (SELECT 1 FROM memory_revocation v
+                   WHERE v.owner_id = e.owner_id AND v.tenant_id = e.tenant_id
+                     AND (v.memory_id IS NULL OR v.memory_id = e.memory_id)
+                     AND v.source_epoch >= e.source_epoch)
+```
+
+The text search configuration is pinned to `pg_catalog.simple` so retrieval never depends on a locale or `default_text_search_config`; changing it is a schema change and must bump `memory_index_epoch`. Prisma introspection (and `prisma migrate dev` drift) sees the generated column, the GIN vector index and the CHECK constraints as extra database objects — they are maintained by the migration, not the datamodel, and the migration invariant check asserts them explicitly while excluding the marked block from its `prisma migrate diff` reproducibility comparison.
+
+This slice deliberately stops at schema. There is still no host port that writes `lexemes`, no keyword query in the service, and `keywordSearch` remains `false`. The query composition, protected content hydration and snippet extraction belong to the separate protected-memory retrieval task.
+
 ### Still required before `keywordSearch` can turn true
 
-1. Protected indexing and retrieval for the deployed store, including content hydration from protected storage (not from `content_ref` text) and an owner/tenant-scoped candidate query.
-2. Retention/derived-deletion: tombstone-driven invalidation of keyword hits, derived summaries and any embeddings, with restore reapplying the tombstone manifest (dream_build.md 14.3-14.5). The current seam only rejects a candidate that the host port already marks inactive or expired.
+1. Protected *content* retrieval (not index-only) and the host port that derives and writes `lexemes`; the schema added above is the durable substrate, not the implementation.
+2. A retention/derived-deletion worker that bumps `memory_index_epoch`, writes `memory_revocation`, deletes index entries and reapplies the tombstone manifest after restore (dream_build.md 14.3-14.5). The current seam only rejects a candidate that the host port already marks inactive or expired.
 3. An optional embedding strategy with model/version/dimension metadata if vectors are later approved; it must remain off by default and never send content to an embedding model without explicit authorization.
-4. Live PostgreSQL fixture coverage for the protected port; the current tests use a fake port and never touch protected storage.
+4. Live PostgreSQL fixture coverage for the real protected port; the schema itself is now covered by the live fixture, but the handler still uses a fake port.

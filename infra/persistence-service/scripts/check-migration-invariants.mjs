@@ -53,13 +53,38 @@ function splitStatements(source) {
 let sqlPaths;
 let sql;
 let sqlSources;
+let customSql = "";
 try {
   sqlPaths = migrationFiles();
   sqlSources = sqlPaths.map((path) => readFileSync(path, "utf8"));
-  sql = sqlSources.join("\n");
+  // Custom DDL that Prisma cannot express declaratively is wrapped in
+  // `-- yantra:custom-begin` / `-- yantra:custom-end` markers. The
+  // reproducibility comparison below only covers the Prisma-managed statements;
+  // the custom block is asserted against explicit expectations instead.
+  const split = splitCustomBlocks(sqlSources.join("\n"));
+  sql = split.prisma;
+  customSql = split.custom;
 } catch (error) {
   console.error(`Cannot read migrations: ${error.message}`);
   process.exit(1);
+}
+
+function splitCustomBlocks(source) {
+  const CUSTOM_BEGIN = "-- yantra:custom-begin";
+  const CUSTOM_END = "-- yantra:custom-end";
+  const prismaParts = [];
+  const customParts = [];
+  let rest = source;
+  while (rest.includes(CUSTOM_BEGIN)) {
+    const start = rest.indexOf(CUSTOM_BEGIN);
+    const end = rest.indexOf(CUSTOM_END, start);
+    if (end === -1) throw new Error("unterminated yantra:custom block");
+    prismaParts.push(rest.slice(0, start));
+    customParts.push(rest.slice(start + CUSTOM_BEGIN.length, end));
+    rest = rest.slice(end + CUSTOM_END.length);
+  }
+  prismaParts.push(rest);
+  return { prisma: prismaParts.join("\n"), custom: customParts.join("\n") };
 }
 
 // When validating the repository's migration set, the initial migration must
@@ -173,6 +198,10 @@ const REQUIRED_UNIQUE = [
   ["effect_evidence", ["effect_id", "attempt_number"], "write-once host-owned evidence per attempt"],
   ["effect_settlement", ["effect_id", "attempt_number"], "exactly-once settlement per attempt"],
   ["effect_observation", ["effect_id", "attempt_number"], "one committed observation per attempt"],
+  ["memory_index_epoch", ["owner_id", "tenant_id"], "one authoritative retrieval epoch per scope"],
+  ["memory_index_entry", ["memory_id", "owner_id", "tenant_id", "source_epoch"], "one index entry per memory and epoch"],
+  ["memory_retention_evidence", ["memory_id", "owner_id", "tenant_id", "source_epoch"], "one retention evidence per memory and epoch"],
+  ["memory_revocation", ["revocation_id", "owner_id", "tenant_id"], "addressable revocation evidence"],
 ];
 for (const [table, tuple, why] of REQUIRED_UNIQUE) {
   if (!hasUnique(table, tuple)) fail(`${table} is missing unique(${tuple.join(", ")}) for ${why}`);
@@ -184,6 +213,72 @@ if (!hasIndex("schedule_occurrence", ["status", "due_at"])) {
   fail("schedule_occurrence is missing index(status, due_at)");
 }
 if (!hasIndex("approval", ["expires_at"])) fail("approval is missing index(expires_at)");
+
+// The derived lexical index must be GIN-backed (Prisma emits USING GIN, which
+// the B-tree index parser above intentionally ignores).
+if (!/CREATE INDEX "memory_index_entry_lexemes_idx" ON "memory_index_entry" USING GIN \("lexemes"\);/.test(sql)) {
+  fail("memory_index_entry is missing its GIN lexemes index");
+}
+for (const table of ["memory_index_epoch", "memory_index_entry", "memory_retention_evidence", "memory_revocation"]) {
+  if (!tables.has(table)) fail(`protected memory foundation table ${table} is missing`);
+}
+
+// Custom (non-Prisma-expressible) invariants for protected keyword memory. The
+// full-text access path must pin an explicit text search configuration, and the
+// bounded-derivation CHECK constraints must exist. These run only for the
+// repository-wide set, not for a focused single-file probe.
+if (process.argv[2] === undefined) {
+  const CUSTOM_REQUIRED = [
+    [
+      "a stored tsvector generated from lexemes with the pinned simple configuration",
+      /CREATE FUNCTION "yantra_memory_lexemes_tsv"\("terms" text\[\]\) RETURNS tsvector\s+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE\s+AS \$\$ SELECT to_tsvector\('pg_catalog\.simple'::regconfig, array_to_string\(\$1, ' '\)\) \$\$;/,
+    ],
+    [
+      "a generated search_vector column derived from lexemes",
+      /ALTER TABLE "memory_index_entry" ADD COLUMN "search_vector" tsvector\s+GENERATED ALWAYS AS \("yantra_memory_lexemes_tsv"\("lexemes"\)\) STORED;/,
+    ],
+    [
+      "a GIN index on the stored full-text vector",
+      /CREATE INDEX "memory_index_entry_search_vector_idx"\s+ON "memory_index_entry" USING GIN \("search_vector"\);/,
+    ],
+    [
+      "a lexeme count/byte/cardinality consistency check",
+      /ADD CONSTRAINT "memory_index_entry_lexeme_bounds" CHECK \(\s*"term_count" >= 0\s+AND "term_count" <= 512\s+AND cardinality\("lexemes"\) = "term_count"/,
+    ],
+    [
+      "a source digest format check",
+      /ADD CONSTRAINT "memory_index_entry_source_digest_format" CHECK \("source_digest" ~ '\^\[0-9a-f\]\{64\}\$'\)/,
+    ],
+    [
+      "a nonnegative index-entry epoch check",
+      /ADD CONSTRAINT "memory_index_entry_source_epoch_nonnegative" CHECK \("source_epoch" >= 0\)/,
+    ],
+    [
+      "a nonnegative epoch check on the scope authority row",
+      /ADD CONSTRAINT "memory_index_epoch_epoch_nonnegative" CHECK \("epoch" >= 0\)/,
+    ],
+    [
+      "a nonnegative retention-evidence epoch check",
+      /ADD CONSTRAINT "memory_retention_evidence_source_epoch_nonnegative" CHECK \("source_epoch" >= 0\)/,
+    ],
+    [
+      "a retention-evidence digest format check",
+      /ADD CONSTRAINT "memory_retention_evidence_digest_format" CHECK \("evidence_digest" ~ '\^\[0-9a-f\]\{64\}\$'\)/,
+    ],
+    [
+      "a nonnegative revocation epoch check",
+      /ADD CONSTRAINT "memory_revocation_source_epoch_nonnegative" CHECK \("source_epoch" >= 0\)/,
+    ],
+  ];
+  for (const [label, pattern] of CUSTOM_REQUIRED) {
+    if (!pattern.test(customSql)) fail(`custom DDL is missing ${label}`);
+  }
+  // Custom statements must stay inside the marked block: if any leaked into the
+  // Prisma-managed section, the reproducibility comparison above reports it.
+  if (!customSql.includes("GENERATED ALWAYS AS")) {
+    fail("the yantra:custom block must contain the full-text generated column");
+  }
+}
 
 // The Event foreign key must pin run and session together.
 const eventForeignKey = foreignKeys.find((foreignKey) => foreignKey.childTable === "event");

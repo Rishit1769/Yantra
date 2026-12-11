@@ -168,6 +168,10 @@ model Owner {
   agentVersions   AgentVersion[]
   skillVersions   SkillVersion[]
   memoryRecords   MemoryRecord[]
+  memoryIndexEpochs MemoryIndexEpoch[]
+  memoryIndexEntries MemoryIndexEntry[]
+  memoryRetentionEvidence MemoryRetentionEvidence[]
+  memoryRevocations MemoryRevocation[]
   workflows       Workflow[]
   accountBindings AccountBinding[]
   remoteBindings  RemoteBinding[]
@@ -511,11 +515,110 @@ model MemoryRecord {
   updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   owner Owner @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Cascade)
+  indexEntries      MemoryIndexEntry[]
+  retentionEvidence MemoryRetentionEvidence[]
 
+  @@unique([memoryId, ownerId, tenantId])
   @@index([ownerId, type])
   @@index([ownerId, sensitivity])
   @@index([ownerId, createdAt])
   @@map("memory_record")
+}
+
+/// Authoritative retrieval epoch for one owner/tenant scope (dream_build.md
+/// 14.3, 14.5). Protected memory is only served while this row exists and the
+/// index entry was written at the current epoch. A correction, deletion or
+/// revocation bumps `epoch`; entries from an older epoch stay on disk but become
+/// unreachable, and the row's absence makes every entry unavailable. The value
+/// is a bounded operational counter, never payload.
+model MemoryIndexEpoch {
+  epochId   String   @id @map("epoch_id") @db.Uuid
+  ownerId   String   @map("owner_id") @db.Uuid
+  tenantId  String   @map("tenant_id") @db.Uuid
+  epoch     Int      @default(0) @map("epoch")
+  reason    String   @map("reason")
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  owner Owner @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Cascade)
+
+  @@unique([ownerId, tenantId])
+  @@map("memory_index_epoch")
+}
+
+/// Derived bounded lexical index for protected memory. `lexemes` are normalized
+/// terms derived from protected content and are themselves protected: no full
+/// payload, snippet or embedding is stored here, and `memory_id` is a pointer
+/// validated by the service (no second relation over the existing table). The
+/// GIN index supports owner/tenant-scoped keyword containment for the later
+/// retrieval adapter; `expires_at` is defensive only and the authoritative
+/// expiry is the joined MemoryRetentionEvidence.
+model MemoryIndexEntry {
+  entryId      String   @id @map("entry_id") @db.Uuid
+  memoryId     String   @map("memory_id") @db.Uuid
+  ownerId      String   @map("owner_id") @db.Uuid
+  tenantId     String   @map("tenant_id") @db.Uuid
+  sourceEpoch  Int      @map("source_epoch")
+  lexemes      String[] @default([]) @map("lexemes")
+  termCount    Int      @map("term_count")
+  sourceDigest String   @map("source_digest")
+  expiresAt    DateTime @map("expires_at") @db.Timestamptz(6)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  owner Owner @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Cascade)
+  memory MemoryRecord @relation(fields: [memoryId, ownerId, tenantId], references: [memoryId, ownerId, tenantId], onDelete: Cascade)
+
+  @@unique([memoryId, ownerId, tenantId, sourceEpoch])
+  @@index([ownerId, tenantId, sourceEpoch])
+  @@index([lexemes], type: Gin)
+  @@index([ownerId, tenantId, expiresAt])
+  @@map("memory_index_entry")
+}
+
+/// Authoritative retention/expiry evidence for one memory record at one epoch.
+/// Retrieval joins this row on the exact (memory, owner, tenant, epoch) tuple;
+/// an absent row, an expiry in the past or a stale epoch means "not
+/// available", so legacy records and unrestorable backups fail closed.
+/// `evidence_digest` pins the bounded tuple so evidence cannot be re-pointed.
+model MemoryRetentionEvidence {
+  evidenceId     String    @id @map("evidence_id") @db.Uuid
+  memoryId       String    @map("memory_id") @db.Uuid
+  ownerId        String    @map("owner_id") @db.Uuid
+  tenantId       String    @map("tenant_id") @db.Uuid
+  retention      String    @map("retention")
+  expiresAt      DateTime? @map("expires_at") @db.Timestamptz(6)
+  sourceEpoch    Int       @map("source_epoch")
+  evidenceDigest String    @map("evidence_digest")
+  recordedAt     DateTime  @default(now()) @map("recorded_at") @db.Timestamptz(6)
+
+  owner Owner @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Cascade)
+  memory MemoryRecord @relation(fields: [memoryId, ownerId, tenantId], references: [memoryId, ownerId, tenantId], onDelete: Cascade)
+
+  @@unique([memoryId, ownerId, tenantId, sourceEpoch])
+  @@index([ownerId, tenantId, expiresAt])
+  @@map("memory_retention_evidence")
+}
+
+/// Append-only revocation ledger. A row with `memory_id` denies that record; a
+/// NULL `memory_id` is a scope-wide revocation. Any entry at or below the
+/// revocation epoch is denied immediately, independent of whether the payload
+/// was already physically deleted, so a restored row cannot resurface.
+model MemoryRevocation {
+  revocationId String   @id @map("revocation_id") @db.Uuid
+  ownerId      String   @map("owner_id") @db.Uuid
+  tenantId     String   @map("tenant_id") @db.Uuid
+  memoryId     String?  @map("memory_id") @db.Uuid
+  sourceEpoch  Int      @map("source_epoch")
+  reason       String   @map("reason")
+  requestRef   String?  @map("request_ref")
+  revokedAt    DateTime @map("revoked_at") @db.Timestamptz(6)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  owner Owner @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Cascade)
+
+  @@unique([revocationId, ownerId, tenantId])
+  @@index([ownerId, tenantId, memoryId])
+  @@index([ownerId, tenantId, revokedAt])
+  @@map("memory_revocation")
 }
 
 /// Immutable workflow plan version; schedules pin the exact version they fire.
