@@ -2,13 +2,16 @@
 
 Scope
 -----
-This module wires *only the durable write* of one already-admitted retained-memory
-record to migration 5. It creates the metadata row, the bounded content snippet
-and the deterministic keyword index in one ordinary writer command, so the three
-tables become visible together or not at all. No read, ranking, hydration,
-retrieval, tombstone enforcement, backup or restore path is implemented here, and
-``PersistenceCapabilities.keyword_search`` stays false until the separately
-reviewed retrieval and restore units are verified.
+This module wires the durable *write* of one already-admitted retained-memory
+record to migration 5, plus a *private* keyword candidate selector over the
+same tables. The write creates the metadata row, the bounded content snippet
+and the deterministic keyword index in one ordinary writer command, so the
+three tables become visible together or not at all. The candidate selector runs
+one bounded statement on the shared reader pool and returns only minimal
+metadata — never snippets — for a later, separately reviewed hydration unit. No
+hydration, serving, ranking-for-hits, restore or backup path is implemented
+here, and ``PersistenceCapabilities.keyword_search`` stays false until the
+retrieval and restore units are verified.
 
 Trust boundary
 --------------
@@ -62,9 +65,17 @@ from yantra.core.identity import Principal
 from yantra.memory.admission import (
     MemoryDecision,
     RetentionAuthority,
+    ScopeAuthority,
+    admit_memory_query,
     admit_memory_write,
 )
-from yantra.memory.contracts import MAX_RETENTION_DAYS, MemoryRecord
+from yantra.memory.contracts import (
+    MAX_RETENTION_DAYS,
+    MemoryKind,
+    MemoryQuery,
+    MemoryRecord,
+    MemoryScopeGrant,
+)
 from yantra.memory.tokenizer import bounded_keyword_tokens
 from yantra.storage.sqlite_memory_schema import (
     MAX_MEMORY_SNIPPET_BYTES,
@@ -75,6 +86,21 @@ from yantra.storage.sqlite_memory_schema import (
 #: Hard ceiling on one record's distinct keyword tokens; only admitted content
 #: is tokenized and an over-long document keeps the lexicographically first set.
 MAX_MEMORY_KEYWORD_TOKENS: Final = 512
+
+#: Hard ceiling on the distinct query terms used for one candidate lookup. The
+#: lexicographically first terms are sampled, so two equal queries always issue
+#: the same bounded statement.
+MAX_CANDIDATE_TERMS: Final = 64
+
+#: Hard ceiling on candidate rows returned by one lookup (the result cap).
+MAX_MEMORY_CANDIDATES: Final = 200
+
+#: Hard ceiling on ``(memory_id, token)`` index hits sampled *before* the
+#: expensive record join, eligibility filter and ranking (the working bound).
+#: The sample is the lexicographically first pairs ordered by
+#: ``memory_id ASC, token ASC``, so it is deterministic and independent of the
+#: result cap; it may underfill the result cap when many records match.
+MAX_CANDIDATE_SAMPLE: Final = 512
 
 _ResultT = TypeVar("_ResultT")
 
@@ -125,6 +151,18 @@ class MemoryPayloadDenied(SQLiteMemoryError):
     code = "memory_payload_denied"
 
 
+class MemoryReadUnavailableError(SQLiteMemoryError):
+    """The host did not bind the trusted clock and query authority for reads."""
+
+    code = "memory_read_unavailable"
+
+
+class MemoryCandidateQueryError(SQLiteMemoryError):
+    """A candidate lookup request or stored candidate row is not readable."""
+
+    code = "memory_candidate_query_error"
+
+
 # ---------------------------------------------------------------------------
 # Host seams.
 # ---------------------------------------------------------------------------
@@ -160,6 +198,27 @@ class MemoryWriteAuthoritySource(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class MemoryQueryAuthority:
+    """One sampled, trusted authorization for a single candidate lookup."""
+
+    current_policy_version: int
+    scope_authority: ScopeAuthority | None
+
+
+class MemoryQueryAuthoritySource(Protocol):
+    """Host-owned source of the live policy and scope authorization for reads.
+
+    ``sample`` must be local and bounded and is invoked on the reader thread
+    inside one candidate lookup. It is supplied once at ``SQLiteStorage.open``;
+    a caller can never supply a clock, policy version, grant or authority.
+    """
+
+    def sample(self) -> MemoryQueryAuthority:
+        """Return the current trusted query authority for one lookup."""
+        ...
+
+
 class MemoryWriter(Protocol):
     """The subset of the SQLite engine the memory writer needs."""
 
@@ -170,6 +229,14 @@ class MemoryWriter(Protocol):
         demand_bytes: int | None = None,
     ) -> _ResultT:
         """Run one ordinary writer command."""
+        ...
+
+
+class MemoryReader(Protocol):
+    """The subset of the SQLite engine the candidate reader needs."""
+
+    async def submit_read(self, operation: Callable[[sqlite3.Connection], _ResultT]) -> _ResultT:
+        """Run one bounded read on the shared reader pool."""
         ...
 
 
@@ -224,6 +291,29 @@ class MemoryWriteReceipt:
     created: bool
 
 
+@dataclass(frozen=True, slots=True)
+class MemoryCandidate:
+    """Minimal metadata for one indexed candidate; never content or a snippet."""
+
+    memory_id: UUID
+    kind: MemoryKind
+    confidence: float
+    created_at: datetime
+    updated_at: datetime
+    expiry: datetime
+    match_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryCandidateSelection:
+    """Typed candidate outcome; a denial always carries no candidate rows."""
+
+    decision: MemoryDecision
+    candidates: tuple[MemoryCandidate, ...] = ()
+    terms_used: int = 0
+    truncated: bool = False
+
+
 # ---------------------------------------------------------------------------
 # Internal helpers.
 # ---------------------------------------------------------------------------
@@ -270,6 +360,105 @@ def _bind_content(text: object) -> _BoundContent:
         text=text,
         encoded=encoded,
         sha256=hashlib.sha256(encoded).hexdigest(),
+    )
+
+
+def _candidate_statement(
+    *,
+    term_count: int,
+    kind_count: int,
+    scope_count: int,
+    has_start: bool,
+    has_end: bool,
+) -> str:
+    """Build the one bounded candidate statement for the given filter shape.
+
+    Only placeholders are emitted; every value is a bound parameter. The record
+    snippet table is never joined or selected.
+
+    Bounding is two-stage. The inner subquery samples at most
+    :data:`MAX_CANDIDATE_SAMPLE` ``(memory_id, token)`` hits from the scoped
+    keyword index in deterministic ``memory_id ASC, token ASC`` order, so the
+    later join, eligibility filter and grouping can never rank an unbounded
+    matching corpus. The outer ``LIMIT`` is the distinct result cap applied
+    after grouping; because the sample is a strict prefix, a large corpus can
+    still underfill that cap, and a record straddling the sample edge counts
+    only the hits that were sampled.
+    """
+    if term_count < 1 or kind_count < 1 or scope_count < 0:
+        raise ValueError("candidate statement bounds are invalid")
+    term_placeholders = ", ".join("?" for _ in range(term_count))
+    kind_placeholders = ", ".join("?" for _ in range(kind_count))
+    conditions = [
+        "r.retention_policy_ref = ?",
+        "r.retention_policy_version = ?",
+        "r.provider_policy_version = ?",
+        "r.state = 'active'",
+        "r.expiry IS NOT NULL",
+        "r.expiry > ?",
+        "(r.provenance_expires_at IS NULL OR r.provenance_expires_at > ?)",
+        f"r.kind IN ({kind_placeholders})",
+    ]
+    if has_start:
+        conditions.append("r.updated_at >= ?")
+    if has_end:
+        conditions.append("r.updated_at <= ?")
+    if scope_count:
+        scope_placeholders = ", ".join("?" for _ in range(scope_count))
+        conditions.append(
+            "EXISTS (SELECT 1 FROM json_each(r.source_refs) AS s "
+            f"WHERE s.value IN ({scope_placeholders}))"
+        )
+    conditions.append(
+        "NOT EXISTS (SELECT 1 FROM memory_tombstone AS t "
+        "WHERE t.owner_id = r.owner_id AND t.tenant_id = r.tenant_id "
+        "AND t.memory_id = r.memory_id)"
+    )
+    where = "\n  AND ".join(conditions)
+    return (
+        "SELECT r.memory_id, r.kind, r.confidence, r.created_at, r.updated_at, "
+        "r.expiry, COUNT(*) AS match_count\n"
+        "FROM (\n"
+        "  SELECT k.memory_id AS memory_id, k.token AS token\n"
+        "  FROM memory_keyword AS k INDEXED BY memory_keyword_lookup\n"
+        "  WHERE k.owner_id = ? AND k.tenant_id = ?\n"
+        f"    AND k.token IN ({term_placeholders})\n"
+        "  ORDER BY k.memory_id ASC, k.token ASC\n"
+        "  LIMIT ?\n"
+        ") AS s\n"
+        "JOIN memory_record AS r\n"
+        "  ON r.owner_id = ? AND r.tenant_id = ? AND r.memory_id = s.memory_id\n"
+        f"WHERE {where}\n"
+        "GROUP BY s.memory_id\n"
+        "ORDER BY match_count DESC, r.updated_at DESC, r.memory_id ASC\n"
+        "LIMIT ?"
+    )
+
+
+def _candidate_from_row(row: tuple[object, ...]) -> MemoryCandidate:
+    """Parse one stored candidate row, failing closed on unreadable evidence."""
+    try:
+        memory_id = UUID(str(row[0]))
+        kind = MemoryKind(str(row[1]))
+        confidence = float(cast(float, row[2]))
+        created_at = datetime.fromisoformat(str(row[3]))
+        updated_at = datetime.fromisoformat(str(row[4]))
+        expiry = datetime.fromisoformat(str(row[5]))
+        match_count = int(cast(int, row[6]))
+    except (IndexError, TypeError, ValueError) as exc:
+        raise MemoryCandidateQueryError("stored candidate metadata is not readable") from exc
+    if not 0.0 <= confidence <= 1.0 or match_count < 1:
+        raise MemoryCandidateQueryError("stored candidate metadata is out of bounds")
+    if created_at.tzinfo is None or updated_at.tzinfo is None or expiry.tzinfo is None:
+        raise MemoryCandidateQueryError("stored candidate timestamps are not timezone-aware")
+    return MemoryCandidate(
+        memory_id=memory_id,
+        kind=kind,
+        confidence=confidence,
+        created_at=created_at,
+        updated_at=updated_at,
+        expiry=expiry,
+        match_count=match_count,
     )
 
 
@@ -626,12 +815,199 @@ class SQLiteMemoryStore:
         )
 
 
+class SQLiteMemoryCandidateReader:
+    """Private owner/tenant-scoped keyword candidate selection over migration 5.
+
+    This is *not* a serving or hydration surface. It runs one bounded statement
+    on the shared reader pool, using the portable ``memory_keyword_lookup``
+    index, and returns only minimal metadata for records a later, separately
+    reviewed hydration unit may fetch. Every retained row must match the live
+    policy reference and the sampled policy version in both its retention and
+    provider provenance columns, so a record retained under a superseded policy
+    can never surface — even for an unscoped query. The matching index hits are
+    sampled to :data:`MAX_CANDIDATE_SAMPLE` before the record join and ranking,
+    which bounds the work independently of the result cap. It never joins or
+    selects ``memory_content``, never accepts a caller-supplied clock, policy
+    version or scope authority, and never advertises a persistence capability.
+    """
+
+    def __init__(
+        self,
+        engine: MemoryReader,
+        principal: Principal,
+        *,
+        clock: MemoryClockSource | None,
+        authority: MemoryQueryAuthoritySource | None,
+    ) -> None:
+        self._engine = engine
+        self._principal = principal
+        self._clock = clock
+        self._authority = authority
+
+    @property
+    def principal(self) -> Principal:
+        """Return the immutable principal this reader was bound to."""
+        return self._principal
+
+    @property
+    def enabled(self) -> bool:
+        """Whether the host bound both the trusted clock and query authority."""
+        return self._clock is not None and self._authority is not None
+
+    async def select(
+        self,
+        query: MemoryQuery,
+        *,
+        scope_grant: MemoryScopeGrant | None = None,
+    ) -> MemoryCandidateSelection:
+        """Return the bounded, admitted candidate set for one typed query.
+
+        The query is admitted against the host-sampled time, live policy version
+        and scope authority inside the reader command; a denial queries nothing.
+        """
+        if not self.enabled:
+            raise MemoryReadUnavailableError(
+                "no host memory clock and query authority are configured for this store"
+            )
+        if not isinstance(cast(object, query), MemoryQuery):
+            raise MemoryCandidateQueryError("query must be a validated MemoryQuery")
+        if scope_grant is not None and not isinstance(cast(object, scope_grant), MemoryScopeGrant):
+            raise MemoryCandidateQueryError("scope_grant must be a validated MemoryScopeGrant")
+        return await self._engine.submit_read(
+            lambda connection: self._select(connection, query, scope_grant)
+        )
+
+    def _trusted_now(self) -> datetime:
+        clock = self._clock
+        if clock is None:
+            raise MemoryReadUnavailableError("no host memory clock is configured for this store")
+        value = cast(object, clock.now())
+        if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+            raise MemoryReadUnavailableError(
+                "the host memory clock did not return timezone-aware time"
+            )
+        return value.astimezone(UTC)
+
+    def _sample_authority(self) -> MemoryQueryAuthority:
+        source = self._authority
+        if source is None:
+            raise MemoryReadUnavailableError(
+                "no host memory query authority is configured for this store"
+            )
+        value = cast(object, source.sample())
+        if not isinstance(value, MemoryQueryAuthority):
+            raise MemoryReadUnavailableError(
+                "the host memory query authority source returned an invalid sample"
+            )
+        policy_version = cast(object, value.current_policy_version)
+        if (
+            isinstance(policy_version, bool)
+            or not isinstance(policy_version, int)
+            or policy_version < 1
+        ):
+            raise MemoryReadUnavailableError(
+                "the live memory policy version is not a positive integer"
+            )
+        return value
+
+    def _select(
+        self,
+        connection: sqlite3.Connection,
+        query: MemoryQuery,
+        scope_grant: MemoryScopeGrant | None,
+    ) -> MemoryCandidateSelection:
+        now = self._trusted_now()
+        authority = self._sample_authority()
+        decision = admit_memory_query(
+            query,
+            principal=self._principal,
+            current_policy_version=authority.current_policy_version,
+            now=now,
+            scope_grant=scope_grant,
+            authority=authority.scope_authority,
+        )
+        if not decision.allowed:
+            return MemoryCandidateSelection(decision=decision)
+
+        terms = bounded_keyword_tokens(
+            query.query,
+            max_tokens=MAX_CANDIDATE_TERMS,
+            max_token_chars=MAX_MEMORY_TOKEN_CHARS,
+        )
+        if not terms:
+            return MemoryCandidateSelection(decision=decision)
+
+        kinds = tuple(kind.value for kind in query.allowed_kinds)
+        time_filter = query.time_filter
+        start_text = (
+            _utc_text(time_filter.start)
+            if time_filter is not None and time_filter.start is not None
+            else None
+        )
+        end_text = (
+            _utc_text(time_filter.end)
+            if time_filter is not None and time_filter.end is not None
+            else None
+        )
+        scope_refs = tuple(query.scope_refs)
+        limit = min(query.max_results, query.token_budget, MAX_MEMORY_CANDIDATES)
+
+        statement = _candidate_statement(
+            term_count=len(terms),
+            kind_count=len(kinds),
+            scope_count=len(scope_refs),
+            has_start=start_text is not None,
+            has_end=end_text is not None,
+        )
+        now_text = _utc_text(now)
+        policy_version = authority.current_policy_version
+        params: list[object] = [
+            str(self._principal.owner_id),
+            str(self._principal.tenant_id),
+            *terms,
+            MAX_CANDIDATE_SAMPLE,
+            str(self._principal.owner_id),
+            str(self._principal.tenant_id),
+            self._principal.policy_ref,
+            policy_version,
+            policy_version,
+            now_text,
+            now_text,
+            *kinds,
+        ]
+        if start_text is not None:
+            params.append(start_text)
+        if end_text is not None:
+            params.append(end_text)
+        params.extend(scope_refs)
+        params.append(limit + 1)
+
+        rows = connection.execute(statement, params).fetchall()
+        truncated = len(rows) > limit
+        candidates = tuple(_candidate_from_row(row) for row in rows[:limit])
+        return MemoryCandidateSelection(
+            decision=decision,
+            candidates=candidates,
+            terms_used=len(terms),
+            truncated=truncated,
+        )
+
+
 __all__ = [
+    "MAX_CANDIDATE_SAMPLE",
+    "MAX_CANDIDATE_TERMS",
+    "MAX_MEMORY_CANDIDATES",
     "MAX_MEMORY_KEYWORD_TOKENS",
+    "MemoryCandidate",
+    "MemoryCandidateQueryError",
+    "MemoryCandidateSelection",
     "MemoryClockSource",
     "MemoryPayloadAuthorization",
     "MemoryPayloadAuthority",
     "MemoryPayloadDenied",
+    "MemoryQueryAuthority",
+    "MemoryQueryAuthoritySource",
+    "MemoryReadUnavailableError",
     "MemoryWriteAuthority",
     "MemoryWriteAuthoritySource",
     "MemoryWriteConflict",
@@ -640,6 +1016,7 @@ __all__ = [
     "MemoryWriteReceipt",
     "MemoryWriteUnavailableError",
     "MemoryWriter",
+    "SQLiteMemoryCandidateReader",
     "SQLiteMemoryError",
     "SQLiteMemoryStore",
 ]

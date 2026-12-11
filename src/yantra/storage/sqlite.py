@@ -141,7 +141,9 @@ from yantra.storage.sqlite_effects import EffectAuthoritySource, SQLiteEffectJou
 from yantra.storage.sqlite_memory import (
     MemoryClockSource,
     MemoryPayloadAuthority,
+    MemoryQueryAuthoritySource,
     MemoryWriteAuthoritySource,
+    SQLiteMemoryCandidateReader,
     SQLiteMemoryStore,
 )
 from yantra.storage.sqlite_memory_schema import MEMORY_TABLES, MIGRATION_5_STATEMENTS
@@ -1976,6 +1978,7 @@ class _SQLiteEngine:
         memory_clock: MemoryClockSource | None = None,
         memory_authority: MemoryWriteAuthoritySource | None = None,
         memory_payload_authority: MemoryPayloadAuthority | None = None,
+        memory_query_authority: MemoryQueryAuthoritySource | None = None,
     ) -> None:
         self.path = Path(path)
         self.guarantees = guarantees
@@ -1985,6 +1988,7 @@ class _SQLiteEngine:
         self.memory_clock = memory_clock
         self.memory_authority = memory_authority
         self.memory_payload_authority = memory_payload_authority
+        self.memory_query_authority = memory_query_authority
         self._loop = loop
         self._writer_capacity = writer_capacity
         self._critical_capacity = guarantees.critical_writer_capacity
@@ -2388,6 +2392,24 @@ class _PrincipalBoundSQLiteOperations:
             payload_authority=self._engine.memory_payload_authority,
         )
 
+    @property
+    def memory_candidates(self) -> SQLiteMemoryCandidateReader:
+        """Return the private, principal-bound keyword candidate reader.
+
+        This surface selects candidate ids and minimal metadata only. It is not
+        a serving or hydration capability, is never advertised in
+        ``PersistenceCapabilities``, and every lookup re-runs query admission
+        against the host-bound clock, live policy version and scope authority.
+        When the host did not bind the clock and query authority every lookup
+        fails closed.
+        """
+        return SQLiteMemoryCandidateReader(
+            self._engine,
+            self._principal,
+            clock=self._engine.memory_clock,
+            authority=self._engine.memory_query_authority,
+        )
+
 
 async def _wait_after_cancellation[T](task: asyncio.Task[T]) -> None:
     while not task.done():
@@ -2431,6 +2453,7 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
         memory_clock: MemoryClockSource | None = None,
         memory_authority: MemoryWriteAuthoritySource | None = None,
         memory_payload_authority: MemoryPayloadAuthority | None = None,
+        memory_query_authority: MemoryQueryAuthoritySource | None = None,
     ) -> SQLiteStorage:
         """Open or initialize a durable local database without blocking the loop.
 
@@ -2465,8 +2488,11 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
         time source, live policy/retention authorization and independent
         authorization of the exact retained snippet; the clock and policy
         authority are sampled on the writer thread after the write lock is
-        held, inside each write. When any is omitted the data surface is
-        unchanged and every memory write fails closed; durable memory retrieval
+        held, inside each write. `memory_query_authority` additionally enables
+        the private retained-memory *candidate* reader (ids and minimal metadata
+        only, never snippets), which samples the same trusted clock and the live
+        policy/scope authorization on the reader thread per lookup. When a
+        needed seam is omitted its surface fails closed; durable memory retrieval
         stays unavailable regardless.
         """
         if writer_capacity < 1:
@@ -2502,6 +2528,7 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
                     memory_clock,
                     memory_authority,
                     memory_payload_authority,
+                    memory_query_authority,
                 )
             )
             try:
@@ -2696,6 +2723,7 @@ def _initialize_engine(
     memory_clock: MemoryClockSource | None = None,
     memory_authority: MemoryWriteAuthoritySource | None = None,
     memory_payload_authority: MemoryPayloadAuthority | None = None,
+    memory_query_authority: MemoryQueryAuthoritySource | None = None,
 ) -> _SQLiteEngine:
     database_path = _validated_database_path(path)
     _refuse_quarantined_database(Path(database_path))
@@ -2773,6 +2801,7 @@ def _initialize_engine(
             memory_clock=memory_clock,
             memory_authority=memory_authority,
             memory_payload_authority=memory_payload_authority,
+            memory_query_authority=memory_query_authority,
         )
         try:
             engine.start()
@@ -2802,6 +2831,7 @@ __all__ = [
     "EffectAuthoritySource",
     "MemoryClockSource",
     "MemoryPayloadAuthority",
+    "MemoryQueryAuthoritySource",
     "MemoryWriteAuthoritySource",
     "SQLiteArtifactStore",
     "SQLiteBusyError",
