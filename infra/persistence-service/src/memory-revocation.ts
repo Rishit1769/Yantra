@@ -31,10 +31,19 @@
  * shape is a `ConflictError`. A tombstone at an older epoch still matches the
  * record forever, so a later epoch bump cannot resurrect a revoked record id.
  *
- * A scope-wide tombstone (`memory_id IS NULL`) is honoured by every reader but
- * has no writer here: this unit only revokes one exact record. The epoch bump
- * makes older-epoch derived rows temporarily unavailable until a separately
- * reviewed re-projection unit republishes them; record metadata is untouched.
+ * A scope-wide tombstone (`memory_id IS NULL`) has its own writer here:
+ * `PostgresMemoryScopeRevoker` appends one scope revocation for the exact
+ * verified owner/tenant and advances that scope's epoch atomically. It is a
+ * strictly distinct authority (`MemoryScopeRetentionAuthority`) from the
+ * per-record `MemoryDeletionAuthority`, so a grant for one record can never be
+ * reused to revoke a whole scope. The scope tombstone is recorded at the *new*
+ * epoch, so an old-source re-projection at the bumped epoch is still denied
+ * until a separately reviewed reopening appends current consent evidence.
+ *
+ * The epoch bump makes older-epoch derived rows temporarily unavailable until a
+ * separately reviewed re-projection unit republishes them; record metadata is
+ * untouched. Neither writer performs bulk SQL deletion: bounded physical
+ * cleanup of derived rows and protected payload is a separate, pending unit.
  *
  * The module is deliberately not exported from `index.ts`. There is no route,
  * no capability, no migration, no Python storage and no physical payload
@@ -59,6 +68,7 @@ const MAX_INT32 = 2_147_483_647;
 const MAX_WRITE_ATTEMPTS = 3;
 const CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
 const EPOCH_REASON = "record_revoked";
+const SCOPE_EPOCH_REASON = "scope_revoked";
 
 /** One already-admitted revocation request: exact target and CAS assertion. */
 export interface AdmittedMemoryRevocation {
@@ -404,6 +414,18 @@ export class PostgresMemoryRecordRevoker {
     if (epoch === MAX_INT32) {
       throw new ConflictError("the memory record revocation epoch cannot advance");
     }
+    const activeScopeRevocation = await tx.memoryRevocation.findFirst({
+      where: {
+        ownerId: scope.ownerId,
+        tenantId: scope.tenantId,
+        memoryId: null,
+        sourceEpoch: { gte: epoch },
+      },
+      select: { sourceEpoch: true },
+    });
+    if (activeScopeRevocation !== null) {
+      throw new ConflictError("the memory record scope is already revoked");
+    }
 
     await tx.memoryRevocation.create({
       data: {
@@ -448,6 +470,324 @@ export class PostgresMemoryRecordRevoker {
       return await call();
     } catch {
       throw new PersistenceUnavailableError("protected memory revocation is unavailable");
+    }
+  }
+}
+
+/**
+ * One already-admitted whole-scope revocation request: a CAS assertion and an
+ * idempotency reference only. There is deliberately no target id, scope, reason
+ * or epoch evidence: the authority supplies evidence.
+ */
+export interface AdmittedMemoryScopeRevocation {
+  readonly expectedEpoch: number;
+  /** Host-visible idempotency/correlation reference for this scope revocation. */
+  readonly requestRef: string;
+}
+
+/**
+ * Host-owned whole-scope retention-policy grant for the exact admitted request.
+ *
+ * It is a separate type and a separate port from the per-record
+ * {@link MemoryDeletionAuthority}. It must echo the exact verified owner/tenant
+ * scope, the epoch it decided under and the admitted request reference, so a
+ * grant cannot be re-pointed at another principal, epoch or request. It carries
+ * the bounded policy `reason` recorded on the scope tombstone as evidence.
+ */
+export interface MemoryScopeRevocationGrant {
+  readonly ownerId: string;
+  readonly tenantId: string;
+  readonly sourceEpoch: number;
+  readonly reason: string;
+  readonly requestRef: string;
+}
+
+export interface MemoryScopeRetentionAuthority {
+  authorizeScopeRevocation(
+    identity: WorkloadIdentity,
+    request: AdmittedMemoryScopeRevocation,
+  ): Promise<MemoryScopeRevocationGrant | null>;
+}
+
+/** Minimal committed evidence for one whole-scope revocation. */
+export interface RevokedMemoryScope {
+  /** The epoch the scope was revoked *from* (the admitted CAS epoch). */
+  readonly revokedEpoch: number;
+  /** The current scope epoch after this operation (tombstone epoch). */
+  readonly epoch: number;
+  readonly revokedAt: string;
+  readonly replay: boolean;
+}
+
+export interface PostgresMemoryScopeRevocationOptions {
+  readonly client: PrismaClient;
+  readonly authority: MemoryScopeRetentionAuthority;
+}
+
+interface NormalizedScopeRevocation {
+  readonly expectedEpoch: number;
+  readonly requestRef: string;
+}
+
+interface NormalizedScopeGrant {
+  readonly reason: string;
+  readonly requestRef: string;
+}
+
+/**
+ * Validate the admitted scope request defensively and reject any caller-installed
+ * trust field (scope, reason, tombstone id, epoch evidence).
+ */
+function normalizeScopeRevocation(input: AdmittedMemoryScopeRevocation): NormalizedScopeRevocation {
+  if (typeof input !== "object" || input === null) {
+    throw new ValidationError("admitted scope revocation is required");
+  }
+  const allowed = new Set(["expectedEpoch", "requestRef"]);
+  for (const key of Object.keys(input)) {
+    if (!allowed.has(key)) {
+      throw new ValidationError("the admitted scope revocation carries an unsupported field");
+    }
+  }
+
+  const { expectedEpoch, requestRef } = input;
+  if (
+    !Number.isSafeInteger(expectedEpoch) ||
+    expectedEpoch < 0 ||
+    expectedEpoch > MAX_INT32
+  ) {
+    throw new ValidationError("expectedEpoch must be an integer between 0 and 2147483647");
+  }
+  if (typeof requestRef !== "string" || !isEvidenceRef(requestRef)) {
+    throw new ValidationError("requestRef must be a bounded opaque reference");
+  }
+  return { expectedEpoch, requestRef };
+}
+
+/**
+ * Validate the host whole-scope grant and bind it to the exact verified scope,
+ * admitted epoch and admitted request reference. A null grant is a denial; a
+ * malformed or mis-pointed grant is an integrity failure.
+ */
+function normalizeScopeGrant(
+  grant: MemoryScopeRevocationGrant | null,
+  request: NormalizedScopeRevocation,
+  scope: Scope,
+): NormalizedScopeGrant {
+  if (grant === null || typeof grant !== "object") {
+    return denied();
+  }
+  const { ownerId, tenantId, sourceEpoch, reason, requestRef } = grant;
+  if (
+    ownerId !== scope.ownerId ||
+    tenantId !== scope.tenantId ||
+    sourceEpoch !== request.expectedEpoch ||
+    requestRef !== request.requestRef
+  ) {
+    return unverifiable();
+  }
+  if (typeof reason !== "string") {
+    return unverifiable();
+  }
+  const reasonBytes = Buffer.byteLength(reason, "utf8");
+  if (reasonBytes === 0 || reasonBytes > MAX_REVOCATION_REASON_BYTES || CONTROL_PATTERN.test(reason)) {
+    return unverifiable();
+  }
+  return { reason, requestRef };
+}
+
+/**
+ * Append one permanent whole-scope tombstone and advance the scope epoch
+ * atomically. The scope tombstone is recorded at the *new* epoch so a stale
+ * old-source re-projection at the bumped epoch is still denied; only a separate,
+ * explicitly authorized reopening may later append current consent evidence.
+ *
+ * Retries are bounded and only for serialization/unique conflicts, so a
+ * concurrent duplicate revocation converges on the committed tombstone instead
+ * of appending a second one.
+ */
+export class PostgresMemoryScopeRevoker {
+  readonly #client: PrismaClient;
+  readonly #authority: MemoryScopeRetentionAuthority;
+
+  constructor(options: PostgresMemoryScopeRevocationOptions) {
+    if (
+      typeof options !== "object" ||
+      options === null ||
+      typeof options.authority !== "object" ||
+      options.authority === null ||
+      typeof options.authority.authorizeScopeRevocation !== "function"
+    ) {
+      throw new ValidationError("protected memory scope revocation is not configured");
+    }
+    this.#client = options.client;
+    this.#authority = options.authority;
+  }
+
+  async revokeMemoryScope(
+    identity: WorkloadIdentity,
+    input: AdmittedMemoryScopeRevocation,
+  ): Promise<RevokedMemoryScope> {
+    const scope = assertScope(identity);
+    const request = normalizeScopeRevocation(input);
+    return this.#revoke(identity, scope, request);
+  }
+
+  async #revoke(
+    identity: WorkloadIdentity,
+    scope: Scope,
+    request: NormalizedScopeRevocation,
+  ): Promise<RevokedMemoryScope> {
+    let attempt = 0;
+    for (;;) {
+      try {
+        return await this.#client.$transaction(
+          async (tx) => this.#revokeOnce(tx, identity, scope, request),
+          { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+        );
+      } catch (error) {
+        if (isServiceError(error)) {
+          throw error;
+        }
+        attempt += 1;
+        const code = prismaCode(error);
+        const retryable = code === "P2034" || code === "P2002" || code === "P2003";
+        if (!retryable || attempt >= MAX_WRITE_ATTEMPTS) {
+          throw mapWriteError(error);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5 * attempt));
+      }
+    }
+  }
+
+  async #revokeOnce(
+    tx: Prisma.TransactionClient,
+    identity: WorkloadIdentity,
+    scope: Scope,
+    request: NormalizedScopeRevocation,
+  ): Promise<RevokedMemoryScope> {
+    // Lock the exact scope epoch row and sample the database clock before any
+    // authority decision or evidence is applied.
+    const locked = await tx.$queryRaw<Array<{ epoch: number; at: Date }>>(Prisma.sql`
+      WITH "scope" AS (
+        SELECT "epoch" FROM "memory_index_epoch"
+         WHERE "owner_id" = ${scope.ownerId}::uuid
+           AND "tenant_id" = ${scope.tenantId}::uuid
+         FOR UPDATE
+      )
+      SELECT s."epoch", clock_timestamp() AS "at" FROM "scope" s
+    `);
+    if (!Array.isArray(locked) || locked.length !== 1) {
+      throw new PersistenceUnavailableError(
+        "protected memory scope revocation is not provisioned",
+      );
+    }
+    const epochRow = locked[0];
+    if (
+      epochRow === undefined ||
+      !Number.isSafeInteger(epochRow.epoch) ||
+      epochRow.epoch < 0 ||
+      !(epochRow.at instanceof Date) ||
+      !Number.isFinite(epochRow.at.getTime())
+    ) {
+      throw new PersistenceUnavailableError(
+        "protected memory scope revocation returned an unverifiable result",
+      );
+    }
+    const epoch = epochRow.epoch;
+    const at = epochRow.at;
+
+    const grant = await this.#callAuthority(() =>
+      this.#authority.authorizeScopeRevocation(identity, request),
+    );
+    const authorized = normalizeScopeGrant(grant, request, scope);
+
+    // Exact replay: the same idempotency reference resolves to the one committed
+    // scope tombstone. The ledger is immutable and never overwritten.
+    const existing = await tx.memoryRevocation.findFirst({
+      where: {
+        ownerId: scope.ownerId,
+        tenantId: scope.tenantId,
+        memoryId: null,
+        requestRef: authorized.requestRef,
+      },
+      select: { sourceEpoch: true, reason: true, revokedAt: true },
+      orderBy: { revokedAt: "desc" },
+    });
+
+    if (existing !== null) {
+      if (
+        existing.sourceEpoch !== request.expectedEpoch + 1 ||
+        existing.reason !== authorized.reason
+      ) {
+        throw new ConflictError("the memory scope revocation conflicts with committed state");
+      }
+      return {
+        revokedEpoch: request.expectedEpoch,
+        epoch,
+        revokedAt: existing.revokedAt.toISOString(),
+        replay: true,
+      };
+    }
+
+    // A scope that is already revoked at or above the current epoch stays
+    // revoked until a separately authorized reopening advances it past the
+    // tombstone. A second, different revocation is a conflict, not a re-bump.
+    const active = await tx.memoryRevocation.findFirst({
+      where: {
+        ownerId: scope.ownerId,
+        tenantId: scope.tenantId,
+        memoryId: null,
+        sourceEpoch: { gte: epoch },
+      },
+      select: { sourceEpoch: true },
+    });
+    if (active !== null) {
+      throw new ConflictError("the memory scope is already revoked");
+    }
+
+    if (epoch !== request.expectedEpoch) {
+      throw new ConflictError("the memory scope revocation epoch is stale");
+    }
+    if (epoch === MAX_INT32) {
+      throw new ConflictError("the memory scope revocation epoch cannot advance");
+    }
+
+    // The tombstone is written at the *new* epoch so the bumped epoch itself is
+    // fenced: old-source re-projection is denied until authorized reopening.
+    await tx.memoryRevocation.create({
+      data: {
+        revocationId: randomUuid(),
+        ownerId: scope.ownerId,
+        tenantId: scope.tenantId,
+        memoryId: null,
+        sourceEpoch: epoch + 1,
+        reason: authorized.reason,
+        requestRef: authorized.requestRef,
+        revokedAt: at,
+      },
+    });
+
+    // One authoritative epoch per exact scope. No bulk row deletion: bounded
+    // physical cleanup of derived rows and protected payload is separately
+    // pending, and the epoch/tombstone fences make them unavailable now.
+    await tx.memoryIndexEpoch.update({
+      where: { ownerId_tenantId: { ownerId: scope.ownerId, tenantId: scope.tenantId } },
+      data: { epoch: { increment: 1 }, reason: SCOPE_EPOCH_REASON, updatedAt: at },
+    });
+
+    return {
+      revokedEpoch: epoch,
+      epoch: epoch + 1,
+      revokedAt: at.toISOString(),
+      replay: false,
+    };
+  }
+
+  async #callAuthority<T>(call: () => Promise<T>): Promise<T> {
+    try {
+      return await call();
+    } catch {
+      throw new PersistenceUnavailableError("protected memory scope revocation is unavailable");
     }
   }
 }

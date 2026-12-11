@@ -6,6 +6,13 @@ route and not a capability. `keywordSearch` stays `false`, the default Prisma
 store remains read-fail-closed, and no migration, OpenAPI artifact, HTTP handler,
 Python storage or physical payload cleanup changes in this unit.
 
+The same module hosts two deliberately distinct writers:
+
+- `PostgresMemoryRecordRevoker` revokes **one exact record** under
+  `MemoryDeletionAuthority`.
+- `PostgresMemoryScopeRevoker` revokes an **entire verified owner/tenant scope**
+  under the separate `MemoryScopeRetentionAuthority`.
+
 ## Purpose
 
 Migrations `20261202060000_memory_protected_index` define the append-only
@@ -78,6 +85,57 @@ A failure anywhere in the transaction — including a mid-transaction epoch
 update — rolls back the tombstone and the derived-row deletes too, so there is
 no partially revoked record.
 
+## Whole-scope retention revocation
+
+`PostgresMemoryScopeRevoker` is the write side for an **entire verified scope**.
+It is a separate seam and a separate port:
+
+```ts
+new PostgresMemoryScopeRevoker({ client, authority })
+  .revokeMemoryScope(identity, { expectedEpoch, requestRef })
+    : Promise<RevokedMemoryScope>
+```
+
+`identity` is the verified `WorkloadIdentity` with `memory:write`; owner and
+tenant come only from it. The caller supplies a CAS assertion `expectedEpoch`
+and an opaque idempotency `requestRef` and nothing else: there is no target id,
+scope, reason or epoch evidence in the request, and unknown fields are rejected.
+
+`MemoryScopeRetentionAuthority.authorizeScopeRevocation(identity, request)` is a
+distinct host-owned port from `MemoryDeletionAuthority`. A per-record deletion
+grant cannot authorize a whole-scope revocation, and an authority exposing only
+`authorizeRevocation` is rejected at construction. The grant must echo the exact
+verified `ownerId`/`tenantId`, the epoch it decided under (`sourceEpoch` equal to
+the admitted `expectedEpoch`) and the admitted `requestRef`, plus a bounded policy
+`reason` (1..128 UTF-8 bytes, no control characters) recorded as evidence on the
+tombstone. A `null` grant is a denial; a malformed or mis-pointed grant is an
+integrity failure.
+
+One serializable transaction per attempt, bounded to three retries:
+
+1. Lock the exact `memory_index_epoch` row `FOR UPDATE` and sample
+   `clock_timestamp()`.
+2. Ask the scope authority and validate its grant against the exact scope, epoch
+   and request reference.
+3. Resolve an exact replay by `requestRef`: the committed scope tombstone must
+   have `sourceEpoch === expectedEpoch + 1` and the same reason, otherwise it is a
+   `ConflictError`.
+4. Refuse a second revocation while the scope is already revoked at or above the
+   current epoch (`ConflictError`). A later revocation requires a separately
+   authorized reopening that advanced the epoch past the tombstone.
+5. Require the locked epoch to equal `expectedEpoch` (otherwise stale), and refuse
+   to advance past `2147483647`.
+6. Insert the scope tombstone (`memory_id IS NULL`) at `epoch + 1`, then increment
+   the scope epoch with reason `scope_revoked`, using the same database-clock
+   sample.
+
+Recording the tombstone at the **new** epoch fences stale re-projection at that
+epoch. Individual record revocations also refuse to advance an actively revoked
+scope. Only separately authorized reopening may append current consent evidence
+and advance the epoch beyond the scope tombstone. The writer performs **no bulk row
+deletion**; physical cleanup of derived rows and protected payload is a separate,
+pending unit and the epoch/tombstone fences make them unavailable immediately.
+
 ## Retrieval fencing
 
 Both readers apply the same tombstone predicate: a **record-scoped** tombstone
@@ -99,10 +157,14 @@ of one authoritative per-scope epoch; other principals are unaffected.
 
 - Any HTTP route, capability announcement, contract-artifact change or
   deployment composition; `keywordSearch` stays `false`.
-- Scope-wide revocation **writes** (`memory_id IS NULL`). Readers already honour
-  such tombstones; appending one is a separate unit.
-- Physical deletion of the protected external payload, restore/reapply of the
-  tombstone manifest, correction and index re-projection.
+- Physical deletion of the protected external payload, bounded physical cleanup
+  of derived rows, restore/reapply of the tombstone manifest, correction and
+  index re-projection.
+- Current external consent reopening after a scope revocation. A separate,
+  explicitly authorized unit must append current consent evidence and advance the
+  epoch past the scope tombstone before a revoked scope can be republished.
+- A restore path that reapplies the scope tombstone manifest; the ledger is
+  immutable but restore integration is not implemented here.
 
 ## Verification
 
@@ -120,3 +182,16 @@ revocation racing an in-flight hydration and a concurrent publication. Static
 assertions pin that the module stays private, locks the epoch row, uses
 serializable transactions and database time, increments the epoch once, never
 deletes record metadata and never touches the locator column or logs.
+
+`tests/memory-scope-revocation.test.mjs` covers the whole-scope writer: one
+scope tombstone at the bumped epoch with no bulk deletion and preserved record
+metadata; immediate candidate/hydration invalidation across the scope; exact
+idempotent replay; a different request while revoked rejected; a stale
+re-projection and a publication at the bumped epoch both denied; null/foreign/
+mis-pointed grants, stale CAS, caller-installed fields, missing `memory:write`,
+unprovisioned mixed scope, failing authority and the `2147483647` ceiling;
+scope isolation with unrelated principals fully available; concurrent identical
+revocations converging on one tombstone and one bump; atomic rollback when the
+epoch bump fails; and a scope revocation racing an in-flight hydration. Static
+assertions pin that the scope writer is private, uses a distinct authority,
+records the tombstone at the new epoch and never bulk-deletes.
