@@ -1,0 +1,900 @@
+"""Bounded in-process skill registry, review state and exact-version resolution.
+
+Scope
+-----
+This module is the registry half of the skill engine described by
+``dream_build.md`` §10.1-10.4.1. It deliberately reuses the validated
+:class:`~yantra.skills.manifest.SkillManifest` and
+:class:`~yantra.skills.package.SkillPackage` seams instead of re-parsing bytes:
+
+* an imported package is immutable. Re-importing the same ``skill_id`` and
+  ``version`` with a different package digest is refused; the identical digest
+  is idempotent. A version therefore pins exactly one reviewed digest;
+* review state is host metadata. The package cannot self-assert approval, and
+  importing always starts quarantined. Approval requires a separate
+  :class:`SkillReviewAuthority` supplied by the trusted host plus the exact
+  package digest the reviewer inspected. A :class:`SkillReviewVerifier`
+  installed on the registry itself must independently confirm the exact
+  action, owner, tenant, skill identity, version, digest, declared scopes,
+  tool requirements and policy reference; a per-call label object cannot
+  supply its own verifier, and request labels alone never authorize anything;
+* every record is scoped to the authenticated :class:`~yantra.core.identity.Principal`
+  owner and tenant. A foreign principal sees the same answer as a missing
+  record, so ownership cannot be used as an existence oracle;
+* resolution accepts an exact root version and walks exact dependency versions
+  only. Cycles, depth, node count, missing/unapproved/revoked dependencies and
+  digest-pin mismatches fail closed; a successful graph is ordered
+  deterministically and digested canonically;
+* declared scopes and tool requirements are requirements only. Resolution
+  intersects scopes with an existing
+  :class:`~yantra.tools.policy.PolicyContext`, checks every declared tool
+  against the caller supplied set of currently available tools, and never
+  returns a grant, approval or elevated scope. A prohibited mail-delivery
+  requirement is denied before any policy field is consulted, even when the
+  policy grants it.
+
+What this module deliberately does not claim
+--------------------------------------------
+* It does not persist records, expose a CLI, execute skill instructions, load
+  resources into model context or register tools. Persistence, discovery,
+  context compilation and executable plugins are separate units.
+* It does not authenticate reviewers or principals. A trusted application host
+  constructs both; this in-process seam records the decision it is given.
+* It does not support version ranges, prereleases or automatic upgrades.
+  Versions are exact numeric ``MAJOR.MINOR.PATCH`` values from the manifest.
+* It does not treat package metadata or instructions as authority. Resolution
+  returns inert immutable packages; a malicious instruction remains unable to
+  change runtime policy.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import re
+import threading
+from dataclasses import dataclass, replace
+from enum import StrEnum
+from typing import Final, Protocol, cast
+from uuid import UUID
+
+from pydantic import JsonValue
+
+from yantra.core.identity import Principal
+from yantra.core.serialization import CanonicalJSONError, canonical_json_digest
+from yantra.skills.manifest import (
+    SkillDependency,
+    SkillError,
+    SkillManifest,
+    SkillRuntimeIncompatibleError,
+    parse_runtime_version,
+    require_manifest_integrity,
+)
+from yantra.skills.package import SkillFile, SkillPackage, package_digest
+from yantra.tools.policy import PolicyContext
+
+# ---------------------------------------------------------------------------
+# Public constants.
+# ---------------------------------------------------------------------------
+
+#: Domain separator for the deterministic resolution digest.
+RESOLUTION_DIGEST_SCHEMA: Final = "skill.resolution/2"
+
+#: Bounds for one in-process registry and one resolution request.
+DEFAULT_MAX_VERSIONS_PER_SKILL: Final = 16
+DEFAULT_MAX_REGISTRY_RECORDS: Final = 128
+DEFAULT_MAX_RESOLUTION_DEPTH: Final = 8
+DEFAULT_MAX_RESOLVED_SKILLS: Final = 32
+MAX_VERSIONS_PER_SKILL_CEILING: Final = 64
+MAX_REGISTRY_RECORDS_CEILING: Final = 1024
+MAX_RESOLUTION_DEPTH_CEILING: Final = 16
+MAX_RESOLVED_SKILLS_CEILING: Final = 128
+MAX_AVAILABLE_TOOLS: Final = 256
+MAX_TOOL_NAME_LENGTH: Final = 128
+
+_RESOLUTION_DIGEST_MAX_BYTES: Final = 256 * 1024
+
+_SKILL_ID_PATTERN: Final = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$")
+_VERSION_PATTERN: Final = re.compile(
+    r"^(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})$"
+)
+_SHA256_PATTERN: Final = re.compile(r"^[0-9a-f]{64}$")
+_LABEL_PATTERN: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+
+#: Scope/tool segments that denote mail transport at a boundary.
+_MAIL_TRANSPORT_SEGMENTS: Final = frozenset(
+    {"email", "mail", "smtp", "gmail", "outlook", "mailbox"}
+)
+
+#: Segments that denote a delivery-capable mail operation.
+_MAIL_DELIVERY_SEGMENTS: Final = frozenset(
+    {"send", "deliver", "delivery", "submit", "forward", "reply", "relay", "smtp"}
+)
+
+_SCOPE_SEPARATOR: Final = re.compile(r"[.:]")
+
+# ---------------------------------------------------------------------------
+# Errors. Messages are bounded and never echo caller-controlled content.
+# ---------------------------------------------------------------------------
+
+
+class SkillRegistryError(SkillError):
+    """Base class for registry, review and resolution failures."""
+
+    code = "skill_registry_error"
+
+
+class SkillRegistryInvalidError(SkillRegistryError):
+    """The registry was given a malformed or out-of-bound request."""
+
+    code = "skill_registry_invalid"
+
+
+class SkillRegistryIntegrityError(SkillRegistryError):
+    """The supplied package is internally inconsistent or tampered with."""
+
+    code = "skill_registry_integrity"
+
+
+class SkillRegistryLimitExceededError(SkillRegistryError):
+    """A registry or resolution bound would be exceeded."""
+
+    code = "skill_registry_limit_exceeded"
+
+
+class SkillVersionConflictError(SkillRegistryError):
+    """An existing immutable version already pins a different digest."""
+
+    code = "skill_version_conflict"
+
+
+class SkillNotApprovedError(SkillRegistryError):
+    """The exact version is absent, foreign or still quarantined."""
+
+    code = "skill_not_approved"
+
+
+class SkillVersionRevokedError(SkillRegistryError):
+    """The exact version was revoked and may no longer be resolved."""
+
+    code = "skill_version_revoked"
+
+
+class SkillReviewMismatchError(SkillRegistryError):
+    """The reviewer's expected digest or review request does not match."""
+
+    code = "skill_review_mismatch"
+
+
+class SkillReviewUnverifiedError(SkillReviewMismatchError):
+    """The independent host review verifier refused or could not confirm."""
+
+    code = "skill_review_unverified"
+
+
+class SkillToolUnavailableError(SkillRegistryError):
+    """A declared tool requirement is not currently available to the host."""
+
+    code = "skill_tool_unavailable"
+
+
+class SkillDependencyError(SkillRegistryError):
+    """A declared dependency cannot be resolved exactly."""
+
+    code = "skill_dependency_error"
+
+
+class SkillDependencyCycleError(SkillDependencyError):
+    """The exact-version dependency graph contains a cycle."""
+
+    code = "skill_dependency_cycle"
+
+
+class SkillScopeUnmetError(SkillRegistryError):
+    """A declared scope is not currently granted by the host policy."""
+
+    code = "skill_scope_unmet"
+
+
+class SkillScopeDeniedError(SkillRegistryError):
+    """A declared scope is explicitly denied by the host policy."""
+
+    code = "skill_scope_denied"
+
+
+class SkillProhibitedCapabilityError(SkillRegistryError):
+    """A declared capability is a prohibited product effect."""
+
+    code = "skill_prohibited_capability"
+
+
+# ---------------------------------------------------------------------------
+# Value types.
+# ---------------------------------------------------------------------------
+
+
+class SkillReviewState(StrEnum):
+    """Mutable host review status of one immutable package version."""
+
+    QUARANTINED = "quarantined"
+    APPROVED = "approved"
+    REVOKED = "revoked"
+
+
+class SkillReviewAction(StrEnum):
+    """The exact review action a host verifier is asked to confirm."""
+
+    APPROVE = "approve"
+    REVOKE = "revoke"
+
+
+@dataclass(frozen=True, slots=True)
+class SkillReviewRequest:
+    """The exact review facts presented to an independent host verifier.
+
+    The registry builds this from its own record, the authenticated principal
+    and the authority's bounded references; nothing here is taken from package
+    bytes, model output or caller-supplied labels. A verifier compares it
+    against the host's own persisted review decision for the same owner and
+    tenant.
+    """
+
+    action: SkillReviewAction
+    owner_id: UUID
+    tenant_id: UUID
+    reviewer_ref: str
+    policy_ref: str
+    skill_id: str
+    version: str
+    package_digest: str
+    declared_scopes: frozenset[str]
+    required_tools: frozenset[str]
+
+    def __post_init__(self) -> None:
+        _require_host_label("reviewer_ref", self.reviewer_ref)
+        _require_host_label("policy_ref", self.policy_ref)
+        _require_identifier(self.skill_id, "skill_id", _SKILL_ID_PATTERN)
+        _require_identifier(self.version, "version", _VERSION_PATTERN)
+        _require_sha256(self.package_digest, "package_digest")
+
+
+class SkillReviewVerifier(Protocol):
+    """Independent host check that a review decision exists for exact facts.
+
+    Implementations query trusted host state. A verifier must return ``True``
+    only when it has independently confirmed this exact action, owner, tenant,
+    reviewer, policy, skill identity, version, digest, scopes and tool
+    requirements. Anything else fails closed.
+    """
+
+    def verify(self, request: SkillReviewRequest) -> bool:
+        """Return whether the exact review request is independently confirmed."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class SkillReviewAuthority:
+    """Reviewer and policy labels supplied by the trusted host.
+
+    The trusted host constructs this after authenticating a reviewer. The
+    authority is not read from the manifest, a model request or package bytes,
+    and it is not a credential: authentication remains the host's duty. These
+    references are record metadata only; they authorize nothing. The verifier
+    that decides is installed on the :class:`SkillRegistry` itself, so a
+    per-call object cannot bring its own permissive check.
+    """
+
+    reviewer_ref: str
+    policy_ref: str
+
+    def __post_init__(self) -> None:
+        _require_host_label("reviewer_ref", self.reviewer_ref)
+        _require_host_label("policy_ref", self.policy_ref)
+
+
+@dataclass(frozen=True, slots=True)
+class SkillVersionRecord:
+    """One immutable package version plus mutable review metadata.
+
+    ``package`` is the already validated immutable package. Review fields are
+    ``None`` until an explicit approval or revocation records them.
+    """
+
+    skill_id: str
+    version: str
+    manifest_digest: str
+    package_digest: str
+    state: SkillReviewState
+    package: SkillPackage
+    reviewer_ref: str | None = None
+    review_policy_ref: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SkillVersionLock:
+    """Exact immutable identity of one resolved version."""
+
+    skill_id: str
+    version: str
+    package_digest: str
+    manifest_digest: str
+
+
+@dataclass(frozen=True, slots=True)
+class SkillResolution:
+    """A deterministic, exact-version resolution of one approved root.
+
+    ``packages`` are inert lower-trust inputs. ``effective_scopes`` is exactly
+    the intersection of declared scopes with the host policy; it is never a
+    grant, and it cannot exceed what the graph declared. ``effective_tools``
+    is the declared tool requirements that the host reported available; it is
+    likewise a satisfied requirement, not a grant.
+    """
+
+    root: SkillVersionLock
+    locks: tuple[SkillVersionLock, ...]
+    packages: tuple[SkillPackage, ...]
+    effective_scopes: frozenset[str]
+    effective_tools: frozenset[str]
+    runtime_version: str
+    resolution_digest: str
+
+
+# ---------------------------------------------------------------------------
+# Public surface.
+# ---------------------------------------------------------------------------
+
+
+class SkillRegistry:
+    """Bounded, thread-safe in-process registry for exact skill versions."""
+
+    def __init__(
+        self,
+        *,
+        max_versions_per_skill: int = DEFAULT_MAX_VERSIONS_PER_SKILL,
+        max_records: int = DEFAULT_MAX_REGISTRY_RECORDS,
+        max_resolution_depth: int = DEFAULT_MAX_RESOLUTION_DEPTH,
+        max_resolved_skills: int = DEFAULT_MAX_RESOLVED_SKILLS,
+        verifier: SkillReviewVerifier | None = None,
+    ) -> None:
+        if verifier is not None and not callable(getattr(verifier, "verify", None)):
+            raise SkillRegistryInvalidError("verifier must expose a callable verify method")
+        self._verifier = verifier
+        self._max_versions_per_skill = _require_bound(
+            "max_versions_per_skill",
+            max_versions_per_skill,
+            MAX_VERSIONS_PER_SKILL_CEILING,
+        )
+        self._max_records = _require_bound("max_records", max_records, MAX_REGISTRY_RECORDS_CEILING)
+        self._max_resolution_depth = _require_bound(
+            "max_resolution_depth",
+            max_resolution_depth,
+            MAX_RESOLUTION_DEPTH_CEILING,
+        )
+        self._max_resolved_skills = _require_bound(
+            "max_resolved_skills", max_resolved_skills, MAX_RESOLVED_SKILLS_CEILING
+        )
+        self._records: dict[tuple[UUID, UUID, str, str], SkillVersionRecord] = {}
+        self._lock = threading.RLock()
+
+    # -- import ------------------------------------------------------------
+
+    def import_candidate(self, principal: Principal, package: object) -> SkillVersionRecord:
+        """Index one validated package as an immutable quarantined candidate.
+
+        Importing never approves. The same exact package digest is idempotent;
+        a different digest for an existing ``skill_id``/``version`` is refused.
+        """
+        owner = _require_principal(principal)
+        checked = _require_exact_package(package)
+        manifest = checked.manifest
+        key = _key(owner, manifest.skill_id, manifest.version)
+        with self._lock:
+            existing = self._records.get(key)
+            if existing is not None:
+                if existing.package_digest != checked.package_digest:
+                    raise SkillVersionConflictError(
+                        "the skill version already pins a different package digest"
+                    )
+                return existing
+            self._require_capacity(owner, manifest.skill_id)
+            record = SkillVersionRecord(
+                skill_id=manifest.skill_id,
+                version=manifest.version,
+                manifest_digest=manifest.digest,
+                package_digest=checked.package_digest,
+                state=SkillReviewState.QUARANTINED,
+                package=checked,
+            )
+            self._records[key] = record
+            return record
+
+    # -- review ------------------------------------------------------------
+
+    def approve(
+        self,
+        principal: Principal,
+        authority: SkillReviewAuthority,
+        skill_id: str,
+        version: str,
+        *,
+        expected_package_digest: str,
+    ) -> SkillVersionRecord:
+        """Approve exactly the digest the independent reviewer inspected."""
+        owner = _require_principal(principal)
+        review = _require_authority(authority)
+        identifier = _require_identifier(skill_id, "skill_id", _SKILL_ID_PATTERN)
+        exact_version = _require_identifier(version, "version", _VERSION_PATTERN)
+        expected = _require_sha256(expected_package_digest, "expected_package_digest")
+        key = _key(owner, identifier, exact_version)
+        with self._lock:
+            record = self._records.get(key)
+            if record is None:
+                raise SkillNotApprovedError("the skill version is not present for this principal")
+            if record.state is SkillReviewState.REVOKED:
+                raise SkillVersionRevokedError(
+                    "a revoked skill version cannot be re-approved in this unit"
+                )
+            if not hmac.compare_digest(record.package_digest, expected):
+                raise SkillReviewMismatchError(
+                    "the reviewed package digest does not match the registered version"
+                )
+            _require_verification(self._verifier, review, SkillReviewAction.APPROVE, record, owner)
+            if record.state is SkillReviewState.APPROVED:
+                return record
+            approved = replace(
+                record,
+                state=SkillReviewState.APPROVED,
+                reviewer_ref=review.reviewer_ref,
+                review_policy_ref=review.policy_ref,
+            )
+            self._records[key] = approved
+            return approved
+
+    def revoke(
+        self,
+        principal: Principal,
+        authority: SkillReviewAuthority,
+        skill_id: str,
+        version: str,
+        *,
+        expected_package_digest: str,
+    ) -> SkillVersionRecord:
+        """Revoke one exact version; the digest prevents a moving target."""
+        owner = _require_principal(principal)
+        review = _require_authority(authority)
+        identifier = _require_identifier(skill_id, "skill_id", _SKILL_ID_PATTERN)
+        exact_version = _require_identifier(version, "version", _VERSION_PATTERN)
+        expected = _require_sha256(expected_package_digest, "expected_package_digest")
+        key = _key(owner, identifier, exact_version)
+        with self._lock:
+            record = self._records.get(key)
+            if record is None:
+                raise SkillNotApprovedError("the skill version is not present for this principal")
+            if not hmac.compare_digest(record.package_digest, expected):
+                raise SkillReviewMismatchError(
+                    "the reviewed package digest does not match the registered version"
+                )
+            _require_verification(self._verifier, review, SkillReviewAction.REVOKE, record, owner)
+            if record.state is SkillReviewState.REVOKED:
+                return record
+            revoked = replace(
+                record,
+                state=SkillReviewState.REVOKED,
+                reviewer_ref=review.reviewer_ref,
+                review_policy_ref=review.policy_ref,
+            )
+            self._records[key] = revoked
+            return revoked
+
+    # -- resolution --------------------------------------------------------
+
+    def resolve(
+        self,
+        principal: Principal,
+        policy: PolicyContext,
+        skill_id: str,
+        version: str,
+        *,
+        runtime_version: str,
+        available_tools: set[str] | frozenset[str] = frozenset(),
+    ) -> SkillResolution:
+        """Resolve one exact approved version and its exact dependency graph."""
+        owner = _require_principal(principal)
+        effective_policy = _require_policy(policy)
+        available = _require_available_tools(available_tools)
+        identifier = _require_identifier(skill_id, "skill_id", _SKILL_ID_PATTERN)
+        exact_version = _require_identifier(version, "version", _VERSION_PATTERN)
+        runtime = parse_runtime_version(runtime_version)
+
+        with self._lock:
+            root_record = self._require_approved(owner, identifier, exact_version)
+            resolved: dict[tuple[str, str], SkillVersionRecord] = {}
+            discovered: set[tuple[str, str]] = set()
+            on_path: set[tuple[str, str]] = set()
+
+            def visit(current: str, current_version: str, depth: int) -> None:
+                key = (current, current_version)
+                if key in on_path:
+                    raise SkillDependencyCycleError("the skill dependency graph contains a cycle")
+                if key in resolved:
+                    return
+                if depth > self._max_resolution_depth:
+                    raise SkillRegistryLimitExceededError(
+                        "the skill dependency graph exceeds the depth bound"
+                    )
+                if len(discovered) >= self._max_resolved_skills:
+                    raise SkillRegistryLimitExceededError(
+                        "the skill dependency graph exceeds the node bound"
+                    )
+                record = self._require_approved(owner, current, current_version)
+                if not record.package.manifest.compatibility.contains(runtime):
+                    raise SkillRuntimeIncompatibleError(
+                        "a resolved skill is not compatible with this runtime"
+                    )
+                discovered.add(key)
+                on_path.add(key)
+                for dependency in _sorted_dependencies(record.package.manifest):
+                    self._visit_dependency(owner, dependency, runtime)
+                    visit(dependency.skill_id, dependency.version, depth + 1)
+                on_path.remove(key)
+                resolved[key] = record
+
+            visit(identifier, exact_version, 1)
+            ordered = sorted(resolved.values(), key=lambda item: (item.skill_id, item.version))
+            locks = tuple(_lock_of(item) for item in ordered)
+
+            declared = _declared_scopes(ordered)
+            effective_scopes = _require_scope_authority(declared, effective_policy)
+            effective_tools = _require_available_graph_tools(ordered, available)
+
+            root_lock = _lock_of(root_record)
+            digest = _resolution_digest(
+                root_lock, locks, effective_scopes, effective_tools, runtime_version
+            )
+            return SkillResolution(
+                root=root_lock,
+                locks=locks,
+                packages=tuple(item.package for item in ordered),
+                effective_scopes=effective_scopes,
+                effective_tools=effective_tools,
+                runtime_version=runtime_version,
+                resolution_digest=digest,
+            )
+
+    # -- internals ---------------------------------------------------------
+
+    def _visit_dependency(
+        self,
+        owner: Principal,
+        dependency: SkillDependency,
+        runtime: tuple[int, int, int, int],
+    ) -> None:
+        record = self._require_approved(owner, dependency.skill_id, dependency.version)
+        if not record.package.manifest.compatibility.contains(runtime):
+            raise SkillRuntimeIncompatibleError("a dependency is not compatible with this runtime")
+        if dependency.sha256 is not None and not hmac.compare_digest(
+            dependency.sha256, record.package_digest
+        ):
+            raise SkillDependencyError(
+                "a declared dependency digest does not match the registered package"
+            )
+
+    def _require_approved(
+        self, owner: Principal, skill_id: str, version: str
+    ) -> SkillVersionRecord:
+        key = _key(owner, skill_id, version)
+        record = self._records.get(key)
+        if record is None:
+            raise SkillNotApprovedError("the skill version is not present for this principal")
+        if record.state is SkillReviewState.REVOKED:
+            raise SkillVersionRevokedError("the skill version has been revoked")
+        if record.state is not SkillReviewState.APPROVED:
+            raise SkillNotApprovedError("the skill version is not approved for resolution")
+        return record
+
+    def _require_capacity(self, owner: Principal, skill_id: str) -> None:
+        if len(self._records) >= self._max_records:
+            raise SkillRegistryLimitExceededError("the registry record bound is reached")
+        versions = sum(
+            1
+            for (record_owner, tenant, record_skill, _) in self._records
+            if record_owner == owner.owner_id
+            and tenant == owner.tenant_id
+            and record_skill == skill_id
+        )
+        if versions >= self._max_versions_per_skill:
+            raise SkillRegistryLimitExceededError(
+                "the skill version bound for this identifier is reached"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Package and identity validation.
+# ---------------------------------------------------------------------------
+
+
+def _require_principal(value: object) -> Principal:
+    if not isinstance(value, Principal):
+        raise SkillRegistryInvalidError("a Principal is required")
+    return value
+
+
+def _require_authority(value: object) -> SkillReviewAuthority:
+    if not isinstance(value, SkillReviewAuthority):
+        raise SkillRegistryInvalidError("a SkillReviewAuthority is required")
+    return value
+
+
+def _require_verification(
+    verifier: SkillReviewVerifier | None,
+    authority: SkillReviewAuthority,
+    action: SkillReviewAction,
+    record: SkillVersionRecord,
+    owner: Principal,
+) -> None:
+    """Ask the host-installed verifier to confirm the exact scoped review facts."""
+    if verifier is None:
+        raise SkillReviewUnverifiedError("no independent review verifier is installed")
+    request = SkillReviewRequest(
+        action=action,
+        owner_id=owner.owner_id,
+        tenant_id=owner.tenant_id,
+        reviewer_ref=authority.reviewer_ref,
+        policy_ref=authority.policy_ref,
+        skill_id=record.skill_id,
+        version=record.version,
+        package_digest=record.package_digest,
+        declared_scopes=frozenset(record.package.manifest.requested_scopes),
+        required_tools=frozenset(record.package.manifest.requires_tools),
+    )
+    try:
+        confirmed = verifier.verify(request)
+    except Exception:
+        raise SkillReviewUnverifiedError("the review verification could not complete") from None
+    if confirmed is not True:
+        raise SkillReviewUnverifiedError(
+            "the independent review verification did not confirm this exact request"
+        )
+
+
+def _require_available_tools(value: object) -> frozenset[str]:
+    """Bound and normalize the caller supplied set of currently available tools."""
+    if not isinstance(value, (set, frozenset)):
+        raise SkillRegistryInvalidError("available_tools must be a set of tool names")
+    candidates = cast("set[object] | frozenset[object]", value)
+    if len(candidates) > MAX_AVAILABLE_TOOLS:
+        raise SkillRegistryLimitExceededError("the available tool set exceeds its bound")
+    tools: set[str] = set()
+    for tool in candidates:
+        if not isinstance(tool, str) or not tool or len(tool) > MAX_TOOL_NAME_LENGTH:
+            raise SkillRegistryInvalidError("an available tool name is malformed")
+        if any(ord(character) < 32 or ord(character) == 127 for character in tool):
+            raise SkillRegistryInvalidError("an available tool name contains a control character")
+        tools.add(tool)
+    return frozenset(tools)
+
+
+def _require_policy(value: object) -> PolicyContext:
+    if not isinstance(value, PolicyContext):
+        raise SkillRegistryInvalidError("a PolicyContext is required")
+    return value
+
+
+def _require_bound(name: str, value: object, ceiling: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise SkillRegistryInvalidError(f"{name} must be a positive integer")
+    if not 0 < value <= ceiling:
+        raise SkillRegistryInvalidError(f"{name} exceeds the supported ceiling")
+    return value
+
+
+def _require_identifier(value: object, name: str, pattern: re.Pattern[str]) -> str:
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise SkillRegistryInvalidError(f"{name} is malformed")
+    return value
+
+
+def _require_sha256(value: object, name: str) -> str:
+    if not isinstance(value, str) or not _SHA256_PATTERN.fullmatch(value):
+        raise SkillRegistryInvalidError(f"{name} must be a lowercase hex SHA-256")
+    return value
+
+
+def _require_host_label(name: str, value: object) -> str:
+    if not isinstance(value, str) or not _LABEL_PATTERN.fullmatch(value):
+        raise SkillRegistryInvalidError(f"{name} must be a bounded host label")
+    return value
+
+
+def _key(principal: Principal, skill_id: str, version: str) -> tuple[UUID, UUID, str, str]:
+    return (principal.owner_id, principal.tenant_id, skill_id, version)
+
+
+def _require_exact_package(package: object) -> SkillPackage:
+    """Recheck that a package's manifest, files and digest agree exactly."""
+    if not isinstance(package, SkillPackage):
+        raise SkillRegistryInvalidError("a SkillPackage is required")
+    manifest = require_manifest_integrity(package.manifest)
+    if package.instructions.path != manifest.instructions:
+        raise SkillRegistryIntegrityError("the instruction document does not match the manifest")
+    _require_file(package.instructions)
+    if len(package.resources) != len(manifest.resources):
+        raise SkillRegistryIntegrityError("the package resources do not match the manifest")
+    for file, declared in zip(package.resources, manifest.resources, strict=True):
+        size_mismatch = declared.size_bytes is not None and file.size_bytes != declared.size_bytes
+        if (
+            file.path != declared.path
+            or file.media_type != declared.media_type
+            or not hmac.compare_digest(file.sha256, declared.sha256)
+            or size_mismatch
+        ):
+            raise SkillRegistryIntegrityError(
+                "a package resource descriptor does not match the manifest"
+            )
+        _require_file(file)
+    total = package.instructions.size_bytes + sum(
+        resource.size_bytes for resource in package.resources
+    )
+    if package.total_bytes != total:
+        raise SkillRegistryIntegrityError("the package total byte count is inconsistent")
+    computed = package_digest(package)
+    if not hmac.compare_digest(computed, package.package_digest):
+        raise SkillRegistryIntegrityError("the package digest does not match its contents")
+    return package
+
+
+def _require_file(file: SkillFile) -> None:
+    expected = hashlib.sha256(file.content).hexdigest()
+    if not hmac.compare_digest(expected, file.sha256):
+        raise SkillRegistryIntegrityError("a package file does not match its digest")
+    if file.size_bytes != len(file.content):
+        raise SkillRegistryIntegrityError("a package file does not match its size")
+
+
+def _lock_of(record: SkillVersionRecord) -> SkillVersionLock:
+    return SkillVersionLock(
+        skill_id=record.skill_id,
+        version=record.version,
+        package_digest=record.package_digest,
+        manifest_digest=record.manifest_digest,
+    )
+
+
+def _sorted_dependencies(manifest: SkillManifest) -> tuple[SkillDependency, ...]:
+    return tuple(sorted(manifest.dependencies, key=lambda item: item.skill_id))
+
+
+# ---------------------------------------------------------------------------
+# Scope intersection and prohibited capabilities.
+# ---------------------------------------------------------------------------
+
+
+def _declared_scopes(records: list[SkillVersionRecord]) -> frozenset[str]:
+    scopes: set[str] = set()
+    for record in records:
+        manifest = record.package.manifest
+        for token in (*manifest.requested_scopes, *manifest.requires_tools):
+            if _is_prohibited_mail_delivery(token):
+                raise SkillProhibitedCapabilityError(
+                    "a skill cannot request mail delivery in any form"
+                )
+        scopes.update(manifest.requested_scopes)
+    return frozenset(scopes)
+
+
+def _is_prohibited_mail_delivery(token: str) -> bool:
+    segments = [segment for segment in _SCOPE_SEPARATOR.split(token.lower()) if segment]
+    for index, segment in enumerate(segments[:-1]):
+        if segment not in _MAIL_TRANSPORT_SEGMENTS:
+            continue
+        if any(later in _MAIL_DELIVERY_SEGMENTS for later in segments[index + 1 :]):
+            return True
+    return False
+
+
+def _require_scope_authority(declared: frozenset[str], policy: PolicyContext) -> frozenset[str]:
+    denied = declared & policy.denied_scopes
+    if denied:
+        raise SkillScopeDeniedError("the host policy explicitly denies a requested scope")
+    approval_required = declared & policy.approval_required_scopes
+    if approval_required:
+        raise SkillScopeUnmetError(
+            "a requested scope requires approval that this resolution cannot assume"
+        )
+    if not declared <= policy.granted_scopes:
+        raise SkillScopeUnmetError("a requested scope is not granted by the host policy")
+    return declared & policy.granted_scopes
+
+
+def _require_available_graph_tools(
+    records: list[SkillVersionRecord], available: frozenset[str]
+) -> frozenset[str]:
+    """Every declared tool across the graph must be exactly available now."""
+    required: set[str] = set()
+    for record in records:
+        required.update(record.package.manifest.requires_tools)
+    if not required <= available:
+        raise SkillToolUnavailableError(
+            "a resolved skill requires a tool that the host has not made available"
+        )
+    return frozenset(required)
+
+
+# ---------------------------------------------------------------------------
+# Digest.
+# ---------------------------------------------------------------------------
+
+
+def _resolution_digest(
+    root: SkillVersionLock,
+    locks: tuple[SkillVersionLock, ...],
+    scopes: frozenset[str],
+    tools: frozenset[str],
+    runtime_version: str,
+) -> str:
+    document: dict[str, JsonValue] = {
+        "root": _lock_document(root),
+        "locks": [_lock_document(lock) for lock in locks],
+        "effective_scopes": cast("list[JsonValue]", sorted(scopes)),
+        "effective_tools": cast("list[JsonValue]", sorted(tools)),
+        "runtime_version": runtime_version,
+    }
+    try:
+        return canonical_json_digest(
+            document,
+            schema_version=RESOLUTION_DIGEST_SCHEMA,
+            max_bytes=_RESOLUTION_DIGEST_MAX_BYTES,
+        )
+    except CanonicalJSONError:
+        raise SkillRegistryLimitExceededError(
+            "the skill resolution exceeds its canonical size bound"
+        ) from None
+
+
+def _lock_document(lock: SkillVersionLock) -> dict[str, JsonValue]:
+    return {
+        "skill_id": lock.skill_id,
+        "version": lock.version,
+        "package_digest": lock.package_digest,
+        "manifest_digest": lock.manifest_digest,
+    }
+
+
+__all__ = [
+    "DEFAULT_MAX_REGISTRY_RECORDS",
+    "DEFAULT_MAX_RESOLUTION_DEPTH",
+    "DEFAULT_MAX_RESOLVED_SKILLS",
+    "DEFAULT_MAX_VERSIONS_PER_SKILL",
+    "MAX_AVAILABLE_TOOLS",
+    "MAX_REGISTRY_RECORDS_CEILING",
+    "MAX_RESOLUTION_DEPTH_CEILING",
+    "MAX_RESOLVED_SKILLS_CEILING",
+    "MAX_TOOL_NAME_LENGTH",
+    "MAX_VERSIONS_PER_SKILL_CEILING",
+    "RESOLUTION_DIGEST_SCHEMA",
+    "SkillDependencyCycleError",
+    "SkillDependencyError",
+    "SkillNotApprovedError",
+    "SkillProhibitedCapabilityError",
+    "SkillRegistry",
+    "SkillRegistryError",
+    "SkillRegistryIntegrityError",
+    "SkillRegistryInvalidError",
+    "SkillRegistryLimitExceededError",
+    "SkillResolution",
+    "SkillReviewAction",
+    "SkillReviewAuthority",
+    "SkillReviewMismatchError",
+    "SkillReviewRequest",
+    "SkillReviewState",
+    "SkillReviewUnverifiedError",
+    "SkillReviewVerifier",
+    "SkillScopeDeniedError",
+    "SkillScopeUnmetError",
+    "SkillToolUnavailableError",
+    "SkillVersionConflictError",
+    "SkillVersionLock",
+    "SkillVersionRecord",
+    "SkillVersionRevokedError",
+]

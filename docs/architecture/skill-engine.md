@@ -17,7 +17,7 @@ Manifest schema and `SKILL.md` convention are specified in [skill manifest](../s
 
 ## Package input seam (implemented)
 
-`yantra.skills` implements the package-input stage only: validated manifest parsing plus immutable binding of the declared instruction document and resources. Registry approval, dependency resolution, revocation and context compilation are not implemented here.
+`yantra.skills.manifest` and `yantra.skills.package` implement the package-input stage: validated manifest parsing plus immutable binding of the declared instruction document and resources. Registry approval and dependency resolution live in `yantra.skills.registry` (below); context compilation, persistence and execution remain separate.
 
 ### Manifest
 
@@ -54,3 +54,41 @@ Manifest schema and `SKILL.md` convention are specified in [skill manifest](../s
 - No archive is opened or expanded. A ZIP/TAR member is an ordinary file and is refused as undeclared or by media type; there is no expansion rule to bound because expansion is out of scope.
 - No executable extension, plugin registration, dependency installation, network access, tool grant or scope escalation is possible through this seam.
 - Windows parity is written for but not claimed: only POSIX hosts are exercised by the current tests. The directory loader refuses hosts that do not expose the pinned-traversal primitives rather than approximating them.
+
+## Registry, review and resolution (implemented)
+
+`yantra.skills.registry.SkillRegistry` is a bounded, thread-safe in-process host registry for exact skill versions. It reuses the validated `SkillPackage`/`SkillManifest` seam; it does not re-parse bytes or execute anything.
+
+### Immutable versions and independent review
+
+- `import_candidate(principal, package)` rechecks manifest integrity, every file digest/size, module totals and the canonical package digest, then indexes the version as `QUARANTINED`. Importing never approves.
+- A `(owner_id, tenant_id, skill_id, version)` key pins exactly one package digest. Re-importing the identical package is idempotent; a different digest for the same version raises `SkillVersionConflictError`.
+- `approve` and `revoke` require a separate `SkillReviewAuthority` supplied by the trusted host and the exact package digest the reviewer inspected. A mismatch raises `SkillReviewMismatchError`; a revoked version cannot be re-approved in this unit.
+- The verifier is installed on the `SkillRegistry` at construction, not carried by the per-call authority. The authority supplies only bounded reviewer/policy labels and cannot bring its own permissive check. Before any state change the registry builds a `SkillReviewRequest` from its own record and the authenticated principal — the exact `SkillReviewAction` (`approve`/`revoke`), owner, tenant, reviewer and policy references, `skill_id`, version, package digest, declared scopes and declared tool requirements — and requires the host verifier to return `True` for exactly those facts. A refusal, a non-`True` result or a verifier exception raises `SkillReviewUnverifiedError` and leaves the record unchanged.
+- Because the request binds the actual owner and tenant, the same skill identity, version and digest reviewed for one principal cannot authorize another principal, even when the package bytes and review labels are identical. A registry built without a verifier still accepts quarantined imports but fails approval and revocation closed.
+- Review state is registry metadata, never a package field. The manifest still has no representable approval, trust or grant field.
+- Records are scoped to the authenticated `Principal` owner and tenant. A foreign principal receives the same answer as a missing record, so ownership cannot be probed.
+
+### Exact dependency resolution
+
+`resolve(principal, policy, skill_id, version, runtime_version=..., available_tools=...)` accepts an exact root version and walks exact dependency versions only:
+
+- Every node and dependency must be present, approved and not revoked. A dependency that declares a `sha256` must match the registered package digest exactly.
+- Cycles raise `SkillDependencyCycleError`; exceeding the configured depth, node count or registry record/version bounds raises `SkillRegistryLimitExceededError`.
+- Each package is rechecked against the requested runtime. Results are sorted by `(skill_id, version)` and carry a canonical `skill.resolution/2` digest over the root, all version locks, the effective scopes, the effective tools and the runtime version. Import order and filesystem metadata cannot change the result.
+
+### Scope intersection and prohibited capabilities
+
+- Declared `requested_scopes` across the resolved graph are intersected with an existing `PolicyContext`. A denied scope raises `SkillScopeDeniedError`; a missing or approval-required scope raises `SkillScopeUnmetError`.
+- Declared `requires_tools` across the resolved graph must be a subset of the `available_tools` the caller reports for this host and run (default: none). A missing tool raises `SkillToolUnavailableError` before any package is returned. `effective_tools` is exactly the declared requirements that were available; it is not a tool grant.
+- `effective_scopes` is exactly the intersection. Resolution never returns a grant, approval token or scope beyond what the graph declared, so a skill cannot elevate authority.
+- A `requested_scopes` or `requires_tools` token that denotes mail delivery (for example `email.send`, `mail.delivery`, `smtp.submit`, or a prefixed form such as `connector.email.send`) raises `SkillProhibitedCapabilityError` before any policy field is consulted, even when the policy grants it or the package was approved.
+
+### Limits and known limitations
+
+- Defaults: 16 versions per skill, 128 records, depth 8 and 32 resolved skills, all with explicit ceilings. Manifests remain bounded by the package seam.
+- This unit is in-process only. Records are lost on restart; persistence, discovery, CLI, reviewer authentication, durable audit events and context integration are separate units. The registry enforces that its installed verifier confirms the exact scoped review facts, but it does not authenticate the reviewer or prove that the verifier is the host's authoritative store; that construction remains the trusted host's responsibility.
+- The in-process registry retains the already-validated `SkillPackage` object so it can return exact bytes. A persistent adapter should index only metadata and digests and fetch bounded artifacts separately.
+- Version ranges, prereleases, automatic upgrades and rollback-to-prior selection are not implemented. Callers select an exact approved version.
+- No package content is executed or installed, and no external marketplace exists. Instructions and resources remain inert lower-trust inputs for a future context compiler.
+- Focused evidence lives in `tests/unit/test_v1_skill_registry.py`; macOS/POSIX behaviour is exercised, and Windows parity is not claimed.

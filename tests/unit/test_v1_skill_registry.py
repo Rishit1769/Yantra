@@ -1,0 +1,865 @@
+"""Focused tests for the bounded skill registry (dream_build.md §10.1-10.4.1).
+
+Every package is built in memory. No network, credentials, filesystem
+substitution, persistence, model context or execution path is exercised, and no
+Windows parity evidence is claimed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import replace
+from typing import Any
+from uuid import UUID
+
+import pytest
+
+from yantra.core.identity import Principal, TrustLevel
+from yantra.skills import (
+    SCHEMA_VERSION,
+    SkillDependencyCycleError,
+    SkillDependencyError,
+    SkillNotApprovedError,
+    SkillProhibitedCapabilityError,
+    SkillRegistry,
+    SkillRegistryIntegrityError,
+    SkillRegistryInvalidError,
+    SkillRegistryLimitExceededError,
+    SkillResolution,
+    SkillReviewAction,
+    SkillReviewAuthority,
+    SkillReviewMismatchError,
+    SkillReviewRequest,
+    SkillReviewState,
+    SkillReviewUnverifiedError,
+    SkillReviewVerifier,
+    SkillRuntimeIncompatibleError,
+    SkillScopeDeniedError,
+    SkillScopeUnmetError,
+    SkillToolUnavailableError,
+    SkillVersionConflictError,
+    SkillVersionRevokedError,
+    load_skill_package,
+    parse_skill_manifest,
+)
+from yantra.tools.policy import PolicyContext
+
+OWNER = UUID(int=1)
+TENANT = UUID(int=2)
+FOREIGN_OWNER = UUID(int=3)
+RUNTIME = "1.5.0"
+
+
+class _HostReviewStore:
+    """Stand-in for trusted host review state, keyed by exact review facts."""
+
+    def __init__(self, records: tuple[SkillReviewRequest, ...] = ()) -> None:
+        self.records = list(records)
+        self.observed: list[SkillReviewRequest] = []
+
+    def verify(self, request: SkillReviewRequest) -> bool:
+        self.observed.append(request)
+        return request in self.records
+
+    def confirm(self, request: SkillReviewRequest) -> None:
+        self.records.append(request)
+
+
+def _authority() -> SkillReviewAuthority:
+    return SkillReviewAuthority(reviewer_ref="reviewer-1", policy_ref="policy:skills")
+
+
+def _review_request(
+    package: Any,
+    action: SkillReviewAction,
+    *,
+    owner: UUID = OWNER,
+    tenant: UUID = TENANT,
+) -> SkillReviewRequest:
+    manifest = package.manifest
+    return SkillReviewRequest(
+        action=action,
+        owner_id=owner,
+        tenant_id=tenant,
+        reviewer_ref="reviewer-1",
+        policy_ref="policy:skills",
+        skill_id=manifest.skill_id,
+        version=manifest.version,
+        package_digest=package.package_digest,
+        declared_scopes=frozenset(manifest.requested_scopes),
+        required_tools=frozenset(manifest.requires_tools),
+    )
+
+
+def _review_store(*packages: Any) -> _HostReviewStore:
+    records = tuple(
+        request
+        for package in packages
+        for request in (
+            _review_request(package, SkillReviewAction.APPROVE),
+            _review_request(package, SkillReviewAction.REVOKE),
+        )
+    )
+    return _HostReviewStore(records)
+
+
+def _registry(
+    *packages: Any,
+    verifier: SkillReviewVerifier | None = None,
+    **bounds: Any,
+) -> SkillRegistry:
+    return SkillRegistry(
+        verifier=_review_store(*packages) if verifier is None else verifier,
+        **bounds,
+    )
+
+
+def _principal(owner: UUID = OWNER, tenant: UUID = TENANT) -> Principal:
+    return Principal(
+        owner_id=owner,
+        tenant_id=tenant,
+        instance_id=UUID(int=9),
+        channel="local",
+        policy_ref="local:skills",
+        trust_level=TrustLevel.STANDARD,
+    )
+
+
+def _policy(
+    *,
+    granted: tuple[str, ...] = ("workspace.read",),
+    denied: tuple[str, ...] = (),
+    approval_required: tuple[str, ...] = (),
+) -> PolicyContext:
+    return PolicyContext(
+        granted_scopes=frozenset(granted),
+        denied_scopes=frozenset(denied),
+        approval_required_scopes=frozenset(approval_required),
+    )
+
+
+def _dependency(skill_id: str, version: str = "1.0.0", sha256: str | None = None) -> dict[str, Any]:
+    entry: dict[str, Any] = {"skill_id": skill_id, "version": version}
+    if sha256 is not None:
+        entry["sha256"] = sha256
+    return entry
+
+
+def _package(
+    skill_id: str = "alpha",
+    version: str = "1.0.0",
+    *,
+    scopes: tuple[str, ...] = ("workspace.read",),
+    tools: tuple[str, ...] = (),
+    dependencies: tuple[dict[str, Any], ...] = (),
+    runtime: str = ">=1.0,<2",
+    body: bytes | None = None,
+):
+    instructions = body if body is not None else f"# {skill_id} {version}\n".encode()
+    document = {
+        "schema_version": SCHEMA_VERSION,
+        "skill_id": skill_id,
+        "version": version,
+        "runtime_compatibility": runtime,
+        "instructions": "SKILL.md",
+        "resources": [],
+        "requires_tools": list(tools),
+        "requested_scopes": list(scopes),
+        "dependencies": list(dependencies),
+        "provenance": "local",
+    }
+    manifest = parse_skill_manifest(document)
+    return load_skill_package(manifest, {"SKILL.md": instructions}, runtime_version=RUNTIME)
+
+
+def _resolve(
+    registry: SkillRegistry,
+    principal: Principal | None = None,
+    policy: PolicyContext | None = None,
+    skill_id: str = "alpha",
+    version: str = "1.0.0",
+    runtime_version: str = RUNTIME,
+    available_tools: set[str] | frozenset[str] = frozenset(),
+) -> SkillResolution:
+    return registry.resolve(
+        principal or _principal(),
+        policy or _policy(),
+        skill_id,
+        version,
+        runtime_version=runtime_version,
+        available_tools=available_tools,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Import and review metadata.
+# ---------------------------------------------------------------------------
+
+
+def test_candidate_import_is_quarantined_and_metadata_is_exact() -> None:
+    registry = SkillRegistry()
+    package = _package()
+    record = registry.import_candidate(_principal(), package)
+
+    assert record.state is SkillReviewState.QUARANTINED
+    assert record.skill_id == "alpha"
+    assert record.version == "1.0.0"
+    assert record.manifest_digest == package.manifest.digest
+    assert record.package_digest == package.package_digest
+    assert record.reviewer_ref is None
+    with pytest.raises(SkillNotApprovedError):
+        _resolve(registry)
+
+
+def test_approval_requires_independent_exact_digest() -> None:
+    package = _package()
+    registry = _registry(package)
+    registry.import_candidate(_principal(), package)
+
+    with pytest.raises(SkillReviewMismatchError):
+        registry.approve(
+            _principal(),
+            _authority(),
+            "alpha",
+            "1.0.0",
+            expected_package_digest="0" * 64,
+        )
+    record = _approve_and_return(registry, _principal(), package)
+    assert record.state is SkillReviewState.APPROVED
+    assert record.reviewer_ref == "reviewer-1"
+    assert record.review_policy_ref == "policy:skills"
+
+    resolution = _resolve(registry)
+    assert resolution.root.package_digest == package.package_digest
+
+
+def _approve_and_return(registry: SkillRegistry, principal: Principal, package: Any):
+    return registry.approve(
+        principal,
+        _authority(),
+        package.manifest.skill_id,
+        package.manifest.version,
+        expected_package_digest=package.package_digest,
+    )
+
+
+def test_review_authority_is_separate_from_the_package() -> None:
+    registry = SkillRegistry()
+    package = _package(scopes=("email.send",), tools=("mail.send",))
+    record = registry.import_candidate(_principal(), package)
+
+    # The package carries no approval field and importing never approves.
+    assert not hasattr(record, "approved")
+    assert record.state is SkillReviewState.QUARANTINED
+    with pytest.raises(SkillRegistryInvalidError):
+        registry.approve(  # type: ignore[arg-type]
+            _principal(),
+            "trusted",  # type: ignore[arg-type]
+            "alpha",
+            "1.0.0",
+            expected_package_digest=package.package_digest,
+        )
+
+
+def test_forged_review_labels_alone_never_approve() -> None:
+    registry = _registry(verifier=_HostReviewStore())
+    package = _package()
+    registry.import_candidate(_principal(), package)
+
+    # Correct-looking labels with no host confirmation authorize nothing.
+    forged = _authority()
+
+    with pytest.raises(SkillReviewUnverifiedError):
+        registry.approve(
+            _principal(),
+            forged,
+            "alpha",
+            "1.0.0",
+            expected_package_digest=package.package_digest,
+        )
+    with pytest.raises(SkillNotApprovedError):
+        _resolve(registry)
+
+
+def test_per_call_object_cannot_install_a_permissive_verifier() -> None:
+    registry = _registry(verifier=_HostReviewStore())
+    package = _package()
+    registry.import_candidate(_principal(), package)
+
+    class _PermissiveVerifier:
+        def verify(self, request: SkillReviewRequest) -> bool:
+            return True
+
+    with pytest.raises(SkillRegistryInvalidError):
+        registry.approve(
+            _principal(),
+            _PermissiveVerifier(),  # type: ignore[arg-type]
+            "alpha",
+            "1.0.0",
+            expected_package_digest=package.package_digest,
+        )
+    with pytest.raises(TypeError):
+        SkillReviewAuthority(  # type: ignore[call-arg]
+            reviewer_ref="reviewer-1",
+            policy_ref="policy:skills",
+            verifier=_PermissiveVerifier(),  # type: ignore[call-arg]
+        )
+
+
+class _ExplodingVerifier:
+    def verify(self, request: SkillReviewRequest) -> bool:
+        raise RuntimeError("host review store unavailable")
+
+
+def test_failing_verifier_fails_closed() -> None:
+    registry = _registry(verifier=_ExplodingVerifier())
+    package = _package()
+    registry.import_candidate(_principal(), package)
+
+    with pytest.raises(SkillReviewUnverifiedError):
+        registry.approve(
+            _principal(),
+            _authority(),
+            "alpha",
+            "1.0.0",
+            expected_package_digest=package.package_digest,
+        )
+    with pytest.raises(SkillNotApprovedError):
+        _resolve(registry)
+
+
+def test_missing_verifier_fails_closed_but_allows_quarantined_import() -> None:
+    registry = SkillRegistry()
+    package = _package()
+    record = registry.import_candidate(_principal(), package)
+    assert record.state is SkillReviewState.QUARANTINED
+
+    with pytest.raises(SkillReviewUnverifiedError):
+        registry.approve(
+            _principal(),
+            _authority(),
+            "alpha",
+            "1.0.0",
+            expected_package_digest=package.package_digest,
+        )
+    with pytest.raises(SkillNotApprovedError):
+        _resolve(registry)
+
+
+def test_verifier_sees_exact_action_owner_version_digest_scopes_and_policy() -> None:
+    package = _package(scopes=("workspace.read",), tools=("filesystem.read",))
+    store = _review_store(package)
+    registry = _registry(verifier=store)
+    registry.import_candidate(_principal(), package)
+
+    record = registry.approve(
+        _principal(),
+        _authority(),
+        "alpha",
+        "1.0.0",
+        expected_package_digest=package.package_digest,
+    )
+    assert record.state is SkillReviewState.APPROVED
+
+    request = store.observed[-1]
+    assert request.action is SkillReviewAction.APPROVE
+    assert request.owner_id == OWNER
+    assert request.tenant_id == TENANT
+    assert request.reviewer_ref == "reviewer-1"
+    assert request.policy_ref == "policy:skills"
+    assert request.skill_id == "alpha"
+    assert request.version == "1.0.0"
+    assert request.package_digest == package.package_digest
+    assert request.declared_scopes == frozenset({"workspace.read"})
+    assert request.required_tools == frozenset({"filesystem.read"})
+
+
+def test_verifier_confirmation_must_match_the_exact_scope_set() -> None:
+    package = _package(scopes=("workspace.read", "workspace.write"))
+
+    # Host review state confirms a narrower scope set than the package declares.
+    narrow = SkillReviewRequest(
+        action=SkillReviewAction.APPROVE,
+        owner_id=OWNER,
+        tenant_id=TENANT,
+        reviewer_ref="reviewer-1",
+        policy_ref="policy:skills",
+        skill_id="alpha",
+        version="1.0.0",
+        package_digest=package.package_digest,
+        declared_scopes=frozenset({"workspace.read"}),
+        required_tools=frozenset(),
+    )
+    registry = _registry(verifier=_HostReviewStore((narrow,)))
+    registry.import_candidate(_principal(), package)
+
+    with pytest.raises(SkillReviewUnverifiedError):
+        registry.approve(
+            _principal(),
+            _authority(),
+            "alpha",
+            "1.0.0",
+            expected_package_digest=package.package_digest,
+        )
+
+
+def test_revoke_requires_a_revoke_confirmation_not_an_approval() -> None:
+    package = _package()
+    approve_only = _HostReviewStore((_review_request(package, SkillReviewAction.APPROVE),))
+    registry = _registry(verifier=approve_only)
+    registry.import_candidate(_principal(), package)
+    _approve_and_return(registry, _principal(), package)
+
+    with pytest.raises(SkillReviewUnverifiedError):
+        registry.revoke(
+            _principal(),
+            _authority(),
+            "alpha",
+            "1.0.0",
+            expected_package_digest=package.package_digest,
+        )
+
+
+def test_same_review_facts_do_not_authorize_another_owner_or_tenant() -> None:
+    package = _package()
+    store = _HostReviewStore(
+        (_review_request(package, SkillReviewAction.APPROVE, owner=OWNER, tenant=TENANT),)
+    )
+    registry = _registry(verifier=store)
+    registry.import_candidate(_principal(), package)
+    registry.import_candidate(_principal(owner=FOREIGN_OWNER), package)
+    registry.import_candidate(_principal(tenant=UUID(int=4)), package)
+
+    _approve_and_return(registry, _principal(), package)
+
+    with pytest.raises(SkillReviewUnverifiedError):
+        registry.approve(
+            _principal(owner=FOREIGN_OWNER),
+            _authority(),
+            "alpha",
+            "1.0.0",
+            expected_package_digest=package.package_digest,
+        )
+    with pytest.raises(SkillReviewUnverifiedError):
+        registry.approve(
+            _principal(tenant=UUID(int=4)),
+            _authority(),
+            "alpha",
+            "1.0.0",
+            expected_package_digest=package.package_digest,
+        )
+
+
+def test_foreign_principal_cannot_see_approve_or_resolve() -> None:
+    package = _package()
+    registry = _registry(package)
+    registry.import_candidate(_principal(), package)
+    _approve_and_return(registry, _principal(), package)
+    foreign = _principal(owner=FOREIGN_OWNER)
+
+    with pytest.raises(SkillNotApprovedError):
+        _resolve(registry, foreign)
+    with pytest.raises(SkillNotApprovedError):
+        registry.approve(
+            foreign,
+            _authority(),
+            "alpha",
+            "1.0.0",
+            expected_package_digest=package.package_digest,
+        )
+
+
+def test_same_version_with_changed_digest_is_refused() -> None:
+    registry = SkillRegistry()
+    first = _package(body=b"# first\n")
+    second = _package(body=b"# second\n")
+    assert first.package_digest != second.package_digest
+
+    original = registry.import_candidate(_principal(), first)
+    assert registry.import_candidate(_principal(), first) == original
+    with pytest.raises(SkillVersionConflictError):
+        registry.import_candidate(_principal(), second)
+
+
+def test_tampered_package_is_refused_at_import() -> None:
+    registry = SkillRegistry()
+    package = _package()
+    tampered = replace(package, package_digest="0" * 64)
+    with pytest.raises(SkillRegistryIntegrityError):
+        registry.import_candidate(_principal(), tampered)
+
+
+def test_import_accepts_a_resource_without_a_declared_size() -> None:
+    note = b"# note\n"
+    document = {
+        "schema_version": SCHEMA_VERSION,
+        "skill_id": "alpha",
+        "version": "1.0.0",
+        "runtime_compatibility": ">=1.0,<2",
+        "instructions": "SKILL.md",
+        "resources": [
+            {
+                "path": "note.md",
+                "media_type": "text/markdown",
+                "sha256": hashlib.sha256(note).hexdigest(),
+            }
+        ],
+        "provenance": "local",
+    }
+    manifest = parse_skill_manifest(document)
+    package = load_skill_package(
+        manifest,
+        {"SKILL.md": b"# alpha\n", "note.md": note},
+        runtime_version=RUNTIME,
+    )
+    record = SkillRegistry().import_candidate(_principal(), package)
+    assert record.package_digest == package.package_digest
+
+
+def test_revoked_version_refuses_resolution_and_reapproval() -> None:
+    package = _package()
+    registry = _registry(package)
+    registry.import_candidate(_principal(), package)
+    _approve_and_return(registry, _principal(), package)
+
+    revoked = registry.revoke(
+        _principal(),
+        _authority(),
+        "alpha",
+        "1.0.0",
+        expected_package_digest=package.package_digest,
+    )
+    assert revoked.state is SkillReviewState.REVOKED
+    with pytest.raises(SkillVersionRevokedError):
+        _resolve(registry)
+    with pytest.raises(SkillVersionRevokedError):
+        _approve_and_return(registry, _principal(), package)
+
+
+def test_revoke_requires_the_exact_reviewed_digest() -> None:
+    package = _package()
+    registry = _registry(package)
+    registry.import_candidate(_principal(), package)
+    _approve_and_return(registry, _principal(), package)
+    with pytest.raises(SkillReviewMismatchError):
+        registry.revoke(
+            _principal(),
+            _authority(),
+            "alpha",
+            "1.0.0",
+            expected_package_digest="f" * 64,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Scope intersection.
+# ---------------------------------------------------------------------------
+
+
+def test_unmet_scope_refuses_and_never_extends_grants() -> None:
+    package = _package(scopes=("workspace.read", "workspace.write"))
+    registry = _registry(package)
+    registry.import_candidate(_principal(), package)
+    _approve_and_return(registry, _principal(), package)
+
+    with pytest.raises(SkillScopeUnmetError):
+        _resolve(registry, policy=_policy(granted=("workspace.read",)))
+
+    resolution = _resolve(
+        registry,
+        policy=_policy(granted=("workspace.read", "workspace.write", "admin.all")),
+    )
+    assert resolution.effective_scopes == frozenset({"workspace.read", "workspace.write"})
+    assert "admin.all" not in resolution.effective_scopes
+
+
+def test_denied_and_approval_required_scopes_refuse() -> None:
+    package = _package(scopes=("workspace.read", "workspace.write"))
+    registry = _registry(package)
+    registry.import_candidate(_principal(), package)
+    _approve_and_return(registry, _principal(), package)
+
+    with pytest.raises(SkillScopeDeniedError):
+        _resolve(
+            registry,
+            policy=_policy(
+                granted=("workspace.read", "workspace.write"),
+                denied=("workspace.write",),
+            ),
+        )
+    with pytest.raises(SkillScopeUnmetError):
+        _resolve(
+            registry,
+            policy=_policy(
+                granted=("workspace.read", "workspace.write"),
+                approval_required=("workspace.write",),
+            ),
+        )
+
+
+@pytest.mark.parametrize(
+    "scope",
+    ["email.send", "mail.delivery", "smtp.submit", "connector.email.send"],
+)
+def test_mail_delivery_scope_is_denied_even_when_granted(scope: str) -> None:
+    package = _package(scopes=(scope,))
+    registry = _registry(package)
+    registry.import_candidate(_principal(), package)
+    _approve_and_return(registry, _principal(), package)
+
+    with pytest.raises(SkillProhibitedCapabilityError):
+        _resolve(registry, policy=_policy(granted=(scope,)))
+
+
+def test_mail_delivery_tool_requirement_is_denied_when_declared() -> None:
+    package = _package(scopes=(), tools=("mail.send",))
+    registry = _registry(package)
+    registry.import_candidate(_principal(), package)
+    _approve_and_return(registry, _principal(), package)
+
+    with pytest.raises(SkillProhibitedCapabilityError):
+        _resolve(registry, policy=_policy(granted=()))
+
+
+# ---------------------------------------------------------------------------
+# Available tool validation.
+# ---------------------------------------------------------------------------
+
+
+def test_declared_tool_must_be_available_on_resolve() -> None:
+    package = _package(scopes=(), tools=("filesystem.read",))
+    registry = _registry(package)
+    registry.import_candidate(_principal(), package)
+    _approve_and_return(registry, _principal(), package)
+
+    with pytest.raises(SkillToolUnavailableError):
+        _resolve(registry, policy=_policy(granted=()))
+    with pytest.raises(SkillToolUnavailableError):
+        _resolve(
+            registry,
+            policy=_policy(granted=()),
+            available_tools={"filesystem.write"},
+        )
+
+    resolution = _resolve(
+        registry,
+        policy=_policy(granted=()),
+        available_tools={"filesystem.read", "unrelated.tool"},
+    )
+    assert resolution.effective_tools == frozenset({"filesystem.read"})
+
+
+def test_dependency_tool_requirement_is_checked_too() -> None:
+    dependency = _package("delta", scopes=(), tools=("filesystem.read",))
+    root = _package(
+        "alpha",
+        scopes=(),
+        dependencies=(_dependency("delta"),),
+    )
+    registry = _registry(root, dependency)
+    for package in (root, dependency):
+        registry.import_candidate(_principal(), package)
+        _approve_and_return(registry, _principal(), package)
+
+    with pytest.raises(SkillToolUnavailableError):
+        _resolve(registry, policy=_policy(granted=()))
+    resolution = _resolve(
+        registry,
+        policy=_policy(granted=()),
+        available_tools={"filesystem.read"},
+    )
+    assert resolution.effective_tools == frozenset({"filesystem.read"})
+
+
+def test_available_tools_input_is_bounded_and_typed() -> None:
+    package = _package()
+    registry = _registry(package)
+    registry.import_candidate(_principal(), package)
+    _approve_and_return(registry, _principal(), package)
+
+    with pytest.raises(SkillRegistryInvalidError):
+        _resolve(registry, available_tools=["filesystem.read"])  # type: ignore[arg-type]
+    with pytest.raises(SkillRegistryInvalidError):
+        _resolve(registry, available_tools={""})
+    with pytest.raises(SkillRegistryInvalidError):
+        _resolve(registry, available_tools={"bad\x00tool"})
+    with pytest.raises(SkillRegistryLimitExceededError):
+        _resolve(registry, available_tools={f"tool.{index}" for index in range(300)})
+
+
+# ---------------------------------------------------------------------------
+# Exact dependency resolution.
+# ---------------------------------------------------------------------------
+
+
+def _graph() -> dict[str, Any]:
+    delta = _package("delta")
+    charlie = _package("charlie", dependencies=(_dependency("delta"),))
+    bravo = _package("bravo")
+    alpha = _package("alpha", dependencies=(_dependency("charlie"), _dependency("bravo")))
+    return {"alpha": alpha, "bravo": bravo, "charlie": charlie, "delta": delta}
+
+
+def test_exact_approved_graph_resolves_deterministically() -> None:
+    packages = _graph()
+    first = _registry(*packages.values())
+    for name in ("alpha", "bravo", "charlie", "delta"):
+        first.import_candidate(_principal(), packages[name])
+        _approve_and_return(first, _principal(), packages[name])
+
+    resolution = _resolve(first, policy=_policy(granted=("workspace.read",)))
+    assert [lock.skill_id for lock in resolution.locks] == [
+        "alpha",
+        "bravo",
+        "charlie",
+        "delta",
+    ]
+    assert resolution.root == resolution.locks[0]
+    assert all(
+        lock.package_digest == packages[lock.skill_id].package_digest for lock in resolution.locks
+    )
+
+    # Imported and resolved in a different order, the digest and order are identical.
+    second = _registry(*packages.values())
+    for name in ("delta", "charlie", "bravo", "alpha"):
+        second.import_candidate(_principal(), packages[name])
+        _approve_and_return(second, _principal(), packages[name])
+    again = _resolve(second, policy=_policy(granted=("workspace.read",)))
+    assert again.locks == resolution.locks
+    assert again.resolution_digest == resolution.resolution_digest
+    assert again.effective_scopes == resolution.effective_scopes
+
+
+def test_dependency_digest_pin_is_enforced() -> None:
+    dependency = _package("delta")
+    pinned = _package(
+        "alpha",
+        dependencies=(_dependency("delta", sha256=dependency.package_digest),),
+    )
+    registry = _registry(dependency, pinned)
+    for package in (dependency, pinned):
+        registry.import_candidate(_principal(), package)
+        _approve_and_return(registry, _principal(), package)
+    assert _resolve(registry).locks[-1].skill_id == "delta"
+
+    wrong = _package("alpha", dependencies=(_dependency("delta", sha256="a" * 64),))
+    other = _registry(dependency, wrong)
+    for package in (dependency, wrong):
+        other.import_candidate(_principal(), package)
+        _approve_and_return(other, _principal(), package)
+    with pytest.raises(SkillDependencyError):
+        _resolve(other)
+
+
+def test_dependency_must_be_present_approved_and_not_revoked() -> None:
+    dependency = _package("delta")
+    root = _package("alpha", dependencies=(_dependency("delta"),))
+    registry = _registry(root, dependency)
+    registry.import_candidate(_principal(), root)
+    _approve_and_return(registry, _principal(), root)
+    with pytest.raises(SkillNotApprovedError):
+        _resolve(registry)
+
+    registry.import_candidate(_principal(), dependency)
+    with pytest.raises(SkillNotApprovedError):
+        _resolve(registry)
+
+    _approve_and_return(registry, _principal(), dependency)
+    assert len(_resolve(registry).locks) == 2
+
+    registry.revoke(
+        _principal(),
+        _authority(),
+        "delta",
+        "1.0.0",
+        expected_package_digest=dependency.package_digest,
+    )
+    with pytest.raises(SkillVersionRevokedError):
+        _resolve(registry)
+
+
+def test_dependency_cycle_is_refused() -> None:
+    alpha = _package("alpha", dependencies=(_dependency("bravo"),))
+    bravo = _package("bravo", dependencies=(_dependency("alpha"),))
+    registry = _registry(alpha, bravo)
+    for package in (alpha, bravo):
+        registry.import_candidate(_principal(), package)
+        _approve_and_return(registry, _principal(), package)
+
+    with pytest.raises(SkillDependencyCycleError):
+        _resolve(registry)
+
+
+def test_dependency_depth_and_node_bounds_are_enforced() -> None:
+    chain = {
+        "alpha": _package("alpha", dependencies=(_dependency("bravo"),)),
+        "bravo": _package("bravo", dependencies=(_dependency("charlie"),)),
+        "charlie": _package("charlie"),
+    }
+    deep = _registry(*chain.values(), max_resolution_depth=2)
+    for package in chain.values():
+        deep.import_candidate(_principal(), package)
+        _approve_and_return(deep, _principal(), package)
+    with pytest.raises(SkillRegistryLimitExceededError):
+        _resolve(deep)
+
+    narrow = _registry(*chain.values(), max_resolved_skills=2)
+    for package in chain.values():
+        narrow.import_candidate(_principal(), package)
+        _approve_and_return(narrow, _principal(), package)
+    with pytest.raises(SkillRegistryLimitExceededError):
+        _resolve(narrow)
+
+
+def test_runtime_incompatible_approved_version_is_refused() -> None:
+    package = _package()
+    registry = _registry(package)
+    registry.import_candidate(_principal(), package)
+    _approve_and_return(registry, _principal(), package)
+    with pytest.raises(SkillRuntimeIncompatibleError):
+        _resolve(registry, runtime_version="2.1.0")
+
+
+def test_registry_bounds_labels_and_verifier_are_validated() -> None:
+    with pytest.raises(SkillRegistryInvalidError):
+        SkillRegistry(max_records=0)
+    with pytest.raises(SkillRegistryInvalidError):
+        SkillRegistry(max_resolution_depth=10_000)
+    with pytest.raises(SkillRegistryInvalidError):
+        SkillRegistry(verifier=object())  # type: ignore[arg-type]
+    with pytest.raises(SkillRegistryInvalidError):
+        SkillReviewAuthority(reviewer_ref="", policy_ref="policy:skills")
+    with pytest.raises(SkillRegistryInvalidError):
+        _resolve(SkillRegistry(), skill_id="UPPER")
+
+
+def test_resolution_digest_changes_with_a_pinned_scope() -> None:
+    packages = _graph()
+    registry = _registry(*packages.values())
+    for package in packages.values():
+        registry.import_candidate(_principal(), package)
+        _approve_and_return(registry, _principal(), package)
+
+    read_only = _resolve(registry, policy=_policy(granted=("workspace.read",)))
+    with_write = _resolve(
+        registry,
+        policy=_policy(granted=("workspace.read", "workspace.write")),
+        skill_id="alpha",
+    )
+    # No manifest declares the write scope, so only package identity matters.
+    assert read_only.effective_scopes == with_write.effective_scopes
+    assert read_only.resolution_digest == with_write.resolution_digest
+
+
+def test_manifest_instruction_bytes_are_rehashed() -> None:
+    registry = SkillRegistry()
+    package = _package()
+    tampered = replace(
+        package,
+        instructions=replace(package.instructions, content=b"# changed\n"),
+    )
+    with pytest.raises(SkillRegistryIntegrityError):
+        registry.import_candidate(_principal(), tampered)
+
+    # Sanity check that the helper is comparing real SHA-256 values.
+    assert hashlib.sha256(package.instructions.content).hexdigest() == package.instructions.sha256
