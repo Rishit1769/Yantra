@@ -1,0 +1,467 @@
+"""Explicitly selected approved skill resources as host context supplements.
+
+This module is a host-owned adapter for the verified local supplement port in
+:mod:`yantra.runtime.supplements`. It is never composed automatically: a host
+must construct it with one authenticated principal, exact trusted run pins and
+its own live policy/tool providers, then install it as the run's
+``HostSupplementPort``.
+
+Each turn the adapter:
+
+* accepts only the predefined agent-turn purpose and the exact bound
+  owner/tenant/instance scope; any other request fails closed;
+* reads the host's *current* policy and available-tool set through callables,
+  so scope loss, policy denial or tool loss is observed on the next turn; the
+  host catalogue is intersected with the tool names authorized for this exact
+  engine turn, so a globally present tool excluded from this turn cannot
+  satisfy a skill requirement;
+* re-resolves every selected skill root through
+  :class:`~yantra.skills.registry.SkillRegistry` at the pinned exact version,
+  which re-checks approval, revocation, runtime compatibility and the approved
+  dependency graph;
+* compares the resolved rule/package and manifest digests plus the immutable
+  resolution digest of the entire dependency graph and effective capability
+  set with the pins captured by the host at run start; a reversioned, revoked,
+  foreign or mutated pin fails closed;
+* reads only the explicitly selected declared paths of that exact immutable
+  package, decodes bounded UTF-8 text and rejects non-text media, invalid
+  UTF-8, control-laden or oversized fragments.
+
+Rendered fragments are lower-trust ``External`` provenance user data of kind
+``skill``. They are never host instructions, never create a system/developer
+message, never register a tool, never execute code and never add a scope or
+permission. Unselected and binary resources are not hydrated, and nothing is
+cached across turns, so a revocation takes effect on the next model turn.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Final, cast
+
+from yantra.context.assembly import (
+    MAX_HOST_SUPPLEMENTS,
+    MAX_SUPPLEMENT_TEXT_BYTES,
+    MAX_SUPPLEMENT_TOTAL_TEXT_BYTES,
+    HostSupplement,
+)
+from yantra.context.segments import SegmentKind
+from yantra.core.identity import Principal
+from yantra.core.lineage import Classification
+from yantra.core.messages import ProvenanceSource
+from yantra.runtime.supplements import (
+    MAX_REQUEST_TOOL_NAMES,
+    SupplementPurpose,
+    SupplementRequest,
+)
+from yantra.skills.manifest import (
+    SkillError,
+    SkillManifestInvalidError,
+    parse_runtime_version,
+    require_safe_skill_path,
+)
+from yantra.skills.package import SkillFile, SkillPackage
+from yantra.skills.registry import MAX_AVAILABLE_TOOLS, SkillRegistry
+from yantra.tools.policy import PolicyContext
+
+# ---------------------------------------------------------------------------
+# Public constants.
+# ---------------------------------------------------------------------------
+
+#: Bounds for one adapter configuration.
+MAX_SELECTIONS_CEILING: Final = 16
+MAX_PATHS_PER_SELECTION_CEILING: Final = 8
+MAX_SOURCE_REF_LENGTH: Final = 128
+
+_SKILL_ID_PATTERN: Final = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$")
+_VERSION_PATTERN: Final = re.compile(
+    r"^(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})$"
+)
+_SHA256_PATTERN: Final = re.compile(r"^[0-9a-f]{64}$")
+_PATH_TOKEN_PATTERN: Final = re.compile(r"[^A-Za-z0-9_.:-]+")
+_TURN_TOOL_NAME_PATTERN: Final = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$")
+
+#: Media types that may be decoded as bounded skill text.
+_TEXT_MEDIA_TYPES: Final = frozenset({"text/markdown", "text/plain", "application/json"})
+_TEXT_MEDIA_PREFIX: Final = "text/"
+
+
+# ---------------------------------------------------------------------------
+# Errors. Messages never echo caller-controlled content.
+# ---------------------------------------------------------------------------
+
+
+class SkillSupplementError(SkillError):
+    """Base class for host-composed skill supplement failures."""
+
+    code = "skill_supplement_error"
+
+
+class SkillSupplementInvalidError(SkillSupplementError):
+    """A configuration, request or selected fragment is invalid or out of bounds."""
+
+    code = "skill_supplement_invalid"
+
+
+class SkillSupplementPinMismatchError(SkillSupplementError):
+    """A resolved exact version no longer matches the host's captured run pins."""
+
+    code = "skill_supplement_pin_mismatch"
+
+
+# ---------------------------------------------------------------------------
+# Exact host pins.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class SkillResourceSelection:
+    """One exact skill version and the declared paths the host selected.
+
+    ``package_digest``, ``manifest_digest`` and ``resolution_digest`` are
+    captured by the host when it decides the run configuration. They are
+    re-checked against every fresh resolution; a different digest at the same
+    version fails closed rather than silently loading newer content. The
+    resolution digest additionally binds the immutable dependency graph and
+    the effective capability set, so a changed closure is detected even when
+    the root package itself is unchanged.
+    """
+
+    skill_id: str
+    version: str
+    package_digest: str
+    manifest_digest: str
+    resolution_digest: str
+    paths: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        _require_selection_identifier(self.skill_id, "skill_id", _SKILL_ID_PATTERN)
+        _require_selection_identifier(self.version, "version", _VERSION_PATTERN)
+        _require_selection_digest(self.package_digest, "package_digest")
+        _require_selection_digest(self.manifest_digest, "manifest_digest")
+        _require_selection_digest(self.resolution_digest, "resolution_digest")
+        paths = _require_selection_paths(self.paths)
+        seen: set[str] = set()
+        for path in paths:
+            if path in seen:
+                raise SkillSupplementInvalidError("a selection declares a duplicate path")
+            seen.add(path)
+
+
+# ---------------------------------------------------------------------------
+# Adapter.
+# ---------------------------------------------------------------------------
+
+
+class SkillSupplementAdapter:
+    """Host-owned, per-turn loader for explicitly selected approved skill text.
+
+    Construction captures the authenticated principal, exact run pins, the
+    runtime version and the *providers* of current policy and available tools.
+    Nothing is loaded at construction and nothing is cached between turns.
+    """
+
+    def __init__(
+        self,
+        *,
+        registry: object,
+        principal: object,
+        selections: object,
+        runtime_version: object,
+        policy_provider: Callable[[], PolicyContext],
+        available_tools_provider: Callable[[], set[str] | frozenset[str]],
+        clock: Callable[[], datetime],
+        max_text_bytes: int = MAX_SUPPLEMENT_TEXT_BYTES,
+        max_total_bytes: int = MAX_SUPPLEMENT_TOTAL_TEXT_BYTES,
+    ) -> None:
+        if not isinstance(registry, SkillRegistry):
+            raise SkillSupplementInvalidError("a SkillRegistry is required")
+        if not isinstance(principal, Principal):
+            raise SkillSupplementInvalidError("an authenticated Principal is required")
+        self._principal = principal
+        self._registry = registry
+        self._selections = _configured_selections(selections)
+        if not isinstance(runtime_version, str) or not runtime_version:
+            raise SkillSupplementInvalidError("runtime_version must be a dotted version")
+        try:
+            parse_runtime_version(runtime_version)
+        except SkillManifestInvalidError:
+            raise SkillSupplementInvalidError("runtime_version must be a dotted version") from None
+        self._runtime_version = runtime_version
+        if not callable(policy_provider):
+            raise SkillSupplementInvalidError("policy_provider must be callable")
+        if not callable(available_tools_provider):
+            raise SkillSupplementInvalidError("available_tools_provider must be callable")
+        if not callable(clock):
+            raise SkillSupplementInvalidError("clock must be callable")
+        self._policy_provider = policy_provider
+        self._available_tools_provider = available_tools_provider
+        self._clock = clock
+        self._max_text_bytes = _require_bytes_bound(
+            "max_text_bytes", max_text_bytes, MAX_SUPPLEMENT_TEXT_BYTES
+        )
+        self._max_total_bytes = _require_bytes_bound(
+            "max_total_bytes", max_total_bytes, MAX_SUPPLEMENT_TOTAL_TEXT_BYTES
+        )
+        total_paths = sum(len(selection.paths) for selection in self._selections)
+        if total_paths > MAX_HOST_SUPPLEMENTS:
+            raise SkillSupplementInvalidError(
+                "the selected path set exceeds the assembled supplement bound"
+            )
+
+    @property
+    def selections(self) -> tuple[SkillResourceSelection, ...]:
+        """The exact host pins, in declared order."""
+        return self._selections
+
+    async def supplements_for_turn(self, request: SupplementRequest) -> tuple[HostSupplement, ...]:
+        """Re-resolve and return bounded text for exactly this turn, or raise.
+
+        Raises a typed skill or context error on any mismatch. Returning a
+        partial selection is never attempted: the first failure aborts the
+        turn before any provider call.
+        """
+        _require_request_scope(request, self._principal)
+        policy = _require_policy(self._policy_provider())
+        host_tools = _require_available_tools(self._available_tools_provider())
+        # A tool present in the host catalogue but not authorized for this
+        # exact engine turn can never satisfy a skill requirement.
+        available_tools = host_tools & _authorized_turn_tools(request)
+        retrieved_at = _require_clock_reading(self._clock())
+
+        rendered: list[HostSupplement] = []
+        total_bytes = 0
+        for selection in self._selections:
+            package = self._resolve_exact(selection, policy, available_tools)
+            for path in selection.paths:
+                file = _declared_file(package, path)
+                text = _bounded_text(file, self._max_text_bytes)
+                total_bytes += len(text.encode("utf-8"))
+                if total_bytes > self._max_total_bytes:
+                    raise SkillSupplementInvalidError(
+                        "selected skill text exceeds the per-turn byte bound"
+                    )
+                rendered.append(
+                    HostSupplement(
+                        kind=SegmentKind.SKILL,
+                        owner_id=self._principal.owner_id,
+                        tenant_id=self._principal.tenant_id,
+                        source_ref=_source_ref(selection, path),
+                        source_version=selection.version,
+                        retrieved_at=retrieved_at,
+                        sensitivity=Classification.USER_PRIVATE,
+                        provenance=ProvenanceSource.EXTERNAL,
+                        text=text,
+                    )
+                )
+        return tuple(rendered)
+
+    # -- internals ---------------------------------------------------------
+
+    def _resolve_exact(
+        self,
+        selection: SkillResourceSelection,
+        policy: PolicyContext,
+        available_tools: frozenset[str],
+    ) -> SkillPackage:
+        """Re-resolve one pinned root and require both captured digests."""
+        resolution = self._registry.resolve(
+            self._principal,
+            policy,
+            selection.skill_id,
+            selection.version,
+            runtime_version=self._runtime_version,
+            available_tools=available_tools,
+        )
+        root = resolution.root
+        if root.skill_id != selection.skill_id or root.version != selection.version:
+            raise SkillSupplementPinMismatchError(
+                "the resolved root identity is not the pinned one"
+            )
+        if not hmac.compare_digest(root.package_digest, selection.package_digest):
+            raise SkillSupplementPinMismatchError(
+                "the resolved package digest does not match the captured run pin"
+            )
+        if not hmac.compare_digest(root.manifest_digest, selection.manifest_digest):
+            raise SkillSupplementPinMismatchError(
+                "the resolved manifest digest does not match the captured run pin"
+            )
+        if not hmac.compare_digest(resolution.resolution_digest, selection.resolution_digest):
+            raise SkillSupplementPinMismatchError(
+                "the resolved dependency graph or capability set changed under the run pin"
+            )
+        for lock, package in zip(resolution.locks, resolution.packages, strict=True):
+            if (
+                lock.skill_id == root.skill_id
+                and lock.version == root.version
+                and hmac.compare_digest(lock.package_digest, root.package_digest)
+            ):
+                return package
+        raise SkillSupplementPinMismatchError("the resolved package is absent from the resolution")
+
+
+# ---------------------------------------------------------------------------
+# Validation helpers.
+# ---------------------------------------------------------------------------
+
+
+def _require_selection_identifier(value: object, name: str, pattern: re.Pattern[str]) -> str:
+    if not isinstance(value, str) or pattern.fullmatch(value) is None:
+        raise SkillSupplementInvalidError(f"a selected {name} is malformed")
+    return value
+
+
+def _require_selection_digest(value: object, name: str) -> str:
+    if not isinstance(value, str) or _SHA256_PATTERN.fullmatch(value) is None:
+        raise SkillSupplementInvalidError(f"a selected {name} is malformed")
+    return value
+
+
+def _require_selection_paths(value: object) -> tuple[str, ...]:
+    if not isinstance(value, tuple) or not value:
+        raise SkillSupplementInvalidError("a selection requires a non-empty path tuple")
+    items = cast("tuple[object, ...]", value)
+    if len(items) > MAX_PATHS_PER_SELECTION_CEILING:
+        raise SkillSupplementInvalidError("a selection declares too many paths")
+    paths: list[str] = []
+    for path in items:
+        if not isinstance(path, str):
+            raise SkillSupplementInvalidError("a selected path must be text")
+        try:
+            require_safe_skill_path(path)
+        except SkillManifestInvalidError:
+            raise SkillSupplementInvalidError("a selected path is not a safe skill path") from None
+        paths.append(path)
+    return tuple(paths)
+
+
+def _configured_selections(value: object) -> tuple[SkillResourceSelection, ...]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise SkillSupplementInvalidError("selections must be a sequence of selections")
+    items = cast("Sequence[object]", value)
+    if len(items) > MAX_SELECTIONS_CEILING:
+        raise SkillSupplementInvalidError("the configured selection set exceeds its bound")
+    checked: list[SkillResourceSelection] = []
+    seen: set[tuple[str, str]] = set()
+    for item in items:
+        if not isinstance(item, SkillResourceSelection):
+            raise SkillSupplementInvalidError(
+                "a configured selection is not a SkillResourceSelection"
+            )
+        key = (item.skill_id, item.version)
+        if key in seen:
+            raise SkillSupplementInvalidError("the selection set repeats a skill version")
+        seen.add(key)
+        checked.append(item)
+    return tuple(checked)
+
+
+def _require_request_scope(request: object, principal: Principal) -> None:
+    if not isinstance(request, SupplementRequest):
+        raise SkillSupplementInvalidError("a SupplementRequest is required")
+    if request.purpose is not SupplementPurpose.AGENT_MODEL_TURN:
+        raise SkillSupplementInvalidError("only the predefined agent-turn purpose is accepted")
+    if (
+        request.owner_id != principal.owner_id
+        or request.tenant_id != principal.tenant_id
+        or request.instance_id != principal.instance_id
+    ):
+        raise SkillSupplementInvalidError("the supplement request is outside the bound principal")
+
+
+def _require_policy(value: object) -> PolicyContext:
+    if not isinstance(value, PolicyContext):
+        raise SkillSupplementInvalidError("a current PolicyContext is required")
+    return value
+
+
+def _require_available_tools(value: object) -> frozenset[str]:
+    if not isinstance(value, (set, frozenset)):
+        raise SkillSupplementInvalidError("available tools must be a set of tool names")
+    candidates = cast("set[object] | frozenset[object]", value)
+    if len(candidates) > MAX_AVAILABLE_TOOLS:
+        raise SkillSupplementInvalidError("the host tool set exceeds the supported ceiling")
+    tools: set[str] = set()
+    for tool in candidates:
+        if not isinstance(tool, str) or not tool:
+            raise SkillSupplementInvalidError("an available tool name is malformed")
+        tools.add(tool)
+    return frozenset(tools)
+
+
+def _authorized_turn_tools(request: SupplementRequest) -> frozenset[str]:
+    """The tool names this authenticated engine turn authorized, revalidated."""
+    if len(request.authorized_tool_names) > MAX_REQUEST_TOOL_NAMES:
+        raise SkillSupplementInvalidError("the turn tool set exceeds the supported ceiling")
+    tools: set[str] = set()
+    for tool in request.authorized_tool_names:
+        if _TURN_TOOL_NAME_PATTERN.fullmatch(tool) is None:
+            raise SkillSupplementInvalidError("a turn-authorized tool name is malformed")
+        tools.add(tool)
+    return frozenset(tools)
+
+
+def _require_clock_reading(value: object) -> datetime:
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise SkillSupplementInvalidError("the trusted clock must return an aware datetime")
+    return value
+
+
+def _require_bytes_bound(name: str, value: object, ceiling: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise SkillSupplementInvalidError(f"{name} must be a positive integer")
+    if not 0 < value <= ceiling:
+        raise SkillSupplementInvalidError(f"{name} exceeds the supported ceiling")
+    return value
+
+
+def _declared_file(package: SkillPackage, path: str) -> SkillFile:
+    """Return only a declared instruction or resource of this exact package."""
+    if package.instructions.path == path:
+        return package.instructions
+    for resource in package.resources:
+        if resource.path == path:
+            return resource
+    raise SkillSupplementInvalidError("a selected path is not declared by the package")
+
+
+def _bounded_text(file: SkillFile, maximum: int) -> str:
+    """Decode one declared file as strict UTF-8 text within the byte bound."""
+    media_type = file.media_type
+    if media_type not in _TEXT_MEDIA_TYPES and not media_type.startswith(_TEXT_MEDIA_PREFIX):
+        raise SkillSupplementInvalidError("a selected skill resource is not text")
+    if len(file.content) > maximum:
+        raise SkillSupplementInvalidError("a selected skill resource exceeds the text bound")
+    try:
+        text = file.content.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise SkillSupplementInvalidError("a selected skill resource is not valid UTF-8") from None
+    if not text or "\x00" in text:
+        raise SkillSupplementInvalidError("a selected skill resource is empty or not plain text")
+    return text
+
+
+def _source_ref(selection: SkillResourceSelection, path: str) -> str:
+    """Build a bounded, deterministic, grammar-safe source reference."""
+    token = _PATH_TOKEN_PATTERN.sub(".", path).strip(".")
+    reference = f"skill:{selection.skill_id}.{selection.version}:{token}"
+    if len(reference) > MAX_SOURCE_REF_LENGTH:
+        digest = hashlib.sha256(path.encode("utf-8")).hexdigest()[:16]
+        reference = f"skill:{selection.skill_id}.{selection.version}:p{digest}"
+    return reference
+
+
+__all__ = [
+    "MAX_PATHS_PER_SELECTION_CEILING",
+    "MAX_SELECTIONS_CEILING",
+    "SkillResourceSelection",
+    "SkillSupplementAdapter",
+    "SkillSupplementError",
+    "SkillSupplementInvalidError",
+    "SkillSupplementPinMismatchError",
+]

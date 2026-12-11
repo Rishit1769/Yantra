@@ -144,3 +144,28 @@ Cases are configured by the trusted host at builder construction, never derived 
 - Cases check only static package facts and UTF-8 resources. There is no model-behaviour evaluation, no tool execution, no network access and no provider call.
 - Draft synthesis from retained workflows is a separate unit and is not implemented here.
 - Focused evidence lives in `tests/unit/test_v1_skill_builder.py`; macOS/POSIX behaviour is exercised, and Windows parity is not claimed.
+
+## Explicit skill resource supplements (implemented)
+
+`yantra.skills.supplements.SkillSupplementAdapter` is an opt-in host adapter that implements `yantra.runtime.supplements.HostSupplementPort`. Nothing constructs or installs it automatically; a host must bind one authenticated principal, exact run pins and its own live providers.
+
+### Construction
+
+- Each `SkillResourceSelection` pins an exact `skill_id`, numeric `version`, package and manifest digests, the dependency-resolution digest, and one to eight safe declared paths. Duplicate skills/versions and duplicate paths are refused, and the total configured path set is bounded by `MAX_HOST_SUPPLEMENTS`.
+- Policy and available tools are passed as callables, not snapshots, so the adapter observes revocation of a scope or loss of a tool on the next turn. The clock is a host callable that must return an aware timestamp; the adapter never reads system time itself.
+- A malformed registry, principal, runtime version, selection, provider or byte bound raises `SkillSupplementInvalidError` before any turn is served.
+
+### Per-turn behaviour
+
+- Only the predefined `agent.model-turn` purpose is accepted, and the request owner, tenant and instance must exactly match the bound principal. A mismatch raises `SkillSupplementInvalidError`; a bound foreign principal cannot resolve the pins at all.
+- Every selected root is re-resolved through `SkillRegistry.resolve` with current policy and the intersection of the host catalogue and this turn's authorized tools. Approval, revocation and compatibility are checked each turn.
+- The fresh root identity and all three digests must match the captured pins. This binds the complete dependency graph and its effective scopes and tools before any fragment is read.
+- Only the explicitly selected declared paths of that exact package are read. Instructions may be selected explicitly as skill text; nothing else in the package, dependency or filesystem is loaded, and unselected or binary resources are never hydrated.
+- Text must be a permitted static `text/*`/JSON media type, strict UTF-8, non-empty, free of NUL and within the per-fragment and per-turn byte bounds. Non-text media, invalid UTF-8 or oversized fragments raise `SkillSupplementInvalidError` rather than truncating.
+- Each fragment becomes a `HostSupplement` of kind `skill` with `External` provenance, `USER_PRIVATE` sensitivity, a bounded deterministic `source_ref`, the exact source version and the trusted clock timestamp. The assembler renders it as an optional lowest-priority untrusted user message; text claiming to be a system message remains data.
+
+### Guarantees and limitations
+
+- The adapter has no approve, revoke, resolve, install, register or grant operation. It never adds a tool, scope or permission, never executes package content and never talks to a provider.
+- Revoking a skill or withdrawing policy/tool authority fails the next turn closed rather than serving stale text. Tool dispatch revocation after selection is a separate runtime integration and is not claimed here.
+- Focused evidence lives in `tests/unit/test_v1_skill_supplements.py`; macOS/POSIX behaviour is exercised, and Windows parity is not claimed.
