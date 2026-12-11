@@ -47,7 +47,7 @@ Denials are deterministic and never echo content, references or credentials.
 ```mermaid
 flowchart LR
   Write[MemoryRecord] --> Gate[admit_memory_write]
-  Gate -->|allowed| Store[Persistence port - pending]
+  Gate -->|allowed| Store[LocalMemoryStore - ephemeral]
   Gate -->|denied| Denial[Typed MemoryDecision]
   Query[MemoryQuery] --> QGate[admit_memory_query]
   QGate -->|denied| Denial
@@ -61,8 +61,20 @@ flowchart LR
   Recheck -->|allowed| Hit[Bounded lower-trust hit]
 ```
 
+## Ephemeral local store (§14.3-§14.4)
+
+`LocalMemoryStore` is the explicit in-process baseline for temporary records. It is never installed by default and is not a durable backend (`durable = False`); durable SQLite FTS5 and PostgreSQL full-text adapters remain separate future work.
+
+- **Write is policy-gated and never silent.** `write` first runs `admit_memory_write` against the trusted principal, live policy version and a host-bound `RetentionAuthority`. Explicit consent, compatible policy provenance and bounded expiry are all re-checked; a denial returns the typed `MemoryDecision` and leaves the store untouched. A missing authority fails closed.
+- **Bounds precede allocation.** Constructor limits may only narrow the hard ceilings (`256` records, `1 MiB` content, `1024` characters / `4096` bytes per snippet). Record count, total UTF-8 bytes and per-snippet size are checked before the content or token index is allocated; structural overflow raises `MemoryStoreError` instead of evicting.
+- **Only admitted content is tokenized.** Tokenization is a deterministic Unicode word split after `casefold`, used for set intersection with the query tokens. Non-matching records are never candidates.
+- **Reads isolate owner, tenant, scope, kind, window and expiry.** `candidates` serves only the keyword strategy and filters on exact authenticated owner/tenant, allowed `allowed_kinds`, any requested `time_filter` window over `updated_at`, at-or-past expiry, requested `scope_refs`, and lexical token overlap. `hydrate` additionally requires the exact record object the store issued, so copied, foreign, expired or stale records yield empty text. A naive `now` is rejected at every entry point instead of being compared against aware timestamps.
+- **Hydration authority rechecks purpose and destination.** `authorize_hydration` approves only while the exact stored object is live, unexpired and its frozen lineage still lists the caller's exact `RetrievalContext` purpose and destination. Retrieval calls it immediately before and again after hydration, so a revocation during hydration yields no hit; a caller-supplied context can narrow, never widen, what is returned.
+- **Revocation is atomic and replay-proof.** `delete` removes the record and its content under one lock, subtracts its bytes and tombstones the id. A candidate captured before deletion then fails both the store's `authorize_hydration` and `hydrate`, producing no hit. A revoked id cannot be re-added, so an earlier candidate never observes replacement content. If the bounded tombstone set fills, the store seals itself against all further writes rather than forgetting a revocation.
+- **No external path.** There is no vector index, embedding model, provider call, network access, log of content, durable file or database in this adapter.
+
 ## Pending work
 
-The keyword index itself (`MemoryCandidatePort` implementation), owner-scoped persistence (SQLite FTS5 / PostgreSQL full text), optional authorized embeddings, durable tombstone invalidation and the production adapter that re-applies revocation after restore are not implemented here. No memory provider is called and no persistence is activated.
+Durable owner-scoped keyword persistence (SQLite FTS5 / PostgreSQL full text), optional authorized embeddings, durable tombstone invalidation and the production adapter that re-applies revocation after restore are not implemented here. The in-memory adapter exists only for explicit ephemeral use. No memory provider is called and no persistence is activated.
 
 See [context engine](context-engine.md), [memory storage](../database/memory-storage.md), and [feature policy](../features/memory.md).

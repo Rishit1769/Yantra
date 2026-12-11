@@ -53,6 +53,14 @@ from yantra.memory.contracts import (
     SearchStrategy,
     memory_record_digest,
 )
+from yantra.memory.local_store import (
+    MAX_LOCAL_BYTES,
+    MAX_LOCAL_RECORDS,
+    MAX_LOCAL_TEXT_BYTES,
+    MAX_LOCAL_TOMBSTONES,
+    LocalMemoryStore,
+    MemoryStoreError,
+)
 from yantra.memory.retrieval import (
     MAX_CANDIDATES,
     HydratedMemory,
@@ -70,6 +78,10 @@ from yantra.memory.retrieval import (
 
 __all__ = [
     "MAX_CANDIDATES",
+    "MAX_LOCAL_BYTES",
+    "MAX_LOCAL_RECORDS",
+    "MAX_LOCAL_TEXT_BYTES",
+    "MAX_LOCAL_TOMBSTONES",
     "MAX_QUERY_CHARS",
     "MAX_RESULTS",
     "MAX_RETENTION_DAYS",
@@ -80,6 +92,7 @@ __all__ = [
     "MEMORY_RECORD_SCHEMA_VERSION",
     "HydratedMemory",
     "HydrationAuthority",
+    "LocalMemoryStore",
     "MemoryCandidatePort",
     "MemoryDecision",
     "MemoryDenialReason",
@@ -91,6 +104,7 @@ __all__ = [
     "MemoryRetrievalError",
     "MemoryRetrievalResult",
     "MemoryScopeGrant",
+    "MemoryStoreError",
     "MemoryTimeFilter",
     "RetrievalContext",
     "RetentionAuthority",
