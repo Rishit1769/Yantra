@@ -339,6 +339,66 @@ fence its claims and keep its effects outstanding, but it cannot prove the run's
 session or task metadata, which the restored file does not contain. Nothing
 creates those rows, and ordinary opens keep refusing the file.
 
+### Retained-memory reconciliation
+
+`src/yantra/storage/sqlite_restore_memory.py` is the private seam that re-applies
+the host's current retained-memory tombstone ledger and scope epoch to a
+quarantined restore before memory may ever be served. It is not a release
+operation: the quarantine marker is untouched, `keyword_search` stays `false`,
+and ordinary `SQLiteStorage.open` keeps refusing the file.
+
+* One reconciliation addresses one exact owner/tenant `MemoryRestoreScope`.
+  The host supplies a complete bounded `RetainedMemoryEvidence` bundle (provenance,
+  current epoch, record tombstones with exact id/time/reason/evidence/source
+  epoch, generation time and expiry) and a host-owned `RestoreMemoryAuthority`.
+  The authority attests the exact `canonical_retained_memory_evidence_digest`
+  for that exact quarantine marker and scope; an absent authority, negative
+  verdict, exception or any echoed mismatch is refused, and a malformed
+  attestation is rejected without exposing callback data or chained errors. The
+  clock is sampled after `BEGIN IMMEDIATE` is held, the durable quarantine
+  marker, memory schema and evidence freshness are validated before the
+  authority is consulted, and the clock is sampled again after attestation: a
+  regressed clock or an expiry crossed during attestation is refused before any
+  mutation.
+* Fields are validated locally before any write: at most
+  `MAX_RESTORE_MEMORY_TOMBSTONES` (4096) tombstones, unique memory ids,
+  UTC instants, the writer's bounded reason and evidence-digest forms, no
+  tombstone source epoch beyond the current scope epoch, no tombstone newer than
+  its evidence generation time, and non-future, unexpired evidence. A restored
+  ledger over the same bound is refused.
+* The durable quarantine marker is re-read and must equal the supplied marker,
+  the frozen migration-5 memory tables must exist, and the scope must already be
+  present in the restored snapshot. Persisted tombstone identifiers must be in
+  canonical UUID form and unique after normalization; duplicate or malformed
+  rows are refused rather than collapsed in a map. Restored `memory_tombstone`
+  rows must be an exact subset of the incoming evidence; the incoming evidence
+  must also retain every previously merged tombstone exactly. A restored scope
+  epoch higher than the attested current epoch is refused as a regression. When
+  a restored scope has records but no `memory_epoch` row, the first merge writes
+  the explicit row, including epoch zero, so an empty attested ledger is
+  exactly replayable.
+* Inside the same transaction, missing tombstones are inserted; each revived
+  active record is marked `tombstoned` with the host tombstone's time and reason,
+  its embedding references are cleared and its restored keyword and content rows
+  are deleted; an already tombstoned skeleton keeps its stronger existing time
+  and reason while stray embedding references are cleared; and `memory_epoch`
+  advances monotonically to the attested current epoch. Only the named scope is
+  touched.
+* Durable replay evidence is recorded in `yantra_restore_memory_merge` and
+  `yantra_restore_memory_tombstone`. An identical replay writes nothing
+  (`changed = false`) only after the stored and applied ledgers are proven equal
+  to the attested ledger and every attested deletion is verified still enforced
+  on the live record, embeddings, content and keyword rows in the same
+  transaction; ledger or enforcement drift is refused and preserves quarantine.
+  Newer evidence may add tombstones but can never withdraw or contradict an
+  already merged one.
+* A refusal, exception or mid-transaction failure rolls the whole transaction
+  back, leaving the quarantined file unchanged. This seam contacts no provider,
+  removes no physical backup and cannot make a store serve memory. The existing
+  release module has not been changed to require this memory attestation yet;
+  a later integration must require it before releasing a restored store that
+  carries retained memory.
+
 ## Authorized release from quarantine
 
 `src/yantra/storage/sqlite_restore_release.py` is the only seam that retires the
@@ -450,6 +510,22 @@ Messages contain no SQL text, payloads, credentials or absolute host paths.
 
 The tests use only temporary local files under `tmp_path`. No production
 database, backup or credential is touched.
+
+`tests/unit/test_v1_sqlite_restore_memory.py` covers the private retained-memory
+reconciliation seam: an attested current tombstone removes revived restored
+memory content/keyword rows and marks the record tombstoned while the quarantine
+marker survives; exact replay is idempotent only while both ledgers and live
+enforcement are unchanged, and refuses ledger, epoch, record, embedding, content
+or keyword drift; an empty attested ledger at epoch zero writes the explicit
+baseline epoch row and replays exactly; the clock is re-sampled after
+attestation and refuses expiry crossed during attestation or a regressed clock;
+the durable marker and freshness are validated before the authority is
+consulted; malformed attestations and authority exceptions are refused without
+leaking callback data or chained errors; duplicate or non-canonical persisted
+identifiers are refused; and missing, stale, foreign, duplicate, malformed,
+over-bound, regressing or failing evidence leaves the quarantined snapshot
+unchanged (including rollback on an injected mid-transaction failure
+and preservation of another owner/tenant scope).
 
 `tests/unit/test_v1_sqlite_restore_retained_evidence.py` covers the per-run
 merge; `tests/unit/test_v1_sqlite_restore_host_reconciliation.py` covers the

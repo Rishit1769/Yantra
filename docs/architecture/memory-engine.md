@@ -114,8 +114,51 @@ A separate `SQLiteMemoryCandidateReader`, reached through `storage.memory_candid
 - **Recheck before disclosure.** Tombstone/state, record digest, scope epoch and stored expiry are rechecked, the live clock is sampled again (an expiry crossed during the read yields `EXPIRED`), the approval is consulted a second time with the exact content digest bound into the evidence, and the query is re-admitted. Only then is the bounded prefix returned (`truncated` reports a `max_chars` cut, which is always on a code-point boundary) with a receipt carrying the exact record digest, epoch, snippet SHA-256/bytes and returned snippet size. No denied path returns content, and no snippet or raw authority state is logged.
 - **Out of scope.** This unit does not assemble or rank hits, does not reapply a restore ledger or tombstones after restore, does not physically purge backups, and does not enable any public retrieval capability. Those remain pending.
 
+## Private SQLite restore memory reconciliation (§14.3-§14.5)
+
+`src/yantra/storage/sqlite_restore_memory.py` is a private host-only seam over an
+actual quarantined SQLite restore. It re-applies one complete, bounded,
+independently attested current retained-memory tombstone ledger and scope epoch
+for one exact owner/tenant scope before memory may be served. It never removes
+the quarantine marker, exposes a read capability or changes `SQLiteStorage.open`.
+
+- **Exact attestation and bounds.** The host supplies `RetainedMemoryEvidence`
+  with provenance matching the quarantine marker, `current_epoch`, a complete
+  tuple of exact record tombstones and a bounded validity window. A host-owned
+  `RestoreMemoryAuthority` attests `canonical_retained_memory_evidence_digest`
+  for that exact marker and scope after `BEGIN IMMEDIATE` is held. The durable
+  marker, memory schema and freshness are validated before consulting the
+  authority, and the clock is re-sampled after attestation so an expiry crossed
+  during attestation or a regressed clock is refused before mutation. Malformed
+  attestations and authority exceptions are refused without callback data or
+  chained errors. Evidence is limited to 4096 tombstones, unique ids, UTC
+  instants, the durable writer's reason/evidence-digest bounds, and no tombstone
+  newer than its generation time or source epoch beyond the current epoch.
+  Expired, future-generated, duplicate, malformed, foreign or over-bound
+  evidence is refused. Persisted ledger ids must be canonical and unique after
+  normalization.
+- **Monotone application.** The restored tombstone ledger must be an exact
+  subset of the incoming evidence and every previously merged tombstone must
+  remain present and exact; an epoch regression is refused. Inside one
+  transaction the merge inserts missing `memory_tombstone` rows, marks revived
+  active records `tombstoned` (clearing embeddings and deleting restored keyword
+  and content rows), preserves already stronger tombstone skeletons, and
+  advances `memory_epoch` to the attested current epoch. A missing epoch row is
+  created explicitly, including epoch zero for an empty attested ledger, so
+  replay is exact. Other scopes are never modified, and the quarantine marker
+  remains active.
+- **Replay evidence and limits.** `yantra_restore_memory_merge` and
+  `yantra_restore_memory_tombstone` record the applied evidence; an identical
+  replay writes nothing only after both stored and applied ledgers exactly match
+  the attested ledger and every attested deletion is proven still enforced on
+  the live record, embeddings, content and keyword rows in the same transaction;
+  drift refuses and preserves quarantine. A newer bundle cannot withdraw or
+  contradict a merged tombstone. Any refusal or failure rolls back, leaving the
+  quarantined snapshot unchanged. Release integration, physical cleanup and
+  public serving remain separate pending units.
+
 ## Pending work
 
-Durable owner-scoped keyword *serving* (hit assembly and ranking over hydrated snippets, restore-ledger reapplication and release), optional authorized embeddings, physical cleanup after invalidation, and the production adapter that re-applies revocation after restore are not implemented here. The write transaction persists metadata, bounded content and a portable keyword index; the candidate reader narrows ids to a bounded set; the private hydrator returns one exact, currently authorized, byte-verified snippet. The in-memory adapter remains the only retrieval-compatible store for explicit ephemeral use. No memory provider is called or advertised.
+Durable owner-scoped keyword *serving* (hit assembly and ranking over hydrated snippets, restore-ledger reapplication and release), optional authorized embeddings, physical cleanup after invalidation, and the production adapter that re-applies revocation after restore are not implemented here. The write transaction persists metadata, bounded content and a portable keyword index; the candidate reader narrows ids to a bounded set; the private hydrator returns one exact, currently authorized, byte-verified snippet; and the private restore-memory seam re-applies attested tombstones and epoch only to a quarantined copy without releasing it. The in-memory adapter remains the only retrieval-compatible store for explicit ephemeral use. No memory provider is called or advertised.
 
 See [context engine](context-engine.md), [memory storage](../database/memory-storage.md), and [feature policy](../features/memory.md).
