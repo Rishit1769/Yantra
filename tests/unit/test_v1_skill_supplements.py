@@ -29,6 +29,8 @@ from yantra.skills.manifest import SCHEMA_VERSION, parse_skill_manifest
 from yantra.skills.package import load_skill_package
 from yantra.skills.registry import (
     SkillNotApprovedError,
+    SkillPackageHolder,
+    SkillPackageIndex,
     SkillRegistry,
     SkillReviewAuthority,
     SkillReviewState,
@@ -620,3 +622,245 @@ def test_adapter_never_approves_registers_or_grants() -> None:
     assert not hasattr(adapter, "resolve")
     assert not hasattr(adapter, "grant")
     assert registry.discover(_principal()).entries[0].state is SkillReviewState.APPROVED
+
+
+# ---------------------------------------------------------------------------
+# Deferred metadata index: selective loading only after exact pin checks.
+# ---------------------------------------------------------------------------
+
+
+class _RecordingLoader:
+    """Host loader that records every requested holder and path set."""
+
+    def __init__(self, files: dict[str, bytes]) -> None:
+        self._files = files
+        self.calls: list[tuple[object, frozenset[str]]] = []
+
+    def load(
+        self, holder: SkillPackageHolder, manifest: Any, paths: frozenset[str]
+    ) -> dict[str, bytes]:
+        self.calls.append((holder.token, frozenset(paths)))
+        return {path: self._files[path] for path in paths}
+
+
+def _package_files(package: Any) -> dict[str, bytes]:
+    files = {package.instructions.path: package.instructions.content}
+    files.update({resource.path: resource.content for resource in package.resources})
+    return files
+
+
+def _deferred_registry(package: Any, loader: _RecordingLoader) -> SkillRegistry:
+    registry = SkillRegistry(verifier=_AllowVerifier(), package_loader=loader)
+    registry.index_candidate(
+        _principal(),
+        SkillPackageIndex(
+            manifest=package.manifest,
+            package_digest=package.package_digest,
+            holder=SkillPackageHolder(token=package.manifest.skill_id),
+            instruction_sha256=package.instructions.sha256,
+            instruction_size_bytes=package.instructions.size_bytes,
+        ),
+    )
+    registry.approve(
+        _principal(),
+        SkillReviewAuthority(reviewer_ref="reviewer-1", policy_ref="policy:skills"),
+        package.manifest.skill_id,
+        package.manifest.version,
+        expected_package_digest=package.package_digest,
+    )
+    return registry
+
+
+def _metadata_pin(
+    registry: SkillRegistry,
+    package: Any,
+    host: _LiveHost,
+    *paths: str,
+) -> SkillResourceSelection:
+    """Capture a run pin from metadata only, without invoking any loader."""
+    manifest = package.manifest
+    resolution = registry.resolve_metadata(
+        _principal(),
+        host.policy,
+        manifest.skill_id,
+        manifest.version,
+        runtime_version=RUNTIME,
+        available_tools=host.tools,
+    )
+    return SkillResourceSelection(
+        skill_id=manifest.skill_id,
+        version=manifest.version,
+        package_digest=package.package_digest,
+        manifest_digest=manifest.digest,
+        resolution_digest=resolution.resolution_digest,
+        paths=tuple(paths),
+    )
+
+
+@pytest.mark.asyncio
+async def test_deferred_supplement_loads_only_the_selected_path() -> None:
+    package = _skill_with_resources(skill_id="alpha", version="1.0.0")
+    loader = _RecordingLoader(_package_files(package))
+    registry = _deferred_registry(package, loader)
+    host = _LiveHost()
+
+    metadata = registry.resolve_metadata(
+        _principal(),
+        host.policy,
+        "alpha",
+        "1.0.0",
+        runtime_version=RUNTIME,
+    )
+    assert metadata.root.package_digest == package.package_digest
+    assert metadata.root_manifest == package.manifest
+    assert loader.calls == []
+
+    binary = _adapter(registry, (_metadata_pin(registry, package, host, "diagram.png"),), host)
+    with pytest.raises(SkillSupplementInvalidError, match="not text"):
+        await binary.supplements_for_turn(_request())
+    assert loader.calls == []
+
+    adapter = _adapter(registry, (_metadata_pin(registry, package, host, "checklist.md"),), host)
+    assert loader.calls == []
+    first = await select_turn_supplements(adapter, _request())
+    assert [item.text for item in first] == ["- [ ] Read the diff\n"]
+    # Only the explicit selection was requested from the loader, never the
+    # whole package and never the unselected binary resource.
+    assert loader.calls == [("alpha", frozenset({"checklist.md"}))]
+
+    second = await adapter.supplements_for_turn(_request())
+    assert [item.text for item in second] == ["- [ ] Read the diff\n"]
+    assert loader.calls == [
+        ("alpha", frozenset({"checklist.md"})),
+        ("alpha", frozenset({"checklist.md"})),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stale_pin_at_load_boundary_makes_zero_loader_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first metadata pass can appear current; the load lock still denies."""
+    package = _skill_with_resources(skill_id="alpha", version="1.0.0")
+    loader = _RecordingLoader(_package_files(package))
+    registry = _deferred_registry(package, loader)
+    host = _LiveHost()
+    pin = _metadata_pin(registry, package, host, "checklist.md")
+    stale = replace(pin, resolution_digest="2" * 64)
+
+    real_resolve_metadata = registry.resolve_metadata
+
+    def appear_current(*args: Any, **kwargs: Any) -> Any:
+        current = real_resolve_metadata(*args, **kwargs)
+        return replace(current, resolution_digest=stale.resolution_digest)
+
+    monkeypatch.setattr(registry, "resolve_metadata", appear_current)
+    adapter = _adapter(registry, (stale,), host)
+
+    with pytest.raises(SkillSupplementPinMismatchError):
+        await adapter.supplements_for_turn(_request())
+    assert loader.calls == []
+
+
+@pytest.mark.asyncio
+async def test_deferred_wrong_resolution_digest_makes_zero_loader_reads() -> None:
+    package = _skill_with_resources(skill_id="alpha", version="1.0.0")
+    loader = _RecordingLoader(_package_files(package))
+    registry = _deferred_registry(package, loader)
+    host = _LiveHost()
+    pin = _metadata_pin(registry, package, host, "checklist.md")
+    wrong = replace(pin, resolution_digest="2" * 64)
+
+    with pytest.raises(SkillSupplementPinMismatchError):
+        await _adapter(registry, (wrong,), host).supplements_for_turn(_request())
+    assert loader.calls == []
+
+
+@pytest.mark.asyncio
+async def test_deferred_revoked_dependency_makes_zero_loader_reads() -> None:
+    dependency = _package(skill_id="delta", version="1.0.0")
+    root = _package(
+        skill_id="alpha",
+        version="1.0.0",
+        dependencies=({"skill_id": "delta", "version": "1.0.0"},),
+        resources=(_resource("checklist.md", b"- [ ] Read the diff\n"),),
+    )
+    loader = _RecordingLoader({**_package_files(root), **_package_files(dependency)})
+    registry = SkillRegistry(verifier=_AllowVerifier(), package_loader=loader)
+    for package in (root, dependency):
+        registry.index_candidate(
+            _principal(),
+            SkillPackageIndex(
+                manifest=package.manifest,
+                package_digest=package.package_digest,
+                holder=SkillPackageHolder(token=package.manifest.skill_id),
+                instruction_sha256=package.instructions.sha256,
+                instruction_size_bytes=package.instructions.size_bytes,
+            ),
+        )
+        registry.approve(
+            _principal(),
+            SkillReviewAuthority(reviewer_ref="reviewer-1", policy_ref="policy:skills"),
+            package.manifest.skill_id,
+            package.manifest.version,
+            expected_package_digest=package.package_digest,
+        )
+    host = _LiveHost()
+    pin = _metadata_pin(registry, root, host, "checklist.md")
+    adapter = _adapter(registry, (pin,), host)
+    assert loader.calls == []
+
+    registry.revoke(
+        _principal(),
+        SkillReviewAuthority(reviewer_ref="reviewer-1", policy_ref="policy:skills"),
+        "delta",
+        "1.0.0",
+        expected_package_digest=dependency.package_digest,
+    )
+    with pytest.raises(SkillVersionRevokedError):
+        await adapter.supplements_for_turn(_request())
+    assert loader.calls == []
+
+
+@pytest.mark.asyncio
+async def test_deferred_scope_tool_and_context_behaviour_is_preserved() -> None:
+    package = _package(
+        skill_id="alpha",
+        version="1.0.0",
+        scopes=("workspace.read",),
+        tools=("filesystem.read",),
+        resources=(_resource("checklist.md", b"- [ ] Read the diff\n"),),
+    )
+    loader = _RecordingLoader(_package_files(package))
+    registry = _deferred_registry(package, loader)
+    host = _LiveHost(
+        policy=_policy(granted=("workspace.read",)),
+        tools=frozenset({"filesystem.read"}),
+    )
+    adapter = _adapter(registry, (_metadata_pin(registry, package, host, "checklist.md"),), host)
+
+    # Tool present in the host catalogue but not authorized for this turn.
+    with pytest.raises(SkillToolUnavailableError):
+        await adapter.supplements_for_turn(_request())
+    assert loader.calls == []
+
+    host.policy = _policy(granted=())
+    with pytest.raises(SkillScopeUnmetError):
+        await adapter.supplements_for_turn(_request(authorized_tool_names=("filesystem.read",)))
+    assert loader.calls == []
+
+    host.policy = _policy(granted=("workspace.read",))
+    supplied = await adapter.supplements_for_turn(
+        _request(authorized_tool_names=("filesystem.read",))
+    )
+    assert loader.calls == [("alpha", frozenset({"checklist.md"}))]
+    assert supplied[0].provenance is ProvenanceSource.EXTERNAL
+    assembled = assemble_host_request_context(
+        (Message(role=MessageRole.USER, content=(TextContent(text="Summarize the diff."),)),),
+        principal=_principal(),
+        supplements=supplied,
+        model_context_tokens=8192,
+        reserved_output_tokens=1024,
+    )
+    trusted_roles = (MessageRole.SYSTEM, MessageRole.DEVELOPER)
+    assert not any(message.role in trusted_roles for message in assembled.messages)

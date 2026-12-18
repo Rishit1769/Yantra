@@ -260,6 +260,17 @@ class SkillPackageUnavailableError(SkillRegistryError):
     code = "skill_package_unavailable"
 
 
+class SkillResolutionPinMismatchError(SkillRegistryError):
+    """The live resolved graph digest does not match a caller's captured pin.
+
+    Raised inside the resolution lock before any package loader callback when
+    a caller supplies an expected resolution digest and the current exact graph
+    (root, manifests, dependencies and effective capability set) differs.
+    """
+
+    code = "skill_resolution_pin_mismatch"
+
+
 # ---------------------------------------------------------------------------
 # Value types.
 # ---------------------------------------------------------------------------
@@ -503,6 +514,27 @@ class SkillResolution:
     root: SkillVersionLock
     locks: tuple[SkillVersionLock, ...]
     packages: tuple[SkillPackage, ...]
+    effective_scopes: frozenset[str]
+    effective_tools: frozenset[str]
+    runtime_version: str
+    resolution_digest: str
+
+
+@dataclass(frozen=True, slots=True)
+class SkillMetadataResolution:
+    """Metadata-only resolution of one exact approved dependency graph.
+
+    ``root_manifest`` is the bounded manifest of the resolved root package.
+    Every field is derived from stored metadata and current policy/tool
+    authority; no package byte is read and no package-loader callback is made.
+    A host that needs selected resources follows this with
+    :meth:`SkillRegistry.load_selected_resources`, which re-checks the same
+    graph before asking the loader for the exact selected paths.
+    """
+
+    root: SkillVersionLock
+    locks: tuple[SkillVersionLock, ...]
+    root_manifest: SkillManifest
     effective_scopes: frozenset[str]
     effective_tools: frozenset[str]
     runtime_version: str
@@ -840,7 +872,7 @@ class SkillRegistry:
                 resolution_digest=graph.resolution_digest,
             )
 
-    def load_selected_resources(
+    def resolve_metadata(
         self,
         principal: Principal,
         policy: PolicyContext,
@@ -848,18 +880,15 @@ class SkillRegistry:
         version: str,
         *,
         runtime_version: str,
-        paths: object,
         available_tools: set[str] | frozenset[str] = frozenset(),
-    ) -> SkillResourceLoad:
-        """Lazily load only explicitly selected declared paths after checks.
+    ) -> SkillMetadataResolution:
+        """Resolve one exact approved graph from metadata only; read no bytes.
 
-        The full exact dependency graph, approvals, pins, runtime compatibility
-        and policy/tool authority are re-checked from stored metadata first; if
-        any check fails, the host loader is never called. Only then is the
-        loader asked for exactly ``paths`` of this root package. Every returned
-        byte set is verified against the manifest (and, for the instruction, a
-        host-pinned digest); extra, missing, foreign or mismatched output fails
-        closed. The result is inert lower-trust content and grants nothing.
+        Performs exactly the same approval, revocation, compatibility,
+        dependency-pin, scope-intersection and available-tool checks as
+        :meth:`resolve`, but never materialises a package and never calls the
+        installed package loader. The returned digests bind the exact graph
+        and effective capability set before any later selective load.
         """
         owner = _require_principal(principal)
         effective_policy = _require_policy(policy)
@@ -867,7 +896,6 @@ class SkillRegistry:
         identifier = _require_identifier(skill_id, "skill_id", _SKILL_ID_PATTERN)
         exact_version = _require_identifier(version, "version", _VERSION_PATTERN)
         runtime = parse_runtime_version(runtime_version)
-        selected = _require_selected_paths(paths)
 
         with self._lock:
             graph = self._resolve_graph(
@@ -879,6 +907,71 @@ class SkillRegistry:
                 available,
                 runtime_version,
             )
+            return SkillMetadataResolution(
+                root=graph.root,
+                locks=graph.locks,
+                root_manifest=graph.root_record.manifest,
+                effective_scopes=graph.effective_scopes,
+                effective_tools=graph.effective_tools,
+                runtime_version=runtime_version,
+                resolution_digest=graph.resolution_digest,
+            )
+
+    def load_selected_resources(
+        self,
+        principal: Principal,
+        policy: PolicyContext,
+        skill_id: str,
+        version: str,
+        *,
+        runtime_version: str,
+        paths: object,
+        available_tools: set[str] | frozenset[str] = frozenset(),
+        expected_resolution_digest: str | None = None,
+    ) -> SkillResourceLoad:
+        """Lazily load only explicitly selected declared paths after checks.
+
+        The full exact dependency graph, approvals, pins, runtime compatibility
+        and policy/tool authority are re-checked from stored metadata first; if
+        any check fails, the host loader is never called. When the caller
+        supplies ``expected_resolution_digest``, it is compared against the
+        freshly computed graph digest inside this lock immediately before any
+        loader call, so a stale captured graph pin fails closed with zero
+        reads. Only then is the loader asked for exactly ``paths`` of this
+        root package. Every returned byte set is verified against the manifest
+        (and, for the instruction, a host-pinned digest); extra, missing,
+        foreign or mismatched output fails closed. The result is inert
+        lower-trust content and grants nothing.
+        """
+        owner = _require_principal(principal)
+        effective_policy = _require_policy(policy)
+        available = _require_available_tools(available_tools)
+        identifier = _require_identifier(skill_id, "skill_id", _SKILL_ID_PATTERN)
+        exact_version = _require_identifier(version, "version", _VERSION_PATTERN)
+        runtime = parse_runtime_version(runtime_version)
+        selected = _require_selected_paths(paths)
+        expected_digest: str | None = None
+        if expected_resolution_digest is not None:
+            expected_digest = _require_sha256(
+                expected_resolution_digest, "expected_resolution_digest"
+            )
+
+        with self._lock:
+            graph = self._resolve_graph(
+                owner,
+                identifier,
+                exact_version,
+                runtime,
+                effective_policy,
+                available,
+                runtime_version,
+            )
+            if expected_digest is not None and not hmac.compare_digest(
+                graph.resolution_digest, expected_digest
+            ):
+                raise SkillResolutionPinMismatchError(
+                    "the resolved graph or capability set does not match the captured pin"
+                )
             files = self._load_selected(graph.root_record, selected)
             return SkillResourceLoad(
                 root=graph.root,
@@ -1657,6 +1750,7 @@ __all__ = [
     "SkillDiscoveryResult",
     "SkillEvaluationUnverifiedError",
     "SkillMetadataEntry",
+    "SkillMetadataResolution",
     "SkillNotApprovedError",
     "SkillPackageHolder",
     "SkillPackageIndex",
@@ -1669,6 +1763,7 @@ __all__ = [
     "SkillRegistryInvalidError",
     "SkillRegistryLimitExceededError",
     "SkillResolution",
+    "SkillResolutionPinMismatchError",
     "SkillResourceLoad",
     "SkillReviewAction",
     "SkillReviewAuthority",

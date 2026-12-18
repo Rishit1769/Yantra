@@ -15,17 +15,19 @@ Each turn the adapter:
   host catalogue is intersected with the tool names authorized for this exact
   engine turn, so a globally present tool excluded from this turn cannot
   satisfy a skill requirement;
-* re-resolves every selected skill root through
-  :class:`~yantra.skills.registry.SkillRegistry` at the pinned exact version,
-  which re-checks approval, revocation, runtime compatibility and the approved
-  dependency graph;
+* re-resolves every selected skill root from stored metadata through
+  :meth:`~yantra.skills.registry.SkillRegistry.resolve_metadata` at the pinned
+  exact version, which re-checks approval, revocation, runtime compatibility and
+  the approved dependency graph without requesting any package bytes;
 * compares the resolved rule/package and manifest digests plus the immutable
   resolution digest of the entire dependency graph and effective capability
   set with the pins captured by the host at run start; a reversioned, revoked,
-  foreign or mutated pin fails closed;
-* reads only the explicitly selected declared paths of that exact immutable
-  package, decodes bounded UTF-8 text and rejects non-text media, invalid
-  UTF-8, control-laden or oversized fragments.
+  foreign or mutated pin fails closed before any loader callback;
+* then loads only the explicitly selected declared paths of that exact
+  immutable package through
+  :meth:`~yantra.skills.registry.SkillRegistry.load_selected_resources`, decodes
+  bounded UTF-8 text and rejects non-text media, invalid UTF-8, control-laden
+  or oversized fragments.
 
 Rendered fragments are lower-trust ``External`` provenance user data of kind
 ``skill``. They are never host instructions, never create a system/developer
@@ -61,12 +63,19 @@ from yantra.runtime.supplements import (
 )
 from yantra.skills.manifest import (
     SkillError,
+    SkillManifest,
     SkillManifestInvalidError,
     parse_runtime_version,
     require_safe_skill_path,
 )
-from yantra.skills.package import SkillFile, SkillPackage
-from yantra.skills.registry import MAX_AVAILABLE_TOOLS, SkillRegistry, SkillResolution
+from yantra.skills.package import SkillFile
+from yantra.skills.registry import (
+    MAX_AVAILABLE_TOOLS,
+    SkillMetadataResolution,
+    SkillRegistry,
+    SkillResolutionPinMismatchError,
+    SkillResourceLoad,
+)
 from yantra.tools.policy import PolicyContext, PolicyDecision, PolicyEffect, PolicyReason
 
 # ---------------------------------------------------------------------------
@@ -231,9 +240,30 @@ class SkillSupplementAdapter:
         rendered: list[HostSupplement] = []
         total_bytes = 0
         for selection in self._selections:
-            package = self._resolve_exact(selection, policy, available_tools)
-            for path in selection.paths:
-                file = _declared_file(package, path)
+            metadata = self._resolve_exact(selection, policy, available_tools)
+            _validate_selected_text(metadata.root_manifest, selection.paths, self._max_text_bytes)
+            # The captured root and whole-graph digest are already verified
+            # above; only now may the host loader be asked for exact bytes,
+            # and the registry re-checks the captured digest under its own
+            # lock immediately before calling that loader.
+            try:
+                loaded = self._registry.load_selected_resources(
+                    self._principal,
+                    policy,
+                    selection.skill_id,
+                    selection.version,
+                    runtime_version=self._runtime_version,
+                    paths=selection.paths,
+                    available_tools=available_tools,
+                    expected_resolution_digest=selection.resolution_digest,
+                )
+            except SkillResolutionPinMismatchError:
+                raise SkillSupplementPinMismatchError(
+                    "the resolved dependency graph or capability set changed under the run pin"
+                ) from None
+            _require_loaded_pin(loaded, selection)
+            for file in loaded.files:
+                path = file.path
                 text = _bounded_text(file, self._max_text_bytes)
                 total_bytes += len(text.encode("utf-8"))
                 if total_bytes > self._max_total_bytes:
@@ -262,9 +292,9 @@ class SkillSupplementAdapter:
         selection: SkillResourceSelection,
         policy: PolicyContext,
         available_tools: frozenset[str],
-    ) -> SkillPackage:
-        """Re-resolve one pinned root and require every captured digest."""
-        resolution = _resolve_pinned(
+    ) -> SkillMetadataResolution:
+        """Re-resolve one pinned root metadata and require every digest."""
+        return _resolve_pinned_metadata(
             self._registry,
             self._principal,
             selection,
@@ -272,15 +302,6 @@ class SkillSupplementAdapter:
             available_tools,
             self._runtime_version,
         )
-        root = resolution.root
-        for lock, package in zip(resolution.locks, resolution.packages, strict=True):
-            if (
-                lock.skill_id == root.skill_id
-                and lock.version == root.version
-                and hmac.compare_digest(lock.package_digest, root.package_digest)
-            ):
-                return package
-        raise SkillSupplementPinMismatchError("the resolved package is absent from the resolution")
 
 
 class PinnedSkillDispatchGuard:
@@ -357,7 +378,7 @@ class PinnedSkillDispatchGuard:
         available = _require_available_tools(self._available_tools_provider())
         required: set[str] = set()
         for selection in self._selections:
-            resolution = _resolve_pinned(
+            resolution = _resolve_pinned_metadata(
                 self._registry,
                 self._principal,
                 selection,
@@ -369,16 +390,16 @@ class PinnedSkillDispatchGuard:
         return frozenset(required)
 
 
-def _resolve_pinned(
+def _resolve_pinned_metadata(
     registry: SkillRegistry,
     principal: Principal,
     selection: SkillResourceSelection,
     policy: PolicyContext,
     available_tools: frozenset[str],
     runtime_version: str,
-) -> SkillResolution:
-    """Resolve one pinned root and require every captured digest to match."""
-    resolution = registry.resolve(
+) -> SkillMetadataResolution:
+    """Resolve one pinned root from metadata and require every captured digest."""
+    resolution = registry.resolve_metadata(
         principal,
         policy,
         selection.skill_id,
@@ -402,6 +423,27 @@ def _resolve_pinned(
             "the resolved dependency graph or capability set changed under the run pin"
         )
     return resolution
+
+
+def _require_loaded_pin(loaded: SkillResourceLoad, selection: SkillResourceSelection) -> None:
+    """Re-check the exact pins on the graph returned by the selective load."""
+    root = loaded.root
+    if root.skill_id != selection.skill_id or root.version != selection.version:
+        raise SkillSupplementPinMismatchError("the loaded root identity is not the pinned one")
+    if not hmac.compare_digest(root.package_digest, selection.package_digest):
+        raise SkillSupplementPinMismatchError(
+            "the loaded package digest does not match the captured run pin"
+        )
+    if not hmac.compare_digest(root.manifest_digest, selection.manifest_digest):
+        raise SkillSupplementPinMismatchError(
+            "the loaded manifest digest does not match the captured run pin"
+        )
+    if not hmac.compare_digest(loaded.resolution_digest, selection.resolution_digest):
+        raise SkillSupplementPinMismatchError(
+            "the loaded dependency graph or capability set changed under the run pin"
+        )
+    if tuple(file.path for file in loaded.files) != selection.paths:
+        raise SkillSupplementInvalidError("the loaded files do not match the selected paths")
 
 
 def _dispatch_denied(reason: PolicyReason) -> PolicyDecision:
@@ -533,21 +575,28 @@ def _require_bytes_bound(name: str, value: object, ceiling: int) -> int:
     return value
 
 
-def _declared_file(package: SkillPackage, path: str) -> SkillFile:
-    """Return only a declared instruction or resource of this exact package."""
-    if package.instructions.path == path:
-        return package.instructions
-    for resource in package.resources:
-        if resource.path == path:
-            return resource
-    raise SkillSupplementInvalidError("a selected path is not declared by the package")
+def _validate_selected_text(manifest: SkillManifest, paths: tuple[str, ...], maximum: int) -> None:
+    """Reject ineligible declared resources before requesting any bytes."""
+    resources = {resource.path: resource for resource in manifest.resources}
+    for path in paths:
+        if path == manifest.instructions:
+            continue
+        resource = resources.get(path)
+        if resource is None:
+            raise SkillSupplementInvalidError("a selected path is not declared by the package")
+        _require_text_media_type(resource.media_type)
+        if resource.size_bytes is not None and resource.size_bytes > maximum:
+            raise SkillSupplementInvalidError("a selected skill resource exceeds the text bound")
+
+
+def _require_text_media_type(media_type: str) -> None:
+    if media_type not in _TEXT_MEDIA_TYPES and not media_type.startswith(_TEXT_MEDIA_PREFIX):
+        raise SkillSupplementInvalidError("a selected skill resource is not text")
 
 
 def _bounded_text(file: SkillFile, maximum: int) -> str:
     """Decode one declared file as strict UTF-8 text within the byte bound."""
-    media_type = file.media_type
-    if media_type not in _TEXT_MEDIA_TYPES and not media_type.startswith(_TEXT_MEDIA_PREFIX):
-        raise SkillSupplementInvalidError("a selected skill resource is not text")
+    _require_text_media_type(file.media_type)
     if len(file.content) > maximum:
         raise SkillSupplementInvalidError("a selected skill resource exceeds the text bound")
     try:

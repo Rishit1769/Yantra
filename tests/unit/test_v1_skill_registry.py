@@ -41,6 +41,7 @@ from yantra.skills import (
     SkillRegistryInvalidError,
     SkillRegistryLimitExceededError,
     SkillResolution,
+    SkillResolutionPinMismatchError,
     SkillReviewAction,
     SkillReviewAuthority,
     SkillReviewMismatchError,
@@ -1652,3 +1653,51 @@ def test_in_memory_import_keeps_materialized_package_contract() -> None:
     assert record.package is package
     assert record.holder is None
     assert resolution.packages == (package,)
+
+
+def test_metadata_resolution_reads_zero_deferred_bytes() -> None:
+    package = _resource_package()
+    loader = _ExplodingLoader()
+    registry = _registry(package, package_loader=loader)
+    registry.index_candidate(_principal(), _deferred_index(package, "alpha@1"))
+    _approve(registry, package)
+
+    metadata = registry.resolve_metadata(
+        _principal(),
+        _policy(),
+        "alpha",
+        "1.0.0",
+        runtime_version=RUNTIME,
+    )
+
+    assert metadata.root.package_digest == package.package_digest
+    assert metadata.root_manifest == package.manifest
+    assert metadata.effective_scopes == frozenset({"workspace.read"})
+    assert (
+        metadata.resolution_digest
+        == registry.resolve_metadata(
+            _principal(), _policy(), "alpha", "1.0.0", runtime_version=RUNTIME
+        ).resolution_digest
+    )
+    assert len(metadata.resolution_digest) == 64
+    assert loader.calls == 0
+
+
+def test_selected_load_rejects_mismatched_expected_digest_before_read() -> None:
+    package = _resource_package()
+    loader = _RecordingLoader(_package_files(package))
+    registry = _registry(package, package_loader=loader)
+    registry.index_candidate(_principal(), _deferred_index(package, "alpha@1"))
+    _approve(registry, package)
+
+    with pytest.raises(SkillResolutionPinMismatchError):
+        registry.load_selected_resources(
+            _principal(),
+            _policy(),
+            "alpha",
+            "1.0.0",
+            runtime_version=RUNTIME,
+            paths=("notes.md",),
+            expected_resolution_digest="0" * 64,
+        )
+    assert loader.calls == []
