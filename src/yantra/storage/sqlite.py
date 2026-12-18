@@ -108,7 +108,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, TypeVar, cast
 from uuid import UUID
 
 from yantra.core.errors import RecordNotFoundError, StorageConflictError, StorageError
@@ -158,6 +158,9 @@ from yantra.storage.transitions import (
     TransitionResult,
     resolve_idempotent_replay,
 )
+
+if TYPE_CHECKING:
+    from yantra.storage.sqlite_history import HistoryWindow
 
 # Version of the additive migration ledger stored in the database file. It is
 # independent of the shared persistence protocol version reported by
@@ -2249,6 +2252,43 @@ class _PrincipalBoundSQLiteOperations:
         """Return messages in append order for a session owned by the bound principal."""
         return await self._engine.submit_read(
             functools.partial(_list_messages, self._principal, session_id)
+        )
+
+    async def read_session_history_window(
+        self,
+        session_id: UUID,
+        *,
+        after_ordinal: int = 0,
+        max_messages: int | None = None,
+        max_bytes: int | None = None,
+    ) -> HistoryWindow:
+        """Return one bounded chronological history window for the bound principal.
+
+        The host supplies the session id and optional ordinal cursor and
+        message/byte limits; the owner and tenant come only from this bound
+        storage view. The read runs through the shared bounded reader pool via
+        ``_engine.submit_read`` and re-checks session scope inside the reader's
+        single read transaction, so foreign or absent sessions raise
+        ``RecordNotFoundError`` exactly like a missing one. A closed storage
+        refuses the read before dispatching, and the established
+        :meth:`list_messages` behavior is unchanged. Omitted limits use the
+        history reader's defaults.
+        """
+        from yantra.storage import sqlite_history
+
+        bounds: dict[str, int] = {}
+        if max_messages is not None:
+            bounds["max_messages"] = max_messages
+        if max_bytes is not None:
+            bounds["max_bytes"] = max_bytes
+        return await self._engine.submit_read(
+            functools.partial(
+                sqlite_history.read_session_history_window,
+                principal=self._principal,
+                session_id=session_id,
+                after_ordinal=after_ordinal,
+                **bounds,
+            )
         )
 
     async def append_event(self, event: ExecutionEvent) -> None:

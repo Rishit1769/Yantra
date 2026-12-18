@@ -11,7 +11,6 @@ asserted to stay unchanged.
 
 from __future__ import annotations
 
-import functools
 import sqlite3
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import asynccontextmanager
@@ -32,7 +31,12 @@ from yantra.core.messages import (
 )
 from yantra.storage import sqlite_history
 from yantra.storage.base import SessionRecord
-from yantra.storage.sqlite import SQLiteIntegrityError, SQLiteStorage
+from yantra.storage.sqlite import (
+    BoundSQLiteStorage,
+    SQLiteClosedError,
+    SQLiteIntegrityError,
+    SQLiteStorage,
+)
 from yantra.storage.sqlite_history import (
     HISTORY_WINDOW_QUERY,
     HistoryCursorError,
@@ -40,7 +44,6 @@ from yantra.storage.sqlite_history import (
     HistoryWindowIntegrityError,
     HistoryWindowLimitError,
     HistoryWindowLimitReason,
-    read_session_history_window,
 )
 
 BASE = datetime(2026, 2, 1, 9, 0, 0, tzinfo=UTC)
@@ -72,19 +75,11 @@ async def _opened(
 
 
 async def _window(
-    storage: SQLiteStorage,
-    principal: Principal,
+    storage: SQLiteStorage | BoundSQLiteStorage,
     session_id: UUID,
     **bounds: int,
 ) -> HistoryWindow:
-    return await storage._engine.submit_read(  # pyright: ignore[reportPrivateUsage]
-        functools.partial(
-            read_session_history_window,
-            principal=principal,
-            session_id=session_id,
-            **bounds,
-        )
-    )
+    return await storage.read_session_history_window(session_id, **bounds)
 
 
 async def _seed(
@@ -173,13 +168,33 @@ async def test_foreign_owner_and_tenant_sessions_are_not_found(tmp_path: Path) -
         )
 
         for foreign in (other_owner, same_owner_other_tenant):
+            foreign_view = storage.bind_principal(foreign)
+            assert isinstance(foreign_view, BoundSQLiteStorage)
             with pytest.raises(RecordNotFoundError):
-                await _window(storage, foreign, session.session_id)
+                await foreign_view.read_session_history_window(session.session_id)
 
-        # The owner can still read, and the whole-session API is unchanged.
-        assert _texts(await _window(storage, owner, session.session_id)) == ["alpha"]
+        # The owner's own bound view can read, and the whole-session API is unchanged.
+        owner_view = storage.bind_principal(owner)
+        assert _texts(await owner_view.read_session_history_window(session.session_id)) == ["alpha"]
         listed = await storage.list_messages(session.session_id)
         assert [_texts_message(message) for message in listed] == ["alpha"]
+
+
+@pytest.mark.asyncio
+async def test_bound_history_reader_refuses_closed_storage(tmp_path: Path) -> None:
+    principal = _principal()
+    session = SessionRecord()
+    storage = await SQLiteStorage.open(tmp_path / "closed.db", principal=principal)
+    await _seed(storage, session, (_user("alpha"),))
+    view = storage.bind_principal(principal)
+
+    await storage.close()
+    assert storage.closed is True
+
+    with pytest.raises(SQLiteClosedError):
+        await storage.read_session_history_window(session.session_id)
+    with pytest.raises(SQLiteClosedError):
+        await view.read_session_history_window(session.session_id)
 
 
 def _texts_message(message: Message) -> str:
@@ -228,10 +243,12 @@ async def test_bounded_ordinal_pagination_is_stable_and_complete(tmp_path: Path)
         collected: list[str] = []
         cursor = 0
         windows = 0
+        # Page through a BoundSQLiteStorage view over the same engine; the
+        # principal is supplied only by the bound view, not per call.
+        view = storage.bind_principal(principal)
         while True:
             window = await _window(
-                storage,
-                principal,
+                view,
                 session.session_id,
                 after_ordinal=cursor,
                 max_messages=3,
@@ -254,7 +271,7 @@ async def test_empty_session_returns_an_empty_complete_window(tmp_path: Path) ->
     session = SessionRecord()
     async with _opened(tmp_path / "empty.db", principal=principal) as storage:
         await storage.create_session(session)
-        window = await _window(storage, principal, session.session_id)
+        window = await _window(storage, session.session_id)
     assert window.messages == ()
     assert window.next_ordinal is None
     assert window.window_bytes == 0
@@ -270,7 +287,7 @@ async def test_chronological_order_is_stored_ordinal_not_timestamp(tmp_path: Pat
     )
     async with _opened(tmp_path / "order.db", principal=principal) as storage:
         await _seed(storage, session, messages)
-        window = await _window(storage, principal, session.session_id)
+        window = await _window(storage, session.session_id)
     assert _texts(window) == ["m0", "m1", "m2", "m3"]
     assert window.next_ordinal is None
 
@@ -288,12 +305,11 @@ async def test_byte_bound_pages_at_message_boundaries(tmp_path: Path) -> None:
     first_size = _payload_size(first)
     async with _opened(tmp_path / "bytes.db", principal=principal) as storage:
         await _seed(storage, session, (first, second))
-        window = await _window(storage, principal, session.session_id, max_bytes=first_size + 1)
+        window = await _window(storage, session.session_id, max_bytes=first_size + 1)
         assert _texts(window) == ["a" * 200]
         assert window.next_ordinal is not None
         continuation = await _window(
             storage,
-            principal,
             session.session_id,
             after_ordinal=window.next_ordinal,
             max_bytes=first_size + 1,
@@ -326,7 +342,7 @@ async def test_oversized_row_is_refused_before_decoding(
         monkeypatch.setattr(sqlite_history, "_decode_message", explode)
 
         with pytest.raises(HistoryWindowLimitError) as raised:
-            await _window(storage, principal, session.session_id, max_bytes=64)
+            await _window(storage, session.session_id, max_bytes=64)
     assert raised.value.reason is HistoryWindowLimitReason.MESSAGE_EXCEEDS_BYTE_BOUND
 
 
@@ -348,7 +364,7 @@ async def test_malformed_payload_fails_closed_without_a_partial_window(tmp_path:
         await storage._engine.submit_write(insert)  # pyright: ignore[reportPrivateUsage]
 
         with pytest.raises(SQLiteIntegrityError):
-            await _window(storage, principal, session.session_id)
+            await _window(storage, session.session_id)
 
 
 # ---------------------------------------------------------------------------
@@ -369,7 +385,6 @@ async def test_tool_call_group_is_never_split_at_a_window_edge(tmp_path: Path) -
         while True:
             window = await _window(
                 storage,
-                principal,
                 session.session_id,
                 after_ordinal=cursor,
                 max_messages=2,
@@ -398,14 +413,13 @@ async def test_group_larger_than_window_raises_a_typed_limitation(tmp_path: Path
     async with _opened(tmp_path / "group-limit.db", principal=principal) as storage:
         await _seed(storage, session, messages)
 
-        first = await _window(storage, principal, session.session_id, max_messages=1)
+        first = await _window(storage, session.session_id, max_messages=1)
         assert _texts(first) == ["before"]
         assert first.next_ordinal is not None
 
         with pytest.raises(HistoryWindowLimitError) as raised:
             await _window(
                 storage,
-                principal,
                 session.session_id,
                 after_ordinal=first.next_ordinal,
                 max_messages=1,
@@ -425,7 +439,6 @@ async def test_group_byte_bound_is_typed_and_indivisible(tmp_path: Path) -> None
         with pytest.raises(HistoryWindowLimitError) as raised:
             await _window(
                 storage,
-                principal,
                 session.session_id,
                 max_bytes=group_bytes - 1,
             )
@@ -451,7 +464,7 @@ async def test_invalid_bounds_are_refused_before_any_read(tmp_path: Path) -> Non
             {"max_bytes": 100 * 1024 * 1024},
         ):
             with pytest.raises(ValueError):
-                await _window(storage, principal, session.session_id, **bounds)
+                await _window(storage, session.session_id, **bounds)
 
 
 @pytest.mark.asyncio
@@ -490,7 +503,6 @@ async def test_cursor_inside_a_tool_group_is_refused_before_a_tool_row(tmp_path:
         with pytest.raises(HistoryCursorError) as raised:
             await _window(
                 storage,
-                principal,
                 session.session_id,
                 after_ordinal=2,
                 max_messages=8,
@@ -502,7 +514,6 @@ async def test_cursor_inside_a_tool_group_is_refused_before_a_tool_row(tmp_path:
         # (the preceding user message or the final tool result).
         linked = await _window(
             storage,
-            principal,
             session.session_id,
             after_ordinal=1,
             max_messages=8,
@@ -514,7 +525,6 @@ async def test_cursor_inside_a_tool_group_is_refused_before_a_tool_row(tmp_path:
 
         tail = await _window(
             storage,
-            principal,
             session.session_id,
             after_ordinal=3,
             max_messages=8,
@@ -537,7 +547,7 @@ async def test_disconnected_tool_result_is_refused_not_rendered_alone(tmp_path: 
         await storage._engine.submit_write(seed)  # pyright: ignore[reportPrivateUsage]
 
         with pytest.raises(HistoryWindowIntegrityError) as raised:
-            await _window(storage, principal, session.session_id, after_ordinal=0)
+            await _window(storage, session.session_id, after_ordinal=0)
     assert "call-1" not in str(raised.value)
     assert "before" not in str(raised.value)
 
@@ -551,7 +561,7 @@ async def test_incomplete_pending_call_paging_stays_linked(tmp_path: Path) -> No
     async with _opened(tmp_path / "pending-call.db", principal=principal) as storage:
         await _seed(storage, session, messages)
 
-        first = await _window(storage, principal, session.session_id, max_messages=1)
+        first = await _window(storage, session.session_id, max_messages=1)
         assert _texts(first) == ["before"]
         assert first.next_ordinal is not None
 
@@ -559,7 +569,6 @@ async def test_incomplete_pending_call_paging_stays_linked(tmp_path: Path) -> No
         # its own unresolved group and paging resumes after it, not inside it.
         second = await _window(
             storage,
-            principal,
             session.session_id,
             after_ordinal=first.next_ordinal,
             max_messages=1,
@@ -569,7 +578,6 @@ async def test_incomplete_pending_call_paging_stays_linked(tmp_path: Path) -> No
 
         third = await _window(
             storage,
-            principal,
             session.session_id,
             after_ordinal=second.next_ordinal,
             max_messages=1,
@@ -646,7 +654,6 @@ async def test_completed_prefix_pages_before_a_standalone_oversized_row(tmp_path
         # stop the window at the completed prefix rather than failing the page.
         first = await _window(
             storage,
-            principal,
             session.session_id,
             max_messages=8,
             max_bytes=small_bytes * 2,
@@ -658,7 +665,6 @@ async def test_completed_prefix_pages_before_a_standalone_oversized_row(tmp_path
         with pytest.raises(HistoryWindowLimitError) as raised:
             await _window(
                 storage,
-                principal,
                 session.session_id,
                 after_ordinal=first.next_ordinal,
                 max_messages=8,
@@ -693,7 +699,6 @@ async def test_oversized_row_after_an_open_tool_group_fails_closed(tmp_path: Pat
         with pytest.raises(HistoryWindowLimitError) as raised:
             await _window(
                 storage,
-                principal,
                 session.session_id,
                 max_messages=8,
                 max_bytes=call_bytes * 2,
