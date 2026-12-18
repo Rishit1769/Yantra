@@ -24,7 +24,7 @@ the host must split or reference them (pagination parity work).
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import cast
 from uuid import UUID
@@ -62,6 +62,11 @@ _TOOL_NAME_PATTERN = r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$"
 _SOURCE_REF_PATTERN = r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$"
 _SOURCE_VERSION_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,127}$"
 _WORD_PATTERN = re.compile(r"[a-z0-9]+")
+_TOOL_CAPABILITY_TAG_PATTERN = r"^[a-z0-9][a-z0-9_.-]{0,63}$"
+#: Bounded optional host-owned tool capability tag metadata.
+MAX_TOOL_CAPABILITY_TAGGED_TOOLS = 128
+MAX_TOOL_CAPABILITY_TAGS_PER_TOOL = 16
+MAX_TOOL_CAPABILITY_TAG_LENGTH = 64
 
 #: Maximum number of host-supplied supplemental segments per request.
 MAX_HOST_SUPPLEMENTS = 32
@@ -216,6 +221,10 @@ class RuntimeContextSettings(BaseModel):
     #: Host-designated tool names that must fit the request. Authorized schemas
     #: not listed here are optional and ranked by task match and cost.
     required_tool_names: frozenset[str] = frozenset()
+    #: Optional host-owned capability tags for already-authorized tool names.
+    #: Tags only refine optional ranking; they never grant authorization or
+    #: cross the provider boundary.
+    tool_capability_tags: Mapping[str, tuple[str, ...]] = Field(default_factory=dict)
 
     @field_validator("required_tool_names")
     @classmethod
@@ -224,6 +233,11 @@ class RuntimeContextSettings(BaseModel):
             if re.fullmatch(_TOOL_NAME_PATTERN, name) is None:
                 raise ValueError("required tool names must be bounded tool identifiers")
         return values
+
+    @field_validator("tool_capability_tags", mode="before")
+    @classmethod
+    def _tool_capability_tags_are_bounded(cls, value: object) -> dict[str, tuple[str, ...]]:
+        return _validated_tool_tags(value)
 
 
 class AssembledRequest(BaseModel):
@@ -443,22 +457,77 @@ def _schema_content(schema: ProviderToolSchema) -> ToolSchemaContent:
     )
 
 
+def _validated_tool_tags(value: object) -> dict[str, tuple[str, ...]]:
+    if not isinstance(value, Mapping):
+        raise ValueError("tool capability tags must be a mapping of tool names to tags")
+    raw_mapping = cast("Mapping[object, object]", value)
+    if len(raw_mapping) > MAX_TOOL_CAPABILITY_TAGGED_TOOLS:
+        raise ValueError("tool capability tags exceed the host metadata bound")
+    normalized: dict[str, tuple[str, ...]] = {}
+    for raw_name, raw_tags in raw_mapping.items():
+        if not isinstance(raw_name, str) or re.fullmatch(_TOOL_NAME_PATTERN, raw_name) is None:
+            raise ValueError("capability tag keys must be bounded tool identifiers")
+        if isinstance(raw_tags, (str, bytes)) or not isinstance(
+            raw_tags, (list, tuple, set, frozenset)
+        ):
+            raise ValueError("capability tags must be a bounded sequence of tags")
+        raw_sequence = cast(
+            "list[object] | tuple[object, ...] | set[object] | frozenset[object]",
+            raw_tags,
+        )
+        if len(raw_sequence) > MAX_TOOL_CAPABILITY_TAGS_PER_TOOL:
+            raise ValueError("capability tags exceed the per-tool bound")
+        tags: list[str] = []
+        for raw_tag in raw_sequence:
+            if not isinstance(raw_tag, str):
+                raise ValueError("capability tags must be strings")
+            if len(raw_tag) > MAX_TOOL_CAPABILITY_TAG_LENGTH:
+                raise ValueError("a capability tag exceeds the length bound")
+            tag = raw_tag.strip().casefold()
+            if len(tag) > MAX_TOOL_CAPABILITY_TAG_LENGTH:
+                raise ValueError("a capability tag exceeds the length bound")
+            if re.fullmatch(_TOOL_CAPABILITY_TAG_PATTERN, tag) is None:
+                raise ValueError("capability tags must be normalized bounded identifiers")
+            tags.append(tag)
+        normalized[raw_name] = tuple(sorted(set(tags)))
+    return normalized
+
+
+def _capability_tag_index(
+    tag_mapping: Mapping[str, tuple[str, ...]],
+    authorized_candidates: frozenset[str],
+) -> dict[str, frozenset[str]]:
+    """Index normalized host tags for only currently authorized candidates."""
+    index: dict[str, frozenset[str]] = {}
+    for name in authorized_candidates:
+        tags = tag_mapping.get(name)
+        if not tags:
+            continue
+        terms = frozenset(term for tag in tags for term in _WORD_PATTERN.findall(tag.casefold()))
+        if terms:
+            index[name] = terms
+    return index
+
+
 def _optional_schema_key(
     schema: ProviderToolSchema,
     objective_tokens: frozenset[str],
     estimator: TokenEstimator,
+    capability_terms: frozenset[str] = frozenset(),
 ) -> tuple[int, int, str]:
     """Deterministic ranking: task match, then cost, then name.
 
     Task match is the count of shared words between the trusted catalogue
-    metadata (name and host description) and the current objective. Cost is the
-    complete-schema token estimate. Neither dimension reads retrieved or model
-    text for authority; the objective only orders optional disclosure.
+    metadata (name, host description and optional indexed capability tags) and
+    the current objective. Cost is the complete-schema token estimate. Tags
+    only refine match for already-authorized candidates and are absent from the
+    provider schema itself; no dimension reads retrieved or model text for
+    authority and the objective only orders optional disclosure.
     """
     metadata_tokens = frozenset(
         _WORD_PATTERN.findall(f"{schema.name} {schema.description}".casefold())
     )
-    match = len(metadata_tokens & objective_tokens)
+    match = len((metadata_tokens | capability_terms) & objective_tokens)
     cost = estimator.estimate(content_estimate_text(_schema_content(schema)))
     return (-match, cost, schema.name)
 
@@ -538,9 +607,24 @@ def _assemble_request_context(
     objective_tokens = _objective_tokens(bounded_messages)
     optional = tuple(schema for schema in tool_schemas if schema.name not in required_names)
     try:
+        # Snapshot and validate nested host settings that may have changed.
+        tag_mapping = _validated_tool_tags(resolved_settings.tool_capability_tags)
+    except ValueError:
+        raise ContextContractError(
+            "tool capability tags exceed the host metadata contract"
+        ) from None
+    optional_tag_index = _capability_tag_index(
+        tag_mapping, frozenset(schema.name for schema in optional)
+    )
+    try:
         optional_order = sorted(
             optional,
-            key=lambda schema: _optional_schema_key(schema, objective_tokens, resolved_estimator),
+            key=lambda schema: _optional_schema_key(
+                schema,
+                objective_tokens,
+                resolved_estimator,
+                optional_tag_index.get(schema.name, frozenset()),
+            ),
         )
     except ValidationError:
         raise ContextContractError("a tool schema is not context-compatible") from None

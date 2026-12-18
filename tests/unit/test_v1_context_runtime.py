@@ -439,6 +439,165 @@ def test_optional_schema_selection_is_deterministic_and_match_first() -> None:
     assert first.tool_schemas == second.tool_schemas
 
 
+def test_authorized_capability_tag_match_changes_optional_rank_under_budget() -> None:
+    alpha = tool_schema("alpha.tool", "Generic helper")
+    beta = tool_schema("beta.tool", "Other helper")
+    estimator = FixedSchemaCostEstimator({"alpha.tool": 10, "beta.tool": 10})
+    objective = "summarize finance report"
+    kwargs: dict[str, Any] = {
+        "model_context_tokens": 25,
+        "reserved_output_tokens": 5,
+        "tool_schemas": (alpha, beta),
+        "required_tool_names": (),
+        "estimator": estimator,
+    }
+
+    baseline = assemble_request_context([system_message(), user_message(objective)], **kwargs)
+    tagged = assemble_request_context(
+        [system_message(), user_message(objective)],
+        settings=RuntimeContextSettings(tool_capability_tags={"beta.tool": ("Finance", "report")}),
+        **kwargs,
+    )
+    reordered = assemble_request_context(
+        [system_message(), user_message(objective)],
+        settings=RuntimeContextSettings(tool_capability_tags={"beta.tool": ("report", "FINANCE")}),
+        **kwargs,
+    )
+
+    assert [schema.name for schema in baseline.tool_schemas] == ["alpha.tool"]
+    assert [schema.name for schema in tagged.tool_schemas] == ["beta.tool"]
+    assert tagged.tool_schemas == (beta,)
+    assert tagged.compiled.context_hash != baseline.compiled.context_hash
+    assert reordered.tool_schemas == tagged.tool_schemas
+    assert reordered.compiled.context_hash == tagged.compiled.context_hash
+    wire = tagged.tool_schemas[0].model_dump_json()
+    assert "finance" not in wire and "capability" not in wire
+
+
+def test_capability_tags_refine_optional_rank_without_replacing_required_schemas() -> None:
+    required = tool_schema("report.read", "Read a report")
+    alpha = tool_schema("alpha.tool", "Generic helper")
+    beta = tool_schema("beta.tool", "Other helper")
+    estimator = FixedSchemaCostEstimator({"report.read": 5, "alpha.tool": 10, "beta.tool": 10})
+    assembled = assemble_request_context(
+        [system_message(), user_message("summarize finance report")],
+        model_context_tokens=31,
+        reserved_output_tokens=5,
+        tool_schemas=(required, alpha, beta),
+        required_tool_names=("report.read",),
+        settings=RuntimeContextSettings(
+            tool_capability_tags={
+                "beta.tool": ("finance", "report"),
+                "alpha.tool": ("summarize",),
+            }
+        ),
+        estimator=estimator,
+    )
+
+    assert [schema.name for schema in assembled.tool_schemas] == ["report.read", "beta.tool"]
+    assert assembled.tool_schemas[0] == required
+    assert set(assembled.compiled.tool_schema_refs) == {"report.read", "beta.tool"}
+    assert "alpha.tool" not in assembled.compiled.tool_schema_refs
+
+
+def test_unauthorized_or_missing_capability_tags_disclose_nothing() -> None:
+    alpha = tool_schema("alpha.tool", "Generic helper")
+    beta = tool_schema("beta.tool", "Other helper")
+    estimator = FixedSchemaCostEstimator({"alpha.tool": 10, "beta.tool": 10})
+    kwargs: dict[str, Any] = {
+        "model_context_tokens": 25,
+        "reserved_output_tokens": 5,
+        "tool_schemas": (alpha, beta),
+        "required_tool_names": (),
+        "estimator": estimator,
+    }
+    baseline = assemble_request_context(
+        [system_message(), user_message("summarize finance report")], **kwargs
+    )
+    tagged = assemble_request_context(
+        [system_message(), user_message("summarize finance report")],
+        settings=RuntimeContextSettings(
+            tool_capability_tags={
+                "shell.exec": ("finance", "report"),
+                "unknown.tool": ("summarize",),
+            }
+        ),
+        **kwargs,
+    )
+
+    assert baseline.tool_schemas == (alpha,)
+    assert tagged.tool_schemas == baseline.tool_schemas
+    assert tagged.compiled.context_hash == baseline.compiled.context_hash
+    assert "shell.exec" not in tagged.compiled.tool_schema_refs
+    assert "unknown.tool" not in tagged.compiled.tool_schema_refs
+
+
+def test_absent_capability_tags_preserve_established_ranking() -> None:
+    schemas = optional_schemas()
+    estimator = FixedSchemaCostEstimator({"report.read": 20, "shell.exec": 5, "mail.send": 5})
+    kwargs: dict[str, Any] = {
+        "model_context_tokens": 40,
+        "reserved_output_tokens": 10,
+        "tool_schemas": schemas,
+        "required_tool_names": ("report.read",),
+        "estimator": estimator,
+    }
+    plain = assemble_request_context([system_message(), user_message(OBJECTIVE_TEXT)], **kwargs)
+    default_settings = assemble_request_context(
+        [system_message(), user_message(OBJECTIVE_TEXT)],
+        settings=RuntimeContextSettings(),
+        **kwargs,
+    )
+    empty_settings = assemble_request_context(
+        [system_message(), user_message(OBJECTIVE_TEXT)],
+        settings=RuntimeContextSettings(tool_capability_tags={}),
+        **kwargs,
+    )
+
+    assert plain.tool_schemas == default_settings.tool_schemas == empty_settings.tool_schemas
+    assert (
+        plain.compiled.context_hash
+        == default_settings.compiled.context_hash
+        == empty_settings.compiled.context_hash
+    )
+    assert [schema.name for schema in plain.tool_schemas] == ["report.read", "shell.exec"]
+    assert plain.compiled.omitted_refs == ("s0001",)
+
+
+@pytest.mark.parametrize(
+    "tags",
+    [
+        ["not", "a", "mapping"],
+        {"not a tool": ("finance",)},
+        {"alpha.tool": "finance"},
+        {"alpha.tool": ("bad tag",)},
+        {"alpha.tool": ("",)},
+        {"alpha.tool": ("x" * 65,)},
+        {"alpha.tool": (123,)},
+        {"alpha.tool": tuple(f"tag{index}" for index in range(17))},
+        {f"tool{index}": ("finance",) for index in range(129)},
+    ],
+)
+def test_invalid_or_excessive_capability_tag_metadata_is_refused(tags: object) -> None:
+    with pytest.raises(ValidationError):
+        RuntimeContextSettings(tool_capability_tags=tags)  # type: ignore[arg-type]
+
+
+def test_context_rechecks_capability_tags_after_settings_are_copied() -> None:
+    settings = RuntimeContextSettings().model_copy(
+        update={"tool_capability_tags": {"alpha.tool": ("x" * 65,)}}
+    )
+    with pytest.raises(ContextContractError, match="host metadata contract"):
+        assemble_request_context(
+            [system_message(), user_message(OBJECTIVE_TEXT)],
+            model_context_tokens=100,
+            reserved_output_tokens=10,
+            tool_schemas=(tool_schema("alpha.tool", "Generic helper"),),
+            required_tool_names=(),
+            settings=settings,
+        )
+
+
 def test_optional_schema_rank_survives_the_priority_ceiling() -> None:
     preferred = tuple(tool_schema(f"a.tool{index:03}", "") for index in range(100))
     better = tool_schema("b.tool", "")
