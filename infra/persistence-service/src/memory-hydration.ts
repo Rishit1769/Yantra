@@ -28,11 +28,14 @@
  *    no network request and returns no term, locator, owner/tenant, payload
  *    beyond the bounded snippet or raw error.
  *
- * This class is deliberately not exported from `index.ts`. It implements the
- * existing {@link MemorySearchStore} shape so a future, separately reviewed
- * deployment composition can inject it without changing the route, the
- * OpenAPI artifact or the capability flags. Until that composition exists,
- * `keywordSearch` stays false and `POST /v1/memory/search` fails closed.
+ * This module keeps `PostgresMemorySearchStore` unexported from `index.ts`;
+ * {@link PostgresProtectedMemorySearchStore} is the only exported opt-in
+ * composition. It implements the admitted memory-search port so a deployment
+ * can inject it without changing the route contract: host serving admission is
+ * required before adapter work, confirmed again after hydration before the
+ * composition returns, and confirmed by the HTTP handler before the result is
+ * verified and released. Until that opt-in is composed, `keywordSearch` stays
+ * false and `POST /v1/memory/search` fails closed.
  */
 
 import { Prisma, type PrismaClient } from "../prisma/generated/client.js";
@@ -50,7 +53,13 @@ import {
 } from "./contracts.js";
 import { ForbiddenError, PersistenceUnavailableError, ValidationError } from "./errors.js";
 import { PostgresMemoryCandidateQuery, type MemoryCandidate } from "./memory-candidate-query.js";
-import type { MemorySearchStore } from "./store.js";
+import {
+  isMemorySearchBackendIdentity,
+  type AdmittedMemorySearchStore,
+  type MemorySearchStore,
+  type MemoryServingAdmission,
+  type MemoryServingAuthority,
+} from "./store.js";
 
 /**
  * Hard ceiling on the protected text one resolver call may return, in UTF-16
@@ -593,5 +602,112 @@ export class PostgresMemorySearchStore implements MemorySearchStore {
       current.set(rechecked.memoryId, rechecked);
     }
     return current;
+  }
+}
+
+export interface PostgresProtectedMemorySearchOptions extends PostgresMemoryHydrationOptions {
+  /**
+   * Bounded opaque identity assigned by the trusted host to the exact database
+   * or restored incarnation serving protected memory. It must be rotated on
+   * restore or replacement and is never derived from a URL, credential or
+   * caller input. Required; there is no default.
+   */
+  readonly backendIdentity: string;
+
+  /**
+   * Host-owned current serving admission for the exact backend and verified
+   * owner/tenant. Required; there is no default and no request-supplied proof.
+   */
+  readonly servingAuthority: MemoryServingAuthority;
+}
+
+/**
+ * Opt-in composition of the established `MemorySearchStore` port with the
+ * protected PostgreSQL keyword adapter and a trusted host serving authority.
+ *
+ * This is the only exported memory-search composition. Construction fails
+ * closed unless the existing hydration authority/resolver, a bounded opaque
+ * configured backend identity and a distinct serving authority are supplied;
+ * there is no default backend identity. `searchMemory` confirms current
+ * admission before any candidate query or content access and confirms it again
+ * after awaited hydration before returning to a direct caller. The HTTP handler
+ * confirms it once more before verifying and releasing the result, so a
+ * concurrent revocation or expiry cannot release content. The composition
+ * cannot release restore quarantine, change policy, add a default, fetch
+ * externally or use a vector strategy.
+ */
+export class PostgresProtectedMemorySearchStore implements AdmittedMemorySearchStore {
+  readonly #backendIdentity: string;
+  readonly #search: PostgresMemorySearchStore;
+  readonly #servingAuthority: MemoryServingAuthority;
+
+  constructor(options: PostgresProtectedMemorySearchOptions) {
+    if (
+      typeof options !== "object" ||
+      options === null ||
+      !isMemorySearchBackendIdentity(options.backendIdentity) ||
+      typeof options.servingAuthority !== "object" ||
+      options.servingAuthority === null ||
+      typeof options.servingAuthority.admitMemoryServing !== "function"
+    ) {
+      throw new ValidationError("protected memory serving admission is not configured");
+    }
+    this.#backendIdentity = options.backendIdentity;
+    this.#search = new PostgresMemorySearchStore(options);
+    this.#servingAuthority = options.servingAuthority;
+  }
+
+  get memorySearchBackend(): string {
+    return this.#backendIdentity;
+  }
+
+  /**
+   * Confirm current host admission for the exact backend and authenticated
+   * owner/tenant. Missing, denied, malformed or errored admission fails closed
+   * and never echoes the scope or backend detail.
+   */
+  async confirmMemoryServing(identity: WorkloadIdentity): Promise<void> {
+    const scope = assertScope(identity);
+    let admission: MemoryServingAdmission | null;
+    try {
+      admission = await this.#servingAuthority.admitMemoryServing(
+        identity,
+        this.#backendIdentity,
+      );
+    } catch {
+      throw new PersistenceUnavailableError(
+        "protected memory serving admission is unavailable",
+      );
+    }
+    if (admission === null) {
+      throw new ForbiddenError(
+        "forbidden",
+        "protected memory serving is not admitted for this scope and backend",
+      );
+    }
+    if (
+      typeof admission !== "object" ||
+      admission.backend !== this.#backendIdentity ||
+      admission.ownerId !== scope.ownerId ||
+      admission.tenantId !== scope.tenantId
+    ) {
+      throw new PersistenceUnavailableError(
+        "protected memory serving admission returned an unverifiable result",
+      );
+    }
+  }
+
+  async searchMemory(
+    identity: WorkloadIdentity,
+    input: MemorySearchInput,
+  ): Promise<StoredMemorySearchResult> {
+    // Serving admission precedes every candidate query and protected fetch.
+    await this.confirmMemoryServing(identity);
+    const result = await this.#search.searchMemory(identity, input);
+    // Direct callers must not receive results after a revocation observed
+    // during awaited hydration. The HTTP handler performs the final release
+    // confirmation before verifying and minimizing this result.
+    await this.confirmMemoryServing(identity);
+    return result;
   }
 }

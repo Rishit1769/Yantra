@@ -205,3 +205,59 @@ export interface MemorySearchStore {
     input: MemorySearchInput,
   ): Promise<StoredMemorySearchResult>;
 }
+
+/**
+ * Bounded opaque backend identity configured by the trusted host for the exact
+ * database/incarnation that serves protected memory. It is not derived from a
+ * URL, credential or caller input and must be rotated on restore/replacement.
+ */
+const MEMORY_SEARCH_BACKEND_IDENTITY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+export function isMemorySearchBackendIdentity(value: unknown): value is string {
+  return typeof value === "string" && MEMORY_SEARCH_BACKEND_IDENTITY_PATTERN.test(value);
+}
+
+/**
+ * Host-owned serving admission for protected keyword memory retrieval.
+ *
+ * The authority is supplied by the deployment, never by a request or generic
+ * caller proof. It must confirm *current* admission for the exact backend and
+ * the authenticated owner/tenant. `null` is an explicit denial; throwing is an
+ * unavailable admission source; both fail closed before any protected query or
+ * content access.
+ */
+export interface MemoryServingAdmission {
+  readonly backend: string;
+  readonly ownerId: string;
+  readonly tenantId: string;
+}
+
+export interface MemoryServingAuthority {
+  admitMemoryServing(
+    identity: WorkloadIdentity,
+    backend: string,
+  ): Promise<MemoryServingAdmission | null>;
+}
+
+/**
+ * Explicit opt-in protected memory search port.
+ *
+ * Only a host-composed deployment implements this shape. `searchMemory` must
+ * confirm current serving admission for the exact backend and authenticated
+ * owner/tenant before invoking the protected adapter; `confirmMemoryServing`
+ * lets the HTTP handler repeat that exact confirmation after the awaited
+ * adapter call and before any result leaves the wire. A plain legacy
+ * `MemorySearchStore` remains accepted for compatibility but never advertises
+ * `keywordSearch`.
+ */
+export interface AdmittedMemorySearchStore extends MemorySearchStore {
+  /** Exact backend identity echoed by `MemoryServingAuthority`. */
+  readonly memorySearchBackend: string;
+
+  /**
+   * Confirm current serving admission for the authenticated scope and exact
+   * backend. Denial is a `ForbiddenError`; an unavailable or malformed
+   * admission source is a `PersistenceUnavailableError`.
+   */
+  confirmMemoryServing(identity: WorkloadIdentity): Promise<void>;
+}

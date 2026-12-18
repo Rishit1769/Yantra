@@ -173,11 +173,25 @@ export {
 
 export { PrismaPersistenceStore } from "./prisma-store.js";
 
+export {
+  PostgresProtectedMemorySearchStore,
+  type MemoryHydrationAuthority,
+  type MemoryHydrationAuthorization,
+  type PostgresMemoryHydrationOptions,
+  type PostgresProtectedMemorySearchOptions,
+  type ProtectedMemoryContent,
+  type ProtectedMemoryContentRequest,
+  type ProtectedMemoryContentResolver,
+} from "./memory-hydration.js";
+
 export { TrustedOutcomeRecorder } from "./outcome-recorder.js";
 
 export type {
+  AdmittedMemorySearchStore,
   EffectAuthorizationStore,
   EventPage,
+  MemoryServingAdmission,
+  MemoryServingAuthority,
   MemorySearchStore,
   MessagePage,
   PersistenceStore,

@@ -79,10 +79,12 @@ import {
   UnsupportedVersionError,
   ValidationError,
 } from "./errors.js";
-import type {
-  EffectAuthorizationStore,
-  MemorySearchStore,
-  PersistenceStore,
+import {
+  isMemorySearchBackendIdentity,
+  type AdmittedMemorySearchStore,
+  type EffectAuthorizationStore,
+  type MemorySearchStore,
+  type PersistenceStore,
 } from "./store.js";
 
 export interface ServiceRequest {
@@ -102,6 +104,16 @@ export interface HandlerOptions {
   readonly authenticator: Authenticator;
   readonly store: PersistenceStore;
   readonly maxRequestBytes?: number;
+  /**
+   * Explicit opt-in protected memory serving composition. When supplied, the
+   * exact admitted port is used for `POST /v1/memory/search` and
+   * `GET /v1/capabilities` advertises `keywordSearch: true` only to callers
+   * that also carry `memory:read`. When absent, a legacy `searchMemory` on the
+   * store keeps working unchanged but never advertises `keywordSearch`, and an
+   * admitted composition found directly on the store is honored through the
+   * same fail-closed admission path.
+   */
+  readonly memorySearch?: AdmittedMemorySearchStore;
 }
 
 export type ServiceHandler = (request: ServiceRequest) => Promise<ServiceResponse>;
@@ -113,6 +125,7 @@ interface RouteContext {
   readonly query: URLSearchParams;
   readonly segment: string | undefined;
   readonly segments: readonly string[];
+  readonly memorySearch: AdmittedMemorySearchStore | null;
 }
 
 const JSON_HEADERS: Readonly<Record<string, string>> = {
@@ -186,6 +199,12 @@ function splitPath(path: string): { pathname: string; query: URLSearchParams } {
 /** Build the request handler over an injected authenticator and store. */
 export function createServiceHandler(options: HandlerOptions): ServiceHandler {
   const maxRequestBytes = options.maxRequestBytes ?? MAX_REQUEST_BYTES;
+  const explicitMemorySearch = options.memorySearch === undefined
+    ? null
+    : validateMemorySearchComposition(
+        options.memorySearch,
+        () => new ValidationError("protected memory search composition is not configured"),
+      );
 
   return async (request: ServiceRequest): Promise<ServiceResponse> => {
     try {
@@ -217,6 +236,7 @@ export function createServiceHandler(options: HandlerOptions): ServiceHandler {
         query,
         segment: segments[2],
         segments,
+        memorySearch: explicitMemorySearch,
       };
 
       if (segments[0] !== "v1") {
@@ -364,7 +384,10 @@ async function getCapabilities(context: RouteContext): Promise<ServiceResponse> 
   // set; it is not a liveness probe (health covers readiness) and mentions no
   // store, deployment or credential detail.
   authorize(context.identity, "events:read");
-  return json(200, versionEnvelope({ capabilities: PERSISTENCE_CAPABILITIES }));
+  const capabilities = keywordSearchAdvertised(context)
+    ? { ...PERSISTENCE_CAPABILITIES, keywordSearch: true }
+    : PERSISTENCE_CAPABILITIES;
+  return json(200, versionEnvelope({ capabilities }));
 }
 
 async function createRun(context: RouteContext): Promise<ServiceResponse> {
@@ -579,24 +602,100 @@ async function searchMemory(context: RouteContext): Promise<ServiceResponse> {
   const body = requireBody(context.request);
   crossCheckIdentity(body, context.identity);
   const input = parseMemorySearch(body);
-  const result = await requireMemorySearch(context.store).searchMemory(context.identity, input);
+  const { port, admitted } = resolveMemorySearch(context);
+  const result = await port.searchMemory(context.identity, input);
+  if (admitted !== null) {
+    // Release boundary: confirm current admission again after the awaited
+    // adapter call and before any result leaves HTTP. Verification and
+    // minimization happen after this await so expiry during it cannot escape.
+    await admitted.confirmMemoryServing(context.identity);
+  }
   const search = verifyMemorySearchResult(context.identity, input, result);
   return json(200, versionEnvelope({ search }));
 }
 
 /**
- * Resolve the optional protected-retrieval capability on the injected store.
- * A store without it cannot search memory safely, so it fails closed instead of
- * treating the protected `contentRef` as content.
+ * Validate an admitted memory-search composition. Missing or malformed
+ * admission fields fail closed instead of degrading to the legacy port.
  */
-function requireMemorySearch(store: PersistenceStore): MemorySearchStore {
-  const candidate = store as Partial<MemorySearchStore>;
+function validateMemorySearchComposition(
+  value: unknown,
+  failure: () => Error,
+): AdmittedMemorySearchStore {
+  const candidate = value as Partial<AdmittedMemorySearchStore> | null | undefined;
+  if (
+    typeof candidate !== "object" ||
+    candidate === null ||
+    typeof candidate.searchMemory !== "function" ||
+    typeof candidate.confirmMemoryServing !== "function" ||
+    !isMemorySearchBackendIdentity(candidate.memorySearchBackend)
+  ) {
+    throw failure();
+  }
+  return candidate as AdmittedMemorySearchStore;
+}
+
+function hasAdmissionMarkers(store: PersistenceStore): boolean {
+  const candidate = store as Partial<AdmittedMemorySearchStore>;
+  return "confirmMemoryServing" in candidate || "memorySearchBackend" in candidate;
+}
+
+/**
+ * Resolve the protected-retrieval port and whether it is the explicit
+ * admitted opt-in. A plain legacy `MemorySearchStore` stays accepted for
+ * compatibility but is never considered admitted or advertised. An explicit
+ * opt-in must be fully configured; a store carrying partial admission markers
+ * fails closed instead of falling back to legacy retrieval.
+ */
+function resolveMemorySearch(context: RouteContext): {
+  port: MemorySearchStore;
+  admitted: AdmittedMemorySearchStore | null;
+} {
+  if (context.memorySearch !== null) {
+    return { port: context.memorySearch, admitted: context.memorySearch };
+  }
+  const candidate = context.store as Partial<PersistenceStore> & Partial<AdmittedMemorySearchStore>;
   if (typeof candidate.searchMemory !== "function") {
     throw new PersistenceUnavailableError(
       "protected memory retrieval is not available for this deployment",
     );
   }
-  return candidate as MemorySearchStore;
+  if (hasAdmissionMarkers(context.store)) {
+    const admitted = validateMemorySearchComposition(
+      candidate,
+      () =>
+        new PersistenceUnavailableError(
+          "protected memory search serving admission is not configured",
+        ),
+    );
+    return { port: admitted, admitted };
+  }
+  return { port: candidate as MemorySearchStore, admitted: null };
+}
+
+/**
+ * Advertise keyword search only for a verified opt-in composition and an
+ * authenticated identity carrying the memory:read scope. Legacy ports and
+ * malformed configurations stay false. This is a static implementation/scope
+ * announcement, not a liveness probe or per-scope authorization decision.
+ */
+function keywordSearchAdvertised(context: RouteContext): boolean {
+  if (!hasScope(context.identity, "memory:read")) {
+    return false;
+  }
+  if (context.memorySearch !== null) {
+    return true;
+  }
+  const candidate = context.store as Partial<AdmittedMemorySearchStore>;
+  if (typeof candidate.searchMemory !== "function" || !hasAdmissionMarkers(context.store)) {
+    return false;
+  }
+  try {
+    validateMemorySearchComposition(candidate, () => new PersistenceUnavailableError());
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

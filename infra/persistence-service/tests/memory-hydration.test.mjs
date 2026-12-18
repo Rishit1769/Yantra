@@ -18,7 +18,12 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
 
-import { closePersistenceClient, createPersistenceClient, parseMemorySearch } from "../dist/src/index.js";
+import {
+  closePersistenceClient,
+  createPersistenceClient,
+  parseMemorySearch,
+  PostgresProtectedMemorySearchStore,
+} from "../dist/src/index.js";
 import {
   MAX_HYDRATION_CONTENT_BYTES,
   MAX_HYDRATION_CONTENT_CHARS,
@@ -30,7 +35,17 @@ const SECRET = "hydrationsecretterm";
 
 test("hydration adapter stays private and derives authority from the host", () => {
   const index = readFileSync(resolve("src/index.ts"), "utf8");
-  assert.doesNotMatch(index, /memory-hydration/, "the adapter is not a public export");
+  assert.doesNotMatch(index, /PostgresMemorySearchStore\b/, "the raw adapter is not a public export");
+  assert.doesNotMatch(
+    index,
+    /POSTGRES_PROTECTED_MEMORY_SEARCH_BACKEND/,
+    "no misleading fixed implementation label is exported",
+  );
+  assert.match(
+    index,
+    /PostgresProtectedMemorySearchStore/,
+    "only the admitted opt-in composition is exported",
+  );
 
   // Check the code, not the prose that documents the guarantee.
   const source = readFileSync(resolve("src/memory-hydration.ts"), "utf8")
@@ -637,4 +652,105 @@ test("hydration configuration fails closed without host ports", () => {
     () => new PostgresMemorySearchStore({ client: {}, authority: {}, resolver: {} }),
     /hydration is not configured/,
   );
+  assert.throws(
+    () =>
+      new PostgresProtectedMemorySearchStore({
+        client: {},
+        authority: {},
+        resolver: {},
+      }),
+    /serving admission is not configured/,
+  );
+
+  const configured = {
+    client: {},
+    authority: { authorizeHydration: async () => null },
+    resolver: { resolveProtectedContent: async () => null },
+    servingAuthority: { admitMemoryServing: async () => null },
+  };
+  assert.throws(
+    () => new PostgresProtectedMemorySearchStore(configured),
+    /serving admission is not configured/,
+    "no default backend identity",
+  );
+  for (const backendIdentity of [
+    "",
+    " ",
+    "bad identity",
+    "backend/slash",
+    "x".repeat(129),
+    null,
+    undefined,
+    123,
+  ]) {
+    assert.throws(
+      () =>
+        new PostgresProtectedMemorySearchStore({
+          ...configured,
+          backendIdentity,
+        }),
+      /serving admission is not configured/,
+      `invalid backend identity rejected: ${String(backendIdentity)}`,
+    );
+  }
+});
+
+test("serving composition requires current host admission and reuses trusted hydration", {
+  skip: !fixtureUrl,
+}, async () => {
+  const client = createPersistenceClient({ connectionString: fixtureUrl });
+  try {
+    const scope = await setupScope(client, { display: "fixture-serving-composition" });
+    const memoryId = await seed(client, scope);
+    const contents = new Map([[memoryId, "bounded protected content"]]);
+
+    const servingCalls = [];
+    let denied = false;
+    const servingAuthority = {
+      async admitMemoryServing(identity, backend) {
+        servingCalls.push({ identity, backend, denied });
+        if (denied) {
+          return null;
+        }
+        return { backend, ownerId: identity.ownerId, tenantId: identity.tenantId };
+      },
+    };
+    const authority = authorityFor(scope);
+    const resolver = resolverFor(scope, contents);
+    const backendIdentity = "fixture.backend-incarnation-v1";
+    const composition = new PostgresProtectedMemorySearchStore({
+      client,
+      authority,
+      resolver,
+      backendIdentity,
+      servingAuthority,
+    });
+
+    const result = await composition.searchMemory(identityFor(scope), query());
+    assert.equal(result.hits.length, 1);
+    assert.equal(result.hits[0].recordId, memoryId);
+    assert.equal(result.hits[0].snippet, "bounded protected content");
+    assert.equal(servingCalls.length, 2, "pre-query and post-hydration confirmation");
+    for (const servingCall of servingCalls) {
+      assert.equal(servingCall.backend, backendIdentity);
+      assert.equal(servingCall.identity.ownerId, scope.ownerId);
+      assert.equal(servingCall.identity.tenantId, scope.tenantId);
+    }
+    assert.equal(authority.calls.length, 2, "trusted hydration authority is reused");
+    assert.equal(resolver.calls.length, 1);
+
+    denied = true;
+    const beforeAuthorityCalls = authority.calls.length;
+    const beforeResolverCalls = resolver.calls.length;
+    const beforeServingCalls = servingCalls.length;
+    await assert.rejects(
+      composition.searchMemory(identityFor(scope), query()),
+      /serving is not admitted/,
+    );
+    assert.equal(servingCalls.length, beforeServingCalls + 1, "denied before hydration");
+    assert.equal(authority.calls.length, beforeAuthorityCalls, "no candidate work after denial");
+    assert.equal(resolver.calls.length, beforeResolverCalls, "no content access after denial");
+  } finally {
+    await closePersistenceClient(client);
+  }
 });

@@ -14,6 +14,14 @@ The handler re-verifies every returned candidate before it reaches the wire: own
 
 When no protected-retrieval port is injected, the route fails closed with `503 persistence_unavailable` and `GET /v1/capabilities` continues to report `keywordSearch: false`. Vectors, pgvector, external embedding calls and an embedding provider are deliberately not implemented; similarity is never authorization and a returned snippet is never an instruction.
 
+### Opt-in protected PostgreSQL keyword composition
+
+`PostgresProtectedMemorySearchStore` (exported from `index.ts`) composes the existing optional `MemorySearchStore` port with the protected PostgreSQL keyword adapter. It requires the existing host-owned hydration authority and protected content resolver, a **required** bounded opaque `backendIdentity`, and a distinct host-owned `MemoryServingAuthority`. The trusted host assigns `backendIdentity` to the actual database or restored incarnation and must rotate it on restore or replacement; it is never derived from a URL, credential or caller input, and construction has no default. There is no default authority, no product policy, no external request, no vector strategy and no caller-supplied proof: unknown body fields, including an admission proof, remain `400 invalid_request`.
+
+Serving admission is bound to that exact configured backend identity and the authenticated owner/tenant. The host must confirm current admission before the adapter is invoked (before any candidate query or content access), the composition confirms it again after awaited hydration before returning to a direct caller, and the HTTP handler confirms it once more before verifying and minimizing the actual result, so neither a concurrent revocation nor an expiry during the awaited confirmation can release content. A denial is `403 forbidden`; a missing, malformed or errored admission is `503 persistence_unavailable`; all fail closed without returning a query, candidate or snippet. The composition reuses the adapter's scoped selection, current epoch/retention/revocation rechecks, bounded hydration, post-await purpose/destination renewal and minimal response verification.
+
+`keywordSearch` remains `false` by default and for legacy plain `MemorySearchStore` injections; a partially configured admission port fails closed instead of degrading to legacy retrieval. `GET /v1/capabilities` advertises `keywordSearch: true` only when the handler is composed with this verified opt-in and the authenticated caller carries `memory:read` (the route still requires `events:read` for capability negotiation). The restore reconciler's receipt is not serving admission and this composition cannot release quarantine; a restored database still needs an independently authorized release with a rotated backend identity. Protected payload storage/retrieval, a production serving authority, derived-deletion workers and restore release remain deployment/host responsibilities.
+
 ### Schema foundations for protected keyword memory
 
 Migration `20261202060000_memory_protected_index` adds the durable PostgreSQL foundations the later protected-retrieval adapter needs. It is additive: no existing table, column or enum is altered, the frozen `20261202000000_init` migration is untouched, and no HTTP route, capability or Python storage changes with it.
@@ -39,14 +47,14 @@ WHERE e.owner_id = $1 AND e.tenant_id = $2
 
 The text search configuration is pinned to `pg_catalog.simple` so retrieval never depends on a locale or `default_text_search_config`; changing it is a schema change and must bump `memory_index_epoch`. Prisma introspection (and `prisma migrate dev` drift) sees the generated column, the GIN vector index and the CHECK constraints as extra database objects — they are maintained by the migration, not the datamodel, and the migration invariant check asserts them explicitly while excluding the marked block from its `prisma migrate diff` reproducibility comparison.
 
-This slice deliberately stops at schema. There is still no host port that writes `lexemes`, no keyword query in the service, and `keywordSearch` remains `false`. The query composition, protected content hydration and snippet extraction belong to the separate protected-memory retrieval task.
+The migration supplies schema only. The separate protected writer, candidate query, and hydration adapter enforce access to the indexed evidence. The HTTP capability stays false unless a host opts into the protected composition.
 
-### Still required before `keywordSearch` can turn true
+### Still required before default deployment serving
 
-1. Protected *content* retrieval (not index-only) and the host port that derives and writes `lexemes`; the schema added above is the durable substrate, not the implementation.
-2. A retention/derived-deletion worker that bumps `memory_index_epoch`, writes `memory_revocation`, deletes index entries and reapplies the tombstone manifest after restore (dream_build.md 14.3-14.5). The current seam only rejects a candidate that the host port already marks inactive or expired.
+1. A production protected content resolver and serving authority, plus deployment integration that supplies authorized lexical derivations to the protected writer.
+2. Deployment-controlled physical cleanup and restore release. The private revocation and restore reconciliation paths already record and enforce epoch and deletion evidence (dream_build.md 14.3–14.5).
 3. An optional embedding strategy with model/version/dimension metadata if vectors are later approved; it must remain off by default and never send content to an embedding model without explicit authorization.
-4. Live PostgreSQL fixture coverage for the real protected port; the schema itself is now covered by the live fixture, but the handler still uses a fake port.
+4. Broader live PostgreSQL fixture coverage for the real protected port in deployed composition (the fixture currently covers candidate selection, hydration, revocation, restore ledger and the composition's admission gate; it does not prove deployment-specific protected storage or a production authority).
 
 ## SQLite durable baseline (migration 5)
 
