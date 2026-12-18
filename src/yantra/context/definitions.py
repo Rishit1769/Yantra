@@ -266,6 +266,12 @@ class DefinitionCache:
         """
         return tuple(self._entries.values())
 
+    def _peek(self, key: DefinitionKey) -> DefinitionEntry | None:
+        """Return the exact retained entry without changing access order."""
+        if not key.belongs_to(self._principal):
+            return None
+        return self._entries.get(key.as_tuple())
+
     def get(self, key: DefinitionKey) -> DefinitionEntry | None:
         """Return the exact verified definition, marking it most recently used.
 
@@ -472,15 +478,28 @@ class ScopedDefinitionCache:
         stored = entry.admission
         if stored is None or stored != admission:
             return None
-        if stored.expires_at <= self._current_time():
-            self._cache.discard(key)
+        now = self._current_time()
+        if stored.expires_at <= now:
+            self._discard_if_retained(key, entry)
             return None
         if definition_digest(entry.payload) != key.digest:
-            self._cache.discard(key)
+            self._discard_if_retained(key, entry)
             return None
         if not self._is_live(key, stored):
-            self._cache.discard(key)
+            self._discard_if_retained(key, entry)
             return None
+        if not self._is_retained(key, entry):
+            return None
+        release_time = self._current_time()
+        if release_time < now:
+            self._discard_if_retained(key, entry)
+            raise ContextContractError("the definition cache clock regressed during authorization")
+        if stored.expires_at <= release_time:
+            self._discard_if_retained(key, entry)
+            return None
+        if not self._is_retained(key, entry):
+            return None
+        self._cache.get(key)
         return entry
 
     def keys(self) -> tuple[DefinitionKey, ...]:
@@ -492,20 +511,59 @@ class ScopedDefinitionCache:
         tampered, refused or undeclinable entries are pruned. Entries inserted
         through the plain primitive API (no admission) are not exposed here.
         """
-        self._prune()
-        retained: list[DefinitionKey] = []
+        retained: list[tuple[DefinitionEntry, datetime]] = []
+        latest_check: datetime | None = None
         for entry in self._cache.entries():
             stored = entry.admission
             if stored is None:
                 continue
+            if not self._is_retained(entry.key, entry):
+                continue
+            now = self._current_time()
+            if stored.expires_at <= now:
+                self._discard_if_retained(entry.key, entry)
+                continue
             if definition_digest(entry.payload) != entry.key.digest:
-                self._cache.discard(entry.key)
+                self._discard_if_retained(entry.key, entry)
                 continue
             if not self._is_live(entry.key, stored):
-                self._cache.discard(entry.key)
+                self._discard_if_retained(entry.key, entry)
                 continue
-            retained.append(entry.key)
-        return tuple(retained)
+            if not self._is_retained(entry.key, entry):
+                continue
+            release_time = self._current_time()
+            if release_time < now:
+                self._discard_if_retained(entry.key, entry)
+                raise ContextContractError(
+                    "the definition cache clock regressed during authorization"
+                )
+            if latest_check is not None and release_time < latest_check:
+                raise ContextContractError(
+                    "the definition cache clock regressed during authorization"
+                )
+            latest_check = release_time
+            if stored.expires_at <= release_time:
+                self._discard_if_retained(entry.key, entry)
+                continue
+            if not self._is_retained(entry.key, entry):
+                continue
+            retained.append((entry, stored.expires_at))
+        if not retained:
+            return ()
+
+        # A later authorization callback can invalidate an earlier key or
+        # advance the clock. Inspect the approved entries again after all
+        # callbacks, without invoking authority for a second time.
+        now = self._current_time()
+        if latest_check is not None and now < latest_check:
+            raise ContextContractError("the definition cache clock regressed during authorization")
+        result: list[DefinitionKey] = []
+        for entry, expires_at in retained:
+            if expires_at <= now:
+                self._discard_if_retained(entry.key, entry)
+            elif self._is_retained(entry.key, entry):
+                result.append(entry.key)
+        return tuple(result)
 
     def invalidate(
         self,
@@ -557,6 +615,15 @@ class ScopedDefinitionCache:
             if self._cache.discard(entry.key):
                 removed += 1
         return removed
+
+    def _is_retained(self, key: DefinitionKey, entry: DefinitionEntry) -> bool:
+        """Report whether the exact entry observed before a callback is still stored."""
+        return self._cache._peek(key) is entry  # pyright: ignore[reportPrivateUsage]
+
+    def _discard_if_retained(self, key: DefinitionKey, entry: DefinitionEntry) -> None:
+        """Remove only the exact entry observed before a host callback."""
+        if self._is_retained(key, entry):
+            self._cache.discard(key)
 
     def _is_live(self, key: DefinitionKey, admission: DefinitionAdmission) -> bool:
         """Ask the host authority once; any denial or error means no content.

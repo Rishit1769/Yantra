@@ -20,6 +20,7 @@ Covers the host accessor layered over the existing bounded definition cache:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -65,9 +66,15 @@ class FrozenClock:
 class AuthoritySpy:
     """Records live checks; can be flipped to refuse or to raise."""
 
-    def __init__(self, allow: bool = True, error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        allow: bool = True,
+        error: Exception | None = None,
+        hook: Callable[[], None] | None = None,
+    ) -> None:
         self.allow = allow
         self.error = error
+        self.hook = hook
         self.calls: list[DefinitionKey] = []
 
     def is_authorized(
@@ -78,6 +85,8 @@ class AuthoritySpy:
         admission: DefinitionAdmission,
     ) -> bool:
         self.calls.append(key)
+        if self.hook is not None:
+            self.hook()
         if self.error is not None:
             raise self.error
         return self.allow
@@ -494,3 +503,226 @@ def test_authority_port_is_runtime_checkable() -> None:
     assert isinstance(AuthoritySpy(), DefinitionAccessAuthority)
     with pytest.raises(ContextContractError):
         ScopedDefinitionCache(DefinitionCache(principal()), object())
+
+
+def test_fetch_discards_expired_entry_when_clock_advances_during_authorization() -> None:
+    cache = DefinitionCache(principal())
+    clock = FrozenClock(BASE)
+    value = payload()
+    key = key_for(value)
+    bound = admission(expires_at=BASE + timedelta(seconds=60))
+
+    def expire() -> None:
+        clock.now = BASE + timedelta(seconds=60)
+
+    spy = AuthoritySpy(hook=expire)
+    scoped = accessor(cache=cache, authority=spy, clock=clock)
+    scoped.put(key, value, admission=bound)
+
+    assert scoped.fetch(key, admission=bound) is None
+    assert spy.calls == [key]
+    assert cache.keys() == ()
+    assert scoped.keys() == ()
+
+
+def test_fetch_regression_during_authorization_fails_closed_for_only_that_key() -> None:
+    cache = DefinitionCache(principal())
+    clock = FrozenClock(BASE)
+    value = payload()
+    other = payload(name="other-skill")
+    key = key_for(value)
+    other_key = key_for(other)
+    bound = admission(expires_at=BASE + timedelta(seconds=60))
+
+    def regress() -> None:
+        clock.now = BASE - timedelta(seconds=1)
+
+    spy = AuthoritySpy(hook=regress)
+    scoped = accessor(cache=cache, authority=spy, clock=clock)
+    scoped.put(key, value, admission=bound)
+    scoped.put(other_key, other, admission=admission(grant_ref="grant.beta"))
+
+    with pytest.raises(ContextContractError, match="regressed"):
+        scoped.fetch(key, admission=bound)
+    assert spy.calls == [key]
+    assert cache.keys() == (other_key,)
+
+
+@pytest.mark.parametrize("allow", [True, False])
+def test_fetch_deletion_during_authorization_is_a_miss(allow: bool) -> None:
+    cache = DefinitionCache(principal())
+    value = payload()
+    key = key_for(value)
+    bound = admission()
+
+    def remove() -> None:
+        assert cache.discard(key)
+
+    spy = AuthoritySpy(allow=allow, hook=remove)
+    scoped = accessor(cache=cache, authority=spy)
+    scoped.put(key, value, admission=bound)
+
+    assert scoped.fetch(key, admission=bound) is None
+    assert spy.calls == [key]
+    assert cache.keys() == ()
+
+
+@pytest.mark.parametrize("allow", [True, False])
+def test_fetch_replacement_during_authorization_is_preserved(allow: bool) -> None:
+    cache = DefinitionCache(principal())
+    clock = FrozenClock(BASE)
+    value = payload()
+    key = key_for(value)
+    old_bound = admission(expires_at=BASE + timedelta(seconds=60))
+    new_bound = admission(grant_ref="grant.beta", expires_at=BASE + timedelta(minutes=10))
+    scoped: ScopedDefinitionCache
+
+    def replace() -> None:
+        clock.now = BASE + timedelta(seconds=60)
+        scoped.put(key, value, admission=new_bound)
+
+    spy = AuthoritySpy(allow=allow, hook=replace)
+    scoped = accessor(cache=cache, authority=spy, clock=clock)
+    scoped.put(key, value, admission=old_bound)
+
+    assert scoped.fetch(key, admission=old_bound) is None
+    assert cache.keys() == (key,)
+    assert spy.calls == [key]
+
+    spy.allow = True
+    spy.hook = None
+    served = scoped.fetch(key, admission=new_bound)
+    assert served is not None and served.admission == new_bound
+    assert spy.calls == [key, key]
+
+
+def test_listing_rechecks_expiry_after_authorization() -> None:
+    cache = DefinitionCache(principal())
+    clock = FrozenClock(BASE)
+    value = payload()
+    key = key_for(value)
+    bound = admission(expires_at=BASE + timedelta(seconds=60))
+
+    def expire() -> None:
+        clock.now = BASE + timedelta(seconds=60)
+
+    spy = AuthoritySpy(hook=expire)
+    scoped = accessor(cache=cache, authority=spy, clock=clock)
+    scoped.put(key, value, admission=bound)
+
+    assert scoped.keys() == ()
+    assert spy.calls == [key]
+    assert cache.keys() == ()
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_later_listing_callback_cannot_leave_earlier_key_stale(remove: bool) -> None:
+    cache = DefinitionCache(principal())
+    clock = FrozenClock(BASE)
+    first, second = payload(), payload(name="other-skill")
+    first_key, second_key = key_for(first), key_for(second)
+    first_expiry = BASE + timedelta(seconds=60)
+
+    def change_first() -> None:
+        if spy.calls[-1] == second_key:
+            if remove:
+                assert cache.discard(first_key)
+            else:
+                clock.now = first_expiry
+
+    spy = AuthoritySpy(hook=change_first)
+    scoped = accessor(cache=cache, authority=spy, clock=clock)
+    scoped.put(first_key, first, admission=admission(expires_at=first_expiry))
+    scoped.put(second_key, second, admission=admission(grant_ref="grant.beta"))
+
+    assert scoped.keys() == (second_key,)
+    assert spy.calls == [first_key, second_key]
+    assert cache.keys() == (second_key,)
+
+
+def test_listing_regression_during_authorization_fails_closed_for_only_that_key() -> None:
+    cache = DefinitionCache(principal())
+    clock = FrozenClock(BASE)
+    value = payload()
+    other = payload(name="other-skill")
+    key = key_for(value)
+    other_key = key_for(other)
+    bound = admission(expires_at=BASE + timedelta(seconds=60))
+
+    def regress() -> None:
+        clock.now = BASE - timedelta(seconds=1)
+
+    spy = AuthoritySpy(hook=regress)
+    scoped = accessor(cache=cache, authority=spy, clock=clock)
+    scoped.put(key, value, admission=bound)
+    scoped.put(other_key, other, admission=admission(grant_ref="grant.beta"))
+
+    with pytest.raises(ContextContractError, match="regressed"):
+        scoped.keys()
+    assert spy.calls == [key]
+    assert cache.keys() == (other_key,)
+
+
+@pytest.mark.parametrize("allow", [True, False])
+def test_listing_deletion_during_authorization_omits_entry(allow: bool) -> None:
+    cache = DefinitionCache(principal())
+    value = payload()
+    key = key_for(value)
+    bound = admission()
+
+    def remove() -> None:
+        assert cache.discard(key)
+
+    spy = AuthoritySpy(allow=allow, hook=remove)
+    scoped = accessor(cache=cache, authority=spy)
+    scoped.put(key, value, admission=bound)
+
+    assert scoped.keys() == ()
+    assert spy.calls == [key]
+    assert cache.keys() == ()
+
+
+@pytest.mark.parametrize("allow", [True, False])
+def test_listing_replacement_during_authorization_is_preserved(allow: bool) -> None:
+    cache = DefinitionCache(principal())
+    clock = FrozenClock(BASE)
+    value = payload()
+    key = key_for(value)
+    old_bound = admission(expires_at=BASE + timedelta(seconds=60))
+    new_bound = admission(grant_ref="grant.beta", expires_at=BASE + timedelta(minutes=10))
+    scoped: ScopedDefinitionCache
+
+    def replace() -> None:
+        clock.now = BASE + timedelta(seconds=60)
+        scoped.put(key, value, admission=new_bound)
+
+    spy = AuthoritySpy(allow=allow, hook=replace)
+    scoped = accessor(cache=cache, authority=spy, clock=clock)
+    scoped.put(key, value, admission=old_bound)
+
+    assert scoped.keys() == ()
+    assert spy.calls == [key]
+    assert cache.keys() == (key,)
+
+    spy.allow = True
+    spy.hook = None
+    assert scoped.keys() == (key,)
+    assert spy.calls == [key, key]
+
+
+def test_lru_order_parity_with_primitive_cache() -> None:
+    cache = DefinitionCache(principal(), max_entries=2)
+    scoped = accessor(cache=cache)
+    values = [payload(name=f"skill-{index}") for index in range(3)]
+    keys = [key_for(value) for value in values]
+    for key, value in zip(keys, values, strict=True):
+        scoped.put(key, value, admission=admission())
+
+    assert scoped.keys() == (keys[1], keys[2])
+    assert scoped.fetch(keys[1], admission=admission()) is not None
+    assert cache.keys() == (keys[2], keys[1])
+    assert scoped.keys() == (keys[2], keys[1])
+
+    scoped.put(keys[0], values[0], admission=admission())
+    assert cache.keys() == (keys[1], keys[0])
+    assert scoped.fetch(keys[2], admission=admission()) is None
