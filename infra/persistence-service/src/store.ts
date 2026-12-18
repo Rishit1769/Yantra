@@ -244,9 +244,12 @@ export interface MemoryServingAuthority {
  *
  * Only a host-composed deployment implements this shape. `searchMemory` must
  * confirm current serving admission for the exact backend and authenticated
- * owner/tenant before invoking the protected adapter; `confirmMemoryServing`
- * lets the HTTP handler repeat that exact confirmation after the awaited
- * adapter call and before any result leaves the wire. A plain legacy
+ * owner/tenant before invoking the protected adapter and again after awaited
+ * hydration but before the adapter's exact evidence/policy re-check, so any
+ * revocation during the await is caught by that check. `confirmMemoryServing`
+ * remains the port's own admission confirmation used at those points; the HTTP
+ * handler verifies and minimizes the returned result synchronously and does
+ * not await another serving callback after the exact check. A plain legacy
  * `MemorySearchStore` remains accepted for compatibility but never advertises
  * `keywordSearch`.
  */

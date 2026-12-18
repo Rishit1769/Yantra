@@ -602,14 +602,11 @@ async function searchMemory(context: RouteContext): Promise<ServiceResponse> {
   const body = requireBody(context.request);
   crossCheckIdentity(body, context.identity);
   const input = parseMemorySearch(body);
-  const { port, admitted } = resolveMemorySearch(context);
+  const port = resolveMemorySearch(context);
   const result = await port.searchMemory(context.identity, input);
-  if (admitted !== null) {
-    // Release boundary: confirm current admission again after the awaited
-    // adapter call and before any result leaves HTTP. Verification and
-    // minimization happen after this await so expiry during it cannot escape.
-    await admitted.confirmMemoryServing(context.identity);
-  }
+  // Verification and minimization are synchronous: once the protected port
+  // has performed its exact live evidence re-check and returned, no further
+  // awaited serving callback runs between that exact check and release.
   const search = verifyMemorySearchResult(context.identity, input, result);
   return json(200, versionEnvelope({ search }));
 }
@@ -647,12 +644,9 @@ function hasAdmissionMarkers(store: PersistenceStore): boolean {
  * opt-in must be fully configured; a store carrying partial admission markers
  * fails closed instead of falling back to legacy retrieval.
  */
-function resolveMemorySearch(context: RouteContext): {
-  port: MemorySearchStore;
-  admitted: AdmittedMemorySearchStore | null;
-} {
+function resolveMemorySearch(context: RouteContext): MemorySearchStore {
   if (context.memorySearch !== null) {
-    return { port: context.memorySearch, admitted: context.memorySearch };
+    return context.memorySearch;
   }
   const candidate = context.store as Partial<PersistenceStore> & Partial<AdmittedMemorySearchStore>;
   if (typeof candidate.searchMemory !== "function") {
@@ -668,9 +662,9 @@ function resolveMemorySearch(context: RouteContext): {
           "protected memory search serving admission is not configured",
         ),
     );
-    return { port: admitted, admitted };
+    return admitted;
   }
-  return { port: candidate as MemorySearchStore, admitted: null };
+  return candidate as MemorySearchStore;
 }
 
 /**

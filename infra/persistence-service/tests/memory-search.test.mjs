@@ -219,18 +219,67 @@ function compositionFixture({
   events = [],
   contents = new Map([[RECORD, "bounded protected content"]]),
   backendIdentity = BACKEND_A,
+  adapter = null,
 } = {}) {
-  const adapter = fixtureClient(events);
+  const selectedAdapter = adapter ?? fixtureClient(events);
   const authority = hydrationAuthorityFixture(events);
   const resolver = resolverFixture(contents, events);
   const store = new PostgresProtectedMemorySearchStore({
-    client: adapter.client,
+    client: selectedAdapter.client,
     authority,
     resolver,
     backendIdentity,
     servingAuthority,
   });
-  return { store, adapter, authority, resolver };
+  return { store, adapter: selectedAdapter, authority, resolver };
+}
+
+function mutableFixtureClient(events = [], state = {}) {
+  const candidate = {
+    memory_id: RECORD,
+    kind: "semantic",
+    confidence: 0.7,
+    source_epoch: 1,
+    source_digest: "a".repeat(64),
+    evidence_digest: "b".repeat(64),
+    retention_expires_at: new Date(FUTURE),
+    created_at: new Date("2026-01-01T00:00:00.000Z"),
+    score: 0.5,
+  };
+  const recheck = {
+    memory_id: RECORD,
+    source_epoch: 1,
+    source_digest: "a".repeat(64),
+    evidence_digest: "b".repeat(64),
+    retention_expires_at: new Date(FUTURE),
+    confidence: 0.7,
+    source_refs: ["session:33333333-3333-4333-8333-333333333333"],
+  };
+  let calls = 0;
+  const client = {
+    async $queryRaw() {
+      calls += 1;
+      events.push(`query:${calls}`);
+      if (calls === 1) {
+        return [candidate];
+      }
+      if (state.revoked) {
+        return [];
+      }
+      const row = { ...recheck };
+      if (state.sourceEpoch !== undefined) {
+        row.source_epoch = state.sourceEpoch;
+      }
+      if (state.retentionExpiresAt !== undefined) {
+        row.retention_expires_at = state.retentionExpiresAt;
+      }
+      if (state.evidenceDigest !== undefined) {
+        row.evidence_digest = state.evidenceDigest;
+      }
+      return [row];
+    },
+  };
+  return { client, get calls() { return calls; } };
 }
 
 function optInHandler(store, baseStore = {}) {
@@ -568,7 +617,7 @@ describe("opt-in protected PostgreSQL keyword composition", () => {
     assert.ok(storeA.adapter.calls >= 3);
   });
 
-  it("confirms admission after hydration before returning to a direct caller", async () => {
+  it("confirms admission after hydration but before the exact renewal and final recheck", async () => {
     const events = [];
     const revocationAuthority = servingAuthorityFixture(
       events,
@@ -583,7 +632,11 @@ describe("opt-in protected PostgreSQL keyword composition", () => {
       /serving is not admitted/,
     );
     assert.equal(composition.resolver.calls.length, 1, "content was fetched before recheck");
-    assert.equal(composition.adapter.calls, 3, "candidate query plus two rechecks ran");
+    assert.equal(
+      composition.adapter.calls,
+      2,
+      "candidate query and pre-hydration recheck ran; final recheck did not",
+    );
     assert.equal(events[0], "admit:1");
     assert.equal(events.at(-1), "admit:2");
 
@@ -595,63 +648,128 @@ describe("opt-in protected PostgreSQL keyword composition", () => {
     const result = await successArtifacts.store.searchMemory(identity(), directQuery());
     assert.equal(result.hits.length, 1);
     assert.equal(successArtifacts.resolver.calls.length, 1);
+    assert.equal(successArtifacts.adapter.calls, 3, "final recheck ran after confirmation");
     assert.deepEqual(
       successEvents.filter((event) => event.startsWith("admit:")),
       ["admit:1", "admit:2"],
     );
+    const resolveIndex = successEvents.indexOf("resolve");
+    const confirmIndex = successEvents.indexOf("admit:2");
+    const finalQueryIndex = successEvents.indexOf("query:3");
+    assert.ok(resolveIndex < confirmIndex, "confirmation follows awaited hydration");
+    assert.ok(confirmIndex < finalQueryIndex, "confirm occurs before final database recheck");
   });
 
-  it("confirms admission after the adapter call and denies revoked or errored results at the release boundary", async () => {
-    for (const denyAt of [2, 3]) {
-      for (const [label, secondVerdict, expectedStatus, expectedCode] of [
-        ["revoked", () => null, 403, "forbidden"],
-        ["errored", () => new Error("admission unavailable"), 503, "persistence_unavailable"],
-      ]) {
-        const events = [];
-        const verdict = (index, identityArg, backend) =>
-          index === denyAt
-            ? secondVerdict()
-            : { backend, ownerId: identityArg.ownerId, tenantId: identityArg.tenantId };
-        const composition = compositionFixture({
-          servingAuthority: servingAuthorityFixture(events, verdict),
-          events,
-        });
-        const service = optInHandler(composition.store);
-        const result = await call(service, baseBody({ query: "zebra-secret-query" }));
+  it("denies a revoked or errored serving authority before the final database recheck", async () => {
+    for (const [label, secondVerdict, expectedStatus, expectedCode] of [
+      ["revoked", () => null, 403, "forbidden"],
+      ["errored", () => new Error("admission unavailable"), 503, "persistence_unavailable"],
+    ]) {
+      const events = [];
+      const verdict = (index, identityArg, backend) =>
+        index === 2
+          ? secondVerdict()
+          : { backend, ownerId: identityArg.ownerId, tenantId: identityArg.tenantId };
+      const composition = compositionFixture({
+        servingAuthority: servingAuthorityFixture(events, verdict),
+        events,
+      });
+      const service = optInHandler(composition.store);
+      const result = await call(service, baseBody({ query: "zebra-secret-query" }));
 
-        const caseLabel = `${label} at admission ${denyAt}`;
-        assert.equal(result.response.status, expectedStatus, caseLabel);
-        assert.equal(result.payload.error.code, expectedCode, caseLabel);
-        assert.equal(composition.resolver.calls.length, 1, `${caseLabel}: content was fetched`);
-        assert.ok(composition.adapter.calls >= 3, `${caseLabel}: adapter query ran`);
-        assert.equal(events[0], "admit:1", `${caseLabel}: pre-admission first`);
-        assert.equal(events.at(-1), `admit:${denyAt}`, `${caseLabel}: denying admission last`);
-        const resolveIndex = events.indexOf("resolve");
-        assert.ok(resolveIndex > 0 && resolveIndex < events.length - 1, `${caseLabel}: recheck after fetch`);
-        assert.ok(!result.response.body.includes("bounded protected content"), `${caseLabel}: no snippet`);
-        assert.ok(!result.response.body.includes("zebra-secret-query"), `${caseLabel}: no query`);
-      }
+      assert.equal(result.response.status, expectedStatus, label);
+      assert.equal(result.payload.error.code, expectedCode, label);
+      assert.equal(composition.resolver.calls.length, 1, `${label}: content was fetched`);
+      assert.equal(composition.adapter.calls, 2, `${label}: no final recheck after denial`);
+      assert.equal(events[0], "admit:1", `${label}: pre-admission first`);
+      assert.equal(events.at(-1), "admit:2", `${label}: denying confirmation last`);
+      const resolveIndex = events.indexOf("resolve");
+      assert.ok(resolveIndex > 0 && resolveIndex < events.length - 1, `${label}: recheck after fetch`);
+      assert.ok(!result.response.body.includes("bounded protected content"), `${label}: no snippet`);
+      assert.ok(!result.response.body.includes("zebra-secret-query"), `${label}: no query`);
     }
   });
 
-  it("verifies and minimizes the result after the final HTTP admission confirmation", async () => {
+  it("drops results when revocation or expiry happens during the final serving confirmation await", async () => {
+    const scenarios = [
+      ["epoch bump", { sourceEpoch: 2 }],
+      ["tombstone", { revoked: true }],
+      ["retention expiry", { retentionExpiresAt: new Date("2020-01-01T00:00:00.000Z") }],
+    ];
+    for (const [label, mutation] of scenarios) {
+      const directState = {};
+      const directEvents = [];
+      const directAdapter = mutableFixtureClient(directEvents, directState);
+      let directMutated = false;
+      const directAuthority = servingAuthorityFixture(
+        directEvents,
+        (index, identityArg, backend) => {
+          if (index === 2 && !directMutated) {
+            directMutated = true;
+            Object.assign(directState, mutation);
+          }
+          return { backend, ownerId: identityArg.ownerId, tenantId: identityArg.tenantId };
+        },
+      );
+      const directComposition = compositionFixture({
+        adapter: directAdapter,
+        servingAuthority: directAuthority,
+        events: directEvents,
+      });
+      const directResult = await directComposition.store.searchMemory(identity(), directQuery());
+      assert.deepEqual(directResult.hits, [], `${label}: direct caller gets no hit`);
+      assert.equal(directAdapter.calls, 3, `${label}: final recheck observed the mutation`);
+      const directConfirmIndex = directEvents.indexOf("admit:2");
+      const directFinalQueryIndex = directEvents.indexOf("query:3");
+      assert.ok(
+        directConfirmIndex > directEvents.indexOf("resolve") &&
+          directConfirmIndex < directFinalQueryIndex,
+        `${label}: confirmation before final recheck`,
+      );
+
+      const httpState = {};
+      const httpEvents = [];
+      const httpAdapter = mutableFixtureClient(httpEvents, httpState);
+      let httpMutated = false;
+      const httpAuthority = servingAuthorityFixture(httpEvents, (index, identityArg, backend) => {
+        if (index === 2 && !httpMutated) {
+          httpMutated = true;
+          Object.assign(httpState, mutation);
+        }
+        return { backend, ownerId: identityArg.ownerId, tenantId: identityArg.tenantId };
+      });
+      const httpComposition = compositionFixture({
+        adapter: httpAdapter,
+        servingAuthority: httpAuthority,
+        events: httpEvents,
+      });
+      const service = optInHandler(httpComposition.store);
+      const response = await call(service, baseBody({ query: "zebra-secret-query" }));
+      assert.equal(response.response.status, 200, `${label}: HTTP response status`);
+      assert.equal(response.payload.search.count, 0, `${label}: HTTP returns no hit`);
+      assert.deepEqual(response.payload.search.hits, [], `${label}: HTTP hits empty`);
+      assert.ok(!response.response.body.includes("bounded protected content"), `${label}: no snippet`);
+      assert.ok(!response.response.body.includes("zebra-secret-query"), `${label}: no query`);
+    }
+  });
+
+  it("verifies and minimizes synchronously after the protected port returns", async () => {
     let confirmCalls = 0;
     const expiring = {
       memorySearchBackend: BACKEND_A,
       async searchMemory() {
         return {
           purpose: "fixture.retrieval",
-          hits: [hit({ expiresAt: new Date(Date.now() + 40).toISOString() })],
+          hits: [hit({ expiresAt: PAST })],
         };
       },
       async confirmMemoryServing() {
         confirmCalls += 1;
-        await new Promise((resolve) => setTimeout(resolve, 80));
       },
     };
     const expiringService = optInHandler(expiring);
     const expired = await call(expiringService, baseBody({ query: "zebra-secret-query" }));
-    assert.equal(confirmCalls, 1);
+    assert.equal(confirmCalls, 0, "HTTP does not await an extra serving callback after return");
     assert.equal(expired.response.status, 503);
     assert.equal(expired.payload.error.code, "persistence_unavailable");
     assert.ok(!expired.response.body.includes("bounded snippet"));
@@ -665,10 +783,13 @@ describe("opt-in protected PostgreSQL keyword composition", () => {
           hits: [{ ...hit(), contentRef: "protected://secret", extra: "not minimized" }],
         };
       },
-      async confirmMemoryServing() {},
+      async confirmMemoryServing() {
+        confirmCalls += 1;
+      },
     };
     const minimized = await call(optInHandler(extra), baseBody());
     assert.equal(minimized.response.status, 200);
+    assert.equal(confirmCalls, 0, "HTTP releases synchronously after the port returns");
     assert.ok(!minimized.response.body.includes("contentRef"));
     assert.ok(!minimized.response.body.includes("protected://secret"));
     assert.ok(!minimized.response.body.includes("not minimized"));
@@ -703,14 +824,17 @@ describe("opt-in protected PostgreSQL keyword composition", () => {
     ]);
     assert.equal(result.payload.search.hits[0].recordId, RECORD);
     assert.equal(result.payload.search.hits[0].snippet, "bounded protected content");
-    assert.equal(servingAuthority.calls.length, 3, "pre-query, post-hydration and HTTP release admission");
+    assert.equal(servingAuthority.calls.length, 2, "pre-query and pre-release admission");
     for (const callRecord of servingAuthority.calls) {
       assert.equal(callRecord.backend, BACKEND_A);
       assert.equal(callRecord.identity.ownerId, OWNER_A);
       assert.equal(callRecord.identity.tenantId, TENANT_A);
     }
     assert.equal(events[0], "admit:1", "admission precedes the adapter");
-    assert.equal(events.at(-1), "admit:3", "final HTTP release admission is last");
+    const confirmIndex = events.indexOf("admit:2");
+    assert.ok(confirmIndex > events.indexOf("resolve"), "admission after hydration");
+    assert.ok(confirmIndex < events.indexOf("query:3"), "admission before final recheck");
+    assert.equal(events.at(-1), "query:3", "final live evidence recheck is last");
     assert.equal(composition.resolver.calls[0].ownerId, OWNER_A);
     assert.equal(composition.resolver.calls[0].tenantId, TENANT_A);
     assert.equal(composition.adapter.calls, 3, "candidate query plus two rechecks");
@@ -764,7 +888,7 @@ describe("opt-in protected PostgreSQL keyword composition", () => {
     assert.equal(result.response.status, 200);
     assert.equal(result.payload.search.count, 1);
     assert.equal(events[0], "admit:1");
-    assert.equal(events.at(-1), "admit:3");
+    assert.equal(events.at(-1), "query:3");
     assert.equal((await capabilities(service)).payload.capabilities.keywordSearch, true);
   });
 });

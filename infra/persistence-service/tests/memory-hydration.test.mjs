@@ -730,7 +730,7 @@ test("serving composition requires current host admission and reuses trusted hyd
     assert.equal(result.hits.length, 1);
     assert.equal(result.hits[0].recordId, memoryId);
     assert.equal(result.hits[0].snippet, "bounded protected content");
-    assert.equal(servingCalls.length, 2, "pre-query and post-hydration confirmation");
+    assert.equal(servingCalls.length, 2, "pre-query and pre-release confirmation");
     for (const servingCall of servingCalls) {
       assert.equal(servingCall.backend, backendIdentity);
       assert.equal(servingCall.identity.ownerId, scope.ownerId);
@@ -750,6 +750,76 @@ test("serving composition requires current host admission and reuses trusted hyd
     assert.equal(servingCalls.length, beforeServingCalls + 1, "denied before hydration");
     assert.equal(authority.calls.length, beforeAuthorityCalls, "no candidate work after denial");
     assert.equal(resolver.calls.length, beforeResolverCalls, "no content access after denial");
+  } finally {
+    await closePersistenceClient(client);
+  }
+});
+
+test("serving composition drops a hit revoked during the final serving confirmation", {
+  skip: !fixtureUrl,
+}, async () => {
+  const client = createPersistenceClient({ connectionString: fixtureUrl });
+  try {
+    const scope = await setupScope(client, { display: "fixture-serving-revocation" });
+    const memoryId = await seed(client, scope);
+    const contents = new Map([[memoryId, "bounded protected content"]]);
+    const mutations = [
+      [
+        "epoch bumped during final serving confirmation",
+        async () => {
+          await client.$executeRaw`
+            UPDATE "memory_index_epoch" SET "epoch" = "epoch" + 1, "reason" = 'corrected'
+             WHERE "owner_id" = ${scope.ownerId}::uuid AND "tenant_id" = ${scope.tenantId}::uuid
+          `;
+        },
+      ],
+      [
+        "tombstone added during final serving confirmation",
+        async () => {
+          await client.$executeRaw`
+            INSERT INTO "memory_revocation" ("revocation_id", "owner_id", "tenant_id", "memory_id",
+              "source_epoch", "reason", "revoked_at")
+            VALUES (${randomUUID()}::uuid, ${scope.ownerId}::uuid, ${scope.tenantId}::uuid,
+              ${memoryId}::uuid, 1, 'user_deleted', clock_timestamp())
+          `;
+        },
+      ],
+    ];
+
+    for (const [label, mutate] of mutations) {
+      let admissionCalls = 0;
+      const servingAuthority = {
+        async admitMemoryServing(identity, backend) {
+          admissionCalls += 1;
+          if (admissionCalls === 2) {
+            await mutate();
+          }
+          return { backend, ownerId: identity.ownerId, tenantId: identity.tenantId };
+        },
+      };
+      const authority = authorityFor(scope);
+      const resolver = resolverFor(scope, contents);
+      const composition = new PostgresProtectedMemorySearchStore({
+        client,
+        authority,
+        resolver,
+        backendIdentity: "fixture.backend-incarnation-v1",
+        servingAuthority,
+      });
+      const result = await composition.searchMemory(identityFor(scope), query());
+      assert.deepEqual(result.hits, [], label);
+      assert.equal(admissionCalls, 2, `${label}: pre-query and pre-release confirmation`);
+      assert.equal(authority.calls.length, 2, `${label}: exact renewal ran after confirmation`);
+      assert.equal(resolver.calls.length, 1, `${label}: content was hydrated before revocation`);
+
+      await client.$executeRaw`
+        DELETE FROM "memory_revocation" WHERE "owner_id" = ${scope.ownerId}::uuid AND "tenant_id" = ${scope.tenantId}::uuid
+      `;
+      await client.$executeRaw`
+        UPDATE "memory_index_epoch" SET "epoch" = 1
+         WHERE "owner_id" = ${scope.ownerId}::uuid AND "tenant_id" = ${scope.tenantId}::uuid
+      `;
+    }
   } finally {
     await closePersistenceClient(client);
   }

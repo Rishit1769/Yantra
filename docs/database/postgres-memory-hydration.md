@@ -75,14 +75,20 @@ entirely from candidate evidence and the host grant.
    closed. A resolver exception is a generic 503; a `null` response drops that
    candidate.
 5. Re-authorize, after the awaited resolver calls and before any hit is built,
-   the exact purpose, destination and hydrated candidate set. A revoked grant,
-   a changed purpose/destination, a candidate dropped from the renewal or a
-   malformed renewal fails the whole result with a generic 403: content
-   resolved under a policy that has since changed is never released.
+   the exact purpose, destination and hydrated candidate set. When composed as
+   the opt-in serving store, host serving admission is confirmed before
+   candidate selection and again after step 4 and before step 5; a revocation
+   or expiry that happens while that confirmation is awaited is observed by
+   step 6's final live database re-check. The HTTP handler verifies and
+   minimizes the returned result synchronously, with no further awaited
+   serving callback after step 6. A revoked grant, a changed
+   purpose/destination, a candidate dropped from the renewal or a malformed
+   renewal fails the whole result with a generic 403: content resolved under a
+   policy that has since changed is never released.
 6. Post-hydration re-check of the hydrated ids with a second database clock
    sample. A tombstone, epoch bump, evidence digest change or expiry observed
-   during the fetch drops that candidate — deleted derived data never
-   resurfaces.
+   during the fetch or during the serving-admission await drops that candidate —
+   deleted derived data never resurfaces.
 7. Build `StoredMemorySearchHit`s from the post-check row: DB-authoritative
    `sourceRefs` and `confidence`, the candidate's keyword `score`, a
    deterministic normalized snippet (control characters collapsed, whitespace

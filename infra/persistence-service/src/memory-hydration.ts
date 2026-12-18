@@ -32,10 +32,14 @@
  * {@link PostgresProtectedMemorySearchStore} is the only exported opt-in
  * composition. It implements the admitted memory-search port so a deployment
  * can inject it without changing the route contract: host serving admission is
- * required before adapter work, confirmed again after hydration before the
- * composition returns, and confirmed by the HTTP handler before the result is
- * verified and released. Until that opt-in is composed, `keywordSearch` stays
- * false and `POST /v1/memory/search` fails closed.
+ * required before adapter work and confirmed again after awaited payload
+ * hydration but *before* the exact hydration renewal and final database
+ * re-check, so a revocation or expiry that happens while the serving authority
+ * is awaited is observed by the final live evidence check. The HTTP handler
+ * verifies and minimizes the returned result synchronously, with no further
+ * awaited serving callback after exact evidence has been checked. Until that
+ * opt-in is composed, `keywordSearch` stays false and
+ * `POST /v1/memory/search` fails closed.
  */
 
 import { Prisma, type PrismaClient } from "../prisma/generated/client.js";
@@ -339,6 +343,16 @@ function boundedSnippet(content: string, limit: number): string {
 }
 
 /**
+ * Internal release-time hook supplied by the opt-in serving composition. It is
+ * awaited after protected payload hydration and before the exact hydration
+ * renewal and final database re-check, so any revocation observed during the
+ * await is caught by the live evidence re-check before a hit is built.
+ */
+interface PostgresMemoryHydrationHooks {
+  readonly confirmReleaseServing?: (identity: WorkloadIdentity) => Promise<void>;
+}
+
+/**
  * Composes candidate selection, host authority, protected resolution and a
  * before/after live re-check into the existing `MemorySearchStore` result.
  *
@@ -356,8 +370,9 @@ export class PostgresMemorySearchStore implements MemorySearchStore {
   readonly #query: PostgresMemoryCandidateQuery;
   readonly #authority: MemoryHydrationAuthority;
   readonly #resolver: ProtectedMemoryContentResolver;
+  readonly #confirmReleaseServing: ((identity: WorkloadIdentity) => Promise<void>) | null;
 
-  constructor(options: PostgresMemoryHydrationOptions) {
+  constructor(options: PostgresMemoryHydrationOptions, hooks: PostgresMemoryHydrationHooks = {}) {
     if (
       typeof options !== "object" ||
       options === null ||
@@ -370,10 +385,15 @@ export class PostgresMemorySearchStore implements MemorySearchStore {
     ) {
       throw new ValidationError("protected memory hydration is not configured");
     }
+    const confirmReleaseServing = hooks.confirmReleaseServing ?? null;
+    if (confirmReleaseServing !== null && typeof confirmReleaseServing !== "function") {
+      throw new ValidationError("protected memory hydration is not configured");
+    }
     this.#client = options.client;
     this.#query = new PostgresMemoryCandidateQuery(options.client);
     this.#authority = options.authority;
     this.#resolver = options.resolver;
+    this.#confirmReleaseServing = confirmReleaseServing;
   }
 
   async searchMemory(
@@ -464,6 +484,14 @@ export class PostgresMemorySearchStore implements MemorySearchStore {
     }
     if (resolved.size === 0) {
       return { hits: [], purpose: grant.purpose };
+    }
+
+    // Confirmed serving admission is awaited *before* the exact renewal and
+    // final database re-check below. A revocation or expiry that happens while
+    // the host authority is awaited is therefore observed by the exact live
+    // evidence re-check before any hit is built, rather than after it.
+    if (this.#confirmReleaseServing !== null) {
+      await this.#confirmReleaseServing(identity);
     }
 
     // Policy must still allow the exact purpose, destination and every record
@@ -630,11 +658,14 @@ export interface PostgresProtectedMemorySearchOptions extends PostgresMemoryHydr
  * configured backend identity and a distinct serving authority are supplied;
  * there is no default backend identity. `searchMemory` confirms current
  * admission before any candidate query or content access and confirms it again
- * after awaited hydration before returning to a direct caller. The HTTP handler
- * confirms it once more before verifying and releasing the result, so a
- * concurrent revocation or expiry cannot release content. The composition
- * cannot release restore quarantine, change policy, add a default, fetch
- * externally or use a vector strategy.
+ * after awaited payload hydration but before the adapter's exact hydration
+ * renewal and final database re-check. Any revocation or expiry that happens
+ * during the awaited confirmation is observed by that final live evidence
+ * re-check before a hit is built. The HTTP handler verifies and minimizes the
+ * result synchronously, with no further awaited serving callback after exact
+ * evidence has been checked. The composition cannot release restore
+ * quarantine, change policy, add a default, fetch externally or use a vector
+ * strategy.
  */
 export class PostgresProtectedMemorySearchStore implements AdmittedMemorySearchStore {
   readonly #backendIdentity: string;
@@ -653,8 +684,10 @@ export class PostgresProtectedMemorySearchStore implements AdmittedMemorySearchS
       throw new ValidationError("protected memory serving admission is not configured");
     }
     this.#backendIdentity = options.backendIdentity;
-    this.#search = new PostgresMemorySearchStore(options);
     this.#servingAuthority = options.servingAuthority;
+    this.#search = new PostgresMemorySearchStore(options, {
+      confirmReleaseServing: (identity) => this.confirmMemoryServing(identity),
+    });
   }
 
   get memorySearchBackend(): string {
@@ -703,11 +736,9 @@ export class PostgresProtectedMemorySearchStore implements AdmittedMemorySearchS
   ): Promise<StoredMemorySearchResult> {
     // Serving admission precedes every candidate query and protected fetch.
     await this.confirmMemoryServing(identity);
-    const result = await this.#search.searchMemory(identity, input);
-    // Direct callers must not receive results after a revocation observed
-    // during awaited hydration. The HTTP handler performs the final release
-    // confirmation before verifying and minimizing this result.
-    await this.confirmMemoryServing(identity);
-    return result;
+    // The adapter awaits the same serving confirmation after payload hydration
+    // but before its exact hydration renewal and final database re-check, so a
+    // revocation during either await cannot return a stale snippet.
+    return this.#search.searchMemory(identity, input);
   }
 }
