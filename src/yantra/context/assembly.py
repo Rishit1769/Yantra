@@ -78,7 +78,9 @@ MAX_INPUT_TEXT_BYTES = MAX_SEGMENT_CONTENT_BYTES * MAX_SEGMENTS
 # tool calls and their results occupy one segment.
 MAX_INPUT_MESSAGES = MAX_SEGMENTS * 16
 
-_SUPPLEMENT_KINDS = frozenset({SegmentKind.SKILL, SegmentKind.MEMORY, SegmentKind.SUMMARY})
+_SUPPLEMENT_KINDS = frozenset(
+    {SegmentKind.SKILL, SegmentKind.MEMORY, SegmentKind.SUMMARY, SegmentKind.HISTORY}
+)
 #: Supplemental data never carries host trust or private model reasoning.
 _ALLOWED_SUPPLEMENT_PROVENANCE = frozenset(
     {ProvenanceSource.USER, ProvenanceSource.TOOL, ProvenanceSource.EXTERNAL}
@@ -86,7 +88,7 @@ _ALLOWED_SUPPLEMENT_PROVENANCE = frozenset(
 
 
 class HostSupplement(BaseModel):
-    """One explicitly host-supplied optional skill, memory or summary body.
+    """One explicitly host-supplied optional skill, memory, summary or history body.
 
     This is a boundary record, not a loader: the host has already resolved,
     authorized and bounded the source. The assembler only re-checks ownership,
@@ -111,7 +113,7 @@ class HostSupplement(BaseModel):
     @classmethod
     def _kind_is_supplemental(cls, value: SegmentKind) -> SegmentKind:
         if value not in _SUPPLEMENT_KINDS:
-            raise ValueError("supplements may only be skill, memory or summary segments")
+            raise ValueError("supplements may only be skill, memory, summary or history segments")
         return value
 
     @field_validator("provenance")

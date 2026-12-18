@@ -2205,6 +2205,7 @@ class AgentExecutionEngine:
                 step_index=step_index,
                 authorized_tool_names=tuple(schema.name for schema in tool_schemas),
                 remaining_input_tokens=input_capacity,
+                session_id=config.session_id,
             ),
         )
         return assemble_host_request_context(

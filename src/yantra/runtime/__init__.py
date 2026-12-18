@@ -7,6 +7,12 @@ from yantra.runtime.engine import (
     CancellationToken,
     RunSettlementUncertainError,
 )
+from yantra.runtime.history_supplements import (
+    HistorySelection,
+    HistorySelectionAuthority,
+    HistorySupplementAdapter,
+    HistoryWindowReader,
+)
 from yantra.runtime.host import (
     DEFAULT_DATABASE_NAME,
     HostStorage,
@@ -40,6 +46,10 @@ __all__ = [
     "ExecutionTraceEntry",
     "HostStorage",
     "HostSupplementPort",
+    "HistorySelection",
+    "HistorySelectionAuthority",
+    "HistorySupplementAdapter",
+    "HistoryWindowReader",
     "LocalHost",
     "LocalHostClosedError",
     "LocalHostConfigurationError",

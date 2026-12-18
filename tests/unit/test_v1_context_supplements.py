@@ -198,7 +198,7 @@ def test_prohibited_provenance_is_refused() -> None:
 
 
 def test_non_supplemental_kinds_are_refused() -> None:
-    for kind in (SegmentKind.POLICY, SegmentKind.TOOL_SCHEMA, SegmentKind.HISTORY):
+    for kind in (SegmentKind.POLICY, SegmentKind.TOOL_SCHEMA):
         with pytest.raises(ValidationError):
             supplement(kind=kind)
 

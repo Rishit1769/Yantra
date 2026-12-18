@@ -312,6 +312,7 @@ async def test_port_request_carries_only_authenticated_scope_and_step_facts() ->
     assert request.step_index == 0
     assert request.authorized_tool_names == ()
     assert request.remaining_input_tokens == 2048 - 64
+    assert request.session_id == result.session_id
     assert set(SupplementRequest.model_fields) == {
         "purpose",
         "owner_id",
@@ -321,6 +322,7 @@ async def test_port_request_carries_only_authenticated_scope_and_step_facts() ->
         "step_index",
         "authorized_tool_names",
         "remaining_input_tokens",
+        "session_id",
     }
 
 

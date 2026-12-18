@@ -11,7 +11,9 @@ The port receives only the minimal authenticated scope and selected step facts:
 * the fixed per-turn purpose and the principal's owner/tenant/instance scope;
 * the selected model, the zero-based step index and the tool names authorized
   for this turn;
-* the remaining input capacity after the output reserve.
+* the remaining input capacity after the output reserve;
+* the actual run session identifier so a host adapter can bind exactly one
+  session-scoped source.
 
 It never receives conversation content, credentials, approval material or
 tool payloads. The port is a trusting boundary, not a loader: returned records
@@ -65,6 +67,8 @@ class SupplementRequest(BaseModel):
     step_index: int = Field(ge=0)
     authorized_tool_names: tuple[str, ...] = ()
     remaining_input_tokens: int = Field(ge=0)
+    #: Actual run session; optional so existing callers stay valid.
+    session_id: UUID | None = None
 
     @field_validator("authorized_tool_names")
     @classmethod
