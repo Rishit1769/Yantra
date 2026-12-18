@@ -394,10 +394,9 @@ and ordinary `SQLiteStorage.open` keeps refusing the file.
   already merged one.
 * A refusal, exception or mid-transaction failure rolls the whole transaction
   back, leaving the quarantined file unchanged. This seam contacts no provider,
-  removes no physical backup and cannot make a store serve memory. The existing
-  release module has not been changed to require this memory attestation yet;
-  a later integration must require it before releasing a restored store that
-  carries retained memory.
+  removes no physical backup and cannot make a store serve memory. Authorized
+  release now requires this exact memory proof before retiring quarantine for a
+  memory-bearing restore (see below); the merge still never removes the marker.
 
 ## Authorized release from quarantine
 
@@ -431,6 +430,28 @@ path, a reconciliation report or a boolean is never enough.
   `artifact_metadata` row: same owner, tenant, id, resulting version, digest,
   normalized reference, immutable evidence digest, tombstone time and reason.
   A row that was reactivated or altered refuses the release.
+* Retained-memory state is detected in bounded queries across every primary
+  memory table (`memory_record`, `memory_content`, `memory_keyword`,
+  `memory_tombstone`, `memory_epoch`) and both durable memory reconciliation
+  tables, never assuming an empty backup merely because the merge tables are
+  absent. A snapshot with memory rows for more than one owner/tenant scope is
+  refused; a single scope must match the authenticated owner/tenant. A
+  genuinely memory-empty snapshot releases through the original path.
+* A memory-bearing restore additionally requires the complete current
+  `RetainedMemoryEvidence` bundle and a fresh host-owned `RestoreMemoryAuthority`
+  verdict over its exact canonical bundle digest, quarantine marker and
+  owner/tenant scope, called inside the held write transaction. The trusted
+  ledger must equal the durable `yantra_restore_memory_merge` row, the restored
+  `memory_tombstone` ledger, the applied `yantra_restore_memory_tombstone`
+  ledger and the scope `memory_epoch`; every attested deletion must still be
+  enforced on the live record, embeddings, content and keyword rows. Release is
+  read-only for memory and never auto-merges a newer ledger. The release clock
+  is sampled again after both authority callbacks and the memory evidence
+  expiry and release verdict expiry are revalidated; a partial, stale, corrupt
+  or foreign proof refuses and preserves quarantine.
+* The exact durable memory state (scope, occupied tables, merge row, restored
+  and applied tombstone ledgers and epoch) is part of the release state digest,
+  so a memory change after inspection refuses the release.
 * On success the transaction expires any still-live restored worker leases
   without resetting their fencing generations, inserts one
   `yantra_restore_release` audit row, and

@@ -164,6 +164,76 @@ _EXPECTED_COLUMNS: Final[dict[str, tuple[str, ...]]] = {
     ),
 }
 
+_PRIMARY_COLUMNS: Final[dict[str, tuple[str, ...]]] = {
+    "memory_record": (
+        "owner_id",
+        "tenant_id",
+        "memory_id",
+        "kind",
+        "content_ref",
+        "content_version",
+        "content_size",
+        "content_media_type",
+        "content_lineage_id",
+        "source_refs",
+        "created_at",
+        "updated_at",
+        "expiry",
+        "sensitivity",
+        "confidence",
+        "retention_consent",
+        "retention_policy_ref",
+        "retention_policy_version",
+        "record_digest",
+        "embedding_ref",
+        "embedding_model",
+        "provenance_owner_id",
+        "provenance_account_id",
+        "provenance_source_kind",
+        "provenance_source_ref",
+        "provenance_source_version",
+        "provenance_classification",
+        "provider_policy_version",
+        "purposes",
+        "destinations",
+        "provenance_expires_at",
+        "provenance_content_digest",
+        "deletion_dependency_ids",
+        "state",
+        "tombstoned_at",
+        "tombstone_reason",
+    ),
+    "memory_content": (
+        "owner_id",
+        "tenant_id",
+        "memory_id",
+        "content_text",
+        "content_bytes",
+        "content_sha256",
+    ),
+    "memory_keyword": (
+        "owner_id",
+        "tenant_id",
+        "memory_id",
+        "token",
+    ),
+    "memory_tombstone": (
+        "owner_id",
+        "tenant_id",
+        "memory_id",
+        "tombstoned_at",
+        "reason",
+        "evidence_digest",
+        "source_epoch",
+    ),
+    "memory_epoch": (
+        "owner_id",
+        "tenant_id",
+        "epoch",
+        "updated_at",
+    ),
+}
+
 
 class RestoreMemoryError(RestoreEvidenceError):
     """Base class for retained-memory restore reconciliation failures."""
@@ -270,12 +340,44 @@ class RestoreMemoryReport:
 
 
 @dataclass(frozen=True, slots=True)
+class RestoredMemoryReleaseState:
+    """Bounded retained-memory state of a quarantined restore for release.
+
+    ``present`` is true when any primary memory table or durable memory
+    reconciliation ledger holds a row. Detection never assumes an empty backup
+    merely because ``yantra_restore_memory_merge`` is absent. ``digest`` covers
+    the exact scope, occupied tables and durable ledger rows so a change after
+    inspection invalidates the release state digest.
+    """
+
+    scope: MemoryRestoreScope | None
+    present: bool
+    merge_present: bool
+    evidence_digest: str | None
+    tombstone_count: int
+    epoch_after: int | None
+    digest: str
+
+
+@dataclass(frozen=True, slots=True)
+class RestoredMemoryDeletionProof:
+    """What a read-only release proof verified for one memory scope."""
+
+    scope: MemoryRestoreScope
+    evidence_digest: str
+    tombstone_count: int
+    epoch: int
+
+
+@dataclass(frozen=True, slots=True)
 class _StoredTombstone:
     memory_id: UUID
     tombstoned_at: datetime
     reason: str
     evidence_digest: str
     source_epoch: int
+    applied_at: str | None = None
+    merge_evidence_digest: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -664,7 +766,8 @@ def _read_applied_tombstones(
         return {}
     _require_table_shape(connection, _APPLIED_TABLE)
     rows = connection.execute(
-        "SELECT memory_id, tombstoned_at, reason, evidence_digest, source_epoch"
+        "SELECT memory_id, tombstoned_at, reason, evidence_digest, source_epoch,"
+        " applied_at, merge_evidence_digest"
         " FROM yantra_restore_memory_tombstone"
         " WHERE owner_id = ? AND tenant_id = ?"
         " ORDER BY memory_id"
@@ -674,7 +777,15 @@ def _read_applied_tombstones(
     if len(rows) > MAX_RESTORE_MEMORY_TOMBSTONES:
         raise RestoreMemoryConflict("restore memory ledger exceeds the bounded working set")
     result: dict[UUID, _StoredTombstone] = {}
-    for memory_text_raw, tombstoned_text, reason, digest, source_epoch in rows:
+    for (
+        memory_text_raw,
+        tombstoned_text,
+        reason,
+        digest,
+        source_epoch,
+        applied_at,
+        merge_evidence_digest,
+    ) in rows:
         memory_text = str(memory_text_raw)
         try:
             memory_id = UUID(memory_text)
@@ -701,6 +812,8 @@ def _read_applied_tombstones(
             reason=str(reason),
             evidence_digest=str(digest),
             source_epoch=_table_int(source_epoch, "applied tombstone source epoch", minimum=0),
+            applied_at=str(applied_at),
+            merge_evidence_digest=str(merge_evidence_digest),
         )
     return result
 
@@ -751,7 +864,7 @@ def _require_complete_superset(
             )
 
 
-def _require_exact_replay_enforced(
+def require_restored_memory_exact_replay(
     connection: sqlite3.Connection,
     scope: MemoryRestoreScope,
     *,
@@ -759,14 +872,15 @@ def _require_exact_replay_enforced(
     applied: dict[UUID, _StoredTombstone],
     incoming: dict[UUID, RetainedMemoryTombstone],
 ) -> None:
-    """Prove an unchanged replay still matches and enforces every tombstone.
+    """Read-only proof that both ledgers and every deletion are exact.
 
     Both durable ledgers must equal the attested ledger exactly: neither a
     missing stored tombstone, a missing applied row, nor an extra unmerged row
     can be accepted as an exact replay. For each attested deletion the live
     record, if present, must still be tombstoned with no embedding reference and
-    no restored content or keyword row may survive, all read inside the same
-    write transaction. Any drift refuses and leaves the file quarantined.
+    no restored content or keyword row may survive, all read on the supplied
+    connection inside the caller's transaction. Any drift refuses and leaves
+    the file quarantined.
     """
     if set(restored) != set(incoming) or len(restored) != len(incoming):
         raise RestoreMemoryConflict(
@@ -825,6 +939,293 @@ def _require_exact_replay_enforced(
             raise RestoreMemoryConflict(
                 "revoked restored memory keyword rows are still present after the recorded merge"
             )
+
+
+def _require_primary_shape(connection: sqlite3.Connection, name: str) -> None:
+    if not _table_present(connection, name):
+        return
+    info = connection.execute(f"PRAGMA table_info({name})").fetchall()
+    names = tuple(str(row[1]).lower() for row in info)
+    if names != _PRIMARY_COLUMNS[name]:
+        raise RestoreMemoryConflict(
+            "an existing retained-memory table has an unrecognized structure"
+        )
+
+
+def _require_release_memory_schema(connection: sqlite3.Connection) -> None:
+    if any(not _table_present(connection, name) for name in _MEMORY_TABLES):
+        raise RestoreMemoryRefused(
+            "restored snapshot has no retained-memory schema to prove; quarantine is preserved"
+        )
+    for name in _MEMORY_TABLES:
+        _require_primary_shape(connection, name)
+    for name in _EXPECTED_COLUMNS:
+        _require_table_shape(connection, name)
+
+
+def _memory_state_digest(
+    scope: MemoryRestoreScope | None,
+    *,
+    occupied: frozenset[str],
+    merge: _MergeRow | None,
+    restored: dict[UUID, _StoredTombstone],
+    applied: dict[UUID, _StoredTombstone],
+    has_epoch: bool,
+    epoch: int,
+) -> str:
+    parts: list[str] = ["yantra-restore-memory-release-state"]
+    if scope is None:
+        parts.append("absent")
+    else:
+        parts.extend(("scope", str(scope.owner_id), str(scope.tenant_id)))
+        parts.extend(("occupied", *sorted(occupied)))
+        if merge is None:
+            parts.extend(("merge", "absent"))
+        else:
+            parts.extend(
+                (
+                    "merge",
+                    merge.provenance_sha256,
+                    str(merge.source_schema_version),
+                    merge.marker_digest,
+                    merge.evidence_digest,
+                    str(merge.tombstone_count),
+                    str(merge.epoch_before),
+                    str(merge.epoch_after),
+                )
+            )
+        for item in sorted(restored.values(), key=lambda value: str(value.memory_id)):
+            parts.extend(
+                (
+                    "restored",
+                    str(item.memory_id),
+                    _utc_text(item.tombstoned_at),
+                    item.reason,
+                    item.evidence_digest,
+                    str(item.source_epoch),
+                )
+            )
+        for item in sorted(applied.values(), key=lambda value: str(value.memory_id)):
+            parts.extend(
+                (
+                    "applied",
+                    str(item.memory_id),
+                    _utc_text(item.tombstoned_at),
+                    item.reason,
+                    item.evidence_digest,
+                    str(item.source_epoch),
+                    item.applied_at or "",
+                    item.merge_evidence_digest or "",
+                )
+            )
+        parts.extend(("epoch", "1" if has_epoch else "0", str(epoch)))
+    return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()
+
+
+def read_restored_memory_release_state(
+    connection: sqlite3.Connection,
+) -> RestoredMemoryReleaseState:
+    """Read the bounded retained-memory state of a quarantined restore.
+
+    The first and last owner/tenant keys of each primary and reconciliation
+    table are read in index order, so a restore
+    that carries memory without any merge table is still detected. At most one
+    owner/tenant scope is supported: a snapshot carrying memories for more than
+    one scope, or a malformed scope identifier, refuses instead of widening
+    release authority. A genuinely memory-empty snapshot (including one whose
+    migration-5 tables are absent) yields ``present = False``.
+    """
+    for name in (*_MEMORY_TABLES, _MERGE_TABLE, _APPLIED_TABLE):
+        if not _table_present(connection, name):
+            continue
+        if name in _PRIMARY_COLUMNS:
+            _require_primary_shape(connection, name)
+        else:
+            _require_table_shape(connection, name)
+
+    occupied_by_scope: dict[MemoryRestoreScope, set[str]] = {}
+    try:
+        for table in (*_MEMORY_TABLES, _MERGE_TABLE, _APPLIED_TABLE):
+            if not _table_present(connection, table):
+                continue
+            first = connection.execute(
+                f"SELECT owner_id, tenant_id FROM {table} "  # noqa: S608
+                "ORDER BY owner_id, tenant_id LIMIT 1"
+            ).fetchone()
+            if first is None:
+                continue
+            last = connection.execute(
+                f"SELECT owner_id, tenant_id FROM {table} "  # noqa: S608
+                "ORDER BY owner_id DESC, tenant_id DESC LIMIT 1"
+            ).fetchone()
+            if last is None:
+                raise RestoreMemoryConflict("the restored retained-memory scope changed")
+            for owner_raw, tenant_raw in (first, last):
+                owner_text = str(owner_raw)
+                tenant_text = str(tenant_raw)
+                try:
+                    owner_uuid = UUID(owner_text)
+                    tenant_uuid = UUID(tenant_text)
+                except (TypeError, ValueError) as exc:
+                    raise RestoreMemoryRefused(
+                        "restored retained-memory scope identifier is not readable"
+                    ) from exc
+                if owner_text != str(owner_uuid) or tenant_text != str(tenant_uuid):
+                    raise RestoreMemoryRefused(
+                        "restored retained-memory scope identifier is not canonical"
+                    )
+                scope = MemoryRestoreScope(owner_id=owner_uuid, tenant_id=tenant_uuid)
+                occupied_by_scope.setdefault(scope, set()).add(table)
+                if len(occupied_by_scope) > 1:
+                    raise RestoreMemoryRefused(
+                        "restored retained memory spans more than one owner/tenant scope"
+                    )
+    except sqlite3.Error:
+        raise RestoreMemoryRefused("restored retained-memory state is not readable") from None
+
+    if not occupied_by_scope:
+        digest = _memory_state_digest(
+            None,
+            occupied=frozenset(),
+            merge=None,
+            restored={},
+            applied={},
+            has_epoch=False,
+            epoch=0,
+        )
+        return RestoredMemoryReleaseState(
+            scope=None,
+            present=False,
+            merge_present=False,
+            evidence_digest=None,
+            tombstone_count=0,
+            epoch_after=None,
+            digest=digest,
+        )
+
+    scope, occupied = next(iter(occupied_by_scope.items()))
+    _require_release_memory_schema(connection)
+    try:
+        merge = _read_merge_row(connection, scope)
+        restored = _read_restored_tombstones(connection, scope)
+        applied = _read_applied_tombstones(connection, scope)
+        has_epoch, epoch = _read_epoch(connection, scope)
+    except sqlite3.Error:
+        raise RestoreMemoryRefused("restored retained-memory ledger is not readable") from None
+    digest = _memory_state_digest(
+        scope,
+        occupied=frozenset(occupied),
+        merge=merge,
+        restored=restored,
+        applied=applied,
+        has_epoch=has_epoch,
+        epoch=epoch,
+    )
+    return RestoredMemoryReleaseState(
+        scope=scope,
+        present=True,
+        merge_present=merge is not None,
+        evidence_digest=None if merge is None else merge.evidence_digest,
+        tombstone_count=len(restored) if merge is None else merge.tombstone_count,
+        epoch_after=merge.epoch_after if merge is not None else (epoch if has_epoch else None),
+        digest=digest,
+    )
+
+
+def require_restored_memory_attestation(
+    authority: RestoreMemoryAuthority | None,
+    *,
+    evidence: RetainedMemoryEvidence,
+    marker: RestoreQuarantineMarker,
+) -> str:
+    """Require a fresh exact host attestation of one memory evidence bundle."""
+    _validate_evidence_structure(evidence)
+    scope = evidence.scope
+    bundle_digest = canonical_retained_memory_evidence_digest(evidence)
+    _require_authority(authority, bundle_digest=bundle_digest, marker=marker, scope=scope)
+    return bundle_digest
+
+
+def verify_restored_memory_deletion_proof(
+    connection: sqlite3.Connection,
+    *,
+    marker: RestoreQuarantineMarker,
+    scope: MemoryRestoreScope,
+    evidence: RetainedMemoryEvidence,
+    now: datetime,
+) -> RestoredMemoryDeletionProof:
+    """Read-only proof of the exact trusted ledger against durable restore state.
+
+    Validates the evidence structure and freshness at ``now``, requires the
+    frozen memory schema and live scope, and requires the durable merge row,
+    restored tombstone ledger, applied ledger and scope epoch to match the
+    attested evidence exactly. It then re-proves every attested deletion is
+    enforced on the live record, embeddings, content and keyword rows. This
+    helper never writes and is shared with the merge replay path.
+    """
+    _validate_evidence_structure(evidence)
+    checked_now = _require_utc(now, "trusted time")
+    _validate_evidence_time(evidence, now=checked_now)
+    if evidence.scope != scope:
+        raise RestoreMemoryRefused(
+            "retained memory evidence scope does not match the release scope"
+        )
+    provenance = _require_digest(evidence.provenance_sha256, "provenance")
+    if provenance != marker.provenance_sha256:
+        raise RestoreMemoryRefused(
+            "retained memory evidence provenance does not match the quarantine marker"
+        )
+    bundle_digest = canonical_retained_memory_evidence_digest(evidence)
+    _require_release_memory_schema(connection)
+    _require_scope_present(connection, scope)
+    try:
+        restored = _read_restored_tombstones(connection, scope)
+        applied = _read_applied_tombstones(connection, scope)
+        has_epoch, previous_epoch = _read_epoch(connection, scope)
+        merge = _read_merge_row(connection, scope)
+    except sqlite3.Error:
+        raise RestoreMemoryRefused("restored retained-memory ledger is not readable") from None
+    incoming = {item.memory_id: item for item in evidence.tombstones}
+    _require_complete_superset(restored=restored, incoming=incoming, applied=applied)
+    if merge is None:
+        raise RestoreMemoryRefused(
+            "retained memory has no durable reconciliation merge for this scope"
+        )
+    if not has_epoch or previous_epoch != evidence.current_epoch:
+        raise RestoreMemoryConflict(
+            "the restored memory epoch no longer matches the recorded merge evidence"
+        )
+    if (
+        merge.provenance_sha256 != provenance
+        or merge.marker_digest != marker.marker_digest
+        or merge.source_schema_version != marker.source_schema_version
+    ):
+        raise RestoreMemoryConflict(
+            "the durable memory merge evidence belongs to another provenance or quarantine marker"
+        )
+    if merge.epoch_before > merge.epoch_after:
+        raise RestoreMemoryConflict("the durable memory merge epoch is inconsistent")
+    if merge.evidence_digest != bundle_digest:
+        raise RestoreMemoryConflict(
+            "current retained memory evidence does not match the durable memory merge"
+        )
+    if merge.tombstone_count != len(incoming) or merge.epoch_after != evidence.current_epoch:
+        raise RestoreMemoryConflict(
+            "the durable memory merge does not match the attested ledger or epoch"
+        )
+    require_restored_memory_exact_replay(
+        connection,
+        scope,
+        restored=restored,
+        applied=applied,
+        incoming=incoming,
+    )
+    return RestoredMemoryDeletionProof(
+        scope=scope,
+        evidence_digest=bundle_digest,
+        tombstone_count=len(incoming),
+        epoch=evidence.current_epoch,
+    )
 
 
 def _require_pre_authority_state(
@@ -986,7 +1387,7 @@ def _reconcile_in_transaction(
                 raise RestoreMemoryConflict(
                     "the restored memory state no longer matches the recorded merge evidence"
                 )
-            _require_exact_replay_enforced(
+            require_restored_memory_exact_replay(
                 connection,
                 scope,
                 restored=restored,
@@ -1167,6 +1568,8 @@ def _reconcile_in_transaction(
 __all__ = [
     "MAX_RESTORE_MEMORY_TOMBSTONES",
     "MemoryRestoreScope",
+    "RestoredMemoryDeletionProof",
+    "RestoredMemoryReleaseState",
     "RestoreMemoryAttestation",
     "RestoreMemoryAuthority",
     "RestoreMemoryConflict",
@@ -1177,4 +1580,8 @@ __all__ = [
     "RetainedMemoryTombstone",
     "canonical_retained_memory_evidence_digest",
     "merge_restored_memory_evidence",
+    "read_restored_memory_release_state",
+    "require_restored_memory_attestation",
+    "require_restored_memory_exact_replay",
+    "verify_restored_memory_deletion_proof",
 ]

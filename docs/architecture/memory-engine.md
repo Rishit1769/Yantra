@@ -154,11 +154,14 @@ the quarantine marker, exposes a read capability or changes `SQLiteStorage.open`
   the live record, embeddings, content and keyword rows in the same transaction;
   drift refuses and preserves quarantine. A newer bundle cannot withdraw or
   contradict a merged tombstone. Any refusal or failure rolls back, leaving the
-  quarantined snapshot unchanged. Release integration, physical cleanup and
-  public serving remain separate pending units.
+  quarantined snapshot unchanged. Authorized release now requires this exact,
+  freshly attested deletion proof (including durable merge and ledger state,
+  marker, scope and post-callback expiry revalidation) before retiring
+  quarantine for a memory-bearing restore; it never auto-merges. Physical
+  cleanup and public serving remain separate pending units.
 
 ## Pending work
 
-Durable owner-scoped keyword *serving* (hit assembly and ranking over hydrated snippets, restore-ledger reapplication and release), optional authorized embeddings, physical cleanup after invalidation, and the production adapter that re-applies revocation after restore are not implemented here. The write transaction persists metadata, bounded content and a portable keyword index; the candidate reader narrows ids to a bounded set; the private hydrator returns one exact, currently authorized, byte-verified snippet; and the private restore-memory seam re-applies attested tombstones and epoch only to a quarantined copy without releasing it. The in-memory adapter remains the only retrieval-compatible store for explicit ephemeral use. No memory provider is called or advertised.
+Durable owner-scoped keyword *serving* (hit assembly and ranking over hydrated snippets), optional authorized embeddings, physical cleanup after invalidation, and the production adapter that re-applies revocation after restore are not implemented here. The write transaction persists metadata, bounded content and a portable keyword index; the candidate reader narrows ids to a bounded set; the private hydrator returns one exact, currently authorized, byte-verified snippet; and the private restore-memory seam re-applies attested tombstones and epoch only to a quarantined copy without releasing it, while authorized release requires the exact memory deletion proof for a memory-bearing restore. The in-memory adapter remains the only retrieval-compatible store for explicit ephemeral use. No memory provider is called or advertised.
 
 See [context engine](context-engine.md), [memory storage](../database/memory-storage.md), and [feature policy](../features/memory.md).

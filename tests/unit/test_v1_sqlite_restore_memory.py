@@ -53,6 +53,15 @@ from yantra.storage.sqlite_restore_quarantine import (
     RestoreQuarantineMarker,
     inspect_quarantine_path,
 )
+from yantra.storage.sqlite_restore_release import (
+    RestoreReleaseAttestation,
+    RestoreReleaseConflict,
+    RestoreReleaseRefused,
+    RestoreReleaseReport,
+    RestoreReleaseState,
+    inspect_restore_release_state,
+    release_restored_database,
+)
 
 NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
 POLICY_REF = "memory.default"
@@ -1507,3 +1516,334 @@ async def test_duplicate_and_malformed_persisted_identifiers_are_refused(
             == merge_before
         )
         assert inspect_quarantine_path(str(restored)) == marker
+
+
+# ---------------------------------------------------------------------------
+# Retained-memory deletion proof before authorized release
+# ---------------------------------------------------------------------------
+
+
+class ReleaseAuthority:
+    """Host-owned release verdict over one exact inspected state."""
+
+    def __init__(
+        self,
+        state: RestoreReleaseState,
+        *,
+        allow: bool = True,
+        state_digest: str | None = None,
+        valid_until: datetime = T_EXPIRES,
+    ) -> None:
+        self.state = state
+        self.allow = allow
+        self.state_digest = state.digest if state_digest is None else state_digest
+        self.valid_until = valid_until
+        self.calls = 0
+
+    def attest(self, *, state: RestoreReleaseState) -> RestoreReleaseAttestation | None:
+        del state
+        self.calls += 1
+        if not self.allow:
+            return None
+        return RestoreReleaseAttestation(
+            marker_digest=self.state.marker.marker_digest,
+            provenance_sha256=self.state.marker.provenance_sha256,
+            inventory_digest=self.state.inventory.digest,
+            state_digest=self.state_digest,
+            run_ids=self.state.run_ids,
+            artifact_ids=self.state.artifact_ids,
+            enforced_tombstone_digests=self.state.tombstone_digests,
+            valid_until=self.valid_until,
+        )
+
+
+def _release(
+    restored: Path,
+    *,
+    marker: RestoreQuarantineMarker,
+    state: RestoreReleaseState,
+    evidence: RetainedMemoryEvidence | None = None,
+    memory_authority: Any = "default",
+    release_authority: Any = None,
+    clock: Any = None,
+    who: Principal | None = None,
+) -> RestoreReleaseReport:
+    if memory_authority == "default":
+        authority_value = Recorder() if evidence is not None else None
+    else:
+        authority_value = memory_authority
+    return release_restored_database(
+        restored,
+        marker=marker,
+        principal=who or principal(),
+        state_digest=state.digest,
+        clock=clock if clock is not None else FixedClock(T_NOW),
+        authority=(release_authority if release_authority is not None else ReleaseAuthority(state)),
+        memory_evidence=evidence,
+        memory_authority=authority_value,
+    )
+
+
+def _release_rows(path: Path) -> list[tuple[Any, ...]]:
+    if not _table_exists(path, "yantra_restore_release"):
+        return []
+    return _rows(path, "SELECT owner_id, tenant_id, state_digest FROM yantra_restore_release")
+
+
+async def test_memory_bearing_restore_denies_release_before_reconciliation(
+    tmp_path: Path,
+) -> None:
+    memory_id = uuid4()
+    source, restored, marker = await _build_restore(
+        tmp_path, [(principal(), memory_id, "release checklist")]
+    )
+    await _invalidate_on_source(source, memory_id)
+    evidence = _evidence_from_source(source, [memory_id], marker=marker)
+    state = inspect_restore_release_state(restored)
+    assert state.memory_scope == MemoryRestoreScope(owner_id=OWNER, tenant_id=TENANT)
+    assert state.memory_evidence_digest is None
+    assert state.memory_tombstone_count == 0
+
+    with pytest.raises(RestoreReleaseRefused, match="current deletion evidence"):
+        _release(restored, marker=marker, state=state)
+    with pytest.raises(RestoreReleaseRefused, match="durable reconciliation merge"):
+        _release(restored, marker=marker, state=state, evidence=evidence)
+
+    assert _state(restored, memory_id) == "active"
+    assert _release_rows(restored) == []
+    assert inspect_quarantine_path(str(restored)) == marker
+
+
+async def test_memory_bearing_restore_releases_only_with_exact_trusted_proof(
+    tmp_path: Path,
+) -> None:
+    memory_id = uuid4()
+    source, restored, marker = await _build_restore(
+        tmp_path, [(principal(), memory_id, "release checklist")]
+    )
+    await _invalidate_on_source(source, memory_id)
+    evidence = _evidence_from_source(source, [memory_id], marker=marker)
+    _merge(restored, marker=marker, evidence=evidence, authority=Recorder())
+    state = inspect_restore_release_state(restored)
+    assert state.memory_scope == MemoryRestoreScope(owner_id=OWNER, tenant_id=TENANT)
+    assert state.memory_evidence_digest == canonical_retained_memory_evidence_digest(evidence)
+    assert state.memory_tombstone_count == 1
+
+    report = _release(restored, marker=marker, state=state, evidence=evidence)
+
+    assert report.marker_digest == marker.marker_digest
+    assert inspect_quarantine_path(str(restored)) is None
+    assert len(_release_rows(restored)) == 1
+    assert _state(restored, memory_id) == "tombstoned"
+    assert _count(restored, "memory_content") == 0
+    assert _count(restored, "memory_keyword") == 0
+    assert _count(restored, "memory_tombstone") == 1
+    assert _count(restored, "yantra_restore_memory_tombstone") == 1
+    assert _count(restored, "yantra_restore_memory_merge") == 1
+
+    # The released store reopens normally and keeps the audit rows.
+    async with _opened(restored):
+        pass
+    assert _state(restored, memory_id) == "tombstoned"
+    assert _count(restored, "memory_tombstone") == 1
+
+
+async def test_memory_bearing_release_denies_wrong_scope_and_missing_authority(
+    tmp_path: Path,
+) -> None:
+    memory_id = uuid4()
+    source, restored, marker = await _build_restore(
+        tmp_path, [(principal(), memory_id, "release checklist")]
+    )
+    await _invalidate_on_source(source, memory_id)
+    evidence = _evidence_from_source(source, [memory_id], marker=marker)
+    _merge(restored, marker=marker, evidence=evidence, authority=Recorder())
+    state = inspect_restore_release_state(restored)
+
+    with pytest.raises(RestoreReleaseRefused, match="host-owned memory authority"):
+        _release(restored, marker=marker, state=state, evidence=evidence, memory_authority=None)
+    with pytest.raises(RestoreReleaseRefused):
+        _release(
+            restored,
+            marker=marker,
+            state=state,
+            evidence=evidence,
+            memory_authority=Recorder(allow=False),
+        )
+    with pytest.raises(RestoreReleaseRefused):
+        _release(
+            restored,
+            marker=marker,
+            state=state,
+            evidence=evidence,
+            memory_authority=Recorder(raise_error=True),
+        )
+    with pytest.raises(RestoreReleaseRefused):
+        _release(
+            restored,
+            marker=marker,
+            state=state,
+            evidence=evidence,
+            memory_authority=Recorder(owner=OTHER_OWNER),
+        )
+    with pytest.raises(RestoreReleaseRefused, match="outside the authenticated"):
+        _release(
+            restored,
+            marker=marker,
+            state=state,
+            evidence=evidence,
+            who=principal(owner=OTHER_OWNER, tenant=OTHER_TENANT),
+        )
+    foreign_evidence = RetainedMemoryEvidence(
+        provenance_sha256=marker.provenance_sha256,
+        scope=MemoryRestoreScope(owner_id=OTHER_OWNER, tenant_id=OTHER_TENANT),
+        current_epoch=evidence.current_epoch,
+        tombstones=evidence.tombstones,
+        generated_at=T_GENERATED,
+        expires_at=T_EXPIRES,
+    )
+    with pytest.raises(RestoreReleaseRefused, match="outside the authenticated"):
+        _release(restored, marker=marker, state=state, evidence=foreign_evidence)
+
+    assert _release_rows(restored) == []
+    assert inspect_quarantine_path(str(restored)) == marker
+
+
+async def test_memory_bearing_release_denies_stale_evidence_and_expired_authority(
+    tmp_path: Path,
+) -> None:
+    memory_id = uuid4()
+    source, restored, marker = await _build_restore(
+        tmp_path, [(principal(), memory_id, "release checklist")]
+    )
+    await _invalidate_on_source(source, memory_id)
+    evidence = _evidence_from_source(source, [memory_id], marker=marker)
+    _merge(restored, marker=marker, evidence=evidence, authority=Recorder())
+    state = inspect_restore_release_state(restored)
+
+    with pytest.raises(RestoreReleaseRefused):
+        _release(
+            restored,
+            marker=marker,
+            state=state,
+            evidence=evidence,
+            clock=FixedClock(T_EXPIRES),
+        )
+    # Expiry crossed during the attestation callbacks.
+    with pytest.raises(RestoreReleaseRefused):
+        _release(
+            restored,
+            marker=marker,
+            state=state,
+            evidence=evidence,
+            clock=SequenceClock(T_NOW, T_EXPIRES),
+        )
+    with pytest.raises(RestoreReleaseRefused):
+        _release(
+            restored,
+            marker=marker,
+            state=state,
+            evidence=evidence,
+            release_authority=ReleaseAuthority(state, valid_until=T_NOW),
+        )
+
+    assert _release_rows(restored) == []
+    assert inspect_quarantine_path(str(restored)) == marker
+
+
+async def test_memory_bearing_release_denies_newer_deletion_ledger_or_revived_payload(
+    tmp_path: Path,
+) -> None:
+    # A newer trusted ledger than the durable merge cannot release or auto-merge.
+    first_id = uuid4()
+    second_id = uuid4()
+    newer_dir = tmp_path / "newer"
+    newer_dir.mkdir()
+    source, restored, marker = await _build_restore(
+        newer_dir,
+        [
+            (principal(), first_id, "release checklist"),
+            (principal(), second_id, "release checklist"),
+        ],
+    )
+    await _invalidate_on_source(source, first_id)
+    first_evidence = _evidence_from_source(source, [first_id], marker=marker)
+    _merge(restored, marker=marker, evidence=first_evidence, authority=Recorder())
+    await _invalidate_on_source(source, second_id, evidence=EVIDENCE_B)
+    newer_evidence = _evidence_from_source(source, [first_id, second_id], marker=marker)
+    state = inspect_restore_release_state(restored)
+    with pytest.raises(RestoreReleaseConflict):
+        _release(restored, marker=marker, state=state, evidence=newer_evidence)
+    assert _state(restored, second_id) == "active"
+    assert _count(restored, "memory_tombstone") == 1
+    assert _release_rows(restored) == []
+    assert inspect_quarantine_path(str(restored)) == marker
+
+    cases: list[tuple[str, str, tuple[object, ...]]] = [
+        (
+            "revived-record",
+            "UPDATE memory_record SET state = 'active', tombstoned_at = NULL,"
+            " tombstone_reason = NULL"
+            " WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
+            (str(OWNER), str(TENANT), ""),
+        ),
+        (
+            "revived-embedding",
+            "UPDATE memory_record SET embedding_ref = 'embedding-x',"
+            " embedding_model = 'model-x'"
+            " WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
+            (str(OWNER), str(TENANT), ""),
+        ),
+        (
+            "revived-content",
+            "INSERT INTO memory_content"
+            " (owner_id, tenant_id, memory_id, content_text, content_bytes, content_sha256)"
+            " VALUES (?, ?, ?, 'revived content', 15, ?)",
+            (str(OWNER), str(TENANT), "", "a" * 64),
+        ),
+        (
+            "revived-keyword",
+            "INSERT INTO memory_keyword (owner_id, tenant_id, memory_id, token)"
+            " VALUES (?, ?, ?, 'revived')",
+            (str(OWNER), str(TENANT), ""),
+        ),
+    ]
+    for name, sql, params in cases:
+        directory = tmp_path / name
+        directory.mkdir()
+        memory_id = uuid4()
+        source, restored, marker = await _build_restore(
+            directory, [(principal(), memory_id, "release checklist")]
+        )
+        await _invalidate_on_source(source, memory_id)
+        evidence = _evidence_from_source(source, [memory_id], marker=marker)
+        _merge(restored, marker=marker, evidence=evidence, authority=Recorder())
+        bound = tuple(str(memory_id) if value == "" else value for value in params)
+        _execute(restored, sql, bound)
+        state = inspect_restore_release_state(restored)
+        with pytest.raises(RestoreReleaseConflict):
+            _release(restored, marker=marker, state=state, evidence=evidence)
+        assert _count(restored, "yantra_restore_memory_merge") == 1
+        assert _release_rows(restored) == []
+        assert inspect_quarantine_path(str(restored)) == marker
+
+
+async def test_memory_bearing_release_denies_multiple_scopes_in_restore(
+    tmp_path: Path,
+) -> None:
+    own_id = uuid4()
+    other_id = uuid4()
+    other = principal(owner=OTHER_OWNER, tenant=OTHER_TENANT)
+    source, restored, marker = await _build_restore(
+        tmp_path,
+        [
+            (principal(), own_id, "release checklist"),
+            (other, other_id, "release checklist"),
+        ],
+    )
+    await _invalidate_on_source(source, own_id)
+    evidence = _evidence_from_source(source, [own_id], marker=marker)
+    _merge(restored, marker=marker, evidence=evidence, authority=Recorder())
+    with pytest.raises(RestoreReleaseRefused, match="more than one owner/tenant scope"):
+        inspect_restore_release_state(restored)
+    assert inspect_quarantine_path(str(restored)) == marker

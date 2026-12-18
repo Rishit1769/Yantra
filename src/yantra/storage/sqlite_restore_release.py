@@ -70,6 +70,19 @@ from yantra.storage.artifact_metadata import (
     load_artifact_metadata_record,
 )
 from yantra.storage.effect_sql import RecoveryEffectScope
+from yantra.storage.sqlite_restore_memory import (
+    MemoryRestoreScope,
+    RestoredMemoryDeletionProof,
+    RestoredMemoryReleaseState,
+    RestoreMemoryAuthority,
+    RestoreMemoryConflict,
+    RestoreMemoryRefused,
+    RetainedMemoryEvidence,
+    canonical_retained_memory_evidence_digest,
+    read_restored_memory_release_state,
+    require_restored_memory_attestation,
+    verify_restored_memory_deletion_proof,
+)
 from yantra.storage.sqlite_restore_quarantine import (
     QUARANTINE_TABLE,
     RestoreQuarantineMarker,
@@ -307,6 +320,10 @@ class RestoreReleaseState:
     artifact_ids: tuple[UUID, ...]
     tombstone_digests: tuple[str, ...]
     pending_effect_ids: tuple[UUID, ...]
+    memory_scope: MemoryRestoreScope | None
+    memory_evidence_digest: str | None
+    memory_tombstone_count: int
+    memory_state_digest: str
     digest: str
 
 
@@ -499,12 +516,15 @@ def _state_digest(
     marker: RestoreQuarantineMarker,
     inventory_digest: str,
     ledger: _Ledger,
+    memory_state: RestoredMemoryReleaseState,
 ) -> str:
     """Canonical digest of the exact durable release state.
 
     Every merge, invalidation, disposition, tombstone and artifact-deletion row
-    contributes. Changing any field the host reviewed — including deleting a
-    disposition or adding a claim — yields a digest the host never attested.
+    contributes, as does the exact retained-memory presence, scope and durable
+    memory merge/ledger state. Changing any field the host reviewed — including
+    deleting a disposition, adding a claim or altering memory evidence — yields
+    a digest the host never attested.
     """
     parts: list[str] = [
         "yantra-restore-release-state",
@@ -512,6 +532,8 @@ def _state_digest(
         str(marker.source_schema_version),
         marker.marker_digest,
         inventory_digest,
+        "memory",
+        memory_state.digest,
     ]
     for merge in sorted(ledger.merges, key=lambda item: str(item.scope.run_id)):
         scope = merge.scope
@@ -745,6 +767,7 @@ def _build_state(
     marker: RestoreQuarantineMarker,
     inventory: RestoreSnapshotInventory,
     ledger: _Ledger,
+    memory_state: RestoredMemoryReleaseState,
 ) -> RestoreReleaseState:
     snapshot_ids = {run.scope.run_id for run in inventory.runs}
     later_ids = sorted(
@@ -791,12 +814,25 @@ def _build_state(
             )
         ),
         pending_effect_ids=tuple(sorted(pending, key=str)),
-        digest=_state_digest(marker, inventory.digest, ledger),
+        memory_scope=memory_state.scope,
+        memory_evidence_digest=memory_state.evidence_digest,
+        memory_tombstone_count=memory_state.tombstone_count,
+        memory_state_digest=memory_state.digest,
+        digest=_state_digest(marker, inventory.digest, ledger, memory_state),
     )
 
 
+def _read_memory_release_state(connection: sqlite3.Connection) -> RestoredMemoryReleaseState:
+    try:
+        return read_restored_memory_release_state(connection)
+    except RestoreMemoryConflict as exc:
+        raise RestoreReleaseConflict(str(exc)) from exc
+    except RestoreMemoryRefused as exc:
+        raise RestoreReleaseRefused(str(exc)) from exc
+
+
 def _read_release_state(connection: sqlite3.Connection) -> RestoreReleaseState:
-    """Read the marker, inventory and ledger over one existing connection."""
+    """Read the marker, inventory, ledger and memory state over one connection."""
     try:
         marker = read_quarantine_marker(connection)
     except SQLiteQuarantineMarkerError as exc:
@@ -804,7 +840,12 @@ def _read_release_state(connection: sqlite3.Connection) -> RestoreReleaseState:
     if marker is None:
         raise RestoreReleaseRefused("database is not a quarantined restored snapshot")
     inventory = read_restore_snapshot_inventory(connection, marker=marker)
-    return _build_state(marker, inventory, _read_ledger(connection))
+    return _build_state(
+        marker,
+        inventory,
+        _read_ledger(connection),
+        _read_memory_release_state(connection),
+    )
 
 
 def _open_reader(path: Path) -> sqlite3.Connection:
@@ -1122,6 +1163,56 @@ def _expire_restored_leases(
             )
 
 
+def _prevalidate_memory_evidence(
+    memory_evidence: RetainedMemoryEvidence | None,
+    *,
+    principal: Principal,
+    marker: RestoreQuarantineMarker,
+) -> str | None:
+    """Validate supplied memory evidence locally before opening the writer."""
+    if memory_evidence is None:
+        return None
+    try:
+        bundle_digest = canonical_retained_memory_evidence_digest(memory_evidence)
+    except RestoreMemoryConflict as exc:
+        raise RestoreReleaseConflict(str(exc)) from exc
+    except RestoreMemoryRefused as exc:
+        raise RestoreReleaseRefused(str(exc)) from exc
+    scope = memory_evidence.scope
+    if scope.owner_id != principal.owner_id or scope.tenant_id != principal.tenant_id:
+        raise RestoreReleaseRefused(
+            "retained memory evidence is outside the authenticated owner/tenant"
+        )
+    if memory_evidence.provenance_sha256.lower() != marker.provenance_sha256:
+        raise RestoreReleaseRefused(
+            "retained memory evidence provenance does not match the quarantine marker"
+        )
+    return bundle_digest
+
+
+def _verify_memory_proof(
+    connection: sqlite3.Connection,
+    *,
+    marker: RestoreQuarantineMarker,
+    scope: MemoryRestoreScope,
+    evidence: RetainedMemoryEvidence,
+    now: datetime,
+) -> RestoredMemoryDeletionProof:
+    try:
+        proof = verify_restored_memory_deletion_proof(
+            connection,
+            marker=marker,
+            scope=scope,
+            evidence=evidence,
+            now=now,
+        )
+    except RestoreMemoryConflict as exc:
+        raise RestoreReleaseConflict(str(exc)) from exc
+    except RestoreMemoryRefused as exc:
+        raise RestoreReleaseRefused(str(exc)) from exc
+    return proof
+
+
 def release_restored_database(
     database: str | os.PathLike[str],
     *,
@@ -1130,6 +1221,8 @@ def release_restored_database(
     state_digest: str,
     clock: RestoreEvidenceClock,
     authority: RestoreReleaseAuthority | None = None,
+    memory_evidence: RetainedMemoryEvidence | None = None,
+    memory_authority: RestoreMemoryAuthority | None = None,
 ) -> RestoreReleaseReport:
     """Retire the quarantine marker only on exact, current host authorization.
 
@@ -1138,12 +1231,25 @@ def release_restored_database(
     caller's ``state_digest`` exactly; otherwise the release is refused and the
     file is untouched. The host authority, sampled under the same lock, must
     echo the exact state, run set, artifact set and enforceable revocation set.
+
+    A restore carrying retained memory additionally requires the complete
+    current ``RetainedMemoryEvidence`` bundle and a fresh host-owned
+    ``RestoreMemoryAuthority`` verdict over that exact ledger, marker and
+    owner/tenant scope. The trusted ledger must match the durable memory merge,
+    restored/applied tombstone ledgers and scope epoch, and every attested
+    deletion must still be enforced on the live record, content and keyword
+    rows. A genuinely memory-empty restore releases through the original path.
     On success one release audit row is inserted and the marker table is
     dropped in the same commit. Any refusal or failure rolls back, leaving the
-    marker readable and every claim invalidation in place.
+    marker readable and every claim invalidation and memory audit row in place.
     """
     path = _validate_path(database)
     digest = _require_digest(state_digest, "state digest")
+    if memory_evidence is None and memory_authority is not None:
+        raise RestoreReleaseRefused("retained-memory release authority requires matching evidence")
+    memory_bundle_digest = _prevalidate_memory_evidence(
+        memory_evidence, principal=principal, marker=marker
+    )
 
     connection = _open_writer(path)
     try:
@@ -1162,7 +1268,8 @@ def release_restored_database(
                 )
             durable_inventory = read_restore_snapshot_inventory(connection, marker=durable_marker)
             ledger = _read_ledger(connection)
-            state = _build_state(durable_marker, durable_inventory, ledger)
+            memory_state = _read_memory_release_state(connection)
+            state = _build_state(durable_marker, durable_inventory, ledger, memory_state)
             if state.digest != digest:
                 raise RestoreReleaseRefused(
                     "the restored release state changed after it was inspected"
@@ -1193,8 +1300,94 @@ def release_restored_database(
             _require_artifact_deletions(
                 connection, marker=durable_marker, principal=principal, ledger=ledger
             )
+            expected_memory_scope = MemoryRestoreScope(
+                owner_id=principal.owner_id, tenant_id=principal.tenant_id
+            )
+            memory_proof: RestoredMemoryDeletionProof | None = None
+            if memory_state.present:
+                if memory_state.scope != expected_memory_scope:
+                    raise RestoreReleaseRefused(
+                        "restored retained memory is outside the authenticated owner/tenant"
+                    )
+                if memory_evidence is None or memory_bundle_digest is None:
+                    raise RestoreReleaseRefused(
+                        "restored retained memory requires current deletion evidence"
+                    )
+                if memory_authority is None:
+                    raise RestoreReleaseRefused(
+                        "restored retained memory requires a host-owned memory authority"
+                    )
+                if memory_evidence.scope != expected_memory_scope:
+                    raise RestoreReleaseRefused(
+                        "restored retained memory is outside the authenticated owner/tenant"
+                    )
+                if memory_evidence.provenance_sha256.lower() != durable_marker.provenance_sha256:
+                    raise RestoreReleaseRefused(
+                        "retained memory evidence provenance does not match the quarantine marker"
+                    )
+                memory_proof = _verify_memory_proof(
+                    connection,
+                    marker=durable_marker,
+                    scope=expected_memory_scope,
+                    evidence=memory_evidence,
+                    now=now,
+                )
+                if (
+                    memory_proof.evidence_digest != memory_bundle_digest
+                    or memory_bundle_digest != memory_state.evidence_digest
+                ):
+                    raise RestoreReleaseConflict(
+                        "retained memory evidence does not match the durable release state"
+                    )
+            else:
+                if memory_evidence is not None or memory_authority is not None:
+                    raise RestoreReleaseRefused(
+                        "restored snapshot has no retained-memory state to prove"
+                    )
             attestation = _require_release_authority(authority, state=state, now=now)
-            _expire_restored_leases(connection, principal=principal, now=now)
+            if memory_state.present:
+                if memory_evidence is None or memory_authority is None:
+                    raise RestoreReleaseRefused(
+                        "restored retained memory requires a host-owned memory authority"
+                    )
+                try:
+                    attested_memory_digest = require_restored_memory_attestation(
+                        memory_authority,
+                        evidence=memory_evidence,
+                        marker=durable_marker,
+                    )
+                except RestoreMemoryConflict as exc:
+                    raise RestoreReleaseConflict(str(exc)) from exc
+                except RestoreMemoryRefused as exc:
+                    raise RestoreReleaseRefused(str(exc)) from exc
+                if attested_memory_digest != memory_bundle_digest:
+                    raise RestoreReleaseConflict(
+                        "retained memory evidence changed during release attestation"
+                    )
+            rechecked_now = _sample_clock(clock)
+            if rechecked_now < now:
+                raise RestoreReleaseRefused("trusted release clock regressed during attestation")
+            if rechecked_now >= _require_utc(attestation.valid_until, "authority validity"):
+                raise RestoreReleaseRefused(
+                    "host release authority verdict has expired during attestation"
+                )
+            if memory_state.present:
+                if memory_evidence is None or memory_proof is None:
+                    raise RestoreReleaseRefused(
+                        "restored retained memory requires current deletion evidence"
+                    )
+                revertified = _verify_memory_proof(
+                    connection,
+                    marker=durable_marker,
+                    scope=expected_memory_scope,
+                    evidence=memory_evidence,
+                    now=rechecked_now,
+                )
+                if revertified != memory_proof:
+                    raise RestoreReleaseConflict(
+                        "retained memory deletion proof changed during attestation"
+                    )
+            _expire_restored_leases(connection, principal=principal, now=rechecked_now)
             connection.execute(_RELEASE_CREATE)
             connection.execute(
                 "INSERT INTO yantra_restore_release"
@@ -1216,7 +1409,7 @@ def release_restored_database(
                     len(state.artifact_ids),
                     len(state.tombstone_digests),
                     len(attestation.enforced_tombstone_digests),
-                    _utc_text(now),
+                    _utc_text(rechecked_now),
                 ),
             )
             connection.execute(f"DROP TABLE {QUARANTINE_TABLE}")
@@ -1240,7 +1433,7 @@ def release_restored_database(
                 artifact_deletion_count=len(state.artifact_ids),
                 tombstone_count=len(state.tombstone_digests),
                 enforced_tombstone_count=len(attestation.enforced_tombstone_digests),
-                released_at=now,
+                released_at=rechecked_now,
             )
     finally:
         try:
