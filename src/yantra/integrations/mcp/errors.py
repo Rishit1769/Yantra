@@ -12,7 +12,13 @@ __all__ = [
     "ExternalTransportError",
     "InvalidServerIdentityError",
     "InvalidToolDescriptorError",
+    "JsonRpcMalformedError",
+    "JsonRpcRemoteError",
     "McpAdapterError",
+    "McpProtocolVersionError",
+    "McpRoundTripLimitError",
+    "McpServerRequestLimitError",
+    "McpSessionClosedError",
     "ProhibitedExternalOperationError",
     "ToolChangePendingReviewError",
     "UnknownExternalToolError",
@@ -43,6 +49,44 @@ class ExternalProtocolError(McpAdapterError):
     code = "external_protocol_error"
 
 
+class JsonRpcMalformedError(ExternalProtocolError):
+    """A JSON-RPC frame was malformed, oversized or violated framing bounds."""
+
+    code = "jsonrpc_malformed"
+
+
+class JsonRpcRemoteError(ExternalProtocolError):
+    """The external service returned a JSON-RPC error object.
+
+    Only the bounded numeric code is retained; server-supplied error text is
+    never echoed.
+    """
+
+    code = "jsonrpc_remote_error"
+
+    def __init__(self, rpc_code: int) -> None:
+        self.rpc_code = rpc_code
+        super().__init__(f"external service returned JSON-RPC error code {rpc_code}")
+
+
+class McpProtocolVersionError(ExternalProtocolError):
+    """The external service selected an unsupported protocol revision."""
+
+    code = "mcp_protocol_version_unsupported"
+
+
+class McpServerRequestLimitError(ExternalProtocolError):
+    """A session exceeded its bounded server-originated request budget."""
+
+    code = "mcp_server_request_limit"
+
+
+class McpRoundTripLimitError(ExternalProtocolError):
+    """One request exceeded its bounded server round-trip budget."""
+
+    code = "mcp_round_trip_limit"
+
+
 class ExternalServiceUnavailableError(McpAdapterError):
     """The external service is unavailable; new invocations are refused."""
 
@@ -57,6 +101,12 @@ class ExternalTransportError(McpAdapterError):
     """
 
     code = "external_transport_error"
+
+
+class McpSessionClosedError(ExternalTransportError):
+    """The external service session closed or could not be reached."""
+
+    code = "mcp_session_closed"
 
 
 class DuplicateExternalToolError(McpAdapterError):
