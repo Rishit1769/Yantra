@@ -40,6 +40,7 @@ readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 readonly SERVICE_DIR="$REPO_ROOT/infra/persistence-service"
 readonly PARITY_TEST="tests/unit/test_v1_persistence_transition_parity.py"
+readonly STORE_PARITY_TEST="tests/unit/test_v1_distributed_store_parity.py"
 
 log() { printf '[verify-postgres] %s\n' "$*" >&2; }
 die() { printf '[verify-postgres] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -101,6 +102,7 @@ require_command awk
 [ -f "$SERVICE_DIR/prisma/schema.prisma" ] || die "missing Prisma schema"
 [ -d "$SERVICE_DIR/prisma/migrations" ] || die "missing Prisma migrations"
 [ -f "$REPO_ROOT/$PARITY_TEST" ] || die "missing $PARITY_TEST"
+[ -f "$REPO_ROOT/$STORE_PARITY_TEST" ] || die "missing $STORE_PARITY_TEST"
 
 # A short, fixed base keeps the Unix socket within the platform address limit.
 WORK="$(mktemp -d /tmp/yantra-pg-fixture.XXXXXX)"
@@ -279,6 +281,14 @@ log "running Python transition/checkpoint parity against the fixture"
   YANTRA_FIXTURE_POSTGRES_URL="$FIXTURE_URL" \
   YANTRA_REQUIRE_LIVE_PG=1 \
   uv run pytest "$PARITY_TEST" -q -p no:cacheprovider
+)
+
+log "running Python distributed-store parity against the fixture"
+(
+  cd "$REPO_ROOT"
+  YANTRA_FIXTURE_POSTGRES_URL="$FIXTURE_URL" \
+  YANTRA_REQUIRE_LIVE_PG=1 \
+  uv run pytest "$STORE_PARITY_TEST" -q -p no:cacheprovider
 )
 
 log "live PostgreSQL verification passed (PostgreSQL $PG_VERSION, $PG_SOURCE)"

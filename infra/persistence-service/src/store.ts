@@ -18,13 +18,31 @@ import type {
   AcquireWorkerLeaseInput,
   AppendEventInput,
   AppendMessageInput,
+  AuthorizeCoordinationEffectInput,
   AuthorizeEffectAttemptInput,
+  CancelCoordinationTaskInput,
+  ClaimCoordinationTaskInput,
+  CoordinationCancelResult,
+  CoordinationClaimResult,
+  CoordinationEffectRecord,
+  CoordinationEffectResult,
+  CoordinationExpireResult,
+  CoordinationLeaseResult,
+  CoordinationReconcileResult,
+  CoordinationSettleResult,
+  CoordinationTaskRecord,
   CreateRunInput,
   CreateSessionInput,
+  ExpireCoordinationInput,
   MemorySearchInput,
+  ReconcileCoordinationEffectInput,
+  RecordCoordinationEffectOutcomeInput,
   RecordExecutionOutcomeInput,
+  RegisterCoordinationTaskInput,
+  RenewCoordinationLeaseInput,
   RunTransitionInput,
   RunTransitionResult,
+  SettleCoordinationTaskInput,
   StoredAuthorizedEffectAttempt,
   StoredCheckpoint,
   StoredEvent,
@@ -174,6 +192,66 @@ export interface EffectAuthorizationStore {
     identity: WorkloadIdentity,
     input: AuthorizeEffectAttemptInput,
   ): Promise<StoredAuthorizedEffectAttempt>;
+}
+
+/**
+ * Optional PostgreSQL-authoritative distributed coordination capability
+ * (dream_build.md 26.2, 26.5). It implements the Python `LeaseStore` protocol:
+ * every mutation is a transaction conditional on `(task_id, fence, lease_id)`
+ * and returns a typed `code` result (including stale fence/expired lease)
+ * rather than an HTTP conflict. All records are owner/tenant scoped by the
+ * authenticated identity; `ownerId` in the task definition is cross-checked
+ * against it. A store that does not implement this port fails closed with 503.
+ */
+export interface CoordinationLeaseStore {
+  registerTask(
+    identity: WorkloadIdentity,
+    input: RegisterCoordinationTaskInput,
+  ): Promise<CoordinationTaskRecord>;
+  getTask(identity: WorkloadIdentity, taskId: string): Promise<CoordinationTaskRecord | null>;
+  listEffects(
+    identity: WorkloadIdentity,
+    taskId: string,
+  ): Promise<readonly CoordinationEffectRecord[]>;
+  claim(
+    identity: WorkloadIdentity,
+    taskId: string,
+    input: ClaimCoordinationTaskInput,
+  ): Promise<CoordinationClaimResult>;
+  renew(
+    identity: WorkloadIdentity,
+    taskId: string,
+    input: RenewCoordinationLeaseInput,
+  ): Promise<CoordinationLeaseResult>;
+  authorizeEffect(
+    identity: WorkloadIdentity,
+    taskId: string,
+    input: AuthorizeCoordinationEffectInput,
+  ): Promise<CoordinationEffectResult>;
+  recordEffectOutcome(
+    identity: WorkloadIdentity,
+    taskId: string,
+    input: RecordCoordinationEffectOutcomeInput,
+  ): Promise<CoordinationEffectResult>;
+  settle(
+    identity: WorkloadIdentity,
+    taskId: string,
+    input: SettleCoordinationTaskInput,
+  ): Promise<CoordinationSettleResult>;
+  cancel(
+    identity: WorkloadIdentity,
+    taskId: string,
+    input: CancelCoordinationTaskInput,
+  ): Promise<CoordinationCancelResult>;
+  expire(
+    identity: WorkloadIdentity,
+    input: ExpireCoordinationInput,
+  ): Promise<CoordinationExpireResult>;
+  reconcileEffect(
+    identity: WorkloadIdentity,
+    taskId: string,
+    input: ReconcileCoordinationEffectInput,
+  ): Promise<CoordinationReconcileResult>;
 }
 
 /**

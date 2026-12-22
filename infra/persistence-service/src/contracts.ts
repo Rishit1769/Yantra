@@ -2164,3 +2164,454 @@ export function parseMemorySearch(body: Record<string, unknown>): MemorySearchIn
     searchStrategy: "keyword",
   };
 }
+
+/**
+ * Distributed coordination contract (dream_build.md 26.2, 26.5).
+ *
+ * These are the wire shapes for the PostgreSQL-authoritative `LeaseStore`
+ * port. They mirror the frozen Python contracts in `yantra.distributed.models`
+ * and the typed CAS codes in `yantra.distributed.store`; mutations always
+ * answer 200 with a typed `code` (including stale fence, expired lease and
+ * duplicate claim) rather than an HTTP conflict.
+ */
+export const COORDINATION_SCHEMA_VERSION = "yantra.coordination.v1" as const;
+
+export const COORDINATION_CODES = [
+  "ok",
+  "task_not_found",
+  "task_not_claimable",
+  "duplicate_claim",
+  "blocked_unknown_effect",
+  "stale_fence",
+  "lease_expired",
+  "task_cancelled",
+  "deadline_exceeded",
+  "duplicate_effect",
+  "effect_not_found",
+  "effect_not_in_flight",
+  "effect_not_unknown",
+  "in_flight_effects",
+] as const;
+export type CoordinationCode = (typeof COORDINATION_CODES)[number];
+
+export const COORDINATION_TASK_STATUSES = [
+  "pending",
+  "leased",
+  "reconciliation_required",
+  "completed",
+  "cancelled",
+] as const;
+export type CoordinationTaskStatus = (typeof COORDINATION_TASK_STATUSES)[number];
+
+export const COORDINATION_LEASE_STATES = [
+  "active",
+  "expired",
+  "released",
+  "cancelled",
+] as const;
+export type CoordinationLeaseState = (typeof COORDINATION_LEASE_STATES)[number];
+
+export const COORDINATION_EFFECT_STATES = [
+  "in_flight",
+  "succeeded",
+  "failed",
+  "outcome_unknown",
+  "not_executed",
+] as const;
+export type CoordinationEffectState = (typeof COORDINATION_EFFECT_STATES)[number];
+
+export const COORDINATION_RESOLUTIONS = ["succeeded", "failed", "not_executed"] as const;
+export type CoordinationResolution = (typeof COORDINATION_RESOLUTIONS)[number];
+
+export const COORDINATION_EFFECT_OUTCOMES = ["succeeded", "failed"] as const;
+export type CoordinationEffectOutcome = (typeof COORDINATION_EFFECT_OUTCOMES)[number];
+
+export interface CoordinationResourceVector {
+  readonly execution: number;
+  readonly memoryBytes: number;
+  readonly cpuMillicores: number;
+  readonly diskBytes: number;
+  readonly providerRequests: number;
+  readonly workerSlots: number;
+}
+
+export interface CoordinationArtifactRef {
+  readonly artifactId: string;
+  readonly uri: string;
+  readonly sha256: string;
+  readonly expiresAt: number;
+  readonly scope: string;
+  readonly lineage: readonly string[];
+}
+
+export interface CoordinationTaskDefinition {
+  readonly ownerId: string;
+  readonly runId: string;
+  readonly taskId: string;
+  readonly definitionDigest: string;
+  readonly allowedTools: readonly string[];
+  readonly resourceReservation: CoordinationResourceVector;
+  readonly deadline: number;
+  readonly policyEpoch: number;
+  readonly artifactRefs: readonly CoordinationArtifactRef[];
+  readonly requiredCapabilities: readonly string[];
+}
+
+export interface CoordinationLeaseView {
+  readonly leaseId: string;
+  readonly taskId: string;
+  readonly workerId: string;
+  readonly fence: number;
+  readonly state: CoordinationLeaseState;
+  readonly claimedAt: number;
+  readonly expiresAt: number;
+}
+
+export interface CoordinationEffectRecord {
+  readonly effectId: string;
+  readonly taskId: string;
+  readonly leaseId: string;
+  readonly fence: number;
+  readonly state: CoordinationEffectState;
+  readonly authorizedAt: number;
+  readonly resolvedAt: number | null;
+}
+
+export interface CoordinationTaskRecord {
+  readonly taskId: string;
+  readonly definition: CoordinationTaskDefinition;
+  readonly fence: number;
+  readonly status: CoordinationTaskStatus;
+  readonly lease: CoordinationLeaseView | null;
+  readonly resultDigest: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface RegisterCoordinationTaskInput {
+  readonly definition: CoordinationTaskDefinition;
+  readonly now: number;
+}
+
+export interface ClaimCoordinationTaskInput {
+  readonly workerId: string;
+  readonly leaseId: string;
+  readonly now: number;
+  readonly leaseTtl: number;
+}
+
+export interface RenewCoordinationLeaseInput {
+  readonly leaseId: string;
+  readonly fence: number;
+  readonly now: number;
+  readonly leaseTtl: number;
+}
+
+export interface AuthorizeCoordinationEffectInput {
+  readonly leaseId: string;
+  readonly fence: number;
+  readonly effectId: string;
+  readonly now: number;
+}
+
+export interface RecordCoordinationEffectOutcomeInput extends AuthorizeCoordinationEffectInput {
+  readonly outcome: CoordinationEffectOutcome;
+}
+
+export interface SettleCoordinationTaskInput {
+  readonly leaseId: string;
+  readonly fence: number;
+  readonly resultDigest: string;
+  readonly now: number;
+}
+
+export interface CancelCoordinationTaskInput {
+  readonly now: number;
+}
+
+export interface ExpireCoordinationInput {
+  readonly now: number;
+}
+
+export interface ReconcileCoordinationEffectInput {
+  readonly effectId: string;
+  readonly resolution: CoordinationResolution;
+  readonly now: number;
+}
+
+export interface CoordinationClaimResult {
+  readonly code: CoordinationCode;
+  readonly task: CoordinationTaskRecord | null;
+  readonly lease: CoordinationLeaseView | null;
+}
+
+export interface CoordinationLeaseResult {
+  readonly code: CoordinationCode;
+  readonly task: CoordinationTaskRecord | null;
+  readonly lease: CoordinationLeaseView | null;
+}
+
+export interface CoordinationEffectResult {
+  readonly code: CoordinationCode;
+  readonly task: CoordinationTaskRecord | null;
+  readonly effect: CoordinationEffectRecord | null;
+}
+
+export interface CoordinationSettleResult {
+  readonly code: CoordinationCode;
+  readonly task: CoordinationTaskRecord | null;
+  readonly unknownEffects: readonly CoordinationEffectRecord[];
+}
+
+export interface CoordinationCancelResult {
+  readonly code: CoordinationCode;
+  readonly task: CoordinationTaskRecord | null;
+  readonly cancelledLease: CoordinationLeaseView | null;
+}
+
+export interface CoordinationExpireResult {
+  readonly expiredLeases: readonly CoordinationLeaseView[];
+  readonly unknownEffects: readonly CoordinationEffectRecord[];
+  readonly tasks: readonly CoordinationTaskRecord[];
+}
+
+export interface CoordinationReconcileResult {
+  readonly code: CoordinationCode;
+  readonly task: CoordinationTaskRecord | null;
+  readonly effect: CoordinationEffectRecord | null;
+}
+
+function requireFiniteNumber(
+  value: unknown,
+  field: string,
+  { min = -Number.MAX_VALUE, minExclusive = false }: { min?: number; minExclusive?: boolean } = {},
+): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new ValidationError(`${field} must be a finite number`);
+  }
+  if (minExclusive ? value <= min : value < min) {
+    throw new ValidationError(`${field} is out of range`);
+  }
+  return value;
+}
+
+function requireNonEmptyStringArray(value: unknown, field: string): readonly string[] {
+  if (!Array.isArray(value) || value.length > 256) {
+    throw new ValidationError(`${field} must be an array of at most 256 strings`);
+  }
+  return value.map((entry, index) => requireString(entry, `${field}[${index}]`, { max: 256 }));
+}
+
+function parseCoordinationResourceVector(value: unknown, field: string): CoordinationResourceVector {
+  const record = asObject(value);
+  assertKnownKeys(record, [
+    "execution",
+    "memoryBytes",
+    "cpuMillicores",
+    "diskBytes",
+    "providerRequests",
+    "workerSlots",
+  ]);
+  const dimension = (name: string): number => {
+    const raw = record[name] ?? 0;
+    return requireSafeInteger(raw, `${field}.${name}`, { min: 0 });
+  };
+  return {
+    execution: dimension("execution"),
+    memoryBytes: dimension("memoryBytes"),
+    cpuMillicores: dimension("cpuMillicores"),
+    diskBytes: dimension("diskBytes"),
+    providerRequests: dimension("providerRequests"),
+    workerSlots: dimension("workerSlots"),
+  };
+}
+
+function parseCoordinationArtifactRefs(value: unknown, field: string): readonly CoordinationArtifactRef[] {
+  if (value === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value) || value.length > 64) {
+    throw new ValidationError(`${field} must be an array of at most 64 artifacts`);
+  }
+  return value.map((entry, index) => {
+    const item = asObject(entry);
+    assertKnownKeys(item, ["artifactId", "uri", "sha256", "expiresAt", "scope", "lineage"]);
+    const lineageRaw = item["lineage"] ?? [];
+    if (!Array.isArray(lineageRaw) || lineageRaw.length > 64) {
+      throw new ValidationError(`${field}[${index}].lineage must be an array of at most 64 strings`);
+    }
+    const sha256 = requireString(item["sha256"], `${field}[${index}].sha256`, { max: 64 });
+    if (!/^[0-9a-f]{64}$/.test(sha256)) {
+      throw new ValidationError(`${field}[${index}].sha256 must be 64 lowercase hex characters`);
+    }
+    return {
+      artifactId: requireString(item["artifactId"], `${field}[${index}].artifactId`, { max: 128 }),
+      uri: requireString(item["uri"], `${field}[${index}].uri`, { max: 1024 }),
+      sha256,
+      expiresAt: requireFiniteNumber(item["expiresAt"], `${field}[${index}].expiresAt`, { min: 0 }),
+      scope: requireString(item["scope"], `${field}[${index}].scope`, { max: 128 }),
+      lineage: lineageRaw.map((ref, refIndex) =>
+        requireString(ref, `${field}[${index}].lineage[${refIndex}]`, { max: 256 }),
+      ),
+    };
+  });
+}
+
+export function parseCoordinationTaskDefinition(
+  value: unknown,
+  field = "definition",
+): CoordinationTaskDefinition {
+  const record = asObject(value);
+  assertKnownKeys(record, [
+    "ownerId",
+    "runId",
+    "taskId",
+    "definitionDigest",
+    "allowedTools",
+    "resourceReservation",
+    "deadline",
+    "policyEpoch",
+    "artifactRefs",
+    "requiredCapabilities",
+  ]);
+  const ownerId = requireUuid(record["ownerId"], `${field}.ownerId`);
+  const reservation = parseCoordinationResourceVector(
+    record["resourceReservation"],
+    `${field}.resourceReservation`,
+  );
+  if (
+    reservation.execution === 0 &&
+    reservation.memoryBytes === 0 &&
+    reservation.cpuMillicores === 0 &&
+    reservation.diskBytes === 0 &&
+    reservation.providerRequests === 0 &&
+    reservation.workerSlots === 0
+  ) {
+    throw new ValidationError(`${field}.resourceReservation must reserve at least one resource`);
+  }
+  return {
+    ownerId,
+    runId: requireUuid(record["runId"], `${field}.runId`),
+    taskId: requireUuid(record["taskId"], `${field}.taskId`),
+    definitionDigest: requireString(record["definitionDigest"], `${field}.definitionDigest`, { max: 128 }),
+    allowedTools: record["allowedTools"] === undefined
+      ? []
+      : requireNonEmptyStringArray(record["allowedTools"], `${field}.allowedTools`),
+    resourceReservation: reservation,
+    deadline: requireFiniteNumber(record["deadline"], `${field}.deadline`, {
+      min: 0,
+      minExclusive: true,
+    }),
+    policyEpoch: requireSafeInteger(record["policyEpoch"] ?? 0, `${field}.policyEpoch`, { min: 0 }),
+    artifactRefs: parseCoordinationArtifactRefs(record["artifactRefs"], `${field}.artifactRefs`),
+    requiredCapabilities: record["requiredCapabilities"] === undefined
+      ? []
+      : requireNonEmptyStringArray(record["requiredCapabilities"], `${field}.requiredCapabilities`),
+  };
+}
+
+function parseNow(record: Record<string, unknown>): number {
+  return requireFiniteNumber(record["now"], "now");
+}
+
+function parseFence(value: unknown, field = "fence"): number {
+  return requireSafeInteger(value, field, { min: 1, max: 2_147_483_647 });
+}
+
+export function parseRegisterCoordinationTask(body: unknown): RegisterCoordinationTaskInput {
+  const record = asObject(body);
+  assertKnownKeys(record, ["definition", "now"]);
+  return { definition: parseCoordinationTaskDefinition(record["definition"]), now: parseNow(record) };
+}
+
+export function parseClaimCoordinationTask(body: unknown): ClaimCoordinationTaskInput {
+  const record = asObject(body);
+  assertKnownKeys(record, ["workerId", "leaseId", "now", "leaseTtl"]);
+  return {
+    workerId: requireUuid(record["workerId"], "workerId"),
+    leaseId: requireUuid(record["leaseId"], "leaseId"),
+    now: parseNow(record),
+    leaseTtl: requireFiniteNumber(record["leaseTtl"], "leaseTtl", { min: 0, minExclusive: true }),
+  };
+}
+
+export function parseRenewCoordinationLease(body: unknown): RenewCoordinationLeaseInput {
+  const record = asObject(body);
+  assertKnownKeys(record, ["leaseId", "fence", "now", "leaseTtl"]);
+  return {
+    leaseId: requireUuid(record["leaseId"], "leaseId"),
+    fence: parseFence(record["fence"]),
+    now: parseNow(record),
+    leaseTtl: requireFiniteNumber(record["leaseTtl"], "leaseTtl", { min: 0, minExclusive: true }),
+  };
+}
+
+export function parseAuthorizeCoordinationEffect(body: unknown): AuthorizeCoordinationEffectInput {
+  const record = asObject(body);
+  assertKnownKeys(record, ["leaseId", "fence", "effectId", "now"]);
+  return {
+    leaseId: requireUuid(record["leaseId"], "leaseId"),
+    fence: parseFence(record["fence"]),
+    effectId: requireUuid(record["effectId"], "effectId"),
+    now: parseNow(record),
+  };
+}
+
+export function parseRecordCoordinationEffectOutcome(
+  body: unknown,
+): RecordCoordinationEffectOutcomeInput {
+  const record = asObject(body);
+  assertKnownKeys(record, ["leaseId", "fence", "effectId", "outcome", "now"]);
+  const outcome = record["outcome"];
+  if (outcome !== "succeeded" && outcome !== "failed") {
+    throw new ValidationError("outcome must be succeeded or failed");
+  }
+  return {
+    leaseId: requireUuid(record["leaseId"], "leaseId"),
+    fence: parseFence(record["fence"]),
+    effectId: requireUuid(record["effectId"], "effectId"),
+    outcome,
+    now: parseNow(record),
+  };
+}
+
+export function parseSettleCoordinationTask(body: unknown): SettleCoordinationTaskInput {
+  const record = asObject(body);
+  assertKnownKeys(record, ["leaseId", "fence", "resultDigest", "now"]);
+  return {
+    leaseId: requireUuid(record["leaseId"], "leaseId"),
+    fence: parseFence(record["fence"]),
+    resultDigest: requireString(record["resultDigest"], "resultDigest", { max: 512 }),
+    now: parseNow(record),
+  };
+}
+
+export function parseCancelCoordinationTask(body: unknown): CancelCoordinationTaskInput {
+  const record = asObject(body);
+  assertKnownKeys(record, ["now"]);
+  return { now: parseNow(record) };
+}
+
+export function parseExpireCoordination(body: unknown): ExpireCoordinationInput {
+  const record = asObject(body);
+  assertKnownKeys(record, ["now"]);
+  return { now: parseNow(record) };
+}
+
+export function parseReconcileCoordinationEffect(body: unknown): ReconcileCoordinationEffectInput {
+  const record = asObject(body);
+  assertKnownKeys(record, ["effectId", "resolution", "now"]);
+  const resolution = record["resolution"];
+  if (
+    resolution !== "succeeded" &&
+    resolution !== "failed" &&
+    resolution !== "not_executed"
+  ) {
+    throw new ValidationError("resolution must be succeeded, failed or not_executed");
+  }
+  return {
+    effectId: requireUuid(record["effectId"], "effectId"),
+    resolution,
+    now: parseNow(record),
+  };
+}

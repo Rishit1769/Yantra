@@ -202,6 +202,8 @@ const REQUIRED_UNIQUE = [
   ["memory_index_entry", ["memory_id", "owner_id", "tenant_id", "source_epoch"], "one index entry per memory and epoch"],
   ["memory_retention_evidence", ["memory_id", "owner_id", "tenant_id", "source_epoch"], "one retention evidence per memory and epoch"],
   ["memory_revocation", ["revocation_id", "owner_id", "tenant_id"], "addressable revocation evidence"],
+  ["coordination_task", ["task_id", "owner_id", "tenant_id"], "scoped exact coordination task tuple"],
+  ["coordination_lease", ["task_id", "fence"], "strictly increasing fence per task"],
 ];
 for (const [table, tuple, why] of REQUIRED_UNIQUE) {
   if (!hasUnique(table, tuple)) fail(`${table} is missing unique(${tuple.join(", ")}) for ${why}`);
@@ -221,6 +223,9 @@ if (!/CREATE INDEX "memory_index_entry_lexemes_idx" ON "memory_index_entry" USIN
 }
 for (const table of ["memory_index_epoch", "memory_index_entry", "memory_retention_evidence", "memory_revocation"]) {
   if (!tables.has(table)) fail(`protected memory foundation table ${table} is missing`);
+}
+for (const table of ["coordination_task", "coordination_lease", "coordination_effect"]) {
+  if (!tables.has(table)) fail(`distributed coordination table ${table} is missing`);
 }
 
 // Custom (non-Prisma-expressible) invariants for protected keyword memory. The
@@ -268,6 +273,18 @@ if (process.argv[2] === undefined) {
     [
       "a nonnegative revocation epoch check",
       /ADD CONSTRAINT "memory_revocation_source_epoch_nonnegative" CHECK \("source_epoch" >= 0\)/,
+    ],
+    [
+      "a single ACTIVE coordination lease per task",
+      /CREATE UNIQUE INDEX "coordination_lease_single_active_idx"\s+ON "coordination_lease"\("task_id"\) WHERE "state" = 'active';/,
+    ],
+    [
+      "a strictly monotonic coordination lease fence trigger",
+      /CREATE FUNCTION "yantra_coordination_lease_fence_monotonic"\(\) RETURNS trigger[\s\S]*?RAISE EXCEPTION 'coordination lease fence must increase monotonically';[\s\S]*?END;[\s\S]*?CREATE TRIGGER "coordination_lease_fence_monotonic_trigger"\s+BEFORE INSERT ON "coordination_lease"/,
+    ],
+    [
+      "a nondecreasing coordination task fence trigger",
+      /CREATE TRIGGER "coordination_task_fence_monotonic_trigger"\s+BEFORE UPDATE OF "fence" ON "coordination_task"/,
     ],
   ];
   for (const [label, pattern] of CUSTOM_REQUIRED) {

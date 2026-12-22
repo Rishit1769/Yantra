@@ -24,6 +24,17 @@
  *   POST /v1/executions/{id}/outcome    settle one dispatched tool execution
  *   POST /v1/effects/authorize-attempt  admit one pre-provisioned first effect attempt
  *   POST /v1/memory/search              bounded owner-scoped keyword memory search
+ *   POST /v1/coordination/tasks         register one coordination task snapshot
+ *   GET  /v1/coordination/{taskId}      read one coordination task or null
+ *   GET  /v1/coordination/{taskId}/effects list effects for a task
+ *   POST /v1/coordination/{taskId}/claim CAS claim a pending task with next fence
+ *   POST /v1/coordination/{taskId}/renew CAS renew a live lease
+ *   POST /v1/coordination/{taskId}/effects CAS authorize an in-flight effect
+ *   POST /v1/coordination/{taskId}/outcomes CAS record a known effect outcome
+ *   POST /v1/coordination/{taskId}/settle CAS settle a task under its lease
+ *   POST /v1/coordination/{taskId}/cancel cancel a task and revoke its lease
+ *   POST /v1/coordination/{taskId}/reconcile resolve an outcome-unknown effect
+ *   POST /v1/coordination/expire        expire overdue leases and report unknowns
  *
  * TLS is terminated by the deployment proxy in front of this handler; the
  * bearer token is only meaningful over an authenticated transport. JSON bodies
@@ -54,14 +65,30 @@ import {
   parseAppendEvent,
   parseAppendMessage,
   parseAcquireWorkerLease,
+  parseAuthorizeCoordinationEffect,
   parseAuthorizeEffectAttempt,
+  parseCancelCoordinationTask,
+  parseClaimCoordinationTask,
   parseCreateRun,
   parseCreateSession,
   parseCursor,
+  parseExpireCoordination,
   parseMemorySearch,
   parsePageLimit,
+  parseReconcileCoordinationEffect,
+  parseRecordCoordinationEffectOutcome,
   parseRecordExecutionOutcome,
+  parseRegisterCoordinationTask,
+  parseRenewCoordinationLease,
   parseRunTransition,
+  parseSettleCoordinationTask,
+  type CoordinationCancelResult,
+  type CoordinationClaimResult,
+  type CoordinationEffectResult,
+  type CoordinationExpireResult,
+  type CoordinationLeaseResult,
+  type CoordinationReconcileResult,
+  type CoordinationSettleResult,
   type MemorySearchHit,
   type MemorySearchInput,
   type Scope,
@@ -82,6 +109,7 @@ import {
 import {
   isMemorySearchBackendIdentity,
   type AdmittedMemorySearchStore,
+  type CoordinationLeaseStore,
   type EffectAuthorizationStore,
   type MemorySearchStore,
   type PersistenceStore,
@@ -356,6 +384,10 @@ export function createServiceHandler(options: HandlerOptions): ServiceHandler {
         return await searchMemory(context);
       }
 
+      if (segments[1] === "coordination") {
+        return await routeCoordination(context, method);
+      }
+
       throw new NotFoundError("the requested route does not exist");
     } catch (error) {
       return errorResponse(error);
@@ -569,6 +601,226 @@ function effectAuthorizationConfirmation(authorized: StoredAuthorizedEffectAttem
  * a host adapter that does not implement it must fail closed rather than fall
  * back to caller-supplied authority.
  */
+async function routeCoordination(
+  context: RouteContext,
+  method: string,
+): Promise<ServiceResponse> {
+  const segments = context.segments;
+  if (segments.length === 3 && segments[2] === "tasks") {
+    if (method !== "POST") {
+      throw new MethodNotAllowedError();
+    }
+    return await registerCoordinationTask(context);
+  }
+  if (segments.length === 3 && segments[2] === "expire") {
+    if (method !== "POST") {
+      throw new MethodNotAllowedError();
+    }
+    return await expireCoordination(context);
+  }
+  if (segments.length === 3) {
+    if (method !== "GET") {
+      throw new MethodNotAllowedError();
+    }
+    return await getCoordinationTask(context);
+  }
+  if (segments.length === 4) {
+    if (segments[3] === "effects") {
+      if (method === "GET") {
+        return await listCoordinationEffects(context);
+      }
+      if (method === "POST") {
+        return await authorizeCoordinationEffect(context);
+      }
+      throw new MethodNotAllowedError();
+    }
+    if (segments[3] === "claim") {
+      if (method !== "POST") {
+        throw new MethodNotAllowedError();
+      }
+      return await claimCoordinationTask(context);
+    }
+    if (segments[3] === "renew") {
+      if (method !== "POST") {
+        throw new MethodNotAllowedError();
+      }
+      return await renewCoordinationLease(context);
+    }
+    if (segments[3] === "outcomes") {
+      if (method !== "POST") {
+        throw new MethodNotAllowedError();
+      }
+      return await recordCoordinationEffectOutcome(context);
+    }
+    if (segments[3] === "settle") {
+      if (method !== "POST") {
+        throw new MethodNotAllowedError();
+      }
+      return await settleCoordinationTask(context);
+    }
+    if (segments[3] === "cancel") {
+      if (method !== "POST") {
+        throw new MethodNotAllowedError();
+      }
+      return await cancelCoordinationTask(context);
+    }
+    if (segments[3] === "reconcile") {
+      if (method !== "POST") {
+        throw new MethodNotAllowedError();
+      }
+      return await reconcileCoordinationEffect(context);
+    }
+  }
+  throw new NotFoundError("the requested route does not exist");
+}
+
+async function registerCoordinationTask(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "leases:write");
+  const body = requireBody(context.request);
+  crossCheckIdentity(body, context.identity);
+  const task = await requireCoordinationStore(context.store).registerTask(
+    context.identity,
+    parseRegisterCoordinationTask(body),
+  );
+  return json(200, versionEnvelope({ task }));
+}
+
+async function getCoordinationTask(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "leases:write");
+  const taskId = requirePathUuid(context.segment, "taskId");
+  const task = await requireCoordinationStore(context.store).getTask(context.identity, taskId);
+  return json(200, versionEnvelope({ task }));
+}
+
+async function listCoordinationEffects(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "leases:write");
+  const taskId = requirePathUuid(context.segment, "taskId");
+  const effects = await requireCoordinationStore(context.store).listEffects(
+    context.identity,
+    taskId,
+  );
+  return json(200, versionEnvelope({ effects }));
+}
+
+async function claimCoordinationTask(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "leases:write");
+  const taskId = requirePathUuid(context.segment, "taskId");
+  const body = requireBody(context.request);
+  crossCheckIdentity(body, context.identity);
+  const result: CoordinationClaimResult = await requireCoordinationStore(context.store).claim(
+    context.identity,
+    taskId,
+    parseClaimCoordinationTask(body),
+  );
+  return json(200, versionEnvelope({ result }));
+}
+
+async function renewCoordinationLease(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "leases:write");
+  const taskId = requirePathUuid(context.segment, "taskId");
+  const body = requireBody(context.request);
+  crossCheckIdentity(body, context.identity);
+  const result: CoordinationLeaseResult = await requireCoordinationStore(context.store).renew(
+    context.identity,
+    taskId,
+    parseRenewCoordinationLease(body),
+  );
+  return json(200, versionEnvelope({ result }));
+}
+
+async function authorizeCoordinationEffect(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "leases:write");
+  const taskId = requirePathUuid(context.segment, "taskId");
+  const body = requireBody(context.request);
+  crossCheckIdentity(body, context.identity);
+  const result: CoordinationEffectResult = await requireCoordinationStore(
+    context.store,
+  ).authorizeEffect(context.identity, taskId, parseAuthorizeCoordinationEffect(body));
+  return json(200, versionEnvelope({ result }));
+}
+
+async function recordCoordinationEffectOutcome(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "leases:write");
+  const taskId = requirePathUuid(context.segment, "taskId");
+  const body = requireBody(context.request);
+  crossCheckIdentity(body, context.identity);
+  const result: CoordinationEffectResult = await requireCoordinationStore(
+    context.store,
+  ).recordEffectOutcome(
+    context.identity,
+    taskId,
+    parseRecordCoordinationEffectOutcome(body),
+  );
+  return json(200, versionEnvelope({ result }));
+}
+
+async function settleCoordinationTask(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "leases:write");
+  const taskId = requirePathUuid(context.segment, "taskId");
+  const body = requireBody(context.request);
+  crossCheckIdentity(body, context.identity);
+  const result: CoordinationSettleResult = await requireCoordinationStore(context.store).settle(
+    context.identity,
+    taskId,
+    parseSettleCoordinationTask(body),
+  );
+  return json(200, versionEnvelope({ result }));
+}
+
+async function cancelCoordinationTask(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "leases:write");
+  const taskId = requirePathUuid(context.segment, "taskId");
+  const body = requireBody(context.request);
+  crossCheckIdentity(body, context.identity);
+  const result: CoordinationCancelResult = await requireCoordinationStore(context.store).cancel(
+    context.identity,
+    taskId,
+    parseCancelCoordinationTask(body),
+  );
+  return json(200, versionEnvelope({ result }));
+}
+
+async function expireCoordination(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "leases:write");
+  const body = requireBody(context.request);
+  crossCheckIdentity(body, context.identity);
+  const result: CoordinationExpireResult = await requireCoordinationStore(context.store).expire(
+    context.identity,
+    parseExpireCoordination(body),
+  );
+  return json(200, versionEnvelope({ result }));
+}
+
+async function reconcileCoordinationEffect(context: RouteContext): Promise<ServiceResponse> {
+  authorize(context.identity, "leases:write");
+  const taskId = requirePathUuid(context.segment, "taskId");
+  const body = requireBody(context.request);
+  crossCheckIdentity(body, context.identity);
+  const result: CoordinationReconcileResult = await requireCoordinationStore(
+    context.store,
+  ).reconcileEffect(
+    context.identity,
+    taskId,
+    parseReconcileCoordinationEffect(body),
+  );
+  return json(200, versionEnvelope({ result }));
+}
+
+/**
+ * Resolve the optional distributed coordination capability on the injected
+ * store. A deployment without it fails closed with 503 rather than pretending
+ * leases are durable.
+ */
+function requireCoordinationStore(store: PersistenceStore): CoordinationLeaseStore {
+  const candidate = store as Partial<CoordinationLeaseStore>;
+  if (typeof candidate.registerTask !== "function") {
+    throw new PersistenceUnavailableError(
+      "distributed coordination is not available for this deployment",
+    );
+  }
+  return candidate as CoordinationLeaseStore;
+}
+
 function requireEffectAuthorization(store: PersistenceStore): EffectAuthorizationStore {
   const candidate = store as Partial<EffectAuthorizationStore>;
   if (typeof candidate.authorizeEffectAttempt !== "function") {

@@ -41,7 +41,7 @@ if (!descriptorPath) {
 
 const primaryToken = randomUUID();
 const foreignToken = randomUUID();
-const scopes = ["sessions:read", "sessions:write", "events:read", "events:write"];
+const scopes = ["sessions:read", "sessions:write", "events:read", "events:write", "leases:write"];
 
 const primary = {
   subjectId: "fixture-primary",

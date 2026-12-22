@@ -178,6 +178,7 @@ model Owner {
   artifacts       Artifact[]
   evaluations     Evaluation[]
   transitionReceipts TransitionReceipt[]
+  coordinationTasks CoordinationTask[]
 
   @@unique([ownerId, tenantId])
   @@map("owner")
@@ -982,6 +983,78 @@ model Migration {
   appliedAt DateTime @default(now()) @map("applied_at") @db.Timestamptz(6)
 
   @@map("migration")
+}
+
+/// Authoritative distributed task coordination record (dream_build.md 26.2,
+/// 26.5). `fence` is monotonic per task and the current lease is the newest
+/// `coordination_lease` row; `definition` stores the immutable task snapshot.
+/// Composite owner/tenant scoping keeps every read and CAS write bounded to the
+/// authenticated workload identity.
+model CoordinationTask {
+  taskId       String   @id @map("task_id") @db.Uuid
+  ownerId      String   @map("owner_id") @db.Uuid
+  tenantId     String   @map("tenant_id") @db.Uuid
+  definition   Json     @map("definition")
+  fence        Int      @default(0) @map("fence")
+  status       String   @map("status")
+  resultDigest String?  @map("result_digest")
+  createdAt    Float    @map("created_at")
+  updatedAt    Float    @map("updated_at")
+
+  owner  Owner                @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Restrict)
+  leases CoordinationLease[]
+  effects CoordinationEffect[]
+
+  @@unique([taskId, ownerId, tenantId])
+  @@index([ownerId, tenantId])
+  @@map("coordination_task")
+}
+
+/// One fenced task claim. A partial unique index (in the custom migration
+/// block) allows at most one ACTIVE claim per task, and a trigger rejects any
+/// insert whose fence is not strictly greater than the task's existing maximum.
+model CoordinationLease {
+  leaseId    String @id @map("lease_id") @db.Uuid
+  taskId     String @map("task_id") @db.Uuid
+  ownerId    String @map("owner_id") @db.Uuid
+  tenantId   String @map("tenant_id") @db.Uuid
+  workerId   String @map("worker_id") @db.Uuid
+  fence      Int    @map("fence")
+  state      String @map("state")
+  claimedAt  Float  @map("claimed_at")
+  expiresAt  Float  @map("expires_at")
+  createdAt  Float  @map("created_at")
+
+  task CoordinationTask @relation(fields: [taskId, ownerId, tenantId], references: [taskId, ownerId, tenantId], onDelete: Cascade)
+
+  @@unique([taskId, fence])
+  @@unique([leaseId, taskId, ownerId, tenantId])
+  @@index([taskId, state])
+  @@index([taskId, expiresAt])
+  @@map("coordination_lease")
+}
+
+/// One authorized external effect under a live lease/fence. `state` records
+/// in-flight, terminal and `outcome_unknown`; (task_id, effect_id) is the
+/// idempotent authorization key and a duplicate authorization is a typed code.
+model CoordinationEffect {
+  effectId     String  @map("effect_id") @db.Uuid
+  taskId       String  @map("task_id") @db.Uuid
+  ownerId      String  @map("owner_id") @db.Uuid
+  tenantId     String  @map("tenant_id") @db.Uuid
+  leaseId      String  @map("lease_id") @db.Uuid
+  fence        Int     @map("fence")
+  state        String  @map("state")
+  authorizedAt Float   @map("authorized_at")
+  resolvedAt   Float?  @map("resolved_at")
+  createdAt    Float   @map("created_at")
+
+  task CoordinationTask @relation(fields: [taskId, ownerId, tenantId], references: [taskId, ownerId, tenantId], onDelete: Cascade)
+
+  @@id([taskId, effectId])
+  @@index([taskId, state])
+  @@index([ownerId, tenantId, state])
+  @@map("coordination_effect")
 }
 
 /// Exact replay receipt for one committed run transition. The canonical request

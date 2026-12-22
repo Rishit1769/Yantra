@@ -52,6 +52,7 @@ from yantra.distributed.models import (
     WorkerIdentity,
     WorkerLimits,
 )
+from yantra.distributed.postgres_store import PostgresLeaseStore
 from yantra.distributed.store import (
     CancelResult,
     ClaimResult,
@@ -101,6 +102,7 @@ __all__ = [
     "LeaseState",
     "LeaseStore",
     "LeaseView",
+    "PostgresLeaseStore",
     "QueueSaturatedError",
     "ReassignmentBlockedError",
     "ReconcileResolution",

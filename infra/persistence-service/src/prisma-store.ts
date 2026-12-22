@@ -33,7 +33,24 @@ import type {
   AcquireWorkerLeaseInput,
   AppendEventInput,
   AppendMessageInput,
+  AuthorizeCoordinationEffectInput,
   AuthorizeEffectAttemptInput,
+  CancelCoordinationTaskInput,
+  ClaimCoordinationTaskInput,
+  CoordinationCancelResult,
+  CoordinationClaimResult,
+  CoordinationCode,
+  CoordinationEffectRecord,
+  CoordinationEffectResult,
+  CoordinationExpireResult,
+  CoordinationLeaseResult,
+  CoordinationLeaseState,
+  CoordinationLeaseView,
+  CoordinationReconcileResult,
+  CoordinationSettleResult,
+  CoordinationTaskDefinition,
+  CoordinationTaskRecord,
+  CoordinationTaskStatus,
   CreateRunInput,
   CreateSessionInput,
   EffectClaimBinding,
@@ -41,14 +58,20 @@ import type {
   EffectEvidenceKind,
   EffectOutcome,
   ExecutionOutcome,
+  ExpireCoordinationInput,
   MessageRole,
   ProvenanceSource,
+  ReconcileCoordinationEffectInput,
+  RecordCoordinationEffectOutcomeInput,
   RecordEffectEvidenceInput,
   RecordExecutionOutcomeInput,
   RedeemEffectClaimInput,
+  RegisterCoordinationTaskInput,
+  RenewCoordinationLeaseInput,
   RunState,
   RunTransitionInput,
   RunTransitionResult,
+  SettleCoordinationTaskInput,
   SettleEffectAttemptInput,
   StoredAuthorizedEffectAttempt,
   StoredCheckpoint,
@@ -82,6 +105,7 @@ import {
   executionOutcomeDigest,
   isTerminalRunState,
   parseAuthorizeEffectAttempt,
+  parseCoordinationTaskDefinition,
   parseRecordEffectEvidence,
   parseRedeemEffectClaim,
   parseSettleEffectAttempt,
@@ -95,6 +119,7 @@ import {
   PersistenceUnavailableError,
 } from "./errors.js";
 import type {
+  CoordinationLeaseStore,
   EffectAuthorizationStore,
   EventPage,
   MessagePage,
@@ -254,7 +279,9 @@ const MAX_FENCING_VERSION = 2_147_483_647;
 
 type Transaction = Prisma.TransactionClient;
 
-export class PrismaPersistenceStore implements PersistenceStore, EffectAuthorizationStore {
+export class PrismaPersistenceStore
+  implements PersistenceStore, EffectAuthorizationStore, CoordinationLeaseStore
+{
   readonly #client: PrismaClient;
   readonly #effectAuthority: TrustedEffectAuthority | null;
 
@@ -2679,6 +2706,734 @@ export class PrismaPersistenceStore implements PersistenceStore, EffectAuthoriza
     return rows.map(toStoredEvent);
   }
 
+  // -- distributed coordination (dream_build.md 26.2, 26.5) ---------------
+
+  async registerTask(
+    identity: WorkloadIdentity,
+    input: RegisterCoordinationTaskInput,
+  ): Promise<CoordinationTaskRecord> {
+    if (input.definition.ownerId !== identity.ownerId) {
+      throw new ForbiddenError(
+        "identity_mismatch",
+        "definition.ownerId does not match the authenticated identity",
+      );
+    }
+    const row = await this.write("coordination task", (tx) =>
+      tx.coordinationTask.create({
+        data: {
+          taskId: input.definition.taskId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          definition: input.definition as unknown as Prisma.InputJsonValue,
+          fence: 0,
+          status: "pending",
+          createdAt: input.now,
+          updatedAt: input.now,
+        },
+      }),
+    );
+    return toCoordinationTaskRecord(row, null);
+  }
+
+  async getTask(
+    identity: WorkloadIdentity,
+    taskId: string,
+  ): Promise<CoordinationTaskRecord | null> {
+    return this.run(async () => {
+      const task = await this.#client.coordinationTask.findFirst({
+        where: { taskId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+      });
+      if (task === null) {
+        return null;
+      }
+      const lease = await this.#client.coordinationLease.findFirst({
+        where: { taskId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+        orderBy: { fence: "desc" },
+      });
+      return toCoordinationTaskRecord(task, lease);
+    });
+  }
+
+  async listEffects(
+    identity: WorkloadIdentity,
+    taskId: string,
+  ): Promise<readonly CoordinationEffectRecord[]> {
+    return this.run(async () => {
+      const effects = await this.#client.coordinationEffect.findMany({
+        where: { taskId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+        orderBy: [{ authorizedAt: "asc" }, { effectId: "asc" }],
+      });
+      return effects.map(toCoordinationEffectRecord);
+    });
+  }
+
+  async claim(
+    identity: WorkloadIdentity,
+    taskId: string,
+    input: ClaimCoordinationTaskInput,
+  ): Promise<CoordinationClaimResult> {
+    return this.write("coordination claim", async (tx) => {
+      const state = await this.coordinationState(tx, identity, taskId, true);
+      if (state === null) {
+        return { code: "task_not_found", task: null, lease: null };
+      }
+      let { task, latest, effects } = state;
+      if (task.status === "completed" || task.status === "cancelled") {
+        return {
+          code: "task_not_claimable",
+          task: toCoordinationTaskRecord(task, latest),
+          lease: null,
+        };
+      }
+      if (latest !== null && latest.state === "active") {
+        if (latest.expiresAt > input.now) {
+          return {
+            code: "duplicate_claim",
+            task: toCoordinationTaskRecord(task, latest),
+            lease: null,
+          };
+        }
+        const expired = await this.expireCoordinationTask(tx, identity, task, latest, input.now);
+        task = expired.task;
+        latest = expired.lease;
+        effects = await tx.coordinationEffect.findMany({
+          where: { taskId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+          orderBy: [{ authorizedAt: "asc" }, { effectId: "asc" }],
+        });
+      }
+      const definition = parseCoordinationTaskDefinition(task.definition);
+      if (
+        task.status === "reconciliation_required" ||
+        effects.some((effect) => effect.state === "outcome_unknown")
+      ) {
+        return {
+          code: "blocked_unknown_effect",
+          task: toCoordinationTaskRecord(task, latest),
+          lease: null,
+        };
+      }
+      if (task.status !== "pending") {
+        return {
+          code: "task_not_claimable",
+          task: toCoordinationTaskRecord(task, latest),
+          lease: null,
+        };
+      }
+      if (input.now >= definition.deadline) {
+        return {
+          code: "deadline_exceeded",
+          task: toCoordinationTaskRecord(task, latest),
+          lease: null,
+        };
+      }
+      const fence = task.fence + 1;
+      const expiresAt = Math.min(input.now + input.leaseTtl, definition.deadline);
+      const leaseRow = await tx.coordinationLease.create({
+        data: {
+          leaseId: input.leaseId,
+          taskId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          workerId: input.workerId,
+          fence,
+          state: "active",
+          claimedAt: input.now,
+          expiresAt,
+          createdAt: input.now,
+        },
+      });
+      const updated = await tx.coordinationTask.update({
+        where: { taskId },
+        data: { fence, status: "leased", updatedAt: input.now },
+      });
+      return {
+        code: "ok",
+        task: toCoordinationTaskRecord(updated, leaseRow),
+        lease: toCoordinationLeaseView(leaseRow),
+      };
+    });
+  }
+
+  async renew(
+    identity: WorkloadIdentity,
+    taskId: string,
+    input: RenewCoordinationLeaseInput,
+  ): Promise<CoordinationLeaseResult> {
+    return this.write("coordination renew", async (tx) => {
+      const state = await this.coordinationState(tx, identity, taskId, true);
+      if (state === null) {
+        return { code: "task_not_found", task: null, lease: null };
+      }
+      let { task, latest } = state;
+      const rejected = await this.rejectIfNotLive(
+        tx,
+        identity,
+        task,
+        latest,
+        { leaseId: input.leaseId, fence: input.fence, now: input.now },
+      );
+      if (rejected !== null) {
+        return {
+          code: rejected.code,
+          task: toCoordinationTaskRecord(rejected.task, rejected.lease),
+          lease: null,
+        };
+      }
+      if (latest === null) {
+        return {
+          code: "stale_fence",
+          task: toCoordinationTaskRecord(task, null),
+          lease: null,
+        };
+      }
+      const definition = parseCoordinationTaskDefinition(task.definition);
+      if (input.now >= definition.deadline) {
+        const expired = await this.expireCoordinationTask(tx, identity, task, latest, input.now);
+        return {
+          code: "deadline_exceeded",
+          task: toCoordinationTaskRecord(expired.task, expired.lease),
+          lease: null,
+        };
+      }
+      const expiresAt = Math.min(input.now + input.leaseTtl, definition.deadline);
+      const renewed = await tx.coordinationLease.update({
+        where: { leaseId: latest.leaseId },
+        data: { expiresAt },
+      });
+      const updated = await tx.coordinationTask.update({
+        where: { taskId },
+        data: { updatedAt: input.now },
+      });
+      return {
+        code: "ok",
+        task: toCoordinationTaskRecord(updated, renewed),
+        lease: toCoordinationLeaseView(renewed),
+      };
+    });
+  }
+
+  async authorizeEffect(
+    identity: WorkloadIdentity,
+    taskId: string,
+    input: AuthorizeCoordinationEffectInput,
+  ): Promise<CoordinationEffectResult> {
+    return this.write("coordination effect authorize", async (tx) => {
+      const state = await this.coordinationState(tx, identity, taskId, true);
+      if (state === null) {
+        return { code: "task_not_found", task: null, effect: null };
+      }
+      const { task, latest } = state;
+      const rejected = await this.rejectIfNotLive(
+        tx,
+        identity,
+        task,
+        latest,
+        { leaseId: input.leaseId, fence: input.fence, now: input.now },
+      );
+      if (rejected !== null) {
+        return {
+          code: rejected.code,
+          task: toCoordinationTaskRecord(rejected.task, rejected.lease),
+          effect: null,
+        };
+      }
+      const definition = parseCoordinationTaskDefinition(task.definition);
+      if (input.now >= definition.deadline) {
+        const expired = await this.expireCoordinationTask(tx, identity, task, latest, input.now);
+        return {
+          code: "deadline_exceeded",
+          task: toCoordinationTaskRecord(expired.task, expired.lease),
+          effect: null,
+        };
+      }
+      const existing = await tx.coordinationEffect.findFirst({
+        where: {
+          taskId,
+          effectId: input.effectId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+        },
+      });
+      if (existing !== null) {
+        return {
+          code: "duplicate_effect",
+          task: toCoordinationTaskRecord(task, latest),
+          effect: null,
+        };
+      }
+      const effect = await tx.coordinationEffect.create({
+        data: {
+          effectId: input.effectId,
+          taskId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          leaseId: input.leaseId,
+          fence: input.fence,
+          state: "in_flight",
+          authorizedAt: input.now,
+          createdAt: input.now,
+        },
+      });
+      return {
+        code: "ok",
+        task: toCoordinationTaskRecord(task, latest),
+        effect: toCoordinationEffectRecord(effect),
+      };
+    });
+  }
+
+  async recordEffectOutcome(
+    identity: WorkloadIdentity,
+    taskId: string,
+    input: RecordCoordinationEffectOutcomeInput,
+  ): Promise<CoordinationEffectResult> {
+    return this.write("coordination effect outcome", async (tx) => {
+      const state = await this.coordinationState(tx, identity, taskId, true);
+      if (state === null) {
+        return { code: "task_not_found", task: null, effect: null };
+      }
+      const { task, latest } = state;
+      const rejected = await this.rejectIfNotLive(
+        tx,
+        identity,
+        task,
+        latest,
+        { leaseId: input.leaseId, fence: input.fence, now: input.now },
+      );
+      if (rejected !== null) {
+        return {
+          code: rejected.code,
+          task: toCoordinationTaskRecord(rejected.task, rejected.lease),
+          effect: null,
+        };
+      }
+      const effect = await tx.coordinationEffect.findFirst({
+        where: {
+          taskId,
+          effectId: input.effectId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+        },
+      });
+      if (effect === null) {
+        return {
+          code: "effect_not_found",
+          task: toCoordinationTaskRecord(task, latest),
+          effect: null,
+        };
+      }
+      if (effect.leaseId !== input.leaseId || effect.fence !== input.fence) {
+        return {
+          code: "stale_fence",
+          task: toCoordinationTaskRecord(task, latest),
+          effect: null,
+        };
+      }
+      if (effect.state !== "in_flight") {
+        return {
+          code: "effect_not_in_flight",
+          task: toCoordinationTaskRecord(task, latest),
+          effect: toCoordinationEffectRecord(effect),
+        };
+      }
+      const terminal = input.outcome === "succeeded" ? "succeeded" : "failed";
+      const updatedEffect = await tx.coordinationEffect.update({
+        where: { taskId_effectId: { taskId, effectId: input.effectId } },
+        data: { state: terminal, resolvedAt: input.now },
+      });
+      return {
+        code: "ok",
+        task: toCoordinationTaskRecord(task, latest),
+        effect: toCoordinationEffectRecord(updatedEffect),
+      };
+    });
+  }
+
+  async settle(
+    identity: WorkloadIdentity,
+    taskId: string,
+    input: SettleCoordinationTaskInput,
+  ): Promise<CoordinationSettleResult> {
+    return this.write("coordination settle", async (tx) => {
+      const state = await this.coordinationState(tx, identity, taskId, true);
+      if (state === null) {
+        return { code: "task_not_found", task: null, unknownEffects: [] };
+      }
+      const { task, latest, effects } = state;
+      const rejected = await this.rejectIfNotLive(
+        tx,
+        identity,
+        task,
+        latest,
+        { leaseId: input.leaseId, fence: input.fence, now: input.now },
+      );
+      if (rejected !== null) {
+        return {
+          code: rejected.code,
+          task: toCoordinationTaskRecord(rejected.task, rejected.lease),
+          unknownEffects: [],
+        };
+      }
+      if (latest === null) {
+        return {
+          code: "stale_fence",
+          task: toCoordinationTaskRecord(task, null),
+          unknownEffects: [],
+        };
+      }
+      const inFlight = effects.filter((effect) => effect.state === "in_flight");
+      const unknown: CoordinationEffectRecord[] = [];
+      for (const effect of inFlight) {
+        const marked = await tx.coordinationEffect.update({
+          where: { taskId_effectId: { taskId, effectId: effect.effectId } },
+          data: { state: "outcome_unknown" },
+        });
+        unknown.push(toCoordinationEffectRecord(marked));
+      }
+      if (inFlight.length > 0) {
+        const released = await tx.coordinationLease.update({
+          where: { leaseId: latest.leaseId },
+          data: { state: "released" },
+        });
+        const updated = await tx.coordinationTask.update({
+          where: { taskId },
+          data: { status: "reconciliation_required", updatedAt: input.now },
+        });
+        return {
+          code: "in_flight_effects",
+          task: toCoordinationTaskRecord(updated, released),
+          unknownEffects: unknown,
+        };
+      }
+      if (effects.some((effect) => effect.state === "outcome_unknown")) {
+        return {
+          code: "blocked_unknown_effect",
+          task: toCoordinationTaskRecord(task, latest),
+          unknownEffects: [],
+        };
+      }
+      const released = await tx.coordinationLease.update({
+        where: { leaseId: latest.leaseId },
+        data: { state: "released" },
+      });
+      const updated = await tx.coordinationTask.update({
+        where: { taskId },
+        data: {
+          status: "completed",
+          resultDigest: input.resultDigest,
+          updatedAt: input.now,
+        },
+      });
+      return {
+        code: "ok",
+        task: toCoordinationTaskRecord(updated, released),
+        unknownEffects: [],
+      };
+    });
+  }
+
+  async cancel(
+    identity: WorkloadIdentity,
+    taskId: string,
+    input: CancelCoordinationTaskInput,
+  ): Promise<CoordinationCancelResult> {
+    return this.write("coordination cancel", async (tx) => {
+      const state = await this.coordinationState(tx, identity, taskId, true);
+      if (state === null) {
+        return { code: "task_not_found", task: null, cancelledLease: null };
+      }
+      const { task, latest, effects } = state;
+      if (task.status === "cancelled") {
+        return {
+          code: "ok",
+          task: toCoordinationTaskRecord(task, latest),
+          cancelledLease: null,
+        };
+      }
+      let cancelledLease: CoordinationLeaseRow | null = null;
+      if (latest !== null && latest.state === "active") {
+        cancelledLease = await tx.coordinationLease.update({
+          where: { leaseId: latest.leaseId },
+          data: { state: "cancelled" },
+        });
+      }
+      for (const effect of effects) {
+        if (effect.state === "in_flight") {
+          await tx.coordinationEffect.update({
+            where: { taskId_effectId: { taskId, effectId: effect.effectId } },
+            data: { state: "outcome_unknown" },
+          });
+        }
+      }
+      const updated = await tx.coordinationTask.update({
+        where: { taskId },
+        data: { status: "cancelled", updatedAt: input.now },
+      });
+      return {
+        code: "ok",
+        task: toCoordinationTaskRecord(updated, cancelledLease ?? latest),
+        cancelledLease:
+          cancelledLease === null ? null : toCoordinationLeaseView(cancelledLease),
+      };
+    });
+  }
+
+  async expire(
+    identity: WorkloadIdentity,
+    input: ExpireCoordinationInput,
+  ): Promise<CoordinationExpireResult> {
+    return this.write("coordination expire", async (tx) => {
+      const candidates = await tx.coordinationLease.findMany({
+        where: {
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+          state: "active",
+          expiresAt: { lte: input.now },
+        },
+        orderBy: [{ taskId: "asc" }, { fence: "desc" }],
+      });
+      const seenTasks = new Set<string>();
+      const expiredLeases: ReturnType<typeof toCoordinationLeaseView>[] = [];
+      const unknownEffects: CoordinationEffectRecord[] = [];
+      const tasks: CoordinationTaskRecord[] = [];
+      for (const candidate of candidates) {
+        if (seenTasks.has(candidate.taskId)) {
+          continue;
+        }
+        seenTasks.add(candidate.taskId);
+        // Lock the task row before re-validating and expiring, matching every
+        // other coordination CAS transaction.
+        await tx.$queryRaw`
+          SELECT "task_id" FROM "coordination_task"
+          WHERE "task_id" = ${candidate.taskId}::uuid
+            AND "owner_id" = ${identity.ownerId}::uuid
+            AND "tenant_id" = ${identity.tenantId}::uuid
+          FOR UPDATE
+        `;
+        const state = await this.coordinationState(tx, identity, candidate.taskId, false);
+        if (state === null || state.latest === null) {
+          continue;
+        }
+        const current = state.latest;
+        if (current.state !== "active" || current.expiresAt > input.now) {
+          continue;
+        }
+        const expired = await this.expireCoordinationTask(
+          tx,
+          identity,
+          state.task,
+          current,
+          input.now,
+        );
+        if (expired.lease === null) {
+          continue;
+        }
+        expiredLeases.push(toCoordinationLeaseView(expired.lease));
+        for (const effect of expired.unknown) {
+          unknownEffects.push(toCoordinationEffectRecord(effect));
+        }
+        tasks.push(toCoordinationTaskRecord(expired.task, expired.lease));
+      }
+      return { expiredLeases, unknownEffects, tasks };
+    });
+  }
+
+  async reconcileEffect(
+    identity: WorkloadIdentity,
+    taskId: string,
+    input: ReconcileCoordinationEffectInput,
+  ): Promise<CoordinationReconcileResult> {
+    return this.write("coordination reconcile", async (tx) => {
+      const state = await this.coordinationState(tx, identity, taskId, true);
+      if (state === null) {
+        return { code: "task_not_found", task: null, effect: null };
+      }
+      const { task, latest } = state;
+      const effect = await tx.coordinationEffect.findFirst({
+        where: {
+          taskId,
+          effectId: input.effectId,
+          ownerId: identity.ownerId,
+          tenantId: identity.tenantId,
+        },
+      });
+      if (effect === null) {
+        return {
+          code: "effect_not_found",
+          task: toCoordinationTaskRecord(task, latest),
+          effect: null,
+        };
+      }
+      if (effect.state !== "outcome_unknown") {
+        return {
+          code: "effect_not_unknown",
+          task: toCoordinationTaskRecord(task, latest),
+          effect: toCoordinationEffectRecord(effect),
+        };
+      }
+      const updatedEffect = await tx.coordinationEffect.update({
+        where: { taskId_effectId: { taskId, effectId: input.effectId } },
+        data: { state: input.resolution, resolvedAt: input.now },
+      });
+      let updatedTask = task;
+      if (task.status === "reconciliation_required") {
+        const remaining = await tx.coordinationEffect.count({
+          where: {
+            taskId,
+            ownerId: identity.ownerId,
+            tenantId: identity.tenantId,
+            state: "outcome_unknown",
+          },
+        });
+        if (remaining === 0) {
+          updatedTask = await tx.coordinationTask.update({
+            where: { taskId },
+            data: { status: "pending", updatedAt: input.now },
+          });
+        }
+      }
+      return {
+        code: "ok",
+        task: toCoordinationTaskRecord(updatedTask, latest),
+        effect: toCoordinationEffectRecord(updatedEffect),
+      };
+    });
+  }
+
+  private async coordinationState(
+    tx: Transaction,
+    identity: WorkloadIdentity,
+    taskId: string,
+    lock: boolean,
+  ): Promise<{
+    task: CoordinationTaskRow;
+    latest: CoordinationLeaseRow | null;
+    effects: CoordinationEffectRow[];
+  } | null> {
+    if (lock) {
+      await tx.$queryRaw`
+        SELECT "task_id" FROM "coordination_task"
+        WHERE "task_id" = ${taskId}::uuid
+          AND "owner_id" = ${identity.ownerId}::uuid
+          AND "tenant_id" = ${identity.tenantId}::uuid
+        FOR UPDATE
+      `;
+    }
+    const task = await tx.coordinationTask.findFirst({
+      where: { taskId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+    });
+    if (task === null) {
+      return null;
+    }
+    const leases = await tx.coordinationLease.findMany({
+      where: { taskId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+      orderBy: { fence: "asc" },
+    });
+    const effects = await tx.coordinationEffect.findMany({
+      where: { taskId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+      orderBy: [{ authorizedAt: "asc" }, { effectId: "asc" }],
+    });
+    return {
+      task,
+      latest: leases.length === 0 ? null : leases[leases.length - 1]!,
+      effects,
+    };
+  }
+
+  private async rejectIfNotLive(
+    tx: Transaction,
+    identity: WorkloadIdentity,
+    task: CoordinationTaskRow,
+    latest: CoordinationLeaseRow | null,
+    presented: { leaseId: string; fence: number; now: number },
+  ): Promise<{
+    code: CoordinationCode;
+    task: CoordinationTaskRow;
+    lease: CoordinationLeaseRow | null;
+  } | null> {
+    if (task.status === "cancelled") {
+      return { code: "task_cancelled", task, lease: latest };
+    }
+    if (task.status === "completed") {
+      return { code: "task_not_claimable", task, lease: latest };
+    }
+    if (task.fence !== presented.fence || latest === null || latest.leaseId !== presented.leaseId) {
+      return { code: "stale_fence", task, lease: latest };
+    }
+    if (latest.state === "expired") {
+      return { code: "lease_expired", task, lease: latest };
+    }
+    if (latest.state !== "active") {
+      return { code: "stale_fence", task, lease: latest };
+    }
+    if (presented.now >= latest.expiresAt) {
+      const expired = await this.expireCoordinationTask(
+        tx,
+        identity,
+        task,
+        latest,
+        presented.now,
+      );
+      return { code: "lease_expired", task: expired.task, lease: expired.lease };
+    }
+    if (task.status !== "leased") {
+      return { code: "stale_fence", task, lease: latest };
+    }
+    return null;
+  }
+
+  private async expireCoordinationTask(
+    tx: Transaction,
+    identity: WorkloadIdentity,
+    task: CoordinationTaskRow,
+    lease: CoordinationLeaseRow | null,
+    now: number,
+  ): Promise<{
+    task: CoordinationTaskRow;
+    lease: CoordinationLeaseRow | null;
+    unknown: CoordinationEffectRow[];
+  }> {
+    if (lease === null || lease.state !== "active") {
+      return { task, lease, unknown: [] };
+    }
+    const expiredLease = await tx.coordinationLease.update({
+      where: { leaseId: lease.leaseId },
+      data: { state: "expired" },
+    });
+    const inFlight = await tx.coordinationEffect.findMany({
+      where: {
+        taskId: task.taskId,
+        ownerId: identity.ownerId,
+        tenantId: identity.tenantId,
+        state: "in_flight",
+      },
+      orderBy: [{ authorizedAt: "asc" }, { effectId: "asc" }],
+    });
+    const unknown: CoordinationEffectRow[] = [];
+    for (const effect of inFlight) {
+      const marked = await tx.coordinationEffect.update({
+        where: { taskId_effectId: { taskId: task.taskId, effectId: effect.effectId } },
+        data: { state: "outcome_unknown" },
+      });
+      unknown.push(marked);
+    }
+    const remainingUnknown = await tx.coordinationEffect.count({
+      where: {
+        taskId: task.taskId,
+        ownerId: identity.ownerId,
+        tenantId: identity.tenantId,
+        state: "outcome_unknown",
+      },
+    });
+    const status: CoordinationTaskStatus =
+      remainingUnknown > 0 ? "reconciliation_required" : "pending";
+    const updatedTask = await tx.coordinationTask.update({
+      where: { taskId: task.taskId },
+      data: { status, updatedAt: now },
+    });
+    return { task: updatedTask, lease: expiredLease, unknown };
+  }
+
   private async requireSession(identity: WorkloadIdentity, sessionId: string): Promise<void> {
     const session = await this.run(() =>
       this.#client.session.findFirst({
@@ -2738,6 +3493,85 @@ export class PrismaPersistenceStore implements PersistenceStore, EffectAuthoriza
       }
     }
   }
+}
+
+interface CoordinationTaskRow {
+  taskId: string;
+  ownerId: string;
+  tenantId: string;
+  definition: Prisma.JsonValue;
+  fence: number;
+  status: string;
+  resultDigest: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface CoordinationLeaseRow {
+  leaseId: string;
+  taskId: string;
+  ownerId: string;
+  tenantId: string;
+  workerId: string;
+  fence: number;
+  state: string;
+  claimedAt: number;
+  expiresAt: number;
+  createdAt: number;
+}
+
+interface CoordinationEffectRow {
+  effectId: string;
+  taskId: string;
+  ownerId: string;
+  tenantId: string;
+  leaseId: string;
+  fence: number;
+  state: string;
+  authorizedAt: number;
+  resolvedAt: number | null;
+  createdAt: number;
+}
+
+function toCoordinationLeaseView(row: CoordinationLeaseRow): CoordinationLeaseView {
+  return {
+    leaseId: row.leaseId,
+    taskId: row.taskId,
+    workerId: row.workerId,
+    fence: row.fence,
+    state: row.state as CoordinationLeaseState,
+    claimedAt: row.claimedAt,
+    expiresAt: row.expiresAt,
+  };
+}
+
+function toCoordinationEffectRecord(row: CoordinationEffectRow): CoordinationEffectRecord {
+  return {
+    effectId: row.effectId,
+    taskId: row.taskId,
+    leaseId: row.leaseId,
+    fence: row.fence,
+    state: row.state as CoordinationEffectRecord["state"],
+    authorizedAt: row.authorizedAt,
+    resolvedAt: row.resolvedAt,
+  };
+}
+
+function toCoordinationTaskRecord(
+  row: CoordinationTaskRow,
+  latest: CoordinationLeaseRow | null,
+): CoordinationTaskRecord {
+  const definition: CoordinationTaskDefinition = parseCoordinationTaskDefinition(row.definition);
+  return {
+    taskId: row.taskId,
+    definition,
+    fence: row.fence,
+    status: row.status as CoordinationTaskStatus,
+    lease: latest === null ? null : toCoordinationLeaseView(latest),
+    resultDigest: row.resultDigest,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
 }
 
 function toStoredSession(row: {

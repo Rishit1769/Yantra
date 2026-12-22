@@ -104,6 +104,8 @@ const REQUIRED_UNIQUE_TUPLES = [
   ["MemoryRetentionEvidence", ["memoryId", "ownerId", "tenantId", "sourceEpoch"], "one retention evidence per memory and epoch"],
   ["MemoryRevocation", ["revocationId", "ownerId", "tenantId"], "addressable revocation evidence"],
   ["MemoryRecord", ["memoryId", "ownerId", "tenantId"], "scoped exact memory tuple for evidence binding"],
+  ["CoordinationTask", ["taskId", "ownerId", "tenantId"], "scoped exact coordination task tuple"],
+  ["CoordinationLease", ["taskId", "fence"], "strictly increasing fence per task"],
 ];
 for (const [model, tuple, why] of REQUIRED_UNIQUE_TUPLES) {
   const body = models.get(model);

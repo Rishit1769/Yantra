@@ -214,6 +214,62 @@ const effectAttemptBody = {
   eventId: EFFECT_EVENT,
 };
 
+const WORKER = "ccccccc1-cccc-4ccc-8ccc-ccccccccccc1";
+const COORD_NOW = 50;
+const coordinationDefinition = {
+  ownerId: OWNER,
+  runId: RUN,
+  taskId: TASK,
+  definitionDigest: "fixture.definition.v1",
+  allowedTools: [],
+  resourceReservation: {
+    execution: 0,
+    memoryBytes: 0,
+    cpuMillicores: 500,
+    diskBytes: 0,
+    providerRequests: 0,
+    workerSlots: 1,
+  },
+  deadline: 1000,
+  policyEpoch: 1,
+  artifactRefs: [],
+  requiredCapabilities: [],
+};
+const registerCoordinationBody = { definition: coordinationDefinition, now: COORD_NOW };
+const claimCoordinationBody = {
+  workerId: WORKER,
+  leaseId: LEASE,
+  now: COORD_NOW,
+  leaseTtl: 10,
+};
+const renewCoordinationBody = { leaseId: LEASE, fence: 1, now: COORD_NOW, leaseTtl: 10 };
+const authorizeCoordinationBody = {
+  leaseId: LEASE,
+  fence: 1,
+  effectId: EFFECT,
+  now: COORD_NOW,
+};
+const effectOutcomeCoordinationBody = {
+  leaseId: LEASE,
+  fence: 1,
+  effectId: EFFECT,
+  outcome: "succeeded",
+  now: COORD_NOW,
+};
+const settleCoordinationBody = {
+  leaseId: LEASE,
+  fence: 1,
+  resultDigest: "fixture-result-digest",
+  now: COORD_NOW,
+};
+const cancelCoordinationBody = { now: COORD_NOW };
+const expireCoordinationBody = { now: COORD_NOW };
+const reconcileCoordinationBody = {
+  effectId: EFFECT,
+  resolution: "not_executed",
+  now: COORD_NOW,
+};
+
 const memorySearchBody = {
   schemaVersion: "yantra.memory-search.v1",
   query: "fixture query",
@@ -847,6 +903,143 @@ class FixtureStore {
     }
     return { purpose: "fixture.retrieval", hits: [this.#memoryHit()] };
   }
+
+  #coordinationLease(state = "active") {
+    return {
+      leaseId: LEASE,
+      taskId: TASK,
+      workerId: WORKER,
+      fence: 1,
+      state,
+      claimedAt: COORD_NOW,
+      expiresAt: COORD_NOW + 10,
+    };
+  }
+
+  #coordinationEffect(state = "in_flight", resolvedAt = null) {
+    return {
+      effectId: EFFECT,
+      taskId: TASK,
+      leaseId: LEASE,
+      fence: 1,
+      state,
+      authorizedAt: COORD_NOW,
+      resolvedAt,
+    };
+  }
+
+  #coordinationTask(overrides = {}) {
+    return {
+      taskId: TASK,
+      definition: coordinationDefinition,
+      fence: 0,
+      status: "pending",
+      lease: null,
+      resultDigest: null,
+      createdAt: COORD_NOW,
+      updatedAt: COORD_NOW,
+      ...overrides,
+    };
+  }
+
+  async registerTask(identity, input) {
+    this.#gate();
+    return this.#coordinationTask({
+      definition: { ...coordinationDefinition, ...input.definition },
+      createdAt: input.now,
+      updatedAt: input.now,
+    });
+  }
+
+  async getTask() {
+    this.#gate();
+    return this.#coordinationTask();
+  }
+
+  async listEffects() {
+    this.#gate();
+    return [];
+  }
+
+  async claim(identity, taskId, input) {
+    this.#gate();
+    const lease = this.#coordinationLease();
+    return {
+      code: "ok",
+      task: this.#coordinationTask({ fence: 1, status: "leased", lease }),
+      lease: { ...lease, workerId: input.workerId, claimedAt: input.now },
+    };
+  }
+
+  async renew(identity, taskId, input) {
+    this.#gate();
+    const lease = this.#coordinationLease();
+    return {
+      code: "ok",
+      task: this.#coordinationTask({ fence: 1, status: "leased", lease }),
+      lease,
+    };
+  }
+
+  async authorizeEffect(identity, taskId, input) {
+    this.#gate();
+    const lease = this.#coordinationLease();
+    return {
+      code: "ok",
+      task: this.#coordinationTask({ fence: 1, status: "leased", lease }),
+      effect: { ...this.#coordinationEffect(), effectId: input.effectId },
+    };
+  }
+
+  async recordEffectOutcome(identity, taskId, input) {
+    this.#gate();
+    const lease = this.#coordinationLease();
+    return {
+      code: "ok",
+      task: this.#coordinationTask({ fence: 1, status: "leased", lease }),
+      effect: this.#coordinationEffect(input.outcome, input.now),
+    };
+  }
+
+  async settle(identity, taskId, input) {
+    this.#gate();
+    const lease = this.#coordinationLease("released");
+    return {
+      code: "ok",
+      task: this.#coordinationTask({
+        fence: 1,
+        status: "completed",
+        lease,
+        resultDigest: input.resultDigest,
+      }),
+      unknownEffects: [],
+    };
+  }
+
+  async cancel(identity, taskId, input) {
+    this.#gate();
+    const lease = this.#coordinationLease("cancelled");
+    return {
+      code: "ok",
+      task: this.#coordinationTask({ fence: 1, status: "cancelled", lease }),
+      cancelledLease: lease,
+    };
+  }
+
+  async expire(identity, input) {
+    this.#gate();
+    return { expiredLeases: [], unknownEffects: [], tasks: [] };
+  }
+
+  async reconcileEffect(identity, taskId, input) {
+    this.#gate();
+    const lease = this.#coordinationLease();
+    return {
+      code: "ok",
+      task: this.#coordinationTask({ fence: 1, status: "pending", lease }),
+      effect: this.#coordinationEffect(input.resolution, input.now),
+    };
+  }
 }
 
 const fixtureStore = new FixtureStore();
@@ -907,6 +1100,28 @@ const fixtureFor = (operationId) => {
       return { method: "POST", path: "/v1/effects/authorize-attempt", body: effectAttemptBody };
     case "searchMemory":
       return { method: "POST", path: "/v1/memory/search", body: memorySearchBody };
+    case "registerCoordinationTask":
+      return { method: "POST", path: "/v1/coordination/tasks", body: registerCoordinationBody };
+    case "getCoordinationTask":
+      return { method: "GET", path: `/v1/coordination/${TASK}` };
+    case "listCoordinationEffects":
+      return { method: "GET", path: `/v1/coordination/${TASK}/effects` };
+    case "claimCoordinationTask":
+      return { method: "POST", path: `/v1/coordination/${TASK}/claim`, body: claimCoordinationBody };
+    case "renewCoordinationLease":
+      return { method: "POST", path: `/v1/coordination/${TASK}/renew`, body: renewCoordinationBody };
+    case "authorizeCoordinationEffect":
+      return { method: "POST", path: `/v1/coordination/${TASK}/effects`, body: authorizeCoordinationBody };
+    case "recordCoordinationEffectOutcome":
+      return { method: "POST", path: `/v1/coordination/${TASK}/outcomes`, body: effectOutcomeCoordinationBody };
+    case "settleCoordinationTask":
+      return { method: "POST", path: `/v1/coordination/${TASK}/settle`, body: settleCoordinationBody };
+    case "cancelCoordinationTask":
+      return { method: "POST", path: `/v1/coordination/${TASK}/cancel`, body: cancelCoordinationBody };
+    case "reconcileCoordinationEffect":
+      return { method: "POST", path: `/v1/coordination/${TASK}/reconcile`, body: reconcileCoordinationBody };
+    case "expireCoordination":
+      return { method: "POST", path: "/v1/coordination/expire", body: expireCoordinationBody };
     default:
       throw new Error(`no fixture for ${operationId}`);
   }
