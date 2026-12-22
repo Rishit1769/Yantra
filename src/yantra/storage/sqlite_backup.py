@@ -72,6 +72,7 @@ from yantra.storage.sqlite import (
     SQLiteStorageError,
     _validated_database_path,  # pyright: ignore[reportPrivateUsage]
     _verify_ledger,  # pyright: ignore[reportPrivateUsage]
+    _verify_v6_memory_schema,  # pyright: ignore[reportPrivateUsage]
 )
 from yantra.storage.sqlite_restore_quarantine import (
     RestoreQuarantineMarker,
@@ -119,12 +120,16 @@ _V5_TABLES: Final = _V4_TABLES | {
     "memory_tombstone",
     "memory_epoch",
 }
+# Migration 6 adds only a covering keyword index and no new tables, so its
+# table set is deliberately the exact v5 set.
+_V6_TABLES: Final = _V5_TABLES
 _TABLES_BY_VERSION: Final[Mapping[int, frozenset[str]]] = {
     1: _V1_TABLES,
     2: _V2_TABLES,
     3: _V3_TABLES,
     4: _V4_TABLES,
     5: _V5_TABLES,
+    6: _V6_TABLES,
 }
 
 
@@ -405,6 +410,13 @@ def _validate_ledger(connection: sqlite3.Connection) -> int:
             later_tables |= later_set - expected_tables
     if tables & later_tables:
         raise SQLiteBackupVerificationError("snapshot ledger does not match its schema")
+    if version >= 6:
+        try:
+            _verify_v6_memory_schema(connection)
+        except SQLiteInitializationError as exc:
+            raise SQLiteBackupVerificationError(
+                "snapshot memory schema or keyword index is invalid"
+            ) from exc
     return version
 
 

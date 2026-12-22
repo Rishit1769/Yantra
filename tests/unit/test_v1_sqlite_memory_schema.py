@@ -29,7 +29,7 @@ from yantra.storage.sqlite import (
     SQLiteStorageError,
 )
 from yantra.storage.sqlite_artifacts import MIGRATION_4_STATEMENTS
-from yantra.storage.sqlite_backup import verify_snapshot
+from yantra.storage.sqlite_backup import SQLiteBackupVerificationError, verify_snapshot
 from yantra.storage.sqlite_effect_schema import MIGRATION_3_STATEMENTS
 from yantra.storage.sqlite_memory_schema import (
     MAX_MEMORY_SNIPPET_BYTES,
@@ -37,6 +37,7 @@ from yantra.storage.sqlite_memory_schema import (
     MAX_MEMORY_TOKEN_CHARS,
     MEMORY_TABLES,
     MIGRATION_5_STATEMENTS,
+    MIGRATION_6_STATEMENTS,
 )
 
 OCCURRED_AT = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
@@ -87,27 +88,61 @@ def _ledger(path: Path) -> list[tuple[int, str]]:
     return [(int(row[0]), str(row[1])) for row in rows]
 
 
-def _write_v4_database(path: Path) -> tuple[SessionRecord, Message]:
-    """Create a valid migration-4 database using only the frozen v1-v4 statements."""
-    session = SessionRecord(metadata={"label": "pre-v5"})
+def _rows(path: Path, sql: str, params: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
+    connection = sqlite3.connect(path)
+    try:
+        rows = connection.execute(sql, params).fetchall()
+    finally:
+        connection.close()
+    return [(tuple(row)) for row in rows]
+
+
+def _indexes_for(path: Path, table: str) -> set[str]:
+    connection = sqlite3.connect(path)
+    try:
+        rows = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?",
+            (table,),
+        ).fetchall()
+    finally:
+        connection.close()
+    return {str(row[0]) for row in rows}
+
+
+def _index_columns(path: Path, index: str) -> list[str]:
+    connection = sqlite3.connect(path)
+    try:
+        rows = connection.execute(f"PRAGMA index_info('{index}')").fetchall()
+    finally:
+        connection.close()
+    return [str(row[2]) for row in rows]
+
+
+def _write_database_at_version(
+    path: Path, *, version: int, memory_id: str | None = None
+) -> tuple[SessionRecord, Message]:
+    """Create a valid legacy database using only frozen v1-v5 statements."""
+    session = SessionRecord(metadata={"label": f"pre-v{version}"})
     message = Message(role=MessageRole.USER, content=(TextContent(text="keep me"),))
+    statements_by_version = {
+        1: sqlite_module._SCHEMA_STATEMENTS,  # pyright: ignore[reportPrivateUsage]
+        2: sqlite_module._MIGRATION_2_STATEMENTS,  # pyright: ignore[reportPrivateUsage]
+        3: MIGRATION_3_STATEMENTS,
+        4: MIGRATION_4_STATEMENTS,
+        5: MIGRATION_5_STATEMENTS,
+    }
     connection = _connect(path)
     try:
         connection.execute("BEGIN EXCLUSIVE")
-        for version, statements in (
-            (1, sqlite_module._SCHEMA_STATEMENTS),  # pyright: ignore[reportPrivateUsage]
-            (2, sqlite_module._MIGRATION_2_STATEMENTS),  # pyright: ignore[reportPrivateUsage]
-            (3, MIGRATION_3_STATEMENTS),
-            (4, MIGRATION_4_STATEMENTS),
-        ):
-            for statement in statements:
+        for applied_version in range(1, version + 1):
+            for statement in statements_by_version[applied_version]:
                 connection.execute(statement)
             connection.execute(
                 "INSERT INTO yantra_schema_migration (version, checksum, applied_at) "
                 "VALUES (?, ?, ?)",
                 (
-                    version,
-                    sqlite_module._MIGRATIONS[version][1],  # pyright: ignore[reportPrivateUsage]
+                    applied_version,
+                    sqlite_module._MIGRATIONS[applied_version][1],  # pyright: ignore[reportPrivateUsage]
                     datetime.now(UTC).isoformat(),
                 ),
             )
@@ -127,10 +162,18 @@ def _write_v4_database(path: Path) -> tuple[SessionRecord, Message]:
             "VALUES (?, ?, ?, ?)",
             (str(session.session_id), 1, str(message.message_id), message.to_json()),
         )
+        if memory_id is not None:
+            _insert_record(connection, memory_id=memory_id)
+            _insert_tokens(connection, memory_id=memory_id, tokens=("release", "checklist"))
         connection.execute("COMMIT")
     finally:
         connection.close()
     return session, message
+
+
+def _write_v4_database(path: Path) -> tuple[SessionRecord, Message]:
+    """Create a valid migration-4 database using only the frozen v1-v4 statements."""
+    return _write_database_at_version(path, version=4)
 
 
 def _insert_record(
@@ -213,24 +256,25 @@ async def _opened(path: Path, principal: Principal | None = None):
 # ---------------------------------------------------------------------------
 
 
-async def test_blank_database_applies_v5_memory_schema(tmp_path: Path) -> None:
+async def test_blank_database_applies_v6_memory_schema(tmp_path: Path) -> None:
     path = tmp_path / "fresh.db"
     async with _opened(path) as storage:
         assert storage.guarantees.schema_version == sqlite_module.SCHEMA_VERSION
-        assert sqlite_module.SCHEMA_VERSION == 5
+        assert sqlite_module.SCHEMA_VERSION == 6
 
-    assert _ledger(path)[-1] == (5, sqlite_module._MIGRATION_5_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+    assert _ledger(path)[-1] == (6, sqlite_module._MIGRATION_6_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+    assert _ledger(path)[-2] == (5, sqlite_module._MIGRATION_5_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
     assert MEMORY_TABLES <= _tables(path)
 
-    report = verify_snapshot(path, expected_schema_version=5)
+    report = verify_snapshot(path, expected_schema_version=6)
     assert report.ok is True
-    assert report.schema_version == 5
+    assert report.schema_version == 6
 
 
 async def test_keyword_baseline_uses_plain_index_not_fts5(tmp_path: Path) -> None:
     # The portable baseline must not depend on an optional SQLite compile-time
     # module, so no migration statement may create an FTS5 virtual table.
-    combined = "\n".join(MIGRATION_5_STATEMENTS).lower()
+    combined = "\n".join((*MIGRATION_5_STATEMENTS, *MIGRATION_6_STATEMENTS)).lower()
     assert "fts" not in combined
     assert "virtual table" not in combined
 
@@ -244,25 +288,29 @@ async def test_keyword_baseline_uses_plain_index_not_fts5(tmp_path: Path) -> Non
             "SELECT name FROM sqlite_master WHERE sql LIKE '%VIRTUAL TABLE%'"
         ).fetchall()
         assert virtual == []
-        indexes = {
-            str(row[0])
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master "
-                "WHERE type = 'index' AND tbl_name = 'memory_keyword'"
-            ).fetchall()
-        }
+        indexes = _indexes_for(path, "memory_keyword")
         assert "memory_keyword_lookup" in indexes
+        assert "memory_keyword_term_lookup" in indexes
+        assert _index_columns(path, "memory_keyword_term_lookup") == [
+            "owner_id",
+            "tenant_id",
+            "token",
+            "memory_id",
+        ]
         plan = connection.execute(
             "EXPLAIN QUERY PLAN SELECT memory_id FROM memory_keyword "
-            "WHERE owner_id = ? AND tenant_id = ? AND token = ?",
-            (OWNER, TENANT, "release"),
+            "INDEXED BY memory_keyword_term_lookup "
+            "WHERE owner_id = ? AND tenant_id = ? AND token = ? "
+            "ORDER BY memory_id ASC LIMIT ?",
+            (OWNER, TENANT, "release", 512),
         ).fetchall()
     finally:
         connection.close()
     details = " ".join(str(row[-1]) for row in plan)
-    # Bounded index access only: never a full table scan and never FTS.
-    assert "USING" in details
+    # Bounded covering index access only: never a full scan, temp sort or FTS.
+    assert "USING COVERING INDEX memory_keyword_term_lookup" in details
     assert "SCAN memory_keyword" not in details
+    assert "TEMP B-TREE" not in details
 
 
 # ---------------------------------------------------------------------------
@@ -270,14 +318,15 @@ async def test_keyword_baseline_uses_plain_index_not_fts5(tmp_path: Path) -> Non
 # ---------------------------------------------------------------------------
 
 
-async def test_v4_database_upgrades_to_v5_and_keeps_existing_data(tmp_path: Path) -> None:
+async def test_v4_database_upgrades_to_v6_and_keeps_existing_data(tmp_path: Path) -> None:
     path = tmp_path / "v4.db"
     session, message = _write_v4_database(path)
     assert _ledger(path)[-1][0] == 4
     assert "memory_record" not in _tables(path)
+    assert "memory_keyword_term_lookup" not in _indexes_for(path, "memory_keyword")
 
     async with _opened(path) as storage:
-        assert storage.guarantees.schema_version == 5
+        assert storage.guarantees.schema_version == 6
         stored = await storage.get_session(session.session_id)
         assert stored == session
         messages = await storage.list_messages(session.session_id)
@@ -286,10 +335,49 @@ async def test_v4_database_upgrades_to_v5_and_keeps_existing_data(tmp_path: Path
         assert isinstance(block, TextContent)
         assert block.text == "keep me"
 
-    assert _ledger(path)[-1] == (5, sqlite_module._MIGRATION_5_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+    assert _ledger(path)[-1] == (6, sqlite_module._MIGRATION_6_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
     assert MEMORY_TABLES <= _tables(path)
+    assert "memory_keyword_term_lookup" in _indexes_for(path, "memory_keyword")
     # The verified pre-migration snapshot was taken for the v4 state.
     assert list(tmp_path.glob("*.pre-migration-v4-*.bak"))
+
+
+async def test_v5_database_upgrades_to_v6_with_v5_snapshot_and_memory_preserved(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "v5.db"
+    memory_id = "12121212-0000-0000-0000-000000000008"
+    _write_database_at_version(path, version=5, memory_id=memory_id)
+    assert _ledger(path)[-1] == (5, sqlite_module._MIGRATION_5_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+    assert "memory_record" in _tables(path)
+    assert "memory_keyword_term_lookup" not in _indexes_for(path, "memory_keyword")
+    assert "memory_keyword_lookup" in _indexes_for(path, "memory_keyword")
+
+    async with _opened(path) as storage:
+        assert storage.guarantees.schema_version == 6
+
+    assert _ledger(path)[-1] == (6, sqlite_module._MIGRATION_6_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+    assert _ledger(path)[-2] == (5, sqlite_module._MIGRATION_5_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+    assert "memory_keyword_term_lookup" in _indexes_for(path, "memory_keyword")
+    assert _rows(
+        path,
+        "SELECT memory_id, token FROM memory_keyword WHERE owner_id = ? AND tenant_id = ? "
+        "ORDER BY token",
+        (OWNER, TENANT),
+    ) == [(memory_id, "checklist"), (memory_id, "release")]
+    assert _rows(
+        path,
+        "SELECT COUNT(*) FROM memory_record WHERE owner_id = ? AND memory_id = ?",
+        (OWNER, memory_id),
+    ) == [(1,)]
+
+    snapshots = sorted(tmp_path.glob("*.pre-migration-v5-*.bak"))
+    assert len(snapshots) == 1
+    report = verify_snapshot(snapshots[0], expected_schema_version=5)
+    assert report.ok is True
+    assert report.schema_version == 5
+    assert "memory_keyword_term_lookup" not in _indexes_for(snapshots[0], "memory_keyword")
+    assert _ledger(snapshots[0])[-1] == (5, sqlite_module._MIGRATION_5_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_failed_migration_rolls_back_and_leaves_v4_readable(
@@ -314,9 +402,41 @@ async def test_failed_migration_rolls_back_and_leaves_v4_readable(
     # With the real migration restored the same file upgrades cleanly.
     monkeypatch.undo()
     async with _opened(path) as storage:
-        assert storage.guarantees.schema_version == 5
+        assert storage.guarantees.schema_version == 6
         assert (await storage.get_session(session.session_id)) == session
     assert MEMORY_TABLES <= _tables(path)
+
+
+async def test_failed_v6_migration_rolls_back_and_leaves_v5_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "broken-v6.db"
+    memory_id = "13131313-0000-0000-0000-000000000009"
+    session, _ = _write_database_at_version(path, version=5, memory_id=memory_id)
+    before_tables = _tables(path)
+
+    monkeypatch.setitem(
+        sqlite_module._MIGRATIONS,  # pyright: ignore[reportPrivateUsage]
+        6,
+        (("CREATE INDEX memory_keyword_term_lookup ON this is not valid sql",), "unused"),
+    )
+    with pytest.raises(SQLiteStorageError):
+        await SQLiteStorage.open(path, principal=_principal())
+
+    assert _ledger(path)[-1][0] == 5
+    assert _tables(path) == before_tables
+    assert "memory_keyword_term_lookup" not in _indexes_for(path, "memory_keyword")
+
+    monkeypatch.undo()
+    async with _opened(path) as storage:
+        assert storage.guarantees.schema_version == 6
+        assert (await storage.get_session(session.session_id)) == session
+    assert "memory_keyword_term_lookup" in _indexes_for(path, "memory_keyword")
+    assert _rows(
+        path,
+        "SELECT COUNT(*) FROM memory_keyword WHERE owner_id = ? AND memory_id = ?",
+        (OWNER, memory_id),
+    ) == [(2,)]
 
 
 # ---------------------------------------------------------------------------
@@ -545,8 +665,99 @@ async def test_content_and_token_bounds_are_enforced(tmp_path: Path) -> None:
         connection.close()
 
 
+@pytest.mark.parametrize(
+    "index_sql",
+    (
+        "CREATE INDEX memory_keyword_term_lookup ON memory_keyword (owner_id, token)",
+        "CREATE INDEX memory_keyword_term_lookup "
+        "ON memory_keyword (owner_id, tenant_id, token, memory_id DESC)",
+        "CREATE INDEX memory_keyword_term_lookup "
+        "ON memory_keyword (owner_id, tenant_id, token, memory_id) "
+        "WHERE token = 'release'",
+    ),
+)
+async def test_preexisting_same_name_wrong_index_fails_closed_untouched(
+    tmp_path: Path, index_sql: str
+) -> None:
+    path = tmp_path / "wrong-pending.db"
+    memory_id = "14141414-0000-0000-0000-00000000000a"
+    _write_database_at_version(path, version=5, memory_id=memory_id)
+    connection = _connect(path)
+    try:
+        connection.execute(index_sql)
+        recorded = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+            ("memory_keyword_term_lookup",),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert recorded is not None
+
+    with pytest.raises(SQLiteInitializationError, match="keyword index"):
+        await SQLiteStorage.open(path, principal=_principal())
+
+    # No migration ran, no backup was published, and the suspicious index
+    # remains exactly as the host created it.
+    assert _ledger(path)[-1][0] == 5
+    assert not list(tmp_path.glob("*.pre-migration-v5-*.bak"))
+    connection = _connect(path)
+    try:
+        unchanged = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+            ("memory_keyword_term_lookup",),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert unchanged == recorded
+
+
+async def test_applied_v6_missing_or_wrong_index_fails_closed_not_recreated(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "damaged-v6.db"
+    async with _opened(path):
+        pass
+    assert _ledger(path)[-1][0] == 6
+
+    connection = _connect(path)
+    try:
+        connection.execute("DROP INDEX memory_keyword_term_lookup")
+    finally:
+        connection.close()
+    with pytest.raises(SQLiteInitializationError, match="keyword index"):
+        await SQLiteStorage.open(path, principal=_principal())
+    assert "memory_keyword_term_lookup" not in _indexes_for(path, "memory_keyword")
+    assert _ledger(path)[-1][0] == 6
+
+    connection = _connect(path)
+    try:
+        connection.execute(
+            "CREATE INDEX memory_keyword_term_lookup ON memory_keyword (owner_id, token)"
+        )
+        recorded = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+            ("memory_keyword_term_lookup",),
+        ).fetchone()
+    finally:
+        connection.close()
+    with pytest.raises(SQLiteInitializationError, match="keyword index"):
+        await SQLiteStorage.open(path, principal=_principal())
+    with pytest.raises(SQLiteBackupVerificationError):
+        verify_snapshot(path, expected_schema_version=6)
+    assert _index_columns(path, "memory_keyword_term_lookup") == ["owner_id", "token"]
+    connection = _connect(path)
+    try:
+        unchanged = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+            ("memory_keyword_term_lookup",),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert unchanged == recorded
+
+
 def test_migration_ledger_rejects_an_unknown_version(tmp_path: Path) -> None:
-    # The contiguity rule still fails closed; a fabricated v6 row is unknown.
+    # The contiguity rule still fails closed; a fabricated v7 row is unknown.
     path = tmp_path / "gap.db"
 
     async def _create() -> None:
@@ -562,7 +773,7 @@ def test_migration_ledger_rejects_an_unknown_version(tmp_path: Path) -> None:
     try:
         connection.execute(
             "INSERT INTO yantra_schema_migration (version, checksum, applied_at) "
-            "VALUES (6, 'unknown', ?)",
+            "VALUES (7, 'unknown', ?)",
             (datetime.now(UTC).isoformat(),),
         )
         connection.commit()

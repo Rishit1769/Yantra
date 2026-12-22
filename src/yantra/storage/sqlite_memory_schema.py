@@ -1,4 +1,4 @@
-"""Frozen migration-5 tables for durable retained-memory metadata and search.
+"""Frozen migration-5 tables and additive migration-6 index for retained memory.
 
 Scope
 -----
@@ -16,6 +16,10 @@ owner/tenant-prefixed index, not an FTS5 virtual table. FTS5 is a compile-time
 option of the host SQLite library, so depending on it would make the durable
 default unavailable on builds that omit it; a plain index works on every
 supported build, and FTS5 remains an optional later acceleration.
+
+Migration 6 adds only the covering ``(owner_id, tenant_id, token, memory_id)``
+term-lookup index. It is additive and leaves every migration-1 to migration-5
+statement and recorded checksum byte-for-byte unchanged.
 
 Deletion evidence
 -----------------
@@ -46,6 +50,7 @@ closed by design.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Final
 
 #: Bounded snippet limits mirrored by column checks.
@@ -174,6 +179,97 @@ MIGRATION_5_STATEMENTS: Final[tuple[str, ...]] = (
     """,
 )
 
+#: Exact name of the migration-6 covering keyword term-lookup index.
+MEMORY_KEYWORD_TERM_LOOKUP_INDEX: Final = "memory_keyword_term_lookup"
+
+#: Exact key columns and order the migration-6 index must own.
+MEMORY_KEYWORD_TERM_LOOKUP_COLUMNS: Final[tuple[str, ...]] = (
+    "owner_id",
+    "tenant_id",
+    "token",
+    "memory_id",
+)
+
+#: Exact ordered column shape of every v6 retained-memory table.
+MEMORY_TABLE_COLUMNS: Final[Mapping[str, tuple[str, ...]]] = {
+    "memory_record": (
+        "owner_id",
+        "tenant_id",
+        "memory_id",
+        "kind",
+        "content_ref",
+        "content_version",
+        "content_size",
+        "content_media_type",
+        "content_lineage_id",
+        "source_refs",
+        "created_at",
+        "updated_at",
+        "expiry",
+        "sensitivity",
+        "confidence",
+        "retention_consent",
+        "retention_policy_ref",
+        "retention_policy_version",
+        "record_digest",
+        "embedding_ref",
+        "embedding_model",
+        "provenance_owner_id",
+        "provenance_account_id",
+        "provenance_source_kind",
+        "provenance_source_ref",
+        "provenance_source_version",
+        "provenance_classification",
+        "provider_policy_version",
+        "purposes",
+        "destinations",
+        "provenance_expires_at",
+        "provenance_content_digest",
+        "deletion_dependency_ids",
+        "state",
+        "tombstoned_at",
+        "tombstone_reason",
+    ),
+    "memory_content": (
+        "owner_id",
+        "tenant_id",
+        "memory_id",
+        "content_text",
+        "content_bytes",
+        "content_sha256",
+    ),
+    "memory_keyword": (
+        "owner_id",
+        "tenant_id",
+        "memory_id",
+        "token",
+    ),
+    "memory_tombstone": (
+        "owner_id",
+        "tenant_id",
+        "memory_id",
+        "tombstoned_at",
+        "reason",
+        "evidence_digest",
+        "source_epoch",
+    ),
+    "memory_epoch": (
+        "owner_id",
+        "tenant_id",
+        "epoch",
+        "updated_at",
+    ),
+}
+
+#: Migration 6 refuses to reuse any pre-existing object of this name, so a
+#: same-name suspicious index fails closed instead of being silently adopted.
+MIGRATION_6_STATEMENTS: Final[tuple[str, ...]] = (
+    """
+    CREATE INDEX memory_keyword_term_lookup
+        ON memory_keyword (owner_id, tenant_id, token, memory_id)
+    """,
+)
+
 #: Tables this migration owns, exported for the adapter's required-table check.
 MEMORY_TABLES: Final[frozenset[str]] = frozenset(
     {
@@ -190,6 +286,10 @@ __all__ = [
     "MAX_MEMORY_SNIPPET_CHARS",
     "MAX_MEMORY_TOKEN_CHARS",
     "MAX_MEMORY_TOMBSTONE_REASON_CHARS",
+    "MEMORY_KEYWORD_TERM_LOOKUP_COLUMNS",
+    "MEMORY_KEYWORD_TERM_LOOKUP_INDEX",
     "MEMORY_TABLES",
+    "MEMORY_TABLE_COLUMNS",
     "MIGRATION_5_STATEMENTS",
+    "MIGRATION_6_STATEMENTS",
 ]

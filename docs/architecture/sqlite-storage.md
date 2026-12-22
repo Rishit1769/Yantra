@@ -76,13 +76,14 @@ Two independent versions are reported and must not be confused:
 
 | Report | Meaning |
 |---|---|
-| `storage.guarantees.schema_version` | on-disk migration-ledger version (`4` today) |
+| `storage.guarantees.schema_version` | on-disk migration-ledger version (`6` today) |
 | `(await storage.capabilities()).schema_version` | shared persistence protocol version (`1`), checked against `MIN_SUPPORTED_BACKEND_SCHEMA_VERSION`/`SUPPORTED_BACKEND_SCHEMA_VERSION` |
 
-Migrations 2, 3 and 4 are local storage details. They add transition,
-effect-journal and artifact metadata/lease tables without changing the
-canonical request, result or capability contract, so the shared protocol
-version stays at 1.
+Migrations 2 through 6 are local storage details. They add transition,
+effect-journal, artifact metadata/lease and durable retained-memory tables plus
+the additive memory keyword term-lookup index without changing the canonical
+request, result or capability contract, so the shared protocol version stays
+at 1.
 
 ## Schema and migration ledger
 
@@ -140,6 +141,20 @@ of the reviewed DDL, and v1-v3 statement bodies and checksums are unchanged. A
 v3 database is snapshotted and verified before v4 runs. Artifact byte staging is
 wired through this ledger; see
 [sqlite-artifact-writer.md](sqlite-artifact-writer.md).
+
+Additive migration version 5 creates the frozen durable retained-memory tables
+(`memory_record`, `memory_content`, `memory_keyword`, `memory_tombstone` and
+`memory_epoch`; see [memory-storage.md](../database/memory-storage.md)).
+Additive migration version 6 adds only the covering
+`memory_keyword_term_lookup (owner_id, tenant_id, token, memory_id)` index for
+bounded per-term keyword seeks. Both are additive: v1-v5 statement bodies and
+recorded checksums are unchanged, an existing v5 database is snapshotted to a
+verified `<database>.pre-migration-v5-*.bak` before the index is created, and
+the backup verifier's frozen table map records that v6 owns the same exact
+table set as v5. Migration 6 refuses any pre-existing same-name index, and both
+open and snapshot verification check the exact v6 memory table columns and
+covering-index columns/order before candidate work, failing closed without
+modifying a suspicious index.
 
 Indexes cover owner/tenant/session lookups, session message order,
 `(session_id, run_id, sequence)` event cursors, run-state lookup by session and

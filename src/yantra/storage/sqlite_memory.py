@@ -3,7 +3,8 @@
 Scope
 -----
 This module wires the durable *write* of one already-admitted retained-memory
-record to migration 5, plus a *private* keyword candidate selector over the
+record to migration 5 and the additive covering lookup index to migration 6,
+plus a *private* keyword candidate selector over the
 same tables and a *private* protected hydrator for one exact selected
 candidate. The write creates the metadata row, the bounded content snippet
 and the deterministic keyword index in one ordinary writer command, so the
@@ -59,6 +60,8 @@ Retry and tombstone rules
 from __future__ import annotations
 
 import hashlib
+import heapq
+import itertools
 import json
 import re
 import sqlite3
@@ -626,31 +629,47 @@ def _bind_content(text: object) -> _BoundContent:
     )
 
 
+_TERM_PREFIX_STATEMENT: Final = (
+    "SELECT k.memory_id AS memory_id, k.token AS token\n"
+    "FROM memory_keyword AS k INDEXED BY memory_keyword_term_lookup\n"
+    "WHERE k.owner_id = ? AND k.tenant_id = ? AND k.token = ?\n"
+    "ORDER BY k.memory_id ASC\n"
+    "LIMIT ?"
+)
+
+
 def _candidate_statement(
     *,
-    term_count: int,
     kind_count: int,
     scope_count: int,
     has_start: bool,
     has_end: bool,
 ) -> str:
-    """Build the one bounded candidate statement for the given filter shape.
+    """Build the bounded metadata-join statement over one merged prefix.
 
-    Only placeholders are emitted; every value is a bound parameter. The record
-    snippet table is never joined or selected.
+    The merged global prefix is supplied as one bounded JSON array of
+    ``[memory_id, token]`` pairs collected from the per-term covering-index
+    seeks. Only placeholders are emitted; every value is a bound parameter. The
+    record snippet table is never joined or selected.
 
-    Bounding is two-stage. The inner subquery samples at most
-    :data:`MAX_CANDIDATE_SAMPLE` ``(memory_id, token)`` hits from the scoped
-    keyword index in deterministic ``memory_id ASC, token ASC`` order, so the
-    later join, eligibility filter and grouping can never rank an unbounded
-    matching corpus. The outer ``LIMIT`` is the distinct result cap applied
-    after grouping; because the sample is a strict prefix, a large corpus can
-    still underfill that cap, and a record straddling the sample edge counts
-    only the hits that were sampled.
+    Per-term bounding is exact: each distinct query term is sought through the
+    covering ``memory_keyword_term_lookup`` index in indexed ``memory_id ASC``
+    order and cut to at most :data:`MAX_CANDIDATE_SAMPLE` hits, so no term
+    lookup can sort or join an unbounded matching corpus. The bounded prefixes
+    are merged into the same deterministic global prefix the prior query took
+    directly: ``ORDER BY memory_id ASC, token ASC`` limited to
+    :data:`MAX_CANDIDATE_SAMPLE`. A pair in that global prefix has at most
+    ``MAX_CANDIDATE_SAMPLE - 1`` earlier pairs globally, so it is also inside
+    its own term's first ``MAX_CANDIDATE_SAMPLE`` hits; merging the bounded
+    term prefixes therefore recovers the exact prior prefix. This statement
+    only applies the record join, eligibility filter and ranking to that
+    prefix. The outer ``LIMIT`` is the distinct result cap applied after
+    grouping; because the prefix is strict, a large corpus can still underfill
+    that cap, and a record straddling the prefix edge counts only the hits that
+    were sampled.
     """
-    if term_count < 1 or kind_count < 1 or scope_count < 0:
+    if kind_count < 1 or scope_count < 0:
         raise ValueError("candidate statement bounds are invalid")
-    term_placeholders = ", ".join("?" for _ in range(term_count))
     kind_placeholders = ", ".join("?" for _ in range(kind_count))
     conditions = [
         "r.retention_policy_ref = ?",
@@ -679,19 +698,16 @@ def _candidate_statement(
     )
     where = "\n  AND ".join(conditions)
     return (
+        "WITH sampled(memory_id, token) AS (\n"
+        "  SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')\n"
+        "  FROM json_each(?)\n"
+        ")\n"
         "SELECT r.memory_id, r.kind, r.confidence, r.created_at, r.updated_at, "
         "r.expiry, COUNT(*) AS match_count, r.record_digest,\n"
         "  COALESCE((SELECT e.epoch FROM memory_epoch AS e\n"
         "    WHERE e.owner_id = r.owner_id AND e.tenant_id = r.tenant_id), 0)\n"
-        "FROM (\n"
-        "  SELECT k.memory_id AS memory_id, k.token AS token\n"
-        "  FROM memory_keyword AS k INDEXED BY memory_keyword_lookup\n"
-        "  WHERE k.owner_id = ? AND k.tenant_id = ?\n"
-        f"    AND k.token IN ({term_placeholders})\n"
-        "  ORDER BY k.memory_id ASC, k.token ASC\n"
-        "  LIMIT ?\n"
-        ") AS s\n"
-        "JOIN memory_record AS r\n"
+        "FROM sampled AS s\n"
+        "CROSS JOIN memory_record AS r\n"
         "  ON r.owner_id = ? AND r.tenant_id = ? AND r.memory_id = s.memory_id\n"
         f"WHERE {where}\n"
         "GROUP BY s.memory_id\n"
@@ -1284,19 +1300,21 @@ class SQLiteMemoryStore:
 
 
 class SQLiteMemoryCandidateReader:
-    """Private owner/tenant-scoped keyword candidate selection over migration 5.
+    """Private owner/tenant-scoped keyword candidate selection over migrations 5-6.
 
     This is *not* a serving or hydration surface. It runs one bounded statement
-    on the shared reader pool, using the portable ``memory_keyword_lookup``
-    index, and returns only minimal metadata for records a later, separately
-    reviewed hydration unit may fetch. Every retained row must match the live
-    policy reference and the sampled policy version in both its retention and
-    provider provenance columns, so a record retained under a superseded policy
-    can never surface — even for an unscoped query. The matching index hits are
-    sampled to :data:`MAX_CANDIDATE_SAMPLE` before the record join and ranking,
-    which bounds the work independently of the result cap. It never joins or
-    selects ``memory_content``, never accepts a caller-supplied clock, policy
-    version or scope authority, and never advertises a persistence capability.
+    on the shared reader pool, seeking each bounded query term through the
+    covering ``memory_keyword_term_lookup`` index and returning only minimal
+    metadata for records a later, separately reviewed hydration unit may fetch.
+    Every retained row must match the live policy reference and the sampled
+    policy version in both its retention and provider provenance columns, so a
+    record retained under a superseded policy can never surface — even for an
+    unscoped query. The bounded per-term index prefixes are merged to the same
+    global :data:`MAX_CANDIDATE_SAMPLE` prefix before the record join and
+    ranking, which bounds the work independently of the result cap. It never
+    joins or selects ``memory_content``, never accepts a caller-supplied clock,
+    policy version or scope authority, and never advertises a persistence
+    capability.
     """
 
     def __init__(
@@ -1420,37 +1438,59 @@ class SQLiteMemoryCandidateReader:
         scope_refs = tuple(query.scope_refs)
         limit = min(query.max_results, query.token_budget, MAX_MEMORY_CANDIDATES)
 
-        statement = _candidate_statement(
-            term_count=len(terms),
-            kind_count=len(kinds),
-            scope_count=len(scope_refs),
-            has_start=start_text is not None,
-            has_end=end_text is not None,
-        )
-        now_text = _utc_text(now)
-        policy_version = authority.current_policy_version
-        params: list[object] = [
-            str(self._principal.owner_id),
-            str(self._principal.tenant_id),
-            *terms,
-            MAX_CANDIDATE_SAMPLE,
-            str(self._principal.owner_id),
-            str(self._principal.tenant_id),
-            self._principal.policy_ref,
-            policy_version,
-            policy_version,
-            now_text,
-            now_text,
-            *kinds,
-        ]
-        if start_text is not None:
-            params.append(start_text)
-        if end_text is not None:
-            params.append(end_text)
-        params.extend(scope_refs)
-        params.append(limit + 1)
+        owner_text = str(self._principal.owner_id)
+        tenant_text = str(self._principal.tenant_id)
+        # Reuse the adapter's short read-transaction seam locally to avoid the
+        # module import cycle: the per-term seeks and the final metadata join
+        # must observe one consistent WAL snapshot.
+        from yantra.storage.sqlite import _read_transaction  # pyright: ignore[reportPrivateUsage]
 
-        rows = connection.execute(statement, params).fetchall()
+        with _read_transaction(connection):
+            term_prefixes: list[list[tuple[str, str]]] = []
+            for term in terms:
+                prefix_rows = connection.execute(
+                    _TERM_PREFIX_STATEMENT,
+                    (owner_text, tenant_text, term, MAX_CANDIDATE_SAMPLE),
+                ).fetchall()
+                term_prefixes.append([(str(row[0]), str(row[1])) for row in prefix_rows])
+            merged_prefix = tuple(
+                itertools.islice(heapq.merge(*term_prefixes), MAX_CANDIDATE_SAMPLE)
+            )
+            if not merged_prefix:
+                return MemoryCandidateSelection(decision=decision, terms_used=len(terms))
+
+            statement = _candidate_statement(
+                kind_count=len(kinds),
+                scope_count=len(scope_refs),
+                has_start=start_text is not None,
+                has_end=end_text is not None,
+            )
+            now_text = _utc_text(now)
+            policy_version = authority.current_policy_version
+            prefix_json = json.dumps(
+                [[memory_id, token] for memory_id, token in merged_prefix],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            params: list[object] = [
+                prefix_json,
+                owner_text,
+                tenant_text,
+                self._principal.policy_ref,
+                policy_version,
+                policy_version,
+                now_text,
+                now_text,
+                *kinds,
+            ]
+            if start_text is not None:
+                params.append(start_text)
+            if end_text is not None:
+                params.append(end_text)
+            params.extend(scope_refs)
+            params.append(limit + 1)
+
+            rows = connection.execute(statement, params).fetchall()
         truncated = len(rows) > limit
         candidates = tuple(_candidate_from_row(row) for row in rows[:limit])
         return MemoryCandidateSelection(

@@ -404,6 +404,7 @@ async def test_fresh_and_current_databases_get_no_migration_snapshot(tmp_path: P
         (3, sqlite_module._MIGRATION_3_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
         (4, sqlite_module._MIGRATION_4_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
         (5, sqlite_module._MIGRATION_5_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+        (6, sqlite_module._MIGRATION_6_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
     ]
     _assert_no_staging_leftovers(tmp_path)
 
@@ -449,6 +450,7 @@ def test_concurrent_opens_serialize_to_one_snapshot(tmp_path: Path) -> None:
         (3, sqlite_module._MIGRATION_3_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
         (4, sqlite_module._MIGRATION_4_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
         (5, sqlite_module._MIGRATION_5_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+        (6, sqlite_module._MIGRATION_6_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
     ]
     assert _event_rows(path) == [(str(event.event_id), event.sequence) for event in events]
     report = verify_snapshot(backups[0], expected_schema_version=1)

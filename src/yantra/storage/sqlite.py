@@ -52,9 +52,10 @@ for sessions, messages, execution events and atomic run-state transitions:
 * durable retained-memory schema through
   :mod:`yantra.storage.sqlite_memory_schema`: migration 5 binds the frozen
   ``memory_record``, ``memory_content``, bounded ``memory_keyword`` index,
-  ``memory_tombstone`` evidence and ``memory_epoch`` tables. This slice is
-  schema only; no memory serving, ranking, tombstone enforcement or restore
-  release is wired here.
+  ``memory_tombstone`` evidence and ``memory_epoch`` tables, and additive
+  migration 6 adds the covering ``(owner_id, tenant_id, token, memory_id)``
+  keyword term-lookup index. This slice is schema only; no memory serving,
+  ranking, tombstone enforcement or restore release is wired here.
 
 Two versions are tracked separately: :data:`SCHEMA_VERSION` is the on-disk
 migration-ledger version reported by :attr:`SQLiteGuarantees.schema_version`,
@@ -149,7 +150,14 @@ from yantra.storage.sqlite_memory import (
     SQLiteMemoryHydrator,
     SQLiteMemoryStore,
 )
-from yantra.storage.sqlite_memory_schema import MEMORY_TABLES, MIGRATION_5_STATEMENTS
+from yantra.storage.sqlite_memory_schema import (
+    MEMORY_KEYWORD_TERM_LOOKUP_COLUMNS,
+    MEMORY_KEYWORD_TERM_LOOKUP_INDEX,
+    MEMORY_TABLE_COLUMNS,
+    MEMORY_TABLES,
+    MIGRATION_5_STATEMENTS,
+    MIGRATION_6_STATEMENTS,
+)
 from yantra.storage.transitions import (
     SUPPORTED_BACKEND_SCHEMA_VERSION,
     PersistenceCapabilities,
@@ -165,7 +173,7 @@ if TYPE_CHECKING:
 # Version of the additive migration ledger stored in the database file. It is
 # independent of the shared persistence protocol version reported by
 # PersistenceCapabilities.schema_version.
-SCHEMA_VERSION: Final = 5
+SCHEMA_VERSION: Final = 6
 DEFAULT_WRITER_CAPACITY: Final = 128
 # Reserved settlement capacity (dream_build.md §12.8, "prototype 128 ordinary,
 # 32 settlement slots"). Only the internal settlement seam may use this lane;
@@ -401,6 +409,9 @@ _MIGRATION_4_CHECKSUM: Final = _statements_checksum(MIGRATION_4_STATEMENTS)
 # module for the same reason as migrations 3 and 4: the recorded checksum must
 # describe exactly what an existing database already applied.
 _MIGRATION_5_CHECKSUM: Final = _statements_checksum(MIGRATION_5_STATEMENTS)
+# Migration 6 adds only the covering retained-memory keyword term-lookup index.
+# Its statements are frozen alongside migration 5 for the same checksum reason.
+_MIGRATION_6_CHECKSUM: Final = _statements_checksum(MIGRATION_6_STATEMENTS)
 
 # version -> (statements, checksum). Applied versions are never rewritten.
 _MIGRATIONS: Final[Mapping[int, tuple[tuple[str, ...], str]]] = {
@@ -409,6 +420,7 @@ _MIGRATIONS: Final[Mapping[int, tuple[tuple[str, ...], str]]] = {
     3: (MIGRATION_3_STATEMENTS, _MIGRATION_3_CHECKSUM),
     4: (MIGRATION_4_STATEMENTS, _MIGRATION_4_CHECKSUM),
     5: (MIGRATION_5_STATEMENTS, _MIGRATION_5_CHECKSUM),
+    6: (MIGRATION_6_STATEMENTS, _MIGRATION_6_CHECKSUM),
 }
 _MIGRATION_CHECKSUMS: Final[Mapping[int, str]] = {
     version: checksum for version, (_statements, checksum) in _MIGRATIONS.items()
@@ -788,6 +800,58 @@ def _user_table_names(connection: sqlite3.Connection) -> frozenset[str]:
     return frozenset(str(row[0]) for row in rows)
 
 
+def _table_columns(connection: sqlite3.Connection, table: str) -> tuple[str, ...]:
+    rows = connection.execute(f"PRAGMA table_info({table})").fetchall()
+    return tuple(str(row[1]) for row in rows)
+
+
+def _memory_keyword_term_lookup_is_exact(connection: sqlite3.Connection) -> bool:
+    """Whether the v6 covering keyword index has its exact shape and ordering."""
+    row = connection.execute(
+        "SELECT type, tbl_name FROM sqlite_master WHERE name = ?",
+        (MEMORY_KEYWORD_TERM_LOOKUP_INDEX,),
+    ).fetchone()
+    if row is None or str(row[0]) != "index" or str(row[1]) != "memory_keyword":
+        return False
+    listed = [
+        item
+        for item in connection.execute("PRAGMA index_list(memory_keyword)").fetchall()
+        if str(item[1]) == MEMORY_KEYWORD_TERM_LOOKUP_INDEX
+    ]
+    if len(listed) != 1:
+        return False
+    _, _, unique, origin, partial = listed[0]
+    if int(unique) != 0 or str(origin) != "c" or int(partial) != 0:
+        return False
+    xinfo = connection.execute(f"PRAGMA index_xinfo({MEMORY_KEYWORD_TERM_LOOKUP_INDEX})").fetchall()
+    key_rows = [item for item in xinfo if int(item[5]) == 1]
+    if len(key_rows) != len(MEMORY_KEYWORD_TERM_LOOKUP_COLUMNS):
+        return False
+    for seqno, (item, expected_name) in enumerate(
+        zip(key_rows, MEMORY_KEYWORD_TERM_LOOKUP_COLUMNS, strict=True)
+    ):
+        _, cid, name, desc, coll, _ = item
+        if (
+            int(item[0]) != seqno
+            or int(cid) < 0
+            or name is None
+            or str(name) != expected_name
+            or int(desc) != 0
+            or str(coll).upper() != "BINARY"
+        ):
+            return False
+    return True
+
+
+def _verify_v6_memory_schema(connection: sqlite3.Connection) -> None:
+    """Fail closed unless the v6 retained-memory tables and index are exact."""
+    for table, expected_columns in MEMORY_TABLE_COLUMNS.items():
+        if _table_columns(connection, table) != expected_columns:
+            raise SQLiteInitializationError("database memory schema is invalid")
+    if not _memory_keyword_term_lookup_is_exact(connection):
+        raise SQLiteInitializationError("database memory keyword index is invalid")
+
+
 def _verify_ledger(connection: sqlite3.Connection) -> tuple[int, ...]:
     """Validate the applied migration ledger and return its contiguous versions."""
     rows = connection.execute(
@@ -887,6 +951,18 @@ def _initialize_schema(
         else:
             applied = _verify_ledger(connection)
         pending = tuple(version for version in sorted(_MIGRATIONS) if version not in applied)
+        if (
+            6 in pending
+            and connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = ?",
+                (MEMORY_KEYWORD_TERM_LOOKUP_INDEX,),
+            ).fetchone()
+            is not None
+        ):
+            # Never adopt, replace or disturb a pre-existing object of the
+            # intended migration-6 index name; fail closed before any backup or
+            # migration work.
+            raise SQLiteInitializationError("database memory keyword index is invalid")
         if applied and pending:
             # An existing schema that still needs an upgrade gets a verified
             # snapshot first. Initial creation and a current ledger do not.
@@ -895,6 +971,7 @@ def _initialize_schema(
         missing = _REQUIRED_TABLES - _user_table_names(connection)
         if missing:
             raise SQLiteInitializationError("database schema is incomplete")
+        _verify_v6_memory_schema(connection)
     except BaseException:
         _safe_rollback(connection)
         raise

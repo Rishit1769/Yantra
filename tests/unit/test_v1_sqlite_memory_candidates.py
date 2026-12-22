@@ -48,6 +48,7 @@ from yantra.storage.sqlite_memory import (
     MemoryReadUnavailableError,
     MemoryWriteAuthority,
 )
+from yantra.storage.sqlite_memory_schema import MIGRATION_5_STATEMENTS, MIGRATION_6_STATEMENTS
 
 NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
 POLICY_REF = "memory.default"
@@ -622,6 +623,194 @@ async def test_query_terms_are_bounded_and_deduplicated(tmp_path: Path) -> None:
         assert selection.candidates == ()
 
 
+async def test_merged_term_prefixes_match_global_prefix_at_sample_edge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sqlite_memory, "MAX_CANDIDATE_SAMPLE", 4)
+    path = tmp_path / "edge.db"
+    ids = [UUID(int=index + 1) for index in range(6)]
+    texts = (
+        "alpha beta",
+        "alpha beta",
+        "alpha beta gamma",
+        "alpha",
+        "alpha",
+        "beta",
+    )
+    records = [
+        record(memory_id=ids[index], updated_at=NOW - timedelta(hours=index + 1))
+        for index in range(6)
+    ]
+
+    async with _opened(
+        path,
+        clock=FixedClock(),
+        authority=FixedAuthority(),
+        query_authority=FixedQueryAuthority(),
+    ) as storage:
+        for admitted, text in zip(records, texts, strict=True):
+            await _write(storage, admitted, text)
+
+        # Global (memory_id, token) prefix with limit 4 is exactly
+        # (id0, alpha), (id0, beta), (id1, alpha), (id1, beta). The per-term
+        # prefixes are bounded at 4 and merged back to that same prefix before
+        # the join and ranking, so id2's three-term match never ranks.
+        selection = await storage.memory_candidates.select(
+            _query("alpha beta gamma", max_results=50)
+        )
+        assert [candidate.memory_id for candidate in selection.candidates] == [
+            ids[0],
+            ids[1],
+        ]
+        assert [candidate.match_count for candidate in selection.candidates] == [2, 2]
+        assert selection.truncated is False
+
+        capped = await storage.memory_candidates.select(_query("alpha beta gamma", max_results=1))
+        assert [candidate.memory_id for candidate in capped.candidates] == [ids[0]]
+        assert capped.truncated is True
+
+        again = await storage.memory_candidates.select(_query("alpha beta gamma", max_results=50))
+        assert again.candidates == selection.candidates
+
+
+def _insert_large_term_fixture(connection: sqlite3.Connection, count: int) -> None:
+    for statement in (*MIGRATION_5_STATEMENTS, *MIGRATION_6_STATEMENTS):
+        connection.execute(statement)
+    owner, tenant = str(OWNER), str(TENANT)
+    occurred = "2026-12-07T12:00:00+00:00"
+    expiry = "2027-01-07T12:00:00+00:00"
+    connection.executemany(
+        "INSERT INTO memory_record ("
+        " owner_id, tenant_id, memory_id, kind, content_ref, content_version,"
+        " content_size, content_media_type, content_lineage_id, source_refs,"
+        " created_at, updated_at, expiry, sensitivity, confidence,"
+        " retention_consent, retention_policy_ref, retention_policy_version,"
+        " record_digest, embedding_ref, embedding_model, provenance_owner_id,"
+        " provenance_account_id, provenance_source_kind, provenance_source_ref,"
+        " provenance_source_version, provenance_classification,"
+        " provider_policy_version, purposes, destinations, provenance_expires_at,"
+        " provenance_content_digest, deletion_dependency_ids, state,"
+        " tombstoned_at, tombstone_reason"
+        ") VALUES ("
+        " ?, ?, ?, 'episodic', 'content-a', 1, 128, 'text/plain', 'lineage-a',"
+        " '[\"run-1\"]', ?, ?, ?, 'user-private', 0.5, 'explicit-opt-in',"
+        " ?, 1, 'digest-a', NULL, NULL, ?, NULL, 'local', 'run-1', '1',"
+        " 'user-private', 1, '[\"memory.retrieval\"]', '[\"model\"]', NULL, NULL,"
+        " '[]', 'active', NULL, NULL)",
+        [
+            (
+                owner,
+                tenant,
+                str(UUID(int=index + 1)),
+                occurred,
+                occurred,
+                expiry,
+                POLICY_REF,
+                owner,
+            )
+            for index in range(count)
+        ],
+    )
+    connection.executemany(
+        "INSERT INTO memory_keyword (owner_id, tenant_id, memory_id, token) "
+        "VALUES (?, ?, ?, 'release')",
+        [(owner, tenant, str(UUID(int=index + 1))) for index in range(count)],
+    )
+    connection.commit()
+
+
+def test_large_prefix_term_lookup_work_is_bounded_and_deterministic() -> None:
+    def measure(count: int) -> tuple[list[tuple[object, ...]], int]:
+        connection = sqlite3.connect(":memory:")
+        try:
+            _insert_large_term_fixture(connection, count)
+            steps = 0
+
+            def progress() -> int:
+                nonlocal steps
+                steps += 1
+                return 0
+
+            connection.set_progress_handler(progress, 1)
+            try:
+                rows = connection.execute(
+                    sqlite_memory._TERM_PREFIX_STATEMENT,  # pyright: ignore[reportPrivateUsage]
+                    (str(OWNER), str(TENANT), "release", 8),
+                ).fetchall()
+            finally:
+                connection.set_progress_handler(None, 0)
+            return rows, steps
+        finally:
+            connection.close()
+
+    small_rows, small_steps = measure(20)
+    large_rows, large_steps = measure(2000)
+    repeated_rows, repeated_steps = measure(2000)
+
+    # The bounded seek returns the same deterministic 8-row prefix regardless
+    # of corpus size and does not scan or sort the remaining matching rows.
+    assert [str(row[0]) for row in small_rows] == [str(UUID(int=index + 1)) for index in range(8)]
+    assert large_rows == small_rows
+    assert repeated_rows == large_rows
+    assert large_steps == repeated_steps
+    assert small_steps > 0
+    assert large_steps <= small_steps * 2 + 64
+
+
+async def test_term_selection_and_metadata_join_share_one_read_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "snapshot.db"
+    admitted = record()
+    real_statement = sqlite_memory._candidate_statement  # pyright: ignore[reportPrivateUsage]
+    commits: list[int] = []
+
+    async with _opened(
+        path,
+        clock=FixedClock(),
+        authority=FixedAuthority(),
+        query_authority=FixedQueryAuthority(),
+    ) as storage:
+        await _write(storage, admitted, "release checklist")
+
+        def commit_between_terms_and_join(*args: Any, **kwargs: Any) -> str:
+            statement = real_statement(*args, **kwargs)
+            writer = sqlite3.connect(path, isolation_level=None)
+            try:
+                writer.execute("PRAGMA foreign_keys = ON")
+                writer.execute("BEGIN IMMEDIATE")
+                writer.execute(
+                    "UPDATE memory_record SET state = 'tombstoned', "
+                    "tombstoned_at = ?, tombstone_reason = 'user-deletion' "
+                    "WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
+                    (NOW.isoformat(), str(OWNER), str(TENANT), str(admitted.memory_id)),
+                )
+                writer.execute(
+                    "INSERT INTO memory_tombstone "
+                    "(owner_id, tenant_id, memory_id, tombstoned_at, reason, "
+                    "evidence_digest, source_epoch) VALUES (?, ?, ?, ?, "
+                    "'user-deletion', 'evidence', 1)",
+                    (str(OWNER), str(TENANT), str(admitted.memory_id), NOW.isoformat()),
+                )
+                writer.execute("COMMIT")
+            finally:
+                writer.close()
+            commits.append(1)
+            return statement
+
+        monkeypatch.setattr(sqlite_memory, "_candidate_statement", commit_between_terms_and_join)
+        selection = await storage.memory_candidates.select(_query("release"))
+        # The writer committed between term selection and the metadata join,
+        # yet the join observed the same snapshot as the term seek.
+        assert commits == [1]
+        assert [candidate.memory_id for candidate in selection.candidates] == [admitted.memory_id]
+        assert [candidate.match_count for candidate in selection.candidates] == [1]
+
+        monkeypatch.setattr(sqlite_memory, "_candidate_statement", real_statement)
+        after = await storage.memory_candidates.select(_query("release"))
+        assert after.candidates == ()
+
+
 # ---------------------------------------------------------------------------
 # Real index use and no content reads
 # ---------------------------------------------------------------------------
@@ -637,20 +826,28 @@ async def test_query_uses_plain_keyword_index(tmp_path: Path) -> None:
     ) as storage:
         await _write(storage, record(), "release checklist")
 
-    statement = sqlite_memory._candidate_statement(  # pyright: ignore[reportPrivateUsage]
-        term_count=1, kind_count=1, scope_count=0, has_start=False, has_end=False
+    term_plan = _rows(
+        path,
+        "EXPLAIN QUERY PLAN " + sqlite_memory._TERM_PREFIX_STATEMENT,  # pyright: ignore[reportPrivateUsage]
+        ("x", "y", "release", sqlite_memory.MAX_CANDIDATE_SAMPLE),
     )
-    # The working-sample LIMIT must precede the grouped result LIMIT.
-    assert statement.count("LIMIT") == 2
-    assert statement.index("LIMIT") < statement.index("GROUP BY")
+    term_detail = " ".join(str(row[3]) for row in term_plan)
+    assert "COVERING INDEX memory_keyword_term_lookup" in term_detail
+    assert "TEMP B-TREE" not in term_detail
+    assert "memory_content" not in term_detail
+    assert "SCAN memory_keyword" not in term_detail
+
+    statement = sqlite_memory._candidate_statement(  # pyright: ignore[reportPrivateUsage]
+        kind_count=1, scope_count=0, has_start=False, has_end=False
+    )
+    # The merged prefix is expanded before the record join and ranking; the
+    # only remaining LIMIT is the distinct result cap.
+    assert statement.count("LIMIT") == 1
     plan = _rows(
         path,
         "EXPLAIN QUERY PLAN " + statement,
         (
-            "x",
-            "y",
-            "release",
-            sqlite_memory.MAX_CANDIDATE_SAMPLE,
+            "[]",
             "x",
             "y",
             POLICY_REF,
@@ -663,8 +860,12 @@ async def test_query_uses_plain_keyword_index(tmp_path: Path) -> None:
         ),
     )
     detail = " ".join(str(row[3]) for row in plan)
-    assert "memory_keyword_lookup" in detail
     assert "memory_content" not in detail
+    # The bounded merged prefix drives the record lookup; the record table is
+    # never scanned through an unbounded filter index.
+    assert "SCAN json_each" in detail
+    assert "memory_record_expiry" not in detail
+    assert "SCAN memory_record" not in detail
 
 
 async def test_selection_never_reads_the_content_table(tmp_path: Path) -> None:
