@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import argparse
-from typing import cast
 import json
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import cast
 
 from yantra.devtools.benchmark.harness import run_benchmark
 from yantra.devtools.benchmark.profiles import PROFILES, Profile, get_profile
@@ -109,7 +109,8 @@ def _compare_command(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2, sort_keys=True))
     exit_code = report.get("exit_code")
     status = int(exit_code) if isinstance(exit_code, int) else 1
-    required = tuple(args.require or ())
+    required_raw = cast(list[str] | None, args.require)
+    required: tuple[str, ...] = tuple(required_raw or ())
     if required:
         results = report.get("results")
         observed: dict[str, object] = {}
