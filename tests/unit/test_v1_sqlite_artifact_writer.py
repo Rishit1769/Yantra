@@ -262,7 +262,7 @@ async def test_fresh_database_applies_the_frozen_artifact_migration(tmp_path: Pa
     path = tmp_path / "fresh.db"
     root = _private_root(tmp_path)
     async with _opened(path, root=root, clock=FixedClock()) as storage:
-        assert storage.guarantees.schema_version == 6
+        assert storage.guarantees.schema_version == 7
         assert storage.artifacts.enabled is True
 
     assert sqlite_module._SCHEMA_CHECKSUM == V1_CHECKSUM
@@ -278,12 +278,13 @@ async def test_fresh_database_applies_the_frozen_artifact_migration(tmp_path: Pa
         (4, V4_CHECKSUM),
         (5, V5_CHECKSUM),
         (6, V6_CHECKSUM),
+        (7, sqlite_module._MIGRATION_7_CHECKSUM),
     ]
     assert ARTIFACT_TABLES <= _tables(path)
 
     # Reopening an already current ledger is not a migration.
     async with _opened(path, root=root, clock=FixedClock()) as reopened:
-        assert reopened.guarantees.schema_version == 6
+        assert reopened.guarantees.schema_version == 7
     assert _ledger(path) == [
         (1, V1_CHECKSUM),
         (2, V2_CHECKSUM),
@@ -291,6 +292,7 @@ async def test_fresh_database_applies_the_frozen_artifact_migration(tmp_path: Pa
         (4, V4_CHECKSUM),
         (5, V5_CHECKSUM),
         (6, V6_CHECKSUM),
+        (7, sqlite_module._MIGRATION_7_CHECKSUM),
     ]
     assert sorted(tmp_path.glob("*.pre-migration-v6-*.bak")) == []
 
@@ -310,7 +312,7 @@ async def test_v3_database_upgrades_additively_with_a_pre_migration_backup(
     assert ARTIFACT_TABLES.isdisjoint(_tables(path))
 
     async with _opened(path, root=root, clock=FixedClock()) as storage:
-        assert storage.guarantees.schema_version == 6
+        assert storage.guarantees.schema_version == 7
 
     snapshots = sorted(tmp_path.glob("*.pre-migration-v3-*.bak"))
     assert len(snapshots) == 1
@@ -332,6 +334,7 @@ async def test_v3_database_upgrades_additively_with_a_pre_migration_backup(
         (4, V4_CHECKSUM),
         (5, V5_CHECKSUM),
         (6, V6_CHECKSUM),
+        (7, sqlite_module._MIGRATION_7_CHECKSUM),
     ]
     assert ARTIFACT_TABLES <= _tables(path)
 
@@ -642,7 +645,7 @@ async def test_artifact_surface_fails_closed_without_host_enablement(
 
     # The ordinary data surface still migrated to the current schema without
     # artifact enablement.
-    assert _ledger(path)[-1] == (6, V6_CHECKSUM)
+    assert _ledger(path)[-1] == (7, sqlite_module._MIGRATION_7_CHECKSUM)
     assert ARTIFACT_TABLES <= _tables(path)
 
 

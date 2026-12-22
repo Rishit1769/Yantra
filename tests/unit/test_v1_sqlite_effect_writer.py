@@ -579,7 +579,7 @@ async def _provision(journal: SQLiteEffectJournal) -> LeaseFence:
 async def test_fresh_database_applies_the_immutable_effect_migration(tmp_path: Path) -> None:
     path = tmp_path / "fresh.db"
     async with _opened(path) as storage:
-        assert storage.guarantees.schema_version == 6
+        assert storage.guarantees.schema_version == 7
         assert storage.effect_journal.principal == storage.principal
 
     assert sqlite_module._SCHEMA_CHECKSUM == V1_CHECKSUM
@@ -595,12 +595,12 @@ async def test_fresh_database_applies_the_immutable_effect_migration(tmp_path: P
         (4, V4_CHECKSUM),
         (5, V5_CHECKSUM),
         (6, V6_CHECKSUM),
+        (7, sqlite_module._MIGRATION_7_CHECKSUM),
     ]
     assert EFFECT_TABLES <= _tables(path)
     # The backup verifier owns its own frozen table map per migration version;
     # it must describe exactly the schema the ledger says was applied.
-    assert sqlite_backup._TABLES_BY_VERSION[5] == frozenset(_tables(path))
-    assert sqlite_backup._TABLES_BY_VERSION[6] == frozenset(_tables(path))
+    assert sqlite_backup._TABLES_BY_VERSION[7] == frozenset(_tables(path))
     # The v3 table map still describes only the v3 schema, so an old database
     # that stops at migration 3 remains verifiable.
     assert EFFECT_TABLES <= sqlite_backup._TABLES_BY_VERSION[3]
@@ -613,7 +613,7 @@ async def test_v2_database_is_snapshotted_before_the_effect_migration(tmp_path: 
     _write_v2_database(path)
 
     async with _opened(path) as storage:
-        assert storage.guarantees.schema_version == 6
+        assert storage.guarantees.schema_version == 7
 
     snapshots = sorted(tmp_path.glob("*.pre-migration-v2-*.bak"))
     assert len(snapshots) == 1
@@ -627,6 +627,7 @@ async def test_v2_database_is_snapshotted_before_the_effect_migration(tmp_path: 
         (4, V4_CHECKSUM),
         (5, V5_CHECKSUM),
         (6, V6_CHECKSUM),
+        (7, sqlite_module._MIGRATION_7_CHECKSUM),
     ]
     assert EFFECT_TABLES <= _tables(path)
 
@@ -645,7 +646,7 @@ async def test_effect_schema_survives_a_close_and_reopen(tmp_path: Path) -> None
     async with _opened(
         path, reserve=_reserve_config(tmp_path, probe), authority=authority, seed=False
     ):
-        assert _ledger(path)[-1] == (6, V6_CHECKSUM)
+        assert _ledger(path)[-1] == (7, sqlite_module._MIGRATION_7_CHECKSUM)
         assert EFFECT_TABLES <= _tables(path)
         assert _count(path, "effect_journal_lease") == 1
 

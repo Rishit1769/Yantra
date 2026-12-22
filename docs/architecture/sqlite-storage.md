@@ -76,14 +76,14 @@ Two independent versions are reported and must not be confused:
 
 | Report | Meaning |
 |---|---|
-| `storage.guarantees.schema_version` | on-disk migration-ledger version (`6` today) |
+| `storage.guarantees.schema_version` | on-disk migration-ledger version (`7` today) |
 | `(await storage.capabilities()).schema_version` | shared persistence protocol version (`1`), checked against `MIN_SUPPORTED_BACKEND_SCHEMA_VERSION`/`SUPPORTED_BACKEND_SCHEMA_VERSION` |
 
-Migrations 2 through 6 are local storage details. They add transition,
-effect-journal, artifact metadata/lease and durable retained-memory tables plus
-the additive memory keyword term-lookup index without changing the canonical
-request, result or capability contract, so the shared protocol version stays
-at 1.
+Migrations 2 through 7 are local storage details. They add transition,
+effect-journal, artifact metadata/lease, durable retained-memory and schedule
+admission tables plus the additive memory keyword term-lookup index without
+changing the canonical request, result or capability contract, so the shared
+protocol version stays at 1.
 
 ## Schema and migration ledger
 
@@ -155,6 +155,24 @@ table set as v5. Migration 6 refuses any pre-existing same-name index, and both
 open and snapshot verification check the exact v6 memory table columns and
 covering-index columns/order before candidate work, failing closed without
 modifying a suspicious index.
+
+Additive migration version 7 creates the durable schedule admission tables
+(§15.3, §15.6):
+
+| Table | Purpose |
+|---|---|
+| `schedule_definition` | owner/tenant-scoped schedule id, monotonically increasing version, canonical definition JSON and digest, enabled flag, `next_due_utc`, `last_evaluated_utc` and update time |
+| `schedule_occurrence` | scope-unique occurrence id, schedule id/version, canonical local time with fold, due UTC, state (`claimed`, `missed`, `completed`, `failed`, `cancelled`), optional unique `run_id`, claim/settle times |
+
+Migration 7 also adds the `schedule_definition_next_due
+(owner_id, tenant_id, next_due_utc)` index for earliest-due wake calculation.
+Its statements are frozen in `sqlite_schedule_schema.py` and checksummed like
+migrations 3-6; v1-v6 statement bodies and recorded checksums are unchanged. An
+existing v6 database is snapshotted to a verified
+`<database>.pre-migration-v6-*.bak` before v7 runs. Open and snapshot
+verification require the exact v7 schedule table columns and earliest-due index
+shape, and the backup verifier's frozen table map records that v7 owns exactly
+the v6 tables plus the two schedule tables.
 
 Indexes cover owner/tenant/session lookups, session message order,
 `(session_id, run_id, sequence)` event cursors, run-state lookup by session and
@@ -365,6 +383,37 @@ transaction is open; the asyncio loop only schedules the command and awaits its
 future. External dispatch, provider queries, recovery runs, retry-authority
 provisioning and restore fencing remain separate units.
 
+## Durable schedule admission
+
+`storage.schedules` returns a principal-bound `SQLiteScheduleStore` over the
+same single writer. Every mutation runs inside one `BEGIN IMMEDIATE`
+transaction and only the bound principal's owner/tenant scope is read or
+written:
+
+| Operation | Behavior |
+|---|---|
+| `upsert(definition, now_utc=None)` | Persists a `ScheduleDefinition`; an existing schedule id requires a strictly greater version. Already claimed occurrence rows are preserved; `last_evaluated_utc` and the first `next_due_utc` are anchored at `now_utc` (current UTC wall clock when omitted). |
+| `disable(schedule_id, now_utc=None)` | Marks the schedule disabled and clears `next_due_utc`. |
+| `earliest_due()` | Returns the earliest enabled `next_due_utc` in scope, or `None`, over the reader pool. |
+| `next_wake_delay(now_utc)` | Returns non-negative seconds until `earliest_due()`, or `None` when idle; monotonic waiting remains the host timer's job. |
+| `claim_due(now_utc)` | Processes at most 64 due enabled schedules ordered by `next_due_utc`, calls pure `due_occurrences`, claims each runnable occurrence with a fresh `uuid4` run id, records missed occurrences as `missed` with no run id, settles overlap policy, then advances `last_evaluated_utc` to `now` and `next_due_utc` via `next_occurrence`. |
+| `settle(occurrence_id, state, now_utc=None)` | Transitions one claimed occurrence to `completed`, `failed` or `cancelled`; foreign, missing or already settled rows fail closed. |
+
+Occurrence ids are the deterministic hashes from
+`yantra.workflows.schedule`, and `(owner_id, tenant_id, occurrence_id)` is the
+primary key, so repeated polling, restarts and concurrent claimers insert at
+most one row per firing and `claim_due` returns only rows newly claimed by that
+call. `INSERT OR IGNORE` preserves an existing claimed row when a definition
+version is edited. Catch-up is bounded by the definition's `catch_up_cap`
+(prototype maximum 3) and `catch_up_window_seconds`; occurrences the pure
+planner reports as missed are persisted as `missed` and never imply success.
+Default overlap `no_overlap` (and `skip`) records newly due occurrences as
+`missed` while any earlier occurrence of the schedule remains `claimed`;
+`defer` leaves them unclaimed without advancing `last_evaluated_utc` so a
+later claim retries them after settlement. No polling loop, execution engine,
+scheduled email sending or outbound notification path is implemented in this
+store.
+
 ## Concurrency model
 
 * One dedicated writer thread owns the only write connection. Commands are
@@ -520,6 +569,23 @@ locked uv environment and SQLite 3.53.1.
 * a queued transition cancelled before execution committing nothing and
   retrying successfully;
 * legacy `append_event` interop sharing the same ordering.
+
+`tests/unit/test_v1_sqlite_schedule.py` covers durable schedule admission:
+
+* a v6 database upgrading to v7 with a verified `pre-migration-v6` snapshot
+  and preserved session data;
+* repeated `claim_due` calls and close/reopen returning each occurrence at most
+  once with one persisted claimed row;
+* ten missed daily occurrences after restart claiming at most three and
+  recording the other seven as missed;
+* default `no_overlap` recording a newly due occurrence as missed while a prior
+  claim remains unsettled, and `defer` retrying after settlement;
+* a version edit preserving an already claimed row while rejecting a
+  non-increasing version;
+* foreign scope unable to read, claim, settle, disable or write a mismatched
+  definition;
+* `earliest_due`, `next_wake_delay`, `disable` and settlement state validation,
+  plus rejection of naive timestamps.
 
 `tests/unit/test_v1_sqlite_migration_backup.py` covers the mandatory
 pre-migration snapshot gate:

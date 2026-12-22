@@ -123,9 +123,10 @@ async def test_committed_data_survives_close_and_reopen(tmp_path: Path) -> None:
         # migration (v2), the additive effect-journal migration (v3), the
         # additive artifact metadata/lease migration (v4), the additive
         # durable retained-memory schema migration (v5) and the additive
-        # covering keyword term-lookup index migration (v6). The shared
+        # covering keyword term-lookup index migration (v6) and the additive
+        # durable schedule admission migration (v7). The shared
         # persistence protocol version is separate.
-        assert guarantees.schema_version == 6
+        assert guarantees.schema_version == 7
         assert guarantees.lock_probe_verified is True
         assert guarantees.writer_capacity == 128
         assert guarantees.reader_pool_size == 4

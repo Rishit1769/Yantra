@@ -159,6 +159,14 @@ from yantra.storage.sqlite_memory_schema import (
     MIGRATION_6_STATEMENTS,
 )
 from yantra.storage.sqlite_memory_serving import SQLiteMemoryServing
+from yantra.storage.sqlite_schedule import SQLiteScheduleStore
+from yantra.storage.sqlite_schedule_schema import (
+    MIGRATION_7_STATEMENTS,
+    SCHEDULE_DEFINITION_NEXT_DUE_COLUMNS,
+    SCHEDULE_DEFINITION_NEXT_DUE_INDEX,
+    SCHEDULE_TABLE_COLUMNS,
+    SCHEDULE_TABLES,
+)
 from yantra.storage.transitions import (
     SUPPORTED_BACKEND_SCHEMA_VERSION,
     PersistenceCapabilities,
@@ -174,7 +182,7 @@ if TYPE_CHECKING:
 # Version of the additive migration ledger stored in the database file. It is
 # independent of the shared persistence protocol version reported by
 # PersistenceCapabilities.schema_version.
-SCHEMA_VERSION: Final = 6
+SCHEMA_VERSION: Final = 7
 DEFAULT_WRITER_CAPACITY: Final = 128
 # Reserved settlement capacity (dream_build.md §12.8, "prototype 128 ordinary,
 # 32 settlement slots"). Only the internal settlement seam may use this lane;
@@ -413,6 +421,10 @@ _MIGRATION_5_CHECKSUM: Final = _statements_checksum(MIGRATION_5_STATEMENTS)
 # Migration 6 adds only the covering retained-memory keyword term-lookup index.
 # Its statements are frozen alongside migration 5 for the same checksum reason.
 _MIGRATION_6_CHECKSUM: Final = _statements_checksum(MIGRATION_6_STATEMENTS)
+# Migration 7 adds the durable schedule definition and occurrence tables plus
+# the earliest-due index. Its statements are frozen in ``sqlite_schedule_schema``
+# for the same checksum reason as migrations 3-6.
+_MIGRATION_7_CHECKSUM: Final = _statements_checksum(MIGRATION_7_STATEMENTS)
 
 # version -> (statements, checksum). Applied versions are never rewritten.
 _MIGRATIONS: Final[Mapping[int, tuple[tuple[str, ...], str]]] = {
@@ -422,6 +434,7 @@ _MIGRATIONS: Final[Mapping[int, tuple[tuple[str, ...], str]]] = {
     4: (MIGRATION_4_STATEMENTS, _MIGRATION_4_CHECKSUM),
     5: (MIGRATION_5_STATEMENTS, _MIGRATION_5_CHECKSUM),
     6: (MIGRATION_6_STATEMENTS, _MIGRATION_6_CHECKSUM),
+    7: (MIGRATION_7_STATEMENTS, _MIGRATION_7_CHECKSUM),
 }
 _MIGRATION_CHECKSUMS: Final[Mapping[int, str]] = {
     version: checksum for version, (_statements, checksum) in _MIGRATIONS.items()
@@ -461,6 +474,7 @@ _REQUIRED_TABLES: Final[frozenset[str]] = (
     | _EFFECT_TABLES
     | _ARTIFACT_TABLES
     | MEMORY_TABLES
+    | SCHEDULE_TABLES
 )
 
 
@@ -853,6 +867,55 @@ def _verify_v6_memory_schema(connection: sqlite3.Connection) -> None:
         raise SQLiteInitializationError("database memory keyword index is invalid")
 
 
+def _schedule_next_due_index_is_exact(connection: sqlite3.Connection) -> bool:
+    """Whether the v7 earliest-due index has its exact shape and ordering."""
+    row = connection.execute(
+        "SELECT type, tbl_name FROM sqlite_master WHERE name = ?",
+        (SCHEDULE_DEFINITION_NEXT_DUE_INDEX,),
+    ).fetchone()
+    if row is None or str(row[0]) != "index" or str(row[1]) != "schedule_definition":
+        return False
+    listed = [
+        item
+        for item in connection.execute("PRAGMA index_list(schedule_definition)").fetchall()
+        if str(item[1]) == SCHEDULE_DEFINITION_NEXT_DUE_INDEX
+    ]
+    if len(listed) != 1:
+        return False
+    _, _, unique, origin, partial = listed[0]
+    if int(unique) != 0 or str(origin) != "c" or int(partial) != 0:
+        return False
+    xinfo = connection.execute(
+        f"PRAGMA index_xinfo({SCHEDULE_DEFINITION_NEXT_DUE_INDEX})"
+    ).fetchall()
+    key_rows = [item for item in xinfo if int(item[5]) == 1]
+    if len(key_rows) != len(SCHEDULE_DEFINITION_NEXT_DUE_COLUMNS):
+        return False
+    for seqno, (item, expected_name) in enumerate(
+        zip(key_rows, SCHEDULE_DEFINITION_NEXT_DUE_COLUMNS, strict=True)
+    ):
+        _, cid, name, desc, coll, _ = item
+        if (
+            int(item[0]) != seqno
+            or int(cid) < 0
+            or name is None
+            or str(name) != expected_name
+            or int(desc) != 0
+            or str(coll).upper() != "BINARY"
+        ):
+            return False
+    return True
+
+
+def _verify_v7_schedule_schema(connection: sqlite3.Connection) -> None:
+    """Fail closed unless the v7 schedule tables and earliest-due index are exact."""
+    for table, expected_columns in SCHEDULE_TABLE_COLUMNS.items():
+        if _table_columns(connection, table) != expected_columns:
+            raise SQLiteInitializationError("database schedule schema is invalid")
+    if not _schedule_next_due_index_is_exact(connection):
+        raise SQLiteInitializationError("database schedule earliest-due index is invalid")
+
+
 def _verify_ledger(connection: sqlite3.Connection) -> tuple[int, ...]:
     """Validate the applied migration ledger and return its contiguous versions."""
     rows = connection.execute(
@@ -973,6 +1036,7 @@ def _initialize_schema(
         if missing:
             raise SQLiteInitializationError("database schema is incomplete")
         _verify_v6_memory_schema(connection)
+        _verify_v7_schedule_schema(connection)
     except BaseException:
         _safe_rollback(connection)
         raise
@@ -2512,6 +2576,17 @@ class _PrincipalBoundSQLiteOperations:
             stager=self._engine.artifact_stager,
             clock=self._engine.artifact_clock,
         )
+
+    @property
+    def schedules(self) -> SQLiteScheduleStore:
+        """Return the principal-bound durable schedule admission store.
+
+        Definitions, atomic occurrence claims and settlements all run through
+        the single writer inside one ``BEGIN IMMEDIATE`` transaction. Callers
+        pass aware UTC ``now`` and use ``earliest_due`` or ``next_wake_delay``
+        for event-driven host timers; no polling loop lives here.
+        """
+        return SQLiteScheduleStore(self._engine, self._principal)
 
     @property
     def memory(self) -> SQLiteMemoryStore:

@@ -260,15 +260,15 @@ async def test_blank_database_applies_v6_memory_schema(tmp_path: Path) -> None:
     path = tmp_path / "fresh.db"
     async with _opened(path) as storage:
         assert storage.guarantees.schema_version == sqlite_module.SCHEMA_VERSION
-        assert sqlite_module.SCHEMA_VERSION == 6
+        assert sqlite_module.SCHEMA_VERSION == 7
 
-    assert _ledger(path)[-1] == (6, sqlite_module._MIGRATION_6_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
-    assert _ledger(path)[-2] == (5, sqlite_module._MIGRATION_5_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+    assert _ledger(path)[-1] == (7, sqlite_module._MIGRATION_7_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+    assert _ledger(path)[-2] == (6, sqlite_module._MIGRATION_6_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
     assert MEMORY_TABLES <= _tables(path)
 
-    report = verify_snapshot(path, expected_schema_version=6)
+    report = verify_snapshot(path, expected_schema_version=7)
     assert report.ok is True
-    assert report.schema_version == 6
+    assert report.schema_version == 7
 
 
 async def test_keyword_baseline_uses_plain_index_not_fts5(tmp_path: Path) -> None:
@@ -326,7 +326,7 @@ async def test_v4_database_upgrades_to_v6_and_keeps_existing_data(tmp_path: Path
     assert "memory_keyword_term_lookup" not in _indexes_for(path, "memory_keyword")
 
     async with _opened(path) as storage:
-        assert storage.guarantees.schema_version == 6
+        assert storage.guarantees.schema_version == 7
         stored = await storage.get_session(session.session_id)
         assert stored == session
         messages = await storage.list_messages(session.session_id)
@@ -335,7 +335,7 @@ async def test_v4_database_upgrades_to_v6_and_keeps_existing_data(tmp_path: Path
         assert isinstance(block, TextContent)
         assert block.text == "keep me"
 
-    assert _ledger(path)[-1] == (6, sqlite_module._MIGRATION_6_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+    assert _ledger(path)[-1] == (7, sqlite_module._MIGRATION_7_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
     assert MEMORY_TABLES <= _tables(path)
     assert "memory_keyword_term_lookup" in _indexes_for(path, "memory_keyword")
     # The verified pre-migration snapshot was taken for the v4 state.
@@ -354,10 +354,11 @@ async def test_v5_database_upgrades_to_v6_with_v5_snapshot_and_memory_preserved(
     assert "memory_keyword_lookup" in _indexes_for(path, "memory_keyword")
 
     async with _opened(path) as storage:
-        assert storage.guarantees.schema_version == 6
+        assert storage.guarantees.schema_version == 7
 
-    assert _ledger(path)[-1] == (6, sqlite_module._MIGRATION_6_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
-    assert _ledger(path)[-2] == (5, sqlite_module._MIGRATION_5_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+    assert _ledger(path)[-1] == (7, sqlite_module._MIGRATION_7_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+    assert _ledger(path)[-2] == (6, sqlite_module._MIGRATION_6_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+    assert _ledger(path)[-3] == (5, sqlite_module._MIGRATION_5_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
     assert "memory_keyword_term_lookup" in _indexes_for(path, "memory_keyword")
     assert _rows(
         path,
@@ -402,7 +403,7 @@ async def test_failed_migration_rolls_back_and_leaves_v4_readable(
     # With the real migration restored the same file upgrades cleanly.
     monkeypatch.undo()
     async with _opened(path) as storage:
-        assert storage.guarantees.schema_version == 6
+        assert storage.guarantees.schema_version == 7
         assert (await storage.get_session(session.session_id)) == session
     assert MEMORY_TABLES <= _tables(path)
 
@@ -429,7 +430,7 @@ async def test_failed_v6_migration_rolls_back_and_leaves_v5_readable(
 
     monkeypatch.undo()
     async with _opened(path) as storage:
-        assert storage.guarantees.schema_version == 6
+        assert storage.guarantees.schema_version == 7
         assert (await storage.get_session(session.session_id)) == session
     assert "memory_keyword_term_lookup" in _indexes_for(path, "memory_keyword")
     assert _rows(
@@ -717,7 +718,7 @@ async def test_applied_v6_missing_or_wrong_index_fails_closed_not_recreated(
     path = tmp_path / "damaged-v6.db"
     async with _opened(path):
         pass
-    assert _ledger(path)[-1][0] == 6
+    assert _ledger(path)[-1][0] == 7
 
     connection = _connect(path)
     try:
@@ -727,7 +728,7 @@ async def test_applied_v6_missing_or_wrong_index_fails_closed_not_recreated(
     with pytest.raises(SQLiteInitializationError, match="keyword index"):
         await SQLiteStorage.open(path, principal=_principal())
     assert "memory_keyword_term_lookup" not in _indexes_for(path, "memory_keyword")
-    assert _ledger(path)[-1][0] == 6
+    assert _ledger(path)[-1][0] == 7
 
     connection = _connect(path)
     try:
@@ -743,7 +744,7 @@ async def test_applied_v6_missing_or_wrong_index_fails_closed_not_recreated(
     with pytest.raises(SQLiteInitializationError, match="keyword index"):
         await SQLiteStorage.open(path, principal=_principal())
     with pytest.raises(SQLiteBackupVerificationError):
-        verify_snapshot(path, expected_schema_version=6)
+        verify_snapshot(path, expected_schema_version=7)
     assert _index_columns(path, "memory_keyword_term_lookup") == ["owner_id", "token"]
     connection = _connect(path)
     try:
@@ -757,7 +758,7 @@ async def test_applied_v6_missing_or_wrong_index_fails_closed_not_recreated(
 
 
 def test_migration_ledger_rejects_an_unknown_version(tmp_path: Path) -> None:
-    # The contiguity rule still fails closed; a fabricated v7 row is unknown.
+    # The contiguity rule still fails closed; a fabricated v8 row is unknown.
     path = tmp_path / "gap.db"
 
     async def _create() -> None:
@@ -773,7 +774,7 @@ def test_migration_ledger_rejects_an_unknown_version(tmp_path: Path) -> None:
     try:
         connection.execute(
             "INSERT INTO yantra_schema_migration (version, checksum, applied_at) "
-            "VALUES (7, 'unknown', ?)",
+            "VALUES (8, 'unknown', ?)",
             (datetime.now(UTC).isoformat(),),
         )
         connection.commit()

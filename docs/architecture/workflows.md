@@ -2,14 +2,24 @@
 
 Status: **Implemented** — typed, versioned workflow definition model, bounded
 predicate AST and definition validation (`src/yantra/workflows/definition.py`,
-`predicates.py`). **Planned** — graph scheduling, resource reservation,
-execution, result aggregation, persistent schedule admission and recurring
-tasks (§15.2–§15.6); none of that exists in this package yet and no scheduling
-code is imported or invoked by these contracts.
+`predicates.py`); bounded asynchronous DAG execution with host-supplied ports
+(`src/yantra/workflows/execution.py`); pure schedule occurrence computation
+with DST gap/fold policies and bounded catch-up classification
+(`src/yantra/workflows/schedule.py`); durable principal-scoped schedule
+admission, atomic occurrence claims, restart recovery and earliest-due wake
+calculation on SQLite (`src/yantra/storage/sqlite_schedule.py`, migration 7).
+**Planned** — recurring task/notification runtime delivery and the host timer
+loop (§15.4); the executor itself performs no I/O and no run timer exists.
 
-Specification anchors: dream_build.md §15.1–§15.2, §15.5.1 bullet 1
+Specification anchors: dream_build.md §15.1–§15.6, §15.5.1 bullet 1
 ("Invalid graph, missing dependency and excessive depth are rejected before
-work starts"). No execution or storage is performed here.
+work starts"), bullet 2 (bounded concurrent execution with deterministic
+join), bullet 3 ("Schedule restart does not duplicate a firing; missed runs
+obey configured catch-up limit") and bullet 4 (automated email delivery is
+denied; scheduled draft only within an authorized grant). The schedule
+computation and admission store are pure/durable units; workflow execution is
+composed only from host-supplied async ports; no timer loop or scheduled email
+sending exists.
 
 ## Implemented model
 
@@ -82,11 +92,94 @@ numbers, ordering applies only to numbers or strings, `in` requires a JSON
 array right-hand side). Composite nodes apply ordinary boolean logic to child
 results.
 
+## Schedule occurrence computation
+
+`src/yantra/workflows/schedule.py` is pure (no I/O or storage):
+
+- `ScheduleDefinition` is a frozen, bounded pydantic model with schedule UUID,
+  positive version, owner/tenant UUIDs, IANA timezone validated via
+  `ZoneInfo`, a typed `Recurrence` (`Daily`, `Weekly` with ISO weekdays,
+  `Interval` in 5–10080 minutes anchored to a naive local time), enabled flag,
+  overlap policy (`no_overlap` default, `skip`, `defer`), gap policy (`skip`
+  default, `shift_forward`), fold policy (`first` default, `second`, `both`),
+  catch-up cap 0–3 (default 3), catch-up window up to 7 days (default 1 day)
+  and a pinned `name@version` target. Validation failures raise
+  `ScheduleValidationError(YantraError)` with generic messages.
+- `next_occurrence(defn, after_utc)` returns the first occurrence strictly
+  after an aware UTC time; `occurrences_between(defn, start_utc, end_utc,
+  limit)` returns up to 1000 occurrences in the inclusive interval;
+  `due_occurrences(defn, last_evaluated_utc, now_utc)` returns
+  `DueResult{run, missed}` where at most the most recent `catch_up_cap`
+  in-window occurrences are runnable and all other due occurrences are reported
+  as missed. Disabled schedules produce nothing; naive or non-UTC inputs raise.
+- DST gaps skip nonexistent local times or shift forward to the first valid
+  instant after the gap; repeated fall-back times select the first, second or
+  both distinct UTC instants.
+- `Occurrence` has a deterministic `occurrence_id`: SHA-256 over canonical JSON
+  binding schedule id, version, canonical local ISO time, fold and UTC ISO
+  time. It is stable across calls and changes when the version changes.
+
+Durable admission is provided separately by
+`yantra.storage.sqlite.SQLiteScheduleStore` (`storage.schedules`, SQLite
+migration 7): persisted definitions, atomic unique occurrence claims linked to
+fresh run ids, restart recovery within the bounded catch-up window, overlap
+handling and earliest-due/next-wake calculation. See
+[sqlite-storage.md](sqlite-storage.md).
+
+## Bounded DAG executor (`execution.py`)
+
+`execute_workflow(definition, *, runner, authority, classifier, run_id=None,
+resolver=None)` runs a validated definition over three async host ports:
+`WorkflowTaskRunner.run(request) -> TaskOutcome`,
+`WorkflowTaskAuthority.authorize(request) -> bool` (called before every task
+start and every repeat iteration) and `TaskClassifier.mail_operation(target)
+-> MailOperationKind | None`.
+
+- **Admission before any work:** `validate_workflow` re-runs first; every task
+  target is classified and any prohibited delivery kind (`DELIVER`,
+  `SCHEDULED_DELIVERY`, `AUTOMATED_REPLY`, `AUTOMATED_FORWARD`,
+  `BULK_DELIVERY`, `SMTP_SUBMIT`, `ALTERNATE_DELIVERY`) raises
+  `WorkflowDeniedError` with no authority or runner call. Draft kinds proceed
+  only when the per-start authority approves. Classification errors fail
+  closed.
+- **Deterministic scheduling:** ready tasks (all dependencies terminal, join
+  policy satisfied, predicate true; false predicate marks `SKIPPED`) start in
+  `topological_order`; concurrency is limited to `budget.max_parallel` by an
+  `asyncio.Semaphore`. `TaskRunRequest` carries fresh `run_id`/`child_task_id`
+  values, typed resolved inputs, optional dependency-status metadata,
+  `allocated_steps` and an aware UTC `deadline`.
+- **Atomic step reservation:** each start reserves `budget_steps` from the
+  shared budget counter before the runner call; exhaustion marks
+  `BLOCKED_BUDGET` without calling the runner and counts as a failure. Per-call
+  `steps_used` reported by a runner reduces aggregate `used`, never `reserved`.
+- **Join/failure policy:** `fail_fast` cancels running tasks (cancellation
+  awaited with a bounded timeout) and marks not-started tasks `CANCELLED`;
+  `skip_dependents` skips the failed task's branch and lets independent
+  branches continue; `continue_partial` runs the dependent with omitted failed
+  dependency outputs and `input_metadata[dep_id] == {"status": "<state>"}`.
+  The failed task's non-default policy or, under `fail_fast`, the dependent's
+  policy governs each dependent. A later node never receives a failed
+  prerequisite's output as a success.
+- **Bounds and classification:** per-start timeout via
+  `asyncio.timeout(timeout_seconds)` yields `TIMED_OUT`; runner and authority
+  exceptions are caught and reduced to a bounded `error_class` token, never
+  re-raised raw or echoed. External cancellation cancels children and
+  propagates `CancelledError`.
+- **Repeat and nesting:** `BoundedRepeat` runs up to `max_iterations`
+  sequentially while the condition holds, re-evaluating the condition each
+  iteration and reserving steps per iteration. A `WorkflowTarget` is passed to
+  the runner unchanged; the executor never recurses into nested workflows.
+- **Result:** `WorkflowResult` contains `workflow_id`, `version`, `run_id`,
+  aggregate `status` (`succeeded`, `partial`, `failed`, `cancelled`, `denied`),
+  `nodes` in deterministic topological order (`NodeResult` with `task_id`,
+  `state`, `output`, `error_class`, `child_task_ids`, `steps_used`) and
+  `budget {reserved, used}`. `partial` is reported when failures coexist with
+  at least one success; a task authority denial yields status `denied`.
+
 ## Not implemented (Planned)
 
-Graph scheduling and execution semantics (§15.2), join execution and partial
-failure propagation (§15.5), schedule admission, occurrence claims and
-catch-up policy (§15.3, §15.6), and recurring task/notification handling
-(§15.4). No runtime engine, storage, provider, tool or agent call exists in
-`src/yantra/workflows`; a future `schedule.py` and execution engine are
-separate tasks.
+Recurring task/notification runtime delivery (§15.4) and the host timer loop
+that consumes `earliest_due`/`next_wake_delay` remain unimplemented. No
+runtime engine, provider, tool or agent I/O is performed by
+`src/yantra/workflows`; workflow execution is composed purely from
+host-supplied ports.

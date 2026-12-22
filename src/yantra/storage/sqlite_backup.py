@@ -73,6 +73,7 @@ from yantra.storage.sqlite import (
     _validated_database_path,  # pyright: ignore[reportPrivateUsage]
     _verify_ledger,  # pyright: ignore[reportPrivateUsage]
     _verify_v6_memory_schema,  # pyright: ignore[reportPrivateUsage]
+    _verify_v7_schedule_schema,  # pyright: ignore[reportPrivateUsage]
 )
 from yantra.storage.sqlite_restore_quarantine import (
     RestoreQuarantineMarker,
@@ -123,6 +124,8 @@ _V5_TABLES: Final = _V4_TABLES | {
 # Migration 6 adds only a covering keyword index and no new tables, so its
 # table set is deliberately the exact v5 set.
 _V6_TABLES: Final = _V5_TABLES
+# Migration 7 binds the durable schedule definition and occurrence tables.
+_V7_TABLES: Final = _V6_TABLES | {"schedule_definition", "schedule_occurrence"}
 _TABLES_BY_VERSION: Final[Mapping[int, frozenset[str]]] = {
     1: _V1_TABLES,
     2: _V2_TABLES,
@@ -130,6 +133,7 @@ _TABLES_BY_VERSION: Final[Mapping[int, frozenset[str]]] = {
     4: _V4_TABLES,
     5: _V5_TABLES,
     6: _V6_TABLES,
+    7: _V7_TABLES,
 }
 
 
@@ -416,6 +420,13 @@ def _validate_ledger(connection: sqlite3.Connection) -> int:
         except SQLiteInitializationError as exc:
             raise SQLiteBackupVerificationError(
                 "snapshot memory schema or keyword index is invalid"
+            ) from exc
+    if version >= 7:
+        try:
+            _verify_v7_schedule_schema(connection)
+        except SQLiteInitializationError as exc:
+            raise SQLiteBackupVerificationError(
+                "snapshot schedule schema or earliest-due index is invalid"
             ) from exc
     return version
 
