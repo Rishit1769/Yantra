@@ -48,13 +48,11 @@ called. Residual risk from the hardening register remains as listed above:
 unconfined third-party code outside the controlled boundary is not solved by
 these tests.
 
-## Known verification gap
+## Cross-owner distributed claims
 
 `test_cross_owner.py::test_distributed_worker_cannot_claim_another_owners_task`
-is `xfail(strict=True)`: the distributed coordinator currently does not compare
-`worker.identity.owner_id` with `task.definition.owner_id` when claiming.
-Enforcing that comparison requires aligning existing distributed unit-test
-fixtures; the test is left failing-strict rather than weakened.
+passes. The coordinator rejects a claim with the `owner_mismatch`
+incompatibility reason when the worker's owner differs from the task owner.
 
 ## Source-adjacent hardening notes
 
