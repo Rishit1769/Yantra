@@ -41,6 +41,7 @@ from yantra.runtime.service.discovery import (
 from yantra.runtime.service.ipc import (
     AuthenticationError,
     ProtocolVersionError,
+    RequestValidationError,
     ServiceAuthorizationError,
     ServiceConnectionError,
     ServiceUnavailableError,
@@ -701,6 +702,163 @@ async def test_accounts_and_remote_capabilities_round_trip_over_ipc(tmp_path: Pa
         lock.release()
 
 
+def _jwt_segment(data: dict[str, object]) -> str:
+    import base64
+    import json
+
+    raw = json.dumps(data, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+class _FakeIdTokenVerifier:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def verify_signature(self, *, token: object, header: object, claims: object) -> None:
+        del token, header, claims
+        self.calls += 1
+
+
+async def test_accounts_complete_connect_binds_once_and_rejects_reuse_and_expiry(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+    from urllib.parse import parse_qs, urlencode, urlsplit
+
+    import httpx
+
+    from yantra.integrations.accounts import (
+        GOOGLE_ISSUER,
+        AccountRegistry,
+    )
+
+    auth_code = "AUTH-CODE-SECRET-CANARY-77777"
+    refresh_secret = "1//IPC-REFRESH-SECRET-CANARY-COMPLETE"
+    access_secret = "ya29-IPC-ACCESS-CANARY-COMPLETE"
+    redirect_uri = "http://127.0.0.1:43210/callback"
+    principal = _principal()
+    engine, _provider = _offline_engine(principal)
+    storage = InMemoryStorage().bind_principal(principal)
+    state_dir = tmp_path / "state"
+    lock = InstanceLock(state_dir / "runtime.lock")
+    lock.acquire()
+    captured_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        form = parse_qs(request.content.decode("utf-8"))
+        assert form["code"] == [auth_code]
+        nonce = nonce_holder["value"]
+        claims: dict[str, object] = {
+            "iss": GOOGLE_ISSUER,
+            "aud": "client-123.apps.googleusercontent.com",
+            "nonce": nonce,
+            "exp": int((datetime.now(UTC) + timedelta(hours=1)).timestamp()),
+            "sub": "subj-complete-1",
+            "email": "new-owner@example.com",
+        }
+        id_token = (
+            f"{_jwt_segment({'alg': 'RS256', 'typ': 'JWT'})}."
+            f"{_jwt_segment(claims)}."
+            "SIGNATURE-CANARY"
+        )
+        return httpx.Response(
+            200,
+            json={
+                "access_token": access_secret,
+                "refresh_token": refresh_secret,
+                "id_token": id_token,
+                "token_type": "Bearer",
+                "scope": "https://www.googleapis.com/auth/gmail.readonly",
+            },
+        )
+
+    nonce_holder: dict[str, str] = {"value": ""}
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    verifier = _FakeIdTokenVerifier()
+    try:
+        async with YantraRuntime(_runtime_config(engine, principal, storage)) as runtime:
+            vault = _MemoryVault()
+            registry = AccountRegistry(vault)  # type: ignore[arg-type]
+            config = _google_provider_config()
+            service = RuntimeService(
+                runtime,
+                principal,
+                lock,
+                state_dir=state_dir,
+                account_registry=registry,
+                account_providers={"gmail": config},  # type: ignore[dict-item]
+                account_vault=vault,  # type: ignore[arg-type]
+                id_token_verifier=verifier,
+                http_client=http_client,
+            )
+            await service.start()
+            try:
+                async with await RuntimeServiceClient.connect(
+                    state_dir, client_kind="cli"
+                ) as client:
+                    with pytest.raises(RequestValidationError):
+                        await client.accounts_begin_connect(
+                            "gmail", redirect_uri="https://example.com/callback"
+                        )
+                    started = await client.accounts_begin_connect(
+                        "gmail", redirect_uri=redirect_uri
+                    )
+                    attempt_id = started["attempt_id"]
+                    assert isinstance(attempt_id, str)
+                    query = parse_qs(urlsplit(str(started["authorization_url"])).query)
+                    assert query["redirect_uri"] == [redirect_uri]
+                    state = query["state"][0]
+                    nonce_holder["value"] = query["nonce"][0]
+                    callback_url = (
+                        f"{redirect_uri}?{urlencode({'code': auth_code, 'state': state})}"
+                    )
+
+                    completed = await client.accounts_complete_connect(attempt_id, callback_url)
+                    assert completed["provider"] == "google"
+                    assert completed["status"] == "CONNECTED"
+                    assert completed["display_email"] == "new-owner@example.com"
+                    assert str(completed["account_id"]).startswith("acct-")
+                    assert auth_code not in str(completed)
+                    assert refresh_secret not in str(completed)
+                    assert access_secret not in str(completed)
+                    assert "code_verifier" not in completed
+                    assert len(captured_requests) == 1
+                    assert verifier.calls == 1
+                    assert vault.records
+                    listed = await client.accounts_list()
+                    entries = listed["accounts"]
+                    assert isinstance(entries, list)
+                    assert any(entry["account_id"] == completed["account_id"] for entry in entries)
+
+                    # Single use: the same attempt cannot be completed twice.
+                    with pytest.raises(RequestValidationError):
+                        await client.accounts_complete_connect(attempt_id, callback_url)
+                    assert len(captured_requests) == 1
+
+                    # Expired attempts are rejected before any token exchange.
+                    second = await client.accounts_begin_connect("gmail", redirect_uri=redirect_uri)
+                    second_id = second["attempt_id"]
+                    assert isinstance(second_id, str)
+                    entry = service._pending_authorizations[second_id]  # noqa: SLF001
+                    expired_pending = entry[0].model_copy(
+                        update={"expires_at": datetime.now(UTC) - timedelta(seconds=1)}
+                    )
+                    service._pending_authorizations[second_id] = (  # noqa: SLF001
+                        expired_pending,
+                        entry[1],
+                        entry[2],
+                    )
+                    with pytest.raises(RequestValidationError, match="expired"):
+                        await client.accounts_complete_connect(second_id, callback_url)
+                    assert len(captured_requests) == 1
+            finally:
+                await service.aclose()
+    finally:
+        await http_client.aclose()
+        lock.release()
+
+
 async def test_unconfigured_accounts_and_remote_reject_as_unknown_method(tmp_path: Path) -> None:
     principal = _principal()
     engine, _provider = _offline_engine(principal)
@@ -724,6 +882,10 @@ async def test_unconfigured_accounts_and_remote_reject_as_unknown_method(tmp_pat
                         await client.accounts_disconnect("acct-1")
                     with pytest.raises(UnknownMethodError):
                         await client.accounts_reauthorize("acct-1")
+                    with pytest.raises(UnknownMethodError):
+                        await client.accounts_complete_connect(
+                            "attempt-1", "http://127.0.0.1:43210/callback?code=x"
+                        )
                     with pytest.raises(UnknownMethodError):
                         await client.remote_list()
                     with pytest.raises(UnknownMethodError):

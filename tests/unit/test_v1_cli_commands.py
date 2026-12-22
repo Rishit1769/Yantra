@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 import pytest
 
 import yantra.cli as cli
+import yantra.cli_runtime as cli_runtime
 
 
 class FakeClient:
@@ -265,6 +266,21 @@ class FakeCapabilityClient(FakeClient):
             "expires_at": "2026-12-22T12:10:00+00:00",
             "client_secret": self.secret,
         }
+        self.complete_result: dict[str, object] = {
+            "account_id": "acct-1",
+            "provider": "google",
+            "status": "CONNECTED",
+            "alias": "Work",
+            "display_email": "owner@example.com",
+            "granted_scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+            "local_tool_grants": [],
+            "last_verified_at": None,
+            "grant_version": 1,
+            "refresh_token": self.secret,
+            "code_verifier": self.secret,
+        }
+        self.last_redirect_uri: str | None = None
+        self.last_callback_url: str | None = None
         self.accounts: list[dict[str, object]] = [
             {
                 "account_id": "acct-1",
@@ -324,13 +340,26 @@ class FakeCapabilityClient(FakeClient):
         self.calls.append(("accounts_disconnect", account_id))
         return self.disconnect_result
 
-    async def accounts_begin_connect(self, provider: str) -> dict[str, object]:
+    async def accounts_begin_connect(
+        self, provider: str, *, redirect_uri: str | None = None
+    ) -> dict[str, object]:
         self.calls.append(("accounts_begin_connect", provider))
+        self.last_redirect_uri = redirect_uri
         return self.connect_result
 
-    async def accounts_reauthorize(self, account_id: str) -> dict[str, object]:
+    async def accounts_reauthorize(
+        self, account_id: str, *, redirect_uri: str | None = None
+    ) -> dict[str, object]:
         self.calls.append(("accounts_reauthorize", account_id))
+        self.last_redirect_uri = redirect_uri
         return self.reauth_result
+
+    async def accounts_complete_connect(
+        self, attempt_id: str, callback_url: str
+    ) -> dict[str, object]:
+        self.calls.append(("accounts_complete_connect", attempt_id))
+        self.last_callback_url = callback_url
+        return self.complete_result
 
     async def remote_list(self) -> dict[str, object]:
         self.calls.append(("remote_list", None))
@@ -362,14 +391,32 @@ def capability_client(monkeypatch) -> FakeCapabilityClient:
     return client
 
 
-def test_connect_commands_use_service_and_hide_secret_fields(capability_client, capsys) -> None:
+def test_connect_commands_use_service_and_hide_secret_fields(
+    capability_client, monkeypatch, capsys
+) -> None:
     secret = capability_client.secret
-    assert cli.run_cli(["connect", "gmail"]) == 0
+    callback_url = (
+        "http://127.0.0.1:43210/callback?code=CALLBACK-CODE-CANARY&state=CALLBACK-STATE-CANARY"
+    )
+
+    def fake_getpass(prompt: str = "") -> str:
+        del prompt
+        return callback_url
+
+    monkeypatch.setattr(cli_runtime.getpass, "getpass", fake_getpass)
+    assert cli.run_cli(["connect", "gmail", "--manual"]) == 0
     captured = capsys.readouterr()
     assert ("accounts_begin_connect", "gmail") in capability_client.calls
+    assert capability_client.last_redirect_uri is not None
+    assert capability_client.last_redirect_uri.startswith("http://127.0.0.1:")
+    assert ("accounts_complete_connect", "attempt-1") in capability_client.calls
+    assert capability_client.last_callback_url == callback_url
     assert "Authorization URL:" in captured.out
     assert "https://accounts.google.com/o/oauth2/v2/auth" in captured.out
     assert "attempt-1" in captured.out
+    assert "Account connected: acct-1" in captured.out
+    assert "CALLBACK-CODE-CANARY" not in captured.out
+    assert "CALLBACK-STATE-CANARY" not in captured.out
     assert secret not in captured.out and secret not in captured.err
 
     assert cli.run_cli(["connect", "list"]) == 0
@@ -387,9 +434,10 @@ def test_connect_commands_use_service_and_hide_secret_fields(capability_client, 
     assert "disconnected" in captured.out.lower()
     assert secret not in captured.out and secret not in captured.err
 
-    assert cli.run_cli(["connect", "reauthorize", "acct-1"]) == 0
+    assert cli.run_cli(["connect", "reauthorize", "acct-1", "--manual"]) == 0
     captured = capsys.readouterr()
     assert ("accounts_reauthorize", "acct-1") in capability_client.calls
+    assert ("accounts_complete_connect", "attempt-2") in capability_client.calls
     assert "Authorization URL:" in captured.out
     assert "attempt-2" in captured.out
     assert secret not in captured.out and secret not in captured.err
@@ -436,7 +484,9 @@ def test_unconfigured_connect_and_remote_fail_clearly_nonzero(monkeypatch, capsy
     from yantra.runtime.service.ipc import UnknownMethodError
 
     class UnconfiguredClient(FakeClient):
-        async def accounts_begin_connect(self, provider: str) -> dict[str, object]:
+        async def accounts_begin_connect(
+            self, provider: str, *, redirect_uri: str | None = None
+        ) -> dict[str, object]:
             raise UnknownMethodError("accounts capability is not configured for this service")
 
         async def remote_begin_pair(self, channel: str) -> dict[str, object]:
@@ -455,6 +505,74 @@ def test_unconfigured_connect_and_remote_fail_clearly_nonzero(monkeypatch, capsy
     assert cli.run_cli(["remote", "pair", "telegram"]) == 1
     output = capsys.readouterr().out
     assert "not configured" in output
+    assert client.closed is True
+
+
+async def test_connect_loopback_listener_completes_without_printing_code_or_state() -> None:
+    import asyncio
+    import io
+    from contextlib import redirect_stdout
+    from urllib.parse import urlsplit
+
+    client = FakeCapabilityClient()
+    code_canary = "AUTH-CODE-CANARY-918273"
+    state_canary = "AUTH-STATE-CANARY-918273"
+    buffer = io.StringIO()
+
+    async def driver() -> str:
+        for _ in range(500):
+            if "Authorization URL:" in buffer.getvalue() and client.last_redirect_uri:
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("authorization URL was not printed")
+        assert client.last_redirect_uri is not None
+        parsed = urlsplit(client.last_redirect_uri)
+        assert parsed.hostname == "127.0.0.1"
+        assert parsed.port is not None
+        reader, writer = await asyncio.open_connection(parsed.hostname, parsed.port)
+        request = (
+            f"GET {parsed.path}?code={code_canary}&state={state_canary} HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        )
+        writer.write(request.encode("ascii"))
+        await writer.drain()
+        response = await reader.read()
+        writer.close()
+        await writer.wait_closed()
+        return response.decode("utf-8", errors="replace")
+
+    with redirect_stdout(buffer):
+        task = asyncio.create_task(
+            cli_runtime.connect_begin_command(
+                client, provider="gmail", callback_timeout_seconds=5.0
+            )
+        )
+        response = await driver()
+        result = await task
+    output = buffer.getvalue()
+    assert result == 0
+    assert "close this window" in response
+    assert code_canary not in output
+    assert state_canary not in output
+    assert ("accounts_complete_connect", "attempt-1") in client.calls
+    assert client.last_callback_url is not None
+    assert f"code={code_canary}" in client.last_callback_url
+    assert "Account connected: acct-1" in output
+
+
+def test_connect_loopback_timeout_exits_nonzero(monkeypatch, capsys) -> None:
+    client = FakeCapabilityClient()
+
+    async def connect() -> FakeCapabilityClient:
+        return client
+
+    monkeypatch.setattr(cli, "connect_service", connect)
+    monkeypatch.setattr(cli_runtime, "_CALLBACK_TIMEOUT_SECONDS", 0.2)
+    assert cli.run_cli(["connect", "gmail"]) == 1
+    output = capsys.readouterr().out
+    assert "timed out" in output.lower()
+    assert not any(name == "accounts_complete_connect" for name, _ in client.calls)
     assert client.closed is True
 
 

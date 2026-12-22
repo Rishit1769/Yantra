@@ -179,12 +179,24 @@ def _build_parser() -> argparse.ArgumentParser:
     connect = commands.add_parser("connect", help="manage mail/calendar connector accounts")
     connect_commands = connect.add_subparsers(dest="connect_command", required=True)
     for provider in _CONNECT_PROVIDERS:
-        connect_commands.add_parser(provider, help=f"connect a {provider} account")
+        provider_connect = connect_commands.add_parser(
+            provider, help=f"connect a {provider} account"
+        )
+        provider_connect.add_argument(
+            "--manual",
+            action="store_true",
+            help="paste the redirected URL instead of using the loopback callback",
+        )
     connect_commands.add_parser("list", help="list connected accounts")
     connect_disconnect = connect_commands.add_parser("disconnect", help="disconnect an account")
     connect_disconnect.add_argument("account")
     connect_reauth = connect_commands.add_parser("reauthorize", help="reauthorize an account")
     connect_reauth.add_argument("account")
+    connect_reauth.add_argument(
+        "--manual",
+        action="store_true",
+        help="paste the redirected URL instead of using the loopback callback",
+    )
 
     remote = commands.add_parser("remote", help="manage remote channel pairing (Telegram/Discord)")
     remote_commands = remote.add_subparsers(dest="remote_command", required=True)
@@ -405,9 +417,10 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
     if args.command == "connect":
         if args.connect_command in _CONNECT_PROVIDERS:
             provider = args.connect_command
+            manual = bool(args.manual)
             return run_async_operation(
                 connect_service,
-                lambda client: connect_begin_command(client, provider=provider),
+                lambda client: connect_begin_command(client, provider=provider, manual=manual),
             )
         if args.connect_command == "list":
             return run_async_operation(connect_service, connect_list_command)
@@ -418,9 +431,10 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 lambda client: connect_disconnect_command(client, account_id=account),
             )
         account = args.account
+        manual = bool(args.manual)
         return run_async_operation(
             connect_service,
-            lambda client: connect_reauthorize_command(client, account_id=account),
+            lambda client: connect_reauthorize_command(client, account_id=account, manual=manual),
         )
     if args.command == "remote":
         if args.remote_command == "pair":

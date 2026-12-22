@@ -25,6 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Literal, cast
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
@@ -71,11 +72,15 @@ from yantra.sdk.runtime import (
 )
 
 if TYPE_CHECKING:
+    import httpx
+
     from yantra.integrations.accounts import (
         AccountBinding,
         AccountRegistry,
+        IdTokenVerifier,
         PendingAuthorization,
         ProviderOAuthConfig,
+        TokenVault,
     )
     from yantra.remote.contracts import RelayBinding
     from yantra.remote.pairing import PairingService
@@ -194,6 +199,9 @@ class RuntimeService:
         shutdown_timeout_seconds: float = 5.0,
         account_registry: AccountRegistry | None = None,
         account_providers: Mapping[str, ProviderOAuthConfig] | None = None,
+        account_vault: TokenVault | None = None,
+        id_token_verifier: IdTokenVerifier | None = None,
+        http_client: httpx.AsyncClient | None = None,
         pairing_service: PairingService | None = None,
     ) -> None:
         if not isinstance(principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -226,6 +234,9 @@ class RuntimeService:
         self._account_providers: dict[str, ProviderOAuthConfig] = (
             dict(account_providers) if account_providers is not None else {}
         )
+        self._account_vault = account_vault
+        self._id_token_verifier = id_token_verifier
+        self._http_client = http_client
         self._pairing_service = pairing_service
         self._pending_authorizations: dict[str, tuple[PendingAuthorization, str, str | None]] = {}
 
@@ -547,6 +558,8 @@ class RuntimeService:
             return self._accounts_begin_connect(params)
         if method == "accounts.reauthorize":
             return self._accounts_reauthorize(params)
+        if method == "accounts.complete_connect":
+            return await self._accounts_complete_connect(params)
         if method == "remote.list":
             return self._remote_list(params)
         if method == "remote.revoke":
@@ -767,13 +780,19 @@ class RuntimeService:
         config: ProviderOAuthConfig,
         requested_scopes: tuple[str, ...],
         account_id: str | None = None,
+        redirect_uri: str | None = None,
     ) -> tuple[str, dict[str, object]]:
         from yantra.integrations.accounts import start_authorization
 
         self._prune_pending_authorizations()
         owner_id = str(self._principal.owner_id)
         try:
-            pending = start_authorization(owner_id, config, requested_scopes)
+            if redirect_uri is None:
+                pending = start_authorization(owner_id, config, requested_scopes)
+            else:
+                pending = start_authorization(
+                    owner_id, config, requested_scopes, redirect_uri=redirect_uri
+                )
         except RuntimeServiceError:
             raise
         except (ValueError, YantraError) as exc:
@@ -843,10 +862,12 @@ class RuntimeService:
         self._require_account_registry()
         provider = _require_str(params, "provider", max_length=64)
         config = self._provider_config(provider)
+        redirect_uri = self._optional_redirect_uri(params)
         _attempt_id, response = self._begin_account_authorization(
             provider_label=provider,
             config=config,
             requested_scopes=tuple(config.scopes),
+            redirect_uri=redirect_uri,
         )
         return response
 
@@ -860,14 +881,93 @@ class RuntimeService:
             raise RequestValidationError(str(exc)[:512]) from exc
         config = self._provider_config(binding.provider)
         scopes = binding.granted_scopes or tuple(config.scopes)
+        redirect_uri = self._optional_redirect_uri(params)
         _attempt_id, response = self._begin_account_authorization(
             provider_label=binding.provider,
             config=config,
             requested_scopes=scopes,
             account_id=account_id,
+            redirect_uri=redirect_uri,
         )
         response["account_id"] = account_id
         return response
+
+    @staticmethod
+    def _optional_redirect_uri(params: Mapping[str, object]) -> str | None:
+        if params.get("redirect_uri") is None:
+            return None
+        redirect_uri = _require_str(params, "redirect_uri", max_length=2048)
+        parsed = urlsplit(redirect_uri)
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname != "127.0.0.1"
+            or parsed.port is None
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.fragment
+        ):
+            raise RequestValidationError("redirect_uri must be http://127.0.0.1:<port>/<path>")
+        return redirect_uri
+
+    def _require_authorization_completion(
+        self,
+    ) -> tuple[AccountRegistry, TokenVault, IdTokenVerifier, httpx.AsyncClient]:
+        registry = self._require_account_registry()
+        vault = self._account_vault
+        verifier = self._id_token_verifier
+        http_client = self._http_client
+        if vault is None or verifier is None or http_client is None:
+            raise UnknownMethodError(
+                "accounts capability is not configured for this runtime service"
+            )
+        return registry, vault, verifier, http_client
+
+    async def _accounts_complete_connect(self, params: Mapping[str, object]) -> dict[str, object]:
+        from yantra.integrations.accounts import complete_authorization
+
+        registry, vault, verifier, http_client = self._require_authorization_completion()
+        attempt_id = _require_str(params, "attempt_id", max_length=128)
+        callback_url = _require_str(params, "callback_url", max_length=2048)
+        parsed = urlsplit(callback_url)
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname != "127.0.0.1"
+            or parsed.port is None
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.fragment
+            or not parsed.path
+        ):
+            raise RequestValidationError("callback_url must be a loopback http URL with a query")
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        if any(len(values) != 1 for values in query.values()):
+            raise RequestValidationError("callback_url contains duplicate parameters")
+        callback_params = {key: values[0] for key, values in query.items()}
+        redirect_base = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+        entry = self._pending_authorizations.pop(attempt_id, None)
+        if entry is None:
+            raise RequestValidationError("authorization attempt is unknown or already used")
+        pending, provider_label, _account_id = entry
+        now = datetime.now(UTC)
+        if pending.expires_at <= now:
+            raise RequestValidationError("authorization attempt has expired")
+        config = self._provider_config(provider_label)
+        try:
+            binding = await complete_authorization(
+                pending,
+                callback_params,
+                http=http_client,
+                now=now,
+                owner_id=str(self._principal.owner_id),
+                registry=registry,
+                vault=vault,
+                provider_config=config,
+                id_token_verifier=verifier,
+                callback_redirect_uri=redirect_base,
+            )
+        except YantraError as exc:
+            raise RequestValidationError(str(exc)[:512] or "account authorization failed") from exc
+        return self._account_summary(binding)
 
     # --------------------------------------------- optional remote capability
     @staticmethod

@@ -496,18 +496,36 @@ class RuntimeServiceClient:
             {"account_id": _plain_text(account_id, "account_id")},
         )
 
-    async def accounts_begin_connect(self, provider: str) -> dict[str, object]:
+    async def accounts_begin_connect(
+        self, provider: str, *, redirect_uri: str | None = None
+    ) -> dict[str, object]:
         """Start a provider authorization attempt and return its public URL."""
-        return await self.call(
-            "accounts.begin_connect",
-            {"provider": _plain_text(provider, "provider", max_length=64)},
-        )
+        params: dict[str, object] = {"provider": _plain_text(provider, "provider", max_length=64)}
+        if redirect_uri is not None:
+            params["redirect_uri"] = _plain_text(redirect_uri, "redirect_uri", max_length=2048)
+        return await self.call("accounts.begin_connect", params)
 
-    async def accounts_reauthorize(self, account_id: str) -> dict[str, object]:
+    async def accounts_reauthorize(
+        self, account_id: str, *, redirect_uri: str | None = None
+    ) -> dict[str, object]:
         """Start a fresh authorization attempt for an existing binding."""
+        params: dict[str, object] = {
+            "account_id": _plain_text(account_id, "account_id"),
+        }
+        if redirect_uri is not None:
+            params["redirect_uri"] = _plain_text(redirect_uri, "redirect_uri", max_length=2048)
+        return await self.call("accounts.reauthorize", params)
+
+    async def accounts_complete_connect(
+        self, attempt_id: str, callback_url: str
+    ) -> dict[str, object]:
+        """Complete a pending authorization attempt with its loopback callback URL."""
         return await self.call(
-            "accounts.reauthorize",
-            {"account_id": _plain_text(account_id, "account_id")},
+            "accounts.complete_connect",
+            {
+                "attempt_id": _plain_text(attempt_id, "attempt_id"),
+                "callback_url": _plain_text(callback_url, "callback_url", max_length=2048),
+            },
         )
 
     # --------------------------------------------- optional remote capability

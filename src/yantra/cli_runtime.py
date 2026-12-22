@@ -9,10 +9,12 @@ event or approval payloads.
 from __future__ import annotations
 
 import asyncio
+import getpass
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Protocol, cast
+from urllib.parse import urlencode
 from uuid import UUID
 
 from yantra.cli_events import render_approval, render_event, render_status
@@ -23,6 +25,7 @@ from yantra.runtime.service.discovery import DiscoveryError, default_state_dir
 from yantra.runtime.service.ipc import RuntimeServiceError
 
 _DIGEST_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_CALLBACK_TIMEOUT_SECONDS = 300.0
 
 
 class CliServiceError(RuntimeError):
@@ -71,9 +74,17 @@ class ServiceClient(Protocol):
 
     async def accounts_disconnect(self, account_id: str) -> dict[str, object]: ...
 
-    async def accounts_begin_connect(self, provider: str) -> dict[str, object]: ...
+    async def accounts_begin_connect(
+        self, provider: str, *, redirect_uri: str | None = None
+    ) -> dict[str, object]: ...
 
-    async def accounts_reauthorize(self, account_id: str) -> dict[str, object]: ...
+    async def accounts_reauthorize(
+        self, account_id: str, *, redirect_uri: str | None = None
+    ) -> dict[str, object]: ...
+
+    async def accounts_complete_connect(
+        self, attempt_id: str, callback_url: str
+    ) -> dict[str, object]: ...
 
     async def remote_list(self) -> dict[str, object]: ...
 
@@ -317,10 +328,89 @@ def _print_authorization_started(result: Mapping[str, object], *, subject: str) 
     return 0
 
 
-async def connect_begin_command(client: ServiceClient, *, provider: str) -> int:
-    """Start account authorization and print only the public URL and attempt id."""
-    result = await client.accounts_begin_connect(provider)
-    return _print_authorization_started(result, subject=f"Account {provider}")
+def _print_connected_account(summary: Mapping[str, object]) -> None:
+    account_id = _field_text(summary.get("account_id")) or "?"
+    provider = _field_text(summary.get("provider")) or "unknown"
+    status = _field_text(summary.get("status")) or "unknown"
+    alias = _field_text(summary.get("alias")) or "-"
+    email = _field_text(summary.get("display_email")) or "-"
+    print(f"Account connected: {account_id}")
+    print(f"Provider: {provider}  Status: {status}  Alias: {alias}  Email: {email}")
+
+
+async def _run_authorization_flow(
+    client: ServiceClient,
+    *,
+    subject: str,
+    begin: Callable[[str], Awaitable[dict[str, object]]],
+    manual: bool,
+    callback_timeout_seconds: float | None,
+) -> int:
+    from yantra.integrations.accounts.oauth import LoopbackCallbackServer, OAuthError
+
+    timeout = (
+        callback_timeout_seconds
+        if callback_timeout_seconds is not None
+        else _CALLBACK_TIMEOUT_SECONDS
+    )
+    loopback = LoopbackCallbackServer(timeout_seconds=timeout)
+    redirect_uri = await loopback.start()
+    if manual:
+        # No listener is needed when the user pastes the redirected URL.
+        await loopback.close()
+    try:
+        result = await begin(redirect_uri)
+    except BaseException:
+        await loopback.close()
+        raise
+    status = _print_authorization_started(result, subject=subject)
+    if status != 0:
+        await loopback.close()
+        return status
+    attempt_id = _field_text(result.get("attempt_id"))
+    if attempt_id is None:
+        await loopback.close()
+        print("Runtime service error: account authorization response is malformed")
+        return 1
+    if manual:
+        raw = await asyncio.to_thread(
+            getpass.getpass, "Paste the full redirected URL (input is not echoed): "
+        )
+        callback_url = raw.strip()
+        if not callback_url:
+            print("Error: no callback URL was provided")
+            return 2
+    else:
+        print("Waiting for the browser authorization callback...")
+        try:
+            params = await loopback.wait_for_callback(timeout_seconds=timeout)
+        except OAuthError as exc:
+            print(f"Error: {exc}")
+            return 1
+        callback_url = f"{redirect_uri}?{urlencode(params)}"
+        print("Authorization callback received.")
+    account = await client.accounts_complete_connect(attempt_id, callback_url)
+    _print_connected_account(account)
+    return 0
+
+
+async def connect_begin_command(
+    client: ServiceClient,
+    *,
+    provider: str,
+    manual: bool = False,
+    callback_timeout_seconds: float | None = None,
+) -> int:
+    """Start account authorization, complete it via loopback or manual paste."""
+    return await _run_authorization_flow(
+        client,
+        subject=f"Account {provider}",
+        begin=lambda redirect_uri: client.accounts_begin_connect(
+            provider, redirect_uri=redirect_uri
+        ),
+        manual=manual,
+        callback_timeout_seconds=callback_timeout_seconds,
+    )
 
 
 async def connect_list_command(client: ServiceClient) -> int:
@@ -368,12 +458,25 @@ async def connect_disconnect_command(client: ServiceClient, *, account_id: str) 
     return 0
 
 
-async def connect_reauthorize_command(client: ServiceClient, *, account_id: str) -> int:
+async def connect_reauthorize_command(
+    client: ServiceClient,
+    *,
+    account_id: str,
+    manual: bool = False,
+    callback_timeout_seconds: float | None = None,
+) -> int:
     """Start a fresh authorization attempt for an existing account binding."""
-    result = await client.accounts_reauthorize(account_id)
-    returned = _field_text(result.get("account_id")) or _field_text(account_id)
-    return _print_authorization_started(
-        result, subject=f"Account {returned or '?'} reauthorization"
+
+    async def begin(redirect_uri: str) -> dict[str, object]:
+        result = await client.accounts_reauthorize(account_id, redirect_uri=redirect_uri)
+        return result
+
+    return await _run_authorization_flow(
+        client,
+        subject=f"Account {account_id} reauthorization",
+        begin=begin,
+        manual=manual,
+        callback_timeout_seconds=callback_timeout_seconds,
     )
 
 

@@ -92,10 +92,10 @@ runtime service:
 
 | Command | Runtime service method | Behavior |
 |---|---|---|
-| `yantra connect PROVIDER` | `accounts.begin_connect` | Starts the existing PKCE loopback authorization for a configured provider and prints only the public authorization URL and opaque attempt id. |
+| `yantra connect PROVIDER [--manual]` | `accounts.begin_connect`, `accounts.complete_connect` | Opens a one-shot loopback HTTP listener on `127.0.0.1` (ephemeral port), starts the existing PKCE loopback authorization with that concrete redirect URI, prints only the public authorization URL and opaque attempt id, waits up to a bounded timeout for one browser callback, and completes the binding through the service. `--manual` skips the listener and prompts for the redirected URL via a non-echoing `getpass` prompt instead. |
 | `yantra connect list` | `accounts.list` | Lists owner-scoped accounts with an allowlisted scalar projection. |
 | `yantra connect disconnect ACCOUNT` | `accounts.disconnect` | Disconnects through the account binding registry, revoking local access, cancelling pending approvals and deleting the stored token record. |
-| `yantra connect reauthorize ACCOUNT` | `accounts.reauthorize` | Starts a fresh authorization URL for an existing account binding. |
+| `yantra connect reauthorize ACCOUNT [--manual]` | `accounts.reauthorize`, `accounts.complete_connect` | Starts a fresh authorization URL for an existing account binding and completes it the same way as `connect PROVIDER`. |
 | `yantra remote pair CHANNEL` | `remote.begin_pair` | Creates a short single-use pairing code from the host pairing authority. |
 | `yantra remote list` | `remote.list` | Lists owner-scoped remote bindings. |
 | `yantra remote revoke BINDING` | `remote.revoke` | Revokes through the pairing authority so host revocation callbacks run. |
@@ -104,9 +104,14 @@ runtime service:
 The runtime service reports an unknown/unconfigured capability as a typed error
 and the CLI exits non-zero with a clear message. Account authorization results
 never include verifier or token material, remote pairing results print only the
-short code, and credentials are never accepted on argv or printed. `connect` and
-`remote` do not implement an in-CLI browser callback listener yet: the CLI
-prints the authorization URL for the user to open.
+short code, and credentials are never accepted on argv or printed. The
+`accounts.complete_connect` method requires the runtime service to be
+configured with an account registry, token vault, ID-token verifier and HTTP
+client; when any of these is absent it returns the same "not configured" error.
+Pending attempts are single-use and expired attempts are rejected. The
+authorization code and callback state are forwarded only over the authenticated
+local IPC channel and are never printed or logged by the CLI. `--manual` reads
+the redirected URL with `getpass` so it is not echoed to the terminal.
 
 `doctor` also prints redacted capability readiness: optional extras, storage
 mode and service discovery. It makes no network calls and runs no paid
