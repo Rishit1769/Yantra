@@ -75,6 +75,11 @@ from yantra.memory.retrieval import (
     memory_retrieval_score,
     retrieve_memory,
 )
+from yantra.memory.supplements import (
+    MemorySupplementAdapter,
+    MemorySupplementError,
+    MemorySupplementInvalidError,
+)
 
 __all__ = [
     "MAX_CANDIDATES",
@@ -105,6 +110,9 @@ __all__ = [
     "MemoryRetrievalResult",
     "MemoryScopeGrant",
     "MemoryStoreError",
+    "MemorySupplementAdapter",
+    "MemorySupplementError",
+    "MemorySupplementInvalidError",
     "MemoryTimeFilter",
     "RetrievalContext",
     "RetentionAuthority",

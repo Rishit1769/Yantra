@@ -169,6 +169,14 @@ the quarantine marker, exposes a read capability or changes `SQLiteStorage.open`
 - **Synchronous protocol, async engine.** `retrieve_memory` is synchronous while the SQLite reader/hydrator are async. `SQLiteMemoryServing.retrieve(...)` runs `retrieve_memory` in a worker thread and schedules the existing async units on the storage event loop; calling a port directly from the storage loop thread is refused instead of deadlocking. Callers can also pass the adapter as the three ports to `retrieve_memory` from a worker thread.
 - **Lower-trust data.** Hydrated text is returned as a lower-trust `MemoryHit` with its provenance digest and is never an instruction or authority. No embedding or vector path is involved.
 
+## Host-composed memory turn supplements (§14.1, §14.4.1)
+
+`MemorySupplementAdapter` in `src/yantra/memory/supplements.py` is the memory counterpart of the skill supplement adapter. A host explicitly constructs it with one authenticated principal, a candidate/hydration port (and optional hydration authority, e.g. `LocalMemoryStore` or `SQLiteMemoryServing`), a trusted query provider, clock, current policy-version source, `RetrievalContext` and an `enabled` switch, then installs it as the run's `HostSupplementPort`.
+
+- **No work when disabled or declined.** `enabled=False` or a query provider returning `None` returns an empty tuple without touching any port or provider. The request's owner/tenant must equal the bound principal and only the agent-turn purpose is accepted; any mismatch raises before the provider is contacted and `select_turn_supplements` turns it into a typed context error.
+- **Bounded existing pipeline.** The host supplies the query text; the adapter never reads messages. Its token budget is bounded by `request.remaining_input_tokens` and its result count by `MAX_HOST_SUPPLEMENTS`. The query runs through `retrieve_memory` with the existing scope, retention, provenance, policy and pre/post-hydration authority checks. An async `retrieve` method on the port (as `SQLiteMemoryServing` exposes) is awaited; generic ports run the sync pipeline in a worker thread.
+- **Lower-trust user data only.** Each hit becomes a `HostSupplement(kind=SegmentKind.MEMORY, ...)` with `External` provenance, the principal's owner/tenant, the record's sensitivity and source version, and the hydrated snippet. It never creates a system/developer message, never writes memory and never grants or alters tool authorization; a retrieved instruction cannot add a tool to the provider schema or authorize dispatch.
+
 ## Pending work
 
 Optional authorized embeddings, physical cleanup after invalidation, and broader restore-release deployment wiring remain unimplemented here. The in-memory adapter remains the explicit ephemeral baseline; SQLite durable keyword serving is available only through the explicit host opt-in above. No memory provider is called or advertised.
