@@ -259,6 +259,12 @@ class RunHandle:
         """Return the last event sequence consumed (or the attach cursor)."""
         return self._cursor
 
+    @property
+    def done(self) -> bool:
+        """Return whether a started run's local task has finished."""
+        task = self._task
+        return task is not None and task.done()
+
     def _bind_task(self, task: asyncio.Task[AgentRunResult]) -> None:
         self._task = task
 
@@ -511,6 +517,34 @@ class YantraRuntime:
             poll_interval_seconds=self._config.poll_interval_seconds,
             cursor=from_cursor,
         )
+
+    async def read_events(
+        self,
+        run_id: UUID,
+        session: UUID | SessionRecord,
+        *,
+        from_cursor: int = 0,
+        limit: int = 256,
+        principal: Principal | None = None,
+    ) -> tuple[dict[str, object], ...]:
+        """Read one non-blocking, redacted page of durable events after a cursor."""
+        self._require_open()
+        actor = principal if principal is not None else self._config.principal
+        self._authorize_principal(actor)
+        if not isinstance(run_id, UUID):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise SdkConfigurationError("run_id must be a UUID")
+        if type(from_cursor) is not int or from_cursor < 0:
+            raise SdkConfigurationError("from_cursor must be a non-negative integer")
+        if type(limit) is not int or not 1 <= limit <= 256:
+            raise SdkConfigurationError("limit must be an integer between 1 and 256")
+        session_id = session.session_id if isinstance(session, SessionRecord) else session
+        if not isinstance(session_id, UUID):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise SdkConfigurationError("session must be a SessionRecord or UUID")
+        await self._authorize_session(session_id, actor)
+        batch = await self._config.storage.list_events(
+            session_id, run_id=run_id, after_sequence=from_cursor
+        )
+        return tuple(_redacted_event(event) for event in batch[:limit])
 
     async def resolve_approval(
         self,

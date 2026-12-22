@@ -91,11 +91,7 @@ def _socket_path(state_dir: Path, instance_id: str) -> tuple[Path, Path | None]:
     short_dir = Path(tempfile.gettempdir()) / f"yantra-rt-{digest}"
     short_dir.mkdir(mode=0o700, exist_ok=True)
     info = os.lstat(short_dir)
-    if (
-        stat.S_ISLNK(info.st_mode)
-        or not stat.S_ISDIR(info.st_mode)
-        or info.st_uid != os.getuid()
-    ):
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
         # A predictable temporary name could be pre-created by another local
         # user; refuse anything that is not our own real directory.
         raise RuntimeServiceError("socket fallback directory is not owned by this user")
