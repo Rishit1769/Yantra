@@ -1,20 +1,25 @@
 # Remote Ingress, Pairing and Relay Contracts
 
-Status: host-side contracts, pairing and ingress implemented for the approved
-v1.0.0 remote slice (spec sections 21.2-21.7, 22.3 and 22.4 boundaries).
+Status: host-side contracts, pairing, ingress and the outbound authenticated
+relay connection client implemented for the approved v1.0.0 remote slice (spec
+sections 21.2-21.7, 22.3 and 22.4 boundaries).
 
-Scope implemented in this slice (transport-agnostic, no network I/O):
+Scope implemented in this slice:
 
 - `yantra.remote.contracts`: frozen wire models and output minimization.
 - `yantra.remote.pairing`: host pairing service with hashed challenges and
   revocable bindings.
 - `yantra.remote.ingress`: host ingress validation, replay ledger, scope
   policy, restricted principal mapping and bounded offline delivery queue.
+- `yantra.remote.connection`: outbound-only authenticated relay client with
+  Ed25519 handshake, key rotation proof, heartbeats, backoff, bounded queues
+  and resume-cursor handling (optional `remote` extra: lazily imported
+  `websockets` and `cryptography`).
 
 Planned / not in this slice:
 
-- Relay connection and outbound authenticated TLS transport, heartbeats,
-  reconnect backoff, key enrollment/rotation and relay service endpoints.
+- Relay service endpoints and deployment (the wire frame contract lives in
+  `yantra.remote.connection`; relay_* modules are a separate task).
 - Local approval UI/task integration (`src/yantra/remote/approval.py` is a
   separate task). Approval hints only produce `local_approval_required`.
 - Telegram and Discord adapter network clients and provider signature checks.
@@ -149,19 +154,95 @@ instance.
 - Enqueue enforces item count, per-item bytes and total bytes
   (`full`, `too_large`). Expired entries are purged on enqueue.
 
+## Outbound relay connection (`yantra.remote.connection`)
+
+`cryptography` and `websockets` belong to the optional `remote` extra and are
+imported lazily; `import yantra.remote` works without the extra installed.
+The host only dials out: `WebsocketsRelayTransport` accepts `wss://` URLs
+only (no URL userinfo), and allows `ws://` only for host `127.0.0.1` when
+`allow_insecure_localhost=True` in tests. Frames are capped at 256 KiB. No
+inbound listening socket is ever opened.
+
+### Identity and keystore
+
+- `InstanceIdentity.generate(instance_id, keystore)` creates an Ed25519 key
+  pair; the raw 32-byte private key is stored through the injected `KeyStore`
+  Protocol. `load`, `load_or_create`, `sign`, `verify` are provided. The
+  public key fingerprint is the SHA-256 hex of the raw public key; `repr`
+  never includes private key material.
+- `CredentialManagerKeyStore` (default store) uses the existing keyring
+  credential scheme (`keyring://yantra-remote-instance/<instance_id>`) via
+  `yantra.security.credentials.CredentialManager` with `SecretStr`; tests use
+  an in-memory store.
+- `InstanceIdentity.rotate(old_identity, keystore, owner_confirmed=...)`
+  raises `RelaySecurityError` unless `owner_confirmed=True`. On success it
+  stores a new key and returns `(new_identity, KeyRotationProof)`, where the
+  proof signs `yantra-relay-key-rotation-v1|instance_id|old_fingerprint|
+  new_fingerprint|new_public_key_hex` with the old key. `proof.verify(
+  old_public_key)` checks the signature and both fingerprints.
+
+### Handshake and wire frames
+
+Relay sends `ChallengeFrame{nonce, relay_time, instance_id}`. The host
+verifies the instance ID, signs canonical bytes
+`yantra-relay-auth-v1|instance_id|nonce|relay_time|binding_version`, and sends
+`AuthFrame{instance_id, public_key, fingerprint, binding_version, signature,
+resume_from}`. Traffic is enabled only after `AcceptanceFrame{accepted: true}`
+arrives; rejection or any protocol/instance mismatch closes the transport and
+raises `RelaySecurityError`/`RelayProtocolError`. Relay-side verification is
+`verify_handshake_response(challenge, response)`; signatures fail against any
+other public key.
+
+Frames are discriminated JSON models (`encode_frame` / `decode_frame`):
+`challenge`, `auth`, `accepted`, `heartbeat`, `heartbeat_ack`, `envelope`,
+`ack`, `busy`, `result`, `result_ack`.
+
+### Connection behavior
+
+`RelayConnection(identity, transport_factory, ingress, clock, sleep, random,
+*, heartbeat_interval=30, ...)`:
+
+- Heartbeat every 30 s by default; two missed heartbeats
+  (`MISSED_HEARTBEATS_OFFLINE`) mark the connection `offline` and close the
+  transport.
+- Reconnect backoff uses exponential caps `min(60, 2**attempt)` seconds with
+  full jitter normalized into `[1, cap]` from the injected `random` callable
+  and `sleep` callable (`backoff_delay`, `wait_before_reconnect`).
+- Inbound and outbound queues are bounded to 64 items and a byte cap
+  (default 256 KiB, 5-minute TTL). Overflow returns `busy` / `BUSY` and never
+  buffers without limit; a `BusyFrame` is sent for rejected inbound overflow
+  and the cursor is not advanced.
+- Every inbound `EnvelopeFrame` passes `RemoteIngress.accept` before anything
+  else. Accepted requests enter the bounded inbound queue with their expiry;
+  expired queued items are discarded on dequeue, and expired/rejected
+  envelopes are rejected via ingress and acknowledged. Messages with
+  `cursor <= last_acked_cursor` are ignored, and reconnect sends
+  `resume_from = last_acked_cursor`.
+- Outbound `RemoteResult` messages carry only `RemoteResult` fields with
+  `safe_text` (and `approval_preview`) passed through `make_safe_result`, so
+  secrets/tokens are redacted. A result remains queued, including while sent,
+  until `ResultAckFrame` / `handle_result_ack(correlation_id)` removes it.
+
 ## Tests and limitations
 
-Focused tests: `tests/unit/test_v1_remote_pairing.py` and
-`tests/unit/test_v1_remote_ingress.py` cover wrong/expired/reused codes,
+Focused tests: `tests/unit/test_v1_remote_pairing.py`,
+`tests/unit/test_v1_remote_ingress.py` and
+`tests/unit/test_v1_remote_connection.py` cover wrong/expired/reused codes,
 attempt lockout, rate limiting, non-private chats, cross-owner refusal,
 confirmation and replay, duplicate delivery deduplication, stale sequence,
 expired envelopes, replay window, body digest mismatch, nonce replay, binding
 mismatch/revocation, scope requirements, prohibited actions with all scopes,
 approval hint handling, objective text handling, safe text truncation and
-redaction, ledger bounds and queue expiry/bounds.
+redaction, ledger bounds, queue expiry/bounds, and for the connection client:
+lazy optional imports, URL policy, identity persistence, owner-confirmed key
+rotation, handshake signature verification/failure with another key, missed
+heartbeat offline detection, bounded jittered backoff, bounded outbound queue
+with ack-only removal and redaction, resume cursor skipping acked messages,
+and expired inbound rejection through ingress. Connection tests use
+in-memory transports only and skip when the `remote` extra is absent.
 
-Limitations: this slice performs no network I/O and has no relay transport,
-key enrollment/rotation, provider adapters, or local approval UI. Sequence
+Limitations: the relay server itself is not part of this slice, and
+`WebsocketsRelayTransport` has no live relay integration test. Sequence
 memory is in-process and bounded; a host restart resets it, so deployments
 relying on strict cross-restart sequence tracking must persist the ledger.
 Cross-platform behavior is pure Python; verification here covers macOS only.
