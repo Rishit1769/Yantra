@@ -163,3 +163,11 @@ reported as `unknown` until a dedicated harness stage supplies them.
   available with the environment record attached.
 - No achieved benchmark result is asserted by this document or by the
   repository test suite.
+
+## Gating a run on required metrics
+
+`compare --require METRIC` (repeatable) exits non-zero unless every named
+metric has status `pass`. Missing or unknown counts as failure. The FORCE
+initial-performance check uses this for the §29.3 core metrics. A passing local
+run is evidence for that host only (OS/arch/Python as recorded in
+`summary.json`). It is not a cross-platform or multi-host result.

@@ -251,3 +251,11 @@ def test_compare_cli_handles_missing_summary(tmp_path: Path, capsys) -> None:
     assert code == 2
     captured = capsys.readouterr()
     assert "could not read summary" in captured.err
+
+
+def test_compare_require_fails_on_unknown_metric(tmp_path: Path) -> None:
+    summary = tmp_path / "summary.json"
+    summary.write_text(json.dumps({"schema_version": 1, "metrics": {}}), encoding="utf-8")
+    assert (
+        benchmark_main(["compare", "--summary", str(summary), "--require", "idle_cpu_percent"]) != 0
+    )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from typing import cast
 import json
 import sys
 from collections.abc import Sequence
@@ -107,7 +108,21 @@ def _compare_command(args: argparse.Namespace) -> int:
     else:
         print(json.dumps(report, indent=2, sort_keys=True))
     exit_code = report.get("exit_code")
-    return int(exit_code) if isinstance(exit_code, int) else 1
+    status = int(exit_code) if isinstance(exit_code, int) else 1
+    required = tuple(args.require or ())
+    if required:
+        results = report.get("results")
+        observed: dict[str, object] = {}
+        if isinstance(results, list):
+            for item in cast(list[object], results):
+                if isinstance(item, dict):
+                    entry = cast(dict[str, object], item)
+                    observed[str(entry.get("metric"))] = entry.get("status")
+        missing = [name for name in required if observed.get(name) != "pass"]
+        if missing:
+            print("Required metrics not passing: " + ", ".join(missing), file=sys.stderr)
+            return status or 1
+    return status
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -142,6 +157,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="path to summary.json or its output directory",
     )
     compare.add_argument("--format", choices=("json", "text"), default="json")
+    compare.add_argument(
+        "--require",
+        action="append",
+        metavar="METRIC",
+        help="fail unless this metric passes (missing or unknown counts as failure)",
+    )
     return parser
 
 
