@@ -31,6 +31,11 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 
+from yantra.context._dependencies import (
+    ToolDependencyGraphError,
+    tool_dependency_closure,
+    validated_tool_dependencies,
+)
 from yantra.context.budget import ContextBudget
 from yantra.context.compiler import CONTEXT_STRATEGY_VERSION, CompiledContext, compile_context
 from yantra.context.errors import ContextBudgetExceededError, ContextContractError
@@ -225,6 +230,10 @@ class RuntimeContextSettings(BaseModel):
     #: Tags only refine optional ranking; they never grant authorization or
     #: cross the provider boundary.
     tool_capability_tags: Mapping[str, tuple[str, ...]] = Field(default_factory=dict)
+    #: Optional trusted host-owned dependency metadata: direct required tool
+    #: names per already-authorized tool name. Dependencies never authorize a
+    #: tool; they constrain atomic optional closure admission.
+    tool_dependencies: Mapping[str, tuple[str, ...]] = Field(default_factory=dict)
 
     @field_validator("required_tool_names")
     @classmethod
@@ -238,6 +247,11 @@ class RuntimeContextSettings(BaseModel):
     @classmethod
     def _tool_capability_tags_are_bounded(cls, value: object) -> dict[str, tuple[str, ...]]:
         return _validated_tool_tags(value)
+
+    @field_validator("tool_dependencies", mode="before")
+    @classmethod
+    def _tool_dependencies_are_bounded(cls, value: object) -> dict[str, tuple[str, ...]]:
+        return validated_tool_dependencies(value)
 
 
 class AssembledRequest(BaseModel):
@@ -605,7 +619,6 @@ def _assemble_request_context(
     )
     resolved_estimator: TokenEstimator = estimator or ConservativeTokenEstimator()
     objective_tokens = _objective_tokens(bounded_messages)
-    optional = tuple(schema for schema in tool_schemas if schema.name not in required_names)
     try:
         # Snapshot and validate nested host settings that may have changed.
         tag_mapping = _validated_tool_tags(resolved_settings.tool_capability_tags)
@@ -613,6 +626,37 @@ def _assemble_request_context(
         raise ContextContractError(
             "tool capability tags exceed the host metadata contract"
         ) from None
+    try:
+        dependency_mapping = validated_tool_dependencies(resolved_settings.tool_dependencies)
+    except ValueError:
+        raise ContextContractError("tool dependencies exceed the host metadata contract") from None
+    # Only schemas currently authorized for this request are relevant to the
+    # dependency graph; unrelated metadata entries are neither traversed nor
+    # able to block disclosure.
+    try:
+        closures = {
+            name: tool_dependency_closure(name, dependency_mapping, available_names)
+            for name in available_names
+        }
+    except ToolDependencyGraphError:
+        raise ContextContractError(
+            "tool dependency metadata for an authorized tool is malformed"
+        ) from None
+    expanded_required: set[str] = set(required_names)
+    for name in sorted(required_names):
+        closure_dependencies, has_missing = closures[name]
+        if has_missing:
+            # Generic refusal: never name or fabricate a forbidden dependency.
+            raise ContextContractError("a required tool dependency is unavailable")
+        expanded_required.update(closure_dependencies)
+    required_names = frozenset(expanded_required)
+    # Optional candidates with any missing/forbidden transitive dependency are
+    # structurally ineligible: they are never admitted and never promote it.
+    optional = tuple(
+        schema
+        for schema in tool_schemas
+        if schema.name not in required_names and not closures[schema.name][1]
+    )
     optional_tag_index = _capability_tag_index(
         tag_mapping, frozenset(schema.name for schema in optional)
     )
@@ -630,6 +674,28 @@ def _assemble_request_context(
         raise ContextContractError("a tool schema is not context-compatible") from None
     optional_rank = {schema.name: position for position, schema in enumerate(optional_order)}
     schema_ids: dict[str, str] = {}
+    for schema_index, schema in enumerate(tool_schemas):
+        if schema.name in required_names:
+            rank = schema_index
+            # Segment IDs break admission ties after priority reaches its ceiling.
+            prefix = "r" if required_tool_names is not None else "s"
+        elif schema.name in optional_rank:
+            rank = optional_rank[schema.name]
+            prefix = "s"
+        else:
+            continue
+        schema_ids[schema.name] = f"{prefix}{rank:04d}"
+    segment_dependencies: dict[str, tuple[str, ...]] = {}
+    for schema in optional:
+        direct_dependencies = tuple(
+            sorted(
+                schema_ids[dependency]
+                for dependency in dependency_mapping.get(schema.name, ())
+                if dependency in schema_ids
+            )
+        )
+        if direct_dependencies:
+            segment_dependencies[schema_ids[schema.name]] = direct_dependencies
 
     specs: list[SegmentSpec] = []
     order: dict[str, tuple[int, tuple[Message, ...]]] = {}
@@ -655,12 +721,11 @@ def _assemble_request_context(
             order[unit.segment_id] = (unit.index, unit.messages)
 
         for schema_index, schema in enumerate(tool_schemas):
+            segment_id = schema_ids.get(schema.name)
+            if segment_id is None:
+                continue
             is_required = schema.name in required_names
             rank = schema_index if is_required else optional_rank[schema.name]
-            # Segment IDs break admission ties after priority reaches its ceiling.
-            prefix = "r" if is_required and required_tool_names is not None else "s"
-            segment_id = f"{prefix}{rank:04d}"
-            schema_ids[schema.name] = segment_id
             specs.append(
                 SegmentSpec(
                     segment_id=segment_id,
@@ -707,6 +772,7 @@ def _assemble_request_context(
         ),
         strategy_version=resolved_settings.strategy_version,
         estimator=estimator,
+        segment_dependencies=segment_dependencies,
     )
 
     retained = {segment.segment_id for segment in compiled.ordered_segments}
@@ -729,7 +795,9 @@ def _assemble_request_context(
     placements.sort(key=lambda item: item[0])
     compiled_messages = tuple(message for _key, message in placements)
     retained_schemas = tuple(
-        schema for schema in tool_schemas if schema_ids[schema.name] in retained
+        schema
+        for schema in tool_schemas
+        if schema.name in schema_ids and schema_ids[schema.name] in retained
     )
     retained_names = {schema.name for schema in retained_schemas}
     if not required_names <= retained_names:

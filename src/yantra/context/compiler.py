@@ -20,7 +20,7 @@ Implements the compilation contract of the approved specification (dream_build
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
@@ -105,8 +105,16 @@ def compile_context(
     budget: ContextBudget,
     strategy_version: str = CONTEXT_STRATEGY_VERSION,
     estimator: TokenEstimator | None = None,
+    segment_dependencies: Mapping[str, tuple[str, ...]] | None = None,
 ) -> CompiledContext:
-    """Compile ordered, bounded segments or raise a typed compilation error."""
+    """Compile ordered, bounded segments or raise a typed compilation error.
+
+    ``segment_dependencies`` optionally maps an optional segment id to the
+    segment ids it requires. Required dependencies are admitted atomically with
+    the first candidate that needs them, using the single compiled token
+    estimate; shared dependencies are charged once. With no dependencies the
+    ordering, digest and omission behavior are byte-for-byte unchanged.
+    """
     if len(segments) > MAX_SEGMENTS:
         raise ContextContractError(f"at most {MAX_SEGMENTS} segments may be compiled")
     specs = tuple(segments)
@@ -114,12 +122,25 @@ def compile_context(
     if len(identifiers) != len(set(identifiers)):
         raise ContextContractError("context segment ids must be unique")
 
+    dependency_map: Mapping[str, tuple[str, ...]] = segment_dependencies or {}
+    identifier_set = set(identifiers)
+    for dependency_key, dependency_ids in dependency_map.items():
+        if dependency_key not in identifier_set:
+            raise ContextContractError("context segment dependencies reference an absent segment")
+        for dependency_id in dependency_ids:
+            if dependency_id not in identifier_set:
+                raise ContextContractError(
+                    "context segment dependencies reference an absent segment"
+                )
+
     token_estimator: TokenEstimator = estimator or ConservativeTokenEstimator()
     compiled = tuple(build_segment(spec, token_estimator) for spec in specs)
+    compiled_by_id = {segment.segment_id: segment for segment in compiled}
 
     mandatory = tuple(
         segment for segment in compiled if segment.kind in MANDATORY_KINDS or segment.required
     )
+    mandatory_ids = {segment.segment_id for segment in mandatory}
     optional = sorted(
         (
             segment
@@ -132,16 +153,57 @@ def compile_context(
     mandatory_tokens = sum(segment.estimated_tokens for segment in mandatory)
     budget.require_input_capacity(mandatory_tokens)
 
+    closure_cache: dict[str, frozenset[str]] = {}
+
+    def dependency_closure(segment_id: str, path: frozenset[str]) -> frozenset[str]:
+        cached = closure_cache.get(segment_id)
+        if cached is not None:
+            return cached
+        closure: set[str] = set()
+        for dependency_id in dependency_map.get(segment_id, ()):
+            if dependency_id in path:
+                raise ContextContractError("context segment dependencies contain a cycle")
+            closure.add(dependency_id)
+            closure.update(dependency_closure(dependency_id, path | {dependency_id}))
+        frozen = frozenset(closure)
+        closure_cache[segment_id] = frozen
+        return frozen
+
+    # Validate every declared dependency edge, including mandatory nodes.
+    for dependency_key in dependency_map:
+        dependency_closure(dependency_key, frozenset({dependency_key}))
+
     remaining = budget.input_capacity_tokens - mandatory_tokens
     retained_optional: list[ContextSegment] = []
     omitted: list[str] = []
+    admitted_ids: set[str] = set()
+    omitted_ids: set[str] = set()
     for segment in optional:
-        if segment.estimated_tokens <= remaining:
-            retained_optional.append(segment)
-            remaining -= segment.estimated_tokens
-        else:
-            # Whole-unit admission: a schema or text segment is never truncated.
+        if segment.segment_id in admitted_ids:
+            continue
+        closure = dependency_closure(segment.segment_id, frozenset({segment.segment_id}))
+        if closure & omitted_ids:
             omitted.append(segment.segment_id)
+            omitted_ids.add(segment.segment_id)
+            continue
+        group: list[ContextSegment] = [segment]
+        group_ids: set[str] = {segment.segment_id}
+        for dependency_id in sorted(closure):
+            if dependency_id in mandatory_ids or dependency_id in admitted_ids:
+                continue
+            if dependency_id in group_ids:
+                continue
+            group.append(compiled_by_id[dependency_id])
+            group_ids.add(dependency_id)
+        group_tokens = sum(member.estimated_tokens for member in group)
+        if group_tokens <= remaining:
+            retained_optional.extend(group)
+            admitted_ids.update(group_ids)
+            remaining -= group_tokens
+        else:
+            # Whole closure admission: a candidate is never partially admitted.
+            omitted.append(segment.segment_id)
+            omitted_ids.add(segment.segment_id)
 
     ordered = tuple(sorted(mandatory + tuple(retained_optional), key=_ordering_key))
     token_estimate = sum(segment.estimated_tokens for segment in ordered) + (
