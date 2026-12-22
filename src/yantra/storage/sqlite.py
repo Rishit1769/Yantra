@@ -158,6 +158,7 @@ from yantra.storage.sqlite_memory_schema import (
     MIGRATION_5_STATEMENTS,
     MIGRATION_6_STATEMENTS,
 )
+from yantra.storage.sqlite_memory_serving import SQLiteMemoryServing
 from yantra.storage.transitions import (
     SUPPORTED_BACKEND_SCHEMA_VERSION,
     PersistenceCapabilities,
@@ -2064,6 +2065,7 @@ class _SQLiteEngine:
         memory_query_authority: MemoryQueryAuthoritySource | None = None,
         memory_deletion_authority: MemoryInvalidationAuthoritySource | None = None,
         memory_hydration_authority: MemoryHydrationAuthoritySource | None = None,
+        memory_serving: bool = False,
     ) -> None:
         self.path = Path(path)
         self.guarantees = guarantees
@@ -2076,6 +2078,7 @@ class _SQLiteEngine:
         self.memory_query_authority = memory_query_authority
         self.memory_deletion_authority = memory_deletion_authority
         self.memory_hydration_authority = memory_hydration_authority
+        self.memory_serving = memory_serving
         self._loop = loop
         self._writer_capacity = writer_capacity
         self._critical_capacity = guarantees.critical_writer_capacity
@@ -2106,6 +2109,21 @@ class _SQLiteEngine:
     @property
     def closed(self) -> bool:
         return self._closed or self._closing
+
+    @property
+    def event_loop(self) -> asyncio.AbstractEventLoop:
+        """Return the event loop the reader/writer pools were started on."""
+        return self._loop
+
+    @property
+    def memory_serving_ready(self) -> bool:
+        """Whether the host opted in and bound every seam durable serving needs."""
+        return (
+            self.memory_serving
+            and self.memory_clock is not None
+            and self.memory_query_authority is not None
+            and self.memory_hydration_authority is not None
+        )
 
     @property
     def pending_writes(self) -> int:
@@ -2433,7 +2451,7 @@ class _PrincipalBoundSQLiteOperations:
             durable_effect_journal=(
                 self._engine.effect_authority is not None and self._engine.effect_reserve_ready()
             ),
-            keyword_search=False,
+            keyword_search=self._engine.memory_serving_ready,
             vector_search=False,
             distributed_leases=False,
             schema_version=SUPPORTED_BACKEND_SCHEMA_VERSION,
@@ -2559,6 +2577,28 @@ class _PrincipalBoundSQLiteOperations:
             authority=self._engine.memory_hydration_authority,
         )
 
+    @property
+    def memory_serving(self) -> SQLiteMemoryServing:
+        """Return the opt-in serving adapter over the private memory units.
+
+        The adapter composes the private keyword candidate reader and exact
+        hydrator into ``retrieve_memory``. It is enabled only when the host
+        passed ``memory_serving=True`` at ``open`` and bound the trusted clock,
+        query authority and hydration authority the two units require. Without
+        that opt-in every candidate and hydration call serves nothing and
+        ``PersistenceCapabilities.keyword_search`` stays false. An unreleased
+        restore quarantine is checked at serve time and also serves nothing.
+        """
+        return SQLiteMemoryServing(
+            engine=self._engine,
+            principal=self._principal,
+            reader=self.memory_candidates,
+            hydrator=self.memory_hydrator,
+            path=str(self._engine.path),
+            loop=self._engine.event_loop,
+            configured=self._engine.memory_serving,
+        )
+
 
 async def _wait_after_cancellation[T](task: asyncio.Task[T]) -> None:
     while not task.done():
@@ -2605,6 +2645,7 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
         memory_query_authority: MemoryQueryAuthoritySource | None = None,
         memory_deletion_authority: MemoryInvalidationAuthoritySource | None = None,
         memory_hydration_authority: MemoryHydrationAuthoritySource | None = None,
+        memory_serving: bool = False,
     ) -> SQLiteStorage:
         """Open or initialize a durable local database without blocking the loop.
 
@@ -2663,6 +2704,14 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
         again after the exact bytes are verified. Omitting it leaves every
         other memory surface unchanged and makes every hydration fail closed.
         Durable memory retrieval is still not advertised as a public capability.
+
+        `memory_serving=True` opts into the durable keyword serving adapter
+        (`storage.memory_serving`), which composes the private candidate reader
+        and hydrator into `retrieve_memory`. It is enabled only when
+        `memory_clock`, `memory_query_authority` and
+        `memory_hydration_authority` are also bound; only then does
+        `PersistenceCapabilities.keyword_search` become true. An unreleased
+        restore quarantine is checked at serve time and serves nothing.
         """
         if writer_capacity < 1:
             raise ValueError("writer_capacity must be at least 1")
@@ -2700,6 +2749,7 @@ class SQLiteStorage(_PrincipalBoundSQLiteOperations):
                     memory_query_authority,
                     memory_deletion_authority,
                     memory_hydration_authority,
+                    memory_serving,
                 )
             )
             try:
@@ -2897,6 +2947,7 @@ def _initialize_engine(
     memory_query_authority: MemoryQueryAuthoritySource | None = None,
     memory_deletion_authority: MemoryInvalidationAuthoritySource | None = None,
     memory_hydration_authority: MemoryHydrationAuthoritySource | None = None,
+    memory_serving: bool = False,
 ) -> _SQLiteEngine:
     database_path = _validated_database_path(path)
     _refuse_quarantined_database(Path(database_path))
@@ -2977,6 +3028,7 @@ def _initialize_engine(
             memory_query_authority=memory_query_authority,
             memory_deletion_authority=memory_deletion_authority,
             memory_hydration_authority=memory_hydration_authority,
+            memory_serving=memory_serving,
         )
         try:
             engine.start()

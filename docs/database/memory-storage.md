@@ -69,3 +69,9 @@ Additive migration 6 adds only the covering `memory_keyword_term_lookup (owner_i
 - `memory_content` and `memory_keyword` cascade on record deletion, so a purge cannot leave derived search or content rows behind; the tombstone and epoch rows survive it.
 
 SQLite memory reads and writes require explicit host authorization. The private restore reconciliation in `src/yantra/storage/sqlite_restore_memory.py` reapplies the attested tombstone ledger and epoch to one quarantined scope. Release and physical backup cleanup are separate operations.
+
+### Opt-in SQLite keyword serving
+
+`SQLiteMemoryServing` (`src/yantra/storage/sqlite_memory_serving.py`) composes the private SQLite keyword candidate reader and exact hydrator into `retrieve_memory` through its candidate, hydration and hydration-authority protocols. It is opt-in: the host must pass `memory_serving=True` to `SQLiteStorage.open` and bind the trusted `memory_clock`, `memory_query_authority` and `memory_hydration_authority`; only then does `PersistenceCapabilities.keyword_search` report true. Without that configuration the adapter serves nothing and the capability stays false. PostgreSQL capabilities are unchanged.
+
+Each serve call still runs the existing scoped candidate selection, current-policy/expiry/consent/tombstone checks, host hydration approval, byte integrity verification and post-hydration rechecks; the adapter only reconstructs bounded `memory_record` metadata (never `memory_content`) for retrieval's checks and passes the exact selected record to hydration. Restore fencing is checked at serve time by reading the durable quarantine marker: an unreleased quarantine yields no memories, approvals or snippets. Hydrated snippets remain lower-trust retrieved data with provenance, never instructions or authority.

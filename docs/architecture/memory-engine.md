@@ -158,10 +158,19 @@ the quarantine marker, exposes a read capability or changes `SQLiteStorage.open`
   freshly attested deletion proof (including durable merge and ledger state,
   marker, scope and post-callback expiry revalidation) before retiring
   quarantine for a memory-bearing restore; it never auto-merges. Physical
-  cleanup and public serving remain separate pending units.
+  cleanup and deployment wiring remain separate pending units.
+
+## Opt-in SQLite keyword serving (§14.2-§14.5)
+
+`SQLiteMemoryServing` in `src/yantra/storage/sqlite_memory_serving.py` composes the private candidate reader and exact hydrator into the pure `retrieve_memory` pipeline through `MemoryCandidatePort`, `MemoryHydrationPort` and `HydrationAuthority`. It is opt-in: `SQLiteStorage.open(..., memory_serving=True)` exposes `storage.memory_serving`, and only when the host also bound `memory_clock`, `memory_query_authority` and `memory_hydration_authority` does `PersistenceCapabilities.keyword_search` become true. Without that opt-in the adapter is disabled, serves nothing and the capability stays false; PostgreSQL is unchanged.
+
+- **Existing checks stay authoritative.** Every candidate is re-selected by `SQLiteMemoryCandidateReader.select` and every snippet is hydrated by `SQLiteMemoryHydrator.hydrate`, so owner/tenant scope, current policy ref/version, scope epoch, expiry, explicit consent, tombstone and host approval checks run exactly as before. The adapter reconstructs only bounded `memory_record` metadata (never `memory_content`) for retrieval's recheck and binds hydration to the exact record object it just selected.
+- **Restore fencing at serve time.** Every candidate lookup, authorization and hydration inspects the durable quarantine marker read-only. While an unreleased restore marker is present (or cannot be inspected) no candidate, approval or snippet is released, even if the marker appears after construction.
+- **Synchronous protocol, async engine.** `retrieve_memory` is synchronous while the SQLite reader/hydrator are async. `SQLiteMemoryServing.retrieve(...)` runs `retrieve_memory` in a worker thread and schedules the existing async units on the storage event loop; calling a port directly from the storage loop thread is refused instead of deadlocking. Callers can also pass the adapter as the three ports to `retrieve_memory` from a worker thread.
+- **Lower-trust data.** Hydrated text is returned as a lower-trust `MemoryHit` with its provenance digest and is never an instruction or authority. No embedding or vector path is involved.
 
 ## Pending work
 
-Durable owner-scoped keyword *serving* (hit assembly and ranking over hydrated snippets), optional authorized embeddings, physical cleanup after invalidation, and the production adapter that re-applies revocation after restore are not implemented here. The write transaction persists metadata, bounded content and a portable keyword index; the candidate reader narrows ids to a bounded set; the private hydrator returns one exact, currently authorized, byte-verified snippet; and the private restore-memory seam re-applies attested tombstones and epoch only to a quarantined copy without releasing it, while authorized release requires the exact memory deletion proof for a memory-bearing restore. The in-memory adapter remains the only retrieval-compatible store for explicit ephemeral use. No memory provider is called or advertised.
+Optional authorized embeddings, physical cleanup after invalidation, and broader restore-release deployment wiring remain unimplemented here. The in-memory adapter remains the explicit ephemeral baseline; SQLite durable keyword serving is available only through the explicit host opt-in above. No memory provider is called or advertised.
 
 See [context engine](context-engine.md), [memory storage](../database/memory-storage.md), and [feature policy](../features/memory.md).
