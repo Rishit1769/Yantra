@@ -12,8 +12,9 @@ _BEARER_PATTERN = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 
 
 def _safe_message(message: str) -> str:
-    redacted = _SECRET_PATTERN.sub(r"\1[REDACTED]", message)
-    return _BEARER_PATTERN.sub("Bearer [REDACTED]", redacted)[:2000]
+    bearer_redacted = _BEARER_PATTERN.sub("Bearer [REDACTED]", message)
+    redacted = _SECRET_PATTERN.sub(r"\1[REDACTED]", bearer_redacted)
+    return redacted[:2000]
 
 
 _DIAGNOSTIC_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")

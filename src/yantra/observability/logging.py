@@ -29,7 +29,8 @@ _RESERVED_LOG_FIELDS = set(logging.makeLogRecord({}).__dict__) | {"message", "as
 
 def _redact_value(value: Any) -> Any:
     if isinstance(value, str):
-        return _BEARER_TEXT.sub("Bearer [REDACTED]", _SENSITIVE_TEXT.sub(r"\1[REDACTED]", value))
+        bearer_redacted = _BEARER_TEXT.sub("Bearer [REDACTED]", value)
+        return _SENSITIVE_TEXT.sub(r"\1[REDACTED]", bearer_redacted)
     if isinstance(value, Mapping):
         mapping = cast(Mapping[Any, Any], value)
         return {

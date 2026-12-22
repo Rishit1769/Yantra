@@ -53,6 +53,9 @@ class FakeClock:
         self.now += seconds
 
 
+TEST_OWNER = uuid4()
+
+
 def all_scopes() -> frozenset[str]:
     return frozenset({CLAIM_SCOPE, HEARTBEAT_SCOPE, EFFECT_SCOPE, SETTLE_SCOPE})
 
@@ -72,7 +75,7 @@ async def enroll(
     max_concurrent_tasks: int = 1,
     worker_tools: frozenset[str] | None = None,
 ):
-    owner_id = uuid4()
+    owner_id = TEST_OWNER
     wid = worker_id or uuid4()
     manifest = CapabilityManifest(
         capabilities=capabilities,
@@ -109,7 +112,7 @@ def make_definition(
     deadline_in: float = 120.0,
 ) -> TaskDefinition:
     return TaskDefinition(
-        owner_id=uuid4(),
+        owner_id=TEST_OWNER,
         run_id=uuid4(),
         task_id=task_id or uuid4(),
         definition_digest="sha256:" + "0" * 64,

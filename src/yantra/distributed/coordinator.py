@@ -782,6 +782,8 @@ class Coordinator:
     ) -> tuple[str, ...]:
         del now
         reasons: list[str] = []
+        if worker.identity.owner_id != definition.owner_id:
+            reasons.append("owner_mismatch")
         if definition.required_capabilities - worker.manifest.capabilities:
             reasons.append("missing_capabilities")
         if definition.allowed_tools - worker.manifest.tools:
