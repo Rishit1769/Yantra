@@ -1,9 +1,9 @@
 # Account Bindings and Token Lifecycle
 
 Status: **Implemented and tested** for the in-memory binding lifecycle,
-keyring token vault adapter and single-flight token refresher
-(`yantra.integrations.accounts`, dream_build.md §17.5–17.6). Native OAuth
-flows, the optional OAuth broker and persistence adapters are **Planned** and
+keyring token vault adapter, single-flight token refresher and native OAuth
+connection flows (`yantra.integrations.accounts`, dream_build.md §17.1–17.6).
+The optional OAuth broker and persistent registry adapters are **Planned** and
 not implemented in this package yet.
 
 ## Implemented
@@ -54,11 +54,61 @@ not implemented in this package yet.
   action cancellers. Logs carry only account ids and exception class names —
   never token values, and error messages omit token material.
 
+## Native OAuth connection flows (`oauth.py`)
+
+Status: implemented and tested with `httpx.MockTransport`; real provider
+network calls and JWKS signature verification are not bundled here.
+
+- `ProviderOAuthConfig` is strictly a public-client configuration: `provider`
+  (`google` | `microsoft`), `client_id`, HTTPS-only `authorization_endpoint`,
+  `token_endpoint`, `issuer`, optional HTTPS
+  `device_authorization_endpoint`, `redirect_mode: loopback`, and default
+  `scopes`. Extra fields (including `client_secret`) are rejected. Built-in
+  Google/Microsoft endpoint constants are exported for maintainer config; no
+  client IDs are embedded.
+- `start_authorization(owner_id, config, requested_scopes, *, redirect_uri,
+  now)` validates scopes through `ProviderDataPolicy.validate_requested_scopes`
+  (send-capable scopes are refused before any URL is built), creates 32-byte
+  urlsafe `state`, a 43–128 character PKCE S256 `code_verifier` (SecretStr in
+  repr/export), `nonce`, at most a 10-minute expiry and the provider
+  authorization URL with no client secret.
+- `LoopbackCallbackServer` binds `asyncio.start_server` to `127.0.0.1` on an
+  ephemeral port only, accepts one GET request on the exact callback path,
+  rejects duplicate parameters, returns a static page without echoing query
+  parameters, and closes after the first valid/invalid callback or timeout.
+- `complete_authorization(pending, callback_params, *, http, now, owner_id,
+  registry, vault, provider_config, id_token_verifier, ...)` consumes the
+  pending pairing immediately (single-use even on failure), checks owner,
+  expiry, exact redirect URI, provider error codes (`access_denied` =>
+  `ConsentDeniedError`; `admin_consent_required`/`interaction_required` =>
+  `AdminApprovalRequiredError`), constant-time state, then exchanges the code
+  at `token_endpoint` as a public client using `code_verifier` (no secret).
+  The ID token is parsed without a JWT dependency: header/payload decode,
+  `alg` not `none`, injected `IdTokenVerifier.verify_signature` call, then
+  exact `iss`, `aud == client_id`, `nonce`, future `exp` and non-empty `sub`
+  checks. Microsoft bindings require `tid` and record it as `tenant_hint`.
+  Only after all checks pass is the refresh token written to the vault
+  (`keyring://yantra-accounts/<account_id>`) and the binding connected; an
+  existing identity under this or another owner is refused before any vault
+  write. Error signatures are delegated to the injected verifier: production
+  must supply JWKS signature verification.
+- `start_device_flow` / `poll_device_flow` implement Microsoft device-code
+  authorization only when `provider == microsoft` and
+  `device_authorization_endpoint` is configured. Google device flow is
+  refused with `HeadlessUnavailableError` pointing at the optional OAuth
+  broker. Polling handles `authorization_pending`, `slow_down` (interval +5s),
+  `expired_token`, `authorization_declined`/`access_denied` and is bounded by
+  the device-code expiry and `max_wait_seconds`.
+- Tokens, authorization codes, device codes and PKCE verifiers are held as
+  `SecretStr` or transient strings and never appear in logs, exception
+  messages or model reprs/exports.
+
 ## Planned / not yet implemented
 
-- Official native OAuth authorization-code + PKCE flows and browser account
-  selection, state/redirect/pairing validation (§17.7.1 bullets 1–2).
-- Optional OAuth broker/relay integration.
+- Production JWKS-backed `IdTokenVerifier` implementation and real provider
+  HTTP clients for token/device endpoints.
+- Optional OAuth broker/relay integration for Google headless/server flows
+  (§17.3–17.4); browser UI wiring for starting/selecting connections.
 - Persistent `AccountRegistry` storage adapter behind the registry port.
 - Provider-specific token endpoint adapters implementing
   `ProviderTokenEndpoint` and revocation ports; Gmail/Microsoft connectors.
