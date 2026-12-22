@@ -213,6 +213,16 @@ def _build_parser() -> argparse.ArgumentParser:
     tui.add_argument("--session", type=_uuid_argument)
     tui.add_argument("--model")
     tui.add_argument("--account")
+
+    inspect = commands.add_parser(
+        "inspect", help="open the optional authenticated run inspector (loopback by default)"
+    )
+    inspect.add_argument("session_id", type=_uuid_argument)
+    inspect.add_argument("run_id", type=_uuid_argument)
+    inspect.add_argument("--host", default="127.0.0.1")
+    inspect.add_argument("--port", type=_non_negative_int, default=8765)
+    inspect.add_argument("--tls-cert")
+    inspect.add_argument("--tls-key")
     return parser
 
 
@@ -455,6 +465,18 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         return run_async_operation(
             connect_service,
             lambda client: remote_status_command(client, binding_id=binding),
+        )
+    if args.command == "inspect":
+        from yantra.inspector.server import run_inspect_command
+
+        return run_inspect_command(
+            connect_service,
+            session_id=args.session_id,
+            run_id=args.run_id,
+            host=args.host,
+            port=args.port,
+            tls_cert=args.tls_cert,
+            tls_key=args.tls_key,
         )
     if args.command == "tui":
         return _run_tui(args)
