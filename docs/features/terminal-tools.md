@@ -35,6 +35,12 @@ Sandbox, tool policy, filesystem workspace, approval.
 ## Priority
 P1.
 ## Implementation status
-Proposed.
+Partially implemented: `yantra.tools.command_tools` provides the opt-in
+`workspace.run_command` tool for host-approved executable allowlists with
+literal argv, workspace-relative cwd checks, environment allowlist, bounded
+output, direct-child timeout cleanup, changed-file reporting, a mail/network
+executable denylist and fail-closed `ISOLATED_CODE` denial. Restricted worker
+subprocesses are not an OS sandbox and no verified isolation execution backend
+is wired yet; see `docs/features/filesystem-tools.md` for details.
 ## Open questions
 Whether any host-local mode should ever be supported.

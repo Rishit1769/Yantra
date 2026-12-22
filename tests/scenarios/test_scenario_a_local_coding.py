@@ -9,7 +9,6 @@ test scaffolding; no provider, network or credential is used.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import os
 import subprocess
@@ -39,15 +38,16 @@ from yantra.agents import (
     TaskStatus,
 )
 from yantra.tools import (
+    RUN_COMMAND_TOOL_NAME,
     ApprovalDecision,
     ApprovalStatus,
-    SideEffect,
+    ApprovedCommand,
+    CommandExecutionClass,
+    CommandObservationStatus,
     ToolDefinition,
-    ToolExecutionBoundaryMode,
     ToolRegistry,
+    register_command_tool,
 )
-from yantra.tools.execution import ExecutionResultStatus
-from yantra.tools.subprocess_boundary import SubprocessExecutionBoundary
 from yantra.tools.workspace import WorkspaceLimits, WorkspaceRoot, WorkspaceWriteMode
 from yantra.tools.workspace_tools import (
     READ_FILE_TOOL_NAME,
@@ -91,6 +91,14 @@ def _invoke_tool(tool: ToolDefinition, arguments: dict[str, Any]) -> dict[str, A
     assert tool.executor is not None
     validated = tool.validate_input(arguments)
     output = tool.validate_output(tool.executor(validated))
+    assert isinstance(output, BaseModel)
+    return output.model_dump(mode="json")
+
+
+async def _invoke_async_tool(tool: ToolDefinition, arguments: dict[str, Any]) -> dict[str, Any]:
+    assert tool.executor is not None
+    validated = tool.validate_input(arguments)
+    output = tool.validate_output(await tool.executor(validated))
     assert isinstance(output, BaseModel)
     return output.model_dump(mode="json")
 
@@ -216,6 +224,7 @@ class _Runner:
         repo: Path,
         root: WorkspaceRoot,
         read_tool: ToolDefinition,
+        command_tool: ToolDefinition,
         tree: DelegationTree,
         tokens: dict[str, str],
         implementation: str,
@@ -223,6 +232,7 @@ class _Runner:
         self._repo = repo
         self._root = root
         self._read_tool = read_tool
+        self._command_tool = command_tool
         self._tree = tree
         self._tokens = tokens
         self._implementation = implementation
@@ -298,20 +308,18 @@ class _Runner:
             return TaskOutcome(output={"diff_sha256": diff_digest, "evidence_ref": ref})
 
         if request.task_id == "verify":
-            proc = await asyncio.create_subprocess_exec(
-                *APPROVED_TEST_COMMAND,
-                cwd=self._repo,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env={"PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1"},
-            )
-            stdout, stderr = await proc.communicate()
-            code = proc.returncode if proc.returncode is not None else -1
+            observation = await _invoke_async_tool(self._command_tool, {"command_id": "run-tests"})
+            code = observation.get("exit_code")
+            code = code if isinstance(code, int) else -1
             self.exit_code = code
+            stdout = observation.get("stdout", "")
+            stderr = observation.get("stderr", "")
             receipt_source = f"{code}:{stdout!r}:{stderr!r}".encode()
             receipt_ref = f"test-receipt:{hashlib.sha256(receipt_source).hexdigest()}"
             self.evidence.append(receipt_ref)
-            succeeded = code == 0
+            succeeded = (
+                code == 0 and observation.get("status") == CommandObservationStatus.SUCCEEDED.value
+            )
             await self._settle(
                 "verify",
                 TaskStatus.SUCCEEDED if succeeded else TaskStatus.FAILED,
@@ -367,6 +375,16 @@ async def _run_scenario(tmp_path: Path, *, implementation: str) -> ScenarioAResu
     read_tool = next(tool for tool in read_tools if tool.name == READ_FILE_TOOL_NAME)
     registry = ToolRegistry()
     register_workspace_read_tools(registry, root)
+    approved_test_command = ApprovedCommand(
+        command_id="run-tests",
+        executable=os.path.abspath(APPROVED_TEST_COMMAND[0]),
+        execution_class=CommandExecutionClass.RESTRICTED_WORKER,
+        trusted_repository_tooling=True,
+        argv_prefix=APPROVED_TEST_COMMAND[1:],
+        env_allowlist=("PATH", "SYSTEMROOT", "WINDIR", "PYTHONDONTWRITEBYTECODE"),
+        timeout_seconds=30.0,
+    )
+    command_tool = register_command_tool(registry, root, [approved_test_command])
 
     definition = _worker_definition()
     tree = DelegationTree(
@@ -394,6 +412,7 @@ async def _run_scenario(tmp_path: Path, *, implementation: str) -> ScenarioAResu
         repo=repo,
         root=root,
         read_tool=read_tool,
+        command_tool=command_tool,
         tree=tree,
         tokens=tokens,
         implementation=implementation,
@@ -503,38 +522,36 @@ def test_no_pr_without_configured_github_tool_and_approval(tmp_path: Path) -> No
     )
 
 
-class RunTestsInput(BaseModel):
-    command: tuple[str, ...]
-
-
-class RunTestsOutput(BaseModel):
-    exit_code: int
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Integration gap: the fixed-handler restricted worker boundary has no handler "
-        "that executes an approved test command; arbitrary command execution is not "
-        "implemented in src and adding it is outside this scenario-test scope."
-    ),
-)
+@pytest.mark.asyncio
 async def test_approved_test_command_runs_in_restricted_worker(tmp_path: Path) -> None:
-    definition = ToolDefinition(
-        name="workspace.run_tests",
-        input_model=RunTestsInput,
-        output_model=RunTestsOutput,
-        execution_boundary=ToolExecutionBoundaryMode.SUBPROCESS,
-        worker_handler_id="yantra.workspace.run_tests",
-        permission_scopes=frozenset({"workspace:test"}),
-        side_effect=SideEffect.UNKNOWN,
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (repo / "test_calc.py").write_text(
+        "from calc import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+        encoding="utf-8",
     )
-    boundary = SubprocessExecutionBoundary()
-    result = await boundary.execute(
-        definition,
-        {"command": [*APPROVED_TEST_COMMAND]},
-        invocation_id=uuid4(),
-        timeout_seconds=10.0,
+    root = WorkspaceRoot.open(
+        repo, owner_id=uuid4(), limits=WorkspaceLimits(lease_wait_seconds=2.0)
     )
-    assert result.status is ExecutionResultStatus.SUCCEEDED
-    assert result.value == {"exit_code": 0}
+    approved_command = ApprovedCommand(
+        command_id="run-tests",
+        executable=os.path.abspath(APPROVED_TEST_COMMAND[0]),
+        execution_class=CommandExecutionClass.RESTRICTED_WORKER,
+        trusted_repository_tooling=True,
+        argv_prefix=APPROVED_TEST_COMMAND[1:],
+        env_allowlist=("PATH", "SYSTEMROOT", "WINDIR", "PYTHONDONTWRITEBYTECODE"),
+        timeout_seconds=30.0,
+    )
+    registry = ToolRegistry()
+    tool = register_command_tool(registry, root, [approved_command])
+
+    assert tool.name == RUN_COMMAND_TOOL_NAME
+    observation = await _invoke_async_tool(tool, {"command_id": "run-tests"})
+
+    assert observation["status"] == CommandObservationStatus.SUCCEEDED.value
+    assert observation["exit_code"] == 0
+    assert observation["stdout_truncated"] is False
+    assert observation["stderr_truncated"] is False
+    assert observation["denial"] is None
+    assert observation["cleanup_confirmed"] is True
