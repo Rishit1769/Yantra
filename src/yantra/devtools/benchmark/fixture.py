@@ -58,10 +58,12 @@ class FixtureProvider:
     capabilities = ProviderCapabilities(tool_calling=True, token_usage=True)
 
     def __init__(self) -> None:
-        self.requests: list[ModelRequest] = []
+        # Count only: retaining every request would measure fixture bookkeeping,
+        # not the runtime under test.
+        self.request_count = 0
 
     async def complete(self, request: ModelRequest) -> ModelResponse:
-        self.requests.append(request)
+        self.request_count += 1
         observations = [
             message.tool_result
             for message in request.messages
