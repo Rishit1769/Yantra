@@ -75,3 +75,26 @@ The API and CLI are pre-1.0 developer-preview interfaces and may change.
 See the [stability policy](../development/developer-preview-policy.md),
 [installation guide](../getting-started/installation.md), and
 [troubleshooting guide](../getting-started/troubleshooting.md).
+
+## v1 command catalogue (YANTRA v1 F15)
+
+Status: **Implemented** for `run`, `status`, `cancel`, `events --after/--limit`,
+`approvals list|show|approve|deny` and `tui`. These commands talk to the local
+runtime service through discovery and the authenticated IPC client. They use the
+same client methods as the SDK, so policy and approval behaviour are identical.
+If no service is running, they exit non-zero. They never start a background
+service. Approve/deny requires the proposal digest. No command takes secrets as
+arguments. Events and approvals are printed through a redacting allowlist, never
+as raw payloads.
+
+`doctor` also prints redacted capability readiness: optional extras, storage
+mode and service discovery. It makes no network calls and runs no paid
+inference.
+
+**Planned:** `connect …` and `remote …` subcommands are parsed. Until the
+runtime service exposes account-authorization and pairing methods, they report
+that support is not available and exit non-zero.
+
+`yantra tui` is a stdlib line-mode interface. It shows run status labels and a
+live redacted event stream with cursor reconnect and deduplication. It also
+supports approval preview/approve/deny and cancel.
