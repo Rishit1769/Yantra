@@ -1,9 +1,9 @@
-"""Typed, versioned, bounded workflow definitions (§15.1-§15.2).
+"""Typed, versioned, bounded workflow definitions and DAG execution (§15.1-§15.2, §15.5).
 
-This package currently implements the immutable workflow definition model,
-predicate AST and definition validation only. Graph scheduling, resource
-reservation, execution and persistent schedule admission are not implemented
-here.
+This package implements the immutable workflow definition model, predicate AST,
+definition validation and a bounded asynchronous executor composed from
+host-supplied ports. It performs no storage, provider, agent or tool I/O and
+does not implement persistent schedule admission or recurring task delivery.
 """
 
 from __future__ import annotations
@@ -30,6 +30,22 @@ from yantra.workflows.definition import (
     topological_order,
     validate_workflow,
 )
+from yantra.workflows.execution import (
+    CANCEL_WAIT_SECONDS,
+    PROHIBITED_DELIVERY_KINDS,
+    BudgetSummary,
+    NodeResult,
+    NodeState,
+    TaskClassifier,
+    TaskOutcome,
+    TaskRunRequest,
+    WorkflowDeniedError,
+    WorkflowResult,
+    WorkflowStatus,
+    WorkflowTaskAuthority,
+    WorkflowTaskRunner,
+    execute_workflow,
+)
 from yantra.workflows.predicates import (
     MAX_FIELD_PATH_SEGMENTS,
     MAX_PREDICATE_DEPTH,
@@ -47,6 +63,7 @@ from yantra.workflows.predicates import (
 )
 
 __all__ = [
+    "CANCEL_WAIT_SECONDS",
     "MAX_DEPTH",
     "MAX_FAN_OUT",
     "MAX_FIELD_PATH_SEGMENTS",
@@ -55,27 +72,40 @@ __all__ = [
     "MAX_REPEAT_ITERATIONS",
     "MAX_TASK_TIMEOUT_SECONDS",
     "MAX_WORKFLOW_TASKS",
+    "PROHIBITED_DELIVERY_KINDS",
     "AgentTarget",
     "AllPredicate",
     "AnyPredicate",
     "BoundedRepeat",
+    "BudgetSummary",
     "ComparePredicate",
     "FieldRef",
     "InputValue",
     "JoinPolicy",
     "LiteralInput",
+    "NodeResult",
+    "NodeState",
     "NotPredicate",
     "PredicateNode",
     "PredicateOp",
+    "TaskClassifier",
+    "TaskOutcome",
+    "TaskRunRequest",
     "TaskTarget",
     "ToolTarget",
     "WorkflowBudget",
     "WorkflowDefinition",
+    "WorkflowDeniedError",
     "WorkflowResolver",
+    "WorkflowResult",
+    "WorkflowStatus",
     "WorkflowTarget",
     "WorkflowTask",
+    "WorkflowTaskAuthority",
+    "WorkflowTaskRunner",
     "WorkflowValidationError",
     "evaluate_predicate",
+    "execute_workflow",
     "predicate_field_refs",
     "topological_order",
     "validate_predicate_bounds",
