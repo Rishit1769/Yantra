@@ -1,0 +1,53 @@
+"""Mail connectors: shared normalized drafts plus Microsoft Graph Outlook."""
+
+from .drafts import (
+    DraftContractError,
+    DraftKind,
+    DraftState,
+    MailDraftInput,
+    MailDraftResult,
+    local_content_ref,
+    validate_address,
+    validate_resource_id,
+)
+from .outlook import (
+    GRAPH_BASE_URL,
+    OutlookConnectorError,
+    OutlookDraftExecutor,
+    OutlookForbiddenOperationError,
+    OutlookMailConnector,
+    OutlookMessage,
+    OutlookMessageSummary,
+    OutlookPaginationError,
+    OutlookRateLimitedError,
+    OutlookResponseError,
+    OutlookScopeError,
+    OutlookSearchPage,
+    OutlookUnavailableError,
+    html_to_text,
+)
+
+__all__ = [
+    "GRAPH_BASE_URL",
+    "DraftContractError",
+    "DraftKind",
+    "DraftState",
+    "MailDraftInput",
+    "MailDraftResult",
+    "OutlookConnectorError",
+    "OutlookDraftExecutor",
+    "OutlookForbiddenOperationError",
+    "OutlookMailConnector",
+    "OutlookMessage",
+    "OutlookMessageSummary",
+    "OutlookPaginationError",
+    "OutlookRateLimitedError",
+    "OutlookResponseError",
+    "OutlookScopeError",
+    "OutlookSearchPage",
+    "OutlookUnavailableError",
+    "html_to_text",
+    "local_content_ref",
+    "validate_address",
+    "validate_resource_id",
+]
