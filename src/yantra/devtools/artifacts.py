@@ -25,7 +25,17 @@ def _validate_archive_path(name: str) -> None:
         raise ArtifactVerificationError(f"unsafe archive path: {name}")
     if any(part in {".git", ".venv", "__pycache__"} for part in path.parts):
         raise ArtifactVerificationError(f"unintended generated/private path: {name}")
-    if path.suffix in {".pyc", ".pyo", ".pem", ".key", ".log"}:
+    if any(
+        first == "docs" and second == "review"
+        for first, second in zip(path.parts, path.parts[1:], strict=False)
+    ):
+        raise ArtifactVerificationError(f"unintended review workspace path: {name}")
+    if any(
+        part in {"dist", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".hypothesis"}
+        for part in path.parts
+    ):
+        raise ArtifactVerificationError(f"unintended generated/private path: {name}")
+    if path.suffix in {".pyc", ".pyo", ".pem", ".key", ".log", ".out"}:
         raise ArtifactVerificationError(f"unintended generated/private file: {name}")
     if path.name == ".env" or (path.name.startswith(".env.") and path.name != ".env.example"):
         raise ArtifactVerificationError(f"unintended secret configuration file: {name}")

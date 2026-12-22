@@ -52,6 +52,23 @@ path = "src/yantra/_version.py"
 
 [tool.hatch.build.targets.sdist]
 include = ["src/yantra", "tests", "docs", "scripts", "README.md", "pyproject.toml", "LICENSE"]
+exclude = [
+  "docs/review",
+  "docs/review/**",
+  "**/*.out",
+  "**/*.log",
+  "**/dist",
+  "**/dist/**",
+  "**/.env",
+  "**/.env.*",
+  "**/__pycache__",
+  "**/*.pyc",
+  "**/*.pyo",
+  "**/.pytest_cache",
+  "**/.ruff_cache",
+  "**/.mypy_cache",
+  "**/.venv",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
