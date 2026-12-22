@@ -2,21 +2,19 @@
 
 ## Implemented
 
-The dynamic specialist agent factory (`src/yantra/agents/factory.py`, milestone §16.1/§16.3/§16.4) validates candidate specialist definitions against trusted operator templates and parent authority:
+The bounded logical-agent delegation tree (`src/yantra/agents/delegation.py`) builds on the factory for §16.2–§16.5:
 
-- `AgentBudget` — finite, frozen bounds (`max_steps`, `max_model_attempts`, `max_tool_attempts`, `max_cost_micros`, `max_parallel`, `max_depth` ≤ 16).
-- `AgentTemplate` — trusted operator configuration: role, instructions reference (plus optional allow-list), allowed models/tools/skills/scopes, policy reference and maximum budget.
-- `AgentCandidate` — untrusted proposal carrying role, instructions_ref, model preference, requested tools/skills/scopes, bounded JSON `output_schema` (≤ 16 KiB) and estimated budget.
-- `AgentDefinition` — immutable validated result with intersect-granted tools/skills/scopes, clamped budget and deterministic SHA-256 `digest` over canonical JSON.
-- `AgentFactory` — rejects unknown templates, depth overflow, disallowed models/instructions and out-of-authority requests (mode `reject`), or drops out-of-authority items (mode `reduce`) while rejecting definitions left with no tools or skills.
-
-Effective authority is always the intersection of template allowance, parent authority and candidate request. The factory never creates tool handlers, accounts, credentials or infrastructure.
+- `DelegationTree(root_task_id, root_budget, limits)` tracks logical agent nodes in-process (asyncio) with `RunState` snapshots; a parent delegating enters `WAITING_FOR_CHILDREN` and holds no execution permit.
+- `reserve_children(parent, delegations)` reserves all children atomically under an asyncio lock: elementwise budget sums must fit the parent's remaining budget, and depth, breadth, descendant, concurrency, message-size, recursive-cycle and scope-widening limits reject the whole batch without partial mutation. Each reservation returns an opaque attempt token.
+- `settle(child, result, attempt_token)` accepts a settlement only for a live reservation with the current token; stale or terminal settlements return `False` and never overwrite state. Unused allocation (`allocated - usage`, capped at the free remainder) returns to the parent only at settlement; spent amounts are never recycled.
+- `cancel(task)` marks the node and all descendants cancelled (or `OUTCOME_UNKNOWN` when dispatched external effects were recorded, preserving them for reconciliation), stops new reservations, invokes registered cancel callbacks and `asyncio.Task.cancel`, and awaits bounded cleanup.
+- `join(parent, JoinPolicy)` awaits terminals, returns results in reservation order, cancels remaining siblings on `fail_fast`, and returns `PARTIAL` when a required child failed. `verify_claim(result)` exposes only evidence refs; there is no API for a child result to approve external effects.
 
 ## Planned
 
-- Task decomposition proposal flow, delegation records and atomic parent budget reservation (§16.2, §16.4).
-- Child joining, cancellation propagation and unknown-effect reconciliation (§16.5).
-- Admission integration with the shared scheduler queue.
+- Persistent delegation records, effect-journal integration and cross-process admission (§16.4, §16.5).
+- Durable scheduling of parallel roots and workspace write leases.
+- Verification-agent workflow that consumes `verify_claim` evidence refs for coordinator review.
 
 ## Error handling
 
