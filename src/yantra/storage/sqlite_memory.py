@@ -141,6 +141,9 @@ _INVALIDATION_REASON_RE: Final = re.compile(
 )
 _EVIDENCE_DIGEST_RE: Final = re.compile(r"^[0-9a-f]{32,128}$")
 
+#: Fixed tombstone reason recorded for a record superseded by :meth:`correct`.
+_CORRECTION_REASON: Final = "corrected"
+
 _ResultT = TypeVar("_ResultT")
 
 
@@ -506,6 +509,22 @@ class MemoryInvalidationReceipt:
 
 
 @dataclass(frozen=True, slots=True)
+class MemoryCorrectionReceipt:
+    """Committed atomic correction evidence; contains no content or payload.
+
+    ``created`` is ``True`` only for the first application of this exact
+    correction; an identical replay returns ``created=False`` with the same
+    epoch and both component receipts.
+    """
+
+    memory_id: UUID
+    replacement_memory_id: UUID
+    invalidation: MemoryInvalidationReceipt
+    write: MemoryWriteReceipt
+    created: bool
+
+
+@dataclass(frozen=True, slots=True)
 class MemoryCandidate:
     """Minimal metadata for one indexed candidate; never content or a snippet.
 
@@ -606,6 +625,17 @@ def _require_evidence_digest(value: object) -> str:
     if not isinstance(value, str) or not _EVIDENCE_DIGEST_RE.fullmatch(value):
         raise MemoryInvalidationInvalidRequest("evidence_digest must be a bounded hex digest")
     return value
+
+
+def _references_superseded(record: MemoryRecord, memory_id: UUID) -> bool:
+    """Whether the replacement's source_refs or lineage name the old record."""
+    token = str(memory_id).lower()
+    references = (
+        *record.source_refs,
+        record.provenance.source_ref,
+        *record.provenance.deletion_dependency_ids,
+    )
+    return any(token in reference.lower() for reference in references)
 
 
 def _bind_content(text: object) -> _BoundContent:
@@ -949,6 +979,86 @@ class SQLiteMemoryStore:
             )
         )
 
+    async def correct(
+        self,
+        memory_id: UUID,
+        record: MemoryRecord,
+        text: str,
+        *,
+        evidence_digest: str,
+    ) -> MemoryCorrectionReceipt:
+        """Atomically supersede one retained record with a corrected record.
+
+        In one ``BEGIN IMMEDIATE`` writer transaction the old record is
+        tombstoned with reason ``"corrected"`` (epoch increment, cleared
+        embeddings and removed keyword/content rows, exactly as
+        :meth:`invalidate`) and the replacement record is admitted and written
+        (exactly as :meth:`write`). Both the deletion authority and the
+        write/retention plus payload authorities are sampled after the lock is
+        held. Any denial, invalid replacement, tombstoned/foreign/missing old
+        record, reused memory id or differing owner/tenant rolls the whole
+        transaction back. The replacement must reference the superseded id in
+        its ``source_refs`` or provenance lineage. Replaying the identical
+        correction returns the same receipt with ``created=False`` and does
+        not bump the epoch again.
+        """
+        if not self.enabled:
+            raise MemoryWriteUnavailableError(
+                "no host memory clock and retention authority are configured for this store"
+            )
+        if not self.invalidation_enabled:
+            raise MemoryInvalidationUnavailableError(
+                "no host memory clock and deletion authority are configured for this store"
+            )
+        identity = _require_invalidation_id(memory_id)
+        declared_evidence = _require_evidence_digest(evidence_digest)
+        admitted = _require_record(record)
+        content = _bind_content(text)
+        if admitted.memory_id == identity:
+            raise MemoryWriteInvalidRequest("a correction must use a new memory_id")
+        if (
+            admitted.owner_id != self._principal.owner_id
+            or admitted.tenant_id != self._principal.tenant_id
+        ):
+            raise MemoryWriteInvalidRequest(
+                "a corrected record must belong to the bound owner and tenant"
+            )
+        if not _references_superseded(admitted, identity):
+            raise MemoryWriteInvalidRequest(
+                "a corrected record must reference the superseded memory_id "
+                "in source_refs or lineage"
+            )
+        return await self._engine.submit_write(
+            lambda connection: self._correct(
+                connection, identity, declared_evidence, admitted, content
+            )
+        )
+
+    def _correct(
+        self,
+        connection: sqlite3.Connection,
+        memory_id: UUID,
+        evidence_digest: str,
+        record: MemoryRecord,
+        content: _BoundContent,
+    ) -> MemoryCorrectionReceipt:
+        with _immediate_transaction(connection, "correcting memory"):
+            invalidation = self._apply_invalidation(
+                connection, memory_id, _CORRECTION_REASON, evidence_digest
+            )
+            write = self._apply_write(connection, record, content)
+            if invalidation.created != write.created:
+                raise MemoryWriteConflict(
+                    "correction does not match a fresh or identically replayed replacement"
+                )
+            return MemoryCorrectionReceipt(
+                memory_id=memory_id,
+                replacement_memory_id=record.memory_id,
+                invalidation=invalidation,
+                write=write,
+                created=invalidation.created,
+            )
+
     def _sample_deletion_authority(self) -> MemoryInvalidationAuthority:
         source = self._deletion_authority
         if source is None:
@@ -990,120 +1100,130 @@ class SQLiteMemoryStore:
         reason: str,
         evidence_digest: str,
     ) -> MemoryInvalidationReceipt:
+        with _immediate_transaction(connection, "invalidating memory"):
+            return self._apply_invalidation(connection, memory_id, reason, evidence_digest)
+
+    def _apply_invalidation(
+        self,
+        connection: sqlite3.Connection,
+        memory_id: UUID,
+        reason: str,
+        evidence_digest: str,
+    ) -> MemoryInvalidationReceipt:
+        """Apply one invalidation on an already-open immediate transaction."""
         owner_id = self._principal.owner_id
         tenant_id = self._principal.tenant_id
         owner = str(owner_id)
         tenant = str(tenant_id)
         identity = str(memory_id)
 
-        with _immediate_transaction(connection, "invalidating memory"):
-            # Time and current deletion consent are sampled only while the write
-            # lock is held, so a revocation racing this deletion is observed.
-            now = self._trusted_now()
-            authority = self._sample_deletion_authority()
+        # Time and current deletion consent are sampled only while the write
+        # lock is held, so a revocation racing this deletion is observed.
+        now = self._trusted_now()
+        authority = self._sample_deletion_authority()
 
-            existing = connection.execute(
-                "SELECT tombstoned_at, reason, evidence_digest, source_epoch "
-                "FROM memory_tombstone "
-                "WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
-                (owner, tenant, identity),
-            ).fetchone()
-            record_row = connection.execute(
-                "SELECT record_digest, state FROM memory_record "
-                "WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
-                (owner, tenant, identity),
-            ).fetchone()
+        existing = connection.execute(
+            "SELECT tombstoned_at, reason, evidence_digest, source_epoch "
+            "FROM memory_tombstone "
+            "WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
+            (owner, tenant, identity),
+        ).fetchone()
+        record_row = connection.execute(
+            "SELECT record_digest, state FROM memory_record "
+            "WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
+            (owner, tenant, identity),
+        ).fetchone()
 
-            if record_row is None:
-                raise MemoryInvalidationDenied(
-                    "no retained record matches this principal and memory id"
+        if record_row is None:
+            raise MemoryInvalidationDenied(
+                "no retained record matches this principal and memory id"
+            )
+        self._authorize_deletion(
+            authority,
+            MemoryInvalidationEvidence(
+                owner_id=owner_id,
+                tenant_id=tenant_id,
+                memory_id=memory_id,
+                record_digest=str(record_row[0]),
+                reason=reason,
+                evidence_digest=evidence_digest,
+            ),
+        )
+
+        if existing is not None:
+            stored_reason = str(existing[1])
+            stored_evidence = str(existing[2])
+            if stored_reason != reason or stored_evidence != evidence_digest:
+                raise MemoryInvalidationConflict(
+                    "memory_id was already invalidated with different evidence"
                 )
-            self._authorize_deletion(
-                authority,
-                MemoryInvalidationEvidence(
-                    owner_id=owner_id,
-                    tenant_id=tenant_id,
-                    memory_id=memory_id,
-                    record_digest=str(record_row[0]),
-                    reason=reason,
-                    evidence_digest=evidence_digest,
-                ),
-            )
-
-            if existing is not None:
-                stored_reason = str(existing[1])
-                stored_evidence = str(existing[2])
-                if stored_reason != reason or stored_evidence != evidence_digest:
-                    raise MemoryInvalidationConflict(
-                        "memory_id was already invalidated with different evidence"
-                    )
-                return MemoryInvalidationReceipt(
-                    memory_id=memory_id,
-                    owner_id=owner_id,
-                    tenant_id=tenant_id,
-                    reason=stored_reason,
-                    evidence_digest=stored_evidence,
-                    tombstoned_at=datetime.fromisoformat(str(existing[0])),
-                    epoch=int(cast(int, existing[3])),
-                    created=False,
-                )
-
-            if str(record_row[1]) != "active":
-                raise MemoryInvalidationConflict("memory_id is not active")
-
-            now_text = _utc_text(now)
-            # The scope epoch is monotonic per owner/tenant and is bumped in the
-            # same transaction as the tombstone and revocation.
-            advanced = connection.execute(
-                "INSERT INTO memory_epoch (owner_id, tenant_id, epoch, updated_at) "
-                "VALUES (?, ?, 1, ?) "
-                "ON CONFLICT(owner_id, tenant_id) DO UPDATE SET "
-                "epoch = memory_epoch.epoch + 1, updated_at = excluded.updated_at "
-                "WHERE typeof(memory_epoch.epoch) = 'integer' AND memory_epoch.epoch < ?",
-                (owner, tenant, now_text, 2**63 - 1),
-            )
-            if advanced.rowcount != 1:
-                raise MemoryInvalidationConflict("scope epoch cannot advance")
-            epoch_row = connection.execute(
-                "SELECT epoch FROM memory_epoch WHERE owner_id = ? AND tenant_id = ?",
-                (owner, tenant),
-            ).fetchone()
-            if epoch_row is None:
-                raise MemoryInvalidationConflict("scope epoch could not be read back")
-            epoch = int(cast(int, epoch_row[0]))
-
-            updated = connection.execute(
-                "UPDATE memory_record SET state = 'tombstoned', tombstoned_at = ?, "
-                "tombstone_reason = ?, embedding_ref = NULL, embedding_model = NULL "
-                "WHERE owner_id = ? AND tenant_id = ? AND memory_id = ? AND state = 'active'",
-                (now_text, reason, owner, tenant, identity),
-            )
-            if updated.rowcount != 1:
-                raise MemoryInvalidationConflict("record state changed during invalidation")
-            connection.execute(
-                "DELETE FROM memory_keyword WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
-                (owner, tenant, identity),
-            )
-            connection.execute(
-                "DELETE FROM memory_content WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
-                (owner, tenant, identity),
-            )
-            connection.execute(
-                "INSERT INTO memory_tombstone "
-                "(owner_id, tenant_id, memory_id, tombstoned_at, reason, "
-                "evidence_digest, source_epoch) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (owner, tenant, identity, now_text, reason, evidence_digest, epoch),
-            )
             return MemoryInvalidationReceipt(
                 memory_id=memory_id,
                 owner_id=owner_id,
                 tenant_id=tenant_id,
-                reason=reason,
-                evidence_digest=evidence_digest,
-                tombstoned_at=now,
-                epoch=epoch,
-                created=True,
+                reason=stored_reason,
+                evidence_digest=stored_evidence,
+                tombstoned_at=datetime.fromisoformat(str(existing[0])),
+                epoch=int(cast(int, existing[3])),
+                created=False,
             )
+
+        if str(record_row[1]) != "active":
+            raise MemoryInvalidationConflict("memory_id is not active")
+
+        now_text = _utc_text(now)
+        # The scope epoch is monotonic per owner/tenant and is bumped in the
+        # same transaction as the tombstone and revocation.
+        advanced = connection.execute(
+            "INSERT INTO memory_epoch (owner_id, tenant_id, epoch, updated_at) "
+            "VALUES (?, ?, 1, ?) "
+            "ON CONFLICT(owner_id, tenant_id) DO UPDATE SET "
+            "epoch = memory_epoch.epoch + 1, updated_at = excluded.updated_at "
+            "WHERE typeof(memory_epoch.epoch) = 'integer' AND memory_epoch.epoch < ?",
+            (owner, tenant, now_text, 2**63 - 1),
+        )
+        if advanced.rowcount != 1:
+            raise MemoryInvalidationConflict("scope epoch cannot advance")
+        epoch_row = connection.execute(
+            "SELECT epoch FROM memory_epoch WHERE owner_id = ? AND tenant_id = ?",
+            (owner, tenant),
+        ).fetchone()
+        if epoch_row is None:
+            raise MemoryInvalidationConflict("scope epoch could not be read back")
+        epoch = int(cast(int, epoch_row[0]))
+
+        updated = connection.execute(
+            "UPDATE memory_record SET state = 'tombstoned', tombstoned_at = ?, "
+            "tombstone_reason = ?, embedding_ref = NULL, embedding_model = NULL "
+            "WHERE owner_id = ? AND tenant_id = ? AND memory_id = ? AND state = 'active'",
+            (now_text, reason, owner, tenant, identity),
+        )
+        if updated.rowcount != 1:
+            raise MemoryInvalidationConflict("record state changed during invalidation")
+        connection.execute(
+            "DELETE FROM memory_keyword WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
+            (owner, tenant, identity),
+        )
+        connection.execute(
+            "DELETE FROM memory_content WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
+            (owner, tenant, identity),
+        )
+        connection.execute(
+            "INSERT INTO memory_tombstone "
+            "(owner_id, tenant_id, memory_id, tombstoned_at, reason, "
+            "evidence_digest, source_epoch) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (owner, tenant, identity, now_text, reason, evidence_digest, epoch),
+        )
+        return MemoryInvalidationReceipt(
+            memory_id=memory_id,
+            owner_id=owner_id,
+            tenant_id=tenant_id,
+            reason=reason,
+            evidence_digest=evidence_digest,
+            tombstoned_at=now,
+            epoch=epoch,
+            created=True,
+        )
 
     def _commit(
         self,
@@ -1111,117 +1231,94 @@ class SQLiteMemoryStore:
         record: MemoryRecord,
         content: _BoundContent,
     ) -> MemoryWriteReceipt:
+        with _immediate_transaction(connection, "retaining memory"):
+            return self._apply_write(connection, record, content)
+
+    def _apply_write(
+        self,
+        connection: sqlite3.Connection,
+        record: MemoryRecord,
+        content: _BoundContent,
+    ) -> MemoryWriteReceipt:
+        """Apply one admitted write on an already-open immediate transaction."""
         expiry = record.expiry
         owner_id = record.owner_id
         tenant_id = record.tenant_id
         memory_id = record.memory_id
         digest = record.digest
 
-        with _immediate_transaction(connection, "retaining memory"):
-            # The trusted clock and live authority are sampled only once the
-            # write lock is held, so waiting behind another writer cannot leave
-            # this write admitted on stale time or a stale policy version.
-            now = self._trusted_now()
-            authority = self._sample_authority()
-            decision = admit_memory_write(
-                record,
-                principal=self._principal,
-                current_policy_version=authority.current_policy_version,
-                now=now,
-                authority=authority.retention_authority,
-                max_retention_days=authority.max_retention_days,
-            )
-            if not decision.allowed:
-                raise MemoryWriteDenied(decision)
+        # The trusted clock and live authority are sampled only once the
+        # write lock is held, so waiting behind another writer cannot leave
+        # this write admitted on stale time or a stale policy version.
+        now = self._trusted_now()
+        authority = self._sample_authority()
+        decision = admit_memory_write(
+            record,
+            principal=self._principal,
+            current_policy_version=authority.current_policy_version,
+            now=now,
+            authority=authority.retention_authority,
+            max_retention_days=authority.max_retention_days,
+        )
+        if not decision.allowed:
+            raise MemoryWriteDenied(decision)
 
-            if expiry is None:
-                # Admission refuses a missing expiry; this is an unreachable guard.
-                raise MemoryWriteInvalidRequest("an admitted record must carry an expiry")
-            retained_expiry = expiry
+        if expiry is None:
+            # Admission refuses a missing expiry; this is an unreachable guard.
+            raise MemoryWriteInvalidRequest("an admitted record must carry an expiry")
+        retained_expiry = expiry
 
-            # Separately authorize the exact record digest and the actual
-            # snippet bytes before any row is written or tokenized.
-            self._authorize_payload(record, content)
+        # Separately authorize the exact record digest and the actual
+        # snippet bytes before any row is written or tokenized.
+        self._authorize_payload(record, content)
 
-            # Only admitted, authorized content is tokenized, within frozen bounds.
-            tokens = bounded_keyword_tokens(
-                content.text,
-                max_tokens=MAX_MEMORY_KEYWORD_TOKENS,
-                max_token_chars=MAX_MEMORY_TOKEN_CHARS,
-            )
+        # Only admitted, authorized content is tokenized, within frozen bounds.
+        tokens = bounded_keyword_tokens(
+            content.text,
+            max_tokens=MAX_MEMORY_KEYWORD_TOKENS,
+            max_token_chars=MAX_MEMORY_TOKEN_CHARS,
+        )
 
-            if (
-                connection.execute(
-                    "SELECT 1 FROM memory_tombstone "
-                    "WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
-                    (str(owner_id), str(tenant_id), str(memory_id)),
-                ).fetchone()
-                is not None
-            ):
-                raise MemoryWriteConflict("memory_id was revoked and cannot be reused")
-
-            existing = connection.execute(
-                "SELECT tenant_id, state, record_digest FROM memory_record "
-                "WHERE owner_id = ? AND memory_id = ?",
-                (str(owner_id), str(memory_id)),
-            ).fetchone()
-            if existing is not None:
-                stored_tenant, stored_state, stored_digest = (
-                    str(existing[0]),
-                    str(existing[1]),
-                    str(existing[2]),
-                )
-                if stored_tenant != str(tenant_id):
-                    raise MemoryWriteConflict("memory_id is retained under another tenant")
-                if stored_state != "active":
-                    raise MemoryWriteConflict("memory_id is tombstoned and cannot be revived")
-                if stored_digest != digest:
-                    raise MemoryWriteConflict("memory_id is retained with different metadata")
-                stored_content = connection.execute(
-                    "SELECT content_sha256, content_bytes, content_text FROM memory_content "
-                    "WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
-                    (str(owner_id), str(tenant_id), str(memory_id)),
-                ).fetchone()
-                if stored_content is None:
-                    raise MemoryWriteConflict("retained memory content evidence is missing")
-                if (
-                    str(stored_content[0]) != content.sha256
-                    or int(stored_content[1]) != len(content.encoded)
-                    or str(stored_content[2]) != content.text
-                ):
-                    raise MemoryWriteConflict("memory_id is retained with different content")
-                return MemoryWriteReceipt(
-                    memory_id=memory_id,
-                    owner_id=owner_id,
-                    tenant_id=tenant_id,
-                    record_digest=digest,
-                    content_sha256=content.sha256,
-                    content_bytes=len(content.encoded),
-                    keyword_tokens=len(tokens),
-                    created_at=record.created_at,
-                    expiry=retained_expiry,
-                    created=False,
-                )
-
-            self._insert_record(connection, record, digest)
+        if (
             connection.execute(
-                "INSERT INTO memory_content "
-                "(owner_id, tenant_id, memory_id, content_text, content_bytes, content_sha256) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    str(owner_id),
-                    str(tenant_id),
-                    str(memory_id),
-                    content.text,
-                    len(content.encoded),
-                    content.sha256,
-                ),
+                "SELECT 1 FROM memory_tombstone "
+                "WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
+                (str(owner_id), str(tenant_id), str(memory_id)),
+            ).fetchone()
+            is not None
+        ):
+            raise MemoryWriteConflict("memory_id was revoked and cannot be reused")
+
+        existing = connection.execute(
+            "SELECT tenant_id, state, record_digest FROM memory_record "
+            "WHERE owner_id = ? AND memory_id = ?",
+            (str(owner_id), str(memory_id)),
+        ).fetchone()
+        if existing is not None:
+            stored_tenant, stored_state, stored_digest = (
+                str(existing[0]),
+                str(existing[1]),
+                str(existing[2]),
             )
-            connection.executemany(
-                "INSERT INTO memory_keyword (owner_id, tenant_id, memory_id, token) "
-                "VALUES (?, ?, ?, ?)",
-                [(str(owner_id), str(tenant_id), str(memory_id), token) for token in tokens],
-            )
+            if stored_tenant != str(tenant_id):
+                raise MemoryWriteConflict("memory_id is retained under another tenant")
+            if stored_state != "active":
+                raise MemoryWriteConflict("memory_id is tombstoned and cannot be revived")
+            if stored_digest != digest:
+                raise MemoryWriteConflict("memory_id is retained with different metadata")
+            stored_content = connection.execute(
+                "SELECT content_sha256, content_bytes, content_text FROM memory_content "
+                "WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
+                (str(owner_id), str(tenant_id), str(memory_id)),
+            ).fetchone()
+            if stored_content is None:
+                raise MemoryWriteConflict("retained memory content evidence is missing")
+            if (
+                str(stored_content[0]) != content.sha256
+                or int(stored_content[1]) != len(content.encoded)
+                or str(stored_content[2]) != content.text
+            ):
+                raise MemoryWriteConflict("memory_id is retained with different content")
             return MemoryWriteReceipt(
                 memory_id=memory_id,
                 owner_id=owner_id,
@@ -1232,8 +1329,40 @@ class SQLiteMemoryStore:
                 keyword_tokens=len(tokens),
                 created_at=record.created_at,
                 expiry=retained_expiry,
-                created=True,
+                created=False,
             )
+
+        self._insert_record(connection, record, digest)
+        connection.execute(
+            "INSERT INTO memory_content "
+            "(owner_id, tenant_id, memory_id, content_text, content_bytes, content_sha256) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                str(owner_id),
+                str(tenant_id),
+                str(memory_id),
+                content.text,
+                len(content.encoded),
+                content.sha256,
+            ),
+        )
+        connection.executemany(
+            "INSERT INTO memory_keyword (owner_id, tenant_id, memory_id, token) "
+            "VALUES (?, ?, ?, ?)",
+            [(str(owner_id), str(tenant_id), str(memory_id), token) for token in tokens],
+        )
+        return MemoryWriteReceipt(
+            memory_id=memory_id,
+            owner_id=owner_id,
+            tenant_id=tenant_id,
+            record_digest=digest,
+            content_sha256=content.sha256,
+            content_bytes=len(content.encoded),
+            keyword_tokens=len(tokens),
+            created_at=record.created_at,
+            expiry=retained_expiry,
+            created=True,
+        )
 
     @staticmethod
     def _insert_record(
