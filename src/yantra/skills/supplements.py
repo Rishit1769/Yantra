@@ -40,11 +40,12 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Final, cast
+from datetime import UTC, datetime
+from typing import Any, Final, Protocol, cast, runtime_checkable
 
 from yantra.context.assembly import (
     MAX_HOST_SUPPLEMENTS,
@@ -52,10 +53,22 @@ from yantra.context.assembly import (
     MAX_SUPPLEMENT_TOTAL_TEXT_BYTES,
     HostSupplement,
 )
+from yantra.context.definitions import (
+    MAX_DEFINITION_TEXT_BYTES,
+    DefinitionAdmission,
+    DefinitionBinding,
+    DefinitionEntry,
+    DefinitionKey,
+    DefinitionKind,
+    DefinitionPayload,
+    ScopedDefinitionCache,
+    definition_digest,
+)
 from yantra.context.segments import SegmentKind
 from yantra.core.identity import Principal
 from yantra.core.lineage import Classification
 from yantra.core.messages import ProvenanceSource
+from yantra.core.serialization import canonical_json_dumps
 from yantra.runtime.supplements import (
     MAX_REQUEST_TOOL_NAMES,
     SupplementPurpose,
@@ -98,6 +111,63 @@ _TURN_TOOL_NAME_PATTERN: Final = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$")
 #: Media types that may be decoded as bounded skill text.
 _TEXT_MEDIA_TYPES: Final = frozenset({"text/markdown", "text/plain", "application/json"})
 _TEXT_MEDIA_PREFIX: Final = "text/"
+
+#: Schema of the bounded body retained for one immutable skill definition.
+SKILL_DEFINITION_BODY_SCHEMA: Final = "yantra.skill.definition-body.v1"
+
+
+# ---------------------------------------------------------------------------
+# Immutable skill definition payloads for bounded route reuse.
+# ---------------------------------------------------------------------------
+
+
+def skill_definition_payload(
+    skill_id: str,
+    version: str,
+    fragments: Sequence[tuple[str, str]],
+) -> DefinitionPayload:
+    """Build the immutable host definition payload for one pinned skill selection.
+
+    The body is a bounded canonical encoding of the exact selected paths and
+    their text in declared order, so its canonical digest pins the complete
+    rendered definition. A selection whose combined body exceeds the definition
+    text bound is not reusable through the cache and is refused by validation.
+    """
+    document: dict[str, Any] = {
+        "skill_id": skill_id,
+        "version": version,
+        "files": [{"path": path, "text": text} for path, text in fragments],
+    }
+    content = canonical_json_dumps(
+        document,
+        schema_version=SKILL_DEFINITION_BODY_SCHEMA,
+        max_bytes=MAX_DEFINITION_TEXT_BYTES,
+    )
+    return DefinitionPayload(kind=DefinitionKind.SKILL, name=skill_id, content=content)
+
+
+def skill_definition_digest(
+    skill_id: str,
+    version: str,
+    fragments: Sequence[tuple[str, str]],
+) -> str:
+    """Return the canonical digest of one pinned skill definition payload."""
+    return definition_digest(skill_definition_payload(skill_id, version, fragments))
+
+
+@runtime_checkable
+class SkillRouteBindingProvider(Protocol):
+    """Trusted host provider of the exact route binding for the current turn.
+
+    It receives the authenticated minimal turn request and returns the immutable
+    ``DefinitionBinding`` for this route, or ``None`` when no bound reuse is
+    available. It is metadata only: authorization is still checked live on
+    every turn and by the cache authority on every retrieval.
+    """
+
+    def __call__(self, request: SupplementRequest) -> DefinitionBinding | None:
+        """Return the exact route binding for this turn, or ``None``."""
+        ...
 
 
 # ---------------------------------------------------------------------------
@@ -187,6 +257,8 @@ class SkillSupplementAdapter:
         clock: Callable[[], datetime],
         max_text_bytes: int = MAX_SUPPLEMENT_TEXT_BYTES,
         max_total_bytes: int = MAX_SUPPLEMENT_TOTAL_TEXT_BYTES,
+        definition_cache: object | None = None,
+        route_binding_provider: object | None = None,
     ) -> None:
         if not isinstance(registry, SkillRegistry):
             raise SkillSupplementInvalidError("a SkillRegistry is required")
@@ -205,6 +277,14 @@ class SkillSupplementAdapter:
         self._policy_provider = policy_provider
         self._available_tools_provider = available_tools_provider
         self._clock = clock
+        if definition_cache is not None and not isinstance(definition_cache, ScopedDefinitionCache):
+            raise SkillSupplementInvalidError("a ScopedDefinitionCache is required")
+        if route_binding_provider is not None and not callable(route_binding_provider):
+            raise SkillSupplementInvalidError("route_binding_provider must be callable")
+        self._definition_cache: ScopedDefinitionCache | None = definition_cache
+        self._route_binding_provider = cast(
+            "SkillRouteBindingProvider | None", route_binding_provider
+        )
         self._max_text_bytes = _require_bytes_bound(
             "max_text_bytes", max_text_bytes, MAX_SUPPLEMENT_TEXT_BYTES
         )
@@ -236,35 +316,23 @@ class SkillSupplementAdapter:
         # exact engine turn can never satisfy a skill requirement.
         available_tools = host_tools & _authorized_turn_tools(request)
         retrieved_at = _require_clock_reading(self._clock())
+        binding = self._current_binding(request)
 
         rendered: list[HostSupplement] = []
         total_bytes = 0
         for selection in self._selections:
             metadata = self._resolve_exact(selection, policy, available_tools)
             _validate_selected_text(metadata.root_manifest, selection.paths, self._max_text_bytes)
-            # The captured root and whole-graph digest are already verified
-            # above; only now may the host loader be asked for exact bytes,
-            # and the registry re-checks the captured digest under its own
-            # lock immediately before calling that loader.
-            try:
-                loaded = self._registry.load_selected_resources(
-                    self._principal,
-                    policy,
-                    selection.skill_id,
-                    selection.version,
-                    runtime_version=self._runtime_version,
-                    paths=selection.paths,
-                    available_tools=available_tools,
-                    expected_resolution_digest=selection.resolution_digest,
+            fragments = (
+                self._cached_fragments(selection, binding, retrieved_at)
+                if binding is not None
+                else None
+            )
+            if fragments is None:
+                fragments = self._load_fragments(
+                    selection, policy, available_tools, binding, retrieved_at
                 )
-            except SkillResolutionPinMismatchError:
-                raise SkillSupplementPinMismatchError(
-                    "the resolved dependency graph or capability set changed under the run pin"
-                ) from None
-            _require_loaded_pin(loaded, selection)
-            for file in loaded.files:
-                path = file.path
-                text = _bounded_text(file, self._max_text_bytes)
+            for path, text in fragments:
                 total_bytes += len(text.encode("utf-8"))
                 if total_bytes > self._max_total_bytes:
                     raise SkillSupplementInvalidError(
@@ -302,6 +370,138 @@ class SkillSupplementAdapter:
             available_tools,
             self._runtime_version,
         )
+
+    # -- bounded definition reuse (optional) -------------------------------
+
+    def _current_binding(self, request: SupplementRequest) -> DefinitionBinding | None:
+        """Return the trusted route binding for this turn, or fall back."""
+        if self._definition_cache is None or self._route_binding_provider is None:
+            return None
+        try:
+            candidate = self._route_binding_provider(request)
+        except Exception:  # noqa: BLE001 - binding failures fall back, never leak
+            return None
+        if not isinstance(candidate, DefinitionBinding):
+            return None
+        if (
+            candidate.owner_id != self._principal.owner_id
+            or candidate.tenant_id != self._principal.tenant_id
+        ):
+            return None
+        return candidate
+
+    def _load_fragments(
+        self,
+        selection: SkillResourceSelection,
+        policy: PolicyContext,
+        available_tools: frozenset[str],
+        binding: DefinitionBinding | None,
+        retrieved_at: datetime,
+    ) -> tuple[tuple[str, str], ...]:
+        """Load the exact selected resources, optionally admitting reuse."""
+        # The captured root and whole-graph digest are already verified above;
+        # only now may the host loader be asked for exact bytes, and the
+        # registry re-checks the captured digest under its own lock immediately
+        # before calling that loader.
+        try:
+            loaded = self._registry.load_selected_resources(
+                self._principal,
+                policy,
+                selection.skill_id,
+                selection.version,
+                runtime_version=self._runtime_version,
+                paths=selection.paths,
+                available_tools=available_tools,
+                expected_resolution_digest=selection.resolution_digest,
+            )
+        except SkillResolutionPinMismatchError:
+            raise SkillSupplementPinMismatchError(
+                "the resolved dependency graph or capability set changed under the run pin"
+            ) from None
+        _require_loaded_pin(loaded, selection)
+        fragments = tuple(
+            (file.path, _bounded_text(file, self._max_text_bytes)) for file in loaded.files
+        )
+        if binding is not None:
+            self._store_cached_fragments(selection, fragments, binding, retrieved_at)
+        return fragments
+
+    def _cached_fragments(
+        self,
+        selection: SkillResourceSelection,
+        binding: DefinitionBinding,
+        retrieved_at: datetime,
+    ) -> tuple[tuple[str, str], ...] | None:
+        """Return a live cached definition, or ``None`` on any miss or error."""
+        try:
+            keyed = self._cache_key_and_admission(selection, binding, retrieved_at)
+            if keyed is None:
+                return None
+            key, admission = keyed
+            cache = self._definition_cache
+            if cache is None:
+                return None
+            entry = cache.fetch_bound(key, admission=admission, binding=binding)
+            if entry is None:
+                return None
+            return _decode_definition_entry(entry, key, selection, self._max_text_bytes)
+        except Exception:  # noqa: BLE001 - any cache error is a miss, never leaked
+            return None
+
+    def _store_cached_fragments(
+        self,
+        selection: SkillResourceSelection,
+        fragments: tuple[tuple[str, str], ...],
+        binding: DefinitionBinding,
+        retrieved_at: datetime,
+    ) -> None:
+        """Admit the pinned definition for reuse; every error falls back."""
+        try:
+            if binding.skill_digest is None:
+                return
+            payload = skill_definition_payload(selection.skill_id, selection.version, fragments)
+            digest = definition_digest(payload)
+            if not hmac.compare_digest(digest, binding.skill_digest):
+                # The route binding does not name this pinned definition.
+                return
+            keyed = self._cache_key_and_admission(selection, binding, retrieved_at, digest=digest)
+            if keyed is None:
+                return
+            key, admission = keyed
+            cache = self._definition_cache
+            if cache is None:
+                return
+            cache.put_bound(key, payload, admission=admission, binding=binding)
+        except Exception:  # noqa: BLE001 - cache failures never alter the turn
+            return
+
+    def _cache_key_and_admission(
+        self,
+        selection: SkillResourceSelection,
+        binding: DefinitionBinding,
+        retrieved_at: datetime,
+        *,
+        digest: str | None = None,
+    ) -> tuple[DefinitionKey, DefinitionAdmission] | None:
+        cache = self._definition_cache
+        if cache is None or binding.skill_digest is None:
+            return None
+        key = DefinitionKey(
+            owner_id=self._principal.owner_id,
+            tenant_id=self._principal.tenant_id,
+            version=selection.version,
+            digest=digest if digest is not None else binding.skill_digest,
+        )
+        admission = DefinitionAdmission(
+            grant_ref=binding.grant_ref,
+            grant_digest=binding.grant_digest,
+            source_revision=binding.source_revision,
+            model_version=binding.model_version,
+            purpose=binding.purpose,
+            expires_at=_admission_expiry(retrieved_at, cache.max_ttl_seconds),
+            binding=binding,
+        )
+        return key, admission
 
 
 class PinnedSkillDispatchGuard:
@@ -448,6 +648,66 @@ def _require_loaded_pin(loaded: SkillResourceLoad, selection: SkillResourceSelec
 
 def _dispatch_denied(reason: PolicyReason) -> PolicyDecision:
     return PolicyDecision(effect=PolicyEffect.DENY, reason=reason)
+
+
+def _admission_expiry(retrieved_at: datetime, ttl_seconds: int) -> datetime:
+    """Return the exact next bounded TTL boundary for one admission.
+
+    Exact admission equality requires every repeated turn in the same window to
+    present the identical expiry; anchoring to a deterministic boundary of the
+    bounded TTL keeps that identity while never extending beyond the ceiling.
+    """
+    epoch = int(retrieved_at.timestamp())
+    boundary = ((epoch // ttl_seconds) + 1) * ttl_seconds
+    return datetime.fromtimestamp(boundary, tz=UTC)
+
+
+def _decode_definition_entry(
+    entry: DefinitionEntry,
+    key: DefinitionKey,
+    selection: SkillResourceSelection,
+    maximum: int,
+) -> tuple[tuple[str, str], ...] | None:
+    """Decode a cached skill definition only if it exactly matches the pin."""
+    if entry.key != key:
+        return None
+    payload = entry.payload
+    if payload.kind is not DefinitionKind.SKILL or payload.name != selection.skill_id:
+        return None
+    if definition_digest(payload) != key.digest:
+        return None
+    try:
+        document: object = json.loads(payload.content)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    body = cast("dict[str, object]", document)
+    if body.get("schema_version") != SKILL_DEFINITION_BODY_SCHEMA:
+        return None
+    if body.get("skill_id") != selection.skill_id:
+        return None
+    if body.get("version") != selection.version:
+        return None
+    files = body.get("files")
+    if not isinstance(files, list):
+        return None
+    file_items = cast("list[object]", files)
+    if len(file_items) != len(selection.paths):
+        return None
+    fragments: list[tuple[str, str]] = []
+    for expected_path, item in zip(selection.paths, file_items, strict=True):
+        if not isinstance(item, dict):
+            return None
+        record = cast("dict[str, object]", item)
+        path = record.get("path")
+        text = record.get("text")
+        if not isinstance(path, str) or path != expected_path or not isinstance(text, str):
+            return None
+        if not text or "\x00" in text or len(text.encode("utf-8")) > maximum:
+            return None
+        fragments.append((path, text))
+    return tuple(fragments)
 
 
 # ---------------------------------------------------------------------------
@@ -621,10 +881,14 @@ def _source_ref(selection: SkillResourceSelection, path: str) -> str:
 __all__ = [
     "MAX_PATHS_PER_SELECTION_CEILING",
     "MAX_SELECTIONS_CEILING",
+    "SKILL_DEFINITION_BODY_SCHEMA",
     "PinnedSkillDispatchGuard",
     "SkillResourceSelection",
+    "SkillRouteBindingProvider",
     "SkillSupplementAdapter",
     "SkillSupplementError",
     "SkillSupplementInvalidError",
     "SkillSupplementPinMismatchError",
+    "skill_definition_digest",
+    "skill_definition_payload",
 ]
