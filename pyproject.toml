@@ -28,6 +28,8 @@ dependencies = [
 [project.optional-dependencies]
 credentials = ["keyring>=25,<27"]
 broker = ["fastapi>=0.115,<1", "cryptography>=43,<46"]
+remote = ["websockets>=13,<16", "cryptography>=43,<46"]
+relay = ["fastapi>=0.115,<1", "cryptography>=43,<46"]
 
 [project.scripts]
 yantra = "yantra.cli:main"
