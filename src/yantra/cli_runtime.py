@@ -67,6 +67,22 @@ class ServiceClient(Protocol):
         self, method: str, params: Mapping[str, object] | None = None
     ) -> dict[str, object]: ...
 
+    async def accounts_list(self) -> dict[str, object]: ...
+
+    async def accounts_disconnect(self, account_id: str) -> dict[str, object]: ...
+
+    async def accounts_begin_connect(self, provider: str) -> dict[str, object]: ...
+
+    async def accounts_reauthorize(self, account_id: str) -> dict[str, object]: ...
+
+    async def remote_list(self) -> dict[str, object]: ...
+
+    async def remote_revoke(self, binding_id: str) -> dict[str, object]: ...
+
+    async def remote_status(self, binding_id: str | None = None) -> dict[str, object]: ...
+
+    async def remote_begin_pair(self, channel: str) -> dict[str, object]: ...
+
 
 type ClientConnector = Callable[[], Awaitable[ServiceClient]]
 type ServiceOperation = Callable[[ServiceClient], Awaitable[int]]
@@ -81,8 +97,8 @@ async def connect_service(state_dir: Path | None = None) -> ServiceClient:
         detail = exc.message if isinstance(exc, (DiscoveryError, RuntimeServiceError)) else str(exc)
         raise CliServiceError(
             "no runtime service is available "
-            f"({detail}). This command does not start background services; "
-            "start or connect a runtime service first."
+            f"({detail}). This command requires runtime service discovery and "
+            "does not start background services; start or connect a runtime service first."
         ) from exc
     return cast(ServiceClient, client)
 
@@ -264,3 +280,185 @@ async def approvals_resolve_command(
 def run_async_operation(connect: ClientConnector, operation: ServiceOperation) -> int:
     """Entry point used by the synchronous CLI for one service-backed operation."""
     return asyncio.run(run_service_operation(connect, operation))
+
+
+def _field_text(value: object, *, max_length: int = 200) -> str | None:
+    """Return bounded printable text for one allowlisted scalar field."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        cleaned = "".join(
+            char if char.isprintable() and char not in "\r\n\t" else " " for char in value
+        )
+        cleaned = " ".join(cleaned.split())
+        if not cleaned:
+            return None
+        return cleaned[:max_length]
+    return None
+
+
+def _print_authorization_started(result: Mapping[str, object], *, subject: str) -> int:
+    attempt_id = _field_text(result.get("attempt_id"))
+    url = _field_text(result.get("authorization_url"), max_length=2048)
+    expires = _field_text(result.get("expires_at"))
+    if attempt_id is None or url is None:
+        print("Runtime service error: account authorization response is malformed")
+        return 1
+    print(f"{subject} authorization started.")
+    print(f"Attempt: {attempt_id}")
+    print(f"Authorization URL: {url}")
+    if expires is not None:
+        print(f"Expires: {expires}")
+    print(
+        "Open the URL in a browser to authorize; no credentials were accepted on the command line."
+    )
+    return 0
+
+
+async def connect_begin_command(client: ServiceClient, *, provider: str) -> int:
+    """Start account authorization and print only the public URL and attempt id."""
+    result = await client.accounts_begin_connect(provider)
+    return _print_authorization_started(result, subject=f"Account {provider}")
+
+
+async def connect_list_command(client: ServiceClient) -> int:
+    """List connected accounts using an allowlisted scalar projection."""
+    result = await client.accounts_list()
+    raw = result.get("accounts")
+    if not isinstance(raw, list):
+        print("Runtime service error: accounts list is malformed")
+        return 1
+    entries = cast(list[object], raw)
+    if not entries:
+        print("No connected accounts.")
+        return 0
+    for item in entries:
+        if not isinstance(item, dict):
+            print("Runtime service error: account entry is malformed")
+            return 1
+        entry = cast(dict[str, object], item)
+        account_id = _field_text(entry.get("account_id")) or "?"
+        provider = _field_text(entry.get("provider")) or "unknown"
+        status = _field_text(entry.get("status")) or "unknown"
+        alias = _field_text(entry.get("alias")) or "-"
+        email = _field_text(entry.get("display_email")) or "-"
+        print(
+            f"Account: {account_id} provider={provider} status={status} alias={alias} email={email}"
+        )
+    return 0
+
+
+async def connect_disconnect_command(client: ServiceClient, *, account_id: str) -> int:
+    """Disconnect one account and report provider revocation state."""
+    result = await client.accounts_disconnect(account_id)
+    if result.get("disconnected") is not True:
+        print("Runtime service error: account disconnect response is malformed")
+        return 1
+    returned = _field_text(result.get("account_id")) or _field_text(account_id) or "?"
+    print(f"Account disconnected: {returned}")
+    if result.get("provider_revoked") is True:
+        print("Provider revocation: performed")
+    else:
+        print("Provider revocation: not performed (remove app access manually at the provider)")
+    instructions = _field_text(result.get("instructions"), max_length=512)
+    if instructions is not None:
+        print(f"Instructions: {instructions}")
+    return 0
+
+
+async def connect_reauthorize_command(client: ServiceClient, *, account_id: str) -> int:
+    """Start a fresh authorization attempt for an existing account binding."""
+    result = await client.accounts_reauthorize(account_id)
+    returned = _field_text(result.get("account_id")) or _field_text(account_id)
+    return _print_authorization_started(
+        result, subject=f"Account {returned or '?'} reauthorization"
+    )
+
+
+async def remote_pair_command(client: ServiceClient, *, channel: str) -> int:
+    """Create a short single-use pairing challenge and print only its code."""
+    result = await client.remote_begin_pair(channel)
+    code = _field_text(result.get("code"))
+    if code is None:
+        print("Runtime service error: remote pairing response is malformed")
+        return 1
+    challenge_id = _field_text(result.get("challenge_id"))
+    expires = _field_text(result.get("expires_at"))
+    print(f"Remote pairing started for {channel}.")
+    if challenge_id is not None:
+        print(f"Challenge: {challenge_id}")
+    print(f"Pairing code: {code}")
+    if expires is not None:
+        print(f"Expires: {expires}")
+    print("Send this code from a private chat with the official bot.")
+    return 0
+
+
+async def remote_list_command(client: ServiceClient) -> int:
+    """List remote bindings using an allowlisted scalar projection."""
+    result = await client.remote_list()
+    raw = result.get("bindings")
+    if not isinstance(raw, list):
+        print("Runtime service error: remote binding list is malformed")
+        return 1
+    entries = cast(list[object], raw)
+    if not entries:
+        print("No remote bindings.")
+        return 0
+    for item in entries:
+        if not isinstance(item, dict):
+            print("Runtime service error: remote binding entry is malformed")
+            return 1
+        entry = cast(dict[str, object], item)
+        binding_id = _field_text(entry.get("binding_id")) or "?"
+        channel = _field_text(entry.get("channel")) or "unknown"
+        state = _field_text(entry.get("state")) or "unknown"
+        print(f"Binding: {binding_id} channel={channel} state={state} online=no")
+    return 0
+
+
+async def remote_revoke_command(client: ServiceClient, *, binding_id: str) -> int:
+    """Revoke one remote binding through the service pairing authority."""
+    result = await client.remote_revoke(binding_id)
+    if result.get("revoked") is not True:
+        print("Runtime service error: remote revoke response is malformed")
+        return 1
+    returned = _field_text(result.get("binding_id")) or _field_text(binding_id) or "?"
+    state = _field_text(result.get("state")) or "unknown"
+    print(f"Remote binding revoked: {returned} state={state}")
+    return 0
+
+
+async def remote_status_command(client: ServiceClient, *, binding_id: str | None = None) -> int:
+    """Show redacted remote online state for all bindings or one binding."""
+    result = await client.remote_status(binding_id)
+    if binding_id is None:
+        raw = result.get("bindings")
+        if not isinstance(raw, list):
+            print("Runtime service error: remote status response is malformed")
+            return 1
+        online = "yes" if result.get("online") is True else "no"
+        print(f"Remote online: {online}")
+        entries = cast(list[object], raw)
+        if not entries:
+            print("No remote bindings.")
+            return 0
+        for item in entries:
+            if not isinstance(item, dict):
+                print("Runtime service error: remote status entry is malformed")
+                return 1
+            entry = cast(dict[str, object], item)
+            entry_id = _field_text(entry.get("binding_id")) or "?"
+            channel = _field_text(entry.get("channel")) or "unknown"
+            state = _field_text(entry.get("state")) or "unknown"
+            entry_online = "yes" if entry.get("online") is True else "no"
+            print(f"Binding: {entry_id} channel={channel} state={state} online={entry_online}")
+        return 0
+    returned = _field_text(result.get("binding_id")) or _field_text(binding_id) or "?"
+    known = "yes" if result.get("known") is True else "no"
+    state = _field_text(result.get("state")) or "unknown"
+    online = "yes" if result.get("online") is True else "no"
+    print(f"Remote binding: {returned} known={known} state={state} online={online}")
+    return 0

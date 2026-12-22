@@ -57,6 +57,12 @@ def _uuid_text(value: UUID | str, name: str) -> str:
         raise RequestValidationError(f"{name} must be a UUID") from exc
 
 
+def _plain_text(value: str, name: str, *, max_length: int = 128) -> str:
+    if not value or len(value) > max_length:
+        raise RequestValidationError(f"{name} must be a bounded non-empty string")
+    return value
+
+
 def _error_from_payload(payload: Mapping[str, object]) -> RuntimeServiceError:
     code = payload.get("code")
     message = payload.get("message")
@@ -477,6 +483,60 @@ class RuntimeServiceClient:
     async def health(self) -> dict[str, object]:
         """Return a sanitized service health snapshot."""
         return await self.call("health", {})
+
+    # ------------------------------------------- optional accounts capability
+    async def accounts_list(self) -> dict[str, object]:
+        """List owner-scoped account bindings from the service."""
+        return await self.call("accounts.list", {})
+
+    async def accounts_disconnect(self, account_id: str) -> dict[str, object]:
+        """Disconnect one account through the service's binding registry."""
+        return await self.call(
+            "accounts.disconnect",
+            {"account_id": _plain_text(account_id, "account_id")},
+        )
+
+    async def accounts_begin_connect(self, provider: str) -> dict[str, object]:
+        """Start a provider authorization attempt and return its public URL."""
+        return await self.call(
+            "accounts.begin_connect",
+            {"provider": _plain_text(provider, "provider", max_length=64)},
+        )
+
+    async def accounts_reauthorize(self, account_id: str) -> dict[str, object]:
+        """Start a fresh authorization attempt for an existing binding."""
+        return await self.call(
+            "accounts.reauthorize",
+            {"account_id": _plain_text(account_id, "account_id")},
+        )
+
+    # --------------------------------------------- optional remote capability
+    async def remote_list(self) -> dict[str, object]:
+        """List owner-scoped remote bindings from the service."""
+        return await self.call("remote.list", {})
+
+    async def remote_revoke(self, binding_id: str) -> dict[str, object]:
+        """Revoke one remote binding through the service's pairing authority."""
+        return await self.call(
+            "remote.revoke",
+            {"binding_id": _plain_text(binding_id, "binding_id")},
+        )
+
+    async def remote_status(self, binding_id: str | None = None) -> dict[str, object]:
+        """Return redacted remote online state, optionally for one binding."""
+        if binding_id is None:
+            return await self.call("remote.status", {})
+        return await self.call(
+            "remote.status",
+            {"binding_id": _plain_text(binding_id, "binding_id")},
+        )
+
+    async def remote_begin_pair(self, channel: str) -> dict[str, object]:
+        """Create a short single-use pairing challenge for one channel."""
+        return await self.call(
+            "remote.begin_pair",
+            {"channel": _plain_text(channel, "channel", max_length=32)},
+        )
 
     async def events(
         self,

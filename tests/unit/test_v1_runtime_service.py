@@ -512,3 +512,227 @@ async def test_unknown_method_returns_typed_error(tmp_path: Path) -> None:
                 await service.aclose()
     finally:
         lock.release()
+
+
+# ---------------------------------------------------------------------------
+# Optional accounts/remote capabilities over the authenticated local IPC
+# ---------------------------------------------------------------------------
+
+
+class _MemoryVault:
+    """Minimal in-memory TokenVault for IPC tests (no OS keyring)."""
+
+    def __init__(self) -> None:
+        self.records: dict[str, object] = {}
+        self.deleted: list[str] = []
+
+    def load(self, reference: str) -> object:
+        return self.records.get(reference)
+
+    def store(self, reference: str, token: object) -> None:
+        self.records[reference] = token
+
+    def delete(self, reference: str) -> None:
+        self.deleted.append(reference)
+        self.records.pop(reference, None)
+
+
+def _google_provider_config() -> object:
+    from yantra.integrations.accounts import (
+        GOOGLE_AUTHORIZATION_ENDPOINT,
+        GOOGLE_ISSUER,
+        GOOGLE_TOKEN_ENDPOINT,
+        ProviderOAuthConfig,
+    )
+
+    return ProviderOAuthConfig(
+        provider="google",
+        client_id="client-123.apps.googleusercontent.com",
+        authorization_endpoint=GOOGLE_AUTHORIZATION_ENDPOINT,
+        token_endpoint=GOOGLE_TOKEN_ENDPOINT,
+        issuer=GOOGLE_ISSUER,
+        scopes=("https://www.googleapis.com/auth/gmail.readonly",),
+    )
+
+
+def _connected_account_binding(owner_id: str) -> object:
+    from yantra.integrations.accounts import (
+        GOOGLE_ISSUER,
+        AccountBinding,
+        AccountStatus,
+    )
+
+    return AccountBinding(
+        account_id="acct-ipc-1",
+        owner_id=owner_id,
+        provider="google",
+        issuer=GOOGLE_ISSUER,
+        subject="subj-ipc-1",
+        display_email="owner@example.com",
+        alias="Work",
+        credential_ref="keyring://yantra-accounts/acct-ipc-1",
+        granted_scopes=("https://www.googleapis.com/auth/gmail.readonly",),
+        status=AccountStatus.CONNECTING,
+    )
+
+
+async def test_accounts_and_remote_capabilities_round_trip_over_ipc(tmp_path: Path) -> None:
+    from datetime import UTC, datetime
+
+    from pydantic import SecretStr
+
+    from yantra.integrations.accounts import (
+        AccountRegistry,
+        StoredToken,
+    )
+    from yantra.remote.contracts import RemoteChannel
+    from yantra.remote.pairing import PairingService
+
+    refresh_secret = "1//IPC-REFRESH-SECRET-CANARY-77777"
+    principal = _principal()
+    engine, _provider = _offline_engine(principal)
+    storage = InMemoryStorage().bind_principal(principal)
+    state_dir = tmp_path / "state"
+    lock = InstanceLock(state_dir / "runtime.lock")
+    lock.acquire()
+    try:
+        async with YantraRuntime(_runtime_config(engine, principal, storage)) as runtime:
+            vault = _MemoryVault()
+            registry = AccountRegistry(vault)  # type: ignore[arg-type]
+            binding = _connected_account_binding(str(principal.owner_id))
+            registry.connect(binding)  # type: ignore[arg-type]
+            vault.store(
+                "keyring://yantra-accounts/acct-ipc-1",
+                StoredToken(refresh_token=SecretStr(refresh_secret)),
+            )
+            config = _google_provider_config()
+            pairing = PairingService(
+                instance_id="instance-ipc-1",
+                owner_ref=str(principal.owner_id),
+                clock=lambda: datetime(2026, 12, 22, 12, 0, tzinfo=UTC),
+            )
+            service = RuntimeService(
+                runtime,
+                principal,
+                lock,
+                state_dir=state_dir,
+                account_registry=registry,
+                account_providers={
+                    "gmail": config,
+                    "google": config,
+                    "google-calendar": config,
+                },  # type: ignore[dict-item]
+                pairing_service=pairing,
+            )
+            await service.start()
+            try:
+                async with await RuntimeServiceClient.connect(
+                    state_dir, client_kind="cli"
+                ) as client:
+                    listed = await client.accounts_list()
+                    accounts = listed["accounts"]
+                    assert isinstance(accounts, list) and len(accounts) == 1
+                    entry = accounts[0]
+                    assert isinstance(entry, dict)
+                    assert entry["account_id"] == "acct-ipc-1"
+                    assert entry["status"] == "CONNECTED"
+                    assert refresh_secret not in str(listed)
+
+                    connect_start = await client.accounts_begin_connect("gmail")
+                    assert isinstance(connect_start["attempt_id"], str)
+                    assert "accounts.google.com" in str(connect_start["authorization_url"])
+                    assert "code_verifier" not in connect_start
+                    assert refresh_secret not in str(connect_start)
+
+                    reauth = await client.accounts_reauthorize("acct-ipc-1")
+                    assert isinstance(reauth["attempt_id"], str)
+                    assert "accounts.google.com" in str(reauth["authorization_url"])
+                    assert reauth["attempt_id"] != connect_start["attempt_id"]
+
+                    disconnected = await client.accounts_disconnect("acct-ipc-1")
+                    assert disconnected["disconnected"] is True
+                    assert "keyring://yantra-accounts/acct-ipc-1" in vault.deleted
+                    assert not vault.records
+                    listed_after = await client.accounts_list()
+                    after_entries = listed_after["accounts"]
+                    assert isinstance(after_entries, list)
+                    assert after_entries[0]["status"] == "DISCONNECTED"
+
+                    pair = await client.remote_begin_pair("telegram")
+                    code = pair["code"]
+                    assert isinstance(code, str) and len(code) == 8
+                    remote_list = await client.remote_list()
+                    assert remote_list["bindings"] == []
+
+                    # Claim and confirm through the real pairing authority, then
+                    # verify IPC list/status/revoke reuse its lifecycle.
+                    from yantra.remote.pairing import ConfirmedIdentity
+
+                    claim = pairing.claim(
+                        code,
+                        RemoteChannel.TELEGRAM,
+                        platform_user_id="user-1",
+                        chat_id="chat-1",
+                        is_private_chat=True,
+                    )
+                    confirmed = pairing.confirm(
+                        claim.claim_id,
+                        ConfirmedIdentity(platform_user_id="user-1"),
+                    )
+                    remote_list = await client.remote_list()
+                    bindings = remote_list["bindings"]
+                    assert isinstance(bindings, list) and len(bindings) == 1
+                    assert bindings[0]["binding_id"] == confirmed.binding_id
+                    assert bindings[0]["state"] == "active"
+
+                    status = await client.remote_status(confirmed.binding_id)
+                    assert status["known"] is True
+                    assert status["state"] == "active"
+                    assert status["online"] is False
+
+                    revoked = await client.remote_revoke(confirmed.binding_id)
+                    assert revoked["binding_id"] == confirmed.binding_id
+                    assert revoked["state"] == "revoked"
+                    status_after = await client.remote_status(confirmed.binding_id)
+                    assert status_after["state"] == "revoked"
+            finally:
+                await service.aclose()
+    finally:
+        lock.release()
+
+
+async def test_unconfigured_accounts_and_remote_reject_as_unknown_method(tmp_path: Path) -> None:
+    principal = _principal()
+    engine, _provider = _offline_engine(principal)
+    storage = InMemoryStorage().bind_principal(principal)
+    state_dir = tmp_path / "state"
+    lock = InstanceLock(state_dir / "runtime.lock")
+    lock.acquire()
+    try:
+        async with YantraRuntime(_runtime_config(engine, principal, storage)) as runtime:
+            service = RuntimeService(runtime, principal, lock, state_dir=state_dir)
+            await service.start()
+            try:
+                async with await RuntimeServiceClient.connect(
+                    state_dir, client_kind="cli"
+                ) as client:
+                    with pytest.raises(UnknownMethodError):
+                        await client.accounts_list()
+                    with pytest.raises(UnknownMethodError):
+                        await client.accounts_begin_connect("gmail")
+                    with pytest.raises(UnknownMethodError):
+                        await client.accounts_disconnect("acct-1")
+                    with pytest.raises(UnknownMethodError):
+                        await client.accounts_reauthorize("acct-1")
+                    with pytest.raises(UnknownMethodError):
+                        await client.remote_list()
+                    with pytest.raises(UnknownMethodError):
+                        await client.remote_begin_pair("telegram")
+                    with pytest.raises(UnknownMethodError):
+                        await client.remote_revoke("binding-1")
+                    with pytest.raises(UnknownMethodError):
+                        await client.remote_status()
+            finally:
+                await service.aclose()
+    finally:
+        lock.release()

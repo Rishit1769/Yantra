@@ -20,8 +20,16 @@ from yantra.cli_runtime import (
     approvals_resolve_command,
     approvals_show_command,
     cancel_command,
+    connect_begin_command,
+    connect_disconnect_command,
+    connect_list_command,
+    connect_reauthorize_command,
     connect_service,
     events_command,
+    remote_list_command,
+    remote_pair_command,
+    remote_revoke_command,
+    remote_status_command,
     run_async_operation,
     run_command,
     status_command,
@@ -291,14 +299,6 @@ def _environment_credential_present(variable: str) -> bool:
     return bool(os.environ.get(variable))
 
 
-def _service_not_available(subject: str, detail: str) -> int:
-    print(
-        f"{subject} requires runtime service {detail}; no action taken. "
-        "No credentials were requested or stored."
-    )
-    return 1
-
-
 def _run_tui(args: argparse.Namespace) -> int:
     if (args.run_id is None) != (args.session is None):
         print("Error: --run-id and --session must be provided together")
@@ -403,15 +403,45 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             ),
         )
     if args.command == "connect":
-        return _service_not_available(
-            f"Connect {args.connect_command}", "account authorization support"
+        if args.connect_command in _CONNECT_PROVIDERS:
+            provider = args.connect_command
+            return run_async_operation(
+                connect_service,
+                lambda client: connect_begin_command(client, provider=provider),
+            )
+        if args.connect_command == "list":
+            return run_async_operation(connect_service, connect_list_command)
+        if args.connect_command == "disconnect":
+            account = args.account
+            return run_async_operation(
+                connect_service,
+                lambda client: connect_disconnect_command(client, account_id=account),
+            )
+        account = args.account
+        return run_async_operation(
+            connect_service,
+            lambda client: connect_reauthorize_command(client, account_id=account),
         )
     if args.command == "remote":
         if args.remote_command == "pair":
-            subject = f"Remote pair {args.channel}"
-        else:
-            subject = f"Remote {args.remote_command}"
-        return _service_not_available(subject, "pairing support")
+            channel = args.channel
+            return run_async_operation(
+                connect_service,
+                lambda client: remote_pair_command(client, channel=channel),
+            )
+        if args.remote_command == "list":
+            return run_async_operation(connect_service, remote_list_command)
+        if args.remote_command == "revoke":
+            binding_id = args.binding_id
+            return run_async_operation(
+                connect_service,
+                lambda client: remote_revoke_command(client, binding_id=binding_id),
+            )
+        binding = args.binding_id
+        return run_async_operation(
+            connect_service,
+            lambda client: remote_status_command(client, binding_id=binding),
+        )
     if args.command == "tui":
         return _run_tui(args)
     parser.error("unknown command")

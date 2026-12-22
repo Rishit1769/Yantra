@@ -240,3 +240,242 @@ def test_events_unknown_outcome_is_labelled(fake_client, capsys) -> None:
     assert cli.run_cli(["events", str(uuid4()), "--session", str(uuid4())]) == 0
     output = capsys.readouterr().out
     assert "outcome unknown" in output
+
+
+class FakeCapabilityClient(FakeClient):
+    """Fake client exposing the optional accounts/remote adapter methods."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.secret = "cli-fake-secret-canary-918273"
+        self.connect_result: dict[str, object] = {
+            "attempt_id": "attempt-1",
+            "provider": "gmail",
+            "authorization_url": "https://accounts.google.com/o/oauth2/v2/auth?state=public-state",
+            "expires_at": "2026-12-22T12:10:00+00:00",
+            "access_token": self.secret,
+            "refresh_token": self.secret,
+            "code_verifier": self.secret,
+        }
+        self.reauth_result: dict[str, object] = {
+            "attempt_id": "attempt-2",
+            "account_id": "acct-1",
+            "provider": "google",
+            "authorization_url": "https://accounts.google.com/o/oauth2/v2/auth?state=public-state-2",
+            "expires_at": "2026-12-22T12:10:00+00:00",
+            "client_secret": self.secret,
+        }
+        self.accounts: list[dict[str, object]] = [
+            {
+                "account_id": "acct-1",
+                "provider": "google",
+                "status": "CONNECTED",
+                "alias": "Work",
+                "display_email": "owner@example.com",
+                "granted_scopes": ["scope.read"],
+                "credential_ref": "keyring://yantra-accounts/acct-1",
+                "raw_token": self.secret,
+            }
+        ]
+        self.disconnect_result: dict[str, object] = {
+            "account_id": "acct-1",
+            "disconnected": True,
+            "provider_revoked": False,
+            "instructions": "Remove app access manually.",
+            "refresh_token": self.secret,
+        }
+        self.pair_result: dict[str, object] = {
+            "challenge_id": "challenge-1",
+            "channel": "telegram",
+            "code": "ABCD2345",
+            "expires_at": "2026-12-22T12:10:00+00:00",
+            "link_token": self.secret,
+        }
+        self.bindings: list[dict[str, object]] = [
+            {
+                "binding_id": "binding-1",
+                "channel": "telegram",
+                "state": "ACTIVE",
+                "user_id": "user-1",
+                "allowed_chat_id": "chat-1",
+                "granted_remote_scopes": ["remote.read"],
+                "secret": self.secret,
+            }
+        ]
+        self.revoke_result: dict[str, object] = {
+            "binding_id": "binding-1",
+            "state": "REVOKED",
+            "revoked": True,
+            "token": self.secret,
+        }
+        self.remote_status_result: dict[str, object] = {
+            "binding_id": "binding-1",
+            "known": True,
+            "state": "ACTIVE",
+            "channel": "telegram",
+            "online": False,
+        }
+
+    async def accounts_list(self) -> dict[str, object]:
+        self.calls.append(("accounts_list", None))
+        return {"accounts": self.accounts, "secret": self.secret}
+
+    async def accounts_disconnect(self, account_id: str) -> dict[str, object]:
+        self.calls.append(("accounts_disconnect", account_id))
+        return self.disconnect_result
+
+    async def accounts_begin_connect(self, provider: str) -> dict[str, object]:
+        self.calls.append(("accounts_begin_connect", provider))
+        return self.connect_result
+
+    async def accounts_reauthorize(self, account_id: str) -> dict[str, object]:
+        self.calls.append(("accounts_reauthorize", account_id))
+        return self.reauth_result
+
+    async def remote_list(self) -> dict[str, object]:
+        self.calls.append(("remote_list", None))
+        return {"bindings": self.bindings, "secret": self.secret}
+
+    async def remote_revoke(self, binding_id: str) -> dict[str, object]:
+        self.calls.append(("remote_revoke", binding_id))
+        return self.revoke_result
+
+    async def remote_status(self, binding_id: str | None = None) -> dict[str, object]:
+        self.calls.append(("remote_status", binding_id))
+        if binding_id is None:
+            return {"bindings": self.bindings, "online": False}
+        return self.remote_status_result
+
+    async def remote_begin_pair(self, channel: str) -> dict[str, object]:
+        self.calls.append(("remote_begin_pair", channel))
+        return self.pair_result
+
+
+@pytest.fixture
+def capability_client(monkeypatch) -> FakeCapabilityClient:
+    client = FakeCapabilityClient()
+
+    async def connect() -> FakeCapabilityClient:
+        return client
+
+    monkeypatch.setattr(cli, "connect_service", connect)
+    return client
+
+
+def test_connect_commands_use_service_and_hide_secret_fields(capability_client, capsys) -> None:
+    secret = capability_client.secret
+    assert cli.run_cli(["connect", "gmail"]) == 0
+    captured = capsys.readouterr()
+    assert ("accounts_begin_connect", "gmail") in capability_client.calls
+    assert "Authorization URL:" in captured.out
+    assert "https://accounts.google.com/o/oauth2/v2/auth" in captured.out
+    assert "attempt-1" in captured.out
+    assert secret not in captured.out and secret not in captured.err
+
+    assert cli.run_cli(["connect", "list"]) == 0
+    captured = capsys.readouterr()
+    assert ("accounts_list", None) in capability_client.calls
+    assert "acct-1" in captured.out
+    assert "status=CONNECTED" in captured.out
+    assert "keyring://" not in captured.out
+    assert secret not in captured.out and secret not in captured.err
+
+    assert cli.run_cli(["connect", "disconnect", "acct-1"]) == 0
+    captured = capsys.readouterr()
+    assert ("accounts_disconnect", "acct-1") in capability_client.calls
+    assert "acct-1" in captured.out
+    assert "disconnected" in captured.out.lower()
+    assert secret not in captured.out and secret not in captured.err
+
+    assert cli.run_cli(["connect", "reauthorize", "acct-1"]) == 0
+    captured = capsys.readouterr()
+    assert ("accounts_reauthorize", "acct-1") in capability_client.calls
+    assert "Authorization URL:" in captured.out
+    assert "attempt-2" in captured.out
+    assert secret not in captured.out and secret not in captured.err
+
+
+def test_remote_commands_use_service_and_hide_secret_fields(capability_client, capsys) -> None:
+    secret = capability_client.secret
+    assert cli.run_cli(["remote", "pair", "telegram"]) == 0
+    captured = capsys.readouterr()
+    assert ("remote_begin_pair", "telegram") in capability_client.calls
+    assert "ABCD2345" in captured.out
+    assert "Pairing code:" in captured.out
+    assert secret not in captured.out and secret not in captured.err
+
+    assert cli.run_cli(["remote", "list"]) == 0
+    captured = capsys.readouterr()
+    assert ("remote_list", None) in capability_client.calls
+    assert "binding-1" in captured.out
+    assert "state=ACTIVE" in captured.out
+    assert secret not in captured.out and secret not in captured.err
+
+    assert cli.run_cli(["remote", "status"]) == 0
+    captured = capsys.readouterr()
+    assert ("remote_status", None) in capability_client.calls
+    assert "binding-1" in captured.out
+    assert secret not in captured.out and secret not in captured.err
+
+    assert cli.run_cli(["remote", "status", "binding-1"]) == 0
+    captured = capsys.readouterr()
+    assert ("remote_status", "binding-1") in capability_client.calls
+    assert "binding-1" in captured.out
+    assert "online=no" in captured.out
+    assert secret not in captured.out and secret not in captured.err
+
+    assert cli.run_cli(["remote", "revoke", "binding-1"]) == 0
+    captured = capsys.readouterr()
+    assert ("remote_revoke", "binding-1") in capability_client.calls
+    assert "binding-1" in captured.out
+    assert "revoked" in captured.out.lower()
+    assert secret not in captured.out and secret not in captured.err
+
+
+def test_unconfigured_connect_and_remote_fail_clearly_nonzero(monkeypatch, capsys) -> None:
+    from yantra.runtime.service.ipc import UnknownMethodError
+
+    class UnconfiguredClient(FakeClient):
+        async def accounts_begin_connect(self, provider: str) -> dict[str, object]:
+            raise UnknownMethodError("accounts capability is not configured for this service")
+
+        async def remote_begin_pair(self, channel: str) -> dict[str, object]:
+            raise UnknownMethodError("remote capability is not configured for this service")
+
+    client = UnconfiguredClient()
+
+    async def connect() -> UnconfiguredClient:
+        return client
+
+    monkeypatch.setattr(cli, "connect_service", connect)
+    assert cli.run_cli(["connect", "gmail"]) == 1
+    output = capsys.readouterr().out
+    assert "not configured" in output
+
+    assert cli.run_cli(["remote", "pair", "telegram"]) == 1
+    output = capsys.readouterr().out
+    assert "not configured" in output
+    assert client.closed is True
+
+
+def test_connect_and_remote_subcommands_have_no_secret_flags() -> None:
+    import argparse
+
+    parser = cli._build_parser()  # noqa: SLF001
+    for command in ("connect", "remote"):
+        for action in parser._actions:  # noqa: SLF001
+            if isinstance(action, argparse._SubParsersAction) and command in action.choices:  # noqa: SLF001
+                subparser = action.choices[command]
+                for sub_action in subparser._actions:  # noqa: SLF001
+                    if isinstance(sub_action, argparse._SubParsersAction):  # noqa: SLF001
+                        for leaf in sub_action.choices.values():
+                            names = {
+                                name.lower()
+                                for leaf_action in leaf._actions  # noqa: SLF001
+                                for name in [*leaf_action.option_strings, leaf_action.dest]
+                            }
+                            assert not any(
+                                marker in name
+                                for name in names
+                                for marker in ("token", "secret", "password", "credential")
+                            )

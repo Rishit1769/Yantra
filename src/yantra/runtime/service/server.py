@@ -24,12 +24,12 @@ from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
 
-from yantra.core.errors import RecordNotFoundError
+from yantra.core.errors import RecordNotFoundError, YantraError
 from yantra.core.identity import Principal
 from yantra.runtime.models import AgentRunConfig
 from yantra.runtime.service.discovery import (
@@ -69,6 +69,16 @@ from yantra.sdk.runtime import (
     SdkError,
     YantraRuntime,
 )
+
+if TYPE_CHECKING:
+    from yantra.integrations.accounts import (
+        AccountBinding,
+        AccountRegistry,
+        PendingAuthorization,
+        ProviderOAuthConfig,
+    )
+    from yantra.remote.contracts import RelayBinding
+    from yantra.remote.pairing import PairingService
 
 MetadataWriter = Callable[[Path, InstanceMetadata], object]
 EndpointKind = Literal["unix", "loopback"]
@@ -182,6 +192,9 @@ class RuntimeService:
         instance_id: str | None = None,
         handshake_timeout_seconds: float = 10.0,
         shutdown_timeout_seconds: float = 5.0,
+        account_registry: AccountRegistry | None = None,
+        account_providers: Mapping[str, ProviderOAuthConfig] | None = None,
+        pairing_service: PairingService | None = None,
     ) -> None:
         if not isinstance(principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise RuntimeServiceError("runtime service requires a trusted principal")
@@ -209,6 +222,12 @@ class RuntimeService:
         self._runs: dict[UUID, RunHandle] = {}
         self._writers: set[asyncio.StreamWriter] = set()
         self._connection_tasks: set[asyncio.Task[object]] = set()
+        self._account_registry = account_registry
+        self._account_providers: dict[str, ProviderOAuthConfig] = (
+            dict(account_providers) if account_providers is not None else {}
+        )
+        self._pairing_service = pairing_service
+        self._pending_authorizations: dict[str, tuple[PendingAuthorization, str, str | None]] = {}
 
     @property
     def instance_id(self) -> str:
@@ -350,6 +369,7 @@ class RuntimeService:
                 with contextlib.suppress(Exception):
                     self._secret_store.delete_secret(self._instance_id)
             self._session_secret = None
+            self._pending_authorizations.clear()
             self._lock.release()
 
     async def aclose(self) -> None:
@@ -519,6 +539,22 @@ class RuntimeService:
             return await self._runs_events(params)
         if method == "approvals.resolve":
             return await self._approvals_resolve(params)
+        if method == "accounts.list":
+            return self._accounts_list(params)
+        if method == "accounts.disconnect":
+            return self._accounts_disconnect(params)
+        if method == "accounts.begin_connect":
+            return self._accounts_begin_connect(params)
+        if method == "accounts.reauthorize":
+            return self._accounts_reauthorize(params)
+        if method == "remote.list":
+            return self._remote_list(params)
+        if method == "remote.revoke":
+            return self._remote_revoke(params)
+        if method == "remote.status":
+            return self._remote_status(params)
+        if method == "remote.begin_pair":
+            return self._remote_begin_pair(params)
         raise UnknownMethodError(f"unknown method {method!r}")
 
     def _authorize_service(self) -> None:
@@ -695,6 +731,230 @@ class RuntimeService:
         except SdkError as exc:
             raise RequestValidationError(exc.message) from exc
         return {"decision": resolved.model_dump(mode="json")}
+
+    # ------------------------------------------- optional accounts capability
+    def _require_account_registry(self) -> AccountRegistry:
+        registry = self._account_registry
+        if registry is None:
+            raise UnknownMethodError(
+                "accounts capability is not configured for this runtime service"
+            )
+        return registry
+
+    def _require_pairing_service(self) -> PairingService:
+        pairing = self._pairing_service
+        if pairing is None:
+            raise UnknownMethodError("remote capability is not configured for this runtime service")
+        return pairing
+
+    def _provider_config(self, key: str) -> ProviderOAuthConfig:
+        config = self._account_providers.get(key)
+        if config is None:
+            for candidate in self._account_providers.values():
+                if candidate.provider == key:
+                    config = candidate
+                    break
+        if config is None:
+            raise RequestValidationError(
+                f"account provider {key!r} is not configured for this runtime service"
+            )
+        return config
+
+    def _begin_account_authorization(
+        self,
+        *,
+        provider_label: str,
+        config: ProviderOAuthConfig,
+        requested_scopes: tuple[str, ...],
+        account_id: str | None = None,
+    ) -> tuple[str, dict[str, object]]:
+        from yantra.integrations.accounts import start_authorization
+
+        self._prune_pending_authorizations()
+        owner_id = str(self._principal.owner_id)
+        try:
+            pending = start_authorization(owner_id, config, requested_scopes)
+        except RuntimeServiceError:
+            raise
+        except (ValueError, YantraError) as exc:
+            detail = str(exc)[:512] or "account authorization could not start"
+            raise RequestValidationError(detail) from exc
+        attempt_id = uuid4().hex
+        self._pending_authorizations[attempt_id] = (pending, provider_label, account_id)
+        return attempt_id, {
+            "attempt_id": attempt_id,
+            "provider": provider_label,
+            "authorization_url": pending.authorization_url,
+            "expires_at": pending.expires_at.isoformat(),
+        }
+
+    def _prune_pending_authorizations(self) -> None:
+        now = datetime.now(UTC)
+        for attempt_id, (pending, _label, _account_id) in list(
+            self._pending_authorizations.items()
+        ):
+            if pending.expires_at <= now:
+                del self._pending_authorizations[attempt_id]
+
+    @staticmethod
+    def _account_summary(binding: AccountBinding) -> dict[str, object]:
+        return {
+            "account_id": binding.account_id,
+            "provider": binding.provider,
+            "display_email": binding.display_email,
+            "alias": binding.alias,
+            "status": binding.status.value,
+            "granted_scopes": list(binding.granted_scopes),
+            "local_tool_grants": list(binding.local_tool_grants),
+            "last_verified_at": (
+                binding.last_verified_at.isoformat()
+                if binding.last_verified_at is not None
+                else None
+            ),
+            "grant_version": binding.grant_version,
+        }
+
+    def _accounts_list(self, params: Mapping[str, object]) -> dict[str, object]:
+        del params
+        registry = self._require_account_registry()
+        owner_id = str(self._principal.owner_id)
+        try:
+            bindings = registry.list_for_owner(owner_id)
+        except YantraError as exc:
+            raise RequestValidationError(str(exc)[:512]) from exc
+        return {"accounts": [self._account_summary(binding) for binding in bindings]}
+
+    def _accounts_disconnect(self, params: Mapping[str, object]) -> dict[str, object]:
+        registry = self._require_account_registry()
+        account_id = _require_str(params, "account_id", max_length=128)
+        owner_id = str(self._principal.owner_id)
+        try:
+            result = registry.disconnect(owner_id, account_id)
+        except YantraError as exc:
+            raise RequestValidationError(str(exc)[:512]) from exc
+        return {
+            "account_id": account_id,
+            "disconnected": True,
+            "provider_revoked": result.revoked,
+            "instructions": result.instructions,
+        }
+
+    def _accounts_begin_connect(self, params: Mapping[str, object]) -> dict[str, object]:
+        self._require_account_registry()
+        provider = _require_str(params, "provider", max_length=64)
+        config = self._provider_config(provider)
+        _attempt_id, response = self._begin_account_authorization(
+            provider_label=provider,
+            config=config,
+            requested_scopes=tuple(config.scopes),
+        )
+        return response
+
+    def _accounts_reauthorize(self, params: Mapping[str, object]) -> dict[str, object]:
+        registry = self._require_account_registry()
+        account_id = _require_str(params, "account_id", max_length=128)
+        owner_id = str(self._principal.owner_id)
+        try:
+            binding = registry.select(owner_id, account_id)
+        except YantraError as exc:
+            raise RequestValidationError(str(exc)[:512]) from exc
+        config = self._provider_config(binding.provider)
+        scopes = binding.granted_scopes or tuple(config.scopes)
+        _attempt_id, response = self._begin_account_authorization(
+            provider_label=binding.provider,
+            config=config,
+            requested_scopes=scopes,
+            account_id=account_id,
+        )
+        response["account_id"] = account_id
+        return response
+
+    # --------------------------------------------- optional remote capability
+    @staticmethod
+    def _binding_summary(binding: RelayBinding) -> dict[str, object]:
+        return {
+            "binding_id": binding.binding_id,
+            "channel": binding.channel.value,
+            "state": binding.state.value,
+            "user_id": binding.user_id,
+            "allowed_chat_id": binding.allowed_chat_id,
+            "granted_remote_scopes": sorted(scope.value for scope in binding.granted_remote_scopes),
+            "created_at": binding.created_at.isoformat(),
+            "revoked_at": (
+                binding.revoked_at.isoformat() if binding.revoked_at is not None else None
+            ),
+        }
+
+    def _remote_list(self, params: Mapping[str, object]) -> dict[str, object]:
+        del params
+        pairing = self._require_pairing_service()
+        return {"bindings": [self._binding_summary(binding) for binding in pairing.bindings]}
+
+    def _remote_revoke(self, params: Mapping[str, object]) -> dict[str, object]:
+        from yantra.remote.contracts import BindingState
+        from yantra.remote.pairing import PairingError
+
+        pairing = self._require_pairing_service()
+        binding_id = _require_str(params, "binding_id", max_length=128)
+        try:
+            binding = pairing.revoke(binding_id)
+        except PairingError as exc:
+            raise RequestValidationError(str(exc)[:512]) from exc
+        return {
+            "binding_id": binding.binding_id,
+            "state": binding.state.value,
+            "revoked": binding.state is BindingState.REVOKED,
+        }
+
+    def _remote_status(self, params: Mapping[str, object]) -> dict[str, object]:
+        pairing = self._require_pairing_service()
+        raw_binding_id = params.get("binding_id")
+        if raw_binding_id is None:
+            entries = [
+                {
+                    "binding_id": binding.binding_id,
+                    "channel": binding.channel.value,
+                    "state": binding.state.value,
+                    "online": False,
+                }
+                for binding in pairing.bindings
+            ]
+            return {"bindings": entries, "online": False}
+        binding_id = _require_str(params, "binding_id", max_length=128)
+        binding = pairing.get_binding(binding_id)
+        if binding is None:
+            return {
+                "binding_id": binding_id,
+                "known": False,
+                "state": "unknown",
+                "online": False,
+            }
+        return {
+            "binding_id": binding.binding_id,
+            "known": True,
+            "channel": binding.channel.value,
+            "state": binding.state.value,
+            "online": False,
+        }
+
+    def _remote_begin_pair(self, params: Mapping[str, object]) -> dict[str, object]:
+        from yantra.remote.contracts import RemoteChannel
+        from yantra.remote.pairing import PairingError
+
+        pairing = self._require_pairing_service()
+        channel_text = _require_str(params, "channel", max_length=32)
+        if channel_text not in ("telegram", "discord"):
+            raise RequestValidationError("channel must be 'telegram' or 'discord'")
+        try:
+            challenge = pairing.create_challenge(RemoteChannel(channel_text))
+        except (PairingError, ValueError) as exc:
+            raise RequestValidationError(str(exc)[:512]) from exc
+        return {
+            "challenge_id": challenge.challenge_id,
+            "channel": challenge.channel.value,
+            "code": challenge.code,
+            "expires_at": challenge.expires_at.isoformat(),
+        }
 
 
 def _process_marker() -> str:

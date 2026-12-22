@@ -79,21 +79,38 @@ See the [stability policy](../development/developer-preview-policy.md),
 ## v1 command catalogue (YANTRA v1 F15)
 
 Status: **Implemented** for `run`, `status`, `cancel`, `events --after/--limit`,
-`approvals list|show|approve|deny` and `tui`. These commands talk to the local
-runtime service through discovery and the authenticated IPC client. They use the
-same client methods as the SDK, so policy and approval behaviour are identical.
-If no service is running, they exit non-zero. They never start a background
-service. Approve/deny requires the proposal digest. No command takes secrets as
-arguments. Events and approvals are printed through a redacting allowlist, never
-as raw payloads.
+`approvals list|show|approve|deny`, `connect …`, `remote …` and `tui`. These
+commands talk to the local runtime service through discovery and the
+authenticated IPC client. They use the same client methods as the SDK, so policy
+and approval behaviour are identical. If no service is running, they exit
+non-zero. They never start a background service. Approve/deny requires the
+proposal digest. No command takes secrets as arguments. Events and approvals are
+printed through a redacting allowlist, never as raw payloads.
+
+`connect` and `remote` require the optional capabilities to be configured on the
+runtime service:
+
+| Command | Runtime service method | Behavior |
+|---|---|---|
+| `yantra connect PROVIDER` | `accounts.begin_connect` | Starts the existing PKCE loopback authorization for a configured provider and prints only the public authorization URL and opaque attempt id. |
+| `yantra connect list` | `accounts.list` | Lists owner-scoped accounts with an allowlisted scalar projection. |
+| `yantra connect disconnect ACCOUNT` | `accounts.disconnect` | Disconnects through the account binding registry, revoking local access, cancelling pending approvals and deleting the stored token record. |
+| `yantra connect reauthorize ACCOUNT` | `accounts.reauthorize` | Starts a fresh authorization URL for an existing account binding. |
+| `yantra remote pair CHANNEL` | `remote.begin_pair` | Creates a short single-use pairing code from the host pairing authority. |
+| `yantra remote list` | `remote.list` | Lists owner-scoped remote bindings. |
+| `yantra remote revoke BINDING` | `remote.revoke` | Revokes through the pairing authority so host revocation callbacks run. |
+| `yantra remote status [BINDING]` | `remote.status` | Shows redacted binding state and offline/online state. |
+
+The runtime service reports an unknown/unconfigured capability as a typed error
+and the CLI exits non-zero with a clear message. Account authorization results
+never include verifier or token material, remote pairing results print only the
+short code, and credentials are never accepted on argv or printed. `connect` and
+`remote` do not implement an in-CLI browser callback listener yet: the CLI
+prints the authorization URL for the user to open.
 
 `doctor` also prints redacted capability readiness: optional extras, storage
 mode and service discovery. It makes no network calls and runs no paid
 inference.
-
-**Planned:** `connect …` and `remote …` subcommands are parsed. Until the
-runtime service exposes account-authorization and pairing methods, they report
-that support is not available and exit non-zero.
 
 `yantra tui` is a stdlib line-mode interface. It shows run status labels and a
 live redacted event stream with cursor reconnect and deduplication. It also
