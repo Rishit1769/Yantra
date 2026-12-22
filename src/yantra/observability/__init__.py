@@ -1,5 +1,31 @@
-"""Minimal structured logging helpers."""
+"""Minimal structured logging and bounded event stream helpers."""
 
-from yantra.observability.logging import StructuredLogger, get_logger
+from yantra.observability.logging import StructuredLogger, get_logger, redact_mapping
+from yantra.observability.streams import (
+    CursorExpired,
+    DeltaItem,
+    DurableItem,
+    EventSource,
+    EventStreamHub,
+    Gap,
+    InvalidCursor,
+    SubscriberLimitError,
+    Subscription,
+    TruncatedEvent,
+)
 
-__all__ = ["StructuredLogger", "get_logger"]
+__all__ = [
+    "CursorExpired",
+    "DeltaItem",
+    "DurableItem",
+    "EventSource",
+    "EventStreamHub",
+    "Gap",
+    "InvalidCursor",
+    "StructuredLogger",
+    "SubscriberLimitError",
+    "Subscription",
+    "TruncatedEvent",
+    "get_logger",
+    "redact_mapping",
+]

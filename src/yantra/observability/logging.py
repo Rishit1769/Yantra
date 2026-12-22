@@ -42,6 +42,11 @@ def _redact_value(value: Any) -> Any:
     return value
 
 
+def redact_mapping(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a redacted copy of a JSON-like mapping, preserving log behavior."""
+    return cast(dict[str, Any], _redact_value(mapping))
+
+
 class StructuredLogger:
     """Logger facade accepting named structured fields and context identifiers."""
 
