@@ -32,6 +32,7 @@ from yantra.context import (
     ContextContractError,
     DefinitionAccessAuthority,
     DefinitionAdmission,
+    DefinitionBinding,
     DefinitionCache,
     DefinitionEntry,
     DefinitionKey,
@@ -143,6 +144,44 @@ def admission(
         model_version=model_version,
         purpose=purpose,
         expires_at=expires_at,
+    )
+
+
+def route_binding(
+    key: DefinitionKey,
+    **overrides: Any,
+) -> DefinitionBinding:
+    values: dict[str, Any] = {
+        "owner_id": key.owner_id,
+        "tenant_id": key.tenant_id,
+        "account_id": "account.primary",
+        "source_revision": "rev.1",
+        "grant_ref": "grant.alpha",
+        "grant_digest": GRANT_DIGEST,
+        "provider_policy_version": "policy.1",
+        "skill_digest": key.digest,
+        "model_version": "1.0.0",
+        "tokenizer_version": "tok.1",
+        "purpose": "agent.model-turn",
+        "destination": "openrouter:openai/gpt-4o",
+    }
+    values.update(overrides)
+    return DefinitionBinding(**values)
+
+
+def admission_for_binding(
+    binding: DefinitionBinding,
+    *,
+    expires_at: datetime | None = None,
+) -> DefinitionAdmission:
+    expires = expires_at or BASE + timedelta(minutes=10)
+    return DefinitionAdmission(
+        grant_ref=binding.grant_ref,
+        grant_digest=binding.grant_digest,
+        source_revision=binding.source_revision,
+        model_version=binding.model_version,
+        purpose=binding.purpose,
+        expires_at=expires,
     )
 
 
@@ -726,3 +765,278 @@ def test_lru_order_parity_with_primitive_cache() -> None:
     scoped.put(keys[0], values[0], admission=admission())
     assert cache.keys() == (keys[1], keys[0])
     assert scoped.fetch(keys[2], admission=admission()) is None
+
+
+def test_bound_route_round_trip_uses_same_entry_and_reauthorizes() -> None:
+    cache = DefinitionCache(principal())
+    spy = AuthoritySpy()
+    scoped = accessor(cache=cache, authority=spy)
+    value = payload()
+    key = key_for(value)
+    route = route_binding(key)
+    bound = admission_for_binding(route)
+
+    stored = scoped.put_bound(key, value, admission=bound, binding=route)
+    assert stored.admission is not None
+    assert stored.admission.binding == route
+    assert len(cache) == 1
+    assert scoped.keys() == (key,)
+    assert spy.calls == [key]
+
+    # A legacy admission alone cannot enter or satisfy the bound route path.
+    assert scoped.fetch_bound(key, admission=bound) is None
+    assert scoped.fetch(key, admission=bound) is None
+    assert spy.calls == [key]
+
+    attached = bound.model_copy(update={"binding": route})
+    assert scoped.fetch_bound(key, admission=attached) is stored
+    assert scoped.fetch_bound(key, admission=bound, binding=route) is stored
+    assert spy.calls == [key, key, key]
+
+
+def test_legacy_entry_cannot_satisfy_bound_fetch() -> None:
+    cache = DefinitionCache(principal())
+    spy = AuthoritySpy()
+    scoped = accessor(cache=cache, authority=spy)
+    value = payload()
+    key = key_for(value)
+    legacy = admission()
+    scoped.put(key, value, admission=legacy)
+    assert scoped.fetch(key, admission=legacy) is not None
+
+    route = route_binding(key)
+    assert scoped.fetch_bound(key, admission=legacy) is None
+    assert scoped.fetch_bound(key, admission=legacy, binding=route) is None
+    assert spy.calls == [key]
+    with pytest.raises(ContextContractError, match="route binding"):
+        scoped.put_bound(key, value, admission=legacy)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"owner_id": OWNER_B},
+        {"tenant_id": TENANT_B},
+        {"account_id": "account.secondary"},
+        {"source_revision": "rev.2"},
+        {"grant_ref": "grant.beta"},
+        {"grant_digest": "b" * 64},
+        {"provider_policy_version": "policy.2"},
+        {"skill_digest": "b" * 64},
+        {"model_version": "2.0.0"},
+        {"tokenizer_version": "tok.2"},
+        {"purpose": "other.purpose"},
+        {"destination": "openrouter:openai/gpt-5"},
+    ],
+)
+def test_each_changed_binding_dimension_cannot_satisfy_bound_fetch(
+    changes: dict[str, Any],
+) -> None:
+    cache = DefinitionCache(principal())
+    spy = AuthoritySpy()
+    scoped = accessor(cache=cache, authority=spy)
+    value = payload()
+    key = key_for(value)
+    route = route_binding(key)
+    bound = admission_for_binding(route)
+    stored = scoped.put_bound(key, value, admission=bound, binding=route)
+
+    changed = route.model_copy(update=changes)
+    assert scoped.fetch_bound(key, admission=bound, binding=changed) is None
+    assert spy.calls == []
+    assert cache.keys() == (key,)
+    assert scoped.fetch_bound(key, admission=bound, binding=route) is stored
+    assert spy.calls == [key]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"grant_ref": "grant.beta"},
+        {"grant_digest": "b" * 64},
+        {"source_revision": "rev.2"},
+        {"model_version": "2.0.0"},
+        {"purpose": "other.purpose"},
+        {"expires_at": BASE + timedelta(minutes=11)},
+    ],
+)
+def test_changed_admission_dimension_cannot_satisfy_bound_fetch(
+    changes: dict[str, Any],
+) -> None:
+    cache = DefinitionCache(principal())
+    spy = AuthoritySpy()
+    scoped = accessor(cache=cache, authority=spy)
+    value = payload()
+    key = key_for(value)
+    route = route_binding(key)
+    bound = admission_for_binding(route)
+    stored = scoped.put_bound(key, value, admission=bound, binding=route)
+
+    changed = bound.model_copy(update=changes)
+    assert scoped.fetch_bound(key, admission=changed, binding=route) is None
+    assert spy.calls == []
+    assert scoped.fetch_bound(key, admission=bound, binding=route) is stored
+    assert spy.calls == [key]
+
+
+def test_skill_route_binding_requires_exact_skill_digest() -> None:
+    cache = DefinitionCache(principal())
+    scoped = accessor(cache=cache)
+    value = payload()
+    key = key_for(value)
+
+    missing = route_binding(key, skill_digest=None)
+    with pytest.raises(ContextContractError, match="binding"):
+        scoped.put_bound(key, value, admission=admission_for_binding(missing), binding=missing)
+
+    wrong = route_binding(key, skill_digest="b" * 64)
+    with pytest.raises(ContextContractError, match="binding"):
+        scoped.put_bound(key, value, admission=admission_for_binding(wrong), binding=wrong)
+
+    agent_value = payload(kind=DefinitionKind.AGENT, name="planner-agent")
+    agent_key = key_for(agent_value)
+    agent_route = route_binding(agent_key, skill_digest=None)
+    agent_bound = admission_for_binding(agent_route)
+    entry = scoped.put_bound(agent_key, agent_value, admission=agent_bound, binding=agent_route)
+    assert scoped.fetch_bound(agent_key, admission=agent_bound, binding=agent_route) is entry
+
+
+def test_bound_fetch_live_denial_wins_and_discards() -> None:
+    cache = DefinitionCache(principal())
+    spy = AuthoritySpy(allow=False)
+    scoped = accessor(cache=cache, authority=spy)
+    value = payload()
+    key = key_for(value)
+    route = route_binding(key)
+    bound = admission_for_binding(route)
+    scoped.put_bound(key, value, admission=bound, binding=route)
+
+    assert scoped.fetch_bound(key, admission=bound, binding=route) is None
+    assert spy.calls == [key]
+    assert cache.keys() == ()
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        "grant_ref",
+        "source_revision",
+        "model_version",
+        "purpose",
+        "destination",
+        "account_id",
+        "provider_policy_version",
+        "skill_digest",
+        "tokenizer_version",
+        "binding",
+    ],
+)
+def test_bound_route_invalidation_isolates_unrelated_entries(selector: str) -> None:
+    cache = DefinitionCache(principal())
+    scoped = accessor(cache=cache)
+    alpha_value = payload(name="alpha-skill")
+    beta_value = payload(name="beta-skill")
+    legacy_value = payload(name="legacy-skill")
+    alpha_key = key_for(alpha_value)
+    beta_key = key_for(beta_value)
+    legacy_key = key_for(legacy_value)
+
+    alpha_route = route_binding(alpha_key)
+    alpha_bound = admission_for_binding(alpha_route)
+    beta_route = route_binding(
+        beta_key,
+        account_id="account.secondary",
+        source_revision="rev.2",
+        grant_ref="grant.beta",
+        grant_digest="b" * 64,
+        provider_policy_version="policy.2",
+        skill_digest=beta_key.digest,
+        model_version="2.0.0",
+        tokenizer_version="tok.2",
+        purpose="other.purpose",
+        destination="openrouter:openai/gpt-5",
+    )
+    beta_bound = admission_for_binding(beta_route)
+    legacy_admission = admission(
+        grant_ref="grant.legacy",
+        grant_digest="c" * 64,
+        source_revision="rev.legacy",
+        model_version="0.9.0",
+        purpose="legacy.purpose",
+    )
+
+    scoped.put_bound(alpha_key, alpha_value, admission=alpha_bound, binding=alpha_route)
+    scoped.put_bound(beta_key, beta_value, admission=beta_bound, binding=beta_route)
+    scoped.put(legacy_key, legacy_value, admission=legacy_admission)
+
+    selectors: dict[str, Any] = (
+        {"binding": alpha_route}
+        if selector == "binding"
+        else {selector: getattr(alpha_route, selector)}
+    )
+    assert cast(Any, scoped).invalidate(**selectors) == 1
+    assert cache.keys() == (beta_key, legacy_key)
+    assert scoped.fetch_bound(beta_key, admission=beta_bound, binding=beta_route) is not None
+
+
+@pytest.mark.parametrize("selector", ["owner_id", "tenant_id"])
+def test_owner_and_tenant_invalidation_skip_plain_primitive_entries(selector: str) -> None:
+    cache = DefinitionCache(principal())
+    scoped = accessor(cache=cache)
+    bound_value = payload(name="bound-skill")
+    plain_value = payload(name="plain-skill")
+    bound_key = key_for(bound_value)
+    plain_key = key_for(plain_value)
+    route = route_binding(bound_key)
+    bound = admission_for_binding(route)
+    scoped.put_bound(bound_key, bound_value, admission=bound, binding=route)
+    cache.put(plain_key, plain_value)
+
+    expected = OWNER_A if selector == "owner_id" else TENANT_A
+    assert cast(Any, scoped).invalidate(**{selector: expected}) == 1
+    assert cache.keys() == (plain_key,)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("account_id", ""),
+        ("account_id", "x" * 193),
+        ("destination", "destination with space"),
+        ("destination", "x" * 193),
+        ("provider_policy_version", "x" * 129),
+        ("tokenizer_version", "bad tokenizer"),
+        ("skill_digest", "z" * 64),
+        ("purpose", "1invalid"),
+    ],
+)
+def test_binding_metadata_is_typed_immutable_and_bounded(field: str, value: str) -> None:
+    key = key_for(payload())
+    with pytest.raises(ValidationError):
+        route_binding(key, **{field: value})
+
+    route = route_binding(key)
+    with pytest.raises(ValidationError):
+        cast(Any, route).account_id = "changed"
+    with pytest.raises(ValidationError):
+        DefinitionBinding(**cast(Any, {**route.model_dump(), "unexpected": "value"}))
+
+
+def test_bound_fetch_uses_same_bounded_lru_cache() -> None:
+    cache = DefinitionCache(principal(), max_entries=2)
+    scoped = accessor(cache=cache)
+    values = [payload(name=f"bound-skill-{index}") for index in range(3)]
+    keys = [key_for(value) for value in values]
+    routes = [route_binding(key) for key in keys]
+    bounds = [admission_for_binding(route) for route in routes]
+    stored = [
+        scoped.put_bound(key, value, admission=bound, binding=route)
+        for key, value, bound, route in zip(keys, values, bounds, routes, strict=True)
+    ]
+
+    # The first insertion was evicted by the existing entry bound.
+    assert len(cache) == 2
+    assert scoped.fetch_bound(keys[0], admission=bounds[0], binding=routes[0]) is None
+    served = scoped.fetch_bound(keys[1], admission=bounds[1], binding=routes[1])
+    assert served is stored[1]
+    assert cache.keys() == (keys[2], keys[1])

@@ -64,6 +64,7 @@ MAX_DEFINITION_TTL_SECONDS = 3600
 _IDENTIFIER_PATTERN = r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$"
 _VERSION_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,127}$"
 _DIGEST_PATTERN = r"^[0-9a-f]{64}$"
+_ROUTE_VALUE_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:@/+~-]{0,191}$"
 
 
 class DefinitionKind(StrEnum):
@@ -159,6 +160,58 @@ class DefinitionKey(BaseModel):
         return self.owner_id == principal.owner_id and self.tenant_id == principal.tenant_id
 
 
+class DefinitionBinding(BaseModel):
+    """Immutable, bounded route metadata for fully bound definition reuse.
+
+    This record supplies the provider-context dimensions not carried by the
+    original :class:`DefinitionAdmission`: exact owner/account, destination,
+    provider-policy revision, tokenizer revision and skill digest. Fields that
+    overlap an admission or key are verified to match exactly before insertion
+    or release. It is metadata, not authorization.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    owner_id: UUID
+    tenant_id: UUID
+    account_id: str = Field(pattern=_ROUTE_VALUE_PATTERN)
+    source_revision: str = Field(pattern=_VERSION_PATTERN)
+    grant_ref: str = Field(pattern=_IDENTIFIER_PATTERN)
+    grant_digest: str = Field(pattern=_DIGEST_PATTERN)
+    provider_policy_version: str = Field(pattern=_VERSION_PATTERN)
+    skill_digest: str | None = Field(default=None, pattern=_DIGEST_PATTERN)
+    model_version: str = Field(pattern=_VERSION_PATTERN)
+    tokenizer_version: str = Field(pattern=_VERSION_PATTERN)
+    purpose: str = Field(pattern=_IDENTIFIER_PATTERN)
+    destination: str = Field(pattern=_ROUTE_VALUE_PATTERN)
+
+
+def _binding_matches_route(
+    key: DefinitionKey,
+    admission: DefinitionAdmission,
+    binding: DefinitionBinding,
+) -> bool:
+    return (
+        binding.owner_id == key.owner_id
+        and binding.tenant_id == key.tenant_id
+        and binding.source_revision == admission.source_revision
+        and binding.grant_ref == admission.grant_ref
+        and binding.grant_digest == admission.grant_digest
+        and binding.model_version == admission.model_version
+        and binding.purpose == admission.purpose
+    )
+
+
+def _binding_matches_payload(
+    key: DefinitionKey,
+    payload: DefinitionPayload,
+    binding: DefinitionBinding,
+) -> bool:
+    if payload.kind is DefinitionKind.SKILL:
+        return binding.skill_digest == key.digest
+    return binding.skill_digest is None or binding.skill_digest == key.digest
+
+
 class DefinitionAdmission(BaseModel):
     """Trusted host binding under which one verified definition may be reused.
 
@@ -166,7 +219,8 @@ class DefinitionAdmission(BaseModel):
     model/tokenizer version, purpose/destination and expiry the host attached to
     an insertion. Every served hit must present an identical admission and must
     additionally pass the host's live authorization check; the cache itself
-    never stores or infers an access decision.
+    never stores or infers an access decision. ``binding`` is optional so older
+    in-process callers remain valid; a bound fetch requires it.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
@@ -177,6 +231,7 @@ class DefinitionAdmission(BaseModel):
     model_version: str = Field(pattern=_VERSION_PATTERN)
     purpose: str = Field(pattern=_IDENTIFIER_PATTERN)
     expires_at: datetime
+    binding: DefinitionBinding | None = None
 
     @field_validator("expires_at")
     @classmethod
@@ -454,7 +509,47 @@ class ScopedDefinitionCache:
             raise ContextContractError("definition admission is already expired")
         if admission.expires_at - current > timedelta(seconds=self._max_ttl_seconds):
             raise ContextContractError("definition admission exceeds the bounded TTL")
+        if admission.binding is not None and not (
+            _binding_matches_route(key, admission, admission.binding)
+            and _binding_matches_payload(key, payload, admission.binding)
+        ):
+            raise ContextContractError(
+                "definition binding does not match its key, admission or payload"
+            )
         return self._cache.put(key, payload, admission=admission)
+
+    def put_bound(
+        self,
+        key: DefinitionKey,
+        payload: DefinitionPayload,
+        *,
+        admission: DefinitionAdmission,
+        binding: DefinitionBinding | None = None,
+    ) -> DefinitionEntry:
+        """Admit a definition on the opt-in fully bound route path.
+
+        The binding may be supplied directly or already attached to the
+        admission. Legacy admissions without binding metadata are refused, and
+        every overlapping route dimension is checked for exact equality.
+        """
+        effective = binding if binding is not None else admission.binding
+        if effective is None:
+            raise ContextContractError("a fully bound admission requires route binding metadata")
+        if admission.binding is not None and admission.binding != effective:
+            raise ContextContractError("definition admission binding does not match the binding")
+        if not (
+            _binding_matches_route(key, admission, effective)
+            and _binding_matches_payload(key, payload, effective)
+        ):
+            raise ContextContractError(
+                "definition binding does not match its key, admission or payload"
+            )
+        bound_admission = (
+            admission
+            if admission.binding == effective
+            else admission.model_copy(update={"binding": effective})
+        )
+        return self.put(key, payload, admission=bound_admission)
 
     def fetch(
         self,
@@ -470,6 +565,43 @@ class ScopedDefinitionCache:
         undeclinable entries are removed, so they cannot be served or listed
         later. No authority message or exception text reaches the caller.
         """
+        return self._fetch_matching(key, admission, require_binding=False)
+
+    def fetch_bound(
+        self,
+        key: DefinitionKey,
+        *,
+        admission: DefinitionAdmission,
+        binding: DefinitionBinding | None = None,
+    ) -> DefinitionEntry | None:
+        """Serve one exact-route definition or return ``None`` like a miss.
+
+        A legacy admission without binding metadata never satisfies this path.
+        The binding may be supplied directly or already attached to the
+        admission. Exact route equality, current expiry and live authority all
+        remain required, and the same stored entry is used.
+        """
+        effective = binding if binding is not None else admission.binding
+        if effective is None:
+            return None
+        if admission.binding is not None and admission.binding != effective:
+            return None
+        if not _binding_matches_route(key, admission, effective):
+            return None
+        expected = (
+            admission
+            if admission.binding == effective
+            else admission.model_copy(update={"binding": effective})
+        )
+        return self._fetch_matching(key, expected, require_binding=True)
+
+    def _fetch_matching(
+        self,
+        key: DefinitionKey,
+        admission: DefinitionAdmission,
+        *,
+        require_binding: bool,
+    ) -> DefinitionEntry | None:
         if not key.belongs_to(self._cache.principal):
             return None
         entry = self._cache.get(key)
@@ -478,11 +610,19 @@ class ScopedDefinitionCache:
         stored = entry.admission
         if stored is None or stored != admission:
             return None
+        if require_binding and stored.binding is None:
+            return None
         now = self._current_time()
         if stored.expires_at <= now:
             self._discard_if_retained(key, entry)
             return None
         if definition_digest(entry.payload) != key.digest:
+            self._discard_if_retained(key, entry)
+            return None
+        if stored.binding is not None and not (
+            _binding_matches_route(key, stored, stored.binding)
+            and _binding_matches_payload(key, entry.payload, stored.binding)
+        ):
             self._discard_if_retained(key, entry)
             return None
         if not self._is_live(key, stored):
@@ -524,6 +664,12 @@ class ScopedDefinitionCache:
                 self._discard_if_retained(entry.key, entry)
                 continue
             if definition_digest(entry.payload) != entry.key.digest:
+                self._discard_if_retained(entry.key, entry)
+                continue
+            if stored.binding is not None and not (
+                _binding_matches_route(entry.key, stored, stored.binding)
+                and _binding_matches_payload(entry.key, entry.payload, stored.binding)
+            ):
                 self._discard_if_retained(entry.key, entry)
                 continue
             if not self._is_live(entry.key, stored):
@@ -573,13 +719,35 @@ class ScopedDefinitionCache:
         source_revision: str | None = None,
         model_version: str | None = None,
         purpose: str | None = None,
+        destination: str | None = None,
+        account_id: str | None = None,
+        owner_id: UUID | None = None,
+        tenant_id: UUID | None = None,
+        provider_policy_version: str | None = None,
+        skill_digest: str | None = None,
+        tokenizer_version: str | None = None,
+        binding: DefinitionBinding | None = None,
     ) -> int:
         """Discard admitted entries matching every provided selector.
 
         At least one selector is required, so a mistaken empty call cannot drop
-        the whole cache. Plain primitive entries are never touched.
+        the whole cache. Plain primitive entries are never touched. Route
+        selectors match only entries carrying exactly matching binding metadata.
         """
-        filters = (grant_ref, source_revision, model_version, purpose)
+        filters = (
+            grant_ref,
+            source_revision,
+            model_version,
+            purpose,
+            destination,
+            account_id,
+            owner_id,
+            tenant_id,
+            provider_policy_version,
+            skill_digest,
+            tokenizer_version,
+            binding,
+        )
         if key is None and all(value is None for value in filters):
             raise ContextContractError("explicit invalidation requires a key or scope filter")
         removed = 0
@@ -589,6 +757,10 @@ class ScopedDefinitionCache:
                 continue
             if key is not None and entry.key != key:
                 continue
+            if owner_id is not None and entry.key.owner_id != owner_id:
+                continue
+            if tenant_id is not None and entry.key.tenant_id != tenant_id:
+                continue
             if grant_ref is not None and stored.grant_ref != grant_ref:
                 continue
             if source_revision is not None and stored.source_revision != source_revision:
@@ -596,6 +768,23 @@ class ScopedDefinitionCache:
             if model_version is not None and stored.model_version != model_version:
                 continue
             if purpose is not None and stored.purpose != purpose:
+                continue
+            route = stored.binding
+            if binding is not None and route != binding:
+                continue
+            if destination is not None and (route is None or route.destination != destination):
+                continue
+            if account_id is not None and (route is None or route.account_id != account_id):
+                continue
+            if provider_policy_version is not None and (
+                route is None or route.provider_policy_version != provider_policy_version
+            ):
+                continue
+            if skill_digest is not None and (route is None or route.skill_digest != skill_digest):
+                continue
+            if tokenizer_version is not None and (
+                route is None or route.tokenizer_version != tokenizer_version
+            ):
                 continue
             if self._cache.discard(entry.key):
                 removed += 1
@@ -659,6 +848,7 @@ __all__ = [
     "MAX_DEFINITION_TTL_SECONDS",
     "DefinitionAccessAuthority",
     "DefinitionAdmission",
+    "DefinitionBinding",
     "DefinitionCache",
     "DefinitionEntry",
     "DefinitionKey",
