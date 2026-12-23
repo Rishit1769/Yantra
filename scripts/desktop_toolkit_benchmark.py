@@ -20,6 +20,7 @@ as the candidate; the unit test suite never benchmarks a real desktop shell.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import platform
@@ -27,6 +28,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -202,7 +204,13 @@ def _windows_tree_rss_bytes(root_pid: int) -> int | None:
 
 
 def _split_command(command: str) -> list[str]:
-    return shlex.split(command, posix=(os.name != "nt"))
+    if os.name != "nt":
+        return shlex.split(command)
+    # Non-POSIX mode keeps backslashes in paths but also keeps the surrounding quotes.
+    return [
+        token[1:-1] if len(token) > 1 and token[0] == token[-1] and token[0] in "\"'" else token
+        for token in shlex.split(command, posix=False)
+    ]
 
 
 def _terminate(process: subprocess.Popen[str]) -> None:
@@ -272,26 +280,25 @@ def _measure_startup(
             return None, None, "candidate exited before readiness"
         return time.monotonic() - started, process, None
     assert process.stdout is not None
-    import selectors
+    # A reader thread, because select() cannot wait on pipes on Windows.
+    descriptor = process.stdout.fileno()
+    ready = threading.Event()
 
-    selector = selectors.DefaultSelector()
-    selector.register(process.stdout, selectors.EVENT_READ)
-    buffer = ""
-    try:
-        while time.monotonic() < deadline:
-            if process.poll() is not None:
-                return None, None, "candidate exited before readiness"
-            events = selector.select(timeout=0.05)
-            if not events:
-                continue
-            chunk = os.read(process.stdout.fileno(), 4096).decode("utf-8", errors="replace")
-            if not chunk:
-                continue
-            buffer += chunk
-            if ready_output in buffer:
-                return time.monotonic() - started, process, None
-    finally:
-        selector.close()
+    def watch() -> None:
+        buffer = ""
+        with contextlib.suppress(OSError):
+            while chunk := os.read(descriptor, 4096):
+                buffer += chunk.decode("utf-8", errors="replace")
+                if ready_output in buffer:
+                    ready.set()
+                    return
+
+    threading.Thread(target=watch, daemon=True).start()
+    while time.monotonic() < deadline:
+        if ready.wait(timeout=0.05):
+            return time.monotonic() - started, process, None
+        if process.poll() is not None:
+            return None, None, "candidate exited before readiness"
     _terminate(process)
     return None, None, "candidate did not report readiness before timeout"
 
