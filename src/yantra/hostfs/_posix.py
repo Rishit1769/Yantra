@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Callable
 
 O_BINARY: int = getattr(os, "O_BINARY", 0)
@@ -42,6 +43,13 @@ def allocated_bytes(descriptor: int, observed: os.stat_result) -> int:
     if not isinstance(blocks, int) or blocks <= 0:
         return 0
     return blocks * _BLOCK_SIZE_BYTES
+
+
+def owned_by_current_user(path: str | os.PathLike[str]) -> bool:
+    """Whether the entry itself (not a link target) belongs to this user."""
+    if sys.platform == "win32":
+        return False  # pragma: no cover - the Windows backend is used there
+    return os.lstat(path).st_uid == os.getuid()
 
 
 def make_private(path: str | os.PathLike[str], *, directory: bool) -> None:

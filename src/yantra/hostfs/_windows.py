@@ -830,6 +830,30 @@ def allocated_bytes(descriptor: int, observed: os.stat_result) -> int:
     return max(0, info.AllocationSize)
 
 
+def owned_by_current_user(path: str | os.PathLike[str]) -> bool:
+    """Whether the owner is this user, or Administrators or SYSTEM acting for it.
+
+    Ownership matters beside the DACL because an owner can always rewrite it.
+    """
+    handle = _path_handle(os.fsdecode(path), _READ_CONTROL, follow=False)
+    try:
+        owner = ctypes.c_void_p()
+        descriptor = ctypes.c_void_p()
+        error = _GetSecurityInfo(
+            handle, 1, 0x1, ctypes.byref(owner), None, None, None, ctypes.byref(descriptor)
+        )
+        if error:
+            raise ctypes.WinError(error)
+        try:
+            if owner.value is None:
+                return False
+            return _sid_string(owner.value) in {_user_sid(), "S-1-5-18", "S-1-5-32-544"}
+        finally:
+            _LocalFree(descriptor)
+    finally:
+        _CloseHandle(handle)
+
+
 def make_private(path: str | os.PathLike[str], *, directory: bool) -> None:
     """Replace the DACL with a protected owner-only one."""
     present = wintypes.BOOL()

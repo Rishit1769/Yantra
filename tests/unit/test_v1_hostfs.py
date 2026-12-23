@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import stat
+import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -16,6 +17,7 @@ from yantra import hostfs
 from yantra.core.errors import ProviderRateLimitError
 from yantra.providers.retries import RetryPolicy
 from yantra.runtime.host_capacity import parse_vm_stat
+from yantra.runtime.service.discovery import MetadataPermissionError, ensure_state_dir
 
 
 @contextmanager
@@ -158,3 +160,23 @@ async def test_retry_wait_outlasts_a_timer_that_fires_early(monkeypatch) -> None
     assert await RetryPolicy().wait(error, 1)
     assert loop.time() - started >= 0.05
     assert len(calls) >= 2
+
+
+def test_ownership_is_reported_and_enforced_by_discovery(tmp_path: Path, monkeypatch) -> None:
+    state_dir = tmp_path / "state"
+    ensure_state_dir(state_dir)
+    assert hostfs.owned_by_current_user(state_dir)
+
+    monkeypatch.setattr(hostfs, "owned_by_current_user", lambda path: False)
+    with pytest.raises(MetadataPermissionError, match="another user"):
+        ensure_state_dir(state_dir)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="changing owner needs root on POSIX")
+def test_a_file_owned_by_another_account_is_not_ours(tmp_path: Path) -> None:
+    path = tmp_path / "data"
+    path.write_bytes(b"x")
+    assert hostfs.owned_by_current_user(path)
+    command = ["icacls", str(path), "/setowner", "*S-1-5-19"]
+    subprocess.run(command, check=True, capture_output=True)
+    assert not hostfs.owned_by_current_user(path)

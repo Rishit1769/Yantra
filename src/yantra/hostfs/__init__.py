@@ -32,6 +32,7 @@ lstat = _backend.lstat
 make_private = _backend.make_private
 mkdir = _backend.mkdir
 open = _backend.open
+owned_by_current_user = _backend.owned_by_current_user
 rename = _backend.rename
 replace = _backend.replace
 scandir = _backend.scandir

@@ -162,7 +162,7 @@ def _check_owner_only(path: Path, *, directory: bool) -> None:
         raise DiscoveryError("state directory path is not a directory")
     if not directory and not stat.S_ISREG(info.st_mode):
         raise MetadataValidationError("metadata path is not a regular file")
-    if sys.platform != "win32" and info.st_uid != os.getuid():
+    if not hostfs.owned_by_current_user(path):
         raise MetadataPermissionError("protected path is owned by another user")
     if stat.S_IMODE(info.st_mode) & 0o077:
         raise MetadataPermissionError("protected path must be owner-only")
