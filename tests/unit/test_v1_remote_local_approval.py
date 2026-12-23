@@ -137,7 +137,7 @@ def setup(
     LocalApprovalChallenge,
     str,
 ]:
-    now = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+    now = datetime.now(UTC).replace(microsecond=0)
     clock = FakeClock(now)
     store = InMemoryApprovalStore()
     auth: FakeAuthenticator = (
@@ -397,7 +397,7 @@ def test_invalidate_makes_challenge_unusable() -> None:
 
 
 def test_invalidate_for_binding_makes_challenge_unusable() -> None:
-    now = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+    now = datetime.now(UTC).replace(microsecond=0)
     clock = FakeClock(now)
     store = InMemoryApprovalStore()
     auth = FakeAuthenticator()
@@ -432,7 +432,7 @@ def test_invalidate_for_binding_makes_challenge_unusable() -> None:
 
 
 def test_prepare_rejects_overlong_ttl_and_mismatched_preview() -> None:
-    now = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+    now = datetime.now(UTC).replace(microsecond=0)
     store = InMemoryApprovalStore()
     broker = LocalApprovalBroker(
         host_id=HOST,

@@ -57,7 +57,49 @@ def _process_tree_rss_bytes(root_pid: int) -> int | None:
             return None
     if platform.system() == "Windows":
         return _windows_tree_rss_bytes(root_pid)
+    if Path("/proc/self/status").exists():
+        proc_total = _proc_tree_rss_bytes(root_pid)
+        if proc_total is not None:
+            return proc_total
     return _posix_tree_rss_bytes(root_pid)
+
+
+def _proc_tree_rss_bytes(root_pid: int) -> int | None:
+    """Linux fallback reading /proc directly, so procps is not required."""
+    parent_of: dict[int, int] = {}
+    rss_kib: dict[int, int] = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            text = (entry / "status").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        ppid = 0
+        rss = 0
+        for line in text.splitlines():
+            if line.startswith("PPid:"):
+                ppid = int(line.split()[1])
+            elif line.startswith("VmRSS:"):
+                rss = int(line.split()[1])
+        parent_of[int(entry.name)] = ppid
+        rss_kib[int(entry.name)] = rss
+    if root_pid not in rss_kib:
+        return None
+    children: dict[int, list[int]] = {}
+    for pid, ppid in parent_of.items():
+        children.setdefault(ppid, []).append(pid)
+    total_kib = 0
+    stack = [root_pid]
+    visited: set[int] = set()
+    while stack:
+        pid = stack.pop()
+        if pid in visited:
+            continue
+        visited.add(pid)
+        total_kib += rss_kib.get(pid, 0)
+        stack.extend(children.get(pid, ()))
+    return total_kib * 1024
 
 
 def _posix_tree_rss_bytes(root_pid: int) -> int | None:

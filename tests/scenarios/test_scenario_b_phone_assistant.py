@@ -129,7 +129,7 @@ from yantra.tools.policy import (
     proposal_digest,
 )
 
-NOW = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+NOW = datetime.now(UTC).replace(microsecond=0)
 T_EXPIRES = NOW + timedelta(minutes=5)
 T_LATER = NOW + timedelta(minutes=10)
 POLICY = "v1"
