@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 from pathlib import Path
 
 import pytest
@@ -166,7 +165,6 @@ def test_directory_import_refuses_executable_content(tmp_path: Path) -> None:
         read_skill_package_directory(tmp_path)
 
 
-@pytest.mark.skipif(os.name != "posix" or not hasattr(os, "symlink"), reason="POSIX symlink")
 def test_directory_import_refuses_symlink_escape(tmp_path: Path) -> None:
     outside = tmp_path / "outside.md"
     outside.write_bytes(SHEBANG_SCRIPT)

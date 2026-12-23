@@ -525,7 +525,7 @@ def test_directory_reader_refuses_executable_content(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Filesystem link and device rejection (POSIX primitives only).
+# Filesystem link and device rejection (FIFOs exist on POSIX only).
 # ---------------------------------------------------------------------------
 
 
@@ -543,7 +543,6 @@ def test_symlinked_root_and_member_are_refused(tmp_path: Path) -> None:
         load_skill_package(_manifest(), real, runtime_version="1.0.0")
 
 
-@needs_posix_links
 def test_symbolic_link_member_is_refused(tmp_path: Path) -> None:
     (tmp_path / "secrets").write_bytes(b"outside\n")
     _write_package(tmp_path, _files())
@@ -625,7 +624,6 @@ def test_entry_cap_bounds_actual_consumption(
     assert len(streamed) < 200
 
 
-@needs_posix_links
 def test_intermediate_directory_substitution_is_never_followed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -704,8 +702,7 @@ def test_host_without_pinned_traversal_is_refused(
     assert package.instructions.content == INSTRUCTIONS
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX pinned traversal primitives")
-def test_pinned_traversal_capabilities_are_complete_on_posix() -> None:
+def test_pinned_traversal_capabilities_are_complete_on_supported_hosts() -> None:
     capabilities = skill_directory_capabilities()
     assert capabilities.complete
     assert capabilities.dir_relative

@@ -434,7 +434,6 @@ def test_policy_rejects_unsafe_filename_and_bounds() -> None:
         DiskReservePolicy(max_demand_bytes=0)
 
 
-@pytest.mark.skipif(not hasattr(os, "statvfs"), reason="statvfs is unavailable on this host")
 def test_default_probe_reads_free_space_and_device(tmp_path: Path) -> None:
     sample = default_space_probe(str(tmp_path))
     assert sample.available_bytes > 0

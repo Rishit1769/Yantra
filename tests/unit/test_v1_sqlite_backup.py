@@ -487,8 +487,17 @@ async def test_verified_v1_snapshot_restores_then_upgrades_on_open(tmp_path: Pat
     assert (await asyncio.to_thread(verify_snapshot, v1_path)).sha256 == report.sha256
 
 
-@pytest.mark.parametrize("name", ["restored#1.sqlite", "restored?x.sqlite", "re%41.sqlite"])
-@pytest.mark.skipif(os.name != "posix", reason="these file names are POSIX-specific")
+@pytest.mark.parametrize(
+    "name",
+    [
+        "restored#1.sqlite",
+        pytest.param(
+            "restored?x.sqlite",
+            marks=pytest.mark.skipif(os.name == "nt", reason="Windows forbids '?' in names"),
+        ),
+        "re%41.sqlite",
+    ],
+)
 async def test_quarantine_survives_uri_metacharacters_in_the_path(
     tmp_path: Path, name: str
 ) -> None:
