@@ -201,26 +201,47 @@ def test_metadata_is_owner_only_and_loose_permissions_are_rejected(tmp_path: Pat
         read_metadata(state_dir)
 
 
-async def test_unix_service_end_to_end_cursor_paging_and_reconnect(tmp_path: Path) -> None:
+# Unix socket with peer credentials on POSIX; authenticated loopback on Windows.
+_PLATFORM_ENDPOINT_KIND = "loopback" if sys.platform == "win32" else "unix"
+
+
+async def _open_raw_endpoint(
+    metadata: InstanceMetadata,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    if sys.platform == "win32":
+        host, _, port = metadata.endpoint.rpartition(":")
+        return await asyncio.open_connection(host, int(port))
+    return await asyncio.open_unix_connection(metadata.endpoint)
+
+
+async def test_local_service_end_to_end_cursor_paging_and_reconnect(tmp_path: Path) -> None:
     principal = _principal()
     engine, provider = _offline_engine(principal)
     storage = InMemoryStorage().bind_principal(principal)
     state_dir = tmp_path / "state"
     lock = InstanceLock(state_dir / "runtime.lock")
     lock.acquire()
+    store = InMemorySecretStore()
     try:
         async with YantraRuntime(_runtime_config(engine, principal, storage)) as runtime:
-            service = RuntimeService(runtime, principal, lock, state_dir=state_dir)
+            service = RuntimeService(
+                runtime, principal, lock, state_dir=state_dir, secret_store=store
+            )
             await service.start()
             try:
                 metadata = read_metadata(state_dir)
-                assert metadata.endpoint_kind == "unix"
+                assert metadata.endpoint_kind == _PLATFORM_ENDPOINT_KIND
                 assert metadata.protocol_version == "1.0"
                 assert metadata.schema_version == 1
                 endpoint = Path(metadata.endpoint)
-                assert endpoint.exists()
-                assert stat.S_IMODE(endpoint.stat().st_mode) & 0o077 == 0
-                client = await RuntimeServiceClient.connect(state_dir, client_kind="cli")
+                if sys.platform == "win32":
+                    assert metadata.endpoint.startswith("127.0.0.1:")
+                else:
+                    assert endpoint.exists()
+                    assert stat.S_IMODE(endpoint.stat().st_mode) & 0o077 == 0
+                client = await RuntimeServiceClient.connect(
+                    state_dir, client_kind="cli", secret_store=store
+                )
                 try:
                     session_id = await client.create_session()
                     run_id = await client.start_run(session_id, _run_config(session_id))
@@ -251,7 +272,9 @@ async def test_unix_service_end_to_end_cursor_paging_and_reconnect(tmp_path: Pat
                     assert health["admission_open"] is True
                 finally:
                     await client.aclose()
-                client2 = await RuntimeServiceClient.connect(state_dir, client_kind="ui")
+                client2 = await RuntimeServiceClient.connect(
+                    state_dir, client_kind="ui", secret_store=store
+                )
                 async with client2:
                     later = [
                         event
@@ -272,7 +295,8 @@ async def test_unix_service_end_to_end_cursor_paging_and_reconnect(tmp_path: Pat
             finally:
                 await service.aclose()
         assert not metadata_path(state_dir).exists()
-        assert not endpoint.exists()
+        if sys.platform != "win32":
+            assert not endpoint.exists()
         assert not lock.held
     finally:
         lock.release()
@@ -289,15 +313,21 @@ async def test_client_rejects_protocol_major_2_and_server_rejects_raw_hello(
     lock.acquire()
     try:
         async with YantraRuntime(_runtime_config(engine, principal, storage)) as runtime:
-            service = RuntimeService(runtime, principal, lock, state_dir=state_dir)
+            store = InMemorySecretStore()
+            service = RuntimeService(
+                runtime, principal, lock, state_dir=state_dir, secret_store=store
+            )
             await service.start()
             try:
                 with pytest.raises(ProtocolVersionError):
                     await RuntimeServiceClient.connect(
-                        state_dir, client_kind="cli", protocol_version="2.0"
+                        state_dir,
+                        client_kind="cli",
+                        protocol_version="2.0",
+                        secret_store=store,
                     )
                 metadata = read_metadata(state_dir)
-                reader, writer = await asyncio.open_unix_connection(metadata.endpoint)
+                reader, writer = await _open_raw_endpoint(metadata)
                 try:
                     await write_frame(
                         writer,
