@@ -122,11 +122,12 @@ jobs:
             done
           done
 
-      - name: Upload failure evidence
-        if: ${{ failure() }}
+      # Always kept: hosted timings (junit properties) as well as failure evidence.
+      - name: Upload test evidence
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: failure-${{ matrix.os }}-py${{ matrix.python-version }}-${{ github.run_attempt }}
+          name: evidence-${{ matrix.os }}-py${{ matrix.python-version }}-${{ github.run_attempt }}
           path: reports/
           if-no-files-found: warn
           retention-days: 14

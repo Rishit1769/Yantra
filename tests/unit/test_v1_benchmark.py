@@ -183,7 +183,9 @@ def test_process_tree_sampler_includes_child_process() -> None:
             )
 
 
-def test_quick_profile_cli_tiny_run_under_five_seconds(tmp_path: Path, capsys) -> None:
+def test_quick_profile_cli_tiny_run_under_five_seconds(
+    tmp_path: Path, capsys, record_property
+) -> None:
     out_dir = tmp_path / "bench"
     started = time.perf_counter()
     code = benchmark_main(
@@ -215,7 +217,11 @@ def test_quick_profile_cli_tiny_run_under_five_seconds(tmp_path: Path, capsys) -
     )
     elapsed = time.perf_counter() - started
     assert code == 0
-    assert elapsed <= 5.0
+    # The 5 s target applies to controlled hosts. Shared GitHub-hosted runners only
+    # get a functional timeout; their timings are recorded, not judged (S1-D02).
+    record_property("quick_profile_seconds", round(elapsed, 3))
+    hosted = os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    assert elapsed <= (10.0 if hosted else 5.0)
     capsys.readouterr()
     assert (out_dir / "raw_samples.jsonl").is_file()
     summary_path = out_dir / "summary.json"
