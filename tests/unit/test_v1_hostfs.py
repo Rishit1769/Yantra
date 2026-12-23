@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import stat
 import sys
@@ -12,6 +13,8 @@ from pathlib import Path
 import pytest
 
 from yantra import hostfs
+from yantra.core.errors import ProviderRateLimitError
+from yantra.providers.retries import RetryPolicy
 from yantra.runtime.host_capacity import parse_vm_stat
 
 
@@ -138,3 +141,20 @@ def test_names_that_could_redirect_or_alias_are_refused(tmp_path: Path, name: st
 
 def test_vm_stat_without_a_page_size_never_raises() -> None:
     assert parse_vm_stat("garbage") is None
+
+
+async def test_retry_wait_outlasts_a_timer_that_fires_early(monkeypatch) -> None:
+    loop = asyncio.get_running_loop()
+    real_sleep = asyncio.sleep
+    calls: list[float] = []
+
+    async def early_sleep(delay: float) -> None:
+        calls.append(delay)
+        await real_sleep(delay / 2 if len(calls) == 1 else delay)
+
+    monkeypatch.setattr(asyncio, "sleep", early_sleep)
+    error = ProviderRateLimitError("throttled", provider_id="p", retry_after_seconds=0.05)
+    started = loop.time()
+    assert await RetryPolicy().wait(error, 1)
+    assert loop.time() - started >= 0.05
+    assert len(calls) >= 2

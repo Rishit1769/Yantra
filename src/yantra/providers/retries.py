@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import random
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -83,5 +84,12 @@ class RetryPolicy:
         if remaining_seconds is not None and delay >= remaining_seconds:
             return False
         if delay > 0:
+            # A timer may fire up to one clock tick early (about 16 ms on Windows).
+            # The delay is a minimum, notably for a server's Retry-After, so wait it out.
+            loop = asyncio.get_running_loop()
+            resolution = time.get_clock_info("monotonic").resolution
+            deadline = loop.time() + delay
             await asyncio.sleep(delay)
+            while (short := deadline - loop.time()) > 0:
+                await asyncio.sleep(max(short, resolution))
         return True
