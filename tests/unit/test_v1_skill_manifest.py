@@ -529,13 +529,6 @@ def test_directory_reader_refuses_executable_content(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-needs_posix_links = pytest.mark.skipif(
-    os.name != "posix" or not hasattr(os, "symlink"),
-    reason="POSIX symlink primitives are required",
-)
-
-
-@needs_posix_links
 def test_symlinked_root_and_member_are_refused(tmp_path: Path) -> None:
     real = tmp_path / "real"
     real.mkdir()
