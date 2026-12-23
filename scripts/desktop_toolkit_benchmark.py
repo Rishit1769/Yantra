@@ -150,6 +150,14 @@ def _posix_tree_rss_bytes(root_pid: int) -> int | None:
 
 
 def _windows_tree_rss_bytes(root_pid: int) -> int | None:
+    # Prefer the in-process sampler: launching PowerShell per sample can outlast
+    # the measurement window and leave no samples at all.
+    try:
+        from yantra.devtools.benchmark.proc import sample_process_tree
+    except ImportError:
+        pass  # standalone copy of this script
+    else:
+        return sample_process_tree(root_pid).tree_rss_bytes
     script = (
         "Get-CimInstance Win32_Process | "
         "Select-Object ProcessId,ParentProcessId,WorkingSetSize | "
