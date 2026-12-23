@@ -256,7 +256,7 @@ def skill_directory_capabilities() -> SkillDirectoryCapabilities:
     """Report the primitives the directory loader requires on this host."""
     return SkillDirectoryCapabilities(
         dir_relative=hostfs.supports_dir_fd(hostfs.open, hostfs.stat),
-        no_follow=hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"),
+        no_follow=bool(hostfs.O_NOFOLLOW and hostfs.O_DIRECTORY),
         descriptor_scan=hostfs.supports_descriptor_scan(),
     )
 

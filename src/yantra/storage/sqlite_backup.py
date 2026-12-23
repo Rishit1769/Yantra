@@ -309,7 +309,7 @@ def _fsync_file(path: Path) -> None:
 def _fsync_directory(directory: Path) -> None:
     """Persist the directory entry; unsupported hosts fail closed."""
     try:
-        descriptor = hostfs.open(os.fspath(directory), os.O_RDONLY)
+        descriptor = hostfs.open(os.fspath(directory), os.O_RDONLY | hostfs.O_DIRECTORY)
     except OSError as exc:
         raise SQLiteBackupError("backup directory cannot be opened for sync") from exc
     try:
