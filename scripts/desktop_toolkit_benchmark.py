@@ -204,13 +204,12 @@ def _windows_tree_rss_bytes(root_pid: int) -> int | None:
 
 
 def _split_command(command: str) -> list[str]:
-    if os.name != "nt":
-        return shlex.split(command)
-    # Non-POSIX mode keeps backslashes in paths but also keeps the surrounding quotes.
-    return [
-        token[1:-1] if len(token) > 1 and token[0] == token[-1] and token[0] in "\"'" else token
-        for token in shlex.split(command, posix=False)
-    ]
+    lexer = shlex.shlex(command, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    if os.name == "nt":
+        lexer.escape = ""  # backslashes are path separators, not escapes
+    return list(lexer)
 
 
 def _terminate(process: subprocess.Popen[str]) -> None:
