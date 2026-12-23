@@ -183,8 +183,12 @@ def test_state_forgery_expiry_reuse_wrong_provider_and_redirect_rejected() -> No
 
     # Forgery: tampered signature/payload rejected.
     encoded, signature = issued.state_token.split(".")
+    # Tamper the first character: it carries six signature bits, and the replacement
+    # always differs. (The last of 43 characters is already "A" one time in 16.)
+    forged = ("B" if signature[0] == "A" else "A") + signature[1:]
+    assert forged != signature
     with pytest.raises(BrokerStateError):
-        store.validate(f"{encoded}.{signature[:-1]}A")
+        store.validate(f"{encoded}.{forged}")
     with pytest.raises(BrokerStateError):
         store.validate(f"{encoded}x.{signature}")
 

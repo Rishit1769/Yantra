@@ -420,10 +420,13 @@ async def test_builtin_text_only_adapters_deny_media_before_transport(
 
 
 def test_catalog_entry_observed_time_is_timezone_aware() -> None:
+    before = datetime.now(UTC)
     entry = catalog_entry("model-a", capabilities=ProviderCapabilities(text=True))
+    after = datetime.now(UTC)
 
     assert entry.last_refreshed_at.tzinfo is not None
-    assert entry.last_refreshed_at < datetime.now(UTC)
+    # Inclusive bounds: a coarse clock (Windows) can return the same instant twice.
+    assert before <= entry.last_refreshed_at <= after
 
 
 async def test_catalog_media_flag_cannot_enable_an_incapable_adapter() -> None:

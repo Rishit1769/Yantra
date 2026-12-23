@@ -271,7 +271,8 @@ async def test_attempt_timeout_is_clamped_to_remaining_deadline() -> None:
 
     assert len(provider.requests) == 2
     first, second = provider.requests
-    assert 0 < first.timeout_seconds <= 0.4
+    # (start + 0.4) - start can round a hair above 0.4 when the clock has not ticked.
+    assert 0 < first.timeout_seconds <= 0.4 + 1e-9
     assert 0 < second.timeout_seconds < first.timeout_seconds
 
 
