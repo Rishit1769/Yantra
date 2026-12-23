@@ -4,7 +4,7 @@ FORCE-Lane-Slot: 2
 FORCE-Parallel-Reason: Relay service modules are disjoint from the host connection client and only consume the verified remote contracts.
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra implement the OPTIONAL relay service core and thin FastAPI app hosting official Telegram and Discord adapters and instance routing. Spec dream_build.md §21.6 (lines 3762-3780), §22.1–22.3 (lines 3800-3880), §21.6.1 acceptance. Uses verified contracts in src/yantra/remote/contracts.py (commit 6ff8321). Optional extra `relay` (fastapi, cryptography) exists (commit 869c3b5) — do not edit pyproject/uv.lock. Run `git status --short` / `git log -3 --oneline` first.
+In <repo> implement the OPTIONAL relay service core and thin FastAPI app hosting official Telegram and Discord adapters and instance routing. Spec dream_build.md §21.6 (lines 3762-3780), §22.1–22.3 (lines 3800-3880), §21.6.1 acceptance. Uses verified contracts in src/yantra/remote/contracts.py (commit 6ff8321). Optional extra `relay` (fastapi, cryptography) exists (commit 869c3b5) — do not edit pyproject/uv.lock. Run `git status --short` / `git log -3 --oneline` first.
 
 # Decisions already made
 - Files: src/yantra/remote/relay_core.py (no FastAPI), relay_telegram.py, relay_discord.py, relay_app.py (FastAPI, lazily imported). Core must import without the extra.

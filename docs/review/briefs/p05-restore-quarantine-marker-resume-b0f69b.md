@@ -2,7 +2,7 @@ FORCE-Task: T-F09-restore-quarantine-marker
 FORCE-Domain: sqlite-persistence
 
 # Goal
-Persist and enforce restore quarantine in the main SQLite/backup composition in /Users/rishitsingh/Coding /Yantra. Check Git status, HEAD d76a338 or newer and relevant functions first.
+Persist and enforce restore quarantine in the main SQLite/backup composition in <repo>. Check Git status, HEAD d76a338 or newer and relevant functions first.
 
 # Decisions already made
 Approved spec 2572–2584, 2591–2594, 2607–2613, 2634–2653. A verified backup is restored to a freshly protected path through the existing staging/publish flow. Install a bounded durable quarantine marker inside the SQLite staging database, after comparing the trusted backup and before publishing. Marker records format and provenance digest/identity without paths or secrets, survives process/reopen and is fail-closed for missing expected structure/tampering. Keep the existing locked migration v1–v4 text/checksums and original source untouched. Normal writable SQLite or LocalHost open must refuse a marked destination before writers, migration, or reserve admission. The existing verify/backup admin plane can verify the marked file and preserve identity/evidence; retain a genuinely read-only/admin inspection route or test using existing safe offline snapshot verifier. No effect journal access, approval reuse, state writes or auto-resume against the marked store. Do not implement a generic unquarantine/unfence switch; this unit must preserve marker until authorized merge/invalidation is implemented separately. Preserve existing fresh destination and exact backup validation guarantees.

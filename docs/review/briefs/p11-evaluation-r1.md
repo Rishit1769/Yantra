@@ -2,7 +2,7 @@ FORCE-Task: T-F17
 FORCE-Domain: evaluation
 
 # Goal
-Repository: /Users/rishitsingh/Coding /Yantra (path has a space). Implement YANTRA v1 F17 Evaluation as a new package `src/yantra/evaluation/`. Spec: dream_build.md 24.2-24.4.1 (lines 4110-4163). Read those lines first. Do not edit dream_build.md.
+Repository: <repo> (path has a space). Implement YANTRA v1 F17 Evaluation as a new package `src/yantra/evaluation/`. Spec: dream_build.md 24.2-24.4.1 (lines 4110-4163). Read those lines first. Do not edit dream_build.md.
 
 # Decisions
 - Use frozen, extra-forbid Pydantic v2 models that match the spec contracts:

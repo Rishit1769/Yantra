@@ -2,7 +2,7 @@ FORCE-Task: T-F09-durable-effect-coordinator
 FORCE-Domain: effect-recovery
 
 # Goal
-Correct the reviewed existing draft in /Users/rishitsingh/Coding /Yantra. Use the current dirty coordinator files as your starting point. Check git status, HEAD and the existing relevant files before editing. The prior run exited 0; preserve reviewed A/B/C scaffolding.
+Correct the reviewed existing draft in <repo>. Use the current dirty coordinator files as your starting point. Check git status, HEAD and the existing relevant files before editing. The prior run exited 0; preserve reviewed A/B/C scaffolding.
 
 # Scope
 Only src/yantra/runtime/durable_effects.py, tests/unit/test_v1_durable_effect_coordinator.py, docs/architecture/durable-effect-coordinator.md. Preserve sqlite_effects forwarding and every other file. No commits. Use fixtures only.

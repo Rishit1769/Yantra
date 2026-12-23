@@ -1,11 +1,11 @@
 FORCE lane sqlite-persistence fresh session (context limit)
-│ /Users/rishitsingh/.hermes/cache/scratch/probe_backup.py
+│ <home>/.hermes/cache/scratch/probe_backup.py
 │ @@ -0,0 +1,23 @@
 │ +import os
 │ +import sqlite3
 │ +import tempfile
 │ +
-│ +d = tempfile.mkdtemp(dir="/Users/rishitsingh/.hermes/cache/scratch")
+│ +d = tempfile.mkdtemp(dir="<home>/.hermes/cache/scratch")
 │ +db = os.path.join(d, "db.sqlite")
 │ +c = sqlite3.connect(db, isolation_level=None)
 │ +c.execute("PRAGMA journal_mode=WAL")
@@ -24,13 +24,13 @@ FORCE lane sqlite-persistence fresh session (context limit)
 │ +print("backup ok", os.path.getsize(out))
 │ +print(sqlite3.connect(out).execute("select * from t").fetchall())
 │ +print("files", sorted(p for p in os.listdir(d)))
-│ /Users/rishitsingh/.hermes/cache/scratch/probe_backup2.py
+│ <home>/.hermes/cache/scratch/probe_backup2.py
 │ @@ -0,0 +1,30 @@
 │ +import os
 │ +import sqlite3
 │ +import tempfile
 │ +
-│ +d = tempfile.mkdtemp(dir="/Users/rishitsingh/.hermes/cache/scratch")
+│ +d = tempfile.mkdtemp(dir="<home>/.hermes/cache/scratch")
 │ +db = os.path.join(d, "db.sqlite")
 │ +c = sqlite3.connect(db, isolation_level=None)
 │ +c.execute("PRAGMA journal_mode=WAL")
@@ -701,9 +701,9 @@ FORCE lane sqlite-persistence fresh session (context limit)
 Implemented verified SQLite backup/restore as a standalone module, with tests and documentation. Nothing committed or pushed.
 
 Changed files (all new, untracked):
-  /Users/rishitsingh/Coding /Yantra/src/yantra/storage/sqlite_backup.py
-  /Users/rishitsingh/Coding /Yantra/tests/unit/test_v1_sqlite_backup.py
-  /Users/rishitsingh/Coding /Yantra/docs/architecture/sqlite-backup.md
+  <repo>/src/yantra/storage/sqlite_backup.py
+  <repo>/tests/unit/test_v1_sqlite_backup.py
+  <repo>/docs/architecture/sqlite-backup.md
 
 No tracked files were modified by me. The pre-existing working-tree changes (docs/database/persistence-service.md, dream_build.md, infra/persistence-service/*) were left untouched.
 

@@ -2,7 +2,7 @@ FORCE-Task: T-R-GMAIL-connector
 FORCE-Domain: mail-connectors
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra implement the Gmail connector over the official Google Workspace MCP server, using the verified MCP client/catalog (commits fb62d1f, 1fc5436: src/yantra/integrations/mcp/) and the shared draft contract + Outlook patterns (commit c048f86: src/yantra/integrations/mail/drafts.py, outlook.py). Spec dream_build.md §17.2 (lines 3100-3140), §18.1–18.3 (lines 3306-3416). Run `git status --short` / `git log -3 --oneline` first.
+In <repo> implement the Gmail connector over the official Google Workspace MCP server, using the verified MCP client/catalog (commits fb62d1f, 1fc5436: src/yantra/integrations/mcp/) and the shared draft contract + Outlook patterns (commit c048f86: src/yantra/integrations/mail/drafts.py, outlook.py). Spec dream_build.md §17.2 (lines 3100-3140), §18.1–18.3 (lines 3306-3416). Run `git status --short` / `git log -3 --oneline` first.
 
 # Decisions already made
 - New file src/yantra/integrations/mail/gmail.py. `GmailMcpConnector(binding: AccountBinding, catalog: ExternalToolCatalog, quota: ConnectorQuota, data_policy: ProviderDataPolicy)`; provider must be google.

@@ -1,5 +1,5 @@
 FORCE lane sqlite-persistence fresh session (new lane)
-│ /Users/rishitsingh/.hermes/cache/scratch/sqlite_probe.py
+│ <home>/.hermes/cache/scratch/sqlite_probe.py
 │ @@ -0,0 +1,10 @@
 │ +import sqlite3
 │ +import sys
@@ -445,7 +445,7 @@ FORCE lane sqlite-persistence fresh session (new lane)
 │      return Message(
 │          role=MessageRole.USER,
 │          content=(TextContent(text=text),),
-│ /Users/rishitsingh/.hermes/cache/scratch/sqlite_debug.py
+│ <home>/.hermes/cache/scratch/sqlite_debug.py
 │ @@ -0,0 +1,40 @@
 │ +import asyncio
 │ +import tempfile
@@ -767,7 +767,7 @@ FORCE lane sqlite-persistence fresh session (new lane)
 │
 │  # ---------------------------------------------------------------------------
 │  # Errors: typed, bounded and free of payloads, SQL text or host paths.
-│ /Users/rishitsingh/.hermes/cache/scratch/sqlite_crash_writer.py
+│ <home>/.hermes/cache/scratch/sqlite_crash_writer.py
 │ @@ -0,0 +1,53 @@
 │ +"""Commit data, then exit the process abruptly without closing storage."""
 │ +
@@ -822,7 +822,7 @@ FORCE lane sqlite-persistence fresh session (new lane)
 │ +
 │ +
 │ +asyncio.run(main(Path(sys.argv[1])))
-│ /Users/rishitsingh/.hermes/cache/scratch/sqlite_crash_reader.py
+│ <home>/.hermes/cache/scratch/sqlite_crash_reader.py
 │ @@ -0,0 +1,34 @@
 │ +"""Reopen a database after an abrupt writer exit and read committed data."""
 │ +

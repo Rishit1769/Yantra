@@ -2,7 +2,7 @@ FORCE-Task: T-F08-postgres-memory-search
 FORCE-Domain: postgres-persistence
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra, check current Git and exact scoped changes first. Implement a safe bounded PostgreSQL POST /v1/memory/search seam under approved dream_build.md 2548–2556, 2565–2567, 2821–2837, 2858–2861.
+In <repo>, check current Git and exact scoped changes first. Implement a safe bounded PostgreSQL POST /v1/memory/search seam under approved dream_build.md 2548–2556, 2565–2567, 2821–2837, 2858–2861.
 
 # Decisions already made
 Metadata schema currently stores only protected contentRef. Never search those locators as content, persist a new cleartext corpus, or invent authority. Use an explicit host-owned search/retrieval port for current protected content and owner/tenant purpose, provenance and retention policy. If usable authorization/protected search is unavailable, fail closed and keep keywordSearch false. Exact limits, auth-derived scope and filters; bounded versioned keyword result only. Do not implement optional vectors or external requests. Report where approved retention/derived deletion or protected indexing still needs a separate implementation.

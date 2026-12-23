@@ -2,7 +2,7 @@ FORCE-Task: T-F11-schedule-occurrences
 FORCE-Domain: scheduling
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra implement pure (no I/O, no storage) schedule occurrence computation in new file src/yantra/workflows/schedule.py. Spec dream_build.md §15.3, §15.4, §15.6 (lines 2936-2989). Run `git status --short` / `git log -3 --oneline` first.
+In <repo> implement pure (no I/O, no storage) schedule occurrence computation in new file src/yantra/workflows/schedule.py. Spec dream_build.md §15.3, §15.4, §15.6 (lines 2936-2989). Run `git status --short` / `git log -3 --oneline` first.
 
 # Decisions already made
 - Stdlib `zoneinfo` + `datetime` only. Windows lacks a system tz database: add dependency `tzdata>=2024.1; sys_platform == "win32"` to pyproject.toml `dependencies` and run `uv lock` (update uv.lock). Nothing else in pyproject.

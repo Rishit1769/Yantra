@@ -2,7 +2,7 @@ FORCE-Task: T-F09-checkpoint-boundary
 FORCE-Domain: runtime-host
 
 # Goal
-Connect the existing canonical RetainedCheckpoint and durable TransitionCheckpoint contracts through a small host-only safe-boundary module in /Users/rishitsingh/Coding /Yantra. Check git status, HEAD fca23e8 or newer, runtime/recovery.py, storage/transitions.py, and existing SQLite/memory checkpoint read APIs before editing.
+Connect the existing canonical RetainedCheckpoint and durable TransitionCheckpoint contracts through a small host-only safe-boundary module in <repo>. Check git status, HEAD fca23e8 or newer, runtime/recovery.py, storage/transitions.py, and existing SQLite/memory checkpoint read APIs before editing.
 
 # Required delta
 Approved spec 1010–1020, 2483–2485, 2634–2653, 2700–2705. Implement typed host helper to attach a canonical retained checkpoint to an exact transition before atomic commit, verifying trusted principal, session/run/state/version/cursor, stable protected state locator, metadata digest, and documented safe-boundary requirements. Implement exact authorized reload using the existing checkpoint lookup and an injected trusted protected retained-evidence reader; validate digest, state locator, all scope/boundary fields, and fail closed on missing/malformed/foreign/mismatched evidence. Reuse RetainedCheckpoint and existing storage invariants. Do not introduce fallback or give recovery permission to reopen a prior execution. No raw message content, tool arguments, streams, or implicit model/config input. A host-only adapter boundary with explicit safe facts is sufficient for this task; later engine wiring will decide where evidence is truly complete.

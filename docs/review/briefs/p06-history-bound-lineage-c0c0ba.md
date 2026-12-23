@@ -2,7 +2,7 @@ FORCE-Task: T-F04-runtime-history-window
 FORCE-Domain: context-compiler
 
 # Goal
-Correct history model-turn draft in /Users/rishitsingh/Coding /Yantra. Check Git and relevant files first. Approved §7.1 provenance plus §§7.3–7.5; preserve the existing working draft's limited behavior.
+Correct history model-turn draft in <repo>. Check Git and relevant files first. Approved §7.1 provenance plus §§7.3–7.5; preserve the existing working draft's limited behavior.
 
 # Issues
 Authority now sees only the session/turn request before and after read, so it cannot authorize exact cursor/limits or check current visibility of selected records. Pass immutable exact session/cursor/bounds to the pre-read host authority, then pass the same selection and the finite ordered record IDs to post-read authority. Validate returned window and eligible text first; after final authority, do not await another callback or read. Keep any trusted clock read before final authority; do not pass raw content, metadata or provider extensions to the authority. Same owner/tenant/instance/session/purpose checks stay enforced. Avoid type-ignore by using the already-bound session ID for storage.

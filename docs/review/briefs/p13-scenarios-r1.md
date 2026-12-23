@@ -2,7 +2,7 @@ FORCE-Task: T-R-SCENARIOS
 FORCE-Domain: scenarios
 
 # Goal
-Repository: /Users/rishitsingh/Coding /Yantra (path has a space). Add offline, deterministic integration tests for the four approved scenarios in dream_build.md chapter 28 (lines 4582-4661); read them first. Put them in `tests/scenarios/`, one file per scenario. Compose real YANTRA modules, using mocks only for model providers (src/yantra/providers/mock.py), external HTTP (Gmail/Graph/calendar/relay platforms via httpx.MockTransport or the existing fakes in tests/unit), and the clock.
+Repository: <repo> (path has a space). Add offline, deterministic integration tests for the four approved scenarios in dream_build.md chapter 28 (lines 4582-4661); read them first. Put them in `tests/scenarios/`, one file per scenario. Compose real YANTRA modules, using mocks only for model providers (src/yantra/providers/mock.py), external HTTP (Gmail/Graph/calendar/relay platforms via httpx.MockTransport or the existing fakes in tests/unit), and the clock.
 - A: Local coding and verification.
   - Granted workspace scope.
   - Root task proposes a DAG with read, implement and verify children (workflows + agents delegation).

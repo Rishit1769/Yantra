@@ -1,5 +1,5 @@
 ds: lane 'p02-retained-admission-r20261130' fresh session (new lane)
-ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p02-retained-admission-r20261130.md
+ds: no primer at <repo>/docs/ds-lanes/p02-retained-admission-r20261130.md
 │ src/yantra/runtime/admission.py
 │ @@ -422,6 +422,57 @@
 │              self._release_active_locked(active)

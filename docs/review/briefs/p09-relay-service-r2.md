@@ -4,7 +4,7 @@ FORCE-Lane-Slot: 2
 FORCE-Parallel-Reason: Correction of the same relay-service files; disjoint from the remote host lane.
 
 # Goal (correction)
-In /Users/rishitsingh/Coding /Yantra, your uncommitted relay files fail `uv run pyright` in the DEFAULT environment (`uv sync --locked --all-groups`, no extras): 41 errors in src/yantra/remote/relay_app.py and 8 in src/yantra/remote/relay_discord.py (unknown types from fastapi/cryptography). relay_discord.py also imports cryptography at module top level (lines 19-20), which breaks importing it without the extra.
+In <repo>, your uncommitted relay files fail `uv run pyright` in the DEFAULT environment (`uv sync --locked --all-groups`, no extras): 41 errors in src/yantra/remote/relay_app.py and 8 in src/yantra/remote/relay_discord.py (unknown types from fastapi/cryptography). relay_discord.py also imports cryptography at module top level (lines 19-20), which breaks importing it without the extra.
 
 # Decisions
 - Follow the pattern already used in src/yantra/remote/connection.py:92-110: import optional modules with `importlib.import_module(...)` inside functions, typed as `Any`, and keep module-level imports stdlib/pydantic/yantra only. Do the same for fastapi/starlette usage in relay_app.py (build the app inside `create_relay_app`, annotate request/response objects as `Any`, keep public signatures typed with yantra types).

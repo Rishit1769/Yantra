@@ -2,7 +2,7 @@ FORCE-Task: T-F07-skill-registry-resolution
 FORCE-Domain: skill-registry
 
 # Goal
-At /Users/rishitsingh/Coding /Yantra review Git/draft first. Fix concentrated approval/requirements defects in the registry. Approved 2119–2151.
+At <repo> review Git/draft first. Fix concentrated approval/requirements defects in the registry. Approved 2119–2151.
 
 # Decisions already made
 The existing SkillReviewAuthority dataclass only carries caller-constructible labels; anyone holding Principal and digest can mint it. Require a host-owned verifier bound to the registry outside deserializable/request arguments, default absence refuses approval/revocation, exact action/principal/version/digest/policy needed. Revalidate after lock if async (prefer synchronous local). At resolution, requires_tools must be checked against exact current host-available tool names in addition to requested scopes and hard delivery denial. Do not infer authority from tool labels or accept caller-owned policy override for a host-facing path. Keep typed isolated resolution stable.

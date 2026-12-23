@@ -2,7 +2,7 @@ FORCE-Task: T-F10-sqlite-memory-schema
 FORCE-Domain: retained-memory
 
 # Goal
-Add SQLite storage schema and migration for retained memory metadata/content, bounded keyword index and deletion evidence. Repository: /Users/rishitsingh/Coding /Yantra. Check current Git and relevant migration files first. Approved spec §§14.2–14.5, lines 2815–2877.
+Add SQLite storage schema and migration for retained memory metadata/content, bounded keyword index and deletion evidence. Repository: <repo>. Check current Git and relevant migration files first. Approved spec §§14.2–14.5, lines 2815–2877.
 
 # Decisions already made
 9513c09 is the ephemeral port; the approved durable default requires SQLite FTS5 or bounded indexed keyword search. Build only schema and migration in this slice. No public serving, runtime wiring or restore release until the separately verified authorization, rehydration, lineage and restore paths exist.

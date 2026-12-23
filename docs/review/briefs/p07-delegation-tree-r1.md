@@ -2,7 +2,7 @@ FORCE-Task: T-F12-delegation-tree
 FORCE-Domain: multi-agent
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra add the bounded logical-agent delegation tree on top of the verified AgentFactory (commit 112187f, src/yantra/agents/factory.py). Spec dream_build.md §16.2–16.5 (lines 3010-3076) and AC §16.4.1 bullets 2-4: parallel children cannot overspend aggregate allocation or exceed max depth; root cancellation reaches descendants and a stale child result cannot overwrite terminal state; a verification agent cannot approve external effects by asserting success. Run `git status --short` / `git log -3 --oneline` first.
+In <repo> add the bounded logical-agent delegation tree on top of the verified AgentFactory (commit 112187f, src/yantra/agents/factory.py). Spec dream_build.md §16.2–16.5 (lines 3010-3076) and AC §16.4.1 bullets 2-4: parallel children cannot overspend aggregate allocation or exceed max depth; root cancellation reaches descendants and a stale child result cannot overwrite terminal state; a verification agent cannot approve external effects by asserting success. Run `git status --short` / `git log -3 --oneline` first.
 
 # Decisions already made
 - New file src/yantra/agents/delegation.py; export from src/yantra/agents/__init__.py. In-process logical agents (asyncio), no process per agent.

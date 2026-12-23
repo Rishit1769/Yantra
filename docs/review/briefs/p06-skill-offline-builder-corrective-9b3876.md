@@ -2,7 +2,7 @@ FORCE-Task: T-F07-skill-offline-builder
 FORCE-Domain: skill-registry
 
 # Goal
-Close direct registry approval bypass for generated candidates. Repository /Users/rishitsingh/Coding /Yantra. Inspect current Git and registry/builder draft files. Approved §§10.1–10.4.1, lines 2077–2147.
+Close direct registry approval bypass for generated candidates. Repository <repo>. Inspect current Git and registry/builder draft files. Approved §§10.1–10.4.1, lines 2077–2147.
 
 # Decisions already made
 Keep validated builder and inert bounded offline tests. Current SkillBuilder import verifies evidence, but direct SkillRegistry.import_candidate plus normal review can approve a generated package with no evaluation. Enforce exact package/configuration evaluation at normal registry approve for generated candidates. Use trusted registry-construction authority (e.g. protocol supplied by host and implemented by SkillBuilder, with bounded deterministic current-case evaluation) and distinct human review. Operation-supplied labels/reports and matching self-declared digests cannot authorize. Direct generated imports may quarantine; absent/failed evaluation must leave them quarantined. Preserve ordinary local/imported behavior.

@@ -2,7 +2,7 @@ FORCE-Task: T-F15-runtime-service
 FORCE-Domain: runtime-service
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra implement the owner-scoped persistent runtime service boundary: OS single-instance lock, protected discovery metadata, and an authenticated local IPC server/client with versioned handshake and per-method authorization, exposing the verified SDK facade (commit 1c4ca59, src/yantra/sdk/runtime.py) to CLI/TUI/desktop clients. Spec dream_build.md §23.2 and §23.6 (lines 3955-4058), AC §23.5.1 bullet 4. Run `git status --short` / `git log -3 --oneline` first. No new dependencies.
+In <repo> implement the owner-scoped persistent runtime service boundary: OS single-instance lock, protected discovery metadata, and an authenticated local IPC server/client with versioned handshake and per-method authorization, exposing the verified SDK facade (commit 1c4ca59, src/yantra/sdk/runtime.py) to CLI/TUI/desktop clients. Spec dream_build.md §23.2 and §23.6 (lines 3955-4058), AC §23.5.1 bullet 4. Run `git status --short` / `git log -3 --oneline` first. No new dependencies.
 
 # Decisions already made
 - New package files: src/yantra/runtime/service/ (__init__.py, lock.py, discovery.py, ipc.py, server.py, client.py).

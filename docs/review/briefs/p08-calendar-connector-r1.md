@@ -2,7 +2,7 @@ FORCE-Task: T-R-CALENDAR-connector
 FORCE-Domain: calendar-connectors
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra implement the unified calendar contract with a Google Calendar MCP backend and a Microsoft Graph backend. Spec dream_build.md §20.1–20.5 (lines 3509-3635). Reuse: MCP catalog (src/yantra/integrations/mcp/catalog.py), accounts/quota/policy (src/yantra/integrations/accounts/), Graph request-guard pattern from src/yantra/integrations/mail/outlook.py (copy the pattern, do not import private helpers), SealedEffectExecutor (src/yantra/runtime/durable_effects.py). Run `git status --short` / `git log -3 --oneline` first.
+In <repo> implement the unified calendar contract with a Google Calendar MCP backend and a Microsoft Graph backend. Spec dream_build.md §20.1–20.5 (lines 3509-3635). Reuse: MCP catalog (src/yantra/integrations/mcp/catalog.py), accounts/quota/policy (src/yantra/integrations/accounts/), Graph request-guard pattern from src/yantra/integrations/mail/outlook.py (copy the pattern, do not import private helpers), SealedEffectExecutor (src/yantra/runtime/durable_effects.py). Run `git status --short` / `git log -3 --oneline` first.
 
 # Decisions already made
 - New package src/yantra/integrations/calendar/ (__init__.py, contract.py, google.py, microsoft.py).

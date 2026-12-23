@@ -1,5 +1,5 @@
 ## Goal
-Implement deterministic cross-provider message reconstruction and lineage checks for F03 in /Users/rishitsingh/Coding /Yantra from approved dream_build.md §6.4–6.5 and the existing lineage contract.
+Implement deterministic cross-provider message reconstruction and lineage checks for F03 in <repo> from approved dream_build.md §6.4–6.5 and the existing lineage contract.
 ## Decisions already made
 Validate the immutable history that will actually be forwarded. Destination policy is supplied by trusted host data using the existing Lineage/DerivedLineage, ConfigEpoch and authorize_lineage_access APIs. Keep per-message identifiers and validated tool proposal/result pairs. Strip source provider extension/signature and opaque provider-specific options on cross-provider continuation. Reject reasoning-only messages whose required history cannot be represented, orphan or mismatched tool results, and unresolved proposals. No new model or tool call, remote action, policy decision, or synthesized observation is allowed in this reconstruction.
 ## Code map

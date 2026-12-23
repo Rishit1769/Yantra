@@ -3,7 +3,7 @@ Implement a deterministic, evidence-guided routing ranker over already eligible 
 ## Decisions already made
 Reuse the existing ModelRoutingPolicy eligibility filter. The ranker accepts only already eligible ordered candidates plus frozen per-task-class evidence and versioned explicit strategy. Require a comparable held-out cohort and explicit sample counts; the initial candidate sample threshold is 20. Unknown metrics use static order without invented scores. Normalize latency and cost with configured finite fixed bounds and use a versioned deterministic score with stable preference tie break and model reference. Preserve evidence provenance in the result, keep unknown separate and reject malformed or duplicate evidence. No policy grants from the ranker; existing fallback/approval remains unchanged. Put gateway activation behind separate integration later.
 ## Code map
-Repository /Users/rishitsingh/Coding /Yantra. src/yantra/routing/policy.py choose_automatic and RoutingDecision; catalog ModelCatalogEntry; core canonical serialization and existing tests.
+Repository <repo>. src/yantra/routing/policy.py choose_automatic and RoutingDecision; catalog ModelCatalogEntry; core canonical serialization and existing tests.
 ## Scope
 Only a routing/evidence.py implementation, tests/unit/test_v1_routing_evidence.py and docs/architecture/routing-evidence.md. Preserve approved spec and other worker outputs. Do not commit, push, deploy, expose credentials or modify other repositories. Host execution, no isolation claims.
 ## Red first

@@ -2,7 +2,7 @@ FORCE-Task: T-F10-postgres-memory-scope-revocation
 FORCE-Domain: postgres-persistence
 
 # Goal
-Add exact private host-authorized whole-scope PostgreSQL retention revocation using the existing epoch and tombstone schema. Repository /Users/rishitsingh/Coding /Yantra. Inspect Git and relevant source. Approved §§12.7 and 14.5, lines 2559–2569 and 2862–2877.
+Add exact private host-authorized whole-scope PostgreSQL retention revocation using the existing epoch and tombstone schema. Repository <repo>. Inspect Git and relevant source. Approved §§12.7 and 14.5, lines 2559–2569 and 2862–2877.
 
 # Decisions already made
 3b76042 adds exact record tombstones and reader fences, 93141ef locks publication. Reuse shared revocation transaction structure, keep whole-scope authority strongly distinct from individual deletion and bind current epoch, verified owner/tenant and request. Atomically append scope revocation plus scope epoch update; require evidence to prevent immediate old-source re-projection. Do not apply bulk SQL deletion when bounded cleanup is separately pending; physical cleanup, current external consent reopening and restore are separate. Preserve permanent record tombstones and current exact replay. No public route or capability.

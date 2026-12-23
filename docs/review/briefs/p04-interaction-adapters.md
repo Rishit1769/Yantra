@@ -2,7 +2,7 @@ FORCE-Task: T-F06
 FORCE-Domain: controlled-interaction
 
 ## Goal
-Wire optional controller-backed observation adapters to trusted runtime registrations in /Users/rishitsingh/Coding /Yantra, under approved §9.4–9.7. Read Git status, interaction.py, engine and registered workspace/HTTPS tool patterns first.
+Wire optional controller-backed observation adapters to trusted runtime registrations in <repo>, under approved §9.4–9.7. Read Git status, interaction.py, engine and registered workspace/HTTPS tool patterns first.
 
 ## Decisions already made
 Provide explicit, owner-scoped in-process registration for read-only browser page and desktop window observations from a trusted host-supplied backend. Require live exact target evidence, active compatible backend, verified controls and in-scope request immediately before calling it; reject changed targets and missing backend. Return strictly bounded typed text with actual target checking, no credential/header/user profile data or raw OS diagnostics. Backend API should report its actual observed target/state, checked before results are accepted. Immutable owner scopes cannot be selected by model arguments. No useful runtime action where an actual platform backend is missing. Consequential actions remain disabled until durable dispatch. Use existing fixture mock patterns and established host-capability limits where relevant.

@@ -407,7 +407,7 @@ Changed files (my edits this session)
     - Documented lock-then-clock ordering, `clock_timestamp()`, terminal renewal, newest-generation requirement, and the new live coverage.
   Unchanged: `PERSISTENCE_CAPABILITIES.distributedLeases` remains false; no migration added; run transitions/effects untouched. dream_build.md was not modified by me (its pre-existing Status line diff remains).
 
-Verification actually run (from /Users/rishitsingh/Coding /Yantra/infra/persistence-service)
+Verification actually run (from <repo>/infra/persistence-service)
   npm run check → pass: prisma validate/generate, tsc --noEmit, schema invariants (26 models), migration invariants + init/receipt checksums unchanged, build, contract check (13 operations/routes, 5 scopes).
   npm test → pass 55, fail 0, skipped 6 (all live PostgreSQL tests), contract check passed again.
 

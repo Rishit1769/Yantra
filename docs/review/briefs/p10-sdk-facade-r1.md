@@ -2,7 +2,7 @@ FORCE-Task: T-F15-sdk-facade
 FORCE-Domain: sdk
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra add the public Python SDK facade described in dream_build.md §23.1 and §23.3 (lines 3925-3990): a `YantraRuntime` async context manager over the existing `AgentExecutionEngine` (src/yantra/runtime/engine.py:601, `run`/`run_with_host`) and storage, offering sessions, start → handle with events()/result()/cancel(), and trusted `resolve_approval`. Run `git status --short` / `git log -3 --oneline` first.
+In <repo> add the public Python SDK facade described in dream_build.md §23.1 and §23.3 (lines 3925-3990): a `YantraRuntime` async context manager over the existing `AgentExecutionEngine` (src/yantra/runtime/engine.py:601, `run`/`run_with_host`) and storage, offering sessions, start → handle with events()/result()/cancel(), and trusted `resolve_approval`. Run `git status --short` / `git log -3 --oneline` first.
 
 # Decisions already made
 - New package src/yantra/sdk/ (__init__.py, runtime.py). Export `YantraRuntime`, `RuntimeConfig`, `RunHandle`, `SessionsAPI` from `yantra.sdk` (and re-export `YantraRuntime` at `yantra` top-level only if src/yantra/__init__.py already re-exports things; otherwise leave top-level unchanged).

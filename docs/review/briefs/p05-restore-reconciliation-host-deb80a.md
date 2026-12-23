@@ -2,7 +2,7 @@ FORCE-Task: T-F09-restore-reconciliation-host
 FORCE-Domain: sqlite-persistence
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra, plan and implement the narrow host reconciliation entry point after b8ae83d. Before editing check current Git and exact scoped diffs. Approved lines 2604–2612, 2644–2653, 2773–2777.
+In <repo>, plan and implement the narrow host reconciliation entry point after b8ae83d. Before editing check current Git and exact scoped diffs. Approved lines 2604–2612, 2644–2653, 2773–2777.
 
 # Decisions already made
 The committed merge verifies an exact host attestation and marks old claims while never releasing. Host reconciliation needs authoritative current retained records bound to marker and complete restore scope, including post-backup-only effects and revocation/deletion evidence. Missing, stale, incomplete, contradictory or unresolved evidence must preserve quarantine and bar replay. Reuse established evidence and storage contracts. Do not introduce a generic unblock/force boolean or invent a new trust architecture. If no existing trustworthy source or complete enforcement path exists, implement only a safe concrete seam or report the exact blocker without fabricating evidence or releasing quarantine.

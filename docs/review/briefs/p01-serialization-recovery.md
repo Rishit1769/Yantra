@@ -3,7 +3,7 @@ Correct the outstanding P01 bounded canonical JSON defects under approved dream_
 ## Decisions already made
 Validate Unicode scalar strings in both decoded keys and values, rejecting escaped unpaired surrogates and retaining valid surrogate pairs. Make duplicate key and unexpected input errors payload-free. Reject oversized bytes before UTF-8 decode and wrap json.loads ValueError for integer conversion bounds in CanonicalJSONError, preserving specific CanonicalJSONError and JSONDecodeError handling. Preserve public event and encoder contracts.
 ## Code map
-Repository /Users/rishitsingh/Coding /Yantra. See src/yantra/core/serialization.py, tests/unit/test_v1_serialization.py, docs/specifications/compatibility-policy.md.
+Repository <repo>. See src/yantra/core/serialization.py, tests/unit/test_v1_serialization.py, docs/specifications/compatibility-policy.md.
 ## Scope
 Only those three files. Do not commit, push, deploy, expose credentials, alter other repositories, or change dream_build.md. Host execution, no isolation claims. Preserve other dirty work.
 ## Red first

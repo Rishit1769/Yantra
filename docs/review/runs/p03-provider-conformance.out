@@ -1,5 +1,5 @@
 ds: lane 'yantra-p03-provider-tests-v1' fresh session (new lane)
-ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/yantra-p03-provider-tests-v1.md
+ds: no primer at <repo>/docs/ds-lanes/yantra-p03-provider-tests-v1.md
 │ tests/unit/test_v1_provider_conformance.py
 │ @@ -0,0 +1,561 @@
 │ +"""Offline transport conformance matrix for the built-in provider adapters.

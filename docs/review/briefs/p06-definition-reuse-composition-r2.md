@@ -2,7 +2,7 @@ FORCE-Task: T-F04-definition-reuse-composition
 FORCE-Domain: context-compiler
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra, make the host context boundary actually use the existing route-bound `ScopedDefinitionCache` (`put_bound`/`fetch_bound`, `DefinitionBinding`, committed 5bca690) for immutable skill definition reuse, so a composed reuse is bound to exact owner/tenant, account, source revision, grant, provider-policy revision, skill digest, model/tokenizer revision, purpose and destination. Spec: dream_build.md §7.3 (lines 1709-1739) and §7.5 (1740-1760). Run `git status --short` and `git log -3 --oneline` first; tree should be clean at 1ad202d or later.
+In <repo>, make the host context boundary actually use the existing route-bound `ScopedDefinitionCache` (`put_bound`/`fetch_bound`, `DefinitionBinding`, committed 5bca690) for immutable skill definition reuse, so a composed reuse is bound to exact owner/tenant, account, source revision, grant, provider-policy revision, skill digest, model/tokenizer revision, purpose and destination. Spec: dream_build.md §7.3 (lines 1709-1739) and §7.5 (1740-1760). Run `git status --short` and `git log -3 --oneline` first; tree should be clean at 1ad202d or later.
 
 # Decisions already made
 - Composition point: `src/yantra/skills/supplements.py` `SkillSupplementAdapter` (the pinned skill supplement source). Add an OPTIONAL constructor-injected `ScopedDefinitionCache` plus a trusted host route-binding provider (typed callable/Protocol returning `DefinitionBinding` for the current request, or None). No cache injected => behaviour, outputs and tests byte-for-byte unchanged.

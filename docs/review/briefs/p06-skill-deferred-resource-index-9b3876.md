@@ -2,7 +2,7 @@ FORCE-Task: T-F07-skill-deferred-resource-index
 FORCE-Domain: skill-registry
 
 # Goal
-Support a host-owned metadata-only index and lazy approved exact resource loading in the skill registry. Repository /Users/rishitsingh/Coding /Yantra. Inspect current Git and relevant registry interfaces first. Approved §§10.1–10.4, lines 2077–2147, especially §10.3.
+Support a host-owned metadata-only index and lazy approved exact resource loading in the skill registry. Repository <repo>. Inspect current Git and relevant registry interfaces first. Approved §§10.1–10.4, lines 2077–2147, especially §10.3.
 
 # Decisions already made
 Current SkillRegistry retains an in-process SkillPackage per record for fixture and explicit temporary mode. Spec requires indexing metadata/digests without bulk package contents. Add bounded host-owned deferred selection using existing manifest/registry policy and exact package verification. Store only bounded metadata and opaque holder reference in deferred paths. Discover and approval-state lookup must never load bytes. Only authorized selected versions and explicit resource paths may ask the host loader after current graph/policy check, and returned bytes/digests are validated. Preserve existing callers' exact return contracts or provide a small optional host path without breaking current integration. No external catalog, dependency installer, execution or default changes. Keep the scope focused and avoid a second independent registry.

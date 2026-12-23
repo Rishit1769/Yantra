@@ -780,9 +780,9 @@ FORCE lane workspace-execution fresh session (previous task failed or was interr
 Review complete. The recovered HTTP read work was structurally sound; the gap was that host/port approval implicitly allowed every path and query, and DNS resolution sat outside the caller's deadline. Both are now fixed.
 
 Changed files
-  /Users/rishitsingh/Coding /Yantra/src/yantra/tools/http_read.py
-  /Users/rishitsingh/Coding /Yantra/tests/unit/test_v1_http_read.py
-  /Users/rishitsingh/Coding /Yantra/docs/architecture/scoped-http-read.md
+  <repo>/src/yantra/tools/http_read.py
+  <repo>/tests/unit/test_v1_http_read.py
+  <repo>/docs/architecture/scoped-http-read.md
 
 What changed
   - HttpEndpoint now requires exact approved request targets: HttpEndpoint(host, port=443, targets=("/path", "/path?query")). Approval binds authority plus literal path and query; naming a host grants nothing else.

@@ -2,7 +2,7 @@ FORCE-Task: T-F18
 FORCE-Domain: adaptation
 
 # Goal
-Repository: /Users/rishitsingh/Coding /Yantra (path has a space). Implement YANTRA v1 F18 Controlled Adaptation as a new package `src/yantra/adaptation/`. Spec: dream_build.md 25.1-25.2.1 (lines 4185-4259); read them first. It builds on the committed evaluation package `src/yantra/evaluation/` (models.py: CandidateConfig, EvaluationSuite, EvaluationRun, compare_candidates, CandidateComparison). Do not edit dream_build.md or src/yantra/evaluation unless a tiny additive export is unavoidable.
+Repository: <repo> (path has a space). Implement YANTRA v1 F18 Controlled Adaptation as a new package `src/yantra/adaptation/`. Spec: dream_build.md 25.1-25.2.1 (lines 4185-4259); read them first. It builds on the committed evaluation package `src/yantra/evaluation/` (models.py: CandidateConfig, EvaluationSuite, EvaluationRun, compare_candidates, CandidateComparison). Do not edit dream_build.md or src/yantra/evaluation unless a tiny additive export is unavoidable.
 
 # Decisions
 - Adaptation covers the harness only (no weight training). Use typed, frozen, versioned strategy targets: model routing (ranking weights/preferences), context compiler (selection weights/trimming), failure recovery (bounded retry/replan choice), workflow optimization (ordering/parallelism/role proposal) and skill candidate (draft instruction/resource package).

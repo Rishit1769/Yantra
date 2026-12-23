@@ -4,7 +4,7 @@ FORCE-Lane-Slot: 2
 FORCE-Parallel-Reason: Standalone policy types and evaluator own disjoint files and preserve existing policy inputs consumed by the concurrent registration and executor task.
 
 ## Goal
-Implement the F05 trusted exact-grant intersection and default effect policy contracts in /Users/rishitsingh/Coding /Yantra. Read approved dream_build.md §8.1–8.5 and the current engine authorization call sites.
+Implement the F05 trusted exact-grant intersection and default effect policy contracts in <repo>. Read approved dream_build.md §8.1–8.5 and the current engine authorization call sites.
 ## Decisions already made
 Use the current policy evaluator and immutable request/context/decision models. Tested trusted application host is the source of principal, scopes, resources, selected account and policy version. Model arguments can identify the proposed target; they cannot grant authority. Exact/versioned effect policy is opt-in until host engine integration supplies the full trusted bindings. Existing scoped local handler behavior remains for integrations that rely on current contracts, with explicit engine composition downstream.
 ## Code map

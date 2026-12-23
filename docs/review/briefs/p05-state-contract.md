@@ -2,7 +2,7 @@ FORCE-Task: T-F08-state-contract
 FORCE-Domain: persistence-transactions
 
 ## Goal
-Define the typed persistence transition and safe-checkpoint contract in /Users/rishitsingh/Coding /Yantra. Read current Git, approved §12.1, §12.3–12.4 and §13.1, then existing State, Event, Principal and serialization types.
+Define the typed persistence transition and safe-checkpoint contract in <repo>. Read current Git, approved §12.1, §12.3–12.4 and §13.1, then existing State, Event, Principal and serialization types.
 
 ## Decisions already made
 Use a narrow async capability/transition protocol. One CAS-guarded request binds authenticated owner/session/run, expected and next state versions, an ordered event and optional checkpoint plus idempotency key and canonical digest. Enforce structural coherence, terminal state semantics, bounded and versioned canonical payload encoding. Optional checkpoint storage remains an opaque typed reference where appropriate. Existing Storage method signatures stay compatible. No persistence backend implementation in this unit.

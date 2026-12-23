@@ -2,7 +2,7 @@ FORCE-Task: T-F10-sqlite-memory-hydration
 FORCE-Domain: retained-memory
 
 # Goal
-Implement private SQLite exact-candidate protected hydration with current scope, purpose and lineage authority. Repository /Users/rishitsingh/Coding /Yantra. Check Git and relevant sources first. Approved §§14.2–14.5, lines 2815–2877 and §§7.1–7.4, lines 1678–1740.
+Implement private SQLite exact-candidate protected hydration with current scope, purpose and lineage authority. Repository <repo>. Check Git and relevant sources first. Approved §§14.2–14.5, lines 2815–2877 and §§7.1–7.4, lines 1678–1740.
 
 # Decisions already made
 5273cb9 selects private candidates and b091f52 invalidates exact records atomically. Use the existing reader pool and principal-bound adapter. Bind candidate to current exact record metadata digest, epoch and content digest. Require host-installed independent authorization for exact scope/context/purpose/destination and lineage before reading content, then recheck authority, tombstone, live clock and exact evidence before returning a bounded snippet. Reuse applicable memory record/decision types and content integrity helpers without bypassing checked reads. No content disclosure on missing, stale, foreign, corrupt or revoked evidence. Preserve restore quarantine, no public keyword capability yet.

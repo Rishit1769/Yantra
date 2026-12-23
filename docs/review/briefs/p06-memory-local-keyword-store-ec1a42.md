@@ -2,7 +2,7 @@ FORCE-Task: T-F10-memory-local-keyword-store
 FORCE-Domain: retained-memory
 
 # Goal
-At /Users/rishitsingh/Coding /Yantra inspect current Git and protected memory contracts. Implement the explicitly ephemeral bounded in-memory keyword candidate/hydration adapter from approved lines 2285–2292 and 2838–2860.
+At <repo> inspect current Git and protected memory contracts. Implement the explicitly ephemeral bounded in-memory keyword candidate/hydration adapter from approved lines 2285–2292 and 2838–2860.
 
 # Decisions already made
 Owner/tenant bound trusted writes must pass explicit consent/provenance/retention against current host policy. Bounded total records and bytes before allocation, tokenize only authorized content, deterministic lexical matching/ranking, no vector/external calls. Reads isolate scope and expiry. Revoke/delete atomically so the same record immediately vanishes from both search and hydration, with no ways to return stale or same-id replaced content through earlier candidates. Wire existing retrieval and host authority ports without inventing a default durable backend. Durable SQLite/PG adapters follow.

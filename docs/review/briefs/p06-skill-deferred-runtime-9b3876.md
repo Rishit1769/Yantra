@@ -2,7 +2,7 @@ FORCE-Task: T-F07-skill-deferred-runtime
 FORCE-Domain: skill-registry
 
 # Goal
-Compose existing metadata-only skill resolution and selective resource loading into the actual host supplement and dispatch guards. Repository /Users/rishitsingh/Coding /Yantra. Inspect Git and scope first. Approved §§10.2–10.4, lines 2114–2147.
+Compose existing metadata-only skill resolution and selective resource loading into the actual host supplement and dispatch guards. Repository <repo>. Inspect Git and scope first. Approved §§10.2–10.4, lines 2114–2147.
 
 # Decisions already made
 6274caf exposes same registry metadata-only index and load_selected_resources. Existing SkillSupplementAdapter and PinnedSkillDispatchGuard currently resolve fully materialized packages; lower-trust selected context must request only explicit paths, and dispatch checks need no bytes. Reuse the existing validated graph. Bind the captured root and whole resolution digest before any loader callback, and preserve each current policy, revocation and available tool check. Keep the legacy public resolve return shape and old in-process callers. Do not relax generated candidate evaluation or introduce new runtime authority.

@@ -2,7 +2,7 @@ FORCE-Task: T-R-MCP-adapter-registry
 FORCE-Domain: mcp
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra implement the external tool adapter boundary (transport-agnostic) in src/yantra/integrations/mcp/. Spec dream_build.md §11.1–11.3.1 (lines 2155-2205) and the classification sentence in §11.4 ("Tool names/annotations cannot prove read-only..."). Run `git status --short` / `git log -3 --oneline` first. Package __init__ files already exist (staged, docstring only) — you may add exports to src/yantra/integrations/mcp/__init__.py.
+In <repo> implement the external tool adapter boundary (transport-agnostic) in src/yantra/integrations/mcp/. Spec dream_build.md §11.1–11.3.1 (lines 2155-2205) and the classification sentence in §11.4 ("Tool names/annotations cannot prove read-only..."). Run `git status --short` / `git log -3 --oneline` first. Package __init__ files already exist (staged, docstring only) — you may add exports to src/yantra/integrations/mcp/__init__.py.
 
 # Decisions already made
 - New file src/yantra/integrations/mcp/adapter.py:

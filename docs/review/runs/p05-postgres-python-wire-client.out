@@ -615,9 +615,9 @@ FORCE lane postgres-persistence fresh session (context limit)
 Implemented the optional v1 PostgreSQL persistence wire client. No commit, push, or deploy was performed.
 
 Changed files (all new)
-  /Users/rishitsingh/Coding /Yantra/src/yantra/storage/postgres_client.py
-  /Users/rishitsingh/Coding /Yantra/tests/unit/test_v1_postgres_client.py
-  /Users/rishitsingh/Coding /Yantra/docs/database/postgres-python-client.md
+  <repo>/src/yantra/storage/postgres_client.py
+  <repo>/tests/unit/test_v1_postgres_client.py
+  <repo>/docs/database/postgres-python-client.md
 
 What it does
   - Typed async methods for health, session create/read, message append/list,

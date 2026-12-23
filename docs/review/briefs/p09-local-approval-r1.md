@@ -2,7 +2,7 @@ FORCE-Task: T-F14-local-approval
 FORCE-Domain: remote-approval
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra implement the v1.0.0 baseline independent local approval for remote-originated consequential actions. Spec dream_build.md §22.4 (lines 3880-3921) and §21.5 last paragraphs. Reuse existing approval contracts in src/yantra/tools/approvals.py (ApprovalPreview, approval_preview_digest, ApprovalRequest, ApprovalDecision, ApprovalStore). Run `git status --short` / `git log -3 --oneline` first.
+In <repo> implement the v1.0.0 baseline independent local approval for remote-originated consequential actions. Spec dream_build.md §22.4 (lines 3880-3921) and §21.5 last paragraphs. Reuse existing approval contracts in src/yantra/tools/approvals.py (ApprovalPreview, approval_preview_digest, ApprovalRequest, ApprovalDecision, ApprovalStore). Run `git status --short` / `git log -3 --oneline` first.
 
 # Decisions already made
 - New file src/yantra/remote/approval.py. `LocalApprovalChallenge{challenge_id, owner_id, host_id, approval_id, action_digest (approval_preview_digest of host-rendered preview), policy_version, grant_version, expires_at, nonce (32 bytes)}`; `LocalApprovalBroker(host_id, store: ApprovalStore, clock, rng)`:

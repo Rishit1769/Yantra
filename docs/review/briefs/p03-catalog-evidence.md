@@ -1,5 +1,5 @@
 ## Goal
-Implement the remaining F02 catalog lifecycle and pricing provenance in /Users/rishitsingh/Coding /Yantra. Read approved dream_build.md §5.3 and §5.5–5.6, particularly the TTL, account/version and immediate invalidation rules.
+Implement the remaining F02 catalog lifecycle and pricing provenance in <repo>. Read approved dream_build.md §5.3 and §5.5–5.6, particularly the TTL, account/version and immediate invalidation rules.
 ## Decisions already made
 One registered adapter is one provider account/configuration context at a time. Bind cached records to trusted registration identity and credential/policy epoch, never to credential values. Keep existing discovery/peek/get/invalidate entry points. Use default TTL 900s, with bounded time and entries. Preserve unknown pricing information and explicitly carry version/date/currency metadata when known. A cached-input price of exactly zero is a valid price.
 ## Code map

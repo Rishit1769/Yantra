@@ -2,7 +2,7 @@ FORCE-Task: T-F10-sqlite-memory-revocation
 FORCE-Domain: retained-memory
 
 # Goal
-Implement exact host-authorized SQLite retained-memory invalidation inside the existing writer and lineage scope. Repository /Users/rishitsingh/Coding /Yantra. Inspect current Git and SQLite memory paths. Approved §§14.3–14.5, lines 2838–2877.
+Implement exact host-authorized SQLite retained-memory invalidation inside the existing writer and lineage scope. Repository <repo>. Inspect current Git and SQLite memory paths. Approved §§14.3–14.5, lines 2838–2877.
 
 # Decisions already made
 40b0899 writes separately admitted bytes and 5273cb9 selects private candidate metadata. Reuse SQLite BEGIN IMMEDIATE and host clock, bound current independent deletion authority to principal/exact record/reason/evidence and sample only after lock. Atomically mark a tombstone and bump the current scope/source epoch supported by schema; remove target's derived keyword and embedding references or ensure immediately inaccessible with documented cleanup. Preserve minimal evidence only and refuse reuse of exact record ID. Expose no hydration, external deletion, migrations or capabilities. Leave full lineage traversal/backup restore for their targeted steps.

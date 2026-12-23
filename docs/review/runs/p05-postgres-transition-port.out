@@ -257,7 +257,7 @@ FORCE lane postgres-persistence resuming local-dba3c6480503fab42893a67e4b344554b
 │                      ),
 │                      idempotency_key=str(body["idempotencyKey"]),
 │                  ),
-│ /Users/rishitsingh/.hermes/cache/scratch/probe_canonical.py
+│ <home>/.hermes/cache/scratch/probe_canonical.py
 │ @@ -0,0 +1,22 @@
 │ +from datetime import UTC, datetime
 │ +from uuid import UUID

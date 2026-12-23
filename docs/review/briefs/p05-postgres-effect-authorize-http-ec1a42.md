@@ -2,7 +2,7 @@ FORCE-Task: T-F08-postgres-effect-authorize-http
 FORCE-Domain: postgres-persistence
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra, after checking current Git and scoped files, add the explicitly specified versioned POST /v1/effects/authorize-attempt surface (dream_build.md 2545–2547 and 2552–2566). Reuse verified private A at b551cbe. TLS service and exact verified workload identity are existing.
+In <repo>, after checking current Git and scoped files, add the explicitly specified versioned POST /v1/effects/authorize-attempt surface (dream_build.md 2545–2547 and 2552–2566). Reuse verified private A at b551cbe. TLS service and exact verified workload identity are existing.
 
 # Decisions already made
 Use the existing route conventions, authenticated dedicated write scope, exact parser, and server-owned injected live authority. Unauthorized, foreign, stale or missing authority refuses. Owner and tenant come solely from identity. Return only minimal scoped authorization confirmation, never a usable dispatch claim or raw material; the private B and C remain private. Keep complete journal/lease capabilities false and optional backend intact. No consequence may dispatch from this route. If contractual claim provision/ownership conflicts with safe service admission, report exact issue rather than creating a new privilege.

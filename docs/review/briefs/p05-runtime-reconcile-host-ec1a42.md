@@ -2,7 +2,7 @@ FORCE-Task: T-F09-runtime-reconcile-host
 FORCE-Domain: effect-recovery
 
 # Goal
-At /Users/rishitsingh/Coding /Yantra, inspect current Git and compose runtime recovery on the explicit LocalHost lifecycle after 93df802. Approved dream_build.md 2644–2653 and 2727–2777.
+At <repo>, inspect current Git and compose runtime recovery on the explicit LocalHost lifecycle after 93df802. Approved dream_build.md 2644–2653 and 2727–2777.
 
 # Decisions already made
 Actual host entry must load/verify exact scoped repository checkpoint and appropriate durable journal evidence through current ports, sample fresh trusted authority/clock, invoke existing proposal admission with host-configured verifier, and preserve prior terminal run. Any missing trusted input refuses and creates no new run or replay. Reuse existing protected adapters and local effect config, avoid a default arbitrary request-sourced snapshot/clock. A linked proposal with explicit budget is enough for this unit; execution start, external adapters and authorized release are separate. If a needed read port does not exist, report the exact gap rather than spoofing composition.

@@ -1,11 +1,11 @@
 FORCE lane retained-memory fresh session (previous task failed or was interrupted)
-│ /Users/rishitsingh/.hermes/cache/scratch/probe_store.py
+│ <home>/.hermes/cache/scratch/probe_store.py
 │ @@ -0,0 +1,117 @@
 │ +import sys
 │ +from datetime import UTC, datetime, timedelta
 │ +from uuid import UUID, uuid4
 │ +
-│ +sys.path.insert(0, "/Users/rishitsingh/Coding /Yantra/src")
+│ +sys.path.insert(0, "<repo>/src")
 │ +from yantra.core.identity import Principal, TrustLevel
 │ +from yantra.core.lineage import Classification, Lineage, PayloadRef, SourceKind
 │ +from yantra.memory import (

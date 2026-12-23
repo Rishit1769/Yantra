@@ -4,7 +4,7 @@ FORCE-Lane-Slot: 2
 FORCE-Parallel-Reason: Disk reserve lifecycle is a separate module and does not edit the concurrent SQLite adapter foundation.
 
 ## Goal
-Implement safe local emergency reserve file lifecycle for P05 in /Users/rishitsingh/Coding /Yantra. Read current Git and approved §12.8. The SQLite foundation worker owns separate files.
+Implement safe local emergency reserve file lifecycle for P05 in <repo>. Read current Git and approved §12.8. The SQLite foundation worker owns separate files.
 
 ## Decisions already made
 Use an explicit trusted database/workspace directory policy, actual same-volume allocated reserve, bounded writes and fsync, safe closed behavior on unavailable allocation evidence, and truthful ENOSPC outcomes. Charge required dataset growth and margin before admitting consequential writes. Release reserve once under controlled pressure, prevent new consequential operations until safely recreated, and test near-capacity behavior with injections. Ownership, filesystem identity and change checks remain trusted. Do not fill the host disk or touch real user databases.

@@ -2,7 +2,7 @@ FORCE-Task: T-F06-http-read
 FORCE-Domain: workspace-execution
 
 ## Goal
-Implement a bounded trusted HTTP read primitive for chapter 9.4 and 9.7 in /Users/rishitsingh/Coding /Yantra. Read dream_build.md lines 1996–2016 and 2062–2073, then inspect the current Git status and HTTPX dependency.
+Implement a bounded trusted HTTP read primitive for chapter 9.4 and 9.7 in <repo>. Read dream_build.md lines 1996–2016 and 2062–2073, then inspect the current Git status and HTTPX dependency.
 
 ## Decisions already made
 Only HTTP read effects using exact preconfigured HTTPS target authority. The host supplies the approved endpoints. Strip ambient credential behavior and proxy env. Reject userinfo, fragments, ambiguous host/path authority and non-public addresses (including mapped/reserved forms); validate every DNS address and bind the actual socket to one approved resolved address while retaining original TLS hostname/SNI. Re-validate explicit redirects, count them and keep them inside the approved set. No opaque external writes, browser, mail, shells, auth or raw credential surfaces. Bounded total deadline, body, headers where transport permits, decompression and results. If the connection cannot be provably pinned, fail closed.

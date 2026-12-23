@@ -2,7 +2,7 @@ FORCE-Task: T-F04-indexed-context-history
 FORCE-Domain: context-compiler
 
 # Goal
-Implement a bounded SQLite indexed history-window query suitable for later host composition into context. Repository /Users/rishitsingh/Coding /Yantra. Inspect Git and relevant source first. Approved §§7.1–7.4, lines 1678–1740.
+Implement a bounded SQLite indexed history-window query suitable for later host composition into context. Repository <repo>. Inspect Git and relevant source first. Approved §§7.1–7.4, lines 1678–1740.
 
 # Decisions already made
 Bounded assembly through 4b7a1a1 expects an already-authorized history window. SQLite messages has a session/ordinal index; existing list_messages is an established whole-session API. Add a private exact owner+tenant scoped session window using existing DB transaction/read shape, stable ordinal cursor and explicit count/byte bounds before decoding. Return only complete windows or typed explicit limitation when a tool-result group would be split; preserve original effect evidence and no bulk read. Keep SQL parameterized and avoid decoding oversized/unrelated payloads. Actual storage-view/runtime wiring is a separate subtask to avoid touching the actively edited SQLite writer.

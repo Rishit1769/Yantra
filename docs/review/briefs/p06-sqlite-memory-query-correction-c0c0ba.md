@@ -2,7 +2,7 @@ FORCE-Task: T-F10-sqlite-memory-query-work-bound
 FORCE-Domain: retained-memory
 
 # Goal
-Correct the scoped SQLite keyword migration draft in /Users/rishitsingh/Coding /Yantra. Check Git and relevant files. Approved 2838–2844 and 2559–2569. Preserve existing worker tests, v1–v5 checksums and scoped backup version-map addition.
+Correct the scoped SQLite keyword migration draft in <repo>. Check Git and relevant files. Approved 2838–2844 and 2559–2569. Preserve existing worker tests, v1–v5 checksums and scoped backup version-map addition.
 
 # Findings and required changes
 1. Per-term index seeks and the final metadata join currently run on the same reader connection but separate autocommit snapshots. Wrap the bounded seek/merge and metadata read in one short deferred SQLite transaction, reusing the existing _read_transaction seam with a local import if needed. Keep any external/host callback before the read transaction, preserve early typed results and scope. Add a regression that observes a writer commit between term selection and final join, and proves one consistent snapshot using disposable SQLite.

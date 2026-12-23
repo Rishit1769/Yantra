@@ -1,5 +1,5 @@
 ## Goal
-Implement the versioned tool metadata and bounded typed invocation portion of YANTRA v1.0.0 F05 in /Users/rishitsingh/Coding /Yantra. Read approved dream_build.md lines 1755–1870 and the existing policy and tool contracts.
+Implement the versioned tool metadata and bounded typed invocation portion of YANTRA v1.0.0 F05 in <repo>. Read approved dream_build.md lines 1755–1870 and the existing policy and tool contracts.
 ## Decisions already made
 Preserve compatibility for existing trusted Python registrations, in-process and named subprocess handlers. Keep authorization authoritative in the engine. Add bounded version and input/output constraints using the existing canonical JSON and tool errors. Exact proposal binding, scope intersection, delivery prohibition, and durable journal stay in their own scopes.
 ## Code map

@@ -2,7 +2,7 @@ FORCE-Task: T-F10-memory-record-policy
 FORCE-Domain: retained-memory
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra inspect exact worker draft and repair admission authority. Spec 2780–2861.
+In <repo> inspect exact worker draft and repair admission authority. Spec 2780–2861.
 
 # Decisions already made
 Current write admission trusts caller-provided consent and ignores declared retention policy version/ref; credential provenance can be relabelled ordinary. Ensure retention policy matches trusted principal policy ref/live version, no lowering provenance classification or extending source expiry, reject future timestamps. Explicit consent and broader-scope grants must be validated by a separately bound host authority over exact record/query (default absent refuses privileged case). No consent/grant bool in request can itself authorize. Preserve ordinary bounded owner-scoped keyword read semantics.

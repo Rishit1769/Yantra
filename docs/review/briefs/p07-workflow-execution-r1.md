@@ -2,7 +2,7 @@ FORCE-Task: T-F11-workflow-execution
 FORCE-Domain: workflows
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra add the bounded DAG executor for the verified workflow definitions (commit 79ea06d: src/yantra/workflows/definition.py, predicates.py). Spec dream_build.md §15.2, §15.5 (lines 2918-2970) and AC §15.5.1 bullets 2 and 4. Run `git status --short` / `git log -3 --oneline` first.
+In <repo> add the bounded DAG executor for the verified workflow definitions (commit 79ea06d: src/yantra/workflows/definition.py, predicates.py). Spec dream_build.md §15.2, §15.5 (lines 2918-2970) and AC §15.5.1 bullets 2 and 4. Run `git status --short` / `git log -3 --oneline` first.
 
 # Decisions already made
 - New file src/yantra/workflows/execution.py; export from src/yantra/workflows/__init__.py.

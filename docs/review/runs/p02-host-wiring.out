@@ -1,5 +1,5 @@
 ds: lane 'p02-host-wiring-r20261130' fresh session (new lane)
-ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p02-host-wiring-r20261130.md
+ds: no primer at <repo>/docs/ds-lanes/p02-host-wiring-r20261130.md
 │ tests/unit/test_v1_engine_admission.py
 │ @@ -8,6 +8,7 @@
 │  from __future__ import annotations
@@ -463,7 +463,7 @@ ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p02-host-wiring
 │  async def test_cancelled_run_does_not_start_a_provider_effect() -> None:
 │      sampler = InjectedSampler(healthy_sample(cpu_count=1))
 │      controller = HostCapacityController(
-│ /Users/rishitsingh/.hermes/cache/scratch/exc_probe.py
+│ <home>/.hermes/cache/scratch/exc_probe.py
 │ @@ -0,0 +1,40 @@
 │ +import asyncio
 │ +import sys

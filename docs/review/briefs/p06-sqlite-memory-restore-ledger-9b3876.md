@@ -2,7 +2,7 @@ FORCE-Task: T-F10-sqlite-memory-restore-ledger
 FORCE-Domain: retained-memory
 
 # Goal
-Reapply current attested exact retained-memory tombstones and scope epoch to a quarantined SQLite restore, without releasing it. Repository /Users/rishitsingh/Coding /Yantra. Check Git and existing recovery paths. Approved §§14.3–14.5, lines 2838–2877 and §§12.7, lines 2559–2569.
+Reapply current attested exact retained-memory tombstones and scope epoch to a quarantined SQLite restore, without releasing it. Repository <repo>. Check Git and existing recovery paths. Approved §§14.3–14.5, lines 2838–2877 and §§12.7, lines 2559–2569.
 
 # Decisions already made
 4a4b697 added exact private hydration; current restore quarantine forbids opening through normal SQLiteStorage. Reuse existing SQLite restore marker/host attestation patterns and exact backup/marker/scope binding. Build a private transaction working only on an actual quarantined copy, taking complete bounded current memory evidence from host. Atomically reapply memory tombstones and epoch, remove revived derived content or mark permanently fenced, preserve stronger existing evidence, refuse incomplete/expired/foreign/contradictory evidence and record replay evidence. Preserve existing P05 effect/artifact proof digests and release requirements; later integration must require the new memory attestation before release. No real user restore here.

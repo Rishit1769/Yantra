@@ -4,7 +4,7 @@ FORCE-Lane-Slot: 2
 FORCE-Parallel-Reason: The implementation and focused tests are disjoint from the other lane's test-only script and parity docs.
 
 # Goal
-Correct the existing transaction A draft in /Users/rishitsingh/Coding /Yantra. Check Git and current draft. Preserve reviewed scope, lock order, single transaction and atomicity.
+Correct the existing transaction A draft in <repo>. Check Git and current draft. Preserve reviewed scope, lock order, single transaction and atomicity.
 
 # Decisions already made
 Spec 2489–2509 and 2705–2730. This is pre-provisioned first attempt only. Refuse an absent exact scoped effect instead of constructing it from caller target/operation data while using an existing approval digest. Require the pre-provisioned effect tuple already checked on the existing branch. Include the exact claim UUID in its hashed binding, and cover the exact immutable idempotency reference. Claim expiry must be within the run deadline as well as the approval and lease. Use DB wall clock sampled after row locks as the same timing authority used by lease acquisition, and keep the synchronous host live-policy source after locks. Never call outside code/network from the store transaction. Full effect/lease capabilities stay false. This task has no HTTP, redemption, dispatch or settlement scope.

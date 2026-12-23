@@ -2,7 +2,7 @@ FORCE-Task: T-F08-postgres-verified-outcome
 FORCE-Domain: postgres-persistence
 
 # Goal
-Allow the existing PostgreSQL settlement route to report success only when it matches an immutable, independently validated trusted receipt established through host-owned code. Repository /Users/rishitsingh/Coding /Yantra. Check Git status and HEAD 427c114 or newer before editing.
+Allow the existing PostgreSQL settlement route to report success only when it matches an immutable, independently validated trusted receipt established through host-owned code. Repository <repo>. Check Git status and HEAD 427c114 or newer before editing.
 
 # Decisions already made
 Approved spec 1038–1039, 2378–2400, 2483–2509, 2542–2544, 2716–2740. Extend the established optional Prisma service and execution receipt CAS. Use a small typed, trusted recorder seam or exact durable evidence relation; no proof issuance over the outcome HTTP route. Succeeded requires evidence that binds owner/tenant, execution and TOOL invocation, exact bounded evidence ref or digest, and a confirmed result from the trusted recorder. Accepted or unknown does not establish confirmed success. Revalidate matching durable authority in settlement atomically with invocation/execution/version/replay. No callbacks to external services in database transactions, no arbitrary raw payloads or untrusted assertion of proof. Exact committed replay still works and never re-executes anything. Preserve all failed/unknown behavior. If an additive migration is needed preserve all prior checksums and publish updated OpenAPI/checker. No new dispatcher, provider or credentials in this task.

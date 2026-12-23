@@ -2,7 +2,7 @@ FORCE-Task: T-F08-postgres-transport
 FORCE-Domain: postgres-persistence
 
 # Goal
-Add a bounded Node HTTPS listener for the existing optional persistence service handler. Repository: /Users/rishitsingh/Coding /Yantra. Check current Git status and relevant code first. Do not commit, push or deploy.
+Add a bounded Node HTTPS listener for the existing optional persistence service handler. Repository: <repo>. Check current Git status and relevant code first. Do not commit, push or deploy.
 
 ## Decisions already made
 31c934b provides createServiceHandler, injected workload identity verifier, and PrismaPersistenceStore. Approved dream_build.md lines 2545–2568 require scoped credentials over TLS and authenticated owner. Keep the listener optional and require injected verifier and caller-owned server TLS key and certificate. TLS 1.2 minimum. Default to loopback. Preserve existing handler and route behavior. No external identity provider, new dependency, schema, new persistence operations, or client is needed for this task.

@@ -2,7 +2,7 @@ FORCE-Task: T-F10-postgres-memory-hydration
 FORCE-Domain: postgres-persistence
 
 # Goal
-Compose exact candidate evidence with a private protected hydration adapter under current owner, tenant, purpose, retention and revocation authority. Repository /Users/rishitsingh/Coding /Yantra. Inspect current Git and relevant files first. Approved §§12.6–12.7 and 14.2–14.5, lines 2527–2569 and 2815–2877.
+Compose exact candidate evidence with a private protected hydration adapter under current owner, tenant, purpose, retention and revocation authority. Repository <repo>. Inspect current Git and relevant files first. Approved §§12.6–12.7 and 14.2–14.5, lines 2527–2569 and 2815–2877.
 
 # Decisions already made
 f432327 selects minimal live scoped SQL candidates; 50963b1 adds index and exact evidence. Add the adapter internals and exact recheck path. Bind an explicitly host-owned protected content resolver with current provenance/purpose/destination authorization; caller request can't grant itself read. Verify exact candidate identity and evidence before/after bounded hydration, deny stale/deleted and foreign outputs, and never return terms/locator/raw errors. Use the existing MemorySearchStore shape where appropriate. Leave HTTP/default store capability behavior as is until separately verified write, restore and enablement wiring.

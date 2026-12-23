@@ -2,7 +2,7 @@ FORCE-Task: T-F04-context-selective-schema-exposure
 FORCE-Domain: context-compiler
 
 # Goal
-Integrate deterministic selective complete schema disclosure into bounded local runtime requests. Repository /Users/rishitsingh/Coding /Yantra. Check Git and current relevant files first. Approved scope §§7.2/7.5, lines 1698–1709 and 1741–1753.
+Integrate deterministic selective complete schema disclosure into bounded local runtime requests. Repository <repo>. Check Git and current relevant files first. Approved scope §§7.2/7.5, lines 1698–1709 and 1741–1753.
 
 # Decisions already made
 dcd51c2 established bounded runtime assembly. Today assembly marks all schemas mandatory. Distinguish host-designated required names from optional authorized schemas, preserve old standalone assembly callers' required default, rank optional schemas against trusted catalogue metadata and current objective, and preserve complete schemas and required tool protocol pairs. Reuse existing metadata and deterministic compiler ordering. Never expose a schema excluded by current policy. Keep tool dispatch authorization unchanged.

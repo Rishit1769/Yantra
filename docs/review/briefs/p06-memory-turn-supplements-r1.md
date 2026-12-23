@@ -2,7 +2,7 @@ FORCE-Task: T-F10-memory-turn-supplements
 FORCE-Domain: retained-memory
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra add a host-composed `HostSupplementPort` adapter that runs the existing `retrieve_memory` pipeline (src/yantra/memory/retrieval.py:349) and returns its hits as `HostSupplement(kind=SegmentKind.MEMORY, ...)` lower-trust records for each agent turn. Spec dream_build.md §14.1 flow (lines 2780-2795), §14.4 and §14.4.1 acceptance (lines 2852-2861). Run `git status --short` / `git log -3 --oneline` first.
+In <repo> add a host-composed `HostSupplementPort` adapter that runs the existing `retrieve_memory` pipeline (src/yantra/memory/retrieval.py:349) and returns its hits as `HostSupplement(kind=SegmentKind.MEMORY, ...)` lower-trust records for each agent turn. Spec dream_build.md §14.1 flow (lines 2780-2795), §14.4 and §14.4.1 acceptance (lines 2852-2861). Run `git status --short` / `git log -3 --oneline` first.
 
 # Decisions already made
 - New module src/yantra/memory/supplements.py, class `MemorySupplementAdapter` implementing `HostSupplementPort.supplements_for_turn(request: SupplementRequest)` (src/yantra/runtime/supplements.py:87). Mirror construction/validation style of `SkillSupplementAdapter` (src/yantra/skills/supplements.py:170).

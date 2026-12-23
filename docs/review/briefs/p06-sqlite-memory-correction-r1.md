@@ -4,7 +4,7 @@ FORCE-Lane-Slot: 2
 FORCE-Parallel-Reason: Storage-only correction transaction; disjoint files from the memory turn-supplement adapter in src/yantra/memory.
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra add `SQLiteMemoryStore.correct(...)` that atomically supersedes one existing retained record with a corrected new record: tombstones the old record (reason "corrected", epoch increment, snippet/keyword removal exactly as `invalidate` does) and writes the new record (exactly as `write` does) in ONE `BEGIN IMMEDIATE` writer transaction. Spec dream_build.md §14.1 semantic row, §14.4, §14.5 (lines 2790-2870). Run `git status --short` / `git log -3 --oneline` first.
+In <repo> add `SQLiteMemoryStore.correct(...)` that atomically supersedes one existing retained record with a corrected new record: tombstones the old record (reason "corrected", epoch increment, snippet/keyword removal exactly as `invalidate` does) and writes the new record (exactly as `write` does) in ONE `BEGIN IMMEDIATE` writer transaction. Spec dream_build.md §14.1 semantic row, §14.4, §14.5 (lines 2790-2870). Run `git status --short` / `git log -3 --oneline` first.
 
 # Decisions already made
 - File: src/yantra/storage/sqlite_memory.py. `write` is at :832 and `invalidate` at :918; refactor their transaction bodies into private helpers that run on an already-open connection, then `correct` calls both inside one transaction. Public behaviour of write/invalidate must remain identical (all existing tests unchanged and passing).

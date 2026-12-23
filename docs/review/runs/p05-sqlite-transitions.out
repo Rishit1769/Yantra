@@ -1,5 +1,5 @@
 FORCE lane sqlite-persistence fresh session (context limit)
-│ /Users/rishitsingh/.hermes/cache/scratch/versions_probe.py
+│ <home>/.hermes/cache/scratch/versions_probe.py
 │ @@ -0,0 +1,7 @@
 │ +import platform
 │ +import sqlite3
@@ -708,7 +708,7 @@ FORCE lane sqlite-persistence fresh session (context limit)
 │
 │  Every open revalidates the ledger:
 │ … omitted 185 diff line(s) across 1 additional file(s)/section(s)
-│ /Users/rishitsingh/.hermes/cache/scratch/checksum_probe.py
+│ <home>/.hermes/cache/scratch/checksum_probe.py
 │ @@ -0,0 +1,20 @@
 │ +import hashlib
 │ +import re

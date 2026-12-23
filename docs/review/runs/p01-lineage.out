@@ -247,7 +247,7 @@ Implemented §3.4 in src/yantra/core/lineage.py: Lineage:135, derived aggregate/
 Red: 1 collection error (ModuleNotFoundError) in /tmp/verif_red against the final test file; green: 8 passed, 0 failed.
 Checks: ruff check + format --check clean on both changed Python files; pyright strict on lineage.py 0 errors (run against pydantic 2.14.4); pytest run under a 3.11 shim package because the repo requires 3.12.
 Skipped: `uv sync --locked` and `uv run pytest tests/unit/test_v1_lineage.py` — uv absent from PATH and managed CPython 3.12 download fails DNS (github blocked); repo `.venv` is a broken macOS venv. Full-suite pytest not run for the same 3.12 blocker.
-Assumptions: repo mounted at /workspace (host path is `/Users/rishitsingh/Coding /Yantra`); mixed local/account and conflicting provider_policy_version derive to `unknown`/reject; credential LOCAL use remains purpose+destination gated.
+Assumptions: repo mounted at /workspace (host path is `<repo>`); mixed local/account and conflicting provider_policy_version derive to `unknown`/reject; credential LOCAL use remains purpose+destination gated.
 Worker session evidence: Docker sandbox, uv 0.13.10/pip 26.3 via force-proxy, pydantic 2.14.4, pyright 1.x node, pytest 9.2.0; temp tooling moved out of the tree, `git status` shows only our 3 new files plus pre-existing/identity-worker changes untouched.
 
 session_id: local-6b9a6540c462af2364f5c9e3419894b7615fdff66e693fb6ceea68400ffa45df

@@ -2,7 +2,7 @@ FORCE-Task: T-F08-postgres-capability-client
 FORCE-Domain: postgres-persistence
 
 # Goal
-Connect Python transitions and checkpoint reads to the new authenticated persistence endpoints. Repository: /Users/rishitsingh/Coding /Yantra. Check current Git and relevant files first. Do not commit, push or deploy.
+Connect Python transitions and checkpoint reads to the new authenticated persistence endpoints. Repository: <repo>. Check current Git and relevant files first. Do not commit, push or deploy.
 
 ## Decisions already made
 e20ebb0 publishes authenticated /v1/capabilities and exact run/checkpoint read, requiring events:read, with all 54 live Node tests passing. a0270bf locally adapted CAS but inferred guarantees from /health. Approved dream_build.md lines 2293–2309 and 2483–2489 require validated capabilities and exact safe boundaries. Add typed client methods using current HTTPS bounds and redaction. The transition port should negotiate through the authenticated endpoint and reject unavailable, unsupported or non-durable/non-atomic reports before sending a write or invoking a payload producer. Scope checkpoint reads to the requested run/checkpoint with exact response validation, map to TransitionCheckpoint where safe, and preserve typed not-found/schema/unavailable. No implicit fallback or changes to unrelated endpoints.

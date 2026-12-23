@@ -2,7 +2,7 @@ FORCE-Task: T-F09-runtime-reconcile-host
 FORCE-Domain: effect-recovery
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra, review the exact existing LocalHost draft and fix the trust boundary. Approved lines 2647–2653 and 2734–2735.
+In <repo>, review the exact existing LocalHost draft and fix the trust boundary. Approved lines 2647–2653 and 2734–2735.
 
 # Decisions already made
 Deserializable LocalHostRecoveryRequest currently supplies current approvals and retained references, so it can fabricate missing evidence or replay a stale grant. Move these to a separate host-owned current evidence reader/authority composed once, bounded and exact scope checked. Keep existing fail-closed defaults and authorization revalidation; requests cannot assert availability or approval. Check host close or authority change across async reads; do not permit unbound lifecycle or journal injection through request. No automatic execution or replay. If no production concrete store composition exists, document explicit injection limitation.

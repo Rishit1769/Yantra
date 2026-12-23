@@ -2,7 +2,7 @@ FORCE-Task: T-F08-memory-transitions
 FORCE-Domain: persistence-transactions
 
 ## Goal
-Implement ephemeral atomic state transitions for P05 in /Users/rishitsingh/Coding /Yantra. Read Git and approved §12.1, §12.4 and §13.1. HEAD 00b0401 includes transition contract.
+Implement ephemeral atomic state transitions for P05 in <repo>. Read Git and approved §12.1, §12.4 and §13.1. HEAD 00b0401 includes transition contract.
 
 ## Decisions already made
 Reuse existing in-memory owner-scoped views, single shared asyncio lock, state/event/version types and transitions.py. The same lock must apply owner checks, version comparison, state update, ordered event append, optional safe checkpoint and idempotency record. A retry with the same canonical request returns the committed response and changed digest fails. Memory has no durable journal or restart assurance. Legacy storage methods and ordering remain. Do not coordinate with or modify SQLite or Prisma workers' files.

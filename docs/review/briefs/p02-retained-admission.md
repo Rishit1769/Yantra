@@ -3,7 +3,7 @@ Add an atomic lease partition operation to the existing P02 scheduler so an admi
 ## Decisions already made
 Use a scheduler split operation on a live matching lease and an explicit nonzero retained-memory vector that is a strict subset of the original demand. Under the existing lock, validate exact scheduler lease identity/generation, check any replacement task identity, then atomically retire the original and publish two fresh generation-bound leases whose vectors add up to its demand. Keep original task identity for the active portion, use a new distinct caller-provided task ID for the retained portion, and preserve owner/root and acquisition time semantics. Existing releases remain safe and idempotent. No I/O or callbacks under the lock; do not grant intermediate capacity. Reuse existing vector arithmetic and errors. This task provides the scheduler primitive; engine integration is separate.
 ## Code map
-Repository /Users/rishitsingh/Coding /Yantra. src/yantra/runtime/admission.py and tests/unit/test_v1_admission.py. Existing docs/architecture/resource-admission.md. Do not edit engine files in the state worker scope.
+Repository <repo>. src/yantra/runtime/admission.py and tests/unit/test_v1_admission.py. Existing docs/architecture/resource-admission.md. Do not edit engine files in the state worker scope.
 ## Scope
 Only admission.py, test_v1_admission.py and resource-admission.md. Preserve approved spec. Do not commit, push, deploy, expose credentials or modify other repositories. Host execution, no isolation claims.
 ## Red first

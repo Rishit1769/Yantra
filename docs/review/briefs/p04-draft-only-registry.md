@@ -2,7 +2,7 @@ FORCE-Task: T-R-NO-EMAIL-DELIVERY
 FORCE-Domain: draft-only-authorization
 
 ## Goal
-Enforce the draft-only semantic boundary at trusted registry registration in /Users/rishitsingh/Coding /Yantra. Use approved §1.6, §8.5 and §27.5. Check Git and current code first.
+Enforce the draft-only semantic boundary at trusted registry registration in <repo>. Use approved §1.6, §8.5 and §27.5. Check Git and current code first.
 
 ## Decisions already made
 Reuse MailAdapterRegistration and closed operation classes in draft_policy.py. Provide one explicit adapter registration entry that accepts only operation-classified definitions, checks exact account where required, refuses prohibited and unclassified operations before mutation, and never advertises them. Unknown external write semantics deny; draft write registrations must remain unavailable to engine execution until journal mediation exists. Do not infer authority from names. Existing ordinary trusted local callable registry API is compatible; documented trusted-code residual remains. There are no live connector adapters in current phase. Later skills, schedules, MCP and connector integration must exercise the same invariant.

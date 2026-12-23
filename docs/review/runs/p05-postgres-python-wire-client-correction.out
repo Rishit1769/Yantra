@@ -407,7 +407,7 @@ FORCE lane postgres-persistence fresh session (context limit)
 │  """
 │
 │  from __future__ import annotations
-│ /Users/rishitsingh/.hermes/cache/scratch/probe_httpx.py
+│ <home>/.hermes/cache/scratch/probe_httpx.py
 │ @@ -0,0 +1,15 @@
 │ +import asyncio
 │ +
@@ -543,7 +543,7 @@ FORCE lane postgres-persistence fresh session (context limit)
 │          for chunk in self._chunks:
 │              yield chunk
 │
-│ /Users/rishitsingh/.hermes/cache/scratch/probe_gzip.py
+│ <home>/.hermes/cache/scratch/probe_gzip.py
 │ @@ -0,0 +1,30 @@
 │ +import asyncio
 │ +import traceback

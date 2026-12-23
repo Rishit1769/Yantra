@@ -2,7 +2,7 @@ FORCE-Task: T-F04-context-reuse-authorization
 FORCE-Domain: context-compiler
 
 # Goal
-Supply guarded reusable immutable context definitions with live authorization and expiry on cache hits, including grant/source/model policy scoping. Repository /Users/rishitsingh/Coding /Yantra. Inspect Git and definition cache first. Approved §§7.3 and 7.5, lines 1711–1719 and 1741–1753.
+Supply guarded reusable immutable context definitions with live authorization and expiry on cache hits, including grant/source/model policy scoping. Repository <repo>. Inspect Git and definition cache first. Approved §§7.3 and 7.5, lines 1711–1719 and 1741–1753.
 
 # Decisions already made
 4d553c0 supplies bounded owner+tenant version/digest LRU of immutable trusted definitions; it remains a private pure primitive and caches no access decisions. Add a minimal host-owned cache accessor or extend the existing cache for scoped reusable definition selection, with current authorization and lineage check on every served hit, exact approved context dimensions where applicable, bounded TTL and explicit invalidation. Credentials, protected retrieved text and authorization decisions cannot enter it. Share existing key/digest bounds and avoid building a second storage/cache architecture. Preserve previous direct/pure behavior for current tests where appropriate.

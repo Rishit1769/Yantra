@@ -2,7 +2,7 @@ FORCE-Task: T-F06-http-read
 FORCE-Domain: workspace-execution
 
 ## Goal
-Review and correct recovered partial HTTP read work in /Users/rishitsingh/Coding /Yantra after EXIT=130. See approved §9.4 and §9.7 and the existing HTTP read brief.
+Review and correct recovered partial HTTP read work in <repo> after EXIT=130. See approved §9.4 and §9.7 and the existing HTTP read brief.
 
 ## Decisions already made
 Configured authority alone is insufficient: bind exact approved path and query for each initial target and redirect. Reject encoded separator/ambiguous aliases. Preserve TLS verification and pinned approved public address behavior. Bound caller wait including DNS, and account for DNS calls that cannot be forcibly interrupted without spawning unbounded background work. Preserve partial useful work after inspecting it.

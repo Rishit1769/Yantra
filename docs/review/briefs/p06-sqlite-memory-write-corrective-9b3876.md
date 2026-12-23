@@ -2,7 +2,7 @@ FORCE-Task: T-F10-sqlite-memory-write
 FORCE-Domain: retained-memory
 
 # Goal
-Correct the remaining exact-payload and lock timing gaps in the six-file SQLite write draft. Repository /Users/rishitsingh/Coding /Yantra. Inspect Git and relevant draft files first. Approved §§14.1–14.5, lines 2780–2877.
+Correct the remaining exact-payload and lock timing gaps in the six-file SQLite write draft. Repository <repo>. Inspect Git and relevant draft files first. Approved §§14.1–14.5, lines 2780–2877.
 
 # Decisions already made
 Keep opaque PayloadRef size distinct from the retained snippet. Admission currently approves metadata via RetentionAuthority but the separately supplied raw text can be swapped before the first write with its own digest. Require an independent host authorization of exact record digest plus actual normalized snippet SHA-256 and byte length at the same trusted boundary. Do not use optional source lineage digest as an exact snippet digest. Require trusted clock and authority after obtaining BEGIN IMMEDIATE so waiting on another database writer cannot use stale authority/time. Host callback should be bounded local and never issue SQLite queries through the writer itself. Retain recent fixes and single-writer/backpressure semantics.

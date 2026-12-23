@@ -2,7 +2,7 @@ FORCE-Task: T-F08-postgres-effect-transaction-c
 FORCE-Domain: postgres-persistence
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra implement private trusted PostgreSQL effect settlement C after b551cbe and c1d0b5a. Check current Git and exact scoped diffs first. Approved dream_build.md 2499–2503 and 2727–2734.
+In <repo> implement private trusted PostgreSQL effect settlement C after b551cbe and c1d0b5a. Check current Git and exact scoped diffs first. Approved dream_build.md 2499–2503 and 2727–2734.
 
 # Decisions already made
 Use persisted exact B outbound intent and authorized host-owned evidence, never a caller trust flag. Follow existing SQLite C semantics for exact replay, distinct outcomes, minimal retained receipt, observation, event and continuation CAS in one atomic transaction. Ambiguous outcomes cannot blindly retry or advance continuation. No external call, HTTP route, executor, retry or capability promotion. If a safe full C cannot be completed, report the remaining boundary explicitly.

@@ -2,7 +2,7 @@ FORCE-Task: T-F04-context-assembly-input-bounds
 FORCE-Domain: context-compiler
 
 # Goal
-Bound raw history, schema metadata and input representation work before expensive rendering and estimation at the normal context assembly entry. Repository /Users/rishitsingh/Coding /Yantra. Check Git and current files first. Approved §§7.2–7.5, lines 1698–1753.
+Bound raw history, schema metadata and input representation work before expensive rendering and estimation at the normal context assembly entry. Repository <repo>. Check Git and current files first. Approved §§7.2–7.5, lines 1698–1753.
 
 # Decisions already made
 a425fb3 selects complete authorized schemas; 2b3ea50 and 4089905 add host supplementary context. Compiler caps segments but assembly currently eagerly materializes raw message/schema inputs and tokenizes objective before that cap. Inspect existing typed message limits, then add cheap early appropriate count/byte guards and an explicit bounded history input shape, retaining mandatory recent objective, policy and linked tool groups. Prefer existing cap constants, deterministic behavior and clear typed failure for oversized mandatory/raw material. Preserve innocuous ordinary callers, canonical output and current trust invariants. Indexed persistent history adapter is separate.

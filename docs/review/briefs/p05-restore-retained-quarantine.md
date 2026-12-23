@@ -2,7 +2,7 @@ FORCE-Task: T-F09-restore-effect-quarantine
 FORCE-Domain: sqlite-persistence
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra continue 9ea9185 durable SQLite quarantine. Before editing, check current Git status and exact scoped diffs. Approved anchors dream_build.md 2598–2611, 2644–2653 and 2754–2777. Preserve approved bytes and Status.
+In <repo> continue 9ea9185 durable SQLite quarantine. Before editing, check current Git status and exact scoped diffs. Approved anchors dream_build.md 2598–2611, 2644–2653 and 2754–2777. Preserve approved bytes and Status.
 
 # Decisions already made
 Retain existing fail-closed ordinary open for quarantined restored DBs. Implement the host-only retained-evidence merge and pre-restore claim invalidation seam under one exact writer transaction bound to marker provenance, current scope and trusted authoritative evidence. Missing, incomplete, contradictory, expired or foreign evidence must leave the restored store quarantined and unable to replay writes. Merge only monotone current revocation/deletion tombstones and applicable post-backup evidence, invalidate old claims and classify every unresolved outcome conservatively. If classification cannot complete, preserve quarantine. Do not introduce unblock boolean or a caller-owned trusted assertion. Do not introduce network activity, forced replay or a new policy model.

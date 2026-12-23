@@ -2,7 +2,7 @@ FORCE-Task: T-F07-skill-registry-resolution
 FORCE-Domain: skill-registry
 
 # Goal
-At /Users/rishitsingh/Coding /Yantra check Git and ec99e0f first. Build bounded local skill registry and dependency resolution with reviewed immutable version locks per approved lines 2077–2151.
+At <repo> check Git and ec99e0f first. Build bounded local skill registry and dependency resolution with reviewed immutable version locks per approved lines 2077–2151.
 
 # Decisions already made
 Reuse exact validated SkillPackage and manifest. No request-owned approved flag; explicit independent host review authority for approving a local/imported candidate. Owner/tenant, immutable per version digest pins, revoked/quarantined denial, runtime compatibility and deterministic dependency versions/depth/count/cycle checks. Scope intersection uses existing policy types, never extends grants; email delivery remains unavailable even declared. No executing resources or including metadata as model authority. A bounded in-process host registry is acceptable for this unit; persistence/CLI and context integration are separate.

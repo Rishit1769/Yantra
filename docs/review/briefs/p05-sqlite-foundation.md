@@ -1,5 +1,5 @@
 ## Goal
-Implement the SQLite async persistence foundation for F08 in /Users/rishitsingh/Coding /Yantra. Read approved dream_build.md §12.1–12.2, §12.7–12.8 and docs/specifications/persistence-contract.md.
+Implement the SQLite async persistence foundation for F08 in <repo>. Read approved dream_build.md §12.1–12.2, §12.7–12.8 and docs/specifications/persistence-contract.md.
 ## Decisions already made
 Reuse the active host Principal, typed Storage/SessionRecord, Message and ExecutionEvent contracts, and shared canonical event readers. Implement in stdlib sqlite3 with one bounded writer owning its connection and short bounded read access. Preserve current in-memory API and all public domain formats. Only host passes a file location and principal. Run/event transitions, effect journal, detailed recovery, disk reserve and activation as runtime default follow separate units.
 ## Code map

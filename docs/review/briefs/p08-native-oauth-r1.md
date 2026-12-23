@@ -2,7 +2,7 @@ FORCE-Task: T-F13-native-oauth
 FORCE-Domain: accounts
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra implement the native OAuth connection flows that produce the verified `AccountBinding` (commit 52c0967, src/yantra/integrations/accounts/bindings.py) and store tokens in the `TokenVault`. Spec dream_build.md §17.1, §17.3, §17.4 (lines 3081-3190) and §17.7.1 bullets 1-2 ("Wrong state, redirect, expired pairing, mismatched owner, revoked consent or stolen code cannot bind another account"; unsupported account/tenant policies return actionable error). Run `git status --short` / `git log -3 --oneline` first.
+In <repo> implement the native OAuth connection flows that produce the verified `AccountBinding` (commit 52c0967, src/yantra/integrations/accounts/bindings.py) and store tokens in the `TokenVault`. Spec dream_build.md §17.1, §17.3, §17.4 (lines 3081-3190) and §17.7.1 bullets 1-2 ("Wrong state, redirect, expired pairing, mismatched owner, revoked consent or stolen code cannot bind another account"; unsupported account/tenant policies return actionable error). Run `git status --short` / `git log -3 --oneline` first.
 
 # Decisions already made
 - File src/yantra/integrations/accounts/oauth.py. `ProviderOAuthConfig{provider, client_id (public), authorization_endpoint, token_endpoint, issuer, redirect_mode: loopback, scopes, device_authorization_endpoint?}` — HTTPS endpoints only; NO client secret field (reject extra). Provide built-in google/microsoft defaults only as endpoint constants; client_id comes from maintainer config.

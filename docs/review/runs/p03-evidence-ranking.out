@@ -1,5 +1,5 @@
 ds: lane 'p03-evidence-ranking-r20261130' fresh session (new lane)
-ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p03-evidence-ranking-r20261130.md
+ds: no primer at <repo>/docs/ds-lanes/p03-evidence-ranking-r20261130.md
 │ tests/unit/test_v1_routing_evidence.py
 │ @@ -0,0 +1,279 @@
 │ +"""Deterministic, evidence-guided routing over already eligible models (dream_build 6.3-6.5).

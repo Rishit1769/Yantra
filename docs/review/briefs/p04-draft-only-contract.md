@@ -2,7 +2,7 @@ FORCE-Task: T-R-NO-EMAIL-DELIVERY-contract
 FORCE-Domain: draft-only-authorization
 
 ## Goal
-Define the non-overridable product boundary for mail delivery in /Users/rishitsingh/Coding /Yantra. Use dream_build.md §1.6, §8.5, §18.1–18.3 and §19.2. Check Git and the existing authorization types first.
+Define the non-overridable product boundary for mail delivery in <repo>. Use dream_build.md §1.6, §8.5, §18.1–18.3 and §19.2. Check Git and the existing authorization types first.
 
 ## Decisions already made
 Use a closed operation classification supplied by trusted adapters, never by a model or arbitrary name string. Admit enumerated read and draft operations with an exact account context. Deny explicit delivery, alternate delivery, generic/unclassified mailbox mutations and ambiguous external writes with no approval override. Calendar invitations have their separate effect and do not flow through mail. Model-proposed tool names are not evidence of semantics. A routine grant permits only explicit draft operation(s) under pinned account, purpose, recipient and attachment limits, expiry, current policy/grant epoch and maximum count. A grant record by itself cannot dispatch, and durable debit/claim integration remains P05/P08.

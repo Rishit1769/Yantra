@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-This runbook deploys only the PostgreSQL database container. It does not deploy the YANTRA runtime, Prisma persistence service, Redis, or pgvector. The repository includes `compose.yaml`, `.env.example`, initialization SQL wrapper, and PostgreSQL-native backup/restore scripts. A deployment was completed on `staging-vm` on 2026-10-10; the verification report below records observed results and known limitations.
+This runbook deploys only the PostgreSQL database container. It does not deploy the YANTRA runtime, Prisma persistence service, Redis, or pgvector. The repository includes `compose.yaml`, `.env.example`, initialization SQL wrapper, and PostgreSQL-native backup/restore scripts. A deployment was completed on a staging host on 2026-10-10; the verification report below records observed results and known limitations.
 
 ## Host access and inventory
 
@@ -79,7 +79,7 @@ Record Docker Engine/Compose versions, host OS/kernel, PostgreSQL image digest a
 
 ## Deployment verification report (2026-10-10)
 
-- Host: `staging-vm`, Ubuntu 26.04 LTS, kernel `7.0.0-38-generic`.
+- Host: a Linux staging host (identity and versions are kept in private operator records).
 - Existing Docker Engine 29.1.3 and Compose v5.4.0 were used; no software packages were installed.
 - YANTRA container: PostgreSQL 16.13 Bookworm, pinned by OCI manifest-list digest in Compose; healthy after startup/recreation; restart policy `unless-stopped`.
 - Bind: `127.0.0.1:55432 -> 5432/tcp` only for `yantra-postgres`.
@@ -89,31 +89,31 @@ Record Docker Engine/Compose versions, host OS/kernel, PostgreSQL image digest a
 - Backup/restore: created a custom-format PostgreSQL dump and restored it successfully into a temporary validation database; marker data matched. The temporary validation database was removed. A sample backup remains in the host's ignored `backups/` directory. This verifies one restore test, not an ongoing backup service.
 - Resources: root filesystem reported 6.4 GiB free before pull and 5.8 GiB immediately after pull (88% used); container is limited to 512 MiB and 0.5 CPU. Continue monitoring disk and memory; database growth is not quota-limited.
 - Existing services: the deployed YANTRA database is separate. No existing containers or volumes were intentionally modified or removed.
-- **Security finding:** pre-existing container `prometheus-postgres` remains published on `0.0.0.0:5432` and `[::]:5432`. It was not changed to avoid disrupting another service. This deployment confirms only that the new YANTRA container is loopback-bound; it does not establish that the host has no publicly reachable PostgreSQL service. Review firewall/cloud exposure and remediate the pre-existing binding in a separately approved change.
+- **Security finding:** a pre-existing, unrelated service exposure was observed on the host and reported to the owner. Details are kept in private operator records. This deployment confirms only that the YANTRA container is loopback-bound.
 - Not configured: scheduled backups, encrypted off-host backup replication, restore drill automation, firewall changes, or an automated capacity alert. The provided backup script and retention behavior require an operator scheduler and off-host policy.
-- Credentials: generated randomly on the host and stored only in `/home/rishit/yantra-postgres/.env` with mode `0600`; values are intentionally not reported. Rotate the SSH password shared in the conversation and prefer key-based SSH.
+- Credentials: generated randomly on the host and stored only in `/home/<deploy-user>/yantra-postgres/.env` with mode `0600`; values are intentionally not reported. Use key-based SSH.
 
 ## Recovery verification (2026-12-07)
 
-- SSH to `rishit@staging-vm` succeeded with host verification enabled. PostgreSQL 16.13 Bookworm was healthy on the original `yantra_postgres_data` volume and `yantra_db` network. The listener published only `127.0.0.1:5433`, with restart policy `unless-stopped` and Docker log rotation at three 10 MB files. Server logs recorded completed crash recovery.
-- A loopback SSH forward from MacBook port `15433` returned a PostgreSQL SCRAM-SHA-256 challenge. The original credentials were absent from the inspected deployment directory, container configuration, and local YANTRA configuration. Password authentication and service configuration remain pending an approved credential source or rotation. Use a running SSH forward for a remote runtime URL and port `5433` for an on-host runtime URL.
+- SSH to `<deploy-user>@<staging-host>` succeeded with host verification enabled. PostgreSQL 16.13 Bookworm was healthy on the original `yantra_postgres_data` volume and `yantra_db` network. The listener published only `127.0.0.1:5433`, with restart policy `unless-stopped` and Docker log rotation at three 10 MB files. Server logs recorded completed crash recovery.
+- A loopback SSH forward from operator workstation port `15433` returned a PostgreSQL SCRAM-SHA-256 challenge. The original credentials were absent from the inspected deployment directory, container configuration, and local YANTRA configuration. Password authentication and service configuration remain pending an approved credential source or rotation. Use a running SSH forward for a remote runtime URL and port `5433` for an on-host runtime URL.
 - The staging database was owned by `yantra_migrator` and had zero public tables and no Prisma ledger. The runtime role had neither database nor public-schema CREATE privileges. Both non-admin roles had no superuser, role-creation, database-creation, replication, or bypass-RLS attributes. `yantra_app` had TEMP access through effective database grants.
-- Logical database and roles backups are in `/home/rishit/yantra-logical-backups/recovery-LYvqUANt`. The directory is mode `0700` and `yantra.dump`, `roles.sql` and `SHA256SUMS` are mode `0600`. Both checksums passed. The dump inventory was readable and both backups restored successfully in a disposable, network-isolated container using the staging image. The roles backup contains sensitive authentication material. The original physical backups were preserved.
+- Logical database and roles backups are in `/home/<deploy-user>/yantra-logical-backups/recovery-<id>`. The directory is mode `0700` and `yantra.dump`, `roles.sql` and `SHA256SUMS` are mode `0600`. Both checksums passed. The dump inventory was readable and both backups restored successfully in a disposable, network-isolated container using the staging image. The roles backup contains sensitive authentication material. The original physical backups were preserved.
 - The three committed migration SQL files applied in order as the migration owner on the exact staging image. This SQL-only trial created 27 application tables, 91 indexes and 53 constraints. Prisma's deployment job adds its ledger table and primary key, giving the 28 total tables, 92 indexes and 54 constraints previously observed with `prisma migrate deploy`.
 - The current working-tree service requires the untracked fourth migration for confirmed execution evidence. Its recorder writes `execution_evidence` and its successful settlement path reads it. Keep staging migration and service deployment paused until the service revision and its migration chain are approved together.
-- The host had four CPUs, 2.2 GiB available memory, and 8.6 GiB free disk at 82% usage. PostgreSQL used about 50 MiB of its 768 MiB container limit. No YANTRA user cron entry or named system timer was observed. Schedule the existing protected backup procedure once the deployment identity and scheduler scope are established.
+- PostgreSQL used about 50 MiB of its 768 MiB container limit. No YANTRA user cron entry or named system timer was observed. Schedule the existing protected backup procedure once the deployment identity and scheduler scope are established.
 
 No staging schema, role grants or service units changed during this recovery verification. A future rollback of a failed deployment should stop the persistence service and preserve the original volume. Verify the selected backup in isolation before any separately authorized staging restore.
 
 ## Staging credential rotation and backup schedule
 
-On 2026-12-07, no active consumers were found for the three YANTRA database roles. Each role received an independent 256-bit password stored with SCRAM-SHA-256. The published staging TCP listener accepted all three new credentials and rejected a wrong password for each role. The MacBook authenticated as `yantra_app` through its loopback SSH forward.
+On 2026-12-07, no active consumers were found for the three YANTRA database roles. Each role received an independent 256-bit password stored with SCRAM-SHA-256. The published staging TCP listener accepted all three new credentials and rejected a wrong password for each role. The operator workstation authenticated as `yantra_app` through its loopback SSH forward.
 
-Staging stores the Compose settings in `/home/rishit/yantra-postgres/.env` and the separate runtime and migration URLs in `.env.runtime` and `.env.migration` in the same directory. Each file is mode `0600`. The MacBook uses the ignored `infra/persistence-service/.env.staging` runtime file with local port `15433`. No service uses the administrative role.
+Staging stores the Compose settings in `/home/<deploy-user>/yantra-postgres/.env` and the separate runtime and migration URLs in `.env.runtime` and `.env.migration` in the same directory. Each file is mode `0600`. The operator workstation uses the ignored `infra/persistence-service/.env.staging` runtime file with local port `15433`. No service uses the administrative role.
 
-The post-rotation database and roles backups are in `/home/rishit/yantra-logical-backups/predeploy-cbLCfjOw`. Both SHA-256 checks passed, and both backups restored successfully on the exact PostgreSQL 16.13 image in isolation. The earlier logical and physical recovery backups remain separate.
+The post-rotation database and roles backups are in `/home/<deploy-user>/yantra-logical-backups/predeploy-<id>`. Both SHA-256 checks passed, and both backups restored successfully on the exact PostgreSQL 16.13 image in isolation. The earlier logical and physical recovery backups remain separate.
 
-The `rishit` crontab runs `/home/rishit/yantra-postgres/bin/postgres-backup-staging.sh` daily at 03:25 server time. The script uses a lock, logs failures to syslog under `yantra-postgres-backup`, verifies the archive inventory and SHA-256, and retains seven daily and four ISO-weekly copies under `/home/rishit/yantra-logical-backups/scheduled`. Retention applies only inside that managed directory. The scheduled database dump uses the migration role over the local container socket to preserve ownership and grants.
+The `<deploy-user>` crontab runs `/home/<deploy-user>/yantra-postgres/bin/postgres-backup-staging.sh` daily at 03:25 server time. The script uses a lock, logs failures to syslog under `yantra-postgres-backup`, verifies the archive inventory and SHA-256, and retains seven daily and four ISO-weekly copies under `/home/<deploy-user>/yantra-logical-backups/scheduled`. Retention applies only inside that managed directory. The scheduled database dump uses the migration role over the local container socket to preserve ownership and grants.
 
 To rehearse a restore, verify the chosen directory with `sha256sum -c SHA256SUMS`, check the archive with `pg_restore --list yantra.dump`, then restore to an isolated matching PostgreSQL instance with the required roles provisioned. Use the separate protected pre-deployment role export only when restoring roles is necessary. Same-machine backups do not protect against total disk or server failure.
 

@@ -2,7 +2,7 @@ FORCE-Task: T-F15-cli-tui
 FORCE-Domain: cli
 
 # Goal
-Repository: /Users/rishitsingh/Coding /Yantra (note the space in the path). Implement the YANTRA v1 CLI command catalogue and a line-mode TUI as thin adapters over the existing SDK (`src/yantra/sdk/runtime.py`) and runtime service client (`src/yantra/runtime/service/client.py`). Spec anchors: dream_build.md sections 23.4, 23.5 and 23.5.1 (lines ~3986-4036). Do not edit dream_build.md.
+Repository: <repo> (note the space in the path). Implement the YANTRA v1 CLI command catalogue and a line-mode TUI as thin adapters over the existing SDK (`src/yantra/sdk/runtime.py`) and runtime service client (`src/yantra/runtime/service/client.py`). Spec anchors: dream_build.md sections 23.4, 23.5 and 23.5.1 (lines ~3986-4036). Do not edit dream_build.md.
 
 # Decisions already made
 - Keep existing commands (`doctor`, `providers`, `models`, `quickstart`, `--version`) working; existing tests in tests/unit/test_cli.py and test_smoke_cli.py must keep passing.

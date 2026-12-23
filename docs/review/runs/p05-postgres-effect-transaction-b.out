@@ -124,7 +124,7 @@ FORCE lane postgres-persistence resuming local-af09414ad372227527360902bede86347
 │  /// Continuation state for a batched external response: which proposal position
 │  /// is next and whether a pending approval still blocks progress.
 │  model BatchContinuation {
-│ /Users/rishitsingh/.hermes/cache/scratch/pgprobe/createdb.mjs
+│ <home>/.hermes/cache/scratch/pgprobe/createdb.mjs
 │ @@ -0,0 +1,15 @@
 │ +import { createRequire } from "node:module";
 │ +import path from "node:path";
@@ -141,7 +141,7 @@ FORCE lane postgres-persistence resuming local-af09414ad372227527360902bede86347
 │ +} finally {
 │ +  await admin.end();
 │ +}
-│ /Users/rishitsingh/.hermes/cache/scratch/pgprobe/encode.mjs
+│ <home>/.hermes/cache/scratch/pgprobe/encode.mjs
 │ @@ -0,0 +1 @@
 │ +process.stdout.write(encodeURIComponent(process.argv[2]));
 │ infra/persistence-service/prisma/migrations/20261202040000_effect_outbound_intent/migration.sql

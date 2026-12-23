@@ -2,7 +2,7 @@ FORCE-Task: T-F15-inspector
 FORCE-Domain: inspector
 
 # Goal
-Repository: /Users/rishitsingh/Coding /Yantra (path has a space). Add an optional run inspector (dream_build.md 23.4 Inspector row, 23.5 lines ~4018-4036, line 3971). It must provide: an authenticated run timeline, task DAG, tool outcomes, cost estimates, failure details and filtered export. It runs only when explicitly opened. No permanent Next.js server, and the core must not import it. The spec says the Next.js/TypeScript/Tailwind presentation "may" be used if benchmarks justify it. For now, implement a dependency-free stdlib backend that the future frontend can reuse, plus a minimal server-rendered HTML view.
+Repository: <repo> (path has a space). Add an optional run inspector (dream_build.md 23.4 Inspector row, 23.5 lines ~4018-4036, line 3971). It must provide: an authenticated run timeline, task DAG, tool outcomes, cost estimates, failure details and filtered export. It runs only when explicitly opened. No permanent Next.js server, and the core must not import it. The spec says the Next.js/TypeScript/Tailwind presentation "may" be used if benchmarks justify it. For now, implement a dependency-free stdlib backend that the future frontend can reuse, plus a minimal server-rendered HTML view.
 
 # Decisions
 - Package `src/yantra/inspector/`:

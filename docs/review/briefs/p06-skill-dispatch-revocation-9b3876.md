@@ -2,7 +2,7 @@ FORCE-Task: T-F07-skill-dispatch-revocation
 FORCE-Domain: skill-registry
 
 # Goal
-Ensure revoking an exact pinned skill prevents new dispatch under that skill's contribution in the normal local engine. Repository /Users/rishitsingh/Coding /Yantra. Check Git and relevant files first. Approved §§10.2–10.4.1, lines 2114–2147, plus 1690–1708 context trust.
+Ensure revoking an exact pinned skill prevents new dispatch under that skill's contribution in the normal local engine. Repository <repo>. Check Git and relevant files first. Approved §§10.2–10.4.1, lines 2114–2147, plus 1690–1708 context trust.
 
 # Decisions already made
 1c30dc4 supplies fixed exact full-graph per-turn skill resource pin and lower-trust supplements. It cannot prevent a model response from using a now-revoked skill after the model call. Reuse live policy/registry checks at the engine's existing tool authorization points, including reauthorization after approval waits and before irreversible dispatch. An explicit host-bound skill contribution may only narrow access; preserve base run permissions outside that contribution, no grants from package text, and no default behavior change. Consider existing approved effect journal/playback boundaries, avoid expanding authority or unnecessary new interfaces.

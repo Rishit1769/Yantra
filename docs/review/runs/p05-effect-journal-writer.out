@@ -1,5 +1,5 @@
 FORCE lane sqlite-persistence fresh session (context limit)
-│ /Users/rishitsingh/.hermes/cache/scratch/build_effect_schema.py
+│ <home>/.hermes/cache/scratch/build_effect_schema.py
 │ @@ -0,0 +1,66 @@
 │ +import hashlib
 │ +import re
@@ -67,7 +67,7 @@ FORCE lane sqlite-persistence fresh session (context limit)
 │ +spec.loader.exec_module(mod)
 │ +print("module statements:", len(mod.MIGRATION_3_STATEMENTS))
 │ +print("module checksum:", checksum(mod.MIGRATION_3_STATEMENTS))
-│ /Users/rishitsingh/.hermes/cache/scratch/print_checksums.py
+│ <home>/.hermes/cache/scratch/print_checksums.py
 │ @@ -0,0 +1,6 @@
 │ +from yantra.storage import sqlite
 │ +

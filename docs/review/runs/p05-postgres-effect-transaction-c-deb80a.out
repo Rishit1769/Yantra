@@ -96,7 +96,7 @@ FORCE lane postgres-persistence fresh session (context limit)
 │ @@ -0,0 +1,24 @@
 │ +import re, glob, collections
 │ +
-│ +root = "/Users/rishitsingh/Coding /Yantra/infra/persistence-service"
+│ +root = "<repo>/infra/persistence-service"
 │ +
 │ +
 │ +def split_stmts(src):

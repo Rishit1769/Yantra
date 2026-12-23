@@ -2,7 +2,7 @@ FORCE-Task: T-F14-relay-connection
 FORCE-Domain: remote
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra implement the host's outbound authenticated relay connection client. Spec dream_build.md §21.4, §21.5 and §21.7 (lines 3720-3800). Builds on verified src/yantra/remote/{contracts,ingress,pairing}.py (commit 6ff8321). The optional extra `remote` (websockets, cryptography) already exists in pyproject (commit 869c3b5) — do not edit pyproject/uv.lock. Run `git status --short` / `git log -3 --oneline` first.
+In <repo> implement the host's outbound authenticated relay connection client. Spec dream_build.md §21.4, §21.5 and §21.7 (lines 3720-3800). Builds on verified src/yantra/remote/{contracts,ingress,pairing}.py (commit 6ff8321). The optional extra `remote` (websockets, cryptography) already exists in pyproject (commit 869c3b5) — do not edit pyproject/uv.lock. Run `git status --short` / `git log -3 --oneline` first.
 
 # Decisions already made
 - New file src/yantra/remote/connection.py; import websockets/cryptography lazily inside functions/classes so `import yantra.remote` works without the extra.

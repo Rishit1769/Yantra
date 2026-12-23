@@ -594,7 +594,7 @@ FORCE lane retained-memory resuming local-c2a78057cb9c59d952d9243abfea5d6b582198
 │  from uuid import UUID, uuid4
 │
 │  import pytest
-│ /Users/rishitsingh/.hermes/cache/scratch/red_invalidation.py
+│ <home>/.hermes/cache/scratch/red_invalidation.py
 │ @@ -0,0 +1,9 @@
 │ +from pathlib import Path
 │ +

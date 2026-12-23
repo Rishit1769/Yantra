@@ -2,7 +2,7 @@ FORCE-Task: T-F20-postgres-leases
 FORCE-Domain: postgres-coordination
 
 # Goal
-Repository: /Users/rishitsingh/Coding /Yantra (path has a space). Add a PostgreSQL-authoritative implementation of the distributed `LeaseStore` protocol. Spec: dream_build.md 26.1 Distributed row, 26.2 and 26.5 (lines 4264-4400); PostgreSQL is authoritative and Redis is not used. Do not edit dream_build.md.
+Repository: <repo> (path has a space). Add a PostgreSQL-authoritative implementation of the distributed `LeaseStore` protocol. Spec: dream_build.md 26.1 Distributed row, 26.2 and 26.5 (lines 4264-4400); PostgreSQL is authoritative and Redis is not used. Do not edit dream_build.md.
 
 # Existing pieces
 - Python protocol and reference semantics: src/yantra/distributed/store.py (`LeaseStore`, `InMemoryLeaseStore`) and coordinator.py.

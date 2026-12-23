@@ -1,6 +1,6 @@
 FORCE lane workspace-execution resuming local-0b7b0f1c5d91e2cc99b46aa79e925cebb66deac086ef7a2e03967e08981bfa60
 ↻ Resumed session local-0b7b0f1c5d91e2cc99b46aa79e925cebb66deac086ef7a2e03967e08981bfa60 (1 user message, 84 total messages)
-│ /Users/rishitsingh/.hermes/cache/scratch/httpcore_probe.py
+│ <home>/.hermes/cache/scratch/httpcore_probe.py
 │ @@ -0,0 +1,62 @@
 │ +import httpcore
 │ +import ssl
@@ -64,7 +64,7 @@ FORCE lane workspace-execution resuming local-0b7b0f1c5d91e2cc99b46aa79e925cebb6
 │ +    print("body", body)
 │ +print("connect_host", backend.connect_host, "sni", stream.sni, "closed", stream.closed)
 │ +print("req bytes", stream.written[:160])
-│ /Users/rishitsingh/.hermes/cache/scratch/httpcore_probe2.py
+│ <home>/.hermes/cache/scratch/httpcore_probe2.py
 │ @@ -0,0 +1,62 @@
 │ +import httpcore
 │ +import ssl
@@ -128,7 +128,7 @@ FORCE lane workspace-execution resuming local-0b7b0f1c5d91e2cc99b46aa79e925cebb6
 │ +    resp.stream.close()
 │ +    print("body", body)
 │ +print("connect_host", backend.connect_host, "sni", stream.sni, "closed", stream.closed)
-│ /Users/rishitsingh/.hermes/cache/scratch/httpcore_probe3.py
+│ <home>/.hermes/cache/scratch/httpcore_probe3.py
 │ @@ -0,0 +1,73 @@
 │ +import httpcore
 │ +import ssl

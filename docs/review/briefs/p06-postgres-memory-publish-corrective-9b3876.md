@@ -2,7 +2,7 @@ FORCE-Task: T-F10-postgres-memory-publish
 FORCE-Domain: postgres-persistence
 
 # Goal
-Close stale and premature authorization gaps in the three-file uncommitted PostgreSQL writer. Repository /Users/rishitsingh/Coding /Yantra. Check Git and relevant drafts first. Approved §§12.7 and 14.1–14.5, lines 2559–2569 and 2780–2877.
+Close stale and premature authorization gaps in the three-file uncommitted PostgreSQL writer. Repository <repo>. Check Git and relevant drafts first. Approved §§12.7 and 14.1–14.5, lines 2559–2569 and 2780–2877.
 
 # Decisions already made
 Keep exact epoch lock, serializable retry and atomic replay checks. The draft samples retention and protected lexical projection concurrently before opening the transaction: unauthorized content may be accessed before consent, and retries can commit stale grants. Move current retention and projection decision inside each attempt after exact scope/epoch lock, current DB time and revocation gate. Authorize retention before requesting any lexical projection. Re-sample DB time after host calls and deny an expired grant before applying evidence. Bind both host responses to the exact immutable record, scope and current epoch beyond memoryId alone. Host ports are bounded, local and must not reenter this writer or perform outbound requests. Use explicit finite expiry for this portable retained-record writer, consistent with the verified Python admission contract; remove arbitrary 100-year fallback.

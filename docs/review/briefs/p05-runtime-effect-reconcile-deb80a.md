@@ -2,7 +2,7 @@ FORCE-Task: T-F09-effect-reconcile
 FORCE-Domain: effect-recovery
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra review current Git and scope, then close the runtime effect reconciliation gap under approved lines 2644–2653 and 2727–2777. Focus on the verified recovery proposal boundary after authoritatively retained provider evidence or human review. Separate SQLite worker owns all restore/storage files.
+In <repo> review current Git and scope, then close the runtime effect reconciliation gap under approved lines 2644–2653 and 2727–2777. Focus on the verified recovery proposal boundary after authoritatively retained provider evidence or human review. Separate SQLite worker owns all restore/storage files.
 
 # Decisions already made
 Reuse existing recovery journal classification, canonical exact identities, checkpoint and trusted evidence ports. Preserve separate unknown, accepted, confirmed, partial and failed outcomes. Unknown can never authorize a replay. New recovery run must link to original and have explicit budget; do not reopen original. Where an authorized evidence input needed for actual reconciliation is absent, preserve fail-closed behavior and document the precise gap. No connector/network probing or external writes. Preserve approved spec.

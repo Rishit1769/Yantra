@@ -2,7 +2,7 @@ FORCE-Task: T-F04-context-definition-cache
 FORCE-Domain: context-compiler
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra, check Git status and exact partials first. Approved dream_build.md 1711–1719. Preserve specification bytes and Status.
+In <repo>, check Git status and exact partials first. Approved dream_build.md 1711–1719. Preserve specification bytes and Status.
 
 # Decisions already made
 Existing cache draft exposes lookups and all keys by caller-supplied owner labels. Bind it to an authenticated host principal (or require exact separate trusted principal on every operation), prevent cross-scope lookup/insertion/enumeration, keep bytes and LRU bounded. Test foreign keys and existing eviction. No engine changes.

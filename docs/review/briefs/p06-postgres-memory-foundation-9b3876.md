@@ -2,7 +2,7 @@ FORCE-Task: T-F10-postgres-memory-schema
 FORCE-Domain: postgres-persistence
 
 # Goal
-Add durable PostgreSQL schema foundations for protected keyword memory without exposing new HTTP behavior. Repository: /Users/rishitsingh/Coding /Yantra. Check current Git and migrations first. Approved §§12.6–12.7 and 14.2–14.5, lines 2527–2569 and 2815–2877.
+Add durable PostgreSQL schema foundations for protected keyword memory without exposing new HTTP behavior. Repository: <repo>. Check current Git and migrations first. Approved §§12.6–12.7 and 14.2–14.5, lines 2527–2569 and 2815–2877.
 
 # Decisions already made
 The existing protected MemorySearchStore port intentionally fails closed if no host owns current content. MemoryRecord stores only protected locator and minimal metadata. Preserve this architecture. Add schema foundations for scoped protected lexical index and authoritative expiry, revocation and epoch evidence, with no external embedding, new public privilege or plaintext in the existing metadata. Existing records with absent evidence must remain unavailable. If an existing protected corpus architecture constrains implementation, preserve it and document the boundary. No route or capability changes in this slice.

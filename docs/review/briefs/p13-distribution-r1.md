@@ -2,7 +2,7 @@ FORCE-Task: T-F19
 FORCE-Domain: distribution
 
 # Goal
-Repository: /Users/rishitsingh/Coding /Yantra (path has a space). Implement the locally verifiable parts of dream_build.md §29.1 (lines 4662-4679) and §29.8 (lines 5024-5043). Do not edit dream_build.md. Do not change the package version (src/yantra/_version.py stays 0.2.0). Do not tag, publish, push or sign; those require release authorization.
+Repository: <repo> (path has a space). Implement the locally verifiable parts of dream_build.md §29.1 (lines 4662-4679) and §29.8 (lines 5024-5043). Do not edit dream_build.md. Do not change the package version (src/yantra/_version.py stays 0.2.0). Do not tag, publish, push or sign; those require release authorization.
 
 # Decisions
 1. sdist hygiene: change [tool.hatch.build.targets.sdist] in pyproject.toml so that docs/review/**, *.out, run logs, .env*, dist/ and caches are excluded, even when present untracked in the working tree. Extend src/yantra/devtools/artifacts.py verify_artifacts to fail if any such path appears in an archive. Extend tests/unit/test_release_artifacts.py.

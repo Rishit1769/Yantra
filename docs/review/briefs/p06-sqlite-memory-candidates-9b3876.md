@@ -2,7 +2,7 @@ FORCE-Task: T-F10-sqlite-memory-candidates
 FORCE-Domain: retained-memory
 
 # Goal
-Implement private bounded indexed SQLite retained-memory candidate selection, separate from serving and hydration. Repository /Users/rishitsingh/Coding /Yantra. Check Git and relevant files first. Approved §§14.2–14.5, lines 2815–2877.
+Implement private bounded indexed SQLite retained-memory candidate selection, separate from serving and hydration. Repository <repo>. Check Git and relevant files first. Approved §§14.2–14.5, lines 2815–2877.
 
 # Decisions already made
 8c9938b supplies schema; 40b0899 supplies exact authorized writer. Use the process's existing SQLite reader engine and principal-bound view, never a second unguarded database connection. Reuse typed MemoryRecord/Query and shared tokenizer. Query candidate IDs and minimal metadata only from indexed terms, current owner/tenant, kind, time, allowed scope, expiry and tombstone state. Keep candidate count and term sampling bounded, rank deterministically and avoid reading snippet payloads here. Respect restore quarantine and leave any capability off until lineage and hydration integration. Require host-trusted time and existing scope authorization, no caller-self-grant.

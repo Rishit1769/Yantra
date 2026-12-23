@@ -2,7 +2,7 @@ FORCE-Task: T-F10-postgres-memory-revocation
 FORCE-Domain: postgres-persistence
 
 # Goal
-Add private host-authorized PostgreSQL retained-memory revocation, atomically fencing retrieval and publication. Repository /Users/rishitsingh/Coding /Yantra. Check Git and exact source first. Approved §§12.7 and 14.3–14.5, lines 2559–2569 and 2838–2877.
+Add private host-authorized PostgreSQL retained-memory revocation, atomically fencing retrieval and publication. Repository <repo>. Check Git and exact source first. Approved §§12.7 and 14.3–14.5, lines 2559–2569 and 2838–2877.
 
 # Decisions already made
 93141ef writes exact authorized retained evidence under epoch lock; 17a6ebb rechecks protected hydration. Reuse same lock/clock transaction with current independent deletion authority, exact principal, target, expected epoch and idempotency/canonical evidence as supported by current schema. Atomically append permanent record tombstone and increment appropriate existing scope epoch; remove its derived lexical/evidence rows and preserve minimal evidence. Scope revocation must stay scope-bound. Stale writes and hydration fail closed. Do not remove protected external payload or mutate unrelated records; physical cleanup, restore and correction/reprojection remain separate. Document any temporary unavailability of older epoch content.

@@ -2,7 +2,7 @@ FORCE-Task: T-F08-postgres-effect-transaction-b
 FORCE-Domain: postgres-persistence
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra, implement PostgreSQL trusted store Transaction B only. Start with current Git status, log and exact file diffs. A is committed at b551cbe. Approved dream_build.md 2493–2503, 2706–2730. Preserve its bytes and Status.
+In <repo>, implement PostgreSQL trusted store Transaction B only. Start with current Git status, log and exact file diffs. A is committed at b551cbe. Approved dream_build.md 2493–2503, 2706–2730. Preserve its bytes and Status.
 
 # Decisions already made
 Bind exact persisted A claim by its canonical digest, including claim UUID, scoped identities, effect/attempt, run/task, execution/invocation, approval, proposal, policy, destination, idempotency and live worker fence. A proves authorization, never execution. Review current A contracts and schema before extending. Re-read DB clock after locks, resample trusted policy, require latest live exact worker fence, approval consumption bound to A, and live run/claim deadline. Atomically redeem once using scoped exact CAS, advance outbound intent and append ordered event. Second call cannot dispatch. Leave full capabilities false. No HTTP route, external call, executor, C, fresh effect provision or retry changes.

@@ -2,7 +2,7 @@ FORCE-Task: T-F09-restore-later-run-coverage
 FORCE-Domain: sqlite-persistence
 
 # Goal
-At /Users/rishitsingh/Coding /Yantra, check Git first and extend ab9edaf with the missing SQLite retained-record coverage for runs that exist only after the backup. Approved dream_build.md 2607–2612 and 2774–2777.
+At <repo>, check Git first and extend ab9edaf with the missing SQLite retained-record coverage for runs that exist only after the backup. Approved dream_build.md 2607–2612 and 2774–2777.
 
 # Decisions already made
 Do not release quarantine in this unit. Discover whether existing trusted retained records can represent later-only scoped runs without fabricating snapshot rows. Reuse exact host attestation, inventory, effect evidence and atomic reconciliation. Invalidate every known later-only claim and conservatively report outstanding outcomes. Refuse malformed, foreign, duplicate, stale or conflicting evidence without partial writes. No caller-owned authority or blind replay. If the seam cannot safely prove scope, report the precise gap. Retained-source composition, artifact revocations and release stay tracked.

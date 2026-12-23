@@ -2,7 +2,7 @@ FORCE-Task: T-F05
 FORCE-Domain: tool-authorization
 
 ## Goal
-Complete the P04 process-local approval contract in /Users/rishitsingh/Coding /Yantra. Use approved spec §8.1–8.4 and §27.2. HEAD after recovery includes exact dispatch b7d2122. Check Git and current implementation before editing.
+Complete the P04 process-local approval contract in <repo>. Use approved spec §8.1–8.4 and §27.2. HEAD after recovery includes exact dispatch b7d2122. Check Git and current implementation before editing.
 
 ## Decisions already made
 Extend existing trusted ApprovalProvider callback for exact mode with a bounded, immutable preview composed by host code from the actual validated invocation and exact source/account, expiry, execution identity and digest. Validate any approving host identity against authenticated owner/tenant/instance and existing host trust context. Preserve legacy registration and approval APIs for established local trusted integrations. Reuse request/decision and atomic in-memory store. Preview is transient and private to the trusted callback; omit its content from model prompts, telemetry and debug output. Pin the same execution ID through approval and claim and check expiry immediately before digest-authorized dispatch. Consequential external effects remain disabled until P05 journal exists.

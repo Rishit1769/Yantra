@@ -4,7 +4,7 @@ FORCE-Lane-Slot: 2
 FORCE-Parallel-Reason: Registry wiring for file tools uses the committed workspace primitive and has no shared files with HTTP recovery.
 
 ## Goal
-Expose scoped workspace reads through normal trusted registrations in /Users/rishitsingh/Coding /Yantra using approved §9.3 and §9.7. Inspect current git status, tools and tests first.
+Expose scoped workspace reads through normal trusted registrations in <repo> using approved §9.3 and §9.7. Inspect current git status, tools and tests first.
 
 ## Decisions already made
 The application explicitly constructs and registers only read operations using a host-owned immutable root. Caller paths are relative; never let model input select the root, owner or policy. Typed limits and bounded results respect both workspace and registry ceilings and return portable normalized observations. No constructor-side activation or automatic installation. A tool-level denial maps to a bounded error without revealing root path or untrusted payload. Writes remain direct primitives pending durable effect integration.

@@ -1,8 +1,8 @@
 FORCE lane postgres-coordination fresh session (new lane)
-│ /Users/rishitsingh/.hermes/cache/scratch/openapi-peek.mjs
+│ <home>/.hermes/cache/scratch/openapi-peek.mjs
 │ @@ -0,0 +1,13 @@
 │ +import { readFileSync } from "node:fs";
-│ +const p = "/Users/rishitsingh/Coding /Yantra/infra/persistence-service/contracts/openapi.v1.json";
+│ +const p = "<repo>/infra/persistence-service/contracts/openapi.v1.json";
 │ +const d = JSON.parse(readFileSync(p, "utf8"));
 │ +console.log("PATHS", Object.keys(d.paths));
 │ +console.log("SCHEMAS", Object.keys(d.components.schemas));
@@ -235,7 +235,7 @@ FORCE lane postgres-coordination fresh session (new lane)
 │    ];
 │    for (const [label, pattern] of CUSTOM_REQUIRED) {
 │      if (!pattern.test(customSql)) fail(`custom DDL is missing ${label}`);
-│ /Users/rishitsingh/.hermes/cache/scratch/contracts-append.ts
+│ <home>/.hermes/cache/scratch/contracts-append.ts
 │ @@ -0,0 +1,454 @@
 │ +
 │ +/**
@@ -316,7 +316,7 @@ FORCE lane postgres-coordination fresh session (new lane)
 │ +  readonly scope: string;
 │ +  readonly lineage: readonly string[];
 │ … omitted 376 diff line(s) across 1 additional file(s)/section(s)
-│ /Users/rishitsingh/.hermes/cache/scratch/contracts-append.ts
+│ <home>/.hermes/cache/scratch/contracts-append.ts
 │ @@ -274,17 +274,14 @@
 │      if (!Array.isArray(lineageRaw) || lineageRaw.length > 64) {
 │        throw new ValidationError(`${field}[${index}].lineage must be an array of at most 64 strings`);
@@ -515,7 +515,7 @@ FORCE lane postgres-coordination fresh session (new lane)
 │    readonly #client: PrismaClient;
 │    readonly #effectAuthority: TrustedEffectAuthority | null;
 │
-│ /Users/rishitsingh/.hermes/cache/scratch/prisma-coordination-methods.ts
+│ <home>/.hermes/cache/scratch/prisma-coordination-methods.ts
 │ @@ -0,0 +1,725 @@
 │ +  // -- distributed coordination (dream_build.md 26.2, 26.5) ---------------
 │ +
@@ -596,13 +596,13 @@ FORCE lane postgres-coordination fresh session (new lane)
 │ +          lease: null,
 │ +        };
 │ … omitted 647 diff line(s) across 1 additional file(s)/section(s)
-│ /Users/rishitsingh/.hermes/cache/scratch/insert-coordination.mjs
+│ <home>/.hermes/cache/scratch/insert-coordination.mjs
 │ @@ -0,0 +1,19 @@
 │ +import { readFileSync, writeFileSync } from "node:fs";
 │ +
-│ +const targetPath = "/Users/rishitsingh/Coding /Yantra/infra/persistence-service/src/prisma-store.ts";
-│ +const methodsPath = "/Users/rishitsingh/.hermes/cache/scratch/prisma-coordination-methods.ts";
-│ +const helpersPath = "/Users/rishitsingh/.hermes/cache/scratch/prisma-coordination-helpers.ts";
+│ +const targetPath = "<repo>/infra/persistence-service/src/prisma-store.ts";
+│ +const methodsPath = "<home>/.hermes/cache/scratch/prisma-coordination-methods.ts";
+│ +const helpersPath = "<home>/.hermes/cache/scratch/prisma-coordination-helpers.ts";
 │ +let source = readFileSync(targetPath, "utf8");
 │ +const methods = readFileSync(methodsPath, "utf8");
 │ +const helpers = readFileSync(helpersPath, "utf8");
@@ -617,7 +617,7 @@ FORCE lane postgres-coordination fresh session (new lane)
 │ +
 │ +writeFileSync(targetPath, source);
 │ +console.log("inserted", methods.length, helpers.length);
-│ /Users/rishitsingh/.hermes/cache/scratch/prisma-coordination-helpers.ts
+│ <home>/.hermes/cache/scratch/prisma-coordination-helpers.ts
 │ @@ -0,0 +1,79 @@
 │ +interface CoordinationTaskRow {
 │ +  taskId: string;
@@ -790,7 +790,7 @@ FORCE lane postgres-coordination fresh session (new lane)
 │        throw new NotFoundError("the requested route does not exist");
 │      } catch (error) {
 │        return errorResponse(error);
-│ /Users/rishitsingh/.hermes/cache/scratch/http-coordination.ts
+│ <home>/.hermes/cache/scratch/http-coordination.ts
 │ @@ -0,0 +1,220 @@
 │ +async function routeCoordination(
 │ +  context: RouteContext,
@@ -871,22 +871,22 @@ FORCE lane postgres-coordination fresh session (new lane)
 │ +  crossCheckIdentity(body, context.identity);
 │ +  const task = await requireCoordinationStore(context.store).registerTask(
 │ … omitted 142 diff line(s) across 1 additional file(s)/section(s)
-│ /Users/rishitsingh/.hermes/cache/scratch/insert-http.mjs
+│ <home>/.hermes/cache/scratch/insert-http.mjs
 │ @@ -0,0 +1,10 @@
 │ +import { readFileSync, writeFileSync } from "node:fs";
 │ +
-│ +const target = "/Users/rishitsingh/Coding /Yantra/infra/persistence-service/src/http.ts";
-│ +const insert = readFileSync("/Users/rishitsingh/.hermes/cache/scratch/http-coordination.ts", "utf8");
+│ +const target = "<repo>/infra/persistence-service/src/http.ts";
+│ +const insert = readFileSync("<home>/.hermes/cache/scratch/http-coordination.ts", "utf8");
 │ +let source = readFileSync(target, "utf8");
 │ +const marker = "function requireEffectAuthorization(store: PersistenceStore): EffectAuthorizationStore {";
 │ +if (!source.includes(marker)) throw new Error("marker not found");
 │ +source = source.replace(marker, `${insert}${marker}`);
 │ +writeFileSync(target, source);
 │ +console.log("inserted");
-│ /Users/rishitsingh/.hermes/cache/scratch/update-index.mjs
+│ <home>/.hermes/cache/scratch/update-index.mjs
 │ @@ -0,0 +1,16 @@
 │ +import { readFileSync, writeFileSync } from "node:fs";
-│ +const p = "/Users/rishitsingh/Coding /Yantra/infra/persistence-service/src/index.ts";
+│ +const p = "<repo>/infra/persistence-service/src/index.ts";
 │ +let s = readFileSync(p, "utf8");
 │ +const names = [
 │ +  "COORDINATION_CODES","COORDINATION_EFFECT_OUTCOMES","COORDINATION_EFFECT_STATES","COORDINATION_LEASE_STATES","COORDINATION_RESOLUTIONS","COORDINATION_SCHEMA_VERSION","COORDINATION_TASK_STATUSES",
@@ -901,11 +901,11 @@ FORCE lane postgres-coordination fresh session (new lane)
 │ +s = s.replace(storeMarker, "  AdmittedMemorySearchStore,\n  CoordinationLeaseStore,\n");
 │ +writeFileSync(p, s);
 │ +console.log("index updated");
-│ /Users/rishitsingh/.hermes/cache/scratch/update-openapi.mjs
+│ <home>/.hermes/cache/scratch/update-openapi.mjs
 │ @@ -0,0 +1,429 @@
 │ +import { readFileSync, writeFileSync } from "node:fs";
 │ +
-│ +const p = "/Users/rishitsingh/Coding /Yantra/infra/persistence-service/contracts/openapi.v1.json";
+│ +const p = "<repo>/infra/persistence-service/contracts/openapi.v1.json";
 │ +const d = JSON.parse(readFileSync(p, "utf8"));
 │ +
 │ +const codes = [
@@ -1176,7 +1176,7 @@ FORCE lane postgres-coordination fresh session (new lane)
 │      default:
 │        throw new Error(`no fixture for ${operationId}`);
 │    }
-│ /Users/rishitsingh/.hermes/cache/scratch/update-openapi.mjs
+│ <home>/.hermes/cache/scratch/update-openapi.mjs
 │ @@ -329,7 +329,9 @@
 │        summary,
 │        "x-yantra-scope": "leases:write",

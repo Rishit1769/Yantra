@@ -4,7 +4,7 @@ FORCE-Lane-Slot: 2
 FORCE-Parallel-Reason: Manifest core uses only existing metadata, byte reader and local snapshot contracts; its new files are disjoint from the occupied writer integration lane.
 
 # Goal
-Implement a host-privileged verified artifact snapshot manifest in /Users/rishitsingh/Coding /Yantra. Check Git status, HEAD, relevant interfaces and disjoint work before editing.
+Implement a host-privileged verified artifact snapshot manifest in <repo>. Check Git status, HEAD, relevant interfaces and disjoint work before editing.
 
 # Decisions already made
 Spec 2453–2457, 2572–2589, 2601–2618. Verify a protected SQLite snapshot, bind its SHA-256 to a canonical versioned ordered manifest of all committed active scoped artifact references, and verify referenced immutable content size and SHA-256 using ArtifactByteReader. Verify canonical metadata lineage/evidence for every included row and detect missing or changed entries, modified snapshot, malformed references, identity/time/size inconsistency. Treat absent bytes as failure. Deduplicate reads without dropping distinct owner/tenant references. Bounded reference count, aggregate byte budget and read limit. Keep manifest private to trusted backup/restore; include only identity and hashes needed to verify it. Do not copy or expose raw artifact bytes through this manifest. Physical backup, purge and restore admission remain distinct. Preserve legitimate SQLite v4 writer changes in other files and do not require its uncommitted adapter to define your primitives; fixtures can use already verified standalone artifact metadata/byte helpers where needed.

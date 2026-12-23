@@ -2,7 +2,7 @@ FORCE-Task: T-F10-postgres-memory-restore-ledger
 FORCE-Domain: postgres-persistence
 
 # Goal
-Implement private PostgreSQL reconciliation of exact currently authorized memory tombstone and scope-epoch evidence on a quarantined restored database. Repository /Users/rishitsingh/Coding /Yantra. Inspect Git, applicable backup/recovery contracts and private memory paths. Approved §§12.7 and 14.5, lines 2559–2569 and 2862–2877.
+Implement private PostgreSQL reconciliation of exact currently authorized memory tombstone and scope-epoch evidence on a quarantined restored database. Repository <repo>. Inspect Git, applicable backup/recovery contracts and private memory paths. Approved §§12.7 and 14.5, lines 2559–2569 and 2862–2877.
 
 # Decisions already made
 3b76042 and 85a008d fence permanent record and scope deletion under exact current epoch. Restore must reapply current evidence before memory serving, never infer trust from backup data or export/turn on capability. Reuse a trusted host attestation pattern for bounded exact scope and restore identity; only current independently verified ledger manifest qualifies. Apply through exact transactions and deterministic replay. Missing, stale/incomplete/foreign evidence and epoch regression must preserve quarantine. A producer or deployment release surface is separate. Use disposable fixtures only, no live restore, destructive user data operation or cloud access.

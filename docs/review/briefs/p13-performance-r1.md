@@ -2,7 +2,7 @@ FORCE-Task: T-R-INITIAL-PERFORMANCE
 FORCE-Domain: performance
 
 # Goal
-Repository: /Users/rishitsingh/Coding /Yantra (path has a space). Implement a reproducible benchmark harness for dream_build.md §29.3 (lines 4765-4827) and §29.7 (lines 4918-5023); read them first. The targets are candidates, not claims. Never write a number into docs as an achieved result unless it came from a raw-sample file produced by the harness and is labelled with host/environment. Do not edit dream_build.md.
+Repository: <repo> (path has a space). Implement a reproducible benchmark harness for dream_build.md §29.3 (lines 4765-4827) and §29.7 (lines 4918-5023); read them first. The targets are candidates, not claims. Never write a number into docs as an achieved result unless it came from a raw-sample file produced by the harness and is labelled with host/environment. Do not edit dream_build.md.
 
 # Decisions
 - Package src/yantra/devtools/benchmark/ (stdlib only; use psutil only if already a dependency, otherwise use per-OS stdlib fallbacks: /proc on Linux, `ps` on macOS, and on Windows `tasklist` or ctypes GetProcessMemoryInfo; mark unavailable metrics null).

@@ -2,7 +2,7 @@ FORCE-Task: T-F15-cli-connect
 FORCE-Domain: cli
 
 # Goal
-Repository: /Users/rishitsingh/Coding /Yantra (path has a space). Corrective follow-up to commit a5af756. `accounts.begin_connect`/`accounts.reauthorize` in src/yantra/runtime/service/server.py store a PendingAuthorization, but nothing completes it, so `yantra connect gmail` can never bind an account. Add the completion step. Spec: dream_build.md 23.4 Connect row and 23.5 (trusted browser/prompt, nothing secret in argv/logs).
+Repository: <repo> (path has a space). Corrective follow-up to commit a5af756. `accounts.begin_connect`/`accounts.reauthorize` in src/yantra/runtime/service/server.py store a PendingAuthorization, but nothing completes it, so `yantra connect gmail` can never bind an account. Add the completion step. Spec: dream_build.md 23.4 Connect row and 23.5 (trusted browser/prompt, nothing secret in argv/logs).
 
 # Decisions
 - Add service method `accounts.complete_connect` with params `attempt_id` and `callback_url`. The server parses the query from the loopback callback URL, looks up and removes the pending attempt (single use, expired attempts rejected), and calls the existing `complete_authorization` in src/yantra/integrations/accounts/oauth.py. It uses the server's injected registry/vault/id_token_verifier/httpx client. Add these as optional constructor injections following the existing accounts pattern. If they are absent, return the existing unavailable error. Return only the allowlisted `_account_summary`.

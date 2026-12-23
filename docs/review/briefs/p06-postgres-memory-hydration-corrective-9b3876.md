@@ -2,7 +2,7 @@ FORCE-Task: T-F10-postgres-memory-hydration
 FORCE-Domain: postgres-persistence
 
 # Goal
-Close remaining authorization-freshness gaps in the four-file protected hydration draft. Repository /Users/rishitsingh/Coding /Yantra. Inspect Git and relevant draft files first. Approved §§12.6–12.7 and 14.2–14.5, lines 2527–2569 and 2815–2877.
+Close remaining authorization-freshness gaps in the four-file protected hydration draft. Repository <repo>. Inspect Git and relevant draft files first. Approved §§12.6–12.7 and 14.2–14.5, lines 2527–2569 and 2815–2877.
 
 # Decisions already made
 Preserve exact scoped candidate/recheck SQL and existing private port shape where possible. The draft invokes host purpose/destination authority only once before awaited resolution. Reauthorize exact candidate set/purpose/destination after hydration and before release. Stale/changed/denied policy cannot emit content. Bind returned resolver envelope to exact evidence including evidenceDigest and purpose/destination (or an equally strong exact evidence binding). Keep DB evidence recheck after slow callbacks. Enforce actual UTF-8 content bound alongside snippet bounds, and avoid raw errors.

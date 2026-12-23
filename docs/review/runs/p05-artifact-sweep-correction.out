@@ -1,5 +1,5 @@
 FORCE lane artifact-persistence fresh session (context limit)
-│ /Users/rishitsingh/.hermes/cache/scratch/probe_scandir.py
+│ <home>/.hermes/cache/scratch/probe_scandir.py
 │ @@ -0,0 +1,21 @@
 │ +import os, tempfile
 │ +

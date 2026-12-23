@@ -2,7 +2,7 @@ FORCE-Task: T-R-STREAM-event-streams
 FORCE-Domain: observability
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra implement bounded event streams with backpressure and cursor resynchronization. Spec dream_build.md §24.5 (lines 4164-4181) and §23.5 ("stream deltas are not completion", reconnect by cursor). Existing typed events: src/yantra/core/events.py (EventEnvelope with per-run monotonic `sequence`), storage `list_events(session_id, run_id=, after_sequence=)` (src/yantra/storage/base.py:59). Run `git status --short` / `git log -3 --oneline` first.
+In <repo> implement bounded event streams with backpressure and cursor resynchronization. Spec dream_build.md §24.5 (lines 4164-4181) and §23.5 ("stream deltas are not completion", reconnect by cursor). Existing typed events: src/yantra/core/events.py (EventEnvelope with per-run monotonic `sequence`), storage `list_events(session_id, run_id=, after_sequence=)` (src/yantra/storage/base.py:59). Run `git status --short` / `git log -3 --oneline` first.
 
 # Decisions already made
 - New file src/yantra/observability/streams.py. Constants (candidate defaults, configurable within caps): SUBSCRIBER_QUEUE_EVENTS=128, MAX_EVENT_BYTES=32 KiB, MAX_DELTA_BUFFER_BYTES=256 KiB, DELTA_COALESCE_MS=50, DELTA_COALESCE_BYTES=4 KiB, MAX_SUBSCRIBERS_PER_OWNER=8, REPLAY_PAGE_SIZE<=256.

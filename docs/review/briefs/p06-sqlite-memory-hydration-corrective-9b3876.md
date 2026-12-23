@@ -2,7 +2,7 @@ FORCE-Task: T-F10-sqlite-memory-hydration
 FORCE-Domain: retained-memory
 
 # Goal
-Correct the remaining final authority and storage TOCTOU gaps in the SQLite hydration draft. Repository /Users/rishitsingh/Coding /Yantra. Inspect Git and exact draft files. Approved §§14.2–14.5, lines 2815–2877.
+Correct the remaining final authority and storage TOCTOU gaps in the SQLite hydration draft. Repository <repo>. Inspect Git and exact draft files. Approved §§14.2–14.5, lines 2815–2877.
 
 # Decisions already made
 Keep pre-read exact metadata/purpose authority and byte/digest verification. Post-read currently uses the original authority sample and checks DB evidence only before the second authorization; a policy version change or tombstone landing during the final callback can still emit the old snippet. Re-sample live trusted policy/authority after reading before checking the exact payload, and perform a final DB-only scoped exact metadata/epoch/tombstone/content digest and fresh expiry check after the last callback before returning. Ensure the recheck observes committed revocation, not a stale reader snapshot, and avoid a second raw content read if possible. Preserve input bounds and all previous rejection semantics.

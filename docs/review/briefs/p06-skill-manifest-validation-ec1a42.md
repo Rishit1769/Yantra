@@ -2,7 +2,7 @@ FORCE-Task: T-F07-skill-manifest-validation
 FORCE-Domain: skill-registry
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra, check current Git and existing immutable manifest and local path contracts first. Implement validated bounded immutable skill package input, dream_build.md 2077–2135.
+In <repo>, check current Git and existing immutable manifest and local path contracts first. Implement validated bounded immutable skill package input, dream_build.md 2077–2135.
 
 # Decisions already made
 Parse versioned typed manifest, check runtime compatibility and exact package digest. Accept only bounded declared read-only resources, reject absolute/traversal links, unsafe paths, duplicates, undeclared executable code or unsupported schema. Treat instructions/resources as lower trust and declarations as requirements only. No execution or permission grants. Keep loader local, scope narrow and Windows/macOS path parity in mind. Registry approval/resolution and integration follow.

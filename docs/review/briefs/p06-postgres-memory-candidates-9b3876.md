@@ -2,7 +2,7 @@ FORCE-Task: T-F10-postgres-memory-candidates
 FORCE-Domain: postgres-persistence
 
 # Goal
-Implement private, bounded PostgreSQL keyword candidate selection against the verified full-text schema. Repository /Users/rishitsingh/Coding /Yantra. Check Git and relevant files first. Approved §§12.6–12.7 and 14.2–14.5, lines 2527–2569 and 2815–2877.
+Implement private, bounded PostgreSQL keyword candidate selection against the verified full-text schema. Repository <repo>. Check Git and relevant files first. Approved §§12.6–12.7 and 14.2–14.5, lines 2527–2569 and 2815–2877.
 
 # Decisions already made
 50963b1 adds generated tsvector, scoped index/evidence and revocation tables. Candidate query takes verified identity, bounded typed keyword query, filters and budget. Use parameterized SQL and database time; require exact owner/tenant, matching record and current epoch/retention evidence, both expiry fences, and no current applicable tombstone. Return only minimal scoped IDs and ranking/evidence for later trusted hydration. Terms, content_ref, payloads and raw query are not returned as snippets or logged. Fail closed on unavailable evidence. No new route or advertised capability. Protected hydration and writers remain pending.

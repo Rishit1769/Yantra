@@ -2,7 +2,7 @@ FORCE-Task: T-F07-skill-discovery
 FORCE-Domain: skill-registry
 
 # Goal
-Add bounded scoped metadata discovery to the verified skill registry. Repository: /Users/rishitsingh/Coding /Yantra. Inspect Git and registry/manifest first. Approved §§10.1, 10.3–10.4, lines 2077–2146.
+Add bounded scoped metadata discovery to the verified skill registry. Repository: <repo>. Inspect Git and registry/manifest first. Approved §§10.1, 10.3–10.4, lines 2077–2146.
 
 # Decisions already made
 42c6b70 establishes host-owned exact scoped review, quarantine and immutable packages. Discovery returns only bounded metadata (name, tags where supported, capability, version, provenance, permissions, compatibility and review state). It supplies no bytes or authority and never activates a skill. Use existing manifest/schema conventions; any optional tags must be backwards compatible and preserve exact prior digest semantics. Deterministic bounds/cursor or bounded deterministic output, scope from Principal, reject invalid filters. Package builder and runtime integration remain separate.

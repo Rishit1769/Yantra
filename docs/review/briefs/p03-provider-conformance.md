@@ -1,5 +1,5 @@
 ## Goal
-Complete the offline provider transport conformance matrix for F02 in /Users/rishitsingh/Coding /Yantra. Read dream_build.md §5.1–5.6 and docs/features/provider-verification.md.
+Complete the offline provider transport conformance matrix for F02 in <repo>. Read dream_build.md §5.1–5.6 and docs/features/provider-verification.md.
 ## Decisions already made
 Prior tests cover provider-specific positive formatting and some errors. Add compact parameterized mocked coverage through each built-in adapter for common auth, bad response, timeout and rate-limit classification where those error categories apply. Test distinct OpenCode Zen and Go configurations via their documented, already implemented mappings. Preserve unknown live entitlement and capability claims.
 ## Code map

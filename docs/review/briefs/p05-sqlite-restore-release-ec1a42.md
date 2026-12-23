@@ -2,7 +2,7 @@ FORCE-Task: T-F09-restore-authority-release
 FORCE-Domain: sqlite-persistence
 
 # Goal
-At /Users/rishitsingh/Coding /Yantra inspect current Git and exact scoped files first. Implement an explicitly host-authorized release for a fully reconciled SQLite restore under dream_build.md 2607–2612 and 2774–2777. Current verified seams ab9edaf, dc85913, 22ce19f.
+At <repo> inspect current Git and exact scoped files first. Implement an explicitly host-authorized release for a fully reconciled SQLite restore under dream_build.md 2607–2612 and 2774–2777. Current verified seams ab9edaf, dc85913, 22ce19f.
 
 # Decisions already made
 No boolean switch and no runtime/model access. Require a separate trusted local release authority affirming exact whole snapshot marker, complete retained inventory and current evidence, including exact artifact deletion attestation. Revalidate actual durable dispositions, invalidations, artifacts and outstanding state under the same protected SQLite writer transaction that retires quarantine. Refuse any missing/ambiguous effect or generic revocation whose consumer cannot prove enforcement. On failure leave existing marker readable; never release based on an earlier report or a path alone. Old claims remain permanently fenced. For scopes lacking protected retained inventory or revocation evidence, preserve quarantine. Do not fabricate host data or reach external services.

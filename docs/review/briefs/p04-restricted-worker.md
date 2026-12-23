@@ -2,7 +2,7 @@ FORCE-Task: T-F06-restricted-worker
 FORCE-Domain: workspace-execution
 
 ## Goal
-Harden the fixed trusted handler subprocess lifecycle in /Users/rishitsingh/Coding /Yantra under approved §9.1–9.3 and §9.6.1. Read Git status and existing worker implementation/tests first.
+Harden the fixed trusted handler subprocess lifecycle in <repo> under approved §9.1–9.3 and §9.6.1. Read Git status and existing worker implementation/tests first.
 
 ## Decisions already made
 Reuse current structured argv and fixed allowlisted handler, bounded IPC, clean environment and cancellation cleanup. Reject an unknown handler before process launch even if the lower boundary is called directly. Use a per-invocation private temporary cwd, clean it after child termination and report cleanup failure without implying stronger OS isolation. Keep comparison with platform verified isolation explicit. No command-string, new handler or shell path.

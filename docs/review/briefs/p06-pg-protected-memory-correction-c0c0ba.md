@@ -2,7 +2,7 @@ FORCE-Task: T-F10-postgres-protected-memory-retrieval
 FORCE-Domain: postgres-persistence
 
 # Goal
-Correct scoped opt-in search draft in /Users/rishitsingh/Coding /Yantra. Inspect Git and affected files. Approved 2527–2569 and 2806–2877, especially current restore admission.
+Correct scoped opt-in search draft in <repo>. Inspect Git and affected files. Approved 2527–2569 and 2806–2877, especially current restore admission.
 
 # Issues
 The constant postgres.protected-keyword.v1 identifies an implementation, not the exact database or restored incarnation. Require a configured bounded opaque backend identity in the new opt-in protected constructor, assigned by the trusted host to the actual backend/incarnation and rotated on restore/replacement. Bind the authority request and result to this exact identity, not to URL/credentials or caller input. No defaults for the new constructor. Remove the misleading constant from public exports unless useful solely as a separate implementation label. Test two stores with same owner/tenant and different configured backend identities, with admission for one refused by the other before any query.

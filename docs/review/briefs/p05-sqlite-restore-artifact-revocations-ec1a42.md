@@ -2,7 +2,7 @@ FORCE-Task: T-F09-restore-artifact-revocations
 FORCE-Domain: sqlite-persistence
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra, check Git and exact files before editing. Implement a bounded atomic application of attested current artifact deletions in quarantined SQLite restore, spec 2605–2612. dc85913 verified later-only effect claims.
+In <repo>, check Git and exact files before editing. Implement a bounded atomic application of attested current artifact deletions in quarantined SQLite restore, spec 2605–2612. dc85913 verified later-only effect claims.
 
 # Decisions already made
 Existing generic digest tombstones cannot safely identify a scoped alias, so use exact current retained artifact identity/version/digest/lineage as trusted host data, bound to the same restore marker, inventory and proposal scope. Reuse artifact tombstone validation and CAS within the restore writer transaction. No cross-scope or same-content cross-reference deletion, physical unlink, network, authority self-attestation or quarantine release. Preserve stored revocation evidence and deny access through normal metadata state. Where approved input lacks enough artifact authority, fail closed and explain. Keep host retained source composition and final authorized release pending.

@@ -2,7 +2,7 @@ FORCE-Task: T-F08-artifact-authorized-reader
 FORCE-Domain: artifact-persistence
 
 # Goal
-Expose one trusted principal-bound verified artifact byte read through the SQLite artifact composition at /Users/rishitsingh/Coding /Yantra. Check git status, HEAD d76a338 or newer and the exact artifact modules. The independent restore unit owns sqlite.py and sqlite_backup.py.
+Expose one trusted principal-bound verified artifact byte read through the SQLite artifact composition at <repo>. Check git status, HEAD d76a338 or newer and the exact artifact modules. The independent restore unit owns sqlite.py and sqlite_backup.py.
 
 # Decisions already made
 Approved spec 1079–1103, 2453–2457, 2601–2607. Use the established SQLiteArtifactStore bounded reader pool and existing read_artifact_bytes pre/post reauthorization. Bind protected reader/root and one trusted authority sampler at trusted host composition, not in model/caller transport. A read uses one existing exact live lease issued by the artifact writer against active owner/tenant/version/digest. Lease may protect bytes for in-flight read but never authorizes them or defeats tombstones, epoch drift, revoked lineage, mismatched/expired lease or an invalidated dependency. Validate the lease in fresh snapshots and refuse if it is no longer usable at result return. No payload/locator disclosure before existing authorization and full byte verification. Preserve partial-byte rejection, return typed bounded results and preserve current admin metadata API. No network, purge, generic callbacks, new migration or filesystem path out of trusted scope. Do not widen trusted host inputs.

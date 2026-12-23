@@ -2,7 +2,7 @@ FORCE-Task: T-R-SECURITY
 FORCE-Domain: security-hardening
 
 # Goal
-Repository: /Users/rishitsingh/Coding /Yantra (path has a space). Build a cross-cutting security negative suite, `tests/security/`, that exercises the already-implemented controls end to end. Spec: dream_build.md chapter 27 (lines 4404-4580: 27.1 threat model, 27.2 authorization decision points, 27.3 secrets, 27.4 failure handling, 27.5 hardening register), plus the draft-only rule in §8.5. Read those lines first. Do not edit dream_build.md.
+Repository: <repo> (path has a space). Build a cross-cutting security negative suite, `tests/security/`, that exercises the already-implemented controls end to end. Spec: dream_build.md chapter 27 (lines 4404-4580: 27.1 threat model, 27.2 authorization decision points, 27.3 secrets, 27.4 failure handling, 27.5 hardening register), plus the draft-only rule in §8.5. Read those lines first. Do not edit dream_build.md.
 
 # Required coverage
 Each test must use real repository modules, with fakes only at external network/provider edges:

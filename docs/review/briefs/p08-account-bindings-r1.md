@@ -2,7 +2,7 @@ FORCE-Task: T-F13-account-bindings
 FORCE-Domain: accounts
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra implement account binding lifecycle in src/yantra/integrations/accounts/. Spec dream_build.md §17.5–17.6 (lines 3190-3260) and §17.7.1 bullets 3-4 (multiple accounts refresh independently; never silently use a different account; no raw tokens in logs, DB, prompt context, relay or export). Run `git status --short` / `git log -3 --oneline` first. Package __init__ exists (docstring only); you may add exports.
+In <repo> implement account binding lifecycle in src/yantra/integrations/accounts/. Spec dream_build.md §17.5–17.6 (lines 3190-3260) and §17.7.1 bullets 3-4 (multiple accounts refresh independently; never silently use a different account; no raw tokens in logs, DB, prompt context, relay or export). Run `git status --short` / `git log -3 --oneline` first. Package __init__ exists (docstring only); you may add exports.
 
 # Decisions already made
 - File bindings.py: `AccountStatus` StrEnum exactly CONNECTING, CONNECTED, EXPIRED, CONSENT_REQUIRED, REVOKED, DISCONNECTED, ERROR. `AccountBinding` exactly the §17.5 fields {account_id, owner_id, provider (google|microsoft), issuer, subject, tenant_hint?, display_email, alias, granted_scopes, local_tool_grants, credential_ref, status, last_verified_at, grant_version} frozen; `account_key` = sha256 of (provider, issuer, subject, tenant_hint) — never display email. `ConnectorTool{name, account_ref, required_provider_scopes, required_local_scopes, input_schema, effect_class}`.

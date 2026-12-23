@@ -2,7 +2,7 @@ FORCE-Task: T-R-OUTLOOK-connector
 FORCE-Domain: mail-connectors
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra implement the Outlook (Microsoft Graph v1.0) mail connector for bounded read/search and draft persistence only, plus the shared normalized draft contract from §18.2 that the Gmail connector will reuse. Spec dream_build.md §18.2 models (lines 3360-3390), §19.1–19.3 (lines 3419-3505), and approved hard rule: no email delivery ever. Run `git status --short` / `git log -3 --oneline` first.
+In <repo> implement the Outlook (Microsoft Graph v1.0) mail connector for bounded read/search and draft persistence only, plus the shared normalized draft contract from §18.2 that the Gmail connector will reuse. Spec dream_build.md §18.2 models (lines 3360-3390), §19.1–19.3 (lines 3419-3505), and approved hard rule: no email delivery ever. Run `git status --short` / `git log -3 --oneline` first.
 
 # Decisions already made
 - New package src/yantra/integrations/mail/ (__init__.py, drafts.py, outlook.py).

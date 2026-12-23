@@ -2,7 +2,7 @@ FORCE-Task: T-F05-exact-dispatch
 FORCE-Domain: tool-authorization
 
 ## Goal
-Connect verified exact-grant policy to actual engine tool invocation in /Users/rishitsingh/Coding /Yantra. Current HEAD 20d48ce includes tool registration versions and exact-grant evaluator. Read the live Git status and approved spec §8.1–8.4, §27.2.
+Connect verified exact-grant policy to actual engine tool invocation in <repo>. Current HEAD 20d48ce includes tool registration versions and exact-grant evaluator. Read the live Git status and approved spec §8.1–8.4, §27.2.
 
 ## Decisions already made
 Add an optional trusted synchronous engine resolver using current authenticated Principal, pinned registered definition and current invocation. It supplies the exact typed proposal and live authority. Require owner match and exact tool name/version, declared scopes and argument digest. Treat legacy policy and allowlist as a ceiling. Configured exact mode never falls back after absent, malformed, wrong-owner or denied resolution. Resolve again after approval and any scheduler/worker wait, before issuing claim. Compare pinned exact decision/every bound fact including authority epoch. Existing trusted tools keep compatible behavior when exact resolution is unconfigured. Missing durable dispatch mechanism fails closed for external/destructive effects even if host authority asserts storage availability. Actual durable settlement is P05.

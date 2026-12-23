@@ -4,7 +4,7 @@ FORCE-Lane-Slot: 2
 FORCE-Parallel-Reason: Worker isolation admission contracts own new disjoint files and do not use the concurrent HTTP transport.
 
 ## Goal
-Implement fail-closed admission of isolated worker capability in /Users/rishitsingh/Coding /Yantra under approved chapter 9.1–9.2 and 9.7. Check HEAD and relevant tests before implementation.
+Implement fail-closed admission of isolated worker capability in <repo> under approved chapter 9.1–9.2 and 9.7. Check HEAD and relevant tests before implementation.
 
 ## Decisions already made
 Use a typed trusted host component to hold enforced platform evidence for files/workspace, network egress, credential exclusion, CPU, memory, process, disk, descendant termination and cleanup. Candidate or stale capabilities, incomplete proof, owner/workspace mismatch or unknown hosts deny before launching. Existing interpreter subprocess is a fixed trusted handler boundary and cannot satisfy untrusted code isolation. Capture configuration generation and retain proof only where the same trusted backend remains active. Scope to admission contract and tests, so no new backend/runtime integration is claimed.

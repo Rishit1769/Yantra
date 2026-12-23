@@ -1,5 +1,5 @@
 ## Goal
-Complete the public gateway capability/discovery contract and close media downgrade gaps for F02 in /Users/rishitsingh/Coding /Yantra. Read approved dream_build.md §5.1–5.4 and §6.1.
+Complete the public gateway capability/discovery contract and close media downgrade gaps for F02 in <repo>. Read approved dream_build.md §5.1–5.4 and §6.1.
 ## Decisions already made
 Expose additive gateway async capability description and a bounded catalog listing API over the existing registry and catalog. Describe must expose actual tri-state capability and known limits without forcing network discovery. Unknown required capability fails before dispatch. Add explicit text/vision/audio declarations to the existing ProviderCapabilities and preserve model-specific metadata merge. Existing text-only calls that require no newly named capability carry on. Built-in adapters currently use text; never promise image/audio encoding unless the implementation already maps it. Do not silently drop MediaRefContent or transmit opaque references to an incapable provider. Configured custom provider implementations can carry explicit true capability and accept the typed media block.
 ## Code map

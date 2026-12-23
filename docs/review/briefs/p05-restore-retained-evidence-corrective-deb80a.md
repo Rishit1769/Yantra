@@ -2,7 +2,7 @@ FORCE-Task: T-F09-restore-effect-quarantine
 FORCE-Domain: sqlite-persistence
 
 # Goal
-At /Users/rishitsingh/Coding /Yantra, correct the existing untracked restore merge and tests. Check Git and both drafts first. Approved dream_build.md 2604–2612 and 2754–2777. Existing quarantine marker at 9ea9185 and ordinary-open refusal must survive. Preserve approved bytes and prior output.
+At <repo>, correct the existing untracked restore merge and tests. Check Git and both drafts first. Approved dream_build.md 2604–2612 and 2754–2777. Existing quarantine marker at 9ea9185 and ordinary-open refusal must survive. Preserve approved bytes and prior output.
 
 # Decisions already made
 Prior operational retry timed out with a draft. The draft accepts caller trust booleans and digest-shaped strings as proof, and no production redemption path reads invalidations. Fix those exact gaps. Bind evidence admission to a host-owned verifier/source over the exact canonical bundle and marker and scope. Default absent or negative authority must refuse, including manufactured confirmation. Sample trusted UTC after writer lock; reject future evidence. Require conservative treatment of missing or ambiguous newer evidence. Enforce invalidations at actual SQLite redemption using the same writer transaction and ensure quarantine continues to fail closed. Do not add a release switch.

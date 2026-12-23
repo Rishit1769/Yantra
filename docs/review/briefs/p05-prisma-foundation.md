@@ -2,7 +2,7 @@ FORCE-Task: T-F08-prisma-foundation
 FORCE-Domain: postgres-persistence
 
 ## Goal
-Build only the optional TypeScript/Prisma/PostgreSQL persistence schema and project foundation in /Users/rishitsingh/Coding /Yantra. Use approved §12.1, §12.3–12.4, §12.7 and §12.9. Inspect git, existing compose/init scripts and docs; leave them unchanged.
+Build only the optional TypeScript/Prisma/PostgreSQL persistence schema and project foundation in <repo>. Use approved §12.1, §12.3–12.4, §12.7 and §12.9. Inspect git, existing compose/init scripts and docs; leave them unchanged.
 
 ## Decisions already made
 The TypeScript service exclusively owns PostgreSQL and its migrations. Reuse portable session/message/event semantics and composite owner/tenant relations, exact order and unique next-run sequences in the schema. No Python DB access. Pin supported Prisma 7 and its PostgreSQL driver adapter plus TypeScript in a scoped Node package with lockfile. Current host uses Node 24.20.0. Use official version-specific Prisma documentation. Provide a deterministic initial Prisma migration; use disposable DB only if already available for testing. No deployment or real DB access.

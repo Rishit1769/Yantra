@@ -2,7 +2,7 @@ FORCE-Task: T-F13-connector-quota-policy
 FORCE-Domain: connector-quota
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra implement connector quota coordination and provider data-processing restrictions. Spec dream_build.md §17.2 (lines 3100-3140), §17.7 and §17.8 (lines 3262-3302). Run `git status --short` / `git log -3 --oneline` first.
+In <repo> implement connector quota coordination and provider data-processing restrictions. Spec dream_build.md §17.2 (lines 3100-3140), §17.7 and §17.8 (lines 3262-3302). Run `git status --short` / `git log -3 --oneline` first.
 
 # Decisions already made
 - File src/yantra/integrations/accounts/quota.py: `QuotaConfig{project_daily_units (default 5000), per_account_daily_units, max_concurrent_per_account, max_concurrent_project, operation_weights: Mapping[str,int] (e.g. list_drafts=10, search_threads=10, default 1)}`. `ConnectorQuota` with injectable clock: `async acquire(account_key, operation) -> QuotaPermit` (async context manager) enforcing per-account and per-project daily weighted units (UTC day reset; display `reset_at`), concurrency semaphores, and a circuit breaker: on provider quota error or Retry-After (record via `permit.record_retry_after(seconds)` / `record_quota_exhausted()`), the account (or project if flagged) is blocked until max(retry_after, reset); acquire raises `QuotaExhaustedError(reset_at, cost_uncertain=True)` immediately while blocked (no waiting beyond deadline). Unrelated accounts/connectors continue. Units are debited at acquire and not refunded (documented as conservative). Bounded memory (<= 4096 accounts tracked, LRU of idle).

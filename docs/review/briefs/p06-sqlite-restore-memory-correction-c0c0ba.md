@@ -2,7 +2,7 @@ FORCE-Task: T-F10-sqlite-memory-restore-ledger
 FORCE-Domain: retained-memory
 
 # Goal
-Correct the reviewed retained-memory reconciliation draft in /Users/rishitsingh/Coding /Yantra. Inspect Git and scoped files before edits. Approved §§14.3–14.5 and 12.7 (2838–2877, 2559–2569).
+Correct the reviewed retained-memory reconciliation draft in <repo>. Inspect Git and scoped files before edits. Approved §§14.3–14.5 and 12.7 (2838–2877, 2559–2569).
 
 # Evidence and changes
 1. merge_restored_memory_evidence samples now before invoking attestor and never rechecks after it. Test a clock advancing past expiry during attestation. Validate the actual durable quarantine marker and freshness before invoking authority, then re-sample and refuse expiry/regressed clock before mutation. Reject malformed attestation without leaking callback data or chained errors.

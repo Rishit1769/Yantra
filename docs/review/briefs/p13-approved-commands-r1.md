@@ -2,7 +2,7 @@ FORCE-Task: T-F06-approved-commands
 FORCE-Domain: workspace-execution
 
 # Goal
-Repository: /Users/rishitsingh/Coding /Yantra (path has a space). Add the missing "run approved build/test commands" tool from dream_build.md §9.3 (lines 1977-1990), under the §9.1 execution boundaries (lines 1900-1936) and §9.2 fail-closed isolation. Scenario A (§28.1) currently has a strict xfail: tests/scenarios/test_scenario_a_local_coding.py::test_approved_test_command_runs_in_restricted_worker. Make it pass by implementing the feature, never by weakening it. Do not edit dream_build.md.
+Repository: <repo> (path has a space). Add the missing "run approved build/test commands" tool from dream_build.md §9.3 (lines 1977-1990), under the §9.1 execution boundaries (lines 1900-1936) and §9.2 fail-closed isolation. Scenario A (§28.1) currently has a strict xfail: tests/scenarios/test_scenario_a_local_coding.py::test_approved_test_command_runs_in_restricted_worker. Make it pass by implementing the feature, never by weakening it. Do not edit dream_build.md.
 
 # Decisions
 - New module src/yantra/tools/command_tools.py with an `ApprovedCommand` (frozen) holding an id, absolute executable path, a fixed argv prefix, optional allowed extra-argument patterns (strictly validated, no shell metacharacters needed since there is no shell), env allowlist, timeout, max stdout/stderr bytes and the required execution class.

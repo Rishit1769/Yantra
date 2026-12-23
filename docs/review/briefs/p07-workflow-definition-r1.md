@@ -2,7 +2,7 @@ FORCE-Task: T-F11-workflow-definition
 FORCE-Domain: workflows
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra create package `src/yantra/workflows/` with a typed, versioned, immutable workflow definition model and bounded validation. Spec dream_build.md §15.1–15.2 (lines 2888-2935) and AC §15.5.1 bullet 1 ("Invalid graph, missing dependency and excessive depth are rejected before work starts"). Run `git status --short` / `git log -3 --oneline` first. No execution in this task.
+In <repo> create package `src/yantra/workflows/` with a typed, versioned, immutable workflow definition model and bounded validation. Spec dream_build.md §15.1–15.2 (lines 2888-2935) and AC §15.5.1 bullet 1 ("Invalid graph, missing dependency and excessive depth are rejected before work starts"). Run `git status --short` / `git log -3 --oneline` first. No execution in this task.
 
 # Decisions already made
 - Files: src/yantra/workflows/__init__.py, definition.py, predicates.py. Pydantic v2 frozen models, `extra="forbid"`, like src/yantra/core/*.

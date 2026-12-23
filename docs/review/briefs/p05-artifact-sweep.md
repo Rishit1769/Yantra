@@ -2,7 +2,7 @@ FORCE-Task: T-F08-artifact-sweep
 FORCE-Domain: artifact-persistence
 
 # Goal
-Implement bounded local sweeping for staged orphans and eligible tombstoned artifact blobs in /Users/rishitsingh/Coding /Yantra. Before editing confirm Git status, HEAD contains verified artifact writer, reads, and backup, and inspect only the named modules.
+Implement bounded local sweeping for staged orphans and eligible tombstoned artifact blobs in <repo>. Before editing confirm Git status, HEAD contains verified artifact writer, reads, and backup, and inspect only the named modules.
 
 # Decisions already made
 Spec 2601–2607. Reuse the protected artifact root, exact content-addressed names, and shared single SQLite writer. A bounded trusted-host sweep accepts no caller path or authority. Recheck store-wide live leases, committed active references across owners, tombstone age, and unresolved deletion dependencies before any unlink. Compute and act under an exclusive fresh boundary preventing a compliant publication or lease writer from interleaving. An orphan with no metadata is separate from tombstone cleanup; it is removable only when its protected entry is older than grace and no reference or live lease exists. Missing, corrupt or tampered evidence fails closed or defers cleanup. Use no-follow directory-relative operations and verify exact node identity, privacy and regular-file type; never remove symlinks, unknown filenames, side files or roots. Be crash/retry safe and retain durable tombstones. Bounded batch and sanitized report with no private paths or other owners' data. No periodic scheduler, transport, restore changes, or external calls.

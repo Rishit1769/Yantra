@@ -2,7 +2,7 @@ FORCE-Task: T-F09-effect-reconcile
 FORCE-Domain: effect-recovery
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra review exact existing draft first, then close its caller-authority defect. Approved 2644–2653 and 2727–2777.
+In <repo> review exact existing draft first, then close its caller-authority defect. Approved 2644–2653 and 2727–2777.
 
 # Decisions already made
 EffectReconciliation.trusted=True is caller controlled. Source enum and digest strings do not prove evidence. Remove the trust flag, require a separate host-owned verification input at propose_journal_recovery (outside deserializable requests) authenticating the exact canonical reconciliation and journal snapshot, authority scope and current epoch. Default absent/negative/mismatched proof fails closed. Retain strict scope, time, terminal-effect denial, linked run and separate explicit allocation. Preserve ordinary no-reconciliation callers. No network, released restore, or replay. Record host composition limits honestly.

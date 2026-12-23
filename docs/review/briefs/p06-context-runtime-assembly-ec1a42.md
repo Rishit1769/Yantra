@@ -2,7 +2,7 @@ FORCE-Task: T-F04-context-runtime-assembly
 FORCE-Domain: context-compiler
 
 # Goal
-At /Users/rishitsingh/Coding /Yantra inspect Git and runtime request path first. Integrate pure compiler b73a0ab into the normal local model-request boundary per approved lines 1678–1751.
+At <repo> inspect Git and runtime request path first. Integrate pure compiler b73a0ab into the normal local model-request boundary per approved lines 1678–1751.
 
 # Decisions already made
 Derive roles/provenance in the host from existing typed messages, current objective and trusted policy, never from text. Preserve exact tool call/result linkage and pending evidence, selective existing approved tool schemas, shared run/model bounds, provider fallback and checkpoint behavior. Refuse oversized mandatory context before provider call using current typed semantics. Prefer one narrow assembly helper, no duplicate engine or implicit retrieval/secret exposure. If a real upstream context window is unavailable, use existing bounded model metadata and fail closed for explicitly enabled mode rather than invent provider limits.

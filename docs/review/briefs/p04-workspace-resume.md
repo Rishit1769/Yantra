@@ -2,7 +2,7 @@ FORCE-Task: T-F06-workspace
 FORCE-Domain: workspace-execution
 
 ## Goal
-Implement the F06 bounded workspace file access and checked atomic-write primitives from approved dream_build.md §9.3 and §9.7 in /Users/rishitsingh/Coding /Yantra.
+Implement the F06 bounded workspace file access and checked atomic-write primitives from approved dream_build.md §9.3 and §9.7 in <repo>.
 ## Decisions already made
 Use owner-selected canonical roots, stable root identity, a narrow data-only Python API and trusted dir-relative opens with no symlink following where verified. Unsupported safe-write semantics must fail closed. The operation accepts an expected content digest and explicit create/replace choice, performs same-filesystem staging, rechecks file identity and digest at commit, and reports before/after hashes and bytes. A bounded path lease coordinates callers through the same owner. Avoid claiming protection against arbitrary concurrent hostile same-user processes or unconditional cross-platform behavior. Durable orchestration/reconciliation and registry integration are later scopes.
 ## Code map

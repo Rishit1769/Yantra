@@ -2,7 +2,7 @@ FORCE-Task: T-F14-host-ingress
 FORCE-Domain: remote
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra implement host-side remote ingress (transport-agnostic, no network) in src/yantra/remote/. Spec dream_build.md §21.2–21.5 (lines 3660-3760), §21.6.1 acceptance, §21.7 and §22.3 (lines 3760-3880). Run `git status --short` / `git log -3 --oneline` first. src/yantra/remote/__init__.py exists (staged docstring); you may add exports.
+In <repo> implement host-side remote ingress (transport-agnostic, no network) in src/yantra/remote/. Spec dream_build.md §21.2–21.5 (lines 3660-3760), §21.6.1 acceptance, §21.7 and §22.3 (lines 3760-3880). Run `git status --short` / `git log -3 --oneline` first. src/yantra/remote/__init__.py exists (staged docstring); you may add exports.
 
 # Decisions already made
 - contracts.py: exactly `RemoteEnvelope{schema_version, envelope_id, channel: telegram|discord, platform_event_id, platform_user_id, chat_id, binding_id, instance_id, session_ref?, command, content_refs, issued_at, expires_at, correlation_id}` plus §21.5 transport fields `nonce, sequence, body_digest`; `RelayBinding{binding_id, instance_id, owner_ref, channel, user_id, allowed_chat_id, granted_remote_scopes, state: active|revoked, created_at, revoked_at?}`; `RemoteResult{correlation_id, run_id?, status, safe_text, artifact_refs, approval_preview?, delivery_state, event_cursor?}`. Frozen, extra forbid, bounded (ids <=128, safe_text <=4000, content_refs <=8). `RemoteCommand` normalized enum: start, status, cancel, select_model, select_instance, select_session, file_exchange, approval_request_hint, deny_hint.

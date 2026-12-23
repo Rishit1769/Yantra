@@ -2,7 +2,7 @@ FORCE-Task: T-F07-skill-pinned-supplements
 FORCE-Domain: skill-registry
 
 # Goal
-Supply explicitly selected immutable skill resources through the verified local host supplement port under current exact authority. Repository /Users/rishitsingh/Coding /Yantra. Check Git and existing sources. Approved §§10.1–10.4 and 7.1–7.4, lines 2077–2147 and 1678–1740.
+Supply explicitly selected immutable skill resources through the verified local host supplement port under current exact authority. Repository <repo>. Check Git and existing sources. Approved §§10.1–10.4 and 7.1–7.4, lines 2077–2147 and 1678–1740.
 
 # Decisions already made
 42c6b70 exact registry, c3f63e2 generated evaluation and 4089905 authoritative host supplement request already exist. Compose a host-owned skill supplement adapter bound to one authenticated principal and exact trusted run pins, only selected approved resources, and live scope policy/available tools. Re-resolve exact locked versions/digests before loading bounded UTF-8 fragments each turn. Revoked, incompatible, foreign or mutated pins fail closed. Mark rendered resources lower-trust provenance, never host instructions; no tool registration or permission additions. Unselected/binary resources are not hydrated. Tool dispatch revocation is a distinct runtime integration.

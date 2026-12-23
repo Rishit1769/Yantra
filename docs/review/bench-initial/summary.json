@@ -42,7 +42,7 @@
     "os_release": "27.2.0",
     "platform": "macOS-27.2.1-arm64-arm-64bit",
     "psutil_available": false,
-    "python_executable": "/Users/rishitsingh/Coding /Yantra/.venv/bin/python",
+    "python_executable": "<repo>/.venv/bin/python",
     "python_implementation": "CPython",
     "python_version": "3.12.15",
     "schema_version": 1

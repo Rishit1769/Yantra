@@ -1,5 +1,5 @@
 FORCE lane postgres-persistence fresh session (context limit)
-│ /Users/rishitsingh/.hermes/cache/scratch/pgfix/create-db.mjs
+│ <home>/.hermes/cache/scratch/pgfix/create-db.mjs
 │ @@ -0,0 +1,16 @@
 │ +import { createRequire } from "node:module";
 │ +import path from "node:path";
@@ -17,31 +17,31 @@ FORCE lane postgres-persistence fresh session (context limit)
 │ +} finally {
 │ +  await admin.end();
 │ +}
-│ /Users/rishitsingh/.hermes/cache/scratch/pgfix/url.mjs
+│ <home>/.hermes/cache/scratch/pgfix/url.mjs
 │ @@ -0,0 +1,5 @@
 │ +import fs from "node:fs";
-│ +const socket = "/Users/rishitsingh/.hermes/cache/scratch/pgfix/socket";
+│ +const socket = "<home>/.hermes/cache/scratch/pgfix/socket";
 │ +const url = `postgresql://fixture@localhost:55432/yantra_fixture?host=${encodeURIComponent(socket)}`;
-│ +fs.writeFileSync("/Users/rishitsingh/.hermes/cache/scratch/pgfix/url.txt", url + "\n");
+│ +fs.writeFileSync("<home>/.hermes/cache/scratch/pgfix/url.txt", url + "\n");
 │ +console.log(url);
-│ /Users/rishitsingh/.hermes/cache/scratch/pgfix/loop.sh
+│ <home>/.hermes/cache/scratch/pgfix/loop.sh
 │ @@ -0,0 +1,10 @@
 │ +#!/usr/bin/env bash
 │ +set -u
-│ +cd "/Users/rishitsingh/Coding /Yantra/infra/persistence-service"
-│ +export YANTRA_FIXTURE_POSTGRES_URL="$(cat /Users/rishitsingh/.hermes/cache/scratch/pgfix/url.txt)"
+│ +cd "<repo>/infra/persistence-service"
+│ +export YANTRA_FIXTURE_POSTGRES_URL="$(cat <home>/.hermes/cache/scratch/pgfix/url.txt)"
 │ +for i in $(seq 1 10); do
 │ +  node --test tests/*.test.mjs > "/tmp/c-loop-$i.log" 2>&1
 │ +  code=$?
 │ +  echo "run $i exit $code"
 │ +  grep -E "^ℹ (pass|fail)|not ok" "/tmp/c-loop-$i.log" | head -12
 │ +done
-│ /Users/rishitsingh/.hermes/cache/scratch/pgfix/par.sh
+│ <home>/.hermes/cache/scratch/pgfix/par.sh
 │ @@ -0,0 +1,12 @@
 │ +#!/usr/bin/env bash
 │ +set -u
-│ +cd "/Users/rishitsingh/Coding /Yantra/infra/persistence-service"
-│ +export YANTRA_FIXTURE_POSTGRES_URL="$(cat /Users/rishitsingh/.hermes/cache/scratch/pgfix/url.txt)"
+│ +cd "<repo>/infra/persistence-service"
+│ +export YANTRA_FIXTURE_POSTGRES_URL="$(cat <home>/.hermes/cache/scratch/pgfix/url.txt)"
 │ +for i in 1 2 3 4; do
 │ +  ( node --test tests/*.test.mjs > "/tmp/c-par-$i.log" 2>&1; echo "proc $i exit $?" ) &
 │ +done
@@ -474,19 +474,19 @@ FORCE lane postgres-persistence fresh session (context limit)
 │
 │  ## Known limitations
 │
-│ /Users/rishitsingh/.hermes/cache/scratch/pgfix/url_c2.mjs
+│ <home>/.hermes/cache/scratch/pgfix/url_c2.mjs
 │ @@ -0,0 +1,5 @@
 │ +import fs from "node:fs";
-│ +const socket = "/Users/rishitsingh/.hermes/cache/scratch/pgfix/socket";
+│ +const socket = "<home>/.hermes/cache/scratch/pgfix/socket";
 │ +const url = `postgresql://fixture@localhost:55432/yantra_fixture_c2?host=${encodeURIComponent(socket)}`;
-│ +fs.writeFileSync("/Users/rishitsingh/.hermes/cache/scratch/pgfix/url_c2.txt", url + "\n");
+│ +fs.writeFileSync("<home>/.hermes/cache/scratch/pgfix/url_c2.txt", url + "\n");
 │ +console.log(url);
-│ /Users/rishitsingh/.hermes/cache/scratch/pgfix/par-serial.sh
+│ <home>/.hermes/cache/scratch/pgfix/par-serial.sh
 │ @@ -0,0 +1,12 @@
 │ +#!/usr/bin/env bash
 │ +set -u
-│ +cd "/Users/rishitsingh/Coding /Yantra/infra/persistence-service"
-│ +export YANTRA_FIXTURE_POSTGRES_URL="$(cat /Users/rishitsingh/.hermes/cache/scratch/pgfix/url_c2.txt)"
+│ +cd "<repo>/infra/persistence-service"
+│ +export YANTRA_FIXTURE_POSTGRES_URL="$(cat <home>/.hermes/cache/scratch/pgfix/url_c2.txt)"
 │ +for i in 1 2 3 4; do
 │ +  ( node --test --test-concurrency=1 tests/*.test.mjs > "/tmp/c-par-serial-$i.log" 2>&1; echo "proc $i exit $?" ) &
 │ +done

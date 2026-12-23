@@ -2,7 +2,7 @@ FORCE-Task: T-F10-memory-keyword-retrieval
 FORCE-Domain: retained-memory
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra, check exact draft and fix boundedness and post-hydration authority. Approved §14.2–14.5.
+In <repo>, check exact draft and fix boundedness and post-hydration authority. Approved §14.2–14.5.
 
 # Decisions already made
 Do not tuple-materialize a candidate iterable beyond its cap; take at most cap + 1, then refuse before hydration. Count UTF-8 bytes as conservative fallback (analogous to verified context) and truncate on valid code point boundaries. Do not use malformed/mismatched or over-limit hydration output. Revalidate exact current host authorization after hydration before returning content. Preserve ranking and keyword filter responsibility of the trusted candidate adapter. Document that contractual responsibility accurately. No persistence or network.

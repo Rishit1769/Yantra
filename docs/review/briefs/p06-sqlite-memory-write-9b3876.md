@@ -2,7 +2,7 @@ FORCE-Task: T-F10-sqlite-memory-write
 FORCE-Domain: retained-memory
 
 # Goal
-Implement the host-owned durable SQLite memory write transaction only. Repository /Users/rishitsingh/Coding /Yantra. Check Git and relevant files first. Approved §§14.1–14.5, lines 2780–2877.
+Implement the host-owned durable SQLite memory write transaction only. Repository <repo>. Check Git and relevant files first. Approved §§14.1–14.5, lines 2780–2877.
 
 # Decisions already made
 8c9938b adds SQLite migration 5. Reuse admit_memory_write, canonical record identity and the principal-bound SQLite writer. Host installs current policy and retention authorization at composition; the write caller cannot install its own or self-assert consent. Require exact admitted record and bounded payload binding, use capped keyword tokenization, persist metadata/content/index atomically, keep same input retry deterministic, and refuse reusing tombstoned IDs or committing when authority is denied or stale. Work is explicit opt-in and must not enable outward retrieval against restored evidence yet.

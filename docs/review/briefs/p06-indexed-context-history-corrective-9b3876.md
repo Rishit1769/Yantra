@@ -2,7 +2,7 @@ FORCE-Task: T-F04-indexed-context-history
 FORCE-Domain: context-compiler
 
 # Goal
-Close actual payload working-bound and cursor/tool-pair gaps in the uncommitted SQLite history window. Repository /Users/rishitsingh/Coding /Yantra. Inspect Git and three existing draft files. Approved §§7.1–7.4, lines 1678–1740.
+Close actual payload working-bound and cursor/tool-pair gaps in the uncommitted SQLite history window. Repository <repo>. Inspect Git and three existing draft files. Approved §§7.1–7.4, lines 1678–1740.
 
 # Decisions already made
 Keep exact scoped read transaction and existing session ordinal index. Current SQL fetchall retrieves payload values before the byte check, up to 64 full values even for tiny byte bounds. Have SQL omit oversized payload values before crossing the connection boundary and iterate without prefetching entire page payloads. Current arbitrary numeric cursor can begin inside a tool group and yield a tool-result-only window; refuse orphan/disconnected tool results and ensure a previously emitted cursor cannot expose a partial group. No broad table scan, no raw payload in errors. Preserve ordinary pagination and incomplete pending calls where no stored partner exists. Clean native API layering; actual storage view/runtime wiring remains separate.

@@ -2,7 +2,7 @@ FORCE-Task: T-F10-postgres-memory-final-fence
 FORCE-Domain: postgres-persistence
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra close the post-hydration revocation gap introduced by e767633. Verify current Git and source. Approved 2838–2877. The opt-in store and HTTP await serving authority after the core adapter's final exact candidate policy/epoch/evidence check. Revocation during the await can leave a verified old snippet in memory and release it. Timestamp validation alone cannot detect an epoch change.
+In <repo> close the post-hydration revocation gap introduced by e767633. Verify current Git and source. Approved 2838–2877. The opt-in store and HTTP await serving authority after the core adapter's final exact candidate policy/epoch/evidence check. Revocation during the await can leave a verified old snippet in memory and release it. Timestamp validation alone cannot detect an epoch change.
 
 # Direction
 Reuse the private PostgresMemorySearchStore's established renewal and last #recheck. Finish the opt-in adapter's live serving confirmation after awaited payload hydration but before exact hydration renewal and final database recheck. Keep pre-query backend/scope admission. HTTP can verify/minimize synchronously after the protected port returns, without any additional awaited serving callback after exact evidence was checked. Preserve prior secure host port behavior and response contracts. Empty results cannot disclose a snippet. If legacy plain host ports are supported, preserve their existing contract. Avoid storing protected result receipts, duplicate queries or exposing candidate digests/locators. Document ordering and remaining normal concurrency semantics precisely.

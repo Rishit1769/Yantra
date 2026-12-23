@@ -2,7 +2,7 @@ FORCE-Task: T-F12-agent-factory
 FORCE-Domain: multi-agent
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra add the dynamic agent factory that validates proposed specialist agents against trusted templates. Spec dream_build.md §16.1, §16.3, §16.4 (lines 2994-3060); AC §16.4.1 bullet 1 ("A dynamically proposed specialist with unauthorized mail scope is rejected or reduced to an explicitly valid definition"). Run `git status --short` / `git log -3 --oneline` first.
+In <repo> add the dynamic agent factory that validates proposed specialist agents against trusted templates. Spec dream_build.md §16.1, §16.3, §16.4 (lines 2994-3060); AC §16.4.1 bullet 1 ("A dynamically proposed specialist with unauthorized mail scope is rejected or reduced to an explicitly valid definition"). Run `git status --short` / `git log -3 --oneline` first.
 
 # Decisions already made
 - Package src/yantra/agents/ (directory exists, only __pycache__): create __init__.py and factory.py.

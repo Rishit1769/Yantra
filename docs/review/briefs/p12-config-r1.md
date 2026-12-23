@@ -2,7 +2,7 @@ FORCE-Task: T-F20-config-precedence
 FORCE-Domain: configuration
 
 # Goal
-Repository: /Users/rishitsingh/Coding /Yantra (path has a space). Implement configuration precedence and epochs as a new package `src/yantra/config/`. Spec: dream_build.md 26.4 (config example and operations, lines 4334-4362) and 26.5 paragraphs 2-3 (lines ~4387-4400); read them first. Do not edit dream_build.md.
+Repository: <repo> (path has a space). Implement configuration precedence and epochs as a new package `src/yantra/config/`. Spec: dream_build.md 26.4 (config example and operations, lines 4334-4362) and 26.5 paragraphs 2-3 (lines ~4387-4400); read them first. Do not edit dream_build.md.
 
 # Decisions
 - Typed frozen Pydantic v2 schema for the runtime config sections in the example: runtime (storage: sqlite|memory|postgres_service, max_parallel_tasks auto|int bounded, resource_limits, max_delegation_depth, network_policy), providers (id, credential_ref), connect, remote and telemetry. Unknown keys are rejected unless an explicit migration is registered.

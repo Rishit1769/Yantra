@@ -2,7 +2,7 @@ FORCE-Task: T-F13-oauth-broker
 FORCE-Domain: oauth-broker
 
 # Goal
-In /Users/rishitsingh/Coding /Yantra implement the OPTIONAL OAuth broker for provider-approved web/server OAuth flows and headless Google connection. Spec dream_build.md §17.3–17.4 (lines 3151-3190). The broker must never be required for local use. Run `git status --short` / `git log -3 --oneline` first.
+In <repo> implement the OPTIONAL OAuth broker for provider-approved web/server OAuth flows and headless Google connection. Spec dream_build.md §17.3–17.4 (lines 3151-3190). The broker must never be required for local use. Run `git status --short` / `git log -3 --oneline` first.
 
 # Decisions already made
 - Optional extra in pyproject.toml: `broker = ["fastapi>=0.115,<1", "cryptography>=43,<46"]` under [project.optional-dependencies]; run `uv lock`. Core package must not import fastapi/cryptography at import time (guard imports inside the broker modules only; `import yantra` and all existing tests must work without the extra). Add a test that importing yantra.integrations.accounts does not import fastapi.

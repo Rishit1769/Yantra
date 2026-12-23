@@ -2,7 +2,7 @@ FORCE-Task: T-F08-optional-postgres
 FORCE-Domain: postgres-persistence
 
 ## Goal
-Implement the optional authenticated persistence service for the existing session/message/event overlap in /Users/rishitsingh/Coding /Yantra. Read Git status, 8d8755a foundation and approved §12.1, §12.4, §12.6–12.7 and §12.9.
+Implement the optional authenticated persistence service for the existing session/message/event overlap in <repo>. Read Git status, 8d8755a foundation and approved §12.1, §12.4, §12.6–12.7 and §12.9.
 
 ## Decisions already made
 Node/TypeScript service owns Prisma SQL operations and authenticated versioned HTTPS/JSON. Use explicit injected verified workload identity scoped to owner/tenant and scopes; caller JSON does not grant identity. Use fixed routes with bounded request/response and safe status/error mapping. Ensure each query/transaction uses owner and tenant, append messages atomically and reject non-next event sequences and conflicts. Tests use injected narrow store and TLS/auth fixtures only unless a disposable local PostgreSQL instance is already provisioned. No production credentials, Docker bootstrap or deployment. Later shared CAS/effect journal join the same boundary.

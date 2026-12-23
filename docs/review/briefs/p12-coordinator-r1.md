@@ -2,7 +2,7 @@ FORCE-Task: T-F20-coordinator
 FORCE-Domain: distributed
 
 # Goal
-Repository: /Users/rishitsingh/Coding /Yantra (path has a space). Implement the YANTRA v1 F20 distributed task coordination core as a new package `src/yantra/distributed/`. Spec: dream_build.md 26.2, 26.4.1 and the first paragraph of 26.5 (lines 4291-4400); read them first. Do not edit dream_build.md.
+Repository: <repo> (path has a space). Implement the YANTRA v1 F20 distributed task coordination core as a new package `src/yantra/distributed/`. Spec: dream_build.md 26.2, 26.4.1 and the first paragraph of 26.5 (lines 4291-4400); read them first. Do not edit dream_build.md.
 
 # Decisions
 - `LeaseStore` Protocol (async) plus `InMemoryLeaseStore` for tests and single-host use. A PostgreSQL-backed store comes later in another task, so keep the protocol CAS-oriented. Every mutation is conditional on (task_id, fence, lease_id) and returns a typed result instead of raising for stale fences.

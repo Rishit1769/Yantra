@@ -264,7 +264,7 @@ FORCE lane retained-memory fresh session (context limit)
 │      )
 │      detail = " ".join(str(row[3]) for row in plan)
 │      assert "memory_keyword_lookup" in detail
-│ /Users/rishitsingh/.hermes/cache/scratch/red_patch.py
+│ <home>/.hermes/cache/scratch/red_patch.py
 │ @@ -0,0 +1,21 @@
 │ +from pathlib import Path
 │ +

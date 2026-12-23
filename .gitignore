@@ -16,3 +16,11 @@ build/
 *.egg-info/
 AGENTS.md
 reports/
+# Local worker output can contain machine paths and operational detail. Review and
+# sanitize before force-adding any of it: this repository is public.
+docs/review/runs/*.out*
+docs/review/bench-initial/
+*.log
+*.pem
+*.key
+.DS_Store

@@ -2,7 +2,7 @@ FORCE-Task: T-F07-skill-offline-builder
 FORCE-Domain: skill-registry
 
 # Goal
-Add a builder for creating or editing a candidate, validating its exact immutable files, running bounded offline evaluation cases and importing the candidate in quarantine. Repository /Users/rishitsingh/Coding /Yantra. Check Git and relevant files first. Approved §§10.1–10.4.1, lines 2077–2147.
+Add a builder for creating or editing a candidate, validating its exact immutable files, running bounded offline evaluation cases and importing the candidate in quarantine. Repository <repo>. Check Git and relevant files first. Approved §§10.1–10.4.1, lines 2077–2147.
 
 # Decisions already made
 42c6b70 supplies host review and exact locks; a473c89 supplies metadata discovery. Reuse manifest parser, package validator and registry quarantine. Offline cases are configured host-owned, bounded and run without model/provider/network/tool execution. Evaluate actual package facts/resources through a constrained declarative case representation or established in-repo seam. Bind outcomes to exact package/case digests, fail closed, never authorize review, activation or grants, and require generated candidates to present separately verified exact passing test evidence before approval if within this scoped adapter. Existing hand-imported local metadata callers should continue working. Draft synthesis from retained workflows belongs to its later explicitly scoped task.
