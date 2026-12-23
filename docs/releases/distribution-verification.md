@@ -70,17 +70,16 @@ or secret configuration files.
 | Clean install of wheel and sdist outside checkout | Implemented; verified locally on macOS, Python 3.12 environment class as reported by the JSON summary |
 | Clean-install CLI checks (`--version`, `doctor`, `quickstart`) | Implemented and executed locally |
 | Offline CycloneDX 1.5 SBOM / license inventory / checksums / provenance | Implemented; generated from `uv.lock` and artifacts |
-| Ubuntu/Linux clean-install matrix (Python 3.12, 3.13, 3.14) | **Pending hosted CI evidence**; not executed here |
-| Windows clean-install matrix (Python 3.12, 3.13, 3.14) | **Pending hosted CI evidence**; not executed here |
-| macOS Python 3.12–3.14 full matrix | Only the local interpreter used for the run is evidenced by this task |
+| Linux x86_64 and ARM64 clean-install matrix (Python 3.12, 3.13, 3.14) | Passed in hosted CI on `e6f4675` |
+| Windows clean-install matrix (Python 3.12, 3.13, 3.14) | Install passed in hosted CI on `e6f4675`; the Windows test suite fails |
+| macOS ARM64 clean-install matrix (Python 3.12, 3.13, 3.14) | Passed in hosted CI on `e6f4675`; one timing test fails |
 | Artifact signing and platform notarization | **Pending protected release keys and release authorization**; not performed |
 | Version `1.0.0` release contract | **Pending release authorization**; package version stays `0.2.0` |
 
-Local execution is not a substitute for hosted OS/Python matrix results. Do not
-describe Linux, Windows, or the full 3.12–3.14 cross-platform matrix as verified
-until the corresponding hosted jobs pass on the candidate commit. Signing,
-notarization, vulnerability scanning against a live advisory feed, and publication
-are out of scope for these offline scripts and remain release-authorized work.
+Local execution is not a substitute for hosted OS/Python matrix results. An
+install passing is not a platform passing: see the Stage 1 report for test status.
+Results apply to the commit named, not to a later candidate. Signing,
+notarization and publication are out of scope for these offline scripts and remain release-authorized work.
 
 ## Known non-reproducible elements
 
