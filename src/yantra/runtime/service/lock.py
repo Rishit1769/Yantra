@@ -10,6 +10,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import cast
 
+from yantra import hostfs
 from yantra.core.errors import YantraError
 
 
@@ -55,9 +56,9 @@ class InstanceLock:
             raise InstanceLockError("instance lock is already held by this handle")
         parent = self.path.parent
         parent.mkdir(parents=True, exist_ok=True)
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_CREAT | os.O_RDWR | hostfs.O_NOFOLLOW
         try:
-            fd = os.open(self.path, flags, 0o600)
+            fd = hostfs.open(self.path, flags, 0o600)
         except OSError as exc:
             raise InstanceLockError(f"cannot open instance lock file: {exc.strerror}") from exc
         try:
@@ -72,6 +73,7 @@ class InstanceLock:
             raise
 
     def _acquire_posix(self, fd: int) -> None:
+        assert sys.platform != "win32"
         import fcntl
 
         try:
@@ -90,7 +92,7 @@ class InstanceLock:
         return int(getattr(module, name))
 
     def _acquire_windows(self, fd: int) -> None:
-        if os.fstat(fd).st_size == 0:
+        if hostfs.fstat(fd).st_size == 0:
             os.write(fd, b"\0")
         os.lseek(fd, 0, os.SEEK_SET)
         try:
@@ -114,6 +116,7 @@ class InstanceLock:
                 except OSError:
                     pass
             else:
+                assert sys.platform != "win32"
                 import fcntl
 
                 try:

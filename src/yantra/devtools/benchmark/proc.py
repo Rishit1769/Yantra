@@ -136,6 +136,8 @@ def _linux_smaps(pid: int) -> tuple[int | None, int | None]:
 
 
 def _linux_snapshot() -> dict[int, _ProcInfo]:
+    if sys.platform == "win32":
+        return {}
     page_size = os.sysconf("SC_PAGE_SIZE")
     ticks = os.sysconf("SC_CLK_TCK")
     snapshot: dict[int, _ProcInfo] = {}

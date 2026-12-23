@@ -100,7 +100,9 @@ def _socket_path(state_dir: Path, instance_id: str) -> tuple[Path, Path | None]:
     directory identity.
     """
     preferred = state_dir / "service.sock"
-    if sys.platform == "win32" or len(str(preferred).encode("utf-8")) <= _MAX_SOCKET_PATH_BYTES:
+    if sys.platform == "win32":
+        return preferred, None
+    if len(str(preferred).encode("utf-8")) <= _MAX_SOCKET_PATH_BYTES:
         return preferred, None
     digest = hashlib.sha256(f"{state_dir}:{instance_id}".encode()).hexdigest()[:16]
     short_dir = Path(tempfile.gettempdir()) / f"yantra-rt-{digest}"
@@ -310,11 +312,12 @@ class RuntimeService:
             ensure_state_dir(temp_dir)
         with contextlib.suppress(FileNotFoundError):
             _unlink_socket(sock_path)
+        if sys.platform == "win32":
+            raise RuntimeServiceError("Unix sockets are unavailable on Windows")
         self._server = await asyncio.start_unix_server(
             self._handle_client, path=str(sock_path), limit=MAX_FRAME_BYTES + 4
         )
-        if sys.platform != "win32":
-            os.chmod(sock_path, 0o600)
+        os.chmod(sock_path, 0o600)
         self._socket_path = sock_path
         self._endpoint = str(sock_path)
 
@@ -481,7 +484,7 @@ class RuntimeService:
         )
 
     def _verify_unix_peer(self, writer: asyncio.StreamWriter) -> None:
-        if sys.platform not in ("linux", "darwin"):
+        if sys.platform == "win32" or sys.platform not in ("linux", "darwin"):
             return
         sock = writer.get_extra_info("socket")
         uid = peer_uid(sock)

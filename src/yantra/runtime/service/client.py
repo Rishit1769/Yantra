@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
+import sys
 from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from typing import cast
@@ -176,6 +177,8 @@ class RuntimeServiceClient:
         metadata = self._metadata
         limit = MAX_FRAME_BYTES + 4
         if metadata.endpoint_kind == "unix":
+            if sys.platform == "win32":
+                raise IpcProtocolError("unix endpoints are unavailable on Windows")
             return await asyncio.open_unix_connection(metadata.endpoint, limit=limit)
         host, separator, port_text = metadata.endpoint.rpartition(":")
         if not separator or host != "127.0.0.1":

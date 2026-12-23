@@ -21,6 +21,7 @@ from typing import Literal, Protocol, cast
 
 from pydantic import SecretStr
 
+from yantra import hostfs
 from yantra.core.errors import CredentialError, YantraError
 from yantra.security.credentials import CredentialManager
 
@@ -151,10 +152,8 @@ class InstanceMetadata:
 
 
 def _check_owner_only(path: Path, *, directory: bool) -> None:
-    if sys.platform == "win32":
-        return
     try:
-        info = os.lstat(path)
+        info = hostfs.lstat(path)
     except OSError as exc:
         raise DiscoveryError(f"cannot inspect protected path: {exc.strerror}") from exc
     if stat.S_ISLNK(info.st_mode):
@@ -163,7 +162,7 @@ def _check_owner_only(path: Path, *, directory: bool) -> None:
         raise DiscoveryError("state directory path is not a directory")
     if not directory and not stat.S_ISREG(info.st_mode):
         raise MetadataValidationError("metadata path is not a regular file")
-    if info.st_uid != os.getuid():
+    if sys.platform != "win32" and info.st_uid != os.getuid():
         raise MetadataPermissionError("protected path is owned by another user")
     if stat.S_IMODE(info.st_mode) & 0o077:
         raise MetadataPermissionError("protected path must be owner-only")
@@ -172,8 +171,7 @@ def _check_owner_only(path: Path, *, directory: bool) -> None:
 def ensure_state_dir(state_dir: Path) -> None:
     """Create the per-owner state directory with mode ``0o700`` and verify it."""
     state_dir.mkdir(parents=True, exist_ok=True)
-    if sys.platform != "win32":
-        os.chmod(state_dir, 0o700)
+    hostfs.make_private(state_dir, directory=True)
     _check_owner_only(state_dir, directory=True)
 
 
@@ -200,9 +198,8 @@ def write_metadata(state_dir: Path, metadata: InstanceMetadata) -> Path:
             os.close(fd)
         Path(temp_name).unlink(missing_ok=True)
         raise
-    if sys.platform != "win32":
-        os.chmod(path, 0o600)
-        _check_owner_only(path, directory=False)
+    hostfs.make_private(path, directory=False)
+    _check_owner_only(path, directory=False)
     return path
 
 

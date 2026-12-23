@@ -261,7 +261,7 @@ def _enabled_extras() -> list[str]:
 
 def _load_average() -> list[float] | None:
     try:
-        if hasattr(os, "getloadavg"):
+        if sys.platform != "win32":
             return [round(value, 4) for value in os.getloadavg()]
     except OSError:
         return None

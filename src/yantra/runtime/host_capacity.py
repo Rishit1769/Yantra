@@ -266,9 +266,11 @@ def parse_vm_stat(output: str) -> int | None:
 
 
 def _system_page_size() -> int | None:
+    if sys.platform == "win32":
+        return None
     try:
         value = os.sysconf("SC_PAGE_SIZE")
-    except (AttributeError, OSError, ValueError):  # os.sysconf is absent on Windows
+    except (OSError, ValueError):
         return None
     return value if value > 0 else None
 
@@ -324,9 +326,11 @@ def _available_cpu_count() -> int | None:
 
 
 def _load_average() -> float | None:
+    if sys.platform == "win32":
+        return None
     try:
         one_minute, _, _ = os.getloadavg()
-    except (OSError, AttributeError):
+    except OSError:
         return None
     return one_minute if math.isfinite(one_minute) and one_minute >= 0 else None
 
