@@ -467,7 +467,7 @@ def test_symlinked_content_address_is_refused_without_following(
 
 
 def test_directory_or_wrong_permissions_at_the_address_are_unavailable(
-    store: Path, database: sqlite3.Connection, reader: ArtifactByteReader
+    store: Path, database: sqlite3.Connection, reader: ArtifactByteReader, share_with_others
 ) -> None:
     _register(database)
     blob = _blob(store)
@@ -476,7 +476,7 @@ def test_directory_or_wrong_permissions_at_the_address_are_unavailable(
     _assert_unavailable(lambda: _read(database, reader))
     blob.rmdir()
     blob.write_bytes(SAMPLE)
-    os.chmod(blob, 0o640)
+    share_with_others(blob)
     _assert_unavailable(lambda: _read(database, reader))
 
 

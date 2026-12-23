@@ -196,10 +196,10 @@ async def test_engine_delivers_bounded_typed_read(tmp_path: Path) -> None:
 
 @requires_workspace_read
 def test_batch_read_returns_normalized_files(tmp_path: Path) -> None:
-    (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
+    (tmp_path / "a.txt").write_bytes(b"alpha\n")
     nested = tmp_path / "nested"
     nested.mkdir()
-    (nested / "b.txt").write_text("beta\n", encoding="utf-8")
+    (nested / "b.txt").write_bytes(b"beta\n")
     tools = build_workspace_read_tools(root_for(tmp_path))
     batch = tool_named(tools, READ_FILES_TOOL_NAME)
 

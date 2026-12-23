@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 import threading
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
 
+from yantra import hostfs
 from yantra.tools import workspace
 from yantra.tools.workspace import (
     WorkspaceCapabilities,
@@ -141,6 +143,7 @@ def test_read_rejects_directory_target(tmp_path: Path) -> None:
         _root(tmp_path).read("sub")
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are a POSIX file type")
 @requires_workspace_io
 def test_read_rejects_fifo_target(tmp_path: Path) -> None:
     fifo = tmp_path / "pipe"
@@ -317,6 +320,7 @@ def test_write_rejects_target_symlink(tmp_path: Path) -> None:
         outside.unlink()
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are a POSIX file type")
 @requires_workspace_io
 def test_write_rejects_fifo_target(tmp_path: Path) -> None:
     os.mkfifo(tmp_path / "pipe")
@@ -340,7 +344,7 @@ def test_write_staging_cleaned_after_commit_time_tamper(tmp_path: Path) -> None:
             target_identity: tuple[int, int] | None,
             cap: int,
         ) -> None:
-            fd = os.open(name, os.O_WRONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+            fd = hostfs.open(name, os.O_WRONLY | hostfs.O_NOFOLLOW, dir_fd=parent_fd)
             try:
                 os.write(fd, b"tampered")
             finally:
@@ -554,10 +558,21 @@ def test_parent_replacement_before_commit_does_not_write_to_detached_tree(tmp_pa
     class MovingRoot(WorkspaceRoot):
         def _write_all(self, fd: int, payload: bytes, relative_path: str) -> None:
             super()._write_all(fd, payload, relative_path)
-            parent.rename(detached)
+            try:
+                parent.rename(detached)
+            except PermissionError:
+                # Windows refuses to move a directory that has open handles below it,
+                # so the substitution cannot happen at all.
+                assert sys.platform == "win32"
+                return
             parent.mkdir()
 
     root = MovingRoot.open(tmp_path, owner_id=OWNER, limits=_limits())
+    if sys.platform == "win32":
+        root.write("nested/doc.txt", b"new", mode=WorkspaceWriteMode.CREATE)
+        assert (parent / "doc.txt").read_bytes() == b"new"
+        assert not detached.exists()
+        return
     with pytest.raises(workspace.WorkspaceConflictError):
         root.write("nested/doc.txt", b"new", mode=WorkspaceWriteMode.CREATE)
     assert list(parent.iterdir()) == []

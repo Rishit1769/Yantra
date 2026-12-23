@@ -11,11 +11,13 @@ import errno
 import hashlib
 import os
 import stat as stat_module
+import sys
 from pathlib import Path
 
 import pytest
 
 import yantra.storage.artifact_bytes as artifact_bytes_module
+from yantra import hostfs
 from yantra.storage.artifact_bytes import (
     ArtifactByteConflictError,
     ArtifactByteDigestMismatchError,
@@ -54,7 +56,7 @@ def _blob_path(root: Path, digest: str) -> Path:
 
 
 def _mode(path: Path) -> int:
-    return stat_module.S_IMODE(os.stat(path).st_mode)
+    return stat_module.S_IMODE(hostfs.stat(path).st_mode)
 
 
 def _precreate_partition(root: Path, digest: str) -> Path:
@@ -234,9 +236,9 @@ def test_concurrent_identical_publication_is_proven_and_deduplicated(
         dst_dir_fd: int,
     ) -> None:
         # Another writer publishes the same bytes after our staging flush.
-        winner = os.open(
+        winner = hostfs.open(
             destination,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | hostfs.O_NOFOLLOW,
             0o600,
             dir_fd=dst_dir_fd,
         )
@@ -274,9 +276,9 @@ def test_concurrent_different_publication_conflicts_and_keeps_the_winner(
         src_dir_fd: int,
         dst_dir_fd: int,
     ) -> None:
-        winner = os.open(
+        winner = hostfs.open(
             destination,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | hostfs.O_NOFOLLOW,
             0o600,
             dir_fd=dst_dir_fd,
         )
@@ -390,11 +392,15 @@ def test_relative_root_is_rejected() -> None:
         ArtifactByteStager.open("relative/store")
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
 @pytest.mark.parametrize("mode", [0o777, 0o770, 0o772])
-def test_group_or_world_writable_root_is_rejected(tmp_path: Path, mode: int) -> None:
+def test_group_or_world_writable_root_is_rejected(
+    tmp_path: Path, mode: int, share_with_others
+) -> None:
     root = _store(tmp_path)
-    os.chmod(root, mode)
+    if sys.platform == "win32":
+        share_with_others(root, write=True)
+    else:
+        os.chmod(root, mode)
     try:
         with pytest.raises(ArtifactBytePathRejectedError):
             ArtifactByteStager.open(root)
@@ -402,12 +408,11 @@ def test_group_or_world_writable_root_is_rejected(tmp_path: Path, mode: int) -> 
         os.chmod(root, 0o700)
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
-def test_group_writable_private_directory_is_rejected(tmp_path: Path) -> None:
+def test_group_writable_private_directory_is_rejected(tmp_path: Path, share_with_others) -> None:
     root = _store(tmp_path)
     staging = root / ".staging"
     staging.mkdir()
-    os.chmod(staging, 0o770)
+    share_with_others(staging, write=True)
     try:
         with pytest.raises(ArtifactBytePathRejectedError):
             ArtifactByteStager.open(root)

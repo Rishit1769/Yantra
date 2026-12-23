@@ -20,6 +20,7 @@ from uuid import uuid4
 import pytest
 
 import yantra.storage.disk_reserve as reserve_module
+from yantra import hostfs
 from yantra.core.identity import Principal, TrustLevel
 from yantra.core.messages import Message, MessageRole, TextContent
 from yantra.storage import sqlite as sqlite_module
@@ -163,8 +164,7 @@ async def test_opening_without_a_reserve_reports_unconfigured(tmp_path: Path) ->
 async def test_rejects_a_reserve_when_verified_directory_operations_are_unsupported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    empty_supports: set[object] = set()
-    monkeypatch.setattr(os, "supports_dir_fd", empty_supports)
+    monkeypatch.setattr(hostfs, "supports_dir_fd", lambda *functions: False)
     with pytest.raises(SQLiteInitializationError, match="emergency disk reserve"):
         await SQLiteStorage.open(
             tmp_path / "unsupported.db",

@@ -246,9 +246,6 @@ async def test_backup_refuses_existing_destination_and_preserves_it(tmp_path: Pa
     _assert_no_staging_leftovers(tmp_path)
 
 
-@pytest.mark.skipif(
-    os.name != "posix", reason="symlink and permission semantics are POSIX-specific"
-)
 async def test_backup_refuses_symlinked_destination(tmp_path: Path) -> None:
     source, _, _, _ = await _seeded_storage(tmp_path)
     target = tmp_path / "target.sqlite"
@@ -263,12 +260,13 @@ async def test_backup_refuses_symlinked_destination(tmp_path: Path) -> None:
     _assert_no_staging_leftovers(tmp_path)
 
 
-@pytest.mark.skipif(os.name != "posix", reason="directory permission semantics are POSIX-specific")
-async def test_backup_refuses_world_writable_destination_directory(tmp_path: Path) -> None:
+async def test_backup_refuses_world_writable_destination_directory(
+    tmp_path: Path, share_with_others
+) -> None:
     source, _, _, _ = await _seeded_storage(tmp_path)
     shared = tmp_path / "shared"
     shared.mkdir()
-    shared.chmod(0o777)
+    share_with_others(shared, write=True)
 
     with pytest.raises(SQLiteBackupDestinationError):
         await asyncio.to_thread(backup_database, source, shared / "snapshot.sqlite")

@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from yantra import hostfs
 from yantra.core.contracts import ProviderCapabilities
 from yantra.core.identity import Principal, TrustLevel
 from yantra.core.messages import Message, MessageRole, TextContent
@@ -178,8 +179,9 @@ def test_instance_lock_second_acquisition_raises(tmp_path: Path) -> None:
     second.release()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
-def test_metadata_is_owner_only_and_loose_permissions_are_rejected(tmp_path: Path) -> None:
+def test_metadata_is_owner_only_and_loose_permissions_are_rejected(
+    tmp_path: Path, share_with_others
+) -> None:
     state_dir = tmp_path / "state"
     metadata = InstanceMetadata(
         instance_id="instance-1",
@@ -193,10 +195,10 @@ def test_metadata_is_owner_only_and_loose_permissions_are_rejected(tmp_path: Pat
     )
     path = write_metadata(state_dir, metadata)
     assert path == metadata_path(state_dir)
-    assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(hostfs.stat(state_dir).st_mode) == 0o700
+    assert stat.S_IMODE(hostfs.stat(path).st_mode) == 0o600
     assert read_metadata(state_dir) == metadata
-    path.chmod(0o644)
+    share_with_others(path)
     with pytest.raises(MetadataPermissionError):
         read_metadata(state_dir)
 

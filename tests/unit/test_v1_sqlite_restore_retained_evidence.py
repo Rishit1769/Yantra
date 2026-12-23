@@ -8,7 +8,6 @@ removed by these tests.
 
 from __future__ import annotations
 
-import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -778,18 +777,13 @@ async def test_absent_authority_is_refused(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions")
-async def test_merge_refuses_a_world_writable_parent(tmp_path: Path) -> None:
+async def test_merge_refuses_a_world_writable_parent(tmp_path: Path, share_with_others) -> None:
     restore = await _quarantined_restore(tmp_path)
     evidence = _evidence(restore.marker, (_outcome(restore.claim_digest),))
     parent = restore.path.parent
-    original_mode = parent.stat().st_mode & 0o777
-    parent.chmod(original_mode | 0o002)
-    try:
-        with pytest.raises(RestoreEvidenceRefused, match="group- or world-writable"):
-            _merge(restore, evidence, authority=RetainedAuthority(evidence, restore.marker))
-    finally:
-        parent.chmod(original_mode)
+    share_with_others(parent, write=True)
+    with pytest.raises(RestoreEvidenceRefused, match="group- or world-writable"):
+        _merge(restore, evidence, authority=RetainedAuthority(evidence, restore.marker))
     assert _merge_tables(restore.path) == set()
 
 
