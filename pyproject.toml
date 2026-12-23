@@ -85,6 +85,10 @@ extend-exclude = ["docs/**", "README.md"]
 [tool.ruff.lint]
 select = ["B", "E", "F", "I", "UP"]
 
+[tool.ruff.lint.per-file-ignores]
+# Imports follow a platform assertion that narrows type checking.
+"src/yantra/hostfs/_windows.py" = ["E402"]
+
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"
