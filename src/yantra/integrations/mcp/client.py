@@ -837,10 +837,14 @@ class McpClientAdapter:
         is_error = result_obj.get("isError", False)
         if not isinstance(is_error, bool):
             raise ExternalProtocolError("tools/call isError must be a boolean")
-        if is_error:
-            return ExternalToolResult(status=ExternalToolStatus.FAILED, error_class="tool_error")
         content: JsonValue = result_obj.get("content") if "content" in result_obj else result_obj
         try:
+            if is_error:
+                return ExternalToolResult(
+                    status=ExternalToolStatus.FAILED,
+                    error_class="tool_error",
+                    content=content,
+                )
             return ExternalToolResult(status=ExternalToolStatus.SUCCEEDED, content=content)
         except (ValidationError, InvalidToolDescriptorError) as exc:
             raise ExternalProtocolError("tools/call result exceeds bounds") from exc

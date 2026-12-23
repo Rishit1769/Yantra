@@ -9,7 +9,7 @@ def test_version_and_help_expose_public_commands(capsys) -> None:
     with pytest.raises(SystemExit) as version_exit:
         cli.run_cli(["--version"])
     assert version_exit.value.code == 0
-    assert "yantra 0.2.0" in capsys.readouterr().out
+    assert "yantra 0.3.0" in capsys.readouterr().out
 
     with pytest.raises(SystemExit) as help_exit:
         cli.run_cli(["--help"])

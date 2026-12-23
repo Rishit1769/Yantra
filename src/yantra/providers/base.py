@@ -76,6 +76,7 @@ class ModelStreamEvent(BaseModel):
     tool_call_delta: ToolCallDelta | None = None
     usage: TokenUsage | None = None
     finish_reason: FinishReason | None = None
+    provider_extensions: dict[str, dict[str, JsonValue]] | None = None
     error_code: str | None = None
     error_message: str | None = None
 

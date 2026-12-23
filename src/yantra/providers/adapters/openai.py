@@ -36,6 +36,8 @@ from yantra.security.credentials import CredentialManager
 class OpenAIAdapter(HttpxProvider):
     """OpenAI adapter using `/v1/responses` and the official Responses item format."""
 
+    streams_equivalent_message = True
+
     _allowed_options = frozenset(
         {"reasoning", "service_tier", "store", "include", "parallel_tool_calls", "prompt_cache_key"}
     )
@@ -180,11 +182,12 @@ class OpenAIAdapter(HttpxProvider):
             json_body=payload,
             timeout_seconds=request.timeout_seconds,
         ) as response:
+            model_id = request.model_id
             yield ModelStreamEvent(
                 event_type=ModelStreamEventType.RESPONSE_STARTED,
                 request_id=request.request_id,
                 provider_id=self.provider_id,
-                model_id=request.model_id,
+                model_id=model_id,
             )
             tool_items: dict[str, ToolCallDelta] = {}
             completed = False
@@ -202,6 +205,11 @@ class OpenAIAdapter(HttpxProvider):
                     raise ProviderProtocolError(
                         "OpenAI Responses stream event was malformed", provider_id=self.provider_id
                     )
+                response_value_raw = event.get("response")
+                if is_json_object(response_value_raw):
+                    raw_model = response_value_raw.get("model")
+                    if isinstance(raw_model, str) and raw_model:
+                        model_id = raw_model
                 event_type = event.get("type")
                 if event_type == "response.output_text.delta":
                     delta = event.get("delta")
@@ -210,7 +218,20 @@ class OpenAIAdapter(HttpxProvider):
                             event_type=ModelStreamEventType.TEXT_DELTA,
                             request_id=request.request_id,
                             provider_id=self.provider_id,
-                            model_id=request.model_id,
+                            model_id=model_id,
+                            text_delta=delta,
+                        )
+                elif event_type in {
+                    "response.reasoning_summary_text.delta",
+                    "response.reasoning_text.delta",
+                }:
+                    delta = event.get("delta")
+                    if isinstance(delta, str) and delta:
+                        yield ModelStreamEvent(
+                            event_type=ModelStreamEventType.REASONING_DELTA,
+                            request_id=request.request_id,
+                            provider_id=self.provider_id,
+                            model_id=model_id,
                             text_delta=delta,
                         )
                 elif event_type == "response.output_item.added":
@@ -220,22 +241,28 @@ class OpenAIAdapter(HttpxProvider):
                         item_id = item.get("id")
                         key = str(item_id or call_id or len(tool_items))
                         index = len(tool_items)
-                        delta = ToolCallDelta(
+                        raw_arguments = item.get("arguments")
+                        delta_call = ToolCallDelta(
                             index=index,
-                            call_id=call_id
-                            if isinstance(call_id, str) and call_id
-                            else f"{request.request_id}-{index}",
-                            name_delta=item.get("name")
-                            if isinstance(item.get("name"), str)
-                            else None,
+                            call_id=(
+                                call_id
+                                if isinstance(call_id, str) and call_id
+                                else f"{request.request_id}-{index}"
+                            ),
+                            name_delta=(
+                                item.get("name") if isinstance(item.get("name"), str) else None
+                            ),
+                            arguments_delta=(
+                                raw_arguments if isinstance(raw_arguments, str) else ""
+                            ),
                         )
-                        tool_items[key] = delta
+                        tool_items[key] = delta_call
                         yield ModelStreamEvent(
                             event_type=ModelStreamEventType.TOOL_CALL_DELTA,
                             request_id=request.request_id,
                             provider_id=self.provider_id,
-                            model_id=request.model_id,
-                            tool_call_delta=delta,
+                            model_id=model_id,
+                            tool_call_delta=delta_call,
                         )
                 elif event_type == "response.function_call_arguments.delta":
                     delta_text = event.get("delta")
@@ -247,31 +274,38 @@ class OpenAIAdapter(HttpxProvider):
                             event_type=ModelStreamEventType.TOOL_CALL_DELTA,
                             request_id=request.request_id,
                             provider_id=self.provider_id,
-                            model_id=request.model_id,
+                            model_id=model_id,
                             tool_call_delta=ToolCallDelta(index=index, arguments_delta=delta_text),
                         )
                 elif event_type == "response.completed":
                     response_value = event.get("response")
                     usage = None
                     finish = FinishReason.UNKNOWN
+                    provider_extensions: dict[str, dict[str, JsonValue]] = {}
                     if is_json_object(response_value):
                         usage = _responses_usage(response_value.get("usage"), self.provider_id)
-                        finish = _responses_finish(response_value)
+                        finish = _responses_final_finish(response_value)
+                        provider_items = _responses_provider_items(response_value.get("output"))
+                        if provider_items:
+                            provider_extensions[f"{self.provider_id}.responses"] = {
+                                "reasoning_items": provider_items
+                            }
                     if usage is not None:
                         yield ModelStreamEvent(
                             event_type=ModelStreamEventType.USAGE,
                             request_id=request.request_id,
                             provider_id=self.provider_id,
-                            model_id=request.model_id,
+                            model_id=model_id,
                             usage=usage,
                         )
                     yield ModelStreamEvent(
                         event_type=ModelStreamEventType.RESPONSE_COMPLETED,
                         request_id=request.request_id,
                         provider_id=self.provider_id,
-                        model_id=request.model_id,
+                        model_id=model_id,
                         finish_reason=finish,
                         usage=usage,
+                        provider_extensions=provider_extensions,
                     )
                     completed = True
                 elif event_type in {"response.failed", "error"}:
@@ -338,10 +372,11 @@ def parse_responses_result(
         raise ProviderProtocolError(
             "OpenAI Responses output was malformed", provider_id=provider_id
         )
+    output_items = cast(list[Any], output)
     blocks: list[TextContent] = []
     calls: list[ToolCall] = []
     refusal_seen = False
-    for item in cast(list[Any], output):
+    for item in output_items:
         if not is_json_object(item):
             continue
         if item.get("type") == "message":
@@ -389,23 +424,59 @@ def parse_responses_result(
             "OpenAI Responses returned no supported output items", provider_id=provider_id
         )
     usage = _responses_usage(value.get("usage"), provider_id)
+    provider_items = _responses_provider_items(output_items)
+    provider_extensions: dict[str, dict[str, JsonValue]] = {}
+    if provider_items:
+        provider_extensions[f"{provider_id}.responses"] = {"reasoning_items": provider_items}
     return ModelResponse(
         request_id=request.request_id,
         provider_id=provider_id,
         model_id=str(value.get("model") or request.model_id),
-        message=Message(role=MessageRole.ASSISTANT, content=tuple(blocks), tool_calls=tuple(calls)),
-        finish_reason=(
-            FinishReason.REFUSAL
-            if refusal_seen
-            else FinishReason.TOOL_CALLS
-            if calls
-            else _responses_finish(value)
+        message=Message(
+            role=MessageRole.ASSISTANT,
+            content=tuple(blocks),
+            tool_calls=tuple(calls),
+            provider_extensions=provider_extensions,
         ),
+        finish_reason=(FinishReason.REFUSAL if refusal_seen else _responses_final_finish(value)),
         usage=usage,
         provider_request_id=provider_request_id
         or (value.get("id") if isinstance(value.get("id"), str) else None),
         metadata={"status": value.get("status", "unknown")},
     )
+
+
+def _responses_provider_items(output: object) -> list[JsonValue]:
+    if not isinstance(output, list):
+        return []
+    items: list[JsonValue] = []
+    for item in cast(list[Any], output):
+        if is_json_object(item) and item.get("type") not in {"message", "function_call"}:
+            items.append(cast(JsonValue, dict(item)))
+    return items
+
+
+def _responses_final_finish(value: Mapping[str, Any]) -> FinishReason:
+    output = value.get("output")
+    refusal = False
+    calls = False
+    if isinstance(output, list):
+        for item in cast(list[Any], output):
+            if not is_json_object(item):
+                continue
+            if item.get("type") == "function_call":
+                calls = True
+            elif item.get("type") == "message":
+                contents = item.get("content")
+                if isinstance(contents, list):
+                    for content in cast(list[Any], contents):
+                        if is_json_object(content) and content.get("type") == "refusal":
+                            refusal = True
+    if refusal:
+        return FinishReason.REFUSAL
+    if calls:
+        return FinishReason.TOOL_CALLS
+    return _responses_finish(value)
 
 
 def _responses_usage(value: object, provider_id: str) -> TokenUsage | None:

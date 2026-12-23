@@ -159,7 +159,7 @@ def test_run_starts_configured_run(fake_client, capsys) -> None:
     assert (
         cli.run_cli(
             [
-                "run",
+                "service-run",
                 "--model",
                 "offline-demo/calculator",
                 "--objective",

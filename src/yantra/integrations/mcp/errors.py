@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pydantic import JsonValue
+
 from yantra.core.errors import YantraError
 
 __all__ = [
@@ -138,9 +140,15 @@ class ExternalInvocationFailedError(McpAdapterError):
 
     code = "external_invocation_failed"
 
-    def __init__(self, status: str, error_class: str | None = None) -> None:
+    def __init__(
+        self,
+        status: str,
+        error_class: str | None = None,
+        content: JsonValue = None,
+    ) -> None:
         self.status = status
         self.error_class = error_class
+        self.content = content
         detail = f"external tool invocation ended with classified status {status!r}"
         if error_class is not None:
             detail = f"{detail} ({error_class!r})"

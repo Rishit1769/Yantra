@@ -1,5 +1,60 @@
 # YANTRA (यन्त्र)
 
+YANTRA is a local terminal coding agent and the harness around it. It reads and edits files in your workspace, runs shell commands, calls MCP tools, and records every session to a transcript. It works with any supported model provider and runs entirely in your own processes.
+
+## Install
+
+YANTRA is not on PyPI. Clone the repository and install it from the checkout:
+
+```bash
+git clone https://github.com/Rishit1769/Yantra.git
+cd Yantra
+uv tool install .
+# or: pipx install .
+```
+
+## First run
+
+```bash
+yantra init
+cd your-project
+yantra
+```
+
+`yantra init` asks for a provider, the name of the environment variable that holds your key, and a model. It writes `~/.config/yantra/config.toml` with mode 0600 and never asks for or stores the key itself. Export that variable in your shell. `yantra doctor` checks your install, provider readiness, model and sandbox. `yantra sessions` lists saved sessions and `yantra config` prints merged settings with their sources.
+
+![Yantra terminal UI](docs/assets/tui.svg)
+
+## Modes
+
+- `ask`: reads and searches freely; edits, shell and MCP calls need approval.
+- `auto-edit`: edits files automatically; shell and MCP calls need approval.
+- `plan`: read-only; write, shell and MCP tools are disabled.
+- `full`: all tools run without interactive approval.
+
+For one headless turn use `yantra run "objective"` (`--yes` approves requests, `--json` prints one JSON object per event). `yantra tui --line` keeps the older line-mode UI. See the [harness guide](docs/guides/harness.md) for the full reference.
+
+## Sandbox
+
+The shell tool is confined to the workspace on Linux with bubblewrap (`bwrap`). The macOS Seatbelt backend is implemented but untested. Windows is not supported yet; use WSL.
+
+## MCP
+
+Add MCP servers in `~/.config/yantra/config.toml`:
+
+```toml
+[mcp.files]
+command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
+```
+
+MCP tools are exposed as `<server>__<tool>`.
+
+## Honest limits
+
+YANTRA is pre-1.0 and its API is experimental. Live provider compatibility is limited to the evidence in the provider matrix; mocked tests do not prove live support. Approvals are process-local, budgets are not hard spending ceilings, and sandbox and MCP boundaries have the limits described in the guide.
+
+## Library
+
 **Build Agents. Connect Models. Own the Execution.**
 
 YANTRA is a model-agnostic AI agent harness and orchestration framework intended for open-source development. Its architecture aims to give developers explicit control over agent execution, tools, skills, state, persistence, security policy, and observability without binding the framework to one model vendor or application.

@@ -466,7 +466,11 @@ class ExternalToolCatalog:
                 deadline=deadline,
             )
             if result.status is not ExternalToolStatus.SUCCEEDED:
-                raise ExternalInvocationFailedError(result.status.value, result.error_class)
+                raise ExternalInvocationFailedError(
+                    result.status.value,
+                    result.error_class,
+                    content=result.content,
+                )
             return result.content
 
         return ToolDefinition(

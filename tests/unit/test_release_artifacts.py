@@ -17,30 +17,30 @@ def _make_artifacts(
     extra_wheel_file: str | None = None,
     extra_sdist_file: str | None = None,
 ) -> None:
-    wheel_path = directory / "yantra-0.2.0-py3-none-any.whl"
+    wheel_path = directory / "yantra-0.3.0-py3-none-any.whl"
     with zipfile.ZipFile(wheel_path, "w") as archive:
-        archive.writestr("yantra/__init__.py", "__version__ = '0.2.0'\n")
+        archive.writestr("yantra/__init__.py", "__version__ = '0.3.0'\n")
         archive.writestr("yantra/cli.py", "")
         archive.writestr("yantra/py.typed", "")
         archive.writestr("yantra/devtools/quickstart.py", "")
         archive.writestr("yantra/devtools/smoke.py", "")
         archive.writestr("yantra/devtools/artifacts.py", "")
         archive.writestr(
-            "yantra-0.2.0.dist-info/METADATA",
-            "Name: yantra\nVersion: 0.2.0\nRequires-Python: >=3.12\n"
+            "yantra-0.3.0.dist-info/METADATA",
+            "Name: yantra\nVersion: 0.3.0\nRequires-Python: >=3.12\n"
             "License-Expression: Apache-2.0\n",
         )
-        archive.writestr("yantra-0.2.0.dist-info/WHEEL", "Tag: py3-none-any\n")
-        archive.writestr("yantra-0.2.0.dist-info/licenses/LICENSE", "Apache-2.0")
+        archive.writestr("yantra-0.3.0.dist-info/WHEEL", "Tag: py3-none-any\n")
+        archive.writestr("yantra-0.3.0.dist-info/licenses/LICENSE", "Apache-2.0")
         archive.writestr(
-            "yantra-0.2.0.dist-info/entry_points.txt",
+            "yantra-0.3.0.dist-info/entry_points.txt",
             "[console_scripts]\nyantra = yantra.cli:main\n"
             "yantra-smoke = yantra.devtools.smoke:main\n",
         )
         if extra_wheel_file is not None:
             archive.writestr(extra_wheel_file, "synthetic")
 
-    sdist_path = directory / "yantra-0.2.0.tar.gz"
+    sdist_path = directory / "yantra-0.3.0.tar.gz"
     required = (
         "pyproject.toml",
         "README.md",
@@ -58,7 +58,7 @@ def _make_artifacts(
     with tarfile.open(sdist_path, "w:gz") as archive:
         for relative_name in required:
             data = b"test artifact content"
-            info = tarfile.TarInfo(f"yantra-0.2.0/{relative_name}")
+            info = tarfile.TarInfo(f"yantra-0.3.0/{relative_name}")
             info.size = len(data)
             archive.addfile(info, io.BytesIO(data))
         if extra_sdist_file is not None:
@@ -105,13 +105,13 @@ def test_verifier_checks_existing_checksum_manifest_without_overwriting(tmp_path
 @pytest.mark.parametrize(
     ("extra_sdist_file", "message"),
     [
-        ("yantra-0.2.0/docs/review/runs/lane.out", "review workspace"),
-        ("yantra-0.2.0/docs/review/notes.txt", "review workspace"),
-        ("yantra-0.2.0/scripts/run.log", "generated/private"),
-        ("yantra-0.2.0/src/yantra/trace.out", "generated/private"),
-        ("yantra-0.2.0/dist/leftover.txt", "generated/private"),
-        ("yantra-0.2.0/scripts/.env.local", "secret configuration"),
-        ("yantra-0.2.0/src/yantra/__pycache__/x.pyc", "generated/private"),
+        ("yantra-0.3.0/docs/review/runs/lane.out", "review workspace"),
+        ("yantra-0.3.0/docs/review/notes.txt", "review workspace"),
+        ("yantra-0.3.0/scripts/run.log", "generated/private"),
+        ("yantra-0.3.0/src/yantra/trace.out", "generated/private"),
+        ("yantra-0.3.0/dist/leftover.txt", "generated/private"),
+        ("yantra-0.3.0/scripts/.env.local", "secret configuration"),
+        ("yantra-0.3.0/src/yantra/__pycache__/x.pyc", "generated/private"),
     ],
 )
 def test_verifier_rejects_unintended_sdist_paths(

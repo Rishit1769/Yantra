@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import math
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, aclosing
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
@@ -34,7 +35,7 @@ from yantra.core.errors import (
     RoutingPolicyError,
     UnsupportedCapabilityError,
 )
-from yantra.core.messages import MediaRefContent, Message, MessageRole, TextContent
+from yantra.core.messages import MediaRefContent, Message, MessageRole, TextContent, ToolCall
 from yantra.core.tools_schema import ProviderToolSchema
 from yantra.observability.gateway_events import GatewayEvent, GatewayEventType
 from yantra.providers.attempt_budget import (
@@ -51,6 +52,7 @@ from yantra.providers.attempt_gate import (
     ProviderEndpointKey,
 )
 from yantra.providers.base import (
+    FinishReason,
     GenerationSettings,
     ModelProvider,
     ModelRequest,
@@ -58,7 +60,7 @@ from yantra.providers.base import (
     ModelStreamEvent,
     ModelStreamEventType,
     StreamingModelProvider,
-    missing_capabilities,
+    ToolCallDelta,
 )
 from yantra.providers.catalog import ModelCatalog, ModelCatalogEntry
 from yantra.providers.identifiers import ModelIdentifier
@@ -210,11 +212,55 @@ def _with_media_requirements(request: ModelRequest) -> ModelRequest:
     )
 
 
+def _supports_capability(
+    adapter_capabilities: ProviderCapabilities,
+    catalog_capabilities: ProviderCapabilities | None,
+    capability: ModelCapability,
+    *,
+    assume_unknown: frozenset[ModelCapability],
+) -> bool:
+    """Resolve one capability, optionally treating unknown (None) as supported."""
+    if capability in assume_unknown:
+        if getattr(adapter_capabilities, capability.value) is False:
+            return False
+        if (
+            catalog_capabilities is not None
+            and getattr(catalog_capabilities, capability.value) is False
+        ):
+            return False
+        return True
+    effective = (
+        adapter_capabilities
+        if catalog_capabilities is None
+        else _effective_capabilities(adapter_capabilities, catalog_capabilities)
+    )
+    return effective.supports(capability)
+
+
+def _credential_hint(adapter: object) -> str | None:
+    reference = getattr(adapter, "credential_reference", None)
+    if not isinstance(reference, str) or not reference:
+        return None
+    if reference.startswith("env://"):
+        name = reference.removeprefix("env://").lstrip("/")
+        return name or None
+    return None
+
+
 def _catalog_offset(cursor: str) -> int:
     """Parse the opaque catalog cursor, rejecting anything but ASCII digits."""
     if len(cursor) > 20 or not cursor.isascii() or not cursor.isdigit():
         raise ValueError("cursor must be a bounded non-negative integer")
     return int(cursor, 10)
+
+
+@dataclass(slots=True)
+class _StreamToolCall:
+    """Accumulates one streamed tool-call proposal by delta index."""
+
+    call_id: str | None = None
+    name: str | None = None
+    argument_parts: list[str] = field(default_factory=list[str])
 
 
 @dataclass(slots=True)
@@ -329,6 +375,65 @@ def _attempt_outcome(error: ProviderError) -> AttemptOutcome:
     return AttemptOutcome.TRANSIENT_FAILURE if error.retryable else AttemptOutcome.CONFIG_FAILURE
 
 
+async def _default_empty_tool_arguments(
+    events: AsyncIterator[ModelStreamEvent],
+) -> AsyncGenerator[ModelStreamEvent, None]:
+    """Materialize ``{}`` for tool calls whose streamed arguments are empty."""
+    pending: list[ModelStreamEvent] = []
+
+    def flush() -> list[ModelStreamEvent]:
+        joined: dict[int, str] = {}
+        seen: set[int] = set()
+        for item in pending:
+            delta = item.tool_call_delta
+            if delta is None:
+                continue
+            seen.add(delta.index)
+            if delta.arguments_delta:
+                joined[delta.index] = joined.get(delta.index, "") + delta.arguments_delta
+        defaults = {index for index in seen if not joined.get(index, "").strip()}
+        injected: set[int] = set()
+        normalized: list[ModelStreamEvent] = []
+        for item in pending:
+            delta = item.tool_call_delta
+            if delta is not None and delta.index in defaults and delta.index not in injected:
+                injected.add(delta.index)
+                normalized.append(
+                    item.model_copy(
+                        update={
+                            "tool_call_delta": delta.model_copy(update={"arguments_delta": "{}"})
+                        }
+                    )
+                )
+            else:
+                normalized.append(item)
+        pending.clear()
+        return normalized
+
+    try:
+        async for event in events:
+            if event.event_type is ModelStreamEventType.TOOL_CALL_DELTA:
+                pending.append(event)
+                continue
+            # Usage and text may arrive between two fragments of one call, so
+            # only the end of the response proves that arguments stayed empty.
+            if event.event_type in (
+                ModelStreamEventType.RESPONSE_COMPLETED,
+                ModelStreamEventType.RESPONSE_FAILED,
+            ):
+                for item in flush():
+                    yield item
+            yield event
+        for item in flush():
+            yield item
+    finally:
+        closer = getattr(events, "aclose", None)
+        if closer is not None:
+            closing = closer()
+            if inspect.isawaitable(closing):
+                await closing
+
+
 class ModelGateway:
     """Model-neutral request entry point independent of an agent execution loop."""
 
@@ -348,12 +453,16 @@ class ModelGateway:
         attempt_budget: ProviderAttemptBudget | None = None,
         attempt_keys: Mapping[str, ProviderEndpointKey] | None = None,
         fallback_authority: FallbackAuthorityResolver | None = None,
+        assume_unknown_capabilities: frozenset[ModelCapability] = frozenset(),
+        session_id: str | None = None,
     ) -> None:
         self.registry = registry
         self.catalog = catalog or ModelCatalog(registry)
         self.routing_policy = routing_policy or ModelRoutingPolicy()
         self.default_model = default_model
         self.retry_policy = retry_policy or RetryPolicy()
+        self.assume_unknown_capabilities = frozenset(assume_unknown_capabilities)
+        self._session_id = session_id
         self.credential_manager = credential_manager or CredentialManager()
         # Frozen snapshots: the gateway never refetches or reweights evidence.
         self.routing_strategy = routing_strategy
@@ -595,6 +704,40 @@ class ModelGateway:
             total=len(models),
         )
 
+    def _build_request(
+        self,
+        *,
+        model: str | None,
+        messages: Sequence[Message],
+        tools: tuple[ProviderToolSchema, ...] = (),
+        required_capabilities: frozenset[ModelCapability] = frozenset(),
+        response_schema: dict[str, JsonValue] | None = None,
+        generation: GenerationSettings | None = None,
+        timeout_seconds: float = 60.0,
+        estimated_input_tokens: int | None = None,
+        provider_options: dict[str, JsonValue] | None = None,
+    ) -> ModelRequest:
+        """Build the normalized request shared by generate and generate_streaming."""
+        if model is None and self.default_model is None:
+            raise RoutingPolicyError("manually select a model or configure a default_model")
+        required = set(required_capabilities)
+        if tools:
+            required.add(ModelCapability.TOOL_CALLING)
+        if response_schema:
+            required.add(ModelCapability.STRUCTURED_OUTPUT)
+        return ModelRequest(
+            model_id=model or self.default_model or "",
+            messages=tuple(messages),
+            tools=tools,
+            required_capabilities=frozenset(required),
+            response_schema=response_schema,
+            generation=generation or GenerationSettings(),
+            timeout_seconds=timeout_seconds,
+            estimated_input_tokens=estimated_input_tokens,
+            provider_options=provider_options or {},
+            metadata={"session_id": self._session_id} if self._session_id else {},
+        )
+
     async def generate(
         self,
         *,
@@ -609,25 +752,269 @@ class ModelGateway:
         provider_options: dict[str, JsonValue] | None = None,
     ) -> GatewayResponse:
         """Build a normalized request, route it, and return one normalized response."""
-        if model is None and self.default_model is None:
-            raise RoutingPolicyError("manually select a model or configure a default_model")
-        required = set(required_capabilities)
-        if tools:
-            required.add(ModelCapability.TOOL_CALLING)
-        if response_schema:
-            required.add(ModelCapability.STRUCTURED_OUTPUT)
-        request = ModelRequest(
-            model_id=model or self.default_model or "",
-            messages=tuple(messages),
+        request = self._build_request(
+            model=model,
+            messages=messages,
             tools=tools,
-            required_capabilities=frozenset(required),
+            required_capabilities=required_capabilities,
             response_schema=response_schema,
-            generation=generation or GenerationSettings(),
+            generation=generation,
             timeout_seconds=timeout_seconds,
             estimated_input_tokens=estimated_input_tokens,
-            provider_options=provider_options or {},
+            provider_options=provider_options,
         )
         return await self.complete(request, model=model)
+
+    async def generate_streaming(
+        self,
+        *,
+        model: str | None,
+        messages: Sequence[Message],
+        tools: tuple[ProviderToolSchema, ...] = (),
+        required_capabilities: frozenset[ModelCapability] = frozenset(),
+        response_schema: dict[str, JsonValue] | None = None,
+        generation: GenerationSettings | None = None,
+        timeout_seconds: float = 60.0,
+        estimated_input_tokens: int | None = None,
+        provider_options: dict[str, JsonValue] | None = None,
+        on_text: Callable[[str], Awaitable[None]],
+        on_reasoning: Callable[[str], Awaitable[None]],
+    ) -> GatewayResponse:
+        """Stream one request when the provider's streamed message matches complete()."""
+        request = self._build_request(
+            model=model,
+            messages=messages,
+            tools=tools,
+            required_capabilities=required_capabilities,
+            response_schema=response_schema,
+            generation=generation,
+            timeout_seconds=timeout_seconds,
+            estimated_input_tokens=estimated_input_tokens,
+            provider_options=provider_options,
+        )
+        request = _with_media_requirements(request)
+        requested_model = model or self.default_model or request.model_id
+        if requested_model == "auto":
+            selected, decision = await self._select_automatic(request)
+        else:
+            selected = ModelIdentifier.parse(requested_model)
+            decision = RoutingDecision(
+                selected_model=selected.reference,
+                mode=RoutingMode.MANUAL,
+                reason="explicit model selection",
+            )
+        adapter = self.registry.get(selected.provider_id).adapter
+        declared = _declared_capabilities(adapter, selected.model_id)
+        entry = await self.catalog.peek(selected.reference)
+        equivalent = getattr(adapter, "streams_equivalent_message", False)
+        if callable(equivalent):
+            equivalent = bool(equivalent(selected.model_id))
+        if (
+            not equivalent
+            or not _supports_capability(
+                declared,
+                entry.capabilities if entry is not None else None,
+                ModelCapability.STREAMING,
+                assume_unknown=self.assume_unknown_capabilities,
+            )
+            or not callable(getattr(adapter, "stream", None))
+        ):
+            completed = await self.complete(request, model=model)
+            text = "".join(
+                part.text
+                for part in completed.response.message.content
+                if isinstance(part, TextContent)
+            )
+            if text:
+                await on_text(text)
+            return completed
+
+        tool_parts: dict[int, _StreamToolCall] = {}
+        text_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        observed_usage: TokenUsage | None = None
+        completed_event: ModelStreamEvent | None = None
+        async with aclosing(
+            cast(AsyncGenerator[ModelStreamEvent, None], self.stream(request, model=model))
+        ) as events:
+            async for event in events:
+                if event.event_type is ModelStreamEventType.TEXT_DELTA:
+                    delta_text = event.text_delta
+                    if delta_text:
+                        text_parts.append(delta_text)
+                        await on_text(delta_text)
+                elif event.event_type is ModelStreamEventType.REASONING_DELTA:
+                    delta_reasoning = event.text_delta
+                    if delta_reasoning:
+                        reasoning_parts.append(delta_reasoning)
+                        await on_reasoning(delta_reasoning)
+                elif event.event_type is ModelStreamEventType.TOOL_CALL_DELTA:
+                    delta_call: ToolCallDelta | None = event.tool_call_delta
+                    if delta_call is None:
+                        continue
+                    buffer = tool_parts.setdefault(delta_call.index, _StreamToolCall())
+                    if delta_call.call_id is not None and buffer.call_id is None:
+                        buffer.call_id = delta_call.call_id
+                    if delta_call.name_delta is not None:
+                        if buffer.name is None:
+                            buffer.name = delta_call.name_delta
+                        elif delta_call.name_delta != buffer.name:
+                            buffer.name += delta_call.name_delta
+                    if delta_call.arguments_delta:
+                        buffer.argument_parts.append(delta_call.arguments_delta)
+                elif event.event_type is ModelStreamEventType.USAGE:
+                    if event.usage is not None:
+                        observed_usage = event.usage
+                elif event.event_type is ModelStreamEventType.RESPONSE_COMPLETED:
+                    completed_event = event
+                    if event.usage is not None:
+                        observed_usage = event.usage
+                elif event.event_type is ModelStreamEventType.RESPONSE_FAILED:
+                    raise ProviderError(
+                        event.error_message or "provider stream reported a failed response",
+                        provider_id=event.provider_id,
+                        accepted=True,
+                    )
+        if completed_event is None:
+            raise ProviderProtocolError(
+                "provider stream ended without a completed response",
+                provider_id=selected.provider_id,
+            )
+
+        actual = selected
+        fallback_from: str | None = None
+        fallback_models: tuple[str, ...] = ()
+        if (
+            completed_event.provider_id != selected.provider_id
+            or completed_event.model_id != selected.model_id
+        ):
+            registrations = {
+                provider.metadata.provider_id: provider for provider in self.registry.list()
+            }
+            selected_registration = self.registry.get(selected.provider_id)
+            candidates = (selected.reference,) + self.routing_policy.approved_fallbacks(
+                original=selected.reference,
+                original_is_local=selected_registration.metadata.is_local,
+                is_local_by_provider={
+                    provider_id: provider.metadata.is_local
+                    for provider_id, provider in registrations.items()
+                },
+            )
+            parsed_candidates = [ModelIdentifier.parse(ref) for ref in candidates]
+            matched = next(
+                (
+                    index
+                    for index, candidate in enumerate(parsed_candidates)
+                    if candidate.provider_id == completed_event.provider_id
+                    and candidate.model_id == completed_event.model_id
+                ),
+                None,
+            )
+            if matched is None:
+                matched = next(
+                    (
+                        index
+                        for index, candidate in enumerate(parsed_candidates)
+                        if candidate.provider_id == completed_event.provider_id
+                    ),
+                    None,
+                )
+            if matched is None:
+                actual = ModelIdentifier(
+                    provider_id=completed_event.provider_id,
+                    model_id=completed_event.model_id,
+                )
+            else:
+                actual = parsed_candidates[matched]
+                if matched:
+                    fallback_from = candidates[0]
+                    fallback_models = tuple(candidates[1 : matched + 1])
+
+        tool_calls: list[ToolCall] = []
+        for index in sorted(tool_parts):
+            buffer = tool_parts[index]
+            if not buffer.name:
+                raise ProviderProtocolError(
+                    "provider tool call has no name", provider_id=actual.provider_id
+                )
+            raw_arguments = "".join(buffer.argument_parts)
+            if not raw_arguments.strip():
+                arguments = {}
+            else:
+                try:
+                    arguments = json.loads(raw_arguments)
+                except json.JSONDecodeError as exc:
+                    raise ProviderProtocolError(
+                        "provider tool arguments were invalid JSON",
+                        provider_id=actual.provider_id,
+                    ) from exc
+            if not isinstance(arguments, dict):
+                raise ProviderProtocolError(
+                    "provider tool arguments were not an object", provider_id=actual.provider_id
+                )
+            tool_calls.append(
+                ToolCall(
+                    call_id=buffer.call_id or f"{request.request_id}-{index}",
+                    name=buffer.name,
+                    arguments=cast(dict[str, JsonValue], arguments),
+                )
+            )
+        text = "".join(text_parts)
+        reasoning = "".join(reasoning_parts)
+        if not text and not tool_calls and not reasoning:
+            raise ProviderProtocolError(
+                "provider returned an empty assistant response", provider_id=actual.provider_id
+            )
+        provider_extensions: dict[str, dict[str, JsonValue]] = {}
+        if completed_event.provider_extensions is not None:
+            provider_extensions = {
+                namespace: dict(values)
+                for namespace, values in completed_event.provider_extensions.items()
+            }
+        elif reasoning_parts:
+            provider_extensions[f"{actual.provider_id}.chat"] = {"reasoning_content": reasoning}
+        response = ModelResponse(
+            request_id=request.request_id,
+            provider_id=actual.provider_id,
+            model_id=actual.model_id,
+            message=Message(
+                role=MessageRole.ASSISTANT,
+                content=(TextContent(text=text),) if text else (),
+                tool_calls=tuple(tool_calls),
+                provider_extensions=provider_extensions,
+            ),
+            finish_reason=completed_event.finish_reason or FinishReason.UNKNOWN,
+            usage=observed_usage,
+        )
+        selected_request = request.model_copy(update={"model_id": actual.model_id})
+        entry = await self._cached_entry(actual)
+        estimated_cost = self._estimate_cost(entry, response)
+        if estimated_cost is None:
+            estimated_cost = self._maximum_cost(entry, selected_request)
+        reported_cost = response.usage.provider_reported_cost_usd if response.usage else None
+        if self.routing_policy.max_estimated_cost_usd is not None:
+            checked_cost = reported_cost if reported_cost is not None else estimated_cost
+            if checked_cost is None:
+                raise ExecutionBudgetError(
+                    "cost limit could not be verified because provider usage is unavailable"
+                )
+            if checked_cost > self.routing_policy.max_estimated_cost_usd:
+                raise ExecutionBudgetError(
+                    "provider-reported or estimated cost exceeded the configured request limit"
+                )
+        return GatewayResponse(
+            response=response,
+            selected_model=actual.reference,
+            routing_decision=decision.model_copy(
+                update={
+                    "selected_model": actual.reference,
+                    "fallback_from": fallback_from,
+                }
+            ),
+            fallback_models=fallback_models,
+            estimated_cost_usd=estimated_cost,
+            provider_reported_cost_usd=reported_cost,
+        )
 
     async def complete(self, request: ModelRequest, *, model: str | None = None) -> GatewayResponse:
         """Complete one request using the explicit model or configured manual default."""
@@ -881,150 +1268,198 @@ class ModelGateway:
                     "selected provider has no streaming implementation",
                     provider_id=identifier.provider_id,
                 )
-            current = stream_request.model_copy(update={"model_id": identifier.model_id})
-            entry = await self._catalog_entry_for_cost(identifier, current)
-            preflight_cost = self._maximum_cost(entry, current)
+            base_current = stream_request.model_copy(update={"model_id": identifier.model_id})
+            entry = await self._catalog_entry_for_cost(identifier, base_current)
+            preflight_cost = self._maximum_cost(entry, base_current)
             self.routing_policy.authorize_model(
                 reference,
                 is_local=registration.metadata.is_local,
                 estimated_cost_usd=preflight_cost,
             )
-            await self._check_capabilities(adapter, current, identifier)
-            emitted = False
-            observed_usage: TokenUsage | None = None
-            try:
-                lease = await self._admit_attempt(
-                    identifier.provider_id,
-                    request=current,
-                    deadline=deadline,
-                    maximum_cost=preflight_cost,
-                )
-            except ProviderRateLimitError:
-                if candidate_index + 1 < len(candidates):
-                    continue
-                raise
-            try:
-                async with asyncio.timeout_at(deadline):
-                    current = await self._prepare_fallback(
-                        current,
-                        continuation_from=selected.provider_id if candidate_index else None,
-                        destination=identifier,
+            await self._check_capabilities(adapter, base_current, identifier)
+            attempt = 1
+            while True:
+                emitted = False
+                observed_usage: TokenUsage | None = None
+                invocation_id = uuid4()
+                await self._emit(
+                    GatewayEvent(
+                        event_type=(
+                            GatewayEventType.REQUEST_STARTED
+                            if attempt == 1
+                            else GatewayEventType.RETRY
+                        ),
+                        request_id=request.request_id,
+                        invocation_id=invocation_id,
+                        provider_id=identifier.provider_id,
+                        model_id=identifier.model_id,
+                        attempt=attempt,
                     )
-            except TimeoutError:
-                await lease.finish()
-                raise ProviderTimeoutError(
-                    "stream deadline exhausted before provider dispatch",
-                    provider_id=identifier.provider_id,
-                    accepted=False,
-                ) from None
-            except BaseException:
-                await lease.finish()
-                raise
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                await lease.finish()
-                raise ProviderTimeoutError(
-                    "stream deadline exhausted before provider dispatch",
-                    provider_id=identifier.provider_id,
-                    accepted=False,
                 )
-            current = current.model_copy(update={"timeout_seconds": remaining})
-            try:
-                streaming_adapter = cast(StreamingModelProvider, adapter)
-                # The validator runs before the consumer observes an event, so a
-                # lifecycle violation never presents output as a valid response.
-                # Closing or cancelling the consumer releases the adapter stream.
-                async with ValidatedStream(
-                    streaming_adapter.stream(current),
-                    request_id=current.request_id,
-                    provider_id=identifier.provider_id,
-                ) as validated_stream:
-                    events = validated_stream.__aiter__()
-                    while True:
-                        remaining = deadline - loop.time()
-                        if remaining <= 0:
-                            raise ProviderTimeoutError(
-                                "stream exceeded its request deadline",
-                                provider_id=identifier.provider_id,
-                                accepted=True,
-                            )
-                        try:
-                            next_event = await asyncio.wait_for(anext(events), timeout=remaining)
-                        except StopAsyncIteration:
-                            break
-                        except TimeoutError as exc:
-                            raise ProviderTimeoutError(
-                                "stream exceeded its request deadline",
-                                provider_id=identifier.provider_id,
-                                accepted=True,
-                            ) from exc
-                        if (
-                            next_event.event_type == ModelStreamEventType.USAGE
-                            and next_event.usage is not None
-                        ):
-                            observed_usage = next_event.usage
-                            if self.routing_policy.max_estimated_cost_usd is not None:
-                                cost = self._streaming_usage_cost(next_event, entry)
-                                limit = self.routing_policy.max_estimated_cost_usd
-                                if cost is not None and cost > limit:
-                                    raise ExecutionBudgetError(
-                                        "provider-reported or estimated streaming cost "
-                                        "exceeded the limit"
-                                    )
-                        if next_event.event_type in {
-                            ModelStreamEventType.RESPONSE_COMPLETED,
-                            ModelStreamEventType.RESPONSE_FAILED,
-                        }:
-                            successful = (
-                                next_event.event_type is ModelStreamEventType.RESPONSE_COMPLETED
-                            )
-                            await lease.finish(
-                                usage=observed_usage,
-                                outcome=(
-                                    AttemptOutcome.SUCCESS
-                                    if successful
-                                    else AttemptOutcome.AMBIGUOUS_ACCEPTANCE
-                                ),
-                                unknown=(
-                                    UnknownSettlementReason.USAGE_NOT_REPORTED
-                                    if successful
-                                    else UnknownSettlementReason.AMBIGUOUS_ACCEPTANCE
-                                ),
-                            )
-                        emitted = True
-                        yield next_event
-            except ProviderError as exc:
-                if emitted or isinstance(exc, ProviderProtocolError):
-                    exc.accepted = True
-                await lease.failed(
-                    exc, observed_usage=observed_usage, throttle_wait=self._throttle_wait(exc)
-                )
-                if emitted or candidate_index + 1 >= len(candidates):
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise ProviderTimeoutError(
+                        "stream deadline exhausted before provider dispatch",
+                        provider_id=identifier.provider_id,
+                        accepted=False,
+                    )
+                try:
+                    lease = await self._admit_attempt(
+                        identifier.provider_id,
+                        request=base_current,
+                        deadline=deadline,
+                        maximum_cost=preflight_cost,
+                    )
+                except ProviderRateLimitError:
+                    if candidate_index + 1 < len(candidates):
+                        break
                     raise
-                if exc.code not in _FALLBACK_ERROR_CODES:
+                current = base_current
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        current = await self._prepare_fallback(
+                            current,
+                            continuation_from=selected.provider_id if candidate_index else None,
+                            destination=identifier,
+                        )
+                except TimeoutError:
+                    await lease.finish()
+                    raise ProviderTimeoutError(
+                        "stream deadline exhausted before provider dispatch",
+                        provider_id=identifier.provider_id,
+                        accepted=False,
+                    ) from None
+                except BaseException:
+                    await lease.finish()
                     raise
-                if exc.accepted:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    await lease.finish()
+                    raise ProviderTimeoutError(
+                        "stream deadline exhausted before provider dispatch",
+                        provider_id=identifier.provider_id,
+                        accepted=False,
+                    )
+                current = current.model_copy(update={"timeout_seconds": remaining})
+                try:
+                    streaming_adapter = cast(StreamingModelProvider, adapter)
+                    # The validator runs before the consumer observes an event, so a
+                    # lifecycle violation never presents output as a valid response.
+                    # Closing or cancelling the consumer releases the adapter stream.
+                    async with ValidatedStream(
+                        _default_empty_tool_arguments(
+                            streaming_adapter.stream(self._request_for_adapter(current))
+                        ),
+                        request_id=current.request_id,
+                        provider_id=identifier.provider_id,
+                    ) as validated_stream:
+                        events = validated_stream.__aiter__()
+                        while True:
+                            remaining = deadline - loop.time()
+                            if remaining <= 0:
+                                raise ProviderTimeoutError(
+                                    "stream exceeded its request deadline",
+                                    provider_id=identifier.provider_id,
+                                    accepted=True,
+                                )
+                            try:
+                                next_event = await asyncio.wait_for(
+                                    anext(events), timeout=remaining
+                                )
+                            except StopAsyncIteration:
+                                break
+                            except TimeoutError as exc:
+                                raise ProviderTimeoutError(
+                                    "stream exceeded its request deadline",
+                                    provider_id=identifier.provider_id,
+                                    accepted=True,
+                                ) from exc
+                            if (
+                                next_event.event_type == ModelStreamEventType.USAGE
+                                and next_event.usage is not None
+                            ):
+                                observed_usage = next_event.usage
+                                if self.routing_policy.max_estimated_cost_usd is not None:
+                                    cost = self._streaming_usage_cost(next_event, entry)
+                                    limit = self.routing_policy.max_estimated_cost_usd
+                                    if cost is not None and cost > limit:
+                                        raise ExecutionBudgetError(
+                                            "provider-reported or estimated streaming cost "
+                                            "exceeded the limit"
+                                        )
+                            if next_event.event_type in {
+                                ModelStreamEventType.RESPONSE_COMPLETED,
+                                ModelStreamEventType.RESPONSE_FAILED,
+                            }:
+                                successful = (
+                                    next_event.event_type is ModelStreamEventType.RESPONSE_COMPLETED
+                                )
+                                await lease.finish(
+                                    usage=observed_usage,
+                                    outcome=(
+                                        AttemptOutcome.SUCCESS
+                                        if successful
+                                        else AttemptOutcome.AMBIGUOUS_ACCEPTANCE
+                                    ),
+                                    unknown=(
+                                        UnknownSettlementReason.USAGE_NOT_REPORTED
+                                        if successful
+                                        else UnknownSettlementReason.AMBIGUOUS_ACCEPTANCE
+                                    ),
+                                )
+                            emitted = True
+                            yield next_event
+                except ProviderError as exc:
+                    if emitted or isinstance(exc, ProviderProtocolError):
+                        exc.accepted = True
+                    self._annotate_provider_error(
+                        exc,
+                        adapter,
+                        provider_id=identifier.provider_id,
+                        model_id=identifier.model_id,
+                        request=request,
+                    )
+                    await lease.failed(
+                        exc,
+                        observed_usage=observed_usage,
+                        throttle_wait=self._throttle_wait(exc, attempt),
+                    )
+                    remaining = deadline - loop.time()
+                    if (
+                        not emitted
+                        and not isinstance(exc, ProviderProtocolError)
+                        and remaining > 0
+                        and self.retry_policy.can_retry(exc, attempt, remaining_seconds=remaining)
+                    ):
+                        if await self.retry_policy.wait(exc, attempt, remaining_seconds=remaining):
+                            attempt += 1
+                            continue
+                    if emitted or candidate_index + 1 >= len(candidates):
+                        raise
+                    if exc.code not in _FALLBACK_ERROR_CODES:
+                        raise
+                    if exc.accepted:
+                        raise
+                    break
+                except asyncio.CancelledError:
+                    await lease.finish(
+                        usage=observed_usage,
+                        unknown=(
+                            UnknownSettlementReason.TIMEOUT_AFTER_SUBMISSION
+                            if loop.time() >= deadline
+                            else UnknownSettlementReason.CANCELLED_IN_FLIGHT
+                        ),
+                    )
                     raise
-                continue
-            except asyncio.CancelledError:
-                await lease.finish(
-                    usage=observed_usage,
-                    unknown=(
-                        UnknownSettlementReason.TIMEOUT_AFTER_SUBMISSION
-                        if loop.time() >= deadline
-                        else UnknownSettlementReason.CANCELLED_IN_FLIGHT
-                    ),
-                )
-                raise
-            except BaseException:
-                # GeneratorExit (consumer close) and other teardown keep the
-                # reservation as conservative exposure because dispatch began.
-                await lease.finish(
-                    usage=observed_usage, unknown=UnknownSettlementReason.CANCELLED_IN_FLIGHT
-                )
-                raise
-            else:
-                return
+                except BaseException:
+                    # GeneratorExit (consumer close) and other teardown keep the
+                    # reservation as conservative exposure because dispatch began.
+                    await lease.finish(
+                        usage=observed_usage, unknown=UnknownSettlementReason.CANCELLED_IN_FLIGHT
+                    )
+                    raise
+                else:
+                    return
         raise ProviderError("no streaming provider returned events")
 
     async def _prepare_fallback(
@@ -1069,6 +1504,56 @@ class ModelGateway:
                 f"attempt endpoint key {key.key_id!r} does not match provider {provider_id!r}"
             )
         return key
+
+    def _request_for_adapter(self, request: ModelRequest) -> ModelRequest:
+        """Let the gateway's capability decision govern adapter-owned checks."""
+        if not self.assume_unknown_capabilities:
+            return request
+        required = request.required_capabilities - self.assume_unknown_capabilities
+        if required == request.required_capabilities:
+            return request
+        return request.model_copy(update={"required_capabilities": required})
+
+    def _annotate_provider_error(
+        self,
+        error: ProviderError,
+        adapter: object,
+        *,
+        provider_id: str,
+        model_id: str,
+        request: ModelRequest,
+    ) -> None:
+        """Add actionable provider/model context without exposing credential values."""
+        if error.code in _AUTH_FAILURE_CODES:
+            hint = _credential_hint(adapter)
+            if hint is not None:
+                context = (
+                    f"provider {provider_id!r} model {model_id!r} rejected credentials "
+                    f"(HTTP {error.http_status}); check environment variable {hint}"
+                )
+            else:
+                context = (
+                    f"provider {provider_id!r} model {model_id!r} rejected credentials; "
+                    "check the configured credential source"
+                )
+        elif request.tools and error.code in {
+            "provider_invalid_request",
+            "unsupported_capability",
+            "provider_model_unavailable",
+        }:
+            code = error.provider_error_code
+            reason = f"provider code {code}" if code else "no reason given"
+            context = (
+                f"provider {provider_id!r} model {model_id!r} rejected a request with "
+                f"tools ({reason}); if the model has no tool_calling support, choose another"
+            )
+        else:
+            return
+        if context in error.message:
+            return
+        message = f"{error.message}; {context}"[:2000]
+        error.message = message
+        error.args = (message,)
 
     @staticmethod
     def _estimated_total_tokens(request: ModelRequest) -> int | None:
@@ -1211,7 +1696,7 @@ class ModelGateway:
             if remaining is not None:
                 attempt_request = attempt_request.model_copy(update={"timeout_seconds": remaining})
             try:
-                response = await adapter.complete(attempt_request)
+                response = await adapter.complete(self._request_for_adapter(attempt_request))
                 if response.request_id != request.request_id:
                     raise ProviderError(
                         "provider response request ID did not match the request",
@@ -1227,6 +1712,13 @@ class ModelGateway:
             except ProviderError as exc:
                 if isinstance(exc, ProviderProtocolError):
                     exc.accepted = True
+                self._annotate_provider_error(
+                    exc,
+                    adapter,
+                    provider_id=adapter.provider_id,
+                    model_id=request.model_id,
+                    request=request,
+                )
                 await lease.failed(exc, throttle_wait=self._throttle_wait(exc, attempt))
                 await self._emit(
                     GatewayEvent(
@@ -1272,6 +1764,7 @@ class ModelGateway:
     ) -> None:
         adapter_capabilities = _declared_capabilities(adapter, identifier.model_id)
         catalog_entry = await self.catalog.peek(identifier.reference)
+        catalog_capabilities = catalog_entry.capabilities if catalog_entry is not None else None
         if catalog_entry is None:
             capabilities = adapter_capabilities
         else:
@@ -1280,12 +1773,21 @@ class ModelGateway:
                 capabilities = capabilities.model_copy(
                     update={"context_window_tokens": catalog_entry.context_window_tokens}
                 )
-        missing = missing_capabilities(capabilities, request.required_capabilities)
+        missing = frozenset(
+            capability
+            for capability in request.required_capabilities
+            if not _supports_capability(
+                adapter_capabilities,
+                catalog_capabilities,
+                capability,
+                assume_unknown=self.assume_unknown_capabilities,
+            )
+        )
         if missing:
             names = ", ".join(sorted(capability.value for capability in missing))
             raise UnsupportedCapabilityError(
-                f"provider {identifier.provider_id!r} does not declare required capabilities: "
-                f"{names}",
+                f"provider {identifier.provider_id!r} model {identifier.model_id!r} "
+                f"does not declare required capabilities: {names}",
                 provider_id=identifier.provider_id,
             )
         if not fits_known_token_limits(
@@ -1319,11 +1821,37 @@ class ModelGateway:
             if registration.metadata.availability == ProviderAvailability.UNAVAILABLE:
                 continue
             for entry in await self.catalog.list_models(provider_id):
+                declared = _declared_capabilities(registration.adapter, entry.model_id)
                 if media_required and not all(
-                    _declared_capabilities(registration.adapter, entry.model_id).supports(cap)
+                    _supports_capability(
+                        declared,
+                        entry.capabilities,
+                        cap,
+                        assume_unknown=self.assume_unknown_capabilities,
+                    )
                     for cap in media_required
                 ):
                     continue
+                if any(
+                    not _supports_capability(
+                        declared,
+                        entry.capabilities,
+                        cap,
+                        assume_unknown=self.assume_unknown_capabilities,
+                    )
+                    for cap in self.assume_unknown_capabilities
+                    if cap in request.required_capabilities
+                ):
+                    continue
+                updates = {
+                    cap.value: True
+                    for cap in self.assume_unknown_capabilities
+                    if getattr(entry.capabilities, cap.value) is None
+                }
+                if updates:
+                    entry = entry.model_copy(
+                        update={"capabilities": entry.capabilities.model_copy(update=updates)}
+                    )
                 candidates.append(entry)
         is_local = {
             provider.metadata.provider_id: provider.metadata.is_local

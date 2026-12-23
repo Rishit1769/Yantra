@@ -1,0 +1,218 @@
+Screen {
+    background: $background;
+    color: $text;
+}
+
+#header {
+    height: 1;
+    padding: 0 1;
+    background: $surface;
+    color: $text-muted;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#conversation {
+    height: 1fr;
+    padding: 0 2;
+    background: $background;
+    scrollbar-size-vertical: 1;
+}
+
+#conversation > :first-child {
+    margin-top: 0;
+}
+
+WelcomeView {
+    height: 1fr;
+    width: 1fr;
+    align: center middle;
+    background: $background;
+}
+
+.welcome-body {
+    width: auto;
+    height: auto;
+    background: $background;
+}
+
+#new-below {
+    height: 1;
+    padding: 0 1;
+    background: $background;
+    color: $accent;
+    text-wrap: nowrap;
+}
+
+.user-message {
+    height: auto;
+    margin: 1 0 0 0;
+}
+
+.assistant-message {
+    height: auto;
+    margin: 1 0 0 0;
+}
+
+.assistant-message Markdown {
+    padding: 0;
+    margin: 0;
+    background: $background;
+}
+
+.assistant-message Markdown > MarkdownBlock:last-child {
+    margin-bottom: 0;
+}
+
+.tool-line {
+    height: auto;
+    margin: 0;
+    padding: 0;
+}
+
+.tool-line.tool-start {
+    margin: 1 0 0 0;
+}
+
+.tool-line.expanded {
+    border-left: outer $primary 40%;
+}
+
+.tool-line:focus {
+    background: $boost;
+}
+
+.reasoning-line {
+    height: auto;
+    margin: 0;
+    padding: 0;
+    color: $text-muted;
+}
+
+.reasoning-line:focus {
+    background: $boost;
+}
+
+.notice-line {
+    height: auto;
+    margin: 0;
+    padding: 0;
+}
+
+#picker {
+    height: auto;
+    max-height: 14;
+    margin: 0 1;
+    padding: 0 1;
+    background: $surface;
+    color: $text;
+    border: round $primary 40%;
+}
+
+#queued {
+    height: auto;
+    max-height: 4;
+    padding: 0 1;
+    background: $surface;
+    color: $text-muted;
+}
+
+#prompt {
+    height: 3;
+    min-height: 3;
+    max-height: 8;
+    margin: 0 1;
+    padding: 0 1;
+    background: $surface;
+    color: $text;
+    border: round $primary 40%;
+}
+
+#prompt:focus {
+    background: $surface;
+    border: round $accent;
+}
+
+#approval {
+    height: auto;
+    max-height: 18;
+    padding: 0 1;
+    margin: 0 1;
+    background: $surface;
+    border: round $warning;
+}
+
+#approval:focus {
+    background: $surface;
+}
+
+#approval-header {
+    height: auto;
+    max-height: 2;
+    background: $surface;
+    color: $text;
+}
+
+#approval-body {
+    height: auto;
+    max-height: 9;
+    background: $surface;
+    scrollbar-size-vertical: 1;
+}
+
+#approval-body-text {
+    height: auto;
+    background: $surface;
+    color: $text;
+}
+
+#approval-footer {
+    height: auto;
+    max-height: 4;
+    margin-top: 1;
+    background: $surface;
+    color: $text-muted;
+}
+
+#confirm {
+    height: auto;
+    padding: 0 1;
+    margin: 0 1;
+    background: $surface;
+    color: $text;
+}
+
+#status {
+    height: 1;
+    padding: 0 1;
+    background: $surface;
+    color: $text-muted;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#setup {
+    height: 1fr;
+    padding: 1 2;
+    background: $background;
+    color: $text;
+    overflow-y: auto;
+}
+
+HelpScreen {
+    background: $background;
+    align: center middle;
+}
+
+#help-scroll {
+    width: 90%;
+    height: 100%;
+    padding: 0 2;
+    background: $surface;
+    border: round $primary;
+}
+
+#help-text {
+    height: auto;
+    color: $text;
+}

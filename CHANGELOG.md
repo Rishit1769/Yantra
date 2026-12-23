@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.0
+
+- Added the harness CLI: `yantra` opens the terminal UI in the current folder, `yantra run "objective"` runs one headless turn in process, and the old service-backed `run` moved to `yantra service-run`.
+- Added `yantra init` (writes `~/.config/yantra/config.toml` with mode 0600 and stores only an environment variable name), `yantra sessions`, `yantra config`, and provider/model/sandbox readiness in `yantra doctor`.
+- Documented the harness in `docs/guides/harness.md` and refreshed the README for installed use.
+
 ## v0.2.0 (unreleased candidate)
 
 - RR-003 verified the configured Ubuntu/macOS/Windows × Python 3.12/3.13/3.14 Actions matrix (all nine jobs passed on commit `2f07ec9`; run 39114896871). RR-004 adds fresh packaging, clean installation, external-consumer, and local compatibility evidence; see the current [RR-004 audit](docs/development/yantra-release-readiness-rr004.md) for the release recommendation and remaining exact-commit gate.

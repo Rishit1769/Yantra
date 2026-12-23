@@ -35,6 +35,7 @@ class AnthropicAdapter(HttpxProvider):
     """Anthropic Messages adapter, keeping Anthropic content blocks and IDs explicit."""
 
     API_VERSION = "2023-06-01"
+    streams_equivalent_message = True
     _allowed_options = frozenset(
         {"tool_choice", "thinking", "service_tier", "metadata", "cache_control"}
     )
@@ -300,8 +301,40 @@ class AnthropicAdapter(HttpxProvider):
                 model_id=request.model_id,
             )
             tool_ids: dict[int, tuple[str | None, str | None]] = {}
+            provider_blocks: dict[int, dict[str, Any]] = {}
             message_model = request.model_id
             finish: FinishReason | None = None
+            usage_input: int | None = None
+            usage_output: int | None = None
+            usage_cached: int | None = 0
+            current_usage: TokenUsage | None = None
+
+            def consume_usage(value: object) -> TokenUsage | None:
+                nonlocal usage_input, usage_output, usage_cached
+                if not is_json_object(value):
+                    return None
+                raw_input = value.get("input_tokens")
+                raw_output = value.get("output_tokens")
+                if isinstance(raw_input, int) and not isinstance(raw_input, bool):
+                    usage_input = raw_input
+                if isinstance(raw_output, int) and not isinstance(raw_output, bool):
+                    usage_output = raw_output
+                if "cache_read_input_tokens" in value:
+                    raw_cached = value.get("cache_read_input_tokens")
+                    usage_cached = (
+                        raw_cached
+                        if isinstance(raw_cached, int) and not isinstance(raw_cached, bool)
+                        else None
+                    )
+                if usage_input is None or usage_output is None:
+                    return None
+                return TokenUsage(
+                    input_tokens=usage_input,
+                    output_tokens=usage_output,
+                    total_tokens=usage_input + usage_output,
+                    cached_input_tokens=usage_cached,
+                )
+
             async for data in iter_sse_data(response, max_stream_bytes=self._max_response_bytes):
                 if not data:
                     continue
@@ -318,43 +351,57 @@ class AnthropicAdapter(HttpxProvider):
                     message = item.get("message")
                     if is_json_object(message) and isinstance(message.get("model"), str):
                         message_model = message["model"]
-                    usage = _anthropic_usage(
-                        message.get("usage") if is_json_object(message) else None
-                    )
+                    usage = consume_usage(message.get("usage") if is_json_object(message) else None)
                     if usage is not None:
+                        current_usage = usage
                         yield _anthropic_usage_event(
                             request, self.provider_id, message_model, usage
                         )
                 elif event_name == "content_block_start":
                     index = item.get("index")
                     block = item.get("content_block")
-                    if (
-                        isinstance(index, int)
-                        and is_json_object(block)
-                        and block.get("type") == "tool_use"
-                    ):
-                        call_id = block.get("id")
-                        name = block.get("name")
-                        tool_ids[index] = (
-                            call_id if isinstance(call_id, str) else None,
-                            name if isinstance(name, str) else None,
-                        )
-                        yield ModelStreamEvent(
-                            event_type=ModelStreamEventType.TOOL_CALL_DELTA,
-                            request_id=request.request_id,
-                            provider_id=self.provider_id,
-                            model_id=message_model,
-                            tool_call_delta=ToolCallDelta(
-                                index=index,
-                                call_id=tool_ids[index][0],
-                                name_delta=tool_ids[index][1],
-                            ),
-                        )
+                    if isinstance(index, int) and is_json_object(block):
+                        if block.get("type") == "tool_use":
+                            call_id = block.get("id")
+                            name = block.get("name")
+                            tool_ids[index] = (
+                                call_id if isinstance(call_id, str) else None,
+                                name if isinstance(name, str) else None,
+                            )
+                            yield ModelStreamEvent(
+                                event_type=ModelStreamEventType.TOOL_CALL_DELTA,
+                                request_id=request.request_id,
+                                provider_id=self.provider_id,
+                                model_id=message_model,
+                                tool_call_delta=ToolCallDelta(
+                                    index=index,
+                                    call_id=tool_ids[index][0],
+                                    name_delta=tool_ids[index][1],
+                                ),
+                            )
+                        elif block.get("type") not in {"text", "tool_use"}:
+                            provider_blocks[index] = dict(block)
                 elif event_name == "content_block_delta":
                     index = item.get("index")
                     delta = item.get("delta")
                     if not is_json_object(delta):
                         continue
+                    if (
+                        isinstance(index, int)
+                        and index in provider_blocks
+                        and delta.get("type") == "thinking_delta"
+                        and isinstance(delta.get("thinking"), str)
+                    ):
+                        stored = provider_blocks[index]
+                        stored["thinking"] = str(stored.get("thinking", "")) + delta["thinking"]
+                    elif (
+                        isinstance(index, int)
+                        and index in provider_blocks
+                        and delta.get("type") == "signature_delta"
+                        and isinstance(delta.get("signature"), str)
+                    ):
+                        stored = provider_blocks[index]
+                        stored["signature"] = str(stored.get("signature", "")) + delta["signature"]
                     if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
                         yield ModelStreamEvent(
                             event_type=ModelStreamEventType.TEXT_DELTA,
@@ -395,18 +442,28 @@ class AnthropicAdapter(HttpxProvider):
                     delta = item.get("delta")
                     if is_json_object(delta):
                         finish = _anthropic_finish(delta.get("stop_reason"))
-                    usage = _anthropic_usage(item.get("usage"))
+                    usage = consume_usage(item.get("usage"))
                     if usage is not None:
+                        current_usage = usage
                         yield _anthropic_usage_event(
                             request, self.provider_id, message_model, usage
                         )
                 elif event_name == "message_stop":
+                    extensions: dict[str, dict[str, JsonValue]] = {}
+                    if provider_blocks:
+                        content_blocks: list[JsonValue] = [
+                            cast(JsonValue, dict(provider_blocks[index]))
+                            for index in sorted(provider_blocks)
+                        ]
+                        extensions["anthropic.messages"] = {"content_blocks": content_blocks}
                     yield ModelStreamEvent(
                         event_type=ModelStreamEventType.RESPONSE_COMPLETED,
                         request_id=request.request_id,
                         provider_id=self.provider_id,
                         model_id=message_model,
                         finish_reason=finish or FinishReason.UNKNOWN,
+                        usage=current_usage,
+                        provider_extensions=extensions,
                     )
 
 

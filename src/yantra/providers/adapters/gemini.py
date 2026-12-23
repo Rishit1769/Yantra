@@ -36,6 +36,7 @@ from yantra.security.credentials import CredentialManager
 class GeminiAdapter(HttpxProvider):
     """Gemini REST adapter using generateContent and streamGenerateContent endpoints."""
 
+    streams_equivalent_message = True
     _allowed_options = frozenset(
         {"candidateCount", "topK", "safetySettings", "thinkingConfig", "toolConfig"}
     )
@@ -233,15 +234,19 @@ class GeminiAdapter(HttpxProvider):
             json_body=self.build_payload(request),
             timeout_seconds=request.timeout_seconds,
         ) as response:
+            model_id = request.model_id
             yield ModelStreamEvent(
                 event_type=ModelStreamEventType.RESPONSE_STARTED,
                 request_id=request.request_id,
                 provider_id=self.provider_id,
-                model_id=request.model_id,
+                model_id=model_id,
             )
             finish: FinishReason | None = None
             last_usage: TokenUsage | None = None
             tool_calls_emitted = 0
+            thought_text: list[str] = []
+            thought_seen = False
+            thought_signature: JsonValue = None
             async for data in iter_sse_data(response, max_stream_bytes=self._max_response_bytes):
                 try:
                     payload = json.loads(data)
@@ -253,6 +258,9 @@ class GeminiAdapter(HttpxProvider):
                     raise ProviderProtocolError(
                         "Gemini stream event was malformed", provider_id=self.provider_id
                     )
+                raw_model = payload.get("modelVersion")
+                if isinstance(raw_model, str) and raw_model:
+                    model_id = raw_model
                 candidate = _first_candidate(payload, self.provider_id)
                 content = candidate.get("content")
                 parts = content.get("parts") if is_json_object(content) else None
@@ -260,18 +268,27 @@ class GeminiAdapter(HttpxProvider):
                     for part in cast(list[Any], parts):
                         if not is_json_object(part):
                             continue
-                        if isinstance(part.get("text"), str):
-                            event_type = (
-                                ModelStreamEventType.REASONING_DELTA
-                                if part.get("thought") is True
-                                else ModelStreamEventType.TEXT_DELTA
-                            )
+                        part_text = part.get("text")
+                        if part.get("thought") is True and isinstance(part_text, str):
+                            thought_seen = True
+                            thought_text.append(part_text)
+                            raw_signature = part.get("thoughtSignature")
+                            if raw_signature is not None:
+                                thought_signature = cast(JsonValue, raw_signature)
                             yield ModelStreamEvent(
-                                event_type=event_type,
+                                event_type=ModelStreamEventType.REASONING_DELTA,
                                 request_id=request.request_id,
                                 provider_id=self.provider_id,
-                                model_id=request.model_id,
-                                text_delta=part["text"],
+                                model_id=model_id,
+                                text_delta=part_text,
+                            )
+                        elif isinstance(part_text, str):
+                            yield ModelStreamEvent(
+                                event_type=ModelStreamEventType.TEXT_DELTA,
+                                request_id=request.request_id,
+                                provider_id=self.provider_id,
+                                model_id=model_id,
+                                text_delta=part_text,
                             )
                         function = part.get("functionCall")
                         if is_json_object(function):
@@ -286,7 +303,7 @@ class GeminiAdapter(HttpxProvider):
                                 event_type=ModelStreamEventType.TOOL_CALL_DELTA,
                                 request_id=request.request_id,
                                 provider_id=self.provider_id,
-                                model_id=request.model_id,
+                                model_id=model_id,
                                 tool_call_delta=ToolCallDelta(
                                     index=index,
                                     call_id=call_id
@@ -303,7 +320,7 @@ class GeminiAdapter(HttpxProvider):
                         event_type=ModelStreamEventType.USAGE,
                         request_id=request.request_id,
                         provider_id=self.provider_id,
-                        model_id=request.model_id,
+                        model_id=model_id,
                         usage=usage,
                     )
                 candidate_finish = _gemini_finish(candidate.get("finishReason"))
@@ -317,13 +334,27 @@ class GeminiAdapter(HttpxProvider):
                 # Gemini reports STOP alongside functionCall parts; normalize the
                 # observable outcome so proposals are validated as tool calls.
                 finish = FinishReason.TOOL_CALLS
+            provider_extensions: dict[str, dict[str, JsonValue]] = {}
+            if thought_seen:
+                provider_extensions["google.gemini"] = {
+                    "thought_parts": [
+                        cast(
+                            JsonValue,
+                            {
+                                "text": "".join(thought_text),
+                                "thought_signature": thought_signature,
+                            },
+                        )
+                    ]
+                }
             yield ModelStreamEvent(
                 event_type=ModelStreamEventType.RESPONSE_COMPLETED,
                 request_id=request.request_id,
                 provider_id=self.provider_id,
-                model_id=request.model_id,
+                model_id=model_id,
                 finish_reason=finish,
                 usage=last_usage,
+                provider_extensions=provider_extensions,
             )
 
 
@@ -393,7 +424,7 @@ def parse_gemini_response(
     blocks: list[TextContent] = []
     calls: list[ToolCall] = []
     thought_parts: list[JsonValue] = []
-    for index, part in enumerate(cast(list[Any], parts)):
+    for part in cast(list[Any], parts):
         if not is_json_object(part):
             continue
         if isinstance(part.get("text"), str):
@@ -416,7 +447,7 @@ def parse_gemini_response(
                     "Gemini function call was malformed", provider_id=provider_id
                 )
             if not isinstance(call_id, str) or not call_id:
-                call_id = f"{request.request_id}-{index}"
+                call_id = f"{request.request_id}-{len(calls)}"
             calls.append(
                 ToolCall(
                     call_id=call_id,
@@ -433,6 +464,9 @@ def parse_gemini_response(
     provider_extensions: dict[str, dict[str, JsonValue]] = {}
     if thought_parts:
         provider_extensions["google.gemini"] = {"thought_parts": thought_parts}
+    finish = _gemini_finish(candidate.get("finishReason")) or FinishReason.UNKNOWN
+    if calls and finish is FinishReason.STOP:
+        finish = FinishReason.TOOL_CALLS
     return ModelResponse(
         request_id=request.request_id,
         provider_id=provider_id,
@@ -443,7 +477,7 @@ def parse_gemini_response(
             tool_calls=tuple(calls),
             provider_extensions=provider_extensions,
         ),
-        finish_reason=_gemini_finish(candidate.get("finishReason")) or FinishReason.UNKNOWN,
+        finish_reason=finish,
         usage=usage,
         provider_request_id=provider_request_id,
         metadata={

@@ -292,6 +292,19 @@ class _OpenCodeAdapter(HttpxProvider):
             )
         return self._protocol_adapters[protocol]
 
+    def streams_equivalent_message(self, model_id: str) -> bool:
+        """Ask the selected protocol delegate whether stream() matches complete()."""
+        protocol = self.resolver.resolve(model_id)
+        if protocol is None or protocol == ModelProtocol.SYSTEM_ONE:
+            return False
+        adapter = self._protocol_adapters.get(protocol)
+        if adapter is None:
+            return False
+        equivalent = getattr(adapter, "streams_equivalent_message", False)
+        if callable(equivalent):
+            return bool(equivalent(model_id))
+        return bool(equivalent)
+
     async def complete(self, request: ModelRequest) -> ModelResponse:
         return await self._adapter_for(request.model_id).complete(request)
 
