@@ -62,6 +62,7 @@ from typing import Final, cast
 
 from pydantic import JsonValue
 
+from yantra import hostfs
 from yantra.core.serialization import (
     CanonicalJSONError,
     canonical_json_digest,
@@ -109,21 +110,21 @@ MAX_DIRECTORY_DEPTH: Final = 8
 _MAX_SCANNED_ENTRIES_PER_FILE: Final = 8
 _READ_CHUNK_BYTES: Final = 64 * 1024
 
-_O_NOFOLLOW: Final = getattr(os, "O_NOFOLLOW", 0)
-_O_DIRECTORY: Final = getattr(os, "O_DIRECTORY", 0)
-_O_NONBLOCK: Final = getattr(os, "O_NONBLOCK", 0)
-_O_CLOEXEC: Final = getattr(os, "O_CLOEXEC", 0)
-_O_BINARY: Final = getattr(os, "O_BINARY", 0)
+_O_NOFOLLOW: Final = hostfs.O_NOFOLLOW
+_O_DIRECTORY: Final = hostfs.O_DIRECTORY
+_O_NONBLOCK: Final = hostfs.O_NONBLOCK
+_O_CLOEXEC: Final = hostfs.O_CLOEXEC
+_O_BINARY: Final = hostfs.O_BINARY
 
 _DIRECTORY_OPEN_FLAGS: Final = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC | _O_BINARY
 _FILE_OPEN_FLAGS: Final = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC | _O_BINARY
 
 #: Private injection seams, mirroring the artifact byte primitives. Tests
 #: script races through these; production callers never touch them.
-_stat = os.stat
-_fstat = os.fstat
-_open = os.open
-_scandir = os.scandir
+_stat = hostfs.stat
+_fstat = hostfs.fstat
+_open = hostfs.open
+_scandir = hostfs.scandir
 
 
 # ---------------------------------------------------------------------------
@@ -254,9 +255,9 @@ class SkillDirectoryCapabilities:
 def skill_directory_capabilities() -> SkillDirectoryCapabilities:
     """Report the primitives the directory loader requires on this host."""
     return SkillDirectoryCapabilities(
-        dir_relative=(os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd),
+        dir_relative=hostfs.supports_dir_fd(hostfs.open, hostfs.stat),
         no_follow=hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"),
-        descriptor_scan=os.scandir in os.supports_fd,
+        descriptor_scan=hostfs.supports_descriptor_scan(),
     )
 
 
@@ -532,7 +533,7 @@ def _read_directory(root: str | os.PathLike[str], limits: SkillPackageLimits) ->
 def _open_root(path: Path) -> int:
     """Open the package root as a pinned directory descriptor."""
     try:
-        observed = os.lstat(path)
+        observed = hostfs.lstat(path)
     except OSError:
         raise SkillPackageInvalidError("the skill package directory is not available") from None
     if stat.S_ISLNK(observed.st_mode):

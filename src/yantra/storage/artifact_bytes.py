@@ -87,6 +87,7 @@ from pathlib import Path
 from typing import Final, NoReturn, Protocol, cast
 from uuid import uuid4
 
+from yantra import hostfs
 from yantra.core.errors import YantraError
 
 MIB: Final = 1024 * 1024
@@ -208,17 +209,17 @@ class ArtifactByteStateError(ArtifactByteError):
 # compatibility promise; production callers use the public API.
 # ---------------------------------------------------------------------------
 
-_lstat = os.lstat
-_stat = os.stat
-_fstat = os.fstat
-_open = os.open
+_lstat = hostfs.lstat
+_stat = hostfs.stat
+_fstat = hostfs.fstat
+_open = hostfs.open
 _write = os.write
 _read = os.read
-_fsync = os.fsync
-_link = os.link
-_mkdir = os.mkdir
-_unlink = os.unlink
-_scandir = os.scandir
+_fsync = hostfs.fsync
+_link = hostfs.link
+_mkdir = hostfs.mkdir
+_unlink = hostfs.unlink
+_scandir = hostfs.scandir
 
 
 # ---------------------------------------------------------------------------
@@ -303,15 +304,10 @@ def artifact_byte_capabilities() -> ArtifactByteCapabilities:
     actual flush failure still raises instead of being ignored.
     """
     return ArtifactByteCapabilities(
-        dir_relative=(
-            os.open in os.supports_dir_fd
-            and os.stat in os.supports_dir_fd
-            and os.unlink in os.supports_dir_fd
-            and os.mkdir in os.supports_dir_fd
-        ),
-        no_follow=hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"),
-        hard_link=os.link in os.supports_dir_fd,
-        descriptor_fsync=hasattr(os, "fsync"),
+        dir_relative=hostfs.supports_dir_fd(hostfs.open, hostfs.stat, hostfs.unlink, hostfs.mkdir),
+        no_follow=bool(hostfs.O_NOFOLLOW and hostfs.O_DIRECTORY),
+        hard_link=hostfs.supports_dir_fd(hostfs.link),
+        descriptor_fsync=True,
     )
 
 
@@ -549,9 +545,8 @@ class ArtifactByteStager:
         return _open_root_verified(self._root, self._identity)
 
     def _create_staging(self, staging_fd: int) -> tuple[str, int]:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-        if hasattr(os, "O_CLOEXEC"):
-            flags |= os.O_CLOEXEC
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | hostfs.O_NOFOLLOW
+        flags |= hostfs.O_CLOEXEC
         for _ in range(STAGING_ATTEMPTS):
             name = f"{STAGING_PREFIX}{uuid4().hex}{STAGING_SUFFIX}"
             try:
@@ -664,9 +659,8 @@ class ArtifactByteStager:
             )
         if int(observed.st_size) != expected_size:
             raise ArtifactByteConflictError("existing artifact bytes have a different size")
-        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
-        if hasattr(os, "O_CLOEXEC"):
-            flags |= os.O_CLOEXEC
+        flags = os.O_RDONLY | hostfs.O_NOFOLLOW | hostfs.O_NONBLOCK
+        flags |= hostfs.O_CLOEXEC
         try:
             fd = _open(digest, flags, dir_fd=partition_fd)
         except OSError as exc:
@@ -1278,7 +1272,7 @@ def _inspect_root(path: Path) -> DirectoryIdentity:
         raise ArtifactBytePathRejectedError("the artifact root must not be a symlink")
     if not stat_module.S_ISDIR(observed.st_mode):
         raise ArtifactBytePathRejectedError("the artifact root must be a directory")
-    if os.name == "posix" and observed.st_mode & _PRIVATE_WRITE_BITS:
+    if observed.st_mode & _PRIVATE_WRITE_BITS:
         raise ArtifactBytePathRejectedError("the artifact root must not be group or world writable")
     return DirectoryIdentity(int(observed.st_dev), int(observed.st_ino))
 
@@ -1299,7 +1293,7 @@ def _verify_root_identity(root: Path, identity: DirectoryIdentity) -> None:
         raise ArtifactBytePathRejectedError("the artifact root was replaced by a symlink")
     if not stat_module.S_ISDIR(observed.st_mode):
         raise ArtifactByteChangedError("the artifact root is no longer a directory")
-    if os.name == "posix" and observed.st_mode & _PRIVATE_WRITE_BITS:
+    if observed.st_mode & _PRIVATE_WRITE_BITS:
         raise ArtifactBytePathRejectedError("the artifact root became group or world writable")
     if (int(observed.st_dev), int(observed.st_ino)) != (identity.device, identity.inode):
         raise ArtifactByteChangedError("the artifact root identity changed")
@@ -1405,9 +1399,8 @@ def _read_blob_verified(
     if int(observed.st_size) != expected_size:
         raise ArtifactByteUnavailableError("the artifact bytes do not match the recorded size")
 
-    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
-    if hasattr(os, "O_CLOEXEC"):
-        flags |= os.O_CLOEXEC
+    flags = os.O_RDONLY | hostfs.O_NOFOLLOW | hostfs.O_NONBLOCK
+    flags |= hostfs.O_CLOEXEC
     try:
         fd = _open(digest, flags, dir_fd=partition_fd)
     except FileNotFoundError:
@@ -1492,9 +1485,8 @@ def _open_verified_directory(
     expected: DirectoryIdentity,
     context: str,
 ) -> int:
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    if hasattr(os, "O_CLOEXEC"):
-        flags |= os.O_CLOEXEC
+    flags = os.O_RDONLY | hostfs.O_DIRECTORY | hostfs.O_NOFOLLOW
+    flags |= hostfs.O_CLOEXEC
     try:
         fd = _open(os.fspath(path), flags, dir_fd=dir_fd)
     except OSError as exc:
@@ -1885,9 +1877,8 @@ def _remove_verified_entry(
     _validate_sweep_file(observed, device, context)
     if inode is not None and int(observed.st_ino) != inode:
         raise ArtifactByteChangedError(f"{context} refused a replaced entry")
-    flags = os.O_RDONLY | os.O_NOFOLLOW
-    if hasattr(os, "O_CLOEXEC"):
-        flags |= os.O_CLOEXEC
+    flags = os.O_RDONLY | hostfs.O_NOFOLLOW
+    flags |= hostfs.O_CLOEXEC
     try:
         opened_fd = _open(name, flags, dir_fd=dir_fd)
     except FileNotFoundError:

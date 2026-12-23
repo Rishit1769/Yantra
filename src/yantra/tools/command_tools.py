@@ -67,6 +67,7 @@ from typing import Any, Final, Protocol, Self, cast, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 
+from yantra import hostfs
 from yantra.core.errors import YantraError
 from yantra.core.serialization import (
     MAX_CANONICAL_BYTES,
@@ -467,16 +468,9 @@ class CommandArtifactPort(Protocol):
 
 
 def _directory_open_flags() -> int:
-    flags = os.O_RDONLY
-    for name in ("O_DIRECTORY", "O_NOFOLLOW"):
-        value = getattr(os, name, None)
-        if not isinstance(value, int):
-            raise WorkspaceUnsupportedError("safe directory opens are unavailable on this host")
-        flags |= value
-    cloexec = getattr(os, "O_CLOEXEC", None)
-    if isinstance(cloexec, int):
-        flags |= cloexec
-    return flags
+    if not (hostfs.O_DIRECTORY and hostfs.O_NOFOLLOW):
+        raise WorkspaceUnsupportedError("safe directory opens are unavailable on this host")
+    return os.O_RDONLY | hostfs.O_DIRECTORY | hostfs.O_NOFOLLOW | hostfs.O_CLOEXEC
 
 
 def _resolve_workspace_directory(root: WorkspaceRoot, relative: str | None) -> Path:
@@ -488,11 +482,11 @@ def _resolve_workspace_directory(root: WorkspaceRoot, relative: str | None) -> P
         components = normalize_relative_path(relative, limits=root.limits)
     flags = _directory_open_flags()
     try:
-        root_fd = os.open(root_path, flags)
+        root_fd = hostfs.open(root_path, flags)
     except OSError:
         raise WorkspaceError("workspace root cannot be opened") from None
     try:
-        observed_root = os.fstat(root_fd)
+        observed_root = hostfs.fstat(root_fd)
         if not stat_module.S_ISDIR(observed_root.st_mode):
             raise WorkspaceRootChangedError("workspace root is no longer a directory")
         if (observed_root.st_dev, observed_root.st_ino) != (
@@ -504,7 +498,7 @@ def _resolve_workspace_directory(root: WorkspaceRoot, relative: str | None) -> P
         try:
             for component in components:
                 try:
-                    observed = os.stat(component, dir_fd=current, follow_symlinks=False)
+                    observed = hostfs.stat(component, dir_fd=current, follow_symlinks=False)
                 except OSError:
                     raise WorkspaceError("working directory is unavailable") from None
                 if stat_module.S_ISLNK(observed.st_mode):
@@ -514,7 +508,7 @@ def _resolve_workspace_directory(root: WorkspaceRoot, relative: str | None) -> P
                 if not stat_module.S_ISDIR(observed.st_mode):
                     raise WorkspaceError("working directory component is not a directory")
                 try:
-                    next_fd = os.open(component, flags, dir_fd=current)
+                    next_fd = hostfs.open(component, flags, dir_fd=current)
                 except OSError:
                     raise WorkspaceError("working directory cannot be opened") from None
                 if current != root_fd:

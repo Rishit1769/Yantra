@@ -86,6 +86,7 @@ from uuid import UUID
 
 from pydantic import JsonValue
 
+from yantra import hostfs
 from yantra.core.errors import StorageError
 from yantra.core.serialization import CanonicalJSONError, canonical_json_digest
 from yantra.storage.artifact_bytes import (
@@ -565,7 +566,7 @@ def _file_identity(path: Path) -> tuple[int, int, int, int]:
 
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
-    descriptor = os.open(os.fspath(path), os.O_RDONLY)
+    descriptor = hostfs.open(os.fspath(path), os.O_RDONLY)
     try:
         while True:
             chunk = os.read(descriptor, _HASH_CHUNK_BYTES)

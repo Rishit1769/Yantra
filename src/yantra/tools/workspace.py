@@ -48,6 +48,7 @@ from types import TracebackType
 from typing import Final, NoReturn
 from uuid import UUID, uuid4
 
+from yantra import hostfs
 from yantra.core.errors import YantraError
 
 DEFAULT_MAX_READ_BYTES: Final = 1_048_576
@@ -186,15 +187,15 @@ class WorkspaceCapabilities:
 
 def _detect_capabilities() -> WorkspaceCapabilities:
     """Probe interpreter-level support; this is not a per-filesystem proof."""
-    dirfd_relative_io = os.open in os.supports_dir_fd
-    atomic_replace = os.rename in os.supports_dir_fd
+    dirfd_relative_io = hostfs.supports_dir_fd(hostfs.open)
+    atomic_replace = hostfs.supports_dir_fd(hostfs.rename)
     return WorkspaceCapabilities(
         dirfd_relative_io=dirfd_relative_io,
-        no_follow=hasattr(os, "O_NOFOLLOW"),
-        directory_flag=hasattr(os, "O_DIRECTORY"),
-        nonblocking_open=hasattr(os, "O_NONBLOCK"),
+        no_follow=bool(hostfs.O_NOFOLLOW),
+        directory_flag=bool(hostfs.O_DIRECTORY),
+        nonblocking_open=bool(hostfs.O_NONBLOCK) or os.name == "nt",
         atomic_replace=atomic_replace,
-        atomic_link=os.link in os.supports_dir_fd,
+        atomic_link=hostfs.supports_dir_fd(hostfs.link),
         fsync_file=os.fsync in os.supports_fd,
         fsync_directory=os.fsync in os.supports_fd,
     )
@@ -501,7 +502,7 @@ class WorkspaceRoot:
         if not canonical.is_dir():
             raise WorkspaceInvalidRequestError("workspace root must be a directory")
         try:
-            root_stat = os.stat(canonical, follow_symlinks=False)
+            root_stat = hostfs.stat(canonical, follow_symlinks=False)
         except OSError:
             raise WorkspaceIOError("workspace root cannot be inspected") from None
         if not stat_module.S_ISDIR(root_stat.st_mode):
@@ -549,15 +550,14 @@ class WorkspaceRoot:
             raise WorkspaceUnsupportedError("atomic replacement is unavailable on this host")
 
     def _open_root_fd(self) -> int:
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        if hasattr(os, "O_CLOEXEC"):
-            flags |= os.O_CLOEXEC
+        flags = os.O_RDONLY | hostfs.O_DIRECTORY | hostfs.O_NOFOLLOW
+        flags |= hostfs.O_CLOEXEC
         try:
-            fd = os.open(self._path, flags)
+            fd = hostfs.open(self._path, flags)
         except OSError as exc:
             _raise_os_error(exc, "<root>")
         try:
-            observed = os.fstat(fd)
+            observed = hostfs.fstat(fd)
         except OSError:
             os.close(fd)
             raise WorkspaceIOError("workspace root cannot be revalidated") from None
@@ -571,13 +571,12 @@ class WorkspaceRoot:
 
     def _open_parent_fd(self, components: tuple[str, ...], relative_path: str) -> int:
         current = self._open_root_fd()
-        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        if hasattr(os, "O_CLOEXEC"):
-            dir_flags |= os.O_CLOEXEC
+        dir_flags = os.O_RDONLY | hostfs.O_DIRECTORY | hostfs.O_NOFOLLOW
+        dir_flags |= hostfs.O_CLOEXEC
         try:
             for component in components[:-1]:
                 try:
-                    observed = os.stat(component, dir_fd=current, follow_symlinks=False)
+                    observed = hostfs.stat(component, dir_fd=current, follow_symlinks=False)
                 except OSError as exc:
                     _raise_os_error(exc, relative_path)
                 if stat_module.S_ISLNK(observed.st_mode):
@@ -589,7 +588,7 @@ class WorkspaceRoot:
                         f"a path component of {relative_path!r} is not a directory"
                     )
                 try:
-                    next_fd = os.open(component, dir_flags, dir_fd=current)
+                    next_fd = hostfs.open(component, dir_flags, dir_fd=current)
                 except OSError as exc:
                     _raise_os_error(exc, relative_path)
                 os.close(current)
@@ -660,7 +659,7 @@ class WorkspaceRoot:
 
     def _read_regular(self, parent_fd: int, name: str, relative_path: str, cap: int) -> bytes:
         try:
-            observed = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            observed = hostfs.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         except OSError as exc:
             _raise_os_error(exc, relative_path)
         if stat_module.S_ISLNK(observed.st_mode):
@@ -669,17 +668,15 @@ class WorkspaceRoot:
             )
         if not stat_module.S_ISREG(observed.st_mode):
             raise WorkspaceNotRegularFileError(f"{relative_path!r} is not a regular file")
-        open_flags = os.O_RDONLY | os.O_NOFOLLOW
-        if hasattr(os, "O_CLOEXEC"):
-            open_flags |= os.O_CLOEXEC
-        if hasattr(os, "O_NONBLOCK"):
-            open_flags |= os.O_NONBLOCK
+        open_flags = os.O_RDONLY | hostfs.O_NOFOLLOW
+        open_flags |= hostfs.O_CLOEXEC
+        open_flags |= hostfs.O_NONBLOCK
         try:
-            fd = os.open(name, open_flags, dir_fd=parent_fd)
+            fd = hostfs.open(name, open_flags, dir_fd=parent_fd)
         except OSError as exc:
             _raise_os_error(exc, relative_path)
         try:
-            opened = os.fstat(fd)
+            opened = hostfs.fstat(fd)
             if not stat_module.S_ISREG(opened.st_mode):
                 raise WorkspaceNotRegularFileError(f"{relative_path!r} is not a regular file")
             if (opened.st_dev, opened.st_ino) != (observed.st_dev, observed.st_ino):
@@ -809,8 +806,8 @@ class WorkspaceRoot:
 
             current_parent = self._open_parent_fd(tuple(relative_path.split("/")), relative_path)
             try:
-                old_stat = os.fstat(parent_fd)
-                new_stat = os.fstat(current_parent)
+                old_stat = hostfs.fstat(parent_fd)
+                new_stat = hostfs.fstat(current_parent)
                 if not os.path.samestat(old_stat, new_stat):
                     raise WorkspaceConflictError("workspace parent directory changed before commit")
             finally:
@@ -855,7 +852,7 @@ class WorkspaceRoot:
         cap: int,
     ) -> tuple[tuple[int, int] | None, str | None, int | None]:
         try:
-            observed = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            observed = hostfs.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
             if mode is WorkspaceWriteMode.CREATE:
                 return None, None, None
@@ -874,17 +871,15 @@ class WorkspaceRoot:
             raise WorkspaceConflictError(f"{relative_path!r} already exists")
         if observed.st_size > cap:
             raise WorkspaceLimitExceededError(f"existing {relative_path!r} exceeds the byte limit")
-        open_flags = os.O_RDONLY | os.O_NOFOLLOW
-        if hasattr(os, "O_CLOEXEC"):
-            open_flags |= os.O_CLOEXEC
-        if hasattr(os, "O_NONBLOCK"):
-            open_flags |= os.O_NONBLOCK
+        open_flags = os.O_RDONLY | hostfs.O_NOFOLLOW
+        open_flags |= hostfs.O_CLOEXEC
+        open_flags |= hostfs.O_NONBLOCK
         try:
-            fd = os.open(name, open_flags, dir_fd=parent_fd)
+            fd = hostfs.open(name, open_flags, dir_fd=parent_fd)
         except OSError as exc:
             _raise_os_error(exc, relative_path)
         try:
-            opened = os.fstat(fd)
+            opened = hostfs.fstat(fd)
             if not stat_module.S_ISREG(opened.st_mode):
                 raise WorkspaceNotRegularFileError(f"{relative_path!r} is not a regular file")
             if (opened.st_dev, opened.st_ino) != (observed.st_dev, observed.st_ino):
@@ -902,11 +897,10 @@ class WorkspaceRoot:
         return (opened.st_dev, opened.st_ino), digest, len(current)
 
     def _create_staging(self, parent_fd: int, staging_name: str, relative_path: str) -> int:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-        if hasattr(os, "O_CLOEXEC"):
-            flags |= os.O_CLOEXEC
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | hostfs.O_NOFOLLOW
+        flags |= hostfs.O_CLOEXEC
         try:
-            return os.open(staging_name, flags, 0o600, dir_fd=parent_fd)
+            return hostfs.open(staging_name, flags, 0o600, dir_fd=parent_fd)
         except OSError:
             raise WorkspaceIOError(f"staging failed for {relative_path!r}") from None
 
@@ -924,7 +918,7 @@ class WorkspaceRoot:
     def _fsync(self, fd: int, relative_path: str, *, required: bool) -> bool:
         """Flush a descriptor; required file flushes abort, directory flushes degrade."""
         try:
-            os.fsync(fd)
+            hostfs.fsync(fd)
         except OSError:
             if required:
                 raise WorkspaceIOError(f"durability flush failed for {relative_path!r}") from None
@@ -944,7 +938,7 @@ class WorkspaceRoot:
     ) -> None:
         if mode is WorkspaceWriteMode.CREATE:
             try:
-                os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                hostfs.stat(name, dir_fd=parent_fd, follow_symlinks=False)
             except FileNotFoundError:
                 return
             except OSError as exc:
@@ -952,17 +946,15 @@ class WorkspaceRoot:
             raise WorkspaceConflictError(f"{relative_path!r} appeared before commit")
 
         assert expected is not None  # guaranteed by caller
-        open_flags = os.O_RDONLY | os.O_NOFOLLOW
-        if hasattr(os, "O_CLOEXEC"):
-            open_flags |= os.O_CLOEXEC
-        if hasattr(os, "O_NONBLOCK"):
-            open_flags |= os.O_NONBLOCK
+        open_flags = os.O_RDONLY | hostfs.O_NOFOLLOW
+        open_flags |= hostfs.O_CLOEXEC
+        open_flags |= hostfs.O_NONBLOCK
         try:
-            fd = os.open(name, open_flags, dir_fd=parent_fd)
+            fd = hostfs.open(name, open_flags, dir_fd=parent_fd)
         except OSError as exc:
             _raise_os_error(exc, relative_path)
         try:
-            observed = os.fstat(fd)
+            observed = hostfs.fstat(fd)
             if not stat_module.S_ISREG(observed.st_mode):
                 raise WorkspaceNotRegularFileError(f"{relative_path!r} is not a regular file")
             if (
@@ -986,7 +978,7 @@ class WorkspaceRoot:
         self, parent_fd: int, staging_name: str, name: str, relative_path: str
     ) -> None:
         try:
-            os.link(staging_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            hostfs.link(staging_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
         except OSError as exc:
             if exc.errno == _EEXIST:
                 raise WorkspaceConflictError(f"{relative_path!r} already exists") from None
@@ -996,13 +988,13 @@ class WorkspaceRoot:
         self, parent_fd: int, staging_name: str, name: str, relative_path: str
     ) -> None:
         try:
-            os.replace(staging_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            hostfs.replace(staging_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
         except OSError:
             raise WorkspaceIOError(f"atomic replace failed for {relative_path!r}") from None
 
     def _remove_staging(self, parent_fd: int, staging_name: str) -> bool:
         try:
-            os.unlink(staging_name, dir_fd=parent_fd)
+            hostfs.unlink(staging_name, dir_fd=parent_fd)
         except FileNotFoundError:
             return True
         except OSError:

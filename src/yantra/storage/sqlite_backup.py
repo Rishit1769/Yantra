@@ -63,6 +63,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
+from yantra import hostfs
 from yantra.core.events import deserialize_event
 from yantra.core.messages import Message
 from yantra.storage.base import SessionRecord
@@ -259,10 +260,10 @@ def _fresh_destination(path: Path) -> Path:
     parent = validated.parent
     if os.path.islink(parent):
         raise SQLiteBackupDestinationError("backup destination directory is a symlink")
-    parent_info = parent.stat()
+    parent_info = hostfs.stat(parent)
     if not stat_module.S_ISDIR(parent_info.st_mode):
         raise SQLiteBackupDestinationError("backup destination directory is not a directory")
-    if os.name == "posix" and stat_module.S_IMODE(parent_info.st_mode) & 0o022:
+    if stat_module.S_IMODE(parent_info.st_mode) & 0o022:
         raise SQLiteBackupDestinationError(
             "backup destination directory is group- or world-writable"
         )
@@ -273,8 +274,7 @@ def _create_staging_file(destination: Path) -> Path:
     """Create a private, uniquely named staging file beside the destination."""
     descriptor, name = tempfile.mkstemp(prefix=_STAGING_PREFIX, dir=destination.parent)
     os.close(descriptor)
-    if os.name == "posix":
-        os.chmod(name, 0o600)
+    hostfs.make_private(name, directory=False)
     return Path(name)
 
 
@@ -299,9 +299,9 @@ def _discard(path: Path) -> None:
 
 
 def _fsync_file(path: Path) -> None:
-    descriptor = os.open(os.fspath(path), os.O_RDONLY)
+    descriptor = hostfs.open(os.fspath(path), os.O_RDONLY)
     try:
-        os.fsync(descriptor)
+        hostfs.fsync(descriptor)
     finally:
         os.close(descriptor)
 
@@ -309,11 +309,11 @@ def _fsync_file(path: Path) -> None:
 def _fsync_directory(directory: Path) -> None:
     """Persist the directory entry; unsupported hosts fail closed."""
     try:
-        descriptor = os.open(os.fspath(directory), os.O_RDONLY)
+        descriptor = hostfs.open(os.fspath(directory), os.O_RDONLY)
     except OSError as exc:
         raise SQLiteBackupError("backup directory cannot be opened for sync") from exc
     try:
-        os.fsync(descriptor)
+        hostfs.fsync(descriptor)
     except OSError as exc:
         raise SQLiteBackupError("backup directory cannot be synced") from exc
     finally:
@@ -324,7 +324,7 @@ def _publish(staging: Path, destination: Path) -> None:
     """Atomically expose a validated staging file without replacing anything."""
     _require_fresh_family(destination)
     try:
-        os.link(staging, destination)
+        hostfs.link(staging, destination)
     except FileExistsError as exc:
         raise SQLiteBackupDestinationError("backup destination already exists") from exc
     except OSError as exc:

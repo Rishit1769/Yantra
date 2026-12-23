@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import errno as errno_module
 import os
+import shutil
 import stat as stat_module
 import threading
 from collections.abc import Callable
@@ -58,6 +59,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Final, NoReturn
 
+from yantra import hostfs
 from yantra.core.errors import YantraError
 
 MIB: Final = 1024 * 1024
@@ -144,25 +146,24 @@ class DiskReserveIOError(DiskReserveError):
 # and carry no compatibility promise; production callers use the public API.
 # ---------------------------------------------------------------------------
 
-_lstat = os.lstat
-_stat = os.stat
-_fstat = os.fstat
-_fsync = os.fsync
+_lstat = hostfs.lstat
+_stat = hostfs.stat
+_fstat = hostfs.fstat
+_fsync = hostfs.fsync
 _write = os.write
-_open = os.open
+_open = hostfs.open
 _statvfs = getattr(os, "statvfs", None)
+_allocated_bytes = hostfs.allocated_bytes
 
 
-def _allocated_bytes(observed: os.stat_result) -> int:
-    """Return the filesystem-reported allocated bytes for a file status.
-
-    ``st_blocks`` is POSIX-only. An unavailable or nonsensical value yields 0,
-    which the caller treats as unproven allocation rather than as success.
-    """
-    blocks = getattr(observed, "st_blocks", 0)
-    if not isinstance(blocks, int) or blocks <= 0:
-        return 0
-    return blocks * _BLOCK_SIZE_BYTES
+def _free_bytes(directory: str) -> int | None:
+    """Return free bytes available to this user, or ``None`` when unprovable."""
+    if _statvfs is not None:
+        result = _statvfs(directory)
+        return int(result.f_bavail) * int(result.f_frsize)
+    if os.name == "nt":
+        return shutil.disk_usage(directory).free  # GetDiskFreeSpaceExW; honours quotas
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -311,16 +312,16 @@ def default_space_probe(directory: str) -> SpaceSample:
     figures; callers must treat that as unavailable evidence, not as free
     space.
     """
-    if _statvfs is None:
-        raise DiskReserveUnsupportedError("free-space probing is unavailable on this host")
     try:
         observed = _stat(directory)
-        result = _statvfs(directory)
+        free = _free_bytes(directory)
     except OSError:
         raise DiskReserveUnsupportedError(
             "free-space probing failed for the reserve directory"
         ) from None
-    available = max(0, int(result.f_bavail) * int(result.f_frsize))
+    if free is None:
+        raise DiskReserveUnsupportedError("free-space probing is unavailable on this host")
+    available = max(0, free)
     return SpaceSample(available_bytes=available, device=int(observed.st_dev))
 
 
@@ -378,7 +379,7 @@ class DiskReserve:
         partially created reserve file is removed before the error escapes.
         """
         effective_policy = policy or DiskReservePolicy()
-        if os.open not in os.supports_dir_fd or os.unlink not in os.supports_dir_fd:
+        if not hostfs.supports_dir_fd(hostfs.open, hostfs.unlink):
             raise DiskReserveUnsupportedError(
                 "verified directory-relative file operations are unavailable on this host"
             )
@@ -710,9 +711,8 @@ class DiskReserve:
                     "free space is below the emergency reserve size"
                 )
 
-            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
-            if hasattr(os, "O_CLOEXEC"):
-                flags |= os.O_CLOEXEC
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | hostfs.O_NOFOLLOW
+            flags |= hostfs.O_CLOEXEC
             try:
                 fd = _open(policy.file_name, flags, 0o600, dir_fd=directory_fd)
             except FileExistsError:
@@ -746,6 +746,7 @@ class DiskReserve:
                         "the emergency reserve file could not be flushed to stable storage"
                     ) from None
                 observed = _fstat(fd)
+                allocated = _allocated_bytes(fd, observed)
             finally:
                 os.close(fd)
 
@@ -753,7 +754,6 @@ class DiskReserve:
                 raise DiskReserveUnprovenAllocationError(
                     "the emergency reserve does not contain the requested number of bytes"
                 )
-            allocated = _allocated_bytes(observed)
             if allocated < policy.reserve_bytes:
                 raise DiskReserveUnprovenAllocationError(
                     "allocated block evidence does not cover the requested reserve size"
@@ -778,7 +778,9 @@ class DiskReserve:
 
     def _require_absent(self, directory_fd: int) -> None:
         try:
-            observed = os.stat(self._policy.file_name, dir_fd=directory_fd, follow_symlinks=False)
+            observed = hostfs.stat(
+                self._policy.file_name, dir_fd=directory_fd, follow_symlinks=False
+            )
         except FileNotFoundError:
             return
         except OSError as exc:
@@ -798,11 +800,10 @@ class DiskReserve:
             ) from None
 
     def _open_directory(self) -> int:
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        if hasattr(os, "O_CLOEXEC"):
-            flags |= os.O_CLOEXEC
+        flags = os.O_RDONLY | hostfs.O_DIRECTORY | hostfs.O_NOFOLLOW
+        flags |= hostfs.O_CLOEXEC
         try:
-            fd = os.open(str(self._directory), flags)
+            fd = hostfs.open(str(self._directory), flags)
         except OSError as exc:
             _raise_filesystem_error(exc, context="opening the reserve directory")
         try:
@@ -827,7 +828,20 @@ class DiskReserve:
     def _reserve_still_allocated(self) -> bool:
         directory_fd = self._open_directory()
         try:
-            observed = os.stat(self._policy.file_name, dir_fd=directory_fd, follow_symlinks=False)
+            observed = hostfs.stat(
+                self._policy.file_name, dir_fd=directory_fd, follow_symlinks=False
+            )
+            if not stat_module.S_ISREG(observed.st_mode):
+                return False
+            fd = hostfs.open(
+                self._policy.file_name,
+                os.O_RDONLY | hostfs.O_NOFOLLOW | hostfs.O_CLOEXEC,
+                dir_fd=directory_fd,
+            )
+            try:
+                allocated = _allocated_bytes(fd, hostfs.fstat(fd))
+            finally:
+                os.close(fd)
         except OSError:
             return False
         finally:
@@ -837,7 +851,7 @@ class DiskReserve:
             and observed.st_ino == self._evidence.inode
             and observed.st_dev == self._identity.device
             and observed.st_size == self._policy.reserve_bytes
-            and _allocated_bytes(observed) >= self._policy.reserve_bytes
+            and allocated >= self._policy.reserve_bytes
         )
 
     def _unlink_owned(
@@ -845,7 +859,7 @@ class DiskReserve:
     ) -> bool:
         name = self._policy.file_name
         try:
-            observed = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+            observed = hostfs.stat(name, dir_fd=directory_fd, follow_symlinks=False)
         except FileNotFoundError:
             return False
         except OSError as exc:
@@ -864,7 +878,7 @@ class DiskReserve:
                 "the reserve file no longer matches the file this instance created"
             )
         try:
-            os.unlink(name, dir_fd=directory_fd)
+            hostfs.unlink(name, dir_fd=directory_fd)
         except FileNotFoundError:
             return False
         except OSError as exc:

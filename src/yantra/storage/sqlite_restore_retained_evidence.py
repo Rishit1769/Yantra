@@ -79,6 +79,7 @@ from pathlib import Path
 from typing import Final, Protocol
 from uuid import UUID
 
+from yantra import hostfs
 from yantra.core.identity import Principal
 from yantra.storage.artifact_metadata import (
     ArtifactMetadataError,
@@ -726,7 +727,7 @@ def _validate_path(path: str | os.PathLike[str]) -> Path:
         raise RestoreEvidenceRefused("restore evidence directory is a symlink")
     if not parent.is_dir():
         raise RestoreEvidenceRefused("restore evidence directory does not exist")
-    if os.name == "posix" and parent.stat().st_mode & 0o022:
+    if hostfs.stat(parent).st_mode & 0o022:
         raise RestoreEvidenceRefused("restore evidence directory is group- or world-writable")
     return resolved.absolute()
 

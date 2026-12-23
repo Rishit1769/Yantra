@@ -133,8 +133,8 @@ def test_denies_open_when_free_space_is_below_reserve(tmp_path: Path) -> None:
 def test_denies_open_when_allocation_evidence_is_sparse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def no_allocated_bytes(observed: os.stat_result) -> int:
-        del observed
+    def no_allocated_bytes(descriptor: int, observed: os.stat_result) -> int:
+        del descriptor, observed
         return 0
 
     monkeypatch.setattr(reserve_module, "_allocated_bytes", no_allocated_bytes)
