@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, windows-2025]
         python-version: ["3.12", "3.13", "3.14"]
     steps:
       - name: Check out source
@@ -42,7 +42,7 @@ jobs:
       - name: Install Python and locked dependencies
         run: |
           uv python install ${{ matrix.python-version }}
-          uv sync --python ${{ matrix.python-version }} --locked --all-groups
+          uv sync --python ${{ matrix.python-version }} --locked --all-groups --all-extras
           uv lock --check
 
       - name: Test

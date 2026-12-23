@@ -7,16 +7,27 @@ on:
 permissions:
   contents: read
 
+# Standard GitHub-hosted runners (free for public repositories). Labels are pinned
+# so that a moving "-latest" alias cannot silently change the tested platform:
+#   ubuntu-24.04      Linux x86_64
+#   ubuntu-24.04-arm  Linux ARM64
+#   macos-26          macOS ARM64
+#   windows-2025      Windows x86_64
+
 jobs:
-  verify:
-    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+  static:
+    name: static / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.12", "3.13", "3.14"]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, windows-2025]
+    env:
+      UV_PYTHON: "3.12"
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -30,39 +41,92 @@ jobs:
 
       - name: Install Python and locked dependencies
         run: |
-          uv python install ${{ matrix.python-version }}
-          uv sync --python ${{ matrix.python-version }} --locked --all-groups
+          uv python install
+          uv sync --locked --all-groups --all-extras
           uv lock --check
 
-      - name: Lint, format, type check, and audit dependencies
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+      - name: Lint
+        run: uv run --locked ruff check .
+
+      - name: Format
+        if: ${{ !cancelled() }}
+        run: uv run --locked ruff format --check .
+
+      - name: Type check
+        if: ${{ !cancelled() }}
+        run: uv run --locked pyright
+
+      - name: Audit locked dependencies
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-24.04' }}
+        run: uv audit --locked
+
+  verify:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, windows-2025]
+        python-version: ["3.12", "3.13", "3.14"]
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          enable-cache: true
+
+      - name: Install Python and locked dependencies
         run: |
-          uv run --locked ruff check .
-          uv run --locked ruff format --check .
-          uv run --locked pyright
-          uv audit --locked
+          uv python install
+          uv sync --locked --all-groups --all-extras
+          uv lock --check
+
+      - name: Record reproduction metadata
+        run: uv run --locked python scripts/ci_repro_metadata.py
 
       - name: Test
-        run: uv run --locked pytest -v
+        run: |
+          uv run --locked pytest -v -ra --tb=long --junitxml=reports/junit.xml 2>&1 \
+            | tee reports/pytest.log
 
+      # Packaging is verified even when tests fail, so one does not hide the other.
       - name: Build wheel and source distribution
+        if: ${{ !cancelled() }}
         run: uv build
 
-      - name: Verify wheel CLI outside the checkout
-        working-directory: ${{ runner.temp }}
-        run: |
-          uv tool run --python ${{ matrix.python-version }} --from "${{ github.workspace }}/dist/yantra-0.2.0-py3-none-any.whl" yantra-smoke --help
-          uv tool run --python ${{ matrix.python-version }} --from "${{ github.workspace }}/dist/yantra-0.2.0-py3-none-any.whl" yantra-smoke offline
-          uv tool run --python ${{ matrix.python-version }} --from "${{ github.workspace }}/dist/yantra-0.2.0-py3-none-any.whl" yantra-smoke offline --stream
-          uv tool run --python ${{ matrix.python-version }} --from "${{ github.workspace }}/dist/yantra-0.2.0-py3-none-any.whl" yantra-smoke offline --tool-call
-          uv tool run --python ${{ matrix.python-version }} --from "${{ github.workspace }}/dist/yantra-0.2.0-py3-none-any.whl" yantra-smoke offline --stream --tool-call
+      - name: Verify isolated wheel and sdist installation
+        if: ${{ !cancelled() }}
+        run: uv run --locked python scripts/verify_clean_install.py --dist dist
 
-      - name: Verify sdist CLI outside the checkout
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
-        working-directory: ${{ runner.temp }}
+      - name: Verify smoke CLI from wheel and sdist outside the checkout
+        if: ${{ !cancelled() }}
         run: |
-          uv tool run --python 3.12 --from "${{ github.workspace }}/dist/yantra-0.2.0.tar.gz" yantra-smoke --help
-          uv tool run --python 3.12 --from "${{ github.workspace }}/dist/yantra-0.2.0.tar.gz" yantra-smoke offline
-          uv tool run --python 3.12 --from "${{ github.workspace }}/dist/yantra-0.2.0.tar.gz" yantra-smoke offline --stream
-          uv tool run --python 3.12 --from "${{ github.workspace }}/dist/yantra-0.2.0.tar.gz" yantra-smoke offline --tool-call
-          uv tool run --python 3.12 --from "${{ github.workspace }}/dist/yantra-0.2.0.tar.gz" yantra-smoke offline --stream --tool-call
+          wheel="$PWD/$(ls dist/*.whl)"
+          sdist="$PWD/$(ls dist/*.tar.gz)"
+          cd "$RUNNER_TEMP"
+          for artifact in "$wheel" "$sdist"; do
+            for args in "--help" "offline" "offline --stream" "offline --tool-call" \
+              "offline --stream --tool-call"; do
+              # shellcheck disable=SC2086
+              uv tool run --from "$artifact" yantra-smoke $args
+            done
+          done
+
+      - name: Upload failure evidence
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failure-${{ matrix.os }}-py${{ matrix.python-version }}-${{ github.run_attempt }}
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 14
