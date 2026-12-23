@@ -268,7 +268,7 @@ def parse_vm_stat(output: str) -> int | None:
 def _system_page_size() -> int | None:
     try:
         value = os.sysconf("SC_PAGE_SIZE")
-    except (OSError, ValueError):
+    except (AttributeError, OSError, ValueError):  # os.sysconf is absent on Windows
         return None
     return value if value > 0 else None
 
