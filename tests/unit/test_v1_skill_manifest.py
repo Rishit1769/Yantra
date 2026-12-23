@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 import yantra.skills.package as package_module
+from yantra import hostfs
 from yantra.skills import (
     MANIFEST_DIGEST_SCHEMA,
     PACKAGE_DIGEST_SCHEMA,
@@ -596,7 +597,7 @@ class _CountingScan:
     """Context-manager wrapper that records each streamed entry."""
 
     def __init__(self, descriptor: int, seen: list[str]) -> None:
-        self._inner = os.scandir(descriptor)
+        self._inner = hostfs.scandir(descriptor)
         self._seen = seen
 
     def __enter__(self) -> _CountingScan:

@@ -26,6 +26,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from yantra import hostfs
 from yantra.core.events import (
     ExecutionEvent,
     RunCreatedEvent,
@@ -266,7 +267,7 @@ async def test_v1_upgrade_takes_a_verified_pre_migration_snapshot(tmp_path: Path
     backups = _backups(tmp_path)
     assert len(backups) == 1
     snapshot_path = backups[0]
-    assert snapshot_path.stat().st_mode & 0o777 == 0o600
+    assert hostfs.stat(snapshot_path).st_mode & 0o777 == 0o600
     assert not any(
         os.path.lexists(snapshot_path.with_name(snapshot_path.name + suffix))
         for suffix in ("-wal", "-shm", "-journal")
@@ -343,7 +344,9 @@ async def test_corrupt_snapshot_prevents_the_upgrade(
     _assert_no_staging_leftovers(tmp_path)
 
 
-async def test_unwritable_snapshot_destination_fails_closed(tmp_path: Path) -> None:
+async def test_unwritable_snapshot_destination_fails_closed(
+    tmp_path: Path, share_with_others
+) -> None:
     path = tmp_path / "v1.db"
     principal = _principal()
     session = SessionRecord()
@@ -358,17 +361,14 @@ async def test_unwritable_snapshot_destination_fails_closed(tmp_path: Path) -> N
     )
     directory = tmp_path / "shared"
     directory.mkdir()
-    directory.chmod(0o777)
+    share_with_others(directory, write=True)
     shared_path = directory / "v1.db"
     shared_path.write_bytes(path.read_bytes())
-    try:
-        with pytest.raises(SQLiteBackupDestinationError):
-            await SQLiteStorage.open(shared_path, principal=principal)
-        assert _ledger(shared_path) == [(1, sqlite_module._SCHEMA_CHECKSUM)]  # pyright: ignore[reportPrivateUsage]
-        assert _tables(shared_path).isdisjoint(_V2_TABLES)
-        assert _backups(directory) == []
-    finally:
-        directory.chmod(0o700)
+    with pytest.raises(SQLiteBackupDestinationError):
+        await SQLiteStorage.open(shared_path, principal=principal)
+    assert _ledger(shared_path) == [(1, sqlite_module._SCHEMA_CHECKSUM)]  # pyright: ignore[reportPrivateUsage]
+    assert _tables(shared_path).isdisjoint(_V2_TABLES)
+    assert _backups(directory) == []
 
 
 # ---------------------------------------------------------------------------
