@@ -1,0 +1,644 @@
+ds: lane 'p02-engine-reservations-r20261130' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p02-engine-reservations-r20261130.md
+│ tests/unit/test_v1_engine_reservations.py
+│ @@ -0,0 +1,587 @@
+│ +"""P02 tests for retained-memory and service-permit accounting in the engine.
+│ +
+│ +Every case drives the real engine with an injected deterministic provider or
+│ +the fixed offline worker handler. No network is used and every wait is an
+│ +event the test controls, so the ledger assertions are reproducible.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +from pydantic import BaseModel
+│ +
+│ +from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│ +from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
+│ +from yantra.core.states import RunState
+│ +from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.runtime import (
+│ +    AgentExecutionEngine,
+│ +    AgentRunConfig,
+│ +    AgentTerminationReason,
+│ +    CancellationToken,
+│ +)
+│ +from yantra.runtime.admission import (
+│ +    AdmissionLease,
+│ +    AdmissionRequest,
+│ +    AdmissionScheduler,
+│ +    ResourceVector,
+│ +)
+│ +from yantra.tools import (
+│ +    ApprovalDecision,
+│ +    ApprovalRequest,
+│ +    ApprovalStatus,
+│ +    PolicyContext,
+│ +    SideEffect,
+│ +    SubprocessExecutionBoundary,
+│ +    ToolDefinition,
+│ +    ToolExecutionBoundaryMode,
+│ +    ToolRegistry,
+│ +    ToolRiskLevel,
+│ +)
+│ +
+│ +MIB = 1024 * 1024
+│ +
+│ +
+│ +def user_message(text: str) -> Message:
+│ +    return Message(role=MessageRole.USER, content=(TextContent(text=text),))
+│ +
+│ +
+│ +def config_for(
+│ +    marker: str, *, timeout_seconds: float = 30.0, run_id: UUID | None = None
+│ +) -> AgentRunConfig:
+│ +    values: dict[str, object] = {
+│ +        "model": "test/model",
+│ +        "messages": (user_message(marker),),
+│ +        "timeout_seconds": timeout_seconds,
+│ +    }
+│ +    if run_id is not None:
+│ +        values["run_id"] = run_id
+│ +    return AgentRunConfig(**values)  # type: ignore[arg-type]
+│ +
+│ +
+│ +def _marker(request: ModelRequest) -> str:
+│ +    for message in request.messages:
+│ +        for content in message.content:
+│ +            if isinstance(content, TextContent):
+│ +                return content.text
+│ +    raise AssertionError("request carried no user text")
+│ +
+│ +
+│ +class BlockingProvider:
+│ +    """Answer a named marker only once the test releases it; count concurrency."""
+│ +
+│ +    provider_id = "test"
+│ … omitted 509 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_engine_reservations.py
+│ @@ -8,6 +8,7 @@
+│  from __future__ import annotations
+│
+│  import asyncio
+│ +from typing import Any
+│  from uuid import UUID
+│
+│  import pytest
+│ tests/unit/test_v1_engine_reservations.py
+│ @@ -44,6 +44,7 @@
+│      ToolRegistry,
+│      ToolRiskLevel,
+│  )
+│ +from yantra.tools.execution import ExecutionResult
+│
+│  MIB = 1024 * 1024
+│
+│ tests/unit/test_v1_engine_reservations.py
+│ @@ -439,11 +439,23 @@
+│          self.dispatched = asyncio.Event()
+│          self.release = asyncio.Event()
+│
+│ -    async def execute(self, *args: object, **kwargs: object) -> object:
+│ +    async def execute(
+│ +        self,
+│ +        definition: ToolDefinition,
+│ +        arguments: Any,
+│ +        *,
+│ +        invocation_id: UUID,
+│ +        timeout_seconds: float | None,
+│ +    ) -> ExecutionResult:
+│          self.calls += 1
+│          self.dispatched.set()
+│          await self.release.wait()
+│ -        return await super().execute(*args, **kwargs)  # type: ignore[arg-type]
+│ +        return await super().execute(
+│ +            definition,
+│ +            arguments,
+│ +            invocation_id=invocation_id,
+│ +            timeout_seconds=timeout_seconds,
+│ +        )
+│
+│
+│  class GatedApprovalProvider:
+│ src/yantra/runtime/engine.py
+│ @@ -45,6 +45,7 @@
+│  from yantra.tools.execution import (
+│      ExecutionAuthorizationAuthority,
+│      ExecutionLimits,
+│ +    ToolExecutionBoundaryMode,
+│      canonical_json_digest,
+│  )
+│  from yantra.tools.executor import ToolExecutor, _EngineToolExecutor  # pyright: ignore[reportPrivateUsage]
+│ src/yantra/runtime/engine.py
+│ @@ -135,6 +135,9 @@
+│          admission_demand: ResourceVector | None = None,
+│          host_capacity: HostCapacityController | None = None,
+│          principal: Principal | None = None,
+│ +        retained_memory_bytes: int = 0,
+│ +        provider_admission: bool = False,
+│ +        worker_admission: bool = False,
+│      ) -> None:
+│          self.gateway = gateway
+│          if admission_demand is not None and admission_demand.is_zero():
+│ @@ -143,10 +146,27 @@
+│              raise ValueError("admission_demand requires an admission scheduler")
+│          if host_capacity is not None and admission is None:
+│              raise ValueError("host_capacity requires an admission scheduler")
+│ +        if not isinstance(retained_memory_bytes, int) or isinstance(retained_memory_bytes, bool):
+│ +            raise ValueError("retained_memory_bytes must be a nonnegative integer")
+│ +        if retained_memory_bytes < 0:
+│ +            raise ValueError("retained_memory_bytes must be a nonnegative integer")
+│ +        if retained_memory_bytes > 0 and admission is None:
+│ +            raise ValueError("retained_memory_bytes requires an admission scheduler")
+│ +        if (provider_admission or worker_admission) and admission is None:
+│ +            raise ValueError("service admission requires an admission scheduler")
+│          if principal is not None and not isinstance(principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise TypeError("principal must be a host-supplied Principal")
+│          self.admission = admission
+│          self.admission_demand = admission_demand or ResourceVector(execution=1)
+│ +        # Retained run state (message history, decoded context) is reserved
+│ +        # separately from the execution permit: it stays resident while the run
+│ +        # waits for a provider, tool or approval, and is settled only at the
+│ +        # run's final settlement.
+│ +        self.retained_memory_bytes = retained_memory_bytes
+│ +        # Service permits are explicit opt-ins; legacy callers keep the
+│ +        # execution-only ledger they had before.
+│ +        self.provider_admission = provider_admission
+│ +        self.worker_admission = worker_admission
+│          # An optional trusted host-capacity adapter; without one the engine is
+│          # deterministic and offline, exactly as before.
+│          self.host_capacity = host_capacity
+│ src/yantra/runtime/engine.py
+│ @@ -371,6 +371,66 @@
+│              return state
+│
+│          lease: AdmissionLease | None = None
+│ +        retained_lease: AdmissionLease | None = None
+│ +        # Retained run state is reserved once, inside the first atomic grant,
+│ +        # then split into its own lease so later slices reacquire only the
+│ +        # active demand.
+│ +        retained_demand = (
+│ +            ResourceVector(memory_bytes=self.retained_memory_bytes)
+│ +            if self.retained_memory_bytes > 0
+│ +            else ResourceVector()
+│ +        )
+│ +
+│ +        async def release_grant(held: AdmissionLease, *, failure_event: str) -> None:
+│ +            """Settle one lease under a bounded shield; idempotent by generation."""
+│ +            settlement = asyncio.ensure_future(held.release())
+│ +            try:
+│ +                await asyncio.shield(settlement)
+│ +            except asyncio.CancelledError:
+│ +                # Bounded shielded settlement: finish the release, then propagate.
+│ +                await asyncio.wait({settlement})
+│ +                raise
+│ +            except AdmissionError as exc:
+│ +                add_trace(failure_event, outcome=exc.code)
+│ +
+│ +        async def acquire_service_lease(
+│ +            demand: ResourceVector, *, event: str
+│ +        ) -> AdmissionLease:
+│ +            """Take one service permit, bounded by cancellation and the deadline.
+│ +
+│ +            The permit covers only the actual service await; the caller owns it
+│ +            for that span and settles it before reacquiring the execution slice.
+│ +            """
+│ +            admitted = scheduler
+│ +            assert admitted is not None
+│ +            loop = asyncio.get_running_loop()
+│ +            if deadline <= loop.time():
+│ +                raise TimeoutError
+│ +            request = AdmissionRequest(
+│ +                task_id=uuid4(),
+│ +                root_id=config.run_id,
+│ +                owner_id=active_principal.owner_id,
+│ +                demand=demand,
+│ +                deadline=deadline,
+│ +            )
+│ +
+│ +            async def reserve() -> AdmissionLease:
+│ +                return await admitted.acquire(request)
+│ +
+│ +            try:
+│ +                granted = await self._await(reserve, cancellation, deadline=deadline)
+│ +            except AdmissionDeadlineExceededError as exc:
+│ +                raise TimeoutError(str(exc)) from exc
+│ +            # Cancellation or the deadline may have raced the grant; a permit
+│ +            # that arrived too late is settled instead of leaked.
+│ +            if cancellation is not None and cancellation.is_cancelled:
+│ +                await release_grant(granted, failure_event=f"{event}_release_failed")
+│ +                raise _CancellationRequested
+│ +            if deadline <= loop.time():
+│ +                await release_grant(granted, failure_event=f"{event}_release_failed")
+│ +                raise TimeoutError
+│ +            add_trace(event, outcome="granted")
+│ +            return granted
+│
+│          async def acquire_execution_lease() -> None:
+│              """Hold one atomic execution lease for the active slice.
+│ src/yantra/runtime/engine.py
+│ @@ -446,11 +446,18 @@
+│              loop = asyncio.get_running_loop()
+│              if deadline <= loop.time():
+│                  raise TimeoutError
+│ +            # Retained state participates in the first atomic grant only; after
+│ +            # the split, an active reacquisition reserves just the slice.
+│ +            demand = (
+│ +                self.admission_demand
+│ +                if retained_lease is not None
+│ +                else self.admission_demand.plus(retained_demand)
+│ +            )
+│              request = AdmissionRequest(
+│                  task_id=config.run_id,
+│                  root_id=config.run_id,
+│                  owner_id=active_principal.owner_id,
+│ -                demand=self.admission_demand,
+│ +                demand=demand,
+│                  deadline=deadline,
+│              )
+│
+│ src/yantra/runtime/engine.py
+│ @@ -490,6 +490,19 @@
+│              if state == RunState.RESOURCE_BLOCKED:
+│                  set_state(RunState.READY, event="resource_available")
+│              add_trace("execution_lease_acquired", outcome="granted")
+│ +            if retained_lease is None and not retained_demand.is_zero():
+│ +                # Partition the trusted grant atomically inside the scheduler:
+│ +                # the ledger total is unchanged, so no transient capacity is
+│ +                # observable and no waiter is granted.
+│ +                active, retained = await admitted.split(
+│ +                    lease.lease_id,
+│ +                    lease.generation,
+│ +                    retained_task_id=uuid4(),
+│ +                    retained=retained_demand,
+│ +                )
+│ +                lease = active
+│ +                retained_lease = retained
+│ +                add_trace("retained_memory_lease_acquired", outcome="retained")
+│
+│          async def release_execution_lease() -> None:
+│              """Drop the active execution lease before an external wait."""
+│ src/yantra/runtime/engine.py
+│ @@ -439,7 +439,7 @@
+│              principal and the run deadline, so a queued slice can never
+│              outlive the deadline it was admitted under.
+│              """
+│ -            nonlocal lease
+│ +            nonlocal lease, retained_lease
+│              admitted = scheduler
+│              if admitted is None or lease is not None:
+│                  return
+│ src/yantra/runtime/engine.py
+│ @@ -512,15 +512,17 @@
+│                  return
+│              lease = None
+│              add_trace("execution_lease_released", outcome="waiting")
+│ -            settlement = asyncio.ensure_future(held.release())
+│ -            try:
+│ -                await asyncio.shield(settlement)
+│ -            except asyncio.CancelledError:
+│ -                # Bounded shielded settlement: finish the release, then propagate.
+│ -                await asyncio.wait({settlement})
+│ -                raise
+│ -            except AdmissionError as exc:
+│ -                add_trace("execution_lease_release_failed", outcome=exc.code)
+│ +            await release_grant(held, failure_event="execution_lease_release_failed")
+│ +
+│ +        async def release_retained_lease() -> None:
+│ +            """Settle the retained-state reservation at final settlement only."""
+│ +            nonlocal retained_lease
+│ +            held = retained_lease
+│ +            if held is None:
+│ +                return
+│ +            retained_lease = None
+│ +            add_trace("retained_memory_lease_released", outcome="settled")
+│ +            await release_grant(held, failure_event="retained_memory_lease_release_failed")
+│
+│          async def refresh_capacity() -> None:
+│              """Refresh host capacity before this run's first admission attempt.
+│ src/yantra/runtime/engine.py
+│ @@ -620,12 +620,32 @@
+│                      )
+│
+│                  effect_in_flight = True
+│ -                gateway_result = await self._await(
+│ -                    lambda output_token_limit=remaining_tokens: request_model(output_token_limit),
+│ -                    cancellation,
+│ -                    deadline=deadline,
+│ -                )
+│ -                effect_in_flight = False
+│ +                provider_lease: AdmissionLease | None = None
+│ +                if self.provider_admission:
+│ +                    provider_lease = await acquire_service_lease(
+│ +                        ResourceVector(provider_requests=1),
+│ +                        event="provider_request_lease_acquired",
+│ +                    )
+│ +                    # The permit is only for an actual gateway await; nothing
+│ +                    # has been submitted yet if admitting it failed.
+│ +                    effect_in_flight = False
+│ +                try:
+│ +                    effect_in_flight = True
+│ +                    gateway_result = await self._await(
+│ +                        lambda output_token_limit=remaining_tokens: request_model(
+│ +                            output_token_limit
+│ +                        ),
+│ +                        cancellation,
+│ +                        deadline=deadline,
+│ +                    )
+│ +                    effect_in_flight = False
+│ +                finally:
+│ +                    if provider_lease is not None:
+│ +                        add_trace("provider_request_lease_released", outcome="settled")
+│ +                        await release_grant(
+│ +                            provider_lease,
+│ +                            failure_event="provider_request_lease_release_failed",
+│ +                        )
+│                  if scheduled:
+│                      set_state(RunState.READY, event="model_settled")
+│                  await acquire_execution_lease()
+│ src/yantra/runtime/engine.py
+│ @@ -619,16 +619,12 @@
+│                          timeout_seconds=config.timeout_seconds,
+│                      )
+│
+│ -                effect_in_flight = True
+│                  provider_lease: AdmissionLease | None = None
+│                  if self.provider_admission:
+│                      provider_lease = await acquire_service_lease(
+│                          ResourceVector(provider_requests=1),
+│                          event="provider_request_lease_acquired",
+│                      )
+│ -                    # The permit is only for an actual gateway await; nothing
+│ -                    # has been submitted yet if admitting it failed.
+│ -                    effect_in_flight = False
+│                  try:
+│                      effect_in_flight = True
+│                      gateway_result = await self._await(
+│ src/yantra/runtime/engine.py
+│ @@ -1035,21 +1035,44 @@
+│                                  decision=current_decision,
+│                                  approval_granted=approved,
+│                              )
+│ -                            add_trace(
+│ -                                "tool_dispatched",
+│ -                                outcome="approved" if approved else "authorized",
+│ -                            )
+│ -                            return await self.tool_executor.execute(
+│ -                                current_call,
+│ -                                authorization=[REDACTED],
+│ -                                execution_authorization=[REDACTED],
+│ -                                run_id=config.run_id,
+│ -                                expected_definition=current_definition,
+│ -                                timeout_seconds=max(
+│ -                                    0.000001,
+│ -                                    deadline - asyncio.get_running_loop().time(),
+│ -                                ),
+│ -                            )
+│ +                            worker_lease: AdmissionLease | None = None
+│ +                            if (
+│ +                                self.worker_admission
+│ +                                and current_definition.execution_boundary
+│ +                                == ToolExecutionBoundaryMode.SUBPROCESS
+│ +                            ):
+│ +                                # A worker slot is taken only here: after trusted
+│ +                                # authorization/approval and immediately before
+│ +                                # the real dispatch.
+│ +                                worker_lease = await acquire_service_lease(
+│ +                                    ResourceVector(worker_slots=1),
+│ +                                    event="worker_slot_lease_acquired",
+│ +                                )
+│ +                            try:
+│ +                                add_trace(
+│ +                                    "tool_dispatched",
+│ +                                    outcome="approved" if approved else "authorized",
+│ +                                )
+│ +                                return await self.tool_executor.execute(
+│ +                                    current_call,
+│ +                                    authorization=[REDACTED],
+│ +                                    execution_authorization=[REDACTED],
+│ +                                    run_id=config.run_id,
+│ +                                    expected_definition=current_definition,
+│ +                                    timeout_seconds=max(
+│ +                                        0.000001,
+│ +                                        deadline - asyncio.get_running_loop().time(),
+│ +                                    ),
+│ +                                )
+│ +                            finally:
+│ +                                if worker_lease is not None:
+│ +                                    add_trace(
+│ +                                        "worker_slot_lease_released", outcome="settled"
+│ +                                    )
+│ +                                    await release_grant(
+│ +                                        worker_lease,
+│ +                                        failure_event="worker_slot_lease_release_failed",
+│ +                                    )
+│
+│                          await release_execution_lease()
+│                          effect_in_flight = True
+│ src/yantra/runtime/engine.py
+│ @@ -1205,9 +1205,13 @@
+│              )
+│          finally:
+│              try:
+│ -                # Every exit path releases the active slice first; cancellation
+│ -                # during a wait leaves no reservation behind.
+│ -                await release_execution_lease()
+│ +                # Every exit path releases the active slice first, then the
+│ +                # retained-state reservation; cancellation during a wait
+│ +                # leaves no reservation behind.
+│ +                try:
+│ +                    await release_execution_lease()
+│ +                finally:
+│ +                    await release_retained_lease()
+│                  await settle_capacity()
+│              finally:
+│                  self._active_runs -= 1
+│ src/yantra/runtime/engine.py
+│ @@ -146,7 +146,7 @@
+│              raise ValueError("admission_demand requires an admission scheduler")
+│          if host_capacity is not None and admission is None:
+│              raise ValueError("host_capacity requires an admission scheduler")
+│ -        if not isinstance(retained_memory_bytes, int) or isinstance(retained_memory_bytes, bool):
+│ +        if not isinstance(retained_memory_bytes, int) or isinstance(retained_memory_bytes, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise ValueError("retained_memory_bytes must be a nonnegative integer")
+│          if retained_memory_bytes < 0:
+│              raise ValueError("retained_memory_bytes must be a nonnegative integer")
+│ src/yantra/runtime/engine.py
+│ @@ -149,8 +149,7 @@
+│          if not isinstance(retained_memory_bytes, int) or isinstance(retained_memory_bytes, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise ValueError("retained_memory_bytes must be a nonnegative integer")
+│          if retained_memory_bytes < 0:
+│ -            raise ValueError("retained_memory_bytes must be a nonnegative integer")
+│ -        if retained_memory_bytes > 0 and admission is None:
+│ +            raise ValueError("retained_memory_bytes must be a nonnegative integer")        if retained_memory_bytes > 0 and admission is None:
+│              raise ValueError("retained_memory_bytes requires an admission scheduler")
+│          if (provider_admission or worker_admission) and admission is None:
+│              raise ValueError("service admission requires an admission scheduler")
+│ src/yantra/runtime/engine.py
+│ @@ -149,7 +149,8 @@
+│          if not isinstance(retained_memory_bytes, int) or isinstance(retained_memory_bytes, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise ValueError("retained_memory_bytes must be a nonnegative integer")
+│          if retained_memory_bytes < 0:
+│ -            raise ValueError("retained_memory_bytes must be a nonnegative integer")        if retained_memory_bytes > 0 and admission is None:
+│ +            raise ValueError("retained_memory_bytes must be a nonnegative integer")
+│ +        if retained_memory_bytes > 0 and admission is None:
+│              raise ValueError("retained_memory_bytes requires an admission scheduler")
+│          if (provider_admission or worker_admission) and admission is None:
+│              raise ValueError("service admission requires an admission scheduler")
+│ src/yantra/runtime/engine.py
+│ @@ -115,6 +115,15 @@
+│              "tool_names": sorted(config.tool_names),
+│          }
+│      )
+│ +
+│ +
+│ +def _trusted_byte_count(name: str, value: object) -> int:
+│ +    """Validate a trusted nonnegative byte count, rejecting booleans."""
+│ +    if isinstance(value, bool) or not isinstance(value, int):
+│ +        raise ValueError(f"{name} must be a nonnegative integer")
+│ +    if value < 0:
+│ +        raise ValueError(f"{name} must be a nonnegative integer")
+│ +    return value
+│
+│
+│  class AgentExecutionEngine:
+│ src/yantra/runtime/engine.py
+│ @@ -155,11 +155,10 @@
+│              raise ValueError("admission_demand requires an admission scheduler")
+│          if host_capacity is not None and admission is None:
+│              raise ValueError("host_capacity requires an admission scheduler")
+│ -        if not isinstance(retained_memory_bytes, int) or isinstance(retained_memory_bytes, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
+│ -            raise ValueError("retained_memory_bytes must be a nonnegative integer")
+│ -        if retained_memory_bytes < 0:
+│ -            raise ValueError("retained_memory_bytes must be a nonnegative integer")
+│ -        if retained_memory_bytes > 0 and admission is None:
+│ +        trusted_retained_memory = _trusted_byte_count(
+│ +            "retained_memory_bytes", retained_memory_bytes
+│ +        )
+│ +        if trusted_retained_memory > 0 and admission is None:
+│              raise ValueError("retained_memory_bytes requires an admission scheduler")
+│          if (provider_admission or worker_admission) and admission is None:
+│              raise ValueError("service admission requires an admission scheduler")
+│ src/yantra/runtime/engine.py
+│ @@ -170,7 +170,7 @@
+│          # separately from the execution permit: it stays resident while the run
+│          # waits for a provider, tool or approval, and is settled only at the
+│          # run's final settlement.
+│ -        self.retained_memory_bytes = retained_memory_bytes
+│ +        self.retained_memory_bytes = trusted_retained_memory
+│          # Service permits are explicit opt-ins; legacy callers keep the
+│          # execution-only ledger they had before.
+│          self.provider_admission = provider_admission
+│ src/yantra/runtime/engine.py
+│ @@ -502,9 +502,11 @@
+│                  # Partition the trusted grant atomically inside the scheduler:
+│                  # the ledger total is unchanged, so no transient capacity is
+│                  # observable and no waiter is granted.
+│ +                granted = lease
+│ +                assert granted is not None
+│                  active, retained = await admitted.split(
+│ -                    lease.lease_id,
+│ -                    lease.generation,
+│ +                    granted.lease_id,
+│ +                    granted.generation,
+│                      retained_task_id=uuid4(),
+│                      retained=retained_demand,
+│                  )
+│ docs/architecture/agent-execution-engine.md
+│ @@ -135,9 +135,49 @@
+│  `engine.host_capacity_diagnostics` exposes the latest sanitized snapshot
+│  (dimensions, pressure, limiting resource, remedy, sample count and the
+│  sampler's exception type name only); probe output and exception messages are
+│ -not exposed. Distinct provider-request and worker-pool reservations remain
+│ -composition work for the host. The live macOS sampler is verified separately
+│ -from these mocked-host engine tests.
+│ +not exposed.
+│ +
+│ +### Retained memory and service permits
+│ +
+│ +A trusted host that constructs the engine may declare `retained_memory_bytes`
+│ +(a nonnegative integer, default `0`) and opt into `provider_admission` or
+│ +`worker_admission` (both default off). Each option requires an
+│ +`AdmissionScheduler`; the constructor raises `ValueError` otherwise. With all
+│ +three at their defaults the ledger is execution-only, exactly as before.
+│ +
+│ +Retained memory accounts for run state that stays resident while the run
+│ +waits: conversation history, decoded context and the run's own accounting. It
+│ +participates in the run's first atomic grant together with the execution
+│ +slice, and the engine immediately partitions that grant with
+│ +`AdmissionScheduler.split`, so the ledger total never changes and no waiter is
+│ +granted in between. The retained lease stays reserved across provider, tool
+│ +and approval waits; later active reacquisitions reserve only the execution
+│ +demand. It is released exactly once at final settlement, including success,
+│ +failure, cancellation and deadline expiry. The split retires the original
+│ +grant and issues two fresh generation-bound leases, so release remains
+│ +idempotent per lease ID and generation.
+│ +
+│ +With `provider_admission` enabled, a model request takes one
+│ +`provider_requests` permit only while the engine is actually awaiting the
+│ +gateway. The execution slice is released first, and the permit is released
+│ +before the slice is reacquired, so a run never holds a provider permit while
+│ +waiting for a tool, child, approval or retry. Two concurrent runs therefore
+│ +never exceed the configured provider permits even though both are admitted for
+│ +execution.
+│ +
+│ +With `worker_admission` enabled, a tool call takes one `worker_slots` permit
+│ +only when the engine is about to dispatch an authorized `SUBPROCESS` handler,
+│ +after policy and trusted approval have succeeded and the signed execution
+│ +authorization has been issued. Denied tools, approval waits and in-process
+│ +handlers take no worker slot. Existing runtime authorization, approval TTL
+│ +rechecks and executor worker limits are unchanged.
+│ +
+│ +Both permits carry a fresh task identity per acquisition and are released
+│ +under the same bounded shielded settlement as the execution lease, so
+│ +cancellation, deadline expiry and repeated cancellation leave the ledger
+│ +empty. These are logical reservations in the scheduler ledger: they do not
+│ +enforce CPU, memory or process limits in hardware, and retained bytes are a
+│ +trusted declaration rather than a measurement.
+│
+│  ## Safety and failures
+│
+│ docs/architecture/agent-execution-engine.md
+│ @@ -135,7 +135,8 @@
+│  `engine.host_capacity_diagnostics` exposes the latest sanitized snapshot
+│  (dimensions, pressure, limiting resource, remedy, sample count and the
+│  sampler's exception type name only); probe output and exception messages are
+│ -not exposed.
+│ +not exposed. The live macOS sampler is verified separately from these
+│ +mocked-host engine tests.
+│
+│  ### Retained memory and service permits
+│
+│ docs/architecture/agent-execution-engine.md
+│ @@ -277,6 +277,10 @@
+│  model/tool turns, ordered call/result wire messages, repeated tool names,
+│  budget boundaries, provider failures, timeout and cancellation cleanup,
+│  partial-progress retention, trace redaction, and concurrent run isolation.
+│ +Reservation tests also cover retained memory held across a blocked provider
+│ +wait, a single provider permit across two runs, worker permits taken only at
+│ +authorized dispatch, and empty ledgers after cancellation and deadline
+│ +expiry.
+│  This does not establish live provider compatibility, Windows behavior, hosted
+│  CI results, hard termination of synchronous work, durable recovery, or
+│  exactly-once external effects. See the [core runtime API](../specifications/core-runtime-api.md)
+Implemented P02 retained-memory and service-permit accounting.
+
+Changed: src/yantra/runtime/engine.py:147 constructor options + validation; :392/:404 shielded settlement and service-permit helper; :505 atomic split of the first grant; :525 retained lease released only at settlement (settlement nesting :1215-1220); :634 provider permit around the gateway await (:648 release); :1057 worker permit at authorized SUBPROCESS dispatch only (:1077 release). tests/unit/test_v1_engine_reservations.py (12 tests). docs/architecture/agent-execution-engine.md:141 section + :280 verification note.
+Failures fixed: no implementation existed (red run failed with TypeError on the new options); implemented, and the worker-gate test also caught nothing leaking on cancellation.
+Checks: `pytest tests/unit/test_v1_engine_reservations.py` 12 passed; engine suites (admission, states, agent_engine, execution_boundary, v1_admission, host_capacity, lazy_resources) 160 passed; full `pytest` 456 passed; `ruff check .` clean; `ruff format --check .` 112 files formatted; `uv run pyright` 0 errors.
+Assumptions: retained memory and either admission toggle require a scheduler (ValueError otherwise); retained lease task identity is a fresh uuid4 per run; worker permits cover only `ToolExecutionBoundaryMode.SUBPROCESS` handlers; no hardware/OS enforcement or isolation is claimed. Skipped: no live macOS sampler or Windows run.
+Remaining: nothing in scope; dream_build.md, PROGRESS.md and docs/review were pre-existing modifications and were not touched; no commit made.
+
+LANE NOTES:
+- The engine's execution-lease closure releases `lease` on every wait; retained state must stay in its own lease from `AdmissionScheduler.split` so it survives slices.
+- Service permits use fresh uuid4 task IDs (run_id stays reserved for the execution lease) and must be released under the same bounded shield as execution leases to avoid leaks on cancel.
+- docs/architecture/agent-execution-engine.md remains the parity doc for P02 admission semantics; it explicitly excludes hardware enforcement claims.
+
+session_id: local-77f85dc1d3cef5be5531ecdb331ace447cec0a33f3039b4ba770eeaceb5708c5
+EXIT=0

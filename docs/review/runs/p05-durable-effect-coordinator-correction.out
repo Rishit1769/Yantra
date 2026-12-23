@@ -1,0 +1,717 @@
+FORCE lane effect-recovery fresh session (context limit)
+│ src/yantra/runtime/durable_effects.py
+│ @@ -11,12 +11,13 @@
+│
+│  * transaction A authorizes the attempt and mints the single-use claim;
+│  * transaction B redeems that exact claim and commits outbound intent;
+│ -* the trusted, sealed executor is invoked **outside every SQL transaction**,
+│ -  only after A and B confirmed, only with the exact committed claim, and only
+│ -  while the single monotone deadline and the cooperative cancellation signal
+│ -  still permit it;
+│ +* the trusted, sealed executor is a natively ``async`` host component invoked
+│ +  **outside every SQL transaction**, only after A and B confirmed, only with the
+│ +  exact committed claim, and only while the single monotone deadline and the
+│ +  cooperative cancellation signal still permit it; its await is bounded by the
+│ +  same deadline and a late task is cancelled, drained or observed;
+│  * transaction C settles the receipt, and the caller only sees ``SETTLED`` once
+│ -  C confirmed.
+│ +  C returned that exact receipt.
+│
+│  It never dispatches on a claim it did not redeem, never invokes the executor
+│  twice, never retries automatically, never replays a redeemed claim and never
+│ src/yantra/runtime/durable_effects.py
+│ @@ -30,13 +30,17 @@
+│  Deadline model
+│  --------------
+│  One absolute monotone deadline (``deadline``, a ``loop.time()`` value) is
+│ -supplied per call. Authorization, redemption and dispatch admission must start
+│ -inside it; a journal command that does not confirm inside it is abandoned and
+│ -raises :class:`DurableEffectDeadlineExceeded`. Terminal settlement (and the
+│ -pre-dispatch revocation) may use one finite
+│ +supplied per call and must be finite; a NaN or infinite value fails closed
+│ +before any write. Authorization, redemption and dispatch admission must start
+│ +inside it, and the executor's await is bounded by it too. A journal command that
+│ +does not confirm inside its bound is abandoned and raises
+│ +:class:`DurableEffectDeadlineExceeded` without claiming what was written.
+│ +Terminal settlement (and the pre-dispatch revocation) may use one finite
+│  :data:`DEFAULT_SETTLEMENT_ALLOWANCE_SECONDS` grace beyond the deadline, because
+│  a timeout or cancellation must still be able to record its outcome. The grace is
+│ -a persistence allowance, never extra dispatch time.
+│ +a persistence allowance, never extra dispatch time. A coroutine is only created
+│ +once its own bound is known to be live, so an expired call never leaks an
+│ +unawaited coroutine.
+│
+│  Trust boundary
+│  --------------
+│ src/yantra/runtime/durable_effects.py
+│ @@ -49,11 +49,13 @@
+│    ``invocation_id``/``claim_id``, the deadline and, where the original
+│    authorization provided one, the host-verified
+│    :class:`~yantra.storage.effect_sql.OriginalRetryGrant`.
+│ -* The executor is a trusted host component with a synchronous ``execute``
+│ -  method. It receives an immutable :class:`SealedDispatch` that repeats the
+│ -  committed claim and the exact target, operation, argument digest and proposal
+│ -  digest. A result can only settle through transaction C, which re-validates
+│ -  evidence against the persisted intent.
+│ +* The executor is a trusted host component with an ``async def execute`` method.
+│ +  It receives an immutable :class:`SealedDispatch` that repeats the committed
+│ +  claim and the exact target, operation, argument digest and proposal digest,
+│ +  plus the same absolute monotone ``deadline`` so it can bound its own I/O. A
+│ +  result can only settle through transaction C, which re-validates evidence
+│ +  against the persisted intent; a malformed return value is never attributed as
+│ +  a result.
+│  * The coordinator has no configuration for real providers or credentials. Tests
+│    use controlled in-process fixtures.
+│  """
+│ src/yantra/runtime/durable_effects.py
+│ @@ -63,6 +63,8 @@
+│  from __future__ import annotations
+│
+│  import asyncio
+│ +import inspect
+│ +import math
+│  from collections.abc import Awaitable, Callable
+│  from dataclasses import dataclass
+│  from datetime import UTC, datetime
+│ src/yantra/runtime/durable_effects.py
+│ @@ -103,6 +103,9 @@
+│  DEFAULT_SETTLEMENT_ALLOWANCE_SECONDS: Final = 5.0
+│  #: Upper bound on that grace; a caller cannot mint an effectively unbounded one.
+│  MAX_SETTLEMENT_ALLOWANCE_SECONDS: Final = 60.0
+│ +#: How long an abandoned executor task is drained before it is left observed but
+│ +#: detached. This is cleanup, never extra dispatch time.
+│ +EXECUTOR_DRAIN_SECONDS: Final = 1.0
+│
+│  #: Stable domain tags for the bounded evidence this module writes itself.
+│  _COORDINATOR_PRE_DISPATCH_TAG: Final = "durable_effect_pre_dispatch"
+│ src/yantra/runtime/durable_effects.py
+│ @@ -137,7 +137,13 @@
+│
+│
+│  class DurableEffectIntegrityError(DurableEffectError):
+│ -    """A committed receipt contradicted the approved effect; nothing dispatched."""
+│ +    """The journal contradicted the approved effect or a dispatched receipt.
+│ +
+│ +    Raised before dispatch when A or B disagree with the approved effect, and
+│ +    after transaction C when its committed receipt is not the one just
+│ +    submitted. Nothing is guessed in either case; the journal stays
+│ +    authoritative.
+│ +    """
+│
+│      code = "durable_effect_integrity_error"
+│
+│ src/yantra/runtime/durable_effects.py
+│ @@ -220,13 +220,15 @@
+│  class SealedEffectExecutor(Protocol):
+│      """The only component allowed to cross the external boundary.
+│
+│ -    ``execute`` runs synchronously, outside every SQL transaction, after
+│ -    transactions A and B committed and after the deadline/cancellation checks.
+│ -    Implementations are supplied by the host and are trusted; the coordinator
+│ -    ignores any result that contradicts the committed attempt.
+│ +    ``execute`` is natively asynchronous and runs outside every SQL transaction,
+│ +    after transactions A and B committed and after the deadline/cancellation
+│ +    checks. It receives the same absolute monotone ``deadline`` so it can bound
+│ +    its own I/O. Implementations are supplied by the host and are trusted; the
+│ +    coordinator refuses any result that contradicts the committed attempt and
+│ +    never blocks the caller past ``deadline`` on a non-cooperative task.
+│      """
+│
+│ -    def execute(self, dispatch: SealedDispatch) -> ExecutorReceipt:
+│ +    async def execute(self, dispatch: SealedDispatch, *, deadline: float) -> ExecutorReceipt:
+│          """Perform exactly one sealed dispatch and return its receipt evidence."""
+│          ...
+│
+│ src/yantra/runtime/durable_effects.py
+│ @@ -333,16 +333,18 @@
+│      ) -> DurableEffectResult:
+│          """Run A, B, the sealed executor and C for one exact approved effect.
+│
+│ -        ``deadline`` is an absolute monotone value (``loop.time()`` based). The
+│ -        executor is only invoked after A and B confirm and only while
+│ -        ``deadline`` and the cancellation signal still permit dispatch.
+│ +        ``deadline`` is an absolute monotone value (``loop.time()`` based) and
+│ +        must be finite. The executor is only invoked after A and B confirm,
+│ +        only while ``deadline`` and the cancellation signal still permit
+│ +        dispatch, and its await is bounded by that same deadline.
+│          """
+│ +        self._require_finite_deadline(deadline)
+│          if self._cancelled():
+│              raise DurableEffectCancelled("effect was cancelled before authorization")
+│          self._require_live_deadline(deadline, "authorization")
+│
+│          authorized = await self._commit_bounded(
+│ -            self._journal.authorize_effect_attempt(
+│ +            lambda: self._journal.authorize_effect_attempt(
+│                  request,
+│                  invocation_id=invocation_id,
+│                  claim_id=claim_id,
+│ @@ -352,7 +354,12 @@
+│              what="authorization",
+│          )
+│          claim = authorized.claim
+│ -        self._require_authorized_claim(request, authorized)
+│ +        self._require_authorized_claim(
+│ +            request,
+│ +            authorized,
+│ +            invocation_id=invocation_id,
+│ +            claim_id=claim_id,
+│ +        )
+│          if self._cancelled() or self._monotone() >= deadline:
+│              return await self._record_not_dispatched(
+│                  authorized,
+│ @@ -361,7 +368,7 @@
+│              )
+│
+│          redeemed = await self._commit_bounded(
+│ -            self._journal.redeem_effect_claim(self._redeem_request(request, claim)),
+│ +            lambda: self._journal.redeem_effect_claim(self._redeem_request(request, claim)),
+│              bound=deadline,
+│              what="redemption",
+│          )
+│ @@ -390,15 +397,18 @@
+│              intent_digest=redeemed.outbound_intent.digest(),
+│          )
+│          try:
+│ -            executed = self._executor.execute(dispatch)
+│ -        except Exception:
+│ -            return await self._record_unknown(
+│ +            executed = await self._dispatch(dispatch, deadline=deadline)
+│ +        except asyncio.CancelledError:
+│ +            # A caller cancellation cannot undo a committed outbound intent.
+│ +            # Record the conservative unknown, then preserve cancellation.
+│ +            await self._record_unknown(
+│                  request,
+│                  claim,
+│                  redeemed,
+│                  reason=UncertaintyReason.OUTBOUND_ACCEPTANCE_UNKNOWN,
+│                  bound=deadline,
+│              )
+│ +            raise
+│
+│          receipt = self._known_receipt(claim, executed)
+│          if receipt is None:
+│ @@ -409,9 +419,21 @@
+│                  reason=UncertaintyReason.OUTBOUND_ACCEPTANCE_UNKNOWN,
+│                  bound=deadline,
+│              )
+│ +        if receipt.outcome is ReceiptOutcome.UNKNOWN:
+│ +            # The executor supplied valid unknown evidence. Record it on the
+│ +            # reserved lane and report UNKNOWN; never construct SETTLED from an
+│ +            # unknown receipt.
+│ +            return await self._record_unknown(
+│ +                request,
+│ +                claim,
+│ … omitted 20 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/durable_effects.py
+│ @@ -410,6 +410,16 @@
+│              )
+│              raise
+│
+│ +        if executed is None:
+│ +            # Timeout, executor exception, or a malformed async return value: no
+│ +            # trustworthy evidence, so the outcome is conservatively unknown.
+│ +            return await self._record_unknown(
+│ +                request,
+│ +                claim,
+│ +                redeemed,
+│ +                reason=UncertaintyReason.OUTBOUND_ACCEPTANCE_UNKNOWN,
+│ +                bound=deadline,
+│ +            )
+│          receipt = self._known_receipt(claim, executed)
+│          if receipt is None:
+│              return await self._record_unknown(
+│ src/yantra/runtime/durable_effects.py
+│ @@ -476,19 +476,31 @@
+│          )
+│
+│      # ------------------------------------------------------------------
+│ -    # Bounded writer waits and deadline handling
+│ +    # Bounded writer waits, async dispatch and deadline handling
+│      # ------------------------------------------------------------------
+│
+│      def _cancelled(self) -> bool:
+│          return self._cancellation is not None and self._cancellation()
+│ +
+│ +    def _require_finite_deadline(self, deadline: float) -> None:
+│ +        """Fail closed on a NaN, infinite or non-numeric monotone deadline."""
+│ +        if (
+│ +            isinstance(deadline, bool)
+│ +            or not isinstance(deadline, (int, float))
+│ +            or not math.isfinite(deadline)
+│ +        ):
+│ +            raise DurableEffectError("deadline must be a finite absolute monotone value")
+│
+│      def _require_live_deadline(self, deadline: float, what: str) -> None:
+│          if self._monotone() >= deadline:
+│              raise DurableEffectDeadlineExceeded(f"{what} did not start before the deadline")
+│
+│ +    def _remaining(self, bound: float) -> float:
+│ +        return bound - self._monotone()
+│ +
+│      async def _commit_bounded(
+│          self,
+│ -        awaitable: Awaitable[_ResultT],
+│ +        factory: Callable[[], Awaitable[_ResultT]],
+│          *,
+│          bound: float,
+│          what: str,
+│ @@ -496,23 +508,24 @@
+│      ) -> _ResultT:
+│          """Confirm one writer command inside an absolute monotone bound.
+│
+│ -        A journal command runs in its own task so a queue or writer stall cannot
+│ -        hold the caller past its deadline. An abandoned command may still
+│ -        commit, so the raised error never claims what was (not) written.
+│ +        The coroutine is built only once its bound is known to be live, so an
+│ +        already-expired wait can never leak an unawaited coroutine. The command
+│ +        runs in its own task so a queue or writer stall cannot hold the caller
+│ +        past its bound. An abandoned command may still commit, so the raised
+│ +        error never claims what was (not) written.
+│          """
+│ -        loop = asyncio.get_running_loop()
+│ -        remaining = bound - loop.time()
+│ +        remaining = self._remaining(bound)
+│          if remaining <= 0:
+│              raise DurableEffectDeadlineExceeded(f"{what} did not start before its bound")
+│ -        task: asyncio.Task[_ResultT] = asyncio.ensure_future(awaitable)
+│ +        task: asyncio.Task[_ResultT] = asyncio.ensure_future(factory())
+│          try:
+│              try:
+│                  done, _ = await asyncio.wait({task}, timeout=remaining)
+│              except asyncio.CancelledError:
+│ -                if settlement and not task.done():
+│ +                if settlement:
+│                      # Give the terminal commit its documented allowance to
+│                      # confirm before propagating the cancellation.
+│ -                    await asyncio.wait({task}, timeout=max(0.0, bound - loop.time()))
+│ +                    await self._drain_commit(task, bound)
+│                  raise
+│              if not done:
+│                  raise DurableEffectDeadlineExceeded(f"{what} did not confirm before its bound")
+│ @@ -520,6 +533,81 @@
+│          finally:
+│              if not task.done():
+│                  task.cancel()
+│ +                task.add_done_callback(_consume_task)
+│ +
+│ +    async def _drain_commit(self, task: asyncio.Task[_ResultT], bound: float) -> None:
+│ +        """Wait one bounded grace for a settlement commit after cancellation.
+│ +
+│ +        A second cancellation ends the grace immediately: the journal, not the
+│ +        caller, remains the source of truth for what committed.
+│ +        """
+│ … omitted 70 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/durable_effects.py
+│ @@ -295,6 +295,13 @@
+│      def uncertainty_recorded(self) -> bool:
+│          """True only when transaction C committed the dispatch-uncertain receipt."""
+│          return self.settlement is not None
+│ +
+│ +
+│ +def _consume_task(task: asyncio.Task[object]) -> None:
+│ +    """Retrieve an abandoned task's outcome so asyncio never warns about it."""
+│ +    if task.cancelled():
+│ +        return
+│ +    task.exception()
+│
+│
+│  class DurableEffectCoordinator:
+│ src/yantra/runtime/durable_effects.py
+│ @@ -624,11 +624,20 @@
+│          self,
+│          request: AuthorizeAttemptRequest,
+│          authorized: AuthorizeAttemptReceipt,
+│ +        *,
+│ +        invocation_id: UUID,
+│ +        claim_id: UUID,
+│      ) -> None:
+│ -        """Refuse a committed claim that is not the approved effect's claim."""
+│ +        """Refuse a committed claim that is not the exact approved claim."""
+│          claim = authorized.claim
+│          if authorized.effect_state is not EffectState.AUTHORIZED:
+│              raise DurableEffectIntegrityError("authorization did not commit an authorized effect")
+│ +        if claim.invocation_id != invocation_id:
+│ +            raise DurableEffectIntegrityError(
+│ +                "committed claim does not match the passed invocation id"
+│ +            )
+│ +        if claim.claim_id != claim_id:
+│ +            raise DurableEffectIntegrityError("committed claim does not match the passed claim id")
+│          if claim.binding != request.effect.binding:
+│              raise DurableEffectIntegrityError("committed claim belongs to a different binding")
+│          if claim.effect_id != request.effect.effect_id:
+│ src/yantra/runtime/durable_effects.py
+│ @@ -672,6 +672,28 @@
+│          if intent.operation != canonical_operation(request.proposal):
+│              raise DurableEffectIntegrityError("outbound intent names a different operation")
+│
+│ +    def _require_settled_receipt(
+│ +        self,
+│ +        submitted: SettlementReceipt,
+│ +        committed: SettleAttemptReceipt,
+│ +    ) -> None:
+│ +        """Only report SETTLED when C returned exactly the submitted receipt.
+│ +
+│ +        A journal response that cannot be re-derived from what was submitted is
+│ +        a conflict, not a success; the journal stays authoritative and no
+│ +        substituted outcome is reported.
+│ +        """
+│ +        if committed.attempt_state is not AttemptState.RECEIPT_RECORDED:
+│ +            raise DurableEffectIntegrityError(
+│ +                "settlement did not commit a receipt-recorded attempt"
+│ +            )
+│ +        if committed.receipt.digest() != submitted.digest():
+│ +            raise DurableEffectIntegrityError(
+│ +                "settlement committed a different receipt than the executor evidence"
+│ +            )
+│ +        if committed.receipt.outcome is ReceiptOutcome.UNKNOWN:
+│ +            raise DurableEffectIntegrityError("an unknown receipt cannot be reported as settled")
+│ +
+│      # ------------------------------------------------------------------
+│      # Receipt construction and conservative fallbacks
+│      # ------------------------------------------------------------------
+│ src/yantra/runtime/durable_effects.py
+│ @@ -701,17 +701,29 @@
+│      def _known_receipt(
+│          self,
+│          claim: DispatchClaim,
+│ -        executed: ExecutorReceipt,
+│ +        executed: object,
+│      ) -> SettlementReceipt | None:
+│          """Build a settlement receipt, or None when the result cannot be trusted.
+│
+│ -        The executor is never allowed to claim pre-dispatch failure: once
+│ +        The trusted executor is still untrusted about *shape*: anything that is
+│ +        not the exact contract type is refused before its evidence is read. The
+│ +        executor is also never allowed to claim pre-dispatch failure: once
+│          transaction B committed outbound intent, the journal cannot prove the
+│          request never left the host. A malformed outcome/evidence combination is
+│          equally untrustworthy, so both fall back to a dispatch-uncertain
+│ -        settlement instead of inventing a result.
+│ +        settlement instead of inventing a result. A valid ``UNKNOWN`` receipt is
+│ +        preserved as unknown evidence, never converted to success.
+│          """
+│ -        if executed.evidence.kind is EvidenceKind.PRE_DISPATCH_FAILED:
+│ +        if not isinstance(executed, ExecutorReceipt):
+│ +            return None
+│ +        outcome = executed.outcome
+│ +        evidence = executed.evidence
+│ +        if type(outcome) is not ReceiptOutcome or not isinstance(evidence, EffectEvidence):
+│ +            return None
+│ +        reason = executed.uncertainty_reason
+│ +        if reason is not None and type(reason) is not UncertaintyReason:
+│ +            return None
+│ +        if evidence.kind is EvidenceKind.PRE_DISPATCH_FAILED:
+│              return None
+│          try:
+│              return SettlementReceipt(
+│ @@ -719,9 +731,9 @@
+│                  invocation_id=claim.invocation_id,
+│                  attempt_sequence=claim.attempt_sequence,
+│                  claim_digest=claim.digest(),
+│ -                outcome=executed.outcome,
+│ -                evidence=executed.evidence,
+│ -                uncertainty_reason=executed.uncertainty_reason,
+│ +                outcome=outcome,
+│ +                evidence=evidence,
+│ +                uncertainty_reason=reason,
+│                  settled_at=self._utcnow(),
+│              )
+│          except ValueError:
+│ src/yantra/runtime/durable_effects.py
+│ @@ -813,39 +813,42 @@
+│          *,
+│          reason: UncertaintyReason,
+│          bound: float,
+│ +        receipt: SettlementReceipt | None = None,
+│      ) -> DurableEffectResult:
+│ -        """Persist a minimal dispatch-uncertain settlement, or surface unknown.
+│ +        """Persist a dispatch-uncertain settlement, or surface typed unknown.
+│
+│          After transaction B the journal can no longer prove that no external
+│          request occurred. The coordinator therefore records the conservative
+│          ``unknown`` outcome with bounded evidence when the reserved lane still
+│ -        confirms it, and otherwise returns the same typed unknown without
+│ +        confirms it, reusing a validated executor-supplied unknown receipt when
+│ +        one is available. Otherwise it returns the same typed unknown without
+│          claiming a persisted receipt.
+│          """
+│ -        observed_at = self._utcnow()
+│ -        receipt = SettlementReceipt(
+│ -            effect_id=claim.effect_id,
+│ -            invocation_id=claim.invocation_id,
+│ -            attempt_sequence=claim.attempt_sequence,
+│ -            claim_digest=claim.digest(),
+│ -            outcome=ReceiptOutcome.UNKNOWN,
+│ -            evidence=EffectEvidence(
+│ -                kind=EvidenceKind.DISPATCH_UNCERTAIN,
+│ -                evidence_digest=self._evidence_digest(
+│ -                    _COORDINATOR_UNKNOWN_TAG,
+│ -                    claim,
+│ -                    reason.value,
+│ +        if receipt is None:
+│ +            observed_at = self._utcnow()
+│ +            receipt = SettlementReceipt(
+│ +                effect_id=claim.effect_id,
+│ +                invocation_id=claim.invocation_id,
+│ +                attempt_sequence=claim.attempt_sequence,
+│ +                claim_digest=claim.digest(),
+│ +                outcome=ReceiptOutcome.UNKNOWN,
+│ +                evidence=EffectEvidence(
+│ +                    kind=EvidenceKind.DISPATCH_UNCERTAIN,
+│ +                    evidence_digest=self._evidence_digest(
+│ +                        _COORDINATOR_UNKNOWN_TAG,
+│ +                        claim,
+│ +                        reason.value,
+│ +                    ),
+│ +                    observed_at=observed_at,
+│ +                    provider_reference=None,
+│ +                    trusted_executor=True,
+│                  ),
+│ -                observed_at=observed_at,
+│ -                provider_reference=None,
+│ -                trusted_executor=True,
+│ -            ),
+│ -            uncertainty_reason=reason,
+│ -            settled_at=observed_at,
+│ -        )
+│ +                uncertainty_reason=reason,
+│ +                settled_at=observed_at,
+│ +            )
+│          try:
+│              settled = await self._commit_bounded(
+│ -                self._journal.settle_effect_attempt(
+│ +                lambda: self._journal.settle_effect_attempt(
+│                      SettleAttemptRequest(
+│                          binding=request.effect.binding,
+│                          effect_id=claim.effect_id,
+│ @@ -866,11 +869,19 @@
+│              raise
+│          except Exception:
+│              settled = None
+│ +        if settled is not None and (
+│ +            settled.attempt_state is not AttemptState.RECEIPT_RECORDED
+│ +            or settled.receipt.digest() != receipt.digest()
+│ +            or settled.receipt.outcome is not ReceiptOutcome.UNKNOWN
+│ +        ):
+│ +            # A different settlement already exists for this attempt. The
+│ +            # effect remains unknown; this call must not claim it recorded one.
+│ +            settled = None
+│          return DurableEffectResult(
+│ … omitted 8 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/durable_effects.py
+│ @@ -489,13 +489,11 @@
+│      def _cancelled(self) -> bool:
+│          return self._cancellation is not None and self._cancellation()
+│
+│ -    def _require_finite_deadline(self, deadline: float) -> None:
+│ +    def _require_finite_deadline(self, deadline: object) -> None:
+│          """Fail closed on a NaN, infinite or non-numeric monotone deadline."""
+│ -        if (
+│ -            isinstance(deadline, bool)
+│ -            or not isinstance(deadline, (int, float))
+│ -            or not math.isfinite(deadline)
+│ -        ):
+│ +        if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
+│ +            raise DurableEffectError("deadline must be a finite absolute monotone value")
+│ +        if not math.isfinite(deadline):
+│              raise DurableEffectError("deadline must be a finite absolute monotone value")
+│
+│      def _require_live_deadline(self, deadline: float, what: str) -> None:
+│ src/yantra/runtime/durable_effects.py
+│ @@ -591,7 +591,7 @@
+│              return None
+│          if task.cancelled():
+│              return None
+│ -        raw: object = task.result()
+│ +        raw: object = cast(object, task.result())
+│          if not isinstance(raw, ExecutorReceipt):
+│              return None
+│          return raw
+│ src/yantra/runtime/durable_effects.py
+│ @@ -714,11 +714,11 @@
+│          """
+│          if not isinstance(executed, ExecutorReceipt):
+│              return None
+│ -        outcome = executed.outcome
+│ -        evidence = executed.evidence
+│ +        outcome: object = cast(object, executed.outcome)
+│ +        evidence: object = cast(object, executed.evidence)
+│          if type(outcome) is not ReceiptOutcome or not isinstance(evidence, EffectEvidence):
+│              return None
+│ -        reason = executed.uncertainty_reason
+│ +        reason: object = cast(object, executed.uncertainty_reason)
+│          if reason is not None and type(reason) is not UncertaintyReason:
+│              return None
+│          if evidence.kind is EvidenceKind.PRE_DISPATCH_FAILED:
+│ src/yantra/runtime/durable_effects.py
+│ @@ -788,7 +788,7 @@
+│          )
+│          try:
+│              receipt = await self._commit_bounded(
+│ -                self._journal.record_pre_dispatch_failure(proof),
+│ +                lambda: self._journal.record_pre_dispatch_failure(proof),
+│                  bound=bound + self._settlement_allowance,
+│                  what="pre-dispatch proof",
+│                  settlement=True,
+│ src/yantra/runtime/durable_effects.py
+│ @@ -69,7 +69,7 @@
+│  from dataclasses import dataclass
+│  from datetime import UTC, datetime
+│  from enum import StrEnum
+│ -from typing import Final, Protocol, TypeVar
+│ +from typing import Final, Protocol, TypeVar, cast
+│  from uuid import UUID
+│
+│  from yantra.storage.effect_contract import (
+│ src/yantra/runtime/durable_effects.py
+│ @@ -897,6 +897,7 @@
+│
+│  __all__ = [
+│      "DEFAULT_SETTLEMENT_ALLOWANCE_SECONDS",
+│ +    "EXECUTOR_DRAIN_SECONDS",
+│      "MAX_SETTLEMENT_ALLOWANCE_SECONDS",
+│      "DurableEffectCancelled",
+│      "DurableEffectCoordinator",
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -9,12 +9,16 @@
+│  from __future__ import annotations
+│
+│  import asyncio
+│ +import gc
+│  import os
+│  import sqlite3
+│ +import time
+│ +import warnings
+│  from collections.abc import AsyncGenerator, Callable
+│  from contextlib import asynccontextmanager
+│  from datetime import UTC, datetime
+│  from pathlib import Path
+│ +from typing import cast
+│  from uuid import UUID
+│
+│  import pytest
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -30,6 +30,7 @@
+│      DurableEffectCancelled,
+│      DurableEffectCoordinator,
+│      DurableEffectDeadlineExceeded,
+│ +    DurableEffectError,
+│      DurableEffectIntegrityError,
+│      DurableEffectResult,
+│      DurableEffectStatus,
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -61,6 +61,7 @@
+│      RetryAuthority,
+│      SettleAttemptReceipt,
+│      SettleAttemptRequest,
+│ +    SettlementReceipt,
+│      UncertaintyReason,
+│  )
+│  from yantra.storage.effect_sql import (
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -230,11 +230,16 @@
+│      )
+│
+│
+│ -def claim(*, expires_at: datetime = T_EXPIRES) -> DispatchClaim:
+│ +def claim(
+│ +    *,
+│ +    expires_at: datetime = T_EXPIRES,
+│ +    invocation_id: UUID = INVOCATION,
+│ +    claim_id: UUID = CLAIM_ID,
+│ +) -> DispatchClaim:
+│      return DispatchClaim(
+│ -        claim_id=CLAIM_ID,
+│ +        claim_id=claim_id,
+│          effect_id=EFFECT,
+│ -        invocation_id=INVOCATION,
+│ +        invocation_id=invocation_id,
+│          attempt_sequence=1,
+│          binding=binding(),
+│          proposal_digest=BOUND_DIGEST,
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -332,6 +332,7 @@
+│          proof_error: Exception | None = None,
+│          after_authorize: Callable[[], None] | None = None,
+│          after_redeem: Callable[[], None] | None = None,
+│ +        settle_result: Callable[[SettleAttemptRequest], SettleAttemptReceipt] | None = None,
+│      ) -> None:
+│          self._claim = dispatch_claim or claim()
+│          self._redeemed = redeemed or redemption(self._claim)
+│ @@ -341,6 +342,7 @@
+│          self._proof_error = proof_error
+│          self._after_authorize = after_authorize
+│          self._after_redeem = after_redeem
+│ +        self._settle_result = settle_result
+│          self.calls: list[str] = []
+│          self.settle_requests: list[SettleAttemptRequest] = []
+│          self.proof_requests: list[PreDispatchFailureRequest] = []
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -377,6 +377,8 @@
+│          self.settle_requests.append(request)
+│          if self._settle_error is not None:
+│              raise self._settle_error
+│ +        if self._settle_result is not None:
+│ +            return self._settle_result(request)
+│          return SettleAttemptReceipt(
+│              committed_version=request.expected_version + 1,
+│              receipt=request.receipt,
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -405,26 +405,47 @@
+│
+│
+│  class RecordingExecutor:
+│ -    """Controlled executor that records the exact sealed dispatch it received."""
+│ +    """Controlled async executor that records the exact sealed dispatch it received."""
+│
+│      def __init__(
+│          self,
+│ -        receipt: ExecutorReceipt | None = None,
+│ +        receipt: object | None = None,
+│          error: Exception | None = None,
+│          on_execute: Callable[[SealedDispatch], None] | None = None,
+│ +        *,
+│ +        gate: asyncio.Event | None = None,
+│ +        started: asyncio.Event | None = None,
+│ +        ignore_cancellation_for: float = 0.0,
+│      ) -> None:
+│ -        self._receipt = receipt or accepted_receipt()
+│ +        self._receipt: object = accepted_receipt() if receipt is None else receipt
+│          self._error = error
+│          self._on_execute = on_execute
+│ +        self._gate = gate
+│ +        self._started = started
+│ +        self._ignore_cancellation_for = ignore_cancellation_for
+│          self.calls: list[SealedDispatch] = []
+│ -
+│ -    def execute(self, dispatch: SealedDispatch) -> ExecutorReceipt:
+│ +        self.deadlines: list[float] = []
+│ +        self.cancelled = False
+│ +
+│ +    async def execute(self, dispatch: SealedDispatch, *, deadline: float) -> ExecutorReceipt:
+│          self.calls.append(dispatch)
+│ +        self.deadlines.append(deadline)
+│          if self._on_execute is not None:
+│              self._on_execute(dispatch)
+│ +        if self._started is not None:
+│ +            self._started.set()
+│ +        try:
+│ +            if self._gate is not None:
+│ +                await self._gate.wait()
+│ +        except asyncio.CancelledError:
+│ +            self.cancelled = True
+│ +            if self._ignore_cancellation_for > 0.0:
+│ +                # Simulates a provider client that needs a moment to unwind.
+│ +                await asyncio.sleep(self._ignore_cancellation_for)
+│ +            raise
+│          if self._error is not None:
+│              raise self._error
+│ -        return self._receipt
+│ +        return cast(ExecutorReceipt, self._receipt)
+│
+│
+│  def coordinator(
+
+session_id: local-f083d7146a12df69f1bb8d1eb9e5937fb7a552e980057fd0e83953e773310043
+EXIT=130

@@ -1,0 +1,641 @@
+ds: lane 'yantra-p03-dispatch-r2' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/yantra-p03-dispatch-r2.md
+│ tests/unit/test_v1_gateway_attempt_admission.py
+│ @@ -0,0 +1,669 @@
+│ +"""Gateway use of provider attempt admission and token/cost reservation (5.5-5.6).
+│ +
+│ +Every provider call is mocked and every wait is event-driven, so the suite is
+│ +offline, deterministic and free of live credentials or paid inference.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from collections.abc import AsyncIterator, Callable, Sequence
+│ +from decimal import Decimal
+│ +from time import monotonic
+│ +from typing import cast
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│ +from yantra.core.errors import (
+│ +    ConfigurationError,
+│ +    ProviderError,
+│ +    ProviderTimeoutError,
+│ +    ProviderUnavailableError,
+│ +)
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.providers.attempt_budget import (
+│ +    AttemptBudgetConfig,
+│ +    AttemptBudgetUnestimableError,
+│ +    ProviderAttemptBudget,
+│ +)
+│ +from yantra.providers.attempt_gate import (
+│ +    AttemptGateConfig,
+│ +    AttemptOutcome,
+│ +    ProviderAttemptGate,
+│ +    ProviderEndpointKey,
+│ +)
+│ +from yantra.providers.base import (
+│ +    FinishReason,
+│ +    GenerationSettings,
+│ +    ModelRequest,
+│ +    ModelResponse,
+│ +    ModelStreamEvent,
+│ +    ModelStreamEventType,
+│ +)
+│ +from yantra.providers.catalog import ModelCatalog, ModelCatalogEntry, ModelPricing
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.mock import MockProvider
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.providers.retries import RetryPolicy
+│ +from yantra.routing.policy import ModelRoutingPolicy
+│ +
+│ +REQUEST_ID: UUID = uuid4()
+│ +
+│ +
+│ +def request(
+│ +    model: str = "model-a",
+│ +    *,
+│ +    estimated_input_tokens: int | None = 4,
+│ +    max_output_tokens: int | None = 8,
+│ +    timeout_seconds: float = 30.0,
+│ +) -> ModelRequest:
+│ +    return ModelRequest(
+│ +        request_id=REQUEST_ID,
+│ +        model_id=model,
+│ +        messages=(Message(role=MessageRole.USER, content=(TextContent(text="hello"),)),),
+│ +        generation=GenerationSettings(max_output_tokens=max_output_tokens),
+│ +        estimated_input_tokens=estimated_input_tokens,
+│ +        timeout_seconds=timeout_seconds,
+│ +    )
+│ +
+│ +
+│ +def usage(*, input_tokens: int = 2, output_tokens: int = 1) -> TokenUsage:
+│ +    return TokenUsage(
+│ +        input_tokens=input_tokens,
+│ +        output_tokens=output_tokens,
+│ +        total_tokens=input_tokens + output_tokens,
+│ +    )
+│ +
+│ … omitted 591 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_gateway_attempt_admission.py
+│ @@ -211,12 +211,12 @@
+│      )
+│
+│
+│ -async def wait_until(predicate: Callable[[], bool]) -> None:
+│ +async def wait_for_pending(attempt_gate: ProviderAttemptGate, expected: int) -> None:
+│      for _ in range(500):
+│ -        if predicate():
+│ +        if (await attempt_gate.snapshot()).pending == expected:
+│              return
+│          await asyncio.sleep(0)
+│ -    raise AssertionError("condition was never satisfied")
+│ +    raise AssertionError(f"gate never reported {expected} pending attempt(s)")
+│
+│
+│  # -- configuration gate -------------------------------------------------------
+│ tests/unit/test_v1_gateway_attempt_admission.py
+│ @@ -277,8 +277,7 @@
+│      first = asyncio.create_task(gateway.complete(request(), model="primary/model-a"))
+│      await provider.started.wait()
+│      second = asyncio.create_task(gateway.complete(request(), model="primary/model-a"))
+│ -    await wait_until(lambda: True)
+│ -    await asyncio.sleep(0)
+│ +    await wait_for_pending(attempt_gate, 1)
+│
+│      assert provider.calls == 1
+│      assert (await attempt_gate.snapshot()).in_flight == 1
+│ tests/unit/test_v1_gateway_attempt_admission.py
+│ @@ -356,7 +356,10 @@
+│          ),
+│      )
+│      provider = ControlledProvider(
+│ -        "primary", responses=[text_response(model_request, provider_id="primary")], models=[entry]
+│ +        "primary",
+│ +        responses=[text_response(model_request, provider_id="primary")],
+│ +        models=[entry],
+│ +        gated=True,
+│      )
+│      registry = ProviderRegistry()
+│      registry.register(provider)
+│ tests/unit/test_v1_gateway_attempt_admission.py
+│ @@ -374,7 +374,6 @@
+│          attempt_keys={"primary": key("primary")},
+│          catalog=catalog,
+│      )
+│ -    provider._gated = True
+│
+│      task = asyncio.create_task(gateway.complete(model_request, model="primary/model-a"))
+│      await provider.started.wait()
+│ src/yantra/providers/gateway.py
+│ @@ -4,16 +4,18 @@
+│
+│  import asyncio
+│  import inspect
+│ -from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+│ +from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+│  from contextlib import AbstractContextManager
+│ +from dataclasses import dataclass
+│  from decimal import Decimal
+│  from typing import cast
+│  from uuid import UUID, uuid4
+│
+│  from pydantic import BaseModel, ConfigDict, JsonValue, SecretStr
+│
+│ -from yantra.core.contracts import ModelCapability, ProviderCapabilities
+│ +from yantra.core.contracts import ModelCapability, ProviderCapabilities, TokenUsage
+│  from yantra.core.errors import (
+│ +    ConfigurationError,
+│      CredentialUnavailableError,
+│      ExecutionBudgetError,
+│      ProviderError,
+│ src/yantra/providers/gateway.py
+│ @@ -26,6 +26,17 @@
+│  from yantra.core.messages import Message, MessageRole, TextContent
+│  from yantra.core.tools_schema import ProviderToolSchema
+│  from yantra.observability.gateway_events import GatewayEvent, GatewayEventType
+│ +from yantra.providers.attempt_budget import (
+│ +    AttemptBudgetReservation,
+│ +    ProviderAttemptBudget,
+│ +    UnknownSettlementReason,
+│ +)
+│ +from yantra.providers.attempt_gate import (
+│ +    AttemptOutcome,
+│ +    AttemptPermit,
+│ +    ProviderAttemptGate,
+│ +    ProviderEndpointKey,
+│ +)
+│  from yantra.providers.base import (
+│      GenerationSettings,
+│      ModelProvider,
+│ src/yantra/providers/gateway.py
+│ @@ -87,6 +87,104 @@
+│      provider_reported_cost_usd: Decimal | None = None
+│
+│
+│ +@dataclass(slots=True)
+│ +class _AttemptLease:
+│ +    """Accounting handles for exactly one admitted provider attempt.
+│ +
+│ +    A lease is finished once, so gateway teardown cannot double-settle a permit
+│ +    or a budget reservation. Missing handles mean admission is unconfigured for
+│ +    that dimension and the gateway keeps its previous behaviour.
+│ +    """
+│ +
+│ +    permit: AttemptPermit | None = None
+│ +    reservation: AttemptBudgetReservation | None = None
+│ +    finished: bool = False
+│ +
+│ +    async def succeeded(self, usage: TokenUsage | None) -> None:
+│ +        """Settle normalized usage/cost; unknown values retain the reservation estimate."""
+│ +        if self.finished:
+│ +            return
+│ +        self.finished = True
+│ +        try:
+│ +            if self.reservation is not None:
+│ +                await self.reservation.settle_observed(
+│ +                    tokens=None if usage is None else usage.total_tokens,
+│ +                    cost_usd=None if usage is None else usage.provider_reported_cost_usd,
+│ +                )
+│ +        finally:
+│ +            if self.permit is not None:
+│ +                await self.permit.settle(AttemptOutcome.SUCCESS)
+│ +
+│ +    async def failed(
+│ +        self,
+│ +        error: ProviderError,
+│ +        *,
+│ +        observed_usage: TokenUsage | None = None,
+│ +    ) -> None:
+│ +        """Record one normalized failure outcome for the breaker and ledger."""
+│ +        if self.finished:
+│ +            return
+│ +        self.finished = True
+│ +        try:
+│ +            if self.reservation is not None:
+│ +                if observed_usage is not None:
+│ +                    await self.reservation.settle_observed(
+│ +                        tokens=observed_usage.total_tokens,
+│ +                        cost_usd=observed_usage.provider_reported_cost_usd,
+│ +                    )
+│ +                elif error.accepted:
+│ +                    await self.reservation.settle_unknown(
+│ +                        UnknownSettlementReason.TIMEOUT_AFTER_SUBMISSION
+│ +                        if isinstance(error, ProviderTimeoutError)
+│ +                        else UnknownSettlementReason.AMBIGUOUS_ACCEPTANCE
+│ +                    )
+│ +                else:
+│ +                    await self.reservation.release_unspent()
+│ +        finally:
+│ +            if self.permit is not None:
+│ +                await self.permit.settle(_attempt_outcome(error))
+│ +
+│ +    async def abandoned(self, *, deadline_passed: bool) -> None:
+│ +        """Teardown after dispatch without a provider result: keep conservative exposure."""
+│ +        if self.finished:
+│ +            return
+│ +        self.finished = True
+│ +        try:
+│ +            if self.reservation is not None:
+│ +                await self.reservation.settle_unknown(
+│ +                    UnknownSettlementReason.TIMEOUT_AFTER_SUBMISSION
+│ +                    if deadline_passed
+│ +                    else UnknownSettlementReason.CANCELLED_IN_FLIGHT
+│ +                )
+│ +        finally:
+│ +            if self.permit is not None:
+│ +                await self.permit.release()
+│ +
+│ +
+│ +_AUTH_FAILURE_CODES = frozenset(
+│ … omitted 26 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/providers/gateway.py
+│ @@ -200,6 +200,9 @@
+│          credential_manager: CredentialManager | None = None,
+│          routing_strategy: RoutingStrategy | None = None,
+│          routing_evidence: RoutingEvidence | None = None,
+│ +        attempt_gate: ProviderAttemptGate | None = None,
+│ +        attempt_budget: ProviderAttemptBudget | None = None,
+│ +        attempt_keys: Mapping[str, ProviderEndpointKey] | None = None,
+│      ) -> None:
+│          self.registry = registry
+│          self.catalog = catalog or ModelCatalog(registry)
+│ src/yantra/providers/gateway.py
+│ @@ -223,6 +223,16 @@
+│              )
+│          if self.retry_policy.max_attempts > 1 and not self.routing_policy.optional_routing_approved:
+│              raise RoutingPolicyError("retries beyond one attempt require routing policy approval")
+│ +        # Optional host-owned admission. Without a gate or ledger the gateway
+│ +        # behaves exactly as before; configured admission needs a trusted key
+│ +        # mapping so no attempt can be attributed to the wrong account.
+│ +        self.attempt_gate = attempt_gate
+│ +        self.attempt_budget = attempt_budget
+│ +        self.attempt_keys = dict(attempt_keys) if attempt_keys is not None else {}
+│ +        if (attempt_gate is not None or attempt_budget is not None) and attempt_keys is None:
+│ +            raise ConfigurationError(
+│ +                "provider attempt admission requires a configured attempt key mapping"
+│ +            )
+│          self.event_handler = event_handler
+│
+│      async def validate_credentials(
+│ src/yantra/providers/gateway.py
+│ @@ -675,8 +675,70 @@
+│                  continue
+│          raise ProviderError("no streaming provider returned events")
+│
+│ +    def _attempt_key(self, provider_id: str) -> ProviderEndpointKey | None:
+│ +        """Resolve the trusted admission key, or ``None`` when admission is unconfigured."""
+│ +        if self.attempt_gate is None and self.attempt_budget is None:
+│ +            return None
+│ +        key = self.attempt_keys.get(provider_id)
+│ +        if key is None:
+│ +            raise ConfigurationError(
+│ +                f"provider {provider_id!r} has no configured attempt endpoint key"
+│ +            )
+│ +        if key.provider_id != provider_id:
+│ +            raise ConfigurationError(
+│ +                f"attempt endpoint key {key.key_id!r} does not match provider {provider_id!r}"
+│ +            )
+│ +        return key
+│ +
+│ +    @staticmethod
+│ +    def _estimated_total_tokens(request: ModelRequest) -> int | None:
+│ +        """Return the known input plus maximum-output estimate, or ``None`` when unknown."""
+│ +        if request.estimated_input_tokens is None or request.generation.max_output_tokens is None:
+│ +            return None
+│ +        return request.estimated_input_tokens + request.generation.max_output_tokens
+│ +
+│ +    async def _admit_attempt(
+│ +        self,
+│ +        provider_id: str,
+│ +        *,
+│ +        request: ModelRequest,
+│ +        deadline: float | None,
+│ +        maximum_cost: Decimal | None,
+│ +    ) -> _AttemptLease:
+│ +        """Admit one real attempt and reserve its preflight estimate.
+│ +
+│ +        Admission failures propagate before the adapter is invoked; no state is
+│ +        left behind because the permit is released if the reservation fails.
+│ +        """
+│ +        key = self._attempt_key(provider_id)
+│ +        if key is None:
+│ +            return _AttemptLease()
+│ +        permit = (
+│ +            await self.attempt_gate.acquire(key, deadline=deadline)
+│ +            if self.attempt_gate is not None
+│ +            else None
+│ +        )
+│ +        if self.attempt_budget is None:
+│ +            return _AttemptLease(permit=permit)
+│ +        try:
+│ +            reservation = await self.attempt_budget.reserve(
+│ +                key,
+│ +                tokens=self._estimated_total_tokens(request),
+│ +                cost_usd=maximum_cost,
+│ +            )
+│ +        except BaseException:
+│ +            if permit is not None:
+│ +                await permit.release()
+│ +            raise
+│ +        return _AttemptLease(permit=permit, reservation=reservation)
+│ +
+│      async def _complete_with_retries(
+│ -        self, adapter: ModelProvider, request: ModelRequest, *, deadline: float | None = None
+│ +        self,
+│ +        adapter: ModelProvider,
+│ +        request: ModelRequest,
+│ +        *,
+│ +        deadline: float | None = None,
+│ +        maximum_cost: Decimal | None = None,
+│      ) -> tuple[ModelResponse, UUID]:
+│          loop = asyncio.get_running_loop()
+│          attempt = 1
+│ src/yantra/providers/gateway.py
+│ @@ -160,6 +160,18 @@
+│              if self.permit is not None:
+│                  await self.permit.release()
+│
+│ +    async def released(self) -> None:
+│ +        """Release an admitted attempt that provably never reached the provider."""
+│ +        if self.finished:
+│ +            return
+│ +        self.finished = True
+│ +        try:
+│ +            if self.reservation is not None:
+│ +                await self.reservation.release_unspent()
+│ +        finally:
+│ +            if self.permit is not None:
+│ +                await self.permit.release()
+│ +
+│
+│  _AUTH_FAILURE_CODES = frozenset(
+│      {
+│ src/yantra/providers/gateway.py
+│ @@ -788,20 +788,43 @@
+│                  if remaining is None
+│                  else request.model_copy(update={"timeout_seconds": remaining})
+│              )
+│ +            lease = await self._admit_attempt(
+│ +                adapter.provider_id,
+│ +                request=attempt_request,
+│ +                deadline=deadline,
+│ +                maximum_cost=maximum_cost,
+│ +            )
+│ +            # Admission may have waited; recompute the dispatch budget and keep
+│ +            # pre-dispatch exhaustion free of any reserved exposure.
+│ +            remaining = None if deadline is None else deadline - loop.time()
+│ +            if remaining is not None and remaining <= 0:
+│ +                await lease.released()
+│ +                raise ProviderTimeoutError(
+│ +                    "request deadline exhausted before a provider attempt",
+│ +                    provider_id=adapter.provider_id,
+│ +                    accepted=False,
+│ +                )
+│ +            attempt_request = (
+│ +                request
+│ +                if remaining is None
+│ +                else request.model_copy(update={"timeout_seconds": remaining})
+│ +            )
+│              try:
+│                  response = await adapter.complete(attempt_request)
+│                  if response.request_id != request.request_id:
+│                      raise ProviderError(
+│                          "provider response request ID did not match the request",
+│                          provider_id=adapter.provider_id,
+│ +                        accepted=True,
+│                      )
+│                  if response.provider_id != adapter.provider_id:
+│                      raise ProviderError(
+│                          "provider response identity did not match the registered adapter",
+│                          provider_id=adapter.provider_id,
+│ +                        accepted=True,
+│                      )
+│ -                return response, invocation_id
+│              except ProviderError as exc:
+│ +                await lease.failed(exc)
+│                  await self._emit(
+│                      GatewayEvent(
+│                          event_type=GatewayEventType.REQUEST_FAILED,
+│ @@ -819,6 +842,17 @@
+│                          attempt += 1
+│                          continue
+│                  raise
+│ +            except asyncio.CancelledError:
+│ +                await lease.abandoned(
+│ +                    deadline_passed=deadline is not None and loop.time() >= deadline
+│ +                )
+│ +                raise
+│ +            except BaseException:
+│ +                await lease.abandoned(deadline_passed=False)
+│ +                raise
+│ +            else:
+│ +                await lease.succeeded(response.usage)
+│ +                return response, invocation_id
+│
+│      async def _check_capabilities(
+│          self, adapter: ModelProvider, request: ModelRequest, identifier: ModelIdentifier
+│ src/yantra/providers/gateway.py
+│ @@ -508,7 +508,10 @@
+│                  )
+│              try:
+│                  response, response_invocation_id = await self._complete_with_retries(
+│ -                    registration.adapter, current, deadline=deadline
+│ +                    registration.adapter,
+│ +                    current,
+│ +                    deadline=deadline,
+│ +                    maximum_cost=preflight_cost,
+│                  )
+│                  selected = identifier
+│                  selected_preflight_cost = preflight_cost
+│ src/yantra/providers/gateway.py
+│ @@ -590,6 +590,10 @@
+│                  | frozenset({ModelCapability.STREAMING})
+│              }
+│          )
+│ +        loop = asyncio.get_running_loop()
+│ +        # One total monotonic deadline covers admission, provider pulls and
+│ +        # failover. Consumer work between yields is never bounded by a timeout.
+│ +        deadline = loop.time() + stream_request.timeout_seconds
+│          if requested_model == "auto":
+│              selected, decision = await self._select_automatic(stream_request)
+│          else:
+│ src/yantra/providers/gateway.py
+│ @@ -659,6 +659,13 @@
+│              )
+│              await self._check_capabilities(adapter, current, identifier)
+│              emitted = False
+│ +            observed_usage: TokenUsage | None = None
+│ +            lease = await self._admit_attempt(
+│ +                identifier.provider_id,
+│ +                request=current,
+│ +                deadline=deadline,
+│ +                maximum_cost=preflight_cost,
+│ +            )
+│              try:
+│                  streaming_adapter = cast(StreamingModelProvider, adapter)
+│                  # The validator runs before the consumer observes an event, so a
+│ @@ -669,22 +676,44 @@
+│                      request_id=current.request_id,
+│                      provider_id=identifier.provider_id,
+│                  ) as validated_stream:
+│ -                    async for event in validated_stream:
+│ +                    events = validated_stream.__aiter__()
+│ +                    while True:
+│ +                        remaining = deadline - loop.time()
+│ +                        if remaining <= 0:
+│ +                            raise ProviderTimeoutError(
+│ +                                "stream exceeded its request deadline",
+│ +                                provider_id=identifier.provider_id,
+│ +                                accepted=True,
+│ +                            )
+│ +                        try:
+│ +                            next_event = await asyncio.wait_for(
+│ +                                anext(events), timeout=remaining
+│ +                            )
+│ +                        except StopAsyncIteration:
+│ +                            break
+│ +                        except TimeoutError as exc:
+│ +                            raise ProviderTimeoutError(
+│ +                                "stream exceeded its request deadline",
+│ +                                provider_id=identifier.provider_id,
+│ +                                accepted=True,
+│ +                            ) from exc
+│                          if (
+│ -                            event.event_type == ModelStreamEventType.USAGE
+│ -                            and self.routing_policy.max_estimated_cost_usd is not None
+│ +                            next_event.event_type == ModelStreamEventType.USAGE
+│ +                            and next_event.usage is not None
+│                          ):
+│ -                            cost = self._streaming_usage_cost(event, entry)
+│ -                            limit = self.routing_policy.max_estimated_cost_usd
+│ -                            if cost is not None and cost > limit:
+│ -                                raise ExecutionBudgetError(
+│ -                                    "provider-reported or estimated streaming cost "
+│ -                                    "exceeded the limit"
+│ -                                )
+│ +                            observed_usage = next_event.usage
+│ +                            if self.routing_policy.max_estimated_cost_usd is not None:
+│ +                                cost = self._streaming_usage_cost(next_event, entry)
+│ +                                limit = self.routing_policy.max_estimated_cost_usd
+│ +                                if cost is not None and cost > limit:
+│ +                                    raise ExecutionBudgetError(
+│ +                                        "provider-reported or estimated streaming cost "
+│ +                                        "exceeded the limit"
+│ +                                    )
+│                          emitted = True
+│ -                        yield event
+│ -                return
+│ +                        yield next_event
+│              except ProviderError as exc:
+│ +                await lease.failed(exc, observed_usage=observed_usage)
+│                  if emitted or candidate_index + 1 >= len(candidates):
+│                      raise
+│                  if exc.code not in _FALLBACK_ERROR_CODES:
+│ @@ -692,6 +721,17 @@
+│                  if exc.accepted:
+│                      raise
+│                  continue
+│ +            except asyncio.CancelledError:
+│ +                await lease.abandoned(deadline_passed=loop.time() >= deadline)
+│ +                raise
+│ +            except BaseException:
+│ … omitted 10 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_gateway_attempt_admission.py
+│ @@ -228,7 +228,7 @@
+│      gateway = gateway_for(provider, attempt_gate=gate(), attempt_keys={})
+│
+│      with pytest.raises(ConfigurationError, match="attempt endpoint key"):
+│ -        await gateway.complete(request())
+│ +        await gateway.complete(request(), model="primary/model-a")
+│
+│      assert provider.calls == 0
+│
+│ tests/unit/test_v1_gateway_attempt_admission.py
+│ @@ -243,7 +243,7 @@
+│      )
+│
+│      with pytest.raises(ConfigurationError, match="does not match"):
+│ -        await gateway.complete(request())
+│ +        await gateway.complete(request(), model="primary/model-a")
+│
+│      assert provider.calls == 0
+│
+│ tests/unit/test_v1_gateway_attempt_admission.py
+│ @@ -336,7 +336,7 @@
+│      )
+│
+│      with pytest.raises(AttemptBudgetUnestimableError):
+│ -        await gateway.complete(request(estimated_input_tokens=None))
+│ +        await gateway.complete(request(estimated_input_tokens=None), model="primary/model-a")
+│
+│      assert provider.calls == 0
+│      assert (await attempt_gate.snapshot()).in_flight == 0
+│ tests/unit/test_v1_gateway_attempt_admission.py
+│ @@ -418,7 +418,7 @@
+│      assert gate_snapshot.outcomes[AttemptOutcome.TRANSIENT_FAILURE] == 1
+│      assert gate_snapshot.outcomes[AttemptOutcome.SUCCESS] == 1
+│      ledger_snapshot = await ledger.snapshot()
+│ -    assert ledger_snapshot.settlements_total == 2
+│ +    assert ledger_snapshot.settlements_total == 1
+│      assert ledger_snapshot.released_pre_dispatch_total == 1
+│      assert ledger_snapshot.observed_tokens == 3
+│
+│ docs/architecture/model-gateway.md
+│ @@ -19,3 +19,5 @@
+│  YANTRA-002 provides a Python `ModelGateway`, explicit provider registry, bounded model catalog, provider adapters (OpenAI, Anthropic, Gemini, DeepSeek, Ollama, OpenRouter, OpenCode Zen/Go, and a configurable OpenAI Chat Completions-compatible subset), and normalized streaming events. RR-004's provider tests use mocked transports; narrow user-reported OpenCode Go evidence and capability limitations are recorded in the [provider verification matrix](../features/provider-verification.md). The configured hosted CI matrix passed on Ubuntu/macOS/Windows and Python 3.12–3.14 in RR-003. Live provider/model/account compatibility remains distinct and mostly unknown; mocked tests and CI do not establish it.
+│
+│  Retries apply only when failure classification and request semantics permit. A request that may have been accepted by the provider is ambiguous; duplicate inference can incur cost and differs from side-effect duplication. `ProviderTimeoutError` is ambiguous by default and is not retried unless `RetryPolicy(retry_accepted=True)` explicitly accepts that duplicate-charge risk. Bounded HTTPX transport classifies connect, connect-timeout and pool failures as pre-acceptance (`accepted=False`); read/write timeouts, protocol interruptions and other non-connect network failures are recorded as ambiguous (`accepted=True`), and the outer `asyncio` request deadline stays ambiguous. Malformed or non-finite `Retry-After` values yield no server-directed wait. Retries and fallbacks share one monotonic deadline derived from `ModelRequest.timeout_seconds`: each attempt is bounded by the remaining budget, a retry delay that cannot fit is not taken, and fallback is skipped once the deadline is exhausted. A provider `Retry-After` is a minimum wait and is never shortened to the local backoff cap; a Retry-After that exceeds the remaining deadline ends the request with the provider error. Each real attempt records a fresh invocation ID in gateway events while `request_id` remains the stable correlation key. Fallback is explicit, records route decision, and must preserve required capabilities and data residency constraints. API keys are never logged or persisted. Cost is an estimate from versioned pricing metadata and reported usage, never a fabricated fact. See [provider contract](../specifications/model-provider-contract.md) and [routing](../features/model-routing.md).
+│ +
+│ +`ModelGateway` accepts an optional trusted host `ProviderAttemptGate`, `ProviderAttemptBudget` and a per-provider `ProviderEndpointKey` mapping. Without them the gateway behaves exactly as before. With either configured, every real attempt (including each retry and each fallback candidate) resolves its key before the adapter is invoked: a missing key or a key whose `provider_id` does not match the adapter raises `ConfigurationError` without dispatch. The attempt then acquires a permit under the request's absolute monotonic deadline and reserves the preflight estimate (`estimated_input_tokens` + `max_output_tokens` when both are known, plus the catalog maximum USD when pricing is known); a strict ledger rejects an unestimable attempt before dispatch. The permit is released before any retry wait or fallback. Success settles normalized `TokenUsage` and the provider-reported cost, keeping an unpriced or unreported dimension as a retained conservative estimate. A proven pre-dispatch rejection releases the reservation, while an accepted/ambiguous error, the outer deadline, or caller cancellation after the adapter starts retains the reservation as unknown conservative exposure. Streaming applies the same admission and enforces one total monotonic deadline around provider pulls only — consumer work between yields is never inside an active timeout — and an explicit consumer close settles the attempt as unknown exposure. Every accounting failure path uses the gate's existing outcome classes; no charge or usage value is synthesized.
+│ tests/unit/test_v1_gateway_attempt_admission.py
+│ @@ -416,10 +416,19 @@
+│          attempt_budget=ledger,
+│          attempt_keys={"primary": key("primary")},
+│          policy=ModelRoutingPolicy(max_attempts_per_provider=2).approve(),
+│ -        retry_policy=RetryPolicy(max_attempts=2, base_delay_seconds=0, max_delay_seconds=0),
+│ -    )
+│ -
+│ -    result = await gateway.complete(request(), model="primary/model-a")
+│ +        retry_policy=RetryPolicy(max_attempts=2, base_delay_seconds=0.4, max_delay_seconds=0.4),
+│ +    )
+│ +
+│ +    task = asyncio.create_task(gateway.complete(request(), model="primary/model-a"))
+│ +    await wait_for_pending(attempt_gate, 0)
+│ +    while provider.calls < 1:
+│ +        await asyncio.sleep(0)
+│ +    # The failed attempt is settled before the retry sleeps.
+│ +    await asyncio.sleep(0.05)
+│ +    assert (await attempt_gate.snapshot()).in_flight == 0
+│ +    assert not task.done()
+│ +
+│ +    result = await task
+│
+│      assert result.response.message.content[0].text == "answer"
+│      gate_snapshot = await attempt_gate.snapshot()
+│ tests/unit/test_v1_gateway_attempt_admission.py
+│ @@ -420,7 +420,6 @@
+│      )
+│
+│      task = asyncio.create_task(gateway.complete(request(), model="primary/model-a"))
+│ -    await wait_for_pending(attempt_gate, 0)
+│      while provider.calls < 1:
+│          await asyncio.sleep(0)
+│      # The failed attempt is settled before the retry sleeps.
+Changed: `src/yantra/providers/gateway.py:91,215,663,735,757,836` (optional gate/budget/key mapping, per-attempt lease, complete/retry/fallback settlement, stream admission + total deadline), `tests/unit/test_v1_gateway_attempt_admission.py:1`, `docs/architecture/model-gateway.md:22`.
+
+Red: 16/16 new tests failed (unknown kwargs) before implementation; green: 16/16 now pass.
+Checks: full `pytest` 651 passed; `ruff check src tests` clean; `ruff format --check` 114 files clean; strict `pyright` 0 errors/0 warnings.
+Covered: same-key serialization and per-account independence; strict unestimable reject before callback; token+catalog-max cost reservation; retry/fallback as separate reservations with permit released before sleep; deadline/cancel conservative exposure; stream observed/unknown/early-close/deadline; missing or mismatched keys rejected pre-dispatch.
+Assumption: the injected gate clock must be the running-loop monotonic clock; `attempt_keys` maps provider_id → trusted key and only `provider_id` is compared; billable credential smoke tests stay outside admission.
+Limitations: mocked providers only, no live inference; concurrent workers' uncommitted catalog/registry changes were present in the tree and untouched by me; the total stream deadline is new for unconfigured gateways.
+Not committed (per brief). `dream_build.md` untouched.
+
+LANE NOTES: The gateway's `_AttemptLease` is the single place that settles gate/budget handles, so new provider paths must call succeeded/failed/abandoned/released exactly once. `AttemptOutcome` mapping lives in `_attempt_outcome` and treats `accepted=True` as AMBIGUOUS_ACCEPTANCE. Streaming now pulls events via `asyncio.wait_for(anext(...))` against one total deadline so consumer code between yields is never timed out.
+
+session_id: local-8899c7e702891b114199d4736be827c87ade8d045ed9d66130f24b7d402c1ee5
+EXIT=0

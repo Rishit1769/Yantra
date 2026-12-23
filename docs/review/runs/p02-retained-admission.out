@@ -1,0 +1,331 @@
+ds: lane 'p02-retained-admission-r20261130' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p02-retained-admission-r20261130.md
+│ src/yantra/runtime/admission.py
+│ @@ -422,6 +422,57 @@
+│              self._release_active_locked(active)
+│              self._drain_locked()
+│              return True
+│ +
+│ +    async def split(
+│ +        self,
+│ +        lease_id: UUID,
+│ +        generation: int,
+│ +        *,
+│ +        retained_task_id: UUID,
+│ +        retained: ResourceVector,
+│ +    ) -> tuple[AdmissionLease, AdmissionLease]:
+│ +        """Partition one live lease into an active and a retained lease.
+│ +
+│ +        The original lease is retired and replaced, in a single critical
+│ +        section, by two fresh generation-bound leases whose demands sum to the
+│ +        original. The active lease keeps the original task identity; the
+│ +        retained lease belongs to the caller-provided ``retained_task_id``.
+│ +        Owner, root and acquisition time are preserved on both.
+│ +
+│ +        The ledger total does not change, so no waiter is granted and no
+│ +        intermediate capacity is observable while the split runs. Both new
+│ +        leases are released independently and idempotently.
+│ +
+│ +        Raises :class:`InvalidLeaseError` for an unknown or already retired
+│ +        lease, :class:`StaleLeaseError` for a generation that is not the active
+│ +        one, :class:`DuplicateAdmissionError` when ``retained_task_id`` is
+│ +        already queued or leased, and :class:`ValueError` when ``retained`` is
+│ +        zero, equal to the demand or not a strict subset of it. Nothing is
+│ +        mutated on rejection.
+│ +        """
+│ +        async with self._lock:
+│ +            lease = self._require_active_lease_locked(lease_id, generation)
+│ +            active_demand = self._partition_demand_locked(lease.demand, retained)
+│ +            self._reject_duplicate_locked(retained_task_id)
+│ +            self._retire_lease_locked(lease)
+│ +            active_lease = self._issue_lease_locked(
+│ +                task_id=lease.task_id,
+│ +                root_id=lease.root_id,
+│ +                owner_id=lease.owner_id,
+│ +                demand=active_demand,
+│ +                acquired_at=lease.acquired_at,
+│ +            )
+│ +            retained_lease = self._issue_lease_locked(
+│ +                task_id=retained_task_id,
+│ +                root_id=lease.root_id,
+│ +                owner_id=lease.owner_id,
+│ +                demand=retained,
+│ +                acquired_at=lease.acquired_at,
+│ +            )
+│ +            # ``_reserved`` is intentionally untouched: the two fresh demands
+│ +            # sum to the retired demand, so no capacity becomes available and
+│ +            # waiters must not be re-evaluated.
+│ +        return active_lease, retained_lease
+│
+│      async def expire_deadlines(self, *, now: float | None = None) -> tuple[UUID, ...]:
+│          """Reap queued requests whose deadline passed and wake eligible waiters.
+│ src/yantra/runtime/admission.py
+│ @@ -522,33 +522,92 @@
+│                  f"task {task_id} is already queued or holds a lease", task_id=task_id
+│              )
+│
+│ -    def _grant_locked(self, request: AdmissionRequest, now: float) -> AdmissionLease:
+│ +    def _issue_lease_locked(
+│ +        self,
+│ +        *,
+│ +        task_id: UUID,
+│ +        root_id: UUID,
+│ +        owner_id: UUID,
+│ +        demand: ResourceVector,
+│ +        acquired_at: float,
+│ +    ) -> AdmissionLease:
+│ +        """Register a new generation-bound lease against an already reserved vector."""
+│          self._generation += 1
+│          lease = AdmissionLease(
+│              lease_id=uuid4(),
+│ +            task_id=task_id,
+│ +            root_id=root_id,
+│ +            owner_id=owner_id,
+│ +            demand=demand,
+│ +            generation=self._generation,
+│ +            acquired_at=acquired_at,
+│ +            _scheduler=self,
+│ +        )
+│ +        self._held[lease.lease_id] = lease
+│ +        self._held_tasks[task_id] = lease.lease_id
+│ +        self._grants_total += 1
+│ +        return lease
+│ +
+│ +    def _grant_locked(self, request: AdmissionRequest, now: float) -> AdmissionLease:
+│ +        lease = self._issue_lease_locked(
+│              task_id=request.task_id,
+│              root_id=request.root_id,
+│              owner_id=request.owner_id,
+│              demand=request.demand,
+│ -            generation=self._generation,
+│              acquired_at=now,
+│ -            _scheduler=self,
+│          )
+│          self._reserved = self._reserved.plus(request.demand)
+│ -        self._held[lease.lease_id] = lease
+│ -        self._held_tasks[request.task_id] = lease.lease_id
+│ -        self._grants_total += 1
+│          return lease
+│
+│ -    def _release_active_locked(self, lease: AdmissionLease) -> None:
+│ -        if self._held.pop(lease.lease_id, None) is None:
+│ -            return
+│ +    def _retire_lease_locked(self, lease: AdmissionLease) -> None:
+│ +        """Drop an active lease from the ledger and record its generation."""
+│ +        self._held.pop(lease.lease_id, None)
+│          self._held_tasks.pop(lease.task_id, None)
+│ -        self._reserved = self._reserved.minus(lease.demand)
+│          self._retired[lease.lease_id] = lease.generation
+│          if len(self._retired) > MAX_RETIRED_LEASES:
+│              self._retired.pop(next(iter(self._retired)))
+│          self._releases_total += 1
+│ +
+│ +    def _release_active_locked(self, lease: AdmissionLease) -> None:
+│ +        if lease.lease_id not in self._held:
+│ +            return
+│ +        self._retire_lease_locked(lease)
+│ +        self._reserved = self._reserved.minus(lease.demand)
+│ +
+│ +    def _require_active_lease_locked(self, lease_id: UUID, generation: int) -> AdmissionLease:
+│ +        """Return the live lease for exactly this identity and generation."""
+│ +        active = self._held.get(lease_id)
+│ +        if active is None:
+│ +            retired = self._retired.get(lease_id)
+│ +            if retired is None:
+│ +                raise InvalidLeaseError(f"unknown lease {lease_id}", lease_id=lease_id)
+│ +            if retired != generation:
+│ +                raise StaleLeaseError(
+│ +                    f"stale lease generation for {lease_id}",
+│ +                    lease_id=lease_id,
+│ +                    generation=generation,
+│ +                )
+│ … omitted 24 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_admission.py
+│ @@ -390,3 +390,226 @@
+│
+│      await lease.release()
+│      assert (await scheduler.snapshot()).reserved.is_zero()
+│ +
+│ +
+│ +async def test_split_never_exposes_transient_capacity_and_keeps_memory_accounted() -> None:
+│ +    scheduler = AdmissionScheduler(_vector(execution=1, memory_bytes=12))
+│ +    lease = await scheduler.acquire(_request(demand=_vector(execution=1, memory_bytes=10)))
+│ +
+│ +    small = asyncio.create_task(
+│ +        scheduler.acquire(
+│ +            _request(
+│ +                root_id=ROOT_B,
+│ +                owner_id=OTHER_OWNER,
+│ +                demand=_vector(execution=1, memory_bytes=1),
+│ +            )
+│ +        )
+│ +    )
+│ +    await _wait_queued(scheduler, 1)
+│ +    full = asyncio.create_task(
+│ +        scheduler.acquire(
+│ +            _request(
+│ +                root_id=uuid4(),
+│ +                owner_id=OTHER_OWNER,
+│ +                demand=_vector(execution=1, memory_bytes=10),
+│ +            )
+│ +        )
+│ +    )
+│ +    await _wait_queued(scheduler, 2)
+│ +
+│ +    active, retained = await scheduler.split(
+│ +        lease.lease_id,
+│ +        lease.generation,
+│ +        retained_task_id=uuid4(),
+│ +        retained=_vector(memory_bytes=10),
+│ +    )
+│ +
+│ +    # The split itself frees nothing: the retained vector stays reserved, so no
+│ +    # waiter may observe transient capacity or be granted during the operation.
+│ +    snapshot = await scheduler.snapshot()
+│ +    assert snapshot.reserved == _vector(execution=1, memory_bytes=10)
+│ +    assert snapshot.queued == 2
+│ +    assert snapshot.active_leases == 2
+│ +    assert snapshot.grants_total == 3  # original grant plus the two fresh segments
+│ +    assert not small.done()
+│ +    assert not full.done()
+│ +    assert active.demand == _vector(execution=1)
+│ +    assert retained.demand == _vector(memory_bytes=10)
+│ +
+│ +    # Releasing the active segment frees only the execution slot: a task that
+│ +    # needs the memory still cannot run, while a small one can.
+│ +    assert await active.release() is True
+│ +    small_lease = await small
+│ +    assert (await scheduler.snapshot()).queued == 1
+│ +    assert not full.done()
+│ +
+│ +    await small_lease.release()
+│ +    assert not full.done()  # retained memory still blocks the full vector
+│ +
+│ +    assert await retained.release() is True
+│ +    full_lease = await full
+│ +    await full_lease.release()
+│ +
+│ +    final = await scheduler.snapshot()
+│ +    assert final.reserved.is_zero()
+│ +    assert final.queued == 0
+│ +    assert final.active_leases == 0
+│ +
+│ +
+│ +async def test_split_preserves_identity_owner_root_and_acquisition_time() -> None:
+│ +    scheduler = AdmissionScheduler(_vector(execution=1, memory_bytes=16, worker_slots=1))
+│ +    original = await scheduler.acquire(
+│ +        _request(demand=_vector(execution=1, memory_bytes=16, worker_slots=1))
+│ +    )
+│ +    retained_id = uuid4()
+│ +
+│ +    active, retained = await scheduler.split(
+│ +        original.lease_id,
+│ … omitted 148 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/resource-admission.md
+│ @@ -48,6 +48,10 @@
+│    valid as capacity or an accounting snapshot.
+│  - `AdmissionLease.release()` is idempotent by `(lease_id, generation)`; the
+│    lease is also an async context manager.
+│ +- `split(lease_id, generation, retained_task_id=..., retained=...)` atomically
+│ +  replaces one live lease with two generation-bound segments whose demands sum
+│ +  to the original: an active segment under the original task identity and a
+│ +  retained segment under `retained_task_id`. See "Lease split" below.
+│  - `set_capacity` replaces effective capacity. Existing leases are never
+│    reclaimed, so a shrink only limits future grants.
+│  - `expire_deadlines(now=None)` reaps queued requests whose monotonic deadline
+│ docs/architecture/resource-admission.md
+│ @@ -104,6 +104,49 @@
+│    detects `waiter.lease` and releases the reservation in the same settlement
+│    path, so a cancellation can never leak capacity.
+│
+│ +## Lease split
+│ +
+│ +`AdmissionScheduler.split` implements the retained-state accounting required by
+│ +§4.7 without a second ledger. A suspended parent must release its execution
+│ +slot while remaining accountable for retained working set, so one live lease is
+│ +converted into two:
+│ +
+│ +```python
+│ +async with await scheduler.acquire(
+│ +    AdmissionRequest(..., demand=ResourceVector(execution=1, memory_bytes=512 * 1024**2))
+│ +) as lease:
+│ +    active, retained = await scheduler.split(
+│ +        lease.lease_id,
+│ +        lease.generation,
+│ +        retained_task_id=uuid4(),                      # new, distinct task identity
+│ +        retained=ResourceVector(memory_bytes=512 * 1024**2),  # nonzero strict subset
+│ +    )
+│ +    await active.release()   # frees the execution slot, keeps memory reserved
+│ +    ...
+│ +    await retained.release() # only now can memory-blocked work be admitted
+│ +```
+│ +
+│ +Under the single scheduler lock the operation validates the exact lease identity
+│ +and generation, validates the retained vector, checks that `retained_task_id` is
+│ +not already queued or leased, then retires the original and publishes both
+│ +segments. Owner, root and `acquired_at` are copied from the original, so
+│ +fairness and deadline accounting see the same origin. The original task
+│ +identity stays on the active segment.
+│ +
+│ +Because `active.demand + retained.demand == original.demand`, the reserved total
+│ +is unchanged and `_reserved` is deliberately not touched: no waiter is drained
+│ +during the split and no intermediate capacity is ever observable. Rejection
+│ +leaves the ledger untouched — a zero, equal or oversized retained vector raises
+│ +`ValueError`, a stale generation raises `StaleLeaseError`, an unknown or already
+│ +retired lease raises `InvalidLeaseError`, and a colliding task identity raises
+│ +`DuplicateAdmissionError`.
+│ +
+│ +The original lease is retired, so a later `release()` on it returns `False`
+│ +rather than double-releasing. Both segments release independently and
+│ +idempotently, and each carries its own generation, so a stale handle cannot
+│ +release a live segment. The split is a scheduler primitive only: deciding when
+│ +to split and releasing the engine's execution slot remain engine work.
+│ +
+│  ## Errors
+│
+│  | Error | Code | Raised when |
+│ docs/architecture/resource-admission.md
+│ @@ -2,9 +2,10 @@
+│
+│  **Status: Implemented and unit-tested in process; not yet wired into the execution engine.**
+│  `yantra.runtime.admission` provides the atomic reservation ledger, bounded fair
+│ -queue and generation-bound execution lease required by the approved
+│ -specification (§4.5–4.7). Platform sampling, state persistence, retained-memory
+│ -accounting and per-service leases are explicitly out of scope for this unit.
+│ +queue, generation-bound execution lease and lease-split primitive required by
+│ +the approved specification (§4.5–4.7). Platform sampling, state persistence,
+│ +engine-driven retained-state handoff and per-service leases are explicitly out
+│ +of scope for this unit.
+│
+│  ## Purpose
+│
+│ docs/architecture/resource-admission.md
+│ @@ -172,9 +172,10 @@
+│
+│  - Capacity is not sampled or persisted here; the caller must pass effective
+│    capacity (including headroom and emergency reserve) and refresh it.
+│ -- Retained memory, model/tool/provider service leases and durable task state
+│ -  transitions remain separate later units; a suspended parent's retained state
+│ -  is not yet accounted by this ledger.
+│ +- Retained memory is now expressible through `split`, but the engine does not
+│ +  yet call it: a suspended parent's handoff of execution slot to retained-state
+│ +  lease, model/tool/provider service leases and durable task state transitions
+│ +  remain separate later units.
+│  - Expiry depends on the adapter calling `expire_deadlines`; there is no
+│    background timer inside the scheduler.
+│  - No cross-process or distributed lease fencing; the generation counter is
+Files: `src/yantra/runtime/admission.py:426` (`split`) + helpers at `:525`, `:562`, `:577`, `:599`; `tests/unit/test_v1_admission.py:395,459,493,554,588`; `docs/architecture/resource-admission.md:108`.
+Red: 5 split tests fail on HEAD admission.py (`AttributeError: ... no attribute 'split'`).
+Green: `tests/unit/test_v1_admission.py` 22 passed (5 new); split-only 5 passed; with `test_v1_host_capacity.py` 49 passed.
+Lint: `ruff check` clean, `ruff format --check` 2 files formatted, strict `pyright` 0 errors/0 warnings on both files.
+`test_v1_engine_*` has 4 failures that are byte-identical with and without my change (concurrent engine.py lane, out of scope); host_capacity failures seen mid-run were that lane rewriting its own test file and now pass.
+Assumptions: `retained` may span any dimension but must be nonzero and a strict subset; invalid vectors raise `ValueError` (matching vector arithmetic), unknown/retired lease `InvalidLeaseError`, generation mismatch `StaleLeaseError`, colliding task ID `DuplicateAdmissionError`; `_reserved` is untouched by design so nothing drains mid-split.
+Skipped: engine wiring, committing, cross-platform runs (pure asyncio).
+
+LANE NOTES:
+- `AdmissionScheduler` keeps three coupled maps (`_held`, `_held_tasks`, `_retired`) that must be mutated together; use `_issue_lease_locked`/`_retire_lease_locked` rather than touching them directly.
+- Split leaves `_reserved` unchanged and never calls `_drain_locked`; any future re-partition primitive must preserve that "no intermediate capacity" rule.
+- `_reserved` is maintained by direct plus/minus in `_grant_locked`/`_release_active_locked`; the invariant is "sum of active leases", so new grant paths must add exactly the granted demand.
+
+session_id: local-c1f0990a515653f211efbafdbc08b661573963f7a3bdf95652870cc77c4dedec
+EXIT=0

@@ -1,0 +1,803 @@
+FORCE lane artifact-persistence fresh session (context limit)
+│ src/yantra/storage/artifact_read.py
+│ @@ -9,25 +9,33 @@
+│    active, owner- and tenant-scoped metadata row (``get_artifact_metadata``), so
+│    a missing row, a foreign row, another tenant and a tombstone all stay in the
+│    shared ``record_not_found`` category;
+│ +* takes a fresh, caller-supplied trusted authority sample *before* touching
+│ +  bytes: the live configuration epoch, the live provider policy version, the
+│ +  trusted current time and one proof per declared deletion dependency. The
+│ +  requested purpose, destination, disclosure surface and pinned snapshot are
+│ +  fixed in :class:`ArtifactAccessTerms` and are never re-sampled, so the
+│ +  sampler cannot widen the request;
+│  * evaluates the stored lineage with the existing
+│ -  :func:`yantra.core.lineage.authorize_lineage_access` helper against the
+│ -  caller's trusted purpose, destination, disclosure surface, pinned and current
+│ -  configuration epochs, current provider policy version and ``now``; a denial
+│ -  returns no bytes;
+│ +  :func:`yantra.core.lineage.authorize_lineage_access` helper against those
+│ +  immutable terms and the fresh sample; a denial returns no bytes;
+│  * asks :class:`yantra.storage.artifact_bytes.ArtifactByteReader` for the exact
+│    content address, which revalidates the trusted root and store directory,
+│    opens the partition and entry with directory-relative no-follow operations,
+│    bounds the read by the caller's explicit ``max_bytes`` limit and the recorded
+│    size, and returns bytes only after the full SHA-256 matches;
+│ -* re-reads the metadata row and re-evaluates access after the bytes have been
+│ -  read, so a tombstone or tampering committed by another connection during the
+│ -  read cannot return a newly unauthorized result.
+│ +* takes a *second* fresh authority sample and compares it with the first: a
+│ +  changed live epoch, a changed provider policy version, a regressed trusted
+│ +  clock, missing dependency evidence or a revoked dependency all discard the
+│ +  bytes;
+│ +* re-reads the metadata row on an idle connection and re-evaluates access with
+│ +  the second sample, so a tombstone or tampering committed by another
+│ +  connection during the read cannot return a newly unauthorized result.
+│
+│  Trust boundary
+│  --------------
+│  * ``Principal`` is supplied by the host and is the only source of owner and
+│    tenant. The request carries an artifact id, a bounded read limit and the
+│ -  authorization context; it cannot carry an owner, tenant, path or scope
+│ +  immutable access terms; it cannot carry an owner, tenant, path or scope
+│    override.
+│  * A content reference or digest is never a capability. The caller cannot choose
+│    a content reference: the address comes from the committed metadata row, is
+│ @@ -35,6 +43,11 @@
+│    relative to the verified store descriptor.
+│  * ``max_bytes`` is required and bounded by the byte store's absolute ceiling;
+│    there is no unbounded or default-unbounded read.
+│ +* The sampler is a host-trusted, local, bounded seam. It receives only the
+│ +  committed dependency identifiers and may return only the live epoch, the
+│ +  live policy version, the trusted time and dependency proofs. Every returned
+│ +  value is re-validated here; a sampler that raises, returns a foreign type or
+│ +  returns incomplete or duplicate dependency evidence fails closed.
+│  * Errors are typed and bounded. Messages contain no host path, payload, digest
+│    or credential; byte-layer failure detail is deliberately collapsed into one
+│    "not available" outcome.
+│ @@ -42,30 +55,36 @@
+│  What this module deliberately does not claim
+│  --------------------------------------------
+│  * It does not take a lease. Revocation is enforced at the end of this call; a
+│ -  tombstone committed after the final check but before the caller uses the
+│ -  returned bytes is a residual in-flight window that a later read/lease
+│ -  lifecycle unit must close. Bytes that were already returned cannot be
+│ -  recalled.
+│ +  tombstone or dependency revocation committed after the final sample and
+│ +  metadata recheck but before the caller uses the returned bytes is a residual
+│ +  in-flight window that a later read/lease lifecycle unit must close. Bytes
+│ +  that were already returned cannot be recalled.
+│  * It does not write, move, unlink, sweep, encrypt or back up artifact bytes, and
+│    it does not integrate the main SQLite writer, migration ledger or connection
+│ -  pool. The connection is caller-owned.
+│ -* It does not decide retention. Deletion dependencies are retention-ordering
+│ -  evidence for the cleanup unit; they neither grant nor deny a read, and no
+│ -  dependency registry is invented here.
+│ +  pool. The connection is caller-owned and must be idle with autocommit
+│ +  semantics; an open transaction or a deferred-autocommit connection could
+│ +  retain a stale read snapshot and is refused before any byte is touched.
+│ +* It does not decide retention. A declared deletion dependency is *proved*
+│ +  through the sampler so an unproven or revoked dependency fails closed; this
+│ +  module still does not order physical cleanup, which belongs to the cleanup
+│ +  unit.
+│ … omitted 454 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/artifact_read.py
+│ @@ -78,7 +78,7 @@
+│  from dataclasses import dataclass
+│  from datetime import datetime, timedelta
+│  from enum import StrEnum
+│ -from typing import Final, Protocol, runtime_checkable
+│ +from typing import Final, Protocol, cast, runtime_checkable
+│  from uuid import UUID
+│
+│  from yantra.core.errors import RecordNotFoundError, StorageError
+│ src/yantra/storage/artifact_read.py
+│ @@ -203,12 +203,8 @@
+│      state: DeletionDependencyState
+│
+│      def __post_init__(self) -> None:
+│ -        if not isinstance(self.dependency_id, str) or (
+│ -            _DEPENDENCY_ID.fullmatch(self.dependency_id) is None
+│ -        ):
+│ -            raise ValueError("dependency_id must be a bounded lineage identifier")
+│ -        if not isinstance(self.state, DeletionDependencyState):
+│ -            raise ValueError("state must be a DeletionDependencyState")
+│ +        _require_dependency_id(self.dependency_id)
+│ +        _require_dependency_state(self.state)
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ src/yantra/storage/artifact_read.py
+│ @@ -340,11 +340,24 @@
+│          raise ValueError(f"{name} must be timezone-aware UTC")
+│
+│
+│ +def _require_dependency_id(value: object) -> None:
+│ +    if not isinstance(value, str) or _DEPENDENCY_ID.fullmatch(value) is None:
+│ +        raise ValueError("dependency_id must be a bounded lineage identifier")
+│ +
+│ +
+│ +def _require_dependency_state(value: object) -> None:
+│ +    if not isinstance(value, DeletionDependencyState):
+│ +        raise ValueError("state must be a DeletionDependencyState")
+│ +
+│ +
+│  def _require_dependency_proofs(value: object) -> None:
+│ -    if not isinstance(value, tuple) or len(value) > MAX_DEPENDENCIES:
+│ -        raise ValueError("dependency proofs must be a bounded tuple")
+│ +    if not isinstance(value, tuple):
+│ +        raise ValueError("dependency proofs must be a tuple")
+│ +    proofs = cast("tuple[object, ...]", value)
+│ +    if len(proofs) > MAX_DEPENDENCIES:
+│ +        raise ValueError("dependency proofs must be bounded")
+│      seen: set[str] = set()
+│ -    for proof in value:
+│ +    for proof in proofs:
+│          if not isinstance(proof, DeletionDependencyProof):
+│              raise ValueError("dependency proofs must be DeletionDependencyProof values")
+│          if proof.dependency_id in seen:
+│ src/yantra/storage/artifact_read.py
+│ @@ -552,10 +552,10 @@
+│      the only safe outcome is the caller's fail-closed branch.
+│      """
+│      try:
+│ -        sample = sampler.sample(dependency_ids=dependency_ids)
+│ +        sampled: object = sampler.sample(dependency_ids=dependency_ids)
+│      except Exception:
+│          return None
+│ -    return sample if isinstance(sample, ArtifactAuthoritySample) else None
+│ +    return sampled if isinstance(sampled, ArtifactAuthoritySample) else None
+│
+│
+│  def _require_dependency_evidence(
+│ src/yantra/storage/artifact_read.py
+│ @@ -552,10 +552,14 @@
+│      the only safe outcome is the caller's fail-closed branch.
+│      """
+│      try:
+│ -        sampled: object = sampler.sample(dependency_ids=dependency_ids)
+│ +        sampled = sampler.sample(dependency_ids=dependency_ids)
+│      except Exception:
+│          return None
+│ -    return sampled if isinstance(sampled, ArtifactAuthoritySample) else None
+│ +    return _as_sample(sampled)
+│ +
+│ +
+│ +def _as_sample(value: object) -> ArtifactAuthoritySample | None:
+│ +    return value if isinstance(value, ArtifactAuthoritySample) else None
+│
+│
+│  def _require_dependency_evidence(
+│ tests/unit/test_v1_artifact_verified_read.py
+│ @@ -42,12 +42,17 @@
+│      tombstone_artifact_metadata,
+│  )
+│  from yantra.storage.artifact_read import (
+│ -    ArtifactAccessContext,
+│ +    ArtifactAccessTerms,
+│ +    ArtifactAuthoritySample,
+│ +    ArtifactReadAuthorityUnavailable,
+│      ArtifactReadDenied,
+│      ArtifactReadLimitExceeded,
+│      ArtifactReadRequest,
+│      ArtifactReadRevoked,
+│ +    ArtifactReadSnapshotError,
+│      ArtifactReadUnavailable,
+│ +    DeletionDependencyProof,
+│ +    DeletionDependencyState,
+│      read_artifact_bytes,
+│  )
+│
+│ tests/unit/test_v1_artifact_verified_read.py
+│ @@ -107,25 +107,71 @@
+│      return Lineage.model_validate(values)
+│
+│
+│ -def access(**overrides: object) -> ArtifactAccessContext:
+│ +def access(**overrides: object) -> ArtifactAccessTerms:
+│      values: dict[str, object] = {
+│          "purpose": "artifact.store",
+│          "destination": "local",
+│          "surface": DisclosureSurface.LOCAL,
+│          "snapshot": EPOCH,
+│ -        "current": EPOCH,
+│ -        "current_provider_policy_version": 1,
+│ -        "now": READ_AT,
+│      }
+│      values.update(overrides)
+│ -    return ArtifactAccessContext(**values)  # type: ignore[arg-type]
+│ +    return ArtifactAccessTerms(**values)  # type: ignore[arg-type]
+│ +
+│ +
+│ +def sample(
+│ +    *,
+│ +    current: ConfigEpoch = EPOCH,
+│ +    policy: int = 1,
+│ +    now: datetime = READ_AT,
+│ +    dependencies: tuple[DeletionDependencyProof, ...] = (),
+│ +) -> ArtifactAuthoritySample:
+│ +    return ArtifactAuthoritySample(
+│ +        current=current,
+│ +        current_provider_policy_version=policy,
+│ +        now=now,
+│ +        dependencies=dependencies,
+│ +    )
+│ +
+│ +
+│ +def proof(
+│ +    dependency_id: str,
+│ +    state: DeletionDependencyState = DeletionDependencyState.ACTIVE,
+│ +) -> DeletionDependencyProof:
+│ +    return DeletionDependencyProof(dependency_id=dependency_id, state=state)
+│ +
+│ +
+│ +class SequenceSampler:
+│ +    """Trusted sampler double that returns one sample per call, then repeats."""
+│ +
+│ +    def __init__(self, samples: list[ArtifactAuthoritySample]) -> None:
+│ +        self.samples = samples
+│ +        self.requested: list[tuple[str, ...]] = []
+│ +
+│ +    def sample(self, *, dependency_ids: tuple[str, ...]) -> ArtifactAuthoritySample:
+│ +        self.requested.append(dependency_ids)
+│ +        return self.samples[min(len(self.requested), len(self.samples)) - 1]
+│ +
+│ +
+│ +def sampler(**overrides: object) -> SequenceSampler:
+│ +    return SequenceSampler([sample(**overrides)])  # type: ignore[arg-type]
+│ +
+│ +
+│ +class RaisingSampler:
+│ +    """Trusted seam that cannot answer; the read must fail closed."""
+│ +
+│ +    def __init__(self) -> None:
+│ +        self.calls = 0
+│ +
+│ +    def sample(self, *, dependency_ids: tuple[str, ...]) -> ArtifactAuthoritySample:
+│ +        self.calls += 1
+│ +        raise RuntimeError("trusted source unavailable")
+│
+│
+│  def read_request(
+│      *,
+│      artifact_id: UUID = ARTIFACT,
+│      max_bytes: object = None,
+│ -    access_context: ArtifactAccessContext | None = None,
+│ +    access_context: ArtifactAccessTerms | None = None,
+│  ) -> ArtifactReadRequest:
+│      return ArtifactReadRequest(
+│          artifact_id=artifact_id,
+│ tests/unit/test_v1_artifact_verified_read.py
+│ @@ -275,11 +275,13 @@
+│      database: sqlite3.Connection,
+│      reader: ArtifactByteReader,
+│      request: ArtifactReadRequest | None = None,
+│ +    authority: SequenceSampler | RaisingSampler | None = None,
+│  ) -> object:
+│      return read_artifact_bytes(
+│          database,
+│          principal=principal(),
+│          reader=reader,
+│ +        sampler=authority or sampler(),
+│          request=request or read_request(),
+│      )
+│
+│ tests/unit/test_v1_artifact_verified_read.py
+│ @@ -307,7 +307,11 @@
+│      record = get_artifact_metadata(database, principal=principal(), artifact_id=ARTIFACT)
+│
+│      result = read_artifact_bytes(
+│ -        database, principal=principal(), reader=reader, request=read_request()
+│ +        database,
+│ +        principal=principal(),
+│ +        reader=reader,
+│ +        sampler=sampler(),
+│ +        request=read_request(),
+│      )
+│
+│      assert result.data == SAMPLE
+│ @@ -589,7 +593,11 @@
+│  ) -> None:
+│      _register(database, source_lineage=lineage(deletion_dependency_ids=("account.dep", "run.dep")))
+│      result = read_artifact_bytes(
+│ -        database, principal=principal(), reader=reader, request=read_request()
+│ +        database,
+│ +        principal=principal(),
+│ +        reader=reader,
+│ +        sampler=sampler(),
+│ +        request=read_request(),
+│      )
+│      assert result.data == SAMPLE
+│      assert result.lineage.deletion_dependency_ids == ("account.dep", "run.dep")
+│ tests/unit/test_v1_artifact_verified_read.py
+│ @@ -588,19 +588,98 @@
+│      assert calls == []
+│
+│
+│ -def test_deletion_dependencies_are_retention_evidence_not_access_gates(
+│ +def test_declared_deletion_dependencies_require_fresh_trusted_proof(
+│      database: sqlite3.Connection, reader: ArtifactByteReader
+│  ) -> None:
+│ -    _register(database, source_lineage=lineage(deletion_dependency_ids=("account.dep", "run.dep")))
+│ +    _register(
+│ +        database,
+│ +        source_lineage=lineage(deletion_dependency_ids=("account.dep", "run.dep")),
+│ +    )
+│ +
+│ +    authority = sampler(
+│ +        dependencies=(proof("account.dep"), proof("run.dep")),
+│ +    )
+│      result = read_artifact_bytes(
+│          database,
+│          principal=principal(),
+│          reader=reader,
+│ -        sampler=sampler(),
+│ +        sampler=authority,
+│          request=read_request(),
+│      )
+│      assert result.data == SAMPLE
+│      assert result.lineage.deletion_dependency_ids == ("account.dep", "run.dep")
+│ +    assert authority.requested == [("account.dep", "run.dep"), ("account.dep", "run.dep")]
+│ +
+│ +
+│ +def test_missing_dependency_evidence_is_refused_before_any_byte_is_read(
+│ +    database: sqlite3.Connection, reader: ArtifactByteReader, monkeypatch: pytest.MonkeyPatch
+│ +) -> None:
+│ +    _register(
+│ +        database,
+│ +        source_lineage=lineage(deletion_dependency_ids=("account.dep", "run.dep")),
+│ +    )
+│ +    incomplete = (
+│ +        (),
+│ +        (proof("account.dep"),),
+│ +        (proof("account.dep"), proof("other.dep")),
+│ +    )
+│ +    for dependencies in incomplete:
+│ +        calls = _trap_reads(monkeypatch, reader)
+│ +        with pytest.raises(ArtifactReadAuthorityUnavailable) as caught:
+│ +            _read(database, reader, authority=sampler(dependencies=dependencies))
+│ +        assert caught.value.code == "artifact_read_authority_unavailable"
+│ +        assert "incomplete" in str(caught.value)
+│ +        assert calls == []
+│ +
+│ +
+│ +def test_revoked_dependency_evidence_is_refused_before_any_byte_is_read(
+│ +    database: sqlite3.Connection, reader: ArtifactByteReader, monkeypatch: pytest.MonkeyPatch
+│ +) -> None:
+│ +    _register(database, source_lineage=lineage(deletion_dependency_ids=("account.dep",)))
+│ +    calls = _trap_reads(monkeypatch, reader)
+│ +    with pytest.raises(ArtifactReadAuthorityUnavailable) as caught:
+│ +        _read(
+│ +            database,
+│ +            reader,
+│ +            authority=sampler(
+│ +                dependencies=(proof("account.dep", DeletionDependencyState.REVOKED),)
+│ +            ),
+│ +        )
+│ +    assert caught.value.code == "artifact_read_authority_unavailable"
+│ +    assert "revoked" in str(caught.value)
+│ +    assert calls == []
+│ +
+│ +
+│ +def test_undeclared_dependency_proofs_are_refused(
+│ +    database: sqlite3.Connection, reader: ArtifactByteReader, monkeypatch: pytest.MonkeyPatch
+│ +) -> None:
+│ +    _register(database)
+│ +    calls = _trap_reads(monkeypatch, reader)
+│ +    with pytest.raises(ArtifactReadAuthorityUnavailable) as caught:
+│ +        _read(database, reader, authority=sampler(dependencies=(proof("other.dep"),)))
+│ +    assert "incomplete" in str(caught.value)
+│ +    assert calls == []
+│ +
+│ … omitted 23 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_artifact_verified_read.py
+│ @@ -78,6 +78,15 @@
+│      resource_ceiling_version=1,
+│  )
+│
+│ +ADVANCED_EPOCH = ConfigEpoch(
+│ +    version=2,
+│ +    schema_version=1,
+│ +    preference_digest="a" * 32,
+│ +    policy_version=1,
+│ +    grant_version=1,
+│ +    resource_ceiling_version=1,
+│ +)
+│ +
+│
+│  def principal(*, owner: UUID = OWNER, tenant: UUID = TENANT) -> Principal:
+│      return Principal(
+│ tests/unit/test_v1_artifact_verified_read.py
+│ @@ -176,6 +176,19 @@
+│          raise RuntimeError("trusted source unavailable")
+│
+│
+│ +class IntermittentSampler:
+│ +    """Answers the first sample and fails every later one."""
+│ +
+│ +    def __init__(self) -> None:
+│ +        self.calls = 0
+│ +
+│ +    def sample(self, *, dependency_ids: tuple[str, ...]) -> ArtifactAuthoritySample:
+│ +        self.calls += 1
+│ +        if self.calls == 1:
+│ +            return sample()
+│ +        raise RuntimeError("trusted time unavailable")
+│ +
+│ +
+│  def read_request(
+│      *,
+│      artifact_id: UUID = ARTIFACT,
+│ tests/unit/test_v1_artifact_verified_read.py
+│ @@ -297,7 +297,7 @@
+│      database: sqlite3.Connection,
+│      reader: ArtifactByteReader,
+│      request: ArtifactReadRequest | None = None,
+│ -    authority: SequenceSampler | RaisingSampler | None = None,
+│ +    authority: SequenceSampler | RaisingSampler | IntermittentSampler | None = None,
+│  ) -> object:
+│      return read_artifact_bytes(
+│          database,
+│ tests/unit/test_v1_artifact_verified_read.py
+│ @@ -755,6 +755,175 @@
+│
+│
+│  # ---------------------------------------------------------------------------
+│ +# Fresh authority and time around the byte read.
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +def _record_reads(reader: ArtifactByteReader, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+│ +    """Wrap the real byte read and record every digest that was read."""
+│ +    calls: list[str] = []
+│ +    real_read = reader.read_verified
+│ +
+│ +    def recording_read(digest: str, *, expected_size: int, max_bytes: int) -> bytes:
+│ +        calls.append(digest)
+│ +        return real_read(digest, expected_size=expected_size, max_bytes=max_bytes)
+│ +
+│ +    monkeypatch.setattr(reader, "read_verified", recording_read)
+│ +    return calls
+│ +
+│ +
+│ +def test_epoch_advancing_during_the_read_returns_no_bytes(
+│ +    database: sqlite3.Connection, reader: ArtifactByteReader, monkeypatch: pytest.MonkeyPatch
+│ +) -> None:
+│ +    _register(database)
+│ +    calls = _record_reads(reader, monkeypatch)
+│ +    authority = SequenceSampler([sample(current=EPOCH), sample(current=ADVANCED_EPOCH)])
+│ +
+│ +    with pytest.raises(ArtifactReadRevoked) as caught:
+│ +        _read(database, reader, authority=authority)
+│ +
+│ +    assert caught.value.code == "artifact_read_revoked"
+│ +    assert "epoch" in str(caught.value)
+│ +    assert calls == [SAMPLE_DIGEST]
+│ +    assert len(authority.requested) == 2
+│ +
+│ +
+│ +def test_expiry_during_the_read_returns_no_bytes(
+│ +    database: sqlite3.Connection, reader: ArtifactByteReader, monkeypatch: pytest.MonkeyPatch
+│ +) -> None:
+│ +    _register(database, source_lineage=lineage(expires_at=READ_AT + timedelta(minutes=5)))
+│ +    calls = _record_reads(reader, monkeypatch)
+│ +    authority = SequenceSampler(
+│ +        [sample(now=READ_AT), sample(now=READ_AT + timedelta(minutes=10))]
+│ +    )
+│ +
+│ +    with pytest.raises(ArtifactReadRevoked) as caught:
+│ +        _read(database, reader, authority=authority)
+│ +
+│ +    assert caught.value.code == "artifact_read_revoked"
+│ +    assert "no longer authorized" in str(caught.value)
+│ +    assert calls == [SAMPLE_DIGEST]
+│ +
+│ +
+│ +def test_provider_policy_change_during_the_read_returns_no_bytes(
+│ +    database: sqlite3.Connection, reader: ArtifactByteReader, monkeypatch: pytest.MonkeyPatch
+│ +) -> None:
+│ +    _register(database)
+│ +    calls = _record_reads(reader, monkeypatch)
+│ +    authority = SequenceSampler([sample(policy=1), sample(policy=2)])
+│ +
+│ +    with pytest.raises(ArtifactReadRevoked) as caught:
+│ +        _read(database, reader, authority=authority)
+│ +
+│ +    assert "provider policy" in str(caught.value)
+│ +    assert calls == [SAMPLE_DIGEST]
+│ +
+│ +
+│ +def test_trusted_time_regressing_during_the_read_returns_no_bytes(
+│ +    database: sqlite3.Connection, reader: ArtifactByteReader, monkeypatch: pytest.MonkeyPatch
+│ +) -> None:
+│ +    _register(database)
+│ +    calls = _record_reads(reader, monkeypatch)
+│ +    authority = SequenceSampler(
+│ +        [sample(now=READ_AT), sample(now=READ_AT - timedelta(seconds=1))]
+│ +    )
+│ +
+│ +    with pytest.raises(ArtifactReadRevoked) as caught:
+│ +        _read(database, reader, authority=authority)
+│ … omitted 97 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_artifact_verified_read.py
+│ @@ -981,7 +981,7 @@
+│          read_request(max_bytes=value)
+│
+│
+│ -def test_access_context_rejects_untrusted_or_unbounded_inputs() -> None:
+│ +def test_access_terms_reject_untrusted_or_unbounded_inputs() -> None:
+│      with pytest.raises(ValueError):
+│          access(purpose="")
+│      with pytest.raises(ValueError):
+│ @@ -990,29 +990,70 @@
+│          access(surface="local")
+│      with pytest.raises(ValueError):
+│          access(snapshot="epoch")
+│ -    with pytest.raises(ValueError):
+│ -        access(current_provider_policy_version=0)
+│ -    with pytest.raises(ValueError):
+│ -        access(now=datetime(2026, 1, 1, 12, 10))
+│ -    with pytest.raises(ValueError):
+│ -        access(now=datetime(2026, 1, 1, 12, 10, tzinfo=UTC).astimezone())
+│ -
+│ -
+│ -def test_read_requires_typed_principal_reader_and_request(
+│ +
+│ +
+│ +def test_authority_samples_are_bounded_and_typed() -> None:
+│ +    with pytest.raises(ValueError):
+│ +        sample(policy=0)
+│ +    with pytest.raises(ValueError):
+│ +        sample(now=datetime(2026, 1, 1, 12, 10))
+│ +    with pytest.raises(ValueError):
+│ +        sample(now=datetime(2026, 1, 1, 12, 10, tzinfo=timezone(timedelta(hours=2))))
+│ +    with pytest.raises(ValueError):
+│ +        ArtifactAuthoritySample(
+│ +            current="epoch",  # type: ignore[arg-type]
+│ +            current_provider_policy_version=1,
+│ +            now=READ_AT,
+│ +        )
+│ +    with pytest.raises(ValueError):
+│ +        sample(dependencies=(proof("account.dep"), proof("account.dep")))
+│ +    with pytest.raises(ValueError):
+│ +        DeletionDependencyProof(
+│ +            dependency_id="../escape",
+│ +            state=DeletionDependencyState.ACTIVE,
+│ +        )
+│ +    with pytest.raises(ValueError):
+│ +        DeletionDependencyProof(  # type: ignore[arg-type]
+│ +            dependency_id="account.dep",
+│ +            state="revoked",
+│ +        )
+│ +
+│ +
+│ +def test_read_requires_typed_principal_reader_sampler_and_request(
+│      database: sqlite3.Connection, reader: ArtifactByteReader
+│  ) -> None:
+│      _register(database)
+│      with pytest.raises(TypeError):
+│          read_artifact_bytes(  # type: ignore[arg-type]
+│ -            database, principal=object(), reader=reader, request=read_request()
+│ +            database,
+│ +            principal=object(),
+│ +            reader=reader,
+│ +            sampler=sampler(),
+│ +            request=read_request(),
+│          )
+│      with pytest.raises(TypeError):
+│          read_artifact_bytes(  # type: ignore[arg-type]
+│ -            database, principal=principal(), reader=object(), request=read_request()
+│ +            database,
+│ +            principal=principal(),
+│ +            reader=object(),
+│ +            sampler=sampler(),
+│ +            request=read_request(),
+│          )
+│      with pytest.raises(TypeError):
+│          read_artifact_bytes(  # type: ignore[arg-type]
+│ -            database, principal=principal(), reader=reader, request=object()
+│ +            database,
+│ +            principal=principal(),
+│ +            reader=reader,
+│ … omitted 13 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_artifact_verified_read.py
+│ @@ -11,7 +11,7 @@
+│  import os
+│  import sqlite3
+│  from collections.abc import Iterator
+│ -from datetime import UTC, datetime, timedelta
+│ +from datetime import UTC, datetime, timedelta, timezone
+│  from pathlib import Path
+│  from uuid import UUID, uuid4
+│
+│ tests/unit/test_v1_artifact_verified_read.py
+│ @@ -357,6 +357,7 @@
+│          database,
+│          principal=principal(),
+│          reader=reader,
+│ +        sampler=sampler(),
+│          request=read_request(max_bytes=len(SAMPLE) + 1024),
+│      )
+│      assert result.data == SAMPLE
+│ tests/unit/test_v1_artifact_verified_read.py
+│ @@ -376,6 +376,7 @@
+│              database,
+│              principal=principal(),
+│              reader=opened,
+│ +            sampler=sampler(),
+│              request=read_request(max_bytes=1),
+│          )
+│      assert result.data == b""
+│ tests/unit/test_v1_artifact_verified_read.py
+│ @@ -394,6 +394,7 @@
+│              database,
+│              principal=principal(),
+│              reader=reader,
+│ +            sampler=sampler(),
+│              request=read_request(max_bytes=len(SAMPLE) - 1),
+│          )
+│      assert caught.value.code == "artifact_read_limit_exceeded"
+│ tests/unit/test_v1_artifact_verified_read.py
+│ @@ -495,7 +495,13 @@
+│      )
+│      for seeker in seekers:
+│          with pytest.raises(ArtifactMetadataNotFound) as caught:
+│ -            read_artifact_bytes(database, principal=seeker, reader=reader, request=read_request())
+│ +            read_artifact_bytes(
+│ +                database,
+│ +                principal=seeker,
+│ +                reader=reader,
+│ +                sampler=sampler(),
+│ +                request=read_request(),
+│ +            )
+│          assert caught.value.code == "record_not_found"
+│
+│
+│ tests/unit/test_v1_artifact_verified_read.py
+│ @@ -581,11 +581,7 @@
+│      assert {item.value for item in caught.value.reasons} == {"stale_authorization"}
+│
+│      with pytest.raises(ArtifactReadDenied) as caught:
+│ -        _read(
+│ -            database,
+│ -            reader,
+│ -            read_request(access_context=access(current_provider_policy_version=2)),
+│ -        )
+│ +        _read(database, reader, authority=sampler(policy=2))
+│      assert {item.value for item in caught.value.reasons} == {"policy_version_mismatch"}
+│      assert calls == []
+│
+│ docs/architecture/artifact-verified-read.md
+│ @@ -18,33 +18,43 @@
+│  Bytes are staged by `yantra.storage.artifact_bytes` and made visible by
+│  `yantra.storage.artifact_metadata`. This module is the only path that turns an
+│  artifact id into bytes: it requires an active, owner- and tenant-scoped
+│ -metadata row, evaluates the stored lineage with the existing
+│ -`authorize_lineage_access` helper, reads the content address through
+│ -`ArtifactByteReader` with full size and digest verification, and re-reads
+│ -metadata plus access after the read before returning anything.
+│ +metadata row, takes a fresh trusted authority sample, evaluates the stored
+│ +lineage with the existing `authorize_lineage_access` helper against immutable
+│ +requested terms, reads the content address through `ArtifactByteReader` with
+│ +full size and digest verification, takes a second fresh sample, and re-reads
+│ +metadata plus access on an idle connection before returning anything.
+│
+│  ## Sequence
+│
+│  ```mermaid
+│  sequenceDiagram
+│    participant H as Host worker
+│ +  participant S as Authority sampler
+│    participant R as artifact_read
+│    participant M as artifact_metadata
+│    participant B as ArtifactByteReader
+│    participant DB as SQLite
+│
+│ -  H->>R: read(principal, reader, request)
+│ +  H->>R: read(principal, reader, sampler, request)
+│ +  R->>DB: idle check (no transaction, autocommit)
+│    R->>M: get_artifact_metadata(principal, artifact_id)
+│    M->>DB: SELECT scoped row
+│    M-->>R: active record, or NotFound
+│    R->>R: size <= max_bytes?
+│ -  R->>R: authorize_lineage_access(lineage, trusted inputs)
+│ +  R->>S: sample(dependency_ids)   %% before
+│ +  S-->>R: live epoch, policy version, now, proofs
+│ +  R->>R: proofs complete and active?
+│ +  R->>R: authorize_lineage_access(lineage, terms, sample)
+│    R-->>H: Denied (no bytes) on any reason
+│    R->>B: read_verified(digest, size, max_bytes)
+│    B->>B: root/partition no-follow, size + SHA-256 verify
+│    B-->>R: bytes, or unavailable
+│ -  R->>M: get_artifact_metadata again
+│ +  R->>S: sample(dependency_ids)   %% after
+│ +  S-->>R: fresh epoch, policy version, now, proofs
+│ +  R->>R: same epoch/policy, time not regressed, proofs active?
+│ +  R->>M: get_artifact_metadata again (new statement, idle connection)
+│    M-->>R: unchanged record, or NotFound/Integrity
+│ +  R->>R: authorize_lineage_access(lineage, terms, second sample)
+│    R-->>H: Revoked (no bytes) if anything changed
+│    R-->>H: ArtifactReadResult(data, verified facts)
+│  ```
+│ @@ -54,27 +64,42 @@
+│  ```python
+│  from yantra.storage.artifact_bytes import ArtifactByteReader
+│  from yantra.storage.artifact_read import (
+│ -    ArtifactAccessContext,
+│ +    ArtifactAccessTerms,
+│ +    ArtifactAuthoritySample,
+│ +    ArtifactAuthoritySampler,
+│      ArtifactReadRequest,
+│ +    DeletionDependencyProof,
+│ +    DeletionDependencyState,
+│      read_artifact_bytes,
+│  )
+│
+│ +
+│ +class HostAuthoritySampler:
+│ +    """Host-owned, local, bounded; reads live state on every call."""
+│ +
+│ +    def sample(self, *, dependency_ids: tuple[str, ...]) -> ArtifactAuthoritySample:
+│ +        return ArtifactAuthoritySample(
+│ +            current=live_epoch(),
+│ +            current_provider_policy_version=policy_version(),
+│ +            now=trusted_now(),
+│ +            dependencies=tuple(prove(dependency_id) for dependency_id in dependency_ids),
+│ +        )
+│ +
+│ +
+│  with ArtifactByteReader.open("/var/lib/yantra/artifacts") as reader:
+│ … omitted 203 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/artifact-verified-read.md
+│ @@ -41,7 +41,7 @@
+│    M->>DB: SELECT scoped row
+│    M-->>R: active record, or NotFound
+│    R->>R: size <= max_bytes?
+│ -  R->>S: sample(dependency_ids)   %% before
+│ +  R->>S: sample(dependency_ids) before the read
+│    S-->>R: live epoch, policy version, now, proofs
+│    R->>R: proofs complete and active?
+│    R->>R: authorize_lineage_access(lineage, terms, sample)
+│ @@ -49,7 +49,7 @@
+│    R->>B: read_verified(digest, size, max_bytes)
+│    B->>B: root/partition no-follow, size + SHA-256 verify
+│    B-->>R: bytes, or unavailable
+│ -  R->>S: sample(dependency_ids)   %% after
+│ +  R->>S: sample(dependency_ids) after the read
+│    S-->>R: fresh epoch, policy version, now, proofs
+│    R->>R: same epoch/policy, time not regressed, proofs active?
+│    R->>M: get_artifact_metadata again (new statement, idle connection)
+Implementation and verification complete. No commit, push, or deploy performed; `dream_build.md` untouched.
+
+## What changed
+
+**`src/yantra/storage/artifact_read.py`** (rewritten)
+- `ArtifactAccessContext` is now `ArtifactAccessTerms`, holding only the immutable request: `purpose`, `destination`, `surface`, pinned `snapshot`. Live authority is no longer baked into the request.
+- New trusted seam `ArtifactAuthoritySampler.sample(*, dependency_ids)` returns `ArtifactAuthoritySample` (`current` epoch, `current_provider_policy_version`, UTC `now`, `DeletionDependencyProof` tuple). Called once before and once after the byte read; output is re-validated (type, epoch, policy int, UTC time, unique bounded proofs).
+- Between samples: any epoch difference (including a forward version bump), policy-version change, or regressed trusted time → `ArtifactReadRevoked`. The post-read lineage decision runs with the second sample, so an expiry passing during the read is caught.
+- Deletion dependencies now require proof rather than being assumed irrelevant: exact proof set, all active. Unproven/undeclared/revoked before the read → `ArtifactReadAuthorityUnavailable` (no bytes); missing/revoked after the read → `ArtifactReadRevoked` (bytes discarded).
+- Snapshot safety: `_require_idle_connection` refuses an open transaction or deferred-autocommit connection with `ArtifactReadSnapshotError` at entry and again before the recheck, so the metadata recheck is a fresh statement outside any retained snapshot.
+- Sampler exceptions and foreign sampler returns fail closed without re-raising host detail.
+
+**`tests/unit/test_v1_artifact_verified_read.py`**
+- Added regressions: epoch advancing during read, expiry during read, provider-policy change, trusted-time regression, dependency revoked during read, dependency evidence missing after read, sampler failing after bytes, open read transaction refused, deferred-autocommit refused, missing/undeclared/revoked proofs refused pre-read, sampler raise/foreign type, sample/proof value validation.
+- Existing tests adapted to the new seam; deletion-dependency test now pins the proof requirement.
+
+**`docs/architecture/artifact-verified-read.md`** — new sequence, public surface, refusal matrix, ordering, and an explicit "Residual in-flight races" section (post-recheck tombstone, post-sample revocation, expiry after sample, worker-memory bytes, store mutation after hashing, no lease).
+
+## Checks actually run
+
+- `uv run pytest tests/unit/test_v1_artifact_verified_read.py -q` → **47 passed**
+- `uv run pytest <verified-read, artifact-bytes, artifact-metadata, lineage, gateway-fallback-lineage> -q` → **122 passed**
+- `uv run ruff check` + `ruff format --check` on the two scoped Python files → clean
+- `uv run pyright src/yantra/storage/artifact_read.py src/yantra/storage/artifact_bytes.py` → 0 errors; full `uv run pyright` → 0 errors
+- `uv run pytest -q` (full suite) → **1913 passed, 6 failed**, all six in `tests/unit/test_v1_sqlite_effect_writer.py`; repo-wide `ruff check .` → one pre-existing UP047 in `src/yantra/storage/sqlite_effects.py:173`
+- Platform: macOS arm64 26.5.1, CPython 3.12.15. No Windows parity claimed.
+
+## LANE NOTES
+
+- The six full-suite failures and the repo-wide Ruff error are in another lane's untracked `sqlite_effects.py` / `test_v1_sqlite_effect_writer.py` (files changed under me during the run); I did not touch them. My focused lane is green.
+- Conservative readings recorded: (1) *any* live epoch change between samples revokes, even a forward version bump the helper would allow; (2) an artifact that declares dependencies is now unreadable unless the sampler proves each one active — this deliberately replaces the prior "dependencies are not access gates" assumption; (3) a declared-dependency artifact with no proof fails closed rather than defaulting open.
+- No lease is taken, so the residual window after the final recheck remains open by design and is documented precisely; physical cleanup/lease work stays with the later lifecycle unit.
+
+session_id: local-de8840622b32deaf20233e25aa72ce384f02d9b6927f78cf087809e695260781
+EXIT=0

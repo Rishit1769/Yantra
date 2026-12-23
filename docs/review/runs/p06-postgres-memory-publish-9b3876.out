@@ -1,0 +1,337 @@
+FORCE lane postgres-persistence resuming local-66f915a0b6e4c31427847f7694b905287ca976ef0607a1b4689322402025aa21
+↻ Resumed session local-66f915a0b6e4c31427847f7694b905287ca976ef0607a1b4689322402025aa21 (2 user messages, 127 total messages)
+│ infra/persistence-service/src/memory-writer.ts
+│ @@ -0,0 +1,710 @@
+│ +/**
+│ + * Private PostgreSQL writer for one already-protected admitted memory record
+│ + * (dream_build.md 12.7, 14.1-14.5).
+│ + *
+│ + * The writer publishes metadata only: an opaque protected `content_ref` plus
+│ + * bounded, host-produced lexical terms. It never receives, reads or hashes
+│ + * protected payload text itself, and it never writes a snippet, embedding or
+│ + * raw content column.
+│ + *
+│ + * Trust boundaries:
+│ + *  - identity is the verified workload identity; owner and tenant are exact,
+│ + *    never taken from the admitted record or the caller's request;
+│ + *  - the caller supplies only the already-admitted record shape. It cannot
+│ + *    supply a retention label/digest, lexemes, a projection digest or an epoch:
+│ + *    those fields are rejected as unknown input and must come from the two
+│ + *    independent host-owned ports;
+│ + *  - `MemoryRetentionAuthority` decides the current retention label, the
+│ + *    authoritative expiry and the evidence digest;
+│ + *  - `MemoryLexicalProjectionAuthority` decides the bounded normalized terms
+│ + *    and the source digest, and must echo the exact `memoryId`/`contentRef` it
+│ + *    projected so a projection cannot be re-pointed;
+│ + *  - inside one serializable transaction the writer locks the exact scope epoch
+│ + *    row, samples the database clock, re-checks revocation and expiry, and only
+│ + *    then inserts the record, its retention evidence and its index entry at
+│ + *    that exact epoch together. A stale epoch, an expired grant, a revoked
+│ + *    record/scope or a conflicting replay fails closed.
+│ + *
+│ + * The module is deliberately not exported from `index.ts`. There is no route,
+│ + * no capability, no hydration, no storage adapter and no migration change in
+│ + * this unit; `keywordSearch` stays false and the default store remains
+│ + * read-fail-closed.
+│ + */
+│ +
+│ +import { Prisma, type PrismaClient } from "../prisma/generated/client.js";
+│ +import {
+│ +  MAX_MEMORY_SCOPE_REFS,
+│ +  isEvidenceRef,
+│ +  isUuid,
+│ +} from "./contracts.js";
+│ +import {
+│ +  ConflictError,
+│ +  ForbiddenError,
+│ +  PersistenceUnavailableError,
+│ +  ValidationError,
+│ +} from "./errors.js";
+│ +
+│ +/** Bounded full-text derivation limits (mirrored by the migration CHECKs). */
+│ +export const MAX_MEMORY_LEXEMES = 512;
+│ +export const MAX_MEMORY_LEXEME_BYTES = 8_192;
+│ +export const MAX_MEMORY_LEXEME_CHARS = 128;
+│ +
+│ +/** PostgreSQL `integer` upper bound for an epoch assertion. */
+│ +const MAX_INT32 = 2_147_483_647;
+│ +const MAX_WRITE_ATTEMPTS = 3;
+│ +
+│ +const IDENTITY_PATTERN = /^[a-z][a-z0-9_.-]{0,63}$/;
+│ +const DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+│ +const CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
+│ +const LEXEME_WHITESPACE_PATTERN = /\s/;
+│ +
+│ +/** One already-admitted, already-protected memory record. */
+│ +export interface AdmittedMemoryPublication {
+│ +  readonly memoryId: string;
+│ +  readonly kind: string;
+│ +  readonly sensitivity: string;
+│ +  readonly contentRef: string;
+│ +  readonly sourceRefs: readonly string[];
+│ +  readonly confidence?: number | null;
+│ +  /** The producer's CAS assertion: must equal the locked current scope epoch. */
+│ +  readonly expectedEpoch: number;
+│ +}
+│ +
+│ +/** Host-owned retention/expiry evidence for the exact admitted record. */
+│ +export interface MemoryRetentionGrant {
+│ +  readonly memoryId: string;
+│ +  readonly retention: string;
+│ +  readonly expiresAt: string | null;
+│ +  readonly evidenceDigest: string;
+│ … omitted 632 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/memory-writer.ts
+│ @@ -34,6 +34,7 @@
+│  import { Prisma, type PrismaClient } from "../prisma/generated/client.js";
+│  import {
+│    MAX_MEMORY_SCOPE_REFS,
+│ +  type WorkloadIdentity,
+│    isEvidenceRef,
+│    isUuid,
+│  } from "./contracts.js";
+│ infra/persistence-service/src/memory-writer.ts
+│ @@ -419,12 +419,6 @@
+│            { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+│          );
+│        } catch (error) {
+│ -        if (error instanceof Error && error.name === "PersistenceServiceError") {
+│ -          throw error;
+│ -        }
+│ -        if (error instanceof Error && error.constructor.name !== "Error") {
+│ -          // Preserve typed service errors across the transaction boundary.
+│ -        }
+│          if (isServiceError(error)) {
+│            throw error;
+│          }
+│ infra/persistence-service/src/memory-writer.ts
+│ @@ -487,19 +487,12 @@
+│             AND v."source_epoch" >= ${epoch}::integer
+│        ) AS "revoked"
+│      `);
+│ -    if (
+│ -      !Array.isArray(revoked) ||
+│ -      revoked.length !== 1 ||
+│ -      revoked[0]?.revoked !== true
+│ -    ) {
+│ -      if (Array.isArray(revoked) && revoked.length === 1 && revoked[0]?.revoked === false) {
+│ -        // not revoked: continue
+│ -      } else {
+│ -        throw new PersistenceUnavailableError(
+│ -          "protected memory publication returned an unverifiable result",
+│ -        );
+│ -      }
+│ -    } else {
+│ +    if (!Array.isArray(revoked) || revoked.length !== 1 || typeof revoked[0]?.revoked !== "boolean") {
+│ +      throw new PersistenceUnavailableError(
+│ +        "protected memory publication returned an unverifiable result",
+│ +      );
+│ +    }
+│ +    if (revoked[0].revoked) {
+│        throw new ForbiddenError("forbidden", "the memory record or scope is revoked");
+│      }
+│
+│ infra/persistence-service/tests/memory-writer.test.mjs
+│ @@ -0,0 +1,461 @@
+│ +// Focused tests for the *private* PostgreSQL memory publication writer
+│ +// (dream_build.md 12.7, 14.1-14.5).
+│ +//
+│ +// The writer is not a route and not a public capability. These checks drive it
+│ +// directly against a migrated PostgreSQL the way a future host adapter would:
+│ +// a host retention authority and a host lexical-projection authority supply
+│ +// independent evidence, and the writer locks the exact scope epoch and applies
+│ +// record, evidence and index entry atomically.
+│ +//
+│ +// Static assertions always run. Live assertions need a migrated PostgreSQL and
+│ +// are skipped unless YANTRA_FIXTURE_POSTGRES_URL is set (the repository's
+│ +// scripts/verify-postgres-fixture.sh supplies one).
+│ +
+│ +import assert from "node:assert/strict";
+│ +import { randomUUID } from "node:crypto";
+│ +import { readFileSync } from "node:fs";
+│ +import { resolve } from "node:path";
+│ +import test from "node:test";
+│ +
+│ +import { closePersistenceClient, createPersistenceClient } from "../dist/src/index.js";
+│ +import { PostgresMemoryCandidateQuery } from "../dist/src/memory-candidate-query.js";
+│ +import {
+│ +  MAX_MEMORY_LEXEMES,
+│ +  PostgresMemoryRecordWriter,
+│ +} from "../dist/src/memory-writer.js";
+│ +
+│ +const fixtureUrl = process.env["YANTRA_FIXTURE_POSTGRES_URL"];
+│ +const DIGEST = "a".repeat(64);
+│ +const SOURCE_DIGEST = "b".repeat(64);
+│ +
+│ +test("writer stays private and rejects caller-installed trust fields", () => {
+│ +  const index = readFileSync(resolve("src/index.ts"), "utf8");
+│ +  assert.doesNotMatch(index, /memory-writer/, "the writer is not a public export");
+│ +
+│ +  const source = readFileSync(resolve("src/memory-writer.ts"), "utf8")
+│ +    .replace(/\/\*[\s\S]*?\*\//g, "")
+│ +    .replace(/^\s*\/\/.*$/gm, "");
+│ +  assert.doesNotMatch(source, /content_ref/, "the writer never touches the snake_case locator column");
+│ +  assert.doesNotMatch(source, /console\./, "the writer never logs content");
+│ +  assert.doesNotMatch(source, /\bfetch\(/, "the writer makes no external request");
+│ +  assert.doesNotMatch(source, /search_vector/, "the writer never computes the stored vector");
+│ +  assert.match(source, /FOR UPDATE/, "the scope epoch row is locked");
+│ +  assert.match(source, /clock_timestamp\(\)/, "availability uses database time");
+│ +  assert.match(source, /TransactionIsolationLevel\.Serializable/, "writes are serializable");
+│ +
+│ +  // A caller cannot smuggle lexemes/retention/evidence into the admitted shape.
+│ +  assert.throws(
+│ +    () => new PostgresMemoryRecordWriter({ client: {}, retentionAuthority: {}, projectionAuthority: {} }),
+│ +    /not configured/,
+│ +  );
+│ +});
+│ +
+│ +async function setupScope(client, { epoch = 1, display = "fixture-writer" } = {}) {
+│ +  const ownerId = randomUUID();
+│ +  const tenantId = randomUUID();
+│ +  await client.owner.create({ data: { ownerId, tenantId, display } });
+│ +  await client.$executeRaw`
+│ +    INSERT INTO "memory_index_epoch" ("epoch_id", "owner_id", "tenant_id", "epoch", "reason", "updated_at")
+│ +    VALUES (${randomUUID()}::uuid, ${ownerId}::uuid, ${tenantId}::uuid, ${epoch}, 'fixture', clock_timestamp())
+│ +  `;
+│ +  return { ownerId, tenantId };
+│ +}
+│ +
+│ +const identityFor = ({ ownerId, tenantId }, scopes = ["memory:write"]) => ({
+│ +  subjectId: "fixture-memory-writer",
+│ +  ownerId,
+│ +  tenantId,
+│ +  scopes,
+│ +});
+│ +
+│ +const admitted = (overrides = {}) => ({
+│ +  memoryId: randomUUID(),
+│ +  kind: "semantic",
+│ +  sensitivity: "private",
+│ +  contentRef: `protected://${randomUUID()}`,
+│ +  sourceRefs: ["session:writer"],
+│ +  confidence: null,
+│ +  expectedEpoch: 1,
+│ … omitted 383 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/memory-writer.test.mjs
+│ @@ -285,14 +285,12 @@
+│      );
+│
+│      // A record identifier owned by another scope is never adopted.
+│ -    const foreignRecord = admitted({ ownerId: undefined });
+│ -    delete foreignRecord.ownerId;
+│      const otherRecord = admitted();
+│      const otherWriter = writerFor(client, otherRecord);
+│      await otherWriter.writer.publishMemoryRecord(identityFor(foreign), otherRecord);
+│      const hijack = { ...otherRecord };
+│      await assert.rejects(
+│ -      cleanWriter.publishMemoryRecord(identity, hijack),
+│ +      writerFor(client, hijack).writer.publishMemoryRecord(identity, hijack),
+│        /conflicts with committed state/,
+│      );
+│      const foreignRows = await countRows(client, foreign, otherRecord.memoryId);
+│ docs/database/postgres-memory-publication.md
+│ @@ -0,0 +1,122 @@
+│ +# PostgreSQL protected-memory publication
+│ +
+│ +Status: implemented as a **private** module of the optional TypeScript/Prisma
+│ +service (`src/memory-writer.ts`). It is not exported from `index.ts`, not a
+│ +route and not a capability. `keywordSearch` stays `false`, the default Prisma
+│ +store remains read-fail-closed and no migration, OpenAPI artifact, HTTP handler
+│ +or Python storage code changes in this unit.
+│ +
+│ +## Purpose
+│ +
+│ +Migrations `20261202060000_memory_protected_index` and
+│ +`20261202000000_init` define the protected memory tables (dream_build.md 12.7,
+│ +14.1-14.5): an owner/tenant-scoped `memory_record` with an opaque protected
+│ +`content_ref`, an authoritative per-scope `memory_index_epoch`, per-epoch
+│ +`memory_retention_evidence`, a derived `memory_index_entry` and an append-only
+│ +`memory_revocation` ledger. The candidate query and hydration adapter read that
+│ +shape. This module is the write side: publishing one **already-admitted,
+│ +already-protected** record at its exact current epoch.
+│ +
+│ +It publishes metadata only. It never receives, reads or hashes protected
+│ +payload text, never writes a snippet/embedding/raw content column, and never
+│ +computes the stored `search_vector` (a generated column).
+│ +
+│ +## Seam
+│ +
+│ +```ts
+│ +new PostgresMemoryRecordWriter({ client, retentionAuthority, projectionAuthority })
+│ +  .publishMemoryRecord(identity, admittedRecord): Promise<PublishedMemoryRecord>
+│ +```
+│ +
+│ +`identity` is the verified `WorkloadIdentity` with `memory:write`; owner and
+│ +tenant come only from it. `AdmittedMemoryPublication` carries `memoryId`, `kind`,
+│ +`sensitivity`, the opaque `contentRef`, `sourceRefs`, optional `confidence` and
+│ +the producer's CAS assertion `expectedEpoch`. Unknown fields are rejected, so a
+│ +caller cannot supply lexemes, a retention label/digest or projection evidence.
+│ +
+│ +Two independent host-owned ports are required:
+│ +
+│ +- `MemoryRetentionAuthority.authorizeRetention(identity, record)` — decides the
+│ +  current retention label, the authoritative `expiresAt` and the retention
+│ +  `evidenceDigest` (lowercase hex SHA-256). It must echo the exact `memoryId`.
+│ +- `MemoryLexicalProjectionAuthority.projectLexicalTerms(identity, record)` —
+│ +  derives the bounded normalized terms and the `sourceDigest` from the protected
+│ +  payload, and must echo the exact `memoryId` **and** `contentRef` it projected,
+│ +  so a projection cannot be re-pointed at different content.
+│ +
+│ +A `null` grant is a denial (`ForbiddenError`); a malformed or mismatched grant is
+│ +an integrity failure (`PersistenceUnavailableError`). Neither echoes record ids,
+│ +terms or content.
+│ +
+│ +`PublishedMemoryRecord` returns `memoryId`, `kind`, `sourceEpoch`,
+│ +`sourceDigest`, `evidenceDigest`, `createdAt` and `replay` — never terms, the
+│ +locator or the payload.
+│ +
+│ +## Write flow (fail closed)
+│ +
+│ +One serializable transaction per attempt, bounded to three retries for
+│ +serialization/unique conflicts:
+│ +
+│ +1. Lock the exact scope row (`memory_index_epoch … FOR UPDATE`) and sample
+│ +   `clock_timestamp()` in the same statement. An absent row means publication is
+│ +   not provisioned: there is no implicit epoch.
+│ +2. The locked epoch must equal the admitted `expectedEpoch`; otherwise the
+│ +   publication is stale (`ConflictError`).
+│ +3. A non-null retention expiry at or before the database clock is refused.
+│ +4. Any applicable `memory_revocation` row at or above the locked epoch —
+│ +   record-scoped or scope-wide (`memory_id IS NULL`) — denies publication.
+│ +5. Insert `memory_record`, `memory_retention_evidence` and `memory_index_entry`
+│ +   atomically at that exact epoch, with `created_at` taken from the database
+│ +   clock sample. When retention has no expiry, the index entry gets a defensive
+│ +   hundred-year horizon; the authoritative expiry remains the retention
+│ +   evidence, which the candidate query joins.
+│ +6. If the record id is already committed in this scope, the writer compares the
+│ +   stored record, evidence and entry against the supplied evidence. An exact
+│ +   match returns the committed row with `replay: true` and writes nothing; any
+│ +   differing shape is a `ConflictError`, never an overwrite. A record id owned by
+│ +   another scope is never adopted.
+│ +
+│ … omitted 44 diff line(s) across 1 additional file(s)/section(s)
+Done — private publication writer added, both gates green on the final tree.
+
+Changed files
+- infra/persistence-service/src/memory-writer.ts (new) — `PostgresMemoryRecordWriter.publishMemoryRecord(identity, admittedRecord)` with two independent host ports: `MemoryRetentionAuthority` (label, expiry, evidence digest, must echo exact memoryId) and `MemoryLexicalProjectionAuthority` (bounded terms + source digest, must echo exact memoryId *and* contentRef). The admitted shape is validated with an unknown-field allowlist so a caller cannot install lexemes, retention/digest evidence or a self-approved epoch. One serializable transaction (bounded to 3 retries for P2034/P2002/P2003): `SELECT epoch … FROM memory_index_epoch … FOR UPDATE` + `clock_timestamp()` in one statement, `expectedEpoch` CAS, expiry-vs-DB-clock refusal, record/scope-wide revocation denial at/above the locked epoch, then atomic inserts of record + retention evidence + index entry at that exact epoch (entry gets a 100-year defensive horizon only when retention has no expiry; authoritative expiry stays the evidence row). Exact committed replay returns `replay: true` and writes nothing; any differing committed shape or a foreign-owned identifier is a conflict and is never overwritten. Mid-transaction failure rolls back all three rows. Errors are generic; no terms, locator, ids or raw SQL. Not exported from `index.ts`; no migration/route/capability change.
+- infra/persistence-service/tests/memory-writer.test.mjs (new) — 7 tests: static privacy/lock/serializable/DB-clock pins + unconfigured-port refusal; exact-epoch commit with defensive horizon and idempotent replay; candidate visibility only after commit (pre-commit empty, post-commit exact evidence via the existing private query); forged/mismatched evidence, malformed digests, lexeme/count/char/byte bounds, caller-supplied trust fields, missing `memory:write`, mixed scope and missing epoch provisioning, foreign identifier adoption refusal; stale epoch, expired retention, record and scope-wide revocation, changed-replay conflict without overwrite; atomic rollback via an injected index-insert failure; concurrent identical publication (one commit + one replay, one row set) and concurrent conflicting publication (exactly one winner).
+- docs/database/postgres-memory-publication.md (new) — focused doc: private status, ports, trust boundaries, transaction flow, derivation bounds, not-implemented list and verification matrix.
+
+Checks actually run
+- `npm run check` in infra/persistence-service: passed (36 models, 36 tables, 16 operations / 16 documented routes, contract fixtures unchanged).
+- `bash scripts/verify-postgres-fixture.sh`: passed end to end — Node tests 151 pass / 0 fail (12 suites; 144 prior + 7 new), contract check, Python transition/checkpoint parity 18 passed, PostgreSQL 16.16 embedded, exit 0. No intermediate failures.
+
+Limitations / assumptions
+- Epoch is taken only from the locked `memory_index_epoch` row; `expectedEpoch` is a CAS assertion, never an instruction. No implicit epoch provisioning.
+- The 100-year defensive entry expiry for null-retention records is arbitrary but documented; the candidate query already treats retention evidence as authoritative.
+- Replay comparison is exact over kind/sensitivity/contentRef/retention/expiry/digest/lexemes/term count/sourceRefs order; anything else is a conflict.
+- Terms are bounded as single tokens (≤128 chars, no whitespace/control, ≤8192 UTF-8 bytes total) because the schema's generated vector joins them with spaces; re-projection on correction is out of scope.
+- No HTTP/OpenAPI/capability/migration/Python changes; default service stays fail-closed. Nothing staged or committed.
+
+LANE NOTES
+- Next units: correction/re-projection with epoch bump + tombstone append, then restore/reapply ordering (tombstone manifest before serving), then deployment composition of writer + candidate query + hydrator, then a reviewed capability flip.
+- The writer and hydrator both import the same Prisma client shape; composition should inject one client and keep the writer off the request path until admission is host-owned.
+- Concurrency relies on serializable retry + unique keys; if a future deployment sets an explicit transaction timeout, keep it below the host authority latency budget since grants are sampled before the transaction.
+
+session_id: local-66f915a0b6e4c31427847f7694b905287ca976ef0607a1b4689322402025aa21
+EXIT=0

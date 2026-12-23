@@ -1,0 +1,927 @@
+FORCE lane mcp resuming local-96009a1fa8213933b280ac6a1fcc2a6296f4e7c14bd73d439cedfe640c13cf9c
+↻ Resumed session local-96009a1fa8213933b280ac6a1fcc2a6296f4e7c14bd73d439cedfe640c13cf9c (1 user message, 86 total messages)
+│ src/yantra/integrations/mcp/errors.py
+│ @@ -12,7 +12,13 @@
+│      "ExternalTransportError",
+│      "InvalidServerIdentityError",
+│      "InvalidToolDescriptorError",
+│ +    "JsonRpcMalformedError",
+│ +    "JsonRpcRemoteError",
+│      "McpAdapterError",
+│ +    "McpProtocolVersionError",
+│ +    "McpRoundTripLimitError",
+│ +    "McpServerRequestLimitError",
+│ +    "McpSessionClosedError",
+│      "ProhibitedExternalOperationError",
+│      "ToolChangePendingReviewError",
+│      "UnknownExternalToolError",
+│ src/yantra/integrations/mcp/errors.py
+│ @@ -29,6 +29,50 @@
+│      """Base class for external tool adapter boundary failures."""
+│
+│      code = "mcp_adapter_error"
+│ +
+│ +
+│ +class JsonRpcMalformedError(ExternalProtocolError):
+│ +    """A JSON-RPC frame was malformed, oversized or violated framing bounds."""
+│ +
+│ +    code = "jsonrpc_malformed"
+│ +
+│ +
+│ +class JsonRpcRemoteError(ExternalProtocolError):
+│ +    """The external service returned a JSON-RPC error object.
+│ +
+│ +    Only the bounded numeric code is retained; server-supplied error text is
+│ +    never echoed.
+│ +    """
+│ +
+│ +    code = "jsonrpc_remote_error"
+│ +
+│ +    def __init__(self, rpc_code: int) -> None:
+│ +        self.rpc_code = rpc_code
+│ +        super().__init__(f"external service returned JSON-RPC error code {rpc_code}")
+│ +
+│ +
+│ +class McpProtocolVersionError(ExternalProtocolError):
+│ +    """The external service selected an unsupported protocol revision."""
+│ +
+│ +    code = "mcp_protocol_version_unsupported"
+│ +
+│ +
+│ +class McpServerRequestLimitError(ExternalProtocolError):
+│ +    """A session exceeded its bounded server-originated request budget."""
+│ +
+│ +    code = "mcp_server_request_limit"
+│ +
+│ +
+│ +class McpRoundTripLimitError(ExternalProtocolError):
+│ +    """One request exceeded its bounded server round-trip budget."""
+│ +
+│ +    code = "mcp_round_trip_limit"
+│ +
+│ +
+│ +class McpSessionClosedError(ExternalTransportError):
+│ +    """The external service session closed or could not be reached."""
+│ +
+│ +    code = "mcp_session_closed"
+│
+│
+│  class InvalidServerIdentityError(McpAdapterError):
+│ src/yantra/integrations/mcp/jsonrpc.py
+│ @@ -0,0 +1,175 @@
+│ +"""Bounded JSON-RPC 2.0 framing for MCP stdio and Streamable HTTP transports."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import json
+│ +from collections.abc import Mapping
+│ +from typing import Final, cast
+│ +
+│ +from pydantic import JsonValue
+│ +
+│ +from yantra.integrations.mcp.errors import JsonRpcMalformedError
+│ +
+│ +__all__ = [
+│ +    "MAX_MESSAGE_BYTES",
+│ +    "JsonObject",
+│ +    "NdjsonFrameReader",
+│ +    "encode_message",
+│ +    "make_error",
+│ +    "make_notification",
+│ +    "make_request",
+│ +    "make_result",
+│ +    "parse_jsonrpc_message",
+│ +]
+│ +
+│ +MAX_MESSAGE_BYTES: Final = 4 * 1024 * 1024
+│ +
+│ +JsonObject = dict[str, JsonValue]
+│ +
+│ +_ID_MAX_LENGTH: Final = 128
+│ +_METHOD_MAX_LENGTH: Final = 128
+│ +
+│ +
+│ +def _reject_constant(token: str) -> JsonValue:
+│ +    raise ValueError(f"non-standard JSON constant {token!r} is rejected")
+│ +
+│ +
+│ +def _valid_id(value: JsonValue) -> bool:
+│ +    if isinstance(value, bool):
+│ +        return False
+│ +    if isinstance(value, int):
+│ +        return -2_147_483_648 <= value <= 2_147_483_647
+│ +    if isinstance(value, str):
+│ +        return 1 <= len(value) <= _ID_MAX_LENGTH
+│ +    return False
+│ +
+│ +
+│ +def parse_jsonrpc_message(raw: bytes) -> JsonObject:
+│ +    """Strictly parse one bounded JSON-RPC 2.0 message."""
+│ +    if len(raw) > MAX_MESSAGE_BYTES:
+│ +        raise JsonRpcMalformedError("JSON-RPC message exceeds the byte bound")
+│ +    try:
+│ +        text = raw.decode("utf-8")
+│ +        decoded = json.loads(text, parse_constant=_reject_constant)
+│ +    except (UnicodeDecodeError, ValueError) as exc:
+│ +        raise JsonRpcMalformedError("JSON-RPC message is not valid bounded JSON") from exc
+│ +    if not isinstance(decoded, dict):
+│ +        raise JsonRpcMalformedError("JSON-RPC message must be a JSON object")
+│ +    message = cast(JsonObject, decoded)
+│ +    if message.get("jsonrpc") != "2.0":
+│ +        raise JsonRpcMalformedError("JSON-RPC message must declare version 2.0")
+│ +
+│ +    if "method" in message:
+│ +        method = message["method"]
+│ +        if not isinstance(method, str) or not 1 <= len(method) <= _METHOD_MAX_LENGTH:
+│ +            raise JsonRpcMalformedError("JSON-RPC method is not a bounded string")
+│ +        if "params" in message and message["params"] is not None:
+│ +            if not isinstance(message["params"], dict):
+│ +                raise JsonRpcMalformedError("JSON-RPC params must be an object")
+│ +        if "id" in message and message["id"] is not None:
+│ +            if not _valid_id(message["id"]):
+│ +                raise JsonRpcMalformedError("JSON-RPC request id is not a valid id")
+│ +        return message
+│ +
+│ +    if "id" not in message or not _valid_id(message["id"]):
+│ +        raise JsonRpcMalformedError("JSON-RPC response requires a valid id")
+│ +    has_result = "result" in message
+│ +    has_error = "error" in message
+│ … omitted 97 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/mcp/errors.py
+│ @@ -29,6 +29,24 @@
+│      """Base class for external tool adapter boundary failures."""
+│
+│      code = "mcp_adapter_error"
+│ +
+│ +
+│ +class InvalidServerIdentityError(McpAdapterError):
+│ +    """A server identity or negotiated protocol version was rejected."""
+│ +
+│ +    code = "invalid_server_identity"
+│ +
+│ +
+│ +class InvalidToolDescriptorError(McpAdapterError):
+│ +    """A discovered tool descriptor violated a structural bound."""
+│ +
+│ +    code = "invalid_tool_descriptor"
+│ +
+│ +
+│ +class ExternalProtocolError(McpAdapterError):
+│ +    """The external service violated the bounded discovery protocol."""
+│ +
+│ +    code = "external_protocol_error"
+│
+│
+│  class JsonRpcMalformedError(ExternalProtocolError):
+│ @@ -69,30 +87,6 @@
+│      code = "mcp_round_trip_limit"
+│
+│
+│ -class McpSessionClosedError(ExternalTransportError):
+│ -    """The external service session closed or could not be reached."""
+│ -
+│ -    code = "mcp_session_closed"
+│ -
+│ -
+│ -class InvalidServerIdentityError(McpAdapterError):
+│ -    """A server identity or negotiated protocol version was rejected."""
+│ -
+│ -    code = "invalid_server_identity"
+│ -
+│ -
+│ -class InvalidToolDescriptorError(McpAdapterError):
+│ -    """A discovered tool descriptor violated a structural bound."""
+│ -
+│ -    code = "invalid_tool_descriptor"
+│ -
+│ -
+│ -class ExternalProtocolError(McpAdapterError):
+│ -    """The external service violated the bounded discovery protocol."""
+│ -
+│ -    code = "external_protocol_error"
+│ -
+│ -
+│  class ExternalServiceUnavailableError(McpAdapterError):
+│      """The external service is unavailable; new invocations are refused."""
+│
+│ @@ -107,6 +101,12 @@
+│      """
+│
+│      code = "external_transport_error"
+│ +
+│ +
+│ +class McpSessionClosedError(ExternalTransportError):
+│ +    """The external service session closed or could not be reached."""
+│ +
+│ +    code = "mcp_session_closed"
+│
+│
+│  class DuplicateExternalToolError(McpAdapterError):
+│ src/yantra/integrations/mcp/transport_stdio.py
+│ @@ -0,0 +1,210 @@
+│ +"""Operator-configured stdio transport for a trusted local MCP subprocess."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import os
+│ +from collections.abc import Mapping
+│ +from pathlib import Path
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator
+│ +
+│ +from yantra.integrations.mcp.errors import (
+│ +    ExternalTransportError,
+│ +    JsonRpcMalformedError,
+│ +    McpSessionClosedError,
+│ +)
+│ +from yantra.integrations.mcp.jsonrpc import (
+│ +    MAX_MESSAGE_BYTES,
+│ +    JsonObject,
+│ +    NdjsonFrameReader,
+│ +    encode_message,
+│ +)
+│ +
+│ +__all__ = [
+│ +    "StdioTransport",
+│ +    "StdioTransportConfig",
+│ +]
+│ +
+│ +_MAX_ARGV_ITEMS = 64
+│ +_MAX_ARG_LENGTH = 4096
+│ +_MAX_ENV_ITEMS = 32
+│ +_MAX_STDERR_TAIL_BYTES = 2048
+│ +_TERMINATION_GRACE_SECONDS = 1.0
+│ +
+│ +_PASSTHROUGH_ENV_KEYS = ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR")
+│ +_RESERVED_ENV_KEYS = frozenset(
+│ +    {"PATH", "PYTHONIOENCODING", "PYTHONUTF8", *_PASSTHROUGH_ENV_KEYS}
+│ +)
+│ +
+│ +
+│ +class StdioTransportConfig(BaseModel):
+│ +    """Explicit local process configuration; never model- or server-supplied."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    argv: tuple[str, ...] = Field(min_length=1, max_length=_MAX_ARGV_ITEMS)
+│ +    cwd: Path
+│ +    environment: Mapping[str, str] = Field(default_factory=dict)
+│ +
+│ +    @field_validator("argv")
+│ +    @classmethod
+│ +    def argv_is_bounded(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+│ +        for item in value:
+│ +            if not item or len(item) > _MAX_ARG_LENGTH or "\x00" in item:
+│ +                raise ValueError("stdio argv entries must be bounded non-empty strings")
+│ +        return value
+│ +
+│ +    @field_validator("cwd")
+│ +    @classmethod
+│ +    def cwd_is_absolute(cls, value: Path) -> Path:
+│ +        if not value.is_absolute():
+│ +            raise ValueError("stdio cwd must be an absolute path")
+│ +        return value
+│ +
+│ +    @field_validator("environment")
+│ +    @classmethod
+│ +    def environment_is_bounded(cls, value: Mapping[str, str]) -> Mapping[str, str]:
+│ +        if len(value) > _MAX_ENV_ITEMS:
+│ +            raise ValueError("stdio environment declares too many entries")
+│ +        bounded: dict[str, str] = {}
+│ +        for key, item in value.items():
+│ +            if not key or len(key) > 128 or "=" in key or "\x00" in key:
+│ +                raise ValueError("stdio environment key is invalid")
+│ +            if len(item) > _MAX_ARG_LENGTH or "\x00" in item:
+│ +                raise ValueError("stdio environment value is invalid")
+│ +            if key.upper() in _RESERVED_ENV_KEYS or key.upper().startswith("PYTHON"):
+│ +                raise ValueError("stdio environment may not override reserved variables")
+│ +            bounded[key] = item
+│ … omitted 132 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/mcp/transport_http.py
+│ @@ -0,0 +1,282 @@
+│ +"""Streamable HTTP transport for MCP over an operator-configured endpoint."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Mapping
+│ +from dataclasses import dataclass
+│ +from typing import Protocol
+│ +from urllib.parse import urlsplit
+│ +
+│ +import httpx
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator
+│ +
+│ +from yantra.integrations.mcp.errors import (
+│ +    ExternalProtocolError,
+│ +    ExternalTransportError,
+│ +    JsonRpcMalformedError,
+│ +    McpSessionClosedError,
+│ +)
+│ +from yantra.integrations.mcp.jsonrpc import (
+│ +    MAX_MESSAGE_BYTES,
+│ +    JsonObject,
+│ +    encode_message,
+│ +    parse_jsonrpc_message,
+│ +)
+│ +
+│ +__all__ = [
+│ +    "AccessTokenProvider",
+│ +    "HttpResponse",
+│ +    "HttpTransport",
+│ +    "HttpTransportConfig",
+│ +]
+│ +
+│ +_MAX_URL_LENGTH = 2048
+│ +_MAX_TOKEN_LENGTH = 4096
+│ +_MAX_SSE_MESSAGES = 64
+│ +_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+│ +
+│ +
+│ +class AccessTokenProvider(Protocol):
+│ +    """Host-owned source of an audience-bound bearer token."""
+│ +
+│ +    async def token_for(self, resource: str) -> str | None: ...
+│ +
+│ +
+│ +def _validate_endpoint(value: str, *, allow_insecure_loopback: bool, subject: str) -> str:
+│ +    if not value or len(value) > _MAX_URL_LENGTH:
+│ +        raise ValueError(f"{subject} must be a bounded URL")
+│ +    parsed = urlsplit(value)
+│ +    if parsed.username is not None or parsed.password is not None:
+│ +        raise ValueError(f"{subject} must not embed credentials")
+│ +    if parsed.fragment:
+│ +        raise ValueError(f"{subject} must not contain a fragment")
+│ +    if not parsed.hostname:
+│ +        raise ValueError(f"{subject} must name a host")
+│ +    try:
+│ +        port = parsed.port
+│ +    except ValueError as exc:
+│ +        raise ValueError(f"{subject} has an invalid port") from exc
+│ +    if port is not None and not 1 <= port <= 65535:
+│ +        raise ValueError(f"{subject} has an invalid port")
+│ +    host = parsed.hostname.lower()
+│ +    if parsed.scheme == "https":
+│ +        return value
+│ +    if (
+│ +        parsed.scheme == "http"
+│ +        and allow_insecure_loopback
+│ +        and (host in _LOOPBACK_HOSTS or host == "::1")
+│ +    ):
+│ +        return value
+│ +    raise ValueError(f"{subject} must use authenticated HTTPS")
+│ +
+│ +
+│ +class HttpTransportConfig(BaseModel):
+│ +    """Operator-configured Streamable HTTP endpoint and audience."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    url: str
+│ … omitted 204 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/mcp/transport_http.py
+│ @@ -8,7 +8,7 @@
+│  from urllib.parse import urlsplit
+│
+│  import httpx
+│ -from pydantic import BaseModel, ConfigDict, Field, field_validator
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+│
+│  from yantra.integrations.mcp.errors import (
+│      ExternalProtocolError,
+│ src/yantra/integrations/mcp/transport_http.py
+│ @@ -80,11 +80,6 @@
+│      resource: str | None = None
+│      request_timeout_seconds: float = Field(default=30.0, gt=0, le=300, allow_inf_nan=False)
+│
+│ -    @field_validator("url")
+│ -    @classmethod
+│ -    def url_is_trusted(cls, value: str) -> str:
+│ -        return value
+│ -
+│      @field_validator("resource")
+│      @classmethod
+│      def resource_is_valid(cls, value: str | None) -> str | None:
+│ @@ -94,7 +89,8 @@
+│              raise ValueError("resource must be a bounded identifier")
+│          return value
+│
+│ -    def model_post_init(self, __context: object) -> None:
+│ +    @model_validator(mode="after")
+│ +    def endpoint_and_audience_are_trusted(self) -> HttpTransportConfig:
+│          # Validate endpoint shape after both flags are available.
+│          _validate_endpoint(
+│              self.url,
+│ @@ -107,6 +103,7 @@
+│                  allow_insecure_loopback=self.allow_insecure_loopback,
+│                  subject="MCP token audience resource",
+│              )
+│ +        return self
+│
+│      @property
+│      def audience(self) -> str:
+│ src/yantra/integrations/mcp/transport_http.py
+│ @@ -236,7 +236,6 @@
+│          request_headers = {
+│              "content-type": "application/json",
+│              "accept": "application/json, text/event-stream",
+│ -            "mcp-protocol-version": "2026-07-28",
+│          }
+│          request_headers.update({key.lower(): value for key, value in headers.items()})
+│          request_headers.update(await self._authorization())
+│ src/yantra/integrations/mcp/transport_http.py
+│ @@ -203,13 +203,14 @@
+│              raise ExternalTransportError("token provider failed") from exc
+│          if token is None:
+│              return {}
+│ +        raw_token: [REDACTED] = token
+│          if (
+│ -            not isinstance(token, str)
+│ -            or not 1 <= len(token) <= _MAX_TOKEN_LENGTH
+│ -            or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in token)
+│ +            not isinstance(raw_token, str)
+│ +            or not 1 <= len(raw_token) <= _MAX_TOKEN_LENGTH
+│ +            or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_token)
+│          ):
+│              raise ExternalTransportError("token provider returned an invalid token")
+│ -        return {"authorization": f"Bearer {token}"}
+│ +        return {"authorization": f"Bearer {raw_token}"}
+│
+│      async def _read_bounded(self, response: httpx.Response) -> bytes:
+│          chunks: list[bytes] = []
+│ src/yantra/integrations/mcp/client.py
+│ @@ -0,0 +1,886 @@
+│ +"""MCP client adapter for two pinned protocol revisions over stdio and HTTP."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from collections.abc import Callable, Mapping
+│ +from datetime import UTC, datetime
+│ +from typing import Protocol, cast
+│ +from uuid import uuid4
+│ +
+│ +from pydantic import (
+│ +    BaseModel,
+│ +    ConfigDict,
+│ +    Field,
+│ +    JsonValue,
+│ +    ValidationError,
+│ +    field_validator,
+│ +    model_validator,
+│ +)
+│ +
+│ +from yantra.integrations.mcp.adapter import (
+│ +    AdapterState,
+│ +    AdapterStatus,
+│ +    AuthorizedExternalCall,
+│ +    CancellationReceipt,
+│ +    ExternalToolDescriptor,
+│ +    ExternalToolResult,
+│ +    ExternalToolStatus,
+│ +    ServerIdentity,
+│ +    ToolDefinitionPage,
+│ +)
+│ +from yantra.integrations.mcp.errors import (
+│ +    ExternalProtocolError,
+│ +    ExternalTransportError,
+│ +    InvalidServerIdentityError,
+│ +    InvalidToolDescriptorError,
+│ +    JsonRpcRemoteError,
+│ +    McpAdapterError,
+│ +    McpProtocolVersionError,
+│ +    McpRoundTripLimitError,
+│ +    McpServerRequestLimitError,
+│ +    McpSessionClosedError,
+│ +)
+│ +from yantra.integrations.mcp.jsonrpc import (
+│ +    JsonObject,
+│ +    make_error,
+│ +    make_notification,
+│ +    make_request,
+│ +    make_result,
+│ +)
+│ +from yantra.integrations.mcp.transport_http import HttpResponse, HttpTransport
+│ +from yantra.integrations.mcp.transport_stdio import StdioTransport
+│ +
+│ +__all__ = [
+│ +    "LEGACY_PROTOCOL_VERSION",
+│ +    "MODERN_PROTOCOL_VERSION",
+│ +    "SUPPORTED_PROTOCOL_VERSIONS",
+│ +    "DefaultDenyServerRequestPolicy",
+│ +    "ElicitationDecision",
+│ +    "ElicitationRequest",
+│ +    "McpClientAdapter",
+│ +    "McpClientConfig",
+│ +    "SamplingHost",
+│ +    "SamplingRequest",
+│ +    "ServerRequest",
+│ +    "ServerRequestDecision",
+│ +    "ServerRequestPolicy",
+│ +    "TrustedElicitation",
+│ +]
+│ +
+│ +LEGACY_PROTOCOL_VERSION = "2025-11-25"
+│ +MODERN_PROTOCOL_VERSION = "2026-07-28"
+│ +SUPPORTED_PROTOCOL_VERSIONS = (LEGACY_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION)
+│ +
+│ +_SLUG_PATTERN = r"^[a-z][a-z0-9_-]{0,63}$"
+│ +_METHOD_PATTERN = r"^[A-Za-z0-9_./-]{1,128}$"
+│ +_TOKEN_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+│ +_MAX_TRACKED_EXECUTIONS = 64
+│ … omitted 808 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/mcp/client.py
+│ @@ -832,7 +832,6 @@
+│              return ExternalToolResult(
+│                  status=ExternalToolStatus.TIMED_OUT, error_class="deadline"
+│              )
+│ -        self._register_execution(authorized_call.execution_id, -1)
+│          try:
+│              result = await self._protocol_request(
+│                  "tools/call",
+│ @@ -842,8 +841,6 @@
+│              )
+│          except JsonRpcRemoteError:
+│              return ExternalToolResult(status=ExternalToolStatus.FAILED, error_class="rpc_error")
+│ -        finally:
+│ -            pass
+│          if not isinstance(result, dict):
+│              raise ExternalProtocolError("tools/call result must be an object")
+│          result_obj = cast(JsonObject, result)
+│ src/yantra/integrations/mcp/client.py
+│ @@ -866,16 +866,11 @@
+│              return CancellationReceipt(
+│                  execution_id=execution_id, accepted=False, detail="no active request"
+│              )
+│ -        message = make_notification(
+│ -            "notifications/cancelled",
+│ -            {"requestId": request_id, "reason": "cancelled"},
+│ -        )
+│          try:
+│              await self._send_notification(
+│                  "notifications/cancelled",
+│                  {"requestId": request_id, "reason": "cancelled"},
+│              )
+│ -            del message
+│          except McpAdapterError:
+│              return CancellationReceipt(
+│                  execution_id=execution_id, accepted=False, detail="cancellation failed"
+│ src/yantra/integrations/mcp/transport_http.py
+│ @@ -4,7 +4,7 @@
+│
+│  from collections.abc import Mapping
+│  from dataclasses import dataclass
+│ -from typing import Protocol
+│ +from typing import Protocol, cast
+│  from urllib.parse import urlsplit
+│
+│  import httpx
+│ src/yantra/integrations/mcp/transport_http.py
+│ @@ -203,7 +203,7 @@
+│              raise ExternalTransportError("token provider failed") from exc
+│          if token is None:
+│              return {}
+│ -        raw_token: [REDACTED] = token
+│ +        raw_token = [REDACTED], token)
+│          if (
+│              not isinstance(raw_token, str)
+│              or not 1 <= len(raw_token) <= _MAX_TOKEN_LENGTH
+│ src/yantra/integrations/mcp/client.py
+│ @@ -3,7 +3,7 @@
+│  from __future__ import annotations
+│
+│  import asyncio
+│ -from collections.abc import Callable, Mapping
+│ +from collections.abc import Mapping
+│  from datetime import UTC, datetime
+│  from typing import Protocol, cast
+│  from uuid import uuid4
+│ src/yantra/integrations/mcp/client.py
+│ @@ -808,7 +808,7 @@
+│          try:
+│              return ToolDefinitionPage(
+│                  tools=tuple(descriptors),
+│ -                next_cursor=cast(str | None, next_cursor_raw),
+│ +                next_cursor=next_cursor_raw,
+│              )
+│          except ValidationError as exc:
+│              raise ExternalProtocolError("tool definition page failed validation") from exc
+│ src/yantra/integrations/mcp/__init__.py
+│ @@ -17,6 +17,22 @@
+│      ToolSemantics,
+│      TrustedServerConfig,
+│  )
+│ +from yantra.integrations.mcp.client import (
+│ +    LEGACY_PROTOCOL_VERSION,
+│ +    MODERN_PROTOCOL_VERSION,
+│ +    SUPPORTED_PROTOCOL_VERSIONS,
+│ +    DefaultDenyServerRequestPolicy,
+│ +    ElicitationDecision,
+│ +    ElicitationRequest,
+│ +    McpClientAdapter,
+│ +    McpClientConfig,
+│ +    SamplingHost,
+│ +    SamplingRequest,
+│ +    ServerRequest,
+│ +    ServerRequestDecision,
+│ +    ServerRequestPolicy,
+│ +    TrustedElicitation,
+│ +)
+│  from yantra.integrations.mcp.errors import (
+│      DuplicateExternalToolError,
+│      ExternalInvocationFailedError,
+│ @@ -25,18 +41,38 @@
+│      ExternalTransportError,
+│      InvalidServerIdentityError,
+│      InvalidToolDescriptorError,
+│ +    JsonRpcMalformedError,
+│ +    JsonRpcRemoteError,
+│      McpAdapterError,
+│ +    McpProtocolVersionError,
+│ +    McpRoundTripLimitError,
+│ +    McpServerRequestLimitError,
+│ +    McpSessionClosedError,
+│      ProhibitedExternalOperationError,
+│      ToolChangePendingReviewError,
+│      UnknownExternalToolError,
+│  )
+│ +from yantra.integrations.mcp.transport_http import (
+│ +    AccessTokenProvider,
+│ +    HttpResponse,
+│ +    HttpTransport,
+│ +    HttpTransportConfig,
+│ +)
+│ +from yantra.integrations.mcp.transport_stdio import StdioTransport, StdioTransportConfig
+│
+│  __all__ = [
+│ +    "LEGACY_PROTOCOL_VERSION",
+│ +    "MODERN_PROTOCOL_VERSION",
+│ +    "SUPPORTED_PROTOCOL_VERSIONS",
+│ +    "AccessTokenProvider",
+│      "AdapterState",
+│      "AdapterStatus",
+│      "AuthorizedExternalCall",
+│      "CancellationReceipt",
+│ +    "DefaultDenyServerRequestPolicy",
+│      "DuplicateExternalToolError",
+│ +    "ElicitationDecision",
+│ +    "ElicitationRequest",
+│      "ExternalInvocationFailedError",
+│      "ExternalProtocolError",
+│      "ExternalServiceUnavailableError",
+│ @@ -46,14 +82,33 @@
+│      "ExternalToolResult",
+│      "ExternalToolStatus",
+│      "ExternalTransportError",
+│ +    "HttpResponse",
+│ +    "HttpTransport",
+│ +    "HttpTransportConfig",
+│      "InvalidServerIdentityError",
+│      "InvalidToolDescriptorError",
+│ +    "JsonRpcMalformedError",
+│ +    "JsonRpcRemoteError",
+│      "McpAdapterError",
+│ +    "McpClientAdapter",
+│ +    "McpClientConfig",
+│ +    "McpProtocolVersionError",
+│ +    "McpRoundTripLimitError",
+│ +    "McpServerRequestLimitError",
+│ … omitted 17 diff line(s) across 1 additional file(s)/section(s)
+│ tests/fixtures/mcp/fake_stdio_server.py
+│ @@ -0,0 +1,257 @@
+│ +"""Scripted fake MCP stdio server for tests (legacy and modern eras)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import argparse
+│ +import json
+│ +import sys
+│ +from typing import Any
+│ +
+│ +
+│ +def parse_args() -> argparse.Namespace:
+│ +    parser = argparse.ArgumentParser()
+│ +    parser.add_argument("--mode", choices=("legacy", "modern"), default="legacy")
+│ +    parser.add_argument("--version", default=None)
+│ +    parser.add_argument("--oversized", action="store_true")
+│ +    return parser.parse_args()
+│ +
+│ +
+│ +def send(message: dict[str, Any]) -> None:
+│ +    sys.stdout.write(json.dumps(message, separators=(",", ":")) + "\n")
+│ +    sys.stdout.flush()
+│ +
+│ +
+│ +def send_result(request_id: Any, result: Any) -> None:
+│ +    send({"jsonrpc": "2.0", "id": request_id, "result": result})
+│ +
+│ +
+│ +def send_error(request_id: Any, code: int, message: str) -> None:
+│ +    send({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}})
+│ +
+│ +
+│ +def read_response(expected_id: Any) -> dict[str, Any] | None:
+│ +    while True:
+│ +        line = sys.stdin.readline()
+│ +        if not line:
+│ +            return None
+│ +        try:
+│ +            message = json.loads(line)
+│ +        except ValueError:
+│ +            continue
+│ +        if not isinstance(message, dict):
+│ +            continue
+│ +        if message.get("id") == expected_id and "method" not in message:
+│ +            return message
+│ +
+│ +
+│ +def text_result(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
+│ +    return {
+│ +        "content": [{"type": "text", "text": json.dumps(payload, separators=(",", ":"))}],
+│ +        "isError": is_error,
+│ +    }
+│ +
+│ +
+│ +def tool_descriptor(name: str) -> dict[str, Any]:
+│ +    return {
+│ +        "name": name,
+│ +        "title": name,
+│ +        "description": f"fake tool {name}",
+│ +        "inputSchema": {
+│ +            "type": "object",
+│ +            "properties": {"q": {"type": "string"}},
+│ +            "required": ["q"],
+│ +        },
+│ +        "annotations": {"readOnlyHint": True},
+│ +    }
+│ +
+│ +
+│ +def main() -> None:
+│ +    args = parse_args()
+│ +    while True:
+│ +        line = sys.stdin.readline()
+│ +        if not line:
+│ +            return
+│ +        try:
+│ +            message: Any = json.loads(line)
+│ +        except ValueError:
+│ +            continue
+│ +        if not isinstance(message, dict):
+│ … omitted 179 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_mcp_client.py
+│ @@ -0,0 +1,443 @@
+│ +"""MCP client tests: legacy/modern eras, transports, server requests and limits."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +import sys
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from typing import Any
+│ +from uuid import UUID
+│ +
+│ +import httpx
+│ +import pytest
+│ +
+│ +from yantra.integrations.mcp.adapter import (
+│ +    AdapterState,
+│ +    AuthorizedExternalCall,
+│ +    ExternalToolResult,
+│ +    ExternalToolStatus,
+│ +)
+│ +from yantra.integrations.mcp.client import (
+│ +    LEGACY_PROTOCOL_VERSION,
+│ +    MODERN_PROTOCOL_VERSION,
+│ +    ElicitationDecision,
+│ +    ElicitationRequest,
+│ +    McpClientAdapter,
+│ +    McpClientConfig,
+│ +    SamplingRequest,
+│ +    ServerRequest,
+│ +    ServerRequestDecision,
+│ +)
+│ +from yantra.integrations.mcp.errors import (
+│ +    ExternalProtocolError,
+│ +    ExternalTransportError,
+│ +    JsonRpcMalformedError,
+│ +    McpRoundTripLimitError,
+│ +    McpSessionClosedError,
+│ +)
+│ +from yantra.integrations.mcp.jsonrpc import parse_jsonrpc_message
+│ +from yantra.integrations.mcp.transport_http import HttpTransport, HttpTransportConfig
+│ +from yantra.integrations.mcp.transport_stdio import StdioTransport, StdioTransportConfig
+│ +
+│ +OWNER = UUID("00000000-0000-0000-0000-000000000001")
+│ +DIGEST = "a" * 64
+│ +FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "mcp" / "fake_stdio_server.py"
+│ +
+│ +
+│ +def make_config(**overrides: Any) -> McpClientConfig:
+│ +    defaults: dict[str, Any] = {
+│ +        "namespace": "srv",
+│ +        "server_id": "fake",
+│ +        "allowed_versions": (LEGACY_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION),
+│ +        "protocol_version": LEGACY_PROTOCOL_VERSION,
+│ +    }
+│ +    defaults.update(overrides)
+│ +    return McpClientConfig(**defaults)
+│ +
+│ +
+│ +def make_transport(
+│ +    tmp_path: Path,
+│ +    *,
+│ +    mode: str = "legacy",
+│ +    version: str | None = None,
+│ +    oversized: bool = False,
+│ +) -> StdioTransport:
+│ +    argv: list[str] = [sys.executable, str(FIXTURE), "--mode", mode]
+│ +    if version is not None:
+│ +        argv.extend(["--version", version])
+│ +    if oversized:
+│ +        argv.append("--oversized")
+│ +    return StdioTransport(StdioTransportConfig(argv=tuple(argv), cwd=tmp_path))
+│ +
+│ +
+│ +def make_call(
+│ +    tool: str = "srv.echo",
+│ +    arguments: dict[str, Any] | None = None,
+│ +    execution_id: str = "exec-1",
+│ +) -> AuthorizedExternalCall:
+│ … omitted 365 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/mcp-adapter.md
+│ @@ -53,10 +53,56 @@
+│  executor invokes the adapter with the captured pinned digest and a deadline
+│  derived from `timeout_seconds`.
+│
+│ +## Client and protocol revisions
+│ +
+│ +`src/yantra/integrations/mcp/client.py` provides `McpClientAdapter`, which
+│ +satisfies the `ExternalToolAdapter` protocol over either transport. Two
+│ +revisions are explicitly supported and pinned by `McpClientConfig`:
+│ +`2025-11-25` (legacy) and `2026-07-28` (modern). A server-selected version
+│ +outside the configured allowed set raises `McpProtocolVersionError` and closes
+│ +the session.
+│ +
+│ +- Legacy `2025-11-25`: `initialize` (protocolVersion, capabilities,
+│ +  clientInfo) then `notifications/initialized`; HTTP keeps the negotiated
+│ +  `Mcp-Session-Id` header and reinitializes after a disconnect.
+│ +- Modern `2026-07-28`: `server/discover` only, stateless; every HTTP request
+│ +  carries `MCP-Protocol-Version: 2026-07-28`. Legacy `initialize` is never sent.
+│ +- `tools/list` is bounded by the caller limit (<=100); invalid descriptors are
+│ +  protocol errors. `tools/call` strips the configured namespace prefix and
+│ +  maps JSON-RPC errors / `isError` to `failed`, while transport failures raise
+│ +  `ExternalTransportError` (normalized by the catalog as ambiguous).
+│ +  Cancellation sends `notifications/cancelled` with the request id.
+│ +
+│ +`src/yantra/integrations/mcp/jsonrpc.py` frames newline-delimited JSON-RPC
+│ +2.0 for stdio and bounded JSON/SSE for HTTP with a 4 MiB message cap and JSON-RPC
+│ +error objects reduced to their numeric code (no server text retention).
+│ +`transport_stdio.py` spawns an operator-configured argv list only (`shell=False`)
+│ +with a minimal environment allowlist, fixed absolute cwd, bounded stderr drain
+│ +and process termination on close. `transport_http.py` requires HTTPS (an
+│ +explicit loopback HTTP test flag exists), never follows redirects, posts only to
+│ +the configured URL, and injects an audience-bound bearer token from an injected
+│ +`AccessTokenProvider` for the configured resource.
+│ +
+│ +Server-originated requests (`sampling/createMessage`, `roots/list`,
+│ +`elicitation/create`) are routed through an injected `ServerRequestPolicy`;
+│ +the default denies every request with generic JSON-RPC errors. Sampling uses a
+│ +host callback with per-session call and output-token budgets and never holds
+│ +model credentials. Elicitation uses a trusted host callback bound to session,
+│ +request id and continuation token; duplicate continuation tokens are rejected.
+│ +Round trips per request are capped (<=8) and server requests per session are
+│ +capped (<=32); exceeding a cap cancels the pending request and closes the
+│ +session. `notifications/tools/list_changed` sets `requires_catalog_refresh`;
+│ +resources/prompts list_changed notifications are ignored and nothing is
+│ +auto-loaded.
+│ +
+│  ## Known limitations
+│
+│ -- Only the adapter boundary and catalog lifecycle exist; concrete stdio and
+│ -  Streamable HTTP transports, protocol-version negotiation (§11.4) and mail
+│ -  adapter registration are not implemented in this module.
+│ +- Only the adapter boundary, catalog lifecycle and the two pinned MCP
+│ +  revisions over stdio/Streamable HTTP exist; mail adapter registration is not
+│ +  implemented in this module.
+│  - Non-identifier JSON schema property names are not mapped into the generated
+│    local input model and are refused as extra arguments.
+│ +- Stdio server-originated requests are processed while a client request is in
+│ +  flight; idle unsolicited requests are handled at the next request.
+│ +- HTTP responses support direct JSON and bounded SSE event streams; legacy
+│ +  Server-Sent Events (SSE) transport is not implemented.
+Files: src/yantra/integrations/mcp/{jsonrpc.py,transport_stdio.py,transport_http.py,client.py,__init__.py,errors.py}, tests/unit/test_v1_mcp_client.py, tests/fixtures/mcp/fake_stdio_server.py, docs/architecture/mcp-adapter.md.
+Tests: 11 passed in test_v1_mcp_client.py; 28 passed across client+catalog; ruff check/format clean repo-wide; pyright 0 errors.
+LANE NOTES:
+- Protocol model: `McpClientConfig` pins one of SUPPORTED=("2025-11-25","2026-07-28") plus allowed_versions set; legacy uses initialize/initialized and HTTP Mcp-Session-Id; modern uses server/discover only.
+- Assumptions: `AuthorizedExternalCall.tool` is un-namespaced via `McpClientConfig.namespace`; `to_tool_definitions` fits this since catalog pins namespace.
+- `ExternalToolResult` content on success is the raw `content` field (or result object if absent); JSON-RPC error/isError map to failed (rpc_error/tool_error); transport failures raise ExternalTransportError/McpSessionClosedError; deadline pre-send returns timed_out.
+- ServerRequestPolicy decision carries `result` for allowed roots/generic; sampling/elicitation require explicit host callbacks; continuation token taken from `continuationToken`/`_meta.continuationToken` else request id; duplicates rejected with -32603.
+- HTTP redirects are all refused (follow_redirects=False, any 3xx -> ExternalTransportError); bearer token only injected for configured URL via audience-bound `AccessTokenProvider.token_for(resource)`; transport no longer sets a hardcoded protocol header (client supplies it).
+- Stdio process env allowlist rejects overriding PATH/PYTHON*/SYSTEMROOT/WINDIR/TEMP/TMP/TMPDIR; stderr drained and bounded.
+- `requires_catalog_refresh` flag exposed for tools/list_changed; resources/prompts list_changed ignored.
+- No stage/commit performed.
+
+session_id: local-96009a1fa8213933b280ac6a1fcc2a6296f4e7c14bd73d439cedfe640c13cf9c
+EXIT=0

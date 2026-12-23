@@ -1,0 +1,522 @@
+FORCE lane tool-authorization fresh session (new lane)
+│ tests/unit/test_v1_tool_contract.py
+│ @@ -0,0 +1,329 @@
+│ +"""Versioned tool metadata and bounded typed invocation (YANTRA v1.0.0 F05).
+│ +
+│ +Covers immutable definition versions, registry version resolution, the
+│ +provider-facing schema subset, and input/output byte ceilings enforced before
+│ +dispatch and before a result is reported as success.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from typing import Any
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +from pydantic import BaseModel, Field, ValidationError
+│ +
+│ +from yantra.core.errors import ToolNotFoundError
+│ +from yantra.core.messages import ToolCall
+│ +from yantra.tools import (
+│ +    PolicyDecision,
+│ +    PolicyEffect,
+│ +    PolicyReason,
+│ +    SideEffect,
+│ +    SubprocessExecutionBoundary,
+│ +    ToolDefinition,
+│ +    ToolExecutionBoundaryMode,
+│ +    ToolExecutor,
+│ +    ToolRegistry,
+│ +)
+│ +from yantra.tools.execution import ExecutionAuthorizationAuthority, canonical_json_digest
+│ +from yantra.tools.executor import _EngineToolExecutor
+│ +
+│ +
+│ +class TextInput(BaseModel):
+│ +    text: str = Field(min_length=1)
+│ +
+│ +
+│ +class TextOutput(BaseModel):
+│ +    text: str
+│ +
+│ +
+│ +class ConcatInput(BaseModel):
+│ +    left: str
+│ +    right: str
+│ +
+│ +
+│ +def echo_definition(*, name: str = "demo.bounded", handler=None, **metadata: Any) -> ToolDefinition:
+│ +    if handler is None:
+│ +
+│ +        def handler(arguments: TextInput) -> TextOutput:
+│ +            return TextOutput(text=arguments.text)
+│ +
+│ +    return ToolDefinition(
+│ +        name=name,
+│ +        description="Bounded typed echo",
+│ +        input_model=TextInput,
+│ +        output_model=TextOutput,
+│ +        executor=handler,
+│ +        side_effect=SideEffect.READ_ONLY,
+│ +        **metadata,
+│ +    )
+│ +
+│ +
+│ +def concat_worker_definition(**metadata: Any) -> ToolDefinition:
+│ +    return ToolDefinition(
+│ +        name="worker.bounded_concat",
+│ +        input_model=ConcatInput,
+│ +        output_model=TextOutput,
+│ +        execution_boundary=ToolExecutionBoundaryMode.SUBPROCESS,
+│ +        worker_handler_id="yantra.demo.concat",
+│ +        permission_scopes=frozenset({"demo.concat"}),
+│ +        **metadata,
+│ +    )
+│ +
+│ +
+│ +def allow_decision() -> PolicyDecision:
+│ +    return PolicyDecision(effect=PolicyEffect.ALLOW, reason=PolicyReason.ALLOWED)
+│ +
+│ +
+│ … omitted 251 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/tools/base.py
+│ @@ -11,9 +11,27 @@
+│  from pydantic import ValidationError as PydanticValidationError
+│
+│  from yantra.core.errors import ToolValidationError
+│ +from yantra.core.serialization import (
+│ +    MAX_CANONICAL_BYTES,
+│ +    CanonicalJSONError,
+│ +    CanonicalJSONLimitError,
+│ +    canonical_json_dumps,
+│ +)
+│  from yantra.core.tools_schema import ProviderToolSchema
+│  from yantra.tools.execution import ToolExecutionBoundaryMode
+│  from yantra.tools.policy import PermissionScope, ToolRiskLevel
+│ +
+│ +MAX_TOOL_INPUT_BYTES = 64 * 1024
+│ +MAX_TOOL_OUTPUT_BYTES = 64 * 1024
+│ +TOOL_INPUT_SCHEMA_VERSION = "tool.input/1"
+│ +TOOL_OUTPUT_SCHEMA_VERSION = "tool.output/1"
+│ +
+│ +
+│ +class ToolBoundExceededError(ToolValidationError):
+│ +    """A tool payload exceeded its declared canonical-JSON byte ceiling."""
+│ +
+│ +    code = "tool_bounds_exceeded"
+│ +
+│
+│
+│  class ExecutionMode(StrEnum):
+│ src/yantra/tools/base.py
+│ @@ -57,6 +57,7 @@
+│      )
+│
+│      name: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$")
+│ +    version: int = Field(default=1, ge=1, le=2_147_483_647)
+│      description: str = Field(default="", max_length=2000)
+│      input_model: type[BaseModel]
+│      output_model: type[BaseModel] | None = None
+│ @@ -68,6 +69,9 @@
+│      risk_level: ToolRiskLevel = ToolRiskLevel.LOW
+│      side_effect: SideEffect = SideEffect.UNKNOWN
+│      timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+│ +    max_input_bytes: int = Field(default=MAX_TOOL_INPUT_BYTES, ge=1, le=MAX_CANONICAL_BYTES)
+│ +    max_output_bytes: int = Field(default=MAX_TOOL_OUTPUT_BYTES, ge=1, le=MAX_CANONICAL_BYTES)
+│ +
+│
+│      @field_validator("executor")
+│      @classmethod
+│ src/yantra/tools/base.py
+│ @@ -120,7 +120,57 @@
+│                  f"output from tool {self.name!r} failed schema validation"
+│              ) from exc
+│
+│ +    def check_input_bounds(self, arguments: BaseModel) -> None:
+│ +        """Reject canonically-encoded validated arguments above the input ceiling.
+│ +
+│ +        The ceiling covers the canonical JSON envelope, so it is measured
+│ +        before dispatch and never inferred from model-supplied metadata.
+│ +        """
+│ +        self._check_bounds(
+│ +            arguments.model_dump(mode="json"),
+│ +            schema_version=TOOL_INPUT_SCHEMA_VERSION,
+│ +            max_bytes=self.max_input_bytes,
+│ +            subject="arguments",
+│ +        )
+│ +
+│ +    def check_output_bounds(self, value: JsonValue) -> None:
+│ +        """Reject a JSON result above the output ceiling before it is reported."""
+│ +        self._check_bounds(
+│ +            value,
+│ +            schema_version=TOOL_OUTPUT_SCHEMA_VERSION,
+│ +            max_bytes=self.max_output_bytes,
+│ +            subject="output",
+│ +        )
+│ +
+│ +    def _check_bounds(
+│ +        self,
+│ +        payload: JsonValue,
+│ +        *,
+│ +        schema_version: str,
+│ +        max_bytes: int,
+│ +        subject: str,
+│ +    ) -> None:
+│ +        try:
+│ +            canonical_json_dumps(
+│ +                {"payload": payload},
+│ +                schema_version=schema_version,
+│ +                max_bytes=max_bytes,
+│ +            )
+│ +        except CanonicalJSONLimitError as exc:
+│ +            raise ToolBoundExceededError(
+│ +                f"{subject} for tool {self.name!r} exceed the declared byte limit"
+│ +            ) from exc
+│ +        except CanonicalJSONError as exc:
+│ +            raise ToolValidationError(
+│ +                f"{subject} for tool {self.name!r} are not canonical JSON"
+│ +            ) from exc
+│ +
+│      def provider_schema(self) -> ProviderToolSchema:
+│ -        """Export the provider-neutral callable schema, excluding permission grants."""
+│ +        """Export permitted capability and parameters only.
+│ +
+│ +        Version, scopes, risk, handler, timeout, and byte bounds stay local so
+│ +        a model neither sees nor influences authorization metadata.
+│ +        """
+│          schema = self.input_model.model_json_schema()
+│          return ProviderToolSchema(name=self.name, description=self.description, parameters=schema)
+│ +
+│ src/yantra/tools/registry.py
+│ @@ -1,4 +1,6 @@
+│  """In-process deterministic tool registry."""
+│ +
+│ +from collections.abc import Iterable
+│
+│  from pydantic import ValidationError as PydanticValidationError
+│
+│ @@ -39,12 +41,20 @@
+│              raise InvalidToolDefinitionError(f"tool {tool.name!r} has an invalid schema") from exc
+│          self._tools[tool.name] = tool
+│
+│ -    def get(self, name: str) -> ToolDefinition:
+│ -        """Return a registered tool by exact name."""
+│ +    def get(self, name: str, *, version: int | None = None) -> ToolDefinition:
+│ +        """Return a registered tool by exact name and, when given, exact version.
+│ +
+│ +        The unversioned lookup remains the established entry point. One
+│ +        definition is registered per name, so a requested version that differs
+│ +        from the registered immutable version is an unknown tool version.
+│ +        """
+│          try:
+│ -            return self._tools[name]
+│ +            tool = self._tools[name]
+│          except KeyError as exc:
+│              raise ToolNotFoundError(f"tool {name!r} is not registered") from exc
+│ +        if version is not None and tool.version != version:
+│ +            raise ToolNotFoundError(f"tool {name!r} version {version} is not registered")
+│ +        return tool
+│
+│      def list(self) -> tuple[ToolDefinition, ...]:
+│          """List definitions in stable name-sorted order."""
+│ @@ -57,6 +67,21 @@
+│          except KeyError as exc:
+│              raise ToolNotFoundError(f"tool {name!r} is not registered") from exc
+│
+│ -    def export_provider_schemas(self) -> tuple[ProviderToolSchema, ...]:
+│ -        """Export stable schemas without permission metadata or execution callables."""
+│ -        return tuple(tool.provider_schema() for tool in self.list())
+│ +    def export_provider_schemas(
+│ +        self, names: Iterable[str] | None = None
+│ +    ) -> tuple[ProviderToolSchema, ...]:
+│ +        """Export only capability and parameters, optionally for a selected subset.
+│ +
+│ +        Omitting ``names`` keeps the established all-tools behavior. Metadata
+│ +        such as version, scopes, risk, handlers, timeouts, and byte bounds is
+│ +        never exported, and an unregistered selection fails closed.
+│ +        """
+│ +        if names is None:
+│ +            return tuple(tool.provider_schema() for tool in self.list())
+│ +        if isinstance(names, str):
+│ +            raise TypeError("names must be an iterable of tool names, not a string")
+│ +        selected = sorted(set(names))
+│ +        missing = [name for name in selected if name not in self._tools]
+│ +        if missing:
+│ +            raise ToolNotFoundError(f"tool {missing[0]!r} is not registered")
+│ +        return tuple(self._tools[name].provider_schema() for name in selected)
+│ src/yantra/tools/executor.py
+│ @@ -6,10 +6,12 @@
+│  from uuid import UUID
+│
+│  from pydantic import JsonValue, TypeAdapter
+│ +from pydantic import ValidationError as PydanticValidationError
+│
+│  from yantra.core.errors import ToolNotFoundError, ToolValidationError
+│  from yantra.core.messages import ToolCall, ToolResult
+│ -from yantra.tools.base import ToolDefinition
+│ +from yantra.tools.base import ToolBoundExceededError, ToolDefinition
+│ +
+│  from yantra.tools.execution import (
+│      ExecutionAuthorization,
+│      ExecutionBoundary,
+│ src/yantra/tools/executor.py
+│ @@ -70,6 +70,7 @@
+│          execution_authorization: [REDACTED] | None = None,
+│          run_id: UUID | None = None,
+│          expected_definition: ToolDefinition | None = None,
+│ +        expected_version: int | None = None,
+│          timeout_seconds: float | None = None,
+│      ) -> ToolResult:
+│          try:
+│ @@ -80,6 +81,13 @@
+│          if expected_definition is not None and definition is not expected_definition:
+│              return self.failure(
+│                  call, "tool_not_permitted", "tool configuration changed during authorization"
+│ +            )
+│ +
+│ +        if expected_version is not None and definition.version != expected_version:
+│ +            return self.failure(
+│ +                call,
+│ +                "tool_version_mismatch",
+│ +                "tool version does not match the authorized invocation",
+│              )
+│
+│          if (
+│ src/yantra/tools/executor.py
+│ @@ -111,6 +111,11 @@
+│
+│          try:
+│              arguments = definition.validate_input(call.arguments)
+│ +            definition.check_input_bounds(arguments)
+│ +        except ToolBoundExceededError:
+│ +            return self.failure(
+│ +                call, "tool_input_too_large", "tool arguments exceed the declared input limit"
+│ +            )
+│          except ToolValidationError:
+│              return self.failure(
+│                  call, "invalid_arguments", "tool arguments failed schema validation"
+│ src/yantra/tools/executor.py
+│ @@ -150,7 +150,12 @@
+│              else:
+│                  value = validated
+│              result = _JSON_VALUE.validate_python(value)
+│ -        except ToolValidationError:
+│ +            definition.check_output_bounds(result)
+│ +        except ToolBoundExceededError:
+│ +            return self.failure(
+│ +                call, "tool_output_too_large", "tool output exceeds the declared output limit"
+│ +            )
+│ +        except (ToolValidationError, PydanticValidationError):
+│              return self.failure(call, "invalid_output", "tool output failed schema validation")
+│          except Exception:
+│              return self.failure(call, "tool_exception", "tool execution failed")
+│ tests/unit/test_v1_tool_contract.py
+│ @@ -43,15 +43,19 @@
+│      right: str
+│
+│
+│ +class ConcatOutput(BaseModel):
+│ +    value: str
+│ +
+│ +
+│  def echo_definition(*, name: str = "demo.bounded", handler=None, **metadata: Any) -> ToolDefinition:
+│      if handler is None:
+│
+│          def handler(arguments: TextInput) -> TextOutput:
+│              return TextOutput(text=arguments.text)
+│
+│ +    metadata.setdefault("description", "Bounded typed echo")
+│      return ToolDefinition(
+│          name=name,
+│ -        description="Bounded typed echo",
+│          input_model=TextInput,
+│          output_model=TextOutput,
+│          executor=handler,
+│ @@ -64,7 +68,7 @@
+│      return ToolDefinition(
+│          name="worker.bounded_concat",
+│          input_model=ConcatInput,
+│ -        output_model=TextOutput,
+│ +        output_model=ConcatOutput,
+│          execution_boundary=ToolExecutionBoundaryMode.SUBPROCESS,
+│          worker_handler_id="yantra.demo.concat",
+│          permission_scopes=frozenset({"demo.concat"}),
+│ docs/architecture/tool-contract.md
+│ @@ -0,0 +1,115 @@
+│ +# Tool Contract: Versioned Metadata and Bounded Invocation
+│ +
+│ +Status: implemented for the YANTRA v1.0.0 F05 metadata/bounds slice. Exact
+│ +proposal binding, approval binding, single-use dispatch claims, delivery
+│ +prohibition, and the durable effect journal remain in their own scopes and are
+│ +not implemented by this contract.
+│ +
+│ +This document describes the trust boundary around a registered tool, not the
+│ +authorization pipeline as a whole. Registration never authorizes an invocation,
+│ +and a schema advertised to a model is descriptive input for the model, never an
+│ +authority grant.
+│ +
+│ +## Definition
+│ +
+│ +`ToolDefinition` (src/yantra/tools/base.py) is an immutable Pydantic model with
+│ +`extra="forbid"` and `frozen=True`. Existing trusted Python registrations are
+│ +unchanged; the following fields are additive and defaulted:
+│ +
+│ +| Field | Default | Meaning |
+│ +|---|---|---|
+│ +| `version` | `1` | Immutable explicit definition version, integer `>= 1` |
+│ +| `max_input_bytes` | `65536` | Canonical-JSON ceiling for validated arguments |
+│ +| `max_output_bytes` | `65536` | Canonical-JSON ceiling for a JSON result |
+│ +
+│ +Both byte ceilings are capped at the canonical JSON maximum of 1 MiB
+│ +(`MAX_CANONICAL_BYTES`). The remaining metadata from the specification
+│ +(name, description, schemas, handler reference, scopes, side-effect class,
+│ +timeout) keeps its established meaning.
+│ +
+│ +## Registry resolution
+│ +
+│ +`ToolRegistry` registers at most one definition per name; the name plus its
+│ +immutable version identifies the callable capability.
+│ +
+│ +- `registry.get(name)` is the established lookup and keeps working unchanged.
+│ +- `registry.get(name, version=N)` resolves the exact version. A definition
+│ +  registered at a different version is reported as an unknown tool version
+│ +  (`ToolNotFoundError`), and the message contains no argument values.
+│ +- A requested version is never coerced, normalized, or widened to the nearest
+│ +  registered version.
+│ +
+│ +The executor also accepts an optional `expected_version` for call sites that
+│ +already hold an authorized version. A mismatch returns
+│ +`tool_version_mismatch` before the execution authorization is consumed or any
+│ +handler or worker boundary is entered. Omitting the argument preserves existing
+│ +callers; the engine's existing definition-identity check remains authoritative
+│ +for configuration changes during a run.
+│ +
+│ +## Bounded invocation
+│ +
+│ +Ceilings are measured on the canonical JSON encoding produced by
+│ +`yantra.core.serialization`, wrapped as `{"payload": ..., "schema_version": ...}`
+│ +so the measured bytes are deterministic and include the contract label.
+│ +
+│ +Input, in `ToolExecutor.execute`:
+│ +
+│ +1. Resolve the definition and verify the engine-issued execution authority.
+│ +2. Schema-validate untrusted arguments into the declared input model.
+│ +3. Canonically encode the validated model dump and compare to
+│ +   `max_input_bytes`.
+│ +
+│ +A schema failure returns `invalid_arguments`; an exceeded ceiling returns
+│ +`tool_input_too_large`. Either way no handler runs and, for subprocess tools, no
+│ +worker is spawned. The model's own claims about size or version are never
+│ +consulted.
+│ +
+│ +Output, for both the in-process and subprocess boundaries:
+│ +
+│ +1. Validate against `output_model` when declared.
+│ +2. Require the value to be JSON.
+│ +3. Canonically encode and compare to `max_output_bytes`.
+│ +
+│ +Schema or JSON failures return `invalid_output`; an exceeded ceiling returns
+│ +`tool_output_too_large`. A bounded-out or malformed result is always an error
+│ +observation, never a success, and the failure payload carries a stable code and
+│ +message only. The subprocess transport keeps its own independent request and
+│ +response limits (`ExecutionLimits`); the per-tool ceilings are an additional,
+│ +narrower contract, not a replacement.
+│ … omitted 37 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/tools/base.py
+│ @@ -156,7 +156,7 @@
+│              )
+│          except CanonicalJSONLimitError as exc:
+│              raise ToolBoundExceededError(
+│ -                f"{subject} for tool {self.name!r} exceed the declared byte limit"
+│ +                f"{subject} for tool {self.name!r} exceed the declared canonical-JSON bounds"
+│              ) from exc
+│          except CanonicalJSONError as exc:
+│              raise ToolValidationError(
+│ src/yantra/tools/executor.py
+│ @@ -113,7 +113,7 @@
+│              definition.check_input_bounds(arguments)
+│          except ToolBoundExceededError:
+│              return self.failure(
+│ -                call, "tool_input_too_large", "tool arguments exceed the declared input limit"
+│ +                call, "tool_input_too_large", "tool arguments exceed the declared input bounds"
+│              )
+│          except ToolValidationError:
+│              return self.failure(
+│ src/yantra/tools/executor.py
+│ @@ -152,7 +152,7 @@
+│              definition.check_output_bounds(result)
+│          except ToolBoundExceededError:
+│              return self.failure(
+│ -                call, "tool_output_too_large", "tool output exceeds the declared output limit"
+│ +                call, "tool_output_too_large", "tool output exceeds the declared output bounds"
+│              )
+│          except (ToolValidationError, PydanticValidationError):
+│              return self.failure(call, "invalid_output", "tool output failed schema validation")
+│ docs/architecture/tool-contract.md
+│ @@ -71,11 +71,13 @@
+│  3. Canonically encode and compare to `max_output_bytes`.
+│
+│  Schema or JSON failures return `invalid_output`; an exceeded ceiling returns
+│ -`tool_output_too_large`. A bounded-out or malformed result is always an error
+│ -observation, never a success, and the failure payload carries a stable code and
+│ -message only. The subprocess transport keeps its own independent request and
+│ -response limits (`ExecutionLimits`); the per-tool ceilings are an additional,
+│ -narrower contract, not a replacement.
+│ +`tool_output_too_large`. The canonical encoder's depth (32) and per-collection
+│ +(10,000 item) limits are enforced by the same check, so an over-deep or
+│ +over-wide payload fails closed as a bound failure. A bounded-out or malformed
+│ +result is always an error observation, never a success, and the failure payload
+│ +carries a stable code and message only. The subprocess transport keeps its own
+│ +independent request and response limits (`ExecutionLimits`); the per-tool
+│ +ceilings are an additional, narrower contract, not a replacement.
+│
+│  Sync handlers still run off the event loop and cannot be forcibly stopped once
+│  started, so the output ceiling bounds what is reported to the model and audited,
+Development summary — YANTRA v1.0.0 F05 (versioned metadata + bounded typed invocation)
+
+Changed files
+- src/yantra/tools/base.py — added immutable `version` (default 1, >=1), `max_input_bytes`/`max_output_bytes` (default 64 KiB, capped at `MAX_CANONICAL_BYTES`), `ToolBoundExceededError`, and `check_input_bounds`/`check_output_bounds` using `core.serialization.canonical_json_dumps`. `provider_schema()` now documents metadata exclusion.
+- src/yantra/tools/registry.py — `get(name, *, version=None)` keeps the old unversioned entry point and fails closed on unknown/mismatched versions; `export_provider_schemas(names=None)` optionally exports an explicit selected subset (stable name order, unknown name raises `ToolNotFoundError`), all-tools default unchanged.
+- src/yantra/tools/executor.py — optional `expected_version` check before claim consumption (`tool_version_mismatch`); input bound enforced after schema validation and before any handler/worker entry (`tool_input_too_large`); output bound after schema + JSON validation for both boundaries (`tool_output_too_large`); non-JSON output now maps to `invalid_output` instead of `tool_exception`.
+- tests/unit/test_v1_tool_contract.py — new, 10 tests.
+- docs/architecture/tool-contract.md — new feature/contract doc with status, semantics, compatibility, and explicit non-goals.
+
+Validation (host: macOS, uv venv Python 3.12)
+- Red step: 10 new tests failed before implementation (missing fields/parameters), as expected.
+- uv run pytest tests/unit/test_v1_tool_contract.py — 10 passed.
+- uv run pytest (focused related set: registry, execution boundary, tool policy, contracts) — 73 passed.
+- uv run pytest (full suite) — 775 passed, 0 failed.
+- uv run ruff check on the four Python files — All checks passed.
+- uv run ruff format --check on the four files — 4 files already formatted.
+- uv run pyright --pythonpath .venv/bin/python (strict, src) — 0 errors, 0 warnings.
+- Not run: Windows/macOS CI, packaging build (unchanged interfaces, no dependency changes). No commit, push, or deploy, per the brief.
+
+Compatibility choices
+- All new definition fields are defaulted, so existing trusted in-process and named subprocess registrations behave identically; no new dependencies or runtime infrastructure.
+- One definition per name remains enforced; `version` is additive metadata, so multi-version registration is not supported. Exact-version lookup is a read-side check only.
+- Bounds are measured on a canonical envelope `{"payload": ..., "schema_version": ...}`, so the limit includes a fixed contract label and inherits the encoder's depth (32) / collection (10,000) limits; those also fail closed as bound failures.
+- `ToolBoundExceededError` was defined in tools/base.py (subclass of the existing `ToolValidationError`) rather than editing `core/errors.py`, which is outside the assigned scope.
+- Engine behavior is untouched; the existing definition-identity recheck remains authoritative for mid-run configuration changes.
+
+Remaining scope (deliberately not implemented)
+- Exact proposal/argument-digest binding, approval binding and edits-invalidate, single-use dispatch-claim consumption, effect-class default policy, delivery prohibition, and durable effect journal — all belong to their own scopes.
+- Multi-version registry storage/selection policy and any engine wiring of `expected_version` are downstream decisions.
+
+Review-sensitive points
+- Authorization is consumed before the input bound is evaluated (same ordering as pre-existing invalid-argument handling); an oversized invocation burns its one-use authority but never reaches a handler or worker. Confirm this is the intended fail-closed ordering.
+- Output ceilings bound what is reported/audited, not transient handler memory; subprocess `ExecutionLimits` remain an independent, wider transport limit.
+- `export_provider_schemas(names="abc")` raises `TypeError` instead of silently iterating characters.
+- Version is intentionally absent from provider schemas, matching the spec's model-visible fields; model-side version selection would need a separate mechanism.
+
+Untouched / unrelated
+- `dream_build.md` diff is the pre-existing 3-line `**Status:** APPROVED` header; not modified.
+- `PROGRESS.md`, `docs/review/`, the PDF, and an untracked `src/yantra/tools/workspace.py` (38 KB, appeared during the session) were left alone; `workspace.py` is not mine and no test or import references it from this change.
+
+LANE NOTES
+- Registry currently supports one version per name; if the plan requires coexisting versions, `_tools` must become `dict[(name, version)]` plus an explicit "latest" rule — a contract change worth deciding centrally.
+- Bound-envelope convention (`payload` + `schema_version`) should be reused by the forthcoming proposal-digest scope so byte accounting and digests agree.
+- Unrelated untracked `src/yantra/tools/workspace.py` exists in the tree and should be attributed before any commit.
+
+session_id: local-87e00cb541d16b5350ec60d3b3a0c9dac6daff1cf064c4979cd554d88e5e2977
+EXIT=0

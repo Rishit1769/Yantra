@@ -1,0 +1,4 @@
+Use approved §14 memory lifecycle. MemoryRecord keeps opaque references and exact Lineage. No working retention. Explicit host-only consent and broader-scope authority are independent of deserializable claims; locally validate principal policy, classification, bounds and expiry before consulting authority. Keyword is the only active strategy. Test tests/unit/test_v1_memory_contract.py. Storage, ranking and tombstone enforcement pending.
+
+
+Trusted candidate port supplies owner/tenant-scoped keyword matches; retrieval independently rechecks scope, retention, provenance purpose/destination, and host authority before/after hydration. At most cap+1 feed items are inspected and snippets count each UTF-8 byte. Test tests/unit/test_v1_memory_keyword_retrieval.py. Durable index/backing and enforced tombstones pending.

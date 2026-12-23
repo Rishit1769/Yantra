@@ -1,0 +1,787 @@
+FORCE lane inspector fresh session (new lane)
+│ src/yantra/inspector/__init__.py
+│ @@ -0,0 +1 @@
+│ +"""std    Placeholder"""
+│ src/yantra/inspector/__init__.py
+│ @@ -1 +1,40 @@
+│ -"""std    Placeholder"""
+│ +"""Optional, explicitly opened run inspector over authenticated service reads.
+│ +
+│ +The core runtime never imports presentation dependencies. This package is a
+│ +dependency-free stdlib backend that projects redacted service event pages into
+│ +a timeline, task DAG, tool outcomes, cost estimate and failure details, with
+│ +filtered JSON export and a minimal server-rendered HTML view.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from yantra.inspector.export import export_events, export_json
+│ +from yantra.inspector.projection import (
+│ +    fetch_run_events,
+│ +    project_cost,
+│ +    project_dag,
+│ +    project_failures,
+│ +    project_run,
+│ +    project_timeline,
+│ +    project_tools,
+│ +)
+│ +from yantra.inspector.server import (
+│ +    InspectorConfigurationError,
+│ +    InspectorServer,
+│ +    run_inspect_command,
+│ +)
+│ +
+│ +__all__ = [
+│ +    "InspectorConfigurationError",
+│ +    "InspectorServer",
+│ +    "export_events",
+│ +    "export_json",
+│ +    "fetch_run_events",
+│ +    "project_cost",
+│ +    "project_dag",
+│ +    "project_failures",
+│ +    "project_run",
+│ +    "project_timeline",
+│ +    "project_tools",
+│ +    "run_inspect_command",
+│ +]
+│ src/yantra/inspector/projection.py
+│ @@ -0,0 +1,532 @@
+│ +"""Pure projections of redacted runtime service events for the inspector.
+│ +
+│ +Every returned string passes through the shared ``yantra.cli_events`` allowlist
+│ +and bounded-text helpers. Raw event payloads, tool arguments, model output and
+│ +free-form result fields are never included. Parent/child identifiers used for
+│ +the task DAG are limited to explicit identifier fields on the event or its
+│ +metadata mapping.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Mapping, Sequence
+│ +from datetime import datetime
+│ +from decimal import Decimal, InvalidOperation
+│ +from typing import cast
+│ +
+│ +from yantra.cli_events import _safe_text, render_event, render_status, status_label
+│ +from yantra.cli_runtime import ServiceClient
+│ +from yantra.observability.logging import redact_mapping
+│ +
+│ +_EVENT_KIND_STATUS: dict[str, str] = {
+│ +    "run.queued": "queued",
+│ +    "run.started": "running",
+│ +    "run.running": "running",
+│ +    "run.waiting_approval": "waiting approval",
+│ +    "approval.requested": "waiting approval",
+│ +    "run.completed": "completed",
+│ +    "run.partial": "partial",
+│ +    "run.cancelled": "cancelled",
+│ +    "run.failed": "outcome unknown",
+│ +    "run.outcome_unknown": "outcome unknown",
+│ +}
+│ +
+│ +_DETAIL_FIELDS = (
+│ +    "agent_id",
+│ +    "provider_id",
+│ +    "model_id",
+│ +    "tool_name",
+│ +    "call_id",
+│ +    "execution_id",
+│ +    "outcome",
+│ +    "error_code",
+│ +    "termination_reason",
+│ +    "activity",
+│ +    "reason",
+│ +)
+│ +_FAILURE_EVENT_TYPES = frozenset(
+│ +    {"run.failed", "run.outcome_unknown", "run.partial", "tool.execution_failed"}
+│ +)
+│ +_DAG_IDENTIFIER_FIELDS = (
+│ +    "task_id",
+│ +    "parent_task_id",
+│ +    "parent_run_id",
+│ +    "child_run_id",
+│ +    "child_task_id",
+│ +)
+│ +_MAX_PAGES = 100
+│ +_PAGE_LIMIT = 256
+│ +_MAX_MESSAGE_LENGTH = 200
+│ +
+│ +
+│ +def _text(value: object, *, max_length: int = 160) -> str | None:
+│ +    """Return bounded allowlisted text shared with CLI/TUI rendering."""
+│ +    return _safe_text(value, max_length=max_length)
+│ +
+│ +
+│ +def _mapping(value: object) -> Mapping[str, object] | None:
+│ +    if isinstance(value, Mapping):
+│ +        return cast(Mapping[str, object], value)
+│ +    return None
+│ +
+│ +
+│ +def _sequence(event: Mapping[str, object]) -> int | None:
+│ +    value = event.get("sequence")
+│ +    return value if type(value) is int else None
+│ +
+│ +
+│ +def _event_type(event: Mapping[str, object]) -> str:
+│ … omitted 454 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/inspector/projection.py
+│ @@ -14,7 +14,12 @@
+│  from decimal import Decimal, InvalidOperation
+│  from typing import cast
+│
+│ -from yantra.cli_events import _safe_text, render_event, render_status, status_label
+│ +from yantra.cli_events import (  # pyright: ignore[reportPrivateUsage]
+│ +    _safe_text,
+│ +    render_event,
+│ +    render_status,
+│ +    status_label,
+│ +)
+│  from yantra.cli_runtime import ServiceClient
+│  from yantra.observability.logging import redact_mapping
+│
+│ src/yantra/inspector/projection.py
+│ @@ -296,8 +296,10 @@
+│                  "sequence": _sequence(event),
+│                  "event_index": index,
+│              }
+│ -            records.append(record)
+│ -            bind(record, call_id, execution_id)
+│ +            record_typed: dict[str, object] = record
+│ +            records.append(record_typed)
+│ +            bind(record_typed, call_id, execution_id)
+│ +            record = record_typed
+│          else:
+│              if tool_name is not None:
+│                  record["tool_name"] = tool_name
+│ src/yantra/inspector/export.py
+│ @@ -0,0 +1,155 @@
+│ +"""Filtered, redacted and size-bounded JSON export of inspector events."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +import re
+│ +from collections.abc import Mapping, Sequence
+│ +from datetime import datetime
+│ +
+│ +from yantra.cli_events import _safe_text  # pyright: ignore[reportPrivateUsage]
+│ +from yantra.inspector.projection import event_time, project_timeline
+│ +
+│ +MAX_EXPORT_EVENTS = 200
+│ +MAX_EXPORT_BYTES = 64 * 1024
+│ +_EVENT_TYPE_PATTERN = re.compile(r"^[a-z][a-z0-9_.-]{0,127}$")
+│ +
+│ +
+│ +def _parse_bound(value: str | datetime | None, label: str) -> datetime | None:
+│ +    if value is None:
+│ +        return None
+│ +    if isinstance(value, datetime):
+│ +        parsed = value
+│ +    else:
+│ +        text = value.strip()
+│ +        if not text or len(text) > 64:
+│ +            raise ValueError(f"{label} must be a bounded ISO-8601 timestamp")
+│ +        try:
+│ +            parsed = datetime.fromisoformat(text)
+│ +        except ValueError as exc:
+│ +            raise ValueError(f"{label} must be an ISO-8601 timestamp") from exc
+│ +    if parsed.tzinfo is None or parsed.utcoffset() is None:
+│ +        raise ValueError(f"{label} must include a timezone offset")
+│ +    return parsed
+│ +
+│ +
+│ +def normalize_types(types: Sequence[str] | None) -> list[str] | None:
+│ +    """Validate and deduplicate event type filters; empty means no filter."""
+│ +    if types is None:
+│ +        return None
+│ +    normalized: list[str] = []
+│ +    seen: set[str] = set()
+│ +    for raw in types:
+│ +        value = raw.strip()
+│ +        if not value:
+│ +            continue
+│ +        if not _EVENT_TYPE_PATTERN.fullmatch(value):
+│ +            raise ValueError("event type filter is not a bounded event identifier")
+│ +        if value not in seen:
+│ +            seen.add(value)
+│ +            normalized.append(value)
+│ +    return normalized if normalized else None
+│ +
+│ +
+│ +def _bounded_identifier(value: str | None) -> str | None:
+│ +    if value is None:
+│ +        return None
+│ +    return _safe_text(value, max_length=128)
+│ +
+│ +
+│ +def export_events(
+│ +    events: Sequence[Mapping[str, object]],
+│ +    *,
+│ +    types: Sequence[str] | None = None,
+│ +    since: str | datetime | None = None,
+│ +    until: str | datetime | None = None,
+│ +    session_id: str | None = None,
+│ +    run_id: str | None = None,
+│ +    max_events: int = MAX_EXPORT_EVENTS,
+│ +    max_bytes: int = MAX_EXPORT_BYTES,
+│ +) -> dict[str, object]:
+│ +    """Return a filtered, redacted export bounded by event count and UTF-8 bytes."""
+│ +    if max_events < 0 or max_bytes < 1:
+│ +        raise ValueError("export bounds must be non-negative")
+│ +    allowed_types = normalize_types(types)
+│ +    since_time = _parse_bound(since, "since")
+│ +    until_time = _parse_bound(until, "until")
+│ +    if since_time is not None and until_time is not None and since_time > until_time:
+│ +        raise ValueError("since must not be after until")
+│ … omitted 77 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/inspector/projection.py
+│ @@ -14,12 +14,8 @@
+│  from decimal import Decimal, InvalidOperation
+│  from typing import cast
+│
+│ -from yantra.cli_events import (  # pyright: ignore[reportPrivateUsage]
+│ -    _safe_text,
+│ -    render_event,
+│ -    render_status,
+│ -    status_label,
+│ -)
+│ +from yantra.cli_events import _safe_text  # pyright: ignore[reportPrivateUsage]
+│ +from yantra.cli_events import render_event, render_status, status_label
+│  from yantra.cli_runtime import ServiceClient
+│  from yantra.observability.logging import redact_mapping
+│
+│ src/yantra/inspector/projection.py
+│ @@ -281,7 +281,7 @@
+│
+│          record = find(call_id, execution_id)
+│          if record is None:
+│ -            record = {
+│ +            new_record: dict[str, object] = {
+│                  "tool_name": tool_name,
+│                  "call_id": call_id,
+│                  "execution_id": execution_id,
+│ @@ -292,10 +292,9 @@
+│                  "sequence": _sequence(event),
+│                  "event_index": index,
+│              }
+│ -            record_typed: dict[str, object] = record
+│ -            records.append(record_typed)
+│ -            bind(record_typed, call_id, execution_id)
+│ -            record = record_typed
+│ +            records.append(new_record)
+│ +            bind(new_record, call_id, execution_id)
+│ +            record = new_record
+│          else:
+│              if tool_name is not None:
+│                  record["tool_name"] = tool_name
+│ src/yantra/inspector/server.py
+│ @@ -0,0 +1,614 @@
+│ +"""Explicitly opened, loopback-by-default HTTP inspector over service reads.
+│ +
+│ +Only the Python standard library is used. Every request requires a bearer token
+│ +generated at startup (compared with ``hmac.compare_digest``), endpoints are GET
+│ +only, no CORS headers are emitted, and every read re-fetches redacted events
+│ +through the runtime service client so the service reauthorizes the read.
+│ +Binding a non-loopback host is refused unless TLS certificate and key paths
+│ +are supplied.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import contextlib
+│ +import hmac
+│ +import html
+│ +import ipaddress
+│ +import json
+│ +import secrets
+│ +import ssl
+│ +from collections.abc import Awaitable, Callable, Mapping
+│ +from pathlib import Path
+│ +from typing import cast
+│ +from urllib.parse import parse_qs, urlsplit
+│ +from uuid import UUID
+│ +
+│ +from yantra.cli_events import render_status
+│ +from yantra.cli_runtime import CliServiceError, ServiceClient
+│ +from yantra.inspector.export import MAX_EXPORT_BYTES, MAX_EXPORT_EVENTS, export_events
+│ +from yantra.inspector.projection import (
+│ +    fetch_run_events,
+│ +    project_cost,
+│ +    project_dag,
+│ +    project_failures,
+│ +    project_timeline,
+│ +    project_tools,
+│ +)
+│ +from yantra.runtime.service.ipc import RuntimeServiceError, ServiceAuthorizationError
+│ +
+│ +_DEFAULT_HOST = "127.0.0.1"
+│ +_DEFAULT_PORT = 8765
+│ +_REQUEST_TIMEOUT_SECONDS = 10.0
+│ +_MAX_REQUEST_BYTES = 16 * 1024
+│ +_MAX_QUERY_FIELDS = 20
+│ +_CSP = (
+│ +    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
+│ +    "form-action 'none'; frame-ancestors 'none'"
+│ +)
+│ +_VIEWS = ("timeline", "dag", "tools", "cost", "failures", "export")
+│ +_REASONS: dict[int, str] = {
+│ +    200: "OK",
+│ +    400: "Bad Request",
+│ +    401: "Unauthorized",
+│ +    403: "Forbidden",
+│ +    404: "Not Found",
+│ +    405: "Method Not Allowed",
+│ +    500: "Internal Server Error",
+│ +    502: "Bad Gateway",
+│ +}
+│ +
+│ +
+│ +class InspectorConfigurationError(ValueError):
+│ +    """The inspector server configuration was refused."""
+│ +
+│ +
+│ +def is_loopback_host(host: str) -> bool:
+│ +    """Return whether a bind host is loopback or the localhost name."""
+│ +    candidate = host.strip()
+│ +    if candidate.lower() == "localhost":
+│ +        return True
+│ +    if candidate.startswith("[") and candidate.endswith("]"):
+│ +        candidate = candidate[1:-1]
+│ +    try:
+│ +        return ipaddress.ip_address(candidate).is_loopback
+│ +    except ValueError:
+│ +        return False
+│ +
+│ +
+│ … omitted 536 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/cli.py
+│ @@ -213,6 +213,16 @@
+│      tui.add_argument("--session", type=_uuid_argument)
+│      tui.add_argument("--model")
+│      tui.add_argument("--account")
+│ +
+│ +    inspect = commands.add_parser(
+│ +        "inspect", help="open the optional authenticated run inspector (loopback by default)"
+│ +    )
+│ +    inspect.add_argument("session_id", type=_uuid_argument)
+│ +    inspect.add_argument("run_id", type=_uuid_argument)
+│ +    inspect.add_argument("--host", default="127.0.0.1")
+│ +    inspect.add_argument("--port", type=_non_negative_int, default=8765)
+│ +    inspect.add_argument("--tls-cert")
+│ +    inspect.add_argument("--tls-key")
+│      return parser
+│
+│
+│ src/yantra/cli.py
+│ @@ -466,6 +466,18 @@
+│              connect_service,
+│              lambda client: remote_status_command(client, binding_id=binding),
+│          )
+│ +    if args.command == "inspect":
+│ +        from yantra.inspector.server import run_inspect_command
+│ +
+│ +        return run_inspect_command(
+│ +            connect_service,
+│ +            session_id=args.session_id,
+│ +            run_id=args.run_id,
+│ +            host=args.host,
+│ +            port=args.port,
+│ +            tls_cert=args.tls_cert,
+│ +            tls_key=args.tls_key,
+│ +        )
+│      if args.command == "tui":
+│          return _run_tui(args)
+│      parser.error("unknown command")
+│ tests/unit/test_v1_inspector_projection.py
+│ @@ -0,0 +1,257 @@
+│ +"""Red-first tests for inspector projections and filtered export."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +from uuid import uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.inspector.export import export_events, export_json
+│ +from yantra.inspector.projection import (
+│ +    project_cost,
+│ +    project_dag,
+│ +    project_failures,
+│ +    project_timeline,
+│ +    project_tools,
+│ +)
+│ +
+│ +SECRET = "[REDACTED]"
+│ +
+│ +
+│ +def _base_events() -> list[dict[str, object]]:
+│ +    session_id = str(uuid4())
+│ +    run_id = str(uuid4())
+│ +    parent_run_id = str(uuid4())
+│ +    return [
+│ +        {
+│ +            "sequence": 1,
+│ +            "event_type": "run.created",
+│ +            "occurred_at": "2026-01-01T00:00:00+00:00",
+│ +            "session_id": session_id,
+│ +            "run_id": run_id,
+│ +            "agent_id": "agent-1",
+│ +            "metadata": {
+│ +                "parent_run_id": parent_run_id,
+│ +                "task_id": "task-1",
+│ +                "parent_task_id": "task-root",
+│ +                "api_key": [REDACTED],
+│ +            },
+│ +            "payload": {"token": [REDACTED],
+│ +        },
+│ +        {
+│ +            "sequence": 2,
+│ +            "event_type": "run.started",
+│ +            "occurred_at": "2026-01-01T00:00:01+00:00",
+│ +            "session_id": session_id,
+│ +            "run_id": run_id,
+│ +            "state": "running",
+│ +        },
+│ +        {
+│ +            "sequence": 3,
+│ +            "event_type": "tool.call_requested",
+│ +            "occurred_at": "2026-01-01T00:00:02+00:00",
+│ +            "session_id": session_id,
+│ +            "run_id": run_id,
+│ +            "call_id": "call-1",
+│ +            "tool_name": "<script>read_file</script>",
+│ +            "payload": {"arguments": {"api_key": [REDACTED],
+│ +        },
+│ +        {
+│ +            "sequence": 4,
+│ +            "event_type": "tool.execution_completed",
+│ +            "occurred_at": "2026-01-01T00:00:03+00:00",
+│ +            "session_id": session_id,
+│ +            "run_id": run_id,
+│ +            "execution_id": "exec-1",
+│ +            "result": {
+│ +                "call_id": "call-1",
+│ +                "name": "read_file",
+│ +                "result": SECRET,
+│ +                "is_error": False,
+│ +            },
+│ +        },
+│ +        {
+│ +            "sequence": 5,
+│ +            "event_type": "tool.execution_failed",
+│ +            "occurred_at": "2026-01-01T00:00:04+00:00",
+│ +            "session_id": session_id,
+│ … omitted 179 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_inspector_server.py
+│ @@ -0,0 +1,399 @@
+│ +"""Red-first tests for the optional stdlib inspector server and CLI command."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import json
+│ +from uuid import uuid4
+│ +
+│ +import pytest
+│ +
+│ +import yantra.cli as cli
+│ +from yantra.inspector.server import (
+│ +    InspectorConfigurationError,
+│ +    InspectorServer,
+│ +    is_loopback_host,
+│ +)
+│ +from yantra.runtime.service.ipc import ServiceAuthorizationError
+│ +
+│ +SECRET = "[REDACTED]"
+│ +SESSION_ID = str(uuid4())
+│ +RUN_ID = str(uuid4())
+│ +
+│ +
+│ +def _events() -> list[dict[str, object]]:
+│ +    return [
+│ +        {
+│ +            "sequence": 1,
+│ +            "event_type": "run.created",
+│ +            "occurred_at": "2026-01-01T00:00:00+00:00",
+│ +            "session_id": SESSION_ID,
+│ +            "run_id": RUN_ID,
+│ +            "agent_id": "agent-1",
+│ +            "metadata": {"parent_run_id": str(uuid4()), "api_key": [REDACTED],
+│ +            "payload": {"api_key": [REDACTED],
+│ +        },
+│ +        {
+│ +            "sequence": 2,
+│ +            "event_type": "run.started",
+│ +            "occurred_at": "2026-01-01T00:00:01+00:00",
+│ +            "session_id": SESSION_ID,
+│ +            "run_id": RUN_ID,
+│ +            "state": "running",
+│ +        },
+│ +        {
+│ +            "sequence": 3,
+│ +            "event_type": "tool.call_requested",
+│ +            "occurred_at": "2026-01-01T00:00:02+00:00",
+│ +            "session_id": SESSION_ID,
+│ +            "run_id": RUN_ID,
+│ +            "call_id": "call-1",
+│ +            "tool_name": "<script>alert(1)</script>",
+│ +            "payload": {"arguments": {"token": [REDACTED],
+│ +        },
+│ +        {
+│ +            "sequence": 4,
+│ +            "event_type": "tool.execution_completed",
+│ +            "occurred_at": "2026-01-01T00:00:03+00:00",
+│ +            "session_id": SESSION_ID,
+│ +            "run_id": RUN_ID,
+│ +            "execution_id": "exec-1",
+│ +            "result": {
+│ +                "call_id": "call-1",
+│ +                "name": "<script>alert(1)</script>",
+│ +                "result": SECRET,
+│ +                "is_error": False,
+│ +            },
+│ +        },
+│ +        {
+│ +            "sequence": 5,
+│ +            "event_type": "run.failed",
+│ +            "occurred_at": "2026-01-01T00:00:04+00:00",
+│ +            "session_id": SESSION_ID,
+│ +            "run_id": RUN_ID,
+│ +            "state": "failed",
+│ +            "error_code": "provider_error",
+│ +            "termination_reason": "error",
+│ +            "message": f"failed with api_key=[REDACTED]",
+│ +        },
+│ … omitted 321 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/inspector/projection.py
+│ @@ -14,8 +14,12 @@
+│  from decimal import Decimal, InvalidOperation
+│  from typing import cast
+│
+│ -from yantra.cli_events import _safe_text  # pyright: ignore[reportPrivateUsage]
+│ -from yantra.cli_events import render_event, render_status, status_label
+│ +from yantra.cli_events import (
+│ +    _safe_text,  # pyright: ignore[reportPrivateUsage]
+│ +    render_event,
+│ +    render_status,
+│ +    status_label,
+│ +)
+│  from yantra.cli_runtime import ServiceClient
+│  from yantra.observability.logging import redact_mapping
+│
+│ tests/unit/test_v1_inspector_server.py
+│ @@ -190,7 +190,7 @@
+│              assert status == 401
+│              status, _, _ = await _request(
+│                  port,
+│ -                "/api/runs/{}/{}/timeline".format(SESSION_ID, RUN_ID),
+│ +                f"/api/runs/{SESSION_ID}/{RUN_ID}/timeline",
+│                  headers={"Authorization": f"Basic {server.token}"},
+│              )
+│              assert status == 401
+│ src/yantra/inspector/projection.py
+│ @@ -21,7 +21,6 @@
+│      status_label,
+│  )
+│  from yantra.cli_runtime import ServiceClient
+│ -from yantra.observability.logging import redact_mapping
+│
+│  _EVENT_KIND_STATUS: dict[str, str] = {
+│      "run.queued": "queued",
+│ src/yantra/inspector/projection.py
+│ @@ -46,7 +46,6 @@
+│      "error_code",
+│      "termination_reason",
+│      "activity",
+│ -    "reason",
+│  )
+│  _FAILURE_EVENT_TYPES = frozenset(
+│      {"run.failed", "run.outcome_unknown", "run.partial", "tool.execution_failed"}
+│ src/yantra/inspector/projection.py
+│ @@ -59,7 +59,6 @@
+│  )
+│  _MAX_PAGES = 100
+│  _PAGE_LIMIT = 256
+│ -_MAX_MESSAGE_LENGTH = 200
+│
+│
+│  def _text(value: object, *, max_length: int = 160) -> str | None:
+│ src/yantra/inspector/projection.py
+│ @@ -100,14 +100,6 @@
+│      if mapped is not None:
+│          return mapped
+│      return "outcome unknown"
+│ -
+│ -
+│ -def _redacted_text(value: object, *, max_length: int = _MAX_MESSAGE_LENGTH) -> str | None:
+│ -    """Redact secret-shaped text, then apply the shared bounded allowlist."""
+│ -    if value is None:
+│ -        return None
+│ -    redacted = redact_mapping({"value": value}).get("value")
+│ -    return _text(redacted, max_length=max_length)
+│
+│
+│  def _details(event: Mapping[str, object]) -> dict[str, str]:
+│ src/yantra/inspector/projection.py
+│ @@ -402,7 +402,6 @@
+│          kind = _event_type(event)
+│          error_code = _text(event.get("error_code"), max_length=128)
+│          termination_reason = _text(event.get("termination_reason"), max_length=128)
+│ -        reason = _text(event.get("reason"), max_length=128)
+│          raw_state = event.get("state")
+│          if raw_state is None:
+│              raw_state = event.get("status")
+│ @@ -411,13 +410,11 @@
+│              kind not in _FAILURE_EVENT_TYPES
+│              and error_code is None
+│              and termination_reason is None
+│ -            and reason is None
+│              and state_label != "outcome unknown"
+│          ):
+│              continue
+│ -        message = None
+│ -        if kind in _FAILURE_EVENT_TYPES:
+│ -            message = _redacted_text(event.get("message"))
+│ +        # Free-form messages are deliberately not projected: only structured,
+│ +        # bounded reason codes and identifying fields are safe to display.
+│          failures.append(
+│              {
+│                  "sequence": _sequence(event),
+│ @@ -426,9 +423,7 @@
+│                  "state": state_label,
+│                  "error_code": error_code,
+│                  "termination_reason": termination_reason,
+│ -                "reason": reason,
+│                  "tool_name": _text(event.get("tool_name"), max_length=128),
+│ -                "message": message,
+│              }
+│          )
+│      return failures
+│ tests/unit/test_v1_inspector_projection.py
+│ @@ -209,6 +209,8 @@
+│      for failure in failures:
+│          assert "raw_result" not in failure
+│          assert "payload" not in failure
+│ +        assert "message" not in failure
+│ +        assert "reason" not in failure
+│
+│
+│  def test_export_filters_by_type_and_time_range() -> None:
+│ docs/features/inspector.md
+│ @@ -1,40 +1,73 @@
+│  # Visual Inspector
+│
+│  ## Overview
+│ -Optional future Next.js/TypeScript/Tailwind interface for authorized execution inspection and approval.
+│ +Optional run inspector over the authenticated runtime service. A dependency-free Python standard-library backend is implemented; a Next.js/TypeScript/Tailwind frontend is a planned candidate presentation layer, not required for core functionality. The inspector runs only when explicitly opened (`yantra inspect`).
+│ +
+│  ## Motivation
+│  Timelines and structured histories make complex runs easier to understand without coupling the headless SDK to a UI.
+│ +
+│  ## Functional requirements
+│  1. `YANTRA-INSPECTOR-001`: Display execution timeline, states, model/tool calls, sessions, workflow graph, skills, usage/cost-if-known, and errors.
+│ -2. `YANTRA-INSPECTOR-002`: Support authorized execution comparison and approval queue with decision binding.
+│ +2. `YANTRA-INSPECTOR-002`: Support authorized execution comparison and approval queue with decision binding. (Planned frontend scope; not implemented in the current read-only backend.)
+│  3. `YANTRA-INSPECTOR-003`: Operate solely through versioned APIs; never access DB directly.
+│ +
+│  ## Non-functional requirements
+│  Security: tenant auth, CSP, output escaping. Performance: paginated timeline. Reliability: tolerate event gaps. Scalability: read models. Maintainability: independent release.
+│ +
+│  ## Architecture
+│ -Independent web app consuming service read APIs; not required for SDK or workers.
+│ +Implemented backend package `yantra.inspector`:
+│ +- `projection.py`: pure projections from redacted service event pages (`RuntimeServiceClient.events_page` / `run_status`) into timeline, task DAG, tool outcomes, cost estimate and failure details. All strings pass through `yantra.cli_events` allowlists/bounded text; raw payloads, tool results, model output and free-form messages are never included.
+│ +- `export.py`: filtered JSON export by event type and ISO-8601 time range, bounded by event count and UTF-8 byte size.
+│ +- `server.py`: stdlib `asyncio` HTTP server bound to `127.0.0.1` by default. Non-loopback binding is refused unless TLS certificate and key paths are supplied. Every request requires an ephemeral bearer token generated at startup, compared with `hmac.compare_digest`. Responses set `Cache-Control: no-store`, a strict CSP and `X-Content-Type-Options: nosniff`; no CORS headers are emitted. Endpoints are GET-only and every read re-fetches events through the runtime service client so the service reauthorizes the read.
+│ +- `yantra inspect <session_id> <run_id> [--host] [--port] [--tls-cert --tls-key]` opens the server explicitly and prints the one-time token. The core runtime does not import the inspector or any presentation dependency.
+│ +
+│ +Planned/candidate frontend: an independent Next.js/TypeScript/Tailwind web app consuming these versioned HTTP endpoints, retained only if benchmark evidence justifies it. There is no permanent Next.js server and no committed frontend.
+│ +
+│  ## Data flow
+│ -Browser auth -> scoped API -> redacted event/read model -> timeline; approval posts bound decision.
+│ +CLI opens inspector -> connects to local runtime service -> server binds loopback (TLS for remote) -> browser/API client sends bearer token -> server fetches redacted event pages via service client (reauthorized per read) -> projection/export -> timeline/HTML response. Browser-side approval actions remain planned.
+│ +
+│  ## Interfaces
+│ -Future HTTP API; no frontend exists.
+│ +Implemented HTTP API (GET only, `Authorization: [REDACTED] <token>`):
+│ +- `/api/runs/{session_id}/{run_id}/timeline`
+│ +- `/api/runs/{session_id}/{run_id}/dag`
+│ +- `/api/runs/{session_id}/{run_id}/tools`
+│ +- `/api/runs/{session_id}/{run_id}/cost`
+│ +- `/api/runs/{session_id}/{run_id}/failures`
+│ +- `/api/runs/{session_id}/{run_id}/export?types=&since=&until=`
+│ +- `/` and `/runs/{session_id}/{run_id}`: minimal server-rendered HTML view.
+│ +
+│ +A server instance is scoped to the single explicit session/run supplied to `yantra inspect`. Filters with invalid event types or malformed/non-timezone timestamps return HTTP 400. Service authorization failures return HTTP 403.
+│ +
+│  ## Persistence
+│ -Service owns all persistence; UI state is non-authoritative.
+│ +Service owns all persistence; the inspector stores no state and UI state is non-authoritative.
+│ +
+│  ## Configuration
+│ -API origin, auth provider, retention display and feature flags.
+│ +`yantra inspect` accepts `--host` (default `127.0.0.1`), `--port` (default `8765`), and `--tls-cert` / `--tls-key`. A non-loopback host requires both TLS paths. The ephemeral bearer token is printed once to the opener and never placed in the URL.
+│ +
+│  ## Security
+│ -No secrets/full content by default; XSS defenses; audit administrative actions.
+│ +No secrets/full content by default; XSS defenses via output escaping; strict CSP and `no-store`; no CORS headers; loopback default; TLS required off-loopback; per-read service reauthorization; bearer token compared in constant time. Approval/audit mutation endpoints are not implemented.
+│ +
+│  ## Error handling
+│ -Show stale/gapped data and refresh state; never imply event replay performed action.
+│ +Show stale/gapped data and refresh state; never imply event replay performed action. Malformed requests return 400, unauthorized requests 401, non-GET requests 405, unknown or out-of-scope run paths 404, service read failures 502.
+│ +
+│  ## Observability
+│ -UI API latency/errors and audited approval actions.
+│ +UI API latency/errors and audited approval actions (planned). Backend returns generic error codes without raw service payloads or tracebacks.
+│ +
+│  ## Testing
+│ -Auth/tenant isolation, XSS, stale approval, API compatibility, accessibility.
+│ +Unit tests cover projection redaction (including seeded secret canaries), task DAG parent links, tool outcomes, null cost without usage, cost/token totals when present, failure details, export filtering/size bounds, HTTP auth rejection (401), GET-only routing, headers, HTML escaping, 403 mapping and non-loopback TLS refusal on ephemeral ports.
+│ +
+│  ## Acceptance criteria
+│ -Headless SDK works with UI absent; UI uses only documented API; cross-tenant and injection tests pass; timeline detects sequence gaps.
+│ +Headless SDK works with UI absent; inspector not imported by core; inspector uses only documented service reads; seeded secrets absent from all projections/exports/HTML; timeline detects sequence gaps; non-loopback without TLS refused; missing/wrong bearer token rejected; filtered export is bounded. Cross-tenant and authenticated approval queue tests remain for the planned frontend.
+│ +
+│  ## Dependencies
+│ -Event schema, service APIs, authentication.
+│ +Event schema, runtime service client APIs, `yantra.cli_events` allowlists. Standard library only for the backend.
+│ +
+│  ## Priority
+│ … omitted 10 diff line(s) across 1 additional file(s)/section(s)
+Implemented the optional run inspector backend (no commit created).
+
+Changed files
+- Added src/yantra/inspector/__init__.py
+- Added src/yantra/inspector/projection.py — pure projections for timeline, task DAG, tool outcomes, cost/tokens, failure details; all strings pass through cli_events allowlists/bounded text; raw payloads/results/output never included
+- Added src/yantra/inspector/export.py — filtered JSON export by event type and timezone-aware ISO time range, bounded by event count and UTF-8 bytes
+- Added src/yantra/inspector/server.py — stdlib asyncio HTTP server, loopback default, TLS required off-loopback, one-time ephemeral bearer token with hmac.compare_digest, GET-only routes, no CORS, no-store/CSP/nosniff headers, per-read service reauthorization, minimal escaped HTML view
+- Added src/yantra/inspector/launcher coverage via run_inspect_command in server.py
+- Modified src/yantra/cli.py — only the `inspect` subparser and dispatch branch
+- Added tests/unit/test_v1_inspector_projection.py (8 tests)
+- Added tests/unit/test_v1_inspector_server.py (7 tests)
+- Updated docs/features/inspector.md — backend marked Implemented, Next.js frontend marked Planned/candidate
+
+Verification actually run
+- `uv run ruff check .` — passed
+- `uv run ruff format --check .` — 392 files formatted
+- `uv run pyright` — 0 errors, strict mode
+- `uv run pytest -q tests/unit -k "inspector or cli"` — 170 passed, 3301 deselected
+- `uv run pytest -q` — 3434 passed, 37 skipped (existing optional-dependency/Postgres skips)
+- New inspector tests: 13 passed
+
+Deviations / assumptions
+- Free-form failure `message` and `reason` fields are deliberately not projected; only structured error_code/termination_reason/state/tool identifiers are included. This avoids the shared log redactor's gap around `Authorization: [REDACTED] *** leaving the token text after replacing "Bearer".
+- Cost stays null unless provider-reported usage/cost fields are actually present; tokens and provider_reported_cost_usd are summed, never estimated from pricing.
+- Server is scoped to the single explicit session/run passed to `yantra inspect`; other run paths return 404.
+- Pagination in fetch_run_events is capped at 100 pages and deduplicates by sequence.
+
+LANE NOTES
+- Pre-existing/unrelated working-tree files observed and untouched: modified dream_build.md, untracked PROGRESS.md, PDF, docs/review/, and parallel desktop-lane files (src/yantra/desktop/, docs/features/desktop.md, scripts/desktop_toolkit_benchmark.py, tests/unit/test_v1_desktop.py).
+- Shared redaction in yantra/observability/logging.py leaves bearer token values after `Authorization: [REDACTED] *** out of this lane's scope, worth a separate security fix so other surfaces using it do not leak tokens.
+
+session_id: local-a1f7d3f409b0ea51d37363b2ae0d35de33abdfab87f43534fc674085bda47f9c
+EXIT=0

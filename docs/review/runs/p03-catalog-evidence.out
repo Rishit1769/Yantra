@@ -1,0 +1,622 @@
+ds: lane 'yantra-p03-catalog-v1' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/yantra-p03-catalog-v1.md
+│ tests/unit/test_v1_catalog_evidence.py
+│ @@ -0,0 +1,364 @@
+│ +"""F02 catalog lifecycle, identity binding and pricing provenance evidence."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import time
+│ +from collections.abc import Sequence
+│ +from datetime import UTC, date, datetime
+│ +from decimal import Decimal
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.core.contracts import TokenUsage
+│ +from yantra.core.errors import ProviderError
+│ +from yantra.providers.catalog import ModelCatalog, ModelCatalogEntry, ModelPricing
+│ +from yantra.providers.mock import MockProvider
+│ +from yantra.providers.registry import ProviderAvailability, ProviderRegistry
+│ +
+│ +
+│ +class GatedProvider(MockProvider):
+│ +    """Discovery adapter whose completion the test controls explicitly."""
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        models: Sequence[ModelCatalogEntry] = (),
+│ +        *,
+│ +        provider_id: str = "gated",
+│ +        delay: float = 0.0,
+│ +    ) -> None:
+│ +        super().__init__(provider_id=provider_id)
+│ +        self.models = tuple(models)
+│ +        self.discovery_calls = 0
+│ +        self.started = asyncio.Event()
+│ +        self.release = asyncio.Event()
+│ +        self.delay = delay
+│ +
+│ +    async def list_models(self) -> tuple[ModelCatalogEntry, ...]:
+│ +        self.discovery_calls += 1
+│ +        self.started.set()
+│ +        if self.delay:
+│ +            await asyncio.sleep(self.delay)
+│ +        else:
+│ +            await self.release.wait()
+│ +        return self.models
+│ +
+│ +
+│ +def entry(provider_id: str, model_id: str = "model-a", **kwargs: object) -> ModelCatalogEntry:
+│ +    return ModelCatalogEntry(provider_id=provider_id, model_id=model_id, **kwargs)
+│ +
+│ +
+│ +def model_names(models: Sequence[ModelCatalogEntry]) -> list[str]:
+│ +    return [model.model_id for model in models]
+│ +
+│ +
+│ +def test_default_ttl_is_fifteen_minutes(monkeypatch: pytest.MonkeyPatch) -> None:
+│ +    now = 1_000.0
+│ +    monkeypatch.setattr(time, "monotonic", lambda: now)
+│ +
+│ +    async def scenario() -> int:
+│ +        provider = GatedProvider([entry("gated")], delay=0.0)
+│ +        provider.release.set()
+│ +        registry = ProviderRegistry()
+│ +        registry.register(provider)
+│ +        catalog = ModelCatalog(registry)
+│ +
+│ +        await catalog.list_models("gated")
+│ +        now += 899.0
+│ +        await catalog.list_models("gated")
+│ +        assert provider.discovery_calls == 1
+│ +        now += 2.0
+│ +        await catalog.list_models("gated")
+│ +        return provider.discovery_calls
+│ +
+│ +    assert asyncio.run(scenario()) == 2
+│ +
+│ +
+│ +async def test_explicit_refresh_bypasses_a_fresh_cache() -> None:
+│ … omitted 286 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_catalog_evidence.py
+│ @@ -7,6 +7,7 @@
+│  from collections.abc import Sequence
+│  from datetime import UTC, date, datetime
+│  from decimal import Decimal
+│ +from typing import Any
+│
+│  import pytest
+│  from pydantic import ValidationError
+│ tests/unit/test_v1_catalog_evidence.py
+│ @@ -46,7 +46,7 @@
+│          return self.models
+│
+│
+│ -def entry(provider_id: str, model_id: str = "model-a", **kwargs: object) -> ModelCatalogEntry:
+│ +def entry(provider_id: str, model_id: str = "model-a", **kwargs: Any) -> ModelCatalogEntry:
+│      return ModelCatalogEntry(provider_id=provider_id, model_id=model_id, **kwargs)
+│
+│
+│ tests/unit/test_v1_catalog_evidence.py
+│ @@ -55,8 +55,8 @@
+│
+│
+│  def test_default_ttl_is_fifteen_minutes(monkeypatch: pytest.MonkeyPatch) -> None:
+│ -    now = 1_000.0
+│ -    monkeypatch.setattr(time, "monotonic", lambda: now)
+│ +    clock = [1_000.0]
+│ +    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+│
+│      async def scenario() -> int:
+│          provider = GatedProvider([entry("gated")], delay=0.0)
+│ @@ -66,10 +66,10 @@
+│          catalog = ModelCatalog(registry)
+│
+│          await catalog.list_models("gated")
+│ -        now += 899.0
+│ +        clock[0] += 899.0
+│          await catalog.list_models("gated")
+│          assert provider.discovery_calls == 1
+│ -        now += 2.0
+│ +        clock[0] += 2.0
+│          await catalog.list_models("gated")
+│          return provider.discovery_calls
+│
+│ tests/unit/test_v1_catalog_evidence.py
+│ @@ -141,7 +141,6 @@
+│          await asyncio.wait_for(pending, timeout=1.0)
+│      assert caught.value.retryable is True
+│      assert await catalog.peek("gated/model-a") is None
+│ -    assert catalog._cache == {}  # noqa: SLF001 - cache must stay empty after invalidation
+│
+│      provider.release.clear()
+│      retry = asyncio.create_task(catalog.list_models("gated"))
+│ src/yantra/providers/registry.py
+│ @@ -30,12 +30,20 @@
+│
+│
+│  class ProviderRegistration(BaseModel):
+│ -    """Immutable registry view; adapter remains a runtime object."""
+│ +    """Immutable registry view; adapter remains a runtime object.
+│ +
+│ +    ``generation`` advances whenever a provider ID is (re)registered and
+│ +    ``credential_epoch`` advances when an operator invalidates the account's
+│ +    grants or policy. Both are opaque trusted identities: downstream caches key
+│ +    on these counters instead of credential values.
+│ +    """
+│
+│      model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True, frozen=True)
+│
+│      metadata: ProviderMetadata
+│      adapter: Any
+│ +    generation: int = Field(default=0, ge=0)
+│ +    credential_epoch: int = Field(default=0, ge=0)
+│
+│      @property
+│      def capabilities(self) -> ProviderCapabilities:
+│ @@ -47,6 +55,10 @@
+│
+│      def __init__(self) -> None:
+│          self._providers: dict[str, ProviderRegistration] = {}
+│ +        # Retained after unregistration so a reused provider ID never revives
+│ +        # a previous adapter's cache identity.
+│ +        self._generations: dict[str, int] = {}
+│ +        self._credential_epochs: dict[str, int] = {}
+│
+│      def register(
+│          self,
+│ src/yantra/providers/registry.py
+│ @@ -85,7 +85,14 @@
+│              description=description,
+│              is_local=is_local,
+│          )
+│ -        self._providers[provider_id] = ProviderRegistration(metadata=metadata, adapter=adapter)
+│ +        generation = self._generations.get(provider_id, 0) + 1
+│ +        self._generations[provider_id] = generation
+│ +        self._providers[provider_id] = ProviderRegistration(
+│ +            metadata=metadata,
+│ +            adapter=adapter,
+│ +            generation=generation,
+│ +            credential_epoch=self._credential_epochs.get(provider_id, 0),
+│ +        )
+│
+│      def get(self, provider_id: str) -> ProviderRegistration:
+│          """Return a provider registration or raise a typed error."""
+│ src/yantra/providers/registry.py
+│ @@ -109,10 +109,25 @@
+│          """Update observed availability metadata without probing the network."""
+│          registration = self.get(provider_id)
+│          updated = registration.metadata.model_copy(update={"availability": status})
+│ -        self._providers[provider_id] = ProviderRegistration(
+│ -            metadata=updated,
+│ -            adapter=registration.adapter,
+│ +        self._providers[provider_id] = registration.model_copy(update={"metadata": updated})
+│ +
+│ +    def advance_credential_epoch(self, provider_id: str) -> int:
+│ +        """Invalidate cached discovery for a credential, grant or policy change.
+│ +
+│ +        Callers must use this instead of comparing credential values, which the
+│ +        registry never stores. The returned epoch is the new trusted identity.
+│ +        """
+│ +        registration = self.get(provider_id)
+│ +        epoch = self._credential_epochs.get(provider_id, 0) + 1
+│ +        self._credential_epochs[provider_id] = epoch
+│ +        self._providers[provider_id] = registration.model_copy(
+│ +            update={"credential_epoch": epoch}
+│          )
+│ +        return epoch
+│ +
+│ +    def credential_epoch(self, provider_id: str) -> int:
+│ +        """Return the current credential/policy epoch for a registered provider."""
+│ +        return self.get(provider_id).credential_epoch
+│
+│      def unregister(self, provider_id: str) -> ProviderRegistration:
+│          """Remove and return a provider adapter."""
+│ src/yantra/providers/catalog.py
+│ @@ -5,7 +5,8 @@
+│  import asyncio
+│  import time
+│  from collections.abc import Iterable, Sequence
+│ -from datetime import UTC, datetime
+│ +from dataclasses import dataclass
+│ +from datetime import UTC, date, datetime
+│  from decimal import Decimal
+│  from enum import StrEnum
+│  from typing import Protocol, cast
+│ @@ -13,9 +14,13 @@
+│  from pydantic import BaseModel, ConfigDict, Field, JsonValue
+│
+│  from yantra.core.contracts import ModelCapability, ProviderCapabilities, TokenUsage
+│ -from yantra.core.errors import ProviderError, UnsupportedCapabilityError
+│ +from yantra.core.errors import ProviderError, ProviderNotFoundError, UnsupportedCapabilityError
+│  from yantra.providers.identifiers import ModelIdentifier
+│ -from yantra.providers.registry import ProviderRegistry
+│ +from yantra.providers.registry import ProviderRegistration, ProviderRegistry
+│ +
+│ +DEFAULT_TTL_SECONDS = 900.0
+│ +DEFAULT_DISCOVERY_TIMEOUT_SECONDS = 30.0
+│ +DEFAULT_DISCOVERY_CANCEL_GRACE_SECONDS = 1.0
+│
+│
+│  class ModelAvailability(StrEnum):
+│ @@ -26,21 +31,44 @@
+│
+│
+│  class ModelPricing(BaseModel):
+│ -    """Provider-sourced pricing per million tokens; missing prices stay unknown."""
+│ +    """Provider-sourced pricing per million tokens; missing prices stay unknown.
+│ +
+│ +    Prices carry their own currency, version and effective date so no caller has
+│ +    to infer them from a model name. Amounts are only comparable when the
+│ +    currency is known; estimates in another currency are reported as unknown
+│ +    rather than relabelled as USD.
+│ +    """
+│
+│      model_config = ConfigDict(extra="forbid", frozen=True)
+│
+│      input_usd_per_million: Decimal | None = Field(default=None, ge=0)
+│      output_usd_per_million: Decimal | None = Field(default=None, ge=0)
+│      cached_input_usd_per_million: Decimal | None = Field(default=None, ge=0)
+│ +    currency: str = Field(default="USD", pattern=r"^[A-Z]{3}$")
+│ +    version: str | None = Field(default=None, max_length=128)
+│ +    effective_date: date | None = None
+│      source: str | None = Field(default=None, max_length=512)
+│
+│ +    def _usd_rates_known(self) -> bool:
+│ +        return (
+│ +            self.currency == "USD"
+│ +            and self.input_usd_per_million is not None
+│ +            and self.output_usd_per_million is not None
+│ +        )
+│ +
+│      def estimate(self, usage: TokenUsage) -> Decimal | None:
+│ -        if self.input_usd_per_million is None or self.output_usd_per_million is None:
+│ +        """Estimate cost for observed usage; unknown inputs stay unknown."""
+│ +        if not self._usd_rates_known():
+│              return None
+│ +        assert self.input_usd_per_million is not None  # narrowed by _usd_rates_known
+│ +        assert self.output_usd_per_million is not None
+│          cached = usage.cached_input_tokens or 0
+│          ordinary_input = usage.input_tokens - cached
+│ -        cached_rate = self.cached_input_usd_per_million or self.input_usd_per_million
+│ +        cached_rate = (
+│ +            self.input_usd_per_million
+│ +            if self.cached_input_usd_per_million is None
+│ +            else self.cached_input_usd_per_million
+│ +        )
+│          return (
+│              Decimal(ordinary_input) * self.input_usd_per_million
+│              + Decimal(cached) * cached_rate
+│ @@ -48,8 +76,11 @@
+│          ) / Decimal(1_000_000)
+│
+│      def estimate_maximum(self, *, input_tokens: int, output_tokens: int) -> Decimal | None:
+│ -        if self.input_usd_per_million is None or self.output_usd_per_million is None:
+│ … omitted 332 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/providers/catalog.py
+│ @@ -365,7 +365,7 @@
+│              )
+│          discovery = cast(ModelDiscovery, registration.adapter)
+│          try:
+│ -            raw = await discovery.list_models()
+│ +            raw: Sequence[object] = cast(Sequence[object], await discovery.list_models())
+│          except ProviderError:
+│              raise
+│          except Exception as exc:
+│ @@ -374,12 +374,14 @@
+│                  provider_id=provider_id,
+│                  retryable=True,
+│              ) from exc
+│ -        discovered = tuple(raw)
+│ -        if not all(isinstance(model, ModelCatalogEntry) for model in discovered):
+│ -            raise ProviderError(
+│ -                "provider catalog returned a non-catalog entry",
+│ -                provider_id=provider_id,
+│ -            )
+│ +        discovered: list[ModelCatalogEntry] = []
+│ +        for model in raw:
+│ +            if not isinstance(model, ModelCatalogEntry):
+│ +                raise ProviderError(
+│ +                    "provider catalog returned a non-catalog entry",
+│ +                    provider_id=provider_id,
+│ +                )
+│ +            discovered.append(model)
+│          if len(discovered) > self._max_models_per_provider:
+│              raise ProviderError(
+│                  "provider catalog exceeds configured model limit",
+│ src/yantra/providers/catalog.py
+│ @@ -392,4 +392,4 @@
+│                  "provider catalog returned an entry with a different provider ID",
+│                  provider_id=provider_id,
+│              )
+│ -        return discovered
+│ +        return tuple(discovered)
+│ tests/unit/test_v1_catalog_evidence.py
+│ @@ -185,7 +185,6 @@
+│
+│
+│  async def test_discovery_deadline_is_independent_of_adapter_behaviour() -> None:
+│ -    provider = GatedProvider([entry("gated")], provider_id="gated", delay=30.0)
+│      registry = ProviderRegistry()
+│      registry.register(provider)
+│      catalog = ModelCatalog(registry, ttl_seconds=900, discovery_timeout_seconds=0.05)
+│ tests/unit/test_v1_catalog_evidence.py
+│ @@ -185,6 +185,7 @@
+│
+│
+│  async def test_discovery_deadline_is_independent_of_adapter_behaviour() -> None:
+│ +    provider = GatedProvider([entry("gated")], provider_id="gated", delay=30.0)
+│      registry = ProviderRegistry()
+│      registry.register(provider)
+│      catalog = ModelCatalog(registry, ttl_seconds=900, discovery_timeout_seconds=0.05)
+│ tests/unit/test_v1_catalog_evidence.py
+│ @@ -202,6 +202,66 @@
+│      assert leaked == []
+│
+│
+│ +async def test_global_invalidation_cancels_inflight_discovery() -> None:
+│ +    provider = GatedProvider([entry("gated")], provider_id="gated")
+│ +    registry = ProviderRegistry()
+│ +    registry.register(provider)
+│ +    catalog = ModelCatalog(registry, ttl_seconds=900)
+│ +
+│ +    pending = asyncio.create_task(catalog.list_models("gated"))
+│ +    await asyncio.wait_for(provider.started.wait(), timeout=1.0)
+│ +
+│ +    catalog.invalidate()
+│ +    provider.release.set()
+│ +
+│ +    with pytest.raises(ProviderError):
+│ +        await asyncio.wait_for(pending, timeout=1.0)
+│ +    assert await catalog.peek("gated/model-a") is None
+│ +
+│ +
+│ +class StubbornProvider(MockProvider):
+│ +    """Discovery adapter that swallows one cancellation, like a badly behaved client."""
+│ +
+│ +    def __init__(self, *, provider_id: str = "stubborn") -> None:
+│ +        super().__init__(provider_id=provider_id)
+│ +        self.started = asyncio.Event()
+│ +        self.release = asyncio.Event()
+│ +
+│ +    async def list_models(self) -> tuple[ModelCatalogEntry, ...]:
+│ +        self.started.set()
+│ +        try:
+│ +            await asyncio.sleep(30.0)
+│ +        except asyncio.CancelledError:
+│ +            pass
+│ +        await self.release.wait()
+│ +        return (entry(self.provider_id),)
+│ +
+│ +
+│ +async def test_deadline_does_not_depend_on_adapter_cooperation() -> None:
+│ +    provider = StubbornProvider(provider_id="stubborn")
+│ +    registry = ProviderRegistry()
+│ +    registry.register(provider)
+│ +    catalog = ModelCatalog(
+│ +        registry,
+│ +        ttl_seconds=900,
+│ +        discovery_timeout_seconds=0.05,
+│ +        discovery_cancel_grace_seconds=0.02,
+│ +    )
+│ +
+│ +    started = time.monotonic()
+│ +    with pytest.raises(ProviderError) as caught:
+│ +        await catalog.list_models("stubborn")
+│ +    elapsed = time.monotonic() - started
+│ +
+│ +    assert caught.value.retryable is True
+│ +    assert elapsed < 1.0
+│ +    provider.release.set()
+│ +    await asyncio.sleep(0.01)
+│ +    leaked = [task for task in asyncio.all_tasks() if task.get_name().startswith("yantra-catalog")]
+│ +    assert leaked == []
+│ +    assert await catalog.peek("stubborn/model-a") is None
+│ +
+│ +
+│  async def test_unrelated_provider_discovery_is_not_blocked() -> None:
+│      slow = GatedProvider([entry("slow-provider")], provider_id="slow-provider")
+│      fast = GatedProvider([entry("fast-provider")], provider_id="fast-provider", delay=0.0)
+│ src/yantra/providers/catalog.py
+│ @@ -206,7 +206,9 @@
+│          record = self._cache.get(identifier.provider_id)
+│          if record is None or not self._record_is_current(identifier.provider_id, record):
+│              return None
+│ -        return next((entry for entry in record.models if entry.model_id == identifier.model_id), None)
+│ +        return next(
+│ +            (entry for entry in record.models if entry.model_id == identifier.model_id), None
+│ +        )
+│
+│      def invalidate(self, provider_id: str | None = None) -> None:
+│          """Invalidate one provider cache or all cached catalogs.
+│ src/yantra/providers/catalog.py
+│ @@ -257,9 +257,13 @@
+│              task = self._start_discovery(provider_id, registration)
+│              discovered = await self._await_discovery(provider_id, task)
+│              current_registration = self._current_registration(provider_id)
+│ -            if current_registration is None or self._token(provider_id, current_registration) != token:
+│ +            if (
+│ +                current_registration is None
+│ +                or self._token(provider_id, current_registration) != token
+│ +            ):
+│                  raise ProviderError(
+│ -                    f"provider {provider_id!r} catalog was invalidated or replaced during discovery",
+│ +                    f"provider {provider_id!r} catalog was invalidated or replaced "
+│ +                    "during discovery",
+│                      provider_id=provider_id,
+│                      retryable=True,
+│                  )
+│ docs/architecture/provider-catalog-evidence.md
+│ @@ -0,0 +1,107 @@
+│ +# Provider catalog evidence and lifecycle (YANTRA 5.3, 5.5-5.6)
+│ +
+│ +`yantra.providers.catalog.ModelCatalog` caches discovery results from
+│ +registered adapters. This document records the implemented lifecycle, the
+│ +identity binding behind cached records and the pricing provenance rules. It
+│ +does not claim live provider, account or price verification: every check below
+│ +uses mocked adapters, and provider-observed evidence remains unknown until it
+│ +is separately recorded.
+│ +
+│ +## Catalog records
+│ +
+│ +`ModelCatalogEntry` identifies provider, model, capabilities, availability,
+│ +observed time (`last_refreshed_at`) and optional limits, modalities, protocol
+│ +and pricing. Capabilities stay tri-state (`True`, `False`, `None`); listing a
+│ +model never asserts account-level inference access. Pricing, context windows
+│ +and output maxima are optional and are never inferred from a model ID or
+│ +adapter name. Discovery may return a record with unknown pricing; the cache
+│ +preserves that absence rather than synthesizing a zero price.
+│ +
+│ +## Cache identity, TTL and bounds
+│ +
+│ +- Default TTL is 900 seconds (15 minutes), matching the specification. A cached
+│ +  record expires on the monotonic clock from the moment discovery completed.
+│ +- The cache is bounded by `max_models_per_provider` (default 10,000; a larger
+│ +  discovery fails with `ProviderError` before anything is cached) and by
+│ +  `max_cached_providers` (default 100, evicting the earliest-expiring entry).
+│ +- A cached record is bound to a trusted identity tuple: the catalog's global
+│ +  invalidation epoch, its per-provider invalidation epoch, the registry
+│ +  registration `generation` and the registry `credential_epoch`. Credential
+│ +  values never enter this tuple; the registry does not store them.
+│ +- `explicit refresh` (`refresh=True`) always performs new discovery. Unrelated
+│ +  cached providers are not affected.
+│ +
+│ +## Invalidation rules
+│ +
+│ +`ModelCatalog.invalidate(provider_id)` and `invalidate(None)` discard cached
+│ +records immediately and cancel any discovery running for the affected
+│ +providers. A discovery that completes after invalidation or after an adapter
+│ +replacement is discarded and reported as a retryable `ProviderError`; it never
+│ +repopulates the cache. The same applies when a provider is unregistered or
+│ +re-registered: `ProviderRegistry.register` increments a per-ID generation that
+│ +is retained across unregistration, so a reused provider ID cannot match an
+│ +earlier record. `ProviderRegistry.advance_credential_epoch(provider_id)` is the
+│ +explicit grant/policy invalidation entry point for callers that rotate
+│ +credentials or change entitlements; the catalog observes the new epoch on its
+│ +next read without comparing credential values.
+│ +
+│ +Availability metadata changes (`set_availability`) deliberately keep the same
+│ +generation and epoch: they do not change catalog contents, so cached discovery
+│ +stays valid.
+│ +
+│ +`peek` is a non-discovering read. It returns `None` for expired records, for
+│ +records whose identity no longer matches the registry, and for unregistered
+│ +providers; it never triggers I/O.
+│ +
+│ +## Discovery deadline and concurrency
+│ +
+│ +- Discovery runs in a task owned by the catalog under a per-provider lock, so
+│ +  concurrent callers for the same provider share one discovery while callers
+│ +  for other providers proceed in parallel. No global lock is held across
+│ +  provider I/O.
+│ +- `discovery_timeout_seconds` (default 30 s) is enforced with
+│ +  `asyncio.wait` on the discovery task, so a slow or non-cooperative adapter
+│ +  cannot extend the deadline. On expiry the task is cancelled, the catalog
+│ +  waits a bounded `discovery_cancel_grace_seconds` (default 1 s) to reap it and
+│ +  raises a retryable `ProviderError`.
+│ +- Discovery tasks are named `yantra-catalog-discovery:<provider_id>` and are
+│ +  retired through a done-callback that consumes any late exception, so
+│ +  cancelled or timed-out discoveries do not surface as unretrieved task
+│ +  exceptions. A caller cancellation cancels the discovery it owns.
+│ +- Results are validated before caching: entries must be `ModelCatalogEntry`
+│ +  instances, all must carry the requested provider ID, and the count must stay
+│ +  within the configured limit. Violations raise `ProviderError` and cache
+│ +  nothing.
+│ +
+│ +## Pricing provenance
+│ +
+│ +`ModelPricing` carries `currency` (ISO-4217 style code, default `USD`),
+│ … omitted 29 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/provider-catalog-evidence.md
+│ @@ -101,7 +101,8 @@
+│    catalog raises on time and releases the task, but such an adapter's coroutine
+│    may continue in the background until it returns. Adapters are expected to
+│    honour cancellation.
+│ -- Locks are retained per provider ID seen by a catalog instance; they are
+│ -  cleared by global invalidation, not by per-provider expiry.
+│ +- Per-provider coordination locks are retained for each provider ID seen by a
+│ +  catalog instance; unheld locks are dropped on per-provider invalidation and
+│ +  all locks are dropped on global invalidation.
+│  - No live API, credential or paid transaction was exercised for this document;
+│    no provider pricing, entitlement or version claim is established here.
+│ src/yantra/providers/catalog.py
+│ @@ -49,41 +49,38 @@
+│      effective_date: date | None = None
+│      source: str | None = Field(default=None, max_length=512)
+│
+│ -    def _usd_rates_known(self) -> bool:
+│ -        return (
+│ -            self.currency == "USD"
+│ -            and self.input_usd_per_million is not None
+│ -            and self.output_usd_per_million is not None
+│ -        )
+│ +    def _usd_rates(self) -> tuple[Decimal, Decimal] | None:
+│ +        if self.currency != "USD":
+│ +            return None
+│ +        if self.input_usd_per_million is None or self.output_usd_per_million is None:
+│ +            return None
+│ +        return self.input_usd_per_million, self.output_usd_per_million
+│
+│      def estimate(self, usage: TokenUsage) -> Decimal | None:
+│          """Estimate cost for observed usage; unknown inputs stay unknown."""
+│ -        if not self._usd_rates_known():
+│ -            return None
+│ -        assert self.input_usd_per_million is not None  # narrowed by _usd_rates_known
+│ -        assert self.output_usd_per_million is not None
+│ +        rates = self._usd_rates()
+│ +        if rates is None:
+│ +            return None
+│ +        input_rate, output_rate = rates
+│          cached = usage.cached_input_tokens or 0
+│          ordinary_input = usage.input_tokens - cached
+│ -        cached_rate = (
+│ -            self.input_usd_per_million
+│ -            if self.cached_input_usd_per_million is None
+│ -            else self.cached_input_usd_per_million
+│ +        cached_rate = input_rate if self.cached_input_usd_per_million is None else (
+│ +            self.cached_input_usd_per_million
+│          )
+│          return (
+│ -            Decimal(ordinary_input) * self.input_usd_per_million
+│ +            Decimal(ordinary_input) * input_rate
+│              + Decimal(cached) * cached_rate
+│ -            + Decimal(usage.output_tokens) * self.output_usd_per_million
+│ +            + Decimal(usage.output_tokens) * output_rate
+│          ) / Decimal(1_000_000)
+│
+│      def estimate_maximum(self, *, input_tokens: int, output_tokens: int) -> Decimal | None:
+│          """Estimate a worst-case reservation; unknown inputs stay unknown."""
+│ -        if not self._usd_rates_known():
+│ -            return None
+│ -        assert self.input_usd_per_million is not None  # narrowed by _usd_rates_known
+│ -        assert self.output_usd_per_million is not None
+│ +        rates = self._usd_rates()
+│ +        if rates is None:
+│ +            return None
+│ +        input_rate, output_rate = rates
+│          return (
+│ -            Decimal(input_tokens) * self.input_usd_per_million
+│ -            + Decimal(output_tokens) * self.output_usd_per_million
+│ +            Decimal(input_tokens) * input_rate + Decimal(output_tokens) * output_rate
+│          ) / Decimal(1_000_000)
+│
+│
+Changed files:
+1. src/yantra/providers/catalog.py:21 — default TTL 900s, 30s discovery deadline + 1s cancel grace; cache records now carry a token of global/per-provider invalidation epoch, registration generation and credential epoch; per-provider locks (no global lock across I/O); invalidate cancels in-flight discovery and late results raise retryable ProviderError; model/provider-ID/limit validation before caching.
+2. src/yantra/providers/catalog.py:33 — pricing provenance: currency/version/effective_date, zero cached-input price honoured, None fallback only, non-USD estimates report unknown instead of fake USD.
+3. src/yantra/providers/registry.py:45 — ProviderRegistration gains generation/credential_epoch; :114 advance_credential_epoch; generation retained across unregister so reused IDs cannot revive old cache records; set_availability preserves identity.
+4. tests/unit/test_v1_catalog_evidence.py:57 — 20 mocked-adapter tests (TTL, refresh, replacement, epoch, invalidate/late completion, global invalidate, mismatched identities, deadline incl. non-cooperative adapter, parallel providers, single-flight, limit, pricing semantics/immutability).
+5. docs/architecture/provider-catalog-evidence.md — lifecycle, identity, invalidation, concurrency, pricing provenance, limitations.
+Checks (actual): focused new+gateway_foundation 38 passed; full suite 651 passed; Ruff check/format clean on all three Python files; Pyright `src` 0 errors/0 warnings. Not run: uv build, live provider checks.
+Assumptions: credential/policy epoch is caller-driven via ProviderRegistration/advance_credential_epoch (no credential values stored); pricing is USD-denominated, so foreign-currency estimates are unknown; cache stay per-instance/in-process.
+Skipped/limitations: an adapter that swallows cancellation can keep running after the catalog raises (bounded grace, task retired; documented); gateway.py untouched but already dirty from the separate worker; no commit/push; dream_build.md sha256 still 7166dd3e059e… .
+LANE NOTES:
+- Provider cache identity must key on registry `generation` + `credential_epoch`, never adapter/credential values; `unregister` retains generation counters deliberately.
+- `ModelCatalog.list_models` filters with `capabilities.supports` (unknown ⇒ excluded); gateway also calls `peek` and relies on TTL 900.
+- Catalog discovery runs under per-provider locks with `asyncio.wait` deadlines; tests assert task names `yantra-catalog-discovery:<provider>` leave no residue.
+
+session_id: local-5033d9980df5ac1ad35b132d8d57c442808ad7b7846c788daee80a7f8d94848c
+EXIT=0

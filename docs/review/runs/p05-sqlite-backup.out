@@ -1,0 +1,734 @@
+FORCE lane sqlite-persistence fresh session (context limit)
+│ /Users/rishitsingh/.hermes/cache/scratch/probe_backup.py
+│ @@ -0,0 +1,23 @@
+│ +import os
+│ +import sqlite3
+│ +import tempfile
+│ +
+│ +d = tempfile.mkdtemp(dir="/Users/rishitsingh/.hermes/cache/scratch")
+│ +db = os.path.join(d, "db.sqlite")
+│ +c = sqlite3.connect(db, isolation_level=None)
+│ +c.execute("PRAGMA journal_mode=WAL")
+│ +c.execute("PRAGMA wal_autocheckpoint=1000")
+│ +c.execute("CREATE TABLE t (x TEXT)")
+│ +c.execute("BEGIN IMMEDIATE")
+│ +c.execute("INSERT INTO t VALUES ('a')")
+│ +c.execute("COMMIT")
+│ +print("wal size", os.path.getsize(db + "-wal"), "shm exists", os.path.exists(db + "-shm"))
+│ +ro = sqlite3.connect(f"file:{db}?mode=ro", uri=True, isolation_level=None)
+│ +out = os.path.join(d, "bak.sqlite")
+│ +dst = sqlite3.connect(out, isolation_level=None)
+│ +ro.backup(dst)
+│ +dst.close()
+│ +ro.close()
+│ +print("backup ok", os.path.getsize(out))
+│ +print(sqlite3.connect(out).execute("select * from t").fetchall())
+│ +print("files", sorted(p for p in os.listdir(d)))
+│ /Users/rishitsingh/.hermes/cache/scratch/probe_backup2.py
+│ @@ -0,0 +1,30 @@
+│ +import os
+│ +import sqlite3
+│ +import tempfile
+│ +
+│ +d = tempfile.mkdtemp(dir="/Users/rishitsingh/.hermes/cache/scratch")
+│ +db = os.path.join(d, "db.sqlite")
+│ +c = sqlite3.connect(db, isolation_level=None)
+│ +c.execute("PRAGMA journal_mode=WAL")
+│ +c.execute("PRAGMA wal_autocheckpoint=1000")
+│ +c.execute("CREATE TABLE t (x TEXT)")
+│ +for i in range(5):
+│ +    c.execute("BEGIN IMMEDIATE")
+│ +    c.execute("INSERT INTO t VALUES (?)", (str(i),))
+│ +    c.execute("COMMIT")
+│ +print("wal size", os.path.getsize(db + "-wal"))
+│ +ro = sqlite3.connect(f"file:{db}?mode=ro", uri=True, isolation_level=None)
+│ +out = os.path.join(d, "bak.sqlite")
+│ +dst = sqlite3.connect(out, isolation_level=None)
+│ +print("dst journal before", dst.execute("PRAGMA journal_mode").fetchone())
+│ +ro.backup(dst)
+│ +print("dst journal after", dst.execute("PRAGMA journal_mode").fetchone())
+│ +dst.close()
+│ +ro.close()
+│ +for suffix in ("", "-wal", "-shm"):
+│ +    p = out + suffix
+│ +    print(suffix or "main", os.path.getsize(p) if os.path.exists(p) else None)
+│ +print("rows with sidecars", sqlite3.connect(out).execute("select count(*) from t").fetchone())
+│ +os.unlink(out + "-wal")
+│ +os.unlink(out + "-shm")
+│ +print("rows without sidecars", sqlite3.connect(out).execute("select count(*) from t").fetchone())
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -0,0 +1,626 @@
+│ +"""Verified SQLite backup and restore primitives (dream_build.md §12.7, §12.8).
+│ +
+│ +Scope
+│ +-----
+│ +This module implements the backup/restore half of the approved SQLite
+│ +durability requirements:
+│ +
+│ +* a consistent snapshot produced with the standard SQLite backup API, so
+│ +  committed WAL content is included without copying a live ``-wal`` sidecar;
+│ +* full validation of a snapshot before it is published or made available:
+│ +  ``integrity_check``, ``foreign_key_check``, the migration ledger, the
+│ +  per-run event sequence and the identity fields recorded in every session,
+│ +  message and event row;
+│ +* restore onto a fresh, private path through a hidden same-directory staging
+│ +  file, with atomic publication only after validation succeeds. A failure
+│ +  never exposes a partial destination and never overwrites an existing file;
+│ +* a report that explicitly states a restored snapshot still requires effect
+│ +  reconciliation.
+│ +
+│ +Trust boundary
+│ +--------------
+│ +* Paths are host-supplied local file paths. In-memory targets, URI filenames,
+│ +  directories, non-regular files and symlinked destinations are refused.
+│ +* Destination files are created with owner-only permissions (``0600``) and a
+│ +  POSIX destination directory that is world-writable is refused.
+│ +* Publication uses a hard link, which fails instead of replacing an existing
+│ +  destination; filesystems without hard-link support fail closed rather than
+│ +  silently rewriting the target.
+│ +* Snapshots are validated while offline in a read-only connection. The
+│ +  adapter's live source is read through the backup API only; this module never
+│ +  copies ``db-wal``/``db-shm`` files and never opens a source for writing.
+│ +* Error messages contain no SQL text, payloads, credentials or absolute host
+│ +  paths.
+│ +
+│ +What this module deliberately does not claim
+│ +--------------------------------------------
+│ +* It does not wire backup/restore into the storage lifecycle, rotation,
+│ +  scheduling, encryption or retention; those are separate units.
+│ +* It does not reconcile external effects, merge post-backup evidence or
+│ +  deletion tombstones, or invalidate old leases. A verified restore is still a
+│ +  quarantined snapshot that must be reconciled before resumption (§12.8).
+│ +* It does not back up artifact bytes or manifests; only the database file.
+│ +* Ordinary SQLite files are not encrypted. OS ACLs and disk encryption remain
+│ +  host responsibilities.
+│ +* Windows has no verification in this repository. Hard-link publication,
+│ +  directory fsync and read-only WAL access are capability-dependent and fail
+│ +  closed; no Windows parity is claimed.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import os
+│ +import sqlite3
+│ +import stat as stat_module
+│ +import tempfile
+│ +from collections.abc import Mapping
+│ +from dataclasses import dataclass
+│ +from datetime import UTC, datetime
+│ +from pathlib import Path
+│ +from typing import Final
+│ +
+│ +from yantra.core.events import deserialize_event
+│ +from yantra.core.messages import Message
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.sqlite import (
+│ +    BUSY_TIMEOUT_MS,
+│ +    SCHEMA_VERSION,
+│ +    SQLiteInitializationError,
+│ +    SQLiteStorageError,
+│ +    _validated_database_path,  # pyright: ignore[reportPrivateUsage]
+│ +    _verify_ledger,  # pyright: ignore[reportPrivateUsage]
+│ +)
+│ +
+│ +_STAGING_PREFIX: Final = ".yantra-sqlite-backup-"
+│ +_HASH_CHUNK_BYTES: Final = 1024 * 1024
+│ +
+│ +# Tables each migration-ledger version owns. A snapshot may be one version
+│ … omitted 548 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -65,7 +65,6 @@
+│  from yantra.storage.base import SessionRecord
+│  from yantra.storage.sqlite import (
+│      BUSY_TIMEOUT_MS,
+│ -    SCHEMA_VERSION,
+│      SQLiteInitializationError,
+│      SQLiteStorageError,
+│      _validated_database_path,  # pyright: ignore[reportPrivateUsage]
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -611,7 +611,6 @@
+│
+│
+│  __all__ = [
+│ -    "SCHEMA_VERSION",
+│      "SQLiteBackupDestinationError",
+│      "SQLiteBackupError",
+│      "SQLiteBackupReport",
+│ tests/unit/test_v1_sqlite_backup.py
+│ @@ -0,0 +1,412 @@
+│ +"""Focused tests for verified SQLite backup and restore primitives.
+│ +
+│ +Every fixture is a temporary local database under ``tmp_path``. No real user
+│ +database, backup or credential is touched. The tests assert only what the
+│ +module claims: a snapshot taken through the SQLite backup API includes
+│ +committed WAL content, restore validates before publishing, an existing
+│ +destination is never replaced, and a failed restore leaves nothing behind.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import os
+│ +import shutil
+│ +import sqlite3
+│ +import stat
+│ +from collections.abc import AsyncGenerator
+│ +from contextlib import asynccontextmanager
+│ +from datetime import UTC, datetime
+│ +from pathlib import Path
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.events import RunCompletedEvent, RunCreatedEvent, RunStartedEvent
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.storage import sqlite as sqlite_module
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +from yantra.storage.sqlite_backup import (
+│ +    SQLiteBackupDestinationError,
+│ +    SQLiteBackupSourceError,
+│ +    SQLiteBackupVerificationError,
+│ +    backup_database,
+│ +    restore_database,
+│ +    verify_snapshot,
+│ +)
+│ +
+│ +_STAGING_GLOB = ".yantra-sqlite-backup-*"
+│ +
+│ +
+│ +def _principal() -> Principal:
+│ +    owner_id = uuid4()
+│ +    return Principal(
+│ +        owner_id=owner_id,
+│ +        tenant_id=owner_id,
+│ +        instance_id=uuid4(),
+│ +        channel="test",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +        policy_ref="test:none",
+│ +    )
+│ +
+│ +
+│ +@asynccontextmanager
+│ +async def _opened(path: Path) -> AsyncGenerator[SQLiteStorage]:
+│ +    storage = await SQLiteStorage.open(path, principal=_principal())
+│ +    try:
+│ +        yield storage
+│ +    finally:
+│ +        await storage.close()
+│ +
+│ +
+│ +def _message(text: str) -> Message:
+│ +    return Message(role=MessageRole.USER, content=(TextContent(text=text),))
+│ +
+│ +
+│ +def _text(message: Message) -> str:
+│ +    block = message.content[0]
+│ +    assert isinstance(block, TextContent)
+│ +    return block.text
+│ +
+│ +
+│ +def _event(session_id: UUID, run_id: UUID, sequence: int) -> RunCreatedEvent | RunStartedEvent | RunCompletedEvent:
+│ +    if sequence == 1:
+│ +        return RunCreatedEvent(
+│ +            session_id=session_id, run_id=run_id, sequence=sequence, agent_id="test.agent"
+│ +        )
+│ … omitted 334 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_backup.py
+│ @@ -71,7 +71,9 @@
+│      return block.text
+│
+│
+│ -def _event(session_id: UUID, run_id: UUID, sequence: int) -> RunCreatedEvent | RunStartedEvent | RunCompletedEvent:
+│ +def _event(
+│ +    session_id: UUID, run_id: UUID, sequence: int
+│ +) -> RunCreatedEvent | RunStartedEvent | RunCompletedEvent:
+│      if sequence == 1:
+│          return RunCreatedEvent(
+│              session_id=session_id, run_id=run_id, sequence=sequence, agent_id="test.agent"
+│ tests/unit/test_v1_sqlite_backup.py
+│ @@ -118,7 +118,9 @@
+│      assert list(directory.glob(_STAGING_GLOB)) == []
+│
+│
+│ -async def _assert_restored_contents(path: Path, session: SessionRecord, event_ids: tuple[UUID, ...]) -> None:
+│ +async def _assert_restored_contents(
+│ +    path: Path, session: SessionRecord, event_ids: tuple[UUID, ...]
+│ +) -> None:
+│      async with _opened(path) as storage:
+│          restored = await storage.get_session(session.session_id)
+│          assert restored.session_id == session.session_id
+│ tests/unit/test_v1_sqlite_backup.py
+│ @@ -181,7 +181,9 @@
+│      _assert_no_staging_leftovers(tmp_path)
+│
+│
+│ -async def test_restore_publishes_verified_snapshot_and_requires_reconciliation(tmp_path: Path) -> None:
+│ +async def test_restore_publishes_verified_snapshot_and_requires_reconciliation(
+│ +    tmp_path: Path,
+│ +) -> None:
+│      _, backup, session, _, event_ids = await _make_backup(tmp_path)
+│      restored_path = tmp_path / "restored.sqlite"
+│
+│ tests/unit/test_v1_sqlite_backup.py
+│ @@ -217,7 +217,9 @@
+│      _assert_no_staging_leftovers(tmp_path)
+│
+│
+│ -@pytest.mark.skipif(os.name != "posix", reason="symlink and permission semantics are POSIX-specific")
+│ +@pytest.mark.skipif(
+│ +    os.name != "posix", reason="symlink and permission semantics are POSIX-specific"
+│ +)
+│  async def test_backup_refuses_symlinked_destination(tmp_path: Path) -> None:
+│      source, _, _, _, _ = await _seeded_storage(tmp_path)
+│      target = tmp_path / "target.sqlite"
+│ tests/unit/test_v1_sqlite_backup.py
+│ @@ -278,7 +278,9 @@
+│      _assert_no_staging_leftovers(tmp_path)
+│
+│
+│ -async def test_restore_rejects_unreadable_snapshot_without_exposing_destination(tmp_path: Path) -> None:
+│ +async def test_restore_rejects_unreadable_snapshot_without_exposing_destination(
+│ +    tmp_path: Path,
+│ +) -> None:
+│      corrupt = tmp_path / "corrupt.sqlite"
+│      corrupt.write_bytes(b"not a sqlite database")
+│      destination = tmp_path / "restored.sqlite"
+│ tests/unit/test_v1_sqlite_backup.py
+│ @@ -294,7 +294,9 @@
+│      _assert_no_staging_leftovers(tmp_path)
+│
+│
+│ -async def test_restore_rejects_foreign_key_violation_without_exposing_destination(tmp_path: Path) -> None:
+│ +async def test_restore_rejects_foreign_key_violation_without_exposing_destination(
+│ +    tmp_path: Path,
+│ +) -> None:
+│      _, backup, _, _, _ = await _make_backup(tmp_path)
+│      tampered = tmp_path / "tampered.sqlite"
+│      connection = _tampered_copy(backup, tampered)
+│ tests/unit/test_v1_sqlite_backup.py
+│ @@ -206,7 +206,7 @@
+│
+│
+│  async def test_backup_refuses_existing_destination_and_preserves_it(tmp_path: Path) -> None:
+│ -    source, _, _, _, _ = await _seeded_storage(tmp_path)
+│ +    source, _, _, _ = await _seeded_storage(tmp_path)
+│      destination = tmp_path / "snapshot.sqlite"
+│      destination.write_bytes(b"existing-content")
+│
+│ tests/unit/test_v1_sqlite_backup.py
+│ @@ -221,7 +221,7 @@
+│      os.name != "posix", reason="symlink and permission semantics are POSIX-specific"
+│  )
+│  async def test_backup_refuses_symlinked_destination(tmp_path: Path) -> None:
+│ -    source, _, _, _, _ = await _seeded_storage(tmp_path)
+│ +    source, _, _, _ = await _seeded_storage(tmp_path)
+│      target = tmp_path / "target.sqlite"
+│      target.write_bytes(b"untouched")
+│      link = tmp_path / "snapshot.sqlite"
+│ tests/unit/test_v1_sqlite_backup.py
+│ @@ -236,7 +236,7 @@
+│
+│  @pytest.mark.skipif(os.name != "posix", reason="directory permission semantics are POSIX-specific")
+│  async def test_backup_refuses_world_writable_destination_directory(tmp_path: Path) -> None:
+│ -    source, _, _, _, _ = await _seeded_storage(tmp_path)
+│ +    source, _, _, _ = await _seeded_storage(tmp_path)
+│      shared = tmp_path / "shared"
+│      shared.mkdir()
+│      shared.chmod(0o777)
+│ tests/unit/test_v1_sqlite_backup.py
+│ @@ -381,7 +381,7 @@
+│
+│
+│  def _build_v1_snapshot(path: Path, session: SessionRecord) -> None:
+│ -    statements, checksum = sqlite_module._MIGRATIONS[1]
+│ +    statements, checksum = sqlite_module._MIGRATIONS[1]  # pyright: ignore[reportPrivateUsage]
+│      connection = sqlite3.connect(path, isolation_level=None)
+│      try:
+│          for statement in statements:
+│ tests/unit/test_v1_sqlite_backup.py
+│ @@ -40,12 +40,15 @@
+│  _STAGING_GLOB = ".yantra-sqlite-backup-*"
+│
+│
+│ +_OWNER_ID = UUID("00000000-0000-4000-8000-000000000001")
+│ +_INSTANCE_ID = UUID("00000000-0000-4000-8000-000000000002")
+│ +
+│ +
+│  def _principal() -> Principal:
+│ -    owner_id = uuid4()
+│      return Principal(
+│ -        owner_id=owner_id,
+│ -        tenant_id=owner_id,
+│ -        instance_id=uuid4(),
+│ +        owner_id=_OWNER_ID,
+│ +        tenant_id=_OWNER_ID,
+│ +        instance_id=_INSTANCE_ID,
+│          channel="test",
+│          trust_level=TrustLevel.STANDARD,
+│          policy_ref="test:none",
+│ tests/unit/test_v1_sqlite_backup.py
+│ @@ -398,8 +398,8 @@
+│              "VALUES (?, ?, ?, ?, ?)",
+│              (
+│                  str(session.session_id),
+│ -                str(uuid4()),
+│ -                str(uuid4()),
+│ +                str(_OWNER_ID),
+│ +                str(_OWNER_ID),
+│                  session.created_at.isoformat(),
+│                  session.model_dump_json(),
+│              ),
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -478,31 +478,50 @@
+│      return info.st_dev, info.st_ino
+│
+│
+│ -def _produce_snapshot(source: Path, staging: Path) -> None:
+│ +def _copy_into_staging(source: Path, staging: Path) -> None:
+│ +    """Copy a database into a private staging file through the backup API."""
+│      source_connection: sqlite3.Connection | None = None
+│      destination_connection: sqlite3.Connection | None = None
+│ -    before = _file_identity(source)
+│ -    try:
+│ -        source_connection = _connect_read_only(source)
+│ -        destination_connection = sqlite3.connect(
+│ -            os.fspath(staging),
+│ -            timeout=BUSY_TIMEOUT_MS / 1000,
+│ -            isolation_level=None,
+│ -        )
+│ -        _copy_database(source_connection, destination_connection)
+│ -        _make_self_contained(destination_connection)
+│ -    except sqlite3.Error as exc:
+│ -        raise SQLiteBackupSourceError("sqlite could not read the source database") from exc
+│ +    try:
+│ +        try:
+│ +            source_connection = _connect_read_only(source)
+│ +        except sqlite3.Error as exc:
+│ +            raise SQLiteBackupSourceError("sqlite could not open the source database") from exc
+│ +        try:
+│ +            destination_connection = sqlite3.connect(
+│ +                os.fspath(staging),
+│ +                timeout=BUSY_TIMEOUT_MS / 1000,
+│ +                isolation_level=None,
+│ +            )
+│ +        except sqlite3.Error as exc:
+│ +            raise SQLiteBackupDestinationError(
+│ +                "snapshot staging file could not be created"
+│ +            ) from exc
+│ +        try:
+│ +            _copy_database(source_connection, destination_connection)
+│ +            _make_self_contained(destination_connection)
+│ +        except sqlite3.Error as exc:
+│ +            raise SQLiteBackupError("sqlite backup copy failed") from exc
+│      finally:
+│          if destination_connection is not None:
+│              destination_connection.close()
+│          if source_connection is not None:
+│              source_connection.close()
+│ -    if _file_identity(source) != before:
+│ -        raise SQLiteBackupSourceError("source database changed identity during backup")
+│      for sidecar in _sidecar_paths(staging):
+│          if sidecar.exists():
+│              raise SQLiteBackupVerificationError("snapshot left a journal sidecar behind")
+│ +
+│ +
+│ +def _produce_snapshot(source: Path, staging: Path) -> None:
+│ +    before = _file_identity(source)
+│ +    _copy_into_staging(source, staging)
+│ +    if _file_identity(source) != before:
+│ +        raise SQLiteBackupSourceError("source database changed identity during backup")
+│ +
+│ +
+│ +def _snapshot_at(snapshot: SQLiteSnapshotReport, path: Path) -> SQLiteSnapshotReport:
+│ +    """Re-point a verified snapshot report at its published location."""
+│ +    return replace(snapshot, path=path)
+│
+│
+│  def backup_database(
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -555,7 +555,7 @@
+│      return SQLiteBackupReport(
+│          source=source_path,
+│          destination=destination_path,
+│ -        snapshot=snapshot,
+│ +        snapshot=_snapshot_at(snapshot, destination_path),
+│          created_at=datetime.now(UTC),
+│      )
+│
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -580,24 +580,7 @@
+│      staging = _create_staging_file(destination_path)
+│      published = False
+│      try:
+│ -        source_connection: sqlite3.Connection | None = None
+│ -        destination_connection: sqlite3.Connection | None = None
+│ -        try:
+│ -            source_connection = _connect_read_only(backup_path)
+│ -            destination_connection = sqlite3.connect(
+│ -                os.fspath(staging),
+│ -                timeout=BUSY_TIMEOUT_MS / 1000,
+│ -                isolation_level=None,
+│ -            )
+│ -            _copy_database(source_connection, destination_connection)
+│ -            _make_self_contained(destination_connection)
+│ -        except sqlite3.Error as exc:
+│ -            raise SQLiteBackupSourceError("sqlite could not read the backup snapshot") from exc
+│ -        finally:
+│ -            if destination_connection is not None:
+│ -                destination_connection.close()
+│ -            if source_connection is not None:
+│ -                source_connection.close()
+│ +        _copy_into_staging(backup_path, staging)
+│          _fsync_file(staging)
+│          snapshot = _validate_snapshot(staging, expected_schema_version)
+│          if (
+│ @@ -622,7 +605,7 @@
+│      return SQLiteRestoreReport(
+│          backup=backup_path,
+│          destination=destination_path,
+│ -        snapshot=snapshot,
+│ +        snapshot=_snapshot_at(snapshot, destination_path),
+│          restored_at=datetime.now(UTC),
+│      )
+│
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -55,7 +55,7 @@
+│  import stat as stat_module
+│  import tempfile
+│  from collections.abc import Mapping
+│ -from dataclasses import dataclass
+│ +from dataclasses import dataclass, replace
+│  from datetime import UTC, datetime
+│  from pathlib import Path
+│  from typing import Final
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -270,7 +270,16 @@
+│          staging.unlink()
+│      except FileNotFoundError:
+│          pass
+│ -    _fsync_directory(destination.parent)
+│ +    try:
+│ +        _fsync_directory(destination.parent)
+│ +    except SQLiteBackupError:
+│ +        # The entry is not durable: withdraw it rather than report a published
+│ +        # destination the caller cannot rely on after a crash.
+│ +        try:
+│ +            destination.unlink()
+│ +        except FileNotFoundError:
+│ +            pass
+│ +        raise
+│
+│
+│  def _sha256(path: Path) -> str:
+│ tests/unit/test_v1_sqlite_backup.py
+│ @@ -171,6 +171,7 @@
+│
+│      assert report.source == source.resolve()
+│      assert report.destination == backup
+│ +    assert report.snapshot.path == backup
+│      assert report.snapshot.schema_version == sqlite_module.SCHEMA_VERSION
+│      assert report.snapshot.session_count == 1
+│      assert report.snapshot.run_count == 1
+│ tests/unit/test_v1_sqlite_backup.py
+│ @@ -195,6 +195,7 @@
+│
+│      assert report.backup == backup.resolve()
+│      assert report.destination == restored_path
+│ +    assert report.snapshot.path == restored_path
+│      assert report.snapshot.ok
+│      assert report.snapshot.schema_version == sqlite_module.SCHEMA_VERSION
+│      assert report.snapshot.event_count == 3
+│ docs/architecture/sqlite-backup.md
+│ @@ -0,0 +1,207 @@
+│ +# SQLite Backup and Restore
+│ +
+│ +Status: implemented and tested as standalone primitives. They are not yet wired
+│ +into the storage lifecycle, migration path or runtime default.
+│ +
+│ +This module implements the backup and restore requirements of the approved
+│ +specification (dream_build.md §12.7, §12.7.1 and §12.8): a verified backup
+│ +before migrations, `integrity_check` and `foreign_key_check` on restore,
+│ +quarantine-before-availability, and a truthful statement that a restored
+│ +snapshot is not a reconciled store.
+│ +
+│ +The SQLite adapter (`yantra.storage.sqlite`) does not import this module yet.
+│ +Lifecycle integration, rotation, encryption, retention and effect
+│ +reconciliation remain separate units.
+│ +
+│ +## Public surface
+│ +
+│ +```python
+│ +from yantra.storage.sqlite_backup import (
+│ +    backup_database,
+│ +    restore_database,
+│ +    verify_snapshot,
+│ +)
+│ +
+│ +# Consistent snapshot of a possibly open database; destination must not exist.
+│ +report = backup_database(database_path, backup_path)
+│ +
+│ +# Offline validation only; no files are created or modified.
+│ +report = verify_snapshot(backup_path, expected_schema_version=2)
+│ +
+│ +# Restore onto a fresh path; the destination is published only if valid.
+│ +report = restore_database(backup_path, restored_path)
+│ +```
+│ +
+│ +The functions are blocking (SQLite calls and file I/O). Host code should call
+│ +them through `asyncio.to_thread`, as the tests do; no SQLite call belongs on
+│ +the event loop.
+│ +
+│ +`verify_snapshot` accepts a snapshot one ledger version behind the adapter
+│ +(for example a v1 backup taken before migration 2) and rejects a snapshot whose
+│ +ledger contains an unknown, newer, gapped or checksum-mismatched version.
+│ +`expected_schema_version` lets a caller require an exact version.
+│ +
+│ +Reports:
+│ +
+│ +| Type | Fields |
+│ +|---|---|
+│ +| `SQLiteSnapshotReport` | `path`, `schema_version`, `integrity_check`, `foreign_key_violations`, `session_count`, `run_count`, `message_count`, `event_count`, `size_bytes`, `sha256` |
+│ +| `SQLiteBackupReport` | `source`, `destination`, `snapshot`, `created_at` |
+│ +| `SQLiteRestoreReport` | `backup`, `destination`, `snapshot`, `restored_at`, `requires_effect_reconciliation` |
+│ +
+│ +`SQLiteSnapshotReport.ok` is true only for `integrity_check` reporting exactly
+│ +`ok` and zero foreign-key violations. `SQLiteRestoreReport.requires_effect_reconciliation`
+│ +is always true; there is no way to obtain a restore report that claims the
+│ +store is reconciled.
+│ +
+│ +## Snapshot consistency
+│ +
+│ +Backups use the standard SQLite backup API (`sqlite3.Connection.backup`) from a
+│ +read-only connection to the live source. The API copies every committed page,
+│ +including committed frames still in the write-ahead log, and restarts the copy
+│ +if the source is written while a multi-step copy is in progress. The module
+│ +never copies `-wal` or `-shm` files and never opens the source for writing.
+│ +
+│ +The staged copy is then switched to a rollback journal
+│ +(`PRAGMA journal_mode = DELETE`), which checkpoints it and makes the snapshot a
+│ +single self-contained file. Publication requires that no `-wal`/`-shm` sidecar
+│ +remains beside the staged file.
+│ +
+│ +For a live adapter the source file identity (device and inode) is recorded
+│ +before the copy and checked again afterwards, so a database replaced underneath
+│ +the backup fails closed instead of producing a snapshot of the wrong file.
+│ +
+│ +## Validation
+│ +
+│ +Every produced or restored snapshot passes the same offline validation in a
+│ +read-only connection:
+│ +
+│ … omitted 129 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -302,6 +302,15 @@
+│          timeout=BUSY_TIMEOUT_MS / 1000,
+│          isolation_level=None,
+│      )
+│ +
+│ +
+│ +def _close_quietly(connection: sqlite3.Connection | None) -> None:
+│ +    if connection is None:
+│ +        return
+│ +    try:
+│ +        connection.close()
+│ +    except sqlite3.Error:
+│ +        pass
+│
+│
+│  def _table_names(connection: sqlite3.Connection) -> frozenset[str]:
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -521,10 +521,8 @@
+│          except sqlite3.Error as exc:
+│              raise SQLiteBackupError("sqlite backup copy failed") from exc
+│      finally:
+│ -        if destination_connection is not None:
+│ -            destination_connection.close()
+│ -        if source_connection is not None:
+│ -            source_connection.close()
+│ +        _close_quietly(destination_connection)
+│ +        _close_quietly(source_connection)
+│      for sidecar in _sidecar_paths(staging):
+│          if sidecar.exists():
+│              raise SQLiteBackupVerificationError("snapshot left a journal sidecar behind")
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -431,8 +431,7 @@
+│      except sqlite3.DatabaseError as exc:
+│          raise SQLiteBackupVerificationError("snapshot is not a readable SQLite database") from exc
+│      finally:
+│ -        if connection is not None:
+│ -            connection.close()
+│ +        _close_quietly(connection)
+│      return SQLiteSnapshotReport(
+│          path=path,
+│          schema_version=version,
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -331,7 +331,7 @@
+│      """Return the snapshot's ledger version after verifying its tables."""
+│      try:
+│          versions = _verify_ledger(connection)
+│ -    except SQLiteInitializationError as exc:
+│ +    except (SQLiteInitializationError, sqlite3.DatabaseError) as exc:
+│          raise SQLiteBackupVerificationError("snapshot migration ledger is not valid") from exc
+│      version = versions[-1]
+│      expected_tables = _TABLES_BY_VERSION.get(version)
+│ tests/unit/test_v1_sqlite_backup.py
+│ @@ -340,6 +340,22 @@
+│          await asyncio.to_thread(verify_snapshot, tampered)
+│
+│
+│ +async def test_verify_rejects_payload_identity_mismatch(tmp_path: Path) -> None:
+│ +    _, backup, _, _, _ = await _make_backup(tmp_path)
+│ +    tampered = tmp_path / "tampered.sqlite"
+│ +    connection = _tampered_copy(backup, tampered)
+│ +    try:
+│ +        connection.execute(
+│ +            "UPDATE sessions SET payload_json = ?",
+│ +            (SessionRecord(metadata={"label": "forged"}).model_dump_json(),),
+│ +        )
+│ +    finally:
+│ +        connection.close()
+│ +
+│ +    with pytest.raises(SQLiteBackupVerificationError):
+│ +        await asyncio.to_thread(verify_snapshot, tampered)
+│ +
+│ +
+│  async def test_verify_rejects_ledger_checksum_mismatch(tmp_path: Path) -> None:
+│      _, backup, _, _, _ = await _make_backup(tmp_path)
+│      tampered = tmp_path / "tampered.sqlite"
+Implemented verified SQLite backup/restore as a standalone module, with tests and documentation. Nothing committed or pushed.
+
+Changed files (all new, untracked):
+  /Users/rishitsingh/Coding /Yantra/src/yantra/storage/sqlite_backup.py
+  /Users/rishitsingh/Coding /Yantra/tests/unit/test_v1_sqlite_backup.py
+  /Users/rishitsingh/Coding /Yantra/docs/architecture/sqlite-backup.md
+
+No tracked files were modified by me. The pre-existing working-tree changes (docs/database/persistence-service.md, dream_build.md, infra/persistence-service/*) were left untouched.
+
+What the module does
+  - backup_database(source, destination): snapshots a possibly-open DB with sqlite3.Connection.backup from a read-only source connection, so committed WAL frames are included without copying -wal/-shm. Source device/inode is rechecked after the copy. Staged copy is switched to journal_mode=DELETE (single self-contained file) and fully validated before atomic publication.
+  - verify_snapshot(path, expected_schema_version=...): offline, read-only validation using integrity_check (not quick_check), foreign_key_check, migration-ledger checks (versions, checksums, contiguity, table/ledger consistency, downgrade detection), message-ordinal and per-run event-sequence contiguity/monotonicity, and payload-vs-column identity for sessions, messages and events.
+  - restore_database(backup, destination): validates the backup, copies through a hidden .yantra-sqlite-backup-* staging file in the destination directory, validates and fsyncs the staged copy, then publishes with a hard link (no replacement) and directory fsync. Failure removes staging and leaves no destination; the report always says requires_effect_reconciliation is True.
+  - Refuses existing/relative-bad targets, symlinked destinations, world-writable POSIX directories, in-memory/URI paths, and filesystems without hard-link support (fail closed). Destination file mode is 0600.
+
+Verification actually run
+  uv run ruff check (changed Python)          -> All checks passed
+  uv run ruff format --check (changed Python) -> 2 files already formatted
+  uv run pyright                              -> 0 errors, 0 warnings
+  uv run pytest tests/unit/test_v1_sqlite_backup.py -q -> 15 passed
+  uv run pytest -q                            -> 1494 passed
+
+Tests cover: backup taken while uncheckpointed WAL is live then restored with identical session identity/message order/event order; integrity and FK tampering; non-contiguous event sequence; ledger checksum tamper and v2->v1 ledger downgrade with v2 tables present; expected-version mismatch; payload identity tamper; existing, symlink and world-writable destinations; missing/directory/in-memory sources; v1 pre-migration snapshot verified, restored and upgraded on next open; no staging or sidecar leftovers after success or failure.
+
+Integration assumptions / LANE NOTES
+  - This unit is path-based and blocking; lifecycle code must call backup_database/restore_database/verify_snapshot via asyncio.to_thread. sqlite.py and its writer/close paths are untouched, so backup is not yet gated to a quiesced or paused writer.
+  - The module imports two private helpers from sqlite.py, _verify_ledger and _validated_database_path, so ledger validation stays single-source. If a later unit renames them, this import must move or gain a public seam.
+  - _TABLES_BY_VERSION mirrors the v1/v2 table sets and must be extended with migration 3; otherwise pre-migration snapshots of later versions are rejected as unsupported (fail closed, not silent).
+  - Rotation cannot reuse a name: destinations must be fresh. Publication requires hard-link support (APFS/NTFS work; FAT/exFAT fail closed). Direct restore into /tmp is refused because the directory is world-writable; use a private directory.
+  - Read-only WAL snapshots require an existing -shm (live adapter or cleanly closed DB). A crashed DB with -wal but no -shm must be recovered before backup; this is documented.
+  - docs/architecture/sqlite-storage.md still lists backup/restore rehearsal as remaining work; the next task that wires lifecycle integration should update that doc and add pre-migration/quarantine gating. Effect/tombstone reconciliation, encryption, rotation and retention remain explicitly out of scope.
+
+session_id: local-ab1d1f62db0582805b74ae06c3cb989e6727907a213f07a5ec71997a1d2e7c43
+EXIT=0

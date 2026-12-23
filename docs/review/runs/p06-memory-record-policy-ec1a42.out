@@ -1,0 +1,536 @@
+FORCE lane retained-memory fresh session (new lane)
+│ src/yantra/memory/__init__.py
+│ @@ -0,0 +1,75 @@
+│ +"""Typed, bounded memory contracts for YANTRA retained memory (§14.1-§14.4).
+│ +
+│ +This package currently defines the record, query and hit contracts plus the
+│ +pure admission gates for writes and retrieval. It deliberately contains no
+│ +storage, keyword index, embedding route or provider call: admission only
+│ +decides whether a caller-supplied record or query may proceed, and every
+│ +negative outcome is a typed denial.
+│ +
+│ +Guiding invariants (approved specification 2780-2861):
+│ +
+│ +* working memory is run-local and can never be admitted for retention;
+│ +* every retained record carries the exact authenticated owner and tenant,
+│ +  opaque content/source references, an explicit sensitivity label, explicit
+│ +  retention consent, a bounded expiry and compatible policy provenance;
+│ +* records never embed raw content, provider reasoning or credentials, only
+│ +  opaque references and bounded metadata;
+│ +* retrieval defaults to bounded keyword search over the caller's own scope and
+│ +  requires an explicit, unexpired grant for any broader scope;
+│ +* immutable record digests are derived from the canonical JSON encoding so a
+│ +  stored reference can be re-verified without trusting the caller.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from yantra.memory.admission import (
+│ +    MemoryDecision,
+│ +    MemoryDenialReason,
+│ +    admit_memory_query,
+│ +    admit_memory_write,
+│ +)
+│ +from yantra.memory.contracts import (
+│ +    MAX_QUERY_CHARS,
+│ +    MAX_RESULTS,
+│ +    MAX_RETENTION_DAYS,
+│ +    MAX_SCOPE_REFS,
+│ +    MAX_SOURCE_REFS,
+│ +    MAX_TOKEN_BUDGET,
+│ +    MEMORY_RECORD_SCHEMA_VERSION,
+│ +    MemoryHit,
+│ +    MemoryKind,
+│ +    MemoryQuery,
+│ +    MemoryRecord,
+│ +    MemoryScopeGrant,
+│ +    MemoryTimeFilter,
+│ +    RetentionConsent,
+│ +    RetentionPolicy,
+│ +    ScoreType,
+│ +    SearchStrategy,
+│ +    memory_record_digest,
+│ +)
+│ +
+│ +__all__ = [
+│ +    "MAX_QUERY_CHARS",
+│ +    "MAX_RESULTS",
+│ +    "MAX_RETENTION_DAYS",
+│ +    "MAX_SCOPE_REFS",
+│ +    "MAX_SOURCE_REFS",
+│ +    "MAX_TOKEN_BUDGET",
+│ +    "MEMORY_RECORD_SCHEMA_VERSION",
+│ +    "MemoryDecision",
+│ +    "MemoryDenialReason",
+│ +    "MemoryHit",
+│ +    "MemoryKind",
+│ +    "MemoryQuery",
+│ +    "MemoryRecord",
+│ +    "MemoryScopeGrant",
+│ +    "MemoryTimeFilter",
+│ +    "RetentionConsent",
+│ +    "RetentionPolicy",
+│ +    "ScoreType",
+│ +    "SearchStrategy",
+│ +    "admit_memory_query",
+│ +    "admit_memory_write",
+│ +    "memory_record_digest",
+│ +]
+│ src/yantra/memory/contracts.py
+│ @@ -0,0 +1,282 @@
+│ +"""Immutable record, query and hit contracts for retained memory.
+│ +
+│ +All content is referenced opaquely (``PayloadRef``) and all provenance reuses
+│ +the established :class:`~yantra.core.lineage.Lineage` vocabulary; this module
+│ +never accepts raw payloads, provider reasoning or credentials. Models are
+│ +frozen and bounded so callers cannot smuggle unbounded values across the
+│ +memory boundary.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import re
+│ +from datetime import datetime
+│ +from enum import StrEnum
+│ +from typing import Final
+│ +from uuid import UUID
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+│ +
+│ +from yantra.core.identity import BoundedIdentifier
+│ +from yantra.core.lineage import Classification, Lineage, PayloadRef
+│ +from yantra.core.serialization import canonical_json_digest
+│ +
+│ +#: Opaque reference labels are bounded identifiers, never paths or payloads.
+│ +_REF_PATTERN = r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$"
+│ +
+│ +#: Bounded collection and budget ceilings from the approved memory contract.
+│ +MAX_SOURCE_REFS: Final = 16
+│ +MAX_SCOPE_REFS: Final = 8
+│ +MAX_QUERY_CHARS: Final = 512
+│ +MAX_RESULTS: Final = 50
+│ +MAX_TOKEN_BUDGET: Final = 8192
+│ +MAX_SNIPPET_CHARS: Final = 1024
+│ +
+│ +#: Retained memory must always expire; a one-year ceiling keeps retention
+│ +#: bounded and reviewable without binding this unit to a storage backend.
+│ +MAX_RETENTION_DAYS: Final = 365
+│ +
+│ +#: Version tag covered by every record digest.
+│ +MEMORY_RECORD_SCHEMA_VERSION: Final = "memory.record/1"
+│ +
+│ +
+│ +def _require_aware(value: datetime | None, label: str) -> datetime | None:
+│ +    if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+│ +        raise ValueError(f"{label} must be timezone-aware")
+│ +    return value
+│ +
+│ +
+│ +def _validate_refs(values: tuple[str, ...], *, label: str) -> tuple[str, ...]:
+│ +    if len(values) != len(set(values)):
+│ +        raise ValueError(f"{label} must be unique")
+│ +    for value in values:
+│ +        if not re.fullmatch(_REF_PATTERN, value):
+│ +            raise ValueError(f"invalid {label} entry")
+│ +    return values
+│ +
+│ +
+│ +class MemoryKind(StrEnum):
+│ +    """The four memory classes of §14.1."""
+│ +
+│ +    WORKING = "working"
+│ +    EPISODIC = "episodic"
+│ +    SEMANTIC = "semantic"
+│ +    PROCEDURAL = "procedural"
+│ +
+│ +
+│ +class RetentionConsent(StrEnum):
+│ +    """Explicit opt-in is required before anything may be retained."""
+│ +
+│ +    NOT_GRANTED = "not-granted"
+│ +    EXPLICIT_OPT_IN = "explicit-opt-in"
+│ +
+│ +
+│ +class RetentionPolicy(BaseModel):
+│ +    """Bounded retention declaration; defaults to withholding consent."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ … omitted 204 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/memory/admission.py
+│ @@ -0,0 +1,183 @@
+│ +"""Pure, fail-closed admission gates for retained memory (§14.1-§14.4).
+│ +
+│ +Nothing here persists, retrieves or calls a provider. Each function inspects a
+│ +caller-supplied record or query against the host-supplied
+│ +:class:`~yantra.core.identity.Principal`, the trusted ``now`` and the live
+│ +policy version, and returns a :class:`MemoryDecision`. A denied decision always
+│ +carries at least one typed :class:`MemoryDenialReason`; no reason string ever
+│ +echoes recorded content.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from datetime import datetime, timedelta
+│ +from enum import StrEnum
+│ +
+│ +from pydantic import BaseModel, ConfigDict, model_validator
+│ +
+│ +from yantra.core.identity import Principal
+│ +from yantra.core.lineage import Classification, SourceKind
+│ +from yantra.memory.contracts import (
+│ +    MAX_RETENTION_DAYS,
+│ +    MemoryKind,
+│ +    MemoryQuery,
+│ +    MemoryRecord,
+│ +    MemoryScopeGrant,
+│ +    RetentionConsent,
+│ +    SearchStrategy,
+│ +)
+│ +
+│ +
+│ +class MemoryDenialReason(StrEnum):
+│ +    """Deterministic reasons for refusing to retain or retrieve memory."""
+│ +
+│ +    WORKING_MEMORY_NOT_RETAINABLE = "working_memory_not_retainable"
+│ +    CONSENT_REQUIRED = "consent_required"
+│ +    EXPIRY_REQUIRED = "expiry_required"
+│ +    EXPIRED = "expired"
+│ +    RETENTION_EXCEEDS_BOUND = "retention_exceeds_bound"
+│ +    OWNER_MISMATCH = "owner_mismatch"
+│ +    TENANT_MISMATCH = "tenant_mismatch"
+│ +    PROVENANCE_OWNER_MISMATCH = "provenance_owner_mismatch"
+│ +    UNKNOWN_PROVENANCE = "unknown_provenance"
+│ +    CREDENTIAL_SENSITIVITY = "credential_sensitivity"
+│ +    POLICY_VERSION_MISMATCH = "policy_version_mismatch"
+│ +    UNAUTHORIZED_SCOPE = "unauthorized_scope"
+│ +    SCOPE_GRANT_EXPIRED = "scope_grant_expired"
+│ +    FOREIGN_SCOPE = "foreign_scope"
+│ +    UNAUTHORIZED_SEARCH_STRATEGY = "unauthorized_search_strategy"
+│ +
+│ +
+│ +class MemoryDecision(BaseModel):
+│ +    """Fail-closed admission verdict with typed, deduplicated reasons."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    allowed: bool
+│ +    reasons: tuple[MemoryDenialReason, ...] = ()
+│ +
+│ +    @model_validator(mode="after")
+│ +    def _reasons_match_verdict(self) -> MemoryDecision:
+│ +        if self.allowed and self.reasons:
+│ +            raise ValueError("allowed decisions must not carry denial reasons")
+│ +        if not self.allowed and not self.reasons:
+│ +            raise ValueError("denied decisions must carry a denial reason")
+│ +        return self
+│ +
+│ +
+│ +def _decision(reasons: list[MemoryDenialReason]) -> MemoryDecision:
+│ +    ordered = tuple(dict.fromkeys(reasons))
+│ +    return MemoryDecision(allowed=not ordered, reasons=ordered)
+│ +
+│ +
+│ +def _require_aware_now(now: datetime) -> datetime:
+│ +    if now.tzinfo is None or now.utcoffset() is None:
+│ +        raise ValueError("now must be timezone-aware")
+│ +    return now
+│ +
+│ +
+│ … omitted 105 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/memory/contracts.py
+│ @@ -15,7 +15,14 @@
+│  from typing import Final
+│  from uuid import UUID
+│
+│ -from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+│ +from pydantic import (
+│ +    BaseModel,
+│ +    ConfigDict,
+│ +    Field,
+│ +    ValidationInfo,
+│ +    field_validator,
+│ +    model_validator,
+│ +)
+│
+│  from yantra.core.identity import BoundedIdentifier
+│  from yantra.core.lineage import Classification, Lineage, PayloadRef
+│ src/yantra/memory/contracts.py
+│ @@ -49,6 +49,12 @@
+│
+│  def _require_aware(value: datetime | None, label: str) -> datetime | None:
+│      if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+│ +        raise ValueError(f"{label} must be timezone-aware")
+│ +    return value
+│ +
+│ +
+│ +def _require_aware_required(value: datetime, label: str) -> datetime:
+│ +    if value.tzinfo is None or value.utcoffset() is None:
+│          raise ValueError(f"{label} must be timezone-aware")
+│      return value
+│
+│ src/yantra/memory/admission.py
+│ @@ -76,7 +76,7 @@
+│      return now
+│
+│
+│ -def _require_policy_version(value: int) -> int:
+│ +def _require_policy_version(value: object) -> int:
+│      if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+│          raise ValueError("current_policy_version must be a positive integer")
+│      return value
+│ src/yantra/memory/contracts.py
+│ @@ -104,9 +104,8 @@
+│
+│      @field_validator("start", "end")
+│      @classmethod
+│ -    def _timestamps_are_aware(cls, value: datetime | None, info: object) -> datetime | None:
+│ -        label = getattr(info, "field_name", "timestamp")
+│ -        return _require_aware(value, label)
+│ +    def _timestamps_are_aware(cls, value: datetime | None, info: ValidationInfo) -> datetime | None:
+│ +        return _require_aware(value, info.field_name)
+│
+│      @model_validator(mode="after")
+│      def _window_is_ordered(self) -> MemoryTimeFilter:
+│ src/yantra/memory/contracts.py
+│ @@ -149,9 +149,8 @@
+│
+│      @field_validator("created_at", "updated_at", "expiry")
+│      @classmethod
+│ -    def _timestamps_are_aware(cls, value: datetime | None, info: object) -> datetime | None:
+│ -        label = getattr(info, "field_name", "timestamp")
+│ -        return _require_aware(value, label)
+│ +    def _timestamps_are_aware(cls, value: datetime | None, info: ValidationInfo) -> datetime | None:
+│ +        return _require_aware(value, info.field_name)
+│
+│      @model_validator(mode="after")
+│      def _timeline_is_ordered(self) -> MemoryRecord:
+│ src/yantra/memory/contracts.py
+│ @@ -249,7 +249,7 @@
+│      @field_validator("expires_at")
+│      @classmethod
+│      def _expiry_is_aware(cls, value: datetime) -> datetime:
+│ -        return _require_aware(value, "expires_at")  # type: ignore[return-value]
+│ +        return _require_aware_required(value, "expires_at")
+│
+│
+│  class MemoryHit(BaseModel):
+│ src/yantra/memory/contracts.py
+│ @@ -105,7 +105,7 @@
+│      @field_validator("start", "end")
+│      @classmethod
+│      def _timestamps_are_aware(cls, value: datetime | None, info: ValidationInfo) -> datetime | None:
+│ -        return _require_aware(value, info.field_name)
+│ +        return _require_aware(value, info.field_name or "timestamp")
+│
+│      @model_validator(mode="after")
+│      def _window_is_ordered(self) -> MemoryTimeFilter:
+│ src/yantra/memory/contracts.py
+│ @@ -150,7 +150,7 @@
+│      @field_validator("created_at", "updated_at", "expiry")
+│      @classmethod
+│      def _timestamps_are_aware(cls, value: datetime | None, info: ValidationInfo) -> datetime | None:
+│ -        return _require_aware(value, info.field_name)
+│ +        return _require_aware(value, info.field_name or "timestamp")
+│
+│      @model_validator(mode="after")
+│      def _timeline_is_ordered(self) -> MemoryRecord:
+│ tests/unit/test_v1_memory_contract.py
+│ @@ -0,0 +1,398 @@
+│ +"""Focused tests for the V1 bounded memory contracts and admission gates."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from datetime import UTC, datetime, timedelta
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification, Lineage, PayloadRef, SourceKind
+│ +from yantra.memory import (
+│ +    MAX_RESULTS,
+│ +    MAX_RETENTION_DAYS,
+│ +    MAX_SNIPPET_CHARS,
+│ +    MAX_SOURCE_REFS,
+│ +    MAX_TOKEN_BUDGET,
+│ +    MemoryDecision,
+│ +    MemoryDenialReason,
+│ +    MemoryHit,
+│ +    MemoryKind,
+│ +    MemoryQuery,
+│ +    MemoryRecord,
+│ +    MemoryScopeGrant,
+│ +    MemoryTimeFilter,
+│ +    RetentionConsent,
+│ +    RetentionPolicy,
+│ +    ScoreType,
+│ +    SearchStrategy,
+│ +    admit_memory_query,
+│ +    admit_memory_write,
+│ +    memory_record_digest,
+│ +)
+│ +
+│ +NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+│ +OWNER = UUID("123e4567-e89b-12d3-a456-426614174000")
+│ +TENANT = UUID("223e4567-e89b-12d3-a456-426614174001")
+│ +OTHER_OWNER = UUID("0f8fad5b-d9cb-469f-a165-70867728950e")
+│ +OTHER_TENANT = UUID("0f8fad5b-d9cb-469f-a165-70867728950f")
+│ +
+│ +PRINCIPAL = Principal(
+│ +    owner_id=OWNER,
+│ +    tenant_id=TENANT,
+│ +    instance_id=UUID("323e4567-e89b-12d3-a456-426614174002"),
+│ +    channel="local",
+│ +    policy_ref="local:none",
+│ +    trust_level=TrustLevel.STANDARD,
+│ +)
+│ +
+│ +
+│ +def _lineage(**overrides: object) -> Lineage:
+│ +    values: dict[str, object] = {
+│ +        "owner_id": OWNER,
+│ +        "source_kind": SourceKind.LOCAL,
+│ +        "source_ref": "run-1",
+│ +        "source_version": "1",
+│ +        "classification": Classification.USER_PRIVATE,
+│ +        "provider_policy_version": 1,
+│ +        "expires_at": None,
+│ +    }
+│ +    values.update(overrides)
+│ +    return Lineage(**values)  # type: ignore[arg-type]
+│ +
+│ +
+│ +def _content_ref(**overrides: object) -> PayloadRef:
+│ +    values: dict[str, object] = {
+│ +        "ref": "content-a",
+│ +        "size": 128,
+│ +        "media_type": "text/plain",
+│ +        "lineage_id": "lineage-a",
+│ +        "version": 1,
+│ +    }
+│ +    values.update(overrides)
+│ +    return PayloadRef(**values)  # type: ignore[arg-type]
+│ +
+│ +
+│ +def _retention(**overrides: object) -> RetentionPolicy:
+│ … omitted 320 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/memory/__init__.py
+│ @@ -33,6 +33,7 @@
+│      MAX_RESULTS,
+│      MAX_RETENTION_DAYS,
+│      MAX_SCOPE_REFS,
+│ +    MAX_SNIPPET_CHARS,
+│      MAX_SOURCE_REFS,
+│      MAX_TOKEN_BUDGET,
+│      MEMORY_RECORD_SCHEMA_VERSION,
+│ src/yantra/memory/__init__.py
+│ @@ -55,6 +55,7 @@
+│      "MAX_RESULTS",
+│      "MAX_RETENTION_DAYS",
+│      "MAX_SCOPE_REFS",
+│ +    "MAX_SNIPPET_CHARS",
+│      "MAX_SOURCE_REFS",
+│      "MAX_TOKEN_BUDGET",
+│      "MEMORY_RECORD_SCHEMA_VERSION",
+│ docs/architecture/memory-engine.md
+│ @@ -1,16 +1,43 @@
+│  # Memory Engine
+│
+│ -The memory engine separates conversation history (interaction record), working memory (run-local scratch), persistent memory (cross-run retained facts), and semantic retrieval (optional similarity index). Memory writes are explicit policy-governed operations with provenance, namespace, sensitivity, TTL/retention, and deletion path. Retrieval returns source IDs and relevance evidence; model-generated summaries are not authoritative facts.
+│ +The memory engine separates conversation history (interaction record), working memory (run-local scratch), persistent memory (cross-run retained facts), and semantic retrieval (optional similarity index). This document distinguishes the contract boundary that is implemented from the storage and retrieval work that remains pending.
+│ +
+│ +## Memory classes (§14.1)
+│ +
+│ +| Class | Purpose | Lifecycle |
+│ +|---|---|---|
+│ +| Working | Current objective and local observations | Run-local; never retained automatically |
+│ +| Episodic | Past execution summaries and verified outcomes | Opt-in retention with bounded expiry |
+│ +| Semantic | User-approved facts, preferences and domain knowledge | Versioned source with correction/deletion |
+│ +| Procedural | Approved reusable instructions or successful procedures | Versioned, policy-scoped, not executable authority |
+│ +
+│ +## Implemented contract boundary
+│ +
+│ +`src/yantra/memory` implements the typed, bounded record/query/hit contracts and the pure admission gates. It contains no persistence, keyword index, embedding route or provider call.
+│ +
+│ +- `MemoryRecord` carries `memory_id`, exact `owner_id`/`tenant_id`, `kind`, an opaque `PayloadRef` content reference, bounded `source_refs`, timezone-aware `created_at`/`updated_at`/`expiry`, `sensitivity` (reusing `Classification`), bounded `confidence`, a `RetentionPolicy`, and `Lineage` provenance. Optional embedding references must be declared with their model and never carry content. The model is frozen and forbids unknown fields.
+│ +- `RetentionPolicy` defaults to `NOT_GRANTED`; only `EXPLICIT_OPT_IN` satisfies admission.
+│ +- `MemoryQuery` defaults to bounded keyword search (`SearchStrategy.KEYWORD`), with 1-50 results, a 1-8192 token budget, at most 8 scope references, an ordered optional time filter, and a 512-character query ceiling.
+│ +- `MemoryScopeGrant` is the explicit, expiring authorization required for any query that names `scope_refs` beyond the caller's own scope; it must match the authenticated owner/tenant and live policy version.
+│ +- `MemoryHit` carries a bounded snippet and deterministic score components; scores are relevance signals, never truth or authorization.
+│ +- `MemoryRecord.digest` returns a schema-versioned SHA-256 digest over canonical JSON metadata (`memory.record/1`). It contains only opaque references and bounded metadata and is re-derivable from the record.
+│ +
+│ +`admit_memory_write` fails closed with typed `MemoryDenialReason` values: working memory is never retainable, consent and bounded expiry are mandatory, owner/tenant must equal the authenticated `Principal`, provenance must be known, non-credential, owner-consistent and policy-compatible, and credential-classified records are refused. `admit_memory_query` denies missing, expired, foreign or non-covering scope grants and any non-keyword strategy, because no authorized embedding route exists in this unit.
+│ +
+│ +Denials are deterministic and never echo content, references or credentials.
+│
+│  ```mermaid
+│  flowchart LR
+│ -  Query[Run context query] --> Filter[Tenant/session namespace + metadata filters]
+│ -  Filter --> Rank[Keyword ranking]
+│ -  Filter -. optional .-> Vector[pgvector similarity]
+│ -  Rank --> Merge[Hybrid rank and token budget]
+│ -  Vector --> Merge
+│ -  Merge --> Sources[Provenance-tagged memory snippets]
+│ -  Sources --> Context[Context assembly]
+│ +  Write[MemoryRecord] --> Gate[admit_memory_write]
+│ +  Gate -->|allowed| Store[Persistence port - pending]
+│ +  Gate -->|denied| Denial[Typed MemoryDecision]
+│ +  Query[MemoryQuery] --> QGate[admit_memory_query]
+│ +  QGate -->|allowed| Search[Keyword index - pending]
+│ +  QGate -->|denied| Denial
+│  ```
+│
+│ -PostgreSQL stores metadata and content subject to privacy/retention; pgvector is optional and can be omitted without loss of core execution. See [context engine](context-engine.md), [memory storage](../database/memory-storage.md), and [feature policy](../features/memory.md).
+│ +## Pending work
+│ +
+│ +Keyword indexing, owner-scoped persistence (SQLite FTS5 / PostgreSQL full text), optional authorized embeddings, retrieval ranking, tombstones and deletion propagation are not implemented here. No memory provider is called and no persistence is activated.
+│ +
+│ +See [context engine](context-engine.md), [memory storage](../database/memory-storage.md), and [feature policy](../features/memory.md).
+Implemented the P06 retained-memory contract unit. No commit, stage, push or deploy performed.
+
+Changed files
+  src/yantra/memory/__init__.py        new package exports
+  src/yantra/memory/contracts.py       MemoryKind, RetentionConsent/Policy, MemoryRecord + canonical digest, MemoryQuery, MemoryScopeGrant, MemoryTimeFilter, MemoryHit, SearchStrategy, ScoreType
+  src/yantra/memory/admission.py       typed MemoryDecision/MemoryDenialReason and pure admit_memory_write / admit_memory_query gates
+  tests/unit/test_v1_memory_contract.py  17 focused tests
+  docs/architecture/memory-engine.md   contract boundary documented as implemented, storage/index/embeddings explicitly pending
+
+Verification actually run (repo root)
+  uv run --no-sync pytest tests/unit/test_v1_memory_contract.py -q  -> 17 passed
+  uv run --no-sync ruff check src/yantra/memory tests/unit/test_v1_memory_contract.py -> All checks passed
+  uv run --no-sync ruff format --check ... -> 4 files already formatted
+  uv run --no-sync pyright src/yantra/memory -> 0 errors, 0 warnings
+  Full-repo pyright was also run: 3 pre-existing errors, all in the untracked src/yantra/skills/manifest.py owned by another P06 worker; nothing in src/yantra/memory. No full-suite or build run for this unit.
+
+Coverage of the red-first list
+  - no consent: default RetentionPolicy (NOT_GRANTED) and explicit NOT_GRANTED both denied with CONSENT_REQUIRED.
+  - expired/foreign scope: expired record, missing expiry, >365-day expiry, expired source lineage; query grants that are expired, foreign owner/tenant, wrong policy version, or not covering requested scope.
+  - immutable digest: frozen model rejects assignment; digest deterministic, 64 hex chars, changes when content ref version changes.
+  - provenance/ref limits: empty/duplicate/over-long/pattern-invalid source_refs, invalid media type, confidence bounds, half-declared embedding ref, reversed timeline, unknown provenance, provenance/owner mismatch, policy mismatch.
+  - working-memory retention refusal: WORKING_MEMORY_NOT_RETAINABLE even with explicit consent and valid expiry.
+  - additional: credential classification denied; naive clock rejected; keyword query default with max_results/token/char/scope ceilings; embedding/hybrid strategies denied; hit contract bounds; inconsistent MemoryDecision rejected; denial reasons never echo references.
+
+Parity
+  No persistence, keyword index, embedding, provider call or silent retention activated. Query admission is pure and owner-scoped by default; broader scope requires a typed, unexpired grant matching the authenticated principal and live policy version.
+
+Assumptions taken (conservative)
+  - MAX_RETENTION_DAYS = 365 is a local bounded ceiling, not a spec constant.
+  - Working and CREDENTIAL records can be constructed but are refused at admission, so callers receive typed denials rather than ValidationError.
+  - Non-keyword strategies are denied outright because no authorized embedding route exists in this unit.
+  - The record digest covers bounded metadata and opaque references only; `Lineage.content_digest` remains the source-content digest.
+  - Scope grants are caller-supplied evidence validated against the `Principal`; no grant store or issue path exists here.
+
+Omissions
+  - No coverage FTS/index, persistence, tombstone/forgetting, correction lineage, retrieval ranking execution, retry/backoff, expiry sweeps.
+  - docs/features/memory.md left untouched (its persistence claims are still Proposed and exceed this unit).
+  - Full suite and build not run (focused task, other P06 trees untracked in the worktree).
+
+LANE NOTES
+  - `src/yantra/context/` and `src/yantra/skills/` are untracked and belong to other P06 lanes; I did not touch them. The only full-repo pyright failures are in skills/manifest.py.
+  - `dream_build.md` and `PROGRESS.md` were already dirty at session start and are preserved; I made no edits to either.
+  - Suggested follow-up lane: owner-scoped keyword search over these contracts (still no forced vector dependency), then tombstone/deletion propagation in P06/P09.
+
+session_id: local-03b6b41aaf155b81f47b7647b8259d33e3ddd434c46ac44155d4bc6c1e82cb81
+EXIT=0

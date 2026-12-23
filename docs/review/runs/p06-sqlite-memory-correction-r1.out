@@ -1,0 +1,450 @@
+FORCE lane retained-memory--2 fresh session (new lane)
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -140,6 +140,9 @@
+│      rf"^[a-z][a-z0-9_.:-]{{0,{MAX_MEMORY_TOMBSTONE_REASON_CHARS - 1}}}$"
+│  )
+│  _EVIDENCE_DIGEST_RE: Final = re.compile(r"^[0-9a-f]{32,128}$")
+│ +
+│ +#: Fixed tombstone reason recorded for a record superseded by :meth:`correct`.
+│ +_CORRECTION_REASON: Final = "corrected"
+│
+│  _ResultT = TypeVar("_ResultT")
+│
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -505,6 +505,22 @@
+│      evidence_digest: str
+│      tombstoned_at: datetime
+│      epoch: int
+│ +    created: bool
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class MemoryCorrectionReceipt:
+│ +    """Committed atomic correction evidence; contains no content or payload.
+│ +
+│ +    ``created`` is ``True`` only for the first application of this exact
+│ +    correction; an identical replay returns ``created=False`` with the same
+│ +    epoch and both component receipts.
+│ +    """
+│ +
+│ +    memory_id: UUID
+│ +    replacement_memory_id: UUID
+│ +    invalidation: MemoryInvalidationReceipt
+│ +    write: MemoryWriteReceipt
+│      created: bool
+│
+│
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -625,6 +625,17 @@
+│      if not isinstance(value, str) or not _EVIDENCE_DIGEST_RE.fullmatch(value):
+│          raise MemoryInvalidationInvalidRequest("evidence_digest must be a bounded hex digest")
+│      return value
+│ +
+│ +
+│ +def _references_superseded(record: MemoryRecord, memory_id: UUID) -> bool:
+│ +    """Whether the replacement's source_refs or lineage name the old record."""
+│ +    token = [REDACTED]
+│ +    references = (
+│ +        *record.source_refs,
+│ +        record.provenance.source_ref,
+│ +        *record.provenance.deletion_dependency_ids,
+│ +    )
+│ +    return any(token in reference.lower() for reference in references)
+│
+│
+│  def _bind_content(text: object) -> _BoundContent:
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -1020,120 +1020,130 @@
+│          reason: str,
+│          evidence_digest: str,
+│      ) -> MemoryInvalidationReceipt:
+│ +        with _immediate_transaction(connection, "invalidating memory"):
+│ +            return self._apply_invalidation(connection, memory_id, reason, evidence_digest)
+│ +
+│ +    def _apply_invalidation(
+│ +        self,
+│ +        connection: sqlite3.Connection,
+│ +        memory_id: UUID,
+│ +        reason: str,
+│ +        evidence_digest: str,
+│ +    ) -> MemoryInvalidationReceipt:
+│ +        """Apply one invalidation on an already-open immediate transaction."""
+│          owner_id = self._principal.owner_id
+│          tenant_id = self._principal.tenant_id
+│          owner = str(owner_id)
+│          tenant = str(tenant_id)
+│          identity = str(memory_id)
+│
+│ -        with _immediate_transaction(connection, "invalidating memory"):
+│ -            # Time and current deletion consent are sampled only while the write
+│ -            # lock is held, so a revocation racing this deletion is observed.
+│ -            now = self._trusted_now()
+│ -            authority = self._sample_deletion_authority()
+│ -
+│ -            existing = connection.execute(
+│ -                "SELECT tombstoned_at, reason, evidence_digest, source_epoch "
+│ -                "FROM memory_tombstone "
+│ -                "WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
+│ -                (owner, tenant, identity),
+│ -            ).fetchone()
+│ -            record_row = connection.execute(
+│ -                "SELECT record_digest, state FROM memory_record "
+│ -                "WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
+│ -                (owner, tenant, identity),
+│ -            ).fetchone()
+│ -
+│ -            if record_row is None:
+│ -                raise MemoryInvalidationDenied(
+│ -                    "no retained record matches this principal and memory id"
+│ +        # Time and current deletion consent are sampled only while the write
+│ +        # lock is held, so a revocation racing this deletion is observed.
+│ +        now = self._trusted_now()
+│ +        authority = self._sample_deletion_authority()
+│ +
+│ +        existing = connection.execute(
+│ +            "SELECT tombstoned_at, reason, evidence_digest, source_epoch "
+│ +            "FROM memory_tombstone "
+│ +            "WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
+│ +            (owner, tenant, identity),
+│ +        ).fetchone()
+│ +        record_row = connection.execute(
+│ +            "SELECT record_digest, state FROM memory_record "
+│ +            "WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
+│ +            (owner, tenant, identity),
+│ +        ).fetchone()
+│ +
+│ +        if record_row is None:
+│ +            raise MemoryInvalidationDenied(
+│ +                "no retained record matches this principal and memory id"
+│ +            )
+│ +        self._authorize_deletion(
+│ +            authority,
+│ +            MemoryInvalidationEvidence(
+│ +                owner_id=owner_id,
+│ +                tenant_id=tenant_id,
+│ +                memory_id=memory_id,
+│ +                record_digest=str(record_row[0]),
+│ +                reason=reason,
+│ +                evidence_digest=evidence_digest,
+│ +            ),
+│ +        )
+│ +
+│ +        if existing is not None:
+│ +            stored_reason = str(existing[1])
+│ +            stored_evidence = str(existing[2])
+│ +            if stored_reason != reason or stored_evidence != evidence_digest:
+│ … omitted 396 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -978,6 +978,85 @@
+│                  connection, identity, declared_reason, declared_evidence
+│              )
+│          )
+│ +
+│ +    async def correct(
+│ +        self,
+│ +        memory_id: UUID,
+│ +        record: MemoryRecord,
+│ +        text: str,
+│ +        *,
+│ +        evidence_digest: str,
+│ +    ) -> MemoryCorrectionReceipt:
+│ +        """Atomically supersede one retained record with a corrected record.
+│ +
+│ +        In one ``BEGIN IMMEDIATE`` writer transaction the old record is
+│ +        tombstoned with reason ``"corrected"`` (epoch increment, cleared
+│ +        embeddings and removed keyword/content rows, exactly as
+│ +        :meth:`invalidate`) and the replacement record is admitted and written
+│ +        (exactly as :meth:`write`). Both the deletion authority and the
+│ +        write/retention plus payload authorities are sampled after the lock is
+│ +        held. Any denial, invalid replacement, tombstoned/foreign/missing old
+│ +        record, reused memory id or differing owner/tenant rolls the whole
+│ +        transaction back. The replacement must reference the superseded id in
+│ +        its ``source_refs`` or provenance lineage. Replaying the identical
+│ +        correction returns the same receipt with ``created=False`` and does
+│ +        not bump the epoch again.
+│ +        """
+│ +        if not self.enabled:
+│ +            raise MemoryWriteUnavailableError(
+│ +                "no host memory clock and retention authority are configured for this store"
+│ +            )
+│ +        if not self.invalidation_enabled:
+│ +            raise MemoryInvalidationUnavailableError(
+│ +                "no host memory clock and deletion authority are configured for this store"
+│ +            )
+│ +        identity = _require_invalidation_id(memory_id)
+│ +        declared_evidence = _require_evidence_digest(evidence_digest)
+│ +        admitted = _require_record(record)
+│ +        content = _bind_content(text)
+│ +        if admitted.memory_id == identity:
+│ +            raise MemoryWriteInvalidRequest("a correction must use a new memory_id")
+│ +        if (
+│ +            admitted.owner_id != self._principal.owner_id
+│ +            or admitted.tenant_id != self._principal.tenant_id
+│ +        ):
+│ +            raise MemoryWriteInvalidRequest(
+│ +                "a corrected record must belong to the bound owner and tenant"
+│ +            )
+│ +        if not _references_superseded(admitted, identity):
+│ +            raise MemoryWriteInvalidRequest(
+│ +                "a corrected record must reference the superseded memory_id in source_refs or lineage"
+│ +            )
+│ +        return await self._engine.submit_write(
+│ +            lambda connection: self._correct(
+│ +                connection, identity, declared_evidence, admitted, content
+│ +            )
+│ +        )
+│ +
+│ +    def _correct(
+│ +        self,
+│ +        connection: sqlite3.Connection,
+│ +        memory_id: UUID,
+│ +        evidence_digest: str,
+│ +        record: MemoryRecord,
+│ +        content: _BoundContent,
+│ +    ) -> MemoryCorrectionReceipt:
+│ +        with _immediate_transaction(connection, "correcting memory"):
+│ +            invalidation = self._apply_invalidation(
+│ +                connection, memory_id, _CORRECTION_REASON, evidence_digest
+│ +            )
+│ +            write = self._apply_write(connection, record, content)
+│ +            if invalidation.created != write.created:
+│ +                raise MemoryWriteConflict(
+│ +                    "correction does not match a fresh or identically replayed replacement"
+│ +                )
+│ +            return MemoryCorrectionReceipt(
+│ +                memory_id=memory_id,
+│ +                replacement_memory_id=record.memory_id,
+│ … omitted 7 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_memory_correction.py
+│ @@ -0,0 +1,609 @@
+│ +"""Atomic host-authorized SQLite memory correction (§14.1, §14.4, §14.5).
+│ +
+│ +These tests drive the durable correction surface through the real
+│ +single-writer SQLite adapter:
+│ +
+│ +* one ``BEGIN IMMEDIATE`` transaction tombstones the superseded record with
+│ +  reason ``"corrected"`` (epoch increment, cleared embeddings, removed keyword
+│ +  and content rows) and writes the replacement record atomically;
+│ +* the old record is hidden from candidates and its captured stale candidate
+│ +  can no longer hydrate, while the replacement is served;
+│ +* a failure in the write half rolls back the tombstone and epoch increment,
+│ +  leaving the old record intact;
+│ +* replaying the identical correction returns the same receipt without a second
+│ +  epoch bump, while a changed declaration or replacement conflicts;
+│ +* denied deletion, write or payload authority and invalid replacement
+│ +  references change nothing;
+│ +* missing, foreign or already-invalidated old records are refused.
+│ +
+│ +Every fixture is a temporary local database under ``tmp_path``.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import sqlite3
+│ +from collections.abc import AsyncGenerator
+│ +from contextlib import asynccontextmanager
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from typing import Any
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification, Lineage, PayloadRef, SourceKind
+│ +from yantra.memory.contracts import (
+│ +    MemoryKind,
+│ +    MemoryQuery,
+│ +    MemoryRecord,
+│ +    RetentionConsent,
+│ +    RetentionPolicy,
+│ +)
+│ +from yantra.memory.retrieval import RetrievalContext
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +from yantra.storage.sqlite_memory import (
+│ +    MemoryHydrationAuthority,
+│ +    MemoryHydrationEvidence,
+│ +    MemoryInvalidationAuthority,
+│ +    MemoryInvalidationConflict,
+│ +    MemoryInvalidationDenied,
+│ +    MemoryInvalidationEvidence,
+│ +    MemoryInvalidationInvalidRequest,
+│ +    MemoryInvalidationUnavailableError,
+│ +    MemoryPayloadAuthorization,
+│ +    MemoryPayloadDenied,
+│ +    MemoryQueryAuthority,
+│ +    MemoryWriteAuthority,
+│ +    MemoryWriteConflict,
+│ +    MemoryWriteDenied,
+│ +    MemoryWriteInvalidRequest,
+│ +    MemoryWriteUnavailableError,
+│ +)
+│ +
+│ +NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+│ +POLICY_REF = "memory.default"
+│ +POLICY_VERSION = 1
+│ +OWNER = UUID("123e4567-e89b-12d3-a456-426614174000")
+│ +TENANT = UUID("223e4567-e89b-12d3-a456-426614174001")
+│ +OTHER_OWNER = UUID("0f8fad5b-d9cb-469f-a165-70867728950e")
+│ +OTHER_TENANT = UUID("0f8fad5b-d9cb-469f-a165-70867728950f")
+│ +INSTANCE = UUID("323e4567-e89b-12d3-a456-426614174002")
+│ +EVIDENCE = hashlib.sha256(b"correction-request-1").hexdigest()
+│ +
+│ +
+│ +class FixedClock:
+│ +    def __init__(self, value: datetime = NOW) -> None:
+│ +        self.value = value
+│ … omitted 531 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_memory_correction.py
+│ @@ -322,6 +322,7 @@
+│  async def test_correction_tombstones_old_and_serves_replacement(tmp_path: Path) -> None:
+│      path = tmp_path / "correct.db"
+│      old = uuid4()
+│ +    old_record = record(memory_id=old)
+│      new = replacement(old)
+│      deleter = Deleter()
+│      approval = FixedApproval()
+│ @@ -331,12 +332,14 @@
+│          deletion=deleter,
+│          hydration=FixedHydrationAuthority(approval),
+│      ) as storage:
+│ -        await storage.memory.write(record(memory_id=old), "release checklist old")
+│ +        await storage.memory.write(old_record, "release checklist old")
+│          before = await storage.memory_candidates.select(_query())
+│          assert [item.memory_id for item in before.candidates] == [old]
+│          stale_candidate = before.candidates[0]
+│
+│ -        receipt = await storage.memory.correct(old, new, "release checklist new", evidence_digest=EVIDENCE)
+│ +        receipt = await storage.memory.correct(
+│ +            old, new, "release checklist new", evidence_digest=EVIDENCE
+│ +        )
+│
+│          assert receipt.created is True
+│          assert receipt.memory_id == old
+│ @@ -349,7 +352,7 @@
+│          assert receipt.write.created is True
+│          assert [item.memory_id for item in deleter.seen] == [old]
+│          assert deleter.seen[0].reason == "corrected"
+│ -        assert deleter.seen[0].record_digest == record(memory_id=old).digest or True
+│ +        assert deleter.seen[0].record_digest == old_record.digest
+│
+│          # Old record is a tombstoned skeleton; its derived rows are gone.
+│          assert _state(path, old) == "tombstoned"
+│ tests/unit/test_v1_sqlite_memory_correction.py
+│ @@ -596,17 +596,15 @@
+│                  old, replacement(old), "release checklist new", evidence_digest=EVIDENCE
+│              )
+│
+│ -    async with _opened(
+│ -        tmp_path / "no-writer.db",
+│ -        deletion=Deleter(),
+│ -        write_authority=None,
+│ -        serving=False,
+│ -    ) as storage:
+│ -        assert storage.memory.enabled is True
+│ -        # Explicitly simulate a store missing the write authority seam.
+│ -        storage.memory._authority = None
+│ -        await storage.memory.write(record(memory_id=old), "release checklist old") if False else None
+│ +    path = tmp_path / "no-writer.db"
+│ +    async with _opened(path, deletion=Deleter()) as storage:
+│ +        await storage.memory.write(record(memory_id=old), "release checklist old")
+│ +        store = storage.memory
+│ +        store._clock = None
+│          with pytest.raises(MemoryWriteUnavailableError):
+│ -            await storage.memory.correct(
+│ +            await store.correct(
+│                  old, replacement(old), "release checklist new", evidence_digest=EVIDENCE
+│              )
+│ +    assert _state(path, old) == "active"
+│ +    assert _count(path, "memory_tombstone") == 0
+│ +    assert _epoch(path) is None
+│ tests/unit/test_v1_sqlite_memory_correction.py
+│ @@ -504,8 +504,10 @@
+│      assert _state(path, new.memory_id) == ""
+│
+│      path2 = tmp_path / "denied-write.db"
+│ -    async with _opened(path2, deletion=Deleter(), write_authority=FixedWriteAuthority(allow=False)) as storage:
+│ -        await storage.memory.write(record(memory_id=old), "release checklist old")
+│ +    write_authority = FixedWriteAuthority()
+│ +    async with _opened(path2, deletion=Deleter(), write_authority=write_authority) as storage:
+│ +        await storage.memory.write(record(memory_id=old), "release checklist old")
+│ +        write_authority.allow = False
+│          with pytest.raises(MemoryWriteDenied):
+│              await storage.memory.correct(
+│                  old, new, "release checklist new", evidence_digest=EVIDENCE
+│ @@ -516,8 +518,10 @@
+│      assert _state(path2, new.memory_id) == ""
+│
+│      path3 = tmp_path / "denied-payload.db"
+│ -    async with _opened(path3, deletion=Deleter(), payload=AllowPayload(allow=False)) as storage:
+│ -        await storage.memory.write(record(memory_id=old), "release checklist old")
+│ +    payload = AllowPayload()
+│ +    async with _opened(path3, deletion=Deleter(), payload=payload) as storage:
+│ +        await storage.memory.write(record(memory_id=old), "release checklist old")
+│ +        payload.allow = False
+│          with pytest.raises(MemoryPayloadDenied):
+│              await storage.memory.correct(
+│                  old, new, "release checklist new", evidence_digest=EVIDENCE
+│ tests/unit/test_v1_sqlite_memory_correction.py
+│ @@ -604,7 +604,7 @@
+│      async with _opened(path, deletion=Deleter()) as storage:
+│          await storage.memory.write(record(memory_id=old), "release checklist old")
+│          store = storage.memory
+│ -        store._clock = None
+│ +        setattr(store, "_clock", None)
+│          with pytest.raises(MemoryWriteUnavailableError):
+│              await store.correct(
+│                  old, replacement(old), "release checklist new", evidence_digest=EVIDENCE
+│ docs/database/memory-storage.md
+│ @@ -75,3 +75,7 @@
+│  `SQLiteMemoryServing` (`src/yantra/storage/sqlite_memory_serving.py`) composes the private SQLite keyword candidate reader and exact hydrator into `retrieve_memory` through its candidate, hydration and hydration-authority protocols. It is opt-in: the host must pass `memory_serving=True` to `SQLiteStorage.open` and bind the trusted `memory_clock`, `memory_query_authority` and `memory_hydration_authority`; only then does `PersistenceCapabilities.keyword_search` report true. Without that configuration the adapter serves nothing and the capability stays false. PostgreSQL capabilities are unchanged.
+│
+│  Each serve call still runs the existing scoped candidate selection, current-policy/expiry/consent/tombstone checks, host hydration approval, byte integrity verification and post-hydration rechecks; the adapter only reconstructs bounded `memory_record` metadata (never `memory_content`) for retrieval's checks and passes the exact selected record to hydration. Restore fencing is checked at serve time by reading the durable quarantine marker: an unreleased quarantine yields no memories, approvals or snippets. Hydrated snippets remain lower-trust retrieved data with provenance, never instructions or authority.
+│ +
+│ +### Atomic correction
+│ +
+│ +`SQLiteMemoryStore.correct` supersedes one existing retained record with a corrected record in a single `BEGIN IMMEDIATE` writer transaction. It reuses the invalidation path to tombstone the old record with reason `corrected` (epoch increment, cleared embedding references and removed keyword/content rows) and the write path to admit and store the replacement, sampling both the deletion authority and the write/retention plus payload authorities under the lock. The replacement must use a new `memory_id`, belong to the bound owner/tenant and name the superseded id in its `source_refs` or provenance lineage. Any denial, invalid replacement, foreign/missing/already-tombstoned old record or mid-transaction failure rolls back the whole change; replaying the identical correction returns the same receipt with `created=False` and no second epoch bump, and the old record's captured candidates can no longer hydrate.
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -1025,7 +1025,8 @@
+│              )
+│          if not _references_superseded(admitted, identity):
+│              raise MemoryWriteInvalidRequest(
+│ -                "a corrected record must reference the superseded memory_id in source_refs or lineage"
+│ +                "a corrected record must reference the superseded memory_id "
+│ +                "in source_refs or lineage"
+│              )
+│          return await self._engine.submit_write(
+│              lambda connection: self._correct(
+│ tests/unit/test_v1_sqlite_memory_correction.py
+│ @@ -591,7 +591,9 @@
+│          assert _epoch(path) == 1
+│
+│
+│ -async def test_correction_requires_both_host_seams(tmp_path: Path) -> None:
+│ +async def test_correction_requires_both_host_seams(
+│ +    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+│ +) -> None:
+│      old = uuid4()
+│      async with _opened(tmp_path / "no-deleter.db") as storage:
+│          await storage.memory.write(record(memory_id=old), "release checklist old")
+│ @@ -604,7 +606,7 @@
+│      async with _opened(path, deletion=Deleter()) as storage:
+│          await storage.memory.write(record(memory_id=old), "release checklist old")
+│          store = storage.memory
+│ -        setattr(store, "_clock", None)
+│ +        monkeypatch.setattr(store, "_clock", None)
+│          with pytest.raises(MemoryWriteUnavailableError):
+│              await store.correct(
+│                  old, replacement(old), "release checklist new", evidence_digest=EVIDENCE
+Implemented `SQLiteMemoryStore.correct(...)` with atomic supersession.
+
+- `src/yantra/storage/sqlite_memory.py:982` `correct`; `:1037` `_correct` single `BEGIN IMMEDIATE`; `:1106` `_apply_invalidation` and `:1237` `_apply_write` refactored from `invalidate`/`write` bodies (public behaviour unchanged); `:512` `MemoryCorrectionReceipt`; `:630` provenance-reference check. Reason `corrected`, both authority sets sampled under the lock, replay returns `created=False` with no epoch bump, mixed fresh/replay states roll back with `MemoryWriteConflict`.
+- `tests/unit/test_v1_sqlite_memory_correction.py` new, 6 tests covering atomic tombstone+write, stale candidate hydration denial, serving only replacement, write-half rollback, idempotent replay/conflicts, denied authorities, invalid/foreign/missing/tombstoned old, and missing seams.
+- `docs/database/memory-storage.md` added one "Atomic correction" paragraph.
+- Verified: `uv run pytest -q tests/unit -k "sqlite_memory"` → 92 passed (includes 6 new); `uv run ruff check .` clean; `uv run ruff format --check .` clean; `uv run pyright` 0 errors. No commit/stage; dream_build.md untouched.
+
+LANE NOTES: `correct` signature is `(memory_id, record, text, *, evidence_digest)` with fixed reason `"corrected"`; replacement reference accepted as any source_ref/lineage field containing the old UUID string (e.g. `memory:<uuid>`). Other modified/untracked memory files in git status belong to another worker.
+
+session_id: local-f1c1b740ee40673d110e823451e4b14f536203b5d5cfe7864513b9bed3a78b07
+EXIT=0

@@ -1,0 +1,666 @@
+FORCE lane mail-connectors fresh session (new lane)
+│ src/yantra/integrations/mail/drafts.py
+│ @@ -0,0 +1,287 @@
+│ +"""Shared normalized mail draft contract for provider mail connectors.
+│ +
+│ +Implements the ``MailDraftInput`` / ``MailDraftResult`` / ``DraftState``
+│ +contract of dream_build.md §18.2, reused by the Gmail and Outlook connectors.
+│ +There is deliberately no SENT or DELIVERED state and no delivery operation:
+│ +YANTRA prepares drafts only and the user manually reviews and sends them in
+│ +the provider UI.
+│ +
+│ +Validation here is strict and bounded: addresses use a narrow parser, CR/LF
+│ +header injection is rejected in headers and identifiers, recipient count,
+│ +subject length and body bytes are bounded, and REPLY/FORWARD require an exact
+│ +source message id. No reply-all inference is performed.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import json
+│ +import re
+│ +from enum import StrEnum
+│ +from typing import Any
+│ +
+│ +from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+│ +
+│ +MAX_RECIPIENTS = 100
+│ +MAX_SUBJECT_LENGTH = 998
+│ +MAX_BODY_BYTES = 1_000_000
+│ +MAX_ADDRESS_LENGTH = 254
+│ +MAX_RESOURCE_ID_LENGTH = 512
+│ +MAX_ATTACHMENT_REFS = 20
+│ +MAX_POLICY_LENGTH = 256
+│ +MAX_ACCOUNT_ID_LENGTH = 256
+│ +
+│ +_HARD_FORBIDDEN = ("\r", "\n", "\x00")
+│ +
+│ +_LOCAL_PART_PATTERN = re.compile(
+│ +    r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*$"
+│ +)
+│ +_DOMAIN_LABEL_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+│ +_RESOURCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9._=+-]{1,512}$")
+│ +_CONTROL_PATTERN = re.compile(r"[\x00-\x1f\x7f]")
+│ +
+│ +
+│ +class DraftContractError(ValueError):
+│ +    """Raised when a normalized draft input violates the bounded contract."""
+│ +
+│ +
+│ +class DraftKind(StrEnum):
+│ +    """Only new, reply and forward drafts exist; no reply-all inference."""
+│ +
+│ +    NEW = "NEW"
+│ +    REPLY = "REPLY"
+│ +    FORWARD = "FORWARD"
+│ +
+│ +
+│ +class DraftState(StrEnum):
+│ +    """Normalized draft state. Deliberately has no SENT or DELIVERED state."""
+│ +
+│ +    LOCAL_ONLY = "LOCAL_ONLY"
+│ +    SAVED = "SAVED"
+│ +    UPDATED = "UPDATED"
+│ +    CONFLICT = "CONFLICT"
+│ +    UNSUPPORTED = "UNSUPPORTED"
+│ +    DENIED = "DENIED"
+│ +    FAILED = "FAILED"
+│ +    UNKNOWN = "UNKNOWN"
+│ +
+│ +
+│ +def _has_forbidden(value: str) -> bool:
+│ +    return any(marker in value for marker in _HARD_FORBIDDEN)
+│ +
+│ +
+│ +def validate_resource_id(value: str, *, label: str = "resource id") -> str:
+│ +    """Validate a bounded provider resource id before URL interpolation."""
+│ +
+│ +    if (
+│ +        not isinstance(value, str)
+│ +        or not value
+│ … omitted 209 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/mail/__init__.py
+│ @@ -0,0 +1,53 @@
+│ +"""Mail connectors: shared normalized drafts plus Microsoft Graph Outlook."""
+│ +
+│ +from .drafts import (
+│ +    DraftContractError,
+│ +    DraftKind,
+│ +    DraftState,
+│ +    MailDraftInput,
+│ +    MailDraftResult,
+│ +    local_content_ref,
+│ +    validate_address,
+│ +    validate_resource_id,
+│ +)
+│ +from .outlook import (
+│ +    GRAPH_BASE_URL,
+│ +    OutlookConnectorError,
+│ +    OutlookDraftExecutor,
+│ +    OutlookForbiddenOperationError,
+│ +    OutlookMailConnector,
+│ +    OutlookMessage,
+│ +    OutlookMessageSummary,
+│ +    OutlookPaginationError,
+│ +    OutlookRateLimitedError,
+│ +    OutlookResponseError,
+│ +    OutlookScopeError,
+│ +    OutlookSearchPage,
+│ +    OutlookUnavailableError,
+│ +    html_to_text,
+│ +)
+│ +
+│ +__all__ = [
+│ +    "GRAPH_BASE_URL",
+│ +    "DraftContractError",
+│ +    "DraftKind",
+│ +    "DraftState",
+│ +    "MailDraftInput",
+│ +    "MailDraftResult",
+│ +    "OutlookConnectorError",
+│ +    "OutlookDraftExecutor",
+│ +    "OutlookForbiddenOperationError",
+│ +    "OutlookMailConnector",
+│ +    "OutlookMessage",
+│ +    "OutlookMessageSummary",
+│ +    "OutlookPaginationError",
+│ +    "OutlookRateLimitedError",
+│ +    "OutlookResponseError",
+│ +    "OutlookScopeError",
+│ +    "OutlookSearchPage",
+│ +    "OutlookUnavailableError",
+│ +    "html_to_text",
+│ +    "local_content_ref",
+│ +    "validate_address",
+│ +    "validate_resource_id",
+│ +]
+│ src/yantra/integrations/mail/outlook.py
+│ @@ -0,0 +1,1125 @@
+│ +"""Microsoft Graph v1.0 Outlook mail connector: bounded read/search and drafts.
+│ +
+│ +Implements dream_build.md §19.1–19.3 and the normalized draft contract of §18.2.
+│ +Only bounded mailbox read/search and provider-side *draft* persistence are
+│ +exposed. There is no delivery capability: paths that would send, reply, forward,
+│ +move, copy or delete are refused by an internal route guard before any HTTP
+│ +request, any token lookup or any quota acquisition. HTML from messages is
+│ +treated as untrusted and reduced to plain text without fetching remote content.
+│ +
+│ +Status: implemented and unit-tested against mocked HTTP transports. Live tenant
+│ +verification (consent, revocation, real quota pressure) remains required.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import base64
+│ +import binascii
+│ +import hashlib
+│ +import json
+│ +import re
+│ +from collections.abc import Awaitable, Callable, Mapping
+│ +from datetime import UTC, datetime
+│ +from html.parser import HTMLParser
+│ +from typing import Any, Final
+│ +from urllib.parse import quote, urlsplit
+│ +from uuid import UUID
+│ +
+│ +import httpx
+│ +from pydantic import BaseModel, ConfigDict, SecretStr
+│ +
+│ +from yantra.core.errors import YantraError
+│ +from yantra.integrations.accounts.bindings import AccountBinding
+│ +from yantra.integrations.accounts.policy import ProviderDataPolicy, ScopePolicyError
+│ +from yantra.integrations.accounts.quota import (
+│ +    ConnectorQuota,
+│ +    QuotaExhaustedError,
+│ +)
+│ +from yantra.integrations.accounts.quota import (
+│ +    QuotaPermit as _QuotaPermit,  # noqa: F401  (typing anchor for permit usage)
+│ +)
+│ +from yantra.runtime.durable_effects import (
+│ +    ExecutorReceipt,
+│ +    SealedDispatch,
+│ +)
+│ +from yantra.storage.effect_contract import (
+│ +    EffectEvidence,
+│ +    EvidenceKind,
+│ +    ReceiptOutcome,
+│ +    UncertaintyReason,
+│ +)
+│ +
+│ +from .drafts import (
+│ +    DraftKind,
+│ +    DraftState,
+│ +    MailDraftInput,
+│ +    MailDraftResult,
+│ +    local_content_ref,
+│ +    normalized_recipients,
+│ +    validate_resource_id,
+│ +)
+│ +
+│ +GRAPH_BASE_URL: Final = "https://graph.microsoft.com/v1.0"
+│ +GRAPH_HOST: Final = "graph.microsoft.com"
+│ +MAX_PAGE_SIZE: Final = 50
+│ +DEFAULT_PAGE_SIZE: Final = 25
+│ +MAX_SEARCH_QUERY_LENGTH: Final = 512
+│ +MAX_CHANGE_KEY_LENGTH: Final = 512
+│ +MAX_EXTRACTED_TEXT_LENGTH: Final = 200_000
+│ +DEFAULT_RETRY_AFTER_SECONDS: Final = 60.0
+│ +MAX_RETRY_AFTER_SECONDS: Final = 86_400.0
+│ +MAX_CURSOR_LENGTH: Final = 8192
+│ +
+│ +_MAIL_READWRITE_TOKEN: Final = "mail.readwrite"
+│ +_MAIL_READ_TOKENS: Final = frozenset({"mail.read", "mail.readbasic", "mail.readwrite"})
+│ +_FORBIDDEN_ROUTE_SEGMENTS: Final = frozenset(
+│ +    {"send", "sendmail", "reply", "replyall", "forward", "move", "copy", "delete"}
+│ +)
+│ … omitted 1047 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/mail/outlook.py
+│ @@ -22,7 +22,7 @@
+│  from collections.abc import Awaitable, Callable, Mapping
+│  from datetime import UTC, datetime
+│  from html.parser import HTMLParser
+│ -from typing import Any, Final
+│ +from typing import Any, Final, cast
+│  from urllib.parse import quote, urlsplit
+│  from uuid import UUID
+│
+│ @@ -32,17 +32,8 @@
+│  from yantra.core.errors import YantraError
+│  from yantra.integrations.accounts.bindings import AccountBinding
+│  from yantra.integrations.accounts.policy import ProviderDataPolicy, ScopePolicyError
+│ -from yantra.integrations.accounts.quota import (
+│ -    ConnectorQuota,
+│ -    QuotaExhaustedError,
+│ -)
+│ -from yantra.integrations.accounts.quota import (
+│ -    QuotaPermit as _QuotaPermit,  # noqa: F401  (typing anchor for permit usage)
+│ -)
+│ -from yantra.runtime.durable_effects import (
+│ -    ExecutorReceipt,
+│ -    SealedDispatch,
+│ -)
+│ +from yantra.integrations.accounts.quota import ConnectorQuota, QuotaExhaustedError
+│ +from yantra.runtime.durable_effects import ExecutorReceipt, SealedDispatch
+│  from yantra.storage.effect_contract import (
+│      EffectEvidence,
+│      EvidenceKind,
+│ @@ -65,7 +56,6 @@
+│  MAX_PAGE_SIZE: Final = 50
+│  DEFAULT_PAGE_SIZE: Final = 25
+│  MAX_SEARCH_QUERY_LENGTH: Final = 512
+│ -MAX_CHANGE_KEY_LENGTH: Final = 512
+│  MAX_EXTRACTED_TEXT_LENGTH: Final = 200_000
+│  DEFAULT_RETRY_AFTER_SECONDS: Final = 60.0
+│  MAX_RETRY_AFTER_SECONDS: Final = 86_400.0
+│ @@ -178,6 +168,14 @@
+│      web_link: str | None = None
+│
+│
+│ +def _mapping(value: object) -> Mapping[str, Any] | None:
+│ +    """Narrow an arbitrary JSON value to a typed string-keyed mapping."""
+│ +
+│ +    if isinstance(value, Mapping):
+│ +        return cast(Mapping[str, Any], value)
+│ +    return None
+│ +
+│ +
+│  class _TextExtractor(HTMLParser):
+│      """Conservative stdlib HTML-to-text extractor; never follows links or loads media."""
+│
+│ @@ -270,22 +268,31 @@
+│  def _extract_addresses(raw: object) -> tuple[str, ...]:
+│      if not isinstance(raw, list):
+│          return ()
+│ +    entries = cast(list[object], raw)
+│      addresses: list[str] = []
+│ -    for entry in raw:
+│ -        if not isinstance(entry, Mapping):
+│ +    for entry in entries:
+│ +        entry_mapping = _mapping(entry)
+│ +        if entry_mapping is None:
+│              continue
+│ -        email = entry.get("emailAddress")
+│ -        if not isinstance(email, Mapping):
+│ +        email = _mapping(entry_mapping.get("emailAddress"))
+│ +        if email is None:
+│              continue
+│          address = email.get("address")
+│ -        if isinstance(address, str) and address and len(address) <= 254:
+│ -            if not any(character in address for character in ("\r", "\n", "\x00")):
+│ -                addresses.append(address)
+│ +        if (
+│ +            isinstance(address, str)
+│ +            and address
+│ +            and len(address) <= 254
+│ +            and not any(character in address for character in ("\r", "\n", "\x00"))
+│ +        ):
+│ … omitted 401 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/mail/drafts.py
+│ @@ -74,8 +74,7 @@
+│      """Validate a bounded provider resource id before URL interpolation."""
+│
+│      if (
+│ -        not isinstance(value, str)
+│ -        or not value
+│ +        not value
+│          or len(value) > MAX_RESOURCE_ID_LENGTH
+│          or value in {".", ".."}
+│          or not _RESOURCE_ID_PATTERN.fullmatch(value)
+│ src/yantra/integrations/mail/drafts.py
+│ @@ -86,8 +86,6 @@
+│  def validate_address(value: str) -> str:
+│      """Validate a single bare email address with a strict bounded parser."""
+│
+│ -    if not isinstance(value, str):
+│ -        raise DraftContractError("address must be a string")
+│      if not value or len(value) > MAX_ADDRESS_LENGTH:
+│          raise DraftContractError("address must be non-empty and bounded")
+│      if _has_forbidden(value) or _CONTROL_PATTERN.search(value) or any(c.isspace() for c in value):
+│ src/yantra/integrations/mail/drafts.py
+│ @@ -104,8 +104,6 @@
+│
+│
+│  def _validate_header_text(value: str, *, label: str, allow_empty: bool = False) -> str:
+│ -    if not isinstance(value, str):
+│ -        raise DraftContractError(f"{label} must be a string")
+│      if _has_forbidden(value):
+│          raise DraftContractError(f"{label} must not contain CR, LF or NUL")
+│      if not allow_empty and not value:
+│ src/yantra/integrations/mail/drafts.py
+│ @@ -114,8 +114,6 @@
+│  def _validate_body(value: str | None, *, label: str) -> str | None:
+│      if value is None:
+│          return None
+│ -    if not isinstance(value, str):
+│ -        raise DraftContractError(f"{label} must be a string")
+│      if "\x00" in value:
+│          raise DraftContractError(f"{label} must not contain NUL")
+│      if len(value.encode("utf-8")) > MAX_BODY_BYTES:
+│ src/yantra/integrations/mail/drafts.py
+│ @@ -162,11 +162,6 @@
+│          _validate_header_text(value, label="subject", allow_empty=True)
+│          if len(value) > MAX_SUBJECT_LENGTH:
+│              raise DraftContractError(f"subject exceeds {MAX_SUBJECT_LENGTH} characters")
+│ -        return value
+│ -
+│ -    @field_validator("to", "cc", "bcc")
+│ -    @classmethod
+│ -    def _check_addresses(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+│          return value
+│
+│      @field_validator("text")
+│ src/yantra/integrations/mail/drafts.py
+│ @@ -91,7 +91,9 @@
+│      if _has_forbidden(value) or _CONTROL_PATTERN.search(value) or any(c.isspace() for c in value):
+│          raise DraftContractError("address contains whitespace or control characters")
+│      if any(character in value for character in '<>(),;:"[]\\'):
+│ -        raise DraftContractError("address must be a bare address without display name or delimiters")
+│ +        raise DraftContractError(
+│ +            "address must be a bare address without display name or delimiters"
+│ +        )
+│      if value.count("@") != 1:
+│          raise DraftContractError("address must contain exactly one @")
+│      local, domain = value.split("@", 1)
+│ tests/unit/test_v1_mail_drafts.py
+│ @@ -0,0 +1,168 @@
+│ +"""Tests for the shared normalized mail draft contract (spec §18.2)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.integrations.mail.drafts import (
+│ +    MAX_BODY_BYTES,
+│ +    MAX_RECIPIENTS,
+│ +    MAX_SUBJECT_LENGTH,
+│ +    DraftContractError,
+│ +    DraftKind,
+│ +    DraftState,
+│ +    MailDraftInput,
+│ +    MailDraftResult,
+│ +    local_content_ref,
+│ +    validate_address,
+│ +    validate_resource_id,
+│ +)
+│ +
+│ +
+│ +def make_draft(**overrides: object) -> MailDraftInput:
+│ +    payload: dict[str, object] = {
+│ +        "account_id": "acct-1",
+│ +        "kind": DraftKind.NEW,
+│ +        "to": ["user@example.com"],
+│ +        "subject": "Quarterly update",
+│ +        "text": "Hello",
+│ +        "disclosure_policy": "local_only",
+│ +    }
+│ +    payload.update(overrides)
+│ +    return MailDraftInput.model_validate(payload)
+│ +
+│ +
+│ +def test_draft_state_has_no_sent_or_delivered_state() -> None:
+│ +    values = {state.value for state in DraftState}
+│ +    assert values == {
+│ +        "LOCAL_ONLY",
+│ +        "SAVED",
+│ +        "UPDATED",
+│ +        "CONFLICT",
+│ +        "UNSUPPORTED",
+│ +        "DENIED",
+│ +        "FAILED",
+│ +        "UNKNOWN",
+│ +    }
+│ +    assert "SENT" not in values
+│ +    assert "DELIVERED" not in values
+│ +    assert set(MailDraftInput.model_fields) == {
+│ +        "account_id",
+│ +        "kind",
+│ +        "to",
+│ +        "cc",
+│ +        "bcc",
+│ +        "subject",
+│ +        "text",
+│ +        "html",
+│ +        "source_message_id",
+│ +        "draft_id",
+│ +        "expected_version",
+│ +        "attachment_refs",
+│ +        "disclosure_policy",
+│ +    }
+│ +    assert set(MailDraftResult.model_fields) == {
+│ +        "effect_id",
+│ +        "attempt_id",
+│ +        "state",
+│ +        "provider_draft_id",
+│ +        "thread_id",
+│ +        "view_url",
+│ +        "content_ref",
+│ +        "receipt",
+│ +    }
+│ +
+│ +
+│ +def test_new_draft_accepts_bounded_input_and_freezes() -> None:
+│ +    draft = make_draft(
+│ … omitted 90 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_outlook_connector.py
+│ @@ -0,0 +1,901 @@
+│ +"""Red-first tests for the Microsoft Graph Outlook mail connector (§19)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import base64
+│ +import json
+│ +from collections.abc import Callable
+│ +from datetime import UTC, datetime
+│ +from typing import Any, cast
+│ +from uuid import UUID
+│ +
+│ +import httpx
+│ +import pytest
+│ +from pydantic import SecretStr
+│ +
+│ +from yantra.integrations.accounts.bindings import AccountBinding
+│ +from yantra.integrations.accounts.quota import (
+│ +    ConnectorQuota,
+│ +    QuotaConfig,
+│ +    QuotaExhaustedError,
+│ +)
+│ +from yantra.integrations.mail.drafts import (
+│ +    DraftContractError,
+│ +    DraftKind,
+│ +    DraftState,
+│ +    MailDraftInput,
+│ +    MailDraftResult,
+│ +)
+│ +from yantra.integrations.mail.outlook import (
+│ +    OutlookDraftExecutor,
+│ +    OutlookForbiddenOperationError,
+│ +    OutlookMailConnector,
+│ +    OutlookPaginationError,
+│ +    OutlookScopeError,
+│ +    html_to_text,
+│ +)
+│ +from yantra.runtime.durable_effects import (
+│ +    DurableEffectCoordinator,
+│ +    DurableEffectStatus,
+│ +    SealedDispatch,
+│ +)
+│ +from yantra.storage.effect_contract import (
+│ +    ApprovalConsumption,
+│ +    ApprovalState,
+│ +    AttemptState,
+│ +    AuthorizeAttemptReceipt,
+│ +    AuthorizeAttemptRequest,
+│ +    DispatchClaim,
+│ +    DispatchClaimState,
+│ +    EffectAttempt,
+│ +    EffectBinding,
+│ +    EffectState,
+│ +    EvidenceKind,
+│ +    LeaseFence,
+│ +    LogicalEffect,
+│ +    OutboundIntent,
+│ +    ReceiptOutcome,
+│ +    RedeemClaimReceipt,
+│ +    RedeemClaimRequest,
+│ +    SettleAttemptReceipt,
+│ +    SettleAttemptRequest,
+│ +    UncertaintyReason,
+│ +)
+│ +from yantra.tools.policy import (
+│ +    CanonicalResource,
+│ +    EffectClass,
+│ +    ExactPolicyDecision,
+│ +    GrantProposal,
+│ +    PolicyEffect,
+│ +    PolicyReason,
+│ +    ResourceKind,
+│ +    proposal_digest,
+│ +)
+│ +
+│ +READ_WRITE = "https://graph.microsoft.com/Mail.ReadWrite"
+│ +READ = "https://graph.microsoft.com/Mail.Read"
+│ +BASE = 1_700_006_400.0
+│ … omitted 823 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_outlook_connector.py
+│ @@ -813,7 +813,6 @@
+│                  idempotency_reference=DIGEST_B,
+│                  created_at=T0,
+│              ),
+│ -            event_sequence=2,
+│          )
+│
+│      async def settle_effect_attempt(self, request: SettleAttemptRequest) -> SettleAttemptReceipt:
+│ tests/unit/test_v1_outlook_connector.py
+│ @@ -12,7 +12,7 @@
+│
+│  import httpx
+│  import pytest
+│ -from pydantic import SecretStr
+│ +from pydantic import SecretStr, ValidationError
+│
+│  from yantra.integrations.accounts.bindings import AccountBinding
+│  from yantra.integrations.accounts.quota import (
+│ tests/unit/test_v1_outlook_connector.py
+│ @@ -896,5 +896,5 @@
+│      assert dispatch.effect_id == EFFECT
+│      assert dispatch.operation == "mail.create_draft"
+│      assert isinstance(MailDraftResult(state=DraftState.LOCAL_ONLY), MailDraftResult)
+│ -    with pytest.raises(DraftContractError):
+│ +    with pytest.raises(ValidationError):
+│          make_draft(subject="bad\r\nsubject")
+│ src/yantra/integrations/mail/outlook.py
+│ @@ -373,7 +373,7 @@
+│              raise OutlookForbiddenOperationError("request path is outside the /me mailbox scope")
+│          segments = [segment.lower() for segment in path.split("/") if segment]
+│          for segment in segments:
+│ -            if segment in _FORBIDDEN_ROUTE_SEGMENTS or segment.startswith("send"):
+│ +            if segment in _FORBIDDEN_ROUTE_SEGMENTS:
+│                  raise OutlookForbiddenOperationError(
+│                      "delivery and unrelated mailbox mutation routes are permanently refused"
+│                  )
+│ src/yantra/integrations/mail/outlook.py
+│ @@ -727,14 +727,29 @@
+│              provider_draft_id = created.provider_draft_id
+│              if provider_draft_id is None:
+│                  return self._unknown_from_response(draft)
+│ -            return await self._patch_draft(
+│ -                draft,
+│ -                provider_draft_id=provider_draft_id,
+│ -                if_match=None,
+│ -                state_on_success=DraftState.SAVED,
+│ -                thread_id=created.thread_id,
+│ -                view_url=created.view_url,
+│ -            )
+│ +            try:
+│ +                return await self._patch_draft(
+│ +                    draft,
+│ +                    provider_draft_id=provider_draft_id,
+│ +                    if_match=None,
+│ +                    state_on_success=DraftState.SAVED,
+│ +                    thread_id=created.thread_id,
+│ +                    view_url=created.view_url,
+│ +                )
+│ +            except (OutlookRateLimitedError, QuotaExhaustedError):
+│ +                # The provider draft exists but its content update did not
+│ +                # complete; report UNKNOWN with its id for user review.
+│ +                return MailDraftResult(
+│ +                    state=DraftState.UNKNOWN,
+│ +                    provider_draft_id=provider_draft_id,
+│ +                    content_ref=local_content_ref(draft),
+│ +                )
+│ +            except (httpx.TimeoutException, httpx.TransportError):
+│ +                return MailDraftResult(
+│ +                    state=DraftState.UNKNOWN,
+│ +                    provider_draft_id=provider_draft_id,
+│ +                    content_ref=local_content_ref(draft),
+│ +                )
+│          except OutlookRateLimitedError:
+│              return MailDraftResult(state=DraftState.FAILED, content_ref=local_content_ref(draft))
+│          except QuotaExhaustedError:
+│ tests/unit/test_v1_outlook_connector.py
+│ @@ -21,7 +21,6 @@
+│      QuotaExhaustedError,
+│  )
+│  from yantra.integrations.mail.drafts import (
+│ -    DraftContractError,
+│      DraftKind,
+│      DraftState,
+│      MailDraftInput,
+│ docs/features/outlook-mail.md
+│ @@ -0,0 +1,44 @@
+│ +# Outlook Mail Connector (Microsoft Graph)
+│ +
+│ +## Overview
+│ +Bounded Microsoft Graph v1.0 Outlook mail connector for mailbox read/search and
+│ +provider-side draft persistence only (dream_build.md §18.2, §19.1–19.3). There is
+│ +no email delivery capability and no delivery state.
+│ +
+│ +## Status
+│ +- Implemented and unit-tested against a mocked HTTP transport:
+│ +  `src/yantra/integrations/mail/drafts.py`,
+│ +  `src/yantra/integrations/mail/outlook.py`.
+│ +  - Normalized `MailDraftInput` / `MailDraftResult` / `DraftState` shared with
+│ +    the future Gmail connector (no `SENT` or `DELIVERED` state).
+│ +  - Bounded search/get with minimal `$select`, validated same-origin
+│ +    `@odata.nextLink` pagination and opaque account-bound cursors.
+│ +  - NEW, REPLY (`createReply`) and FORWARD (`createForward`) draft creation with
+│ +    `isDraft` and id validation; draft update with `isDraft` confirmation,
+│ +    `changeKey` comparison and `If-Match` conditional PATCH.
+│ +  - Internal route guard refusing send/sendMail/reply/replyAll/forward/move/copy
+│ +    and DELETE (and any non GET/POST/PATCH method) before token, quota or HTTP.
+│ +  - `Mail.Send` refused at binding validation; drafts require `Mail.ReadWrite`.
+│ +  - Quota permit per request; 429 records `Retry-After` on the permit.
+│ +  - Timeout/transport failure after dispatch is `UNKNOWN`; reconciliation
+│ +    requires exact subject + recipients + body digest match and never creates a
+│ +    second draft; Graph 503 returns `LOCAL_ONLY` with `content_ref`.
+│ +  - Untrusted HTML is reduced to plain text via a stdlib `HTMLParser` extractor
+│ +    with no remote fetches and no link following.
+│ +  - `OutlookDraftExecutor` implements `SealedEffectExecutor` for
+│ +    `DurableEffectCoordinator` journal A/B/C execution.
+│ +- Requires live verification (not yet performed):
+│ +  - Real Entra delegated consent for personal and organizational accounts
+│ +    (confirming `Mail.Send` is absent from the OAuth request).
+│ +  - Live draft creation/edit conflict behavior, web link validation, attachment
+│ +    upload sessions (not implemented; attachment references currently return
+│ +    `UNSUPPORTED`), revocation handling and real tenant quota pressure.
+│ +  - Windows/macOS cross-platform verification of the connector paths.
+│ +
+│ +## Known Limitations
+│ +- Attachments are not implemented; non-empty `attachment_refs` yields
+│ +  `UNSUPPORTED` without any provider call.
+│ +- Reconciliation compares exact body content; provider-normalized bodies may
+│ +  not match and will conservatively return `UNKNOWN` for user review.
+│ +- Read-only bindings (Mail.Read) cannot create or edit drafts and receive
+│ +  `DENIED`.
+Files: created src/yantra/integrations/mail/{__init__,drafts,outlook}.py, tests/unit/test_v1_mail_drafts.py, tests/unit/test_v1_outlook_connector.py, docs/features/outlook-mail.md.
+
+Verification actually run: `uv run pytest -q tests/unit/test_v1_mail_drafts.py tests/unit/test_v1_outlook_connector.py` -> 58 passed; `uv run ruff check .` -> All checks passed; `uv run ruff format --check` on the 5 new files -> all formatted; `uv run pyright` -> 0 errors. `uv run ruff format --check .` still reports 4 pre-existing out-of-scope files (mcp/client.py, transport_http.py, transport_stdio.py, tests/fixtures/mcp/fake_stdio_server.py) unchanged by me.
+
+LANE NOTES: HTTP is mocked only; live Entra consent, Mail.Send-absent OAuth inspection, revocation, conflict behavior and attachments (attachment_refs -> UNSUPPORTED) still need live verification. Other agents' untracked/modified account and mcp files appeared in the worktree during this session; I did not touch, stage or commit any of them. `dream_build.md` was left untouched (it was already modified at session start).
+
+session_id: local-a91622dddbdf81573e76d23cf9d45dbd98b0928a66262d2521799d9a0592d896
+EXIT=0

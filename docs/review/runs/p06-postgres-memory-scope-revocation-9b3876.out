@@ -1,0 +1,381 @@
+FORCE lane postgres-persistence fresh session (context limit)
+│ infra/persistence-service/src/memory-revocation.ts
+│ @@ -31,10 +31,19 @@
+│   * shape is a `ConflictError`. A tombstone at an older epoch still matches the
+│   * record forever, so a later epoch bump cannot resurrect a revoked record id.
+│   *
+│ - * A scope-wide tombstone (`memory_id IS NULL`) is honoured by every reader but
+│ - * has no writer here: this unit only revokes one exact record. The epoch bump
+│ - * makes older-epoch derived rows temporarily unavailable until a separately
+│ - * reviewed re-projection unit republishes them; record metadata is untouched.
+│ + * A scope-wide tombstone (`memory_id IS NULL`) has its own writer here:
+│ + * `PostgresMemoryScopeRevoker` appends one scope revocation for the exact
+│ + * verified owner/tenant and advances that scope's epoch atomically. It is a
+│ + * strictly distinct authority (`MemoryScopeRetentionAuthority`) from the
+│ + * per-record `MemoryDeletionAuthority`, so a grant for one record can never be
+│ + * reused to revoke a whole scope. The scope tombstone is recorded at the *new*
+│ + * epoch, so an old-source re-projection at the bumped epoch is still denied
+│ + * until a separately reviewed reopening appends current consent evidence.
+│ + *
+│ + * The epoch bump makes older-epoch derived rows temporarily unavailable until a
+│ + * separately reviewed re-projection unit republishes them; record metadata is
+│ + * untouched. Neither writer performs bulk SQL deletion: bounded physical
+│ + * cleanup of derived rows and protected payload is a separate, pending unit.
+│   *
+│   * The module is deliberately not exported from `index.ts`. There is no route,
+│   * no capability, no migration, no Python storage and no physical payload
+│ infra/persistence-service/src/memory-revocation.ts
+│ @@ -68,6 +68,7 @@
+│  const MAX_WRITE_ATTEMPTS = 3;
+│  const CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
+│  const EPOCH_REASON = "record_revoked";
+│ +const SCOPE_EPOCH_REASON = "scope_revoked";
+│
+│  /** One already-admitted revocation request: exact target and CAS assertion. */
+│  export interface AdmittedMemoryRevocation {
+│ infra/persistence-service/src/memory-revocation.ts
+│ @@ -462,6 +462,324 @@
+│    }
+│  }
+│
+│ +/**
+│ + * One already-admitted whole-scope revocation request: a CAS assertion and an
+│ + * idempotency reference only. There is deliberately no target id, scope, reason
+│ + * or epoch evidence: the authority supplies evidence.
+│ + */
+│ +export interface AdmittedMemoryScopeRevocation {
+│ +  readonly expectedEpoch: number;
+│ +  /** Host-visible idempotency/correlation reference for this scope revocation. */
+│ +  readonly requestRef: string;
+│ +}
+│ +
+│ +/**
+│ + * Host-owned whole-scope retention-policy grant for the exact admitted request.
+│ + *
+│ + * It is a separate type and a separate port from the per-record
+│ + * {@link MemoryDeletionAuthority}. It must echo the exact verified owner/tenant
+│ + * scope, the epoch it decided under and the admitted request reference, so a
+│ + * grant cannot be re-pointed at another principal, epoch or request. It carries
+│ + * the bounded policy `reason` recorded on the scope tombstone as evidence.
+│ + */
+│ +export interface MemoryScopeRevocationGrant {
+│ +  readonly ownerId: string;
+│ +  readonly tenantId: string;
+│ +  readonly sourceEpoch: number;
+│ +  readonly reason: string;
+│ +  readonly requestRef: string;
+│ +}
+│ +
+│ +export interface MemoryScopeRetentionAuthority {
+│ +  authorizeScopeRevocation(
+│ +    identity: WorkloadIdentity,
+│ +    request: AdmittedMemoryScopeRevocation,
+│ +  ): Promise<MemoryScopeRevocationGrant | null>;
+│ +}
+│ +
+│ +/** Minimal committed evidence for one whole-scope revocation. */
+│ +export interface RevokedMemoryScope {
+│ +  /** The epoch the scope was revoked *from* (the admitted CAS epoch). */
+│ +  readonly revokedEpoch: number;
+│ +  /** The current scope epoch after this operation (tombstone epoch). */
+│ +  readonly epoch: number;
+│ +  readonly revokedAt: string;
+│ +  readonly replay: boolean;
+│ +}
+│ +
+│ +export interface PostgresMemoryScopeRevocationOptions {
+│ +  readonly client: PrismaClient;
+│ +  readonly authority: MemoryScopeRetentionAuthority;
+│ +}
+│ +
+│ +interface NormalizedScopeRevocation {
+│ +  readonly expectedEpoch: number;
+│ +  readonly requestRef: string;
+│ +}
+│ +
+│ +interface NormalizedScopeGrant {
+│ +  readonly reason: string;
+│ +  readonly requestRef: string;
+│ +}
+│ +
+│ +/**
+│ + * Validate the admitted scope request defensively and reject any caller-installed
+│ + * trust field (scope, reason, tombstone id, epoch evidence).
+│ + */
+│ +function normalizeScopeRevocation(input: AdmittedMemoryScopeRevocation): NormalizedScopeRevocation {
+│ +  if (typeof input !== "object" || input === null) {
+│ +    throw new ValidationError("admitted scope revocation is required");
+│ +  }
+│ +  const allowed = new Set(["expectedEpoch", "requestRef"]);
+│ +  for (const key of Object.keys(input)) {
+│ +    if (!allowed.has(key)) {
+│ +      throw new ValidationError("the admitted scope revocation carries an unsupported field");
+│ +    }
+│ +  }
+│ +
+│ … omitted 246 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/memory-scope-revocation.test.mjs
+│ @@ -0,0 +1,587 @@
+│ +// Focused tests for the *private* PostgreSQL whole-scope retention revocation
+│ +// writer (dream_build.md 12.7, 14.5).
+│ +//
+│ +// This writer is not a route and not a public capability. It appends one
+│ +// permanent scope-wide tombstone (`memory_id IS NULL`) for the exact verified
+│ +// owner/tenant scope and advances that scope's epoch atomically. It uses a
+│ +// dedicated `MemoryScopeRetentionAuthority`, so a per-record deletion grant can
+│ +// never authorize a whole-scope revocation.
+│ +//
+│ +// Static assertions always run. Live assertions need a migrated PostgreSQL and
+│ +// are skipped unless YANTRA_FIXTURE_POSTGRES_URL is set (the repository's
+│ +// scripts/verify-postgres-fixture.sh supplies one).
+│ +
+│ +import assert from "node:assert/strict";
+│ +import { randomUUID } from "node:crypto";
+│ +import { readFileSync } from "node:fs";
+│ +import { resolve } from "node:path";
+│ +import test from "node:test";
+│ +
+│ +import { closePersistenceClient, createPersistenceClient } from "../dist/src/index.js";
+│ +import { ForbiddenError } from "../dist/src/errors.js";
+│ +import { PostgresMemoryCandidateQuery } from "../dist/src/memory-candidate-query.js";
+│ +import { PostgresMemorySearchStore } from "../dist/src/memory-hydration.js";
+│ +import {
+│ +  MAX_REVOCATION_REASON_BYTES,
+│ +  PostgresMemoryRecordRevoker,
+│ +  PostgresMemoryScopeRevoker,
+│ +} from "../dist/src/memory-revocation.js";
+│ +import { PostgresMemoryRecordWriter } from "../dist/src/memory-writer.js";
+│ +
+│ +const fixtureUrl = process.env["YANTRA_FIXTURE_POSTGRES_URL"];
+│ +const DIGEST = "a".repeat(64);
+│ +const SOURCE_DIGEST = "b".repeat(64);
+│ +const FIXED_EXPIRY = "2099-01-01T00:00:00.000Z";
+│ +const SEARCH_QUERY = {
+│ +  query: "revoketerm",
+│ +  maxResults: 5,
+│ +  tokenBudget: 64,
+│ +  searchStrategy: "keyword",
+│ +};
+│ +
+│ +test("scope revoker stays private, distinct and never bulk-deletes", () => {
+│ +  const index = readFileSync(resolve("src/index.ts"), "utf8");
+│ +  assert.doesNotMatch(index, /memory-revocation/, "the scope revoker is not a public export");
+│ +
+│ +  const source = readFileSync(resolve("src/memory-revocation.ts"), "utf8")
+│ +    .replace(/\/\*[\s\S]*?\*\//g, "")
+│ +    .replace(/^\s*\/\/.*$/gm, "");
+│ +  assert.doesNotMatch(source, /console\./, "the revoker never logs");
+│ +  assert.doesNotMatch(source, /\bfetch\(/, "the revoker makes no external request");
+│ +  assert.doesNotMatch(source, /content_ref/, "the revoker never touches the locator column");
+│ +  assert.doesNotMatch(source, /memoryRecord\.delete/, "record metadata is never deleted");
+│ +  assert.doesNotMatch(source, /deleteMany\(\s*\{\s*\}\s*\)/, "deletes are scoped");
+│ +  assert.match(source, /memoryId: null/, "the scope tombstone is scope-wide");
+│ +  assert.match(source, /sourceEpoch: epoch \+ 1/, "the tombstone is recorded at the bumped epoch");
+│ +  assert.match(source, /SCOPE_EPOCH_REASON/, "the epoch bump carries a scope reason");
+│ +  assert.match(source, /FOR UPDATE/, "the scope epoch row is locked");
+│ +  assert.match(source, /clock_timestamp\(\)/, "timestamps use database time");
+│ +  assert.match(source, /TransactionIsolationLevel\.Serializable/, "writes are serializable");
+│ +  assert.match(source, /epoch: \{ increment: 1 \}/, "the scope epoch is advanced once");
+│ +
+│ +  assert.throws(
+│ +    () => new PostgresMemoryScopeRevoker({ client: {}, authority: {} }),
+│ +    /not configured/,
+│ +  );
+│ +  // A record-only deletion authority (`authorizeRevocation`) cannot authorize a
+│ +  // whole-scope revocation: the scope writer requires its own port.
+│ +  assert.throws(
+│ +    () =>
+│ +      new PostgresMemoryScopeRevoker({
+│ +        client: {},
+│ +        authority: { async authorizeRevocation() { return null; } },
+│ +      }),
+│ +    /not configured/,
+│ +  );
+│ +});
+│ +
+│ +async function setupScope(client, { epoch = 1, display = "fixture-scope-revocation" } = {}) {
+│ … omitted 509 diff line(s) across 1 additional file(s)/section(s)
+│ docs/database/postgres-memory-revocation.md
+│ @@ -5,6 +5,13 @@
+│  route and not a capability. `keywordSearch` stays `false`, the default Prisma
+│  store remains read-fail-closed, and no migration, OpenAPI artifact, HTTP handler,
+│  Python storage or physical payload cleanup changes in this unit.
+│ +
+│ +The same module hosts two deliberately distinct writers:
+│ +
+│ +- `PostgresMemoryRecordRevoker` revokes **one exact record** under
+│ +  `MemoryDeletionAuthority`.
+│ +- `PostgresMemoryScopeRevoker` revokes an **entire verified owner/tenant scope**
+│ +  under the separate `MemoryScopeRetentionAuthority`.
+│
+│  ## Purpose
+│
+│ docs/database/postgres-memory-revocation.md
+│ @@ -85,6 +85,57 @@
+│  update — rolls back the tombstone and the derived-row deletes too, so there is
+│  no partially revoked record.
+│
+│ +## Whole-scope retention revocation
+│ +
+│ +`PostgresMemoryScopeRevoker` is the write side for an **entire verified scope**.
+│ +It is a separate seam and a separate port:
+│ +
+│ +```ts
+│ +new PostgresMemoryScopeRevoker({ client, authority })
+│ +  .revokeMemoryScope(identity, { expectedEpoch, requestRef })
+│ +    : Promise<RevokedMemoryScope>
+│ +```
+│ +
+│ +`identity` is the verified `WorkloadIdentity` with `memory:write`; owner and
+│ +tenant come only from it. The caller supplies a CAS assertion `expectedEpoch`
+│ +and an opaque idempotency `requestRef` and nothing else: there is no target id,
+│ +scope, reason or epoch evidence in the request, and unknown fields are rejected.
+│ +
+│ +`MemoryScopeRetentionAuthority.authorizeScopeRevocation(identity, request)` is a
+│ +distinct host-owned port from `MemoryDeletionAuthority`. A per-record deletion
+│ +grant cannot authorize a whole-scope revocation, and an authority exposing only
+│ +`authorizeRevocation` is rejected at construction. The grant must echo the exact
+│ +verified `ownerId`/`tenantId`, the epoch it decided under (`sourceEpoch` equal to
+│ +the admitted `expectedEpoch`) and the admitted `requestRef`, plus a bounded policy
+│ +`reason` (1..128 UTF-8 bytes, no control characters) recorded as evidence on the
+│ +tombstone. A `null` grant is a denial; a malformed or mis-pointed grant is an
+│ +integrity failure.
+│ +
+│ +One serializable transaction per attempt, bounded to three retries:
+│ +
+│ +1. Lock the exact `memory_index_epoch` row `FOR UPDATE` and sample
+│ +   `clock_timestamp()`.
+│ +2. Ask the scope authority and validate its grant against the exact scope, epoch
+│ +   and request reference.
+│ +3. Resolve an exact replay by `requestRef`: the committed scope tombstone must
+│ +   have `sourceEpoch === expectedEpoch + 1` and the same reason, otherwise it is a
+│ +   `ConflictError`.
+│ +4. Refuse a second revocation while the scope is already revoked at or above the
+│ +   current epoch (`ConflictError`). A later revocation requires a separately
+│ +   authorized reopening that advanced the epoch past the tombstone.
+│ +5. Require the locked epoch to equal `expectedEpoch` (otherwise stale), and refuse
+│ +   to advance past `2147483647`.
+│ +6. Insert the scope tombstone (`memory_id IS NULL`) at `epoch + 1`, then increment
+│ +   the scope epoch with reason `scope_revoked`, using the same database-clock
+│ +   sample.
+│ +
+│ +Recording the tombstone at the **new** epoch is deliberate: a stale re-projection
+│ +at the bumped epoch is still fenced, so this unit cannot implicitly reopen a
+│ +revoked scope from an old source. Only a separate, explicitly authorized reopening
+│ +may later append current consent evidence. The writer performs **no bulk row
+│ +deletion**; physical cleanup of derived rows and protected payload is a separate,
+│ +pending unit and the epoch/tombstone fences make them unavailable immediately.
+│ +
+│  ## Retrieval fencing
+│
+│  Both readers apply the same tombstone predicate: a **record-scoped** tombstone
+│ docs/database/postgres-memory-revocation.md
+│ @@ -157,10 +157,14 @@
+│
+│  - Any HTTP route, capability announcement, contract-artifact change or
+│    deployment composition; `keywordSearch` stays `false`.
+│ -- Scope-wide revocation **writes** (`memory_id IS NULL`). Readers already honour
+│ -  such tombstones; appending one is a separate unit.
+│ -- Physical deletion of the protected external payload, restore/reapply of the
+│ -  tombstone manifest, correction and index re-projection.
+│ +- Physical deletion of the protected external payload, bounded physical cleanup
+│ +  of derived rows, restore/reapply of the tombstone manifest, correction and
+│ +  index re-projection.
+│ +- Current external consent reopening after a scope revocation. A separate,
+│ +  explicitly authorized unit must append current consent evidence and advance the
+│ +  epoch past the scope tombstone before a revoked scope can be republished.
+│ +- A restore path that reapplies the scope tombstone manifest; the ledger is
+│ +  immutable but restore integration is not implemented here.
+│
+│  ## Verification
+│
+│ docs/database/postgres-memory-revocation.md
+│ @@ -182,3 +182,16 @@
+│  assertions pin that the module stays private, locks the epoch row, uses
+│  serializable transactions and database time, increments the epoch once, never
+│  deletes record metadata and never touches the locator column or logs.
+│ +
+│ +`tests/memory-scope-revocation.test.mjs` covers the whole-scope writer: one
+│ +scope tombstone at the bumped epoch with no bulk deletion and preserved record
+│ +metadata; immediate candidate/hydration invalidation across the scope; exact
+│ +idempotent replay; a different request while revoked rejected; a stale
+│ +re-projection and a publication at the bumped epoch both denied; null/foreign/
+│ +mis-pointed grants, stale CAS, caller-installed fields, missing `memory:write`,
+│ +unprovisioned mixed scope, failing authority and the `2147483647` ceiling;
+│ +scope isolation with unrelated principals fully available; concurrent identical
+│ +revocations converging on one tombstone and one bump; atomic rollback when the
+│ +epoch bump fails; and a scope revocation racing an in-flight hydration. Static
+│ +assertions pin that the scope writer is private, uses a distinct authority,
+│ +records the tombstone at the new epoch and never bulk-deletes.
+Done. Implemented private whole-scope retention revocation alongside the existing record revoker.
+
+Changed paths
+- infra/persistence-service/src/memory-revocation.ts
+  - Added `PostgresMemoryScopeRevoker` plus `AdmittedMemoryScopeRevocation`,
+    `MemoryScopeRevocationGrant`, `MemoryScopeRetentionAuthority`,
+    `RevokedMemoryScope`.
+  - Distinct host port (`authorizeScopeRevocation`) from the record-level
+    `MemoryDeletionAuthority`; a record-only authority is rejected at construction.
+  - One serializable transaction: lock the exact `memory_index_epoch` row
+    `FOR UPDATE`, sample `clock_timestamp()`, authorize, exact replay by
+    `requestRef`, refuse a second revocation while already revoked, CAS on
+    `expectedEpoch`, insert an immutable scope tombstone (`memory_id IS NULL`) at
+    `epoch + 1`, then increment the epoch with reason `scope_revoked`.
+  - No bulk SQL deletion (records, index entries and retention evidence are left
+    in place; the new-epoch tombstone + epoch fence them), no `content_ref`
+    access, no logging/network.
+- infra/persistence-service/tests/memory-scope-revocation.test.mjs (new, 8 tests:
+  1 static + 7 live)
+- docs/database/postgres-memory-revocation.md (whole-scope section, replay/CAS,
+  new-epoch tombstone rationale, not-implemented/verification updates)
+
+Design decisions taken (stated assumptions)
+- Scope revocation is a distinct authority and requires `memory:write`; it binds
+  verified owner/tenant, current epoch and `requestRef`, with a bounded policy
+  reason as evidence.
+- The scope tombstone is recorded at the bumped epoch (`epoch + 1`), not the old
+  epoch, so an old-source re-projection at the new epoch is still denied. Reopening
+  requires a separate, separately authorized unit that appends current consent
+  evidence and advances past the tombstone.
+- No candidate/hydration predicate change was necessary: the existing
+  `v.memory_id IS NULL AND v.source_epoch >= e.source_epoch` fence already denies
+  entries at the tombstone's epoch, and the publication writer's
+  `v.source_epoch >= locked epoch` gate likewise denies re-publication.
+- No migration edit (schema was already sufficient).
+
+Checks actually run
+- `npm run check` in infra/persistence-service: exit 0. Prisma validate/generate,
+  `tsc --noEmit`, schema invariants (36 models, 38 owner-scoped relations),
+  migration invariants (36 tables, locked hashes unchanged), build, contract
+  check (16 operations, 16 routes, 8 scopes).
+- `bash scripts/verify-postgres-fixture.sh` from repo root: exit 0. Fresh
+  PostgreSQL 16.16; Node `node --test tests/*.test.mjs` 171 pass, 0 fail,
+  0 skipped; contract check passed; Python parity 18 passed. Live scope cases ran
+  (skipped 0).
+- `node --test tests/memory-scope-revocation.test.mjs` without fixture: static
+  test passes, 7 live skipped (confirms the fixture is what exercises them).
+
+Undecided future cleanup (explicitly out of scope)
+- Bounded physical cleanup of derived index/retention rows and protected payload.
+- Current external consent reopening after a scope revocation.
+- Restore path that reapplies the scope tombstone manifest.
+- Any HTTP route, capability announcement, contract-artifact change or deployment
+  composition (`keywordSearch` remains false; default store read-fail-closed).
+
+Not staged, not committed, no push/deploy. `dream_build.md` untouched.
+
+LANE NOTES
+- Domain: postgres-persistence. Scope writer is additive in the existing private
+  module; `index.ts` unchanged, so no public surface moved.
+- Tombstone-at-new-epoch is the load-bearing decision: `source_epoch = epoch + 1`
+  closes the immediate old-source re-projection window. A future reopening unit
+  must append fresh consent evidence and advance epoch beyond the tombstone; do
+  not "fix" this by recording at the old epoch.
+- Already-revoked scope rejects a second request (`/already revoked/`) rather than
+  re-bumping; exact replay by `requestRef` still returns committed evidence.
+- Working tree showed unrelated parallel-lane changes (engine.py, supplements.py,
+  sqlite files, tests) and pre-existing dream_build.md/PROGRESS edits; I did not
+  touch or stage any of them.
+
+session_id: local-e6795be42247c163b185b8e9329bbd90c20347b9fddde0119835f986dd3e5feb
+EXIT=0

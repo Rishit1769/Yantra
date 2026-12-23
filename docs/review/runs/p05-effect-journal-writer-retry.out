@@ -1,0 +1,600 @@
+FORCE lane sqlite-persistence fresh session (previous task failed or was interrupted)
+│ src/yantra/storage/sqlite_effects.py
+│ @@ -18,6 +18,11 @@
+│  --------------
+│  * Every operation takes typed, frozen contract models only. No public method
+│    accepts a callback, connection, SQL string or arbitrary callable.
+│ +* Every operation also proves, on the same writer connection and before its
+│ +  journal transaction starts, that the binding's ``run_id`` (and, for an
+│ +  approval, its ``session_id``) names a committed ``runs`` row joined to a
+│ +  ``sessions`` row of the authenticated owner and tenant. A fabricated, absent
+│ +  or cross-tenant run is denied before any journal row is written.
+│  * The trusted clock/policy/epoch source is supplied by the host once, at
+│    ``SQLiteStorage.open(effect_authority=...)``, and is sampled by
+│    ``effect_sql`` *inside* the ``BEGIN IMMEDIATE`` transaction on the writer
+│ src/yantra/storage/sqlite_effects.py
+│ @@ -60,6 +60,7 @@
+│      SettleAttemptRequest,
+│  )
+│  from yantra.storage.effect_sql import (
+│ +    EffectJournalDenied,
+│      EffectJournalError,
+│      LeaseProvisioningRequest,
+│      PreDispatchFailureReceipt,
+│ src/yantra/storage/sqlite_effects.py
+│ @@ -153,6 +153,21 @@
+│          """Return the immutable principal this journal was bound to."""
+│          return self._principal
+│
+│ +    def _scoped(
+│ +        self,
+│ +        operation: Callable[[sqlite3.Connection], _ResultT],
+│ +        *,
+│ +        run_id: UUID,
+│ +        session_id: UUID | None = None,
+│ +    ) -> Callable[[sqlite3.Connection], _ResultT]:
+│ +        """Bind one writer operation to a committed run in the principal's scope."""
+│ +        return _scoped_operation(
+│ +            operation,
+│ +            principal=self._principal,
+│ +            run_id=run_id,
+│ +            session_id=session_id,
+│ +        )
+│ +
+│      def _sample_authority(self) -> TrustedAuthority:
+│          """Sample the host authority inside the writer transaction.
+│
+│ src/yantra/storage/sqlite_effects.py
+│ @@ -105,9 +105,7 @@
+│
+│
+│  class EffectWriter(Protocol):
+│ -    """The subset of the SQLite engine the journal adapter needs."""
+│ -
+│ -    async def submit_write(
+│ +    """The subset of the SQLite engine the journal adapter needs."""    async def submit_write(
+│          self,
+│          operation: Callable[[sqlite3.Connection], _ResultT],
+│          *,
+│ src/yantra/storage/sqlite_effects.py
+│ @@ -105,7 +105,9 @@
+│
+│
+│  class EffectWriter(Protocol):
+│ -    """The subset of the SQLite engine the journal adapter needs."""    async def submit_write(
+│ +    """The subset of the SQLite engine the journal adapter needs."""
+│ +
+│ +    async def submit_write(
+│          self,
+│          operation: Callable[[sqlite3.Connection], _ResultT],
+│          *,
+│ src/yantra/storage/sqlite_effects.py
+│ @@ -135,6 +135,59 @@
+│          ...
+│
+│
+│ +def _require_bound_run(
+│ +    connection: sqlite3.Connection,
+│ +    *,
+│ +    principal: Principal,
+│ +    run_id: UUID,
+│ +    session_id: UUID | None = None,
+│ +) -> None:
+│ +    """Fail closed unless ``run_id`` is a run in the caller's scope.
+│ +
+│ +    The check joins the committed ``runs`` row to its owning ``sessions`` row on
+│ +    the writer connection, so a persisted lease, approval or effect command can
+│ +    never name a run that does not exist or whose session belongs to another
+│ +    owner or tenant. When the trusted approval path supplies ``session_id``, the
+│ +    run must additionally belong to exactly that session.
+│ +
+│ +    It intentionally runs before ``effect_sql`` opens its ``BEGIN IMMEDIATE``
+│ +    transaction. The writer command is synchronous and owns the single write
+│ +    connection, so no other writer can insert or delete the run between this
+│ +    check and the journal commit. A rejection writes nothing, consumes no
+│ +    approval and samples no host authority.
+│ +    """
+│ +    statement = (
+│ +        "SELECT 1 FROM runs AS r JOIN sessions AS s ON s.session_id = r.session_id"
+│ +        " WHERE r.run_id = ? AND s.owner_id = ? AND s.tenant_id = ?"
+│ +    )
+│ +    parameters = [str(run_id), str(principal.owner_id), str(principal.tenant_id)]
+│ +    if session_id is not None:
+│ +        statement += " AND s.session_id = ?"
+│ +        parameters.append(str(session_id))
+│ +    if connection.execute(statement, parameters).fetchone() is None:
+│ +        raise EffectJournalDenied(
+│ +            "effect journal run is not an existing run of the authenticated owner and tenant"
+│ +        )
+│ +
+│ +
+│ +def _scoped_operation(
+│ +    operation: Callable[[sqlite3.Connection], _ResultT],
+│ +    *,
+│ +    principal: Principal,
+│ +    run_id: UUID,
+│ +    session_id: UUID | None = None,
+│ +) -> Callable[[sqlite3.Connection], _ResultT]:
+│ +    """Wrap one writer operation with the run/session scope proof."""
+│ +
+│ +    def scoped(connection: sqlite3.Connection) -> _ResultT:
+│ +        _require_bound_run(
+│ +            connection, principal=principal, run_id=run_id, session_id=session_id
+│ +        )
+│ +        return operation(connection)
+│ +
+│ +    return scoped
+│ +
+│ +
+│  class SQLiteEffectJournal:
+│      """Owner/tenant-bound effect journal over one SQLite writer engine."""
+│
+│ src/yantra/storage/sqlite_effects.py
+│ @@ -242,24 +242,31 @@
+│      ) -> TrustedApprovalGrant:
+│          """Persist one host-approved, single-use approval grant (ordinary lane)."""
+│          return await self._engine.submit_write(
+│ -            functools.partial(
+│ -                persist_trusted_approval,
+│ -                principal=self._principal,
+│ -                request=request,
+│ -                decision=decision,
+│ -                binding=binding,
+│ -                sample_authority=self._sample_authority,
+│ +            self._scoped(
+│ +                functools.partial(
+│ +                    persist_trusted_approval,
+│ +                    principal=self._principal,
+│ +                    request=request,
+│ +                    decision=decision,
+│ +                    binding=binding,
+│ +                    sample_authority=self._sample_authority,
+│ +                ),
+│ +                run_id=request.run_id,
+│ +                session_id=request.session_id,
+│              )
+│          )
+│
+│      async def provision_lease_fence(self, request: LeaseProvisioningRequest) -> LeaseFence:
+│          """Insert or rotate one live lease fence (ordinary lane)."""
+│          return await self._engine.submit_write(
+│ -            functools.partial(
+│ -                provision_lease_fence,
+│ -                principal=self._principal,
+│ -                request=request,
+│ -                sample_authority=self._sample_authority,
+│ +            self._scoped(
+│ +                functools.partial(
+│ +                    provision_lease_fence,
+│ +                    principal=self._principal,
+│ +                    request=request,
+│ +                    sample_authority=self._sample_authority,
+│ +                ),
+│ +                run_id=request.binding.run_id,
+│              )
+│          )
+│
+│ @@ -272,35 +279,44 @@
+│      ) -> AuthorizeAttemptReceipt:
+│          """Commit transaction A under a measured reserve (ordinary lane)."""
+│          return await self._engine.submit_effect_write(
+│ -            functools.partial(
+│ -                authorize_effect_attempt,
+│ -                principal=self._principal,
+│ -                request=request,
+│ -                invocation_id=invocation_id,
+│ -                claim_id=claim_id,
+│ -                sample_authority=self._sample_authority,
+│ +            self._scoped(
+│ +                functools.partial(
+│ +                    authorize_effect_attempt,
+│ +                    principal=self._principal,
+│ +                    request=request,
+│ +                    invocation_id=invocation_id,
+│ +                    claim_id=claim_id,
+│ +                    sample_authority=self._sample_authority,
+│ +                ),
+│ +                run_id=request.effect.binding.run_id,
+│              )
+│          )
+│
+│      async def redeem_effect_claim(self, request: RedeemClaimRequest) -> RedeemClaimReceipt:
+│          """Commit transaction B under a measured reserve (ordinary lane)."""
+│          return await self._engine.submit_effect_write(
+│ -            functools.partial(
+│ -                redeem_effect_claim,
+│ -                principal=self._principal,
+│ -                request=request,
+│ -                sample_authority=self._sample_authority,
+│ +            self._scoped(
+│ +                functools.partial(
+│ +                    redeem_effect_claim,
+│ … omitted 47 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -34,7 +34,9 @@
+│  import pytest
+│
+│  import yantra.storage.sqlite as sqlite_module
+│ +from yantra.core.events import RunCreatedEvent
+│  from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.storage import sqlite_backup
+│  from yantra.storage.base import SessionRecord
+│  from yantra.storage.disk_reserve import (
+│      DEFAULT_RESERVE_FILENAME,
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -62,6 +62,7 @@
+│      SettlementReceipt,
+│  )
+│  from yantra.storage.effect_sql import (
+│ +    EffectJournalDenied,
+│      LeaseProvisioningRequest,
+│      PreDispatchFailureRequest,
+│      TrustedAuthority,
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -106,6 +106,12 @@
+│  APPROVAL = UUID("00000000-0000-4000-8000-0000000000a9")
+│  INSTANCE = UUID("00000000-0000-4000-8000-0000000000c1")
+│  SESSION = UUID("00000000-0000-4000-8000-0000000000c2")
+│ +# A different authenticated scope, and a run identifier that was never committed.
+│ +FOREIGN_OWNER = UUID("00000000-0000-4000-8000-0000000000d1")
+│ +FOREIGN_TENANT = UUID("00000000-0000-4000-8000-0000000000d2")
+│ +FOREIGN_SESSION = UUID("00000000-0000-4000-8000-0000000000d3")
+│ +FOREIGN_RUN = UUID("00000000-0000-4000-8000-0000000000d4")
+│ +ABSENT_RUN = UUID("00000000-0000-4000-8000-0000000000d5")
+│
+│  POLICY = "v1"
+│  ACCOUNT = "synthetic-account"
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -231,7 +231,14 @@
+│      *,
+│      reserve: SQLiteReserveConfig | None = None,
+│      authority: FixedAuthority | None = None,
+│ +    seed: bool = True,
+│  ) -> AsyncGenerator[SQLiteStorage]:
+│ +    """Open the adapter and, unless seeded already, create the fixture run.
+│ +
+│ +    Every journal command is now bound to a committed run of the authenticated
+│ +    owner and tenant, so the shared fixture commits one session and its first
+│ +    run through the public writer before any effect operation runs.
+│ +    """
+│      storage = await SQLiteStorage.open(
+│          path,
+│          principal=_principal(),
+│ @@ -239,9 +246,19 @@
+│          effect_authority=authority,
+│      )
+│      try:
+│ +        if seed:
+│ +            await _seed_bound_run(storage)
+│          yield storage
+│      finally:
+│          await storage.close()
+│ +
+│ +
+│ +async def _seed_bound_run(storage: SQLiteStorage) -> None:
+│ +    """Create the fixture session and its run under the authenticated principal."""
+│ +    await storage.create_session(SessionRecord(session_id=SESSION))
+│ +    await storage.append_event(
+│ +        RunCreatedEvent(session_id=SESSION, run_id=RUN, sequence=1, agent_id="test.agent")
+│ +    )
+│
+│
+│  def _binding() -> EffectBinding:
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -261,11 +261,11 @@
+│      )
+│
+│
+│ -def _binding() -> EffectBinding:
+│ +def _binding(run_id: UUID = RUN) -> EffectBinding:
+│      return EffectBinding(
+│          owner_id=OWNER,
+│          tenant_id=TENANT,
+│ -        run_id=RUN,
+│ +        run_id=run_id,
+│          task_id=TASK,
+│          account=ACCOUNT,
+│          policy_version=POLICY,
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -317,12 +317,14 @@
+│      )
+│
+│
+│ -def _approval_request() -> ApprovalRequest:
+│ +def _approval_request(
+│ +    *, run_id: UUID = RUN, session_id: UUID = SESSION
+│ +) -> ApprovalRequest:
+│      proposal = _proposal()
+│      return ApprovalRequest(
+│          request_id=APPROVAL,
+│ -        run_id=RUN,
+│ -        session_id=SESSION,
+│ +        run_id=run_id,
+│ +        session_id=session_id,
+│          invocation_id=INVOCATION,
+│          tool_name=proposal.tool_name,
+│          definition_identity=1,
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -362,20 +362,20 @@
+│      )
+│
+│
+│ -def _lease_request() -> LeaseProvisioningRequest:
+│ +def _lease_request(run_id: UUID = RUN) -> LeaseProvisioningRequest:
+│      return LeaseProvisioningRequest(
+│ -        binding=_binding(),
+│ +        binding=_binding(run_id),
+│          holder_id=HOLDER,
+│          expected_fence=0,
+│          expires_at=T_LATER,
+│      )
+│
+│
+│ -def _effect() -> LogicalEffect:
+│ +def _effect(run_id: UUID = RUN) -> LogicalEffect:
+│      proposal = _proposal()
+│      return LogicalEffect(
+│          effect_id=EFFECT,
+│ -        binding=_binding(),
+│ +        binding=_binding(run_id),
+│          effect_class=EffectClass.EXTERNAL_WRITE,
+│          target=RESOURCE,
+│          operation="mail.create_draft",
+│ @@ -386,11 +386,11 @@
+│      )
+│
+│
+│ -def _authorize_request(lease: LeaseFence) -> AuthorizeAttemptRequest:
+│ +def _authorize_request(lease: LeaseFence, *, run_id: UUID = RUN) -> AuthorizeAttemptRequest:
+│      proposal = _proposal()
+│      return AuthorizeAttemptRequest(
+│          principal_id=OWNER,
+│ -        effect=_effect(),
+│ +        effect=_effect(run_id),
+│          proposal=proposal,
+│          decision=_decision(),
+│          approval=ApprovalConsumption(
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -592,6 +592,12 @@
+│          assert _count(path, "effect_journal_lease") == 1
+│
+│
+│ +    async with _opened(
+│ +        path, reserve=_reserve_config(tmp_path, probe), authority=authority, seed=False
+│ +    ):
+│ +        assert _count(path, "effect_journal_lease") == 1
+│ +
+│ +
+│  # ---------------------------------------------------------------------------
+│  # Reserve-gated declaration and typed effect operations
+│  # ---------------------------------------------------------------------------
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -586,15 +586,11 @@
+│          await _provision(storage.effect_journal)
+│      assert _count(path, "effect_journal_lease") == 1
+│
+│ -    async with _opened(path, reserve=_reserve_config(tmp_path, probe), authority=authority):
+│ -        assert _ledger(path)[-1] == (3, V3_CHECKSUM)
+│ -        assert EFFECT_TABLES <= _tables(path)
+│ -        assert _count(path, "effect_journal_lease") == 1
+│ -
+│ -
+│      async with _opened(
+│          path, reserve=_reserve_config(tmp_path, probe), authority=authority, seed=False
+│      ):
+│ +        assert _ledger(path)[-1] == (3, V3_CHECKSUM)
+│ +        assert EFFECT_TABLES <= _tables(path)
+│          assert _count(path, "effect_journal_lease") == 1
+│
+│
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -556,6 +556,9 @@
+│      assert sqlite_module._MIGRATION_3_CHECKSUM == V3_CHECKSUM
+│      assert _ledger(path) == [(1, V1_CHECKSUM), (2, V2_CHECKSUM), (3, V3_CHECKSUM)]
+│      assert EFFECT_TABLES <= _tables(path)
+│ +    # The backup verifier owns its own frozen table map per migration version;
+│ +    # it must describe exactly the schema the ledger says was applied.
+│ +    assert sqlite_backup._TABLES_BY_VERSION[3] == frozenset(_tables(path))
+│
+│
+│  @pytest.mark.asyncio
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -531,8 +531,7 @@
+│          connection.close()
+│
+│
+│ -async def _provision(journal: SQLiteEffectJournal) -> LeaseFence:
+│ -    lease = await journal.provision_lease_fence(_lease_request())
+│ +async def _provision(journal: SQLiteEffectJournal) -> LeaseFence:    lease = await journal.provision_lease_fence(_lease_request())
+│      await journal.persist_trusted_approval(
+│          _approval_request(), _approval_decision(), binding=_binding()
+│      )
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -531,7 +531,8 @@
+│          connection.close()
+│
+│
+│ -async def _provision(journal: SQLiteEffectJournal) -> LeaseFence:    lease = await journal.provision_lease_fence(_lease_request())
+│ +async def _provision(journal: SQLiteEffectJournal) -> LeaseFence:
+│ +    lease = await journal.provision_lease_fence(_lease_request())
+│      await journal.persist_trusted_approval(
+│          _approval_request(), _approval_decision(), binding=_binding()
+│      )
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -531,6 +531,35 @@
+│          connection.close()
+│
+│
+│ +def _insert_foreign_run(path: Path) -> None:
+│ +    """Commit a run owned by a different principal into the closed fixture.
+│ +
+│ +    The adapter cannot create a session for another owner, so this test-only
+│ +    scope is written once while storage is closed. No second connection is
+│ +    opened while the writer is running.
+│ +    """
+│ +    connection = sqlite3.connect(path)
+│ +    try:
+│ +        connection.execute(
+│ +            "INSERT INTO sessions (session_id, owner_id, tenant_id, created_at, payload_json)"
+│ +            " VALUES (?, ?, ?, ?, ?)",
+│ +            (
+│ +                str(FOREIGN_SESSION),
+│ +                str(FOREIGN_OWNER),
+│ +                str(FOREIGN_TENANT),
+│ +                datetime.now(UTC).isoformat(),
+│ +                "{}",
+│ +            ),
+│ +        )
+│ +        connection.execute(
+│ +            "INSERT INTO runs (run_id, session_id) VALUES (?, ?)",
+│ +            (str(FOREIGN_RUN), str(FOREIGN_SESSION)),
+│ +        )
+│ +        connection.commit()
+│ +    finally:
+│ +        connection.close()
+│ +
+│ +
+│  async def _provision(journal: SQLiteEffectJournal) -> LeaseFence:
+│      lease = await journal.provision_lease_fence(_lease_request())
+│      await journal.persist_trusted_approval(
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -626,6 +626,53 @@
+│          assert _count(path, "effect_journal_lease") == 1
+│
+│
+│ +@pytest.mark.asyncio
+│ +async def test_effect_commands_require_an_existing_run_in_the_authenticated_scope(
+│ +    tmp_path: Path,
+│ +) -> None:
+│ +    path = tmp_path / "scope.db"
+│ +    probe = VolumeModelProbe(tmp_path, pool=8 * MIB)
+│ +    authority = FixedAuthority()
+│ +    reserve = _reserve_config(tmp_path, probe)
+│ +    async with _opened(path, reserve=reserve, authority=authority):
+│ +        pass
+│ +    _insert_foreign_run(path)
+│ +
+│ +    async with _opened(path, reserve=reserve, authority=authority, seed=False) as storage:
+│ +        journal = storage.effect_journal
+│ +        lease = LeaseFence(holder_id=HOLDER, fence=1, expires_at=T_LATER)
+│ +        cases = ((FOREIGN_RUN, FOREIGN_SESSION), (ABSENT_RUN, SESSION))
+│ +        for run_id, session_id in cases:
+│ +            with pytest.raises(EffectJournalDenied):
+│ +                await journal.provision_lease_fence(_lease_request(run_id=run_id))
+│ +            with pytest.raises(EffectJournalDenied):
+│ +                await journal.persist_trusted_approval(
+│ +                    _approval_request(run_id=run_id, session_id=session_id),
+│ +                    _approval_decision(),
+│ +                    binding=_binding(run_id=run_id),
+│ +                )
+│ +            with pytest.raises(EffectJournalDenied):
+│ +                await journal.authorize_effect_attempt(
+│ +                    _authorize_request(lease, run_id=run_id),
+│ +                    invocation_id=INVOCATION,
+│ +                    claim_id=CLAIM_ID,
+│ +                )
+│ +        # An owned run paired with another session is still refused by the
+│ +        # trusted approval path, which binds both identifiers.
+│ +        with pytest.raises(EffectJournalDenied):
+│ +            await journal.persist_trusted_approval(
+│ +                _approval_request(run_id=RUN, session_id=FOREIGN_SESSION),
+│ +                _approval_decision(),
+│ +                binding=_binding(),
+│ +            )
+│ +        # The denial happens before the journal transaction: no host authority
+│ +        # was sampled and no journal row exists.
+│ +        assert authority.calls == 0
+│ +
+│ +    for table in sorted(EFFECT_TABLES):
+│ +        assert _count(path, table) == 0
+│ +
+│ +
+│  # ---------------------------------------------------------------------------
+│  # Reserve-gated declaration and typed effect operations
+│  # ---------------------------------------------------------------------------
+│ docs/architecture/sqlite-storage.md
+│ @@ -300,6 +300,20 @@
+│  caller cannot age a pre-lock sample or back-date an expiry. When no source is
+│  configured, every effect operation fails closed with
+│  `EffectJournalUnavailableError` and commits nothing.
+│ +
+│ +Every persisted command is also bound to real scope. On the same writer
+│ +connection, and before the journal transaction starts, the adapter joins the
+│ +binding's `run_id` (and, for a trusted approval, its `session_id`) to the
+│ +committed `runs` and `sessions` rows. A run that does not exist, or whose
+│ +session belongs to another owner or tenant, is denied with
+│ +`EffectJournalDenied`; no lease, approval or effect row is written. The proof
+│ +runs inside the synchronous writer command that owns the single write
+│ +connection, so no other writer can insert or remove the run between the check
+│ +and the commit, and a rejection samples no host authority.
+│ +
+│ +Deleting a session or run while an effect is still in flight therefore makes
+│ +further journal writes for that run fail closed; retention must remove
+│ +settled effect rows before the run they reference.
+│
+│  New consequential work requires proven space:
+│
+│ src/yantra/storage/sqlite_effects.py
+│ @@ -170,7 +170,7 @@
+│          )
+│
+│
+│ -def _scoped_operation(
+│ +def _scoped_operation[_ResultT](
+│      operation: Callable[[sqlite3.Connection], _ResultT],
+│      *,
+│      principal: Principal,
+│ src/yantra/storage/sqlite_effects.py
+│ @@ -170,16 +170,16 @@
+│          )
+│
+│
+│ -def _scoped_operation[_ResultT](
+│ -    operation: Callable[[sqlite3.Connection], _ResultT],
+│ +def _scoped_operation[ResultT](
+│ +    operation: Callable[[sqlite3.Connection], ResultT],
+│      *,
+│      principal: Principal,
+│      run_id: UUID,
+│      session_id: UUID | None = None,
+│ -) -> Callable[[sqlite3.Connection], _ResultT]:
+│ +) -> Callable[[sqlite3.Connection], ResultT]:
+│      """Wrap one writer operation with the run/session scope proof."""
+│
+│ -    def scoped(connection: sqlite3.Connection) -> _ResultT:
+│ +    def scoped(connection: sqlite3.Connection) -> ResultT:
+│          _require_bound_run(connection, principal=principal, run_id=run_id, session_id=session_id)
+│          return operation(connection)
+│
+Implemented the run/session scope proof for the SQLite effect-journal adapter, plus a regression test and doc update. No commits, pushes or deploys.
+
+Changed files
+  - src/yantra/storage/sqlite_effects.py (untracked, existing lane diff)
+    - Added `_require_bound_run(connection, *, principal, run_id, session_id=None)`: one `runs` JOIN `sessions` SELECT on the writer connection; requires `s.owner_id`/`s.tenant_id` to equal the bound principal and, when supplied, `s.session_id` to equal the approval's session. Rejects with the existing `EffectJournalDenied` (no new error surface).
+    - Added `_scoped_operation[ResultT]` + `SQLiteEffectJournal._scoped` and wrapped all six writer operations: trusted approval (request run+session), lease provision, authorize A, redeem B, settle C, pre-dispatch proof. No second connection, no caller-supplied authority; the check still runs inside the synchronous writer command before `effect_sql` opens `BEGIN IMMEDIATE`.
+  - tests/unit/test_v1_sqlite_effect_writer.py
+    - Fixture now commits `SESSION` + `RUN` through the public writer (`create_session` + `RunCreatedEvent` append); `_opened(seed=...)` lets reopening tests skip reseeding.
+    - Builders parameterized by `run_id`/`session_id`.
+    - New regression `test_effect_commands_require_an_existing_run_in_the_authenticated_scope`: absent run, foreign-owner run (inserted while storage closed), and owned-run/other-session approval all raise `EffectJournalDenied`; `authority.calls == 0` and every effect table stays at zero rows.
+    - Fresh-migration test now also asserts `sqlite_backup._TABLES_BY_VERSION[3] == frozenset(_tables(path))`; the immutable v1/v2/v3 checksums remain asserted (`V3_CHECKSUM 0b10e589…`).
+  - docs/architecture/sqlite-storage.md: short paragraph documenting the writer-side scope join and that retention must remove settled effects before runs.
+
+Verification actually run (current working tree)
+  - `uv run pytest` on sqlite_storage, sqlite_transitions, sqlite_migration_backup, sqlite_backup, sqlite_reserve_writer, sqlite_wal_pressure, sqlite_effect_writer: 84 passed in 116.8s (effect-writer file: 9 passed).
+  - `uv run ruff format --check` and `ruff check` on both touched Python files: clean.
+  - `uv run pyright src/yantra/storage/sqlite_effects.py tests/unit/test_v1_sqlite_effect_writer.py`: 0 errors, 0 warnings.
+  - Repo-wide ruff is NOT green: 6 pre-existing B009 errors in `tests/unit/test_v1_effect_sql_original_retry.py`, which is untracked and was created by a concurrent lane, not by this task. I did not touch it.
+
+Assumptions
+  - "Lease, approval and effect commands" includes settlement and pre-dispatch proof, so the join is applied uniformly. Consequence: deleting a run/session while its effect is in flight makes further journal writes for that run fail closed; documented.
+  - Absent and foreign runs both return `EffectJournalDenied` rather than distinguishing not-found, to avoid leaking cross-tenant run existence.
+  - The guard intentionally precedes the `BEGIN IMMEDIATE` transaction; the single-writer command makes the intervening window unobservable, and reserve admission ordering (reserve check before the operation) is unchanged.
+
+LANE NOTES
+  - Concurrent activity during this session: `src/yantra/storage/effect_sql.py`, `dream_build.md`, docs/database, specs and `infra/persistence-service/*` gained changes I did not make. I preserved them and confined edits to the three files above; `effect_sql.py` still has no `runs` join, so this adapter-side check is the only one.
+  - Runtime dispatch, provider execution and recovery remain unimplemented by design; the adapter only commits A/B/C and pre-dispatch proof.
+  - Focused regression uses public writer writes for fixture setup and a single raw connection only while storage is closed, so no live second writer exists.
+  - Suggested orchestrator action: rerun repo-wide ruff once the other lane's `test_v1_effect_sql_original_retry.py` is settled.
+
+session_id: local-de0b5e08135c4b7a8d947f70a0340d17a757c2ee9d208b666399b6aaa95d2107
+EXIT=0

@@ -1,0 +1,446 @@
+FORCE lane artifact-persistence fresh session (previous task failed or was interrupted)
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -125,11 +125,13 @@
+│
+│  RESOURCE = CanonicalResource(kind=ResourceKind.MAIL_DRAFT, identifier="draft-0001")
+│
+│ -# Frozen checksums of migration 1, 2 and 3. Hard-coding them proves an applied
+│ -# migration body is never silently rewritten.
+│ +# Frozen checksums of migrations 1-4. Hard-coding them proves an applied
+│ +# migration body is never silently rewritten, and that migrations 1-3 keep the
+│ +# exact checksum an existing database already recorded after v4 ships.
+│  V1_CHECKSUM = "2debc76c585816f302de265ab2f999c33a5974e06284ee727f44a7f3556bb517"
+│  V2_CHECKSUM = "a986b58317355966adedf475336c2dcb8b5fd5d15f1bec4e60b59217b4949422"
+│  V3_CHECKSUM = "0b10e589a0d6e859a16d41acbe1a963ad3c602073764bf9d9d829c653de50647"
+│ +V4_CHECKSUM = "b10dde88dd8871fc213376127aac0c4a4ee77c9037076a14c0d8539b36a5e39a"
+│
+│  EFFECT_TABLES = {
+│      "effect_journal_effect",
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -577,17 +577,27 @@
+│  async def test_fresh_database_applies_the_immutable_effect_migration(tmp_path: Path) -> None:
+│      path = tmp_path / "fresh.db"
+│      async with _opened(path) as storage:
+│ -        assert storage.guarantees.schema_version == 3
+│ +        assert storage.guarantees.schema_version == 4
+│          assert storage.effect_journal.principal == storage.principal
+│
+│      assert sqlite_module._SCHEMA_CHECKSUM == V1_CHECKSUM
+│      assert sqlite_module._MIGRATION_2_CHECKSUM == V2_CHECKSUM
+│      assert sqlite_module._MIGRATION_3_CHECKSUM == V3_CHECKSUM
+│ -    assert _ledger(path) == [(1, V1_CHECKSUM), (2, V2_CHECKSUM), (3, V3_CHECKSUM)]
+│ +    assert sqlite_module._MIGRATION_4_CHECKSUM == V4_CHECKSUM
+│ +    assert _ledger(path) == [
+│ +        (1, V1_CHECKSUM),
+│ +        (2, V2_CHECKSUM),
+│ +        (3, V3_CHECKSUM),
+│ +        (4, V4_CHECKSUM),
+│ +    ]
+│      assert EFFECT_TABLES <= _tables(path)
+│      # The backup verifier owns its own frozen table map per migration version;
+│      # it must describe exactly the schema the ledger says was applied.
+│ -    assert sqlite_backup._TABLES_BY_VERSION[3] == frozenset(_tables(path))
+│ +    assert sqlite_backup._TABLES_BY_VERSION[4] == frozenset(_tables(path))
+│ +    # The v3 table map still describes only the v3 schema, so an old database
+│ +    # that stops at migration 3 remains verifiable.
+│ +    assert EFFECT_TABLES <= sqlite_backup._TABLES_BY_VERSION[3]
+│ +    assert "artifact_metadata" not in sqlite_backup._TABLES_BY_VERSION[3]
+│
+│
+│  @pytest.mark.asyncio
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -606,14 +606,19 @@
+│      _write_v2_database(path)
+│
+│      async with _opened(path) as storage:
+│ -        assert storage.guarantees.schema_version == 3
+│ +        assert storage.guarantees.schema_version == 4
+│
+│      snapshots = sorted(tmp_path.glob("*.pre-migration-v2-*.bak"))
+│      assert len(snapshots) == 1
+│      report = verify_snapshot(snapshots[0], expected_schema_version=2)
+│      assert report.schema_version == 2
+│      assert not (EFFECT_TABLES & _tables(snapshots[0]))
+│ -    assert _ledger(path) == [(1, V1_CHECKSUM), (2, V2_CHECKSUM), (3, V3_CHECKSUM)]
+│ +    assert _ledger(path) == [
+│ +        (1, V1_CHECKSUM),
+│ +        (2, V2_CHECKSUM),
+│ +        (3, V3_CHECKSUM),
+│ +        (4, V4_CHECKSUM),
+│ +    ]
+│      assert EFFECT_TABLES <= _tables(path)
+│
+│
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -636,7 +636,7 @@
+│      async with _opened(
+│          path, reserve=_reserve_config(tmp_path, probe), authority=authority, seed=False
+│      ):
+│ -        assert _ledger(path)[-1] == (3, V3_CHECKSUM)
+│ +        assert _ledger(path)[-1] == (4, V4_CHECKSUM)
+│          assert EFFECT_TABLES <= _tables(path)
+│          assert _count(path, "effect_journal_lease") == 1
+│
+│ tests/unit/test_v1_sqlite_migration_backup.py
+│ @@ -402,6 +402,7 @@
+│          (1, sqlite_module._SCHEMA_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│          (2, sqlite_module._MIGRATION_2_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│          (3, sqlite_module._MIGRATION_3_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│ +        (4, sqlite_module._MIGRATION_4_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│      ]
+│      _assert_no_staging_leftovers(tmp_path)
+│
+│ tests/unit/test_v1_sqlite_migration_backup.py
+│ @@ -446,6 +446,7 @@
+│          (1, sqlite_module._SCHEMA_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│          (2, sqlite_module._MIGRATION_2_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│          (3, sqlite_module._MIGRATION_3_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│ +        (4, sqlite_module._MIGRATION_4_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│      ]
+│      assert _event_rows(path) == [(str(event.event_id), event.sequence) for event in events]
+│      report = verify_snapshot(backups[0], expected_schema_version=1)
+│ tests/unit/test_v1_sqlite_transitions.py
+│ @@ -641,11 +641,12 @@
+│      shutil.copyfile(path, backup)
+│
+│      async with _opened(path, principal=principal) as storage:
+│ -        assert storage.guarantees.schema_version == 3
+│ +        assert storage.guarantees.schema_version == 4
+│          assert _ledger(path) == [
+│              (1, sqlite._SCHEMA_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│              (2, sqlite._MIGRATION_2_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│              (3, sqlite._MIGRATION_3_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│ +            (4, sqlite._MIGRATION_4_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│          ]
+│          assert await storage.get_session(session.session_id) == session
+│          assert await storage.list_events(session.session_id, run_id=run_id) == (
+│ tests/unit/test_v1_sqlite_transitions.py
+│ @@ -708,7 +708,7 @@
+│      connection = sqlite3.connect(tampered)
+│      try:
+│          connection.execute(
+│ -            "INSERT INTO yantra_schema_migration (version, checksum, applied_at) VALUES (4, ?, ?)",
+│ +            "INSERT INTO yantra_schema_migration (version, checksum, applied_at) VALUES (5, ?, ?)",
+│              ("0" * 64, datetime.now(UTC).isoformat()),
+│          )
+│          connection.commit()
+│ tests/unit/test_v1_sqlite_artifact_writer.py
+│ @@ -0,0 +1,612 @@
+│ +"""Real-writer SQLite artifact publication, metadata and read-lease integration.
+│ +
+│ +These tests exercise the reviewed artifact primitives through the real
+│ +single-writer SQLite adapter, not a bare connection and not an in-memory store:
+│ +
+│ +* migration 4 is additive and checksummed; migrations 1-3 keep their frozen
+│ +  checksums and a v3 database upgrades with a verified pre-migration snapshot;
+│ +* publication stages, validates and flushes bytes before one ordinary writer
+│ +  command commits the owner/tenant-scoped metadata row, so staged bytes stay
+│ +  invisible until that commit;
+│ +* exact replay reuses the originally committed registration time, while changed
+│ +  lineage is a conflict;
+│ +* existing bytes are re-proved before deduplication: missing content is staged
+│ +  again and changed content fails closed;
+│ +* publication, tombstone, lease issue and lease release all run through the same
+│ +  bounded writer lane, and metadata/leases survive a reopen;
+│ +* artifacts are owner- and tenant-scoped, and the surface fails closed when the
+│ +  host did not bind an artifact root and a trusted clock.
+│ +
+│ +Every fixture is a temporary local database and a private artifact root under
+│ +``tmp_path``. No production store, path or database is touched, and no bytes are
+│ +unlinked by the adapter.
+│ +"""
+│ +
+│ +# pyright: reportPrivateUsage=false
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import os
+│ +import sqlite3
+│ +from collections.abc import AsyncGenerator
+│ +from contextlib import asynccontextmanager
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +
+│ +import yantra.storage.sqlite as sqlite_module
+│ +import yantra.storage.sqlite_artifacts as sqlite_artifacts
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification, Lineage, SourceKind
+│ +from yantra.storage.artifact_bytes import ArtifactByteConflictError
+│ +from yantra.storage.artifact_leases import (
+│ +    ArtifactLeaseConflict,
+│ +    ArtifactLeaseNotFound,
+│ +    ArtifactLeaseState,
+│ +)
+│ +from yantra.storage.artifact_metadata import (
+│ +    ArtifactMetadataConflict,
+│ +    ArtifactMetadataDenied,
+│ +    ArtifactMetadataNotFound,
+│ +    ArtifactMetadataState,
+│ +    ArtifactTombstoneReason,
+│ +)
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +from yantra.storage.sqlite_artifacts import ArtifactStoreUnavailableError
+│ +from yantra.storage.sqlite_effect_schema import MIGRATION_3_STATEMENTS
+│ +
+│ +SAMPLE = b"yantra sqlite artifact writer fixture bytes"
+│ +SAMPLE_DIGEST = hashlib.sha256(SAMPLE).hexdigest()
+│ +
+│ +OWNER = UUID("00000000-0000-4000-8000-0000000000a1")
+│ +TENANT = UUID("00000000-0000-4000-8000-0000000000a2")
+│ +OTHER_OWNER = UUID("00000000-0000-4000-8000-0000000000b1")
+│ +OTHER_TENANT = UUID("00000000-0000-4000-8000-0000000000b2")
+│ +ARTIFACT = UUID("00000000-0000-4000-8000-0000000000c1")
+│ +INSTANCE = UUID("00000000-0000-4000-8000-0000000000d1")
+│ +
+│ +REGISTERED_AT = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│ +LATER = REGISTERED_AT + timedelta(minutes=10)
+│ +
+│ +# Frozen checksums of the migrations this repository has ever shipped. Hard-coding
+│ +# them proves an applied migration body is never silently rewritten: a v4
+│ +# database must still record the exact v1-v3 checksums it applied.
+│ +V1_CHECKSUM = "2debc76c585816f302de265ab2f999c33a5974e06284ee727f44a7f3556bb517"
+│ +V2_CHECKSUM = "a986b58317355966adedf475336c2dcb8b5fd5d15f1bec4e60b59217b4949422"
+│ … omitted 534 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_artifact_writer.py
+│ @@ -551,12 +551,13 @@
+│              artifact_id=ARTIFACT, expected_version=1, lifetime=timedelta(minutes=5)
+│          )
+│          clock.value = LATER
+│ -        await storage.artifacts.release_lease(lease_id=lease.lease_id)
+│ -
+│ -        # A stale release time (before the issue) is refused, not silently
+│ -        # accepted, before the artifact is tombstoned.
+│ -        with pytest.raises(ArtifactLeaseConflict):
+│ -            await storage.artifacts.release_lease(lease_id=lease.lease_id)
+│ +        released = await storage.artifacts.release_lease(lease_id=lease.lease_id)
+│ +        assert released.state is ArtifactLeaseState.RELEASED
+│ +
+│ +        # Re-release is idempotent and returns the recorded evidence unchanged,
+│ +        # even after time has moved on.
+│ +        clock.value = LATER + timedelta(minutes=5)
+│ +        assert await storage.artifacts.release_lease(lease_id=lease.lease_id) == released
+│
+│          tombstoned = await storage.artifacts.tombstone(
+│              artifact_id=ARTIFACT,
+│ tests/unit/test_v1_sqlite_artifact_writer.py
+│ @@ -43,7 +43,6 @@
+│  from yantra.core.lineage import Classification, Lineage, SourceKind
+│  from yantra.storage.artifact_bytes import ArtifactByteConflictError
+│  from yantra.storage.artifact_leases import (
+│ -    ArtifactLeaseConflict,
+│      ArtifactLeaseNotFound,
+│      ArtifactLeaseState,
+│  )
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -269,7 +269,7 @@
+│          raise ArtifactStoreUnavailableError(
+│              "no host artifact clock is configured for this store"
+│          )
+│ -    value: object = clock.now()
+│ +    value = cast(object, clock.now())
+│      if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() != timedelta(0):
+│          raise ArtifactStoreUnavailableError(
+│              "the host artifact clock did not return timezone-aware UTC time"
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -67,7 +67,7 @@
+│  from collections.abc import Callable
+│  from dataclasses import dataclass
+│  from datetime import UTC, datetime, timedelta
+│ -from typing import Final, Protocol, TypeVar
+│ +from typing import Final, Protocol, TypeVar, cast
+│  from uuid import UUID
+│
+│  from yantra.core.errors import StorageError
+│ docs/architecture/artifact-metadata.md
+│ @@ -1,8 +1,11 @@
+│  # Artifact Metadata and Tombstones
+│
+│ -Status: implemented and tested as a standalone primitive. No runtime or main
+│ -SQLite adapter wiring is included; `yantra.storage.sqlite` and its migration
+│ -ledger are owned by a parallel lane.
+│ +Status: implemented and tested as a standalone primitive, and wired into the
+│ +main SQLite adapter by migration 4 through
+│ +`yantra.storage.sqlite_artifacts.SQLiteArtifactStore`. The adapter integration
+│ +is documented in
+│ +[sqlite-artifact-writer.md](sqlite-artifact-writer.md); this document remains
+│ +the contract for the metadata and lease primitives themselves.
+│
+│  `yantra.storage.artifact_metadata` implements the metadata half of the approved
+│  artifact transaction protocol (dream_build.md §12.1 and §12.8):
+│ docs/architecture/artifact-metadata.md
+│ @@ -403,11 +403,39 @@
+│  uv run pyright src/yantra/storage/artifact_metadata.py src/yantra/storage/artifact_leases.py
+│  ```
+│
+│ +## Adapter composition and later coordination
+│ +
+│ +`yantra.storage.sqlite_artifacts.SQLiteArtifactStore`, reached as
+│ +`SQLiteStorage.open(...).artifacts`, composes these primitives with the real
+│ +single-writer adapter (see [sqlite-artifact-writer.md](sqlite-artifact-writer.md)):
+│ +
+│ +* `publish` stages, validates and flushes bytes with `ArtifactByteStager`, then
+│ +  commits the metadata row with one ordinary writer command. The receipt alone
+│ +  is never treated as proof: the stager proves any existing bytes and the commit
+│ +  happens afterwards.
+│ +* `tombstone`, `acquire_lease` and `release_lease` are ordinary writer commands
+│ +  too, so they serialise with publication and with every other write.
+│ +* `get_artifact` and `get_lease` use the bounded reader pool.
+│ +
+│ +Future work must coordinate through this same composition:
+│ +
+│ +* **Reads.** The verified read path must acquire a lease through
+│ +  `SQLiteArtifactStore.acquire_lease` before returning bytes, and release it
+│ +  through the same store; it must not open its own transaction or read a
+│ +  caller-supplied path. This unit does not wire `ArtifactByteReader`.
+│ +* **Purge.** A purge must call `evaluate_artifact_cleanup_eligibility` under the
+│ +  same trusted clock, then hold the store-level writer exclusion (a command on
+│ +  the shared writer, or an equivalent exclusive lease) across the final check
+│ +  and the unlink. It must journal pending cleanup before unlinking, and never
+│ +  unlink from a reader thread. Tombstones are already retained as that pending
+│ +  cleanup evidence.
+│ +* **Orphan sweep.** A publication that stages bytes but never commits metadata
+│ +  leaves durable orphans. The sweep that collects them is separate from
+│ +  metadata/lease eligibility and must use its own staged-byte evidence and
+│ +  grace.
+│ +
+│  ## Remaining work
+│
+│ -* wire `ensure_artifact_metadata_schema` and `ensure_artifact_lease_schema`
+│ -  into the main adapter's migration ledger and writer queue, including
+│ -  schema-version reporting;
+│  * runtime wiring of `acquire_artifact_lease` / `release_artifact_lease` into
+│    the verified read path, so a caller's in-flight use of returned bytes is
+│    covered by a live lease; the read path currently closes revocation at the end
+│ docs/architecture/artifact-metadata.md
+│ @@ -390,6 +390,13 @@
+│    setup, and tampered lease or reference evidence raising integrity instead of
+│    producing a verdict.
+│
+│ +`tests/unit/test_v1_sqlite_artifact_writer.py` covers the adapter composition
+│ +through the real writer on a temporary database and artifact root: the frozen
+│ +v1-v4 ledger and a v3 upgrade with a verified pre-migration snapshot,
+│ +staged-but-uncommitted invisibility, exact replay, missing/changed bytes,
+│ +owner/tenant scoping, tombstone/lease ordering, fail-closed enablement and a
+│ +reopen.
+│ +
+│  Run with:
+│
+│  ```bash
+│ docs/architecture/sqlite-artifact-writer.md
+│ @@ -0,0 +1,219 @@
+│ +# SQLite Artifact Writer
+│ +
+│ +Status: implemented and tested as the main-adapter composition for artifact
+│ +publication, metadata and read leases. Physical purge, orphan sweep and the
+│ +verified read path are not wired.
+│ +
+│ +`yantra.storage.sqlite_artifacts.SQLiteArtifactStore` binds the reviewed
+│ +artifact primitives to the real single-writer SQLite adapter:
+│ +
+│ +* `yantra.storage.artifact_bytes.ArtifactByteStager` stages, validates,
+│ +  flushes and publishes bytes at a private content address;
+│ +* `yantra.storage.artifact_metadata` commits owner/tenant-scoped metadata and
+│ +  tombstones;
+│ +* `yantra.storage.artifact_leases` issues and releases bounded read leases and
+│ +  computes cleanup eligibility.
+│ +
+│ +It is reached as `SQLiteStorage.open(...).artifacts` for the authenticated
+│ +principal. Every mutating call is one ordinary writer command on the same FIFO
+│ +writer lane and disk-reserve gate as session, event, transition and effect
+│ +writes; every read uses the bounded reader pool.
+│ +
+│ +## Migration 4
+│ +
+│ +Migration 4 adds `artifact_metadata` and `artifact_leases` (with their
+│ +indexes) to the adapter's checksummed migration ledger. It is additive:
+│ +
+│ +* `_MIGRATIONS[4] = (MIGRATION_4_STATEMENTS, _MIGRATION_4_CHECKSUM)`, so an
+│ +  existing database records version 4 and its checksum exactly as applied;
+│ +* `MIGRATION_4_STATEMENTS` is frozen in `sqlite_artifacts` as a byte-for-byte
+│ +  copy of the reviewed DDL. It may never be edited after shipping;
+│ +* migrations 1-3 keep their committed checksums and statement bodies
+│ +  untouched: `2debc76c…` (v1), `a986b583…` (v2), `0b10e589…` (v3);
+│ +* an existing v3 database is snapshotted to a verified
+│ +  `*.pre-migration-v3-*.bak` before v4 runs, and the snapshot still verifies as
+│ +  exactly v3 with no artifact tables;
+│ +* `SQLiteGuarantees.schema_version` reports the on-disk ledger version (now
+│ +  `4`). The shared persistence protocol version reported by
+│ +  `PersistenceCapabilities.schema_version` remains `1`: service-schema
+│ +  negotiation is unchanged, and only the local SQLite migration version moved.
+│ +
+│ +`sqlite.py` requires both artifact tables in `_REQUIRED_TABLES`, so a database
+│ +that claims v4 but lacks them fails closed at open.
+│ +
+│ +## Host enablement
+│ +
+│ +`SQLiteStorage.open` gains two host-bound arguments:
+│ +
+│ +| Argument | Meaning |
+│ +|---|---|
+│ +| `artifact_root` | absolute, existing, private directory on one volume; opened and validated once as a no-follow, same-device tree before the database is migrated |
+│ +| `artifact_clock` | host-owned `ArtifactClockSource`; sampled inside each artifact writer command, on the writer thread |
+│ +
+│ +Both are bound once by the host and never accepted per operation. When either
+│ +is omitted the ordinary data surface still migrates and works, `artifacts`
+│ +reports `enabled is False`, and every mutating artifact operation raises
+│ +`ArtifactStoreUnavailableError`. A bad or missing root fails `open` before any
+│ +migration runs; the stager is closed again if startup is then refused.
+│ +
+│ +The store exposes no owner, tenant, path, connection, SQL string or callback
+│ +parameter. The authenticated `Principal` is the only source of owner and
+│ +tenant. No operation returns a filesystem path, directory identity or content
+│ +reference; publication returns typed evidence only.
+│ +
+│ +## Public surface
+│ +
+│ +```python
+│ +published = await storage.artifacts.publish(
+│ +    payload, artifact_id=artifact_id, lineage=lineage
+│ +)
+│ +record = await storage.artifacts.get_artifact(artifact_id)
+│ +tombstone = await storage.artifacts.tombstone(
+│ +    artifact_id=artifact_id,
+│ +    expected_version=1,
+│ +    reason=ArtifactTombstoneReason.USER_DELETED,
+│ +)
+│ +lease = await storage.artifacts.acquire_lease(
+│ +    artifact_id=artifact_id, expected_version=1, lifetime=timedelta(minutes=5)
+│ +)
+│ … omitted 141 diff line(s) across 1 additional file(s)/section(s)
+Work is complete and verified. No commit or push was made.
+
+CHANGED FILES
+- src/yantra/storage/sqlite_artifacts.py (new, completed): migration-4 frozen DDL + `SQLiteArtifactStore` composing staged byte publication with one writer commit; typed `ArtifactPublication`; tombstones/leases on the shared writer; reads on the reader pool; fail-closed enablement.
+- src/yantra/storage/sqlite.py: `SCHEMA_VERSION = 4`, migration-4 entry in the checksummed ledger, `artifact_metadata`/`artifact_leases` in `_REQUIRED_TABLES`, `artifact_root`/`artifact_clock` host binding at `open`, `artifacts` property, stager cleanup on failed/cancelled startup.
+- tests/unit/test_v1_sqlite_artifact_writer.py (new): 11 focused writer tests.
+- tests/unit/test_v1_sqlite_effect_writer.py, test_v1_sqlite_migration_backup.py, test_v1_sqlite_storage.py, test_v1_sqlite_transitions.py: migration-4 ledger expectations; v1–v3 frozen checksums preserved (`_TABLES_BY_VERSION[3]` still asserted artifact-free, v4 map exact); unknown-version probe moved from 4 to 5.
+- docs/architecture/artifact-metadata.md: status + adapter composition + purge/read coordination + verification.
+- docs/architecture/sqlite-artifact-writer.md (new): migration 4, protocol/order, trust boundary, replay, tenant scope, failure/enablement, later coordination, verification.
+
+VERIFICATION ACTUALLY RUN
+- `uv run pytest tests/unit/test_v1_sqlite_artifact_writer.py` → 11 passed.
+- `uv run pytest` on artifact_writer + storage + transitions + effect_writer + migration_backup + backup → 73 passed.
+- `uv run ruff check` on all scoped src/test files → all checks passed.
+- `uv run ruff format --check` → 8 files already formatted.
+- `uv run pyright` (strict) on sqlite.py, artifact_metadata.py, artifact_leases.py, sqlite_artifacts.py, writer test → 0 errors.
+- Confirmed `_MIGRATION_4_CHECKSUM == b10dde88…5e39a`; v1/v2/v3 hashes unchanged.
+
+ASSUMPTIONS (conservative reading)
+- Migration 4 DDL is a verbatim copy of the live `artifact_metadata`/`artifact_leases` schemas, then frozen.
+- Service schema negotiation stays at 1; only the on-disk SQLite ledger reports 4.
+- Artifact writes use the ordinary writer lane (no `demand_bytes`), so disk-pressure admission is inherited from the reserve/WAL gate; focused disk-pressure behavior is delegated to the existing reserve suites rather than re-proven here.
+- A pending metadata commit is the only visibility point; staged orphans are intentionally left for a future grace-aware sweep.
+
+LANE NOTES
+- HEAD advanced during this run to `4d3f247` (PostgreSQL lease lane). My diff is on top of it; nothing was committed.
+- `sqlite_backup.py` already carried the orchestrator's `_V4_TABLES` change; I did not edit it (verified via status/diff).
+- Out-of-scope stale doc: docs/architecture/sqlite-storage.md lines 79/82/125 still describe the ledger as version 3. Left untouched per scope; should be updated by the owning lane.
+- `sqlite_effects.py` `OriginalRetryGrant` hunk and `infra/persistence-service/*`, `dream_build.md` are pre-existing foreign changes — untouched and preserved.
+- Platform: byte staging needs dir-relative/no-follow/hardlink/fsync; unsupported hosts fail `open` with `ArtifactByteUnsupportedError`. macOS-only evidence; no Windows parity claimed.
+
+session_id: local-29b39959906921b07ac2188c660b0e1652ac7b0f5cddd579533f4535905378ce
+EXIT=0

@@ -1,0 +1,1204 @@
+FORCE lane sqlite-persistence fresh session (context limit)
+│ /Users/rishitsingh/.hermes/cache/scratch/build_effect_schema.py
+│ @@ -0,0 +1,66 @@
+│ +import hashlib
+│ +import re
+│ +import subprocess
+│ +from pathlib import Path
+│ +
+│ +src = subprocess.check_output(
+│ +    ["git", "show", "HEAD:src/yantra/storage/effect_sql.py"], text=True
+│ +)
+│ +blocks = re.findall(r'^_([A-Z_]+)_DDL: Final = """\n(.*?)\n"""$', src, re.S | re.M)
+│ +names = [name for name, _ in blocks]
+│ +statements = [body for _, body in blocks]
+│ +print("blocks:", names)
+│ +
+│ +
+│ +def checksum(stmts):
+│ +    return hashlib.sha256("\n".join(s.strip() for s in stmts).encode()).hexdigest()
+│ +
+│ +
+│ +print("v3 checksum:", checksum(statements))
+│ +
+│ +sp = Path("src/yantra/storage/sqlite.py").read_text()
+│ +print("SCHEMA_VERSION line:", [l for l in sp.splitlines() if l.startswith("SCHEMA_VERSION")])
+│ +
+│ +module = '''"""Immutable effect-journal tables for the main SQLite migration ledger.
+│ +
+│ +Provenance
+│ +----------
+│ +These statements are a byte-for-byte copy of the committed effect-journal DDL
+│ +in ``yantra.storage.effect_sql`` (``_EFFECT_DDL`` through
+│ +``_BATCH_CONTINUATION_DDL``, ``EFFECT_JOURNAL_SCHEMA_VERSION = 6``) at the
+│ +committed review baseline used by this unit. They are frozen here on purpose:
+│ +
+│ +* migration 3 records a checksum over exactly this text, so it may never be
+│ +  edited after the migration ships;
+│ +* the adapter does not import a live, mutable DDL tuple from ``effect_sql`` —
+│ +  a later effect-journal feature may extend its own setup statements without
+│ +  silently changing what migration 3 already applied;
+│ +* the effect-journal transaction module keeps its own idempotent setup helper
+│ +  for standalone connections; this module is the durable on-disk source of
+│ +  truth for the main storage ledger.
+│ +
+│ +Changing any statement below changes the recorded migration checksum and makes
+│ +every existing v3 database fail closed, which is the intended safety property.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from typing import Final
+│ +
+│ +MIGRATION_3_STATEMENTS: Final[tuple[str, ...]] = (
+│ +'''
+│ +for name, body in blocks:
+│ +    module += '    """\n' + body + '\n    """,\n'
+│ +module += ")\n"
+│ +Path("src/yantra/storage/sqlite_effect_schema.py").write_text(module)
+│ +print("wrote src/yantra/storage/sqlite_effect_schema.py")
+│ +
+│ +import importlib.util
+│ +
+│ +spec = importlib.util.spec_from_file_location(
+│ +    "sqlite_effect_schema", "src/yantra/storage/sqlite_effect_schema.py"
+│ +)
+│ +mod = importlib.util.module_from_spec(spec)
+│ +spec.loader.exec_module(mod)
+│ +print("module statements:", len(mod.MIGRATION_3_STATEMENTS))
+│ +print("module checksum:", checksum(mod.MIGRATION_3_STATEMENTS))
+│ /Users/rishitsingh/.hermes/cache/scratch/print_checksums.py
+│ @@ -0,0 +1,6 @@
+│ +from yantra.storage import sqlite
+│ +
+│ +print(sqlite._SCHEMA_CHECKSUM)
+│ +print(sqlite._MIGRATION_2_CHECKSUM)
+│ +print(sorted(sqlite._REQUIRED_TABLES))
+│ +print(sqlite.SCHEMA_VERSION)
+│ src/yantra/storage/sqlite.py
+│ @@ -104,6 +104,7 @@
+│      ReserveState,
+│      SpaceProbe,
+│  )
+│ +from yantra.storage.sqlite_effect_schema import MIGRATION_3_STATEMENTS
+│  from yantra.storage.transitions import (
+│      SUPPORTED_BACKEND_SCHEMA_VERSION,
+│      PersistenceCapabilities,
+│ src/yantra/storage/sqlite.py
+│ @@ -117,7 +117,7 @@
+│  # Version of the additive migration ledger stored in the database file. It is
+│  # independent of the shared persistence protocol version reported by
+│  # PersistenceCapabilities.schema_version.
+│ -SCHEMA_VERSION: Final = 2
+│ +SCHEMA_VERSION: Final = 3
+│  DEFAULT_WRITER_CAPACITY: Final = 128
+│  # Reserved settlement capacity (dream_build.md §12.8, "prototype 128 ordinary,
+│  # 32 settlement slots"). Only the internal settlement seam may use this lane;
+│ src/yantra/storage/sqlite.py
+│ @@ -334,15 +334,36 @@
+│
+│  _SCHEMA_CHECKSUM: Final = _statements_checksum(_SCHEMA_STATEMENTS)
+│  _MIGRATION_2_CHECKSUM: Final = _statements_checksum(_MIGRATION_2_STATEMENTS)
+│ +# The effect-journal tables are frozen in ``sqlite_effect_schema`` rather than
+│ +# imported from the live effect-journal setup tuple: migration 3 records this
+│ +# checksum forever, so a later effect-journal change must never rewrite it.
+│ +_MIGRATION_3_CHECKSUM: Final = _statements_checksum(MIGRATION_3_STATEMENTS)
+│
+│  # version -> (statements, checksum). Applied versions are never rewritten.
+│  _MIGRATIONS: Final[Mapping[int, tuple[tuple[str, ...], str]]] = {
+│      1: (_SCHEMA_STATEMENTS, _SCHEMA_CHECKSUM),
+│      2: (_MIGRATION_2_STATEMENTS, _MIGRATION_2_CHECKSUM),
+│ +    3: (MIGRATION_3_STATEMENTS, _MIGRATION_3_CHECKSUM),
+│  }
+│  _MIGRATION_CHECKSUMS: Final[Mapping[int, str]] = {
+│      version: checksum for version, (_statements, checksum) in _MIGRATIONS.items()
+│  }
+│ +
+│ +_EFFECT_TABLES: Final[frozenset[str]] = frozenset(
+│ +    {
+│ +        "effect_journal_effect",
+│ +        "effect_journal_lease",
+│ +        "effect_journal_approval",
+│ +        "effect_journal_retry_authority",
+│ +        "effect_journal_attempt",
+│ +        "effect_journal_outbound_intent",
+│ +        "effect_journal_event",
+│ +        "effect_journal_settlement",
+│ +        "effect_journal_observation",
+│ +        "effect_journal_predispatch_evidence",
+│ +        "effect_journal_batch_continuation",
+│ +    }
+│ +)
+│
+│  _REQUIRED_TABLES: Final[frozenset[str]] = frozenset(
+│      {
+│ @@ -355,7 +376,7 @@
+│          "checkpoints",
+│          "transition_receipts",
+│      }
+│ -)
+│ +) | _EFFECT_TABLES
+│
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/storage/sqlite.py
+│ @@ -2076,16 +2076,21 @@
+│          )
+│
+│      async def capabilities(self) -> PersistenceCapabilities:
+│ -        """Report durable atomic transitions with no effect journal.
+│ +        """Report durable atomic transitions and whether the effect journal is usable.
+│
+│          ``schema_version`` is the shared persistence protocol version this
+│          adapter implements, not the on-disk migration-ledger version reported
+│          by :attr:`SQLiteGuarantees.schema_version`.
+│ +
+│ +        ``durable_effect_journal`` is true only while the host-selected
+│ +        emergency reserve is configured and its same-volume allocation is
+│ +        currently verified. A store without a proven reserve keeps committing
+│ +        ordinary data but must not declare, or admit, new consequential work.
+│          """
+│          return PersistenceCapabilities(
+│              durable=True,
+│              atomic_transitions=True,
+│ -            durable_effect_journal=False,
+│ +            durable_effect_journal=self._engine.effect_reserve_ready(),
+│              keyword_search=False,
+│              vector_search=False,
+│              distributed_leases=False,
+│ src/yantra/storage/sqlite.py
+│ @@ -1228,6 +1228,9 @@
+│      release_slot: Callable[[], None]
+│      critical: bool = False
+│      demand_bytes: int | None = None
+│ +    # A consequence-declaring command may not run unless a host-configured,
+│ +    # measured emergency reserve admits it on the writer itself.
+│ +    require_reserve: bool = False
+│
+│
+│  @dataclass(slots=True)
+│ src/yantra/storage/sqlite.py
+│ @@ -1626,6 +1626,21 @@
+│              if command.future.cancelled():
+│                  _schedule(command.loop, _release_only, command.release_slot)
+│                  return
+│ +        elif command.require_reserve:
+│ +            # No reserve was configured, so measured durability for a new
+│ +            # consequential effect cannot be declared or admitted.
+│ +            _schedule(
+│ +                command.loop,
+│ +                _complete,
+│ +                command.future,
+│ +                None,
+│ +                SQLiteDiskReserveError(
+│ +                    "sqlite emergency reserve is not configured for this write",
+│ +                    reason="reserve_unconfigured",
+│ +                ),
+│ +                command.release_slot,
+│ +            )
+│ +            return
+│          try:
+│              result = command.operation(connection)
+│          except BaseException as exc:
+│ src/yantra/storage/sqlite.py
+│ @@ -105,6 +105,7 @@
+│      SpaceProbe,
+│  )
+│  from yantra.storage.sqlite_effect_schema import MIGRATION_3_STATEMENTS
+│ +from yantra.storage.sqlite_effects import EffectAuthoritySource, SQLiteEffectJournal
+│  from yantra.storage.transitions import (
+│      SUPPORTED_BACKEND_SCHEMA_VERSION,
+│      PersistenceCapabilities,
+│ src/yantra/storage/sqlite.py
+│ @@ -1876,9 +1876,11 @@
+│          checkpoint_bytes: int,
+│          soft_limit_bytes: int,
+│          reserve_gate: _ReserveGate | None,
+│ +        effect_authority: EffectAuthoritySource | None = None,
+│      ) -> None:
+│          self.path = Path(path)
+│          self.guarantees = guarantees
+│ +        self.effect_authority = effect_authority
+│          self._loop = loop
+│          self._writer_capacity = writer_capacity
+│          self._critical_capacity = guarantees.critical_writer_capacity
+│ src/yantra/storage/sqlite.py
+│ @@ -1931,6 +1931,20 @@
+│              return SQLiteReserveDiagnostics.unconfigured()
+│          return self._reserve_gate.diagnostics()
+│
+│ +    def effect_reserve_ready(self) -> bool:
+│ +        """Whether a configured reserve's allocation is currently proven.
+│ +
+│ +        The answer is read from the writer-owned cached snapshot and never
+│ +        probes the filesystem, so a capability caller cannot block the loop or
+│ +        race a writer admission. It is deliberately false for a released
+│ +        reserve: new consequential work may not be declared until the reserve
+│ +        has been recreated and verified.
+│ +        """
+│ +        if self._reserve_gate is None:
+│ +            return False
+│ +        snapshot = self._reserve_gate.diagnostics()
+│ +        return snapshot.configured and snapshot.verified
+│ +
+│      def start(self) -> None:
+│          self._writer.start()
+│          try:
+│ src/yantra/storage/sqlite.py
+│ @@ -1987,6 +1987,35 @@
+│          demand_bytes: int | None = None,
+│      ) -> _ResultT:
+│          """Run one ordinary command in the bounded FIFO writer lane."""
+│ +        return await self._submit_ordinary(
+│ +            operation, demand_bytes=demand_bytes, require_reserve=False
+│ +        )
+│ +
+│ +    async def submit_effect_write(
+│ +        self,
+│ +        operation: Callable[[sqlite3.Connection], _ResultT],
+│ +        *,
+│ +        demand_bytes: int | None = None,
+│ +    ) -> _ResultT:
+│ +        """Run an effect consequence commit only under a measured reserve.
+│ +
+│ +        This is the ordinary lane plus a hard requirement that the host
+│ +        configured the emergency reserve and that the writer measures free
+│ +        space for this command. Without a reserve the command is refused with
+│ +        ``SQLiteDiskReserveError(reason="reserve_unconfigured")`` and the
+│ +        journal transaction never runs.
+│ +        """
+│ +        return await self._submit_ordinary(
+│ +            operation, demand_bytes=demand_bytes, require_reserve=True
+│ +        )
+│ +
+│ +    async def _submit_ordinary(
+│ +        self,
+│ +        operation: Callable[[sqlite3.Connection], _ResultT],
+│ +        *,
+│ +        demand_bytes: int | None,
+│ +        require_reserve: bool,
+│ +    ) -> _ResultT:
+│          if self.closed:
+│              raise SQLiteClosedError("sqlite storage is closed")
+│          await self._write_slots.acquire()
+│ @@ -2001,6 +2030,7 @@
+│                  loop=loop,
+│                  release_slot=self._write_slots.release,
+│                  demand_bytes=demand_bytes,
+│ +                require_reserve=require_reserve,
+│              )
+│              self._writer.enqueue(cast("_Command[Any]", command))
+│          except BaseException:
+│ src/yantra/storage/sqlite.py
+│ @@ -2181,6 +2181,21 @@
+│              functools.partial(_get_checkpoint, self._principal, session_id, checkpoint_id)
+│          )
+│
+│ +    @property
+│ +    def effect_journal(self) -> SQLiteEffectJournal:
+│ +        """Return the principal-bound durable effect journal for this view.
+│ +
+│ +        The journal exposes only typed transaction A/B/C, pre-dispatch proof
+│ +        and trusted authority provisioning operations. Grant, lease,
+│ +        authorization and redemption commits use the ordinary writer lane;
+│ +        settlement and pre-dispatch proof use the reserved settlement lane.
+│ +        Authorization and redemption additionally require a host-configured,
+│ +        writer-measured emergency reserve. No operation accepts a callback:
+│ +        the trusted clock/policy/epoch source is bound once by the host at
+│ +        ``open`` and sampled inside each write transaction on the writer.
+│ +        """
+│ +        return SQLiteEffectJournal(self._engine, self._principal, self._engine.effect_authority)
+│ +
+│
+│  async def _wait_after_cancellation[T](task: asyncio.Task[T]) -> None:
+│      while not task.done():
+│ src/yantra/storage/sqlite.py
+│ @@ -2233,6 +2233,7 @@
+│          wal_checkpoint_bytes: int = DEFAULT_WAL_CHECKPOINT_BYTES,
+│          wal_soft_limit_bytes: int = DEFAULT_WAL_SOFT_LIMIT_BYTES,
+│          emergency_reserve: SQLiteReserveConfig | None = None,
+│ +        effect_authority: EffectAuthoritySource | None = None,
+│      ) -> SQLiteStorage:
+│          """Open or initialize a durable local database without blocking the loop.
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -2248,6 +2248,12 @@
+│          ordinary local database mode stays usable without claiming guaranteed
+│          effect durability. When supplied, the reserve must allocate and verify
+│          on the same volume as the database directory or the open fails closed.
+│ +
+│ +        `effect_authority` is the host-owned source of the trusted clock, live
+│ +        policy version and authority epoch used by the durable effect journal.
+│ +        It is bound once here, never accepted per operation; when omitted the
+│ +        ordinary data surface still works but every effect operation fails
+│ +        closed with a typed unavailable error.
+│          """
+│          if writer_capacity < 1:
+│              raise ValueError("writer_capacity must be at least 1")
+│ src/yantra/storage/sqlite.py
+│ @@ -2276,6 +2276,7 @@
+│                  wal_checkpoint_bytes,
+│                  wal_soft_limit_bytes,
+│                  emergency_reserve,
+│ +                effect_authority,
+│              )
+│          )
+│          try:
+│ src/yantra/storage/sqlite.py
+│ @@ -2434,6 +2434,7 @@
+│      wal_checkpoint_bytes: int,
+│      wal_soft_limit_bytes: int,
+│      reserve_config: SQLiteReserveConfig | None,
+│ +    effect_authority: EffectAuthoritySource | None,
+│  ) -> _SQLiteEngine:
+│      database_path = _validated_database_path(path)
+│      setup: sqlite3.Connection | None = None
+│ src/yantra/storage/sqlite.py
+│ @@ -2490,6 +2490,7 @@
+│              checkpoint_bytes=wal_checkpoint_bytes,
+│              soft_limit_bytes=wal_soft_limit_bytes,
+│              reserve_gate=reserve_gate,
+│ +            effect_authority=effect_authority,
+│          )
+│          try:
+│              engine.start()
+│ src/yantra/storage/sqlite_effects.py
+│ @@ -0,0 +1,256 @@
+│ +"""Principal-bound durable effect-journal operations for the SQLite adapter.
+│ +
+│ +Scope
+│ +-----
+│ +This module wires the reviewed effect-journal transactions from
+│ +:mod:`yantra.storage.effect_sql` to the real single-writer SQLite engine:
+│ +
+│ +* trusted approval grants and lease fences are ordinary writer commands;
+│ +* transaction A (authorize / declare a consequence) and transaction B (redeem
+│ +  the claim / admit dispatch) are ordinary writer commands that additionally
+│ +  require a host-configured, writer-measured emergency reserve;
+│ +* transaction C (receipt settlement) and the proven pre-dispatch failure commit
+│ +  use the reserved settlement lane, so a previously authorized effect can still
+│ +  be settled truthfully while ordinary work is paused under disk or WAL
+│ +  pressure.
+│ +
+│ +Trust boundary
+│ +--------------
+│ +* Every operation takes typed, frozen contract models only. No public method
+│ +  accepts a callback, connection, SQL string or arbitrary callable.
+│ +* The trusted clock/policy/epoch source is supplied by the host once, at
+│ +  ``SQLiteStorage.open(effect_authority=...)``, and is sampled by
+│ +  ``effect_sql`` *inside* the ``BEGIN IMMEDIATE`` transaction on the writer
+│ +  thread. A caller can therefore neither age a pre-lock sample nor back-date an
+│ +  expiry, and blocking sampling never happens on the asyncio loop.
+│ +* Every transaction runs to completion inside one synchronous writer command;
+│ +  no ``await`` or external call happens while the database transaction is open.
+│ +
+│ +What this module deliberately does not claim
+│ +--------------------------------------------
+│ +* It does not perform external dispatch, provider queries, recovery runs,
+│ +  retry-authority provisioning or restore fencing.
+│ +* It does not decide whether an external call may cross the network boundary;
+│ +  it commits transaction A, the claim redemption in transaction B and the
+│ +  receipt in transaction C, and leaves provider execution to the runtime.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import functools
+│ +import sqlite3
+│ +from typing import Protocol, TypeVar
+│ +
+│ +from yantra.core.identity import Principal
+│ +from yantra.storage.effect_contract import (
+│ +    AttemptState as _AttemptState,  # re-exported intent is none; keeps imports explicit
+│ +)
+│ +from yantra.storage.effect_contract import (
+│ +    AuthorizeAttemptReceipt,
+│ +    AuthorizeAttemptRequest,
+│ +    LeaseFence,
+│ +    PreDispatchFailureReceipt,
+│ +    PreDispatchFailureRequest,
+│ +    RedeemClaimReceipt,
+│ +    RedeemClaimRequest,
+│ +    SettleAttemptReceipt,
+│ +    SettleAttemptRequest,
+│ +)
+│ +from yantra.storage.effect_sql import (
+│ +    EffectJournalError,
+│ +    LeaseProvisioningRequest,
+│ +    TrustedApprovalGrant,
+│ +    TrustedAuthority,
+│ +    authorize_effect_attempt,
+│ +    persist_trusted_approval,
+│ +    provision_lease_fence,
+│ +    record_pre_dispatch_failure,
+│ +    redeem_effect_claim,
+│ +    settle_effect_attempt,
+│ +)
+│ +from yantra.tools.approvals import ApprovalDecision, ApprovalRequest
+│ +
+│ +_ResultT = TypeVar("_ResultT")
+│ +
+│ +
+│ +class EffectJournalUnavailableError(EffectJournalError):
+│ +    """The host did not supply the authority needed to run the journal.
+│ +
+│ … omitted 178 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_effects.py
+│ @@ -39,15 +39,15 @@
+│
+│  import functools
+│  import sqlite3
+│ +from collections.abc import Callable
+│  from typing import Protocol, TypeVar
+│ +from uuid import UUID
+│
+│  from yantra.core.identity import Principal
+│ -from yantra.storage.effect_contract import (
+│ -    AttemptState as _AttemptState,  # re-exported intent is none; keeps imports explicit
+│ -)
+│  from yantra.storage.effect_contract import (
+│      AuthorizeAttemptReceipt,
+│      AuthorizeAttemptRequest,
+│ +    EffectBinding,
+│      LeaseFence,
+│      PreDispatchFailureReceipt,
+│      PreDispatchFailureRequest,
+│ @@ -108,7 +108,7 @@
+│
+│      async def submit_write(
+│          self,
+│ -        operation: "functools.partial[_ResultT]",
+│ +        operation: Callable[[sqlite3.Connection], _ResultT],
+│          *,
+│          demand_bytes: int | None = None,
+│      ) -> _ResultT:
+│ @@ -117,7 +117,7 @@
+│
+│      async def submit_effect_write(
+│          self,
+│ -        operation: "functools.partial[_ResultT]",
+│ +        operation: Callable[[sqlite3.Connection], _ResultT],
+│          *,
+│          demand_bytes: int | None = None,
+│      ) -> _ResultT:
+│ @@ -126,7 +126,7 @@
+│
+│      async def submit_critical_write(
+│          self,
+│ -        operation: "functools.partial[_ResultT]",
+│ +        operation: Callable[[sqlite3.Connection], _ResultT],
+│          *,
+│          demand_bytes: int | None = None,
+│      ) -> _ResultT:
+│ @@ -169,7 +169,7 @@
+│          request: ApprovalRequest,
+│          decision: ApprovalDecision,
+│          *,
+│ -        binding: "EffectBinding",
+│ +        binding: EffectBinding,
+│      ) -> TrustedApprovalGrant:
+│          """Persist one host-approved, single-use approval grant (ordinary lane)."""
+│          return await self._engine.submit_write(
+│ @@ -198,8 +198,8 @@
+│          self,
+│          request: AuthorizeAttemptRequest,
+│          *,
+│ -        invocation_id: "UUID",
+│ -        claim_id: "UUID",
+│ +        invocation_id: UUID,
+│ +        claim_id: UUID,
+│      ) -> AuthorizeAttemptReceipt:
+│          """Commit transaction A under a measured reserve (ordinary lane)."""
+│          return await self._engine.submit_effect_write(
+│ src/yantra/storage/sqlite_effects.py
+│ @@ -49,8 +49,6 @@
+│      AuthorizeAttemptRequest,
+│      EffectBinding,
+│      LeaseFence,
+│ -    PreDispatchFailureReceipt,
+│ -    PreDispatchFailureRequest,
+│      RedeemClaimReceipt,
+│      RedeemClaimRequest,
+│      SettleAttemptReceipt,
+│ @@ -59,6 +57,8 @@
+│  from yantra.storage.effect_sql import (
+│      EffectJournalError,
+│      LeaseProvisioningRequest,
+│ +    PreDispatchFailureReceipt,
+│ +    PreDispatchFailureRequest,
+│      TrustedApprovalGrant,
+│      TrustedAuthority,
+│      authorize_effect_attempt,
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -83,9 +83,29 @@
+│  # §12.7); it is then upgraded in place when the adapter next opens it.
+│  _V1_TABLES: Final = frozenset({"yantra_schema_migration", "sessions", "runs", "messages", "events"})
+│  _V2_TABLES: Final = _V1_TABLES | {"run_state", "checkpoints", "transition_receipts"}
+│ +# Migration 3 binds the frozen effect-journal tables. The set is written out
+│ +# here rather than imported from the adapter so a backup keeps validating the
+│ +# exact table set each version owned.
+│ +_V3_EFFECT_TABLES: Final = frozenset(
+│ +    {
+│ +        "effect_journal_effect",
+│ +        "effect_journal_lease",
+│ +        "effect_journal_approval",
+│ +        "effect_journal_retry_authority",
+│ +        "effect_journal_attempt",
+│ +        "effect_journal_outbound_intent",
+│ +        "effect_journal_event",
+│ +        "effect_journal_settlement",
+│ +        "effect_journal_observation",
+│ +        "effect_journal_predispatch_evidence",
+│ +        "effect_journal_batch_continuation",
+│ +    }
+│ +)
+│ +_V3_TABLES: Final = _V2_TABLES | _V3_EFFECT_TABLES
+│  _TABLES_BY_VERSION: Final[Mapping[int, frozenset[str]]] = {
+│      1: _V1_TABLES,
+│      2: _V2_TABLES,
+│ +    3: _V3_TABLES,
+│  }
+│
+│
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -119,9 +119,10 @@
+│          assert guarantees.foreign_keys is True
+│          assert guarantees.busy_timeout_ms == 2000
+│          assert guarantees.wal_autocheckpoint_pages == 1000
+│ -        # On-disk migration ledger: baseline v1 plus the additive transition
+│ -        # migration (v2). The shared persistence protocol version is separate.
+│ -        assert guarantees.schema_version == 2
+│ +        # On-disk migration ledger: baseline v1, the additive transition
+│ +        # migration (v2) and the additive effect-journal migration (v3). The
+│ +        # shared persistence protocol version is separate.
+│ +        assert guarantees.schema_version == 3
+│          assert guarantees.lock_probe_verified is True
+│          assert guarantees.writer_capacity == 128
+│          assert guarantees.reader_pool_size == 4
+│ tests/unit/test_v1_sqlite_transitions.py
+│ @@ -228,7 +228,7 @@
+│          # Shared persistence protocol version, not the on-disk ledger version.
+│          assert capabilities.schema_version == SUPPORTED_BACKEND_SCHEMA_VERSION
+│          assert storage.guarantees.schema_version == sqlite.SCHEMA_VERSION  # pyright: ignore[reportPrivateUsage]
+│ -        assert storage.guarantees.schema_version == 2
+│ +        assert storage.guarantees.schema_version == 3
+│
+│
+│  @pytest.mark.asyncio
+│ tests/unit/test_v1_sqlite_transitions.py
+│ @@ -641,10 +641,11 @@
+│      shutil.copyfile(path, backup)
+│
+│      async with _opened(path, principal=principal) as storage:
+│ -        assert storage.guarantees.schema_version == 2
+│ +        assert storage.guarantees.schema_version == 3
+│          assert _ledger(path) == [
+│              (1, sqlite._SCHEMA_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│              (2, sqlite._MIGRATION_2_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│ +            (3, sqlite._MIGRATION_3_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│          ]
+│          assert await storage.get_session(session.session_id) == session
+│          assert await storage.list_events(session.session_id, run_id=run_id) == (
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -0,0 +1,571 @@
+│ +"""Real-writer SQLite effect-journal integration (dream_build.md §12.5 / §13.4).
+│ +
+│ +These tests exercise the reviewed effect-journal transactions through the real
+│ +single-writer SQLite adapter, not a bare connection:
+│ +
+│ +* migration 3 is immutable, checksummed and preserved across a v2 upgrade with a
+│ +  verified pre-migration snapshot;
+│ +* the effect schema survives a close/reopen;
+│ +* typed, principal-bound A/B/C and pre-dispatch commits run on the real writer;
+│ +* a host-configured, measured emergency reserve is required to declare or admit
+│ +  new consequential work, while a previously authorized effect can still settle
+│ +  under emergency headroom;
+│ +* awaits and authority sampling never run inside a database transaction.
+│ +
+│ +Every fixture is a temporary local database under ``tmp_path``. Disk pressure is
+│ +injected through the same-volume probe model used by the reserve tests; the
+│ +reserve file itself is allocated for real. No external effect is dispatched.
+│ +"""
+│ +
+│ +# pyright: reportPrivateUsage=false
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import os
+│ +import sqlite3
+│ +import threading
+│ +from collections.abc import AsyncGenerator
+│ +from contextlib import asynccontextmanager
+│ +from datetime import UTC, datetime
+│ +from pathlib import Path
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +
+│ +import yantra.storage.sqlite as sqlite_module
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.storage.disk_reserve import (
+│ +    DEFAULT_RESERVE_FILENAME,
+│ +    DiskReservePolicy,
+│ +    SpaceSample,
+│ +)
+│ +from yantra.storage.effect_contract import (
+│ +    ApprovalConsumption,
+│ +    ApprovalState,
+│ +    AttemptState,
+│ +    AuthorizeAttemptRequest,
+│ +    BatchContinuation,
+│ +    EffectBinding,
+│ +    EffectEvidence,
+│ +    EffectState,
+│ +    EvidenceKind,
+│ +    LeaseFence,
+│ +    LogicalEffect,
+│ +    ReceiptOutcome,
+│ +    RedeemClaimRequest,
+│ +    SettleAttemptRequest,
+│ +    SettlementReceipt,
+│ +)
+│ +from yantra.storage.effect_sql import (
+│ +    LeaseProvisioningRequest,
+│ +    PreDispatchFailureRequest,
+│ +    TrustedAuthority,
+│ +)
+│ +from yantra.storage.sqlite import (
+│ +    SQLiteDiskReserveError,
+│ +    SQLiteReserveConfig,
+│ +    SQLiteStorage,
+│ +)
+│ +from yantra.storage.sqlite_backup import verify_snapshot
+│ +from yantra.storage.sqlite_effects import EffectJournalUnavailableError
+│ +from yantra.tools.approvals import (
+│ +    ApprovalDecision,
+│ +    ApprovalPreview,
+│ +    ApprovalPreviewArgument,
+│ +    ApprovalRequest,
+│ +    ApprovalStatus,
+│ +    approval_preview_digest,
+│ … omitted 493 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -559,10 +559,8 @@
+│      probe = VolumeModelProbe(tmp_path, pool=8 * MIB)
+│      authority = FixedAuthority()
+│      async with _opened(path, reserve=_reserve_config(tmp_path, probe), authority=authority):
+│ -        lease = await _provision(_journal_of(await _opened_storage(path)))
+│ -        del lease
+│ -    # The first context above already closed the extra store; this block is a
+│ -    # guard that the helper never leaks a second writer.
+│ +        storage = _current_storage()
+│ +        await _provision(storage.effect_journal)
+│      assert _count(path, "effect_journal_lease") == 1
+│
+│      async with _opened(path, reserve=_reserve_config(tmp_path, probe), authority=authority):
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -558,8 +558,7 @@
+│      path = tmp_path / "reopen.db"
+│      probe = VolumeModelProbe(tmp_path, pool=8 * MIB)
+│      authority = FixedAuthority()
+│ -    async with _opened(path, reserve=_reserve_config(tmp_path, probe), authority=authority):
+│ -        storage = _current_storage()
+│ +    async with _opened(path, reserve=_reserve_config(tmp_path, probe), authority=authority) as storage:
+│          await _provision(storage.effect_journal)
+│      assert _count(path, "effect_journal_lease") == 1
+│
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -506,10 +506,7 @@
+│          connection.close()
+│
+│
+│ -async def _provision(journal: object) -> LeaseFence:
+│ -    from yantra.storage.sqlite_effects import SQLiteEffectJournal
+│ -
+│ -    assert isinstance(journal, SQLiteEffectJournal)
+│ +async def _provision(journal: SQLiteEffectJournal) -> LeaseFence:
+│      lease = await journal.provision_lease_fence(_lease_request())
+│      await journal.persist_trusted_approval(
+│          _approval_request(), _approval_decision(), binding=_binding()
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -68,7 +68,7 @@
+│      SQLiteStorage,
+│  )
+│  from yantra.storage.sqlite_backup import verify_snapshot
+│ -from yantra.storage.sqlite_effects import EffectJournalUnavailableError
+│ +from yantra.storage.sqlite_effects import EffectJournalUnavailableError, SQLiteEffectJournal
+│  from yantra.tools.approvals import (
+│      ApprovalDecision,
+│      ApprovalPreview,
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -46,6 +46,7 @@
+│      AttemptState,
+│      AuthorizeAttemptRequest,
+│      BatchContinuation,
+│ +    DispatchClaim,
+│      EffectBinding,
+│      EffectEvidence,
+│      EffectState,
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -377,10 +377,7 @@
+│      )
+│
+│
+│ -def _redeem_request(claim: object) -> RedeemClaimRequest:
+│ -    from yantra.storage.effect_contract import DispatchClaim
+│ -
+│ -    assert isinstance(claim, DispatchClaim)
+│ +def _redeem_request(claim: DispatchClaim) -> RedeemClaimRequest:
+│      return RedeemClaimRequest(
+│          effect_id=claim.effect_id,
+│          invocation_id=claim.invocation_id,
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -561,3 +561,178 @@
+│          assert _ledger(path)[-1] == (3, V3_CHECKSUM)
+│          assert EFFECT_TABLES <= _tables(path)
+│          assert _count(path, "effect_journal_lease") == 1
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Reserve-gated declaration and typed effect operations
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_capability_and_new_work_require_a_proven_configured_reserve(
+│ +    tmp_path: Path,
+│ +) -> None:
+│ +    plain = tmp_path / "plain.db"
+│ +    async with _opened(plain, authority=FixedAuthority()) as storage:
+│ +        assert (await storage.capabilities()).durable_effect_journal is False
+│ +        with pytest.raises(SQLiteDiskReserveError) as raised:
+│ +            await storage.effect_journal.authorize_effect_attempt(
+│ +                _authorize_request(LeaseFence(holder_id=HOLDER, fence=1, expires_at=T_LATER)),
+│ +                invocation_id=INVOCATION,
+│ +                claim_id=CLAIM_ID,
+│ +            )
+│ +        assert raised.value.reason == "reserve_unconfigured"
+│ +        assert _count(plain, "effect_journal_effect") == 0
+│ +
+│ +    # A proven reserve without a host authority still fails closed, and the
+│ +    # failure happens inside the transaction, leaving no journal rows.
+│ +    probe = VolumeModelProbe(tmp_path, pool=8 * MIB)
+│ +    guarded = tmp_path / "no-authority.db"
+│ +    async with _opened(guarded, reserve=_reserve_config(tmp_path, probe)) as storage:
+│ +        assert (await storage.capabilities()).durable_effect_journal is True
+│ +        with pytest.raises(EffectJournalUnavailableError):
+│ +            await storage.effect_journal.provision_lease_fence(_lease_request())
+│ +        assert _count(guarded, "effect_journal_lease") == 0
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_typed_authorize_redeem_and_settle_run_on_the_real_writer(
+│ +    tmp_path: Path,
+│ +) -> None:
+│ +    path = tmp_path / "abc.db"
+│ +    probe = VolumeModelProbe(tmp_path, pool=8 * MIB)
+│ +    authority = FixedAuthority()
+│ +    async with _opened(path, reserve=_reserve_config(tmp_path, probe), authority=authority) as storage:
+│ +        journal = storage.effect_journal
+│ +        lease = await _provision(journal)
+│ +        assert lease == LeaseFence(holder_id=HOLDER, fence=1, expires_at=T_LATER)
+│ +
+│ +        authorized = await journal.authorize_effect_attempt(
+│ +            _authorize_request(lease), invocation_id=INVOCATION, claim_id=CLAIM_ID
+│ +        )
+│ +        assert authorized.effect_state is EffectState.AUTHORIZED
+│ +        assert authorized.attempt.state is AttemptState.CLAIMED
+│ +        assert authorized.committed_version == 1
+│ +
+│ +        redeemed = await journal.redeem_effect_claim(_redeem_request(authorized.claim))
+│ +        assert redeemed.effect_state is EffectState.IN_PROGRESS
+│ +        assert redeemed.attempt_state is AttemptState.REDEEMED
+│ +
+│ +        settled = await journal.settle_effect_attempt(
+│ +            _settle_request(authorized.claim.digest())
+│ +        )
+│ +        assert settled.attempt_state is AttemptState.RECEIPT_RECORDED
+│ +        assert settled.effect_state is EffectState.ACCEPTED
+│ +        assert settled.cursor == 1
+│ +        # A full-house flow needs normal headroom; the reserve is not released.
+│ +        assert storage.emergency_reserve_diagnostics().release_count == 0
+│ +        assert authority.calls >= 6
+│ +
+│ +    assert _count(path, "effect_journal_attempt") == 1
+│ +    assert _count(path, "effect_journal_settlement") == 1
+│ +    assert _count(path, "effect_journal_event") == 3
+│ +    assert _count(path, "effect_journal_batch_continuation") == 1
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_settlement_survives_a_released_reserve_but_new_work_does_not(
+│ … omitted 100 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -35,6 +35,7 @@
+│
+│  import yantra.storage.sqlite as sqlite_module
+│  from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.storage.base import SessionRecord
+│  from yantra.storage.disk_reserve import (
+│      DEFAULT_RESERVE_FILENAME,
+│      DiskReservePolicy,
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -374,7 +374,10 @@
+│      later_tables: set[str] = set()
+│      for later_version, later_set in _TABLES_BY_VERSION.items():
+│          if later_version > version:
+│ -            later_tables |= later_set - _V1_TABLES
+│ +            # Only the tables a later version adds matter: a v2 snapshot must
+│ +            # not already carry v3's effect tables, but it is expected to carry
+│ +            # v2's own transition tables.
+│ +            later_tables |= later_set - expected_tables
+│      if tables & later_tables:
+│          raise SQLiteBackupVerificationError("snapshot ledger does not match its schema")
+│      return version
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -627,7 +627,7 @@
+│          assert settled.cursor == 1
+│          # A full-house flow needs normal headroom; the reserve is not released.
+│          assert storage.emergency_reserve_diagnostics().release_count == 0
+│ -        assert authority.calls >= 6
+│ +        assert authority.calls == 5
+│
+│      assert _count(path, "effect_journal_attempt") == 1
+│      assert _count(path, "effect_journal_settlement") == 1
+│ tests/unit/test_v1_sqlite_transitions.py
+│ @@ -707,7 +707,7 @@
+│      connection = sqlite3.connect(tampered)
+│      try:
+│          connection.execute(
+│ -            "INSERT INTO yantra_schema_migration (version, checksum, applied_at) VALUES (3, ?, ?)",
+│ +            "INSERT INTO yantra_schema_migration (version, checksum, applied_at) VALUES (4, ?, ?)",
+│              ("0" * 64, datetime.now(UTC).isoformat()),
+│          )
+│          connection.commit()
+│ tests/unit/test_v1_sqlite_migration_backup.py
+│ @@ -401,6 +401,7 @@
+│      assert _ledger(fresh) == [
+│          (1, sqlite_module._SCHEMA_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│          (2, sqlite_module._MIGRATION_2_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│ +        (3, sqlite_module._MIGRATION_3_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│      ]
+│      _assert_no_staging_leftovers(tmp_path)
+│
+│ tests/unit/test_v1_sqlite_migration_backup.py
+│ @@ -444,6 +444,7 @@
+│      assert _ledger(path) == [
+│          (1, sqlite_module._SCHEMA_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│          (2, sqlite_module._MIGRATION_2_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│ +        (3, sqlite_module._MIGRATION_3_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│      ]
+│      assert _event_rows(path) == [(str(event.event_id), event.sequence) for event in events]
+│      report = verify_snapshot(backups[0], expected_schema_version=1)
+│ docs/architecture/sqlite-storage.md
+│ @@ -1,10 +1,12 @@
+│  # SQLite Storage
+│
+│ -Status: implemented and tested for sessions, messages, execution events and
+│ -atomic run-state transitions with checkpoints and idempotent replay, plus an
+│ -optional verified emergency disk reserve for free-space admission. The
+│ +Status: implemented and tested for sessions, messages, execution events,
+│ +atomic run-state transitions with checkpoints and idempotent replay, an
+│ +optional verified emergency disk reserve for free-space admission, and the
+│ +durable effect journal (transactions A/B/C, pre-dispatch proof and trusted
+│ +approval/lease provisioning) through a principal-bound adapter. The
+│  [local host](local-host-persistence.md) uses this adapter by default without a
+│ -reserve.
+│ +reserve and therefore does not claim guaranteed effect durability.
+│
+│  This adapter implements the local durable half of the persistence contract in
+│  the approved specification (dream_build.md §12.1, §12.2, §12.4, §12.7.1,
+│ docs/architecture/sqlite-storage.md
+│ @@ -29,6 +29,7 @@
+│      wal_checkpoint_bytes=16 << 20, # passive checkpoint threshold (16 MiB)
+│      wal_soft_limit_bytes=64 << 20, # ordinary-write pause threshold (64 MiB)
+│      emergency_reserve=None,        # optional SQLiteReserveConfig, off by default
+│ +    effect_authority=None,         # optional host EffectAuthoritySource
+│  )
+│  ```
+│
+│ docs/architecture/sqlite-storage.md
+│ @@ -51,6 +51,9 @@
+│  * `emergency_reserve_diagnostics()` returning a cached writer-owned
+│    `SQLiteReserveDiagnostics` snapshot when a reserve was configured, or an
+│    `unconfigured` snapshot otherwise;
+│ +* `effect_journal`, a principal-bound `SQLiteEffectJournal` exposing typed
+│ +  transaction A/B/C, pre-dispatch proof and trusted approval/lease provisioning
+│ +  (see [Durable effect journal wiring](#durable-effect-journal-wiring));
+│  * `close()` which drains both writer lanes and pending reads, checkpoints WAL
+│    and closes every connection;
+│  * `pending_writes`, `writer_capacity`, `critical_writer_capacity`,
+│ docs/architecture/sqlite-storage.md
+│ @@ -63,11 +63,12 @@
+│  never overrides the principal's ownership.
+│
+│  The reserved settlement lane is reached only through the private
+│ -`_run_settlement(operation)` seam on `SQLiteStorage`. It is intentionally not
+│ -part of the public persistence surface: no public method or argument can mark
+│ -ordinary work critical, so session, message, event and transition callers
+│ -cannot consume the 32 reserved slots. Later effect-receipt settlement uses this
+│ -seam; it still runs on the single writer connection in `synchronous=FULL`.
+│ +`_run_settlement(operation)` seam on `SQLiteStorage` and through the
+│ +`effect_journal` settlement/pre-dispatch operations. It is intentionally not
+│ +part of the ordinary write surface: no session, message, event or transition
+│ +caller can mark its work critical, so ordinary work cannot consume the 32
+│ +reserved slots. Effect settlement still runs on the single writer connection in
+│ +`synchronous=FULL`.
+│
+│  ## Two version numbers
+│
+│ docs/architecture/sqlite-storage.md
+│ @@ -76,7 +76,7 @@
+│
+│  | Report | Meaning |
+│  |---|---|
+│ -| `storage.guarantees.schema_version` | on-disk migration-ledger version (`2` today) |
+│ +| `storage.guarantees.schema_version` | on-disk migration-ledger version (`3` today) |
+│  | `(await storage.capabilities()).schema_version` | shared persistence protocol version (`1`), checked against `MIN_SUPPORTED_BACKEND_SCHEMA_VERSION`/`SUPPORTED_BACKEND_SCHEMA_VERSION` |
+│
+│  Migration 2 is a local storage detail. It adds transition tables without
+│ docs/architecture/sqlite-storage.md
+│ @@ -79,9 +79,9 @@
+│  | `storage.guarantees.schema_version` | on-disk migration-ledger version (`3` today) |
+│  | `(await storage.capabilities()).schema_version` | shared persistence protocol version (`1`), checked against `MIN_SUPPORTED_BACKEND_SCHEMA_VERSION`/`SUPPORTED_BACKEND_SCHEMA_VERSION` |
+│
+│ -Migration 2 is a local storage detail. It adds transition tables without
+│ -changing the canonical request, result or capability contract, so the shared
+│ -protocol version stays at 1.
+│ +Migration 2 and migration 3 are local storage details. They add transition and
+│ +effect-journal tables without changing the canonical request, result or
+│ +capability contract, so the shared protocol version stays at 1.
+│
+│  ## Schema and migration ledger
+│
+│ docs/architecture/sqlite-storage.md
+│ @@ -102,6 +102,29 @@
+│  | `run_state` | the last committed run state and `state_version` (CAS value) |
+│  | `checkpoints` | committed safe-boundary checkpoints, one per run state version |
+│  | `transition_receipts` | original committed result per `(owner, tenant, idempotency key)` |
+│ +
+│ +Additive migration version 3 creates the durable effect journal:
+│ +
+│ +| Table | Purpose |
+│ +|---|---|
+│ +| `effect_journal_effect` | logical effect identity, exact binding, state and version |
+│ +| `effect_journal_lease` | live `(owner, run)` fence token with policy/epoch stamp |
+│ +| `effect_journal_approval` | typed, digest-only approval grant and its consumption |
+│ +| `effect_journal_retry_authority` | original bounded retry authority |
+│ +| `effect_journal_attempt` | one claimed/redeemed/settled attempt per sequence |
+│ +| `effect_journal_outbound_intent` | committed intent before the network boundary |
+│ +| `effect_journal_event` | ordered authorization/redemption/settlement events |
+│ +| `effect_journal_settlement` | minimal receipt and committed effect version |
+│ +| `effect_journal_observation` | normalized evidence and uncertainty reason |
+│ +| `effect_journal_predispatch_evidence` | proven non-dispatch proof |
+│ +| `effect_journal_batch_continuation` | one-slot-at-a-time batch cursor |
+│ +
+│ +Migration 3's statements are frozen in `sqlite_effect_schema.py` as a verbatim
+│ +copy of the committed effect-journal DDL. It deliberately does not import the
+│ +effect module's live setup tuple: a later effect-journal change must not alter
+│ +what migration 3 already recorded, and every existing v3 database fails closed
+│ +if the checksum ever stops matching. v1 and v2 statements and checksums are
+│ +unchanged by this migration.
+│
+│  Indexes cover owner/tenant/session lookups, session message order,
+│  `(session_id, run_id, sequence)` event cursors, run-state lookup by session and
+│ docs/architecture/sqlite-storage.md
+│ @@ -135,8 +135,8 @@
+│  * a database with user tables but no ledger is rejected as unmanaged;
+│  * every applied version must be known; a newer or forged version is rejected;
+│  * the checksum recorded for each applied version must match that migration's
+│ -  immutable statements; migration 1's statements and checksum are never
+│ -  rewritten;
+│ +  immutable statements; applied v1, v2 and v3 statements and checksums are
+│ +  never rewritten;
+│  * applied versions must be contiguous from 1, so a gap is rejected rather than
+│    fabricated;
+│  * any missing known migration is applied inside the migration write
+│ docs/architecture/sqlite-storage.md
+│ @@ -145,9 +145,9 @@
+│
+│  A checksum mismatch, an unknown schema version or a missing ledger fails closed
+│  with `SQLiteInitializationError`; the adapter never silently repairs or
+│ -downgrades an existing database. A v1-only database is upgraded in place and
+│ -keeps its sessions, runs, events and ordering; a database that already records
+│ -version 2 is never re-migrated.
+│ +downgrades an existing database. A v1-only or v2-only database is upgraded in
+│ +place and keeps its sessions, runs, events, ordering and transition rows; a
+│ +database that already records version 3 is never re-migrated.
+│
+│  ## Pre-migration snapshot
+│
+│ docs/architecture/sqlite-storage.md
+│ @@ -273,9 +273,11 @@
+│    stay refused. A persistent ENOSPC therefore leaves the store released with
+│    nothing new committed, so the host can stop external dispatch and reconcile.
+│
+│ -The gate is a space decision only. It does not checkpoint or truncate WAL, bind
+│ -the effect schema, dispatch effects or charge artifact bytes; those remain
+│ -separate units. Queue priority and WAL thresholds never prove disk capacity.
+│ +The gate is a space decision only. It does not checkpoint or truncate WAL,
+│ +dispatch effects or charge artifact bytes; those remain separate units. It does
+│ +gate the new effect-journal work described below: without a configured reserve
+│ +there is no proven capacity to declare a new consequence, while settlement of
+│ +an already-authorized effect still uses the measured critical path.
+│
+│  ## Concurrency model
+│
+│ docs/architecture/sqlite-storage.md
+│ @@ -279,7 +279,49 @@
+│  there is no proven capacity to declare a new consequence, while settlement of
+│  an already-authorized effect still uses the measured critical path.
+│
+│ -## Concurrency model
+│ +## Durable effect journal wiring
+│ +
+│ +`storage.effect_journal` returns a principal-bound `SQLiteEffectJournal` over
+│ +the same single writer. It exposes only typed, frozen contract models; no
+│ +operation accepts a connection, SQL text or callable:
+│ +
+│ +| Operation | Commit | Writer lane |
+│ +|---|---|---|
+│ +| `persist_trusted_approval(request, decision, binding=...)` | approval grant | ordinary |
+│ +| `provision_lease_fence(request)` | lease insert/rotation | ordinary |
+│ +| `authorize_effect_attempt(request, invocation_id=..., claim_id=...)` | transaction A | ordinary + required reserve |
+│ +| `redeem_effect_claim(request)` | transaction B | ordinary + required reserve |
+│ +| `settle_effect_attempt(request)` | transaction C | reserved settlement |
+│ +| `record_pre_dispatch_failure(request)` | proven non-dispatch | reserved settlement |
+│ +
+│ +The trusted clock, live policy version and authority epoch come from a
+│ +host-owned `EffectAuthoritySource` passed once to `SQLiteStorage.open`; it is
+│ +sampled by `effect_sql` after `BEGIN IMMEDIATE` on the writer thread, so a
+│ +caller cannot age a pre-lock sample or back-date an expiry. When no source is
+│ +configured, every effect operation fails closed with
+│ +`EffectJournalUnavailableError` and commits nothing.
+│ +
+│ +New consequential work requires proven space:
+│ +
+│ +* `capabilities().durable_effect_journal` is true only while a reserve is
+│ +  configured and its same-volume allocation is currently verified; a released
+│ +  reserve reports false;
+│ +* authorization and redemption are ordinary commands with a hard
+│ +  `require_reserve` flag. Without a configured reserve the writer refuses with
+│ +  `SQLiteDiskReserveError(reason="reserve_unconfigured")` before the journal
+│ +  transaction starts; under pressure it refuses with the measured admission
+│ +  reason;
+│ +* settlement and pre-dispatch proof run on the reserved lane, so an effect that
+│ +  was already authorized can still record a truthful receipt or a proven
+│ +  non-dispatch after the reserve has been released once for that pressure
+│ +  event.
+│ +
+│ +Each operation runs entirely inside one synchronous writer command. No
+│ +`await`, external provider call or other blocking I/O happens while a journal
+│ +transaction is open; the asyncio loop only schedules the command and awaits its
+│ +future. External dispatch, provider queries, recovery runs, retry-authority
+│ +provisioning and restore fencing remain separate units.
+│ +
+│
+│  * One dedicated writer thread owns the only write connection. Commands are
+│    typed closures submitted by the asyncio loop and resolved through
+│ docs/architecture/sqlite-storage.md
+│ @@ -322,6 +322,7 @@
+│  future. External dispatch, provider queries, recovery runs, retry-authority
+│  provisioning and restore fencing remain separate units.
+│
+│ +## Concurrency model
+│
+│  * One dedicated writer thread owns the only write connection. Commands are
+│    typed closures submitted by the asyncio loop and resolved through
+│ docs/architecture/sqlite-emergency-reserve.md
+│ @@ -1,8 +1,9 @@
+│  # SQLite Emergency Disk Reserve
+│
+│  Status: implemented and tested as a standalone store helper and wired into the
+│ -SQLite writer's admission. Actual effect-table schema binding, runtime dispatch
+│ -and artifact byte demand remain separate integration units.
+│ +SQLite writer's admission, including the durable effect journal's declaration
+│ +and admission gate. Runtime dispatch and artifact byte demand remain separate
+│ +integration units.
+│
+│  This module implements the emergency-reserve mechanics of the approved
+│  specification (dream_build.md §12.8). It provides one primitive: a preallocated,
+│ docs/architecture/sqlite-emergency-reserve.md
+│ @@ -188,8 +188,9 @@
+│
+│  This unit intentionally does not:
+│
+│ -* bind the real effect schema, dispatch external effects, or charge artifact
+│ -  byte demand; those are separate integration units;
+│ +* dispatch external effects or charge artifact byte demand; those are separate
+│ +  integration units (the effect journal itself is bound to the main ledger and
+│ +  gates new authorization/redemption on this reserve);
+│  * checkpoint or truncate WAL around a release (the WAL-pressure unit owns safe
+│    checkpoints), so release ordering with WAL maintenance is a host concern;
+│  * rotate backups or fence restore;
+│ docs/architecture/sqlite-backup.md
+│ @@ -212,10 +212,10 @@
+│  * no staging file or journal sidecar left behind after success or failure;
+│  * the adapter's own migration gate
+│    (`tests/unit/test_v1_sqlite_migration_backup.py`): one verified sibling
+│ -  snapshot before a v1→v2 upgrade, a corrupted snapshot aborting the upgrade
+│ -  with the old ledger still readable, no snapshot for a fresh or current
+│ -  database, concurrent opens serializing to one snapshot, and the
+│ -  rollback-journal path.
+│ +  snapshot before a v1→v3 upgrade (or any older ledger), a corrupted snapshot
+│ +  aborting the upgrade with the old ledger still readable, no snapshot for a
+│ +  fresh or current database, concurrent opens serializing to one snapshot, and
+│ +  the rollback-journal path.
+│
+│  The tests use only temporary local files under `tmp_path`. No production
+│  database, backup or credential is touched.
+│ src/yantra/storage/sqlite_effects.py
+│ @@ -101,11 +101,6 @@
+│  class EffectWriter(Protocol):
+│      """The subset of the SQLite engine the journal adapter needs."""
+│
+│ -    @property
+│ -    def effect_authority(self) -> EffectAuthoritySource | None:
+│ -        """Return the host-bound authority source, if one was configured."""
+│ -        ...
+│ -
+│      async def submit_write(
+│          self,
+│          operation: Callable[[sqlite3.Connection], _ResultT],
+│ src/yantra/storage/sqlite.py
+│ @@ -53,12 +53,15 @@
+│  --------------------------------------------
+│  * The local host selects this adapter by default. Engine state persistence is
+│    composed separately.
+│ -* It does not implement the durable effect journal, external-effect
+│ -  request/receipt settlement, detailed crash recovery, FTS5 search, retention,
+│ -  or artifact storage. The reserved writer lane is a scheduling seam only:
+│ -  later settlement integration uses the private ``_run_settlement`` path. The
+│ -  optional emergency reserve gates admission and settlement by measured space,
+│ -  but queue priority and WAL thresholds never prove disk capacity.
+│ +* It implements the durable effect-journal transactions only through
+│ +  :mod:`yantra.storage.sqlite_effects` (typed A/B/C, pre-dispatch proof and
+│ +  trusted approval/lease provisioning). External-effect dispatch, provider
+│ +  reconciliation, detailed crash recovery, retry-authority provisioning, FTS5
+│ +  search, retention and artifact storage stay outside this module. The reserved
+│ +  writer lane is reached only by the private ``_run_settlement`` seam and the
+│ +  journal's settlement/pre-dispatch operations. The optional emergency reserve
+│ +  gates admission and settlement by measured space, and without a configured,
+│ +  verified reserve the journal cannot declare or admit new consequential work.
+│  * It cannot encrypt the database file; OS ACLs and disk encryption remain host
+│    responsibilities.
+│  * It takes one verified snapshot before an upgrade but does not schedule or
+│ src/yantra/storage/sqlite.py
+│ @@ -2522,10 +2522,12 @@
+│      "DEFAULT_RESERVE_ORDINARY_DEMAND_BYTES",
+│      "DEFAULT_WAL_CHECKPOINT_BYTES",
+│      "DEFAULT_WAL_SOFT_LIMIT_BYTES",
+│ +    "EffectAuthoritySource",
+│      "SQLiteBusyError",
+│      "SQLiteClosedError",
+│      "SQLiteCorruptError",
+│      "SQLiteDiskReserveError",
+│ +    "SQLiteEffectJournal",
+│      "SQLiteFullError",
+│      "SQLiteGuarantees",
+│      "SQLiteInitializationError",
+Recoverable worker timeout after 20 minutes; review partial output before retry.
+
+session_id: local-e12bc43f9fe46d6d1a0bcc80e70d57b15400cf471b275d1ba86c1008007760e7
+EXIT=130

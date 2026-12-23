@@ -1,0 +1,377 @@
+FORCE lane retained-memory fresh session (context limit)
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -92,8 +92,15 @@
+│  #: the same bounded statement.
+│  MAX_CANDIDATE_TERMS: Final = 64
+│
+│ -#: Hard ceiling on candidate rows inspected or returned by one lookup.
+│ +#: Hard ceiling on candidate rows returned by one lookup (the result cap).
+│  MAX_MEMORY_CANDIDATES: Final = 200
+│ +
+│ +#: Hard ceiling on ``(memory_id, token)`` index hits sampled *before* the
+│ +#: expensive record join, eligibility filter and ranking (the working bound).
+│ +#: The sample is the lexicographically first pairs ordered by
+│ +#: ``memory_id ASC, token ASC``, so it is deterministic and independent of the
+│ +#: result cap; it may underfill the result cap when many records match.
+│ +MAX_CANDIDATE_SAMPLE: Final = 512
+│
+│  _ResultT = TypeVar("_ResultT")
+│
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -375,15 +375,23 @@
+│
+│      Only placeholders are emitted; every value is a bound parameter. The record
+│      snippet table is never joined or selected.
+│ +
+│ +    Bounding is two-stage. The inner subquery samples at most
+│ +    :data:`MAX_CANDIDATE_SAMPLE` ``(memory_id, token)`` hits from the scoped
+│ +    keyword index in deterministic ``memory_id ASC, token ASC`` order, so the
+│ +    later join, eligibility filter and grouping can never rank an unbounded
+│ +    matching corpus. The outer ``LIMIT`` is the distinct result cap applied
+│ +    after grouping; because the sample is a strict prefix, a large corpus can
+│ +    still underfill that cap.
+│      """
+│      if term_count < 1 or kind_count < 1 or scope_count < 0:
+│          raise ValueError("candidate statement bounds are invalid")
+│      term_placeholders = ", ".join("?" for _ in range(term_count))
+│      kind_placeholders = ", ".join("?" for _ in range(kind_count))
+│      conditions = [
+│ -        "k.owner_id = ?",
+│ -        "k.tenant_id = ?",
+│ -        f"k.token IN ({term_placeholders})",
+│ +        "r.retention_policy_ref = ?",
+│ +        "r.retention_policy_version = ?",
+│ +        "r.provider_policy_version = ?",
+│          "r.state = 'active'",
+│          "r.expiry IS NOT NULL",
+│          "r.expiry > ?",
+│ @@ -409,12 +417,18 @@
+│      return (
+│          "SELECT r.memory_id, r.kind, r.confidence, r.created_at, r.updated_at, "
+│          "r.expiry, COUNT(*) AS match_count\n"
+│ -        "FROM memory_keyword AS k INDEXED BY memory_keyword_lookup\n"
+│ +        "FROM (\n"
+│ +        "  SELECT k.memory_id AS memory_id, k.token AS token\n"
+│ +        "  FROM memory_keyword AS k INDEXED BY memory_keyword_lookup\n"
+│ +        "  WHERE k.owner_id = ? AND k.tenant_id = ?\n"
+│ +        f"    AND k.token IN ({term_placeholders})\n"
+│ +        "  ORDER BY k.memory_id ASC, k.token ASC\n"
+│ +        "  LIMIT ?\n"
+│ +        ") AS s\n"
+│          "JOIN memory_record AS r\n"
+│ -        "  ON r.owner_id = k.owner_id AND r.tenant_id = k.tenant_id "
+│ -        "AND r.memory_id = k.memory_id\n"
+│ +        "  ON r.owner_id = ? AND r.tenant_id = ? AND r.memory_id = s.memory_id\n"
+│          f"WHERE {where}\n"
+│ -        "GROUP BY r.memory_id\n"
+│ +        "GROUP BY s.memory_id\n"
+│          "ORDER BY match_count DESC, r.updated_at DESC, r.memory_id ASC\n"
+│          "LIMIT ?"
+│      )
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -954,10 +954,17 @@
+│              has_end=end_text is not None,
+│          )
+│          now_text = _utc_text(now)
+│ +        policy_version = authority.current_policy_version
+│          params: list[object] = [
+│              str(self._principal.owner_id),
+│              str(self._principal.tenant_id),
+│              *terms,
+│ +            MAX_CANDIDATE_SAMPLE,
+│ +            str(self._principal.owner_id),
+│ +            str(self._principal.tenant_id),
+│ +            self._principal.policy_ref,
+│ +            policy_version,
+│ +            policy_version,
+│              now_text,
+│              now_text,
+│              *kinds,
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -820,9 +820,14 @@
+│      This is *not* a serving or hydration surface. It runs one bounded statement
+│      on the shared reader pool, using the portable ``memory_keyword_lookup``
+│      index, and returns only minimal metadata for records a later, separately
+│ -    reviewed hydration unit may fetch. It never joins or selects
+│ -    ``memory_content``, never accepts a caller-supplied clock, policy version or
+│ -    scope authority, and never advertises a persistence capability.
+│ +    reviewed hydration unit may fetch. Every retained row must match the live
+│ +    policy reference and the sampled policy version in both its retention and
+│ +    provider provenance columns, so a record retained under a superseded policy
+│ +    can never surface — even for an unscoped query. The matching index hits are
+│ +    sampled to :data:`MAX_CANDIDATE_SAMPLE` before the record join and ranking,
+│ +    which bounds the work independently of the result cap. It never joins or
+│ +    selects ``memory_content``, never accepts a caller-supplied clock, policy
+│ +    version or scope authority, and never advertises a persistence capability.
+│      """
+│
+│      def __init__(
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -993,6 +993,7 @@
+│
+│
+│  __all__ = [
+│ +    "MAX_CANDIDATE_SAMPLE",
+│      "MAX_CANDIDATE_TERMS",
+│      "MAX_MEMORY_CANDIDATES",
+│      "MAX_MEMORY_KEYWORD_TOKENS",
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -462,6 +462,74 @@
+│  # ---------------------------------------------------------------------------
+│
+│
+│ +async def test_stale_policy_records_are_not_candidates_without_scope_refs(tmp_path: Path) -> None:
+│ +    path = tmp_path / "stale-policy.db"
+│ +    admitted = record()
+│ +
+│ +    async with _opened(
+│ +        path,
+│ +        clock=FixedClock(),
+│ +        authority=FixedAuthority(),
+│ +        query_authority=FixedQueryAuthority(),
+│ +    ) as storage:
+│ +        await _write(storage, admitted, "release checklist")
+│ +        current = await storage.memory_candidates.select(_query("release"))
+│ +        assert [candidate.memory_id for candidate in current.candidates] == [admitted.memory_id]
+│ +
+│ +    # The same row is retained at policy version N, but the live sample is N+1.
+│ +    # Even an unscoped query must not surface it.
+│ +    async with _opened(
+│ +        path,
+│ +        clock=FixedClock(),
+│ +        query_authority=FixedQueryAuthority(policy_version=POLICY_VERSION + 1),
+│ +    ) as storage:
+│ +        selection = await storage.memory_candidates.select(_query("release"))
+│ +        assert selection.decision.allowed is True
+│ +        assert selection.candidates == ()
+│ +
+│ +
+│ +async def test_stored_policy_fingerprint_must_match_principal_and_sample(tmp_path: Path) -> None:
+│ +    path = tmp_path / "policy-mismatch.db"
+│ +    live = record()
+│ +    foreign_ref = record()
+│ +    stale_provider = record()
+│ +
+│ +    async with _opened(
+│ +        path,
+│ +        clock=FixedClock(),
+│ +        authority=FixedAuthority(),
+│ +        query_authority=FixedQueryAuthority(),
+│ +    ) as storage:
+│ +        await _write(storage, live, "release checklist")
+│ +        await _write(storage, foreign_ref, "release checklist")
+│ +        await _write(storage, stale_provider, "release checklist")
+│ +
+│ +    connection = sqlite3.connect(path)
+│ +    try:
+│ +        connection.execute("BEGIN IMMEDIATE")
+│ +        connection.execute(
+│ +            "UPDATE memory_record SET retention_policy_ref = 'foreign.policy' "
+│ +            "WHERE owner_id = ? AND memory_id = ?",
+│ +            (str(OWNER), str(foreign_ref.memory_id)),
+│ +        )
+│ +        connection.execute(
+│ +            "UPDATE memory_record SET provider_policy_version = ? "
+│ +            "WHERE owner_id = ? AND memory_id = ?",
+│ +            (POLICY_VERSION + 1, str(OWNER), str(stale_provider.memory_id)),
+│ +        )
+│ +        connection.commit()
+│ +    finally:
+│ +        connection.close()
+│ +
+│ +    async with _opened(
+│ +        path,
+│ +        clock=FixedClock(),
+│ +        query_authority=FixedQueryAuthority(),
+│ +    ) as storage:
+│ +        selection = await storage.memory_candidates.select(_query("release"))
+│ +        assert [candidate.memory_id for candidate in selection.candidates] == [live.memory_id]
+│ +
+│ +
+│  async def test_candidate_count_is_bounded_and_ranked_deterministically(tmp_path: Path) -> None:
+│      path = tmp_path / "bounds.db"
+│      first = record(updated_at=NOW - timedelta(hours=1))
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -569,6 +569,41 @@
+│          assert len(budgeted.candidates) == 1
+│
+│
+│ +async def test_pre_ranking_sample_is_bounded_and_deterministic(
+│ +    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+│ +) -> None:
+│ +    monkeypatch.setattr(sqlite_memory, "MAX_CANDIDATE_SAMPLE", 4)
+│ +    path = tmp_path / "sample.db"
+│ +    admitted = [record(memory_id=UUID(int=index + 1)) for index in range(10)]
+│ +
+│ +    async with _opened(
+│ +        path,
+│ +        clock=FixedClock(),
+│ +        authority=FixedAuthority(),
+│ +        query_authority=FixedQueryAuthority(),
+│ +    ) as storage:
+│ +        for item in admitted:
+│ +            await _write(storage, item, "release checklist")
+│ +
+│ +        # The result cap is far larger than the corpus, so only the working
+│ +        # sample can limit the set: the four lowest memory ids are sampled.
+│ +        selection = await storage.memory_candidates.select(_query("release", max_results=50))
+│ +        assert [candidate.memory_id for candidate in selection.candidates] == [
+│ +            item.memory_id for item in admitted[:4]
+│ +        ]
+│ +        assert selection.truncated is False  # capped by the sample, not the result limit
+│ +
+│ +        again = await storage.memory_candidates.select(_query("release", max_results=50))
+│ +        assert [candidate.memory_id for candidate in again.candidates] == [
+│ +            candidate.memory_id for candidate in selection.candidates
+│ +        ]
+│ +
+│ +        # A record outside the sampled prefix never ranks, even as a top result.
+│ +        ranked = await storage.memory_candidates.select(_query("release", max_results=1))
+│ +        assert [candidate.memory_id for candidate in ranked.candidates] == [admitted[0].memory_id]
+│ +        assert ranked.truncated is True
+│ +
+│ +
+│  async def test_query_terms_are_bounded_and_deduplicated(tmp_path: Path) -> None:
+│      path = tmp_path / "terms.db"
+│      async with _opened(
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -638,10 +638,27 @@
+│      statement = sqlite_memory._candidate_statement(  # pyright: ignore[reportPrivateUsage]
+│          term_count=1, kind_count=1, scope_count=0, has_start=False, has_end=False
+│      )
+│ +    # The working-sample LIMIT must precede the grouped result LIMIT.
+│ +    assert statement.count("LIMIT") == 2
+│ +    assert statement.index("LIMIT") < statement.index("GROUP BY")
+│      plan = _rows(
+│          path,
+│          "EXPLAIN QUERY PLAN " + statement,
+│ -        ("x", "y", "release", "now", "now", "episodic", 11),
+│ +        (
+│ +            "x",
+│ +            "y",
+│ +            "release",
+│ +            sqlite_memory.MAX_CANDIDATE_SAMPLE,
+│ +            "x",
+│ +            "y",
+│ +            POLICY_REF,
+│ +            POLICY_VERSION,
+│ +            POLICY_VERSION,
+│ +            "now",
+│ +            "now",
+│ +            "episodic",
+│ +            11,
+│ +        ),
+│      )
+│      detail = " ".join(str(row[3]) for row in plan)
+│      assert "memory_keyword_lookup" in detail
+│ /Users/rishitsingh/.hermes/cache/scratch/red_patch.py
+│ @@ -0,0 +1,21 @@
+│ +from pathlib import Path
+│ +
+│ +p = Path("src/yantra/storage/sqlite_memory.py")
+│ +s = p.read_text()
+│ +old_conditions = '''    conditions = [
+│ +        "r.retention_policy_ref = ?",
+│ +        "r.retention_policy_version = ?",
+│ +        "r.provider_policy_version = ?",
+│ +'''
+│ +new_conditions = """    conditions = [
+│ +"""
+│ +assert old_conditions in s
+│ +s = s.replace(old_conditions, new_conditions, 1)
+│ +old_params = """            self._principal.policy_ref,
+│ +            policy_version,
+│ +            policy_version,
+│ +"""
+│ +assert old_params in s
+│ +s = s.replace(old_params, "", 1)
+│ +p.write_text(s)
+│ +print("patched for red run")
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -389,6 +389,9 @@
+│      term_placeholders = ", ".join("?" for _ in range(term_count))
+│      kind_placeholders = ", ".join("?" for _ in range(kind_count))
+│      conditions = [
+│ +        "r.retention_policy_ref = ?",
+│ +        "r.retention_policy_version = ?",
+│ +        "r.provider_policy_version = ?",
+│          "r.state = 'active'",
+│          "r.expiry IS NOT NULL",
+│          "r.expiry > ?",
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -967,6 +967,9 @@
+│              MAX_CANDIDATE_SAMPLE,
+│              str(self._principal.owner_id),
+│              str(self._principal.tenant_id),
+│ +            self._principal.policy_ref,
+│ +            policy_version,
+│ +            policy_version,
+│              now_text,
+│              now_text,
+│              *kinds,
+│ docs/architecture/memory-engine.md
+│ @@ -88,8 +88,8 @@
+│  A separate `SQLiteMemoryCandidateReader`, reached through `storage.memory_candidates`, selects the bounded set of record ids a later trusted-hydration unit may fetch. It is private: it is not exported as a runtime port, is not advertised in `PersistenceCapabilities` (`keyword_search` stays `false`), and returns no snippet.
+│
+│  - **Host-bound query policy.** `SQLiteStorage.open` binds `memory_query_authority`; the reader samples the same trusted `MemoryClockSource` and the live policy/scope authority on the reader thread inside each lookup. The caller supplies only a typed `MemoryQuery` and, for a wider scope, its grant. `admit_memory_query` runs first against the bound principal and authority, so a non-keyword strategy, foreign/expired/mismatched grant or denying scope authority returns a typed denial and executes no SQL.
+│ -- **Indexed, bounded lookup.** One statement on the shared reader pool joins `memory_keyword` (pinned to `memory_keyword_lookup`) to `memory_record`, filtered by exact owner/tenant, the sampled expiry and provenance-expiry fences, `state = 'active'`, allowed kinds, optional `updated_at` window, optional admitted `scope_refs` (`json_each` over the bounded source refs) and the absence of any `memory_tombstone` row. It never joins or selects `memory_content`, so candidate selection cannot read a snippet.
+│ -- **Terms, count and order.** At most 64 distinct query terms are used (lexicographically first). At most `min(max_results, token_budget, 200)` candidates are inspected/returned. Ranking is `match_count DESC, updated_at DESC, memory_id ASC`, so equal inputs yield the same order.
+│ +- **Indexed, bounded lookup.** One statement on the shared reader pool joins `memory_keyword` (pinned to `memory_keyword_lookup`) to `memory_record`, filtered by exact owner/tenant, the sampled expiry and provenance-expiry fences, `state = 'active'`, allowed kinds, optional `updated_at` window, optional admitted `scope_refs` (`json_each` over the bounded source refs) and the absence of any `memory_tombstone` row. Each retained row must also match the live policy: `retention_policy_ref` equals the bound `Principal.policy_ref`, and both `retention_policy_version` and `provider_policy_version` equal the sampled `current_policy_version`. A record retained under a superseded policy or another policy reference therefore never surfaces, even for an unscoped keyword query. The statement never joins or selects `memory_content`, so candidate selection cannot read a snippet.
+│ +- **Terms, working sample, count and order.** At most 64 distinct query terms are used (lexicographically first). The inner stage samples at most 512 `(memory_id, token)` index hits in deterministic `memory_id ASC, token ASC` order *before* the record join, eligibility filter and ranking, so the work never grows with the size of the matching corpus. The outer stage then groups and returns at most `min(max_results, token_budget, 200)` candidates. These are deliberately distinct bounds: the 512-hit working sample is a strict prefix, so a large corpus can underfill the result cap (fewer candidates than `max_results` even though more records match), and `truncated` reports only result-cap truncation, not sample truncation. Ranking is `match_count DESC, updated_at DESC, memory_id ASC`, so equal inputs yield the same order.
+│  - **Pending.** Hydration, post-hydration authorization, provenance weighting, restore-ledger reapplication and enabling any capability remain unimplemented; this unit only narrows the candidate set.
+│
+│  ## Pending work
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -5,9 +5,11 @@
+│
+│  * candidates are only ever selected inside the authenticated owner/tenant
+│    scope, from the portable keyword index, not from ``memory_content``;
+│ -* expired, invalidated and tombstoned evidence is never a candidate;
+│ -* query terms and the candidate count are capped, ranking is deterministic and
+│ -  the plain ``memory_keyword_lookup`` index is used;
+│ +* expired, invalidated, tombstoned and superseded-policy evidence is never a
+│ +  candidate, even for an unscoped query;
+│ +* query terms and the pre-ranking index sample are capped, the result cap is
+│ +  separate, ranking is deterministic and the plain ``memory_keyword_lookup``
+│ +  index is used;
+│  * kinds, time filter and the already-admitted ``scope_refs`` narrow the set;
+│  * the host-trusted clock and live query authority are bound once at ``open``;
+│    a caller cannot supply either, and a missing seam fails closed;
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -382,7 +382,8 @@
+│      later join, eligibility filter and grouping can never rank an unbounded
+│      matching corpus. The outer ``LIMIT`` is the distinct result cap applied
+│      after grouping; because the sample is a strict prefix, a large corpus can
+│ -    still underfill that cap.
+│ +    still underfill that cap, and a record straddling the sample edge counts
+│ +    only the hits that were sampled.
+│      """
+│      if term_count < 1 or kind_count < 1 or scope_count < 0:
+│          raise ValueError("candidate statement bounds are invalid")
+Done. Summary:
+
+Changed files
+- src/yantra/storage/sqlite_memory.py — reader `_candidate_statement`/`_select` now (a) require a row-level live-policy match and (b) bound the index sample before the join/ranking; new constant `MAX_CANDIDATE_SAMPLE = 512`, docstrings updated.
+- tests/unit/test_v1_sqlite_memory_candidates.py — 3 new tests (stale retention version with no scope refs, stored policy-ref/provider-version mismatch, bounded deterministic pre-ranking sample), plan test updated to the new bind shape + two-LIMIT assertion.
+- docs/architecture/memory-engine.md — §"Private SQLite candidate selection" bullets updated for the policy match and the distinct working-sample vs result-cap semantics.
+
+Design (assumptions stated)
+- Row-level policy: `r.retention_policy_ref == Principal.policy_ref`, `r.retention_policy_version == sampled current_policy_version`, `r.provider_policy_version == sampled current_policy_version` — mirrors exactly the checks `admit_memory_write` applies, so a vN record is invisible to an N+1 query authority even with `scope_refs=()`.
+- Bounding: inner subquery samples at most 512 `(memory_id, token)` hits from `memory_keyword` pinned to `memory_keyword_lookup`, ordered `memory_id ASC, token ASC`; the outer `GROUP BY`/rank/`LIMIT` then operates on ≤512 hits. Result cap remains `min(max_results, token_budget, 200)`. No schema or index change; consent is not re-predicated since a row can only be written with explicit host-approved consent.
+- Documented limits: the sample is a strict deterministic prefix, so a large corpus can underfill `max_results`; a record straddling the sample edge counts only sampled hits; `truncated` still reports result-cap truncation only (documented explicitly). The index range scan itself stays proportional to matched entries — only join/ranking/materialization is bounded.
+
+Verification actually run
+- Red-first: temporarily removed the three policy conditions/params; `test_stale_policy_records_are_not_candidates_without_scope_refs` and `test_stored_policy_fingerprint_must_match_principal_and_sample` both failed (extra rows surfaced), then restored and re-ran green.
+- `pytest tests/unit/test_v1_sqlite_memory_candidates.py tests/unit/test_v1_sqlite_memory_writer.py` → 35 passed.
+- `pytest tests/unit -k memory` → 134 passed, 2472 deselected.
+- `ruff check` → All checks passed; `ruff format --check` → 2 files already formatted; `pyright src/yantra/storage/sqlite_memory.py` → 0 errors.
+- EXPLAIN QUERY PLAN test confirms `memory_keyword_lookup` is used and `memory_content` is absent.
+
+LANE NOTES
+- No staging, commit, push, credentials or schema edits; `dream_build.md` untouched. Working tree also contains other lanes' files (skills/context/ts) — not mine.
+- Snapshot/rollback and untrusted-input tests were left intact and still pass.
+- Scope caveat: the outermost `LIMIT` is now bounded-input-bounded, but the portable index scan is still O(matched index entries) — true scan-time bounding needs a schema/index change and was out of scope.
+- Follow-up: `truncated` does not signal sample exhaustion; if the orchestrator prefers, add an explicit `sample_exhausted` flag rather than overloading `truncated`.
+
+session_id: local-c2a78057cb9c59d952d9243abfea5d6b582198919c95f6e65a8ba23c9f05f267
+EXIT=0

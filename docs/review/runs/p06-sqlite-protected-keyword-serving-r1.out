@@ -1,0 +1,412 @@
+FORCE lane retained-memory fresh session (previous task failed or was interrupted)
+│ src/yantra/storage/sqlite_memory_serving.py
+│ @@ -0,0 +1,503 @@
+│ +"""Opt-in SQLite durable memory serving adapter (§14.2-§14.5).
+│ +
+│ +This module composes the already-verified private SQLite keyword candidate
+│ +reader (:class:`~yantra.storage.sqlite_memory.SQLiteMemoryCandidateReader`) and
+│ +the exact protected hydrator
+│ +(:class:`~yantra.storage.sqlite_memory.SQLiteMemoryHydrator`) into the existing
+│ +pure memory retrieval pipeline :func:`~yantra.memory.retrieval.retrieve_memory`
+│ +through its ``MemoryCandidatePort``, ``MemoryHydrationPort`` and
+│ +``HydrationAuthority`` protocols. It does not change candidate selection,
+│ +hydration, the frozen migration schema or any SQL owned by those units.
+│ +
+│ +Trust boundary
+│ +--------------
+│ +* The adapter is bound once to the authenticated ``Principal``, the trusted
+│ +  clock/query/hydration seams and the host's explicit serving opt-in. A
+│ +  different principal, a disabled seam or a missing opt-in serves nothing.
+│ +* Every candidate is still re-selected and every snippet is still hydrated by
+│ +  the existing units, so owner/tenant scope, current policy ref/version, scope
+│ +  epoch, expiry, explicit consent, tombstone and host approval checks all run
+│ +  as implemented today. Retrieval additionally rechecks the reconstructed
+│ +  record metadata before and after hydration.
+│ +* Restore fencing is checked at serve time, not only at construction. While an
+│ +  unreleased quarantine marker is present (or cannot be inspected) the adapter
+│ +  returns no candidates, authorizes no hydration and releases no snippet.
+│ +* The adapter is synchronous at the protocol boundary because ``retrieve_memory``
+│ +  is pure and synchronous, while the SQLite engine is asyncio based. The
+│ +  :meth:`SQLiteMemoryServing.retrieve` helper runs ``retrieve_memory`` in a
+│ +  worker thread and schedules the existing async reader/hydrator on the
+│ +  storage event loop. Calling a port directly from the storage loop thread is
+│ +  refused rather than deadlocking.
+│ +* Hydrated text is lower-trust retrieved data with provenance; it is never an
+│ +  instruction and never grants tool or policy authority.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import json
+│ +import sqlite3
+│ +import threading
+│ +from collections.abc import Callable, Coroutine
+│ +from datetime import datetime
+│ +from typing import Any, Final, Protocol, TypeVar, cast
+│ +from uuid import UUID
+│ +
+│ +from yantra.core.errors import StorageError
+│ +from yantra.core.identity import Principal
+│ +from yantra.core.lineage import (
+│ +    MAX_DEPENDENCIES,
+│ +    MAX_DESTINATIONS,
+│ +    MAX_PURPOSES,
+│ +    Classification,
+│ +    Lineage,
+│ +    PayloadRef,
+│ +    SourceKind,
+│ +)
+│ +from yantra.memory.admission import ScopeAuthority
+│ +from yantra.memory.contracts import (
+│ +    MAX_SOURCE_REFS,
+│ +    MemoryKind,
+│ +    MemoryQuery,
+│ +    MemoryRecord,
+│ +    MemoryScopeGrant,
+│ +    RetentionConsent,
+│ +    RetentionPolicy,
+│ +)
+│ +from yantra.memory.retrieval import (
+│ +    MAX_CANDIDATES,
+│ +    HydratedMemory,
+│ +    MemoryRetrievalResult,
+│ +    RetrievalContext,
+│ +    retrieve_memory,
+│ +)
+│ +from yantra.storage.sqlite_memory import (
+│ +    MemoryCandidate,
+│ +    SQLiteMemoryCandidateReader,
+│ +    SQLiteMemoryHydrator,
+│ +)
+│ … omitted 425 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite.py
+│ @@ -150,6 +150,7 @@
+│      SQLiteMemoryHydrator,
+│      SQLiteMemoryStore,
+│  )
+│ +from yantra.storage.sqlite_memory_serving import SQLiteMemoryServing
+│  from yantra.storage.sqlite_memory_schema import (
+│      MEMORY_KEYWORD_TERM_LOOKUP_COLUMNS,
+│      MEMORY_KEYWORD_TERM_LOOKUP_INDEX,
+│ src/yantra/storage/sqlite.py
+│ @@ -2065,6 +2065,7 @@
+│          memory_query_authority: MemoryQueryAuthoritySource | None = None,
+│          memory_deletion_authority: MemoryInvalidationAuthoritySource | None = None,
+│          memory_hydration_authority: MemoryHydrationAuthoritySource | None = None,
+│ +        memory_serving: bool = False,
+│      ) -> None:
+│          self.path = Path(path)
+│          self.guarantees = guarantees
+│ @@ -2077,6 +2078,7 @@
+│          self.memory_query_authority = memory_query_authority
+│          self.memory_deletion_authority = memory_deletion_authority
+│          self.memory_hydration_authority = memory_hydration_authority
+│ +        self.memory_serving = memory_serving
+│          self._loop = loop
+│          self._writer_capacity = writer_capacity
+│          self._critical_capacity = guarantees.critical_writer_capacity
+│ src/yantra/storage/sqlite.py
+│ @@ -2109,6 +2109,21 @@
+│      @property
+│      def closed(self) -> bool:
+│          return self._closed or self._closing
+│ +
+│ +    @property
+│ +    def event_loop(self) -> asyncio.AbstractEventLoop:
+│ +        """Return the event loop the reader/writer pools were started on."""
+│ +        return self._loop
+│ +
+│ +    @property
+│ +    def memory_serving_ready(self) -> bool:
+│ +        """Whether the host opted in and bound every seam durable serving needs."""
+│ +        return (
+│ +            self.memory_serving
+│ +            and self.memory_clock is not None
+│ +            and self.memory_query_authority is not None
+│ +            and self.memory_hydration_authority is not None
+│ +        )
+│
+│      @property
+│      def pending_writes(self) -> int:
+│ src/yantra/storage/sqlite.py
+│ @@ -2451,7 +2451,7 @@
+│              durable_effect_journal=(
+│                  self._engine.effect_authority is not None and self._engine.effect_reserve_ready()
+│              ),
+│ -            keyword_search=False,
+│ +            keyword_search=self._engine.memory_serving_ready,
+│              vector_search=False,
+│              distributed_leases=False,
+│              schema_version=SUPPORTED_BACKEND_SCHEMA_VERSION,
+│ src/yantra/storage/sqlite.py
+│ @@ -2575,6 +2575,28 @@
+│              self._principal,
+│              clock=self._engine.memory_clock,
+│              authority=self._engine.memory_hydration_authority,
+│ +        )
+│ +
+│ +    @property
+│ +    def memory_serving(self) -> SQLiteMemoryServing:
+│ +        """Return the opt-in serving adapter over the private memory units.
+│ +
+│ +        The adapter composes the private keyword candidate reader and exact
+│ +        hydrator into ``retrieve_memory``. It is enabled only when the host
+│ +        passed ``memory_serving=True`` at ``open`` and bound the trusted clock,
+│ +        query authority and hydration authority the two units require. Without
+│ +        that opt-in every candidate and hydration call serves nothing and
+│ +        ``PersistenceCapabilities.keyword_search`` stays false. An unreleased
+│ +        restore quarantine is checked at serve time and also serves nothing.
+│ +        """
+│ +        return SQLiteMemoryServing(
+│ +            engine=self._engine,
+│ +            principal=self._principal,
+│ +            reader=self.memory_candidates,
+│ +            hydrator=self.memory_hydrator,
+│ +            path=str(self._engine.path),
+│ +            loop=self._engine.event_loop,
+│ +            configured=self._engine.memory_serving,
+│          )
+│
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -2645,6 +2645,7 @@
+│          memory_query_authority: MemoryQueryAuthoritySource | None = None,
+│          memory_deletion_authority: MemoryInvalidationAuthoritySource | None = None,
+│          memory_hydration_authority: MemoryHydrationAuthoritySource | None = None,
+│ +        memory_serving: bool = False,
+│      ) -> SQLiteStorage:
+│          """Open or initialize a durable local database without blocking the loop.
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -2741,6 +2741,7 @@
+│                      memory_query_authority,
+│                      memory_deletion_authority,
+│                      memory_hydration_authority,
+│ +                    memory_serving,
+│                  )
+│              )
+│              try:
+│ src/yantra/storage/sqlite.py
+│ @@ -2939,6 +2939,7 @@
+│      memory_query_authority: MemoryQueryAuthoritySource | None = None,
+│      memory_deletion_authority: MemoryInvalidationAuthoritySource | None = None,
+│      memory_hydration_authority: MemoryHydrationAuthoritySource | None = None,
+│ +    memory_serving: bool = False,
+│  ) -> _SQLiteEngine:
+│      database_path = _validated_database_path(path)
+│      _refuse_quarantined_database(Path(database_path))
+│ src/yantra/storage/sqlite.py
+│ @@ -3020,6 +3020,7 @@
+│              memory_query_authority=memory_query_authority,
+│              memory_deletion_authority=memory_deletion_authority,
+│              memory_hydration_authority=memory_hydration_authority,
+│ +            memory_serving=memory_serving,
+│          )
+│          try:
+│              engine.start()
+│ src/yantra/storage/sqlite.py
+│ @@ -2704,6 +2704,14 @@
+│          again after the exact bytes are verified. Omitting it leaves every
+│          other memory surface unchanged and makes every hydration fail closed.
+│          Durable memory retrieval is still not advertised as a public capability.
+│ +
+│ +        `memory_serving=True` opts into the durable keyword serving adapter
+│ +        (`storage.memory_serving`), which composes the private candidate reader
+│ +        and hydrator into `retrieve_memory`. It is enabled only when
+│ +        `memory_clock`, `memory_query_authority` and
+│ +        `memory_hydration_authority` are also bound; only then does
+│ +        `PersistenceCapabilities.keyword_search` become true. An unreleased
+│ +        restore quarantine is checked at serve time and serves nothing.
+│          """
+│          if writer_capacity < 1:
+│              raise ValueError("writer_capacity must be at least 1")
+│ src/yantra/storage/sqlite_memory_serving.py
+│ @@ -471,7 +471,7 @@
+│          max_candidates: int = MAX_CANDIDATES,
+│      ) -> MemoryRetrievalResult:
+│          """Serve one keyword query through ``retrieve_memory`` off the loop."""
+│ -        if scope_grant is not None and not isinstance(scope_grant, MemoryScopeGrant):
+│ +        if scope_grant is not None and not isinstance(cast(object, scope_grant), MemoryScopeGrant):
+│              raise SQLiteMemoryServingError("scope_grant must be a validated MemoryScopeGrant")
+│
+│          def _run() -> MemoryRetrievalResult:
+│ src/yantra/storage/__init__.py
+│ @@ -2,5 +2,12 @@
+│
+│  from yantra.storage.base import SessionRecord, Storage
+│  from yantra.storage.memory import BoundInMemoryStorage, InMemoryStorage
+│ +from yantra.storage.sqlite_memory_serving import SQLiteMemoryServing
+│
+│ -__all__ = ["BoundInMemoryStorage", "InMemoryStorage", "SessionRecord", "Storage"]
+│ +__all__ = [
+│ +    "BoundInMemoryStorage",
+│ +    "InMemoryStorage",
+│ +    "SQLiteMemoryServing",
+│ +    "SessionRecord",
+│ +    "Storage",
+│ +]
+│ tests/unit/test_v1_sqlite_memory_serving.py
+│ @@ -0,0 +1,420 @@
+│ +"""Opt-in SQLite durable keyword memory serving (§14.2-§14.5).
+│ +
+│ +These tests compose the real single-writer SQLite adapter with the pure
+│ +``retrieve_memory`` pipeline through the serving adapter:
+│ +
+│ +* only the in-scope, unexpired, current-policy record is served;
+│ +* tombstoned, expired, foreign-tenant and stale-policy records never surface;
+│ +* an unreleased restore quarantine yields no memories at serve time;
+│ +* ``keyword_search`` is false unless the host opts into serving with every
+│ +  required host seam bound;
+│ +* the adapter is driven both through its async helper and directly through
+│ +  ``retrieve_memory`` with the adapter as candidate/hydration/authority port.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import sqlite3
+│ +from collections.abc import AsyncGenerator
+│ +from contextlib import asynccontextmanager
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from typing import Any
+│ +from uuid import UUID, uuid4
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification, Lineage, PayloadRef, SourceKind
+│ +from yantra.memory.contracts import (
+│ +    MemoryKind,
+│ +    MemoryQuery,
+│ +    MemoryRecord,
+│ +    RetentionConsent,
+│ +    RetentionPolicy,
+│ +)
+│ +from yantra.memory.retrieval import RetrievalContext, retrieve_memory
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +from yantra.storage.sqlite_memory import (
+│ +    MemoryHydrationAuthority,
+│ +    MemoryHydrationEvidence,
+│ +    MemoryPayloadAuthorization,
+│ +    MemoryQueryAuthority,
+│ +    MemoryWriteAuthority,
+│ +)
+│ +from yantra.storage.sqlite_restore_quarantine import install_quarantine_marker
+│ +
+│ +NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+│ +POLICY_REF = "memory.default"
+│ +POLICY_VERSION = 1
+│ +OWNER = UUID("123e4567-e89b-12d3-a456-426614174000")
+│ +TENANT = UUID("223e4567-e89b-12d3-a456-426614174001")
+│ +OTHER_OWNER = UUID("0f8fad5b-d9cb-469f-a165-70867728950e")
+│ +OTHER_TENANT = UUID("0f8fad5b-d9cb-469f-a165-70867728950f")
+│ +INSTANCE = UUID("323e4567-e89b-12d3-a456-426614174002")
+│ +
+│ +
+│ +class FixedClock:
+│ +    def __init__(self, value: datetime = NOW) -> None:
+│ +        self.value = value
+│ +
+│ +    def now(self) -> datetime:
+│ +        return self.value
+│ +
+│ +
+│ +class AllowRetention:
+│ +    def authorize_retention(self, record: MemoryRecord) -> bool:
+│ +        return True
+│ +
+│ +
+│ +class FixedWriteAuthority:
+│ +    def __init__(self, *, policy_version: int = POLICY_VERSION) -> None:
+│ +        self.policy_version = policy_version
+│ +        self.retention = AllowRetention()
+│ +
+│ +    def sample(self) -> MemoryWriteAuthority:
+│ +        return MemoryWriteAuthority(
+│ +            current_policy_version=self.policy_version,
+│ +            retention_authority=self.retention,
+│ +        )
+│ … omitted 342 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/memory-engine.md
+│ @@ -160,8 +160,17 @@
+│    quarantine for a memory-bearing restore; it never auto-merges. Physical
+│    cleanup and public serving remain separate pending units.
+│
+│ +## Opt-in SQLite keyword serving (§14.2-§14.5)
+│ +
+│ +`SQLiteMemoryServing` in `src/yantra/storage/sqlite_memory_serving.py` composes the private candidate reader and exact hydrator into the pure `retrieve_memory` pipeline through `MemoryCandidatePort`, `MemoryHydrationPort` and `HydrationAuthority`. It is opt-in: `SQLiteStorage.open(..., memory_serving=True)` exposes `storage.memory_serving`, and only when the host also bound `memory_clock`, `memory_query_authority` and `memory_hydration_authority` does `PersistenceCapabilities.keyword_search` become true. Without that opt-in the adapter is disabled, serves nothing and the capability stays false; PostgreSQL is unchanged.
+│ +
+│ +- **Existing checks stay authoritative.** Every candidate is re-selected by `SQLiteMemoryCandidateReader.select` and every snippet is hydrated by `SQLiteMemoryHydrator.hydrate`, so owner/tenant scope, current policy ref/version, scope epoch, expiry, explicit consent, tombstone and host approval checks run exactly as before. The adapter reconstructs only bounded `memory_record` metadata (never `memory_content`) for retrieval's recheck and binds hydration to the exact record object it just selected.
+│ +- **Restore fencing at serve time.** Every candidate lookup, authorization and hydration inspects the durable quarantine marker read-only. While an unreleased restore marker is present (or cannot be inspected) no candidate, approval or snippet is released, even if the marker appears after construction.
+│ +- **Synchronous protocol, async engine.** `retrieve_memory` is synchronous while the SQLite reader/hydrator are async. `SQLiteMemoryServing.retrieve(...)` runs `retrieve_memory` in a worker thread and schedules the existing async units on the storage event loop; calling a port directly from the storage loop thread is refused instead of deadlocking. Callers can also pass the adapter as the three ports to `retrieve_memory` from a worker thread.
+│ +- **Lower-trust data.** Hydrated text is returned as a lower-trust `MemoryHit` with its provenance digest and is never an instruction or authority. No embedding or vector path is involved.
+│ +
+│  ## Pending work
+│
+│ -Durable owner-scoped keyword *serving* (hit assembly and ranking over hydrated snippets), optional authorized embeddings, physical cleanup after invalidation, and the production adapter that re-applies revocation after restore are not implemented here. The write transaction persists metadata, bounded content and a portable keyword index; the candidate reader narrows ids to a bounded set; the private hydrator returns one exact, currently authorized, byte-verified snippet; and the private restore-memory seam re-applies attested tombstones and epoch only to a quarantined copy without releasing it, while authorized release requires the exact memory deletion proof for a memory-bearing restore. The in-memory adapter remains the only retrieval-compatible store for explicit ephemeral use. No memory provider is called or advertised.
+│ +Optional authorized embeddings, physical cleanup after invalidation, and broader restore-release deployment wiring remain unimplemented here. The in-memory adapter remains the explicit ephemeral baseline; SQLite durable keyword serving is available only through the explicit host opt-in above. No memory provider is called or advertised.
+│
+│  See [context engine](context-engine.md), [memory storage](../database/memory-storage.md), and [feature policy](../features/memory.md).
+│ docs/database/memory-storage.md
+│ @@ -69,3 +69,9 @@
+│  - `memory_content` and `memory_keyword` cascade on record deletion, so a purge cannot leave derived search or content rows behind; the tombstone and epoch rows survive it.
+│
+│  SQLite memory reads and writes require explicit host authorization. The private restore reconciliation in `src/yantra/storage/sqlite_restore_memory.py` reapplies the attested tombstone ledger and epoch to one quarantined scope. Release and physical backup cleanup are separate operations.
+│ +
+│ +### Opt-in SQLite keyword serving
+│ +
+│ +`SQLiteMemoryServing` (`src/yantra/storage/sqlite_memory_serving.py`) composes the private SQLite keyword candidate reader and exact hydrator into `retrieve_memory` through its candidate, hydration and hydration-authority protocols. It is opt-in: the host must pass `memory_serving=True` to `SQLiteStorage.open` and bind the trusted `memory_clock`, `memory_query_authority` and `memory_hydration_authority`; only then does `PersistenceCapabilities.keyword_search` report true. Without that configuration the adapter serves nothing and the capability stays false. PostgreSQL capabilities are unchanged.
+│ +
+│ +Each serve call still runs the existing scoped candidate selection, current-policy/expiry/consent/tombstone checks, host hydration approval, byte integrity verification and post-hydration rechecks; the adapter only reconstructs bounded `memory_record` metadata (never `memory_content`) for retrieval's checks and passes the exact selected record to hydration. Restore fencing is checked at serve time by reading the durable quarantine marker: an unreleased quarantine yields no memories, approvals or snippets. Hydrated snippets remain lower-trust retrieved data with provenance, never instructions or authority.
+│ docs/architecture/memory-engine.md
+│ @@ -158,7 +158,7 @@
+│    freshly attested deletion proof (including durable merge and ledger state,
+│    marker, scope and post-callback expiry revalidation) before retiring
+│    quarantine for a memory-bearing restore; it never auto-merges. Physical
+│ -  cleanup and public serving remain separate pending units.
+│ +  cleanup and deployment wiring remain separate pending units.
+│
+│  ## Opt-in SQLite keyword serving (§14.2-§14.5)
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -150,7 +150,6 @@
+│      SQLiteMemoryHydrator,
+│      SQLiteMemoryStore,
+│  )
+│ -from yantra.storage.sqlite_memory_serving import SQLiteMemoryServing
+│  from yantra.storage.sqlite_memory_schema import (
+│      MEMORY_KEYWORD_TERM_LOOKUP_COLUMNS,
+│      MEMORY_KEYWORD_TERM_LOOKUP_INDEX,
+│ @@ -159,6 +158,7 @@
+│      MIGRATION_5_STATEMENTS,
+│      MIGRATION_6_STATEMENTS,
+│  )
+│ +from yantra.storage.sqlite_memory_serving import SQLiteMemoryServing
+│  from yantra.storage.transitions import (
+│      SUPPORTED_BACKEND_SCHEMA_VERSION,
+│      PersistenceCapabilities,
+│ tests/unit/test_v1_sqlite_memory_serving.py
+│ @@ -212,7 +212,9 @@
+│          memory_clock=clock if clock is not None else FixedClock(),
+│          memory_authority=write_authority if write_authority is not None else FixedWriteAuthority(),
+│          memory_payload_authority=AllowPayload(),
+│ -        memory_query_authority=query_authority if query_authority is not None else FixedQueryAuthority(),
+│ +        memory_query_authority=(
+│ +            query_authority if query_authority is not None else FixedQueryAuthority()
+│ +        ),
+│          memory_deletion_authority=deletion,
+│          memory_hydration_authority=hydration,
+│          memory_serving=serving,
+Files changed:
+- src/yantra/storage/sqlite_memory_serving.py:1 (new adapter; `SQLiteMemoryServing` :215, `candidates` :333, `hydrate` :370, `authorize_hydration` :417, `retrieve` :458)
+- src/yantra/storage/sqlite.py:161,2068,2119,2454,2581,2648 (`memory_serving` opt-in, capability gating, property)
+- src/yantra/storage/__init__.py:5 (export `SQLiteMemoryServing`)
+- tests/unit/test_v1_sqlite_memory_serving.py (4 new end-to-end tests)
+- docs/architecture/memory-engine.md:163, docs/database/memory-storage.md:73
+
+Verification: `uv run pytest -q tests/unit -k "sqlite or memory"` = 431 passed, 2416 deselected; new file 4 passed. Targeted ruff check/format and pyright on changed files pass. Full-repo ruff/pyright still fail only on pre-existing unrelated `src/yantra/skills/supplements.py` changes. No commit made; `dream_build.md` untouched.
+
+LANE NOTES: Serving is explicit opt-in via `SQLiteStorage.open(..., memory_serving=True)` plus clock/query/hydration seams; capability remains false otherwise. Restore quarantine is inspected at serve time and fails closed. Adapter reconstructs only bounded `memory_record` metadata (never `memory_content`) and requires exact selected-record identity for hydration. Sync port calls from the storage loop thread raise `SQLiteMemoryServingError`; `await serving.retrieve(...)` or `asyncio.to_thread(retrieve_memory, ...)` is required.
+
+session_id: local-de4aab077d4543fb21cf270e6195619845f92146cb31db2c7f533800e3addbc2
+EXIT=0

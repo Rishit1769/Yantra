@@ -1,0 +1,1069 @@
+FORCE lane runtime-host fresh session (context changed)
+│ src/yantra/runtime/checkpoint_runtime.py
+│ @@ -0,0 +1,511 @@
+│ +"""Opt-in local checkpoint write and reload at one settled engine boundary.
+│ +
+│ +Implements the runtime half of dream_build.md 13.1 and acceptance condition
+│ +13.3.1 ("recovery resumes from a committed checkpoint, not a partial stream")
+│ +for the ordinary local engine loop:
+│ +
+│ +* :class:`LocalCheckpointStore` persists one canonical
+│ +  :class:`~yantra.runtime.recovery.RetainedCheckpoint` document through the
+│ +  host-bound, principal-scoped protected artifact writer and reads it back
+│ +  through the identical scoped store under a live read lease. The locator is
+│ +  an opaque ``artifact:<uuid>`` reference chosen before publication, so the
+│ +  metadata digest never has to cover a document that contains itself.
+│ +* :class:`LocalCheckpointRuntime` composes that store with the committed
+│ +  :class:`~yantra.runtime.checkpoint_boundary.SafeCheckpointBoundary`. It
+│ +  attaches a retained checkpoint to the exact transition the engine is about
+│ +  to commit, and reloads only exact committed checkpoint evidence.
+│ +* The engine decides that a boundary is settled (no pending invocation, model
+│ +  stream or open effect) and passes the observation in; no callback can claim
+│ +  an unsafe boundary is safe. :class:`LocalCheckpointRuntime.attach` refuses a
+│ +  non-zero pending-attempt count or an open stream before it writes anything.
+│ +
+│ +Nothing here stores model messages, tool arguments, credentials, provider
+│ +payloads or raw outputs: ``RetainedCheckpoint`` has no field for them. Nothing
+│ +here authorizes execution either; recovery that would reopen a prior run stays
+│ +in :mod:`yantra.runtime.recovery`, which always proposes a new linked run with
+│ +its own allocation. A failed write, an exhausted budget or a refused boundary
+│ +leaves the run on its ordinary path and exposes no committed checkpoint.
+│ +
+│ +See ``docs/architecture/checkpoint-runtime.md`` for the public contract.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import hashlib
+│ +from datetime import timedelta
+│ +from typing import Final
+│ +from uuid import UUID, uuid4
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field
+│ +
+│ +from yantra.core.errors import StorageError
+│ +from yantra.core.identity import BoundedIdentifier, Principal
+│ +from yantra.core.lineage import Classification, Lineage, SourceKind
+│ +from yantra.core.serialization import canonical_json_dumps
+│ +from yantra.core.states import RunState, is_terminal_state
+│ +from yantra.runtime.admission import ResourceVector
+│ +from yantra.runtime.checkpoint_boundary import (
+│ +    CheckpointBoundaryError,
+│ +    CheckpointUnsafeBoundaryError,
+│ +    SafeBoundaryExpectation,
+│ +    SafeBoundaryFacts,
+│ +    SafeCheckpointBoundary,
+│ +)
+│ +from yantra.runtime.recovery import (
+│ +    SAFE_CHECKPOINT_SCHEMA_VERSION,
+│ +    BudgetEnvelope,
+│ +    RetainedCheckpoint,
+│ +    Sha256Digest,
+│ +)
+│ +from yantra.storage.artifact_bytes import ArtifactByteReader
+│ +from yantra.storage.artifact_metadata import ArtifactMetadataRecord, ArtifactTombstoneReason
+│ +from yantra.storage.artifact_read import (
+│ +    ArtifactAccessTerms,
+│ +    ArtifactReadRequest,
+│ +    ArtifactReadResult,
+│ +)
+│ +from yantra.storage.sqlite_artifacts import SQLiteArtifactStore
+│ +from yantra.storage.transitions import (
+│ +    PersistenceTransitionPort,
+│ +    TransitionCheckpoint,
+│ +    TransitionRequest,
+│ +)
+│ +
+│ +# Scheme of the opaque protected-state locator stored in retained metadata.
+│ +CHECKPOINT_REF_SCHEME: Final = "artifact"
+│ +# Purpose/destination a checkpoint artifact is retained under. Read terms must
+│ +# name exactly these, so a checkpoint can never borrow another artifact's grant.
+│ … omitted 433 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/checkpoint_runtime.py
+│ @@ -59,9 +59,10 @@
+│      Sha256Digest,
+│  )
+│  from yantra.storage.artifact_bytes import ArtifactByteReader
+│ -from yantra.storage.artifact_metadata import ArtifactMetadataRecord, ArtifactTombstoneReason
+│ +from yantra.storage.artifact_metadata import ArtifactMetadataRecord
+│  from yantra.storage.artifact_read import (
+│      ArtifactAccessTerms,
+│ +    ArtifactAuthoritySampler,
+│      ArtifactReadRequest,
+│      ArtifactReadResult,
+│  )
+│ src/yantra/runtime/checkpoint_runtime.py
+│ @@ -173,6 +173,7 @@
+│          artifacts: SQLiteArtifactStore,
+│          *,
+│          reader: ArtifactByteReader,
+│ +        sampler: ArtifactAuthoritySampler,
+│          access: ArtifactAccessTerms,
+│          lease_lifetime: timedelta = timedelta(seconds=DEFAULT_CHECKPOINT_LEASE_SECONDS),
+│          max_bytes: int = MAX_CHECKPOINT_METADATA_BYTES,
+│ src/yantra/runtime/checkpoint_runtime.py
+│ @@ -204,7 +204,7 @@
+│          # Bind the verified-read seam once; the sampler never widens the
+│          # pinned access terms, it only reports live authority and trusted time.
+│          self._verified = artifacts.bind_verified_read(
+│ -            reader=reader, authority_sampler=artifacts.authority_sampler
+│ +            reader=reader, authority_sampler=sampler
+│          )
+│          self._closed = False
+│
+│ src/yantra/runtime/checkpoint_runtime.py
+│ @@ -337,7 +337,7 @@
+│          self,
+│          *,
+│          principal: Principal,
+│ -        storage: PersistenceTransitionPort,
+│ +        storage: CheckpointStoragePort,
+│          store: LocalCheckpointStore,
+│          retention: CheckpointRetention,
+│      ) -> None:
+│ @@ -345,6 +345,10 @@
+│              raise CheckpointRuntimeUnavailableError(
+│                  "checkpoints require a trusted host principal"
+│              )
+│ +        if not isinstance(storage, CheckpointStoragePort):  # pyright: ignore[reportUnnecessaryIsInstance]
+│ +            raise CheckpointRuntimeUnavailableError(
+│ +                "storage cannot commit transitions or read committed checkpoints"
+│ +            )
+│          if not isinstance(store, LocalCheckpointStore):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise CheckpointRuntimeUnavailableError(
+│                  "checkpoints require a protected checkpoint store"
+│ @@ -361,9 +365,7 @@
+│          self._storage = storage
+│          self._store = store
+│          self._retention = retention
+│ -        self._boundary = SafeCheckpointBoundary(
+│ -            principal=principal, storage=_require_checkpoint_storage(storage), reader=store
+│ -        )
+│ +        self._boundary = SafeCheckpointBoundary(principal=principal, storage=storage, reader=store)
+│
+│      @classmethod
+│      def from_host(
+│ src/yantra/runtime/checkpoint_runtime.py
+│ @@ -47,6 +47,7 @@
+│  from yantra.runtime.admission import ResourceVector
+│  from yantra.runtime.checkpoint_boundary import (
+│      CheckpointBoundaryError,
+│ +    CheckpointStoragePort,
+│      CheckpointUnsafeBoundaryError,
+│      SafeBoundaryExpectation,
+│      SafeBoundaryFacts,
+│ src/yantra/runtime/checkpoint_runtime.py
+│ @@ -69,7 +69,6 @@
+│  )
+│  from yantra.storage.sqlite_artifacts import SQLiteArtifactStore
+│  from yantra.storage.transitions import (
+│ -    PersistenceTransitionPort,
+│      TransitionCheckpoint,
+│      TransitionRequest,
+│  )
+│ src/yantra/runtime/checkpoint_runtime.py
+│ @@ -489,14 +489,8 @@
+│              )
+│
+│
+│ -def _require_checkpoint_storage(storage: object) -> object:
+│ -    """Return storage only if it exposes the committed-checkpoint lookup."""
+│ -    lookup = getattr(storage, "get_checkpoint", None)
+│ -    if lookup is None:
+│ -        raise CheckpointRuntimeUnavailableError(
+│ -            "storage cannot read committed checkpoints"
+│ -        )
+│ -    return storage
+│ +def _unused_placeholder() -> None:  # pragma: no cover - retained for clarity
+│ +    """Kept out of the public surface."""
+│
+│
+│  __all__ = [
+│ src/yantra/runtime/checkpoint_runtime.py
+│ @@ -489,10 +489,6 @@
+│              )
+│
+│
+│ -def _unused_placeholder() -> None:  # pragma: no cover - retained for clarity
+│ -    """Kept out of the public surface."""
+│ -
+│ -
+│  __all__ = [
+│      "CHECKPOINT_DESTINATION",
+│      "CHECKPOINT_PURPOSE",
+│ src/yantra/runtime/checkpoint_runtime.py
+│ @@ -244,7 +244,9 @@
+│          if publication.size_bytes != len(payload):
+│              raise CheckpointRuntimeError("the committed artifact does not cover the metadata")
+│          if publication.digest != hashlib.sha256(payload).hexdigest():
+│ -            raise CheckpointRuntimeError("the committed artifact digest does not match the metadata")
+│ +            raise CheckpointRuntimeError(
+│ +                "the committed artifact digest does not match the metadata"
+│ +            )
+│          return expected_ref
+│
+│      async def read_retained_metadata(
+│ src/yantra/runtime/checkpoint_runtime.py
+│ @@ -415,7 +415,9 @@
+│                  "no checkpoint is written for an in-flight or partial call"
+│              )
+│          if is_terminal_state(request.next_state):
+│ -            raise CheckpointUnsafeBoundaryError("a safe checkpoint describes a nonterminal boundary")
+│ +            raise CheckpointUnsafeBoundaryError(
+│ +                "a safe checkpoint describes a nonterminal boundary"
+│ +            )
+│
+│          artifact_id = uuid4()
+│          retained = RetainedCheckpoint(
+│ src/yantra/runtime/engine.py
+│ @@ -36,6 +36,10 @@
+│      AdmissionScheduler,
+│      ResourceVector,
+│  )
+│ +from yantra.runtime.checkpoint_runtime import (
+│ +    CheckpointBoundaryObservation,
+│ +    LocalCheckpointRuntime,
+│ +)
+│  from yantra.runtime.engine_durable_effects import (
+│      DurableEffectAuthority,
+│      DurableEffectDispatch,
+│ @@ -50,6 +54,7 @@
+│      AgentTerminationReason,
+│      ExecutionTraceEntry,
+│  )
+│ +from yantra.runtime.recovery import BudgetEnvelope
+│  from yantra.storage.base import SessionRecord
+│  from yantra.storage.transitions import TransitionRequest, TransitionResult
+│  from yantra.tools.approvals import (
+│ src/yantra/runtime/engine.py
+│ @@ -135,6 +135,28 @@
+│
+│  def _canonical_digest(value: object) -> str:
+│      return canonical_json_digest(value)
+│ +
+│ +
+│ +def _remaining_budget(
+│ +    config: AgentRunConfig,
+│ +    total_usage: TokenUsage | None,
+│ +    total_cost: Decimal | None,
+│ +    cost_known: bool,
+│ +) -> BudgetEnvelope:
+│ +    """Return the remaining bounded budget a checkpoint may retain.
+│ +
+│ +    A budget the run does not enforce is reported as "not retained" (``None``)
+│ +    rather than as an unbounded or zero allowance, so recovery can never
+│ +    mistake a missing limit for a measured one.
+│ +    """
+│ +    tokens: int | None = None
+│ +    if config.token_budget is not None:
+│ +        used = 0 if total_usage is None else total_usage.total_tokens
+│ +        tokens = max(0, config.token_budget - used)
+│ +    cost: Decimal | None = None
+│ +    if config.cost_budget_usd is not None and cost_known and total_cost is not None:
+│ +        cost = max(Decimal("0"), config.cost_budget_usd - total_cost)
+│ +    return BudgetEnvelope(tokens=tokens, cost_usd=cost)
+│
+│
+│  def _authorization_digest(
+│ src/yantra/runtime/engine.py
+│ @@ -327,6 +327,7 @@
+│          *,
+│          deadline: float,
+│          terminal_settlement_allowance: float,
+│ +        checkpoint_runtime: LocalCheckpointRuntime | None = None,
+│      ) -> None:
+│          self._storage = storage
+│          self._principal = principal
+│ @@ -334,6 +335,7 @@
+│          self._run_id = config.run_id
+│          self._deadline = deadline
+│          self._terminal_settlement_allowance = terminal_settlement_allowance
+│ +        self._checkpoint = checkpoint_runtime
+│          self._state: RunState = RunState.CREATED
+│          self._version: int = 0
+│          self._sequence: int = 0
+│ src/yantra/runtime/engine.py
+│ @@ -374,12 +374,20 @@
+│          error_code: str | None,
+│          *,
+│          settlement: bool = False,
+│ -    ) -> None:
+│ +        checkpoint: CheckpointBoundaryObservation | None = None,
+│ +    ) -> bool:
+│          """Commit one CAS-guarded transition and its sanitized event.
+│
+│          ``settlement`` marks a transition that is part of a terminal
+│          settlement sequence, so it may use the settlement allowance even though
+│          the intermediate state itself is not terminal.
+│ +
+│ +        ``checkpoint`` asks the host-composed checkpoint runtime to persist
+│ +        bounded retained metadata for this exact boundary and bind it to the
+│ +        same commit. The write is bounded by the run deadline. A refused,
+│ +        failed or over-budget write leaves the transition on its ordinary
+│ +        un-checkpointed path and returns ``False``; the caller still commits,
+│ +        and no uncommitted checkpoint becomes visible.
+│          """
+│          sequence = self._sequence + 1
+│          request = TransitionRequest.for_principal(
+│ @@ -401,6 +409,9 @@
+│              ),
+│              idempotency_key=f"run-transition:{self._run_id}:{sequence}",
+│          )
+│ +        checkpointed = False
+│ +        if checkpoint is not None:
+│ +            request, checkpointed = await self._attach_checkpoint(request, checkpoint)
+│          terminal = settlement or is_terminal_state(next_state)
+│          bound = self._deadline
+│          if terminal:
+│ @@ -413,6 +424,35 @@
+│          self._state = result.state
+│          self._version = result.version
+│          self._sequence = result.event_sequence
+│ +        return checkpointed
+│ +
+│ +    async def _attach_checkpoint(
+│ +        self,
+│ +        request: TransitionRequest,
+│ +        observation: CheckpointBoundaryObservation,
+│ +    ) -> tuple[TransitionRequest, bool]:
+│ +        """Bind retained metadata to the request inside the run deadline.
+│ +
+│ +        Any refusal or failure short of cancellation is reported as "not
+│ +        checkpointed": the run keeps its ordinary behaviour and no committed
+│ +        checkpoint references the abandoned document.
+│ +        """
+│ +        runtime = self._checkpoint
+│ +        if runtime is None:
+│ +            return request, False
+│ +        remaining = self._deadline - asyncio.get_running_loop().time()
+│ +        if remaining <= 0:
+│ +            raise TimeoutError
+│ +        try:
+│ +            async with asyncio.timeout(remaining):
+│ +                bound = await runtime.attach(request, observation=observation)
+│ +        except TimeoutError:
+│ +            return request, False
+│ +        except Exception:
+│ +            # A checkpoint is opt-in evidence, never a precondition for the
+│ +            # transition it describes. Cancellation is a BaseException.
+│ +            return request, False
+│ +        return bound, True
+│
+│      async def _commit_bounded(
+│          self,
+│ src/yantra/runtime/engine.py
+│ @@ -523,6 +523,7 @@
+│          worker_admission: bool = False,
+│          exact_grant_resolver: ExactGrantResolver | None = None,
+│          durable_effect_dispatch: DurableEffectDispatch | None = None,
+│ +        checkpoint_runtime: LocalCheckpointRuntime | None = None,
+│          terminal_settlement_allowance_seconds: float = (
+│              DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS
+│          ),
+│ src/yantra/runtime/engine.py
+│ @@ -588,6 +588,14 @@
+│          # effect through the durable A/B/C journal. Without it such calls fail
+│          # closed before dispatch; no other path widens durability.
+│          self.durable_effect_dispatch = durable_effect_dispatch
+│ +        # An explicit, host-composed checkpoint runtime. Without it a host run
+│ +        # commits exactly the transitions it committed before, with no
+│ +        # checkpoint rows and no artifact writes.
+│ +        if checkpoint_runtime is not None and not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance]
+│ +            checkpoint_runtime, LocalCheckpointRuntime
+│ +        ):
+│ +            raise TypeError("checkpoint_runtime must be a host-composed LocalCheckpointRuntime")
+│ +        self.checkpoint_runtime = checkpoint_runtime
+│          self.approval_provider = approval_provider
+│          self.approval_store = approval_store or InMemoryApprovalStore()
+│          if not 0 < approval_ttl_seconds <= 3600:
+│ src/yantra/runtime/engine.py
+│ @@ -664,6 +664,7 @@
+│              config,
+│              deadline=deadline,
+│              terminal_settlement_allowance=self.terminal_settlement_allowance_seconds,
+│ +            checkpoint_runtime=self.checkpoint_runtime,
+│          )
+│          await journal.ensure_session()
+│          # Only this run's own host can prove a durable effect journal; a memory
+│ src/yantra/runtime/engine.py
+│ @@ -767,6 +767,7 @@
+│          journal: _RunTransitionJournal | None = None,
+│          deadline: float | None = None,
+│          effect_authority: DurableEffectAuthority | None = None,
+│ +        checkpoint_runtime: LocalCheckpointRuntime | None = None,
+│      ) -> AgentRunResult:
+│          scheduler = self.admission
+│          scheduled = scheduler is not None
+│ @@ -776,6 +777,15 @@
+│          active_principal = principal if principal is not None else self.principal
+│          if not isinstance(active_principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise TypeError("principal must be a host-supplied Principal")
+│ +        # A checkpoint is host evidence for the same principal that owns the
+│ +        # durable run; a different one is a configuration error, not a silent
+│ +        # refusal, because it can only be composed by the embedding host.
+│ +        if journal is None:
+│ +            checkpoint_runtime = None
+│ +        elif checkpoint_runtime is not None and checkpoint_runtime.principal != active_principal:
+│ +            raise ConfigurationError(
+│ +                "checkpoint runtime principal must match the host principal for persisted runs"
+│ +            )
+│          state = RunState.CREATED
+│          trace: list[ExecutionTraceEntry] = []
+│          steps: list[AgentStep] = []
+│ src/yantra/runtime/engine.py
+│ @@ -814,13 +814,17 @@
+│              event: str,
+│              error_code: str | None = None,
+│              settlement: bool = False,
+│ +            checkpoint: CheckpointBoundaryObservation | None = None,
+│          ) -> None:
+│              nonlocal state
+│              validate_transition(state, target)
+│              # A host-backed run advances only after the transition commit is
+│              # confirmed; a failed commit raises before state or trace changes.
+│ +            checkpointed = False
+│              if journal is not None:
+│ -                await journal.commit(target, event, error_code, settlement=settlement)
+│ +                checkpointed = await journal.commit(
+│ +                    target, event, error_code, settlement=settlement, checkpoint=checkpoint
+│ +                )
+│              state = target
+│              trace.append(
+│                  ExecutionTraceEntry(
+│ src/yantra/runtime/engine.py
+│ @@ -780,12 +780,9 @@
+│          # A checkpoint is host evidence for the same principal that owns the
+│          # durable run; a different one is a configuration error, not a silent
+│          # refusal, because it can only be composed by the embedding host.
+│ -        if journal is None:
+│ -            checkpoint_runtime = None
+│ -        elif checkpoint_runtime is not None and checkpoint_runtime.principal != active_principal:
+│ -            raise ConfigurationError(
+│ -                "checkpoint runtime principal must match the host principal for persisted runs"
+│ -            )
+│ +        checkpoint_runtime = _resolved_checkpoint_runtime(
+│ +            journal, checkpoint_runtime, active_principal
+│ +        )
+│          state = RunState.CREATED
+│          trace: list[ExecutionTraceEntry] = []
+│          steps: list[AgentStep] = []
+│ src/yantra/runtime/engine.py
+│ @@ -138,7 +138,6 @@
+│
+│
+│  def _remaining_budget(
+│ -    config: AgentRunConfig,
+│      total_usage: TokenUsage | None,
+│      total_cost: Decimal | None,
+│      cost_known: bool,
+│ src/yantra/runtime/engine.py
+│ @@ -137,7 +137,28 @@
+│      return canonical_json_digest(value)
+│
+│
+│ +def _resolved_checkpoint_runtime(
+│ +    journal: _RunTransitionJournal | None,
+│ +    checkpoint_runtime: LocalCheckpointRuntime | None,
+│ +    principal: Principal,
+│ +) -> LocalCheckpointRuntime | None:
+│ +    """Return the checkpoint runtime a host-backed run may use.
+│ +
+│ +    Without a durable journal there is nothing to bind a checkpoint to, so the
+│ +    runtime is dropped and the legacy path stays identical. A runtime bound to
+│ +    another principal is a host configuration error.
+│ +    """
+│ +    if journal is None:
+│ +        return None
+│ +    if checkpoint_runtime is not None and checkpoint_runtime.principal != principal:
+│ +        raise ConfigurationError(
+│ +            "checkpoint runtime principal must match the host principal for persisted runs"
+│ +        )
+│ +    return checkpoint_runtime
+│ +
+│ +
+│  def _remaining_budget(
+│ +    config: AgentRunConfig,
+│      total_usage: TokenUsage | None,
+│      total_cost: Decimal | None,
+│      cost_known: bool,
+│ src/yantra/runtime/engine.py
+│ @@ -852,6 +852,18 @@
+│                      error_code=error_code,
+│                  )
+│              )
+│ +            if checkpoint is not None and not checkpointed:
+│ +                # Opt-in checkpointing failed or was refused; the transition is
+│ +                # still authoritative and nothing uncommitted is visible.
+│ +                trace.append(
+│ +                    ExecutionTraceEntry(
+│ +                        sequence=len(trace) + 1,
+│ +                        step_index=len(steps),
+│ +                        event="checkpoint_write_skipped",
+│ +                        state=state,
+│ +                        error_code="checkpoint_unavailable",
+│ +                    )
+│ +                )
+│
+│          def add_trace(
+│              event: str,
+│ src/yantra/runtime/engine.py
+│ @@ -1150,7 +1150,27 @@
+│                              "token_budget_exhausted",
+│                              "token budget exhausted",
+│                          )
+│ -                await set_state(RunState.WAITING_FOR_MODEL, event="model_waiting")
+│ +                # One settled boundary per model turn: no invocation is
+│ +                # pending, no model stream is open and every prior effect is
+│ +                # resolved. The retained metadata is committed against exactly
+│ +                # this state/version/cursor before the provider is ranged.
+│ +                await set_state(
+│ +                    RunState.WAITING_FOR_MODEL,
+│ +                    event="model_waiting",
+│ +                    checkpoint=(
+│ +                        None
+│ +                        if checkpoint_runtime is None
+│ +                        else CheckpointBoundaryObservation(
+│ +                            pending_external_attempts=(
+│ +                                1 if effect_tracker.unresolved else 0
+│ +                            ),
+│ +                            model_stream_open=False,
+│ +                            remaining_budget=_remaining_budget(
+│ +                                config, total_usage, total_cost, cost_known
+│ +                            ),
+│ +                        )
+│ +                    ),
+│ +                )
+│                  await release_execution_lease()
+│                  remaining_tokens = None
+│                  if config.token_budget is not None:
+│ src/yantra/runtime/engine.py
+│ @@ -1153,7 +1153,7 @@
+│                  # One settled boundary per model turn: no invocation is
+│                  # pending, no model stream is open and every prior effect is
+│                  # resolved. The retained metadata is committed against exactly
+│ -                # this state/version/cursor before the provider is ranged.
+│ +                # this state/version/cursor before the provider is contacted.
+│                  await set_state(
+│                      RunState.WAITING_FOR_MODEL,
+│                      event="model_waiting",
+│ src/yantra/runtime/engine.py
+│ @@ -155,6 +155,25 @@
+│              "checkpoint runtime principal must match the host principal for persisted runs"
+│          )
+│      return checkpoint_runtime
+│ +
+│ +
+│ +def _checkpoint_observation(
+│ +    checkpoint_runtime: LocalCheckpointRuntime | None,
+│ +    *,
+│ +    pending_external_attempts: int,
+│ +    config: AgentRunConfig,
+│ +    total_usage: TokenUsage | None,
+│ +    total_cost: Decimal | None,
+│ +    cost_known: bool,
+│ +) -> CheckpointBoundaryObservation | None:
+│ +    """Return the settled-boundary observation an opt-in run should checkpoint."""
+│ +    if checkpoint_runtime is None:
+│ +        return None
+│ +    return CheckpointBoundaryObservation(
+│ +        pending_external_attempts=pending_external_attempts,
+│ +        model_stream_open=False,
+│ +        remaining_budget=_remaining_budget(config, total_usage, total_cost, cost_known),
+│ +    )
+│
+│
+│  def _remaining_budget(
+│ src/yantra/runtime/engine.py
+│ @@ -1176,16 +1176,13 @@
+│                  await set_state(
+│                      RunState.WAITING_FOR_MODEL,
+│                      event="model_waiting",
+│ -                    checkpoint=(
+│ -                        None
+│ -                        if checkpoint_runtime is None
+│ -                        else CheckpointBoundaryObservation(
+│ -                            pending_external_attempts=(1 if effect_tracker.unresolved else 0),
+│ -                            model_stream_open=False,
+│ -                            remaining_budget=_remaining_budget(
+│ -                                config, total_usage, total_cost, cost_known
+│ -                            ),
+│ -                        )
+│ +                    checkpoint=_checkpoint_observation(
+│ +                        checkpoint_runtime,
+│ +                        pending_external_attempts=1 if effect_tracker.unresolved else 0,
+│ +                        config=config,
+│ +                        total_usage=total_usage,
+│ +                        total_cost=total_cost,
+│ +                        cost_known=cost_known,
+│                      ),
+│                  )
+│                  await release_execution_lease()
+│ src/yantra/runtime/engine.py
+│ @@ -856,9 +856,10 @@
+│              validate_transition(state, target)
+│              # A host-backed run advances only after the transition commit is
+│              # confirmed; a failed commit raises before state or trace changes.
+│ -            checkpointed = False
+│ +            # A checkpoint that the host runtime refuses or cannot write leaves
+│ +            # the transition on its ordinary path with no committed checkpoint.
+│              if journal is not None:
+│ -                checkpointed = await journal.commit(
+│ +                await journal.commit(
+│                      target, event, error_code, settlement=settlement, checkpoint=checkpoint
+│                  )
+│              state = target
+│ @@ -871,18 +872,6 @@
+│                      error_code=error_code,
+│                  )
+│              )
+│ -            if checkpoint is not None and not checkpointed:
+│ -                # Opt-in checkpointing failed or was refused; the transition is
+│ -                # still authoritative and nothing uncommitted is visible.
+│ -                trace.append(
+│ -                    ExecutionTraceEntry(
+│ -                        sequence=len(trace) + 1,
+│ -                        step_index=len(steps),
+│ -                        event="checkpoint_write_skipped",
+│ -                        state=state,
+│ -                        error_code="checkpoint_unavailable",
+│ -                    )
+│ -                )
+│
+│          def add_trace(
+│              event: str,
+│ src/yantra/runtime/engine.py
+│ @@ -1167,7 +1167,7 @@
+│                      event="model_waiting",
+│                      checkpoint=_checkpoint_observation(
+│                          checkpoint_runtime,
+│ -                        pending_external_attempts=1 if effect_tracker.unresolved else 0,
+│ +                        pending_external_attempts=int(effect_tracker.unresolved),
+│                          config=config,
+│                          total_usage=total_usage,
+│                          total_cost=total_cost,
+│ src/yantra/runtime/engine.py
+│ @@ -697,13 +697,18 @@
+│              )
+│          storage = host.storage
+│          deadline = asyncio.get_running_loop().time() + config.timeout_seconds
+│ +        # An opt-in checkpoint runtime is dropped unless this run is host-backed
+│ +        # and bound to the same principal; a mismatched one is a host error.
+│ +        checkpoint_runtime = _resolved_checkpoint_runtime(
+│ +            self.checkpoint_runtime, host.principal
+│ +        )
+│          journal = _RunTransitionJournal(
+│              storage,
+│              host.principal,
+│              config,
+│              deadline=deadline,
+│              terminal_settlement_allowance=self.terminal_settlement_allowance_seconds,
+│ -            checkpoint_runtime=self.checkpoint_runtime,
+│ +            checkpoint_runtime=checkpoint_runtime,
+│          )
+│          await journal.ensure_session()
+│          # Only this run's own host can prove a durable effect journal; a memory
+│ src/yantra/runtime/engine.py
+│ @@ -728,6 +728,7 @@
+│              journal=journal,
+│              deadline=deadline,
+│              effect_authority=effect_authority,
+│ +            checkpoint_runtime=checkpoint_runtime,
+│          )
+│
+│      @property
+│ src/yantra/runtime/engine.py
+│ @@ -138,18 +138,15 @@
+│
+│
+│  def _resolved_checkpoint_runtime(
+│ -    journal: _RunTransitionJournal | None,
+│      checkpoint_runtime: LocalCheckpointRuntime | None,
+│      principal: Principal,
+│  ) -> LocalCheckpointRuntime | None:
+│ -    """Return the checkpoint runtime a host-backed run may use.
+│ -
+│ -    Without a durable journal there is nothing to bind a checkpoint to, so the
+│ -    runtime is dropped and the legacy path stays identical. A runtime bound to
+│ -    another principal is a host configuration error.
+│ +    """Return the checkpoint runtime a persisted run may use.
+│ +
+│ +    A host-backed run is the only caller. A runtime bound to another principal
+│ +    is a host configuration error rather than a silent refusal, because only
+│ +    the embedding host can compose one.
+│      """
+│ -    if journal is None:
+│ -        return None
+│      if checkpoint_runtime is not None and checkpoint_runtime.principal != principal:
+│          raise ConfigurationError(
+│              "checkpoint runtime principal must match the host principal for persisted runs"
+│ src/yantra/runtime/engine.py
+│ @@ -819,12 +819,6 @@
+│          active_principal = principal if principal is not None else self.principal
+│          if not isinstance(active_principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise TypeError("principal must be a host-supplied Principal")
+│ -        # A checkpoint is host evidence for the same principal that owns the
+│ -        # durable run; a different one is a configuration error, not a silent
+│ -        # refusal, because it can only be composed by the embedding host.
+│ -        checkpoint_runtime = _resolved_checkpoint_runtime(
+│ -            journal, checkpoint_runtime, active_principal
+│ -        )
+│          state = RunState.CREATED
+│          trace: list[ExecutionTraceEntry] = []
+│          steps: list[AgentStep] = []
+│ src/yantra/runtime/engine.py
+│ @@ -847,14 +847,27 @@
+│              event: str,
+│              error_code: str | None = None,
+│              settlement: bool = False,
+│ -            checkpoint: CheckpointBoundaryObservation | None = None,
+│ +            checkpoint_boundary: bool = False,
+│          ) -> None:
+│              nonlocal state
+│              validate_transition(state, target)
+│              # A host-backed run advances only after the transition commit is
+│              # confirmed; a failed commit raises before state or trace changes.
+│ -            # A checkpoint that the host runtime refuses or cannot write leaves
+│ -            # the transition on its ordinary path with no committed checkpoint.
+│ +            # ``checkpoint_boundary`` marks the one settled point this loop may
+│ +            # checkpoint; a refused or failed write still commits the
+│ +            # transition and exposes no uncommitted checkpoint.
+│ +            checkpoint = (
+│ +                _checkpoint_observation(
+│ +                    checkpoint_runtime,
+│ +                    pending_external_attempts=int(effect_tracker.unresolved),
+│ +                    config=config,
+│ +                    total_usage=total_usage,
+│ +                    total_cost=total_cost,
+│ +                    cost_known=cost_known,
+│ +                )
+│ +                if checkpoint_boundary
+│ +                else None
+│ +            )
+│              if journal is not None:
+│                  await journal.commit(
+│                      target, event, error_code, settlement=settlement, checkpoint=checkpoint
+│ src/yantra/runtime/engine.py
+│ @@ -1175,14 +1175,7 @@
+│                  await set_state(
+│                      RunState.WAITING_FOR_MODEL,
+│                      event="model_waiting",
+│ -                    checkpoint=_checkpoint_observation(
+│ -                        checkpoint_runtime,
+│ -                        pending_external_attempts=int(effect_tracker.unresolved),
+│ -                        config=config,
+│ -                        total_usage=total_usage,
+│ -                        total_cost=total_cost,
+│ -                        cost_known=cost_known,
+│ -                    ),
+│ +                    checkpoint_boundary=True,
+│                  )
+│                  await release_execution_lease()
+│                  remaining_tokens = None
+│ tests/unit/test_v1_checkpoint_runtime.py
+│ @@ -0,0 +1,554 @@
+│ +"""Opt-in local checkpoint write and reload at one settled engine boundary.
+│ +
+│ +Every case drives the real engine, a real temporary SQLite database and a real
+│ +protected artifact root under ``tmp_path``. They prove that:
+│ +
+│ +* an enabled runtime commits one bounded retained document at the settled
+│ +  ``waiting_for_model`` boundary and that document reloads after a full reopen
+│ +  with the same owner, digest, state version and event cursor;
+│ +* a run without the opt-in commits no checkpoint and writes no artifact;
+│ +* an in-flight external attempt or an open model stream is refused before
+│ +  anything is written;
+│ +* a foreign principal, a tombstoned artifact, corrupted bytes or a mismatched
+│ +  expectation can never be used as checkpoint evidence;
+│ +* a reload writes nothing and grants no execution authority.
+│ +
+│ +No production database, artifact root or path outside the test directory is
+│ +used.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import os
+│ +import sqlite3
+│ +from collections.abc import AsyncGenerator
+│ +from contextlib import asynccontextmanager
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from typing import Any
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│ +from yantra.core.errors import RecordNotFoundError
+│ +from yantra.core.events import RunTransitionEvent
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification, ConfigEpoch, DisclosureSurface, SourceKind
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.core.states import RunState
+│ +from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.runtime import AgentExecutionEngine, AgentRunConfig, LocalHost, LocalPersistenceMode
+│ +from yantra.runtime.checkpoint_boundary import (
+│ +    CheckpointBoundaryMismatchError,
+│ +    CheckpointEvidenceError,
+│ +    CheckpointUnsafeBoundaryError,
+│ +)
+│ +from yantra.runtime.checkpoint_runtime import (
+│ +    CHECKPOINT_DESTINATION,
+│ +    CHECKPOINT_PURPOSE,
+│ +    CheckpointBoundaryObservation,
+│ +    CheckpointRetention,
+│ +    LocalCheckpointRuntime,
+│ +    LocalCheckpointStore,
+│ +)
+│ +from yantra.runtime.recovery import BudgetEnvelope
+│ +from yantra.storage.artifact_bytes import ArtifactByteReader
+│ +from yantra.storage.artifact_metadata import ArtifactTombstoneReason
+│ +from yantra.storage.artifact_read import ArtifactAccessTerms, ArtifactAuthoritySample
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +from yantra.storage.transitions import TransitionRequest
+│ +from yantra.tools import ToolRegistry
+│ +
+│ +NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│ +EPOCH = ConfigEpoch(
+│ +    version=1,
+│ +    schema_version=1,
+│ +    preference_digest="a" * 32,
+│ +    policy_version=1,
+│ +    grant_version=1,
+│ +    resource_ceiling_version=1,
+│ +)
+│ +
+│ +
+│ +def _principal(*, owner: UUID | None = None) -> Principal:
+│ +    owner_id = owner or uuid4()
+│ +    return Principal(
+│ … omitted 476 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_checkpoint_runtime.py
+│ @@ -300,7 +300,9 @@
+│      principal = _principal()
+│      async with _opened(tmp_path, principal=principal) as opened:
+│          config = _config()
+│ -        result = await opened.host_engine().run_with_host(opened.host, config)
+│ +        result = await _engine(
+│ +            principal=principal, checkpoint_runtime=opened.runtime
+│ +        ).run_with_host(opened.host, config)
+│
+│          assert result.state is RunState.COMPLETED
+│          rows = _query(
+│ tests/unit/test_v1_checkpoint_runtime.py
+│ @@ -34,7 +34,7 @@
+│  from yantra.core.errors import RecordNotFoundError
+│  from yantra.core.events import RunTransitionEvent
+│  from yantra.core.identity import Principal, TrustLevel
+│ -from yantra.core.lineage import Classification, ConfigEpoch, DisclosureSurface, SourceKind
+│ +from yantra.core.lineage import ConfigEpoch, DisclosureSurface
+│  from yantra.core.messages import Message, MessageRole, TextContent
+│  from yantra.core.states import RunState
+│  from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│ src/yantra/runtime/checkpoint_runtime.py
+│ @@ -389,6 +389,11 @@
+│          """Return the protected store this runtime writes and reads through."""
+│          return self._store
+│
+│ +    @property
+│ +    def retention(self) -> CheckpointRetention:
+│ +        """Return the host-provided identity every checkpoint is bound to."""
+│ +        return self._retention
+│ +
+│      async def attach(
+│          self,
+│          request: TransitionRequest,
+│ tests/unit/test_v1_checkpoint_runtime.py
+│ @@ -342,7 +342,7 @@
+│          assert retained.event_cursor == event_cursor
+│          assert retained.state_ref == state_ref
+│          assert retained.metadata_digest == digest
+│ -        assert retained.task_id == reopened.runtime._retention.task_id  # pyright: ignore[reportPrivateUsage]
+│ +        assert retained.task_id == reopened.runtime.retention.task_id
+│          # The run enforced no token or cost budget, so none is retained.
+│          assert retained.remaining_budget.tokens is None
+│          assert retained.remaining_budget.cost_usd is None
+│ tests/unit/test_v1_checkpoint_runtime.py
+│ @@ -180,7 +180,7 @@
+│
+│  def _private_root(tmp_path: Path) -> Path:
+│      root = tmp_path / "artifact-root"
+│ -    root.mkdir(mode=0o700)
+│ +    root.mkdir(mode=0o700, exist_ok=True)
+│      os.chmod(root, 0o700)
+│      return root
+│
+│ tests/unit/test_v1_checkpoint_runtime.py
+│ @@ -210,6 +210,7 @@
+│      *,
+│      principal: Principal | None = None,
+│      database_name: str = "local.db",
+│ +    retention: CheckpointRetention | None = None,
+│  ) -> AsyncGenerator[_Opened]:
+│      """Open one real SQLite host with a protected artifact checkpoint store."""
+│      who = principal or _principal()
+│ tests/unit/test_v1_checkpoint_runtime.py
+│ @@ -242,7 +242,7 @@
+│          principal=who,
+│          storage=storage,
+│          store=store,
+│ -        retention=_retention(),
+│ +        retention=retention or _retention(),
+│      )
+│      try:
+│          yield _Opened(
+│ tests/unit/test_v1_checkpoint_runtime.py
+│ @@ -321,7 +321,9 @@
+│          assert committed.event_cursor == 3
+│
+│      reopened_principal = principal
+│ -    async with _opened(tmp_path, principal=reopened_principal) as reopened:
+│ +    async with _opened(
+│ +        tmp_path, principal=reopened_principal, retention=opened.runtime.retention
+│ +    ) as reopened:
+│          retained = await reopened.runtime.reload(
+│              session_id=config.session_id,
+│              run_id=config.run_id,
+│ tests/unit/test_v1_checkpoint_runtime.py
+│ @@ -342,6 +342,11 @@
+│          assert retained.state_ref == state_ref
+│          assert retained.metadata_digest == digest
+│          assert retained.task_id == reopened.runtime.retention.task_id
+│ +        assert retained.definition_id == reopened.runtime.retention.definition_id
+│ +        assert retained.definition_digest == reopened.runtime.retention.definition_digest
+│ +        assert retained.policy_ref == reopened.runtime.retention.policy_ref
+│ +        assert retained.policy_digest == reopened.runtime.retention.policy_digest
+│ +        assert retained.authority_epoch == reopened.runtime.retention.authority_epoch
+│          # The run enforced no token or cost budget, so none is retained.
+│          assert retained.remaining_budget.tokens is None
+│          assert retained.remaining_budget.cost_usd is None
+│ docs/architecture/checkpoint-runtime.md
+│ @@ -0,0 +1,141 @@
+│ +# Local Checkpoint Runtime
+│ +
+│ +dream_build.md 13.1 requires a safe boundary to capture immutable definition
+│ +refs, task/run state, approved observations, remaining reservations and the
+│ +event cursor, and 13.3.1 requires recovery to resume from a *committed*
+│ +checkpoint rather than a partial stream. This module is the opt-in local
+│ +composition that finally writes and reloads one such checkpoint at a settled
+│ +ordinary engine boundary.
+│ +
+│ +`yantra.runtime.checkpoint_runtime` reuses three committed pieces: the
+│ +canonical [`RetainedCheckpoint`](safe-checkpoint-recovery.md) metadata, the
+│ +[`SafeCheckpointBoundary`](safe-checkpoint-boundary.md) refusal and reload
+│ +checks, and the ordered transition compare-and-set plus the principal-scoped
+│ +protected artifact store from
+│ +[`sqlite-artifact-writer`](sqlite-artifact-writer.md) and
+│ +[`artifact-verified-read`](artifact-verified-read.md). It adds no second
+│ +encoding, no fallback path and no execution authority.
+│ +
+│ +Status: implemented and unit-tested
+│ +(`tests/unit/test_v1_checkpoint_runtime.py`) against a real temporary SQLite
+│ +host with a real protected artifact root. Full message/history storage,
+│ +observation replay, checkpoints at other boundaries, automatic recovery
+│ +dispatch and durable-effect checkpointing are not part of this unit.
+│ +
+│ +## Public surface
+│ +
+│ +```text
+│ +LocalCheckpointRuntime.from_host(host, store=..., retention=...) -> LocalCheckpointRuntime
+│ +LocalCheckpointRuntime.attach(request, observation=...)          -> TransitionRequest
+│ +LocalCheckpointRuntime.reload(session_id=..., run_id=..., checkpoint_id=..., expected_state=...)
+│ +                                                                 -> RetainedCheckpoint
+│ +
+│ +LocalCheckpointStore.publish_metadata(retained, artifact_id=...)  -> str   # state_ref
+│ +LocalCheckpointStore.read_retained_metadata(checkpoint_id=..., state_ref=...) -> bytes
+│ +```
+│ +
+│ +- `CheckpointRetention` — host-provided task identity, definition id/digest,
+│ +  policy ref/digest and authority epoch. Every field comes from host
+│ +  configuration or committed facts; none is reachable from model output, tool
+│ +  arguments or transport settings.
+│ +- `CheckpointBoundaryObservation` — the settled-boundary facts the engine
+│ +  reports: pending external attempts, whether a model stream is open, and the
+│ +  bounded remaining budget. It has no field for message content, stream
+│ +  buffers, tool arguments, credentials or provider payloads.
+│ +
+│ +## Where the boundary is
+│ +
+│ +`AgentExecutionEngine` commits one checkpoint per model turn, carried on the
+│ +existing `running -> waiting_for_model` transition (`model_waiting`). That
+│ +point is settled by construction: the previous tool batch has been recorded and
+│ +`effect_tracker.require_resolved()` has passed, the provider invocation has not
+│ +started, and this engine never opens a streaming response. The engine derives
+│ +the facts itself — `pending_external_attempts` is the tracker's state and
+│ +`model_stream_open` is always false because `ModelGateway.generate` returns one
+│ +awaited response — so no callback can declare an unsafe boundary safe.
+│ +
+│ +The checkpoint rides an ordinary transition rather than a synthetic one: the
+│ +committed `state_version` and `event_cursor` are exactly the ones the
+│ +transition produces, which is what `SafeCheckpointBoundary` requires.
+│ +
+│ +## Write path
+│ +
+│ +1. `attach` checks the request scope against the trusted principal and refuses
+│ +   a non-settled observation or a terminal `next_state` **before writing
+│ +   anything**.
+│ +2. An opaque artifact UUID is chosen first and becomes `state_ref`
+│ +   (`artifact:<uuid>`). The canonical document is therefore encoded with its
+│ +   own locator, so the metadata digest never has to cover a document that
+│ +   contains itself.
+│ +3. The document is persisted through the host-bound, principal-scoped protected
+│ +   artifact writer. `publish_metadata` verifies the committed size and byte
+│ +   digest against the staged payload.
+│ +4. `SafeCheckpointBoundary.bind_transition` attaches the checkpoint to the
+│ +   request; the adapter's single transaction commits the run-version
+│ +   compare-and-set, the ordered event, the checkpoint row and the idempotency
+│ +   receipt.
+│ +
+│ +The write is bounded by the run's absolute deadline. A refused boundary, a
+│ … omitted 63 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_checkpoint_runtime.py
+│ @@ -319,6 +319,13 @@
+│          committed = await opened.storage.get_checkpoint(config.session_id, UUID(checkpoint_id))
+│          assert committed.state_version == 3
+│          assert committed.event_cursor == 3
+│ +        # The retained document never carries prompt or completion text.
+│ +        artifact_id = UUID(state_ref.split(":", 1)[1])
+│ +        record = await opened.storage.artifacts.get_artifact(artifact_id)
+│ +        payload = (opened.root / "artifacts" / record.digest[:2] / record.digest).read_bytes()
+│ +        assert b"hello" not in payload
+│ +        assert b"done" not in payload
+│ +        assert b"yantra.safe-checkpoint.v1" in payload
+│
+│      reopened_principal = principal
+│      async with _opened(
+Done. Summary of the unit:
+
+Changed files
+- src/yantra/runtime/checkpoint_runtime.py (new) — opt-in local checkpoint runtime: `LocalCheckpointStore` (protected artifact write/verified-lease read) + `LocalCheckpointRuntime` (safe-boundary bind/reload against a principal-bound store).
+- src/yantra/runtime/engine.py — `checkpoint_runtime=` constructor seam, journal checkpoint attachment bounded by the run deadline, and one checkpoint at the settled `running -> waiting_for_model` transition.
+- tests/unit/test_v1_checkpoint_runtime.py (new) — 10 cases on a real SQLite host with a real protected artifact root.
+- docs/architecture/checkpoint-runtime.md (new).
+
+How it works
+- Boundary: the ordinary `model_waiting` commit. The engine derives `pending_external_attempts` from the effect tracker and `model_stream_open=False` itself; no callback can declare an unsafe boundary safe, and `attach` refuses non-settled observations before writing anything.
+- Write: opaque `artifact:<uuid>` locator chosen first, canonical `RetainedCheckpoint` (host definition/policy/authority/task + state/version/cursor + bounded remaining budget, no observations/messages) persisted through the scoped protected writer, then bound to the same transition CAS. Failure/refusal/deadline leaves the run un-checkpointed; no uncommitted checkpoint is visible (the abandoned blob is an unreferenced orphan owned by the artifact sweep).
+- Reload: committed row via `get_checkpoint`, then `SafeCheckpointBoundary.reload` re-reads bytes under a live lease, releases it under a bounded shield, and revalidates digest/scope/state/version/cursor/locator. Missing, foreign, tombstoned, corrupted and mismatched evidence all fail closed; reload writes nothing and grants no authority.
+
+Verification actually run
+- `uv run pytest tests/unit/test_v1_checkpoint_runtime.py` — 10 passed.
+- `uv run pytest tests/unit/test_v1_local_run_transitions.py test_v1_checkpoint_boundary.py test_v1_safe_recovery.py test_agent_engine.py` — 114 passed.
+- Full `uv run pytest -q` — 2137 passed, 6 skipped (pre-existing live-PostgreSQL arm, `YANTRA_FIXTURE_POSTGRES_URL` unset).
+- `uv run ruff check .` / `ruff format --check .` — clean (221 files formatted).
+- `uv run pyright` — 0 errors.
+- No commit, no push. `dream_build.md` untouched by me.
+
+LANE NOTES
+- Constrained boundary: only `waiting_for_model` is checkpointed. It is the only point that is settled by construction in this loop (prior tools recorded + resolved, provider not yet invoked, no streaming response). Tool-intermediate and approval boundaries are deliberately out.
+- Pyright constraint shaped the code: `AgentExecutionEngine._run` is at its "too complex to analyze" ceiling, so the observation is built inside the `set_state` closure behind a `checkpoint_boundary=True` flag and the principal check lives in `run_with_host`; the call site stays a single `set_state(...)`.
+- `LocalHost.open` does not bind an artifact root, so the composed host in tests constructs `LocalHost(...)` directly around an artifact-enabled `SQLiteStorage`; real host wiring for artifacts remains a separate unit (host.py is outside this task's scope).
+- No skip/diagnostic trace entry for a refused checkpoint write (dropping it was required to keep `_run` within the complexity budget). Operators observe checkpointing by committed checkpoint rows per run; documented as a known limitation.
+- A checkpoint carries no observations, required evidence or approvals yet, so it is not resumable context on its own — message/history storage and recovery dispatch remain separate units. A failed CAS commit leaves an unreferenced artifact; pruning belongs to the artifact sweep worker that owns those storage files (I did not touch them).
+- Concurrent workers had unrelated modifications in `artifact_bytes.py`, `artifact_leases.py`, `sqlite_artifacts.py` and the persistence service; I left them alone and did not stage anything.
+
+session_id: local-d195b88b344a885e521725b62b1e47d318e1688836c2ec8181b70d4798ea5e05
+EXIT=0

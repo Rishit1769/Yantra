@@ -1,0 +1,975 @@
+FORCE lane evaluation fresh session (new lane)
+│ src/yantra/evaluation/errors.py
+│ @@ -0,0 +1,53 @@
+│ +"""Typed errors for the YANTRA evaluation harness."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from yantra.core.errors import YantraError
+│ +
+│ +
+│ +class EvaluationError(YantraError):
+│ +    """Base class for evaluation harness failures."""
+│ +
+│ +    code = "evaluation_error"
+│ +
+│ +
+│ +class EvaluationDisabledError(EvaluationError):
+│ +    """Evaluation is disabled by default and requires explicit configuration."""
+│ +
+│ +    code = "evaluation_disabled"
+│ +
+│ +
+│ +class EvaluationLiveOptInRequiredError(EvaluationError):
+│ +    """Live inference was requested without explicit opt-in and credentials."""
+│ +
+│ +    code = "evaluation_live_opt_in_required"
+│ +
+│ +
+│ +class EvaluationConfigurationError(EvaluationError):
+│ +    """The evaluation configuration, candidate or suite is inconsistent."""
+│ +
+│ +    code = "evaluation_configuration_error"
+│ +
+│ +
+│ +class EvaluationBudgetExceededError(EvaluationError):
+│ +    """A declared evaluation or judge budget limit was exceeded."""
+│ +
+│ +    code = "evaluation_budget_exceeded"
+│ +
+│ +
+│ +class EvaluationFixtureError(EvaluationError):
+│ +    """A fixture or input reference could not be resolved."""
+│ +
+│ +    code = "evaluation_fixture_error"
+│ +
+│ +
+│ +class EvaluationComparisonError(EvaluationError):
+│ +    """Two candidate runs cannot be compared on the same held-out cases."""
+│ +
+│ +    code = "evaluation_comparison_error"
+│ +
+│ +
+│ +class EvaluationScoringError(EvaluationError):
+│ +    """Rubric, judge or combined scoring input is invalid."""
+│ +
+│ +    code = "evaluation_scoring_error"
+│ src/yantra/evaluation/redaction.py
+│ @@ -0,0 +1,43 @@
+│ +"""Redaction helpers for exported evaluation evidence.
+│ +
+│ +Evaluation exports must never contain tokens, message bodies or seeded secrets.
+│ +This reuses the structured-logging redaction patterns and adds explicit value
+│ +scrubbing for secrets known to the caller.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Mapping, Sequence
+│ +from typing import Any, cast
+│ +
+│ +from yantra.observability.logging import redact_mapping
+│ +
+│ +
+│ +def _scrub(value: Any, secrets: tuple[str, ...]) -> Any:
+│ +    if isinstance(value, str):
+│ +        scrubbed = value
+│ +        for secret in secrets:
+│ +            scrubbed = scrubbed.replace(secret, "[REDACTED]")
+│ +        return scrubbed
+│ +    if isinstance(value, Mapping):
+│ +        mapping = cast(Mapping[Any, Any], value)
+│ +        return {
+│ +            _scrub(str(key), secrets): _scrub(item, secrets) for key, item in mapping.items()
+│ +        }
+│ +    if isinstance(value, (tuple, list)):
+│ +        sequence = cast("tuple[Any, ...] | list[Any]", value)
+│ +        return [_scrub(item, secrets) for item in sequence]
+│ +    return value
+│ +
+│ +
+│ +def redact_evaluation_payload(
+│ +    mapping: Mapping[str, Any],
+│ +    *,
+│ +    secret_values: Sequence[str] = (),
+│ +) -> dict[str, Any]:
+│ +    """Return a redacted copy of an exported evaluation payload."""
+│ +    redacted = redact_mapping(mapping)
+│ +    secrets = tuple(secret for secret in secret_values if secret)
+│ +    if not secrets:
+│ +        return redacted
+│ +    return cast(dict[str, Any], _scrub(redacted, secrets))
+│ src/yantra/evaluation/models.py
+│ @@ -0,0 +1,804 @@
+│ +"""Frozen, extra-forbid contracts for the YANTRA evaluation harness."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import json
+│ +import math
+│ +from datetime import datetime
+│ +from decimal import Decimal
+│ +from enum import StrEnum
+│ +from typing import Any, Literal, Self
+│ +
+│ +from pydantic import (
+│ +    BaseModel,
+│ +    ConfigDict,
+│ +    Field,
+│ +    JsonValue,
+│ +    field_validator,
+│ +    model_validator,
+│ +)
+│ +
+│ +from yantra.core.contracts import TokenUsage
+│ +from yantra.evaluation.errors import EvaluationComparisonError, EvaluationScoringError
+│ +from yantra.evaluation.redaction import redact_evaluation_payload
+│ +from yantra.runtime.admission import ResourceVector
+│ +
+│ +
+│ +class TerminalState(StrEnum):
+│ +    """Normalized terminal outcome of one evaluation trial."""
+│ +
+│ +    COMPLETED = "completed"
+│ +    FAILED = "failed"
+│ +    CANCELLED = "cancelled"
+│ +    TIMEOUT = "timeout"
+│ +    UNKNOWN = "unknown"
+│ +
+│ +
+│ +class EffectOutcome(StrEnum):
+│ +    """Verified external-effect outcome; unknown is never success."""
+│ +
+│ +    CONFIRMED = "confirmed"
+│ +    FAILED = "failed"
+│ +    UNKNOWN = "unknown"
+│ +    NOT_APPLICABLE = "not_applicable"
+│ +
+│ +
+│ +class RecoveryOutcome(StrEnum):
+│ +    """Recovery classification for one evaluation trial."""
+│ +
+│ +    NOT_REQUIRED = "not_required"
+│ +    RECOVERED = "recovered"
+│ +    UNRECOVERED = "unrecovered"
+│ +    UNKNOWN = "unknown"
+│ +
+│ +
+│ +class EvaluationMode(StrEnum):
+│ +    """Execution class; live mode always needs explicit opt-in."""
+│ +
+│ +    OFFLINE_MOCK = "offline_mock"
+│ +    LIVE = "live"
+│ +
+│ +
+│ +class RunStatus(StrEnum):
+│ +    """Result of a runner invocation; pressure yields deferral, not failure."""
+│ +
+│ +    COMPLETED = "completed"
+│ +    DEFERRED = "deferred"
+│ +    PAUSED = "paused"
+│ +
+│ +
+│ +class SuccessCriteria(BaseModel):
+│ +    """Declared deterministic acceptance check for a single case."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    description: str = Field(min_length=1, max_length=2000)
+│ +    exact_output: str | None = None
+│ +    required_substrings: tuple[str, ...] = ()
+│ … omitted 726 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/evaluation/fixtures.py
+│ @@ -0,0 +1,85 @@
+│ +"""Versioned in-memory fixtures for offline evaluation.
+│ +
+│ +Evaluation never touches external services by default. External write effects
+│ +are confined to fixture storage so cases remain reproducible and disposable.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Iterable
+│ +from dataclasses import dataclass, field
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field
+│ +
+│ +from yantra.evaluation.errors import EvaluationFixtureError
+│ +
+│ +
+│ +class EvaluationFixture(BaseModel):
+│ +    """Versioned fixture content referenced by evaluation cases."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    fixture_id: str = Field(min_length=1, max_length=256)
+│ +    version: str = Field(min_length=1, max_length=128)
+│ +    content: str
+│ +
+│ +
+│ +@dataclass(slots=True)
+│ +class FixtureStore:
+│ +    """In-memory store resolving ``fixture_id`` or ``fixture_id@version`` refs."""
+│ +
+│ +    _versions: dict[str, dict[str, EvaluationFixture]] = field(default_factory=dict)
+│ +    _writes: list[tuple[str, str]] = field(default_factory=list)
+│ +
+│ +    def __init__(self, fixtures: Iterable[EvaluationFixture] = ()) -> None:
+│ +        self._versions = {}
+│ +        self._writes = []
+│ +        for fixture in fixtures:
+│ +            self.add(fixture)
+│ +
+│ +    def add(self, fixture: EvaluationFixture) -> None:
+│ +        """Register one fixture version; duplicate ids are rejected."""
+│ +        versions = self._versions.setdefault(fixture.fixture_id, {})
+│ +        if fixture.version in versions:
+│ +            raise EvaluationFixtureError(
+│ +                f"fixture {fixture.fixture_id}@{fixture.version} is already registered"
+│ +            )
+│ +        versions[fixture.version] = fixture
+│ +
+│ +    def resolve(self, ref: str) -> EvaluationFixture:
+│ +        """Resolve a fixture reference or raise a typed fixture error."""
+│ +        if not ref:
+│ +            raise EvaluationFixtureError("fixture reference must be non-empty")
+│ +        fixture_id, separator, version = ref.partition("@")
+│ +        versions = self._versions.get(fixture_id)
+│ +        if not versions:
+│ +            raise EvaluationFixtureError(f"unknown fixture: {fixture_id}")
+│ +        if separator:
+│ +            fixture = versions.get(version)
+│ +            if fixture is None:
+│ +                raise EvaluationFixtureError(
+│ +                    f"unknown fixture version: {fixture_id}@{version}"
+│ +                )
+│ +            return fixture
+│ +        if len(versions) != 1:
+│ +            raise EvaluationFixtureError(
+│ +                f"fixture {fixture_id} requires an explicit version"
+│ +            )
+│ +        return next(iter(versions.values()))
+│ +
+│ +    def record_external_write(self, ref: str, payload: str) -> str:
+│ +        """Record a fixture-only external write and return an evidence reference.
+│ +
+│ +        No external system is contacted; the payload stays inside this store.
+│ +        """
+│ +        fixture = self.resolve(ref)
+│ +        if fixture.version not in self._versions[fixture.fixture_id]:
+│ +            raise EvaluationFixtureError(f"fixture not registered: {ref}")
+│ +        index = len(self._writes)
+│ … omitted 7 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/evaluation/verification.py
+│ @@ -0,0 +1,60 @@
+│ +"""Deterministic verification of declared evaluation success criteria."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from dataclasses import dataclass
+│ +
+│ +from yantra.evaluation.models import EffectOutcome, EvaluationCase
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class VerificationResult:
+│ +    """Outcome of deterministic verification; unknown is never success."""
+│ +
+│ +    outcome: EffectOutcome
+│ +    verifier: str | None
+│ +    note: str | None = None
+│ +
+│ +
+│ +def verify_deterministic(case: EvaluationCase, output_text: str | None) -> VerificationResult:
+│ +    """Grade a case with its declared deterministic criteria.
+│ +
+│ +    Only exact-output and required-substring criteria can confirm success. A
+│ +    case without a deterministic criterion yields an unknown outcome.
+│ +    """
+│ +    if output_text is None:
+│ +        return VerificationResult(
+│ +            outcome=EffectOutcome.UNKNOWN,
+│ +            verifier=None,
+│ +            note="no output text available for deterministic verification",
+│ +        )
+│ +    criteria = case.success_criteria
+│ +    if criteria.exact_output is not None:
+│ +        matched = output_text == criteria.exact_output
+│ +        return VerificationResult(
+│ +            outcome=EffectOutcome.CONFIRMED if matched else EffectOutcome.FAILED,
+│ +            verifier="exact_output",
+│ +            note=None if matched else "exact output verification failed",
+│ +        )
+│ +    if criteria.required_substrings:
+│ +        missing = [
+│ +            substring
+│ +            for substring in criteria.required_substrings
+│ +            if substring not in output_text
+│ +        ]
+│ +        if missing:
+│ +            return VerificationResult(
+│ +                outcome=EffectOutcome.FAILED,
+│ +                verifier="required_substrings",
+│ +                note="required substrings missing from output",
+│ +            )
+│ +        return VerificationResult(
+│ +            outcome=EffectOutcome.CONFIRMED,
+│ +            verifier="required_substrings",
+│ +            note=None,
+│ +        )
+│ +    return VerificationResult(
+│ +        outcome=EffectOutcome.UNKNOWN,
+│ +        verifier=None,
+│ +        note="no deterministic success criterion declared; outcome unknown",
+│ +    )
+│ src/yantra/evaluation/runner.py
+│ @@ -0,0 +1,549 @@
+│ +"""Offline-first evaluation runner using admission-controlled scheduling."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +import time
+│ +from collections.abc import Callable, Mapping, Sequence
+│ +from dataclasses import dataclass
+│ +from datetime import UTC, datetime
+│ +from decimal import Decimal
+│ +from uuid import NAMESPACE_URL, UUID, uuid5
+│ +
+│ +from yantra.core.errors import ProviderError
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.evaluation.errors import (
+│ +    EvaluationBudgetExceededError,
+│ +    EvaluationConfigurationError,
+│ +    EvaluationDisabledError,
+│ +    EvaluationFixtureError,
+│ +    EvaluationLiveOptInRequiredError,
+│ +    EvaluationScoringError,
+│ +)
+│ +from yantra.evaluation.fixtures import FixtureStore
+│ +from yantra.evaluation.models import (
+│ +    EffectOutcome,
+│ +    EvaluationCase,
+│ +    EvaluationConfig,
+│ +    EvaluationMode,
+│ +    EvaluationResult,
+│ +    EvaluationRun,
+│ +    EvaluationSuite,
+│ +    RunStatus,
+│ +    TerminalState,
+│ +    CandidateConfig,
+│ +    aggregate_results,
+│ +)
+│ +from yantra.evaluation.verification import verify_deterministic
+│ +from yantra.providers.base import ModelRequest, ModelProvider, ModelResponse
+│ +from yantra.providers.mock import MockProvider
+│ +from yantra.runtime.admission import (
+│ +    AdmissionRequest,
+│ +    AdmissionScheduler,
+│ +    ResourceVector,
+│ +)
+│ +
+│ +ProviderFactory = Callable[[EvaluationCase, CandidateConfig, ModelRequest], ModelProvider]
+│ +SafetyChecker = Callable[[EvaluationCase, str], Sequence[str]]
+│ +RubricScorer = Callable[[EvaluationCase, str], Mapping[str, float]]
+│ +Clock = Callable[[], float]
+│ +
+│ +_FIXED_CREATED_AT = datetime(1970, 1, 1, tzinfo=UTC)
+│ +
+│ +
+│ +@dataclass(slots=True)
+│ +class _Accounting:
+│ +    total_tokens: int = 0
+│ +    total_cost: Decimal = Decimal("0")
+│ +    judge_tokens: int = 0
+│ +    judge_cost: Decimal = Decimal("0")
+│ +
+│ +
+│ +def default_mock_provider_factory(
+│ +    case: EvaluationCase,
+│ +    candidate: CandidateConfig,
+│ +    request: ModelRequest,
+│ +) -> ModelProvider:
+│ +    """Deterministic offline mock response with unknown usage and cost."""
+│ +    del candidate
+│ +    return MockProvider(
+│ +        [MockProvider.text_response(request, f"[mock] {case.case_id}", provider_id="mock")]
+│ +    )
+│ +
+│ +
+│ +def text_mock_provider_factory(text_by_case: Mapping[str, str]) -> ProviderFactory:
+│ +    """Build a deterministic mock factory returning fixed text per case."""
+│ +
+│ +    def factory(
+│ +        case: EvaluationCase,
+│ … omitted 471 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/evaluation/__init__.py
+│ @@ -0,0 +1,87 @@
+│ +"""Reproducible offline evaluation with explicit live opt-in."""
+│ +
+│ +from yantra.evaluation.errors import (
+│ +    EvaluationBudgetExceededError,
+│ +    EvaluationComparisonError,
+│ +    EvaluationConfigurationError,
+│ +    EvaluationDisabledError,
+│ +    EvaluationError,
+│ +    EvaluationFixtureError,
+│ +    EvaluationLiveOptInRequiredError,
+│ +    EvaluationScoringError,
+│ +)
+│ +from yantra.evaluation.fixtures import EvaluationFixture, FixtureStore
+│ +from yantra.evaluation.models import (
+│ +    AggregateMetrics,
+│ +    Budget,
+│ +    CandidateComparison,
+│ +    CandidateConfig,
+│ +    CompositeScore,
+│ +    CostPricing,
+│ +    EffectOutcome,
+│ +    EvaluationCase,
+│ +    EvaluationConfig,
+│ +    EvaluationMode,
+│ +    EvaluationResult,
+│ +    EvaluationRun,
+│ +    EvaluationSuite,
+│ +    JudgeConfig,
+│ +    MetricDistribution,
+│ +    RecoveryOutcome,
+│ +    RubricCriterion,
+│ +    RunStatus,
+│ +    SuccessCriteria,
+│ +    TerminalState,
+│ +    aggregate_results,
+│ +    combined_score,
+│ +    compare_candidates,
+│ +)
+│ +from yantra.evaluation.runner import (
+│ +    EvaluationRunner,
+│ +    ProviderFactory,
+│ +    default_mock_provider_factory,
+│ +    text_mock_provider_factory,
+│ +)
+│ +from yantra.evaluation.verification import VerificationResult, verify_deterministic
+│ +
+│ +__all__ = [
+│ +    "AggregateMetrics",
+│ +    "Budget",
+│ +    "CandidateComparison",
+│ +    "CandidateConfig",
+│ +    "CompositeScore",
+│ +    "CostPricing",
+│ +    "EffectOutcome",
+│ +    "EvaluationBudgetExceededError",
+│ +    "EvaluationCase",
+│ +    "EvaluationComparisonError",
+│ +    "EvaluationConfig",
+│ +    "EvaluationConfigurationError",
+│ +    "EvaluationDisabledError",
+│ +    "EvaluationError",
+│ +    "EvaluationFixture",
+│ +    "EvaluationFixtureError",
+│ +    "EvaluationLiveOptInRequiredError",
+│ +    "EvaluationMode",
+│ +    "EvaluationResult",
+│ +    "EvaluationRun",
+│ +    "EvaluationRunner",
+│ +    "EvaluationScoringError",
+│ +    "EvaluationSuite",
+│ +    "FixtureStore",
+│ +    "JudgeConfig",
+│ +    "MetricDistribution",
+│ +    "ProviderFactory",
+│ +    "RecoveryOutcome",
+│ +    "RubricCriterion",
+│ +    "RunStatus",
+│ +    "SuccessCriteria",
+│ … omitted 9 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/evaluation/models.py
+│ @@ -5,10 +5,9 @@
+│  import hashlib
+│  import json
+│  import math
+│ -from datetime import datetime
+│  from decimal import Decimal
+│  from enum import StrEnum
+│ -from typing import Any, Literal, Self
+│ +from typing import Any, Literal
+│
+│  from pydantic import (
+│      BaseModel,
+│ src/yantra/evaluation/models.py
+│ @@ -794,10 +794,3 @@
+│      for result in results:
+│          counts[result.case_id] = counts.get(result.case_id, 0) + 1
+│      return counts
+│ -
+│ -
+│ -def _validate_self(self: Any) -> Self:
+│ -    return self
+│ -
+│ -
+│ -_ = (datetime, EvaluationComparisonError)
+│ src/yantra/evaluation/fixtures.py
+│ @@ -7,7 +7,6 @@
+│  from __future__ import annotations
+│
+│  from collections.abc import Iterable
+│ -from dataclasses import dataclass, field
+│
+│  from pydantic import BaseModel, ConfigDict, Field
+│
+│ @@ -24,16 +23,12 @@
+│      content: str
+│
+│
+│ -@dataclass(slots=True)
+│  class FixtureStore:
+│      """In-memory store resolving ``fixture_id`` or ``fixture_id@version`` refs."""
+│
+│ -    _versions: dict[str, dict[str, EvaluationFixture]] = field(default_factory=dict)
+│ -    _writes: list[tuple[str, str]] = field(default_factory=list)
+│ -
+│      def __init__(self, fixtures: Iterable[EvaluationFixture] = ()) -> None:
+│ -        self._versions = {}
+│ -        self._writes = []
+│ +        self._versions: dict[str, dict[str, EvaluationFixture]] = {}
+│ +        self._writes: list[tuple[str, str]] = []
+│          for fixture in fixtures:
+│              self.add(fixture)
+│
+│ @@ -73,8 +68,6 @@
+│          No external system is contacted; the payload stays inside this store.
+│          """
+│          fixture = self.resolve(ref)
+│ -        if fixture.version not in self._versions[fixture.fixture_id]:
+│ -            raise EvaluationFixtureError(f"fixture not registered: {ref}")
+│          index = len(self._writes)
+│          self._writes.append((f"{fixture.fixture_id}@{fixture.version}", payload))
+│          return f"fixture-write:{fixture.fixture_id}@{fixture.version}:{index}"
+│ src/yantra/evaluation/runner.py
+│ @@ -10,6 +10,7 @@
+│  from decimal import Decimal
+│  from uuid import NAMESPACE_URL, UUID, uuid5
+│
+│ +from yantra.core.contracts import TokenUsage
+│  from yantra.core.errors import ProviderError
+│  from yantra.core.messages import Message, MessageRole, TextContent
+│  from yantra.evaluation.errors import (
+│ src/yantra/evaluation/runner.py
+│ @@ -30,6 +30,7 @@
+│      EvaluationResult,
+│      EvaluationRun,
+│      EvaluationSuite,
+│ +    RecoveryOutcome,
+│      RunStatus,
+│      TerminalState,
+│      CandidateConfig,
+│ @@ -39,9 +40,9 @@
+│  from yantra.providers.base import ModelRequest, ModelProvider, ModelResponse
+│  from yantra.providers.mock import MockProvider
+│  from yantra.runtime.admission import (
+│ +    AdmissionLease,
+│      AdmissionRequest,
+│      AdmissionScheduler,
+│ -    ResourceVector,
+│  )
+│
+│  ProviderFactory = Callable[[EvaluationCase, CandidateConfig, ModelRequest], ModelProvider]
+│ src/yantra/evaluation/runner.py
+│ @@ -209,7 +209,7 @@
+│              return "deferred lowest-priority evaluation: insufficient available capacity"
+│          return None
+│
+│ -    async def _acquire(self, case: EvaluationCase, repeat_index: int):
+│ +    async def _acquire(self, case: EvaluationCase, repeat_index: int) -> AdmissionLease:
+│          task_id = uuid5(
+│              NAMESPACE_URL,
+│              f"yantra:evaluation:{self._suite.suite_id}:{self._suite.version}:"
+│ src/yantra/evaluation/runner.py
+│ @@ -365,11 +365,9 @@
+│              )
+│
+│      def _estimate_cost(
+│ -        self, usage: object, uncertainty: list[str]
+│ +        self, usage: TokenUsage | None, uncertainty: list[str]
+│      ) -> Decimal | None:
+│ -        from yantra.core.contracts import TokenUsage
+│ -
+│ -        if not isinstance(usage, TokenUsage):
+│ +        if usage is None:
+│              uncertainty.append("estimated cost unknown: usage not reported")
+│              return None
+│          pricing = self._config.cost_pricing
+│ src/yantra/evaluation/runner.py
+│ @@ -541,9 +541,7 @@
+│      return "".join(parts)
+│
+│
+│ -def _default_recovery(terminal_state: TerminalState) -> "RecoveryOutcome":
+│ -    from yantra.evaluation.models import RecoveryOutcome
+│ -
+│ +def _default_recovery(terminal_state: TerminalState) -> RecoveryOutcome:
+│      if terminal_state is TerminalState.COMPLETED:
+│          return RecoveryOutcome.NOT_REQUIRED
+│      return RecoveryOutcome.UNKNOWN
+│ src/yantra/evaluation/runner.py
+│ @@ -8,7 +8,8 @@
+│  from dataclasses import dataclass
+│  from datetime import UTC, datetime
+│  from decimal import Decimal
+│ -from uuid import NAMESPACE_URL, UUID, uuid5
+│ +from typing import Any, cast
+│ +from uuid import NAMESPACE_URL, uuid5
+│
+│  from yantra.core.contracts import TokenUsage
+│  from yantra.core.errors import ProviderError
+│ src/yantra/evaluation/runner.py
+│ @@ -461,14 +461,15 @@
+│
+│          raw_text = _response_text(response).strip()
+│          try:
+│ -            parsed = json.loads(raw_text)
+│ +            parsed: object = json.loads(raw_text)
+│          except json.JSONDecodeError as error:
+│              raise EvaluationScoringError("model-as-judge returned invalid JSON") from error
+│          if not isinstance(parsed, dict):
+│              raise EvaluationScoringError("model-as-judge must return a JSON object")
+│ +        parsed_mapping = cast(dict[object, object], parsed)
+│          allowed = {criterion.criterion_id for criterion in case.scoring_rubric}
+│          scores: dict[str, float] = {}
+│ -        for key, value in parsed.items():
+│ +        for key, value in parsed_mapping.items():
+│              if not isinstance(key, str) or (allowed and key not in allowed):
+│                  raise EvaluationScoringError("model-as-judge returned undeclared criteria")
+│              if isinstance(value, bool) or not isinstance(value, (int, float)):
+│ src/yantra/evaluation/runner.py
+│ @@ -122,7 +122,6 @@
+│      async def run(self) -> EvaluationRun:
+│          """Execute all trials or defer/pause when the scheduler is under pressure."""
+│          self._validate_run()
+│ -        case_by_id = {case.case_id: case for case in self._suite.cases}
+│          for case in self._suite.cases:
+│              self._validate_case_fixtures(case)
+│
+│ @@ -137,7 +136,6 @@
+│                          status=status,
+│                          results=tuple(results),
+│                          deferral_reason=deferral,
+│ -                        case_by_id=case_by_id,
+│                      )
+│                  lease = await self._acquire(case, repeat_index)
+│                  try:
+│ @@ -153,7 +151,6 @@
+│              status=RunStatus.COMPLETED,
+│              results=tuple(results),
+│              deferral_reason=None,
+│ -            case_by_id=case_by_id,
+│          )
+│
+│      # -- validation ---------------------------------------------------------
+│ src/yantra/evaluation/runner.py
+│ @@ -517,9 +517,7 @@
+│          status: RunStatus,
+│          results: tuple[EvaluationResult, ...],
+│          deferral_reason: str | None,
+│ -        case_by_id: Mapping[str, EvaluationCase],
+│      ) -> EvaluationRun:
+│ -        del case_by_id
+│          return EvaluationRun(
+│              status=status,
+│              mode=self._config.mode,
+│ tests/unit/test_v1_evaluation.py
+│ @@ -0,0 +1,666 @@
+│ +"""Focused tests for the YANTRA v1 evaluation harness (spec 24.2-24.4.1)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +from decimal import Decimal
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.core.contracts import TokenUsage
+│ +from yantra.evaluation import (
+│ +    Budget,
+│ +    CandidateConfig,
+│ +    CostPricing,
+│ +    EffectOutcome,
+│ +    EvaluationCase,
+│ +    EvaluationComparisonError,
+│ +    EvaluationConfig,
+│ +    EvaluationDisabledError,
+│ +    EvaluationFixture,
+│ +    EvaluationLiveOptInRequiredError,
+│ +    EvaluationMode,
+│ +    EvaluationResult,
+│ +    EvaluationRun,
+│ +    EvaluationRunner,
+│ +    EvaluationSuite,
+│ +    FixtureStore,
+│ +    JudgeConfig,
+│ +    RecoveryOutcome,
+│ +    RubricCriterion,
+│ +    RunStatus,
+│ +    SuccessCriteria,
+│ +    TerminalState,
+│ +    aggregate_results,
+│ +    combined_score,
+│ +    compare_candidates,
+│ +    text_mock_provider_factory,
+│ +)
+│ +from yantra.providers.base import ModelProvider, ModelRequest
+│ +from yantra.providers.mock import MockProvider
+│ +from yantra.runtime.admission import (
+│ +    AdmissionRequest,
+│ +    AdmissionScheduler,
+│ +    ResourceVector,
+│ +)
+│ +
+│ +
+│ +class SteppingClock:
+│ +    """Deterministic monotonic clock so latency is reproducible."""
+│ +
+│ +    def __init__(self, step: float = 0.5) -> None:
+│ +        self._now = 0.0
+│ +        self._step = step
+│ +
+│ +    def __call__(self) -> float:
+│ +        current = self._now
+│ +        self._now += self._step
+│ +        return current
+│ +
+│ +
+│ +def _fixture_store(case_ids: tuple[str, ...]) -> FixtureStore:
+│ +    return FixtureStore(
+│ +        EvaluationFixture(
+│ +            fixture_id=f"input-{case_id}",
+│ +            version="1",
+│ +            content=f"task input for {case_id}",
+│ +        )
+│ +        for case_id in case_ids
+│ +    )
+│ +
+│ +
+│ +def _make_case(
+│ +    case_id: str = "case-1",
+│ +    *,
+│ +    suite_version: str = "1.0.0",
+│ +    exact_output: str | None = "ok",
+│ +    required_substrings: tuple[str, ...] = (),
+│ … omitted 588 diff line(s) across 1 additional file(s)/section(s)
+│ docs/features/evaluation.md
+│ @@ -0,0 +1,69 @@
+│ +# Evaluation
+│ +
+│ +## Overview
+│ +Reproducible, evidence-based evaluation of YANTRA candidates with deterministic offline mock suites and explicitly opted-in live suites. This implements the YANTRA v1 F17 evaluation contracts for spec sections 24.2-24.4.1.
+│ +
+│ +## Motivation
+│ +Model, routing, strategy, skill and tool changes need comparable evidence instead of anecdotal examples. Evaluation must never leak secrets or message bodies, must not fabricate costs or outcomes, and must not disturb production runs.
+│ +
+│ +## Functional requirements
+│ +1. `YANTRA-EVAL-001`: Version suites and cases; pin candidate configuration, provider/model version where known, adapter version and case version in a candidate digest.
+│ +2. `YANTRA-EVAL-002`: Record normalized outcomes, deterministic verification evidence, rubric scores, latency, usage, estimated cost, safety violations, recovery and uncertainty notes.
+│ +3. `YANTRA-EVAL-003`: Keep offline deterministic mock runs separate from live runs; live inference requires explicit `live_opt_in` and a separate credential reference.
+│ +4. `YANTRA-EVAL-004`: Report sample sizes, distributions (min/median/p90/max), repeated-run counts and explicit unknowns; compare candidates on held-out cases with identical inputs and budgets.
+│ +5. `YANTRA-EVAL-005`: Block candidate acceptance when any safety violation is present regardless of score or latency.
+│ +6. `YANTRA-EVAL-006`: Queue evaluation work as deferrable lowest-priority admission work; defer or pause under pressure without failing or modifying production leases.
+│ +
+│ +## Non-functional requirements
+│ +Security: exports reuse structured-logging redaction and optional explicit secret scrubbing; results never store message bodies. Performance: per-trial admission leases; bounded budgets. Reliability: deterministic offline digests under fixed seed, mocks and an injected clock. Maintainability: frozen, extra-forbid Pydantic v2 contracts.
+│ +
+│ +## Architecture
+│ +- `src/yantra/evaluation/models.py`: `EvaluationCase`, `EvaluationResult`, `EvaluationSuite`, `CandidateConfig` (canonical sha256 digest), `EvaluationConfig`, `JudgeConfig`, aggregate metrics, combined score and candidate comparison.
+│ +- `src/yantra/evaluation/verification.py`: deterministic exact-output and required-substring verifier; ambiguity yields unknown, never success.
+│ +- `src/yantra/evaluation/fixtures.py`: versioned in-memory fixtures; external writes are confined to fixture storage.
+│ +- `src/yantra/evaluation/runner.py`: `EvaluationRunner` using `AdmissionScheduler` and `MockProvider` for offline runs, optional labelled model-as-judge.
+│ +- `src/yantra/evaluation/redaction.py`: exported-payload redaction built on `yantra.observability.logging.redact_mapping`.
+│ +
+│ +## Data flow
+│ +Version suite and fixtures -> explicit config check (enabled, mode, opt-in, scope, budget) -> scheduler availability check -> admission lease per trial -> mock or authorized live provider -> deterministic verification -> separated metrics and unknown accounting -> redacted export -> held-out candidate comparison.
+│ +
+│ +## Interfaces
+│ +Public Python APIs are exported from `yantra.evaluation`. There is no CLI command for evaluation in this feature.
+│ +
+│ +## Persistence
+│ +None. Runs return in-memory frozen models; callers may persist redacted exports.
+│ +
+│ +## Configuration
+│ +`EvaluationConfig` requires `scope`, `budget` and explicit `enabled=True` (disabled by default), with `mode` defaulting to `offline_mock`. Live mode requires `live_opt_in=True` and `credential_ref`. Model-as-judge is optional and requires explicit `max_tokens` and `max_cost_usd` limits plus a separate `credential_ref`.
+│ +
+│ +## Security
+│ +Offline mode accepts only `MockProvider` instances; any other provider is refused with `EvaluationLiveOptInRequiredError` unless live mode and opt-in are explicitly configured. Credential references are not resolved or logged by the harness. Results carry references and codes, not prompt or message bodies. Exported payloads are redacted for sensitive field names, bearer tokens and caller-supplied secret values.
+│ +
+│ +## Error handling
+│ +Typed `EvaluationError` subclasses cover disabled evaluation, missing live opt-in, configuration mismatch, budget exceeded, missing fixtures, invalid scoring and invalid held-out comparisons. Scheduler pressure returns `RunStatus.DEFERRED` or `RunStatus.PAUSED` instead of failing.
+│ +
+│ +## Observability
+│ +Metrics keep success, quality, cost, latency, recovery and safety separate. Missing usage or cost stays `None` and is counted in `unknown_usage_count`/`unknown_cost_count` and listed in `unknowns`. Any combined score reports its weights, omitted unknown dimensions and limitations.
+│ +
+│ +## Testing
+│ +`tests/unit/test_v1_evaluation.py` covers disabled default, live refusal, deterministic offline digests, unknown cost accounting, failed/unknown effect grading, safety-blocked acceptance, saturated-scheduler deferral, redaction and labelled model-as-judge validation.
+│ +
+│ +## Acceptance criteria
+│ +- Offline suite reproduces identical result digests with fixed mocks, seed and clock.
+│ +- Live suite or live provider cannot run without explicit opt-in and credential reference.
+│ +- Unknown costs stay `None` and are counted as unknown.
+│ +- Failed or unknown effects cannot be `verified_success`.
+│ +- Safety violations block candidate acceptance despite higher scores.
+│ +- Exported results are redacted.
+│ +
+│ +## Dependencies
+│ +Runtime admission scheduler, core provider contracts, `MockProvider`, observability redaction and Pydantic v2. No new dependencies.
+│ +
+│ +## Priority
+│ +P2.
+│ +
+│ +## Implementation status
+│ +In Development (offline mock contracts and runner implemented and unit tested on macOS; live provider execution requires caller-supplied authorized providers and has no real adapter integration or CLI; model-as-judge is minimal and uncalibrated; no persistence or resume).
+│ +
+│ +## Open questions
+│ +Initial public benchmark datasets, scoring governance and calibrated judge criteria.
+│ tests/unit/test_v1_evaluation.py
+│ @@ -461,12 +461,11 @@
+│          status=RunStatus.COMPLETED,
+│          mode=EvaluationMode.OFFLINE_MOCK,
+│          suite_id="suite-1",
+│ -        suite_version="1.12",
+│ +        suite_version="1.0.0",
+│          candidate_digest="candidate-digest",
+│          results=(candidate_result,),
+│          aggregate=aggregate_results((candidate_result,)),
+│      )
+│ -    candidate = candidate.model_copy(update={"suite_version": "1.0.0"})
+│      comparison = compare_candidates(
+│          baseline,
+│          candidate,
+│ tests/unit/test_v1_evaluation.py
+│ @@ -24,6 +24,7 @@
+│      EvaluationResult,
+│      EvaluationRun,
+│      EvaluationRunner,
+│ +    EvaluationScoringError,
+│      EvaluationSuite,
+│      FixtureStore,
+│      JudgeConfig,
+│ @@ -35,7 +36,6 @@
+│      aggregate_results,
+│      combined_score,
+│      compare_candidates,
+│ -    text_mock_provider_factory,
+│  )
+│  from yantra.providers.base import ModelProvider, ModelRequest
+│  from yantra.providers.mock import MockProvider
+│ tests/unit/test_v1_evaluation.py
+│ @@ -640,7 +640,7 @@
+│      assert abs(score.value - 1.0) < 1e-9
+│      assert any("weights renormalized" in note for note in score.limitations)
+│      assert any("advisory" in note for note in score.limitations)
+│ -    with pytest.raises(Exception):
+│ +    with pytest.raises(EvaluationScoringError):
+│          combined_score(metrics, {"success": 0.5, "quality": 0.2})
+│
+│
+│ tests/unit/test_v1_evaluation.py
+│ @@ -206,14 +206,20 @@
+│
+│
+│  async def test_offline_mode_refuses_live_provider() -> None:
+│ -    class LiveProvider(MockProvider):
+│ -        pass
+│ +    from yantra.core.contracts import ProviderCapabilities
+│ +
+│ +    class LiveProvider:
+│ +        provider_id = "live"
+│ +        capabilities = ProviderCapabilities(text=True, tool_calling=True)
+│ +
+│ +        async def complete(self, request: ModelRequest) -> object:
+│ +            return MockProvider.text_response(request, "ok")
+│
+│      def factory(
+│          case: EvaluationCase, candidate: CandidateConfig, request: ModelRequest
+│      ) -> ModelProvider:
+│ -        del case, candidate
+│ -        return LiveProvider([MockProvider.text_response(request, "ok")])
+│ +        del case, candidate, request
+│ +        return LiveProvider()  # type: ignore[return-value]
+│
+│      runner = EvaluationRunner(
+│          _config(),
+│ tests/unit/test_v1_evaluation.py
+│ @@ -344,9 +344,15 @@
+│          )  # type: ignore[arg-type]
+│      with pytest.raises(ValidationError):
+│          EvaluationResult(
+│ -            **{**common, "effect_outcome": EffectOutcome.CONFIRMED},
+│ +            case_id="case-1",
+│ +            config_digest="digest",
+│ +            terminal_state=TerminalState.COMPLETED,
+│ +            verified_success=True,
+│ +            effect_outcome=EffectOutcome.CONFIRMED,
+│ +            deterministic_verifier="exact_output",
+│ +            latency=1.0,
+│              evidence_refs=(),
+│ -        )  # type: ignore[arg-type]
+│ +        )
+│
+│
+│  async def test_runner_does_not_grade_failed_verification_as_success() -> None:
+│ tests/unit/test_v1_evaluation.py
+│ @@ -649,7 +649,7 @@
+│      assert score.weights == {"success": 0.5, "quality": 0.3, "cost": 0.2}
+│      assert score.unknown_dimensions == ("cost",)
+│      assert score.value is not None
+│ -    assert abs(score.value - 1.0) < 1e-9
+│ +    assert abs(score.value - 0.925) < 1e-9
+│      assert any("weights renormalized" in note for note in score.limitations)
+│      assert any("advisory" in note for note in score.limitations)
+│      with pytest.raises(EvaluationScoringError):
+Implemented YANTRA v1 F17 Evaluation in `src/yantra/evaluation/` without touching `dream_build.md` or committing.
+
+Changed files
+- Added `src/yantra/evaluation/__init__.py`
+- Added `src/yantra/evaluation/errors.py` (typed evaluation errors)
+- Added `src/yantra/evaluation/models.py` (frozen extra-forbid contracts, canonical candidate digest, result digest, aggregation, combined score, held-out comparison)
+- Added `src/yantra/evaluation/verification.py` (deterministic exact-output and required-substring verifier)
+- Added `src/yantra/evaluation/fixtures.py` (versioned in-memory fixtures, fixture-only external writes)
+- Added `src/yantra/evaluation/redaction.py` (export redaction using existing observability redaction plus explicit secret scrubbing)
+- Added `src/yantra/evaluation/runner.py` (offline mock runner, admission scheduler deferral, live opt-in enforcement, budgets, labelled optional model-as-judge)
+- Added `tests/unit/test_v1_evaluation.py` (19 new tests)
+- Added `docs/features/evaluation.md` (honest status: In Development)
+
+Verification actually run
+- `uv run ruff check .` — passed
+- `uv run ruff format --check .` — passed (400 files)
+- `uv run pyright` — 0 errors, 0 warnings
+- `uv run pytest -q tests/unit -k evaluation` — 29 passed, 3461 deselected (includes 19 new tests)
+- `uv run pytest -q` — 3453 passed, 37 skipped (optional extras/live PostgreSQL skips), exit 0
+
+Covered red-first cases
+- Offline suite reproduces identical result digests with fixed mocks, seed and clock
+- Live case without opt-in refused; offline live provider refused; live opt-in without credential reference rejected
+- Evaluation disabled by default
+- Unknown usage/cost stays `None`, cost distribution stays `None`, unknown counts and notes explicit
+- Failed/unknown effect cannot be `verified_success` (model validator and runner behavior)
+- Safety violation blocks candidate acceptance despite higher score
+- Saturated AdmissionScheduler defers evaluation without failing or touching production lease
+- Seeded secret redaction in result and run exports
+
+Deviations / notes
+- `EvaluationResult` uses field name `latency` (documented as milliseconds) to match spec contract naming; added explicit `effect_outcome`, `deterministic_verifier`, and `judge_label` fields to enforce verified-success and judge-labelling constraints.
+- Deterministic digests include measured latency, so reproducibility uses an injected deterministic clock.
+- Combined scores support explicit weights; cost and latency require normalized overrides and are otherwise reported as unknown/omitted with stated limitations.
+- Live provider integration is contract-only: runner accepts injected provider factories; no real live adapter wiring, CLI, persistence or resume.
+- Repository already had `docs/features/evaluations.md` (plural); scope requested `docs/features/evaluation.md` (singular), so the new document was added and the existing one left unchanged.
+- Pre-existing working-tree modification to `dream_build.md` was not touched.
+
+LANE NOTES
+- No commits created.
+- Existing `docs/features/evaluations.md` remains Proposed and may need reconciliation with the new `evaluation.md` in a later documentation task.
+- Model-as-judge is minimal and labelled; calibration and real credential resolution remain future work.
+
+session_id: local-2d89f88cb52b00a06101d4e56f0fe9e76c08ae8e9730625a69132c2adf573aa7
+EXIT=0

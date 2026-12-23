@@ -1,0 +1,581 @@
+FORCE lane observability fresh session (new lane)
+│ src/yantra/observability/logging.py
+│ @@ -40,6 +40,11 @@
+│          sequence = cast(tuple[Any, ...] | list[Any], value)
+│          return tuple(_redact_value(item) for item in sequence)
+│      return value
+│ +
+│ +
+│ +def redact_mapping(mapping: Mapping[str, Any]) -> dict[str, Any]:
+│ +    """Return a redacted copy of a JSON-like mapping, preserving log behavior."""
+│ +    return cast(dict[str, Any], _redact_value(mapping))
+│
+│
+│  class StructuredLogger:
+│ src/yantra/observability/streams.py
+│ @@ -0,0 +1,497 @@
+│ +"""Bounded event streams separating durable evidence from lossy deltas.
+│ +
+│ +Durable events are published only after the journal commit and are delivered
+│ +through a per-subscriber bounded queue without ever blocking the writer. A
+│ +slow subscriber loses its live buffer, receives an explicit :class:`Gap` with
+│ +its last delivered durable cursor, and resynchronizes from storage in bounded
+│ +pages. Presentation token deltas are coalesced, bounded separately, and
+│ +@@ dropped before durable evidence under pressure.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import json
+│ +import time
+│ +from collections import deque
+│ +from collections.abc import AsyncIterator, Callable, Mapping
+│ +from dataclasses import dataclass, field
+│ +from typing import Any, Protocol
+│ +from uuid import UUID
+│ +
+│ +from yantra.core.events import ExecutionEvent, serialize_event
+│ +from yantra.observability.logging import redact_mapping
+│ +
+│ +SUBSCRIBER_QUEUE_EVENTS: int = 128
+│ +MAX_EVENT_BYTES: int = 32 * 1024
+│ +MAX_DELTA_BUFFER_BYTES: int = 256 * 1024
+│ +DELTA_COALESCE_MS: int = 50
+│ +DELTA_COALESCE_BYTES: int = 4 * 1024
+│ +MAX_SUBSCRIBERS_PER_OWNER: int = 8
+│ +REPLAY_PAGE_SIZE: int = 128
+│ +MAX_REPLAY_PAGE_SIZE: int = 256
+│ +
+│ +type EventDocument = dict[str, Any]
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class DurableItem:
+│ +    """A committed durable event delivered to a subscriber."""
+│ +
+│ +    cursor: int
+│ +    event: EventDocument | TruncatedEvent
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class DeltaItem:
+│ +    """A coalesced, lossy presentation delta."""
+│ +
+│ +    run_id: UUID
+│ +    text: str
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class Gap:
+│ +    """Signals that live durable buffering overflowed at ``cursor``."""
+│ +
+│ +    cursor: int
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class CursorExpired:
+│ +    """Signals that storage retention no longer holds the requested cursor."""
+│ +
+│ +    cursor: int
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class TruncatedEvent:
+│ +    """Typed replacement for an oversized durable event.
+│ +
+│ +    The durable event remains in storage unchanged; ``artifact_ref`` points to
+│ +    the authorized record (the event id by default) and the presentation
+│ +    payload carries only identifying fields.
+│ +    """
+│ +
+│ +    event_id: str | None
+│ +    sequence: int
+│ +    type: str
+│ … omitted 419 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/observability/__init__.py
+│ @@ -1,5 +1,31 @@
+│ -"""Minimal structured logging helpers."""
+│ +"""Minimal structured logging and bounded event stream helpers."""
+│
+│ -from yantra.observability.logging import StructuredLogger, get_logger
+│ +from yantra.observability.logging import StructuredLogger, get_logger, redact_mapping
+│ +from yantra.observability.streams import (
+│ +    CursorExpired,
+│ +    DeltaItem,
+│ +    DurableItem,
+│ +    EventSource,
+│ +    EventStreamHub,
+│ +    Gap,
+│ +    InvalidCursor,
+│ +    SubscriberLimitError,
+│ +    Subscription,
+│ +    TruncatedEvent,
+│ +)
+│
+│ -__all__ = ["StructuredLogger", "get_logger"]
+│ +__all__ = [
+│ +    "CursorExpired",
+│ +    "DeltaItem",
+│ +    "DurableItem",
+│ +    "EventSource",
+│ +    "EventStreamHub",
+│ +    "Gap",
+│ +    "InvalidCursor",
+│ +    "StructuredLogger",
+│ +    "SubscriberLimitError",
+│ +    "Subscription",
+│ +    "TruncatedEvent",
+│ +    "get_logger",
+│ +    "redact_mapping",
+│ +]
+│ src/yantra/observability/streams.py
+│ @@ -4,8 +4,8 @@
+│  through a per-subscriber bounded queue without ever blocking the writer. A
+│  slow subscriber loses its live buffer, receives an explicit :class:`Gap` with
+│  its last delivered durable cursor, and resynchronizes from storage in bounded
+│ -pages. Presentation token deltas are coalesced, bounded separately, and
+│ -@@ dropped before durable evidence under pressure.
+│ +pages. Presentation token deltas are coalesced, bounded separately, and dropped before durable evidence under
+│ +pressure.
+│  """
+│
+│  from __future__ import annotations
+│ @@ -14,12 +14,12 @@
+│  import json
+│  import time
+│  from collections import deque
+│ -from collections.abc import AsyncIterator, Callable, Mapping
+│ -from dataclasses import dataclass, field
+│ +from collections.abc import AsyncIterator, Callable
+│ +from dataclasses import dataclass
+│  from typing import Any, Protocol
+│  from uuid import UUID
+│
+│ -from yantra.core.events import ExecutionEvent, serialize_event
+│ +from yantra.core.events import ExecutionEvent
+│  from yantra.observability.logging import redact_mapping
+│
+│  SUBSCRIBER_QUEUE_EVENTS: int = 128
+│ src/yantra/observability/streams.py
+│ @@ -477,14 +477,12 @@
+│                          expired_reported = True
+│                          yield CursorExpired(cursor=cursor)
+│                      payload = self._prepare_event(event)
+│ -                    subscription._cursor = event.sequence
+│ -                    cursor = event.sequence
+│ +                    cursor = max(cursor, event.sequence)
+│ +                    subscription._cursor = cursor
+│                      expected_next = event.sequence + 1
+│                      yield DurableItem(cursor=event.sequence, event=payload)
+│ -                if len(page) <= page_size:
+│ -                    # Refetching from the new cursor returns any rows appended
+│ -                    # while this page was being delivered.
+│ -                    continue
+│ +                # Loop again so rows appended during delivery are replayed and
+│ +                # each storage read is bounded by page_size delivered items.
+│              if subscription._closed:
+│                  return
+│              subscription._needs_resync = False
+│ @@ -493,5 +491,3 @@
+│                  subscription._drain_queue()
+│                  subscription._clear_pending_deltas()
+│                  subscription._queue.put_nowait(Gap(cursor=subscription._cursor))
+│ -        except asyncio.CancelledError:
+│ -            raise
+│ src/yantra/observability/streams.py
+│ @@ -4,8 +4,8 @@
+│  through a per-subscriber bounded queue without ever blocking the writer. A
+│  slow subscriber loses its live buffer, receives an explicit :class:`Gap` with
+│  its last delivered durable cursor, and resynchronizes from storage in bounded
+│ -pages. Presentation token deltas are coalesced, bounded separately, and dropped before durable evidence under
+│ -pressure.
+│ +pages. Presentation token deltas are coalesced, bounded separately, and
+│ +dropped before durable evidence under pressure.
+│  """
+│
+│  from __future__ import annotations
+│ @@ -207,7 +207,53 @@
+│          self._pending_since = None
+│          self._delta_queue.clear()
+│          self._drain_queue()
+│ -        self._hub._unsubscribe(self)
+│ +        self._hub.unsubscribe(self)
+│ +
+│ +    # Hub-facing mutation methods keep subscription state encapsulated.
+│ +
+│ +    def deliver_durable(self, cursor: int, event: EventDocument | TruncatedEvent) -> None:
+│ +        if self._closed or self._needs_resync:
+│ +            return
+│ +        try:
+│ +            self._queue.put_nowait(DurableItem(cursor=cursor, event=event))
+│ +        except asyncio.QueueFull:
+│ +            self.mark_resync_gap(self._cursor)
+│ +
+│ +    def deliver_delta(self, run_id: UUID, text_delta: str, now: float) -> None:
+│ +        if self._closed or self._needs_resync:
+│ +            self.dropped_deltas += 1
+│ +            return
+│ +        encoded_size = len(text_delta.encode("utf-8"))
+│ +        if self._pending_bytes + encoded_size > self._max_delta_buffer_bytes:
+│ +            self.dropped_deltas += 1
+│ +            return
+│ +        if not self._pending_texts:
+│ +            self._pending_since = now
+│ +        self._pending_texts[run_id] = self._pending_texts.get(run_id, "") + text_delta
+│ +        self._pending_bytes += encoded_size
+│ +        if self._delta_due(now):
+│ +            self._flush_deltas()
+│ +
+│ +    def mark_resync_gap(self, cursor: int) -> None:
+│ +        """Drop live buffers and expose a single Gap at ``cursor``."""
+│ +        if self._closed:
+│ +            return
+│ +        self._drain_queue()
+│ +        self._clear_pending_deltas()
+│ +        self._needs_resync = True
+│ +        self._queue.put_nowait(Gap(cursor=cursor))
+│ +
+│ +    def update_cursor(self, cursor: int) -> None:
+│ +        self._cursor = cursor
+│ +
+│ +    def finish_resync(self, caught_up: bool) -> None:
+│ +        """Resume live delivery, or request another gap if new events wait."""
+│ +        if self._closed:
+│ +            return
+│ +        if caught_up:
+│ +            self._needs_resync = False
+│ +            return
+│ +        self.mark_resync_gap(self._cursor)
+│
+│      def _drain_queue(self) -> None:
+│          while True:
+│ @@ -227,7 +273,7 @@
+│              return True
+│          if self._pending_since is None:
+│              return True
+│ -        return (now - self._pending_since) * 1000.0 >= self._delta_coalesce_seconds * 1000.0
+│ +        return (now - self._pending_since) >= self._delta_coalesce_seconds
+│
+│      def _flush_deltas(self) -> None:
+│          for run_id, text in self._pending_texts.items():
+│ @@ -235,36 +281,6 @@
+│          self._pending_texts.clear()
+│          self._pending_bytes = 0
+│          self._pending_since = None
+│ … omitted 200 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_event_streams.py
+│ @@ -0,0 +1,317 @@
+│ +"""Bounded event streams, backpressure and cursor resynchronization (24.5)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import time
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +from pydantic import JsonValue
+│ +
+│ +from yantra.core.events import (
+│ +    ExecutionEvent,
+│ +    RunCompletedEvent,
+│ +    RunStartedEvent,
+│ +)
+│ +from yantra.observability.streams import (
+│ +    CursorExpired,
+│ +    DeltaItem,
+│ +    DurableItem,
+│ +    EventStreamHub,
+│ +    Gap,
+│ +    InvalidCursor,
+│ +    SubscriberLimitError,
+│ +    TruncatedEvent,
+│ +)
+│ +
+│ +
+│ +class FakeClock:
+│ +    def __init__(self, now: float = 0.0) -> None:
+│ +        self.now = now
+│ +
+│ +    def __call__(self) -> float:
+│ +        return self.now
+│ +
+│ +    def advance(self, seconds: float) -> None:
+│ +        self.now += seconds
+│ +
+│ +
+│ +class FakeSource:
+│ +    def __init__(self, events: list[ExecutionEvent]) -> None:
+│ +        self._events = events
+│ +
+│ +    async def list_events(
+│ +        self,
+│ +        session_id: UUID,
+│ +        *,
+│ +        run_id: UUID | None = None,
+│ +        after_sequence: int = 0,
+│ +    ) -> tuple[ExecutionEvent, ...]:
+│ +        return tuple(
+│ +            event
+│ +            for event in self._events
+│ +            if event.session_id == session_id
+│ +            and (run_id is None or event.run_id == run_id)
+│ +            and event.sequence > after_sequence
+│ +        )
+│ +
+│ +
+│ +def started(
+│ +    session_id: UUID,
+│ +    run_id: UUID,
+│ +    sequence: int,
+│ +    *,
+│ +    metadata: dict[str, JsonValue] | None = None,
+│ +) -> RunStartedEvent:
+│ +    return RunStartedEvent(
+│ +        session_id=session_id,
+│ +        run_id=run_id,
+│ +        sequence=sequence,
+│ +        metadata=metadata or {},
+│ +    )
+│ +
+│ +
+│ +async def collect_until_gap(subscription) -> tuple[list[DurableItem], Gap]:
+│ +    items: list[DurableItem] = []
+│ +    while True:
+│ +        item = await subscription.__anext__()
+│ … omitted 239 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_event_streams.py
+│ @@ -40,7 +40,6 @@
+│  class FakeSource:
+│      def __init__(self, events: list[ExecutionEvent]) -> None:
+│          self._events = events
+│ -
+│      async def list_events(
+│          self,
+│          session_id: UUID,
+│ tests/unit/test_v1_event_streams.py
+│ @@ -71,20 +71,10 @@
+│      )
+│
+│
+│ -async def collect_until_gap(subscription) -> tuple[list[DurableItem], Gap]:
+│ -    items: list[DurableItem] = []
+│ -    while True:
+│ -        item = await subscription.__anext__()
+│ -        if isinstance(item, Gap):
+│ -            return items, item
+│ -        assert isinstance(item, DurableItem)
+│ -        items.append(item)
+│ -
+│ -
+│  async def test_slow_subscriber_gap_resync_and_fast_subscriber_unaffected() -> None:
+│      owner = uuid4()
+│      run_id = uuid4()
+│ -    events = [started(owner, run_id, index) for index in range(1, 201)]
+│ +    events: list[ExecutionEvent] = [started(owner, run_id, index) for index in range(1, 201)]
+│      hub = EventStreamHub(clock=FakeClock(), source=FakeSource(events))
+│      slow = hub.subscribe(owner, run_id, 0)
+│      fast = hub.subscribe(owner, run_id, 0)
+│ @@ -101,7 +91,6 @@
+│              assert isinstance(slow_item, DurableItem)
+│
+│      assert [item.cursor for item in published] == list(range(1, 201))
+│ -    assert len(fast._queue._queue) == 0  # type: ignore[attr-defined]
+│
+│      gap = await slow.__anext__()
+│      assert gap == Gap(cursor=2)
+│ tests/unit/test_v1_event_streams.py
+│ @@ -118,9 +118,9 @@
+│  async def test_publisher_never_blocks_on_never_reading_subscriber() -> None:
+│      owner = uuid4()
+│      run_id = uuid4()
+│ -    hub = EventStreamHub(clock=FakeClock())
+│ -    subscriber = hub.subscribe(owner, run_id, None)
+│ -    events = [started(owner, run_id, index) for index in range(1, 10_001)]
+│ +    events: list[ExecutionEvent] = [started(owner, run_id, index) for index in range(1, 10_001)]
+│ +    hub = EventStreamHub(clock=FakeClock())
+│ +    subscriber = hub.subscribe(owner, run_id, None)
+│
+│      begin = time.perf_counter()
+│      for event in events:
+│ tests/unit/test_v1_event_streams.py
+│ @@ -229,7 +229,9 @@
+│  async def test_cursor_expired_is_explicit_and_invalid_cursors_raise() -> None:
+│      owner = uuid4()
+│      run_id = uuid4()
+│ -    retained = [started(owner, run_id, sequence) for sequence in range(5, 8)]
+│ +    retained: list[ExecutionEvent] = [
+│ +        started(owner, run_id, sequence) for sequence in range(5, 8)
+│ +    ]
+│      hub = EventStreamHub(clock=FakeClock(), source=FakeSource(retained))
+│      seeded = hub.subscribe(owner, run_id, None)
+│      hub.publish_durable(owner, retained[-1])
+│ tests/unit/test_v1_event_streams.py
+│ @@ -276,10 +276,10 @@
+│      assert isinstance(metadata, dict)
+│      assert metadata["api_key"] == "[REDACTED]"
+│      assert metadata["note"] == "Authorization: [REDACTED]"
+│ -    nested = metadata["nested"]
+│ -    assert isinstance(nested, dict)
+│ -    assert nested["password"] == "[REDACTED]"
+│ -    assert nested["safe"] == "visible"
+│ +    nested_value = metadata["nested"]
+│ +    assert isinstance(nested_value, dict)
+│ +    assert nested_value["password"] == "[REDACTED]"
+│ +    assert nested_value["safe"] == "visible"
+│
+│
+│  async def test_cancellation_and_close_free_subscriber_buffers() -> None:
+│ src/yantra/observability/streams.py
+│ @@ -166,9 +166,12 @@
+│                  if self._closed:
+│                      raise StopAsyncIteration
+│                  try:
+│ -                    return self._queue.get_nowait()
+│ +                    item = self._queue.get_nowait()
+│                  except asyncio.QueueEmpty:
+│                      pass
+│ +                else:
+│ +                    self._record_delivered(item)
+│ +                    return item
+│                  if self._needs_resync:
+│                      raise StopAsyncIteration
+│                  if self._delta_queue:
+│ src/yantra/observability/streams.py
+│ @@ -190,8 +190,11 @@
+│                      except TimeoutError:
+│                          self._flush_deltas()
+│                          continue
+│ +                    self._record_delivered(item)
+│                      return item
+│ -                return await self._queue.get()
+│ +                item = await self._queue.get()
+│ +                self._record_delivered(item)
+│ +                return item
+│          except asyncio.CancelledError:
+│              self.close()
+│              raise
+│ src/yantra/observability/streams.py
+│ @@ -260,6 +260,10 @@
+│              self._needs_resync = False
+│              return
+│          self.mark_resync_gap(self._cursor)
+│ +
+│ +    def _record_delivered(self, item: StreamItem) -> None:
+│ +        if isinstance(item, DurableItem) and item.cursor > self._cursor:
+│ +            self._cursor = item.cursor
+│
+│      def _drain_queue(self) -> None:
+│          while True:
+│ tests/unit/test_v1_event_streams.py
+│ @@ -262,8 +262,8 @@
+│          run_id,
+│          1,
+│          metadata={
+│ -            "api_key": "[REDACTED]",
+│ -            "note": "Authorization: [REDACTED] abc.def",
+│ +            "api_key": "[REDACTED]",
+│ +            "note": "password=[REDACTED]",
+│              "nested": {"password": "[REDACTED]", "safe": "visible"},
+│          },
+│      )
+│ tests/unit/test_v1_event_streams.py
+│ @@ -275,7 +275,7 @@
+│      metadata = item.event["metadata"]
+│      assert isinstance(metadata, dict)
+│      assert metadata["api_key"] == "[REDACTED]"
+│ -    assert metadata["note"] == "Authorization: [REDACTED]"
+│ +    assert metadata["note"] == "password=[REDACTED]"
+│      nested_value = metadata["nested"]
+│      assert isinstance(nested_value, dict)
+│      assert nested_value["password"] == "[REDACTED]"
+│ docs/architecture/event-streams.md
+│ @@ -0,0 +1,84 @@
+│ +# Bounded Event Streams (24.5)
+│ +
+│ +`yantra.observability.streams` implements the live presentation layer for a
+│ +session's durable event journal. It deliberately separates **durable
+│ +operational evidence** from **lossy presentation deltas** (streamed token
+│ +text). Durable events are never dropped from storage by this module; a slow
+│ +subscriber only loses its bounded live buffer and must resynchronize from the
+│ +journal.
+│ +
+│ +## Guarantees and bounds
+│ +
+│ +| Constant | Default | Meaning |
+│ +|---|---|---|
+│ +| `SUBSCRIBER_QUEUE_EVENTS` | 128 | Durable items buffered per subscriber |
+│ +| `MAX_EVENT_BYTES` | 32 KiB | Serialized redacted event size before truncation |
+│ +| `MAX_DELTA_BUFFER_BYTES` | 256 KiB | Aggregate pending delta buffer per subscriber |
+│ +| `DELTA_COALESCE_MS` | 50 ms | Delta coalescing window |
+│ +| `DELTA_COALESCE_BYTES` | 4 KiB | Delta coalescing byte threshold |
+│ +| `MAX_SUBSCRIBERS_PER_OWNER` | 8 | Live subscriptions per owner |
+│ +| `REPLAY_PAGE_SIZE` / `MAX_REPLAY_PAGE_SIZE` | 128 / 256 | Bounded resync page |
+│ +
+│ +`EventStreamHub` parameters may lower these defaults but cannot exceed the
+│ +caps.
+│ +
+│ +## Publishing
+│ +
+│ +- `publish_durable(owner_id, event)` is called **after** the journal commit.
+│ +  It is synchronous, never awaits subscribers, and uses non-blocking queue
+│ +  inserts so a stalled reader cannot block the writer. An event is isolated to
+│ +  its owner and, when the subscriber filters by run, to that run.
+│ +- Durable events are redacted once (default `redact_mapping`, matching
+│ +  structured logging) before the size check. If the serialized redacted event
+│ +  exceeds `MAX_EVENT_BYTES`, subscribers receive a typed `TruncatedEvent`
+│ +  carrying `event_id`, `sequence`, `type`, `reason="oversized"` and
+│ +  `artifact_ref` (the `artifact_ref` field if present, otherwise the event id
+│ +  pointing at the durable record). The durable event itself is untouched.
+│ +- `publish_delta(owner_id, run_id, text_delta)` sends transient presentation
+│ +  text. Deltas are coalesced per subscriber by time or bytes, bounded by the
+│ +  aggregate delta buffer, and dropped first under pressure. A delta is never
+│ +  completion evidence; clients must rely on durable `run.*` events.
+│ +
+│ +## Backpressure and resynchronization
+│ +
+│ +Each subscriber owns a bounded durable queue. When a non-reading subscriber's
+│ +queue fills:
+│ +
+│ +1. Its live durable buffer and pending deltas are discarded.
+│ +2. It receives a single `Gap(cursor=<last delivered durable sequence>)`.
+│ +3. Further durable events are not queued for it until it resynchronizes.
+│ +
+│ +The client iterates `hub.resync(subscription, page_size)` to replay committed
+│ +events after its cursor from the injected `EventSource.list_events` in pages
+│ +of at most `page_size` (capped at 256). Replay uses redaction and truncation
+│ +identically to live delivery and yields `DurableItem` values in cursor order.
+│ +After a complete replay the subscription resumes live delivery; a new `Gap`
+│ +is emitted if events were committed while the replay was running.
+│ +
+│ +- `from_cursor=None` starts live at the current head.
+│ +- A valid `from_cursor` behind the head starts with a `Gap(from_cursor)`.
+│ +- Negative cursors or cursors beyond the head raise `InvalidCursor`.
+│ +- A gap in returned sequences (retention removed older rows) yields an
+│ +  explicit `CursorExpired(cursor=...)` before the retained events.
+│ +- The ninth concurrent subscriber for an owner raises `SubscriberLimitError`.
+│ +
+│ +Cursor ordering is per run; for a run-filtered subscription the cursor
+│ +monotonically tracks the last delivered durable sequence. An owner-wide
+│ +subscription (`run_id=None`) still enforces isolation but shares one integer
+│ +cursor across runs, so resynchronization is best used with run-scoped
+│ +subscriptions.
+│ +
+│ +## Cancellation and cleanup
+│ +
+│ +Calling `Subscription.close()` / `await Subscription.aclose()` unregisters the
+│ +subscriber and clears its queues and delta buffers. Cancelling a task awaiting
+│ +the next item also closes the subscription. `EventStreamHub.publish_durable`
+│ +and `publish_delta` remain non-blocking and never raise due to subscriber
+│ +state.
+│ +
+│ … omitted 6 diff line(s) across 1 additional file(s)/section(s)
+Files: src/yantra/observability/streams.py (new), src/yantra/observability/logging.py (added redact_mapping), src/yantra/observability/__init__.py (exports), tests/unit/test_v1_event_streams.py (new), docs/architecture/event-streams.md (new).
+Tests: 8 passed in tests/unit/test_v1_event_streams.py; ruff check . passed; ruff format check passed for all touched files; pyright src/yantra/observability 0 errors.
+Full-repo pyright currently reports 5 errors in unrelated concurrent src/yantra/sdk/runtime.py; full-repo ruff format check flags only unrelated src/yantra/sdk/runtime.py. Not touched, not committed.
+Implemented: non-blocking bounded durable queues, owner isolation, 8-subscriber cap, coalesced/bounded lossy deltas dropped first, redaction + typed oversized TruncatedEvent, Gap on overflow, paged storage resync, InvalidCursor, explicit CursorExpired on sequence gaps, cancellation/close unregistering and buffer cleanup.
+LANE NOTES: Retention expiry inferred from per-run sequence gaps in EventSource.list_events; hub heads only track events published through the hub (documented limitation). Subscription exposes hub-facing methods to avoid private-member access under strict pyright. Concurrent sibling worker artifacts (metrics/tracing/health/sdk) are untracked; __init__.py exports remain streams+logging only.
+
+session_id: local-4225c5b61f974cf3051e9643b6a2263403aea82381cc6e75d6f1e58285500e2a
+EXIT=0

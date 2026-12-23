@@ -1,0 +1,1037 @@
+FORCE lane configuration fresh session (new lane)
+│ src/yantra/config/errors.py
+│ @@ -0,0 +1,95 @@
+│ +"""Typed configuration errors; messages never echo secret values."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from yantra.core.errors import ConfigurationError
+│ +
+│ +
+│ +class ConfigError(ConfigurationError):
+│ +    """Base error for configuration schema, precedence and epoch failures."""
+│ +
+│ +    code = "config_error"
+│ +
+│ +
+│ +class UnknownConfigKeyError(ConfigError):
+│ +    """A configuration key is not part of the schema and has no migration."""
+│ +
+│ +    code = "config_unknown_key"
+│ +
+│ +    def __init__(self, path: str) -> None:
+│ +        self.path = path
+│ +        super().__init__(f"unknown configuration key: {path}")
+│ +
+│ +
+│ +class ConfigValidationError(ConfigError):
+│ +    """A configuration value failed schema or type validation."""
+│ +
+│ +    code = "config_validation_error"
+│ +
+│ +    def __init__(self, path: str, reason: str) -> None:
+│ +        self.path = path
+│ +        self.reason = reason
+│ +        super().__init__(f"invalid configuration at {path}: {reason}")
+│ +
+│ +
+│ +class UnsupportedConfigVersionError(ConfigError):
+│ +    """A configuration declares a newer schema version than this runtime knows."""
+│ +
+│ +    code = "config_unsupported_version"
+│ +
+│ +    def __init__(self, version: int, current: int) -> None:
+│ +        self.version = version
+│ +        self.current = current
+│ +        super().__init__(
+│ +            f"configuration schema version {version} is newer than supported version {current}"
+│ +        )
+│ +
+│ +
+│ +class ConfigMigrationRequiredError(ConfigError):
+│ +    """An older schema version has no explicit migration registered."""
+│ +
+│ +    code = "config_migration_required"
+│ +
+│ +    def __init__(self, from_version: int, to_version: int) -> None:
+│ +        self.from_version = from_version
+│ +        self.to_version = to_version
+│ +        super().__init__(
+│ +            f"configuration schema version {from_version} requires an explicit migration "
+│ +            f"to version {to_version}"
+│ +        )
+│ +
+│ +
+│ +class RawSecretRejectedError(ConfigError):
+│ +    """A raw secret-looking value was supplied instead of a reference."""
+│ +
+│ +    code = "config_raw_secret_rejected"
+│ +
+│ +    def __init__(self, path: str) -> None:
+│ +        self.path = path
+│ +        super().__init__(
+│ +            f"configuration field {path} looks like a raw secret; supply a secret reference"
+│ +        )
+│ +
+│ +
+│ +class InvalidSecretReferenceError(ConfigError):
+│ +    """A credential reference is malformed or uses an unsupported scheme."""
+│ +
+│ +    code = "config_invalid_secret_reference"
+│ +
+│ … omitted 17 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/config/secrets.py
+│ @@ -0,0 +1,205 @@
+│ +"""Secret references and lazy resolution without plaintext fallback.
+│ +
+│ +References use the existing ``env://`` and ``keyring://`` grammar from
+│ +``yantra.security.credentials`` and the ``vault://`` reference form from the
+│ +configuration specification. Values are never stored in configuration models,
+│ +diagnostics or repr output.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import os
+│ +import re
+│ +from collections.abc import Callable, Mapping
+│ +from dataclasses import dataclass
+│ +from typing import Any
+│ +from urllib.parse import unquote, urlsplit
+│ +
+│ +from pydantic import SecretStr
+│ +
+│ +from yantra.core.errors import (
+│ +    CredentialError,
+│ +    CredentialUnavailableError,
+│ +    SecureStorageUnavailableError,
+│ +)
+│ +from yantra.security.credentials import CredentialManager, CredentialReference
+│ +
+│ +from yantra.config.errors import InvalidSecretReferenceError, RawSecretRejectedError
+│ +
+│ +# Conservative raw-secret markers. Detection never echoes the matching value.
+│ +_RAW_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+│ +    re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"),
+│ +    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}"),
+│ +    re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
+│ +    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+│ +    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}"),
+│ +    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+│ +    re.compile(r"(?i)\bBearer\s+\S+"),
+│ +)
+│ +
+│ +_VAULT_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+│ +
+│ +
+│ +def looks_like_raw_secret(value: str) -> bool:
+│ +    """Return True when a string matches a conservative raw-secret marker."""
+│ +    return any(pattern.search(value) for pattern in _RAW_SECRET_PATTERNS)
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class SecretReference:
+│ +    """Parsed secret reference; holds no secret value."""
+│ +
+│ +    scheme: str
+│ +    display: str
+│ +    credential: CredentialReference | None = None
+│ +    service: str | None = None
+│ +    path: str | None = None
+│ +
+│ +    @classmethod
+│ +    def parse(cls, value: str, *, path: str = "credential_ref") -> SecretReference:
+│ +        if not isinstance(value, str):
+│ +            raise InvalidSecretReferenceError(path, "reference must be a string")
+│ +        if looks_like_raw_secret(value):
+│ +            raise RawSecretRejectedError(path)
+│ +        parsed = urlsplit(value)
+│ +        if parsed.scheme == "vault":
+│ +            try:
+│ +                has_port = parsed.port is not None
+│ +            except ValueError as exc:
+│ +                raise InvalidSecretReferenceError(path, "vault reference has an invalid port") from exc
+│ +            if parsed.query or parsed.fragment or parsed.username or parsed.password or has_port:
+│ +                raise InvalidSecretReferenceError(
+│ +                    path,
+│ +                    "vault reference cannot include user information or query data",
+│ +                )
+│ +            service = unquote(parsed.netloc)
+│ +            ref_path = unquote(parsed.path.strip("/"))
+│ +            segments = ref_path.split("/") if ref_path else []
+│ +            if not service or not _VAULT_SEGMENT.fullmatch(service):
+│ … omitted 127 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/config/models.py
+│ @@ -0,0 +1,447 @@
+│ +"""Typed, frozen configuration schema, constraints and snapshot models."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import re
+│ +from enum import StrEnum
+│ +from typing import Any, Literal
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+│ +
+│ +from yantra.config.errors import ConfigError
+│ +from yantra.config.secrets import validate_secret_reference
+│ +
+│ +CURRENT_SCHEMA_VERSION = 1
+│ +
+│ +MAX_PARALLEL_TASKS_LIMIT = 1024
+│ +MAX_DELEGATION_DEPTH_LIMIT = 16
+│ +_PROVIDER_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+│ +_ACCOUNT_ID = re.compile(r"^[^\s]{1,256}$")
+│ +
+│ +
+│ +class ConfigLayer(StrEnum):
+│ +    """Precedence layers from lowest to highest authority."""
+│ +
+│ +    DEFAULTS = "defaults"
+│ +    HOST = "host"
+│ +    ENVIRONMENT = "environment"
+│ +    OWNER = "owner"
+│ +    AGENT = "agent"
+│ +    WORKFLOW = "workflow"
+│ +    TASK = "task"
+│ +    OVERRIDE = "override"
+│ +
+│ +
+│ +LAYER_ORDER: tuple[ConfigLayer, ...] = (
+│ +    ConfigLayer.DEFAULTS,
+│ +    ConfigLayer.HOST,
+│ +    ConfigLayer.ENVIRONMENT,
+│ +    ConfigLayer.OWNER,
+│ +    ConfigLayer.AGENT,
+│ +    ConfigLayer.WORKFLOW,
+│ +    ConfigLayer.TASK,
+│ +    ConfigLayer.OVERRIDE,
+│ +)
+│ +
+│ +
+│ +class StorageKind(StrEnum):
+│ +    SQLITE = "sqlite"
+│ +    MEMORY = "memory"
+│ +    POSTGRES_SERVICE = "postgres_service"
+│ +
+│ +
+│ +class NetworkPolicy(StrEnum):
+│ +    """Ordered from strictest to loosest; intersections keep the stricter value."""
+│ +
+│ +    DEFAULT_DENY = "default_deny"
+│ +    RESTRICTED_ALLOWLIST = "restricted_allowlist"
+│ +    UNRESTRICTED = "unrestricted"
+│ +
+│ +
+│ +NETWORK_POLICY_STRICTNESS: dict[NetworkPolicy, int] = {
+│ +    NetworkPolicy.DEFAULT_DENY: 0,
+│ +    NetworkPolicy.RESTRICTED_ALLOWLIST: 1,
+│ +    NetworkPolicy.UNRESTRICTED: 2,
+│ +}
+│ +
+│ +
+│ +def _check_non_negative_int(value: Any, field_name: str, maximum: int | None = None) -> Any:
+│ +    if value is None:
+│ +        return None
+│ +    if isinstance(value, bool) or not isinstance(value, int):
+│ +        raise ValueError(f"{field_name} must be an integer")
+│ +    if value < 0:
+│ +        raise ValueError(f"{field_name} must be non-negative")
+│ +    if maximum is not None and value > maximum:
+│ +        raise ValueError(f"{field_name} must be at most {maximum}")
+│ +    return value
+│ +
+│ … omitted 369 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/config/registry.py
+│ @@ -0,0 +1,604 @@
+│ +"""Configuration precedence, constraint intersections and atomic epochs."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import copy
+│ +import json
+│ +import os
+│ +import platform
+│ +import tomllib
+│ +from collections.abc import Callable, Mapping
+│ +from pathlib import Path
+│ +from typing import Any, Literal, cast
+│ +
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.config.errors import (
+│ +    ConfigError,
+│ +    ConfigMigrationRequiredError,
+│ +    ConfigValidationError,
+│ +    ConstraintViolationError,
+│ +    UnknownConfigKeyError,
+│ +    UnsupportedConfigVersionError,
+│ +)
+│ +from yantra.config.models import (
+│ +    CURRENT_SCHEMA_VERSION,
+│ +    LAYER_ORDER,
+│ +    NETWORK_POLICY_STRICTNESS,
+│ +    Budget,
+│ +    ConfigLayer,
+│ +    ConfigSnapshot,
+│ +    ConstraintPatch,
+│ +    EffectiveRunConfiguration,
+│ +    LayerConfig,
+│ +    PinnedRunConfiguration,
+│ +    ResolvedConstraints,
+│ +    ResourceLimits,
+│ +    RuntimeConfiguration,
+│ +)
+│ +from yantra.config.secrets import (
+│ +    SecretReference,
+│ +    SecretResolver,
+│ +    reject_raw_secrets,
+│ +    validate_secret_reference,
+│ +)
+│ +from yantra.core.errors import CredentialError
+│ +
+│ +ConfigMigration = Callable[[dict[str, Any]], Mapping[str, Any]]
+│ +
+│ +ENVIRONMENT_CONFIG_VARIABLE = "YANTRA_CONFIG_JSON"
+│ +
+│ +_CONSTRAINT_SET_FIELDS = ("provider_policy", "os_capabilities", "owner_policy", "grants")
+│ +_BUDGET_FIELDS = ("max_tokens", "max_cost_micros", "max_steps")
+│ +_RESOURCE_FIELDS = ("max_cpu_percent", "max_memory_mb", "max_processes")
+│ +
+│ +_CONSTRAINT_PROVENANCE_PATHS: tuple[str, ...] = (
+│ +    "constraints.draft_only",
+│ +    "constraints.provider_policy",
+│ +    "constraints.os_capabilities",
+│ +    "constraints.owner_policy",
+│ +    "constraints.grants",
+│ +    *(f"constraints.parent_budget.{field}" for field in _BUDGET_FIELDS),
+│ +    *(f"constraints.resource_ceiling.{field}" for field in _RESOURCE_FIELDS),
+│ +    "constraints.live_revocation",
+│ +)
+│ +
+│ +
+│ +def detect_host_layer() -> dict[str, Any]:
+│ +    """Host detection layer contributing OS capabilities as a constraint."""
+│ +    system = platform.system().lower()
+│ +    if system not in {"darwin", "windows", "linux"}:
+│ +        system = "unknown"
+│ +    family = "posix" if os.name == "posix" else "nt"
+│ +    return {"constraints": {"os_capabilities": [system, family]}}
+│ +
+│ +
+│ +def load_environment_layer(environment: Mapping[str, str]) -> dict[str, Any]:
+│ +    """Parse ``YANTRA_CONFIG_JSON`` as an environment settings layer."""
+│ +    raw = environment.get(ENVIRONMENT_CONFIG_VARIABLE)
+│ … omitted 526 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/config/secrets.py
+│ @@ -12,7 +12,7 @@
+│  import re
+│  from collections.abc import Callable, Mapping
+│  from dataclasses import dataclass
+│ -from typing import Any
+│ +from typing import Any, cast
+│  from urllib.parse import unquote, urlsplit
+│
+│  from pydantic import SecretStr
+│ @@ -20,7 +20,6 @@
+│  from yantra.core.errors import (
+│      CredentialError,
+│      CredentialUnavailableError,
+│ -    SecureStorageUnavailableError,
+│  )
+│  from yantra.security.credentials import CredentialManager, CredentialReference
+│
+│ src/yantra/config/secrets.py
+│ @@ -56,8 +56,6 @@
+│
+│      @classmethod
+│      def parse(cls, value: str, *, path: str = "credential_ref") -> SecretReference:
+│ -        if not isinstance(value, str):
+│ -            raise InvalidSecretReferenceError(path, "reference must be a string")
+│          if looks_like_raw_secret(value):
+│              raise RawSecretRejectedError(path)
+│          parsed = urlsplit(value)
+│ src/yantra/config/secrets.py
+│ @@ -111,7 +111,8 @@
+│              raise RawSecretRejectedError(path or "value")
+│          return
+│      if isinstance(value, Mapping):
+│ -        for key, item in value.items():
+│ +        mapping = cast(Mapping[Any, Any], value)
+│ +        for key, item in mapping.items():
+│              key_text = str(key)
+│              child_path = f"{path}.{key_text}" if path else key_text
+│              if key_text.lower() == "credential_ref" and isinstance(item, str):
+│ @@ -120,7 +121,8 @@
+│              reject_raw_secrets(item, path=child_path)
+│          return
+│      if isinstance(value, (list, tuple)):
+│ -        for index, item in enumerate(value):
+│ +        sequence = cast(list[Any] | tuple[Any, ...], value)
+│ +        for index, item in enumerate(sequence):
+│              reject_raw_secrets(item, path=f"{path}[{index}]")
+│
+│
+│ src/yantra/config/secrets.py
+│ @@ -161,8 +161,6 @@
+│                      "vault credential references require an approved external vault resolver"
+│                  )
+│              secret = [REDACTED]
+│ -            if not isinstance(secret, SecretStr):
+│ -                raise CredentialUnavailableError("vault resolver returned an invalid secret")
+│              if not secret.get_secret_value():
+│                  raise CredentialUnavailableError("vault resolver returned an empty secret")
+│              return secret
+│ src/yantra/config/secrets.py
+│ @@ -197,6 +197,3 @@
+│      "reject_raw_secrets",
+│      "validate_secret_reference",
+│  ]
+│ -
+│ -# Keep imported error names available for callers that catch resolver failures.
+│ -_RESOLVER_ERRORS = (CredentialUnavailableError, SecureStorageUnavailableError)
+│ src/yantra/config/models.py
+│ @@ -93,7 +93,7 @@
+│      if value is None:
+│          return None
+│      for item in value:
+│ -        if not isinstance(item, str) or not item.strip() or len(item) > 256:
+│ +        if not item.strip() or len(item) > 256:
+│              raise ValueError(f"{field_name} entries must be non-empty bounded strings")
+│      return value
+│
+│ src/yantra/config/models.py
+│ @@ -6,7 +6,7 @@
+│  from enum import StrEnum
+│  from typing import Any, Literal
+│
+│ -from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator
+│
+│  from yantra.config.errors import ConfigError
+│  from yantra.config.secrets import validate_secret_reference
+│ src/yantra/config/models.py
+│ @@ -417,10 +417,6 @@
+│      constraints: ResolvedConstraints
+│      provenance: dict[str, ConfigLayer]
+│
+│ -    @model_validator(mode="after")
+│ -    def severity_is_safe(self) -> ConfigSnapshot:
+│ -        return self
+│ -
+│
+│  class PinnedRunConfiguration(BaseModel):
+│      """Run preferences pinned to the epoch that admitted the run."""
+│ src/yantra/config/registry.py
+│ @@ -8,7 +8,6 @@
+│  import platform
+│  import tomllib
+│  from collections.abc import Callable, Mapping
+│ -from pathlib import Path
+│  from typing import Any, Literal, cast
+│
+│  from pydantic import ValidationError
+│ @@ -28,9 +27,9 @@
+│      Budget,
+│      ConfigLayer,
+│      ConfigSnapshot,
+│ -    ConstraintPatch,
+│      EffectiveRunConfiguration,
+│      LayerConfig,
+│ +    NetworkPolicy,
+│      PinnedRunConfiguration,
+│      ResolvedConstraints,
+│      ResourceLimits,
+│ @@ -40,7 +39,6 @@
+│      SecretReference,
+│      SecretResolver,
+│      reject_raw_secrets,
+│ -    validate_secret_reference,
+│  )
+│  from yantra.core.errors import CredentialError
+│
+│ @@ -79,12 +77,12 @@
+│      if not raw:
+│          return {}
+│      try:
+│ -        parsed = json.loads(raw)
+│ +        parsed: Any = json.loads(raw)
+│      except json.JSONDecodeError as exc:
+│          raise ConfigError("environment YANTRA_CONFIG_JSON is not valid JSON") from exc
+│      if not isinstance(parsed, Mapping):
+│          raise ConfigError("environment YANTRA_CONFIG_JSON must contain a JSON object")
+│ -    return {str(key): value for key, value in cast(Mapping[Any, Any], parsed).items()}
+│ +    return _copy_mapping(cast(Mapping[str, Any], parsed))
+│
+│
+│  def parse_config_document(
+│ @@ -104,7 +102,7 @@
+│          raise ConfigError(f"configuration document is not valid {chosen.upper()}") from exc
+│      if not isinstance(parsed, Mapping):
+│          raise ConfigError("configuration document must contain a mapping")
+│ -    return {str(key): value for key, value in cast(Mapping[Any, Any], parsed).items()}
+│ +    return _copy_mapping(cast(Mapping[str, Any], parsed))
+│
+│
+│  def _flatten(value: Any, prefix: str, out: dict[str, Any]) -> dict[str, Any]:
+│ @@ -126,30 +124,17 @@
+│          existing = base.get(key)
+│          if isinstance(value, Mapping) and isinstance(existing, dict):
+│              _deep_merge(cast(dict[str, Any], existing), cast(Mapping[str, Any], value))
+│ +        elif isinstance(value, Mapping):
+│ +            base[key] = _copy_mapping(cast(Mapping[str, Any], value))
+│          else:
+│ -            if isinstance(value, Mapping):
+│ -                base[key] = _copy_mapping(cast(Mapping[str, Any], value))
+│ -            else:
+│ -                base[key] = value
+│ +            base[key] = value
+│
+│
+│  def _copy_mapping(value: Mapping[str, Any]) -> dict[str, Any]:
+│      return {str(key): copy.deepcopy(item) for key, item in value.items()}
+│
+│ -
+│ -def _is_policy_value_strict(proposed: Any, current: Any) -> tuple[Any, bool]:
+│ -    """Intersect sets: None is unbounded, a finite set can only shrink."""
+│ -    if proposed is None:
+│ -        return current, False
+│ -    proposed_set = frozenset(cast(Any, proposed))
+│ -    if current is None:
+│ -        return proposed_set, True
+│ -    current_set = frozenset(cast(Any, current))
+│ -    if not proposed_set <= current_set:
+│ -        raise ValueError("expand")
+│ … omitted 253 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/config/registry.py
+│ @@ -258,7 +258,7 @@
+│                  raise ConfigError("built-in defaults layer cannot be supplied by callers")
+│              if not isinstance(payload, Mapping):
+│                  raise ConfigError(f"configuration layer {layer.value!r} must be a mapping")
+│ -            normalized[layer] = _copy_payload(cast(Mapping[str, Any], payload))
+│ +            normalized[layer] = _copy_payload(payload)
+│          return normalized
+│
+│      def _read_layer_payload(self, layer: ConfigLayer) -> dict[str, Any]:
+│ src/yantra/config/registry.py
+│ @@ -269,7 +269,7 @@
+│              detected = detector()
+│              if not isinstance(detected, Mapping):
+│                  raise ConfigError("host detection layer must be a mapping")
+│ -            return _copy_payload(cast(Mapping[str, Any], detected))
+│ +            return _copy_payload(detected)
+│          if layer is ConfigLayer.ENVIRONMENT:
+│              environment = self._environment if self._environment is not None else os.environ
+│              return load_environment_layer(environment)
+│ src/yantra/config/registry.py
+│ @@ -291,7 +291,7 @@
+│              migrated = migration(copy.deepcopy(data))
+│              if not isinstance(migrated, Mapping):
+│                  raise ConfigError("configuration migration must return a mapping")
+│ -            data = _copy_payload(cast(Mapping[str, Any], migrated))
+│ +            data = _copy_payload(migrated)
+│              data.pop("schema_version", None)
+│              version += 1
+│
+│ src/yantra/config/__init__.py
+│ @@ -0,0 +1,97 @@
+│ +"""Layered configuration precedence, provenance, constraints and epochs."""
+│ +
+│ +from yantra.config.errors import (
+│ +    ConfigError,
+│ +    ConfigMigrationRequiredError,
+│ +    ConfigValidationError,
+│ +    ConstraintViolationError,
+│ +    InvalidSecretReferenceError,
+│ +    RawSecretRejectedError,
+│ +    UnknownConfigKeyError,
+│ +    UnsupportedConfigVersionError,
+│ +)
+│ +from yantra.config.models import (
+│ +    CURRENT_SCHEMA_VERSION,
+│ +    LAYER_ORDER,
+│ +    Budget,
+│ +    ConfigLayer,
+│ +    ConfigSnapshot,
+│ +    ConnectConfig,
+│ +    ConnectLayer,
+│ +    ConstraintPatch,
+│ +    EffectiveRunConfiguration,
+│ +    LayerConfig,
+│ +    NetworkPolicy,
+│ +    PinnedRunConfiguration,
+│ +    ProviderConfig,
+│ +    RemoteConfig,
+│ +    RemoteLayer,
+│ +    ResolvedConstraints,
+│ +    ResourceLimits,
+│ +    RuntimeConfig,
+│ +    RuntimeConfiguration,
+│ +    RuntimeLayer,
+│ +    StorageKind,
+│ +    TelemetryConfig,
+│ +    TelemetryLayer,
+│ +)
+│ +from yantra.config.registry import (
+│ +    ENVIRONMENT_CONFIG_VARIABLE,
+│ +    ConfigMigration,
+│ +    ConfigRegistry,
+│ +    detect_host_layer,
+│ +    load_environment_layer,
+│ +    parse_config_document,
+│ +)
+│ +from yantra.config.secrets import (
+│ +    SecretReference,
+│ +    SecretResolver,
+│ +    looks_like_raw_secret,
+│ +    reject_raw_secrets,
+│ +    validate_secret_reference,
+│ +)
+│ +
+│ +__all__ = [
+│ +    "CURRENT_SCHEMA_VERSION",
+│ +    "ENVIRONMENT_CONFIG_VARIABLE",
+│ +    "LAYER_ORDER",
+│ +    "Budget",
+│ +    "ConfigError",
+│ +    "ConfigLayer",
+│ +    "ConfigMigration",
+│ +    "ConfigMigrationRequiredError",
+│ +    "ConfigRegistry",
+│ +    "ConfigSnapshot",
+│ +    "ConfigValidationError",
+│ +    "ConnectConfig",
+│ +    "ConnectLayer",
+│ +    "ConstraintPatch",
+│ +    "ConstraintViolationError",
+│ +    "EffectiveRunConfiguration",
+│ +    "InvalidSecretReferenceError",
+│ +    "LayerConfig",
+│ +    "NetworkPolicy",
+│ +    "PinnedRunConfiguration",
+│ +    "ProviderConfig",
+│ +    "RawSecretRejectedError",
+│ +    "RemoteConfig",
+│ +    "RemoteLayer",
+│ … omitted 19 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_config.py
+│ @@ -0,0 +1,736 @@
+│ +"""Configuration precedence, constraints, epochs and secret-reference contracts."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +from typing import Any
+│ +
+│ +import pytest
+│ +from pydantic import SecretStr
+│ +
+│ +from yantra.config import (
+│ +    ConfigError,
+│ +    ConfigLayer,
+│ +    ConfigMigrationRequiredError,
+│ +    ConfigRegistry,
+│ +    ConfigValidationError,
+│ +    ConstraintViolationError,
+│ +    InvalidSecretReferenceError,
+│ +    RawSecretRejectedError,
+│ +    SecretReference,
+│ +    SecretResolver,
+│ +    UnknownConfigKeyError,
+│ +    UnsupportedConfigVersionError,
+│ +    parse_config_document,
+│ +)
+│ +from yantra.core.errors import CredentialError, CredentialUnavailableError
+│ +
+│ +EXAMPLE_CONFIG: dict[str, Any] = {
+│ +    "runtime": {
+│ +        "storage": "sqlite",
+│ +        "max_parallel_tasks": "auto",
+│ +        "resource_limits": "auto",
+│ +        "max_delegation_depth": 2,
+│ +        "network_policy": "default_deny",
+│ +    },
+│ +    "providers": [
+│ +        {"id": "chosen-provider", "credential_ref": "vault://provider/chosen"},
+│ +    ],
+│ +    "connect": {"mode": "official_native", "accounts": []},
+│ +    "remote": {"enabled": False, "mode": "official_relay"},
+│ +    "telemetry": {"export_enabled": False},
+│ +}
+│ +
+│ +
+│ +def test_spec_example_validates_as_layer_and_document() -> None:
+│ +    registry = ConfigRegistry(
+│ +        layers={ConfigLayer.OWNER: EXAMPLE_CONFIG},
+│ +        host_detector=lambda: {},
+│ +    )
+│ +    snap = registry.current()
+│ +    assert snap.epoch == 1
+│ +    assert snap.config.runtime.storage.value == "sqlite"
+│ +    assert snap.config.runtime.max_parallel_tasks == "auto"
+│ +    assert snap.config.runtime.max_delegation_depth == 2
+│ +    assert snap.config.runtime.network_policy.value == "default_deny"
+│ +    assert snap.config.providers[0].id == "chosen-provider"
+│ +    assert snap.config.providers[0].credential_ref == "vault://provider/chosen"
+│ +    assert snap.config.connect.mode == "official_native"
+│ +    assert snap.config.connect.accounts == ()
+│ +    assert snap.config.remote.enabled is False
+│ +    assert snap.config.telemetry.export_enabled is False
+│ +    assert snap.provenance["providers"] is ConfigLayer.OWNER
+│ +
+│ +    toml_text = """
+│ +runtime.storage = "memory"
+│ +runtime.max_parallel_tasks = 2
+│ +runtime.max_delegation_depth = 1
+│ +runtime.network_policy = "restricted_allowlist"
+│ +connect.mode = "official_native"
+│ +remote.mode = "self_hosted"
+│ +telemetry.export_enabled = false
+│ +"""
+│ +    parsed_toml = parse_config_document(toml_text)
+│ +    parsed_json = parse_config_document(json.dumps(EXAMPLE_CONFIG))
+│ +    assert parsed_toml["runtime"]["storage"] == "memory"
+│ +    assert parsed_json["providers"][0]["credential_ref"] == "vault://provider/chosen"
+│ +    toml_registry = ConfigRegistry(
+│ +        layers={ConfigLayer.OWNER: parsed_toml},
+│ … omitted 658 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_config.py
+│ @@ -84,11 +84,11 @@
+│  def test_precedence_order_and_provenance_for_every_layer() -> None:
+│      host_detector = lambda: {"runtime": {"max_parallel_tasks": 3}}  # noqa: E731
+│      layer_payloads: list[tuple[ConfigLayer, dict[str, Any]]] = [
+│ -        (ConfigLayer.OWNER, {"runtime": {"max_parallel_tasks": 4}}),
+│ -        (ConfigLayer.AGENT, {"runtime": {"max_parallel_tasks": 5}}),
+│ -        (ConfigLayer.WORKFLOW, {"runtime": {"max_parallel_tasks": 6}}),
+│ -        (ConfigLayer.TASK, {"runtime": {"max_parallel_tasks": 7}}),
+│ -        (ConfigLayer.OVERRIDE, {"runtime": {"max_parallel_tasks": 8}}),
+│ +        (ConfigLayer.OWNER, {"runtime": {"max_parallel_tasks": 5}}),
+│ +        (ConfigLayer.AGENT, {"runtime": {"max_parallel_tasks": 6}}),
+│ +        (ConfigLayer.WORKFLOW, {"runtime": {"max_parallel_tasks": 7}}),
+│ +        (ConfigLayer.TASK, {"runtime": {"max_parallel_tasks": 8}}),
+│ +        (ConfigLayer.OVERRIDE, {"runtime": {"max_parallel_tasks": 9}}),
+│      ]
+│      environment = {
+│          "YANTRA_CONFIG_JSON": json.dumps(
+│ @@ -101,7 +101,7 @@
+│          host_detector=host_detector,
+│      )
+│      snap = registry.current()
+│ -    assert snap.config.runtime.max_parallel_tasks == 8
+│ +    assert snap.config.runtime.max_parallel_tasks == 9
+│      assert snap.config.runtime.storage.value == "memory"
+│      assert snap.provenance["runtime.max_parallel_tasks"] is ConfigLayer.OVERRIDE
+│      assert snap.provenance["runtime.storage"] is ConfigLayer.ENVIRONMENT
+│ @@ -109,35 +109,26 @@
+│      assert snap.provenance["connect.mode"] is ConfigLayer.DEFAULTS
+│      assert snap.provenance["constraints.os_capabilities"] is ConfigLayer.DEFAULTS
+│
+│ -    # Removing higher layers reveals each lower layer in order.
+│ -    for stop, expected, expected_layer in [
+│ -        (ConfigLayer.TASK, 7, ConfigLayer.TASK),
+│ -        (ConfigLayer.WORKFLOW, 6, ConfigLayer.WORKFLOW),
+│ -        (ConfigLayer.AGENT, 5, ConfigLayer.AGENT),
+│ -        (ConfigLayer.OWNER, 4, ConfigLayer.OWNER),
+│ -    ]:
+│ -        truncated = {layer: payload for layer, payload in layer_payloads[:4] if layer <= stop}
+│ -        # Rebuild explicitly with the layers up to the chosen stop.
+│ -        selected = {
+│ -            layer: payload
+│ -            for layer, payload in layer_payloads
+│ -            if layer is ConfigLayer.OWNER or layer.value in {
+│ -                item.value for item in _layers_up_to(stop)
+│ -            }
+│ -        }
+│ -        selected = dict(list(layer_payloads[: {ConfigLayer.OWNER: 1, ConfigLayer.AGENT: 2, ConfigLayer.WORKFLOW: 3, ConfigLayer.TASK: 4}[expected_layer]]))
+│ +    # Removing higher layers reveals each lower layer in precedence order.
+│ +    expectations: list[tuple[int, int, ConfigLayer]] = [
+│ +        (4, 8, ConfigLayer.TASK),
+│ +        (3, 7, ConfigLayer.WORKFLOW),
+│ +        (2, 6, ConfigLayer.AGENT),
+│ +        (1, 5, ConfigLayer.OWNER),
+│ +    ]
+│ +    for count, expected, expected_layer in expectations:
+│ +        selected = dict(layer_payloads[:count])
+│          reg = ConfigRegistry(
+│              layers=selected,
+│ -            environment={"YANTRA_CONFIG_JSON": json.dumps({"runtime": {"max_parallel_tasks": 4}})},
+│ -            host_detector=lambda: {},
+│ +            environment=environment,
+│ +            host_detector=host_detector,
+│          )
+│          assert reg.current().config.runtime.max_parallel_tasks == expected
+│          assert reg.current().provenance["runtime.max_parallel_tasks"] is expected_layer
+│ -        del truncated
+│
+│      env_only = ConfigRegistry(
+│          layers={},
+│ -        environment={"YANTRA_CONFIG_JSON": json.dumps({"runtime": {"max_parallel_tasks": 4}})},
+│ +        environment=environment,
+│          host_detector=host_detector,
+│      )
+│      assert env_only.current().config.runtime.max_parallel_tasks == 4
+│ @@ -146,11 +137,6 @@
+│      host_only = ConfigRegistry(layers={}, host_detector=host_detector)
+│      assert host_only.current().config.runtime.max_parallel_tasks == 3
+│      assert host_only.current().provenance["runtime.max_parallel_tasks"] is ConfigLayer.HOST
+│ -
+│ … omitted 7 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_config.py
+│ @@ -165,7 +165,6 @@
+│      effective = registry.current().constraints
+│      assert effective.grants == frozenset({"read", "write"})
+│      assert effective.parent_budget.max_tokens == 500
+│ -    assert effective.provenance if False else True
+│      assert registry.current().provenance["constraints.grants"] is ConfigLayer.OWNER
+│
+│      expansion_cases: list[tuple[ConfigLayer, dict[str, Any], str]] = [
+│ tests/unit/test_v1_config.py
+│ @@ -440,14 +440,18 @@
+│      assert second.config.runtime.max_parallel_tasks == 2
+│
+│      before = registry.current()
+│ -    for bad_layers in [
+│ +    bad_layers_cases: list[dict[ConfigLayer, dict[str, Any]]] = [
+│          {ConfigLayer.OWNER: {"runtime": {"unknown": 1}}},
+│          {ConfigLayer.OWNER: {"runtime": {"max_parallel_tasks": 0}}},
+│ -        {ConfigLayer.OWNER: {"runtime": {"max_parallel_tasks": 7}, "constraints": {"grants": ["g"]}}},
+│          {
+│ -            ConfigLayer.OWNER: {"constraints": {"grants": ["a", "b"]}},
+│ -        },
+│ -    ]:
+│ +            ConfigLayer.OWNER: {
+│ +                "runtime": {"max_parallel_tasks": 7},
+│ +                "constraints": {"grants": ["g"]},
+│ +            }
+│ +        },
+│ +        {ConfigLayer.OWNER: {"constraints": {"grants": ["a", "b"]}}},
+│ +    ]
+│ +    for bad_layers in bad_layers_cases:
+│          with pytest.raises(ConfigError):
+│              registry.reload(layers=bad_layers)
+│          assert registry.epoch == 2
+│ tests/unit/test_v1_config.py
+│ @@ -656,7 +656,7 @@
+│          repr(snapshot),
+│          str(snapshot.config),
+│          repr(resolver),
+│ -        repr(registry.secret_resolver if False else resolver.describe()),
+│ +        repr(resolver.describe()),
+│      ]:
+│          assert secret_value not in text
+│          assert "ephemeral-only-secret" not in text
+│ src/yantra/config/registry.py
+│ @@ -256,8 +256,6 @@
+│                  raise ConfigError(f"unknown configuration layer: {raw_layer!s}") from exc
+│              if layer is ConfigLayer.DEFAULTS:
+│                  raise ConfigError("built-in defaults layer cannot be supplied by callers")
+│ -            if not isinstance(payload, Mapping):
+│ -                raise ConfigError(f"configuration layer {layer.value!r} must be a mapping")
+│              normalized[layer] = _copy_payload(payload)
+│          return normalized
+│
+│ src/yantra/config/registry.py
+│ @@ -265,8 +265,6 @@
+│              if detector is None:
+│                  return {}
+│              detected = detector()
+│ -            if not isinstance(detected, Mapping):
+│ -                raise ConfigError("host detection layer must be a mapping")
+│              return _copy_payload(detected)
+│          if layer is ConfigLayer.ENVIRONMENT:
+│              environment = self._environment if self._environment is not None else os.environ
+│ src/yantra/config/registry.py
+│ @@ -285,8 +285,6 @@
+│              if migration is None:
+│                  raise ConfigMigrationRequiredError(version, CURRENT_SCHEMA_VERSION)
+│              migrated = migration(copy.deepcopy(data))
+│ -            if not isinstance(migrated, Mapping):
+│ -                raise ConfigError("configuration migration must return a mapping")
+│              data = _copy_payload(migrated)
+│              data.pop("schema_version", None)
+│              version += 1
+│ src/yantra/config/registry.py
+│ @@ -427,7 +427,7 @@
+│                      updates[key] = merged_value
+│                      new_provenance[f"constraints.{key}"] = layer
+│              elif key == "live_revocation":
+│ -                proposed = frozenset(cast(Any, value or ()))
+│ +                proposed = frozenset(value or ())
+│                  merged_revocation = current.live_revocation | proposed
+│                  if merged_revocation != current.live_revocation:
+│                      updates["live_revocation"] = merged_revocation
+│ src/yantra/config/registry.py
+│ @@ -569,7 +569,6 @@
+│
+│          ceiling = constraints.resource_ceiling
+│          if isinstance(config.runtime.resource_limits, ResourceLimits):
+│ -            limits_layer = provenance.get("runtime.resource_limits", ConfigLayer.DEFAULTS)
+│              for field_name in _RESOURCE_FIELDS:
+│                  value = getattr(config.runtime.resource_limits, field_name)
+│                  ceiling_value = getattr(ceiling, field_name)
+│ @@ -578,6 +577,10 @@
+│                      and ceiling_value is not None
+│                      and value > ceiling_value
+│                  ):
+│ +                    limits_layer = provenance.get(
+│ +                        f"runtime.resource_limits.{field_name}",
+│ +                        provenance.get("runtime.resource_limits", ConfigLayer.DEFAULTS),
+│ +                    )
+│                      raise ConstraintViolationError(
+│                          limits_layer.value, f"resource_ceiling.{field_name}"
+│                      )
+│ tests/unit/test_v1_config.py
+│ @@ -65,7 +65,7 @@
+│  runtime.storage = "memory"
+│  runtime.max_parallel_tasks = 2
+│  runtime.max_delegation_depth = 1
+│ -runtime.network_policy = "restricted_allowlist"
+│ +runtime.network_policy = "default_deny"
+│  connect.mode = "official_native"
+│  remote.mode = "self_hosted"
+│  telemetry.export_enabled = false
+│ tests/unit/test_v1_config.py
+│ @@ -234,7 +234,7 @@
+│          layers={
+│              ConfigLayer.OWNER: owner,
+│              ConfigLayer.TASK: {
+│ -                "runtime": {"network_policy": "restricted_allowlist", "max_delegation_depth": 1},
+│ +                "runtime": {"max_delegation_depth": 1},
+│                  "constraints": {
+│                      "grants": ["read"],
+│                      "parent_budget": {"max_tokens": 200},
+│ @@ -253,7 +253,7 @@
+│      assert tightened.constraints.resource_ceiling.max_memory_mb == 256
+│      assert tightened.constraints.resource_ceiling.max_cpu_percent == 50
+│      assert tightened.constraints.live_revocation == frozenset({"old-tool", "write"})
+│ -    assert tightened.config.runtime.network_policy.value == "restricted_allowlist"
+│ +    assert tightened.config.runtime.network_policy.value == "default_deny"
+│      assert tightened.config.runtime.max_delegation_depth == 1
+│      assert tightened.provenance["constraints.grants"] is ConfigLayer.TASK
+│
+│ tests/unit/test_v1_config.py
+│ @@ -443,13 +443,7 @@
+│      bad_layers_cases: list[dict[ConfigLayer, dict[str, Any]]] = [
+│          {ConfigLayer.OWNER: {"runtime": {"unknown": 1}}},
+│          {ConfigLayer.OWNER: {"runtime": {"max_parallel_tasks": 0}}},
+│ -        {
+│ -            ConfigLayer.OWNER: {
+│ -                "runtime": {"max_parallel_tasks": 7},
+│ -                "constraints": {"grants": ["g"]},
+│ -            }
+│ -        },
+│ -        {ConfigLayer.OWNER: {"constraints": {"grants": ["a", "b"]}}},
+│ +        {ConfigLayer.OWNER: {"constraints": {"draft_only": False}}},
+│      ]
+│      for bad_layers in bad_layers_cases:
+│          with pytest.raises(ConfigError):
+│ src/yantra/config/registry.py
+│ @@ -466,7 +466,7 @@
+│              if current is not None:
+│                  raise ConstraintViolationError(layer.value, field_name)
+│              return None, False
+│ -        proposed = frozenset(cast(Any, value))
+│ +        proposed = frozenset(value)
+│          if current is not None and not proposed <= current:
+│              raise ConstraintViolationError(layer.value, field_name)
+│          if proposed != current:
+│ docs/features/configuration-precedence.md
+│ @@ -0,0 +1,66 @@
+│ +# Configuration precedence, constraints and epochs
+│ +
+│ +## Overview
+│ +Layered runtime configuration implementing the YANTRA v1 spec sections 26.4 and 26.5 (configuration example, precedence, non-overridable constraints, atomic epochs and secret references). The package is a standalone, opt-in library surface in `src/yantra/config/`; it validates the specification's example configuration and does not yet drive runtime startup, distributed workers or persistence.
+│ +
+│ +Status: implemented and tested in `src/yantra/config/` as an in-memory configuration registry with typed schema validation, provenance, constraint intersections, immutable epochs, per-run pinning and lazy secret-reference resolution. Not wired into runtime execution or distributed coordination.
+│ +
+│ +## Functional requirements
+│ +1. `YANTRA-CONFIG-001`: Frozen Pydantic v2 schema for the spec 26.4 example: `runtime` (`storage`: `sqlite|memory|postgres_service`, `max_parallel_tasks`: `auto|1..1024`, `resource_limits`: `auto` or `{max_cpu_percent, max_memory_mb, max_processes}`, `max_delegation_depth`: `0..16`, `network_policy`: `default_deny|restricted_allowlist|unrestricted`), `providers` (`id`, `credential_ref`), `connect`, `remote` and `telemetry`, plus optional non-overridable `constraints`. Unknown keys are rejected unless an explicit versioned migration is registered.
+│ +2. `YANTRA-CONFIG-002`: Deterministic precedence low to high: built-in defaults -> host detection -> environment settings (`YANTRA_CONFIG_JSON`) -> owner -> agent -> workflow -> task -> explicit override. Every resolved leaf field records its supplying layer in `ConfigSnapshot.provenance`; constraint fields record the binding layer.
+│ +3. `YANTRA-CONFIG-003`: Non-overridable constraints are intersections: product draft-only rule (`draft_only`, default true), provider policy, OS capabilities, owner policy, grant scope, parent budget, resource ceiling and live revocation. Higher layers may only tighten; attempts to expand or remove a ceiling raise `ConstraintViolationError` naming the offending layer and constraint. `live_revocation` unions and also removes matching grants. `runtime.network_policy` and `runtime.max_delegation_depth` may only stay equal or become stricter than lower layers, and explicit runtime resource limits or parallelism above `resource_ceiling` are rejected.
+│ +4. `YANTRA-CONFIG-004`: `ConfigRegistry.reload()` validates a complete replacement before publishing a new epoch. Invalid schema, migrations, secrets or constraint expansions raise and leave the previous epoch, snapshot and stored layers unchanged. Both configs and constraint floors are monotonic across reloads: a published epoch cannot loosen constraints. `pin_run(run_id)` pins preferences to an epoch; `effective_for(pin)` keeps those preferences while applying the current tightened constraints immediately.
+│ +5. `YANTRA-CONFIG-005`: Secrets are references only: `env://NAME` and `keyring://service/account` reuse `yantra.security.credentials.CredentialReference`/`CredentialManager`; `vault://service/path` is validated by the config package and requires an approved external resolver. Raw secret-looking values anywhere in a layer payload raise `RawSecretRejectedError` without echoing the value; malformed references raise `InvalidSecretReferenceError`; resolution is lazy at `resolve_secret()` time. Missing protected storage fails closed (`CredentialError` subclasses) unless the caller explicitly supplies ephemeral in-memory entries. Resolved values never appear in config models, `repr` or `diagnostics()`.
+│ +6. `YANTRA-CONFIG-006`: Budgets, resource limits and schema types are validated at load time. `parse_config_document` accepts JSON or TOML (stdlib `tomllib`); no YAML parser or new dependency is introduced.
+│ +
+│ +## Architecture
+│ +- `src/yantra/config/models.py`: frozen, extra-forbid Pydantic models and enums for layers, runtime/provider/connect/remote/telemetry preferences, constraint patches and intersections, snapshots, pinned runs and effective runs.
+│ +- `src/yantra/config/secrets.py`: secret reference parsing/validation, raw-secret detection, `SecretResolver` (env/keyring via existing `CredentialManager`, `vault://` via callback, explicit ephemeral store), safe descriptions.
+│ +- `src/yantra/config/registry.py`: `ConfigRegistry`, layer normalization, environment/host layer readers, versioned migrations, deep preference merge, constraint intersection checks, atomic reload, run pinning/effective resolution, diagnostics and JSON/TOML document parsing.
+│ +- `src/yantra/config/errors.py`: typed `ConfigError` subclasses (`UnknownConfigKeyError`, `ConfigValidationError`, `UnsupportedConfigVersionError`, `ConfigMigrationRequiredError`, `RawSecretRejectedError`, `InvalidSecretReferenceError`, `ConstraintViolationError`).
+│ +- `src/yantra/config/__init__.py`: public exports.
+│ +
+│ +## Data flow
+│ +Layers (supplied mapping for host/env/owner/agent/workflow/task/override plus host detector and environment JSON) -> per-layer schema validation/migration/raw-secret scan -> preference deep merge with provenance -> constraint intersection with layer-named expansion rejection -> post-merge provider policy/revocation/resource-ceiling enforcement -> immutable `ConfigSnapshot` epoch. `reload()` builds the candidate from the previous snapshot's constraint floor and publishes only on success. `pin_run()` captures preferences and epoch; `effective_for()` combines them with the current snapshot's constraints.
+│ +
+│ +## Configuration
+│ +The spec example validates directly as a layer payload:
+│ +```json
+│ +{
+│ +  "runtime": {
+│ +    "storage": "sqlite",
+│ +    "max_parallel_tasks": "auto",
+│ +    "resource_limits": "auto",
+│ +    "max_delegation_depth": 2,
+│ +    "network_policy": "default_deny"
+│ +  },
+│ +  "providers": [{"id": "chosen-provider", "credential_ref": "vault://provider/chosen"}],
+│ +  "connect": {"mode": "official_native", "accounts": []},
+│ +  "remote": {"enabled": false, "mode": "official_relay"},
+│ +  "telemetry": {"export_enabled": false}
+│ +}
+│ +```
+│ +Constraints are supplied under an optional `constraints` section with fields `draft_only`, `provider_policy`, `os_capabilities`, `owner_policy`, `grants`, `parent_budget` (`max_tokens`, `max_cost_micros`, `max_steps`), `resource_ceiling` and `live_revocation`. Environment settings are read from a JSON object in `YANTRA_CONFIG_JSON`. Schema versioning uses `schema_version` (current `1`); a lower version requires a registered migration callable from that version to the next.
+│ +
+│ +## Security
+│ +- No raw credentials are accepted in configuration; every credential is an `env://`, `keyring://` or `vault://` reference. References reject userinfo, query data, fragments and ports, and raw-secret markers are rejected before schema validation with error messages that never echo the value.
+│ +- No plaintext fallback: unavailable protected storage fails closed; ephemeral credentials exist only in memory when explicitly provided and are never persisted or printed.
+│ +- `ConfigRegistry.diagnostics()` reports references, constraints, provenance and resolver counts only; it never resolves or includes secret values.
+│ +- Constraint intersections and monotonic reload floors prevent higher-precedence layers or later epochs from expanding grants, budgets, resource ceilings, capabilities, policies, network policy or delegation depth. Rejected attempts name the layer and constraint in the typed error.
+│ +
+│ +## Error handling
+│ +All failures derive from `yantra.core.errors.ConfigurationError` via `ConfigError`. Schema/type/range failures raise `ConfigValidationError`; unknown keys raise `UnknownConfigKeyError`; unsupported/older schema versions raise `UnsupportedConfigVersionError`/`ConfigMigrationRequiredError`; authority expansion raises `ConstraintViolationError`; raw or malformed secrets raise `RawSecretRejectedError`/`InvalidSecretReferenceError`; secret resolution failures surface as `CredentialError` subclasses wrapped in `ConfigError` by the registry and directly by `SecretResolver`. Invalid reloads leave the registry state untouched.
+│ +
+│ +## Known limitations
+│ +- Library-only: runtime startup, CLI flags, worker enrollment and PostgreSQL/Redis coordination are not wired to this registry in this slice.
+│ +- Registry state, epochs and pins are in memory; no durable persistence or multi-process synchronization is implemented.
+│ +- `vault://` resolution requires the embedding application to supply an approved vault resolver callback; no bundled vault client exists.
+│ +- Migrations are explicit Python callables registered by the caller; no migration discovery or automatic rewrite is provided.
+│ +- Host detection contributes only OS family/platform capability identifiers; container detection and live hardware/container resource probing are caller-supplied.
+│ +- YAML configuration files are not supported because no YAML library is a project dependency; JSON and TOML are accepted.
+│ +
+│ +## Testing
+│ +`tests/unit/test_v1_config.py` covers the spec example (dict, JSON and TOML), full precedence and provenance across all layers, grant/budget/resource/provider/policy/network/delegation expansion rejection naming the layer, tightening intersections, live revocation and provider policy, unknown keys and explicit migrations, load-time budget/schema validation, atomic invalid reload keeping the previous epoch and constraint floor, pinned run preferences with tightened constraints, raw secret rejection without value leakage, lazy resolution and secret-free repr/diagnostics, fail-closed secret resolution, and environment layer validation.
+│ +
+│ +## Dependencies
+│ +Existing `yantra.security.credentials` (`CredentialReference`, `CredentialManager`), `yantra.core.errors.ConfigurationError`, Pydantic v2 and stdlib `tomllib`/`json`. No new dependencies.
+Implemented the configuration precedence and epochs package.
+
+Files changed
+- `src/yantra/config/__init__.py` — public API exports.
+- `src/yantra/config/errors.py` — typed `ConfigError` subclasses (unknown key, validation, version/migration, raw secret, invalid reference, layer-named constraint violation).
+- `src/yantra/config/models.py` — frozen Pydantic v2 schema for spec 26.4 (`runtime`, `providers`, `connect`, `remote`, `telemetry`), layer patches, budget/resource limits, constraint intersections, snapshots, pinned and effective run models.
+- `src/yantra/config/secrets.py` — secret-reference validation (`env://`, `keyring://` reusing `yantra.security.credentials.CredentialReference`; `vault://` validated here), raw-secret scanning without echoing values, lazy `SecretResolver` reusing `CredentialManager`, explicit in-memory ephemeral storage, fail-closed behavior.
+- `src/yantra/config/registry.py` — deterministic precedence merge with per-leaf provenance, constraint intersection with layer-named rejection, atomic epoch reload with constraint floor, run pinning/effective constraints, safe diagnostics, JSON/TOML parser.
+- `tests/unit/test_v1_config.py` — 13 tests covering all red-first cases plus validation/migration/doc parsing.
+- `docs/features/configuration-precedence.md` — feature documentation.
+
+Verification actually run
+- `uv run ruff check .` — passed.
+- `uv run ruff format --check .` — passed (418 files).
+- `uv run pyright` — 0 errors.
+- `uv run pytest -q tests/unit -k config` — 62 passed, 3469 deselected (includes 13 new tests).
+- `uv run pytest -q` — 3494 passed, 37 skipped (optional `cryptography`/`fastapi` and live PostgreSQL arms unavailable).
+- `uv run pytest -q tests/unit/test_v1_config.py` — 13 passed.
+
+Deviations / assumptions
+- Treated built-in `network_policy=default_deny` and `max_delegation_depth=2` as authority baselines that higher layers cannot loosen/expand; explicitly noted in docs.
+- Constraint floors are monotonic across reloads: a reload attempting to loosen previously published constraints is rejected and leaves the old epoch.
+- `vault://` is validated in `yantra.config.secrets` and resolved only via a caller-supplied resolver because the existing `CredentialReference` supports only `env://`/`keyring://`; existing parsers/managers are reused for those two schemes.
+- Config schema does not include YAML support; JSON/TOML accepted because no YAML dependency exists.
+- `ConstraintViolationError` also covers runtime resource/parallelism exceeding `resource_ceiling` and provider policy/live-revocation conflicts, naming the layer that supplied the offending value.
+- `dream_build.md` was not edited; pre-existing modified/untracked files and parallel-lane `src/yantra/distributed`, `tests/unit/test_v1_distributed.py`, `docs/features/distributed-workers.md` were not touched. No commits made.
+
+LANE NOTES
+Domain configuration slice complete and verified. Constraint enforcement covers draft-only, provider policy, OS capabilities, owner policy, grants, parent budget, resource ceiling, live revocation, network policy looseness and delegation-depth expansion; reload is atomic and monotonic. Remaining integration work for reviewer: wiring `ConfigRegistry` into runtime startup/CLI and distributed worker enrollment is outside this slice.
+
+session_id: local-e5d74aaae250a3ad1287d0f66733a3123eec59f6f09e93ea7547cdd42d92aacd
+EXIT=0

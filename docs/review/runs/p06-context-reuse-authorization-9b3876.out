@@ -1,0 +1,470 @@
+FORCE lane context-compiler resuming local-6e560485dba312d1cc6ffaa4ccf48ade54db434b4a2154fd74a60fc7a525d208
+↻ Resumed session local-6e560485dba312d1cc6ffaa4ccf48ade54db434b4a2154fd74a60fc7a525d208 (2 user messages, 176 total messages)
+│ src/yantra/context/definitions.py
+│ @@ -29,8 +29,10 @@
+│
+│  from __future__ import annotations
+│
+│ +from collections.abc import Callable
+│ +from datetime import UTC, datetime, timedelta
+│  from enum import StrEnum
+│ -from typing import Any
+│ +from typing import Any, Protocol, runtime_checkable
+│  from uuid import UUID
+│
+│  from pydantic import BaseModel, ConfigDict, Field, field_validator
+│ src/yantra/context/definitions.py
+│ @@ -56,6 +56,10 @@
+│  MAX_DEFINITION_CACHE_BYTES = 1_048_576
+│  #: Inline definition body cap, applied before canonical encoding.
+│  MAX_DEFINITION_TEXT_BYTES = 16_384
+│ +#: Default upper bound on how far ahead a reusable admission may expire.
+│ +DEFAULT_DEFINITION_TTL_SECONDS = 900
+│ +#: Absolute ceiling for any single admission TTL.
+│ +MAX_DEFINITION_TTL_SECONDS = 3600
+│
+│  _IDENTIFIER_PATTERN = r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$"
+│  _VERSION_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,127}$"
+│ src/yantra/context/definitions.py
+│ @@ -159,6 +159,33 @@
+│          return self.owner_id == principal.owner_id and self.tenant_id == principal.tenant_id
+│
+│
+│ +class DefinitionAdmission(BaseModel):
+│ +    """Trusted host binding under which one verified definition may be reused.
+│ +
+│ +    This record is *not* authority. It names the exact grant, source revision,
+│ +    model/tokenizer version, purpose/destination and expiry the host attached to
+│ +    an insertion. Every served hit must present an identical admission and must
+│ +    additionally pass the host's live authorization check; the cache itself
+│ +    never stores or infers an access decision.
+│ +    """
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+│ +
+│ +    grant_ref: str = Field(pattern=_IDENTIFIER_PATTERN)
+│ +    grant_digest: str = Field(pattern=_DIGEST_PATTERN)
+│ +    source_revision: str = Field(pattern=_VERSION_PATTERN)
+│ +    model_version: str = Field(pattern=_VERSION_PATTERN)
+│ +    purpose: str = Field(pattern=_IDENTIFIER_PATTERN)
+│ +    expires_at: datetime
+│ +
+│ +    @field_validator("expires_at")
+│ +    @classmethod
+│ +    def _expires_at_is_aware(cls, value: datetime) -> datetime:
+│ +        if value.tzinfo is None or value.utcoffset() is None:
+│ +            raise ValueError("expires_at must be timezone-aware")
+│ +        return value
+│ +
+│ +
+│  class DefinitionEntry(BaseModel):
+│      """One retained definition, frozen and tied to its verified identity."""
+│
+│ @@ -167,6 +194,9 @@
+│      key: DefinitionKey
+│      payload: DefinitionPayload
+│      size_bytes: int = Field(ge=1)
+│ +    #: Present only for entries admitted through :class:`ScopedDefinitionCache`;
+│ +    #: plain primitive insertions stay reusable by the direct cache API alone.
+│ +    admission: DefinitionAdmission | None = None
+│
+│
+│  class DefinitionCache:
+│ src/yantra/context/definitions.py
+│ @@ -275,14 +275,21 @@
+│          self._entries[identity] = entry
+│          return entry
+│
+│ -    def put(self, key: DefinitionKey, payload: DefinitionPayload) -> DefinitionEntry:
+│ +    def put(
+│ +        self,
+│ +        key: DefinitionKey,
+│ +        payload: DefinitionPayload,
+│ +        *,
+│ +        admission: DefinitionAdmission | None = None,
+│ +    ) -> DefinitionEntry:
+│          """Verify and retain a definition, evicting least recently used entries.
+│
+│          The key must be inside the bound principal's owner/tenant scope; a
+│          foreign key is refused before any digest work or storage. The digest is
+│          recomputed from the canonical payload. On any mismatch the cache is left
+│          untouched: the supplied key is never rewritten and no substitute entry is
+│ -        stored.
+│ +        stored. ``admission`` is opaque host metadata; the primitive cache never
+│ +        evaluates it.
+│          """
+│          if not key.belongs_to(self._principal):
+│              raise ContextContractError("definition key is outside the bound principal scope")
+│ @@ -295,7 +302,9 @@
+│          if size_bytes > self._max_bytes:
+│              raise ContextContractError("definition exceeds the cache byte capacity")
+│
+│ -        entry = DefinitionEntry(key=key, payload=payload, size_bytes=size_bytes)
+│ +        entry = DefinitionEntry(
+│ +            key=key, payload=payload, size_bytes=size_bytes, admission=admission
+│ +        )
+│          identity = key.as_tuple()
+│          existing = self._entries.pop(identity, None)
+│          if existing is not None:
+│ src/yantra/context/definitions.py
+│ @@ -258,6 +258,14 @@
+│          """
+│          return tuple(entry.key for entry in self._entries.values())
+│
+│ +    def entries(self) -> tuple[DefinitionEntry, ...]:
+│ +        """Return retained entries from least to most recently used.
+│ +
+│ +        Read-only view for a host accessor that must inspect admission metadata.
+│ +        It does not change access order and cannot span the bound scope.
+│ +        """
+│ +        return tuple(self._entries.values())
+│ +
+│      def get(self, key: DefinitionKey) -> DefinitionEntry | None:
+│          """Return the exact verified definition, marking it most recently used.
+│
+│ src/yantra/context/definitions.py
+│ @@ -346,16 +346,226 @@
+│              self._total_bytes -= evicted.size_bytes
+│
+│
+│ +@runtime_checkable
+│ +class DefinitionAccessAuthority(Protocol):
+│ +    """Host-owned live authorization and lineage check for one reuse.
+│ +
+│ +    Implementations must consult current host state (grant status, source
+│ +    revision, provider/model policy) and return whether this exact principal,
+│ +    identity and admission may still be served. They are called on every hit,
+│ +    never cached, and must not trust caller-supplied booleans.
+│ +    """
+│ +
+│ +    def is_authorized(
+│ +        self,
+│ +        *,
+│ +        principal: Principal,
+│ +        key: DefinitionKey,
+│ +        admission: DefinitionAdmission,
+│ +    ) -> bool:
+│ +        """Return whether this exact reuse is currently authorized."""
+│ +        ...
+│ +
+│ +
+│ +def _utc_now() -> datetime:
+│ +    return datetime.now(UTC)
+│ +
+│ +
+│ +class ScopedDefinitionCache:
+│ +    """Host accessor adding live authorization, scoping and expiry to reuse.
+│ +
+│ +    It wraps one :class:`DefinitionCache` instead of introducing a second store,
+│ +    so entry/byte caps, digest verification, owner/tenant scope binding and LRU
+│ +    eviction keep their existing semantics. On top of that it enforces:
+│ +
+│ +    * every served hit presents an admission identical to the one stored at
+│ +      insertion (grant ref/digest, source revision, model version, purpose and
+│ +      expiry), and re-verifies the canonical payload digest;
+│ +    * the host :class:`DefinitionAccessAuthority` is asked on every hit, even a
+│ +      repeat hit; a refusal discards the entry immediately;
+│ +    * expiry is evaluated against an injectable clock before any authority call,
+│ +      and expired entries are discarded;
+│ +    * TTL is bounded by ``max_ttl_seconds`` at insertion time;
+│ +    * explicit invalidation by exact key or by grant/source/model/purpose
+│ +      dimensions removes matching entries, so revoked items also disappear from
+│ +      listing.
+│ +
+│ +    The accessor never stores an authorization decision, credential material or
+│ +    protected retrieved payload: only host-authored immutable definitions can be
+│ +    admitted, exactly as the underlying cache already requires.
+│ +    """
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        cache: object,
+│ +        authority: object,
+│ +        *,
+│ +        clock: Callable[[], datetime] | None = None,
+│ +        max_ttl_seconds: int = DEFAULT_DEFINITION_TTL_SECONDS,
+│ +    ) -> None:
+│ +        if not isinstance(cache, DefinitionCache):
+│ +            raise ContextContractError("a DefinitionCache is required for scoped reuse")
+│ +        if not isinstance(authority, DefinitionAccessAuthority):  # pyright: ignore[reportUnnecessaryIsInstance]
+│ +            raise ContextContractError("a host DefinitionAccessAuthority is required")
+│ +        if not 1 <= max_ttl_seconds <= MAX_DEFINITION_TTL_SECONDS:
+│ +            raise ContextContractError(
+│ +                f"max_ttl_seconds must be between 1 and {MAX_DEFINITION_TTL_SECONDS}"
+│ +            )
+│ +        self._cache = cache
+│ +        self._authority = authority
+│ +        self._clock = clock or _utc_now
+│ +        self._max_ttl_seconds = max_ttl_seconds
+│ +
+│ +    @property
+│ +    def cache(self) -> DefinitionCache:
+│ +        return self._cache
+│ +
+│ +    @property
+│ … omitted 148 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/context/__init__.py
+│ @@ -24,11 +24,14 @@
+│  )
+│  from yantra.context.definitions import (
+│      DEFINITION_SCHEMA_VERSION,
+│ +    DefinitionAccessAuthority,
+│ +    DefinitionAdmission,
+│      DefinitionCache,
+│      DefinitionEntry,
+│      DefinitionKey,
+│      DefinitionKind,
+│      DefinitionPayload,
+│ +    ScopedDefinitionCache,
+│      definition_digest,
+│  )
+│  from yantra.context.errors import (
+│ src/yantra/context/__init__.py
+│ @@ -69,6 +69,8 @@
+│      "ContextModelLimitUnavailableError",
+│      "ContextSegment",
+│      "ContextTrust",
+│ +    "DefinitionAccessAuthority",
+│ +    "DefinitionAdmission",
+│      "DefinitionCache",
+│      "DefinitionEntry",
+│      "DefinitionKey",
+│ @@ -76,6 +78,7 @@
+│      "DefinitionPayload",
+│      "HostSupplement",
+│      "RuntimeContextSettings",
+│ +    "ScopedDefinitionCache",
+│      "SegmentKind",
+│      "SegmentReference",
+│      "SegmentSpec",
+│ tests/unit/test_v1_context_scoped_definition_cache.py
+│ @@ -0,0 +1,382 @@
+│ +"""Scoped reusable definition access with live authorization and expiry (7.3/7.5).
+│ +
+│ +Covers the host accessor layered over the existing bounded definition cache:
+│ +
+│ +* a served hit re-verifies the exact admission binding (grant ref/digest, source
+│ +  revision, model version, purpose) and consults the host authority every time;
+│ +* wrong scope/tenant, stale revision/grant/model/purpose bindings, a tampered
+│ +  digest and an expired admission all behave exactly like a miss and remove the
+│ +  entry when discovered;
+│ +* revocation and expiry remove entries from hits and from listing, including the
+│ +  underlying cache;
+│ +* entry/byte caps, digest verification and plain primitive behaviour are
+│ +  unchanged, and mutable caller copies cannot alter retained state.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from datetime import UTC, datetime, timedelta
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.context import (
+│ +    ContextContractError,
+│ +    DefinitionAccessAuthority,
+│ +    DefinitionAdmission,
+│ +    DefinitionCache,
+│ +    DefinitionEntry,
+│ +    DefinitionKey,
+│ +    DefinitionKind,
+│ +    DefinitionPayload,
+│ +    ScopedDefinitionCache,
+│ +    definition_digest,
+│ +)
+│ +from yantra.context.definitions import (
+│ +    MAX_DEFINITION_TEXT_BYTES,
+│ +    MAX_DEFINITION_TTL_SECONDS,
+│ +)
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +
+│ +OWNER_A = UUID("11111111-1111-4111-8111-111111111111")
+│ +TENANT_A = UUID("22222222-2222-4222-8222-222222222222")
+│ +OWNER_B = UUID("33333333-3333-4333-8333-333333333333")
+│ +TENANT_B = UUID("44444444-4444-4444-8444-444444444444")
+│ +
+│ +BASE = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+│ +GRANT_DIGEST = "a" * 64
+│ +
+│ +
+│ +class FrozenClock:
+│ +    def __init__(self, now: datetime) -> None:
+│ +        self.now = now
+│ +
+│ +    def __call__(self) -> datetime:
+│ +        return self.now
+│ +
+│ +
+│ +class AuthoritySpy:
+│ +    """Records live checks; can be flipped to refuse or to raise."""
+│ +
+│ +    def __init__(self, allow: bool = True, error: Exception | None = None) -> None:
+│ +        self.allow = allow
+│ +        self.error = error
+│ +        self.calls: list[DefinitionKey] = []
+│ +
+│ +    def is_authorized(
+│ +        self,
+│ +        *,
+│ +        principal: Principal,
+│ +        key: DefinitionKey,
+│ +        admission: DefinitionAdmission,
+│ +    ) -> bool:
+│ +        self.calls.append(key)
+│ +        if self.error is not None:
+│ +            raise self.error
+│ +        return self.allow
+│ +
+│ … omitted 304 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_context_scoped_definition_cache.py
+│ @@ -163,7 +163,8 @@
+│
+│
+│  def test_wrong_scope_and_tenant_never_hydrate() -> None:
+│ -    scoped = accessor()
+│ +    spy = AuthoritySpy()
+│ +    scoped = accessor(authority=spy)
+│      value = payload()
+│      key = key_for(value)
+│      bound = admission()
+│ @@ -171,11 +172,10 @@
+│
+│      foreign_owner = key_for(value, owner_id=OWNER_B)
+│      foreign_tenant = key_for(value, tenant_id=TENANT_B)
+│ -    authority_calls_before = len(scoped._authority.calls)  # type: ignore[attr-defined]
+│
+│      assert scoped.fetch(foreign_owner, admission=bound) is None
+│      assert scoped.fetch(foreign_tenant, admission=bound) is None
+│ -    assert len(scoped._authority.calls) == authority_calls_before  # type: ignore[attr-defined]
+│ +    assert spy.calls == []
+│      with pytest.raises(ContextContractError):
+│          scoped.put(foreign_owner, value, admission=bound)
+│      assert scoped.fetch(key, admission=bound) is not None
+│ tests/unit/test_v1_context_scoped_definition_cache.py
+│ @@ -237,7 +237,6 @@
+│      assert alpha_key not in scoped.cache.keys()
+│      assert scoped.fetch(alpha_key, admission=admission(grant_ref="grant.alpha")) is None
+│
+│ -    assert scoped.invalidate() == 0 or True  # placeholder replaced below
+│      with pytest.raises(ContextContractError, match="explicit invalidation"):
+│          scoped.invalidate()
+│      assert scoped.invalidate(source_revision="rev.1") == 1
+│ tests/unit/test_v1_context_scoped_definition_cache.py
+│ @@ -300,12 +300,13 @@
+│      assert scoped.fetch(keys[0], admission=admission()) is None
+│      assert scoped.fetch(keys[2], admission=admission()) is not None
+│
+│ -    oversized = payload(name="oversized", content="x" * (MAX_DEFINITION_TEXT_BYTES + 1))
+│      with pytest.raises(ValidationError):
+│          payload(name="oversized", content="x" * (MAX_DEFINITION_TEXT_BYTES + 1))
+│ -    with pytest.raises(ContextContractError):
+│ -        scoped.put(key_for(payload()), payload(), admission=admission())
+│ -    assert oversized is not None
+│ +
+│ +    narrow = DefinitionCache(principal(), max_entry_bytes=8)
+│ +    with pytest.raises(ContextContractError, match="per-entry byte cap"):
+│ +        accessor(cache=narrow).put(key_for(payload()), payload(), admission=admission())
+│ +    assert narrow.keys() == ()
+│
+│
+│  def test_mutable_caller_copies_cannot_change_retained_state() -> None:
+│ tests/unit/test_v1_context_scoped_definition_cache.py
+│ @@ -310,7 +310,8 @@
+│
+│
+│  def test_mutable_caller_copies_cannot_change_retained_state() -> None:
+│ -    scoped = accessor(authority=AuthoritySpy())
+│ +    spy = AuthoritySpy()
+│ +    scoped = accessor(authority=spy)
+│      value = payload()
+│      key = key_for(value)
+│      bound = admission()
+│ @@ -321,9 +322,8 @@
+│      assert forged_payload.content != value.content
+│      assert entry.payload.content == value.content
+│
+│ -    spy = scoped._authority  # type: ignore[attr-defined]
+│      assert scoped.fetch(key, admission=forged_admission) is None
+│ -    assert spy.calls == []  # type: ignore[attr-defined]
+│ +    assert spy.calls == []
+│      served = scoped.fetch(key, admission=bound)
+│      assert served is not None and served.payload.content == value.content
+│
+│ tests/unit/test_v1_context_scoped_definition_cache.py
+│ @@ -138,9 +138,9 @@
+│      clock: FrozenClock | None = None,
+│  ) -> ScopedDefinitionCache:
+│      return ScopedDefinitionCache(
+│ -        cache or DefinitionCache(principal()),
+│ -        authority or AuthoritySpy(),
+│ -        clock=clock or FrozenClock(BASE),
+│ +        cache if cache is not None else DefinitionCache(principal()),
+│ +        authority if authority is not None else AuthoritySpy(),
+│ +        clock=clock if clock is not None else FrozenClock(BASE),
+│      )
+│
+│
+│ docs/architecture/context-compiler.md
+│ @@ -56,6 +56,17 @@
+│  - `max_entries`, `max_bytes` and a per-entry `max_entry_bytes` are enforced before insertion. Oversized payloads are refused before an entry is allocated, and eviction removes the least recently used entry first in a deterministic access order.
+│  - The cache is pure in-memory state: no I/O, persistence, retrieval or provider call. It is not yet wired into runtime assembly, which does not currently receive definition entries.
+│
+│ +### Scoped reuse with live authorization (7.5)
+│ +
+│ +`ScopedDefinitionCache` is the host accessor layered over that same bounded cache; it adds no second store. It binds one `DefinitionCache` and one host `DefinitionAccessAuthority`.
+│ +
+│ +- Insertion requires a `DefinitionAdmission` naming the exact grant ref/digest, source revision, model/tokenizer version, purpose/destination and an absolute `expires_at`. It is metadata, never authority: the accessor stores it with the entry and nothing is inferred from it.
+│ +- Every served hit must present an admission identical to the stored one and is checked in this order: owner/tenant scope, exact binding match, expiry against an injectable clock, canonical digest recomputation, then the host authority. A wrong scope, stale grant/revision/model/purpose, expiry, digest mismatch or authority refusal all look exactly like a miss.
+│ +- The authority is consulted on every hit, including repeats; it is never cached. A refusal discards the entry, so a revoked definition can be served by neither a later hit nor the accessor listing, and it also disappears from the underlying cache keys.
+│ +- TTL is bounded at insertion: an already-expired admission is refused, and an expiry further than `max_ttl_seconds` (default `DEFAULT_DEFINITION_TTL_SECONDS`, ceiling `MAX_DEFINITION_TTL_SECONDS`) is refused.
+│ +- Explicit invalidation by exact key or by grant/source-revision/model-version/purpose filter removes matching admitted entries; an empty invalidation call is refused. `prune()` drops expired entries. Plain entries inserted through `DefinitionCache.put` are untouched and are never served by the accessor.
+│ +- Entry/byte caps, LRU eviction and digest verification are inherited unchanged; only host-authored immutable definitions are admitted, so no authorization decision, credential or protected retrieved payload enters the cache.
+│ +
+│  ## Host-supplied supplemental segments (7.1-7.4)
+│
+│  `assemble_host_request_context` is the explicit host-owned entry for optional skill, memory and summary bodies. It is a seam, not a loader: the host has already resolved, authorized and bounded each source, and passes a `HostSupplement` record. No retrieval, persistence, ambient call or SDK route is added.
+│ tests/unit/test_v1_context_scoped_definition_cache.py
+│ @@ -276,7 +276,9 @@
+│          scoped.put(
+│              key,
+│              value,
+│ -            admission=admission(expires_at=BASE + timedelta(seconds=MAX_DEFINITION_TTL_SECONDS + 1)),
+│ +            admission=admission(
+│ +                expires_at=BASE + timedelta(seconds=MAX_DEFINITION_TTL_SECONDS + 1)
+│ +            ),
+│          )
+│
+│      with pytest.raises(ContextContractError, match="max_ttl_seconds"):
+Changed files (mine only; `src/yantra/storage/sqlite_memory.py` is another lane's uncommitted file and was left untouched):
+
+- src/yantra/context/definitions.py — extended the existing cache instead of adding a second store:
+  - `DefinitionAdmission` (frozen): grant ref/digest, source revision, model/tokenizer version, purpose/destination, timezone-aware `expires_at`; documented as metadata, never authority.
+  - `DefinitionEntry.admission` (optional) and `DefinitionCache.put(..., admission=None)` — primitive default behaviour unchanged; added read-only `DefinitionCache.entries()`.
+  - `DefinitionAccessAuthority` protocol (`is_authorized(principal, key, admission)`) and `ScopedDefinitionCache` accessor: `put` (rejects already-expired and over-TTL admissions, default 900s / ceiling 3600s), `fetch` (scope → exact admission match → expiry on injectable clock → canonical digest recompute → live authority, every hit; any failure looks like a miss and discards the entry), `keys` (live admitted only, prunes expired), `invalidate(key=…|grant_ref=…|source_revision=…|model_version=…|purpose=…)` (empty call refused), `prune`.
+  - New constants `DEFAULT_DEFINITION_TTL_SECONDS`, `MAX_DEFINITION_TTL_SECONDS`.
+- src/yantra/context/__init__.py — export `DefinitionAdmission`, `DefinitionAccessAuthority`, `ScopedDefinitionCache`.
+- tests/unit/test_v1_context_scoped_definition_cache.py (new) — 13 tests: repeat hit re-authorizes each time; wrong owner/tenant never hydrates and never reaches authority; stale grant/revision/model/purpose/expiry bindings miss without authority and leave the valid entry intact; authority refusal removes the entry from hits, accessor listing and underlying keys; explicit invalidation by grant and by revision; expiry wins with frozen-clock boundary (59s hit, 60s miss) and prune; expired/over-TTL/max-TTL admissions refused; entry/byte caps and LRU inherited; mutable payload/admission copies cannot alter retained state; tampered lineage digest on hit misses and discards; plain primitive entries not served; authority exception propagates without serving; protocol runtime check.
+- docs/architecture/context-compiler.md — "Scoped reuse with live authorization (7.5)" subsection.
+
+Verification actually run:
+
+- `pytest tests/unit/test_v1_context_scoped_definition_cache.py` → 13 passed (one intermediate run failed on a falsy-empty-cache bug in my test helper; fixed, then green)
+- focused `scoped_definition_cache` + `definition_cache` + `compiler` → 50 passed; broader context set (incl. runtime, supplements, input bounds) → 92 passed
+- `pytest` (full) → 2600 passed, 6 skipped (pre-existing live-PostgreSQL parity arms)
+- `ruff check` / `ruff format --check` on `src/yantra/context` + my test → All checks passed / 9 files already formatted
+- `pyright` on `src/yantra/context` + my test → 0 errors, 0 warnings
+
+Repo-wide caveat: `ruff check .` and `pyright` each report one pre-existing error in `src/yantra/storage/sqlite_memory.py:959` (`policy_version` assigned, never used) from another lane's uncommitted work — outside this task's scope, not modified.
+
+Limitations / conservative readings:
+
+- Factory-pattern assumptions: the authority port is synchronous and boolean; host failures propagate (not converted to a revocation or a hit), and permission revocation is applied either by the next served hit or explicit invalidation — listing cannot know authority state without per-entry calls, so it reflects entries not yet discovered revoked.
+- Admission equality is exact (including `expires_at`); a forged/extended admission never matches, but a host re-inserting under a new admission replaces the entry for that key (single admission per identity).
+- The accessor selects and guards reuse only; it is not wired into runtime assembly, and no protected retrieved payload or access decision is stored.
+
+LANE NOTES: changes confined to `context/definitions.py`, `context/__init__.py`, the new focused test and the compiler doc; runtime, storage, skill, tool and spec files untouched. Not staged or committed.
+
+session_id: local-6e560485dba312d1cc6ffaa4ccf48ade54db434b4a2154fd74a60fc7a525d208
+EXIT=0

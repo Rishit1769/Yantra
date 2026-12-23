@@ -1,0 +1,742 @@
+FORCE lane effect-recovery resuming local-b185fc52a13b492ea43433def47c6908391c3598a3bc34970f6a5d152474fa8e
+↻ Resumed session local-b185fc52a13b492ea43433def47c6908391c3598a3bc34970f6a5d152474fa8e (1 user message, 100 total messages)
+│ src/yantra/storage/effect_contract.py
+│ @@ -208,7 +208,15 @@
+│      AttemptState.RECORDED: frozenset({AttemptState.CLAIMED}),
+│      AttemptState.CLAIMED: frozenset({AttemptState.REDEEMED, AttemptState.PRE_DISPATCH_FAILED}),
+│      AttemptState.REDEEMED: frozenset(
+│ -        {AttemptState.OUTBOUND_STARTED, AttemptState.UNKNOWN, AttemptState.PRE_DISPATCH_FAILED}
+│ +        {
+│ +            AttemptState.OUTBOUND_STARTED,
+│ +            # A connector that does not mark the outbound boundary settles the
+│ +            # redeemed attempt directly; redemption already committed the
+│ +            # durable outbound intent before the external call.
+│ +            AttemptState.RECEIPT_RECORDED,
+│ +            AttemptState.UNKNOWN,
+│ +            AttemptState.PRE_DISPATCH_FAILED,
+│ +        }
+│      ),
+│      AttemptState.OUTBOUND_STARTED: frozenset({AttemptState.RECEIPT_RECORDED, AttemptState.UNKNOWN}),
+│      AttemptState.UNKNOWN: frozenset({AttemptState.RECEIPT_RECORDED}),
+│ src/yantra/storage/effect_sql.py
+│ @@ -1363,19 +1363,44 @@
+│      return receipt
+│
+│
+│ +def _committed_batch_cursor(connection: sqlite3.Connection, binding: EffectBinding) -> int:
+│ +    """Return the committed batch position for the run without changing it."""
+│ +    row = _fetch_one(
+│ +        connection,
+│ +        "SELECT tenant_id, next_position FROM effect_journal_batch_continuation"
+│ +        " WHERE owner_id = ? AND run_id = ?",
+│ +        (str(binding.owner_id), str(binding.run_id)),
+│ +    )
+│ +    if row is None:
+│ +        return 0
+│ +    stored_tenant, stored_position = row
+│ +    if str(stored_tenant) != str(binding.tenant_id):
+│ +        raise EffectJournalDenied("batch continuation belongs to a different tenant scope")
+│ +    return int(str(stored_position))
+│ +
+│ +
+│  def _advance_batch_continuation(
+│      connection: sqlite3.Connection,
+│      *,
+│      binding: EffectBinding,
+│      request: SettleAttemptRequest,
+│      trusted: TrustedAuthority,
+│ +    settled_proposal_digest: str,
+│  ) -> int:
+│ -    """Persist a strictly advancing batch cursor, returning the committed cursor."""
+│ +    """Consume exactly one batch slot bound to the settled effect's proposal.
+│ +
+│ +    The cursor may move only from its committed position to the next one, and
+│ +    the proposal digest recorded at the prior position must equal the proposal
+│ +    digest of the effect actually settled. A jump, a repeated position or a
+│ +    digest for a different proposal is a typed conflict.
+│ +    """
+│      continuation = request.continuation
+│      if continuation is None:
+│ -        return 0
+│ +        return _committed_batch_cursor(connection, binding)
+│      if request.receipt.outcome not in _CURSOR_ADVANCING_OUTCOMES:
+│          raise EffectJournalDenied("an uncertain outcome cannot advance the batch cursor")
+│ +    if continuation.run_id != binding.run_id:
+│ +        raise EffectJournalDenied("batch continuation belongs to a different run")
+│
+│      now_text = _utc_text(trusted.now)
+│      encoded = json.dumps(list(continuation.proposal_digests), separators=(",", ":"))
+│ @@ -1390,6 +1415,33 @@
+│          " FROM effect_journal_batch_continuation WHERE owner_id = ? AND run_id = ?",
+│          (str(binding.owner_id), str(continuation.run_id)),
+│      )
+│ +    if row is None:
+│ +        prior_position = 0
+│ +        stored_response: object | None = None
+│ +        stored_proposals: object | None = None
+│ +        stored_version = 1
+│ +    else:
+│ +        stored_tenant, stored_response, stored_proposals, stored_position, stored_version = row
+│ +        if str(stored_tenant) != str(binding.tenant_id):
+│ +            raise EffectJournalDenied("batch continuation belongs to a different tenant scope")
+│ +        prior_position = int(str(stored_position))
+│ +        if str(stored_response) != continuation.response_digest:
+│ +            raise EffectJournalConflict("batch continuation does not match the recorded batch")
+│ +        decoded: object = json.loads(str(stored_proposals))
+│ +        if not isinstance(decoded, list):
+│ +            raise EffectJournalError("persisted batch continuation proposals are invalid")
+│ +        stored_digests = tuple(str(item) for item in cast("list[object]", decoded))
+│ +        if stored_digests != continuation.proposal_digests:
+│ +            raise EffectJournalConflict("batch continuation does not match the recorded batch")
+│ +        stored_version = int(str(stored_version))
+│ +
+│ +    if continuation.next_position != prior_position + 1:
+│ +        raise EffectJournalConflict("batch cursor must advance exactly one slot")
+│ +    if prior_position >= len(continuation.proposal_digests):
+│ +        raise EffectJournalConflict("batch cursor position is not recorded in the batch")
+│ +    if continuation.proposal_digests[prior_position] != settled_proposal_digest:
+│ +        raise EffectJournalConflict("batch slot does not match the settled effect")
+│ +
+│      if row is None:
+│ … omitted 36 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/effect_sql.py
+│ @@ -1417,8 +1417,6 @@
+│      )
+│      if row is None:
+│          prior_position = 0
+│ -        stored_response: object | None = None
+│ -        stored_proposals: object | None = None
+│          stored_version = 1
+│      else:
+│          stored_tenant, stored_response, stored_proposals, stored_position, stored_version = row
+│ src/yantra/storage/effect_sql.py
+│ @@ -1506,10 +1506,6 @@
+│      try:
+│          with _immediate_transaction(connection):
+│              trusted = sample_authority()
+│ -            if request.receipt.settled_at > trusted.now:
+│ -                raise EffectJournalDenied("settlement time is ahead of the trusted clock")
+│ -            if request.receipt.evidence.observed_at > trusted.now:
+│ -                raise EffectJournalDenied("evidence was observed ahead of the trusted clock")
+│
+│              effect_row = _fetch_one(
+│                  connection,
+│ src/yantra/storage/effect_sql.py
+│ @@ -1550,10 +1550,6 @@
+│                  raise EffectJournalError("persisted effect binding is invalid") from exc
+│              if persisted_binding != binding:
+│                  raise EffectJournalDenied("settlement binding does not match the recorded effect")
+│ -            if persisted_binding.policy_version != trusted.policy_version:
+│ -                raise EffectJournalDenied("effect policy version is stale")
+│ -            if persisted_binding.authority_epoch != trusted.authority_epoch:
+│ -                raise EffectJournalDenied("effect authority epoch is stale")
+│
+│              attempt_row = _fetch_one(
+│                  connection,
+│ src/yantra/storage/effect_sql.py
+│ @@ -1621,12 +1621,51 @@
+│
+│              if str(stored_attempt_state) != request.expected_attempt_state.value:
+│                  raise EffectJournalConflict("attempt state conflict")
+│ +            try:
+│ +                require_attempt_transition(
+│ +                    request.expected_attempt_state, AttemptState.RECEIPT_RECORDED
+│ +                )
+│ +            except ValueError as exc:
+│ +                raise EffectJournalConflict("attempt state conflict") from exc
+│              if str(stored_effect_state) != EffectState.IN_PROGRESS.value:
+│                  raise EffectJournalConflict("effect state conflict")
+│              if int(str(stored_current_sequence)) != request.attempt_sequence:
+│                  raise EffectJournalConflict("effect attempt state conflict")
+│              if int(str(stored_effect_version)) != request.expected_version:
+│                  raise EffectJournalConflict("effect version conflict")
+│ +
+│ +            if request.receipt.settled_at > trusted.now:
+│ +                raise EffectJournalDenied("settlement time is ahead of the trusted clock")
+│ +            if request.receipt.evidence.observed_at > trusted.now:
+│ +                raise EffectJournalDenied("evidence was observed ahead of the trusted clock")
+│ +
+│ +            intent_row = _fetch_one(
+│ +                connection,
+│ +                "SELECT claim_digest, created_at FROM effect_journal_outbound_intent"
+│ +                " WHERE owner_id = ? AND effect_id = ? AND attempt_sequence = ?"
+│ +                " AND invocation_id = ?",
+│ +                (
+│ +                    str(binding.owner_id),
+│ +                    str(request.effect_id),
+│ +                    request.attempt_sequence,
+│ +                    str(request.invocation_id),
+│ +                ),
+│ +            )
+│ +            if intent_row is None:
+│ +                raise EffectJournalConflict("settlement requires a committed outbound intent")
+│ +            intent_claim, intent_created = intent_row
+│ +            if str(intent_claim) != request.claim_digest:
+│ +                raise EffectJournalConflict("settlement requires a committed outbound intent")
+│ +            if request.receipt.evidence.observed_at < _parse_utc(str(intent_created)):
+│ +                raise EffectJournalDenied("evidence predates the committed outbound intent")
+│ +
+│ +            # A stale policy version or revoked authority epoch freezes the batch
+│ +            # cursor but never discards evidence that already occurred: the
+│ +            # receipt and observation commit under the original scoped binding.
+│ +            live_authority = (
+│ +                persisted_binding.policy_version == trusted.policy_version
+│ +                and persisted_binding.authority_epoch == trusted.authority_epoch
+│ +            )
+│
+│              settled_effect_state = SettleAttemptReceipt(
+│                  committed_version=request.expected_version + 1,
+│ @@ -1639,9 +1678,16 @@
+│              except ValueError as exc:
+│                  raise EffectJournalConflict("effect state conflict") from exc
+│
+│ -            cursor = _advance_batch_continuation(
+│ -                connection, binding=persisted_binding, request=request, trusted=trusted
+│ -            )
+│ +            if live_authority:
+│ +                cursor = _advance_batch_continuation(
+│ +                    connection,
+│ +                    binding=persisted_binding,
+│ +                    request=request,
+│ +                    trusted=trusted,
+│ +                    settled_proposal_digest=str(stored_effect_proposal),
+│ +                )
+│ +            else:
+│ +                cursor = _committed_batch_cursor(connection, persisted_binding)
+│              now_text = _utc_text(trusted.now)
+│              attempt_update = connection.execute(
+│                  "UPDATE effect_journal_attempt SET state = ?, evidence_kind = ?,"
+│ src/yantra/storage/effect_sql.py
+│ @@ -122,6 +122,7 @@
+│      SettlementConflict,
+│      SettlementReceipt,
+│      UncertaintyReason,
+│ +    require_attempt_transition,
+│      require_effect_transition,
+│      settlement_is_exact_replay,
+│  )
+│ src/yantra/storage/effect_sql.py
+│ @@ -58,22 +58,31 @@
+│
+│  * re-checks the authenticated principal against the persisted owner/tenant
+│    scope and rebuilds the exact ``EffectBinding`` from persisted metadata;
+│ -* samples the host-trusted clock/policy/epoch after the write lock and refuses
+│ -  caller timestamps ahead of it, stale authority, or evidence observed after
+│ -  settlement;
+│ +* requires the attempt to have a committed outbound intent whose claim digest
+│ +  matches, and refuses evidence observed before that intent committed, so only
+│ +  a real dispatch record can be settled;
+│  * rebuilds the persisted attempt identity and requires the request to carry the
+│ -  exact invocation, claim digest, attempt state and effect version;
+│ +  exact invocation, claim digest, attempt state and effect version, then
+│ +  validates the attempt and effect transitions;
+│  * CAS-settles the attempt to ``RECEIPT_RECORDED`` and advances the effect to the
+│    state implied by the receipt outcome with ``version + 1``;
+│  * commits the minimal receipt, the normalized observation, one ordered
+│    ``effect.settled`` event and, only for a fully accepted or confirmed outcome,
+│    the versioned next batch cursor;
+│ -* replays a byte-identical request as the committed result without a second
+│ -  write or dispatch, and refuses a changed receipt, claim or continuation.
+│ -
+│ -A partial, failed or unknown receipt never advances the batch cursor: the
+│ -uncertainty is preserved for reconciliation instead of letting a batch skip
+│ -past an effect whose outcome is unproven.
+│ +* consumes exactly one batch slot: the cursor may move only from its committed
+│ +  position to the next one, and the proposal digest recorded at the prior
+│ +  position must equal the settled effect's proposal digest;
+│ +* replays a byte-identical request as the committed result before judging live
+│ +  authority, and refuses a changed receipt, claim or continuation.
+│ +
+│ +Settlement is a trusted internal seam: it is not exposed through a public or CLI
+│ +surface, and a caller cannot settle an attempt that never recorded durable
+│ +outbound intent. When the live policy version or authority epoch has moved past
+│ +the effect's original binding, evidence that already occurred is still
+│ +persisted under that original scoped binding, but the batch cursor is frozen and
+│ +no advancement or dispatch is enabled. A partial, failed or unknown receipt
+│ +never advances the batch cursor: the uncertainty is preserved for reconciliation
+│ +instead of letting a batch skip past an effect whose outcome is unproven.
+│
+│  Scope
+│  -----
+│ src/yantra/storage/effect_sql.py
+│ @@ -1505,8 +1505,11 @@
+│      metadata, never from the request. ``sample_authority`` must be a local,
+│      bounded sampler and runs after ``BEGIN IMMEDIATE`` so a pre-lock sample
+│      cannot age into a stale policy or back-dated evidence. A byte-identical
+│ -    retry returns the committed result without writing again; a changed receipt,
+│ -    claim or continuation is a typed conflict.
+│ +    retry returns the committed result before live authority is judged; a
+│ +    changed receipt, claim or continuation is a typed conflict. Evidence is
+│ +    persisted even after a policy revision or epoch revocation, but the batch
+│ +    cursor only advances while the effect's original binding still matches live
+│ +    authority.
+│      """
+│      binding = request.binding
+│      if principal.owner_id != binding.owner_id or principal.tenant_id != binding.tenant_id:
+│ tests/unit/test_v1_effect_sql_settle.py
+│ @@ -310,11 +310,15 @@
+│      )
+│
+│
+│ -def continuation(*, next_position: int = 0) -> BatchContinuation:
+│ +def continuation(
+│ +    *,
+│ +    next_position: int = 1,
+│ +    proposal_digests: tuple[str, ...] | None = None,
+│ +) -> BatchContinuation:
+│      return BatchContinuation(
+│          run_id=RUN,
+│          response_digest=DIGEST_A,
+│ -        proposal_digests=(DIGEST_B, DIGEST_C),
+│ +        proposal_digests=proposal_digests or (EFFECT_PROPOSAL, DIGEST_B, DIGEST_C),
+│          next_position=next_position,
+│          pending_approval_id=None,
+│      )
+│ @@ -330,8 +334,9 @@
+│      claim_digest: str | None = None,
+│      request_binding: EffectBinding | None = None,
+│      settled_at: datetime = T0,
+│ +    observed_at: datetime = T0,
+│  ) -> SettleAttemptRequest:
+│ -    candidate = receipt(outcome, settled_at=settled_at)
+│ +    candidate = receipt(outcome, settled_at=settled_at, observed_at=observed_at)
+│      return SettleAttemptRequest(
+│          binding=request_binding or binding(),
+│          effect_id=effect_id,
+│ tests/unit/test_v1_effect_sql_settle.py
+│ @@ -140,6 +140,10 @@
+│      )
+│
+│
+│ +# Immutable canonical proposal digest the persisted effect and attempt both carry.
+│ +EFFECT_PROPOSAL = proposal_digest(proposal(), POLICY)
+│ +
+│ +
+│  def fence(**overrides: object) -> LeaseFence:
+│      values: dict[str, object] = {"holder_id": HOLDER, "fence": 7, "expires_at": T_LATER}
+│      values.update(overrides)
+│ tests/unit/test_v1_effect_sql_settle.py
+│ @@ -508,29 +508,46 @@
+│      assert rows(connection, "effect_journal_attempt")[0]["state"] == "redeemed"
+│
+│
+│ -def test_accepted_settlement_advances_the_batch_cursor_once(
+│ -    connection: sqlite3.Connection,
+│ -) -> None:
+│ +def test_first_settlement_consumes_slot_zero(connection: sqlite3.Connection) -> None:
+│      authorized = authorize(connection)
+│      redeem(connection, authorized)
+│
+│      result = settle_effect_attempt(
+│          connection,
+│          principal=principal(),
+│ -        request=settle_request(candidates=continuation(next_position=2)),
+│ +        request=settle_request(candidates=continuation(next_position=1)),
+│          sample_authority=trusted,
+│      )
+│
+│ -    assert result.cursor == 2
+│ +    assert result.cursor == 1
+│      batch_row = rows(connection, "effect_journal_batch_continuation")[0]
+│ -    assert batch_row["next_position"] == 2
+│ +    assert batch_row["next_position"] == 1
+│      assert batch_row["version"] == 1
+│      assert batch_row["response_digest"] == DIGEST_A
+│ -    assert batch_row["proposal_digests"] == f'["{DIGEST_B}","{DIGEST_C}"]'
+│ -    assert rows(connection, "effect_journal_settlement")[0]["cursor"] == 2
+│ -
+│ -
+│ -def test_stale_batch_cursor_is_refused(connection: sqlite3.Connection) -> None:
+│ +    assert batch_row["proposal_digests"] == (
+│ +        f'["{EFFECT_PROPOSAL}","{DIGEST_B}","{DIGEST_C}"]'
+│ +    )
+│ +    assert rows(connection, "effect_journal_settlement")[0]["cursor"] == 1
+│ +
+│ +
+│ +def test_cursor_cannot_skip_a_slot(connection: sqlite3.Connection) -> None:
+│ +    authorized = authorize(connection)
+│ +    redeem(connection, authorized)
+│ +
+│ +    with pytest.raises(EffectJournalConflict, match="exactly one slot"):
+│ +        settle_effect_attempt(
+│ +            connection,
+│ +            principal=principal(),
+│ +            request=settle_request(candidates=continuation(next_position=2)),
+│ +            sample_authority=trusted,
+│ +        )
+│ +
+│ +    assert rows(connection, "effect_journal_batch_continuation") == []
+│ +    assert rows(connection, "effect_journal_settlement") == []
+│ +    assert rows(connection, "effect_journal_attempt")[0]["state"] == "redeemed"
+│ +
+│ +
+│ +def test_cursor_cannot_repeat_a_committed_position(connection: sqlite3.Connection) -> None:
+│      authorized = authorize(connection)
+│      redeem(connection, authorized)
+│      connection.execute(
+│ @@ -543,7 +560,7 @@
+│              str(TENANT),
+│              str(RUN),
+│              DIGEST_A,
+│ -            f'["{DIGEST_B}","{DIGEST_C}"]',
+│ +            f'["{EFFECT_PROPOSAL}","{DIGEST_B}","{DIGEST_C}"]',
+│              2,
+│              None,
+│              4,
+│ @@ -551,17 +568,51 @@
+│          ),
+│      )
+│
+│ -    with pytest.raises(EffectJournalConflict, match="batch cursor is stale"):
+│ -        settle_effect_attempt(
+│ -            connection,
+│ -            principal=principal(),
+│ -            request=settle_request(candidates=continuation(next_position=1)),
+│ +    with pytest.raises(EffectJournalConflict, match="exactly one slot"):
+│ +        settle_effect_attempt(
+│ +            connection,
+│ … omitted 45 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_effect_sql_settle.py
+│ @@ -896,34 +896,135 @@
+│      assert rows(connection, "effect_journal_settlement") == []
+│
+│
+│ -def test_stale_policy_is_denied(connection: sqlite3.Connection) -> None:
+│ -    authorized = authorize(connection)
+│ -    redeem(connection, authorized)
+│ -
+│ -    with pytest.raises(EffectJournalDenied, match="policy version is stale"):
+│ +def test_policy_revision_persists_evidence_and_freezes_the_cursor(
+│ +    connection: sqlite3.Connection,
+│ +) -> None:
+│ +    authorized = authorize(connection)
+│ +    redeem(connection, authorized)
+│ +    connection.execute(
+│ +        "INSERT INTO effect_journal_batch_continuation"
+│ +        " (owner_id, tenant_id, run_id, response_digest, proposal_digests,"
+│ +        " next_position, pending_approval_id, version, updated_at)"
+│ +        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+│ +        (
+│ +            str(OWNER),
+│ +            str(TENANT),
+│ +            str(RUN),
+│ +            DIGEST_A,
+│ +            f'["{EFFECT_PROPOSAL}","{DIGEST_B}","{DIGEST_C}"]',
+│ +            1,
+│ +            None,
+│ +            1,
+│ +            T0.isoformat(),
+│ +        ),
+│ +    )
+│ +
+│ +    result = settle_effect_attempt(
+│ +        connection,
+│ +        principal=principal(),
+│ +        request=settle_request(candidates=continuation(next_position=2)),
+│ +        sample_authority=lambda: trusted(policy="v2"),
+│ +    )
+│ +
+│ +    assert result.cursor == 1
+│ +    assert result.committed_version == 3
+│ +    assert result.effect_state is EffectState.ACCEPTED
+│ +    batch_row = rows(connection, "effect_journal_batch_continuation")[0]
+│ +    assert batch_row["next_position"] == 1
+│ +    assert batch_row["version"] == 1
+│ +    settlement_row = rows(connection, "effect_journal_settlement")[0]
+│ +    assert settlement_row["cursor"] == 1
+│ +    assert settlement_row["policy_version" if False else "outcome"] == "accepted"
+│ +    assert rows(connection, "effect_journal_observation")[0]["evidence_kind"] == (
+│ +        "provider_acknowledged"
+│ +    )
+│ +    assert [row["kind"] for row in rows(connection, "effect_journal_event")][-1] == (
+│ +        "effect.settled"
+│ +    )
+│ +
+│ +
+│ +def test_epoch_revocation_freezes_the_first_cursor(connection: sqlite3.Connection) -> None:
+│ +    authorized = authorize(connection)
+│ +    redeem(connection, authorized)
+│ +
+│ +    result = settle_effect_attempt(
+│ +        connection,
+│ +        principal=principal(),
+│ +        request=settle_request(candidates=continuation(next_position=1)),
+│ +        sample_authority=lambda: trusted(epoch=4),
+│ +    )
+│ +
+│ +    assert result.cursor == 0
+│ +    assert rows(connection, "effect_journal_batch_continuation") == []
+│ +    assert rows(connection, "effect_journal_settlement")[0]["cursor"] == 0
+│ +    assert rows(connection, "effect_journal_effect")[0]["state"] == "accepted"
+│ +    assert len(rows(connection, "effect_journal_observation")) == 1
+│ +
+│ +
+│ +def test_replay_after_authority_change_returns_the_committed_cursor(
+│ +    connection: sqlite3.Connection,
+│ +) -> None:
+│ +    authorized = authorize(connection)
+│ +    redeem(connection, authorized)
+│ … omitted 81 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_effect_sql_settle.py
+│ @@ -934,7 +934,7 @@
+│      assert batch_row["version"] == 1
+│      settlement_row = rows(connection, "effect_journal_settlement")[0]
+│      assert settlement_row["cursor"] == 1
+│ -    assert settlement_row["policy_version" if False else "outcome"] == "accepted"
+│ +    assert settlement_row["outcome"] == "accepted"
+│      assert rows(connection, "effect_journal_observation")[0]["evidence_kind"] == (
+│          "provider_acknowledged"
+│      )
+│ tests/unit/test_v1_effect_contract.py
+│ @@ -543,6 +543,16 @@
+│      assert not claim_transition_allowed(DispatchClaimState.ISSUED, DispatchClaimState.ISSUED)
+│
+│
+│ +def test_redeemed_attempt_may_settle_without_a_synthetic_outbound_marker() -> None:
+│ +    # Transaction B commits REDEEMED together with the durable outbound intent;
+│ +    # a connector that never marks the outbound boundary still settles directly.
+│ +    assert attempt_transition_allowed(AttemptState.REDEEMED, AttemptState.RECEIPT_RECORDED)
+│ +    assert attempt_transition_allowed(AttemptState.OUTBOUND_STARTED, AttemptState.RECEIPT_RECORDED)
+│ +    assert attempt_transition_allowed(AttemptState.UNKNOWN, AttemptState.RECEIPT_RECORDED)
+│ +    assert not attempt_transition_allowed(AttemptState.CLAIMED, AttemptState.RECEIPT_RECORDED)
+│ +    assert not attempt_transition_allowed(AttemptState.RECORDED, AttemptState.RECEIPT_RECORDED)
+│ +
+│ +
+│  def test_approval_is_never_returned_to_granted() -> None:
+│      assert approval_transition_allowed(ApprovalState.PENDING, ApprovalState.GRANTED)
+│      assert approval_transition_allowed(ApprovalState.GRANTED, ApprovalState.CONSUMED)
+│ docs/architecture/sqlite-effect-settlement.md
+│ @@ -25,55 +25,72 @@
+│
+│  ## Transaction contents
+│
+│ +`settle_effect_attempt` is a trusted internal seam: there is no public or CLI
+│ +surface for it, and an attempt can only be settled after transaction B
+│ +committed a durable outbound intent for that exact invocation and claim.
+│ +
+│  All statements run inside one `BEGIN IMMEDIATE` transaction:
+│
+│  1. **Principal and time sanity.** The authenticated `Principal.owner_id` and
+│     `tenant_id` must equal the request binding's owner/tenant. `settled_at` may
+│     not precede the recorded `observed_at`, so a settlement cannot be written
+│     before its evidence existed.
+│ -2. **Trusted authority under the write lock.** The host-supplied
+│ -   `sample_authority()` runs after the lock is acquired and returns
+│ -   `TrustedAuthority(now, policy_version, authority_epoch)`. The sampler must be
+│ -   local and bounded. `settled_at` and `evidence.observed_at` may not be later
+│ -   than the trusted clock.
+│ -3. **Persisted effect binding.** The effect row is loaded for
+│ +2. **Persisted effect binding.** The effect row is loaded for
+│     `(owner_id, effect_id)` and the exact `EffectBinding` is rebuilt from the
+│     persisted owner/tenant/run/task/account/policy/epoch columns. The request
+│     binding must equal it; a caller cannot settle against a re-scoped binding.
+│ -   The persisted policy version and authority epoch must equal the trusted
+│ -   live values.
+│ -4. **Persisted attempt identity.** The attempt row is loaded for
+│ +3. **Persisted attempt identity.** The attempt row is loaded for
+│     `(owner_id, effect_id, attempt_sequence)`. The request invocation, claim
+│     digest, expected attempt state and effect version must match the persisted
+│     attempt and effect rows. A changed claim digest is refused before any write.
+│ -5. **Replay detection.** If a settlement row already exists for the attempt it
+│ -   is rebuilt from the persisted settlement and observation columns, its
+│ -   receipt digest is re-derived, and the requested receipt must be
+│ -   byte-identical (`settlement_is_exact_replay`). The stored canonical request
+│ -   digest must also match, so a changed continuation or expected version is a
+│ -   conflict even when the receipt itself is unchanged. An identical replay
+│ -   returns the committed version, event sequence and cursor without a second
+│ -   write.
+│ +4. **Replay detection before any authority judgement.** If a settlement row
+│ +   already exists for the attempt it is rebuilt from the persisted settlement
+│ +   and observation columns, its receipt digest is re-derived, and the requested
+│ +   receipt must be byte-identical (`settlement_is_exact_replay`). The stored
+│ +   canonical request digest must also match, so a changed continuation or
+│ +   expected version is a conflict even when the receipt itself is unchanged. An
+│ +   identical replay returns the committed version, event sequence and cursor
+│ +   without a second write, and without consulting the live clock, policy
+│ +   version or authority epoch. A lost response therefore replays exactly even
+│ +   after a later policy revision.
+│ +5. **Fresh-settlement preconditions.** The attempt transition
+│ +   `expected_attempt_state -> RECEIPT_RECORDED` must be permitted (see below),
+│ +   `settled_at` and `evidence.observed_at` may not be later than the host
+│ +   trusted clock, and a committed outbound-intent row must exist for the exact
+│ +   invitation/claim identity. `evidence.observed_at` may not precede the intent's
+│ +   committed creation time, so a caller cannot invent evidence for a dispatch
+│ +   that never recorded intent.
+│  6. **State and version CAS.** The effect must still be `IN_PROGRESS` at the
+│     requested version and current attempt; the effect transition
+│     `IN_PROGRESS -> ACCEPTED/CONFIRMED/PARTIAL/FAILED/UNKNOWN` is validated before
+│ -   writing. The attempt is CAS-settled
+│ -   `expected_attempt_state -> RECEIPT_RECORDED` and the effect is CAS-advanced
+│ -   with `version + 1`, both guarded by the values read inside this transaction.
+│ -7. **Versioned batch cursor.** Only an `ACCEPTED` or `CONFIRMED` receipt may
+│ -   carry a continuation. A first continuation row is inserted at version 1; a
+│ -   later one must repeat the same response digest and proposal list and advance
+│ -   `next_position` strictly, bumping the row version. A non-advancing cursor, a
+│ -   changed response digest or a changed proposal list is a typed conflict.
+│ -   Entries are keyed `(owner_id, run_id)` and scoped to the effect's tenant.
+│ -8. **Receipt and observation.** One minimal settlement row records the identity,
+│ +   writing. The attempt is CAS-settled to `RECEIPT_RECORDED` and the effect is
+│ +   CAS-advanced with `version + 1`, both guarded by the values read inside this
+│ +   transaction.
+│ +7. **Live authority and frozen continuation.** The persisted binding's policy
+│ +   version and authority epoch are compared with the trusted sample. While they
+│ +   match, an accepted or confirmed receipt may consume one batch slot. When the
+│ +   policy has been revised or the epoch revoked, the receipt and observation are
+│ +   still committed under the effect's original scoped binding — evidence that
+│ +   already occurred is never discarded — but the batch cursor is frozen at its
+│ +   committed position and no advancement or dispatch is enabled. A stale
+│ … omitted 24 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/sqlite-effect-settlement.md
+│ @@ -57,7 +57,7 @@
+│     `expected_attempt_state -> RECEIPT_RECORDED` must be permitted (see below),
+│     `settled_at` and `evidence.observed_at` may not be later than the host
+│     trusted clock, and a committed outbound-intent row must exist for the exact
+│ -   invitation/claim identity. `evidence.observed_at` may not precede the intent's
+│ +   invocation/claim identity. `evidence.observed_at` may not precede the intent's
+│     committed creation time, so a caller cannot invent evidence for a dispatch
+│     that never recorded intent.
+│  6. **State and version CAS.** The effect must still be `IN_PROGRESS` at the
+│ docs/architecture/sqlite-effect-settlement.md
+│ @@ -117,7 +117,7 @@
+│  |---|---|
+│  | `effect_journal_settlement` | Effect/invocation/attempt identity, claim digest, outcome, receipt digest, canonical request digest, committed version, event sequence, cursor, settlement time |
+│  | `effect_journal_observation` | Attempt identity, evidence kind, evidence digest, observed time, bounded provider reference, trusted-executor flag, uncertainty reason |
+│ -| `effect_journal_batch_continuation` | Run-scoped response digest, proposal digests, strictly advancing `next_position`, pending approval, monotonic version |
+│ +| `effect_journal_batch_continuation` | Run-scoped response digest, proposal digests, one-slot-advancing `next_position`, pending approval, monotonic version |
+│
+│  The settlement and observation tables reference the effect through the composite
+│  `(owner_id, tenant_id, effect_id)` foreign key; the settlement is unique on
+│ docs/architecture/sqlite-effect-settlement.md
+│ @@ -134,23 +134,25 @@
+│  - `SettleAttemptRequest.expected_version` is the effect record version observed
+│    after transaction B, i.e. `2` for the first attempt. The receipt returns
+│    `expected_version + 1`.
+│ -- `SettleAttemptReceipt.cursor` is the committed batch `next_position`, or `0`
+│ -  when the settlement carries no continuation. It is not the event sequence;
+│ -  `event_sequence` reports the ordered `effect.settled` event.
+│ +- `SettleAttemptReceipt.cursor` is the committed batch `next_position`, or the
+│ +  unchanged committed position when the settlement carries no continuation or
+│ +  when authority is stale. It is not the event sequence; `event_sequence`
+│ +  reports the ordered `effect.settled` event. A frozen continuation is visible
+│ +  because the committed cursor did not reach the requested position.
+│  - A continuation is refused for `PARTIAL`, `FAILED` and `UNKNOWN` outcomes.
+│    Continuing a batch after a partial or unknown effect could duplicate work, so
+│    it is treated as a reconciliation obligation instead.
+│ -- Settlement requires the effect to be `IN_PROGRESS`. Confirming an already
+│ -  `ACCEPTED` effect, reconciling `UNKNOWN`, retry authorization after a proven
+│ -  pre-dispatch failure, expiry or revocation observed after dispatch, and
+│ -  restore fencing all require protected reconciliation evidence and are
+│ -  separate units.
+│ -- The contract's attempt transition table does not contain
+│ -  `REDEEMED -> RECEIPT_RECORDED` (only `OUTBOUND_STARTED`/`UNKNOWN` reach
+│ -  `RECEIPT_RECORDED`). Transaction C therefore applies the
+│ -  `SettleAttemptRequest` settleable-state validator and a persisted-state CAS
+│ -  rather than `require_attempt_transition`. The contract was not changed; the
+│ -  mismatch is recorded for a later contract revision.
+│ +- Settlement requires the effect to be `IN_PROGRESS` and the attempt to carry a
+│ +  committed outbound intent. Confirming an already `ACCEPTED` effect,
+│ +  reconciling `UNKNOWN`, retry authorization after a proven pre-dispatch
+│ +  failure, and restore fencing all require protected reconciliation evidence and
+│ +  are separate units.
+│ +- The attempt transition table now permits `REDEEMED -> RECEIPT_RECORDED`.
+│ +  Transaction B commits `REDEEMED` with the durable outbound intent before the
+│ +  external call, and a connector that does not mark the boundary settles that
+│ +  same attempt directly. The alternative — synthesising an `OUTBOUND_STARTED`
+│ +  row inside settlement — would claim an observation the runtime never made, so
+│ +  it was rejected.
+│  - Windows is unverified. Tests run on macOS with local temporary databases only.
+│
+│  ## Guarantees verified by tests
+│ @@ -164,16 +166,26 @@
+│  - An unknown settlement preserves `needs_reconciliation`, its uncertainty
+│    reason and `UNKNOWN` effect state, and never advances the cursor.
+│  - A partial or failed settlement with a continuation is refused before writing.
+│ -- An accepted settlement with a continuation inserts a version-1 cursor row and
+│ -  returns the committed position; a stale or changed cursor is a typed conflict.
+│ +- The first settlement consumes slot `0` and commits a version-1 cursor row; a
+│ +  skipped slot, a repeated position and a slot whose proposal digest differs
+│ +  from the settled effect are typed conflicts with no state change.
+│  - An identical replay, including after reopening the database, returns exactly
+│    the committed receipt, version, event sequence and cursor with a single
+│    settlement row and event.
+│ +- An identical replay after a policy revision and epoch revocation still returns
+│ +  the committed cursor and writes nothing new.
+│ +- A policy revision or epoch revocation still commits the receipt and
+│ +  observation under the original scoped binding while freezing the cursor at its
+│ +  committed position (including leaving the first cursor unset).
+│  - A changed receipt, changed claim digest or changed continuation replay is a
+│    typed conflict and leaves the committed rows untouched.
+│ -- Cross-owner, cross-tenant, re-scoped bindings, stale policy, stale epoch,
+│ -  future settlement time, evidence observed after settlement, stale or future
+│ -  effect version and stale attempt state are all refused without writes.
+│ +- Cross-owner, cross-tenant, re-scoped bindings, future settlement time, evidence
+│ +  observed after settlement, stale or future effect version and stale attempt
+│ +  state are all refused without writes.
+│ +- Evidence observed before the committed outbound intent, and settlement without
+│ +  any committed outbound intent, are refused without writes. This is the
+│ +  trusted-internal-call boundary: only attempts that recorded durable intent can
+│ +  settle.
+│  - Authority is sampled inside the write transaction.
+│  - An injected late failure in the observation insert rolls the whole
+│    settlement back to `REDEEMED`/`IN_PROGRESS` with no receipt, cursor or event,
+│ @@ -181,6 +193,10 @@
+│  - Two concurrent writers settling the same request both observe the same
+│    committed result with exactly one settlement row and one event.
+│
+│ +`tests/unit/test_v1_effect_contract.py` additionally verifies that
+│ +`REDEEMED`, `OUTBOUND_STARTED` and `UNKNOWN` may reach `RECEIPT_RECORDED`, while
+│ +`RECORDED` and `CLAIMED` may not.
+│ … omitted 4 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/sqlite-effect-settlement.md
+│ @@ -138,7 +138,10 @@
+│    unchanged committed position when the settlement carries no continuation or
+│    when authority is stale. It is not the event sequence; `event_sequence`
+│    reports the ordered `effect.settled` event. A frozen continuation is visible
+│ -  because the committed cursor did not reach the requested position.
+│ +  because the committed cursor did not reach the requested position. A
+│ +  continuation supplied under stale authority is neither validated against nor
+│ +  applied to the stored batch; only evidence is persisted, so the caller must
+│ +  treat the batch as stopped.
+│  - A continuation is refused for `PARTIAL`, `FAILED` and `UNKNOWN` outcomes.
+│    Continuing a batch after a partial or unknown effect could duplicate work, so
+│    it is treated as a reconciliation obligation instead.
+Corrections applied and verified. No commit, push or deploy.
+
+CHANGED FILES (mine)
+- src/yantra/storage/effect_sql.py — cursor integrity, revocation freezing, replay ordering, outbound-intent precondition, attempt transition validation.
+- src/yantra/storage/effect_contract.py — one transition entry: `REDEEMED -> RECEIPT_RECORDED`.
+- tests/unit/test_v1_effect_sql_settle.py — 31 tests (rewritten cursor and authority cases, new intent/evidence and replay-after-revision tests).
+- tests/unit/test_v1_effect_contract.py — one focused transition test.
+- docs/architecture/sqlite-effect-settlement.md — transaction contents, assumptions and guarantees rewritten.
+
+WHAT CHANGED
+1. Slot-bound cursor. `_advance_batch_continuation` now requires `next_position == committed_position + 1` (committed position is 0 when no row exists), requires `proposal_digests[prior_position] == persisted effect/attempt proposal digest`, and still requires identical run/tenant/response digest/proposal list. Skips, repeats, and foreign-slot digests are typed conflicts. First settlement consumes slot 0 and inserts version 1.
+2. Trusted internal seam. Settlement requires a committed `effect_journal_outbound_intent` row for the exact owner/effect/attempt/invocation whose claim digest matches the request; `evidence.observed_at` may not precede that row's `created_at`. No public/CLI surface exists for the function.
+3. Revocation/evidence preservation. Policy version and epoch are compared after replay detection. On a stale policy or revoked epoch the receipt, observation and `effect.settled` event still commit under the persisted original scoped binding, but the cursor is read and left unchanged (`_committed_batch_cursor`), so neither advancement nor dispatch is enabled. A requested continuation under stale authority is treated as frozen and inert.
+4. Replay before authority. The replay path now runs before clock, policy and epoch checks, so a byte-identical request returns the committed version/event_sequence/cursor (including a cursor the original request advanced) after authority changed.
+5. AttemptState mismatch. Contract now permits `REDEEMED -> RECEIPT_RECORDED` (B already commits the durable outbound intent before the external call); `RECORDED`/`CLAIMED -> RECEIPT_RECORDED` stay refused. C calls `require_attempt_transition` instead of relying only on state equality, and no fake `OUTBOUND_STARTED` row is written.
+
+VERIFICATION (exact commands)
+- `uv run ruff check .` → All checks passed
+- `uv run ruff format --check .` → 175 files already formatted
+- `uv run pyright` → 0 errors, 0 warnings
+- `uv run pytest tests/unit/test_v1_effect_sql_settle.py tests/unit/test_v1_effect_contract.py tests/unit/test_v1_effect_sql_redeem.py tests/unit/test_v1_effect_sql_authorize.py -q` → 111 passed
+- `uv run pytest -q` → 1547 passed
+
+New/updated regression coverage: cursor skip, cursor repeat, slot/effect digest mismatch, first-slot commit, policy-revision evidence with frozen cursor (row version/position unchanged), epoch-revocation with no first cursor, replay-after-authority-change returning the committed cursor with no writes, evidence before durable intent denied, settlement without intent denied, late-rollback still restoring attempt/effect/cursor, plus the existing A/B/C and contract suites.
+
+ASSUMPTIONS
+- `next_position` is the count of consumed slots; settlement of the effect at slot i requires the committed count to be i and moves it to i+1.
+- A frozen continuation is ignored rather than rejected, so already-occurred evidence is never discarded; the returned cursor reports the unchanged committed position and is the caller's signal to stop the batch.
+- Replay identity is the receipt digest plus the canonical request digest; live clock/policy/epoch are deliberately not consulted on replay.
+- Evidence observed exactly at intent commit time is allowed (`observed_at >= intent.created_at`).
+- A receipt with no continuation reports the run's committed cursor rather than always 0.
+
+LANE NOTES
+- Contract doc line in docs/architecture/effect-journal-contract.md still lists `REDEEMED -> OUTBOUND_STARTED -> RECEIPT_RECORDED`; it is now stale (as is the "ACCEPTED may later become CONFIRMED" settlement path, which C still refuses because the attempt is terminal). Out of this task's doc scope — one-line follow-up.
+- docs/architecture/sqlite-effect-redemption.md still claims schema version 3 and C out of scope.
+- The contract has no explicit `continuation_frozen` signal; the frozen state is inferred from `cursor != requested next_position`. An explicit field would be a contract change, deferred.
+- Unrelated working-tree changes from a concurrent worker (infra/persistence-service, runtime/engine, events, dream_build.md) were left untouched.
+
+session_id: local-b185fc52a13b492ea43433def47c6908391c3598a3bc34970f6a5d152474fa8e
+EXIT=0

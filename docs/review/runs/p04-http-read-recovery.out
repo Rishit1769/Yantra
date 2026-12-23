@@ -1,0 +1,814 @@
+FORCE lane workspace-execution fresh session (previous task failed or was interrupted)
+│ src/yantra/tools/http_read.py
+│ @@ -7,18 +7,21 @@
+│  concurrency and verified host isolation), restricted to the parts that can be
+│  proven without a browser or a live egress firewall:
+│
+│ -* an exact, host-supplied set of HTTPS endpoints (scheme + host + port);
+│ +* an exact, host-supplied set of HTTPS endpoints (scheme + host + port) plus,
+│ +  per endpoint, the exact request targets (path and query) that may be read;
+│  * explicit URL validation that rejects userinfo, fragments, ambiguous
+│ -  host/path authority, non-HTTPS schemes, and paths outside the origin;
+│ +  host/path authority, non-HTTPS schemes, encoded separators or percent
+│ +  aliases, and any path/query that is not literally an approved target;
+│  * DNS resolution where every returned address is validated as publicly
+│ -  routable before any socket is opened;
+│ +  routable before any socket is opened, run at most one call at a time in a
+│ +  daemon thread and joined only for the caller's remaining budget;
+│  * socket pinning: the actual TCP connect targets one validated numeric
+│    address, and the TLS handshake keeps the original hostname for SNI and
+│    certificate verification;
+│ -* explicitly revalidated redirects that stay on the original origin, with a
+│ -  bounded redirect count;
+│ -* a hard total deadline enforced at the socket layer, plus bounded body,
+│ -  header, and result sizes;
+│ +* explicitly revalidated redirects that stay on the original origin and must
+│ +  themselves match an approved target exactly, with a bounded redirect count;
+│ +* a hard total deadline enforced around DNS, at the socket layer, and in the
+│ +  body loop, plus bounded body, header, and result sizes;
+│  * no ambient credentials, cookies, proxy environment, or decompression.
+│
+│  Security posture
+│ @@ -31,6 +34,15 @@
+│  constructed directly on ``httpcore`` rather than through ``httpx``'s
+│  environment-aware client. Only HTTP/1.1 is used; HTTP/2 is disabled so a
+│  single response maps to a single pinned connection.
+│ +
+│ +DNS caveat
+│ +----------
+│ +``socket.getaddrinfo`` cannot be cancelled from another thread. Resolution
+│ +therefore runs in one daemon thread per client, with at most one call in
+│ +flight at a time: the caller waits only for its remaining deadline and then
+│ +fails closed, and no second resolver thread is started while a stuck call is
+│ +still outstanding. The abandoned daemon thread lives until the platform
+│ +resolver returns; that residual lifetime is documented, not eliminated.
+│  """
+│
+│  from __future__ import annotations
+│ @@ -40,9 +52,10 @@
+│  import re
+│  import socket
+│  import ssl
+│ +import threading
+│  import time
+│  from collections.abc import Callable, Iterable, Iterator
+│ -from dataclasses import dataclass
+│ +from dataclasses import dataclass, field
+│  from typing import Final, Protocol, cast
+│  from urllib.parse import unquote, urljoin, urlsplit
+│
+│ src/yantra/tools/http_read.py
+│ @@ -81,6 +81,10 @@
+│  _redirect_statuses: Final = frozenset({301, 302, 303, 307, 308})
+│  _label_pattern: Final = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
+│  _ascii_printable: Final = frozenset(chr(code) for code in range(0x21, 0x7F))
+│ +_hex_digits: Final = frozenset("0123456789abcdefABCDEF")
+│ +# Bytes that, once percent-decoded, act as separators, fragment markers, or a
+│ +# second decoding layer. Their encoded form is rejected as an ambiguous alias.
+│ +_forbidden_encoded_bytes: Final = frozenset({0x23, 0x25, 0x2F, 0x3F, 0x5C})
+│
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/tools/http_read.py
+│ @@ -178,12 +178,83 @@
+│      return all(_label_pattern.fullmatch(label) is not None for label in host.split("."))
+│
+│
+│ +def _decode_percent_byte(value: str, index: int) -> int:
+│ +    digits = value[index + 1 : index + 3]
+│ +    if len(digits) != 2 or any(char not in _hex_digits for char in digits):
+│ +        raise HttpReadTargetRejectedError("request target has a malformed percent escape")
+│ +    return int(digits, 16)
+│ +
+│ +
+│ +def _validate_encoded_aliases(value: str) -> None:
+│ +    """Reject percent escapes that hide separators, controls, or a second decode."""
+│ +    index = value.find("%")
+│ +    while index != -1:
+│ +        decoded = _decode_percent_byte(value, index)
+│ +        if (
+│ +            decoded in _forbidden_encoded_bytes
+│ +            or decoded < 0x20
+│ +            or decoded == 0x7F
+│ +        ):
+│ +            raise HttpReadTargetRejectedError(
+│ +                "request target contains an encoded separator or control character"
+│ +            )
+│ +        index = value.find("%", index + 3)
+│ +
+│ +
+│ +def _validate_request_target(value: str, *, max_length: int) -> str:
+│ +    """Validate and return one exact request target (``/path`` or ``/path?query``).
+│ +
+│ +    The target is treated as an opaque, literal string. Validation only rejects
+│ +    forms whose meaning could differ after decoding or normalisation; it never
+│ +    rewrites the value, so callers can bind exact approved targets by equality.
+│ +    """
+│ +    if not value:
+│ +        raise HttpReadTargetRejectedError("request target is empty")
+│ +    if len(value) > max_length:
+│ +        raise HttpReadLimitExceededError("request target exceeds the length limit")
+│ +    for char in value:
+│ +        code = ord(char)
+│ +        if code < 0x21 or code > 0x7E:
+│ +            raise HttpReadTargetRejectedError(
+│ +                "request target contains whitespace, control, or non-ASCII characters"
+│ +            )
+│ +        if char == "\\":
+│ +            raise HttpReadTargetRejectedError("request target contains a backslash")
+│ +        if char == "#":
+│ +            raise HttpReadTargetRejectedError("request target contains a fragment marker")
+│ +    if not value.startswith("/"):
+│ +        raise HttpReadTargetRejectedError("request target path must be absolute")
+│ +    path, separator, query = value.partition("?")
+│ +    if not path:
+│ +        raise HttpReadTargetRejectedError("request target path is missing")
+│ +    if "//" in path:
+│ +        raise HttpReadTargetRejectedError("request target path contains an empty segment")
+│ +    if separator and not query:
+│ +        raise HttpReadTargetRejectedError("request target has an empty query marker")
+│ +    segments = path.split("/")
+│ +    if any(";" in segment for segment in segments):
+│ +        raise HttpReadTargetRejectedError("request target path contains a path parameter")
+│ +    decoded_segments = [unquote(segment) for segment in segments]
+│ +    if any(segment in (".", "..") for segment in decoded_segments[1:]):
+│ +        raise HttpReadTargetRejectedError("request target path contains dot segments")
+│ +    for segment in decoded_segments:
+│ +        if "\\" in segment:
+│ +            raise HttpReadTargetRejectedError("request target path contains a backslash")
+│ +        if any(ord(char) < 0x20 or char == "\x7f" for char in segment):
+│ +            raise HttpReadTargetRejectedError("request target path contains control characters")
+│ +    _validate_encoded_aliases(path)
+│ +    _validate_encoded_aliases(query)
+│ +    return value
+│ +
+│ +
+│  @dataclass(frozen=True)
+│  class HttpEndpoint:
+│ -    """One exact, host-supplied HTTPS authority (scheme is always HTTPS)."""
+│ +    """One exact host-supplied HTTPS authority plus its approved request targets."""
+│
+│      host: str
+│ … omitted 36 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/tools/http_read.py
+│ @@ -406,11 +406,21 @@
+│                  raise HttpReadLimitExceededError(f"DNS returned too many addresses for {host!r}")
+│      except OSError:
+│          raise HttpReadAddressRejectedError(f"DNS resolution failed for {host!r}") from None
+│ -    if not answers:
+│ +    return _validate_resolved_addresses(host, port, answers)
+│ +
+│ +
+│ +def _validate_resolved_addresses(
+│ +    host: str,
+│ +    port: int,
+│ +    answers: Iterable[ResolvedAddress],
+│ +) -> tuple[ResolvedAddress, ...]:
+│ +    """Apply the public-address policy to already-collected DNS answers."""
+│ +    collected = list(answers)
+│ +    if not collected:
+│          raise HttpReadAddressRejectedError(f"DNS returned no addresses for {host!r}")
+│      validated: list[ResolvedAddress] = []
+│      seen: set[str] = set()
+│ -    for answer in answers:
+│ +    for answer in collected:
+│          if answer.port != port:
+│              raise HttpReadAddressRejectedError(f"DNS answer port mismatch for {host!r}")
+│          parsed = _parse_ip(answer.ip)
+│ @@ -433,6 +443,76 @@
+│      if not validated:
+│          raise HttpReadAddressRejectedError(f"DNS returned no usable addresses for {host!r}")
+│      return tuple(validated)
+│ +
+│ +
+│ +class _BoundedResolver:
+│ +    """Run at most one resolver call in a daemon thread, joined to the deadline.
+│ +
+│ +    ``socket.getaddrinfo`` blocks in C and cannot be cancelled from outside the
+│ +    call. This wrapper therefore bounds *caller* wait with the remaining total
+│ +    budget, and refuses to start a second call while an abandoned one is still
+│ +    outstanding. A stuck call remains a daemon thread until the platform
+│ +    resolver returns; it is never joined at interpreter shutdown.
+│ +    """
+│ +
+│ +    def __init__(self, resolver: Resolver) -> None:
+│ +        self._resolver = resolver
+│ +        self._lock = threading.Lock()
+│ +        self._in_flight = False
+│ +
+│ +    def resolve(
+│ +        self,
+│ +        host: str,
+│ +        port: int,
+│ +        *,
+│ +        deadline: float,
+│ +        clock: Clock,
+│ +        limits: HttpReadLimits,
+│ +    ) -> tuple[ResolvedAddress, ...]:
+│ +        remaining = deadline - clock()
+│ +        if remaining <= 0:
+│ +            raise HttpReadTimeoutError("total deadline exceeded before DNS resolution")
+│ +        with self._lock:
+│ +            if self._in_flight:
+│ +                raise HttpReadTimeoutError(
+│ +                    "a DNS resolution is still in flight; refusing to start another"
+│ +                )
+│ +            self._in_flight = True
+│ +        done = threading.Event()
+│ +        outcome: dict[str, object] = {}
+│ +
+│ +        def run() -> None:
+│ +            try:
+│ +                answers: list[ResolvedAddress] = []
+│ +                for answer in self._resolver(host, port):
+│ +                    answers.append(answer)
+│ +                    if len(answers) > limits.max_addresses:
+│ +                        raise HttpReadLimitExceededError(
+│ +                            f"DNS returned too many addresses for {host!r}"
+│ +                        )
+│ +                outcome["answers"] = tuple(answers)
+│ +            except BaseException as exc:  # noqa: BLE001 - re-raised on caller thread
+│ +                outcome["error"] = exc
+│ +            finally:
+│ … omitted 22 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/tools/http_read.py
+│ @@ -755,7 +755,7 @@
+│              authorities[endpoint.authority] = endpoint
+│          self._authorities = authorities
+│          self._limits = limits or HttpReadLimits()
+│ -        self._resolver = resolver or _default_resolver
+│ +        self._resolver = _BoundedResolver(resolver or _default_resolver)
+│          self._backend_factory = backend_factory or self._default_backend_factory
+│          self._clock = clock
+│          if ssl_context is not None and (
+│ src/yantra/tools/http_read.py
+│ @@ -785,12 +785,17 @@
+│          redirects = 0
+│          while True:
+│              self._check_deadline(deadline)
+│ -            addresses = resolve_public_addresses(
+│ +            answers = self._resolver.resolve(
+│                  current.endpoint.host,
+│                  current.endpoint.port,
+│ -                resolver=self._resolver,
+│ +                deadline=deadline,
+│ +                clock=self._clock,
+│                  limits=self._limits,
+│              )
+│ +            addresses = _validate_resolved_addresses(
+│ +                current.endpoint.host, current.endpoint.port, answers
+│ +            )
+│ +            self._check_deadline(deadline)
+│              pinned = addresses[0]
+│              response = self._perform_get(current, pinned, deadline)
+│              location = response.location
+│ src/yantra/tools/http_read.py
+│ @@ -843,6 +843,8 @@
+│              raise HttpReadUnsupportedError("only HTTPS URLs are permitted")
+│          if parsed.username is not None or parsed.password is not None:
+│              raise HttpReadTargetRejectedError("URL userinfo is not permitted")
+│ +        if parsed.query == "" and url.endswith("?"):
+│ +            raise HttpReadTargetRejectedError("URL has an empty query marker")
+│          try:
+│              hostname = parsed.hostname
+│              port = parsed.port if parsed.port is not None else _default_port
+│ @@ -855,33 +857,25 @@
+│          if endpoint is None:
+│              raise HttpReadTargetRejectedError(f"host {host!r} is not an approved endpoint")
+│          request_target = self._validate_path(parsed.path, parsed.query)
+│ +        if request_target not in endpoint.approved_targets:
+│ +            raise HttpReadTargetRejectedError(
+│ +                f"path and query is not an approved target for {host!r}"
+│ +            )
+│          absolute = self._format_absolute(endpoint, request_target)
+│          return _Target(endpoint=endpoint, request_target=request_target, absolute_url=absolute)
+│
+│      def _validate_path(self, path: str, query: str) -> str:
+│          candidate = path or "/"
+│ -        if not candidate.startswith("/"):
+│ -            raise HttpReadTargetRejectedError("URL path must be absolute")
+│ -        if candidate.startswith("//"):
+│ -            raise HttpReadTargetRejectedError("URL path is ambiguous (leading double slash)")
+│ -        decoded_segments = [unquote(segment) for segment in candidate.split("/")]
+│ -        if any(segment in (".", "..") for segment in decoded_segments[1:]):
+│ -            raise HttpReadTargetRejectedError("URL path contains dot segments")
+│ -        for segment in decoded_segments:
+│ -            if "\\" in segment:
+│ -                raise HttpReadTargetRejectedError("URL path contains a backslash")
+│ -            if any(ord(char) < 0x20 or char == "\x7f" for char in segment):
+│ -                raise HttpReadTargetRejectedError("URL path contains control characters")
+│          if query:
+│ -            if len(candidate) + len(query) + 1 > self._limits.max_url_length:
+│ -                raise HttpReadLimitExceededError("URL path and query exceed the length limit")
+│ -            return f"{candidate}?{query}"
+│ -        return candidate
+│ +            candidate = f"{candidate}?{query}"
+│ +        return _validate_request_target(candidate, max_length=self._limits.max_url_length)
+│
+│      def _validate_redirect(self, location: str, current: _Target, original: _Target) -> _Target:
+│ -        candidate = location.strip()
+│ +        candidate = location
+│          if not candidate:
+│              raise HttpReadRedirectError("redirect is missing a location")
+│ +        if candidate != candidate.strip():
+│ +            raise HttpReadRedirectError("redirect location has surrounding whitespace")
+│          if "\\" in candidate or any(char not in _ascii_printable for char in candidate):
+│              raise HttpReadRedirectError("redirect location is ambiguous")
+│          joined = urljoin(current.absolute_url, candidate)
+│ src/yantra/tools/http_read.py
+│ @@ -267,11 +267,7 @@
+│              raise HttpReadInvalidRequestError("at least one approved request target is required")
+│          normalized: list[str] = []
+│          for target in targets:
+│ -            if not isinstance(target, str):
+│ -                raise HttpReadInvalidRequestError("approved request target must be a string")
+│ -            normalized.append(
+│ -                _validate_request_target(target, max_length=DEFAULT_MAX_URL_LENGTH)
+│ -            )
+│ +            normalized.append(_validate_request_target(target, max_length=DEFAULT_MAX_URL_LENGTH))
+│          if len(set(normalized)) != len(normalized):
+│              raise HttpReadInvalidRequestError("duplicate approved request target")
+│          object.__setattr__(self, "host", host)
+│ src/yantra/tools/http_read.py
+│ @@ -729,7 +729,7 @@
+│
+│
+│  class HttpReadClient:
+│ -    """Bounded HTTPS GET client restricted to exact approved authorities."""
+│ +    """Bounded HTTPS GET client restricted to exact approved targets."""
+│
+│      def __init__(
+│          self,
+│ tests/unit/test_v1_http_read.py
+│ @@ -10,6 +10,7 @@
+│
+│  import socket
+│  import ssl
+│ +import threading
+│  from collections.abc import Callable
+│  from dataclasses import dataclass, field
+│
+│ tests/unit/test_v1_http_read.py
+│ @@ -36,6 +36,14 @@
+│  HOST = "public.example"
+│  PUBLIC_IP = "8.8.8.8"
+│  ALT_PUBLIC_IP = "1.1.1.1"
+│ +DEFAULT_TARGETS = (
+│ +    "/",
+│ +    "/doc",
+│ +    "/search?q=1&lang=en",
+│ +    "/start",
+│ +    "/next",
+│ +    "/loop",
+│ +)
+│
+│
+│  # ---------------------------------------------------------------------------
+│ tests/unit/test_v1_http_read.py
+│ @@ -215,16 +215,17 @@
+│
+│  def _client(
+│      transport: ScriptedTransport,
+│ -    resolver: RecordingResolver,
+│ +    resolver: Callable[[str, int], object],
+│      *,
+│      clock: FakeClock | None = None,
+│ +    targets: tuple[str, ...] = DEFAULT_TARGETS,
+│      **limit_overrides: object,
+│  ) -> HttpReadClient:
+│      limits = HttpReadLimits(**limit_overrides)  # type: ignore[arg-type]
+│      return HttpReadClient(
+│ -        [HttpEndpoint(HOST)],
+│ +        [HttpEndpoint(HOST, targets=targets)],
+│          limits=limits,
+│ -        resolver=resolver,
+│ +        resolver=resolver,  # type: ignore[arg-type]
+│          backend_factory=transport,
+│          clock=clock or FakeClock(),
+│      )
+│ tests/unit/test_v1_http_read.py
+│ @@ -241,17 +241,55 @@
+│
+│
+│  def test_endpoint_normalizes_and_validates() -> None:
+│ -    endpoint = HttpEndpoint("Public.Example")
+│ +    endpoint = HttpEndpoint("Public.Example", targets=("/doc",))
+│      assert endpoint.host == "public.example"
+│      assert endpoint.port == 443
+│ +    assert endpoint.approved_targets == frozenset({"/doc"})
+│      for bad in ["", "has space", "user@host", "host:443", "-bad.example", "bad_.example"]:
+│          with pytest.raises(HttpReadInvalidRequestError):
+│ -            HttpEndpoint(bad)
+│ +            HttpEndpoint(bad, targets=("/doc",))
+│ +
+│ +
+│ +def test_endpoint_requires_at_least_one_approved_target() -> None:
+│ +    with pytest.raises(HttpReadInvalidRequestError):
+│ +        HttpEndpoint(HOST)
+│ +
+│ +
+│ +@pytest.mark.parametrize(
+│ +    "target",
+│ +    [
+│ +        "",
+│ +        "doc",
+│ +        "//doc",
+│ +        "/a//b",
+│ +        "/a/../b",
+│ +        "/%2e%2e/b",
+│ +        "/a%2fb",
+│ +        "/a%5cb",
+│ +        "/a%3fb",
+│ +        "/a%23b",
+│ +        "/a%25b",
+│ +        "/a%00b",
+│ +        "/a%zzb",
+│ +        "/a;param",
+│ +        "/a b",
+│ +        "/a?",
+│ +        "/a#b",
+│ +    ],
+│ +)
+│ +def test_endpoint_rejects_ambiguous_or_unsafe_approved_targets(target: str) -> None:
+│ +    with pytest.raises(HttpReadInvalidRequestError):
+│ +        HttpEndpoint(HOST, targets=(target,))
+│ +
+│ +
+│ +def test_duplicate_approved_targets_rejected() -> None:
+│ +    with pytest.raises(HttpReadInvalidRequestError):
+│ +        HttpEndpoint(HOST, targets=("/doc", "/doc"))
+│
+│
+│  def test_duplicate_endpoints_rejected() -> None:
+│      with pytest.raises(HttpReadInvalidRequestError):
+│ -        HttpReadClient([HttpEndpoint(HOST), HttpEndpoint(HOST)])
+│ +        HttpReadClient([HttpEndpoint(HOST, targets=("/",)), HttpEndpoint(HOST, targets=("/",))])
+│
+│
+│  @pytest.mark.parametrize(
+│ src/yantra/tools/http_read.py
+│ @@ -267,7 +267,14 @@
+│              raise HttpReadInvalidRequestError("at least one approved request target is required")
+│          normalized: list[str] = []
+│          for target in targets:
+│ -            normalized.append(_validate_request_target(target, max_length=DEFAULT_MAX_URL_LENGTH))
+│ +            try:
+│ +                normalized.append(
+│ +                    _validate_request_target(target, max_length=DEFAULT_MAX_URL_LENGTH)
+│ +                )
+│ +            except HttpReadError as exc:
+│ +                raise HttpReadInvalidRequestError(
+│ +                    f"invalid approved request target: {exc}"
+│ +                ) from None
+│          if len(set(normalized)) != len(normalized):
+│              raise HttpReadInvalidRequestError("duplicate approved request target")
+│          object.__setattr__(self, "host", host)
+│ tests/unit/test_v1_http_read.py
+│ @@ -301,8 +301,14 @@
+│          ("https://public.example\\@evil.example/doc", HttpReadTargetRejectedError),
+│          ("https://public.example:8443/doc", HttpReadTargetRejectedError),
+│          ("https://public.example//doc", HttpReadTargetRejectedError),
+│ +        ("https://public.example/doc//next", HttpReadTargetRejectedError),
+│          ("https://public.example/a/../b", HttpReadTargetRejectedError),
+│          ("https://public.example/%2e%2e/b", HttpReadTargetRejectedError),
+│ +        ("https://public.example/doc%2f..%2fsecret", HttpReadTargetRejectedError),
+│ +        ("https://public.example/doc%5c..%5csecret", HttpReadTargetRejectedError),
+│ +        ("https://public.example/doc%00", HttpReadTargetRejectedError),
+│ +        ("https://public.example/doc;param", HttpReadTargetRejectedError),
+│ +        ("https://public.example/doc?", HttpReadTargetRejectedError),
+│          ("https://public.example.evil/doc", HttpReadTargetRejectedError),
+│          ("https://public.example/do c", HttpReadTargetRejectedError),
+│          ("https://public.example/µnicode", HttpReadTargetRejectedError),
+│ tests/unit/test_v1_http_read.py
+│ @@ -403,7 +403,7 @@
+│      resolver = RecordingResolver({deceptive_host: _resolved("127.0.0.1")})
+│      transport = ScriptedTransport([_response(200)])
+│      client = HttpReadClient(
+│ -        [HttpEndpoint(deceptive_host)],
+│ +        [HttpEndpoint(deceptive_host, targets=("/doc",))],
+│          resolver=resolver,
+│          backend_factory=transport,
+│          clock=FakeClock(),
+│ @@ -415,7 +415,7 @@
+│
+│  def test_trailing_dot_host_is_not_accepted_as_exact_authority() -> None:
+│      with pytest.raises(HttpReadInvalidRequestError):
+│ -        HttpEndpoint("public.example.")
+│ +        HttpEndpoint("public.example.", targets=("/",))
+│
+│
+│  def test_resolve_public_addresses_directly_rejects_port_mismatch() -> None:
+│ tests/unit/test_v1_http_read.py
+│ @@ -333,6 +333,28 @@
+│      assert transport.calls == []
+│
+│
+│ +def test_same_host_different_path_is_rejected_before_any_network() -> None:
+│ +    transport = _ok_transport()
+│ +    resolver = RecordingResolver({HOST: _resolved(PUBLIC_IP)})
+│ +    client = _client(transport, resolver, targets=("/doc",))
+│ +    with pytest.raises(HttpReadTargetRejectedError):
+│ +        client.read(f"https://{HOST}/private")
+│ +    assert resolver.calls == []
+│ +    assert transport.calls == []
+│ +
+│ +
+│ +def test_same_host_different_query_is_rejected_before_any_network() -> None:
+│ +    transport = _ok_transport()
+│ +    resolver = RecordingResolver({HOST: _resolved(PUBLIC_IP)})
+│ +    client = _client(transport, resolver, targets=("/search?q=1&lang=en",))
+│ +    with pytest.raises(HttpReadTargetRejectedError):
+│ +        client.read(f"https://{HOST}/search?q=2&lang=en")
+│ +    with pytest.raises(HttpReadTargetRejectedError):
+│ +        client.read(f"https://{HOST}/search?q=1&lang=en&extra=1")
+│ +    assert resolver.calls == []
+│ +    assert transport.calls == []
+│ +
+│ +
+│  # ---------------------------------------------------------------------------
+│  # Address validation
+│  # ---------------------------------------------------------------------------
+│ tests/unit/test_v1_http_read.py
+│ @@ -515,6 +515,37 @@
+│      assert resolver.calls == [(HOST, 443), (HOST, 443)]
+│
+│
+│ +def test_redirect_to_unapproved_same_origin_path_is_rejected() -> None:
+│ +    transport = ScriptedTransport([_response(302, headers=[("Location", "/private")])])
+│ +    resolver = RecordingResolver({HOST: _resolved(PUBLIC_IP)})
+│ +    client = _client(transport, resolver, targets=("/start", "/next"))
+│ +    with pytest.raises(HttpReadRedirectError):
+│ +        client.read(f"https://{HOST}/start")
+│ +    assert len(transport.calls) == 1
+│ +    assert resolver.calls == [(HOST, 443)]
+│ +
+│ +
+│ +def test_redirect_to_unapproved_query_is_rejected() -> None:
+│ +    transport = ScriptedTransport(
+│ +        [_response(302, headers=[("Location", "/next?token=[REDACTED]")])]
+│ +    )
+│ +    resolver = RecordingResolver({HOST: _resolved(PUBLIC_IP)})
+│ +    client = _client(transport, resolver, targets=("/start", "/next?token=[REDACTED]"))
+│ +    with pytest.raises(HttpReadRedirectError):
+│ +        client.read(f"https://{HOST}/start")
+│ +    assert len(transport.calls) == 1
+│ +
+│ +
+│ +def test_redirect_with_encoded_separator_is_rejected() -> None:
+│ +    transport = ScriptedTransport(
+│ +        [_response(302, headers=[("Location", "/next%2f..%2fprivate")])]
+│ +    )
+│ +    client = _client(transport, RecordingResolver({HOST: _resolved(PUBLIC_IP)}))
+│ +    with pytest.raises(HttpReadRedirectError):
+│ +        client.read(f"https://{HOST}/start")
+│ +    assert len(transport.calls) == 1
+│ +
+│ +
+│  @pytest.mark.parametrize(
+│      "location",
+│      [
+│ tests/unit/test_v1_http_read.py
+│ @@ -624,6 +624,51 @@
+│          client.read(f"https://{HOST}/doc")
+│
+│
+│ +def test_blocked_dns_wait_is_bounded_by_the_caller_deadline() -> None:
+│ +    release = threading.Event()
+│ +    entered = threading.Event()
+│ +    calls: list[tuple[str, int]] = []
+│ +
+│ +    def blocking_resolver(host: str, port: int) -> tuple[ResolvedAddress, ...]:
+│ +        calls.append((host, port))
+│ +        entered.set()
+│ +        release.wait()
+│ +        return _resolved(PUBLIC_IP)
+│ +
+│ +    transport = _ok_transport()
+│ +    client = _client(transport, blocking_resolver, max_total_seconds=0.2)
+│ +    try:
+│ +        with pytest.raises(HttpReadTimeoutError):
+│ +            client.read(f"https://{HOST}/doc")
+│ +    finally:
+│ +        release.set()
+│ +    assert entered.is_set()
+│ +    assert calls == [(HOST, 443)]
+│ +    assert transport.calls == []
+│ +
+│ +
+│ +def test_stuck_dns_refuses_to_start_a_second_worker() -> None:
+│ +    release = threading.Event()
+│ +    calls: list[tuple[str, int]] = []
+│ +
+│ +    def blocking_resolver(host: str, port: int) -> tuple[ResolvedAddress, ...]:
+│ +        calls.append((host, port))
+│ +        release.wait()
+│ +        return _resolved(PUBLIC_IP)
+│ +
+│ +    transport = _ok_transport()
+│ +    client = _client(transport, blocking_resolver, max_total_seconds=0.05)
+│ +    try:
+│ +        with pytest.raises(HttpReadTimeoutError):
+│ +            client.read(f"https://{HOST}/doc")
+│ +        with pytest.raises(HttpReadTimeoutError):
+│ +            client.read(f"https://{HOST}/doc")
+│ +    finally:
+│ +        release.set()
+│ +    assert calls == [(HOST, 443)]
+│ +    assert transport.calls == []
+│ +
+│ +
+│  def test_total_deadline_is_enforced() -> None:
+│      clock = FakeClock()
+│      transport = ScriptedTransport([_response(200, body=b"body")], clock=clock, advance_on_call=5.0)
+│ tests/unit/test_v1_http_read.py
+│ @@ -717,7 +717,7 @@
+│      transport = ScriptedTransport([_response(302, headers=[("Location", f"https://{other}/x")])])
+│      resolver = RecordingResolver({HOST: _resolved(PUBLIC_IP), other: _resolved(ALT_PUBLIC_IP)})
+│      client = HttpReadClient(
+│ -        [HttpEndpoint(HOST), HttpEndpoint(other)],
+│ +        [HttpEndpoint(HOST, targets=("/start",)), HttpEndpoint(other, targets=("/x",))],
+│          resolver=resolver,
+│          backend_factory=transport,
+│          clock=FakeClock(),
+│ tests/unit/test_v1_http_read.py
+│ @@ -828,4 +828,4 @@
+│      insecure.check_hostname = False
+│      insecure.verify_mode = ssl.CERT_NONE
+│      with pytest.raises(HttpReadInvalidRequestError):
+│ -        HttpReadClient([HttpEndpoint(HOST)], ssl_context=insecure)
+│ +        HttpReadClient([HttpEndpoint(HOST, targets=("/",))], ssl_context=insecure)
+│ docs/architecture/scoped-http-read.md
+│ @@ -5,14 +5,16 @@
+│  verified workspace/host isolation), restricted to what can be enforced in a
+│  trusted in-process handler without a browser or a live egress firewall.
+│
+│ -It answers one question: *can this exact, host-approved HTTPS authority be read
+│ -once, with the request provably pinned to a validated address, under hard
+│ -resource bounds?* It is not a browser, not a fetcher for arbitrary URLs, and not
+│ -an OS sandbox.
+│ +It answers one question: *can this exact, host-approved HTTPS request target be
+│ +read once, with the request provably pinned to a validated address, under hard
+│ +resource bounds?* Approval is per request target (authority plus an exact path
+│ +and query), not per host: naming a host and port does not grant access to any
+│ +path on it. It is not a browser, not a fetcher for arbitrary URLs, and not an
+│ +OS sandbox.
+│
+│  ```mermaid
+│  flowchart TD
+│ -  URL["Candidate URL"] --> Policy["Exact endpoint + URL policy"]
+│ +  URL["Candidate URL"] --> Policy["Exact endpoint + approved target lookup"]
+│    Policy -->|reject| Deny1["No socket opened"]
+│    Policy --> Resolution["Resolve host"]
+│    Resolution --> Validate["Validate every address is public"]
+│ @@ -22,7 +24,7 @@
+│    Connect --> TLS["TLS with original hostname for SNI + cert check"]
+│    TLS --> Read["Bounded read by deadline and bytes"]
+│    Read --> Redirect{"3xx + Location?"}
+│ -  Redirect -->|yes| Policy2["Revalidate same origin, bounded count"]
+│ +  Redirect -->|yes| Policy2["Revalidate same origin + approved target, bounded count"]
+│    Policy2 --> Resolution
+│    Redirect -->|no| Result["Bounded HttpReadResult"]
+│  ```
+│ @@ -33,17 +35,20 @@
+│  and receive an immutable `HttpReadResult`. No sockets, hooks, or callbacks cross
+│  the boundary.
+│
+│ -* `HttpEndpoint(host, port=443)` — one exact approved authority. Host is
+│ -  normalized and must be a canonical IP or an LDH DNS name.
+│ +* `HttpEndpoint(host, port=443, targets=("/path", "/path?query"))` — one exact
+│ +  approved authority plus the exact request targets readable on it. At least
+│ +  one target is required. Targets are literal, validated at construction, and
+│ +  matched by equality; no normalisation or decoding is applied at match time.
+│  * `HttpReadLimits(...)` — URL length, body bytes, header count/bytes, redirect
+│    count, total seconds, and DNS answer count.
+│  * `HttpReadClient(endpoints, *, limits, resolver, backend_factory, clock, ssl_context)` —
+│    builds the pinned transport; tests inject a synthetic resolver and a scripted
+│    backend.
+│  * `HttpReadClient.read(url) -> HttpReadResult` — performs exactly one bounded
+│ -  GET (plus explicit same-origin redirects).
+│ +  GET (plus explicit same-origin, approved-target redirects).
+│  * `resolve_public_addresses(host, port, *, resolver, limits)` — the reusable
+│ -  policy check: every answer must be publicly routable or the request is denied.
+│ +  address policy check: every answer must be publicly routable or the request
+│ +  is denied.
+│
+│  `HttpReadResult` carries `requested_url`, `final_url`, `status_code`, bounded
+│  response headers, `content_type`, body, `sha256`, `byte_count`,
+│ docs/architecture/scoped-http-read.md
+│ @@ -60,15 +60,16 @@
+│  | Control | Where | Behavior |
+│  |---|---|---|
+│  | Exact allowed authority | `_validate_url` lookup | Only `https` + an exact `(host, port)` in the approved set. |
+│ +| Exact approved target | `_validate_url` membership | The validated path and query must equal an approved target literally; naming an authority grants no path or query. Initial and redirect targets use the same check. |
+│  | Userinfo / fragment / backslash / non-ASCII / whitespace / control | `_validate_url` | Rejected before any resolution or socket. |
+│ -| Ambiguous path | `_validate_path` | Rejects leading `//`, raw and percent-decoded dot segments, control characters. |
+│ +| Encoded / ambiguous path aliases | `_validate_request_target` | Rejects empty segments, dot segments (raw or percent-encoded), path parameters (`;`), empty query markers, malformed escapes, and percent escapes for `/`, `\`, `?`, `#`, `%`, or control bytes. |
+│  | Port | `_validate_url` | Parsed port must equal the endpoint port; invalid ports raise. |
+│  | Public addresses only | `resolve_public_addresses` / `_is_public_ip` | Rejects loopback, private, link-local, multicast, reserved, unspecified, IPv4-mapped private, 6to4/Teredo, deprecated IPv4-compatible, and any mixed DNS answer. |
+│  | Pin one address | `_PinnedBackend.connect_tcp` | Ignores the resolved-by-name path; connects to one literal validated address and rejects a foreign authority or port. |
+│  | Peer verification | `_PinnedStream` | Compares `getpeername()` to the pinned address before and after TLS. |
+│  | SNI + certificate | `_PinnedStream.start_tls` | Requires `server_hostname` to equal the approved host; uses a `CERT_REQUIRED`, `check_hostname=True` context. |
+│ -| Redirects | `_validate_redirect` | Rejects scheme, origin, userinfo, backslash, and fragment changes; re-resolves and re-validates each hop; bounded count. |
+│ -| Total deadline | `_PinnedStream` + body loop | Absolute deadline caps every socket read/write and the body loop, so a slow-drip server cannot extend total time per chunk. |
+│ +| Redirects | `_validate_redirect` | Rejects scheme, origin, userinfo, backslash, whitespace, and fragment changes; the redirected path and query must be an approved target on the same endpoint; re-resolves and re-validates each hop; bounded count. |
+│ +| Total deadline | `_BoundedResolver` + `_PinnedStream` + body loop | The absolute deadline caps the caller's DNS wait, every socket read/write, and the body loop, so a slow-drip server cannot extend total time per chunk. |
+│  | Body / headers / results | `_read_body`, `_bound_headers` | Fail closed on limit overflow; no truncation. |
+│  | Decompression | `_reject_encoding` | Sends `Accept-Encoding: identity` and rejects any non-identity `Content-Encoding`; the client never decompresses. |
+│  | Ambient credentials / proxy | `_request_headers`, direct `httpcore` use | Fixed headers only; no `Authorization`, `Cookie`, `Proxy-*`, netrc, or environment proxy handling. |
+│ docs/architecture/scoped-http-read.md
+│ @@ -97,14 +97,22 @@
+│  Verified by the offline suite (`tests/unit/test_v1_http_read.py`) using synthetic
+│  DNS and a scripted `httpcore` backend:
+│
+│ -* exact allow/deny of endpoints and URLs; rejection before any transport call;
+│ +* exact allow/deny of endpoints for initial URLs and redirects; a different path
+│ +  or query on an approved host is rejected before any resolver or transport
+│ +  call;
+│ +* rejection of encoded separators, percent-encoded dot segments, path
+│ +  parameters, empty query markers, and malformed escapes, both as approved
+│ +  targets and as requested URLs;
+│  * private, mixed, reserved, mapped, and deceptive-host resolution failures;
+│  * the validated address is the one passed to the backend and the approved host
+│    is the SNI value;
+│ -* same-origin path redirects are followed, scheme/origin/userinfo/backslash/
+│ -  fragment changes and loops are rejected;
+│ +* same-origin, approved-target path redirects are followed; scheme/origin/
+│ +  userinfo/backslash/whitespace/fragment changes, unapproved paths or queries,
+│ +  and loops are rejected;
+│  * body, header, redirect, and deadline bounds; stream cleanup on cancellation
+│    and on oversize input;
+│ +* a resolver that blocks forever is bounded by the caller's remaining deadline,
+│ +  and a second read fails closed without starting a second resolver thread;
+│  * no ambient credential or proxy header reaches the wire.
+│
+│  **Not verified here, and not claimed:**
+│ @@ -118,8 +126,12 @@
+│    is the mitigation for the latter.
+│  * No protection against a hostile process running as the same user, or against a
+│    kernel/OS-level compromise.
+│ -* DNS resolution itself is not deadline-interruptible; the deadline applies from
+│ -  the first connect onward.
+│ +* DNS runs in a daemon thread and is bounded from the caller's side, but
+│ +  `socket.getaddrinfo` cannot be forcibly cancelled. A stuck lookup keeps its
+│ +  daemon thread alive until the platform resolver returns; while it is
+│ +  outstanding, this client refuses further resolutions rather than spawning
+│ +  unbounded threads, so subsequent reads fail closed with a timeout. The
+│ +  abandoned thread is not joined at shutdown.
+│  * Redirects are limited to the original origin even when another endpoint is
+│    approved; cross-endpoint navigation is intentionally not supported.
+│  * HTTP/2, compression, client certificates, cookies, authentication, browser
+│ src/yantra/tools/http_read.py
+│ @@ -37,12 +37,12 @@
+│
+│  DNS caveat
+│  ----------
+│ -``socket.getaddrinfo`` cannot be cancelled from another thread. Resolution
+│ -therefore runs in one daemon thread per client, with at most one call in
+│ -flight at a time: the caller waits only for its remaining deadline and then
+│ -fails closed, and no second resolver thread is started while a stuck call is
+│ -still outstanding. The abandoned daemon thread lives until the platform
+│ -resolver returns; that residual lifetime is documented, not eliminated.
+│ +``socket.getaddrinfo`` cannot be cancelled from another thread. Each
+│ +resolution therefore runs in a daemon thread, with at most one call in flight
+│ +per client: the caller waits only for its remaining deadline and then fails
+│ +closed, and no second resolver thread is started while a stuck call is still
+│ +outstanding. The abandoned daemon thread lives until the platform resolver
+│ +returns; that residual lifetime is documented, not eliminated.
+│  """
+│
+│  from __future__ import annotations
+Review complete. The recovered HTTP read work was structurally sound; the gap was that host/port approval implicitly allowed every path and query, and DNS resolution sat outside the caller's deadline. Both are now fixed.
+
+Changed files
+  /Users/rishitsingh/Coding /Yantra/src/yantra/tools/http_read.py
+  /Users/rishitsingh/Coding /Yantra/tests/unit/test_v1_http_read.py
+  /Users/rishitsingh/Coding /Yantra/docs/architecture/scoped-http-read.md
+
+What changed
+  - HttpEndpoint now requires exact approved request targets: HttpEndpoint(host, port=443, targets=("/path", "/path?query")). Approval binds authority plus literal path and query; naming a host grants nothing else.
+  - Every initial URL and every redirect must equal an approved target on the same endpoint. Exact string match, no decoding or normalization at match time.
+  - New _validate_request_target rejects empty segments ("//"), raw and percent-encoded dot segments, path parameters (";"), empty query markers, malformed percent escapes, and encoded separators/controls (%2f, %5c, %3f, %23, %25, %00-1f, %7f).
+  - Redirect validation no longer strips whitespace; surrounding whitespace, backslash, control, non-ASCII, scheme/origin changes, and unapproved path/query all fail closed.
+  - DNS resolution now runs in a daemon thread joined only for the caller's remaining total budget. At most one resolution is in flight per client; a second read while one is stuck fails closed with HttpReadTimeoutError instead of spawning another thread. Deadline is rechecked after validation and before connecting.
+  - Preserved: TLS hostname/certificate verification, SNI match, pinned public-address connect and peer checks, mixed/private address rejection, redirect count bound, header/body wire budgets.
+  - Docs updated for the target contract, alias rejection, and the DNS thread limitation. Partial useful work was preserved; only the looser path check and direct resolver call were replaced.
+
+Verification actually run
+  - uv run pytest tests/unit/test_v1_http_read.py -q  ->  100 passed
+  - Blocked/stuck DNS tests repeated 5x -> 2 passed each run, stable
+  - uv run pytest -q (full tree) -> 1070 passed in 4.22s
+  - uv run ruff check <both files> -> All checks passed
+  - uv run ruff format --check -> 2 files already formatted
+  - uv run pyright src/yantra/tools/http_read.py -> 0 errors
+  - uv run pyright (whole src) -> 0 errors, 0 warnings
+  - git diff --check -> clean
+
+Lane notes for orchestrator
+  - Red-first coverage is present: same-host different path, same-host different query, unapproved redirect path/query, encoded redirect separator, and a resolver blocked forever that returns HttpReadTimeoutError at the caller budget with no transport call. A second read during the stuck lookup does not invoke the resolver again.
+  - Residual limit documented in code and docs: socket.getaddrinfo cannot be forcibly cancelled; the abandoned daemon thread lives until the platform resolver returns. It is never joined at shutdown, and no unbounded thread fan-out occurs.
+  - Public API change: HttpEndpoint now requires at least one target. No in-repo callers exist outside the scoped test file, so no unrelated wiring broke.
+  - Concurrent lanes were active in the same tree (approvals.py modified, interaction.py added, commits 6265026/b7d2122/848e9ae). I did not touch or stage them. dream_build.md remains as found and was not edited.
+  - No commit, push, deployment, or external probing performed.
+
+session_id: local-d0194908ed41587a4175db47597d67c88595635ded60ee89c8cabe95f075a6f8
+EXIT=0

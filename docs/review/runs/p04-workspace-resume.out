@@ -1,0 +1,532 @@
+FORCE lane workspace-execution fresh session (new lane)
+│ src/yantra/tools/workspace.py
+│ @@ -0,0 +1,1022 @@
+│ +"""Bounded, root-relative workspace file access with checked atomic writes.
+│ +
+│ +Scope
+│ +-----
+│ +This module implements the F06 primitives from the approved specification
+│ +(dream_build.md §9.3 local filesystem tools and §9.7 workspace concurrency):
+│ +
+│ +* an owner-selected, canonicalized workspace root with a recorded filesystem
+│ +  identity that is revalidated on every operation;
+│ +* bounded regular-file reads (per-file and batch byte/file-count limits);
+│ +* bounded create/replace writes that stage in the same directory, revalidate
+│ +  the target (identity and expected content digest) immediately before a
+│ +  single atomic commit, and report before/after hashes and byte counts;
+│ +* a bounded in-process per-path lease that serializes conflicting writes made
+│ +  through the same owner and root identity.
+│ +
+│ +What this module deliberately does not claim
+│ +--------------------------------------------
+│ +* It is not an OS sandbox and does not isolate a process from the host.
+│ +* It cannot protect against an arbitrary hostile process running as the same
+│ +  user; safe relative opens only remove the classic path-validation and
+│ +  symlink-following classes of race for callers that are trusted code.
+│ +* It cannot make an external editor honor the lease. Replacing a file behind
+│ +  the lease is detected through the expected-digest recheck at commit time,
+│ +  which is conflict detection, not a universal compare-and-swap.
+│ +* Cross-platform behavior is capability-discovered. Where the host lacks
+│ +  verified dir-relative, no-follow opens the module fails closed instead of
+│ +  simulating safety.
+│ +
+│ +The public surface is data-only: callers pass relative path strings and
+│ +bytes, and receive immutable result data. No file descriptors or callbacks
+│ +cross the boundary.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import errno as errno_module
+│ +import hashlib
+│ +import os
+│ +import stat as stat_module
+│ +import threading
+│ +import time
+│ +from contextlib import AbstractContextManager
+│ +from dataclasses import dataclass
+│ +from enum import StrEnum
+│ +from pathlib import Path
+│ +from types import TracebackType
+│ +from typing import Final, NoReturn
+│ +from uuid import UUID, uuid4
+│ +
+│ +from yantra.core.errors import YantraError
+│ +
+│ +DEFAULT_MAX_READ_BYTES: Final = 1_048_576
+│ +DEFAULT_MAX_WRITE_BYTES: Final = 1_048_576
+│ +DEFAULT_MAX_BATCH_FILES: Final = 64
+│ +DEFAULT_MAX_BATCH_TOTAL_BYTES: Final = 8_388_608
+│ +DEFAULT_LEASE_WAIT_SECONDS: Final = 5.0
+│ +DEFAULT_MAX_LEASE_ENTRIES: Final = 4096
+│ +DEFAULT_MAX_PATH_COMPONENTS: Final = 64
+│ +DEFAULT_MAX_PATH_LENGTH: Final = 4096
+│ +
+│ +_STAGING_PREFIX: Final = ".yantra-ws-"
+│ +_STAGING_SUFFIX: Final = ".tmp"
+│ +_READ_CHUNK_BYTES: Final = 65_536
+│ +_DIGEST_PATTERN_LENGTH: Final = 64
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Errors: bounded, payload-free, and never containing an absolute host path.
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +class WorkspaceError(YantraError):
+│ +    """Base class for all scoped-workspace failures."""
+│ +
+│ +    code = "workspace_error"
+│ +
+│ +
+│ … omitted 944 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/tools/workspace.py
+│ @@ -39,7 +39,6 @@
+│  import os
+│  import stat as stat_module
+│  import threading
+│ -import time
+│  from contextlib import AbstractContextManager
+│  from dataclasses import dataclass
+│  from enum import StrEnum
+│ src/yantra/tools/workspace.py
+│ @@ -285,8 +285,6 @@
+│      rejected even on POSIX, so a path that validates here cannot be reinterpreted
+│      as an absolute or aliased path on another platform.
+│      """
+│ -    if not isinstance(relative_path, str):
+│ -        raise WorkspaceInvalidRequestError("relative path must be a string")
+│      if not relative_path:
+│          raise WorkspacePathRejectedError("relative path is empty")
+│      if len(relative_path) > limits.max_path_length:
+│ src/yantra/tools/workspace.py
+│ @@ -308,8 +308,6 @@
+│
+│
+│  def _validate_digest(expected_sha256: str) -> str:
+│ -    if not isinstance(expected_sha256, str):
+│ -        raise WorkspaceInvalidRequestError("expected digest must be a string")
+│      if len(expected_sha256) != _DIGEST_PATTERN_LENGTH:
+│          raise WorkspaceInvalidRequestError("expected digest must be a 64-character hex string")
+│      if any(char not in "0123456789abcdef" for char in expected_sha256):
+│ src/yantra/tools/workspace.py
+│ @@ -712,14 +712,13 @@
+│          ``REPLACE`` requires an existing regular file whose current digest equals
+│          ``expected_sha256``; the digest and file identity are rechecked at commit.
+│          """
+│ -        if not isinstance(mode, WorkspaceWriteMode):
+│ -            raise WorkspaceInvalidRequestError("mode must be a WorkspaceWriteMode")
+│ -        self._require(need="create" if mode is WorkspaceWriteMode.CREATE else "replace")
+│ -        if not isinstance(data, (bytes, bytearray, memoryview)):
+│ -            raise WorkspaceInvalidRequestError("data must be bytes")
+│ +        if mode is WorkspaceWriteMode.CREATE:
+│ +            self._require(need="create")
+│ +        else:
+│ +            self._require(need="replace")
+│          payload = bytes(data)
+│          cap = self._limits.max_write_bytes if max_bytes is None else max_bytes
+│ -        if not isinstance(cap, int) or cap < 1:
+│ +        if cap < 1:
+│              raise WorkspaceInvalidRequestError("max_bytes must be a positive integer")
+│          cap = min(cap, self._limits.max_write_bytes)
+│          if len(payload) > cap:
+│ src/yantra/tools/workspace.py
+│ @@ -596,7 +596,7 @@
+│          """Read one regular file, bounded by bytes."""
+│          self._require(need="read")
+│          cap = self._limits.max_read_bytes if max_bytes is None else max_bytes
+│ -        if not isinstance(cap, int) or cap < 1:
+│ +        if cap < 1:
+│              raise WorkspaceInvalidRequestError("max_bytes must be a positive integer")
+│          cap = min(cap, self._limits.max_read_bytes)
+│          components = normalize_relative_path(relative_path, limits=self._limits)
+│ src/yantra/tools/workspace.py
+│ @@ -779,7 +779,7 @@
+│              staging_fd = self._create_staging(parent_fd, staging_name, relative_path)
+│              try:
+│                  self._write_all(staging_fd, payload, relative_path)
+│ -                fsync_file = self._fsync(staging_fd, relative_path)
+│ +                fsync_file = self._fsync(staging_fd, relative_path, required=True)
+│              finally:
+│                  os.close(staging_fd)
+│
+│ @@ -791,13 +791,13 @@
+│              if mode is WorkspaceWriteMode.CREATE:
+│                  self._commit_create(parent_fd, staging_name, name, relative_path)
+│                  committed = True
+│ -                fsync_directory = self._fsync(parent_fd, relative_path)
+│                  staging_cleaned = self._remove_staging(parent_fd, staging_name)
+│ +                fsync_directory = self._fsync(parent_fd, relative_path, required=False)
+│              else:
+│                  self._commit_replace(parent_fd, staging_name, name, relative_path)
+│                  committed = True
+│                  staging_cleaned = True
+│ -                fsync_directory = self._fsync(parent_fd, relative_path)
+│ +                fsync_directory = self._fsync(parent_fd, relative_path, required=False)
+│          finally:
+│              if not committed:
+│                  self._remove_staging(parent_fd, staging_name)
+│ src/yantra/tools/workspace.py
+│ @@ -895,13 +895,12 @@
+│                  raise WorkspaceIOError(f"short write for {relative_path!r}")
+│              view = view[written:]
+│
+│ -    def _fsync(self, fd: int, relative_path: str) -> bool:
+│ +    def _fsync(self, fd: int, relative_path: str, *, required: bool) -> bool:
+│ +        """Flush a descriptor; required file flushes abort, directory flushes degrade."""
+│          try:
+│              os.fsync(fd)
+│          except OSError:
+│ -            if fd != -1:
+│ -                # A file fsync failure must abort before commit; a directory
+│ -                # fsync failure is reported as degraded durability after commit.
+│ +            if required:
+│                  raise WorkspaceIOError(f"durability flush failed for {relative_path!r}") from None
+│              return False
+│          return True
+│ tests/unit/test_v1_workspace.py
+│ @@ -0,0 +1,464 @@
+│ +"""Focused tests for scoped workspace reads, checked atomic writes and leases.
+│ +
+│ +All fixtures use temporary roots. Nothing here inspects a real user workspace,
+│ +and the tests assert only the controls this module actually provides.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import os
+│ +import threading
+│ +from pathlib import Path
+│ +from uuid import uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.tools import workspace
+│ +from yantra.tools.workspace import (
+│ +    WorkspaceCapabilities,
+│ +    WorkspaceConflictError,
+│ +    WorkspaceDigestMismatchError,
+│ +    WorkspaceInvalidRequestError,
+│ +    WorkspaceLeaseTimeoutError,
+│ +    WorkspaceLimitExceededError,
+│ +    WorkspaceLimits,
+│ +    WorkspaceNotFoundError,
+│ +    WorkspaceNotRegularFileError,
+│ +    WorkspacePathRejectedError,
+│ +    WorkspaceRoot,
+│ +    WorkspaceRootChangedError,
+│ +    WorkspaceSymlinkRejectedError,
+│ +    WorkspaceUnsupportedError,
+│ +    WorkspaceWriteMode,
+│ +    normalize_relative_path,
+│ +)
+│ +
+│ +OWNER = uuid4()
+│ +
+│ +
+│ +def _limits(**overrides: object) -> WorkspaceLimits:
+│ +    values: dict[str, object] = {"lease_wait_seconds": 2.0}
+│ +    values.update(overrides)
+│ +    return WorkspaceLimits(**values)  # type: ignore[arg-type]
+│ +
+│ +
+│ +def _root(path: Path, **limit_overrides: object) -> WorkspaceRoot:
+│ +    return WorkspaceRoot.open(path, owner_id=OWNER, limits=_limits(**limit_overrides))
+│ +
+│ +
+│ +def _sha(data: bytes) -> str:
+│ +    return hashlib.sha256(data).hexdigest()
+│ +
+│ +
+│ +def _staging_files(directory: Path) -> list[Path]:
+│ +    return [p for p in directory.iterdir() if p.name.startswith(".yantra-ws-")]
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Path validation
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +@pytest.mark.parametrize(
+│ +    "relative_path",
+│ +    [
+│ +        "",
+│ +        "../escape",
+│ +        "a/../b",
+│ +        "./a",
+│ +        "a/./b",
+│ +        "a//b",
+│ +        "a/",
+│ +        "/abs/path",
+│ +        "\\abs\\path",
+│ +        "C:\\windows\\system32",
+│ +        "\\\\server\\share",
+│ +        "a\\b",
+│ +        "a:b",
+│ … omitted 386 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_workspace.py
+│ @@ -308,14 +308,30 @@
+│      (tmp_path / "doc.txt").write_bytes(b"before")
+│
+│      class TamperingRoot(WorkspaceRoot):
+│ -        def _revalidate_before_commit(self, parent_fd, name, relative_path, **kwargs):
+│ +        def _revalidate_before_commit(
+│ +            self,
+│ +            parent_fd: int,
+│ +            name: str,
+│ +            relative_path: str,
+│ +            *,
+│ +            mode: WorkspaceWriteMode,
+│ +            expected: str | None,
+│ +            target_identity: tuple[int, int] | None,
+│ +            cap: int,
+│ +        ) -> None:
+│              fd = os.open(name, os.O_WRONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+│              try:
+│                  os.write(fd, b"tampered")
+│              finally:
+│                  os.close(fd)
+│              return super()._revalidate_before_commit(
+│ -                parent_fd, name, relative_path, **kwargs
+│ +                parent_fd,
+│ +                name,
+│ +                relative_path,
+│ +                mode=mode,
+│ +                expected=expected,
+│ +                target_identity=target_identity,
+│ +                cap=cap,
+│              )
+│
+│      root = TamperingRoot.open(tmp_path, owner_id=OWNER, limits=_limits())
+│ tests/unit/test_v1_workspace.py
+│ @@ -395,7 +395,7 @@
+│      release = threading.Event()
+│
+│      class SlowRoot(WorkspaceRoot):
+│ -        def _write_all(self, fd, payload, relative_path):  # type: ignore[override]
+│ +        def _write_all(self, fd: int, payload: bytes, relative_path: str) -> None:
+│              super()._write_all(fd, payload, relative_path)
+│              holding.set()
+│              release.wait(timeout=5.0)
+│ src/yantra/tools/workspace.py
+│ @@ -572,6 +572,18 @@
+│              dir_flags |= os.O_CLOEXEC
+│          try:
+│              for component in components[:-1]:
+│ +                try:
+│ +                    observed = os.stat(component, dir_fd=current, follow_symlinks=False)
+│ +                except OSError as exc:
+│ +                    _raise_os_error(exc, relative_path)
+│ +                if stat_module.S_ISLNK(observed.st_mode):
+│ +                    raise WorkspaceSymlinkRejectedError(
+│ +                        f"a symlink was encountered while resolving {relative_path!r}"
+│ +                    )
+│ +                if not stat_module.S_ISDIR(observed.st_mode):
+│ +                    raise WorkspaceNotRegularFileError(
+│ +                        f"a path component of {relative_path!r} is not a directory"
+│ +                    )
+│                  try:
+│                      next_fd = os.open(component, dir_flags, dir_fd=current)
+│                  except OSError as exc:
+│ tests/unit/test_v1_workspace.py
+│ @@ -185,13 +185,10 @@
+│      tmp_path.rename(moved)
+│      tmp_path.mkdir()
+│      (tmp_path / "file.txt").write_bytes(b"attacker")
+│ -    try:
+│ -        with pytest.raises(WorkspaceRootChangedError):
+│ -            root.read("file.txt")
+│ -        with pytest.raises(WorkspaceRootChangedError):
+│ -            root.write("file.txt", b"x", mode=WorkspaceWriteMode.CREATE)
+│ -    finally:
+│ -        pass
+│ +    with pytest.raises(WorkspaceRootChangedError):
+│ +        root.read("file.txt")
+│ +    with pytest.raises(WorkspaceRootChangedError):
+│ +        root.write("file.txt", b"x", mode=WorkspaceWriteMode.CREATE)
+│
+│
+│  # ---------------------------------------------------------------------------
+│ docs/architecture/scoped-workspace.md
+│ @@ -0,0 +1,127 @@
+│ +# Scoped Workspace File Access
+│ +
+│ +`yantra.tools.workspace` implements the bounded, root-relative filesystem
+│ +primitives from the approved specification (§9.3 local filesystem and coding
+│ +tools; §9.7 workspace concurrency and verified host isolation). It is a
+│ +trusted in-process handler package, not an OS sandbox and not a process
+│ +isolation boundary.
+│ +
+│ +```mermaid
+│ +flowchart TD
+│ +  Root["Owner selects canonical root"] --> Identity["Record device + inode"]
+│ +  Identity --> Op["read / write under lease"]
+│ +  Op --> Revalidate["Reopen root dirfd; compare identity"]
+│ +  Revalidate -->|changed| Deny["Reject: root changed"]
+│ +  Revalidate -->|stable| Walk["Walk components with O_NOFOLLOW"]
+│ +  Walk -->|symlink/alias| Deny2["Reject: symlink or non-directory"]
+│ +  Walk -->|regular file| Stage["Stage temp file in same directory"]
+│ +  Stage --> Check["Recheck target identity + expected digest"]
+│ +  Check -->|mismatch| Deny3["Reject: conflict / digest mismatch"]
+│ +  Check -->|match| Commit["Single atomic link (create) or replace"]
+│ +```
+│ +
+│ +## Public surface
+│ +
+│ +The API is data-only: callers pass a relative path string and bytes, and
+│ +receive immutable result records. File descriptors, handles, and callbacks
+│ +never cross the boundary.
+│ +
+│ +* `WorkspaceRoot.open(root, owner_id=..., limits=...)` — canonicalizes an
+│ +  operator-chosen root with `Path.resolve(strict=True)`, records its
+│ +  `(st_dev, st_ino)` identity, and fails closed when the host cannot provide
+│ +  dir-relative, no-follow opens.
+│ +* `WorkspaceRoot.read(relative_path, max_bytes=...)` — returns
+│ +  `WorkspaceReadResult(relative_path, data, sha256, byte_count)`.
+│ +* `WorkspaceRoot.read_files(relative_paths, ...)` — batch read bounded by file
+│ +  count and aggregate bytes.
+│ +* `WorkspaceRoot.write(relative_path, data, mode=..., expected_sha256=..., max_bytes=...)`
+│ +  — returns `WorkspaceWriteResult` with before/after hashes and byte counts,
+│ +  commit, fsync, and staging-cleanup facts.
+│ +* `normalize_relative_path(...)` — the path validator used by every operation.
+│ +* `workspace_capabilities()` — what the current host verified.
+│ +
+│ +`WorkspaceLimits` bounds read/write bytes, batch size, lease wait, lease table
+│ +size, and path depth/length. Limits are structured data, matching the
+│ +`ExecutionLimits` pattern in `yantra.tools.execution`.
+│ +
+│ +### Create versus replace
+│ +
+│ +* `WorkspaceWriteMode.CREATE` requires the target to be absent and accepts no
+│ +  expected digest. It commits with a single `os.link`, which is create-only: a
+│ +  concurrently appearing target produces a conflict rather than an overwrite.
+│ +* `WorkspaceWriteMode.REPLACE` requires an existing regular file and a
+│ +  lowercase hex SHA-256 in `expected_sha256`. A missing or mismatched digest
+│ +  is refused; the target is re-inspected and re-hashed immediately before the
+│ +  single `os.replace` commit.
+│ +
+│ +## Security controls
+│ +
+│ +* **Canonical root and stable identity.** The root is resolved once at
+│ +  selection. Every operation reopens it with `O_DIRECTORY | O_NOFOLLOW` and
+│ +  compares `fstat` device/inode against the recorded identity, so replacing
+│ +  the root directory is detected.
+│ +* **Trusted dir-relative, no-follow opens.** Components are opened one at a
+│ +  time with `dir_fd` relative to the verified parent and `O_NOFOLLOW`, so a
+│ +  symlink at any component (including the target) is rejected instead of
+│ +  followed. Regular files are opened with `O_NONBLOCK` and re-`fstat`ed so a
+│ +  device or FIFO swapped in after the initial `lstat` neither blocks nor is
+│ +  read.
+│ +* **Path validation.** Empty, absolute, drive-letter, UNC, backslash, colon,
+│ +  NUL, empty-segment, `.` and `..` forms are rejected even on POSIX, so a path
+│ +  that validates here cannot be reinterpreted as absolute or aliased on
+│ +  another platform.
+│ +* **Bounded reads.** Per-file and batch byte caps plus a batch file-count cap
+│ +  are enforced while reading, not after buffering.
+│ +* **Checked atomic writes.** Data is staged into a uniquely named temp file in
+│ +  the target's own directory (same filesystem), flushed with `fsync`, then the
+│ +  target's identity and expected digest are rechecked before one atomic
+│ +  commit. Any failure removes the staging file.
+│ … omitted 49 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_workspace.py
+│ @@ -469,6 +469,27 @@
+│          WorkspaceRoot.open(tmp_path, owner_id=OWNER)
+│
+│
+│ +def test_missing_atomic_create_fails_closed(
+│ +    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+│ +) -> None:
+│ +    live = workspace.workspace_capabilities()
+│ +    degraded = WorkspaceCapabilities(
+│ +        dirfd_relative_io=True,
+│ +        no_follow=True,
+│ +        directory_flag=True,
+│ +        nonblocking_open=live.nonblocking_open,
+│ +        atomic_replace=live.atomic_replace,
+│ +        atomic_link=False,
+│ +        fsync_file=live.fsync_file,
+│ +        fsync_directory=live.fsync_directory,
+│ +    )
+│ +    monkeypatch.setattr(workspace, "_detect_capabilities", lambda: degraded)
+│ +    root = WorkspaceRoot.open(tmp_path, owner_id=OWNER)
+│ +    with pytest.raises(WorkspaceUnsupportedError):
+│ +        root.write("x.txt", b"x", mode=WorkspaceWriteMode.CREATE)
+│ +    assert not (tmp_path / "x.txt").exists()
+│ +
+│ +
+│  def test_capabilities_report_safe_relative_io_on_this_host() -> None:
+│      caps = workspace.workspace_capabilities()
+│      # POSIX hosts with dir_fd opens must report the verified primitives.
+Done. All work is in the three scoped files; nothing committed.
+
+CHANGED FILES
+
+  src/yantra/tools/workspace.py        (new) — bounded root-relative workspace primitives
+  tests/unit/test_v1_workspace.py      (new) — 43 focused tests
+  docs/architecture/scoped-workspace.md (new) — controls, limits, macOS/Windows parity
+
+WHAT IT IMPLEMENTS
+
+  - WorkspaceRoot.open(): operator-selected root canonicalized with pathlib, records
+    (st_dev, st_ino) identity, fails closed (WorkspaceUnsupportedError) when the host
+    lacks dir-relative O_NOFOLLOW/O_DIRECTORY opens.
+  - Bounded reads: read() and read_files() enforce per-file bytes, batch file count and
+    aggregate bytes; regular files only; FIFO/device/symlink/dir rejected.
+  - Checked atomic writes: WorkspaceWriteMode.CREATE (single os.link, create-only) and
+    REPLACE (single os.replace) after same-directory staging + fsync; re-inspects target
+    identity and re-hashes content against expected_sha256 immediately before commit.
+    Reports before/after sha256 + bytes, atomic_commit, fsync_file, fsync_directory,
+    staging_cleaned.
+  - Path validation rejects empty, absolute, drive, UNC, backslash, colon, NUL, empty
+    segments, "." and "..".
+  - Bounded per-path lease keyed by (owner_id, root device, inode, normalized path)
+    through a process-wide registry; bounded wait and table size.
+  - Opaque errors: bounded WorkspaceError subclasses that name the relative path but
+    never the absolute root.
+
+VERIFICATION ACTUALLY RUN (macOS, active uv interpreter)
+
+  - uv run pytest tests/unit/test_v1_workspace.py  -> 43 passed
+  - uv run pytest -q                               -> 875 passed
+  - uv run ruff check .                            -> All checks passed
+  - uv run ruff format --check .                   -> 137 files already formatted
+  - uv run pyright (strict, src)                   -> 0 errors, 0 warnings
+
+  Tests exercise: byte/file-count limits, opaque messages (root path absent), root
+  replacement, traversal + platform aliases, intermediate and target symlinks, changed
+  content at commit, same-file competing writes, create-only effects, staging cleanup,
+  enforced expected digest, digest-format/digest-on-create rejection, bounded lease
+  timeout, FIFO rejection, and fail-closed when dir-fd opens or atomic link are absent.
+
+ASSUMPTIONS (conservative reading)
+
+  - Backslash and colon are rejected even on POSIX so validated paths cannot be
+    reinterpreted as absolute/aliased elsewhere.
+  - REPLACE refuses an existing file larger than the write byte cap, because it must be
+    read to verify the expected digest.
+  - The lease is in-process only; external writers are caught by the commit-time digest
+    recheck (conflict detection, not universal compare-and-swap).
+  - Journaling/reconciliation across process restarts and registry integration are
+    deferred later scopes.
+
+PARITY (honest)
+
+  Verified and tested on this macOS host: dir-relative opens, O_NOFOLLOW per component,
+  O_DIRECTORY, atomic os.replace, atomic os.link create, fsync. Windows: not available
+  via dir_fd, so open() fails closed; no Windows guarantee is claimed. A local POSIX pass
+  does not establish Windows/macOS-platform-independent behavior beyond this host.
+
+LANE NOTES
+
+  - During this session another concurrent lane added src/yantra/tools/policy.py changes,
+    docs/architecture/tool-grants.md and tests/unit/test_v1_tool_grants.py. I did not
+    read, edit, or stage them.
+  - dream_build.md was already modified at session start and is untouched; PROGRESS.md,
+    the PDF and docs/review/ were pre-existing untracked entries and are untouched.
+  - No commit, push, index change, new dependency, or out-of-scope file was made.
+  - Remaining limits: no Windows/native-handle backend, no cross-restart rename
+    reconciliation, no multi-path lease ordering (single-path writes only).
+
+session_id: local-0b7b0f1c5d91e2cc99b46aa79e925cebb66deac086ef7a2e03967e08981bfa60
+EXIT=0

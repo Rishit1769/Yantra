@@ -1,0 +1,645 @@
+FORCE lane retained-memory fresh session (context limit)
+│ tests/unit/test_v1_sqlite_memory_writer.py
+│ @@ -46,6 +46,8 @@
+│  from yantra.storage.sqlite import SQLiteStorage
+│  from yantra.storage.sqlite_memory import (
+│      MAX_MEMORY_KEYWORD_TOKENS,
+│ +    MemoryPayloadAuthorization,
+│ +    MemoryPayloadDenied,
+│      MemoryWriteAuthority,
+│      MemoryWriteConflict,
+│      MemoryWriteDenied,
+│ tests/unit/test_v1_sqlite_memory_writer.py
+│ @@ -89,6 +89,18 @@
+│
+│      def authorize_retention(self, record: MemoryRecord) -> bool:
+│          self.seen.append(record)
+│ +        return self.allow
+│ +
+│ +
+│ +class AllowPayload:
+│ +    """Host-bound payload authority; records every exact evidence it sees."""
+│ +
+│ +    def __init__(self, allow: bool = True) -> None:
+│ +        self.allow = allow
+│ +        self.seen: list[MemoryPayloadAuthorization] = []
+│ +
+│ +    def authorize_payload(self, evidence: MemoryPayloadAuthorization) -> bool:
+│ +        self.seen.append(evidence)
+│          return self.allow
+│
+│
+│ tests/unit/test_v1_sqlite_memory_writer.py
+│ @@ -189,6 +189,9 @@
+│      )
+│
+│
+│ +_UNBOUND = object()
+│ +
+│ +
+│  @asynccontextmanager
+│  async def _opened(
+│      path: Path,
+│ @@ -196,12 +199,18 @@
+│      who: Principal | None = None,
+│      clock: FixedClock | None = None,
+│      authority: FixedAuthority | None = None,
+│ +    payload: Any = _UNBOUND,
+│  ) -> AsyncGenerator[SQLiteStorage]:
+│ +    # Existing tests exercise admission/transaction behaviour; by default they
+│ +    # bind a permissive payload authority. The fail-closed test passes None.
+│ +    if payload is _UNBOUND:
+│ +        payload = AllowPayload()
+│      storage = await SQLiteStorage.open(
+│          path,
+│          principal=who or principal(),
+│          memory_clock=clock,
+│          memory_authority=authority,
+│ +        memory_payload_authority=payload,
+│      )
+│      try:
+│          yield storage
+│ tests/unit/test_v1_sqlite_memory_writer.py
+│ @@ -550,3 +550,205 @@
+│          with pytest.raises(MemoryWriteConflict):
+│              await storage.memory.write(record(memory_id=identity), text)
+│          assert _count(path, "memory_record") == 0
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Exact payload authorization at the trusted boundary
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +class MatchingPayload:
+│ +    """Host authority that approves exactly one precomputed evidence triple."""
+│ +
+│ +    def __init__(self, expected: MemoryPayloadAuthorization) -> None:
+│ +        self.expected = expected
+│ +        self.seen: list[MemoryPayloadAuthorization] = []
+│ +
+│ +    def authorize_payload(self, evidence: MemoryPayloadAuthorization) -> bool:
+│ +        self.seen.append(evidence)
+│ +        return evidence == self.expected
+│ +
+│ +
+│ +def _write_locked(path: Path) -> bool:
+│ +    """Probe from another connection whether a write transaction is held."""
+│ +    probe = sqlite3.connect(path, timeout=0)
+│ +    try:
+│ +        try:
+│ +            probe.execute("BEGIN IMMEDIATE")
+│ +        except sqlite3.OperationalError:
+│ +            return True
+│ +        probe.execute("ROLLBACK")
+│ +        return False
+│ +    finally:
+│ +        probe.close()
+│ +
+│ +
+│ +async def test_substituted_equal_size_snippet_is_denied_on_first_insert(tmp_path: Path) -> None:
+│ +    path = tmp_path / "payload.db"
+│ +    identity = uuid4()
+│ +    admitted = record(memory_id=identity)
+│ +    approved = "release checklist"
+│ +    substituted = "release checklisT"  # same UTF-8 length, different digest
+│ +    approved_bytes = approved.encode("utf-8")
+│ +    substituted_bytes = substituted.encode("utf-8")
+│ +    assert len(substituted_bytes) == len(approved_bytes)
+│ +    assert substituted_bytes != approved_bytes
+│ +
+│ +    payload = MatchingPayload(
+│ +        MemoryPayloadAuthorization(
+│ +            record_digest=admitted.digest,
+│ +            content_sha256=hashlib.sha256(approved_bytes).hexdigest(),
+│ +            content_bytes=len(approved_bytes),
+│ +        )
+│ +    )
+│ +
+│ +    async with _opened(
+│ +        path, clock=FixedClock(), authority=FixedAuthority(), payload=payload
+│ +    ) as storage:
+│ +        # The record itself was authorised, but the swapped snippet is not.
+│ +        with pytest.raises(MemoryPayloadDenied):
+│ +            await storage.memory.write(admitted, substituted)
+│ +        assert _count(path, "memory_record") == 0
+│ +        assert _count(path, "memory_content") == 0
+│ +        assert _count(path, "memory_keyword") == 0
+│ +        # The host authority saw the actual substituted bytes, not the record's
+│ +        # separate opaque payload size or any optional lineage digest.
+│ +        assert payload.seen[0].content_sha256 == hashlib.sha256(substituted_bytes).hexdigest()
+│ +        assert payload.seen[0].content_bytes == len(substituted_bytes)
+│ +        assert payload.seen[0].record_digest == admitted.digest
+│ +
+│ +        # A denied attempt poisons nothing: the exact authorised snippet works.
+│ +        receipt = await storage.memory.write(admitted, approved)
+│ +        assert receipt.created is True
+│ +        assert receipt.content_sha256 == payload.expected.content_sha256
+│ +        assert _count(path, "memory_record") == 1
+│ +
+│ +
+│ +async def test_denied_admission_never_consults_payload_authority(tmp_path: Path) -> None:
+│ … omitted 127 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_memory_writer.py
+│ @@ -29,7 +29,7 @@
+│  from contextlib import asynccontextmanager
+│  from datetime import UTC, datetime, timedelta
+│  from pathlib import Path
+│ -from typing import Any
+│ +from typing import Any, cast
+│  from uuid import UUID, uuid4
+│
+│  import pytest
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -112,6 +112,12 @@
+│      """The memory id is already retained, tombstoned or replayed differently."""
+│
+│      code = "memory_write_conflict"
+│ +
+│ +
+│ +class MemoryPayloadDenied(SQLiteMemoryError):
+│ +    """The host payload authority refused the exact record digest and snippet."""
+│ +
+│ +    code = "memory_payload_denied"
+│
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -165,6 +165,36 @@
+│          demand_bytes: int | None = None,
+│      ) -> _ResultT:
+│          """Run one ordinary writer command."""
+│ +        ...
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class MemoryPayloadAuthorization:
+│ +    """Exact evidence the host must independently approve for one content write.
+│ +
+│ +    ``record_digest`` is the admitted record's own metadata digest.
+│ +    ``content_sha256`` and ``content_bytes`` are derived from the exact UTF-8
+│ +    bytes of the snippet that will be retained, not from the record's separate
+│ +    opaque ``PayloadRef`` size and not from any optional source lineage digest.
+│ +    """
+│ +
+│ +    record_digest: str
+│ +    content_sha256: str
+│ +    content_bytes: int
+│ +
+│ +
+│ +class MemoryPayloadAuthority(Protocol):
+│ +    """Host-owned authorization of the exact snippet bytes for one write.
+│ +
+│ +    The host binds one implementation at ``SQLiteStorage.open``. ``authorize_payload``
+│ +    runs on the writer thread while the write transaction is already held, so it
+│ +    must be a bounded, local decision: no I/O, no blocking and no SQLite query
+│ +    through the writer connection. It must return exactly ``True``; any other
+│ +    return value, an exception or a missing authority fails the write closed.
+│ +    """
+│ +
+│ +    def authorize_payload(self, evidence: MemoryPayloadAuthorization) -> bool:
+│ +        """Return ``True`` only for the exact record digest and snippet bytes."""
+│          ...
+│
+│
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -319,11 +319,13 @@
+│          *,
+│          clock: MemoryClockSource | None,
+│          authority: MemoryWriteAuthoritySource | None,
+│ +        payload_authority: MemoryPayloadAuthority | None = None,
+│      ) -> None:
+│          self._engine = engine
+│          self._principal = principal
+│          self._clock = clock
+│          self._authority = authority
+│ +        self._payload_authority = payload_authority
+│
+│      @property
+│      def principal(self) -> Principal:
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -334,8 +334,12 @@
+│
+│      @property
+│      def enabled(self) -> bool:
+│ -        """Whether the host bound both a trusted clock and write authority."""
+│ -        return self._clock is not None and self._authority is not None
+│ +        """Whether the host bound the trusted clock and both authorizations."""
+│ +        return (
+│ +            self._clock is not None
+│ +            and self._authority is not None
+│ +            and self._payload_authority is not None
+│ +        )
+│
+│      async def write(self, record: MemoryRecord, text: str) -> MemoryWriteReceipt:
+│          """Admit, bind and durably retain one record and its bounded content.
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -404,32 +404,30 @@
+│              raise MemoryWriteUnavailableError("the host memory authority sample has no authorizer")
+│          return value
+│
+│ +    def _authorize_payload(self, record: MemoryRecord, content: _BoundContent) -> None:
+│ +        """Require independent host approval of the exact retained snippet."""
+│ +        source = self._payload_authority
+│ +        if source is None:
+│ +            raise MemoryWriteUnavailableError(
+│ +                "no host memory payload authority is configured for this store"
+│ +            )
+│ +        evidence = MemoryPayloadAuthorization(
+│ +            record_digest=record.digest,
+│ +            content_sha256=content.sha256,
+│ +            content_bytes=len(content.encoded),
+│ +        )
+│ +        approved = cast(object, source.authorize_payload(evidence))
+│ +        if approved is not True:
+│ +            raise MemoryPayloadDenied(
+│ +                "the host payload authority refused the exact record digest and snippet"
+│ +            )
+│ +
+│      def _commit(
+│          self,
+│          connection: sqlite3.Connection,
+│          record: MemoryRecord,
+│          content: _BoundContent,
+│      ) -> MemoryWriteReceipt:
+│ -        now = self._trusted_now()
+│ -        authority = self._sample_authority()
+│ -        decision = admit_memory_write(
+│ -            record,
+│ -            principal=self._principal,
+│ -            current_policy_version=authority.current_policy_version,
+│ -            now=now,
+│ -            authority=authority.retention_authority,
+│ -            max_retention_days=authority.max_retention_days,
+│ -        )
+│ -        if not decision.allowed:
+│ -            raise MemoryWriteDenied(decision)
+│ -
+│ -        # Only admitted content is tokenized, and only within the frozen bounds.
+│ -        tokens = bounded_keyword_tokens(
+│ -            content.text,
+│ -            max_tokens=MAX_MEMORY_KEYWORD_TOKENS,
+│ -            max_token_chars=MAX_MEMORY_TOKEN_CHARS,
+│ -        )
+│ -
+│          expiry = record.expiry
+│          if expiry is None:
+│              # Admission refuses a missing expiry; this is an unreachable guard.
+│ @@ -441,6 +439,33 @@
+│          digest = record.digest
+│
+│          with _immediate_transaction(connection, "retaining memory"):
+│ +            # The trusted clock and live authority are sampled only once the
+│ +            # write lock is held, so waiting behind another writer cannot leave
+│ +            # this write admitted on stale time or a stale policy version.
+│ +            now = self._trusted_now()
+│ +            authority = self._sample_authority()
+│ +            decision = admit_memory_write(
+│ +                record,
+│ +                principal=self._principal,
+│ +                current_policy_version=authority.current_policy_version,
+│ +                now=now,
+│ +                authority=authority.retention_authority,
+│ +                max_retention_days=authority.max_retention_days,
+│ +            )
+│ +            if not decision.allowed:
+│ +                raise MemoryWriteDenied(decision)
+│ +
+│ +            # Separately authorize the exact record digest and the actual
+│ +            # snippet bytes before any row is written or tokenized.
+│ +            self._authorize_payload(record, content)
+│ +
+│ +            # Only admitted, authorized content is tokenized, within frozen bounds.
+│ +            tokens = bounded_keyword_tokens(
+│ +                content.text,
+│ +                max_tokens=MAX_MEMORY_KEYWORD_TOKENS,
+│ … omitted 6 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -17,16 +17,21 @@
+│    either.
+│  * The trusted clock and the live policy/retention authorization are bound once
+│    by the host at :meth:`yantra.storage.sqlite.SQLiteStorage.open` and sampled
+│ -  *inside* the writer command, on the writer thread, immediately before the
+│ -  transaction starts. A caller cannot install its own policy version, clock or
+│ -  ``RetentionAuthority``, and a record's own consent flag is still only a claim
+│ -  that the host authority must independently approve.
+│ +  *inside* the writer command, on the writer thread, only after
+│ +  ``BEGIN IMMEDIATE`` has been obtained. A caller cannot install its own policy
+│ +  version, clock or ``RetentionAuthority``, and a record's own consent flag is
+│ +  still only a claim that the host authority must independently approve.
+│  * Admission is re-evaluated against that sampled authority before any row is
+│    written. A denied, expired, stale-policy or unauthorized record writes
+│    nothing.
+│  * The caller supplies the admitted ``MemoryRecord`` and its bounded text. The
+│    text must match the contract snippet bounds, and its UTF-8 bytes and SHA-256
+│ -  digest are derived here rather than trusted from the caller.
+│ +  digest are derived here rather than trusted from the caller. A separate
+│ +  host-bound ``MemoryPayloadAuthority`` must then independently approve that
+│ +  exact record digest, snippet SHA-256 and byte length; the record's opaque
+│ +  ``PayloadRef`` size and any optional source lineage digest are never used as
+│ +  the snippet digest. Missing, refusing or raising payload authorization fails
+│ +  the write closed.
+│
+│  Retry and tombstone rules
+│  -------------------------
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -623,6 +623,9 @@
+│  __all__ = [
+│      "MAX_MEMORY_KEYWORD_TOKENS",
+│      "MemoryClockSource",
+│ +    "MemoryPayloadAuthorization",
+│ +    "MemoryPayloadAuthority",
+│ +    "MemoryPayloadDenied",
+│      "MemoryWriteAuthority",
+│      "MemoryWriteAuthoritySource",
+│      "MemoryWriteConflict",
+│ src/yantra/storage/sqlite.py
+│ @@ -140,6 +140,7 @@
+│  from yantra.storage.sqlite_effects import EffectAuthoritySource, SQLiteEffectJournal
+│  from yantra.storage.sqlite_memory import (
+│      MemoryClockSource,
+│ +    MemoryPayloadAuthority,
+│      MemoryWriteAuthoritySource,
+│      SQLiteMemoryStore,
+│  )
+│ src/yantra/storage/sqlite.py
+│ @@ -1975,6 +1975,7 @@
+│          artifact_clock: ArtifactClockSource | None = None,
+│          memory_clock: MemoryClockSource | None = None,
+│          memory_authority: MemoryWriteAuthoritySource | None = None,
+│ +        memory_payload_authority: MemoryPayloadAuthority | None = None,
+│      ) -> None:
+│          self.path = Path(path)
+│          self.guarantees = guarantees
+│ src/yantra/storage/sqlite.py
+│ @@ -1984,6 +1984,7 @@
+│          self.artifact_clock = artifact_clock
+│          self.memory_clock = memory_clock
+│          self.memory_authority = memory_authority
+│ +        self.memory_payload_authority = memory_payload_authority
+│          self._loop = loop
+│          self._writer_capacity = writer_capacity
+│          self._critical_capacity = guarantees.critical_writer_capacity
+│ src/yantra/storage/sqlite.py
+│ @@ -2383,6 +2383,7 @@
+│              self._principal,
+│              clock=self._engine.memory_clock,
+│              authority=self._engine.memory_authority,
+│ +            payload_authority=self._engine.memory_payload_authority,
+│          )
+│
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -2428,6 +2428,7 @@
+│          artifact_clock: ArtifactClockSource | None = None,
+│          memory_clock: MemoryClockSource | None = None,
+│          memory_authority: MemoryWriteAuthoritySource | None = None,
+│ +        memory_payload_authority: MemoryPayloadAuthority | None = None,
+│      ) -> SQLiteStorage:
+│          """Open or initialize a durable local database without blocking the loop.
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -2497,6 +2497,7 @@
+│                      artifact_clock,
+│                      memory_clock,
+│                      memory_authority,
+│ +                    memory_payload_authority,
+│                  )
+│              )
+│              try:
+│ src/yantra/storage/sqlite.py
+│ @@ -2691,6 +2691,7 @@
+│      artifact_clock: ArtifactClockSource | None,
+│      memory_clock: MemoryClockSource | None = None,
+│      memory_authority: MemoryWriteAuthoritySource | None = None,
+│ +    memory_payload_authority: MemoryPayloadAuthority | None = None,
+│  ) -> _SQLiteEngine:
+│      database_path = _validated_database_path(path)
+│      _refuse_quarantined_database(Path(database_path))
+│ src/yantra/storage/sqlite.py
+│ @@ -2768,6 +2768,7 @@
+│              artifact_clock=artifact_clock,
+│              memory_clock=memory_clock,
+│              memory_authority=memory_authority,
+│ +            memory_payload_authority=memory_payload_authority,
+│          )
+│          try:
+│              engine.start()
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -434,10 +434,6 @@
+│          content: _BoundContent,
+│      ) -> MemoryWriteReceipt:
+│          expiry = record.expiry
+│ -        if expiry is None:
+│ -            # Admission refuses a missing expiry; this is an unreachable guard.
+│ -            raise MemoryWriteInvalidRequest("an admitted record must carry an expiry")
+│ -
+│          owner_id = record.owner_id
+│          tenant_id = record.tenant_id
+│          memory_id = record.memory_id
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -455,6 +455,10 @@
+│              )
+│              if not decision.allowed:
+│                  raise MemoryWriteDenied(decision)
+│ +
+│ +            if expiry is None:
+│ +                # Admission refuses a missing expiry; this is an unreachable guard.
+│ +                raise MemoryWriteInvalidRequest("an admitted record must carry an expiry")
+│
+│              # Separately authorize the exact record digest and the actual
+│              # snippet bytes before any row is written or tokenized.
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -434,7 +434,7 @@
+│          content: _BoundContent,
+│      ) -> MemoryWriteReceipt:
+│          expiry = record.expiry
+│ -        owner_id = record.owner_id
+│ +
+│          tenant_id = record.tenant_id
+│          memory_id = record.memory_id
+│          digest = record.digest
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -434,7 +434,7 @@
+│          content: _BoundContent,
+│      ) -> MemoryWriteReceipt:
+│          expiry = record.expiry
+│ -
+│ +        owner_id = record.owner_id
+│          tenant_id = record.tenant_id
+│          memory_id = record.memory_id
+│          digest = record.digest
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -459,6 +459,7 @@
+│              if expiry is None:
+│                  # Admission refuses a missing expiry; this is an unreachable guard.
+│                  raise MemoryWriteInvalidRequest("an admitted record must carry an expiry")
+│ +            retained_expiry = expiry
+│
+│              # Separately authorize the exact record digest and the actual
+│              # snippet bytes before any row is written or tokenized.
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -521,7 +521,7 @@
+│                      content_bytes=len(content.encoded),
+│                      keyword_tokens=len(tokens),
+│                      created_at=record.created_at,
+│ -                    expiry=expiry,
+│ +                    expiry=retained_expiry,
+│                      created=False,
+│                  )
+│
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -553,7 +553,7 @@
+│                  content_bytes=len(content.encoded),
+│                  keyword_tokens=len(tokens),
+│                  created_at=record.created_at,
+│ -                expiry=expiry,
+│ +                expiry=retained_expiry,
+│                  created=True,
+│              )
+│
+│ tests/unit/test_v1_sqlite_memory_writer.py
+│ @@ -197,8 +197,8 @@
+│      path: Path,
+│      *,
+│      who: Principal | None = None,
+│ -    clock: FixedClock | None = None,
+│ -    authority: FixedAuthority | None = None,
+│ +    clock: Any = None,
+│ +    authority: Any = None,
+│      payload: Any = _UNBOUND,
+│  ) -> AsyncGenerator[SQLiteStorage]:
+│      # Existing tests exercise admission/transaction behaviour; by default they
+│ tests/unit/test_v1_sqlite_memory_writer.py
+│ @@ -649,9 +649,9 @@
+│              return NOW
+│
+│      class ProbeRetention(AllowRetention):
+│ -        def authorize_retention(self, admitted: MemoryRecord) -> bool:
+│ +        def authorize_retention(self, record: MemoryRecord) -> bool:
+│              ordered.append(("retention", _write_locked(path)))
+│ -            return super().authorize_retention(admitted)
+│ +            return super().authorize_retention(record)
+│
+│      class ProbeAuthority(FixedAuthority):
+│          def __init__(self) -> None:
+│ docs/architecture/memory-engine.md
+│ @@ -75,7 +75,7 @@
+│
+│  ## Durable SQLite write transaction (§14.2-§14.5)
+│
+│ -`src/yantra/storage/sqlite_memory.py` adds the host-owned durable *write* over the frozen migration-5 tables. It is an explicit, opt-in surface: `SQLiteStorage.open` binds a trusted `MemoryClockSource` and a `MemoryWriteAuthoritySource`, and `storage.memory` exposes `SQLiteMemoryStore.write` only. No read, hydration, ranking, tombstone enforcement, backup or restore path is wired here, and `PersistenceCapabilities.keyword_search` remains `false`.
+│ +`src/yantra/storage/sqlite_memory.py` adds the host-owned durable *write* over the frozen migration-5 tables. It is an explicit, opt-in surface: `SQLiteStorage.open` binds a trusted `MemoryClockSource`, a `MemoryWriteAuthoritySource` and an independent `MemoryPayloadAuthority`, and `storage.memory` exposes `SQLiteMemoryStore.write` only. No read, hydration, ranking, tombstone enforcement, backup or restore path is wired here, and `PersistenceCapabilities.keyword_search` remains `false`.
+│
+│  - **Host authority is composition-bound.** The clock and live policy/retention authorization are supplied once by the host at `open` and sampled on the writer thread inside each write. `write(record, text)` accepts no principal, policy version, clock, authority or owner/tenant argument. A caller-declared `EXPLICIT_OPT_IN` remains only a claim: `admit_memory_write` re-runs against the sampled authority, so a denied, expired, foreign, stale-policy or unauthorized record writes nothing.
+│  - **Exact, bounded payload binding.** The admitted `MemoryRecord` identity and metadata are stored exactly; the caller's text must be valid UTF-8, non-empty and within the frozen 1024-character / 4096-byte snippet bounds. Its byte length and SHA-256 are derived by the adapter, and only that bounded snippet is tokenized. Tokens are casefolded Unicode word runs, at most 64 characters, deduplicated and capped at 512 per record with a deterministic lexical selection.
+│ docs/architecture/memory-engine.md
+│ @@ -77,8 +77,8 @@
+│
+│  `src/yantra/storage/sqlite_memory.py` adds the host-owned durable *write* over the frozen migration-5 tables. It is an explicit, opt-in surface: `SQLiteStorage.open` binds a trusted `MemoryClockSource`, a `MemoryWriteAuthoritySource` and an independent `MemoryPayloadAuthority`, and `storage.memory` exposes `SQLiteMemoryStore.write` only. No read, hydration, ranking, tombstone enforcement, backup or restore path is wired here, and `PersistenceCapabilities.keyword_search` remains `false`.
+│
+│ -- **Host authority is composition-bound.** The clock and live policy/retention authorization are supplied once by the host at `open` and sampled on the writer thread inside each write. `write(record, text)` accepts no principal, policy version, clock, authority or owner/tenant argument. A caller-declared `EXPLICIT_OPT_IN` remains only a claim: `admit_memory_write` re-runs against the sampled authority, so a denied, expired, foreign, stale-policy or unauthorized record writes nothing.
+│ -- **Exact, bounded payload binding.** The admitted `MemoryRecord` identity and metadata are stored exactly; the caller's text must be valid UTF-8, non-empty and within the frozen 1024-character / 4096-byte snippet bounds. Its byte length and SHA-256 are derived by the adapter, and only that bounded snippet is tokenized. Tokens are casefolded Unicode word runs, at most 64 characters, deduplicated and capped at 512 per record with a deterministic lexical selection.
+│ +- **Host authority is composition-bound.** The clock, live policy/retention authorization and independent payload authorization are supplied once by the host at `open`; the clock and policy authority are sampled on the writer thread only after `BEGIN IMMEDIATE` is held, inside each write. `write(record, text)` accepts no principal, policy version, clock, authority or owner/tenant argument. A caller-declared `EXPLICIT_OPT_IN` remains only a claim: `admit_memory_write` re-runs against the sampled authority, so a denied, expired, foreign, stale-policy or unauthorized record writes nothing.
+│ +- **Exact, bounded payload binding.** The admitted `MemoryRecord` identity and metadata are stored exactly; the caller's text must be valid UTF-8, non-empty and within the frozen 1024-character / 4096-byte snippet bounds. Its byte length and SHA-256 are derived by the adapter, and only that bounded snippet is tokenized. Before any row is written, the host `MemoryPayloadAuthority` must approve that exact record digest, snippet SHA-256 and byte length; the record's opaque `PayloadRef` size and any optional lineage digest are never accepted as the snippet digest. A missing, refusing or raising payload authority fails the write closed. Tokens are casefolded Unicode word runs, at most 64 characters, deduplicated and capped at 512 per record with a deterministic lexical selection.
+│  - **One atomic transaction.** A single `BEGIN IMMEDIATE` on the ordinary writer lane checks the tombstone ledger and any existing row, then inserts the metadata, content and keyword rows and commits once. Any failure rolls back all three tables. The write shares the existing writer queue, disk-reserve admission and backpressure; there is no parallel write path.
+│  - **Retry, conflict and tombstone rules.** Replaying the same record digest and exact content is idempotent (`created=False`) and reuses the committed row. Changed metadata or changed content for an existing id is a conflict and overwrites nothing. A `memory_tombstone` row (even after the record is purged) or a non-active record state refuses reuse and revival of that id.
+│  - **No serving claim.** The adapter does not read rows back for retrieval, does not evaluate post-hydration policy, and does not reapply a restore ledger. Durable memory must not be advertised as searchable until those separately reviewed units are verified.
+│ src/yantra/storage/sqlite.py
+│ @@ -2458,12 +2458,14 @@
+│          either is omitted the data surface is unchanged and every mutating
+│          artifact operation fails closed.
+│
+│ -        `memory_clock` and `memory_authority` enable the durable retained-memory
+│ -        write surface. They are the host's trusted time source and live
+│ -        policy/retention authorization, sampled on the writer thread inside
+│ -        each write. When either is omitted the data surface is unchanged and
+│ -        every memory write fails closed; durable memory retrieval stays
+│ -        unavailable regardless.
+│ +        `memory_clock`, `memory_authority` and `memory_payload_authority` enable
+│ +        the durable retained-memory write surface. They are the host's trusted
+│ +        time source, live policy/retention authorization and independent
+│ +        authorization of the exact retained snippet; the clock and policy
+│ +        authority are sampled on the writer thread after the write lock is
+│ +        held, inside each write. When any is omitted the data surface is
+│ +        unchanged and every memory write fails closed; durable memory retrieval
+│ +        stays unavailable regardless.
+│          """
+│          if writer_capacity < 1:
+│              raise ValueError("writer_capacity must be at least 1")
+│ src/yantra/storage/sqlite.py
+│ @@ -2371,12 +2371,14 @@
+│      def memory(self) -> SQLiteMemoryStore:
+│          """Return the principal-bound durable memory write surface for this view.
+│
+│ -        Only the host binds the trusted clock and live policy/retention
+│ -        authority, once at ``open``. Each write samples them on the writer
+│ -        thread, re-runs admission against the exact record and commits the
+│ +        Only the host binds the trusted clock, live policy/retention authority
+│ +        and independent payload authorization, once at ``open``. Each write
+│ +        samples the clock and authority on the writer thread after the write
+│ +        lock is held, re-runs admission against the exact record, requires the
+│ +        payload authority to approve the exact snippet bytes, and commits the
+│          metadata, bounded content and keyword index in one ordinary writer
+│          command. No read, hydration or retrieval path is exposed here; when the
+│ -        host has not bound both seams every write fails closed.
+│ +        host has not bound all three seams every write fails closed.
+│          """
+│          return SQLiteMemoryStore(
+│              self._engine,
+│ src/yantra/storage/sqlite.py
+│ @@ -2801,6 +2801,7 @@
+│      "DEFAULT_WAL_SOFT_LIMIT_BYTES",
+│      "EffectAuthoritySource",
+│      "MemoryClockSource",
+│ +    "MemoryPayloadAuthority",
+│      "MemoryWriteAuthoritySource",
+│      "SQLiteArtifactStore",
+│      "SQLiteBusyError",
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -351,9 +351,11 @@
+│
+│          Returns typed committed evidence. A denied record raises
+│          :class:`MemoryWriteDenied` with the admission decision and writes
+│ -        nothing; a conflicting or tombstoned id raises
+│ -        :class:`MemoryWriteConflict`. Replaying the same record and exact
+│ -        content returns ``created=False`` and leaves the committed row intact.
+│ +        nothing; a snippet the host payload authority does not independently
+│ +        approve raises :class:`MemoryPayloadDenied` and also writes nothing. A
+│ +        conflicting or tombstoned id raises :class:`MemoryWriteConflict`.
+│ +        Replaying the same record and exact content returns ``created=False``
+│ +        and leaves the committed row intact.
+│          """
+│          if not self.enabled:
+│              raise MemoryWriteUnavailableError(
+Done.
+
+Changed files (4 of the six draft files; PROGRESS.md and schema left untouched)
+- src/yantra/storage/sqlite_memory.py
+  - New `MemoryPayloadAuthorization` (record digest + snippet SHA-256 + byte length) and `MemoryPayloadAuthority` port (`authorize_payload`, documented as bounded/local, no SQLite I/O).
+  - New `MemoryPayloadDenied` error; `__all__` updated.
+  - `SQLiteMemoryStore` now requires `payload_authority`; `enabled` is false unless clock + policy authority + payload authority are all bound.
+  - `_commit` restructured: `BEGIN IMMEDIATE` first, then trusted clock sample, then live authority sample, then `admit_memory_write`, then the expiry guard, then independent payload authorization, then tokenization and the tombstone/existing/insert work — all inside one bounded transaction. A missing authority raises `MemoryWriteUnavailableError`; a falsy/non-`True` result raises `MemoryPayloadDenied`; a raising callback propagates and rolls back. No use of `PayloadRef.size` or lineage digest as the snippet digest.
+- src/yantra/storage/sqlite.py
+  - `memory_payload_authority` threaded through `SQLiteStorage.open` → `_initialize_engine` → `_SQLiteEngine` → `storage.memory`; docstrings and `__all__` updated. Host/default behavior is unchanged when nothing is bound.
+- tests/unit/test_v1_sqlite_memory_writer.py
+  - Fixture now binds a permissive payload authority by default (explicit `None` for the fail-closed case).
+  - Red-first tests: substituted equal-size snippet denied on first insertion while the exact authorized snippet still commits; admission denial never consults the payload authority; clock/authority/retention/payload all observe another writer locked out (proving checks run after `BEGIN IMMEDIATE`); missing authority fails closed; raising authority rolls back with zero rows; truthy non-`True` return denied; exact retry re-checks payload authorization and remains idempotent.
+- docs/architecture/memory-engine.md
+  - Documents the third host seam, post-lock sampling and exact snippet authorization.
+
+Verification actually run
+- `pytest` focused storage/memory suite (writer, schema, storage, backup, migration-backup, contract, keyword retrieval, local store, transitions): 139 passed.
+- Writer test file alone after final docstring edit: 19 passed.
+- `ruff check` and `ruff format --check` on the three Python files: passed / already formatted.
+- `pyright` on the three Python files: 0 errors, 0 warnings.
+- `git diff --check` clean; nothing staged.
+
+LANE NOTES
+- Payload authorization is now mandatory for an enabled store: a host that binds only clock+policy authority gets `enabled is False` and `MemoryWriteUnavailableError`. Confirm this is the intended contract parity, since it is a stricter opt-in than before.
+- Payload authorization runs on every replay as well as first insert (live policy, not cached), while all samples/checks now occur strictly after `BEGIN IMMEDIATE` and before `COMMIT`.
+- Test lock proof uses an independent zero-timeout connection attempting `BEGIN IMMEDIATE`, not a production seam; no production-only test hooks were added.
+- No change to the pure retention contract, schema/migration 5, retrieval/search surface, or default no-host behavior.
+
+session_id: local-14b4e605c22e12db78a0a5ca792286937127aab58b2231314200fadae8e32804
+EXIT=0

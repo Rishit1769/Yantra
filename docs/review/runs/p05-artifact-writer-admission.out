@@ -1,0 +1,568 @@
+FORCE lane artifact-persistence resuming local-29b39959906921b07ac2188c660b0e1652ac7b0f5cddd579533f4535905378ce
+↻ Resumed session local-29b39959906921b07ac2188c660b0e1652ac7b0f5cddd579533f4535905378ce (1 user message, 147 total messages)
+│ src/yantra/storage/sqlite.py
+│ @@ -1341,6 +1341,11 @@
+│          finally:
+│              with self._lock:
+│                  self._published = self._snapshot()
+│ +
+│ +    @property
+│ +    def ordinary_demand_bytes(self) -> int:
+│ +        """Configured ordinary DB/WAL growth admitted per ordinary command."""
+│ +        return self._ordinary_demand
+│
+│      def admit_ordinary(self, demand_bytes: int | None = None) -> None:
+│          """Admit an ordinary write or raise :class:`SQLiteDiskReserveError`.
+│ src/yantra/storage/sqlite.py
+│ @@ -1971,6 +1971,19 @@
+│          if self._reserve_gate is None:
+│              return SQLiteReserveDiagnostics.unconfigured()
+│          return self._reserve_gate.diagnostics()
+│ +
+│ +    @property
+│ +    def ordinary_demand_bytes(self) -> int:
+│ +        """Configured ordinary DB/WAL growth, or the adapter default.
+│ +
+│ +        Artifact publication adds the payload bound to this value so a
+│ +        configured reserve admits the blob and the database/WAL growth it
+│ +        causes in one measured command. Without a reserve the value is never
+│ +        consulted, but it stays deterministic for the caller.
+│ +        """
+│ +        if self._reserve_gate is None:
+│ +            return DEFAULT_RESERVE_ORDINARY_DEMAND_BYTES
+│ +        return self._reserve_gate.ordinary_demand_bytes
+│
+│      def effect_reserve_ready(self) -> bool:
+│          """Whether a configured reserve's allocation is currently proven.
+│ src/yantra/storage/sqlite.py
+│ @@ -2539,6 +2539,21 @@
+│      artifact_clock: ArtifactClockSource | None,
+│  ) -> _SQLiteEngine:
+│      database_path = _validated_database_path(path)
+│ +    if artifact_stager is not None and reserve_config is not None:
+│ +        # The reserve admits bytes by free space on the database volume. A
+│ +        # staged blob on another volume would not be covered by that measurement,
+│ +        # so a host that relies on the reserve must co-locate the root.
+│ +        try:
+│ +            database_device = os.stat(os.path.dirname(database_path)).st_dev
+│ +        except OSError as exc:
+│ +            raise SQLiteInitializationError(
+│ +                "database volume could not be inspected for the artifact root"
+│ +            ) from exc
+│ +        if artifact_stager.identity.device != database_device:
+│ +            raise SQLiteInitializationError(
+│ +                "artifact root and database must share one volume"
+│ +                " when an emergency reserve is configured"
+│ +            )
+│      setup: sqlite3.Connection | None = None
+│      try:
+│          setup = _open_connection(database_path)
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -217,6 +217,11 @@
+│  class ArtifactWriter(Protocol):
+│      """The subset of the SQLite engine the artifact composition needs."""
+│
+│ +    @property
+│ +    def ordinary_demand_bytes(self) -> int:
+│ +        """Configured ordinary DB/WAL growth admitted per ordinary command."""
+│ +        ...
+│ +
+│      async def submit_write(
+│          self,
+│          operation: Callable[[sqlite3.Connection], _ResultT],
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -280,6 +280,15 @@
+│      return value.astimezone(UTC)
+│
+│
+│ +def _payload_bound(payload: object) -> int:
+│ +    """Return the payload byte bound without copying the buffer."""
+│ +    if isinstance(payload, (bytes, bytearray)):
+│ +        return len(payload)
+│ +    if isinstance(payload, memoryview):
+│ +        return payload.nbytes
+│ +    raise TypeError("artifact payload must be bytes, bytearray or memoryview")
+│ +
+│ +
+│  def _require_payload(payload: object) -> bytes:
+│      """Accept only an in-memory byte payload and return an immutable copy."""
+│      if isinstance(payload, bytes):
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -495,30 +495,38 @@
+│      ) -> ArtifactPublication:
+│          """Publish bytes and commit their owner-scoped metadata.
+│
+│ -        The digest and size are derived from the payload here, so a caller
+│ -        cannot declare evidence that disagrees with the bytes. Staging,
+│ -        validation and publication run on a worker thread; the metadata row is
+│ -        committed afterwards by one writer command. If the process stops
+│ -        between the two, the bytes are durable orphans and no metadata row
+│ -        exists, so nothing is disclosed.
+│ +        The payload bound is derived before the immutable copy, and the digest
+│ +        and size are derived from the copy inside the writer command, so a
+│ +        caller cannot declare evidence that disagrees with the bytes. Staging,
+│ +        hashing and the subsequent metadata registration are one ordinary
+│ +        writer command, admitted for the payload plus the configured ordinary
+│ +        DB/WAL growth. Filesystem staging runs before the metadata transaction
+│ +        begins, so no SQL transaction is open around it. If the process stops
+│ +        between staging and commit, the bytes are durable orphans and no
+│ +        metadata row exists, so nothing is disclosed.
+│          """
+│          target = _require_artifact_id(artifact_id)
+│          source = _require_lineage(lineage)
+│ -        if self._stager is None:
+│ +        stager = self._stager
+│ +        if stager is None:
+│              raise ArtifactStoreUnavailableError(
+│                  "no host artifact root is configured for this store"
+│              )
+│ -        view = _require_payload(payload)
+│ -        digest = hashlib.sha256(view).hexdigest()
+│ -        size = len(view)
+│ -        receipt = await asyncio.to_thread(
+│ -            self._stager.stage,
+│ -            view,
+│ -            expected_digest=digest,
+│ -            expected_size=size,
+│ -        )
+│ -        return await self._engine.submit_write(
+│ -            lambda connection: _commit_publication(
+│ +        bound = _payload_bound(payload)
+│ +        data = _require_payload(payload)
+│ +        if len(data) != bound:
+│ +            raise ValueError("artifact payload changed while it was being bound")
+│ +        # Admit the blob and the database/WAL growth it causes as one command.
+│ +        demand = self._engine.ordinary_demand_bytes + bound
+│ +
+│ +        def operation(connection: sqlite3.Connection) -> ArtifactPublication:
+│ +            digest = hashlib.sha256(data).hexdigest()
+│ +            receipt = stager.stage(
+│ +                data,
+│ +                expected_digest=digest,
+│ +                expected_size=bound,
+│ +            )
+│ +            return _commit_publication(
+│                  connection,
+│                  principal=self._principal,
+│                  artifact_id=target,
+│ @@ -526,7 +534,8 @@
+│                  lineage=source,
+│                  clock=self._clock,
+│              )
+│ -        )
+│ +
+│ +        return await self._engine.submit_write(operation, demand_bytes=demand)
+│
+│      async def tombstone(
+│          self,
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -61,7 +61,6 @@
+│
+│  from __future__ import annotations
+│
+│ -import asyncio
+│  import hashlib
+│  import sqlite3
+│  from collections.abc import Callable
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -10,13 +10,15 @@
+│  * migration 4 adds the artifact metadata and read-lease tables to the adapter's
+│    checksummed ledger. The statements below are frozen; migrations 1-3 keep their
+│    committed checksums and are never rewritten;
+│ -* ``publish`` performs the approved artifact transaction protocol in order:
+│ -  bytes are staged, validated, flushed and published by
+│ -  :class:`~yantra.storage.artifact_bytes.ArtifactByteStager` (which re-verifies
+│ -  existing bytes before treating them as a duplicate), and only afterwards does
+│ -  one ordinary writer command commit the owner/tenant-scoped metadata row with
+│ -  the producer's immutable lineage. Nothing is visible through metadata before
+│ -  that commit;
+│ +* ``publish`` performs the approved artifact transaction protocol in one
+│ +  ordinary writer command: the payload bound is admitted together with the
+│ +  configured ordinary DB/WAL growth, the payload is hashed and staged, flushed
+│ +  and published by :class:`~yantra.storage.artifact_bytes.ArtifactByteStager`
+│ +  (which re-verifies existing bytes before treating them as a duplicate) on the
+│ +  writer thread, and only afterwards does the metadata transaction commit the
+│ +  owner/tenant-scoped row with the producer's immutable lineage. Filesystem
+│ +  staging runs before that transaction begins, so no SQL transaction is open
+│ +  around it and nothing is visible through metadata before the commit;
+│  * tombstoning, lease acquisition and lease release are ordinary writer commands
+│    as well, so they serialise with every other write in this store and can never
+│    interleave with a publication commit;
+│ tests/unit/test_v1_sqlite_artifact_writer.py
+│ @@ -53,7 +53,12 @@
+│      ArtifactMetadataState,
+│      ArtifactTombstoneReason,
+│  )
+│ -from yantra.storage.sqlite import SQLiteStorage
+│ +from yantra.storage.disk_reserve import (
+│ +    DEFAULT_RESERVE_FILENAME,
+│ +    DiskReservePolicy,
+│ +    SpaceSample,
+│ +)
+│ +from yantra.storage.sqlite import SQLiteDiskReserveError, SQLiteReserveConfig, SQLiteStorage
+│  from yantra.storage.sqlite_artifacts import ArtifactStoreUnavailableError
+│  from yantra.storage.sqlite_effect_schema import MIGRATION_3_STATEMENTS
+│
+│ tests/unit/test_v1_sqlite_artifact_writer.py
+│ @@ -85,6 +85,54 @@
+│
+│  ARTIFACT_TABLES = {"artifact_metadata", "artifact_leases"}
+│
+│ +MIB = 1024 * 1024
+│ +RESERVE = 1 * MIB
+│ +MARGIN = 1 * MIB
+│ +CHUNK = 64 * 1024
+│ +MAX_DEMAND = 8 * MIB
+│ +ORDINARY_DEMAND = 1 * MIB
+│ +CRITICAL_DEMAND = 1 * MIB
+│ +# With the reserve present, admission needs demand + margin + reserve. A 3.5 MiB
+│ +# free pool therefore admits the 1 MiB ordinary demand (3 MiB) and a small
+│ +# payload, but not 1 MiB + a 2 MiB blob (5 MiB).
+│ +POOL = 4 * MIB + MIB // 2
+│ +
+│ +
+│ +def _policy() -> DiskReservePolicy:
+│ +    return DiskReservePolicy(
+│ +        reserve_bytes=RESERVE,
+│ +        safety_margin_bytes=MARGIN,
+│ +        write_chunk_bytes=CHUNK,
+│ +        max_demand_bytes=MAX_DEMAND,
+│ +    )
+│ +
+│ +
+│ +class VolumeModelProbe:
+│ +    """Simulate a volume where the reserve file occupies its allocated bytes."""
+│ +
+│ +    def __init__(self, directory: Path, *, pool: int) -> None:
+│ +        self.directory = directory
+│ +        self.pool = pool
+│ +
+│ +    def __call__(self, path: str) -> SpaceSample:
+│ +        del path
+│ +        present = (self.directory / DEFAULT_RESERVE_FILENAME).exists()
+│ +        available = self.pool - (RESERVE if present else 0)
+│ +        return SpaceSample(
+│ +            available_bytes=max(0, available),
+│ +            device=int(os.stat(self.directory).st_dev),
+│ +        )
+│ +
+│ +
+│ +def _reserve_config(directory: Path, probe: VolumeModelProbe) -> SQLiteReserveConfig:
+│ +    return SQLiteReserveConfig(
+│ +        directory=directory,
+│ +        policy=_policy(),
+│ +        probe=probe,
+│ +        ordinary_demand_bytes=ORDINARY_DEMAND,
+│ +        critical_demand_bytes=CRITICAL_DEMAND,
+│ +    )
+│ +
+│
+│  def principal(*, owner: UUID = OWNER, tenant: UUID = TENANT) -> Principal:
+│      return Principal(
+│ tests/unit/test_v1_sqlite_artifact_writer.py
+│ @@ -186,12 +186,14 @@
+│      root: Path | None,
+│      clock: FixedClock | None,
+│      who: Principal | None = None,
+│ +    reserve: SQLiteReserveConfig | None = None,
+│  ) -> AsyncGenerator[SQLiteStorage]:
+│      storage = await SQLiteStorage.open(
+│          path,
+│          principal=who or principal(),
+│          artifact_root=root,
+│          artifact_clock=clock,
+│ +        emergency_reserve=reserve,
+│      )
+│      try:
+│          yield storage
+│ tests/unit/test_v1_sqlite_artifact_writer.py
+│ @@ -643,3 +643,55 @@
+│          assert storage.artifacts.enabled is False
+│          with pytest.raises(ArtifactStoreUnavailableError):
+│              await storage.artifacts.publish(SAMPLE, artifact_id=ARTIFACT, lineage=lineage())
+│ +    # Partial configuration must create no blob and no staging entry.
+│ +    assert not _blob_path(root).exists()
+│ +    assert list((root / ".staging").iterdir()) == []
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Admission: the payload is charged with the ordinary DB/WAL growth
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_reserve_admission_includes_the_payload_and_stages_nothing_on_refusal(
+│ +    tmp_path: Path,
+│ +) -> None:
+│ +    path = tmp_path / "reserve.db"
+│ +    root = _private_root(tmp_path)
+│ +    probe = VolumeModelProbe(tmp_path, pool=POOL)
+│ +    small_id = UUID("00000000-0000-4000-8000-0000000000e1")
+│ +    big_id = UUID("00000000-0000-4000-8000-0000000000e2")
+│ +    small = b"admitted artifact" * 64
+│ +    big = b"B" * (2 * MIB)
+│ +    big_digest = hashlib.sha256(big).hexdigest()
+│ +
+│ +    async with _opened(
+│ +        path, root=root, clock=FixedClock(), reserve=_reserve_config(tmp_path, probe)
+│ +    ) as storage:
+│ +        diagnostics = storage.emergency_reserve_diagnostics()
+│ +        assert diagnostics.configured is True
+│ +        assert diagnostics.ordinary_demand_bytes == ORDINARY_DEMAND
+│ +        assert diagnostics.free_bytes == POOL - RESERVE
+│ +
+│ +        # The ordinary DB/WAL demand (1 MiB) plus a small payload fits the pool.
+│ +        healthy = await storage.artifacts.publish(small, artifact_id=small_id, lineage=lineage())
+│ +        assert healthy.created is True
+│ +        assert _blob_path(root, healthy.digest).read_bytes() == small
+│ +
+│ +        # The same ordinary demand plus a 2 MiB blob does not fit, and refusal
+│ +        # happens before any physical payload appears.
+│ +        with pytest.raises(SQLiteDiskReserveError):
+│ +            await storage.artifacts.publish(big, artifact_id=big_id, lineage=lineage())
+│ +        assert not _blob_path(root, big_digest).exists()
+│ +        assert list((root / "artifacts").glob("*/" + big_digest)) == []
+│ +        assert list((root / ".staging").iterdir()) == []
+│ +
+│ +        # The refused artifact left no metadata row.
+│ +        with pytest.raises(ArtifactMetadataNotFound):
+│ +            await storage.artifacts.get_artifact(big_id)
+│ +
+│ +        # The healthy fixture still works after the refusal.
+│ +        replay = await storage.artifacts.publish(small, artifact_id=small_id, lineage=lineage())
+│ +        assert replay.created is False
+│ +        assert replay.deduplicated is True
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -513,6 +513,12 @@
+│              raise ArtifactStoreUnavailableError(
+│                  "no host artifact root is configured for this store"
+│              )
+│ +        if self._clock is None:
+│ +            # Refuse before the bound, copy or any staging: an explicit root
+│ +            # without a trusted clock must create no blob.
+│ +            raise ArtifactStoreUnavailableError(
+│ +                "no host artifact clock is configured for this store"
+│ +            )
+│          bound = _payload_bound(payload)
+│          data = _require_payload(payload)
+│          if len(data) != bound:
+│ tests/unit/test_v1_sqlite_artifact_writer.py
+│ @@ -672,12 +672,12 @@
+│          diagnostics = storage.emergency_reserve_diagnostics()
+│          assert diagnostics.configured is True
+│          assert diagnostics.ordinary_demand_bytes == ORDINARY_DEMAND
+│ -        assert diagnostics.free_bytes == POOL - RESERVE
+│
+│          # The ordinary DB/WAL demand (1 MiB) plus a small payload fits the pool.
+│          healthy = await storage.artifacts.publish(small, artifact_id=small_id, lineage=lineage())
+│          assert healthy.created is True
+│          assert _blob_path(root, healthy.digest).read_bytes() == small
+│ +        assert storage.emergency_reserve_diagnostics().free_bytes == POOL - RESERVE
+│
+│          # The same ordinary demand plus a 2 MiB blob does not fit, and refusal
+│          # happens before any physical payload appears.
+│ docs/architecture/sqlite-storage.md
+│ @@ -76,7 +76,7 @@
+│
+│  | Report | Meaning |
+│  |---|---|
+│ -| `storage.guarantees.schema_version` | on-disk migration-ledger version (`3` today) |
+│ +| `storage.guarantees.schema_version` | on-disk migration-ledger version (`4` today) |
+│  | `(await storage.capabilities()).schema_version` | shared persistence protocol version (`1`), checked against `MIN_SUPPORTED_BACKEND_SCHEMA_VERSION`/`SUPPORTED_BACKEND_SCHEMA_VERSION` |
+│
+│  Migration 2 and migration 3 are local storage details. They add transition and
+│ docs/architecture/sqlite-storage.md
+│ @@ -79,9 +79,10 @@
+│  | `storage.guarantees.schema_version` | on-disk migration-ledger version (`4` today) |
+│  | `(await storage.capabilities()).schema_version` | shared persistence protocol version (`1`), checked against `MIN_SUPPORTED_BACKEND_SCHEMA_VERSION`/`SUPPORTED_BACKEND_SCHEMA_VERSION` |
+│
+│ -Migration 2 and migration 3 are local storage details. They add transition and
+│ -effect-journal tables without changing the canonical request, result or
+│ -capability contract, so the shared protocol version stays at 1.
+│ +Migrations 2, 3 and 4 are local storage details. They add transition,
+│ +effect-journal and artifact metadata/lease tables without changing the
+│ +canonical request, result or capability contract, so the shared protocol
+│ +version stays at 1.
+│
+│  ## Schema and migration ledger
+│
+│ docs/architecture/sqlite-storage.md
+│ @@ -126,6 +126,20 @@
+│  what migration 3 already recorded, and every existing v3 database fails closed
+│  if the checksum ever stops matching. v1 and v2 statements and checksums are
+│  unchanged by this migration.
+│ +
+│ +Additive migration version 4 creates the artifact metadata and read-lease
+│ +tables:
+│ +
+│ +| Table | Purpose |
+│ +|---|---|
+│ +| `artifact_metadata` | owner/tenant-scoped artifact identity, content reference, lineage and tombstone evidence |
+│ +| `artifact_leases` | bounded read lease bound to an exact artifact version and digest |
+│ +
+│ +Migration 4's statements are frozen in `sqlite_artifacts.py` as a verbatim copy
+│ +of the reviewed DDL, and v1-v3 statement bodies and checksums are unchanged. A
+│ +v3 database is snapshotted and verified before v4 runs. Artifact byte staging is
+│ +wired through this ledger; see
+│ +[sqlite-artifact-writer.md](sqlite-artifact-writer.md).
+│
+│  Indexes cover owner/tenant/session lookups, session message order,
+│  `(session_id, run_id, sequence)` event cursors, run-state lookup by session and
+│ docs/architecture/sqlite-artifact-writer.md
+│ @@ -86,24 +86,30 @@
+│
+│  ## Publication order
+│
+│ -1. `publish` copies the payload and computes its SHA-256 and length.
+│ -2. `ArtifactByteStager.stage` runs on a worker thread: it re-proves any existing
+│ -   content-addressed bytes (same device, regular, private, declared size,
+│ -   matching digest, flushed), or writes bounded chunks to a private staging
+│ -   file, validates the digest and size, fsyncs the file, publishes with one
+│ -   create-only hard link, and flushes the partition, store and root
+│ -   directories.
+│ -3. Only after the byte receipt exists does one ordinary writer command run the
+│ -   metadata commit. `_commit_publication` samples the trusted clock, resolves
+│ -   any existing active row, and calls `register_artifact_metadata`, whose
+│ -   `BEGIN IMMEDIATE` transaction is the only place ownership and lineage become
+│ -   visible.
+│ +1. `publish` derives the payload byte bound without copying, then takes one
+│ +   immutable copy. No digest, staging or metadata work happens before admission.
+│ +2. One ordinary writer command is admitted for the payload bound plus
+│ +   `ordinary_demand_bytes` (the configured ordinary DB/WAL growth). If a
+│ +   measured reserve admits it, the command runs on the writer thread; otherwise
+│ +   it is refused before any filesystem work.
+│ +3. Inside that command the copy is hashed, and
+│ +   `ArtifactByteStager.stage` re-proves any existing content-addressed bytes
+│ +   (same device, regular, private, declared size, matching digest, flushed), or
+│ +   writes bounded chunks to a private staging file, validates the digest and
+│ +   size, fsyncs the file, publishes with one create-only hard link, and flushes
+│ +   the partition, store and root directories.
+│ +4. Still inside the same command, `_commit_publication` samples the trusted
+│ +   clock and calls `register_artifact_metadata`, whose `BEGIN IMMEDIATE`
+│ +   transaction is the only place ownership and lineage become visible.
+│ +   Filesystem staging runs before that transaction starts, so no SQL transaction
+│ +   is open around it.
+│
+│  A typed receipt is never treated as proof of bytes by itself: the module always
+│  composes it with the actual staged publish, and metadata is the visibility gate.
+│  If the process stops between staging and commit, durable bytes are orphans and
+│  no metadata row exists, so nothing is disclosed. A publication whose commit
+│ -fails leaves the same durable orphans.
+│ +fails leaves the same durable orphans. An explicit root without a trusted clock
+│ +is refused before the bound is derived, so it creates no blob.
+│
+│  ### Exact replay
+│
+│ docs/architecture/sqlite-artifact-writer.md
+│ @@ -54,7 +54,14 @@
+│  is omitted the ordinary data surface still migrates and works, `artifacts`
+│  reports `enabled is False`, and every mutating artifact operation raises
+│  `ArtifactStoreUnavailableError`. A bad or missing root fails `open` before any
+│ -migration runs; the stager is closed again if startup is then refused.
+│ +migration runs; the stager is closed again if startup is then refused. An
+│ +explicit root without a clock also fails every publish before the payload bound
+│ +is copied or any staging runs, so no blob is created.
+│ +
+│ +When an emergency reserve is configured, `open` also requires the artifact root
+│ +to be on the database volume: the reserve admits bytes by free space on that
+│ +volume, and a blob on another volume would not be covered by the measurement.
+│ +Without a reserve the value is never consulted.
+│
+│  The store exposes no owner, tenant, path, connection, SQL string or callback
+│  parameter. The authenticated `Principal` is the only source of owner and
+│ docs/architecture/sqlite-artifact-writer.md
+│ @@ -147,9 +147,12 @@
+│  Artifact writes use `submit_write` (the ordinary lane), not `submit_effect_write`
+│  and not the reserved settlement lane. They are therefore admitted or rejected by
+│  the same WAL soft-limit and reserve-gate checks as any other ordinary write; a
+│ -refused command never runs its transaction. They carry no `demand_bytes`
+│ -estimate, so a later purge or read-lease path that needs a measured reserve must
+│ -add its own demand and is out of scope here.
+│ +refused command never runs its transaction and no payload is staged.
+│ +`publish` requests `ordinary_demand_bytes + payload_bound`, so a measured
+│ +reserve admits the blob and the database/WAL growth it causes together. A
+│ +payload whose sum exceeds the policy's `max_demand_bytes` is refused as
+│ +`demand_out_of_bounds` rather than staged. A later purge or read-lease path that
+│ +needs a measured reserve must add its own demand and is out of scope here.
+│
+│  SQLite failures are translated by the writer exactly like other commands:
+│  `StorageConflictError` for constraint conflicts, `SQLiteBusyError`,
+│ docs/architecture/sqlite-artifact-writer.md
+│ @@ -202,7 +202,11 @@
+│  * an active lease retained across a tombstone, immediate revocation, no
+│    revival, and idempotent release, all persisted across a reopen;
+│  * fail-closed enablement for no root/clock and for a root without a clock, while
+│ -  the data surface still migrates to v4.
+│ +  the data surface still migrates to v4;
+│ +* a deterministic scripted reserve where the ordinary DB/WAL demand alone
+│ +  admits, but that demand plus a 2 MiB payload is refused: no blob, staging
+│ +  entry or metadata row appears, while a small payload still publishes and
+│ +  replays afterwards.
+│
+│  Run with:
+│
+│ docs/architecture/artifact-metadata.md
+│ @@ -416,10 +416,12 @@
+│  `SQLiteStorage.open(...).artifacts`, composes these primitives with the real
+│  single-writer adapter (see [sqlite-artifact-writer.md](sqlite-artifact-writer.md)):
+│
+│ -* `publish` stages, validates and flushes bytes with `ArtifactByteStager`, then
+│ -  commits the metadata row with one ordinary writer command. The receipt alone
+│ -  is never treated as proof: the stager proves any existing bytes and the commit
+│ -  happens afterwards.
+│ +* `publish` derives the payload bound, then stages, hashes, validates and
+│ +  flushes bytes and commits the metadata row in one ordinary writer command;
+│ +  that command is admitted for the payload plus the configured ordinary DB/WAL
+│ +  growth, and filesystem staging runs before the metadata transaction opens.
+│ +  The receipt alone is never treated as proof: the stager proves any existing
+│ +  bytes and the commit happens after them.
+│  * `tombstone`, `acquire_lease` and `release_lease` are ordinary writer commands
+│    too, so they serialise with publication and with every other write.
+│  * `get_artifact` and `get_lease` use the bounded reader pool.
+│ docs/architecture/artifact-metadata.md
+│ @@ -394,8 +394,8 @@
+│  through the real writer on a temporary database and artifact root: the frozen
+│  v1-v4 ledger and a v3 upgrade with a verified pre-migration snapshot,
+│  staged-but-uncommitted invisibility, exact replay, missing/changed bytes,
+│ -owner/tenant scoping, tombstone/lease ordering, fail-closed enablement and a
+│ -reopen.
+│ +owner/tenant scoping, tombstone/lease ordering, fail-closed enablement, reserve
+│ +admission that includes the payload, and a reopen.
+│
+│  Run with:
+│
+Done. Both scoped findings are corrected without changing the migration or published API.
+
+WHAT CHANGED
+- src/yantra/storage/sqlite_artifacts.py
+  - `publish` now derives the payload bound before any copy (`_payload_bound`, no allocation), then takes one immutable snapshot.
+  - Hashing and `ArtifactByteStager.stage` now run inside the single ordinary writer command, immediately before `_commit_publication` opens its metadata transaction. No SQL transaction is open around filesystem staging.
+  - The writer command is admitted with `demand_bytes = ordinary_demand_bytes + payload_bound`, so a measured reserve admits the blob plus configured ordinary DB/WAL growth.
+  - An explicit root without a clock is now refused before the bound/copy/staging, so it creates no blob (previously staging happened then the commit clock check failed).
+  - Removed the `asyncio.to_thread` staging path; writer-thread hashing/staging is now intentional and documented.
+- src/yantra/storage/sqlite.py
+  - Added `_ReserveGate.ordinary_demand_bytes` and `_SQLiteEngine.ordinary_demand_bytes` (configured ordinary demand, or the adapter default).
+  - `_initialize_engine` now rejects (before migration) an artifact root on a different device from the database when an emergency reserve is configured, since the reserve measures free space on the DB volume only.
+  - Migration ledger/DDL untouched (`SCHEMA_VERSION == 4`, v4 checksum `b10dde88…5e39a`, v1–v3 unchanged).
+- tests/unit/test_v1_sqlite_artifact_writer.py
+  - Added a deterministic reserve test: 1 MiB ordinary demand alone admits; 1 MiB + a 2 MiB payload is refused with `SQLiteDiskReserveError`, and no blob, staging entry or metadata row appears; a small payload still publishes and replays.
+  - Extended the root-without-clock test to assert no blob and an empty `.staging`.
+- docs/architecture/sqlite-artifact-writer.md, artifact-metadata.md, sqlite-storage.md: publication ordering, same-volume/reserve rule, ledger 4, and verification updated.
+
+VERIFICATION ACTUALLY RUN
+- `uv run pytest` artifact_writer + reserve_writer + storage + transitions + effect_writer + migration_backup + backup → 86 passed.
+- `uv run ruff check` scoped → all checks passed.
+- `uv run ruff format --check` scoped → 3 files already formatted.
+- `uv run pyright` (strict) sqlite.py, sqlite_artifacts.py, writer test → 0 errors.
+- Confirmed v3/v4 migration checksums unchanged and `SCHEMA_VERSION == 4`.
+
+LANE NOTES
+- Untouched disjoint-lane files present in the worktree: src/yantra/storage/artifact_backup_manifest.py, docs/architecture/artifact-backup-manifest.md, tests/unit/test_v1_artifact_backup_manifest.py, docs/architecture/engine-durable-effects.md. Not modified.
+- sqlite_backup.py remains the orchestrator's earlier edit; I did not edit it.
+- Pre-existing dirty test files (effect_writer, storage, transitions, migration_backup) still carry only migration-expectation edits from the prior task.
+- Behavior note: if `ordinary_demand_bytes + payload_bound` exceeds the reserve policy's `max_demand_bytes`, admission fails with `SQLiteDiskReserveError(reason="demand_out_of_bounds")` before staging. This is documented as the fail-closed bound; no clamping.
+- Staging now blocks the single writer thread by design (serialized with admission); no external callback or per-operation path/clock is exposed.
+- macOS-only evidence; no Windows parity claimed. No commit or push performed.
+
+session_id: local-29b39959906921b07ac2188c660b0e1652ac7b0f5cddd579533f4535905378ce
+EXIT=0

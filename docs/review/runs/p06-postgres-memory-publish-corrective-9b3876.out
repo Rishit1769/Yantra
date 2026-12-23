@@ -1,0 +1,700 @@
+FORCE lane postgres-persistence fresh session (context limit)
+│ infra/persistence-service/src/memory-writer.ts
+│ @@ -20,10 +20,18 @@
+│   *    and the source digest, and must echo the exact `memoryId`/`contentRef` it
+│   *    projected so a projection cannot be re-pointed;
+│   *  - inside one serializable transaction the writer locks the exact scope epoch
+│ - *    row, samples the database clock, re-checks revocation and expiry, and only
+│ - *    then inserts the record, its retention evidence and its index entry at
+│ - *    that exact epoch together. A stale epoch, an expired grant, a revoked
+│ + *    row, samples the database clock and re-checks revocation first; only then
+│ + *    does it ask the host for the current retention decision, authorize the
+│ + *    explicit expiry, and only afterwards request any lexical projection. Both
+│ + *    host responses must echo the exact record, scope and locked epoch, and the
+│ + *    database clock is re-sampled after each host call so a grant that expires
+│ + *    while a host port is awaited is denied before any evidence is applied.
+│ + *    A retry re-authorizes inside its own attempt instead of reusing evidence
+│ + *    sampled before the transaction. A stale epoch, an expired grant, a revoked
+│   *    record/scope or a conflicting replay fails closed.
+│ + *
+│ + * Both host ports are bounded, local and must not re-enter this writer or make
+│ + * outbound requests; the writer holds the scope epoch lock across those calls.
+│   *
+│   * The module is deliberately not exported from `index.ts`. There is no route,
+│   * no capability, no hydration, no storage adapter and no migration change in
+│ infra/persistence-service/src/memory-writer.ts
+│ @@ -79,11 +79,21 @@
+│    readonly expectedEpoch: number;
+│  }
+│
+│ -/** Host-owned retention/expiry evidence for the exact admitted record. */
+│ +/**
+│ + * Host-owned retention/expiry evidence for the exact admitted record.
+│ + *
+│ + * The grant must echo the exact record identifier, the verified owner/tenant
+│ + * scope and the epoch the host decided under, so a grant cannot be carried
+│ + * across records, scopes or epochs. `expiresAt` is required: this portable
+│ + * retained-record writer only publishes records with an explicit finite expiry.
+│ + */
+│  export interface MemoryRetentionGrant {
+│    readonly memoryId: string;
+│ +  readonly ownerId: string;
+│ +  readonly tenantId: string;
+│ +  readonly sourceEpoch: number;
+│    readonly retention: string;
+│ -  readonly expiresAt: string | null;
+│ +  readonly expiresAt: string;
+│    readonly evidenceDigest: string;
+│  }
+│
+│ @@ -97,6 +107,9 @@
+│  /** Host-owned bounded lexical projection of the exact protected payload. */
+│  export interface MemoryLexicalProjection {
+│    readonly memoryId: string;
+│ +  readonly ownerId: string;
+│ +  readonly tenantId: string;
+│ +  readonly sourceEpoch: number;
+│    readonly contentRef: string;
+│    readonly lexemes: readonly string[];
+│    readonly sourceDigest: string;
+│ infra/persistence-service/src/memory-writer.ts
+│ @@ -156,7 +156,7 @@
+│
+│  interface NormalizedRetention {
+│    readonly retention: string;
+│ -  readonly expiresAt: Date | null;
+│ +  readonly expiresAt: Date;
+│    readonly evidenceDigest: string;
+│  }
+│
+│ infra/persistence-service/src/memory-writer.ts
+│ @@ -269,12 +269,19 @@
+│  function normalizeRetention(
+│    grant: MemoryRetentionGrant | null,
+│    record: NormalizedPublication,
+│ +  scope: Scope,
+│ +  epoch: number,
+│  ): NormalizedRetention {
+│    if (grant === null || typeof grant !== "object") {
+│      return denied();
+│    }
+│ -  const { memoryId, retention, expiresAt, evidenceDigest } = grant;
+│ -  if (memoryId !== record.memoryId) {
+│ +  const { memoryId, ownerId, tenantId, sourceEpoch, retention, expiresAt, evidenceDigest } = grant;
+│ +  if (
+│ +    memoryId !== record.memoryId ||
+│ +    ownerId !== scope.ownerId ||
+│ +    tenantId !== scope.tenantId ||
+│ +    sourceEpoch !== epoch
+│ +  ) {
+│      return unverifiable();
+│    }
+│    if (typeof retention !== "string" || !IDENTITY_PATTERN.test(retention)) {
+│ @@ -283,29 +290,33 @@
+│    if (typeof evidenceDigest !== "string" || !DIGEST_PATTERN.test(evidenceDigest)) {
+│      return unverifiable();
+│    }
+│ -  let expiry: Date | null = null;
+│ -  if (expiresAt !== null) {
+│ -    if (typeof expiresAt !== "string") {
+│ -      return unverifiable();
+│ -    }
+│ -    const parsed = Date.parse(expiresAt);
+│ -    if (Number.isNaN(parsed)) {
+│ -      return unverifiable();
+│ -    }
+│ -    expiry = new Date(parsed);
+│ -  }
+│ -  return { retention, expiresAt: expiry, evidenceDigest };
+│ +  if (typeof expiresAt !== "string") {
+│ +    return unverifiable();
+│ +  }
+│ +  const parsed = Date.parse(expiresAt);
+│ +  if (Number.isNaN(parsed) || !Number.isFinite(parsed)) {
+│ +    return unverifiable();
+│ +  }
+│ +  return { retention, expiresAt: new Date(parsed), evidenceDigest };
+│  }
+│
+│  function normalizeProjection(
+│    projection: MemoryLexicalProjection | null,
+│    record: NormalizedPublication,
+│ +  scope: Scope,
+│ +  epoch: number,
+│  ): NormalizedProjection {
+│    if (projection === null || typeof projection !== "object") {
+│      return denied();
+│    }
+│ -  const { memoryId, contentRef, lexemes, sourceDigest } = projection;
+│ -  if (memoryId !== record.memoryId || contentRef !== record.contentRef) {
+│ +  const { memoryId, ownerId, tenantId, sourceEpoch, contentRef, lexemes, sourceDigest } = projection;
+│ +  if (
+│ +    memoryId !== record.memoryId ||
+│ +    ownerId !== scope.ownerId ||
+│ +    tenantId !== scope.tenantId ||
+│ +    sourceEpoch !== epoch ||
+│ +    contentRef !== record.contentRef
+│ +  ) {
+│      return unverifiable();
+│    }
+│    if (typeof sourceDigest !== "string" || !DIGEST_PATTERN.test(sourceDigest)) {
+│ infra/persistence-service/src/memory-writer.ts
+│ @@ -420,34 +420,22 @@
+│    ): Promise<PublishedMemoryRecord> {
+│      const scope = assertScope(identity);
+│      const record = normalizePublication(input);
+│ -
+│ -    let retentionGrant: MemoryRetentionGrant | null;
+│ -    let projection: MemoryLexicalProjection | null;
+│ -    try {
+│ -      [retentionGrant, projection] = await Promise.all([
+│ -        this.#retention.authorizeRetention(identity, record),
+│ -        this.#projection.projectLexicalTerms(identity, record),
+│ -      ]);
+│ -    } catch {
+│ -      throw new PersistenceUnavailableError("protected memory publication is unavailable");
+│ -    }
+│ -    const retention = normalizeRetention(retentionGrant, record);
+│ -    const projected = normalizeProjection(projection, record);
+│ -
+│ -    return this.#write(scope, record, retention, projected);
+│ +    // Host decisions are sampled inside each locked attempt, never up front:
+│ +    // a pre-transaction grant could be unauthorized content or stale by the
+│ +    // time the transaction commits.
+│ +    return this.#write(identity, scope, record);
+│    }
+│
+│    async #write(
+│ +    identity: WorkloadIdentity,
+│      scope: Scope,
+│      record: NormalizedPublication,
+│ -    retention: NormalizedRetention,
+│ -    projection: NormalizedProjection,
+│    ): Promise<PublishedMemoryRecord> {
+│      let attempt = 0;
+│      for (;;) {
+│        try {
+│          return await this.#client.$transaction(
+│ -          async (tx) => this.#publishOnce(tx, scope, record, retention, projection),
+│ +          async (tx) => this.#publishOnce(tx, identity, scope, record),
+│            { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+│          );
+│        } catch (error) {
+│ infra/persistence-service/src/memory-writer.ts
+│ @@ -455,13 +455,12 @@
+│
+│    async #publishOnce(
+│      tx: Prisma.TransactionClient,
+│ +    identity: WorkloadIdentity,
+│      scope: Scope,
+│      record: NormalizedPublication,
+│ -    retention: NormalizedRetention,
+│ -    projection: NormalizedProjection,
+│    ): Promise<PublishedMemoryRecord> {
+│      // Lock the exact scope epoch row and sample the database clock before any
+│ -    // authority or evidence is applied.
+│ +    // authority decision or evidence is applied.
+│      const locked = await tx.$queryRaw<Array<{ epoch: number; at: Date }>>(Prisma.sql`
+│        WITH "scope" AS (
+│          SELECT "epoch" FROM "memory_index_epoch"
+│ @@ -492,12 +491,10 @@
+│      if (epoch !== record.expectedEpoch) {
+│        throw new ConflictError("the memory record publication epoch is stale");
+│      }
+│ -    if (retention.expiresAt !== null && retention.expiresAt.getTime() <= at.getTime()) {
+│ -      throw new ConflictError("the memory record retention window has expired");
+│ -    }
+│
+│      // Revoked identifiers fail closed even when the index/evidence rows are
+│ -    // absent, so a restored or re-pointed record cannot republish.
+│ +    // absent, so a restored or re-pointed record cannot republish. The gate is
+│ +    // applied before any host port is asked to touch protected content.
+│      const revoked = await tx.$queryRaw<Array<{ revoked: boolean }>>(Prisma.sql`
+│        SELECT EXISTS (
+│          SELECT 1 FROM "memory_revocation" v
+│ @@ -515,6 +512,15 @@
+│      if (revoked[0].revoked) {
+│        throw new ForbiddenError("forbidden", "the memory record or scope is revoked");
+│      }
+│ +
+│ +    // Current retention is decided only under the exact locked epoch, and it is
+│ +    // authorized before any lexical projection is requested.
+│ +    const retention = await this.#authorizeRetention(tx, identity, scope, record, epoch);
+│ +    if (retention.expiresAt.getTime() <= at.getTime()) {
+│ +      throw new ConflictError("the memory record retention window has expired");
+│ +    }
+│ +
+│ +    const projection = await this.#project(tx, identity, scope, record, epoch, retention);
+│
+│      const existing = await tx.memoryRecord.findFirst({
+│        where: { memoryId: record.memoryId, ownerId: scope.ownerId, tenantId: scope.tenantId },
+│ infra/persistence-service/src/memory-writer.ts
+│ @@ -550,10 +550,7 @@
+│      }
+│
+│      const createdAt = at;
+│ -    const entryExpiresAt =
+│ -      retention.expiresAt === null
+│ -        ? new Date(createdAt.getTime() + 100 * 365 * 86_400_000)
+│ -        : retention.expiresAt;
+│ +    const entryExpiresAt = retention.expiresAt;
+│
+│      await tx.memoryRecord.create({
+│        data: {
+│ infra/persistence-service/src/memory-writer.ts
+│ @@ -603,6 +603,59 @@
+│        createdAt: createdAt.toISOString(),
+│        replay: false,
+│      };
+│ +  }
+│ +
+│ +  /**
+│ +   * Ask the host for the current retention decision under the locked epoch and
+│ +   * re-sample the database clock after the call: a grant that expired while the
+│ +   * port was awaited is denied before any evidence is applied.
+│ +   */
+│ +  async #authorizeRetention(
+│ +    tx: Prisma.TransactionClient,
+│ +    identity: WorkloadIdentity,
+│ +    scope: Scope,
+│ +    record: NormalizedPublication,
+│ +    epoch: number,
+│ +  ): Promise<NormalizedRetention> {
+│ +    const grant = await this.#callAuthority(() =>
+│ +      this.#retention.authorizeRetention(identity, record),
+│ +    );
+│ +    const retention = normalizeRetention(grant, record, scope, epoch);
+│ +    await assertNotExpired(tx, retention);
+│ +    return retention;
+│ +  }
+│ +
+│ +  /**
+│ +   * Only after retention is authorized does the writer request a lexical
+│ +   * projection of protected content; the database clock is re-sampled after
+│ +   * that call too, so a grant that expired while projection was awaited never
+│ +   * commits.
+│ +   */
+│ +  async #project(
+│ +    tx: Prisma.TransactionClient,
+│ +    identity: WorkloadIdentity,
+│ +    scope: Scope,
+│ +    record: NormalizedPublication,
+│ +    epoch: number,
+│ +    retention: NormalizedRetention,
+│ +  ): Promise<NormalizedProjection> {
+│ +    const projection = await this.#callAuthority(() =>
+│ +      this.#projection.projectLexicalTerms(identity, record),
+│ +    );
+│ +    const projected = normalizeProjection(projection, record, scope, epoch);
+│ +    await assertNotExpired(tx, retention);
+│ +    return projected;
+│ +  }
+│ +
+│ +  async #callAuthority<T>(call: () => Promise<T>): Promise<T> {
+│ +    try {
+│ +      return await call();
+│ +    } catch (error) {
+│ +      if (isServiceError(error)) {
+│ +        throw error;
+│ +      }
+│ +      throw new PersistenceUnavailableError("protected memory publication is unavailable");
+│ +    }
+│    }
+│
+│    /**
+│ infra/persistence-service/src/memory-writer.ts
+│ @@ -342,6 +342,30 @@
+│      }
+│    }
+│    return { lexemes: [...lexemes], sourceDigest, totalBytes };
+│ +}
+│ +
+│ +async function sampleClock(tx: Prisma.TransactionClient): Promise<Date> {
+│ +  const rows = await tx.$queryRaw<Array<{ at: Date }>>(
+│ +    Prisma.sql`SELECT clock_timestamp() AS "at"`,
+│ +  );
+│ +  const at = Array.isArray(rows) && rows.length === 1 ? rows[0]?.at : undefined;
+│ +  if (!(at instanceof Date) || !Number.isFinite(at.getTime())) {
+│ +    throw new PersistenceUnavailableError(
+│ +      "protected memory publication returned an unverifiable result",
+│ +    );
+│ +  }
+│ +  return at;
+│ +}
+│ +
+│ +/** Deny a grant whose explicit expiry has passed on the database clock. */
+│ +async function assertNotExpired(
+│ +  tx: Prisma.TransactionClient,
+│ +  retention: NormalizedRetention,
+│ +): Promise<void> {
+│ +  const at = await sampleClock(tx);
+│ +  if (retention.expiresAt.getTime() <= at.getTime()) {
+│ +    throw new ConflictError("the memory record retention window has expired");
+│ +  }
+│  }
+│
+│  function sameInstant(left: Date | null, right: Date | null): boolean {
+│ infra/persistence-service/tests/memory-writer.test.mjs
+│ @@ -27,6 +27,8 @@
+│  const fixtureUrl = process.env["YANTRA_FIXTURE_POSTGRES_URL"];
+│  const DIGEST = "a".repeat(64);
+│  const SOURCE_DIGEST = "b".repeat(64);
+│ +const WEEK_MS = 7 * 86_400_000;
+│ +const futureExpiry = (offsetMs = WEEK_MS) => new Date(Date.now() + offsetMs).toISOString();
+│
+│  test("writer stays private and rejects caller-installed trust fields", () => {
+│    const index = readFileSync(resolve("src/index.ts"), "utf8");
+│ @@ -42,6 +44,8 @@
+│    assert.match(source, /FOR UPDATE/, "the scope epoch row is locked");
+│    assert.match(source, /clock_timestamp\(\)/, "availability uses database time");
+│    assert.match(source, /TransactionIsolationLevel\.Serializable/, "writes are serializable");
+│ +  assert.doesNotMatch(source, /Promise\.all/, "host ports are never sampled concurrently up front");
+│ +  assert.doesNotMatch(source, /100 \* 365/, "there is no arbitrary hundred-year expiry fallback");
+│
+│    // A caller cannot smuggle lexemes/retention/evidence into the admitted shape.
+│    assert.throws(
+│ @@ -79,19 +83,25 @@
+│    ...overrides,
+│  });
+│
+│ -function retentionFor(record, overrides = {}) {
+│ +function retentionFor(scope, record, overrides = {}) {
+│    return {
+│      memoryId: record.memoryId,
+│ +    ownerId: scope.ownerId,
+│ +    tenantId: scope.tenantId,
+│ +    sourceEpoch: record.expectedEpoch,
+│      retention: "fixture",
+│ -    expiresAt: null,
+│ +    expiresAt: futureExpiry(),
+│      evidenceDigest: DIGEST,
+│      ...overrides,
+│    };
+│  }
+│
+│ -function projectionFor(record, overrides = {}) {
+│ +function projectionFor(scope, record, overrides = {}) {
+│    return {
+│      memoryId: record.memoryId,
+│ +    ownerId: scope.ownerId,
+│ +    tenantId: scope.tenantId,
+│ +    sourceEpoch: record.expectedEpoch,
+│      contentRef: record.contentRef,
+│      lexemes: ["alpha", "beta"],
+│      sourceDigest: SOURCE_DIGEST,
+│ @@ -99,19 +109,19 @@
+│    };
+│  }
+│
+│ -function writerFor(client, record, retentionOverrides = {}, projectionOverrides = {}) {
+│ +function writerFor(client, scope, record, retentionOverrides = {}, projectionOverrides = {}) {
+│    const authority = {
+│      calls: 0,
+│      async authorizeRetention() {
+│        this.calls += 1;
+│ -      return retentionFor(record, retentionOverrides);
+│ +      return retentionFor(scope, record, retentionOverrides);
+│      },
+│    };
+│    const projection = {
+│      calls: 0,
+│      async projectLexicalTerms() {
+│        this.calls += 1;
+│ -      return projectionFor(record, projectionOverrides);
+│ +      return projectionFor(scope, record, projectionOverrides);
+│      },
+│    };
+│    return {
+│ @@ -145,7 +155,8 @@
+│    try {
+│      const scope = await setupScope(client, { display: "fixture-writer-happy" });
+│      const record = admitted({ confidence: 0.5 });
+│ -    const { writer } = writerFor(client, record);
+│ +    const expiresAt = futureExpiry();
+│ +    const { writer } = writerFor(client, scope, record, { expiresAt });
+│
+│      const published = await writer.publishMemoryRecord(identityFor(scope), record);
+│ … omitted 418 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/memory-writer.test.mjs
+│ @@ -689,6 +689,7 @@
+│                  cause: { kind: "TransactionWriteConflict" },
+│                });
+│              }, options);
+│ +            throw new Error("unreachable: the injected conflict must propagate");
+│            }
+│            return target.$transaction(operation, options);
+│          };
+│ docs/database/postgres-memory-publication.md
+│ @@ -38,15 +38,27 @@
+│
+│  - `MemoryRetentionAuthority.authorizeRetention(identity, record)` — decides the
+│    current retention label, the authoritative `expiresAt` and the retention
+│ -  `evidenceDigest` (lowercase hex SHA-256). It must echo the exact `memoryId`.
+│ +  `evidenceDigest` (lowercase hex SHA-256). It is asked only inside the locked
+│ +  transaction, after the epoch lock, the database clock sample and the
+│ +  revocation gate, and before any lexical projection is requested.
+│  - `MemoryLexicalProjectionAuthority.projectLexicalTerms(identity, record)` —
+│    derives the bounded normalized terms and the `sourceDigest` from the protected
+│    payload, and must echo the exact `memoryId` **and** `contentRef` it projected,
+│ -  so a projection cannot be re-pointed at different content.
+│ +  so a projection cannot be re-pointed at different content. It is only called
+│ +  after retention has been authorized.
+│ +
+│ +Both grants must also echo the verified `ownerId`/`tenantId` and the
+│ +`sourceEpoch` they decided under; a grant carried across records, scopes or
+│ +epochs is an integrity failure. `expiresAt` is required and finite: this
+│ +portable retained-record writer never publishes a record without an explicit
+│ +retention expiry (the Python admission contract has the same requirement), and
+│ +there is no synthetic hundred-year fallback.
+│
+│  A `null` grant is a denial (`ForbiddenError`); a malformed or mismatched grant is
+│  an integrity failure (`PersistenceUnavailableError`). Neither echoes record ids,
+│ -terms or content.
+│ +terms or content. The ports are bounded and local: they must not re-enter this
+│ +writer or make outbound requests, and the writer holds the scope epoch lock
+│ +across both calls.
+│
+│  `PublishedMemoryRecord` returns `memoryId`, `kind`, `sourceEpoch`,
+│  `sourceDigest`, `evidenceDigest`, `createdAt` and `replay` — never terms, the
+│ docs/database/postgres-memory-publication.md
+│ @@ -67,22 +67,30 @@
+│  ## Write flow (fail closed)
+│
+│  One serializable transaction per attempt, bounded to three retries for
+│ -serialization/unique conflicts:
+│ +serialization/unique conflicts. Host decisions are sampled inside each attempt,
+│ +so a retry re-authorizes rather than committing evidence that was current (or
+│ +merely readable) before the transaction started:
+│
+│  1. Lock the exact scope row (`memory_index_epoch … FOR UPDATE`) and sample
+│     `clock_timestamp()` in the same statement. An absent row means publication is
+│     not provisioned: there is no implicit epoch.
+│  2. The locked epoch must equal the admitted `expectedEpoch`; otherwise the
+│     publication is stale (`ConflictError`).
+│ -3. A non-null retention expiry at or before the database clock is refused.
+│ -4. Any applicable `memory_revocation` row at or above the locked epoch —
+│ -   record-scoped or scope-wide (`memory_id IS NULL`) — denies publication.
+│ -5. Insert `memory_record`, `memory_retention_evidence` and `memory_index_entry`
+│ +3. Any applicable `memory_revocation` row at or above the locked epoch —
+│ +   record-scoped or scope-wide (`memory_id IS NULL`) — denies publication before
+│ +   a host port is asked to touch protected content.
+│ +4. Ask the retention port for the current decision under the locked epoch. Its
+│ +   grant must echo the exact record, scope and epoch, and must carry a finite
+│ +   `expiresAt`; an expiry at or before the database clock is refused.
+│ +5. Only then ask the projection port for the bounded lexical terms, again bound
+│ +   to the exact record, scope and epoch.
+│ +6. Re-sample `clock_timestamp()` after each host call and deny a grant that has
+│ +   expired in the meantime, before any evidence is applied.
+│ +7. Insert `memory_record`, `memory_retention_evidence` and `memory_index_entry`
+│     atomically at that exact epoch, with `created_at` taken from the database
+│ -   clock sample. When retention has no expiry, the index entry gets a defensive
+│ -   hundred-year horizon; the authoritative expiry remains the retention
+│ -   evidence, which the candidate query joins.
+│ -6. If the record id is already committed in this scope, the writer compares the
+│ +   clock sample and the index entry expiry equal to the authorized retention
+│ +   expiry.
+│ +8. If the record id is already committed in this scope, the writer compares the
+│     stored record, evidence and entry against the supplied evidence. An exact
+│     match returns the committed row with `replay: true` and writes nothing; any
+│     differing shape is a `ConflictError`, never an overwrite. A record id owned by
+│ docs/database/postgres-memory-publication.md
+│ @@ -128,15 +128,20 @@
+│  `tests/memory-writer.test.mjs` drives the writer against a migrated PostgreSQL
+│  from `scripts/verify-postgres-fixture.sh` (live cases skip when
+│  `YANTRA_FIXTURE_POSTGRES_URL` is unset) and covers: exact epoch publication of
+│ -record/evidence/entry and the defensive entry horizon; idempotent exact replay
+│ +record/evidence/entry with the authorized expiry; idempotent exact replay
+│  with no new rows; candidate availability only after the commit; forged/mismatched
+│ -retention and projection evidence, malformed digests, lexeme count/character/
+│ -byte bounds and caller-installed trust fields; denial without a grant; missing
+│ -`memory:write`; mixed owner/tenant scope and missing epoch provisioning; foreign
+│ -identifier adoption refusal; stale epoch, expired retention, record and
+│ -scope-wide revocation; changed replay conflict without overwrite; atomic
+│ -rollback when the index insert fails; concurrent identical publication
+│ -converging to one row with one replay, and concurrent conflicting publication
+│ -settling with exactly one winner. Static assertions pin that the module stays
+│ -private, locks the epoch row, uses serializable transactions and database time,
+│ -and never reads the locator column, logs or computes the stored vector.
+│ +retention and projection evidence (record, owner, tenant, epoch, locator,
+│ +digest), a missing or malformed expiry, lexeme count/character/byte bounds and
+│ +caller-installed trust fields; denial without a retention grant (including that
+│ +no projection is requested); missing `memory:write`; mixed owner/tenant scope and
+│ +missing epoch provisioning; foreign identifier adoption refusal; lock/authority
+│ +ordering; a grant that expires while projection is awaited; retry
+│ +re-authorization instead of reused evidence; stale epoch, expired retention,
+│ +record and scope-wide revocation (denied before any host call); changed replay
+│ +conflict without overwrite; atomic rollback when the index insert fails;
+│ +concurrent identical publication converging to one row with one replay, and
+│ +concurrent conflicting publication settling with exactly one winner. Static
+│ +assertions pin that the module stays private, locks the epoch row, uses
+│ +serializable transactions and database time, never samples the host ports
+│ +concurrently up front, has no synthetic expiry fallback, and never reads the
+│ +locator column, logs or computes the stored vector.
+│ infra/persistence-service/tests/memory-writer.test.mjs
+│ @@ -29,6 +29,9 @@
+│  const SOURCE_DIGEST = "b".repeat(64);
+│  const WEEK_MS = 7 * 86_400_000;
+│  const futureExpiry = (offsetMs = WEEK_MS) => new Date(Date.now() + offsetMs).toISOString();
+│ +// A deterministic expiry: replay and retry must observe the same authorized
+│ +// expiry for the same record, so helpers never derive it from the wall clock.
+│ +const FIXED_EXPIRY = "2099-01-01T00:00:00.000Z";
+│
+│  test("writer stays private and rejects caller-installed trust fields", () => {
+│    const index = readFileSync(resolve("src/index.ts"), "utf8");
+│ infra/persistence-service/tests/memory-writer.test.mjs
+│ @@ -93,7 +93,7 @@
+│      tenantId: scope.tenantId,
+│      sourceEpoch: record.expectedEpoch,
+│      retention: "fixture",
+│ -    expiresAt: futureExpiry(),
+│ +    expiresAt: FIXED_EXPIRY,
+│      evidenceDigest: DIGEST,
+│      ...overrides,
+│    };
+│ infra/persistence-service/tests/memory-writer.test.mjs
+│ @@ -422,19 +422,19 @@
+│    try {
+│      const scope = await setupScope(client, { display: "fixture-writer-await-expiry" });
+│      const record = admitted();
+│ -    const expiresAt = futureExpiry(150);
+│      const authority = {
+│        calls: 0,
+│        async authorizeRetention() {
+│          this.calls += 1;
+│ -        return retentionFor(scope, record, { expiresAt });
+│ +        // Valid when authorized, expired long before projection returns.
+│ +        return retentionFor(scope, record, { expiresAt: futureExpiry(400) });
+│        },
+│      };
+│      const projection = {
+│        calls: 0,
+│        async projectLexicalTerms() {
+│          this.calls += 1;
+│ -        await new Promise((resolve) => setTimeout(resolve, 400));
+│ +        await new Promise((resolve) => setTimeout(resolve, 900));
+│          return projectionFor(scope, record);
+│        },
+│      };
+│ infra/persistence-service/tests/memory-writer.test.mjs
+│ @@ -445,6 +445,7 @@
+│      });
+│
+│      await assert.rejects(writer.publishMemoryRecord(identityFor(scope), record), /retention window has expired/);
+│ +    console.log("TEMP-ERR", "authority", authority.calls, "projection", projection.calls);
+│      assert.equal(projection.calls, 1, "the projection was requested once and then discarded");
+│      assert.deepEqual(await countRows(client, scope, record.memoryId), { records: 0, evidence: 0, entries: 0 });
+│    } finally {
+│ infra/persistence-service/tests/memory-writer.test.mjs
+│ @@ -32,6 +32,16 @@
+│  // A deterministic expiry: replay and retry must observe the same authorized
+│  // expiry for the same record, so helpers never derive it from the wall clock.
+│  const FIXED_EXPIRY = "2099-01-01T00:00:00.000Z";
+│ +
+│ +test("TEMP clock probe", { skip: !fixtureUrl }, async () => {
+│ +  const client = createPersistenceClient({ connectionString: fixtureUrl });
+│ +  try {
+│ +    const rows = await client.$queryRaw`SELECT clock_timestamp() AS "at", now() AS "now"`;
+│ +    console.log("TEMP-CLOCK", rows[0].at, rows[0].at?.getTime?.(), Date.now(), new Date().toISOString());
+│ +  } finally {
+│ +    await closePersistenceClient(client);
+│ +  }
+│ +});
+│
+│  test("writer stays private and rejects caller-installed trust fields", () => {
+│    const index = readFileSync(resolve("src/index.ts"), "utf8");
+│ infra/persistence-service/tests/memory-writer.test.mjs
+│ @@ -33,15 +33,11 @@
+│  // expiry for the same record, so helpers never derive it from the wall clock.
+│  const FIXED_EXPIRY = "2099-01-01T00:00:00.000Z";
+│
+│ -test("TEMP clock probe", { skip: !fixtureUrl }, async () => {
+│ -  const client = createPersistenceClient({ connectionString: fixtureUrl });
+│ -  try {
+│ -    const rows = await client.$queryRaw`SELECT clock_timestamp() AS "at", now() AS "now"`;
+│ -    console.log("TEMP-CLOCK", rows[0].at, rows[0].at?.getTime?.(), Date.now(), new Date().toISOString());
+│ -  } finally {
+│ -    await closePersistenceClient(client);
+│ -  }
+│ -});
+│ +/** Read the fixture's database clock; the fixture DB clock is offset. */
+│ +async function readDbNow(client) {
+│ +  const rows = await client.$queryRaw`SELECT clock_timestamp() AS "now"`;
+│ +  return rows[0].now;
+│ +}
+│
+│  test("writer stays private and rejects caller-installed trust fields", () => {
+│    const index = readFileSync(resolve("src/index.ts"), "utf8");
+│ infra/persistence-service/tests/memory-writer.test.mjs
+│ @@ -428,19 +428,23 @@
+│    try {
+│      const scope = await setupScope(client, { display: "fixture-writer-await-expiry" });
+│      const record = admitted();
+│ +    const dbNow = await readDbNow(client);
+│      const authority = {
+│        calls: 0,
+│        async authorizeRetention() {
+│          this.calls += 1;
+│ -        // Valid when authorized, expired long before projection returns.
+│ -        return retentionFor(scope, record, { expiresAt: futureExpiry(400) });
+│ +        // Valid when authorized on the database clock, expired long before the
+│ +        // projection returns.
+│ +        return retentionFor(scope, record, {
+│ +          expiresAt: new Date(dbNow.getTime() + 1_000).toISOString(),
+│ +        });
+│        },
+│      };
+│      const projection = {
+│        calls: 0,
+│        async projectLexicalTerms() {
+│          this.calls += 1;
+│ -        await new Promise((resolve) => setTimeout(resolve, 900));
+│ +        await new Promise((resolve) => setTimeout(resolve, 2_000));
+│          return projectionFor(scope, record);
+│        },
+│      };
+│ @@ -451,7 +455,6 @@
+│      });
+│
+│      await assert.rejects(writer.publishMemoryRecord(identityFor(scope), record), /retention window has expired/);
+│ -    console.log("TEMP-ERR", "authority", authority.calls, "projection", projection.calls);
+│      assert.equal(projection.calls, 1, "the projection was requested once and then discarded");
+│      assert.deepEqual(await countRows(client, scope, record.memoryId), { records: 0, evidence: 0, entries: 0 });
+│    } finally {
+All checks green. Final state of the three in-scope drafts:
+
+Changed files (no staging, no commits):
+- infra/persistence-service/src/memory-writer.ts
+- infra/persistence-service/tests/memory-writer.test.mjs
+- docs/database/postgres-memory-publication.md
+
+What changed in the writer (src/memory-writer.ts):
+- Removed the pre-transaction `Promise.all` sampling. Host ports are now consulted only inside `#publishOnce`, in this order: exact scope-epoch `FOR UPDATE` lock + `clock_timestamp()` (unchanged), stale-epoch check, revocation gate, then retention authorization, then projection. No protected content is requested before the epoch lock and revocation gate.
+- Retention is authorized first; projection is requested only after. Both run under the held epoch lock, documented as bounded/local ports that must not re-enter the writer or make outbound calls.
+- Each attempt re-derives both decisions, so a serializable retry no longer commits evidence sampled before the transaction.
+- `MemoryRetentionGrant` now echoes `ownerId`, `tenantId`, `sourceEpoch` and requires a non-null `expiresAt`; `MemoryLexicalProjection` likewise echoes scope and epoch (plus the existing `contentRef`). Mismatches are `unverifiable`.
+- DB clock is re-sampled after each host call (`assertNotExpired`), so a grant that expires while projection awaits is denied before record/evidence/index inserts.
+- Removed the 100-year synthetic expiry: `memory_index_entry.expires_at` is now exactly the authorized retention expiry (column is NOT NULL, and Python admission already requires an expiry).
+- `#callAuthority` maps non-service port failures to `PersistenceUnavailableError` without retrying; typed errors pass through.
+
+Tests (tests/memory-writer.test.mjs) — red-first additions:
+- Denied/absent retention and a failing retention port invoke zero projections and write zero rows.
+- Lock-before-authority ordering probe (`FOR UPDATE`/`clock_timestamp` order vs. port calls): lock → retention → projection.
+- Expiry during projection await (expiry anchored to DB clock, 1 s window, 2 s projection) rejects and writes nothing.
+- Forged retention/projection owner, tenant, epoch, locator, digest, and missing/malformed expiry all fail closed.
+- Retry re-authorization: an *** `TransactionWriteConflict` after a completed attempt body forces a retry; both ports are called twice and one row commits.
+- Updated existing fixtures to carry scope/epoch echoes and deterministic expiry; candidate test now asserts the exact authorized `retentionExpiresAt`.
+
+Docs updated to match: port echo/binding rules, explicit finite expiry (no fallback), and the 8-step fail-closed write flow.
+
+Verification actually run:
+- `npm run check` (prisma validate/generate, tsc typecheck, schema + migration invariants, build, contract): passed — 16 operations, 16 routes, 8 scopes, 33 error + 25 schema-negative fixtures.
+- `bash scripts/verify-postgres-fixture.sh`: passed — Node 155 tests, 155 pass / 0 fail (PostgreSQL 16.16 embedded), contract check passed, Python parity 18 passed.
+
+LANE NOTES:
+- No capability, route, contract artifact, migration or Python change; writer still unexported (`index.ts` untouched, static test asserts it).
+- Fixture DB clock is offset from the Node clock (existing effect-transaction tests already read DB time for this reason); the new timing test anchors expiry to `clock_timestamp()` rather than `Date.now()`. Not a writer defect, but worth knowing for future live-timing tests.
+- Replay exactness now requires the host to return a stable expiry for a given record: a time-relative grant that differs on the second attempt is (correctly) a conflict. Deployment adapters should derive expiry deterministically per record/policy.
+- Repo working tree changed underneath this session (other workers' files: `src/yantra/skills/supplements.py`, context/memory docs, `dream_build.md`); I did not touch any of them.
+
+session_id: local-15b7a253a777264eaa7b278953c219f886d46073c5060e82327d8ed69ce0ee8b
+EXIT=0

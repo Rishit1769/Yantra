@@ -1,0 +1,599 @@
+FORCE lane postgres-persistence fresh session (context limit)
+│ infra/persistence-service/src/store.ts
+│ @@ -207,6 +207,17 @@
+│  }
+│
+│  /**
+│ + * Bounded opaque backend identity configured by the trusted host for the exact
+│ + * database/incarnation that serves protected memory. It is not derived from a
+│ + * URL, credential or caller input and must be rotated on restore/replacement.
+│ + */
+│ +const MEMORY_SEARCH_BACKEND_IDENTITY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+│ +
+│ +export function isMemorySearchBackendIdentity(value: unknown): value is string {
+│ +  return typeof value === "string" && MEMORY_SEARCH_BACKEND_IDENTITY_PATTERN.test(value);
+│ +}
+│ +
+│ +/**
+│   * Host-owned serving admission for protected keyword memory retrieval.
+│   *
+│   * The authority is supplied by the deployment, never by a request or generic
+│ infra/persistence-service/src/memory-hydration.ts
+│ @@ -32,8 +32,9 @@
+│   * {@link PostgresProtectedMemorySearchStore} is the only exported opt-in
+│   * composition. It implements the admitted memory-search port so a deployment
+│   * can inject it without changing the route contract: host serving admission is
+│ - * required before adapter work and re-confirmed by the HTTP handler before any
+│ - * result leaves the wire. Until that opt-in is composed, `keywordSearch` stays
+│ + * required before adapter work, confirmed again after hydration before the
+│ + * composition returns, and confirmed by the HTTP handler before the result is
+│ + * verified and released. Until that opt-in is composed, `keywordSearch` stays
+│   * false and `POST /v1/memory/search` fails closed.
+│   */
+│
+│ infra/persistence-service/src/memory-hydration.ts
+│ @@ -53,20 +53,13 @@
+│  } from "./contracts.js";
+│  import { ForbiddenError, PersistenceUnavailableError, ValidationError } from "./errors.js";
+│  import { PostgresMemoryCandidateQuery, type MemoryCandidate } from "./memory-candidate-query.js";
+│ -import type {
+│ -  AdmittedMemorySearchStore,
+│ -  MemorySearchStore,
+│ -  MemoryServingAdmission,
+│ -  MemoryServingAuthority,
+│ +import {
+│ +  isMemorySearchBackendIdentity,
+│ +  type AdmittedMemorySearchStore,
+│ +  type MemorySearchStore,
+│ +  type MemoryServingAdmission,
+│ +  type MemoryServingAuthority,
+│  } from "./store.js";
+│ -
+│ -/**
+│ - * Exact backend identity used by the only opted-in protected keyword composition
+│ - * in this service. Host serving admission must bind this exact value. Changing
+│ - * the retrieval substrate requires a new backend identifier, not a silent edit.
+│ - */
+│ -export const POSTGRES_PROTECTED_MEMORY_SEARCH_BACKEND =
+│ -  "postgres.protected-keyword.v1" as const;
+│
+│  /**
+│   * Hard ceiling on the protected text one resolver call may return, in UTF-16
+│ infra/persistence-service/src/memory-hydration.ts
+│ @@ -607,6 +607,14 @@
+│
+│  export interface PostgresProtectedMemorySearchOptions extends PostgresMemoryHydrationOptions {
+│    /**
+│ +   * Bounded opaque identity assigned by the trusted host to the exact database
+│ +   * or restored incarnation serving protected memory. It must be rotated on
+│ +   * restore or replacement and is never derived from a URL, credential or
+│ +   * caller input. Required; there is no default.
+│ +   */
+│ +  readonly backendIdentity: string;
+│ +
+│ +  /**
+│     * Host-owned current serving admission for the exact backend and verified
+│     * owner/tenant. Required; there is no default and no request-supplied proof.
+│     */
+│ @@ -618,16 +626,18 @@
+│   * protected PostgreSQL keyword adapter and a trusted host serving authority.
+│   *
+│   * This is the only exported memory-search composition. Construction fails
+│ - * closed unless both the existing hydration authority/resolver and a distinct
+│ - * serving authority are supplied. `searchMemory` confirms current admission
+│ - * before any candidate query or content access. The HTTP handler confirms it
+│ - * again after the awaited adapter call and before results leave the wire, so a
+│ - * concurrent revocation cannot release content. The composition cannot release
+│ - * restore quarantine, change policy, add a default, fetch externally or use a
+│ - * vector strategy.
+│ + * closed unless the existing hydration authority/resolver, a bounded opaque
+│ + * configured backend identity and a distinct serving authority are supplied;
+│ + * there is no default backend identity. `searchMemory` confirms current
+│ + * admission before any candidate query or content access and confirms it again
+│ + * after awaited hydration before returning to a direct caller. The HTTP handler
+│ + * confirms it once more before verifying and releasing the result, so a
+│ + * concurrent revocation or expiry cannot release content. The composition
+│ + * cannot release restore quarantine, change policy, add a default, fetch
+│ + * externally or use a vector strategy.
+│   */
+│  export class PostgresProtectedMemorySearchStore implements AdmittedMemorySearchStore {
+│ -  readonly memorySearchBackend = POSTGRES_PROTECTED_MEMORY_SEARCH_BACKEND;
+│ +  readonly memorySearchBackend: string;
+│    readonly #search: PostgresMemorySearchStore;
+│    readonly #servingAuthority: MemoryServingAuthority;
+│
+│ @@ -635,12 +645,14 @@
+│      if (
+│        typeof options !== "object" ||
+│        options === null ||
+│ +      !isMemorySearchBackendIdentity(options.backendIdentity) ||
+│        typeof options.servingAuthority !== "object" ||
+│        options.servingAuthority === null ||
+│        typeof options.servingAuthority.admitMemoryServing !== "function"
+│      ) {
+│        throw new ValidationError("protected memory serving admission is not configured");
+│      }
+│ +    this.memorySearchBackend = options.backendIdentity;
+│      this.#search = new PostgresMemorySearchStore(options);
+│      this.#servingAuthority = options.servingAuthority;
+│    }
+│ infra/persistence-service/src/memory-hydration.ts
+│ @@ -699,6 +699,11 @@
+│    ): Promise<StoredMemorySearchResult> {
+│      // Serving admission precedes every candidate query and protected fetch.
+│      await this.confirmMemoryServing(identity);
+│ -    return this.#search.searchMemory(identity, input);
+│ -  }
+│ -}
+│ +    const result = await this.#search.searchMemory(identity, input);
+│ +    // Direct callers must not receive results after a revocation observed
+│ +    // during awaited hydration. The HTTP handler performs the final release
+│ +    // confirmation before verifying and minimizing this result.
+│ +    await this.confirmMemoryServing(identity);
+│ +    return result;
+│ +  }
+│ +}
+│ infra/persistence-service/src/index.ts
+│ @@ -174,7 +174,6 @@
+│  export { PrismaPersistenceStore } from "./prisma-store.js";
+│
+│  export {
+│ -  POSTGRES_PROTECTED_MEMORY_SEARCH_BACKEND,
+│    PostgresProtectedMemorySearchStore,
+│    type MemoryHydrationAuthority,
+│    type MemoryHydrationAuthorization,
+│ infra/persistence-service/src/http.ts
+│ @@ -79,11 +79,12 @@
+│    UnsupportedVersionError,
+│    ValidationError,
+│  } from "./errors.js";
+│ -import type {
+│ -  AdmittedMemorySearchStore,
+│ -  EffectAuthorizationStore,
+│ -  MemorySearchStore,
+│ -  PersistenceStore,
+│ +import {
+│ +  isMemorySearchBackendIdentity,
+│ +  type AdmittedMemorySearchStore,
+│ +  type EffectAuthorizationStore,
+│ +  type MemorySearchStore,
+│ +  type PersistenceStore,
+│  } from "./store.js";
+│
+│  export interface ServiceRequest {
+│ infra/persistence-service/src/http.ts
+│ @@ -604,17 +604,15 @@
+│    const input = parseMemorySearch(body);
+│    const { port, admitted } = resolveMemorySearch(context);
+│    const result = await port.searchMemory(context.identity, input);
+│ -  const search = verifyMemorySearchResult(context.identity, input, result);
+│    if (admitted !== null) {
+│      // Release boundary: confirm current admission again after the awaited
+│ -    // adapter call and before any result leaves HTTP. A concurrent revocation
+│ -    // denies the whole response rather than releasing fetched content.
+│ +    // adapter call and before any result leaves HTTP. Verification and
+│ +    // minimization happen after this await so expiry during it cannot escape.
+│      await admitted.confirmMemoryServing(context.identity);
+│    }
+│ +  const search = verifyMemorySearchResult(context.identity, input, result);
+│    return json(200, versionEnvelope({ search }));
+│  }
+│ -
+│ -const MEMORY_SEARCH_BACKEND_PATTERN = /^[a-z][a-z0-9._-]{0,127}$/;
+│
+│  /**
+│   * Validate an admitted memory-search composition. Missing or malformed
+│ infra/persistence-service/src/http.ts
+│ @@ -628,8 +628,7 @@
+│      candidate === null ||
+│      typeof candidate.searchMemory !== "function" ||
+│      typeof candidate.confirmMemoryServing !== "function" ||
+│ -    typeof candidate.memorySearchBackend !== "string" ||
+│ -    !MEMORY_SEARCH_BACKEND_PATTERN.test(candidate.memorySearchBackend)
+│ +    !isMemorySearchBackendIdentity(candidate.memorySearchBackend)
+│    ) {
+│      throw failure();
+│    }
+│ infra/persistence-service/tests/memory-hydration.test.mjs
+│ @@ -22,7 +22,6 @@
+│    closePersistenceClient,
+│    createPersistenceClient,
+│    parseMemorySearch,
+│ -  POSTGRES_PROTECTED_MEMORY_SEARCH_BACKEND,
+│    PostgresProtectedMemorySearchStore,
+│  } from "../dist/src/index.js";
+│  import {
+│ infra/persistence-service/tests/memory-hydration.test.mjs
+│ @@ -36,6 +36,11 @@
+│  test("hydration adapter stays private and derives authority from the host", () => {
+│    const index = readFileSync(resolve("src/index.ts"), "utf8");
+│    assert.doesNotMatch(index, /PostgresMemorySearchStore\b/, "the raw adapter is not a public export");
+│ +  assert.doesNotMatch(
+│ +    index,
+│ +    /POSTGRES_PROTECTED_MEMORY_SEARCH_BACKEND/,
+│ +    "no misleading fixed implementation label is exported",
+│ +  );
+│    assert.match(
+│      index,
+│      /PostgresProtectedMemorySearchStore/,
+│ infra/persistence-service/tests/memory-hydration.test.mjs
+│ @@ -661,6 +661,38 @@
+│        }),
+│      /serving admission is not configured/,
+│    );
+│ +
+│ +  const configured = {
+│ +    client: {},
+│ +    authority: { authorizeHydration: async () => null },
+│ +    resolver: { resolveProtectedContent: async () => null },
+│ +    servingAuthority: { admitMemoryServing: async () => null },
+│ +  };
+│ +  assert.throws(
+│ +    () => new PostgresProtectedMemorySearchStore(configured),
+│ +    /serving admission is not configured/,
+│ +    "no default backend identity",
+│ +  );
+│ +  for (const backendIdentity of [
+│ +    "",
+│ +    " ",
+│ +    "bad identity",
+│ +    "backend/slash",
+│ +    "x".repeat(129),
+│ +    null,
+│ +    undefined,
+│ +    123,
+│ +  ]) {
+│ +    assert.throws(
+│ +      () =>
+│ +        new PostgresProtectedMemorySearchStore({
+│ +          ...configured,
+│ +          backendIdentity,
+│ +        }),
+│ +      /serving admission is not configured/,
+│ +      `invalid backend identity rejected: ${String(backendIdentity)}`,
+│ +    );
+│ +  }
+│  });
+│
+│  test("serving composition requires current host admission and reuses trusted hydration", {
+│ infra/persistence-service/tests/memory-hydration.test.mjs
+│ @@ -717,10 +717,12 @@
+│      };
+│      const authority = authorityFor(scope);
+│      const resolver = resolverFor(scope, contents);
+│ +    const backendIdentity = "fixture.backend-incarnation-v1";
+│      const composition = new PostgresProtectedMemorySearchStore({
+│        client,
+│        authority,
+│        resolver,
+│ +      backendIdentity,
+│        servingAuthority,
+│      });
+│
+│ @@ -728,20 +730,24 @@
+│      assert.equal(result.hits.length, 1);
+│      assert.equal(result.hits[0].recordId, memoryId);
+│      assert.equal(result.hits[0].snippet, "bounded protected content");
+│ -    assert.equal(servingCalls.length, 1);
+│ -    assert.equal(servingCalls[0].backend, POSTGRES_PROTECTED_MEMORY_SEARCH_BACKEND);
+│ -    assert.equal(servingCalls[0].identity.ownerId, scope.ownerId);
+│ -    assert.equal(servingCalls[0].identity.tenantId, scope.tenantId);
+│ +    assert.equal(servingCalls.length, 2, "pre-query and post-hydration confirmation");
+│ +    for (const servingCall of servingCalls) {
+│ +      assert.equal(servingCall.backend, backendIdentity);
+│ +      assert.equal(servingCall.identity.ownerId, scope.ownerId);
+│ +      assert.equal(servingCall.identity.tenantId, scope.tenantId);
+│ +    }
+│      assert.equal(authority.calls.length, 2, "trusted hydration authority is reused");
+│      assert.equal(resolver.calls.length, 1);
+│
+│      denied = true;
+│      const beforeAuthorityCalls = authority.calls.length;
+│      const beforeResolverCalls = resolver.calls.length;
+│ +    const beforeServingCalls = servingCalls.length;
+│      await assert.rejects(
+│        composition.searchMemory(identityFor(scope), query()),
+│        /serving is not admitted/,
+│      );
+│ +    assert.equal(servingCalls.length, beforeServingCalls + 1, "denied before hydration");
+│      assert.equal(authority.calls.length, beforeAuthorityCalls, "no candidate work after denial");
+│      assert.equal(resolver.calls.length, beforeResolverCalls, "no content access after denial");
+│    } finally {
+│ infra/persistence-service/tests/memory-search.test.mjs
+│ @@ -18,7 +18,6 @@
+│    BearerTokenAuthenticator,
+│    createServiceHandler,
+│    PERSISTENCE_CAPABILITIES,
+│ -  POSTGRES_PROTECTED_MEMORY_SEARCH_BACKEND,
+│    PostgresProtectedMemorySearchStore,
+│  } from "../dist/src/index.js";
+│
+│ @@ -28,6 +27,8 @@
+│  const TENANT_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+│  const RECORD = "aaaaaaa5-aaaa-4aaa-8aaa-aaaaaaaaaaa5";
+│  const RECORD_2 = "bbbbbbb5-bbbb-4bbb-8bbb-bbbbbbbbbbb5";
+│ +const BACKEND_A = "fixture.backend-incarnation-a";
+│ +const BACKEND_B = "fixture.backend-incarnation-b";
+│  const FUTURE = "2027-01-01T00:00:00.000Z";
+│  const PAST = "2020-01-01T00:00:00.000Z";
+│
+│ infra/persistence-service/tests/memory-search.test.mjs
+│ @@ -214,6 +214,7 @@
+│    servingAuthority,
+│    events = [],
+│    contents = new Map([[RECORD, "bounded protected content"]]),
+│ +  backendIdentity = BACKEND_A,
+│  } = {}) {
+│    const adapter = fixtureClient(events);
+│    const authority = hydrationAuthorityFixture(events);
+│ @@ -222,6 +223,7 @@
+│      client: adapter.client,
+│      authority,
+│      resolver,
+│ +    backendIdentity,
+│      servingAuthority,
+│    });
+│    return { store, adapter, authority, resolver };
+│ infra/persistence-service/tests/memory-search.test.mjs
+│ @@ -400,16 +400,30 @@
+│  });
+│
+│  describe("opt-in protected PostgreSQL keyword composition", () => {
+│ -  it("requires a host serving authority and fails closed before any query on denial or error", async () => {
+│ +  it("requires a configured host serving authority and backend identity and fails closed before any query", async () => {
+│      assert.throws(
+│        () =>
+│          new PostgresProtectedMemorySearchStore({
+│            client: fixtureClient().client,
+│            authority: hydrationAuthorityFixture(),
+│            resolver: resolverFixture(new Map()),
+│ +          servingAuthority: servingAuthorityFixture(),
+│          }),
+│        /serving admission is not configured/,
+│      );
+│ +    for (const backendIdentity of ["", "invalid backend", "x".repeat(129), null, undefined]) {
+│ +      assert.throws(
+│ +        () =>
+│ +          new PostgresProtectedMemorySearchStore({
+│ +            client: fixtureClient().client,
+│ +            authority: hydrationAuthorityFixture(),
+│ +            resolver: resolverFixture(new Map()),
+│ +            backendIdentity,
+│ +            servingAuthority: servingAuthorityFixture(),
+│ +          }),
+│ +        /serving admission is not configured/,
+│ +      );
+│ +    }
+│
+│      // Explicit denial: 403, no candidate query, no hydration authority call and
+│      // no content access.
+│ @@ -439,9 +453,9 @@
+│        ["errored", () => new Error("admission store down")],
+│        ["undefined", () => undefined],
+│        ["wrong backend", (i, _identity, backend) => ({ backend: `${backend}.other`, ownerId: i.ownerId, tenantId: i.tenantId })],
+│ -      ["wrong owner", (i) => ({ backend: POSTGRES_PROTECTED_MEMORY_SEARCH_BACKEND, ownerId: OWNER_B, tenantId: i.tenantId })],
+│ -      ["wrong tenant", (i) => ({ backend: POSTGRES_PROTECTED_MEMORY_SEARCH_BACKEND, ownerId: i.ownerId, tenantId: TENANT_B })],
+│ -      ["missing owner", (i) => ({ backend: POSTGRES_PROTECTED_MEMORY_SEARCH_BACKEND, tenantId: i.tenantId })],
+│ +      ["wrong owner", (i) => ({ backend: BACKEND_A, ownerId: OWNER_B, tenantId: i.tenantId })],
+│ +      ["wrong tenant", (i) => ({ backend: BACKEND_A, ownerId: i.ownerId, tenantId: TENANT_B })],
+│ +      ["missing owner", (i) => ({ backend: BACKEND_A, tenantId: i.tenantId })],
+│      ];
+│      for (const [label, verdict] of variants) {
+│        const events = [];
+│ @@ -476,7 +490,7 @@
+│      const proofResponse = await call(
+│        optInHandler(denied.store),
+│        baseBody({
+│ -        admission: { backend: POSTGRES_PROTECTED_MEMORY_SEARCH_BACKEND, ownerId: OWNER_A, tenantId: TENANT_A },
+│ +        admission: { backend: BACKEND_A, ownerId: OWNER_A, tenantId: TENANT_A },
+│          proof: "self-granted",
+│        }),
+│      );
+│ @@ -484,34 +498,185 @@
+│      assert.equal(proofResponse.payload.error.code, "invalid_request");
+│    });
+│
+│ -  it("denies the response when admission is revoked or errors after the adapter call", async () => {
+│ -    for (const [label, secondVerdict, expectedStatus, expectedCode] of [
+│ -      ["revoked", () => null, 403, "forbidden"],
+│ -      ["errored", () => new Error("admission unavailable"), 503, "persistence_unavailable"],
+│ -    ]) {
+│ -      const events = [];
+│ -      const verdict = (index, identityArg, backend) =>
+│ -        index === 1
+│ -          ? { backend, ownerId: identityArg.ownerId, tenantId: identityArg.tenantId }
+│ -          : secondVerdict();
+│ -      const composition = compositionFixture({
+│ -        servingAuthority: servingAuthorityFixture(events, verdict),
+│ -        events,
+│ -      });
+│ -      const service = optInHandler(composition.store);
+│ -      const result = await call(service, baseBody({ query: "zebra-secret-query" }));
+│ -
+│ -      assert.equal(result.response.status, expectedStatus, label);
+│ -      assert.equal(result.payload.error.code, expectedCode, label);
+│ -      assert.equal(composition.resolver.calls.length, 1, `${label}: content was fetched before recheck`);
+│ -      assert.ok(composition.adapter.calls >= 3, `${label}: adapter query ran before recheck`);
+│ … omitted 206 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/memory-search.test.mjs
+│ @@ -740,7 +740,7 @@
+│        async searchMemory() {
+│          return { purpose: "fixture.retrieval", hits: [hit()] };
+│        },
+│ -      memorySearchBackend: POSTGRES_PROTECTED_MEMORY_SEARCH_BACKEND,
+│ +      memorySearchBackend: BACKEND_A,
+│      });
+│      assert.equal((await call(partialService, baseBody())).response.status, 503);
+│    });
+│ infra/persistence-service/tests/memory-search.test.mjs
+│ @@ -761,7 +761,7 @@
+│      assert.equal(result.response.status, 200);
+│      assert.equal(result.payload.search.count, 1);
+│      assert.equal(events[0], "admit:1");
+│ -    assert.equal(events.at(-1), "admit:2");
+│ +    assert.equal(events.at(-1), "admit:3");
+│      assert.equal((await capabilities(service)).payload.capabilities.keywordSearch, true);
+│    });
+│  });
+│ infra/persistence-service/tests/memory-search.test.mjs
+│ @@ -499,7 +499,6 @@
+│    });
+│
+│    it("binds admission to the configured backend identity across stores sharing one scope", async () => {
+│ -    const granted = [];
+│      let crossEcho = false;
+│      const authorityOnlyForA = {
+│        calls: [],
+│ infra/persistence-service/tests/memory-search.test.mjs
+│ @@ -561,7 +561,6 @@
+│      const admittedA = await storeA.store.searchMemory(identity(), baseBody());
+│      assert.equal(admittedA.hits.length, 1);
+│      assert.ok(storeA.adapter.calls >= 3);
+│ -    assert.equal(granted.length, 0);
+│    });
+│
+│    it("confirms admission after hydration before returning to a direct caller", async () => {
+│ docs/database/memory-storage.md
+│ @@ -16,11 +16,11 @@
+│
+│  ### Opt-in protected PostgreSQL keyword composition
+│
+│ -`PostgresProtectedMemorySearchStore` (exported from `index.ts`) composes the existing optional `MemorySearchStore` port with the protected PostgreSQL keyword adapter. It requires the existing host-owned hydration authority and protected content resolver **plus** a distinct host-owned `MemoryServingAuthority`. There is no default authority, no product policy, no external request, no vector strategy and no caller-supplied proof: unknown body fields, including an admission proof, remain `400 invalid_request`.
+│ +`PostgresProtectedMemorySearchStore` (exported from `index.ts`) composes the existing optional `MemorySearchStore` port with the protected PostgreSQL keyword adapter. It requires the existing host-owned hydration authority and protected content resolver, a **required** bounded opaque `backendIdentity`, and a distinct host-owned `MemoryServingAuthority`. The trusted host assigns `backendIdentity` to the actual database or restored incarnation and must rotate it on restore or replacement; it is never derived from a URL, credential or caller input, and construction has no default. There is no default authority, no product policy, no external request, no vector strategy and no caller-supplied proof: unknown body fields, including an admission proof, remain `400 invalid_request`.
+│
+│ -Serving admission is bound to the exact backend identifier `postgres.protected-keyword.v1` and the authenticated owner/tenant. The host must confirm current admission before the adapter is invoked (before any candidate query or content access) and the HTTP handler confirms it again after the awaited adapter call and before results leave the wire. A denial is `403 forbidden`; a missing, malformed or errored admission is `503 persistence_unavailable`; all fail closed without returning a query, candidate or snippet. A concurrent revocation observed at the release check drops the whole response rather than releasing content fetched under stale authority. The composition reuses the adapter's scoped selection, current epoch/retention/revocation rechecks, bounded hydration, post-await purpose/destination renewal and minimal response verification.
+│ +Serving admission is bound to that exact configured backend identity and the authenticated owner/tenant. The host must confirm current admission before the adapter is invoked (before any candidate query or content access), the composition confirms it again after awaited hydration before returning to a direct caller, and the HTTP handler confirms it once more before verifying and minimizing the actual result, so neither a concurrent revocation nor an expiry during the awaited confirmation can release content. A denial is `403 forbidden`; a missing, malformed or errored admission is `503 persistence_unavailable`; all fail closed without returning a query, candidate or snippet. The composition reuses the adapter's scoped selection, current epoch/retention/revocation rechecks, bounded hydration, post-await purpose/destination renewal and minimal response verification.
+│
+│ -`keywordSearch` remains `false` by default and for legacy plain `MemorySearchStore` injections; a partially configured admission port fails closed instead of degrading to legacy retrieval. `GET /v1/capabilities` advertises `keywordSearch: true` only when the handler is composed with this verified opt-in and the authenticated caller carries `memory:read` (the route still requires `events:read` for capability negotiation). The restore reconciler's receipt is not serving admission and this composition cannot release quarantine; a restored database still needs an independently authorized release. Protected payload storage/retrieval, a production serving authority, derived-deletion workers and restore release remain deployment/host responsibilities.
+│ +`keywordSearch` remains `false` by default and for legacy plain `MemorySearchStore` injections; a partially configured admission port fails closed instead of degrading to legacy retrieval. `GET /v1/capabilities` advertises `keywordSearch: true` only when the handler is composed with this verified opt-in and the authenticated caller carries `memory:read` (the route still requires `events:read` for capability negotiation). The restore reconciler's receipt is not serving admission and this composition cannot release quarantine; a restored database still needs an independently authorized release with a rotated backend identity. Protected payload storage/retrieval, a production serving authority, derived-deletion workers and restore release remain deployment/host responsibilities.
+│
+│  ### Schema foundations for protected keyword memory
+│
+│ docs/database/persistence-service.md
+│ @@ -77,7 +77,7 @@
+│
+│  The route delegates to an optional host-owned `MemorySearchStore` port that must resolve *current* protected content under the authenticated scope, purpose, provenance and retention policy. The handler then re-verifies every candidate before it reaches the wire: owner/tenant must equal the identity, retention must be active, `expiresAt` must be in the future, `scoreType` must be `keyword`, score/confidence must be in [0,1], record ids must be unique, and the result and snippet budgets (`tokenBudget × 4` characters) must hold. A single foreign, expired, retention-disabled or otherwise unverifiable candidate fails the whole request with a generic `503 persistence_unavailable` that echoes neither the query nor content. When no port is injected the route also fails closed with `503`, and `keywordSearch` stays false; vectors, protected indexing and derived-deletion remain separate work tracked in [memory-storage.md](./memory-storage.md). The response is versioned and bounded: `schemaVersion`, then `search` with `strategy`, host-owned `purpose`, `count` and hits (`recordId`, `score`, `scoreType`, `sourceRefs`, `snippet`, `confidence`). It never carries a `contentRef`, owner/tenant, embedding locator or raw metadata.
+│
+│ -An explicit opt-in composition, `PostgresProtectedMemorySearchStore`, wires the existing protected PostgreSQL keyword adapter to this route. A deployment passes it as `HandlerOptions.memorySearch` (or on a combined store facade) together with the existing host hydration authority/resolver and a required `MemoryServingAuthority`. Before invoking the adapter the composition confirms current serving admission for the exact backend (`postgres.protected-keyword.v1`) and authenticated owner/tenant; after the awaited adapter call and response verification the handler confirms it again before any result leaves HTTP. Denial is `403 forbidden`, while missing, malformed or errored admission is `503 persistence_unavailable`; every failure happens without a candidate query, content access or response content, so a concurrent revocation cannot release fetched snippets. The trusted admission is host-owned only: no request field or generic proof can grant it, and `parseMemorySearch` rejects unknown fields. Legacy `MemorySearchStore` injection stays compatible and never advertises `keywordSearch`; partial admission configuration fails closed. The capability is advertised as `true` only for an opted-in composition and a caller with `memory:read`.
+│ +An explicit opt-in composition, `PostgresProtectedMemorySearchStore`, wires the existing protected PostgreSQL keyword adapter to this route. A deployment passes it as `HandlerOptions.memorySearch` (or on a combined store facade) together with the existing host hydration authority/resolver, a required bounded opaque `backendIdentity` assigned by the trusted host to the exact database/restored incarnation and rotated on restore or replacement, and a required `MemoryServingAuthority`. Before invoking the adapter the composition confirms current serving admission for that exact configured backend identity and authenticated owner/tenant, confirms it again after awaited hydration before returning to a direct caller, and the HTTP handler confirms it once more before verifying and minimizing the result so expiry during the awaited confirmation cannot escape. Denial is `403 forbidden`, while missing, malformed or errored admission is `503 persistence_unavailable`; every failure happens without a candidate query, content access or response content, so a concurrent revocation cannot release fetched snippets. The trusted admission is host-owned only: no request field or generic proof can grant it, the identity is never derived from a URL, credential or caller input, and `parseMemorySearch` rejects unknown fields. Legacy `MemorySearchStore` injection stays compatible and never advertises `keywordSearch`; partial admission configuration fails closed. The capability is advertised as `true` only for an opted-in composition and a caller with `memory:read`.
+│
+│  ## Published contract artifact
+│
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -500,7 +500,7 @@
+│          "tags": ["memory"],
+│          "summary": "Bounded owner-scoped keyword memory search over protected content.",
+│          "x-yantra-scope": "memory:read",
+│ -        "description": "Bounded, owner-scoped keyword retrieval (dream_build.md 12.6, 14.2-14.4). The relational metadata row stores only a protected contentRef, so this route never searches that locator, never persists a cleartext corpus and never invents retrieval authority. It delegates to a host-injected protected retrieval port that must resolve current protected content under the authenticated owner/tenant, purpose, provenance and retention policy. An opted-in admitted composition additionally requires a trusted host serving admission for the exact backend and authenticated owner/tenant before the adapter is invoked and again before results leave HTTP; missing, denied, errored or malformed admission fails closed without a query, content access or response content. When no port is injected the route fails closed with 503 persistence_unavailable and GET /v1/capabilities keeps keywordSearch=false; there is no metadata or locator fallback. The handler re-verifies every candidate: owner/tenant must equal the authenticated identity, retention must be active, expiry must be in the future, scoreType must be keyword and score/confidence must be in [0,1]; a single unverifiable, foreign, expired or retention-disabled candidate fails the whole request with a generic 503 that echoes neither the query nor content. Only searchStrategy=keyword is accepted; vectors and any external embedding request are not implemented. Owner and tenant come only from the verified identity; an optional body assertion is cross-checked and ignored. The returned snippet budget is bounded by tokenBudget and each snippet is at most 512 characters.",
+│ +        "description": "Bounded, owner-scoped keyword retrieval (dream_build.md 12.6, 14.2-14.4). The relational metadata row stores only a protected contentRef, so this route never searches that locator, never persists a cleartext corpus and never invents retrieval authority. It delegates to a host-injected protected retrieval port that must resolve current protected content under the authenticated owner/tenant, purpose, provenance and retention policy. An opted-in admitted composition additionally requires a trusted host serving admission bound to the host-configured bounded opaque backend identity for that exact database/restored incarnation and the authenticated owner/tenant before the adapter is invoked, confirmed again after hydration and confirmed at the HTTP release boundary before the result is verified and minimized; missing, denied, errored or malformed admission fails closed without a query, content access or response content. When no port is injected the route fails closed with 503 persistence_unavailable and GET /v1/capabilities keeps keywordSearch=false; there is no metadata or locator fallback. The handler re-verifies every candidate: owner/tenant must equal the authenticated identity, retention must be active, expiry must be in the future, scoreType must be keyword and score/confidence must be in [0,1]; a single unverifiable, foreign, expired or retention-disabled candidate fails the whole request with a generic 503 that echoes neither the query nor content. Only searchStrategy=keyword is accepted; vectors and any external embedding request are not implemented. Owner and tenant come only from the verified identity; an optional body assertion is cross-checked and ignored. The returned snippet budget is bounded by tokenBudget and each snippet is at most 512 characters.",
+│          "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
+│          "requestBody": {
+│            "required": true,
+│ infra/persistence-service/tests/memory-search.test.mjs
+│ @@ -531,7 +531,7 @@
+│      // Same owner/tenant, different configured backend incarnation: admission
+│      // for A is refused by B before any candidate query or content access.
+│      await assert.rejects(
+│ -      storeB.store.searchMemory(identity(), baseBody()),
+│ +      storeB.store.searchMemory(identity(), directQuery()),
+│        /serving is not admitted/,
+│      );
+│      assert.equal(storeB.adapter.calls, 0, "no query for the refused backend");
+│ infra/persistence-service/tests/memory-search.test.mjs
+│ @@ -551,14 +551,14 @@
+│        backendIdentity: BACKEND_B,
+│      });
+│      await assert.rejects(
+│ -      crossEchoB.store.searchMemory(identity(), baseBody()),
+│ +      crossEchoB.store.searchMemory(identity(), directQuery()),
+│        /unverifiable result/,
+│      );
+│      assert.equal(crossEchoB.adapter.calls, 0);
+│      assert.equal(crossEchoB.resolver.calls.length, 0);
+│      crossEcho = false;
+│
+│ -    const admittedA = await storeA.store.searchMemory(identity(), baseBody());
+│ +    const admittedA = await storeA.store.searchMemory(identity(), directQuery());
+│      assert.equal(admittedA.hits.length, 1);
+│      assert.ok(storeA.adapter.calls >= 3);
+│    });
+│ infra/persistence-service/tests/memory-search.test.mjs
+│ @@ -574,7 +574,7 @@
+│        events,
+│      });
+│      await assert.rejects(
+│ -      composition.store.searchMemory(identity(), baseBody()),
+│ +      composition.store.searchMemory(identity(), directQuery()),
+│        /serving is not admitted/,
+│      );
+│      assert.equal(composition.resolver.calls.length, 1, "content was fetched before recheck");
+│ infra/persistence-service/tests/memory-search.test.mjs
+│ @@ -587,7 +587,7 @@
+│        servingAuthority: servingAuthorityFixture(successEvents),
+│        events: successEvents,
+│      });
+│ -    const result = await successArtifacts.store.searchMemory(identity(), baseBody());
+│ +    const result = await successArtifacts.store.searchMemory(identity(), directQuery());
+│      assert.equal(result.hits.length, 1);
+│      assert.equal(successArtifacts.resolver.calls.length, 1);
+│      assert.deepEqual(
+│ infra/persistence-service/tests/memory-search.test.mjs
+│ @@ -69,6 +69,10 @@
+│
+│  function baseBody(overrides = {}) {
+│    return { query: "fixture query", maxResults: 5, tokenBudget: 1024, ...overrides };
+│ +}
+│ +
+│ +function directQuery() {
+│ +  return { ...baseBody(), searchStrategy: "keyword" };
+│  }
+│
+│  function hit(overrides = {}) {
+│ docs/database/persistence-service.md
+│ @@ -204,7 +204,7 @@
+│
+│  - `npm ci` installed 157 packages from the committed lockfile; `npm audit` reported 0 vulnerabilities (all and `--omit=dev`).
+│  - `npm run check` passed: schema valid, client generated, `tsc --noEmit` clean, 32 models / 32 owner-scoped relations / 15 ordering tuples, all six migrations reproducible (initial SHA-256 `baa2597c…38946c`, receipt migration `fc5474a3…842959`, then the additive outcome, evidence, outbound-intent and settlement migrations), build succeeded, and the contract check passed for 16 operations, 16 documented routes, 8 scopes, 33 error fixtures and 25 schema-negative fixtures.
+│ -- `npm run test` without a database passed 110 tests and skipped 79 opt-in PostgreSQL tests across thirteen suites, then passed the contract check. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts, run creation, state read, checkpoint transitions, stale-version conflicts, exact replay, mismatched-key conflicts, invalid state edges, capability negotiation, owner-scoped checkpoint retrieval, fenced leases, execution settlement and generic 500 mapping; the `effect-authorize-route` suite covers the effect route's scope denial, foreign identity assertion, unknown/malformed fields, stale-claim refusal, missing-authority fail-closed and minimal confirmation; the `memory-search` suite covers the dedicated `memory:read` scope, missing protected-retrieval authority, foreign/expired/retention-disabled/unverified candidates, result/snippet budgets, request bounds, the `keywordSearch: false` default advertisement, and the opt-in `PostgresProtectedMemorySearchStore` fixture composition (admission denial before any query/content, concurrent revocation/error denial before response, authenticated scoped bounded search through the real adapter code path with a fixture Prisma client, partial opt-in fail-closed, and scope-gated capability advertisement). The live PostgreSQL fixture adds an opt-in composition test but was not executed in this change; the orchestrator runs the disposable PostgreSQL fixture.
+│ +- `npm run test` without a database passed 113 tests and skipped 79 opt-in PostgreSQL tests across thirteen suites, then passed the contract check. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts, run creation, state read, checkpoint transitions, stale-version conflicts, exact replay, mismatched-key conflicts, invalid state edges, capability negotiation, owner-scoped checkpoint retrieval, fenced leases, execution settlement and generic 500 mapping; the `effect-authorize-route` suite covers the effect route's scope denial, foreign identity assertion, unknown/malformed fields, stale-claim refusal, missing-authority fail-closed and minimal confirmation; the `memory-search` suite covers the dedicated `memory:read` scope, missing protected-retrieval authority, foreign/expired/retention-disabled/unverified candidates, result/snippet budgets, request bounds, the `keywordSearch: false` default advertisement, and the opt-in `PostgresProtectedMemorySearchStore` fixture composition (required configured backend identity with no default, two stores sharing one scope but differing in backend identity where one's admission is refused by the other before any query, admission denial before any query/content, post-hydration confirmation for direct callers, concurrent revocation/error denial at both the store and HTTP release boundaries, verified/minimized release after the awaited final admission, authenticated scoped bounded search through the real adapter code path with a fixture Prisma client, partial opt-in fail-closed, and scope-gated capability advertisement). The live PostgreSQL fixture adds an opt-in composition test but was not executed in this change; the orchestrator runs the disposable PostgreSQL fixture.
+│  - The HTTPS suite binds real TLS on a loopback ephemeral port with a disposable self-signed certificate generated at test time and removed afterwards. It covers a configured identity creating and reading a session, denial of a missing identity without touching the store, malformed UTF-8, an over-limit chunked request returning `413`, TLS 1.2 as the reported floor, clean listener close, a `503 service_overloaded` at the handler admission ceiling with recovery after the slot releases, the admission slot staying held after a `408` and after a client disconnect until a deferred store promise settles, an oversized `Expect: 100-continue` request rejected without `100 Continue`, invalid timer/admission configuration rejected before binding, concurrent idempotent close, and teardown of a socket that never completes the TLS handshake.
+│
+│  No test here asserted mTLS/token introspection, deployment-managed certificate rotation, sustained throughput/load, deployment, or Python interop. The loopback TLS path is covered; the PostgreSQL tests are opt-in and require a migrated disposable fixture. `bash scripts/verify-postgres-fixture.sh` from the repository root ran the whole Node suite (126 passed, 0 skipped) plus 18 Python transition/checkpoint parity tests against a private disposable PostgreSQL 16.16 cluster, and passed.
+Implemented the scoped correction in `/Users/rishitsingh/Coding /Yantra`.
+
+Changed files:
+- `infra/persistence-service/src/store.ts`
+- `infra/persistence-service/src/memory-hydration.ts`
+- `infra/persistence-service/src/http.ts`
+- `infra/persistence-service/src/index.ts`
+- `infra/persistence-service/tests/memory-hydration.test.mjs`
+- `infra/persistence-service/tests/memory-search.test.mjs`
+- `infra/persistence-service/contracts/openapi.v1.json`
+- `docs/database/memory-storage.md`
+- `docs/database/persistence-service.md`
+
+What changed:
+- Removed the public `POSTGRES_PROTECTED_MEMORY_SEARCH_BACKEND` constant and its `index.ts` export.
+- Added a required, bounded opaque `backendIdentity` option to `PostgresProtectedMemorySearchStore`; no default, validated as bounded `[A-Za-z0-9][A-Za-z0-9._:-]{0,127}` and bound directly to authority requests and returned admission identity.
+- Kept admission checks scoped to the exact configured identity plus authenticated owner/tenant; mismatches fail closed before any query.
+- Added post-hydration admission confirmation inside the opt-in store before returning to direct callers.
+- At HTTP, retained final admission confirmation and moved result verification/minimization after that awaited confirmation so expiry during confirmation cannot release a hit.
+- Adapted and added tests for missing/invalid backend identity, two stores sharing one owner/tenant but different identities, cross-echo admission refusal before query, direct-caller post-hydration revocation, release-boundary revocation/error at both store and HTTP checks, and expiry during final HTTP confirmation.
+- Updated protected-memory docs and OpenAPI description; left the SQLite-only hunk in `docs/database/memory-storage.md` unchanged.
+
+Verification actually run:
+- `npm run typecheck` passed.
+- `npm run build` passed.
+- Focused `memory-hydration` and `memory-search` tests passed: 22 passed, 8 live-only skipped.
+- Full `npm test` passed: 113 passed, 79 live-only skipped, contract check passed (16 operations, 16 routes, 8 scopes, 33 error fixtures, 25 schema-negative fixtures).
+- `npm run check:contract` passed separately.
+- Did not run the disposable live PostgreSQL fixture; left for orchestrator as instructed.
+- No commit or stage performed. Unrelated concurrent worktree changes were left untouched.
+
+LANE NOTES:
+- Constructor option name is `backendIdentity`; exposed store property remains `memorySearchBackend` for the admitted port.
+- Backend identity validation is shared from `store.ts` via `isMemorySearchBackendIdentity`; the previous lowercase-only HTTP pattern was widened to accept opaque host-assigned IDs such as UUIDs while remaining bounded.
+- Admission call ordering for HTTP now is: store pre-query confirmation, store post-hydration confirmation, HTTP final confirmation, then verify/minimize and release.
+
+session_id: local-48d47c6e72e06a639b606ca476014c2668633dd80b15b26e3e8a7cab66670e89
+EXIT=0

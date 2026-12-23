@@ -1,0 +1,453 @@
+FORCE lane postgres-persistence fresh session (idle limit)
+│ infra/persistence-service/tests/memory-index-schema.test.mjs
+│ @@ -0,0 +1,208 @@
+│ +// Protected keyword-memory schema foundations (dream_build.md 14.2-14.5).
+│ +//
+│ +// These checks cover the *schema* only: no HTTP route, capability or Python
+│ +// storage changes are exercised here. They assert that the protected lexical
+│ +// index and its authoritative expiry/revocation/epoch evidence fail closed for
+│ +// legacy rows, that owner/tenant scope is enforced by the database, and that
+│ +// the index actually supports scoped bounded keyword access.
+│ +//
+│ +// The static assertions always run. The live assertions need a migrated
+│ +// PostgreSQL and are skipped unless YANTRA_FIXTURE_POSTGRES_URL is set (the
+│ +// repository's scripts/verify-postgres-fixture.sh supplies one).
+│ +
+│ +import assert from "node:assert/strict";
+│ +import { readFileSync } from "node:fs";
+│ +import { randomUUID } from "node:crypto";
+│ +import { resolve } from "node:path";
+│ +import test from "node:test";
+│ +import { closePersistenceClient, createPersistenceClient } from "../dist/src/index.js";
+│ +
+│ +const fixtureUrl = process.env["YANTRA_FIXTURE_POSTGRES_URL"];
+│ +const schema = readFileSync(resolve("prisma/schema.prisma"), "utf8").replace(/^\s*\/\/.*$/gm, "");
+│ +
+│ +const modelBody = (name) => {
+│ +  const match = schema.match(new RegExp(`^model\\s+${name}\\s*\\{([\\s\\S]*?)^\\}`, "m"));
+│ +  return match?.[1] ?? "";
+│ +};
+│ +
+│ +test("protected memory index models carry scope, epoch and no plaintext payload", () => {
+│ +  const expected = {
+│ +    MemoryIndexEpoch: ["ownerId", "tenantId", "epoch"],
+│ +    MemoryIndexEntry: ["memoryId", "ownerId", "tenantId", "sourceEpoch", "lexemes", "termCount", "sourceDigest"],
+│ +    MemoryRetentionEvidence: ["memoryId", "ownerId", "tenantId", "retention", "expiresAt", "sourceEpoch", "evidenceDigest"],
+│ +    MemoryRevocation: ["memoryId", "ownerId", "tenantId", "sourceEpoch", "reason", "revokedAt"],
+│ +  };
+│ +  for (const [model, fields] of Object.entries(expected)) {
+│ +    const body = modelBody(model);
+│ +    assert.notEqual(body, "", `${model} must exist in the schema`);
+│ +    for (const field of fields) {
+│ +      assert.match(body, new RegExp(`\\b${field}\\b`), `${model} must declare ${field}`);
+│ +    }
+│ +    assert.match(body, /@@map\("memory_[a-z_]+"\)/, `${model} must map to an explicit table`);
+│ +  }
+│ +
+│ +  // The lexical index is a derived, separately protected table; the existing
+│ +  // MemoryRecord metadata must not grow a searchable plaintext corpus column.
+│ +  const memoryRecord = modelBody("MemoryRecord");
+│ +  assert.match(memoryRecord, /\bcontentRef\b/, "MemoryRecord still stores only a protected locator");
+│ +  for (const forbidden of ["\bcontent\b", "\btext\b", "\bbody\b", "\bsnippet\b", "\bplaintext\b"]) {
+│ +    assert.doesNotMatch(memoryRecord, new RegExp(forbidden), `MemoryRecord must not gain ${forbidden}`);
+│ +  }
+│ +
+│ +  // The lexical column must be backed by a GIN index so a later adapter can do
+│ +  // bounded, owner-scoped keyword containment without a sequential scan.
+│ +  const entry = modelBody("MemoryIndexEntry");
+│ +  assert.match(entry, /@@index\(\[lexemes\],\s*type:\s*Gin\)/, "lexemes needs a GIN index");
+│ +  assert.match(entry, /@@unique\(\[memoryId,\s*ownerId,\s*tenantId,\s*sourceEpoch\]\)/);
+│ +  assert.match(modelBody("MemoryIndexEpoch"), /@@unique\(\[ownerId,\s*tenantId\]\)/);
+│ +  assert.match(modelBody("MemoryRetentionEvidence"), /@@unique\(\[memoryId,\s*ownerId,\s*tenantId,\s*sourceEpoch\]\)/);
+│ +  assert.match(modelBody("MemoryRevocation"), /@@unique\(\[revocationId,\s*ownerId,\s*tenantId\]\)/);
+│ +});
+│ +
+│ +test("protected memory index enforces owner scope, expiry, revocation and epoch authority", {
+│ +  skip: !fixtureUrl,
+│ +}, async () => {
+│ +  const client = createPersistenceClient({ connectionString: fixtureUrl });
+│ +  const ownerId = randomUUID();
+│ +  const tenantId = randomUUID();
+│ +  const foreign = { ownerId: randomUUID(), tenantId: randomUUID() };
+│ +  try {
+│ +    await client.owner.create({ data: { ownerId, tenantId, display: "fixture-memory" } });
+│ +
+│ +    // Append-only authority rows. Epoch 1 becomes served; the legacy record and
+│ +    // a stale-epoch record must stay unavailable.
+│ +    const epoch = 1;
+│ +    await client.$executeRaw`
+│ +      INSERT INTO "memory_index_epoch" ("epoch_id", "owner_id", "tenant_id", "epoch")
+│ +      VALUES (${randomUUID()}::uuid, ${ownerId}::uuid, ${tenantId}::uuid, ${epoch})
+│ +    `;
+│ … omitted 130 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/memory-index-schema.test.mjs
+│ @@ -45,8 +45,12 @@
+│    // MemoryRecord metadata must not grow a searchable plaintext corpus column.
+│    const memoryRecord = modelBody("MemoryRecord");
+│    assert.match(memoryRecord, /\bcontentRef\b/, "MemoryRecord still stores only a protected locator");
+│ -  for (const forbidden of ["\bcontent\b", "\btext\b", "\bbody\b", "\bsnippet\b", "\bplaintext\b"]) {
+│ -    assert.doesNotMatch(memoryRecord, new RegExp(forbidden), `MemoryRecord must not gain ${forbidden}`);
+│ +  for (const forbidden of ["content", "text", "body", "snippet", "plaintext"]) {
+│ +    assert.doesNotMatch(
+│ +      memoryRecord,
+│ +      new RegExp(`\\b${forbidden}\\b`),
+│ +      `MemoryRecord must not gain a plaintext ${forbidden} column`,
+│ +    );
+│    }
+│
+│    // The lexical column must be backed by a GIN index so a later adapter can do
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -168,6 +168,10 @@
+│    agentVersions   AgentVersion[]
+│    skillVersions   SkillVersion[]
+│    memoryRecords   MemoryRecord[]
+│ +  memoryIndexEpochs MemoryIndexEpoch[]
+│ +  memoryIndexEntries MemoryIndexEntry[]
+│ +  memoryRetentionEvidence MemoryRetentionEvidence[]
+│ +  memoryRevocations MemoryRevocation[]
+│    workflows       Workflow[]
+│    accountBindings AccountBinding[]
+│    remoteBindings  RemoteBinding[]
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -522,6 +522,100 @@
+│    @@map("memory_record")
+│  }
+│
+│ +/// Authoritative retrieval epoch for one owner/tenant scope (dream_build.md
+│ +/// 14.3, 14.5). Protected memory is only served while this row exists and the
+│ +/// index entry was written at the current epoch. A correction, deletion or
+│ +/// revocation bumps `epoch`; entries from an older epoch stay on disk but become
+│ +/// unreachable, and the row's absence makes every entry unavailable. The value
+│ +/// is a bounded operational counter, never payload.
+│ +model MemoryIndexEpoch {
+│ +  epochId   String   @id @map("epoch_id") @db.Uuid
+│ +  ownerId   String   @map("owner_id") @db.Uuid
+│ +  tenantId  String   @map("tenant_id") @db.Uuid
+│ +  epoch     Int      @default(0) @map("epoch")
+│ +  reason    String   @map("reason")
+│ +  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+│ +
+│ +  owner Owner @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Cascade)
+│ +
+│ +  @@unique([ownerId, tenantId])
+│ +  @@map("memory_index_epoch")
+│ +}
+│ +
+│ +/// Derived bounded lexical index for protected memory. `lexemes` are normalized
+│ +/// terms derived from protected content and are themselves protected: no full
+│ +/// payload, snippet or embedding is stored here, and `memory_id` is a pointer
+│ +/// validated by the service (no second relation over the existing table). The
+│ +/// GIN index supports owner/tenant-scoped keyword containment for the later
+│ +/// retrieval adapter; `expires_at` is defensive only and the authoritative
+│ +/// expiry is the joined MemoryRetentionEvidence.
+│ +model MemoryIndexEntry {
+│ +  entryId      String   @id @map("entry_id") @db.Uuid
+│ +  memoryId     String   @map("memory_id") @db.Uuid
+│ +  ownerId      String   @map("owner_id") @db.Uuid
+│ +  tenantId     String   @map("tenant_id") @db.Uuid
+│ +  sourceEpoch  Int      @map("source_epoch")
+│ +  lexemes      String[] @map("lexemes")
+│ +  termCount    Int      @map("term_count")
+│ +  sourceDigest String   @map("source_digest")
+│ +  expiresAt    DateTime @map("expires_at") @db.Timestamptz(6)
+│ +  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+│ +
+│ +  owner Owner @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Cascade)
+│ +
+│ +  @@unique([memoryId, ownerId, tenantId, sourceEpoch])
+│ +  @@index([ownerId, tenantId, sourceEpoch])
+│ +  @@index([lexemes], type: Gin)
+│ +  @@index([ownerId, tenantId, expiresAt])
+│ +  @@map("memory_index_entry")
+│ +}
+│ +
+│ +/// Authoritative retention/expiry evidence for one memory record at one epoch.
+│ +/// Retrieval joins this row on the exact (memory, owner, tenant, epoch) tuple;
+│ +/// an absent row, an expiry in the past or a stale epoch means "not
+│ +/// available", so legacy records and unrestorable backups fail closed.
+│ +/// `evidence_digest` pins the bounded tuple so evidence cannot be re-pointed.
+│ +model MemoryRetentionEvidence {
+│ +  evidenceId     String    @id @map("evidence_id") @db.Uuid
+│ +  memoryId       String    @map("memory_id") @db.Uuid
+│ +  ownerId        String    @map("owner_id") @db.Uuid
+│ +  tenantId       String    @map("tenant_id") @db.Uuid
+│ +  retention      String    @map("retention")
+│ +  expiresAt      DateTime? @map("expires_at") @db.Timestamptz(6)
+│ +  sourceEpoch    Int       @map("source_epoch")
+│ +  evidenceDigest String    @map("evidence_digest")
+│ +  recordedAt     DateTime  @default(now()) @map("recorded_at") @db.Timestamptz(6)
+│ +
+│ +  owner Owner @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Cascade)
+│ +
+│ +  @@unique([memoryId, ownerId, tenantId, sourceEpoch])
+│ +  @@index([ownerId, tenantId, expiresAt])
+│ +  @@map("memory_retention_evidence")
+│ +}
+│ +
+│ +/// Append-only revocation ledger. A row with `memory_id` denies that record; a
+│ +/// NULL `memory_id` is a scope-wide revocation. Any entry at or below the
+│ +/// revocation epoch is denied immediately, independent of whether the payload
+│ +/// was already physically deleted, so a restored row cannot resurface.
+│ … omitted 22 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -555,7 +555,7 @@
+│    ownerId      String   @map("owner_id") @db.Uuid
+│    tenantId     String   @map("tenant_id") @db.Uuid
+│    sourceEpoch  Int      @map("source_epoch")
+│ -  lexemes      String[] @map("lexemes")
+│ +  lexemes      String[] @default([]) @map("lexemes")
+│    termCount    Int      @map("term_count")
+│    sourceDigest String   @map("source_digest")
+│    expiresAt    DateTime @map("expires_at") @db.Timestamptz(6)
+│ infra/persistence-service/prisma/migrations/20261202060000_memory_protected_index/migration.sql
+│ @@ -0,0 +1,119 @@
+│ +-- Additive schema foundations for protected keyword memory (dream_build.md
+│ +-- 14.2-14.5). No HTTP route, capability or Python storage change is part of
+│ +-- this migration.
+│ +--
+│ +-- `memory_index_epoch` is the authoritative per-scope retrieval epoch: a
+│ +-- correction, deletion or revocation bumps it, and an absent row makes every
+│ +-- index entry unavailable. `memory_index_entry` holds bounded normalized
+│ +-- lexemes derived from protected content (never a full payload, snippet or
+│ +-- embedding) plus a defensive expiry; its GIN index supports owner/tenant
+│ +-- scoped keyword containment. `memory_retention_evidence` is the authoritative
+│ +-- expiry for one memory record at one epoch, and `memory_revocation` is the
+│ +-- append-only tombstone ledger (a NULL memory_id revokes the whole scope).
+│ +--
+│ +-- All four tables are owner/tenant scoped with composite foreign keys to
+│ +-- `owner`. Legacy `memory_record` rows, and rows restored without matching
+│ +-- epoch/retention evidence, therefore remain unavailable. No existing table,
+│ +-- column or enum is altered; the frozen `20261202000000_init` migration is
+│ +-- untouched and every statement below is the output of `prisma migrate diff`
+│ +-- from the previous schema.
+│ +
+│ +-- CreateTable
+│ +CREATE TABLE "memory_index_epoch" (
+│ +    "epoch_id" UUID NOT NULL,
+│ +    "owner_id" UUID NOT NULL,
+│ +    "tenant_id" UUID NOT NULL,
+│ +    "epoch" INTEGER NOT NULL DEFAULT 0,
+│ +    "reason" TEXT NOT NULL,
+│ +    "updated_at" TIMESTAMPTZ(6) NOT NULL,
+│ +
+│ +    CONSTRAINT "memory_index_epoch_pkey" PRIMARY KEY ("epoch_id")
+│ +);
+│ +
+│ +-- CreateTable
+│ +CREATE TABLE "memory_index_entry" (
+│ +    "entry_id" UUID NOT NULL,
+│ +    "memory_id" UUID NOT NULL,
+│ +    "owner_id" UUID NOT NULL,
+│ +    "tenant_id" UUID NOT NULL,
+│ +    "source_epoch" INTEGER NOT NULL,
+│ +    "lexemes" TEXT[] DEFAULT ARRAY[]::TEXT[],
+│ +    "term_count" INTEGER NOT NULL,
+│ +    "source_digest" TEXT NOT NULL,
+│ +    "expires_at" TIMESTAMPTZ(6) NOT NULL,
+│ +    "created_at" TIMESTAMPTZ(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+│ +
+│ +    CONSTRAINT "memory_index_entry_pkey" PRIMARY KEY ("entry_id")
+│ +);
+│ +
+│ +-- CreateTable
+│ +CREATE TABLE "memory_retention_evidence" (
+│ +    "evidence_id" UUID NOT NULL,
+│ +    "memory_id" UUID NOT NULL,
+│ +    "owner_id" UUID NOT NULL,
+│ +    "tenant_id" UUID NOT NULL,
+│ +    "retention" TEXT NOT NULL,
+│ +    "expires_at" TIMESTAMPTZ(6),
+│ +    "source_epoch" INTEGER NOT NULL,
+│ +    "evidence_digest" TEXT NOT NULL,
+│ +    "recorded_at" TIMESTAMPTZ(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+│ +
+│ +    CONSTRAINT "memory_retention_evidence_pkey" PRIMARY KEY ("evidence_id")
+│ +);
+│ +
+│ +-- CreateTable
+│ +CREATE TABLE "memory_revocation" (
+│ +    "revocation_id" UUID NOT NULL,
+│ +    "owner_id" UUID NOT NULL,
+│ +    "tenant_id" UUID NOT NULL,
+│ +    "memory_id" UUID,
+│ +    "source_epoch" INTEGER NOT NULL,
+│ +    "reason" TEXT NOT NULL,
+│ +    "request_ref" TEXT,
+│ +    "revoked_at" TIMESTAMPTZ(6) NOT NULL,
+│ +    "created_at" TIMESTAMPTZ(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+│ +
+│ +    CONSTRAINT "memory_revocation_pkey" PRIMARY KEY ("revocation_id")
+│ +);
+│ +
+│ … omitted 41 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/scripts/check-schema-invariants.mjs
+│ @@ -99,6 +99,10 @@
+│    ["EffectEvidence", ["effectId", "attemptNumber"], "write-once host-owned evidence per effect attempt"],
+│    ["EffectSettlement", ["effectId", "attemptNumber"], "exactly-once settlement per effect attempt"],
+│    ["EffectObservation", ["effectId", "attemptNumber"], "one committed observation per effect attempt"],
+│ +  ["MemoryIndexEntry", ["memoryId", "ownerId", "tenantId", "sourceEpoch"], "one index entry per memory and epoch"],
+│ +  ["MemoryIndexEpoch", ["ownerId", "tenantId"], "one authoritative retrieval epoch per scope"],
+│ +  ["MemoryRetentionEvidence", ["memoryId", "ownerId", "tenantId", "sourceEpoch"], "one retention evidence per memory and epoch"],
+│ +  ["MemoryRevocation", ["revocationId", "ownerId", "tenantId"], "addressable revocation evidence"],
+│  ];
+│  for (const [model, tuple, why] of REQUIRED_UNIQUE_TUPLES) {
+│    const body = models.get(model);
+│ infra/persistence-service/scripts/check-schema-invariants.mjs
+│ @@ -117,8 +117,7 @@
+│    if (!matches) fail(`${model} is missing @@unique([${tuple.join(", ")}]) for ${why}`);
+│  }
+│
+│ -// Event must be pinned to one run/session pair by its foreign key.
+│ -const eventBody = models.get("Event") ?? "";
+│ +// Event must be pinned to one run/session pair by its foreign key.const eventBody = models.get("Event") ?? "";
+│  const eventRunScoped = [...eventBody.matchAll(/@relation\(([^)]*)\)/g)].some((match) => {
+│    const fieldsMatch = match[1].match(/fields:\s*\[([^\]]+)\]/);
+│    if (fieldsMatch === null) return false;
+│ infra/persistence-service/scripts/check-schema-invariants.mjs
+│ @@ -117,7 +117,8 @@
+│    if (!matches) fail(`${model} is missing @@unique([${tuple.join(", ")}]) for ${why}`);
+│  }
+│
+│ -// Event must be pinned to one run/session pair by its foreign key.const eventBody = models.get("Event") ?? "";
+│ +// Event must be pinned to one run/session pair by its foreign key.
+│ +const eventBody = models.get("Event") ?? "";
+│  const eventRunScoped = [...eventBody.matchAll(/@relation\(([^)]*)\)/g)].some((match) => {
+│    const fieldsMatch = match[1].match(/fields:\s*\[([^\]]+)\]/);
+│    if (fieldsMatch === null) return false;
+│ infra/persistence-service/scripts/check-schema-invariants.mjs
+│ @@ -127,6 +127,23 @@
+│  });
+│  if (!eventRunScoped) fail("Event must reference Run through (runId, sessionId, ownerId, tenantId)");
+│
+│ +// Protected keyword memory (dream_build.md 14.2-14.5): the derived lexical
+│ +// column needs a GIN index for scoped containment, and the existing memory
+│ +// metadata must not grow a plaintext corpus column.
+│ +const memoryIndexEntryBody = models.get("MemoryIndexEntry") ?? "";
+│ +if (!/@@index\(\[lexemes\],\s*type:\s*Gin\)/.test(memoryIndexEntryBody)) {
+│ +  fail("MemoryIndexEntry.lexemes needs a GIN index for bounded keyword search");
+│ +}
+│ +if (!/@@index\(\[ownerId,\s*tenantId,\s*sourceEpoch\]\)/.test(memoryIndexEntryBody)) {
+│ +  fail("MemoryIndexEntry needs a scoped (ownerId, tenantId, sourceEpoch) index");
+│ +}
+│ +const memoryRecordBody = models.get("MemoryRecord") ?? "";
+│ +for (const field of ["content", "text", "body", "snippet", "plaintext"]) {
+│ +  if (new RegExp(`^\\s*${field}\\s+[A-Za-z]`, "m").test(memoryRecordBody)) {
+│ +    fail(`MemoryRecord must not store plaintext ${field}; use a protected locator and derived index`);
+│ +  }
+│ +}
+│ +
+│  // Serialized enum values shared with the Python contracts.
+│  const runStateValues = ["created", "queued", "ready", "resource_blocked", "running"];
+│  for (const value of runStateValues) {
+│ infra/persistence-service/scripts/check-migration-invariants.mjs
+│ @@ -173,6 +173,10 @@
+│    ["effect_evidence", ["effect_id", "attempt_number"], "write-once host-owned evidence per attempt"],
+│    ["effect_settlement", ["effect_id", "attempt_number"], "exactly-once settlement per attempt"],
+│    ["effect_observation", ["effect_id", "attempt_number"], "one committed observation per attempt"],
+│ +  ["memory_index_epoch", ["owner_id", "tenant_id"], "one authoritative retrieval epoch per scope"],
+│ +  ["memory_index_entry", ["memory_id", "owner_id", "tenant_id", "source_epoch"], "one index entry per memory and epoch"],
+│ +  ["memory_retention_evidence", ["memory_id", "owner_id", "tenant_id", "source_epoch"], "one retention evidence per memory and epoch"],
+│ +  ["memory_revocation", ["revocation_id", "owner_id", "tenant_id"], "addressable revocation evidence"],
+│  ];
+│  for (const [table, tuple, why] of REQUIRED_UNIQUE) {
+│    if (!hasUnique(table, tuple)) fail(`${table} is missing unique(${tuple.join(", ")}) for ${why}`);
+│ infra/persistence-service/scripts/check-migration-invariants.mjs
+│ @@ -188,6 +188,15 @@
+│    fail("schedule_occurrence is missing index(status, due_at)");
+│  }
+│  if (!hasIndex("approval", ["expires_at"])) fail("approval is missing index(expires_at)");
+│ +
+│ +// The derived lexical index must be GIN-backed (Prisma emits USING GIN, which
+│ +// the B-tree index parser above intentionally ignores).
+│ +if (!/CREATE INDEX "memory_index_entry_lexemes_idx" ON "memory_index_entry" USING GIN \("lexemes"\);/.test(sql)) {
+│ +  fail("memory_index_entry is missing its GIN lexemes index");
+│ +}
+│ +for (const table of ["memory_index_epoch", "memory_index_entry", "memory_retention_evidence", "memory_revocation"]) {
+│ +  if (!tables.has(table)) fail(`protected memory foundation table ${table} is missing`);
+│ +}
+│
+│  // The Event foreign key must pin run and session together.
+│  const eventForeignKey = foreignKeys.find((foreignKey) => foreignKey.childTable === "event");
+│ infra/persistence-service/tests/memory-index-schema.test.mjs
+│ @@ -77,8 +77,8 @@
+│      // a stale-epoch record must stay unavailable.
+│      const epoch = 1;
+│      await client.$executeRaw`
+│ -      INSERT INTO "memory_index_epoch" ("epoch_id", "owner_id", "tenant_id", "epoch")
+│ -      VALUES (${randomUUID()}::uuid, ${ownerId}::uuid, ${tenantId}::uuid, ${epoch})
+│ +      INSERT INTO "memory_index_epoch" ("epoch_id", "owner_id", "tenant_id", "epoch", "reason", "updated_at")
+│ +      VALUES (${randomUUID()}::uuid, ${ownerId}::uuid, ${tenantId}::uuid, ${epoch}, 'fixture', clock_timestamp())
+│      `;
+│
+│      const legacyMemory = randomUUID();
+│ docs/database/memory-storage.md
+│ @@ -14,9 +14,22 @@
+│
+│  When no protected-retrieval port is injected, the route fails closed with `503 persistence_unavailable` and `GET /v1/capabilities` continues to report `keywordSearch: false`. Vectors, pgvector, external embedding calls and an embedding provider are deliberately not implemented; similarity is never authorization and a returned snippet is never an instruction.
+│
+│ +### Schema foundations for protected keyword memory
+│ +
+│ +Migration `20261202060000_memory_protected_index` adds the durable PostgreSQL foundations the later protected-retrieval adapter needs. It is additive: no existing table, column or enum is altered, the frozen `20261202000000_init` migration is untouched, and no HTTP route, capability or Python storage changes with it.
+│ +
+│ +- `memory_index_entry` is a separately protected derived lexical index: bounded normalized `lexemes` (never a full payload, snippet or embedding), `term_count`, `source_digest`, `source_epoch` and a defensive `expires_at`. A GIN index on `lexemes` supports owner/tenant-scoped keyword containment; `(owner_id, tenant_id, source_epoch)` and `(owner_id, tenant_id, expires_at)` are indexed. `memory_id` is a pointer validated by the service, so the existing `MemoryRecord` metadata is unchanged and gains no plaintext column.
+│ +- `memory_index_epoch` is the authoritative per-scope retrieval epoch (one row per owner/tenant). A correction, deletion or revocation bumps `epoch`; an entry written at an older epoch is unreachable even while its row survives.
+│ +- `memory_retention_evidence` is the authoritative expiry for one memory record at one exact epoch (`retention`, `expires_at`, `evidence_digest`). Retrieval joins it on the exact `(memory_id, owner_id, tenant_id, source_epoch)` tuple.
+│ +- `memory_revocation` is the append-only tombstone ledger. A `memory_id` row denies that record; a `NULL` `memory_id` is a scope-wide revocation. Any entry at or below the revocation epoch is denied immediately.
+│ +
+│ +All four tables are owner/tenant scoped with composite foreign keys to `owner` (`ON DELETE CASCADE`), and `owner_id`/`tenant_id` are `NOT NULL`. Availability is fail-closed: a record is served only when an epoch row exists at the entry's exact epoch, retention evidence exists for the same tuple, `expires_at` is absent or after database time, and no revocation covers the entry. Legacy `memory_record` rows and rows restored without matching epoch/retention evidence are therefore unavailable rather than implicitly trusted; a scope with no epoch row serves nothing.
+│ +
+│ +This slice deliberately stops at schema. There is still no host port that writes `lexemes`, no keyword query in the service, and `keywordSearch` remains `false`. The query composition, protected content hydration and snippet extraction belong to the separate protected-memory retrieval task.
+│ +
+│  ### Still required before `keywordSearch` can turn true
+│
+│ -1. Protected indexing and retrieval for the deployed store, including content hydration from protected storage (not from `content_ref` text) and an owner/tenant-scoped candidate query.
+│ -2. Retention/derived-deletion: tombstone-driven invalidation of keyword hits, derived summaries and any embeddings, with restore reapplying the tombstone manifest (dream_build.md 14.3-14.5). The current seam only rejects a candidate that the host port already marks inactive or expired.
+│ +1. Protected *content* retrieval (not index-only) and the host port that derives and writes `lexemes`; the schema added above is the durable substrate, not the implementation.
+│ +2. A retention/derived-deletion worker that bumps `memory_index_epoch`, writes `memory_revocation`, deletes index entries and reapplies the tombstone manifest after restore (dream_build.md 14.3-14.5). The current seam only rejects a candidate that the host port already marks inactive or expired.
+│  3. An optional embedding strategy with model/version/dimension metadata if vectors are later approved; it must remain off by default and never send content to an embedding model without explicit authorization.
+│ -4. Live PostgreSQL fixture coverage for the protected port; the current tests use a fake port and never touch protected storage.
+│ +4. Live PostgreSQL fixture coverage for the real protected port; the schema itself is now covered by the live fixture, but the handler still uses a fake port.
+│ docs/database/indexes.md
+│ @@ -3,3 +3,5 @@
+│  Initial index candidates are listed in [entity model](entity-model.md). All indexes require query-plan validation on representative cardinality. Primary access paths include tenant+session chronology, run state recovery, per-run event sequence, tool/model attempts by run and time, pending approval expiry, skill identity/version, memory namespace/expiry, and audit actor/target chronology. Use partial indexes for active/pending states where measured; avoid broad JSONB GIN indexes without a query need.
+│
+│  High-volume event tables may need time partitioning and retention-driven partition drops, but partition keys and uniqueness constraints must be tested with Prisma and query patterns. Index creation/maintenance strategy must avoid unacceptable production locks; use supported concurrent operations in controlled migrations where appropriate.
+│ +
+│ +Protected keyword memory (`memory_index_entry`) uses a GIN index on the derived `lexemes` array for owner/tenant-scoped containment, plus `(owner_id, tenant_id, source_epoch)` and `(owner_id, tenant_id, expires_at)` B-tree indexes. Expiry, revocation and epoch authority live in separate evidence tables joined on the exact `(memory_id, owner_id, tenant_id, source_epoch)` tuple, so a lexical hit is only served while its evidence is current; see [memory storage](memory-storage.md).
+Done. Schema foundations for protected keyword memory are in place, with no route, capability, or Python changes.
+
+Changed files
+- infra/persistence-service/prisma/schema.prisma
+- infra/persistence-service/prisma/migrations/20261202060000_memory_protected_index/migration.sql (new)
+- infra/persistence-service/scripts/check-schema-invariants.mjs
+- infra/persistence-service/scripts/check-migration-invariants.mjs
+- infra/persistence-service/tests/memory-index-schema.test.mjs (new)
+- docs/database/memory-storage.md
+- docs/database/indexes.md
+
+What was added
+Four additive, owner/tenant-scoped tables (composite FK to owner, ON DELETE CASCADE):
+- memory_index_entry — derived bounded lexemes (String[], GIN index), term_count, source_digest, source_epoch, defensive expires_at; unique (memory_id, owner_id, tenant_id, source_epoch); scoped B-tree indexes. memory_id stays a service-validated pointer so MemoryRecord is untouched and gains no plaintext column.
+- memory_index_epoch — one authoritative epoch row per scope; absent row = nothing served.
+- memory_retention_evidence — authoritative expiry per (memory_id, owner_id, tenant_id, source_epoch), with evidence_digest.
+- memory_revocation — append-only ledger; memory_id NULL means scope-wide, entry denied when revocation epoch >= entry epoch.
+
+Fail-closed by construction: a hit requires a current epoch row, matching retention evidence, DB-clock expiry, and no covering revocation. Legacy rows and unrestored-evidence rows are unreachable. Migration is generated by prisma migrate diff from the previous schema; init checksum unchanged; no existing object altered.
+
+Verification actually run (from infra/persistence-service)
+- npm run check — PASS (prisma validate/generate, tsc, schema invariants: 36 models/36 relations/19 tuples; migration invariants: 36 tables/36 FKs/36 unique/49 indexes, reproducibility diff clean; contract: 16 ops).
+- npm test (no fixture) — 97 pass, 0 fail, 31 skipped (live-only).
+- bash scripts/verify-postgres-fixture.sh — PASS: 128 Node tests, 128 pass / 0 fail / 0 skip, Python parity 18 passed, PostgreSQL 16.16 (embedded, integrity-verified). Downgraded path also verified in the live test (repair migration replay covered by script design).
+- git diff --check on my paths — clean.
+
+Red-first evidence: the new static schema test failed before the models existed and the live test failed on a missing required column until the fixture insert was corrected; both now green under the disposable cluster.
+
+LANE NOTES (for orchestrator)
+- Assumption: "no plaintext in existing metadata" means MemoryRecord is unchanged; lexemes live only in the separate protected index table, are bounded/derived, and are documented as protected and revocation-deleted. No snippet/payload/embedding is stored.
+- Assumption: authoritative expiry lives in memory_retention_evidence (joined per exact epoch); memory_index_entry.expires_at is defensive only. This keeps one source of truth.
+- memory_id deliberately has no FK to memory_record, following the existing "pointer validated by service" pattern; adding one would require a new unique tuple on the frozen memory_record shape. Rollback/physical cleanup stays in the later retrieval/retention task.
+- keywordSearch remains false; no host port, query, or capability change. Query composition is left to T-F10-postgres-protected-memory-retrieval.
+- Working tree contains unrelated changes from a parallel lane (sqlite memory schema, context/runtime files); I did not modify, stage, or revert them, and dream_build.md was untouched by me. Nothing staged or committed.
+
+session_id: local-76e27f3d5d73371c333bd1db042e338cc50f053dce2194fcdc7fae319ff9b0c4
+EXIT=0

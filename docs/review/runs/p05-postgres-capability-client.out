@@ -1,0 +1,1176 @@
+FORCE lane postgres-persistence fresh session (context limit)
+│ src/yantra/storage/postgres_client.py
+│ @@ -409,6 +409,42 @@
+│      committed_at: datetime
+│
+│      @field_validator("committed_at")
+│ +    @classmethod
+│ +    def _timestamp_is_aware(cls, value: datetime) -> datetime:
+│ +        return _require_aware(value)
+│ +
+│ +
+│ +class ServiceCapabilities(_WireModel):
+│ +    """Authenticated advertisement of the guarantees the backend implements.
+│ +
+│ +    This is a description of implemented behaviour, not a readiness probe:
+│ +    ``GET /v1/health`` remains the liveness route. ``schema_version`` is the
+│ +    backend persistence schema the service reports; this client does not pin it
+│ +    here because compatibility (expired or unknown) is a caller decision made by
+│ +    :class:`~yantra.storage.transitions.PersistenceCapabilities`.
+│ +    """
+│ +
+│ +    durable: bool
+│ +    atomic_transitions: bool
+│ +    durable_effect_journal: bool
+│ +    keyword_search: bool
+│ +    vector_search: bool
+│ +    distributed_leases: bool
+│ +    schema_version: int = Field(ge=0, le=2**63 - 1)
+│ +
+│ +
+│ +class ServiceCheckpoint(_WireModel):
+│ +    """One committed safe-boundary checkpoint, already scoped to its run."""
+│ +
+│ +    checkpoint_id: UUID
+│ +    run_id: UUID
+│ +    state_version: int = Field(ge=0, le=2**63 - 1)
+│ +    event_cursor: int = Field(ge=1, le=2**63 - 1)
+│ +    digest: str = Field(pattern=_SHA256_HEX_PATTERN)
+│ +    state_ref: str | None = Field(default=None, pattern=_OPAQUE_REFERENCE_PATTERN)
+│ +    created_at: datetime
+│ +
+│ +    @field_validator("created_at")
+│      @classmethod
+│      def _timestamp_is_aware(cls, value: datetime) -> datetime:
+│          return _require_aware(value)
+│ src/yantra/storage/postgres_client.py
+│ @@ -529,6 +529,26 @@
+│  class _TransitionEnvelope(_WireModel):
+│      schema_version: str
+│      transition: ServiceTransitionResult
+│ +
+│ +    @field_validator("schema_version")
+│ +    @classmethod
+│ +    def _version_is_supported(cls, value: str) -> str:
+│ +        return _require_wire_version(value)
+│ +
+│ +
+│ +class _CapabilitiesEnvelope(_WireModel):
+│ +    schema_version: str
+│ +    capabilities: ServiceCapabilities
+│ +
+│ +    @field_validator("schema_version")
+│ +    @classmethod
+│ +    def _version_is_supported(cls, value: str) -> str:
+│ +        return _require_wire_version(value)
+│ +
+│ +
+│ +class _CheckpointEnvelope(_WireModel):
+│ +    schema_version: str
+│ +    checkpoint: ServiceCheckpoint
+│
+│      @field_validator("schema_version")
+│      @classmethod
+│ src/yantra/storage/postgres_client.py
+│ @@ -862,6 +862,40 @@
+│          """Read the unauthenticated readiness payload without sending a token."""
+│          payload = await self._request("GET", "/v1/health", authenticated=False)
+│          return _validate_response(ServiceHealth, payload)
+│ +
+│ +    # -- capabilities ---------------------------------------------------
+│ +
+│ +    async def get_capabilities(self) -> ServiceCapabilities:
+│ +        """Read the authenticated advertisement of implemented guarantees.
+│ +
+│ +        This is a distinct route from readiness: ``/v1/health`` stays
+│ +        unauthenticated and only says the service is up, while this route
+│ +        requires ``events:read`` and describes the durable surface a runtime may
+│ +        negotiate before admission (dream_build.md 12.1). Nothing here caches
+│ +        the answer; a deployment change is observed on the next call.
+│ +        """
+│ +        payload = await self._request("GET", "/v1/capabilities")
+│ +        return _validate_response(_CapabilitiesEnvelope, payload).capabilities
+│ +
+│ +    # -- checkpoints ----------------------------------------------------
+│ +
+│ +    async def get_checkpoint(self, run_id: UUID, checkpoint_id: UUID) -> ServiceCheckpoint:
+│ +        """Read one committed safe boundary scoped to this run and checkpoint.
+│ +
+│ +        The service applies owner/tenant scoping and returns the same 404 for a
+│ +        checkpoint that is absent, foreign or attached to another run, so the
+│ +        client cannot probe for boundaries it may not see. The returned
+│ +        identifiers are still re-checked against the request: a reply describing
+│ +        any other boundary is a protocol error and never mapped as this one.
+│ +        """
+│ +        payload = await self._request(
+│ +            "GET",
+│ +            f"/v1/runs/{_path_id(run_id)}/checkpoints/{_path_id(checkpoint_id)}",
+│ +        )
+│ +        checkpoint = _validate_response(_CheckpointEnvelope, payload).checkpoint
+│ +        if checkpoint.run_id != run_id or checkpoint.checkpoint_id != checkpoint_id:
+│ +            raise PostgresProtocolError("persistence service returned a different checkpoint")
+│ +        return checkpoint
+│
+│      # -- sessions -------------------------------------------------------
+│
+│ src/yantra/storage/postgres_client.py
+│ @@ -2,9 +2,9 @@
+│
+│  The optional TypeScript/Prisma service owns PostgreSQL. This module is only a
+│  transport-faithful client for the operations published in
+│ -``infra/persistence-service/contracts/openapi.v1.json``: health, session
+│ -create/read, message reference append/list, run create/read, run transition and
+│ -event reference append/list.
+│ +``infra/persistence-service/contracts/openapi.v1.json``: health, capability
+│ +negotiation, session create/read, message reference append/list, run create/read,
+│ +run transition, event reference append/list and exact checkpoint read.
+│
+│  It is deliberately not a ``Storage`` adapter. Wire messages are reference-only
+│  (``contentRef``/``payloadRef``), so a client of this boundary cannot claim the
+│ src/yantra/storage/postgres_client.py
+│ @@ -1457,6 +1457,8 @@
+│      "PostgresTimeoutError",
+│      "PostgresTransportError",
+│      "PostgresUnavailableError",
+│ +    "ServiceCapabilities",
+│ +    "ServiceCheckpoint",
+│      "ServiceEvent",
+│      "ServiceHealth",
+│      "ServiceMessage",
+│ src/yantra/storage/postgres_transitions.py
+│ @@ -12,6 +12,12 @@
+│  * Owner and tenant always come from the host-supplied
+│    :class:`~yantra.core.identity.Principal` bound to the client. A request that
+│    does not bind that exact owner/tenant is refused before any network call.
+│ +* The backend is negotiated through the authenticated ``GET /v1/capabilities``
+│ +  route before any mutation. The route describes the guarantees the deployment
+│ +  actually implements — it is not a readiness probe — so a service that reports
+│ +  itself non-durable, non-atomic or on a schema this client does not know is
+│ +  refused *before* the write is sent and before a payload producer runs. There
+│ +  is no fallback and no silent downgrade.
+│  * The request's run, session, current/next state, expected/next version, expected
+│    event cursor and event identity (id, sequence, type, occurred at) are sent
+│    unchanged. Nothing is shifted, synthesized or reinterpreted, and the returned
+│ src/yantra/storage/postgres_transitions.py
+│ @@ -61,8 +61,9 @@
+│  from collections.abc import Awaitable
+│  from datetime import UTC
+│  from typing import Final, Protocol, cast
+│ -
+│ -from pydantic import JsonValue
+│ +from uuid import UUID
+│ +
+│ +from pydantic import JsonValue, ValidationError
+│
+│  from yantra.core.errors import RecordNotFoundError, StorageConflictError
+│  from yantra.core.events import ExecutionEvent
+│ @@ -85,8 +86,10 @@
+│  )
+│  from yantra.storage.transitions import (
+│      PersistenceCapabilities,
+│ +    PersistenceCapabilityError,
+│      PersistenceSchemaError,
+│      PersistenceTransitionError,
+│ +    TransitionCheckpoint,
+│      TransitionRequest,
+│      TransitionResult,
+│  )
+│ src/yantra/storage/postgres_transitions.py
+│ @@ -238,43 +238,113 @@
+│          return f"PostgresTransitionPort(base_url={self._client.base_url!r})"
+│
+│      async def capabilities(self) -> PersistenceCapabilities:
+│ -        """Report the guarantees this service-backed port actually provides.
+│ -
+│ -        ``durable`` and ``atomic_transitions`` are true because the service
+│ -        commits the state change, ordered event, optional checkpoint and
+│ -        idempotency receipt in one database transaction. The effect journal,
+│ -        keyword/vector search and distributed leases are **not** implemented by
+│ -        this port and are reported ``False``.
+│ -
+│ -        The schema version is the service's negotiated persistence schema. An
+│ -        unsupported or unreadable version raises
+│ -        :class:`~yantra.storage.transitions.PersistenceSchemaError`; an
+│ -        unreachable backend raises :class:`PersistenceBackendUnavailableError`.
+│ +        """Negotiate the guarantees this service-backed port actually provides.
+│ +
+│ +        Reads the **authenticated** ``GET /v1/capabilities`` route, which
+│ +        advertises implemented behaviour rather than readiness (``/v1/health``
+│ +        remains the liveness probe). Nothing is assumed locally: each guarantee
+│ +        is taken from the service's report, so a deployment that withdraws
+│ +        durability or atomicity is refused instead of trusted.
+│ +
+│ +        The advertised schema version is the service's negotiated persistence
+│ +        schema. An unreadable or contract-violating advertisement raises
+│ +        :class:`~yantra.storage.transitions.PersistenceSchemaError`; a rejected
+│ +        workload identity or scope raises
+│ +        :class:`~yantra.storage.transitions.PersistenceTransitionError`; an
+│ +        unreachable or unavailable backend raises
+│ +        :class:`PersistenceBackendUnavailableError`; a report that is readable
+│ +        but not durable or not atomic raises
+│ +        :class:`~yantra.storage.transitions.PersistenceCapabilityError`.
+│          """
+│          try:
+│ -            health = await self._client.health()
+│ +            reported = await self._client.get_capabilities()
+│          except PostgresProtocolError:
+│ -            # The health model pins the numeric schema version. Anything else is
+│ -            # an expired or unknown schema we must not commit against.
+│ +            # A malformed, wrongly-versioned or non-conforming advertisement is
+│ +            # an unknown schema we must not commit against.
+│              raise PersistenceSchemaError(
+│ -                "persistence service did not report a supported schema version"
+│ +                "persistence service did not report supported capabilities"
+│ +            ) from None
+│ +        except PostgresAuthorizationError:
+│ +            raise PersistenceTransitionError(
+│ +                "persistence backend rejected the workload identity or scope"
+│              ) from None
+│          except PostgresClientError:
+│              raise PersistenceBackendUnavailableError(
+│ -                "persistence backend capability probe failed"
+│ +                "persistence backend capability negotiation failed"
+│              ) from None
+│
+│          capabilities = PersistenceCapabilities(
+│ -            durable=True,
+│ -            atomic_transitions=True,
+│ -            durable_effect_journal=False,
+│ -            keyword_search=False,
+│ -            vector_search=False,
+│ -            distributed_leases=False,
+│ -            schema_version=health.schema_version,
+│ +            durable=reported.durable,
+│ +            atomic_transitions=reported.atomic_transitions,
+│ +            durable_effect_journal=reported.durable_effect_journal,
+│ +            keyword_search=reported.keyword_search,
+│ +            vector_search=reported.vector_search,
+│ +            distributed_leases=reported.distributed_leases,
+│ +            schema_version=reported.schema_version,
+│          )
+│ +        self._require_transition_guarantees(capabilities)
+│ +        return capabilities
+│ +
+│ +    async def read_checkpoint(self, run_id: UUID, checkpoint_id: UUID) -> TransitionCheckpoint:
+│ +        """Read one exact committed safe boundary as a typed checkpoint.
+│ +
+│ +        The read is scoped by the authenticated principal, the requested run and
+│ … omitted 60 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/postgres_transitions.py
+│ @@ -302,8 +302,9 @@
+│          """
+│          if not isinstance(run_id, UUID) or not isinstance(checkpoint_id, UUID):
+│              raise PersistenceTransitionError("checkpoint identifiers must be UUIDs")
+│ +        if not isinstance(run_id, UUID) or not isinstance(checkpoint_id, UUID):
+│ +            raise PersistenceTransitionError("checkpoint identifiers must be UUIDs")
+│          try:
+│ -            remote = await self._client.get_checkpoint(run_id, checkpoint_id)
+│          except PostgresNotFoundError:
+│              raise RecordNotFoundError("persistence checkpoint was not found") from None
+│          except PostgresAuthorizationError:
+│ src/yantra/storage/postgres_transitions.py
+│ @@ -302,9 +302,8 @@
+│          """
+│          if not isinstance(run_id, UUID) or not isinstance(checkpoint_id, UUID):
+│              raise PersistenceTransitionError("checkpoint identifiers must be UUIDs")
+│ -        if not isinstance(run_id, UUID) or not isinstance(checkpoint_id, UUID):
+│ -            raise PersistenceTransitionError("checkpoint identifiers must be UUIDs")
+│          try:
+│ +            remote = await self._client.get_checkpoint(run_id, checkpoint_id)
+│          except PostgresNotFoundError:
+│              raise RecordNotFoundError("persistence checkpoint was not found") from None
+│          except PostgresAuthorizationError:
+│ src/yantra/storage/postgres_transitions.py
+│ @@ -300,7 +300,11 @@
+│          :class:`PersistenceBackendUnavailableError`; this is a read, so no
+│          outcome is ambiguous.
+│          """
+│ -        if not isinstance(run_id, UUID) or not isinstance(checkpoint_id, UUID):
+│ +        # Annotated as UUID, still checked defensively: an untyped caller must
+│ +        # not be able to put an arbitrary string into the fixed route.
+│ +        if not isinstance(cast("object", run_id), UUID) or not isinstance(
+│ +            cast("object", checkpoint_id), UUID
+│ +        ):
+│              raise PersistenceTransitionError("checkpoint identifiers must be UUIDs")
+│          try:
+│              remote = await self._client.get_checkpoint(run_id, checkpoint_id)
+│ src/yantra/storage/postgres_transitions.py
+│ @@ -376,11 +376,12 @@
+│                  "transitions at sequence 2"
+│              )
+│
+│ +        # Negotiate the backend guarantees before admitting the mutation and
+│ +        # before any trusted payload producer runs, so a service that reports
+│ +        # itself non-durable, non-atomic or on an unknown schema is refused
+│ +        # instead of being written to and discovered later.
+│ +        await self.capabilities()
+│          payload_ref = await self._event_reference(request.event)
+│ -        # Negotiate the backend schema before admitting the mutation, so an
+│ -        # unknown version is refused instead of being written and discovered
+│ -        # later.
+│ -        await self.capabilities()
+│
+│          checkpoint = None
+│          if request.checkpoint is not None:
+│ src/yantra/storage/postgres_transitions.py
+│ @@ -201,14 +201,16 @@
+│      """Atomic transition port over one authenticated persistence-service client.
+│
+│      The port is bound to the client's trusted :class:`Principal`; it never
+│ -    accepts identity from the transition request. Every transition re-verifies
+│ -    the service's advertised schema through the unauthenticated health route
+│ -    before sending the mutation, because the service is the authority on the
+│ -    negotiated persistence schema and a stale assumption must not silently
+│ -    commit against an unexpected version.
+│ -
+│ -    The port is not a ``Storage`` adapter and does not negotiate search, effect
+│ -    journal or lease capabilities; :meth:`capabilities` reports them as absent.
+│ +    accepts identity from the transition request. Every transition negotiates
+│ +    the authenticated ``GET /v1/capabilities`` advertisement before sending the
+│ +    mutation, because the service is the authority on the guarantees and schema
+│ +    it actually implements and a stale assumption must not silently commit
+│ +    against an unexpected version.
+│ +
+│ +    The port is not a ``Storage`` adapter and reports the effect journal,
+│ +    keyword/vector search and leases exactly as the service does, which for this
+│ +    deployment is ``False``. Exact committed checkpoints can be read back as
+│ +    typed safe boundaries with :meth:`read_checkpoint`.
+│      """
+│
+│      def __init__(
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -32,6 +32,8 @@
+│      PostgresTimeoutError,
+│      PostgresTransportError,
+│      PostgresUnavailableError,
+│ +    ServiceCapabilities,
+│ +    ServiceCheckpoint,
+│      ServiceEvent,
+│      ServiceHealth,
+│      ServiceMessage,
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -192,6 +192,54 @@
+│      }
+│
+│
+│ +def _checkpoint_payload(
+│ +    *,
+│ +    checkpoint_id: UUID = CHECKPOINT_ID,
+│ +    run_id: UUID = RUN_ID,
+│ +    state_version: int = 1,
+│ +    event_cursor: int = 2,
+│ +    digest: str = "a" * 64,
+│ +    state_ref: str | None = "artifact:sha256:" + "b" * 64,
+│ +) -> dict[str, Any]:
+│ +    return {
+│ +        "schemaVersion": "1",
+│ +        "checkpoint": {
+│ +            "checkpointId": str(checkpoint_id),
+│ +            "runId": str(run_id),
+│ +            "stateVersion": state_version,
+│ +            "eventCursor": event_cursor,
+│ +            "digest": digest,
+│ +            "stateRef": state_ref,
+│ +            "createdAt": RECORDED_AT,
+│ +        },
+│ +    }
+│ +
+│ +
+│ +def _capabilities_payload(
+│ +    *,
+│ +    durable: bool = True,
+│ +    atomic_transitions: bool = True,
+│ +    durable_effect_journal: bool = False,
+│ +    keyword_search: bool = False,
+│ +    vector_search: bool = False,
+│ +    distributed_leases: bool = False,
+│ +    schema_version: Any = 1,
+│ +    envelope_version: str = "1",
+│ +) -> dict[str, Any]:
+│ +    return {
+│ +        "schemaVersion": envelope_version,
+│ +        "capabilities": {
+│ +            "durable": durable,
+│ +            "atomicTransitions": atomic_transitions,
+│ +            "durableEffectJournal": durable_effect_journal,
+│ +            "keywordSearch": keyword_search,
+│ +            "vectorSearch": vector_search,
+│ +            "distributedLeases": distributed_leases,
+│ +            "schemaVersion": schema_version,
+│ +        },
+│ +    }
+│ +
+│ +
+│  def _client(handler: Handler | AsyncHandler) -> PostgresServiceClient:
+│      transport = httpx.MockTransport(cast(Any, handler))
+│      return PostgresServiceClient(
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -1342,6 +1342,217 @@
+│      assert raised.value.operation_may_have_committed is False
+│
+│
+│ +# -- authenticated capability negotiation ----------------------------------
+│ +
+│ +
+│ +async def test_capabilities_are_authenticated_and_validated() -> None:
+│ +    seen: dict[str, Any] = {}
+│ +
+│ +    def handler(request: httpx.Request) -> httpx.Response:
+│ +        seen["path"] = request.url.path
+│ +        seen["method"] = request.method
+│ +        seen["authorization"] = request.headers.get("authorization")
+│ +        seen["api_version"] = request.headers.get("x-yantra-api-version")
+│ +        return httpx.Response(200, json=_capabilities_payload())
+│ +
+│ +    client = _client(handler)
+│ +    try:
+│ +        capabilities = await client.get_capabilities()
+│ +    finally:
+│ +        await client.aclose()
+│ +
+│ +    assert isinstance(capabilities, ServiceCapabilities)
+│ +    assert seen == {
+│ +        "path": "/v1/capabilities",
+│ +        "method": "GET",
+│ +        "authorization": f"Bearer {TOKEN}",
+│ +        "api_version": "1",
+│ +    }
+│ +    assert capabilities.durable is True
+│ +    assert capabilities.atomic_transitions is True
+│ +    assert capabilities.durable_effect_journal is False
+│ +    assert capabilities.keyword_search is False
+│ +    assert capabilities.vector_search is False
+│ +    assert capabilities.distributed_leases is False
+│ +    assert capabilities.schema_version == 1
+│ +
+│ +
+│ +@pytest.mark.parametrize(
+│ +    "payload",
+│ +    [
+│ +        _capabilities_payload(envelope_version="2"),
+│ +        _capabilities_payload(schema_version="1"),
+│ +        _capabilities_payload(schema_version=-1),
+│ +        {**_capabilities_payload(), "extra": True},
+│ +        {
+│ +            "schemaVersion": "1",
+│ +            "capabilities": {"durable": True, "atomicTransitions": True},
+│ +        },
+│ +    ],
+│ +)
+│ +async def test_malformed_capability_reports_are_protocol_errors(payload: dict[str, Any]) -> None:
+│ +    def handler(request: httpx.Request) -> httpx.Response:
+│ +        return httpx.Response(200, json=payload)
+│ +
+│ +    client = _client(handler)
+│ +    try:
+│ +        with pytest.raises(PostgresProtocolError):
+│ +            await client.get_capabilities()
+│ +    finally:
+│ +        await client.aclose()
+│ +
+│ +
+│ +async def test_capability_negotiation_preserves_the_typed_status_mapping() -> None:
+│ +    def unavailable(request: httpx.Request) -> httpx.Response:
+│ +        return httpx.Response(
+│ +            503, json={"error": {"code": "persistence_unavailable", "message": CANARY}}
+│ +        )
+│ +
+│ +    client = _client(unavailable)
+│ +    try:
+│ +        with pytest.raises(PostgresUnavailableError) as raised:
+│ +            await client.get_capabilities()
+│ +    finally:
+│ +        await client.aclose()
+│ +
+│ +    assert raised.value.service_error_code == "persistence_unavailable"
+│ +    assert CANARY not in f"{raised.value!s} {raised.value!r}"
+│ … omitted 139 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/postgres_client.py
+│ @@ -430,7 +430,9 @@
+│      keyword_search: bool
+│      vector_search: bool
+│      distributed_leases: bool
+│ -    schema_version: int = Field(ge=0, le=2**63 - 1)
+│ +    # Strict: the advertisement is a machine-negotiated contract, so a string
+│ +    # "1" is a contract violation rather than something to coerce.
+│ +    schema_version: int = Field(strict=True, ge=0, le=2**63 - 1)
+│
+│
+│  class ServiceCheckpoint(_WireModel):
+│ tests/unit/test_v1_postgres_transition_port.py
+│ @@ -79,11 +79,51 @@
+│  TransitionBehavior = Callable[[dict[str, Any]], httpx.Response]
+│
+│
+│ -def _health_payload(schema_version: int = 1) -> dict[str, Any]:
+│ +def _capabilities_payload(
+│ +    *,
+│ +    durable: bool = True,
+│ +    atomic_transitions: bool = True,
+│ +    durable_effect_journal: bool = False,
+│ +    keyword_search: bool = False,
+│ +    vector_search: bool = False,
+│ +    distributed_leases: bool = False,
+│ +    schema_version: int = 1,
+│ +    envelope_version: str = "1",
+│ +) -> dict[str, Any]:
+│      return {
+│ -        "status": "ok",
+│ -        "service": "yantra-persistence-service",
+│ -        "schemaVersion": schema_version,
+│ +        "schemaVersion": envelope_version,
+│ +        "capabilities": {
+│ +            "durable": durable,
+│ +            "atomicTransitions": atomic_transitions,
+│ +            "durableEffectJournal": durable_effect_journal,
+│ +            "keywordSearch": keyword_search,
+│ +            "vectorSearch": vector_search,
+│ +            "distributedLeases": distributed_leases,
+│ +            "schemaVersion": schema_version,
+│ +        },
+│ +    }
+│ +
+│ +
+│ +def _checkpoint_payload(
+│ +    *,
+│ +    checkpoint_id: UUID = CHECKPOINT_ID,
+│ +    run_id: UUID = RUN_ID,
+│ +    state_version: int = 1,
+│ +    event_cursor: int = 2,
+│ +    digest: str = CHECKPOINT_DIGEST,
+│ +    state_ref: str | None = "artifact:sha256:" + "d" * 64,
+│ +) -> dict[str, Any]:
+│ +    return {
+│ +        "schemaVersion": "1",
+│ +        "checkpoint": {
+│ +            "checkpointId": str(checkpoint_id),
+│ +            "runId": str(run_id),
+│ +            "stateVersion": state_version,
+│ +            "eventCursor": event_cursor,
+│ +            "digest": digest,
+│ +            "stateRef": state_ref,
+│ +            "createdAt": RECORDED_AT,
+│ +        },
+│      }
+│
+│
+│ tests/unit/test_v1_postgres_transition_port.py
+│ @@ -155,25 +155,44 @@
+│
+│
+│  class _Service:
+│ -    """Minimal mock of the two routes the port uses."""
+│ +    """Minimal mock of the routes the port uses."""
+│
+│      def __init__(self, *, schema_version: int = 1) -> None:
+│          self.schema_version = schema_version
+│ -        self.health_status = 200
+│ -        self.health_calls = 0
+│ +        self.capabilities_status = 200
+│ +        self.capabilities_calls = 0
+│ +        self.capabilities_body: dict[str, Any] | None = None
+│ +        self.capabilities_authorization: [REDACTED] | None] = []
+│          self.transition_bodies: list[dict[str, Any]] = []
+│ +        self.checkpoint_status = 200
+│ +        self.checkpoint_body: dict[str, Any] | None = None
+│ +        self.checkpoint_paths: list[str] = []
+│          self.behavior: TransitionBehavior | None = None
+│
+│      def __call__(self, request: httpx.Request) -> httpx.Response:
+│ -        if request.url.path == "/v1/health":
+│ -            self.health_calls += 1
+│ -            if self.health_status != 200:
+│ +        path = request.url.path
+│ +        if path == "/v1/capabilities":
+│ +            self.capabilities_calls += 1
+│ +            self.capabilities_authorization.append(request.headers.get("authorization"))
+│ +            if self.capabilities_status != 200:
+│                  return httpx.Response(
+│ -                    self.health_status,
+│ +                    self.capabilities_status,
+│                      json={"error": {"code": "persistence_unavailable"}},
+│                  )
+│ -            return httpx.Response(200, json=_health_payload(self.schema_version))
+│ -        if request.url.path.endswith("/transitions"):
+│ +            return httpx.Response(
+│ +                200,
+│ +                json=self.capabilities_body
+│ +                or _capabilities_payload(schema_version=self.schema_version),
+│ +            )
+│ +        if "/checkpoints/" in path:
+│ +            self.checkpoint_paths.append(path)
+│ +            if self.checkpoint_status != 200:
+│ +                return httpx.Response(
+│ +                    self.checkpoint_status,
+│ +                    json={"error": {"code": "not_found"}},
+│ +                )
+│ +            return httpx.Response(200, json=self.checkpoint_body or _checkpoint_payload())
+│ +        if path.endswith("/transitions"):
+│              body = cast("dict[str, Any]", json.loads(request.content))
+│              self.transition_bodies.append(body)
+│              if self.behavior is not None:
+│ tests/unit/test_v1_postgres_transition_port.py
+│ @@ -293,7 +293,10 @@
+│      assert capabilities.keyword_search is False
+│      assert capabilities.vector_search is False
+│      assert capabilities.distributed_leases is False
+│ -    assert service.health_calls == 1
+│ +    # Negotiation is authenticated: the workload token is presented, and the
+│ +    # unauthenticated readiness route is not used as a capability source.
+│ +    assert service.capabilities_calls == 1
+│ +    assert service.capabilities_authorization == [f"Bearer {TOKEN}"]
+│
+│
+│  async def test_unknown_schema_is_refused_before_the_mutation() -> None:
+│ tests/unit/test_v1_postgres_transition_port.py
+│ @@ -327,7 +327,7 @@
+│      finally:
+│          await client.aclose()
+│
+│ -    assert service.health_calls == 1
+│ +    assert service.capabilities_calls == 1
+│      assert len(service.transition_bodies) == 1
+│      body = service.transition_bodies[0]
+│      assert body["ownerId"] == str(OWNER_ID)
+│ tests/unit/test_v1_postgres_transition_port.py
+│ @@ -396,7 +396,7 @@
+│      finally:
+│          await client.aclose()
+│
+│ -    assert service.health_calls == 0
+│ +    assert service.capabilities_calls == 0
+│      assert service.transition_bodies == []
+│
+│
+│ tests/unit/test_v1_postgres_transition_port.py
+│ @@ -411,7 +411,7 @@
+│          await client.aclose()
+│
+│      assert "admission" in str(raised.value)
+│ -    assert service.health_calls == 0
+│ +    assert service.capabilities_calls == 0
+│      assert service.transition_bodies == []
+│
+│
+│ tests/unit/test_v1_postgres_transition_port.py
+│ @@ -593,7 +593,7 @@
+│
+│  async def test_unavailable_backend_is_typed_and_not_downgraded() -> None:
+│      service = _Service()
+│ -    service.health_status = 503
+│ +    service.capabilities_status = 503
+│      client = _client(service)
+│      port = PostgresTransitionPort(client)
+│      try:
+│ tests/unit/test_v1_postgres_transition_port.py
+│ @@ -733,5 +733,7 @@
+│      finally:
+│          await client.aclose()
+│
+│ -    assert service.health_calls == 0
+│ +    # Negotiation succeeded before the producer was consulted; the invalid
+│ +    # reference is then refused without any mutation.
+│ +    assert service.capabilities_calls == 1
+│      assert service.transition_bodies == []
+│ tests/unit/test_v1_postgres_transition_port.py
+│ @@ -314,6 +314,174 @@
+│      assert service.transition_bodies == []
+│
+│
+│ +async def test_malformed_capability_report_is_a_schema_error() -> None:
+│ +    service = _Service()
+│ +    service.capabilities_body = {"schemaVersion": "1", "capabilities": {"durable": True}}
+│ +    client = _client(service)
+│ +    port = PostgresTransitionPort(client)
+│ +    try:
+│ +        with pytest.raises(PersistenceSchemaError):
+│ +            await port.capabilities()
+│ +        with pytest.raises(PersistenceSchemaError):
+│ +            await port.transition(_request())
+│ +    finally:
+│ +        await client.aclose()
+│ +
+│ +    assert service.transition_bodies == []
+│ +
+│ +
+│ +@pytest.mark.parametrize(
+│ +    "reported",
+│ +    [
+│ +        {"durable": False},
+│ +        {"atomic_transitions": False},
+│ +        {"durable": False, "atomic_transitions": False},
+│ +    ],
+│ +)
+│ +async def test_non_durable_or_non_atomic_reports_are_refused_before_the_write(
+│ +    reported: dict[str, Any],
+│ +) -> None:
+│ +    service = _Service()
+│ +    service.capabilities_body = _capabilities_payload(**reported)
+│ +    produced: list[Any] = []
+│ +
+│ +    def producer(event: Any) -> str:
+│ +        produced.append(event)
+│ +        return "artifact:fixture"
+│ +
+│ +    client = _client(service)
+│ +    port = PostgresTransitionPort(client, event_reference_producer=producer)
+│ +    try:
+│ +        with pytest.raises(PersistenceCapabilityError):
+│ +            await port.capabilities()
+│ +        with pytest.raises(PersistenceCapabilityError):
+│ +            await port.transition(_request())
+│ +    finally:
+│ +        await client.aclose()
+│ +
+│ +    # Neither the mutation nor the trusted payload producer was reached: a
+│ +    # report this port cannot honour is refused before admission.
+│ +    assert service.transition_bodies == []
+│ +    assert produced == []
+│ +
+│ +
+│ +async def test_unavailable_capabilities_block_the_write_and_the_producer() -> None:
+│ +    service = _Service()
+│ +    service.capabilities_status = 503
+│ +    produced: list[Any] = []
+│ +
+│ +    def producer(event: Any) -> str:
+│ +        produced.append(event)
+│ +        return "artifact:fixture"
+│ +
+│ +    client = _client(service)
+│ +    port = PostgresTransitionPort(client, event_reference_producer=producer)
+│ +    try:
+│ +        with pytest.raises(PersistenceBackendUnavailableError):
+│ +            await port.transition(_request())
+│ +    finally:
+│ +        await client.aclose()
+│ +
+│ +    assert service.transition_bodies == []
+│ +    assert produced == []
+│ +
+│ +
+│ +async def test_rejected_capability_scope_is_not_reported_as_unavailable() -> None:
+│ +    service = _Service()
+│ +    service.capabilities_status = 403
+│ … omitted 96 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_postgres_transition_port.py
+│ @@ -35,6 +35,7 @@
+│  )
+│  from yantra.storage.transitions import (
+│      IdempotencyConflictError,
+│ +    PersistenceCapabilityError,
+│      PersistenceSchemaError,
+│      PersistenceTransitionError,
+│      PersistenceTransitionPort,
+│ tests/unit/test_v1_postgres_transition_port.py
+│ @@ -867,7 +867,7 @@
+│      service = _Service()
+│      client = _client(service)
+│      locator = "artifact:fixture"
+│ -    port = PostgresTransitionPort(client, event_reference_producer=lambda _event: locator)
+│ +    port = PostgresTransitionPort(client, event_reference_producer=lambda event: locator)
+│      try:
+│          await port.transition(_request(activity="start"))
+│          await port.transition(_request(activity="resume"))
+│ docs/database/postgres-python-client.md
+│ @@ -17,14 +17,16 @@
+│
+│  | Part | State |
+│  |---|---|
+│ -| Typed client for current v1 session, message, run, transition and event routes | Implemented in `src/yantra/storage/postgres_client.py` |
+│ +| Typed client for current v1 session, message, run, transition, event, capability and checkpoint routes | Implemented in `src/yantra/storage/postgres_client.py` |
+│  | Offline contract tests over `httpx.MockTransport` | Implemented in `tests/unit/test_v1_postgres_client.py` |
+│  | TLS verification, redirect denial and ambient-proxy opt-out | Implemented through the internally owned HTTPX client |
+│  | Injected per-request workload token supplier | Implemented; the token is never stored, logged or placed in a URL |
+│  | Bounded ASCII bearer-token validation | Implemented; invalid tokens fail locally with a generic redacted error |
+│  | Principal owner/tenant assertions and returned-scope checks | Implemented |
+│  | Typed error mapping, response schema/version validation and bounds | Implemented |
+│ -| Full `Storage` adapter, capability negotiation, lifecycle | Not implemented; separate task |
+│ +| Authenticated capability read (`get_capabilities`) | Implemented; describes implemented guarantees, not readiness |
+│ +| Exact scoped checkpoint read (`get_checkpoint`) | Implemented; both identifiers re-checked against the reply |
+│ +| Full `Storage` adapter, runtime admission/lifecycle negotiation | Not implemented; separate task |
+│  | Live cross-language interop against a running service | Verified on macOS against a disposable PostgreSQL 16.16 service |
+│  | Effect-journal, memory-search and lease routes | Not present in the service contract; not implemented |
+│  | Custom/private trust roots | Not implemented; the optional `transport=` parameter is a trusted in-process fixture seam, not a user-facing CA setting |
+│ docs/database/postgres-python-client.md
+│ @@ -44,6 +44,10 @@
+│  )
+│
+│  async with client:
+│ +    capabilities = await client.get_capabilities()
+│ +    if not (capabilities.durable and capabilities.atomic_transitions):
+│ +        raise RuntimeError("backend cannot admit durable atomic transitions")
+│ +
+│      session = await client.create_session(retention_policy="standard")
+│      run = await client.create_run(
+│          session_id=session.session_id,
+│ @@ -58,7 +62,15 @@
+│          event_id=event_id,
+│          event_type="run.transition",
+│          idempotency_key="run-42-step-7",
+│ +        checkpoint=TransitionCheckpointReference(
+│ +            checkpoint_id=checkpoint_id,
+│ +            run_id=run.run_id,
+│ +            state_version=1,
+│ +            event_cursor=2,
+│ +            digest=checkpoint_digest,
+│ +        ),
+│      )
+│ +    boundary = await client.get_checkpoint(result.run_id, result.checkpoint_id)
+│  ```
+│
+│  `load_token` is host code. It may read a workload credential from memory, a
+│ docs/database/postgres-python-client.md
+│ @@ -92,6 +92,7 @@
+│  | Method | Wire route | Kind |
+│  |---|---|---|
+│  | `health()` | `GET /v1/health` | Unauthenticated readiness; no token sent |
+│ +| `get_capabilities()` | `GET /v1/capabilities` | Authenticated read of implemented guarantees (`events:read`) |
+│  | `create_session(retention_policy=..., session_id=...)` | `POST /v1/sessions` | Mutation |
+│  | `get_session(session_id)` | `GET /v1/sessions/{id}` | Read |
+│  | `append_message(session_id, ...)` | `POST /v1/sessions/{id}/messages` | Mutation (reference only) |
+│ docs/database/postgres-python-client.md
+│ @@ -102,6 +102,7 @@
+│  | `transition_run(run_id, ...)` | `POST /v1/runs/{id}/transitions` | Mutation |
+│  | `append_event(run_id, ...)` | `POST /v1/runs/{id}/events` | Mutation (reference only) |
+│  | `list_events(run_id, after_sequence=..., limit=...)` | `GET /v1/runs/{id}/events` | Read |
+│ +| `get_checkpoint(run_id, checkpoint_id)` | `GET /v1/runs/{id}/checkpoints/{id}` | Read (exact safe boundary) |
+│
+│  Messages and events are passed and returned as references/summaries
+│  (`contentRef`, `payloadRef`, role, provenance, sensitivity, sequence, actor),
+│ docs/database/postgres-python-client.md
+│ @@ -111,6 +111,39 @@
+│  idempotency key. The service owns the receipt, canonical request digest and
+│  exact-replay decision; the client validates that a returned result describes the
+│  commit it requested but does not recompute the service digest.
+│ +
+│ +### Capability negotiation
+│ +
+│ +`get_capabilities()` is deliberately separate from `health()`. Health is an
+│ +unauthenticated readiness probe that says the process is up; capabilities is an
+│ +authenticated (`events:read`) description of what the deployment can actually
+│ +do:
+│ +
+│ +```
+│ +schemaversion: "1"
+│ +capabilities: {durable, atomicTransitions, durableEffectJournal,
+│ +               keywordSearch, vectorSearch, distributedLeases, schemaVersion}
+│ +```
+│ +
+│ +The client validates the envelope version and every field, and treats the
+│ +numeric `capabilities.schemaVersion` strictly — a JSON string is a contract
+│ +violation, not something to coerce. It does **not** decide whether that schema
+│ +is acceptable: the caller (for example
+│ +`yantra.storage.postgres_transitions.PostgresTransitionPort`) applies its own
+│ +minimum/maximum and required-guarantee policy. Nothing is cached, so a
+│ +deployment change is observed on the next call. A 401/403 on this route is
+│ +`PostgresAuthorizationError`, never an availability error.
+│ +
+│ +### Exact checkpoint reads
+│ +
+│ +`get_checkpoint(run_id, checkpoint_id)` reads one committed safe boundary on the
+│ +fixed route `/v1/runs/{runId}/checkpoints/{checkpointId}`. The service scopes by
+│ +the authenticated owner/tenant and the path run, and returns the *same* 404 for
+│ +an absent, foreign or differently-run checkpoint, so this client cannot probe
+│ +for boundaries it may not see. The reply is still verified locally: the returned
+│ +`checkpointId` and `runId` must equal the requested ones, and `digest`/`stateRef`
+│ +must satisfy the published patterns. Any mismatch is `PostgresProtocolError`
+│ +with `operation_may_have_committed=False` — a read never commits.
+│
+│  ## Security posture
+│
+│ docs/database/postgres-python-client.md
+│ @@ -120,7 +120,7 @@
+│  do:
+│
+│  ```
+│ -schemaversion: "1"
+│ +schemaVersion: "1"
+│  capabilities: {durable, atomicTransitions, durableEffectJournal,
+│                 keywordSearch, vectorSearch, distributedLeases, schemaVersion}
+│  ```
+│ docs/database/postgres-python-client.md
+│ @@ -244,17 +244,21 @@
+│  fields, validate UUID/timestamp/enum/pattern bounds, require timezone-aware
+│  times, and check that a page's `count` equals the returned item count. A
+│  transition result must match the requested run, session (when supplied), state,
+│ -version, event sequence, idempotency key and checkpoint. Any mismatch or schema
+│ -drift is `PostgresProtocolError`, never a partially trusted result. Compressed
+│ -responses are refused before decoding and bodies are bounded on the raw bytes
+│ -received, not on a post-decompression size.
+│ +version, event sequence, idempotency key and checkpoint. A checkpoint read must
+│ +match the requested `runId` and `checkpointId` and carry a bounded digest and
+│ +opaque `stateRef`. Any mismatch or schema drift is `PostgresProtocolError`, never
+│ +a partially trusted result. Compressed responses are refused before decoding and
+│ +bodies are bounded on the raw bytes received, not on a post-decompression size.
+│
+│  ## Limitations
+│
+│  - Reference-only: wire messages/events do not carry full content and cannot be
+│    used as a drop-in `Storage` implementation.
+│ -- No adapter layer, capability negotiation, connection lifecycle, pooling
+│ -  policy, or automatic retry.
+│ +- No adapter layer, runtime admission policy, connection lifecycle, pooling
+│ +  policy, or automatic retry. `get_capabilities()` reports the service's claims;
+│ +  deciding whether to admit work against them is the caller's policy.
+│ +- Capabilities are not cached and checkpoint reads are single-boundary only: no
+│ +  event-list replay of a whole run through one call.
+│  - No streaming, effect-journal, memory-search or lease operations; those routes
+│    do not exist in the current service contract.
+│  - Token introspection/mTLS, certificate lifecycle, rate limits and correlation
+│ docs/database/postgres-python-client.md
+│ @@ -282,7 +282,7 @@
+│  Observed on macOS arm64 with Python 3.12.15, HTTPX 0.28.1, Pydantic 2.14.0 and
+│  the project `uv` environment:
+│
+│ -- Focused client suite: **65 passed**.
+│ +- Focused client suite: **77 passed**.
+│  - Ruff check and format check: clean.
+│  - Strict Pyright: **0 errors, 0 warnings**.
+│
+│ docs/database/postgres-python-client.md
+│ @@ -299,6 +299,10 @@
+│  rejection before decoding (with the stable 409 mapping preserved for an
+│  undecodable error body), raw-byte bounds on a streamed response, and
+│  post-transmit uncertainty for malformed, oversized or invalid-JSON mutation
+│ -responses.
+│ +responses. Capability coverage checks authentication on the route, the reported
+│ +field set, strict numeric schema rejection, non-conforming envelopes/fields and
+│ +the 503/403 mapping; checkpoint coverage checks the exact scoped path, bearer
+│ +presentation, the mapped boundary, identifier-mismatch rejection, malformed
+│ +digest/`stateRef` rejection, 404/503 preservation and the raw response bound.
+│
+│  Live verification on macOS used an ephemeral HTTPS listener with a verified local certificate, backed by disposable PostgreSQL 16.16. The Python client created a session and run, committed and replayed a transition, listed ordered events, rejected a changed replay, and denied another owner access to the run.
+│ docs/database/postgres-transition-port.md
+│ @@ -16,10 +16,12 @@
+│  | Part | State |
+│  |---|---|
+│  | Typed `capabilities()` / `transition()` over the v1 wire client | Implemented in `src/yantra/storage/postgres_transitions.py` |
+│ +| Authenticated capability negotiation (`GET /v1/capabilities`) | Implemented; non-durable, non-atomic, unknown-schema and unavailable reports are refused before any write |
+│ +| Exact committed checkpoint read (`read_checkpoint`) | Implemented; scoped to the requested run/checkpoint and mapped to `TransitionCheckpoint` |
+│  | Exact principal, run/session, state, version, cursor and event-identity mapping | Implemented |
+│  | Admission-boundary validation (sequence 1 is reserved) | Implemented; remote runs must be provisioned through `create_run` |
+│  | Payload reference bound to the canonical event document | Implemented; default content address, optional trusted producer |
+│ -| Backend schema re-verified before every mutation | Implemented through the unauthenticated health route |
+│ +| Backend guarantees re-negotiated before every mutation | Implemented; negotiation precedes the payload producer and the write |
+│  | Returned-result verification before mapping | Implemented |
+│  | Typed rejection mapping and unconfirmed-outcome preservation | Implemented |
+│  | Full `Storage` adapter | Not implemented; separate task |
+│ docs/database/postgres-transition-port.md
+│ @@ -131,23 +131,63 @@
+│
+│  ## Capability and schema validation
+│
+│ -`capabilities()` reads the unauthenticated health route and reports:
+│ -
+│ -```
+│ -durable=True, atomic_transitions=True, durable_effect_journal=False,
+│ -keyword_search=False, vector_search=False, distributed_leases=False,
+│ -schema_version=<service schema>
+│ -```
+│ -
+│ -`transition()` re-reads that probe before every mutation, so a request is never
+│ -committed against an unexpected or unknown schema. An unknown numeric version (or
+│ -unreadable health payload) raises `PersistenceSchemaError`; an unreachable or
+│ -unavailable backend raises `PersistenceBackendUnavailableError`. There is no
+│ -fallback backend and no silent downgrade: a failed probe never yields a result.
+│ -
+│ -The cost is one extra unauthenticated `GET /v1/health` per transition. That is
+│ -deliberate: the service is the authority on its schema, and a cached assumption
+│ -could outlive a deployment.
+│ +`capabilities()` reads the **authenticated** `GET /v1/capabilities` route
+│ +(`events:read`) and reports exactly what the service advertises:
+│ +
+│ +```
+│ +durable=<reported>, atomic_transitions=<reported>, durable_effect_journal=<reported>,
+│ +keyword_search=<reported>, vector_search=<reported>, distributed_leases=<reported>,
+│ +schema_version=<reported>
+│ +```
+│ +
+│ +None of these values is assumed locally. The port then requires, in order:
+│ +
+│ +1. `durable` — a backend that does not report durable persistence cannot back an
+│ +   admitted transition (`PersistenceCapabilityError`);
+│ +2. `atomic_transitions` (`PersistenceCapabilityError`);
+│ +3. a schema version within the client's supported range
+│ +   (`PersistenceSchemaError`).
+│ +
+│ +`transition()` runs that negotiation before the mutation **and before the event
+│ +reference producer runs**, so a report the port cannot honour never causes a
+│ +write and never causes trusted host code to stage a payload for a commit that
+│ +cannot happen. Failures are typed:
+│ +
+│ +| Condition | Exception |
+│ +|---|---|
+│ +| Advertisement is malformed, wrongly versioned or non-conforming | `PersistenceSchemaError` |
+│ +| Service rejected the identity/scope for the route (401/403) | `PersistenceTransitionError` |
+│ +| Backend unreachable or unavailable during negotiation | `PersistenceBackendUnavailableError` |
+│ +| Readable report without `durable` or `atomicTransitions`, or an unsupported schema | `PersistenceCapabilityError` / `PersistenceSchemaError` |
+│ +
+│ +There is no fallback backend and no silent downgrade: a failed negotiation never
+│ +yields a result and never writes. The cost is one extra authenticated `GET
+│ +/v1/capabilities` per transition. That is deliberate: the service is the
+│ +authority on what it implements, and a cached assumption could outlive a
+│ +deployment.
+│ +
+│ +Readiness (`GET /v1/health`) is a different question and is no longer used as a
+│ +capability source: it is unauthenticated and says nothing about durability or
+│ +atomicity.
+│ +
+│ +## Exact checkpoint reads
+│ +
+│ +`read_checkpoint(run_id, checkpoint_id)` returns the committed safe boundary as
+│ +`yantra.storage.transitions.TransitionCheckpoint` (checkpoint id, run id, state
+│ +version, event cursor, digest, optional `stateRef`). The read is scoped three
+│ +ways by the service — authenticated owner/tenant, path run and path checkpoint —
+│ +and the client re-checks both returned identifiers, so a boundary for a foreign
+│ +principal or another run can never be mapped as this one.
+│ +
+│ +| Condition | Exception |
+│ +|---|---|
+│ +| Checkpoint absent, foreign or attached to another run (404) | `RecordNotFoundError` |
+│ +| Reply describes another boundary, or cannot be represented as a `TransitionCheckpoint` | `PersistenceSchemaError` |
+│ +| Service rejected the identity/scope (401/403) | `PersistenceTransitionError` |
+│ +| Backend unavailable / transport failure | `PersistenceBackendUnavailableError` |
+│ +
+│ +This is a read: no outcome is ambiguous, so it never raises
+│ +`PersistenceTransitionOutcomeUnknownError`.
+│
+│ … omitted 2 diff line(s) across 1 additional file(s)/section(s)
+│ docs/database/postgres-transition-port.md
+│ @@ -57,6 +57,9 @@
+│          idempotency_key="run-42-step-7",
+│      )
+│  )
+│ +
+│ +# Read the exact committed boundary back (maps to TransitionCheckpoint).
+│ +checkpoint = await port.read_checkpoint(result.run_id, result.checkpoint_id)
+│  ```
+│
+│  The port is not a `Storage` adapter and returns reference-only transitions. It
+│ docs/database/postgres-transition-port.md
+│ @@ -206,8 +206,10 @@
+│  | Service rejected the request as invalid (400/405/413/422) | `PersistenceTransitionError` |
+│  | Run absent in the authenticated scope (404) | `RecordNotFoundError` |
+│  | Stale version, stale cursor, duplicate id/checkpoint, or reused idempotency key (409) | `StorageConflictError` |
+│ -| Backend unavailable (503 or failed probe) | `PersistenceBackendUnavailableError` |
+│ -| Deadline, transport failure or unusable reply | `PersistenceTransitionOutcomeUnknownError` |
+│ +| Backend unavailable (503 or failed negotiation) | `PersistenceBackendUnavailableError` |
+│ +| Readable capability report without `durable` or `atomicTransitions` | `PersistenceCapabilityError` |
+│ +| Malformed or non-conforming capability advertisement / checkpoint reply | `PersistenceSchemaError` |
+│ +| Deadline, transport failure or unusable transition reply | `PersistenceTransitionOutcomeUnknownError` |
+│  | Internal service failure (5xx) | `PersistenceTransitionOutcomeUnknownError` |
+│
+│  `PersistenceTransitionOutcomeUnknownError.operation_may_have_committed` is
+│ docs/database/postgres-transition-port.md
+│ @@ -253,16 +253,27 @@
+│
+│  Observed on macOS arm64 with Python 3.12.15, HTTPX 0.28.1 and Pydantic 2.14.0:
+│
+│ -- Focused port suite: **23 passed**.
+│ +- Focused port suite: **33 passed**.
+│  - Ruff check and format check: clean.
+│ -- Strict Pyright on the new module: **0 errors, 0 warnings**.
+│ -
+│ -The focused suite covers capability reporting without over-claiming, unknown
+│ -schema refusal before mutation, exact request/result mapping, checkpoint
+│ -preservation, foreign-principal and sequence-1 refusal, stale version and stale
+│ -cursor conflicts sent unchanged, missing runs, exact replay, changed canonical
+│ -payload producing a different reference and a conflict, remote result mismatches,
+│ -unavailable backends without downgrade, timeout/connect/malformed-reply outcome
+│ -ambiguity, and trusted/invalid producer references.
+│ -
+│ -The shared port also passed a loopback integration with verified TLS and disposable PostgreSQL 16.16 on macOS. The adapter committed and replayed a transition after the admission event. A changed canonical event with the same locator and idempotency key returned a conflict.
+│ +- Strict Pyright on the two modules and both focused suites: **0 errors, 0 warnings**.
+│ +- Full unit suite (`uv run pytest tests/unit -q`): **1957 passed**.
+│ +
+│ +The focused suite covers authenticated negotiation instead of the readiness
+│ +route, a malformed advertisement, non-durable and non-atomic reports refused
+│ +before the write *and* before the trusted payload producer, an unavailable
+│ +backend and a rejected scope during negotiation, unknown-schema refusal before
+│ +mutation, exact request/result mapping, checkpoint preservation, foreign
+│ +principal and sequence-1 refusal, stale version and stale cursor conflicts sent
+│ +unchanged, missing runs, exact replay, changed canonical payload producing a
+│ +different reference and a conflict, remote result mismatches, timeout/connect/
+│ +malformed-reply outcome ambiguity, trusted/invalid producer references, and exact
+│ +checkpoint reads (mapped boundary, foreign-run reply, not-found, rejected scope,
+│ +unavailable, malformed reply, and a non-UUID route identifier refused locally).
+│ +
+│ +The shared port previously passed a loopback integration with verified TLS and
+│ +disposable PostgreSQL 16.16 on macOS, where the adapter committed and replayed a
+│ +transition after the admission event and returned a conflict for a changed
+│ +canonical event under the same locator and idempotency key. That record predates
+│ +the switch from the unauthenticated health probe to authenticated capability
+│ +negotiation and exact checkpoint reads, so live interop of the current revision
+│ +is deferred to the orchestrator's TLS run; no live result is claimed here.
+│ docs/database/postgres-transition-port.md
+│ @@ -4,8 +4,9 @@
+│  backend-neutral `PersistenceTransitionPort` contract
+│  (`yantra.storage.transitions`) to the optional authenticated Python wire client
+│  (`yantra.storage.postgres_client`). It is the only place where a shared
+│ -`TransitionRequest` becomes the service's `/v1/runs/{id}/transitions` call, and
+│ -the only place where the service's reply becomes a shared `TransitionResult`.
+│ +`TransitionRequest` becomes the service's `/v1/runs/{id}/transitions` call, where
+│ +the service's reply becomes a shared `TransitionResult`, and where a committed
+│ +`/v1/runs/{id}/checkpoints/{id}` reply becomes a shared `TransitionCheckpoint`.
+│
+│  It adds no route, SQL, migration or engine. The TypeScript/Prisma service stays
+│  the sole owner of PostgreSQL and of its migrations (dream_build.md 12.1, 12.9);
+│ docs/database/postgres-transition-port.md
+│ @@ -83,6 +83,17 @@
+│  The event actor is not synthesized: local `ExecutionEvent` records carry no
+│  actor, so `actor` is omitted rather than fabricated.
+│
+│ +A checkpoint read is the reverse direction for one boundary:
+│ +
+│ +| `read_checkpoint(run_id, checkpoint_id)` | Wire |
+│ +|---|---|
+│ +| path | `GET /v1/runs/{runId}/checkpoints/{checkpointId}` |
+│ +| returned `checkpointId`, `runId`, `stateVersion`, `eventCursor`, `digest`, `stateRef` | `TransitionCheckpoint` fields of the same names |
+│ +
+│ +The service's `createdAt` and owner/tenant scoping are not part of
+│ +`TransitionCheckpoint`; ownership is enforced by the authenticated service and
+│ +the identifier re-check, and no timestamp is invented locally.
+│ +
+│  ## Run provisioning and the admission boundary
+│
+│  Every run the service creates carries a `run.created` admission event at
+Done. Scoped change to the two storage modules, their focused tests, and the two docs — no commits, no live endpoints touched.
+
+What changed
+
+  src/yantra/storage/postgres_client.py
+  - New `ServiceCapabilities` (strict camelCase, `schemaVersion` parsed as a strict int) and `_CapabilitiesEnvelope`.
+  - New `get_capabilities()` -> authenticated `GET /v1/capabilities`, no caching, bearer presented, envelope version checked.
+  - New `ServiceCheckpoint` / `_CheckpointEnvelope` and `get_checkpoint(run_id, checkpoint_id)` -> fixed route `/v1/runs/{runId}/checkpoints/{checkpointId}`; both returned identifiers must equal the request, digest/stateRef patterns enforced, mismatch is `PostgresProtocolError` with `operation_may_have_committed=False`.
+
+  src/yantra/storage/postgres_transitions.py
+  - `capabilities()` now negotiates through the authenticated endpoint and takes every guarantee from the report instead of hardcoding them. Mapping: malformed/non-conforming -> `PersistenceSchemaError`; 401/403 -> `PersistenceTransitionError`; transport/503/5xx -> `PersistenceBackendUnavailableError`; readable but non-durable or non-atomic -> `PersistenceCapabilityError`; unsupported schema -> `PersistenceSchemaError`.
+  - `transition()` now negotiates *before* `_event_reference()`, so a non-durable / non-atomic / unknown-schema / unavailable service is refused before any write and before a trusted payload producer runs.
+  - New `read_checkpoint(run_id, checkpoint_id) -> TransitionCheckpoint`: 404 -> `RecordNotFoundError`, foreign/other-run or unrepresentable reply -> `PersistenceSchemaError`, 401/403 -> `PersistenceTransitionError`, unavailable/transport -> `PersistenceBackendUnavailableError`. Reads never raise the outcome-unknown error because nothing is written.
+
+  Tests
+  - `tests/unit/test_v1_postgres_client.py`: capabilities auth/path/strict-schema/malformed/503/403; checkpoint path+bearer+mapping, identifier mismatch, bad digest/stateRef, 404/503, raw-byte bound.
+  - `tests/unit/test_v1_postgres_transition_port.py`: fixture now serves `/v1/capabilities` and checkpoints; new cases for malformed report, non-durable/non-atomic (asserting zero mutations and zero producer calls), unavailable/rejected-scope negotiation, checkpoint mapping/scope/typed failures/non-UUID refusal; existing health-based assertions re-pointed at `capabilities_calls`. One adjacent fix: `lambda _event` -> `lambda event` because strict Pyright rejects the parameter name mismatch against the `EventReferenceProducer` protocol (pre-existing error in that file).
+
+  Docs
+  - `docs/database/postgres-python-client.md`, `docs/database/postgres-transition-port.md`: routes, capability-vs-readiness distinction, negotiation-before-write/producer ordering, checkpoint scoping and mapping, error tables, updated status/limitations.
+
+Verification actually run (macOS arm64, project uv env)
+  - `uv run pytest tests/unit/test_v1_postgres_client.py -q` -> 77 passed
+  - `uv run pytest tests/unit/test_v1_postgres_transition_port.py -q` -> 33 passed
+  - `uv run pytest -q` (whole suite) -> 1957 passed
+  - `uv run ruff check .` -> All checks passed; `ruff format --check` on the four touched Python files -> already formatted
+  - `uv run pyright` (project-wide, strict config) -> 0 errors, 0 warnings
+  - Not run: any live TLS/PostgreSQL interop. The prior loopback record predates this revision, and the docs now say so rather than implying coverage.
+
+LANE NOTES
+  - Assumed policy for this port: durable AND atomic_transitions AND schema in [1,1] are all required; a readable report lacking either guarantee is a capability refusal (`PersistenceCapabilityError`, a `PersistenceTransitionError` subclass), not an availability error — so callers can distinguish "retry later" from "this backend will never be admitted".
+  - `TransitionCheckpoint` has no `createdAt`; the wire timestamp is deliberately dropped rather than invented, and owner/tenant scoping stays enforced server-side plus the client's identifier re-check (the checkpoint envelope carries no owner fields).
+  - Negotiation is intentionally uncached: one extra authenticated GET per transition. If the orchestrator prefers caching, that is a policy change, not an implementation detail, and would need a staleness story.
+  - Capabilities `schemaVersion` is strict at the wire layer (a JSON string is a protocol error) while range policy stays in `PersistenceCapabilities`, so a future schema 2 is reported as unsupported rather than unparsable.
+  - Working tree contains other workers' unrelated modifications (runtime/sqlite/architecture docs, new untracked files); none were touched. `dream_build.md` is modified by someone else and was not edited by me.
+  - Open for orchestrator: live TLS interop against a migrated PostgreSQL 16.16 instance to confirm the authenticated negotiation and checkpoint read on the real handler.
+
+session_id: local-059f8bc7b5b33dbfd1bf4a2d73ee8ba5754a89fef895444fac917b7d1866257f
+EXIT=0

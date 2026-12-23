@@ -1,0 +1,230 @@
+ds: lane 'p03-stream-bounds-r20261130' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p03-stream-bounds-r20261130.md
+│ tests/unit/test_v1_provider_stream_bounds.py
+│ @@ -0,0 +1,176 @@
+│ +"""Bounded line/frame decoding: byte ceilings hold for unterminated streams (YANTRA 5.4-5.6)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +from collections.abc import AsyncIterator, Sequence
+│ +
+│ +import httpx
+│ +import pytest
+│ +
+│ +from yantra.core.errors import ProviderProtocolError
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.providers.adapters.common import iter_sse_data
+│ +from yantra.providers.adapters.ollama import OllamaAdapter
+│ +from yantra.providers.base import GenerationSettings, ModelRequest, ModelStreamEventType
+│ +
+│ +
+│ +class _ChunkStream(httpx.AsyncByteStream):
+│ +    """Replay supplied byte chunks and record how many were actually consumed."""
+│ +
+│ +    def __init__(self, chunks: Sequence[bytes]) -> None:
+│ +        self.chunks = tuple(chunks)
+│ +        self.consumed = 0
+│ +        self.closed = False
+│ +
+│ +    async def __aiter__(self) -> AsyncIterator[bytes]:
+│ +        for chunk in self.chunks:
+│ +            self.consumed += 1
+│ +            yield chunk
+│ +
+│ +    async def aclose(self) -> None:
+│ +        self.closed = True
+│ +
+│ +
+│ +def _streaming_response(chunks: Sequence[bytes]) -> httpx.Response:
+│ +    return httpx.Response(
+│ +        200,
+│ +        headers={"content-type": "text/event-stream"},
+│ +        stream=_ChunkStream(chunks),
+│ +    )
+│ +
+│ +
+│ +def _fragment(raw: bytes, size: int = 1) -> list[bytes]:
+│ +    return [raw[index : index + size] for index in range(0, len(raw), size)]
+│ +
+│ +
+│ +def _ollama_request() -> ModelRequest:
+│ +    return ModelRequest(
+│ +        model_id="llama3.2:latest",
+│ +        messages=(Message(role=MessageRole.USER, content=(TextContent(text="hello"),)),),
+│ +        generation=GenerationSettings(max_output_tokens=8),
+│ +    )
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_sse_decoder_accepts_fragmented_delimiters_utf8_and_final_frame() -> None:
+│ +    body = (
+│ +        b": keep-alive\r\n"
+│ +        b'data: {"a":1}\r\n'
+│ +        b"\r\n"
+│ +        b'data: {"b":"h\xc3\xa9llo"}\n'
+│ +        b"data: second\n"
+│ +        b"\n"
+│ +        b'data: {"tail":true}'
+│ +    )
+│ +    response = _streaming_response(_fragment(body, 3))
+│ +
+│ +    frames = [frame async for frame in iter_sse_data(response, max_stream_bytes=4096)]
+│ +
+│ +    assert frames == ['{"a":1}', '{"b":"héllo"}\nsecond', '{"tail":true}']
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_sse_decoder_rejects_invalid_utf8_without_echoing_content() -> None:
+│ +    chunks = [b'data: {"canary":"', b"\xff", b'"}\n\n']
+│ +    response = _streaming_response(chunks)
+│ +
+│ +    with pytest.raises(ProviderProtocolError) as caught:
+│ … omitted 98 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/providers/adapters/common.py
+│ @@ -535,14 +535,53 @@
+│      return CredentialValidationResult(provider_id=provider_id, status=status, message=error.message)
+│
+│
+│ +def _decode_stream_line(raw: bytes, *, provider_id: str | None) -> str:
+│ +    if raw.endswith(b"\r"):
+│ +        raw = raw[:-1]
+│ +    try:
+│ +        return raw.decode("utf-8")
+│ +    except UnicodeDecodeError:
+│ +        raise ProviderProtocolError(
+│ +            "provider stream was not valid UTF-8", provider_id=provider_id
+│ +        ) from None
+│ +
+│ +
+│ +async def iter_bounded_lines(
+│ +    response: Any, *, max_bytes: int, provider_id: str | None = None
+│ +) -> AsyncIterator[str]:
+│ +    """Yield UTF-8 lines while counting bytes as they arrive.
+│ +
+│ +    The byte ceiling applies to the aggregate stream, so an unterminated line
+│ +    cannot be retained or decoded past it. LF and CRLF terminate lines; a
+│ +    trailing partial line is emitted at end of stream. Invalid UTF-8 is
+│ +    rejected without echoing any content.
+│ +    """
+│ +    total = 0
+│ +    pending = bytearray()
+│ +    async for chunk in response.aiter_bytes():
+│ +        total += len(chunk)
+│ +        if total > max_bytes:
+│ +            raise ProviderProtocolError(
+│ +                "provider stream exceeded configured size limit", provider_id=provider_id
+│ +            )
+│ +        pending.extend(chunk)
+│ +        start = 0
+│ +        while True:
+│ +            newline = pending.find(b"\n", start)
+│ +            if newline < 0:
+│ +                break
+│ +            yield _decode_stream_line(bytes(pending[start:newline]), provider_id=provider_id)
+│ +            start = newline + 1
+│ +        if start:
+│ +            del pending[:start]
+│ +    if pending:
+│ +        yield _decode_stream_line(bytes(pending), provider_id=provider_id)
+│ +
+│ +
+│  async def iter_sse_data(response: Any, *, max_stream_bytes: int) -> AsyncIterator[str]:
+│      """Yield SSE data fields with a total byte ceiling; never buffers the full stream."""
+│ -    total = 0
+│      data_lines: list[str] = []
+│ -    async for line in response.aiter_lines():
+│ -        total += len(line.encode("utf-8")) + 1
+│ -        if total > max_stream_bytes:
+│ -            raise ProviderProtocolError("provider stream exceeded configured size limit")
+│ +    async for line in iter_bounded_lines(response, max_bytes=max_stream_bytes):
+│          if line == "":
+│              if data_lines:
+│                  yield "\n".join(data_lines)
+│ src/yantra/providers/adapters/ollama.py
+│ @@ -17,7 +17,12 @@
+│      UnsupportedCapabilityError,
+│  )
+│  from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
+│ -from yantra.providers.adapters.common import chat_tools, is_json_object, text_content_parts
+│ +from yantra.providers.adapters.common import (
+│ +    chat_tools,
+│ +    is_json_object,
+│ +    iter_bounded_lines,
+│ +    text_content_parts,
+│ +)
+│  from yantra.providers.base import (
+│      FinishReason,
+│      ModelRequest,
+│ src/yantra/providers/adapters/ollama.py
+│ @@ -215,7 +215,6 @@
+│          return parse_ollama_response(payload, request)
+│
+│      async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
+│ -        total_bytes = 0
+│          async with self.stream_response(
+│              "POST",
+│              "api/chat",
+│ src/yantra/providers/adapters/ollama.py
+│ @@ -228,12 +228,9 @@
+│                  provider_id=self.provider_id,
+│                  model_id=request.model_id,
+│              )
+│ -            async for line in response.aiter_lines():
+│ -                total_bytes += len(line.encode("utf-8")) + 1
+│ -                if total_bytes > self._max_response_bytes:
+│ -                    raise ProviderProtocolError(
+│ -                        "Ollama stream exceeded configured size limit", provider_id=self.provider_id
+│ -                    )
+│ +            async for line in iter_bounded_lines(
+│ +                response, max_bytes=self._max_response_bytes, provider_id=self.provider_id
+│ +            ):
+│                  if not line:
+│                      continue
+│                  try:
+│ src/yantra/providers/adapters/ollama.py
+│ @@ -59,6 +59,7 @@
+│          base_url: str = "http://127.0.0.1:11434",
+│          client: httpx.AsyncClient | None = None,
+│          capability_overrides: Mapping[str, ProviderCapabilities] | None = None,
+│ +        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+│      ) -> None:
+│          super().__init__(
+│              "ollama",
+│ @@ -66,6 +67,7 @@
+│              credential_reference=None,
+│              trusted_hosts=frozenset({"localhost", "127.0.0.1", "::1"}),
+│              client=client,
+│ +            max_response_bytes=max_response_bytes,
+│          )
+│          self._capability_overrides = dict(capability_overrides or {})
+│          self._discovered_capabilities: dict[str, ProviderCapabilities] = {}
+│ src/yantra/providers/adapters/ollama.py
+│ @@ -32,7 +32,7 @@
+│      ToolCallDelta,
+│  )
+│  from yantra.providers.catalog import ModelCatalogEntry
+│ -from yantra.providers.http import HttpxProvider
+│ +from yantra.providers.http import DEFAULT_MAX_RESPONSE_BYTES, HttpxProvider
+│  from yantra.providers.validation import CredentialValidationResult, CredentialValidationStatus
+│
+│
+│ docs/specifications/model-provider-contract.md
+│ @@ -3,3 +3,5 @@
+│  An adapter implements the async `ModelProvider` contract (`provider_id`, declared `ProviderCapabilities`, and `complete(ModelRequest)`); streaming is an optional `StreamingModelProvider` contract. Catalog discovery and credential validation are optional adapter methods. Request includes normalized messages/content blocks, model selection, capability requirements, generation settings, output schema if supported, request ID, and deadline. Response preserves provider/model/request identity, content blocks, tool proposals, finish reason, nullable token usage, and only allowlisted metadata.
+│
+│  Capability set is explicit and deployment-specific: streaming, tool calls, structured output, cancellation, context limit, and usage may be unknown. Unknown does not mean supported; a required capability must be positively declared and otherwise fails before sending. An assistant response may contain no visible text when it has tool calls or non-empty provider-namespaced reasoning metadata; the adapter must not fabricate text. Refusal-only chat responses normalize the provider's visible refusal text. An otherwise empty response remains a protocol error with field/type diagnostics. Provider fallback is an explicitly approved gateway policy, never implicit adapter behavior. Credentials resolve at call time from a secret source and are excluded from persistence/logging. Provider errors map to stable typed categories: authentication, authorization, quota/rate-limit, timeout, unavailable/network, invalid request, model unavailable, unsupported capability, refusal, and unknown. YANTRA-002 provider HTTP tests use mocks; no live-compatibility claim is made.
+│ +
+│ +Stream transports apply their byte ceiling to wire-decoded bytes as they arrive, before any line or SSE frame is retained or decoded, so an unterminated line or frame cannot exceed the limit by buffering until end of stream. Lines are split on LF with an optional trailing CR, fragmented UTF-8 and delimiters may span chunks, a final partial line is emitted at end of stream, and SSE comments/event fields are ignored while multiple `data:` lines join into one frame. Invalid UTF-8 and over-limit streams raise the typed provider protocol error without echoing stream contents. OpenAI-compatible, Gemini and Anthropic SSE adapters share this decoder, and the Ollama NDJSON stream uses the same bounded line reader.
+Files: common.py:538-599 (new `_decode_stream_line`/`iter_bounded_lines`, `aiter_bytes`-based SSE framing, byte check before retain, strict UTF-8), ollama.py:62/70/233 (NDJSON now uses shared bounded reader; optional `max_response_bytes` ctor arg), tests/unit/test_v1_provider_stream_bounds.py (7 tests), docs/specifications/model-provider-contract.md:5.
+Red: 5 failed initially (invalid UTF-8, unterminated-line abort x2, Ollama x2) — old `aiter_lines` buffered a whole unterminated line.
+Green: focused 7 passed; test_provider_adapters+transport 39 passed; full suite 487 passed; ruff check/format clean; pyright strict 0 errors via explicit `uv run python` interpreter.
+Assumptions: LF/CRLF-only line splitting (NDJSON previously also split on bare CR via httpx); per-line bound equals the aggregate ceiling since the check precedes retention; Ollama constructor gained a keyword-only `max_response_bytes` (default unchanged) for testability.
+Gaps: no live providers (offline mock parity only); Windows/macOS parity not separately exercised; per-frame byte accounting is not isolated from the aggregate ceiling.
+LANE NOTES:
+- SSE adapters (openai, openai_compatible, anthropic, gemini) all funnel through `common.iter_sse_data`; keep the byte check before `pending.extend` so a single oversized chunk is never retained.
+- Ollama NDJSON uses `iter_bounded_lines`, not SSE framing, so `data:` parsing must not be added there.
+- Provider stream size errors must stay value-free; tests assert canary/raw markers never appear in `str(error)`.
+
+session_id: local-4b14935b36cb10197f9842f0f4ff21e5435b34447f65c5bcea264569b01d93f6
+EXIT=0

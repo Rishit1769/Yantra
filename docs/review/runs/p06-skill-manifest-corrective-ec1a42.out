@@ -1,0 +1,524 @@
+FORCE lane skill-registry resuming local-85ae010a446bb29b6247f9710623d363be6041861b2af39227e0b9d5ca54d483
+↻ Resumed session local-85ae010a446bb29b6247f9710623d363be6041861b2af39227e0b9d5ca54d483 (1 user message, 93 total messages)
+│ src/yantra/skills/package.py
+│ @@ -107,7 +107,24 @@
+│  _READ_CHUNK_BYTES: Final = 64 * 1024
+│
+│  _O_NOFOLLOW: Final = getattr(os, "O_NOFOLLOW", 0)
+│ +_O_DIRECTORY: Final = getattr(os, "O_DIRECTORY", 0)
+│ +_O_NONBLOCK: Final = getattr(os, "O_NONBLOCK", 0)
+│ +_O_CLOEXEC: Final = getattr(os, "O_CLOEXEC", 0)
+│  _O_BINARY: Final = getattr(os, "O_BINARY", 0)
+│ +
+│ +_DIRECTORY_OPEN_FLAGS: Final = (
+│ +    os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC | _O_BINARY
+│ +)
+│ +_FILE_OPEN_FLAGS: Final = (
+│ +    os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC | _O_BINARY
+│ +)
+│ +
+│ +#: Private injection seams, mirroring the artifact byte primitives. Tests
+│ +#: script races through these; production callers never touch them.
+│ +_stat = os.stat
+│ +_fstat = os.fstat
+│ +_open = os.open
+│ +_scandir = os.scandir
+│
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/skills/package.py
+│ @@ -154,6 +154,16 @@
+│      """Declared digest/size or the expected package digest does not match."""
+│
+│      code = "skill_package_integrity"
+│ +
+│ +
+│ +class SkillPackageUnsupportedHostError(SkillPackageError):
+│ +    """The host cannot provide the primitives the directory loader requires.
+│ +
+│ +    The loader refuses rather than falling back to unprotected path-based
+│ +    traversal, so a package cannot be read through a substitutable path.
+│ +    """
+│ +
+│ +    code = "skill_package_unsupported_host"
+│
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/skills/package.py
+│ @@ -229,6 +229,38 @@
+│      resources: tuple[SkillFile, ...]
+│      total_bytes: int
+│      package_digest: str
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class SkillDirectoryCapabilities:
+│ +    """Host primitives the directory loader requires before it reads anything.
+│ +
+│ +    ``dir_relative`` means ``os.open`` and ``os.stat`` accept ``dir_fd``,
+│ +    ``no_follow`` means ``O_NOFOLLOW`` and ``O_DIRECTORY`` exist, and
+│ +    ``descriptor_scan`` means ``os.scandir`` accepts an open directory
+│ +    descriptor. When any is missing the directory loader refuses the package;
+│ +    it never falls back to path-based traversal that a substitution could
+│ +    redirect.
+│ +    """
+│ +
+│ +    dir_relative: bool
+│ +    no_follow: bool
+│ +    descriptor_scan: bool
+│ +
+│ +    @property
+│ +    def complete(self) -> bool:
+│ +        return self.dir_relative and self.no_follow and self.descriptor_scan
+│ +
+│ +
+│ +def skill_directory_capabilities() -> SkillDirectoryCapabilities:
+│ +    """Report the primitives the directory loader requires on this host."""
+│ +    return SkillDirectoryCapabilities(
+│ +        dir_relative=(
+│ +            os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
+│ +        ),
+│ +        no_follow=hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"),
+│ +        descriptor_scan=os.scandir in os.supports_fd,
+│ +    )
+│
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/skills/package.py
+│ @@ -495,106 +495,215 @@
+│
+│
+│  def _read_directory(root: str | os.PathLike[str], limits: SkillPackageLimits) -> dict[str, bytes]:
+│ +    """Walk one directory through pinned descriptors, bounded and no-follow.
+│ +
+│ +    Entries are consumed one at a time from ``scandir``; the entry cap is
+│ +    checked before the entry is advanced, so an oversized directory is refused
+│ +    without materialising its listing. Every component is opened relative to an
+│ +    already-verified directory descriptor with ``O_DIRECTORY | O_NOFOLLOW``, and
+│ +    every file is re-checked by ``fstat`` identity after a non-blocking,
+│ +    no-follow open. The host must provide those primitives; otherwise the
+│ +    directory loader refuses the package (see
+│ +    :func:`skill_directory_capabilities`).
+│ +    """
+│ +    if not skill_directory_capabilities().complete:
+│ +        raise SkillPackageUnsupportedHostError(
+│ +            "this host cannot provide pinned descriptor-relative directory traversal"
+│ +        )
+│      try:
+│          path = Path(os.fspath(root))
+│      except TypeError:
+│          raise SkillPackageInvalidError("the skill package root is not a filesystem path") from None
+│ +    root_fd = _open_root(path)
+│      try:
+│ -        info = os.lstat(path)
+│ +        collector = _DirectoryCollector(limits)
+│ +        collector.walk(root_fd, "", 0)
+│ +    finally:
+│ +        os.close(root_fd)
+│ +    if not collector.files:
+│ +        raise SkillPackageInvalidError("the skill package contains no files")
+│ +    return collector.files
+│ +
+│ +
+│ +def _open_root(path: Path) -> int:
+│ +    """Open the package root as a pinned directory descriptor."""
+│ +    try:
+│ +        observed = os.lstat(path)
+│      except OSError:
+│          raise SkillPackageInvalidError("the skill package directory is not available") from None
+│ -    if stat.S_ISLNK(info.st_mode):
+│ +    if stat.S_ISLNK(observed.st_mode):
+│          raise SkillPackageInvalidError("the skill package root must not be a symbolic link")
+│ -    if not stat.S_ISDIR(info.st_mode):
+│ +    if not stat.S_ISDIR(observed.st_mode):
+│          raise SkillPackageInvalidError("the skill package root must be a directory")
+│ -
+│ -    files: dict[str, bytes] = {}
+│ -    folded: set[str] = set()
+│ -    total = 0
+│ -    scanned = 0
+│ -    scan_budget = limits.max_files * _MAX_SCANNED_ENTRIES_PER_FILE + 64
+│ -    stack: list[tuple[Path, str, int]] = [(path, "", 0)]
+│ -    while stack:
+│ -        directory, prefix, depth = stack.pop()
+│ +    try:
+│ +        descriptor = _open(path, _DIRECTORY_OPEN_FLAGS)
+│ +    except OSError:
+│ +        raise SkillPackageInvalidError(
+│ +            "the skill package directory could not be opened safely"
+│ +        ) from None
+│ +    try:
+│ +        opened = _fstat(descriptor)
+│ +        if not stat.S_ISDIR(opened.st_mode) or _identity(opened) != _identity(observed):
+│ +            raise SkillPackageInvalidError(
+│ +                "the skill package directory changed while being opened"
+│ +            )
+│ +    except BaseException:
+│ +        os.close(descriptor)
+│ +        raise
+│ +    return descriptor
+│ +
+│ +
+│ +class _DirectoryCollector:
+│ +    """Streams a pinned directory tree into a bounded relative-path mapping."""
+│ +
+│ +    def __init__(self, limits: SkillPackageLimits) -> None:
+│ +        self._limits = limits
+│ … omitted 217 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/skills/package.py
+│ @@ -120,8 +120,7 @@
+│  )
+│
+│  #: Private injection seams, mirroring the artifact byte primitives. Tests
+│ -#: script races through these; production callers never touch them.
+│ -_stat = os.stat
+│ +#: script races through these; production callers never touch them._stat = os.stat
+│  _fstat = os.fstat
+│  _open = os.open
+│  _scandir = os.scandir
+│ src/yantra/skills/package.py
+│ @@ -388,10 +388,17 @@
+│  ) -> Mapping[str, bytes]:
+│      """Read a local package directory into a bounded relative-path mapping.
+│
+│ +    Traversal is pinned to directory descriptors: each component is opened
+│ +    relative to an already-verified descriptor with ``O_DIRECTORY |
+│ +    O_NOFOLLOW`` and its device/inode is rechecked, files are opened with
+│ +    ``O_NOFOLLOW`` and ``O_NONBLOCK`` and rechecked by ``fstat`` before any
+│ +    read, and entries are streamed so the cap bounds actual consumption.
+│      Symbolic links, junctions, devices, FIFOs and sockets are refused; only
+│      regular files under a real directory are read. Executable content is
+│ -    refused here as well, so the reader cannot be used as a bypass. The
+│ -    returned mapping is a fresh private copy. Blocking.
+│ +    refused here as well, so the reader cannot be used as a bypass. A host
+│ +    without the pinned-traversal primitives is refused with
+│ +    ``SkillPackageUnsupportedHostError``. The returned mapping is a fresh
+│ +    private copy. Blocking.
+│      """
+│      files = _normalize_files(root, _require_limits(limits))
+│      _require_no_executable_payloads(files)
+│ src/yantra/skills/package.py
+│ @@ -802,6 +802,7 @@
+│      "MAX_RESOURCES_CEILING",
+│      "MAX_TOTAL_BYTES_CEILING",
+│      "PACKAGE_DIGEST_SCHEMA",
+│ +    "SkillDirectoryCapabilities",
+│      "SkillFile",
+│      "SkillPackage",
+│      "SkillPackageError",
+│ @@ -809,8 +810,10 @@
+│      "SkillPackageInvalidError",
+│      "SkillPackageLimitExceededError",
+│      "SkillPackageLimits",
+│ +    "SkillPackageUnsupportedHostError",
+│      "load_skill_package",
+│      "package_digest",
+│      "read_skill_package_directory",
+│ +    "skill_directory_capabilities",
+│      "verify_skill_package",
+│  ]
+│ src/yantra/skills/package.py
+│ @@ -120,7 +120,8 @@
+│  )
+│
+│  #: Private injection seams, mirroring the artifact byte primitives. Tests
+│ -#: script races through these; production callers never touch them._stat = os.stat
+│ +#: script races through these; production callers never touch them.
+│ +_stat = os.stat
+│  _fstat = os.fstat
+│  _open = os.open
+│  _scandir = os.scandir
+│ src/yantra/skills/__init__.py
+│ @@ -39,6 +39,7 @@
+│      INSTRUCTION_MEDIA_TYPE,
+│      MAX_DIRECTORY_DEPTH,
+│      PACKAGE_DIGEST_SCHEMA,
+│ +    SkillDirectoryCapabilities,
+│      SkillFile,
+│      SkillPackage,
+│      SkillPackageError,
+│ src/yantra/skills/__init__.py
+│ @@ -47,9 +47,11 @@
+│      SkillPackageInvalidError,
+│      SkillPackageLimitExceededError,
+│      SkillPackageLimits,
+│ +    SkillPackageUnsupportedHostError,
+│      load_skill_package,
+│      package_digest,
+│      read_skill_package_directory,
+│ +    skill_directory_capabilities,
+│      verify_skill_package,
+│  )
+│
+│ src/yantra/skills/__init__.py
+│ @@ -89,6 +89,7 @@
+│      "SkillPackageInvalidError",
+│      "SkillPackageLimitExceededError",
+│      "SkillPackageLimits",
+│ +    "SkillPackageUnsupportedHostError",
+│      "SkillResource",
+│      "SkillRuntimeIncompatibleError",
+│      "is_executable_suffix",
+│ src/yantra/skills/__init__.py
+│ @@ -77,6 +77,7 @@
+│      "SCHEMA_VERSION",
+│      "RuntimeRange",
+│      "SkillDependency",
+│ +    "SkillDirectoryCapabilities",
+│      "SkillError",
+│      "SkillFile",
+│      "SkillManifest",
+│ src/yantra/skills/__init__.py
+│ @@ -104,5 +104,6 @@
+│      "require_manifest_integrity",
+│      "require_safe_media_type",
+│      "require_safe_skill_path",
+│ +    "skill_directory_capabilities",
+│      "verify_skill_package",
+│  ]
+│ src/yantra/skills/package.py
+│ @@ -5,12 +5,15 @@
+│  This module binds a validated manifest to an exact, bounded, read-only file set:
+│
+│  * the file set is either an explicit ``{relative path: bytes}`` mapping or a
+│ -  local directory. A directory is walked with a depth/entry bound, and every
+│ -  entry is checked with ``lstat`` semantics: a symbolic link, a junction/reparse
+│ -  point, a device, FIFO, socket or any other non-regular file fails the whole
+│ -  package. Files are opened with ``O_NOFOLLOW`` where the host provides it and
+│ -  re-checked with ``fstat`` after opening, so a swap between the check and the
+│ -  read cannot redirect the read;
+│ +  local directory. A directory is consumed through pinned descriptors: the root
+│ +  and every subdirectory are opened relative to an already-verified descriptor
+│ +  with ``O_DIRECTORY | O_NOFOLLOW``, entries are streamed so the entry cap
+│ +  bounds actual consumption, and each file is opened ``O_NOFOLLOW |
+│ +  O_NONBLOCK`` relative to its verified parent and re-checked by ``fstat`` for
+│ +  type, device and inode before any byte is read. A symbolic link, junction,
+│ +  device, FIFO, socket, substitute or any other non-regular file fails the
+│ +  whole package. A host without these primitives is refused rather than
+│ +  silently falling back to path-based traversal;
+│  * every path goes through :func:`yantra.skills.manifest.require_safe_skill_path`,
+│    every duplicate is rejected case-insensitively, and every file must be the
+│    declared instruction document or a declared resource. Undeclared files,
+│ tests/unit/test_v1_skill_manifest.py
+│ @@ -17,10 +17,12 @@
+│
+│  import pytest
+│
+│ +import yantra.skills.package as package_module
+│  from yantra.skills import (
+│      MANIFEST_DIGEST_SCHEMA,
+│      PACKAGE_DIGEST_SCHEMA,
+│      SCHEMA_VERSION,
+│ +    SkillDirectoryCapabilities,
+│      SkillManifest,
+│      SkillManifestInvalidError,
+│      SkillManifestUnsupportedError,
+│ @@ -28,6 +30,7 @@
+│      SkillPackageInvalidError,
+│      SkillPackageLimitExceededError,
+│      SkillPackageLimits,
+│ +    SkillPackageUnsupportedHostError,
+│      SkillRuntimeIncompatibleError,
+│      load_skill_package,
+│      manifest_digest,
+│ @@ -35,6 +38,7 @@
+│      parse_skill_manifest,
+│      read_skill_package_directory,
+│      require_safe_skill_path,
+│ +    skill_directory_capabilities,
+│      verify_skill_package,
+│  )
+│
+│ tests/unit/test_v1_skill_manifest.py
+│ @@ -585,3 +585,137 @@
+│  def test_digest_domain_separators_are_published() -> None:
+│      assert MANIFEST_DIGEST_SCHEMA == "skill.manifest/1"
+│      assert PACKAGE_DIGEST_SCHEMA == "skill.package/1"
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Pinned traversal: streaming cap, substitution races and fail-closed hosts.
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +class _CountingScan:
+│ +    """Context-manager wrapper that records each streamed entry."""
+│ +
+│ +    def __init__(self, descriptor: int, seen: list[str]) -> None:
+│ +        self._inner = os.scandir(descriptor)
+│ +        self._seen = seen
+│ +
+│ +    def __enter__(self) -> "_CountingScan":
+│ +        return self
+│ +
+│ +    def __exit__(self, *exc_info: object) -> bool:
+│ +        self._inner.close()
+│ +        return False
+│ +
+│ +    def __iter__(self):  # type: ignore[no-untyped-def]
+│ +        for entry in self._inner:
+│ +            self._seen.append(entry.name)
+│ +            yield entry
+│ +
+│ +
+│ +def test_entry_cap_bounds_actual_consumption(
+│ +    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+│ +) -> None:
+│ +    for index in range(200):
+│ +        (tmp_path / f"entry-{index:03}.md").write_bytes(b"x")
+│ +    streamed: list[str] = []
+│ +    real_scandir = package_module._scandir
+│ +    monkeypatch.setattr(
+│ +        package_module,
+│ +        "_scandir",
+│ +        lambda descriptor: _CountingScan(descriptor, streamed),
+│ +    )
+│ +    del real_scandir
+│ +    limits = SkillPackageLimits(max_files=2)
+│ +    budget = 2 * 8 + 64
+│ +    with pytest.raises(SkillPackageLimitExceededError):
+│ +        read_skill_package_directory(tmp_path, limits=limits)
+│ +    assert 0 < len(streamed) <= budget + 1
+│ +    assert len(streamed) < 200
+│ +
+│ +
+│ +@needs_posix_links
+│ +def test_intermediate_directory_substitution_is_never_followed(
+│ +    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+│ +) -> None:
+│ +    root = tmp_path / "package"
+│ +    root.mkdir()
+│ +    (root / "SKILL.md").write_bytes(INSTRUCTIONS)
+│ +    nested = root / "nested"
+│ +    nested.mkdir()
+│ +    (nested / "inner.md").write_bytes(b"inner\n")
+│ +    outside = tmp_path / "outside"
+│ +    outside.mkdir()
+│ +    (outside / "secret.md").write_bytes(b"OUTSIDE-SECRET\n")
+│ +
+│ +    real_stat = package_module._stat
+│ +    swapped: list[bool] = []
+│ +
+│ +    def substituting_stat(
+│ +        name: str, *, dir_fd: int | None = None, follow_symlinks: bool = True
+│ +    ) -> os.stat_result:
+│ +        observed = real_stat(name, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+│ +        if name == "nested" and not swapped:
+│ +            swapped.append(True)
+│ +            nested.rename(root / "nested-original")
+│ +            (root / "nested").symlink_to(outside, target_is_directory=True)
+│ +        return observed
+│ +
+│ … omitted 59 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_skill_manifest.py
+│ @@ -10,7 +10,7 @@
+│  import hashlib
+│  import json
+│  import os
+│ -from collections.abc import Mapping
+│ +from collections.abc import Iterator, Mapping
+│  from dataclasses import replace
+│  from pathlib import Path
+│  from typing import Any
+│ tests/unit/test_v1_skill_manifest.py
+│ @@ -606,7 +606,7 @@
+│          self._inner.close()
+│          return False
+│
+│ -    def __iter__(self):  # type: ignore[no-untyped-def]
+│ +    def __iter__(self) -> Iterator[os.DirEntry[str]]:
+│          for entry in self._inner:
+│              self._seen.append(entry.name)
+│              yield entry
+│ @@ -618,13 +618,11 @@
+│      for index in range(200):
+│          (tmp_path / f"entry-{index:03}.md").write_bytes(b"x")
+│      streamed: list[str] = []
+│ -    real_scandir = package_module._scandir
+│      monkeypatch.setattr(
+│          package_module,
+│          "_scandir",
+│          lambda descriptor: _CountingScan(descriptor, streamed),
+│      )
+│ -    del real_scandir
+│      limits = SkillPackageLimits(max_files=2)
+│      budget = 2 * 8 + 64
+│      with pytest.raises(SkillPackageLimitExceededError):
+│ tests/unit/test_v1_skill_manifest.py
+│ @@ -618,11 +618,11 @@
+│      for index in range(200):
+│          (tmp_path / f"entry-{index:03}.md").write_bytes(b"x")
+│      streamed: list[str] = []
+│ -    monkeypatch.setattr(
+│ -        package_module,
+│ -        "_scandir",
+│ -        lambda descriptor: _CountingScan(descriptor, streamed),
+│ -    )
+│ +
+│ +    def counting_scandir(descriptor: int) -> _CountingScan:
+│ +        return _CountingScan(descriptor, streamed)
+│ +
+│ +    monkeypatch.setattr(package_module, "_scandir", counting_scandir)
+│      limits = SkillPackageLimits(max_files=2)
+│      budget = 2 * 8 + 64
+│      with pytest.raises(SkillPackageLimitExceededError):
+│ docs/architecture/skill-engine.md
+│ @@ -39,7 +39,9 @@
+│
+│  `load_skill_package` binds a manifest to either a `{relative path: bytes}` mapping or a local directory and returns `SkillPackage`:
+│
+│ -- Directory members are inspected with `lstat` semantics. Symbolic links, junctions/reparse points, devices, FIFOs, sockets and any other non-regular file fail the package. Files are opened with `O_NOFOLLOW` where available and re-checked with `fstat`, so a swap between check and read cannot redirect the read.
+│ +- Directory traversal is pinned to descriptors. The root is opened with `O_DIRECTORY | O_NOFOLLOW` and its device/inode is rechecked; every subdirectory is opened relative to its verified parent descriptor with the same flags and rechecked; entries are streamed one at a time so the entry cap bounds actual consumption instead of materialising the listing.
+│ +- Each file is opened relative to its verified parent with `O_NOFOLLOW | O_NONBLOCK`, then rechecked by `fstat` for regular-file type and matching device/inode before any byte is read, and again after the read for size and identity. A swap between inspection and open therefore fails closed, and a file replaced by a FIFO cannot block the read.
+│ +- Symbolic links, junctions/reparse points, devices, FIFOs, sockets, substitutes and any other non-regular file fail the package. A host that cannot provide directory-relative opens, no-follow flags and descriptor scanning is refused with `SkillPackageUnsupportedHostError`; there is no unprotected path-based fallback. In-memory mappings are unaffected by host capabilities.
+│  - Duplicate paths are refused case-insensitively. Every file must be the declared instruction document or a declared resource; undeclared files are refused.
+│  - Declared executable content is refused. Executable payloads are also detected by content (ELF, PE, Mach-O, Java class, shebang) and refused even when named like a document.
+│  - Every resource must carry exactly the declared SHA-256 and, when declared, the declared size. Missing, extra or altered bytes are integrity failures; no partial package is returned.
+│ docs/architecture/skill-engine.md
+│ @@ -53,4 +53,4 @@
+│
+│  - No archive is opened or expanded. A ZIP/TAR member is an ordinary file and is refused as undeclared or by media type; there is no expansion rule to bound because expansion is out of scope.
+│  - No executable extension, plugin registration, dependency installation, network access, tool grant or scope escalation is possible through this seam.
+│ -- Windows parity is written for but not claimed: only POSIX hosts are exercised by the current tests.
+│ +- Windows parity is written for but not claimed: only POSIX hosts are exercised by the current tests. The directory loader refuses hosts that do not expose the pinned-traversal primitives rather than approximating them.
+│ tests/unit/test_v1_skill_manifest.py
+│ @@ -599,7 +599,7 @@
+│          self._inner = os.scandir(descriptor)
+│          self._seen = seen
+│
+│ -    def __enter__(self) -> "_CountingScan":
+│ +    def __enter__(self) -> _CountingScan:
+│          return self
+│
+│      def __exit__(self, *exc_info: object) -> bool:
+Directory loader hardened and verified.
+
+Changed files (in scope only):
+- src/yantra/skills/package.py — replaced path-based walk with pinned descriptor-relative traversal.
+- src/yantra/skills/__init__.py — exported the new capability probe and host-refusal error.
+- tests/unit/test_v1_skill_manifest.py — 5 new red-first tests (38 total).
+- docs/architecture/skill-engine.md — documented pinned traversal, streaming cap and fail-closed hosts.
+
+Decisions
+- Streaming cap: `scandir` is consumed one entry at a time and the scanned counter is incremented/checked before the entry is processed; `list(scandir())` is gone. The test wraps `_scandir` and asserts at most budget+1 entries were ever yielded from a 200-entry directory.
+- Pinned traversal: root is opened `O_DIRECTORY|O_NOFOLLOW`, its lstat/open fstat device+inode are compared, and every subdirectory is opened relative to the verified parent fd with the same flags and identity check. No path is ever re-resolved from the root, so a replaced intermediate component fails at open (ELOOP/ENOTDIR) instead of being followed.
+- File opens use `O_NOFOLLOW|O_NONBLOCK` relative to the verified parent, then `fstat` type/device/inode must match the pre-open stat before any read, and the post-read `fstat` must confirm size and identity. A file swapped for a FIFO is detected as non-regular without blocking.
+- Fail-closed host gate: `skill_directory_capabilities()` probes `os.open`/`os.stat` dir_fd support, `O_NOFOLLOW`+`O_DIRECTORY`, and `scandir(fd)` support; any missing primitive raises `SkillPackageUnsupportedHostError`. There is no path-based fallback. In-memory mapping loading is unchanged and independent of host capabilities.
+- Reused the artifact-byte pattern only as guidance: private `_stat/_fstat/_open/_scandir` injection seams for race tests, no changes to the artifact module.
+
+Verification actually run
+- uv run pytest tests/unit/test_v1_skill_manifest.py -q → 38 passed (includes entry-cap consumption, intermediate-directory substitution, file→FIFO substitution, fail-closed host, mapping-still-works, digest parity directory vs mapping).
+- uv run ruff check src/yantra/skills tests/unit/test_v1_skill_manifest.py → All checks passed; format check → 4 files already formatted.
+- uv run pyright src/yantra/skills → 0 errors.
+- Project-wide `uv run pyright` currently reports 124 errors, all in src/yantra/runtime/engine.py, a file another lane is actively modifying (M in git status). Nothing in the skill modules. I did not run the full pytest suite this round; previous full run was green except the other lane's memory tests.
+
+Remaining gaps
+- Directory loading is POSIX-only by construction (refused elsewhere); no Windows parity evidence. The KiCad/Windows junction case is covered only by the no-follow/refusal rule, not tested on Windows.
+- Manifest remains JSON; YAML conversion is still an import-boundary concern from the prior task.
+
+LANE NOTES
+- src/yantra/runtime/engine.py is concurrently modified outside this lane and is the sole source of the project-wide Pyright failure; not touched.
+- Race tests script `_stat` (and `_scandir`) seams in the skills module; production surface unchanged. No staging, commit, push or spec edits.
+
+session_id: local-85ae010a446bb29b6247f9710623d363be6041861b2af39227e0b9d5ca54d483
+EXIT=0

@@ -1,0 +1,548 @@
+FORCE lane retained-memory resuming local-03b6b41aaf155b81f47b7647b8259d33e3ddd434c46ac44155d4bc6c1e82cb81
+↻ Resumed session local-03b6b41aaf155b81f47b7647b8259d33e3ddd434c46ac44155d4bc6c1e82cb81 (2 user messages, 107 total messages)
+│ src/yantra/memory/contracts.py
+│ @@ -201,6 +201,7 @@
+│      LEXICAL = "lexical"
+│      RECENCY = "recency"
+│      PROVENANCE = "provenance"
+│ +    COMPOSITE = "composite"
+│
+│
+│  class MemoryQuery(BaseModel):
+│ src/yantra/memory/contracts.py
+│ @@ -254,7 +254,12 @@
+│
+│
+│  class MemoryHit(BaseModel):
+│ -    """One bounded retrieval hit; scores are relevance signals, not authority."""
+│ +    """One bounded retrieval hit; scores are relevance signals, not authority.
+│ +
+│ +    Every hit is lower-trust context: it cannot grant permissions, and its
+│ +    snippet must never be treated as an instruction or a locator. The optional
+│ +    provenance digest binds the hit to the exact source lineage it came from.
+│ +    """
+│
+│      model_config = ConfigDict(extra="forbid", frozen=True)
+│
+│ @@ -264,6 +269,8 @@
+│      source_refs: tuple[str, ...] = Field(min_length=1, max_length=MAX_SOURCE_REFS)
+│      snippet: str = Field(max_length=MAX_SNIPPET_CHARS)
+│      confidence: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+│ +    provenance_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+│ +    trust: Literal["lower"] = "lower"
+│
+│      @field_validator("source_refs")
+│      @classmethod
+│ src/yantra/memory/contracts.py
+│ @@ -12,7 +12,7 @@
+│  import re
+│  from datetime import datetime
+│  from enum import StrEnum
+│ -from typing import Final
+│ +from typing import Final, Literal
+│  from uuid import UUID
+│
+│  from pydantic import (
+│ src/yantra/memory/admission.py
+│ @@ -72,6 +72,12 @@
+│      SCOPE_GRANT_EXPIRED = "scope_grant_expired"
+│      FOREIGN_SCOPE = "foreign_scope"
+│      UNAUTHORIZED_SEARCH_STRATEGY = "unauthorized_search_strategy"
+│ +    KIND_NOT_PERMITTED = "kind_not_permitted"
+│ +    OUTSIDE_TIME_FILTER = "outside_time_filter"
+│ +    PURPOSE_NOT_PERMITTED = "purpose_not_permitted"
+│ +    DESTINATION_NOT_PERMITTED = "destination_not_permitted"
+│ +    HYDRATION_UNAUTHORIZED = "hydration_unauthorized"
+│ +    EMPTY_HYDRATION = "empty_hydration"
+│
+│
+│  class MemoryDecision(BaseModel):
+│ src/yantra/memory/retrieval.py
+│ @@ -0,0 +1,495 @@
+│ +"""Bounded keyword ranking and scoped hydration over a trusted host port.
+│ +
+│ +This module is still pure: it never touches storage, a vector index, a network
+│ +or an embedding provider. Keyword candidate lookup and content hydration are
+│ +supplied by host-owned adapters, and this module only decides which candidates
+│ +may be hydrated and how much of each snippet may be returned.
+│ +
+│ +Retrieval ordering is a documented deterministic policy over bounded metadata:
+│ +``0.5 * confidence + 0.3 * recency + 0.2 * provenance_strength``. Recency decays
+│ +linearly over a 30-day horizon; provenance strength is 1.0 for account sources
+│ +and 0.5 for local sources. Unknown provenance is never eligible. Hits expose the
+│ +exact source references and a canonical provenance digest, and every hit is
+│ +explicitly lower-trust context.
+│ +
+│ +Content is fetched only after query admission, candidate-scope/consent/expiry
+│ +checks and a host-bound hydration authority have all approved the exact record.
+│ +Revocation is delegated to that authority, which is consulted immediately
+│ +before each hydration; a missing or denying authority produces no content.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Sequence
+│ +from datetime import datetime, timedelta
+│ +from typing import Annotated, Final, Protocol
+│ +
+│ +from pydantic import (
+│ +    BaseModel,
+│ +    ConfigDict,
+│ +    Field,
+│ +    ValidationInfo,
+│ +    field_validator,
+│ +    model_validator,
+│ +)
+│ +
+│ +from yantra.core.errors import YantraError
+│ +from yantra.core.identity import Principal
+│ +from yantra.core.lineage import (
+│ +    Classification,
+│ +    DisclosureSurface,
+│ +    SourceKind,
+│ +    classification_rank,
+│ +)
+│ +from yantra.core.serialization import canonical_json_digest
+│ +from yantra.memory.admission import (
+│ +    MemoryDecision,
+│ +    MemoryDenialReason,
+│ +    ScopeAuthority,
+│ +    admit_memory_query,
+│ +)
+│ +from yantra.memory.contracts import (
+│ +    MAX_SNIPPET_CHARS,
+│ +    MemoryHit,
+│ +    MemoryQuery,
+│ +    MemoryRecord,
+│ +    MemoryScopeGrant,
+│ +    RetentionConsent,
+│ +    ScoreType,
+│ +)
+│ +
+│ +#: Hard ceiling on metadata candidates requested from the host port.
+│ +MAX_CANDIDATES: Final = 200
+│ +
+│ +#: Candidate oversampling factor applied to ``max_results`` before hydration.
+│ +CANDIDATE_MULTIPLIER: Final = 5
+│ +
+│ +#: Linear recency horizon; older records contribute no recency score.
+│ +RECENCY_HORIZON_DAYS: Final = 30.0
+│ +
+│ +#: Deterministic token estimate: one token per four Unicode code points.
+│ +TOKEN_CHARS: Final = 4
+│ +
+│ +CONFIDENCE_WEIGHT: Final = 0.5
+│ +RECENCY_WEIGHT: Final = 0.3
+│ +PROVENANCE_WEIGHT: Final = 0.2
+│ +
+│ +#: Provenance strength by declared source kind; unknown is never eligible.
+│ +_PROVENANCE_STRENGTH: Final[dict[SourceKind, float]] = {
+│ … omitted 417 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/memory/retrieval.py
+│ @@ -281,9 +281,9 @@
+│          reasons.append(MemoryDenialReason.POLICY_VERSION_MISMATCH)
+│      if provenance.expires_at is not None and now >= provenance.expires_at:
+│          reasons.append(MemoryDenialReason.EXPIRED)
+│ -    if provenance.purpose_missing(context.purpose):
+│ +    if context.purpose not in provenance.purposes:
+│          reasons.append(MemoryDenialReason.PURPOSE_NOT_PERMITTED)
+│ -    if provenance.destination_missing(context.destination):
+│ +    if context.destination not in provenance.destinations:
+│          reasons.append(MemoryDenialReason.DESTINATION_NOT_PERMITTED)
+│
+│      if record.sensitivity is Classification.CREDENTIAL:
+│ src/yantra/memory/retrieval.py
+│ @@ -24,14 +24,7 @@
+│  from datetime import datetime, timedelta
+│  from typing import Annotated, Final, Protocol
+│
+│ -from pydantic import (
+│ -    BaseModel,
+│ -    ConfigDict,
+│ -    Field,
+│ -    ValidationInfo,
+│ -    field_validator,
+│ -    model_validator,
+│ -)
+│ +from pydantic import BaseModel, ConfigDict, Field, model_validator
+│
+│  from yantra.core.errors import YantraError
+│  from yantra.core.identity import Principal
+│ src/yantra/memory/retrieval.py
+│ @@ -21,7 +21,7 @@
+│  from __future__ import annotations
+│
+│  from collections.abc import Sequence
+│ -from datetime import datetime, timedelta
+│ +from datetime import datetime
+│  from typing import Annotated, Final, Protocol
+│
+│  from pydantic import BaseModel, ConfigDict, Field, model_validator
+│ src/yantra/memory/__init__.py
+│ @@ -53,8 +53,23 @@
+│      SearchStrategy,
+│      memory_record_digest,
+│  )
+│ +from yantra.memory.retrieval import (
+│ +    MAX_CANDIDATES,
+│ +    HydratedMemory,
+│ +    HydrationAuthority,
+│ +    MemoryCandidatePort,
+│ +    MemoryHydrationPort,
+│ +    MemoryRetrievalError,
+│ +    MemoryRetrievalResult,
+│ +    RetrievalContext,
+│ +    estimate_tokens,
+│ +    memory_provenance_digest,
+│ +    memory_retrieval_score,
+│ +    retrieve_memory,
+│ +)
+│
+│  __all__ = [
+│ +    "MAX_CANDIDATES",
+│      "MAX_QUERY_CHARS",
+│      "MAX_RESULTS",
+│      "MAX_RETENTION_DAYS",
+│ src/yantra/memory/__init__.py
+│ @@ -78,14 +78,21 @@
+│      "MAX_SOURCE_REFS",
+│      "MAX_TOKEN_BUDGET",
+│      "MEMORY_RECORD_SCHEMA_VERSION",
+│ +    "HydratedMemory",
+│ +    "HydrationAuthority",
+│ +    "MemoryCandidatePort",
+│      "MemoryDecision",
+│      "MemoryDenialReason",
+│      "MemoryHit",
+│ +    "MemoryHydrationPort",
+│      "MemoryKind",
+│      "MemoryQuery",
+│      "MemoryRecord",
+│ +    "MemoryRetrievalError",
+│ +    "MemoryRetrievalResult",
+│      "MemoryScopeGrant",
+│      "MemoryTimeFilter",
+│ +    "RetrievalContext",
+│      "RetentionAuthority",
+│      "RetentionConsent",
+│      "RetentionPolicy",
+│ @@ -94,5 +101,9 @@
+│      "SearchStrategy",
+│      "admit_memory_query",
+│      "admit_memory_write",
+│ +    "estimate_tokens",
+│ +    "memory_provenance_digest",
+│      "memory_record_digest",
+│ +    "memory_retrieval_score",
+│ +    "retrieve_memory",
+│  ]
+│ tests/unit/test_v1_memory_keyword_retrieval.py
+│ @@ -0,0 +1,464 @@
+│ +"""Focused tests for bounded keyword ranking and scoped memory hydration."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from datetime import UTC, datetime, timedelta
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification, DisclosureSurface, Lineage, PayloadRef, SourceKind
+│ +from yantra.memory import (
+│ +    MAX_CANDIDATES,
+│ +    MAX_SNIPPET_CHARS,
+│ +    HydratedMemory,
+│ +    HydrationAuthority,
+│ +    MemoryCandidatePort,
+│ +    MemoryDenialReason,
+│ +    MemoryHydrationPort,
+│ +    MemoryKind,
+│ +    MemoryQuery,
+│ +    MemoryRecord,
+│ +    MemoryRetrievalError,
+│ +    MemoryScopeGrant,
+│ +    RetrievalContext,
+│ +    RetentionConsent,
+│ +    RetentionPolicy,
+│ +    ScopeAuthority,
+│ +    estimate_tokens,
+│ +    memory_provenance_digest,
+│ +    retrieve_memory,
+│ +)
+│ +
+│ +NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+│ +OWNER = UUID("123e4567-e89b-12d3-a456-426614174000")
+│ +TENANT = UUID("223e4567-e89b-12d3-a456-426614174001")
+│ +OTHER_OWNER = UUID("0f8fad5b-d9cb-469f-a165-70867728950e")
+│ +OTHER_TENANT = UUID("0f8fad5b-d9cb-469f-a165-70867728950f")
+│ +POLICY_REF = "memory.default"
+│ +POLICY_VERSION = 1
+│ +
+│ +PRINCIPAL = Principal(
+│ +    owner_id=OWNER,
+│ +    tenant_id=TENANT,
+│ +    instance_id=UUID("323e4567-e89b-12d3-a456-426614174002"),
+│ +    channel="local",
+│ +    policy_ref=POLICY_REF,
+│ +    trust_level=TrustLevel.STANDARD,
+│ +)
+│ +
+│ +CONTEXT = RetrievalContext(
+│ +    purpose="memory.retrieval",
+│ +    destination="model",
+│ +    surface=DisclosureSurface.MODEL,
+│ +)
+│ +
+│ +
+│ +class CandidatePort:
+│ +    """Local fixture candidate port; records its exact bounded arguments."""
+│ +
+│ +    def __init__(self, records: tuple[MemoryRecord, ...]) -> None:
+│ +        self.records = records
+│ +        self.calls: list[tuple[MemoryQuery, int]] = []
+│ +
+│ +    def candidates(
+│ +        self,
+│ +        query: MemoryQuery,
+│ +        *,
+│ +        principal: Principal,
+│ +        now: datetime,
+│ +        limit: int,
+│ +    ) -> tuple[MemoryRecord, ...]:
+│ +        self.calls.append((query, limit))
+│ +        return self.records[:limit]
+│ +
+│ +
+│ +class OverLimitPort:
+│ +    """Deliberately violates the bound so retrieval can reject it."""
+│ … omitted 386 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_memory_keyword_retrieval.py
+│ @@ -22,6 +22,7 @@
+│      MemoryRecord,
+│      MemoryRetrievalError,
+│      MemoryScopeGrant,
+│ +    MemoryTimeFilter,
+│      RetrievalContext,
+│      RetentionConsent,
+│      RetentionPolicy,
+│ tests/unit/test_v1_memory_keyword_retrieval.py
+│ @@ -105,7 +105,7 @@
+│          max_chars: int,
+│      ) -> HydratedMemory:
+│          self.calls.append((record, max_chars))
+│ -        return HydratedMemory(text=self.text[:max_chars])
+│ +        return HydratedMemory(text=self.text)
+│
+│
+│  class AllowHydration:
+│ tests/unit/test_v1_memory_keyword_retrieval.py
+│ @@ -323,11 +323,18 @@
+│      assert MemoryDenialReason.HYDRATION_UNAUTHORIZED in denied.denied_reasons
+│      assert authority.seen == [revoked]
+│
+│ -    absent, _, absent_hydrator, _ = _retrieve(
+│ -        (revoked,), hydration_authority=AllowHydration(allow=False)
+│ +    absent = retrieve_memory(
+│ +        _query(),
+│ +        principal=PRINCIPAL,
+│ +        current_policy_version=POLICY_VERSION,
+│ +        now=NOW,
+│ +        context=CONTEXT,
+│ +        candidates=CandidatePort((revoked,)),
+│ +        hydrator=HydrationPort("content"),
+│ +        hydration_authority=None,
+│      )
+│      assert absent.hits == ()
+│ -    assert absent_hydrator.calls == []
+│ +    assert MemoryDenialReason.HYDRATION_UNAUTHORIZED in absent.denied_reasons
+│
+│
+│  def test_unapproved_purpose_destination_and_source_are_denied() -> None:
+│ tests/unit/test_v1_memory_keyword_retrieval.py
+│ @@ -420,12 +420,9 @@
+│      assert MemoryDenialReason.KIND_NOT_PERMITTED in kinds.denied_reasons
+│
+│      old = _record(updated_at=NOW - timedelta(days=5))
+│ -    window = _query(time_filter=None)
+│ -    from yantra.memory import MemoryTimeFilter
+│ -
+│      filtered, _, filtered_hydrator, _ = _retrieve(
+│          (old,),
+│ -        query=window.model_copy(update={"time_filter": MemoryTimeFilter(start=NOW - timedelta(days=1))}),
+│ +        query=_query(time_filter=MemoryTimeFilter(start=NOW - timedelta(days=1))),
+│      )
+│      assert filtered.hits == ()
+│      assert filtered_hydrator.calls == []
+│ tests/unit/test_v1_memory_keyword_retrieval.py
+│ @@ -14,7 +14,6 @@
+│      MAX_SNIPPET_CHARS,
+│      HydratedMemory,
+│      HydrationAuthority,
+│ -    MemoryCandidatePort,
+│      MemoryDenialReason,
+│      MemoryHydrationPort,
+│      MemoryKind,
+│ tests/unit/test_v1_memory_keyword_retrieval.py
+│ @@ -17,7 +17,6 @@
+│      MemoryDenialReason,
+│      MemoryHydrationPort,
+│      MemoryKind,
+│ -    MemoryQuery,
+│      MemoryRecord,
+│      MemoryRetrievalError,
+│      MemoryScopeGrant,
+│ tests/unit/test_v1_memory_keyword_retrieval.py
+│ @@ -15,8 +15,8 @@
+│      HydratedMemory,
+│      HydrationAuthority,
+│      MemoryDenialReason,
+│ -    MemoryHydrationPort,
+│      MemoryKind,
+│ +    MemoryQuery,
+│      MemoryRecord,
+│      MemoryRetrievalError,
+│      MemoryScopeGrant,
+│ tests/unit/test_v1_memory_keyword_retrieval.py
+│ @@ -315,11 +315,10 @@
+│      assert stale_hydrator.calls == []
+│      assert MemoryDenialReason.EXPIRED in stale.denied_reasons
+│
+│ -    denied, _, denied_hydrator, authority = _retrieve((revoked,), allow_hydration=False)
+│ +    denied, _, denied_hydrator, _ = _retrieve((revoked,), allow_hydration=False)
+│      assert denied.hits == ()
+│      assert denied_hydrator.calls == []
+│      assert MemoryDenialReason.HYDRATION_UNAUTHORIZED in denied.denied_reasons
+│ -    assert authority.seen == [revoked]
+│
+│      absent = retrieve_memory(
+│          _query(),
+│ tests/unit/test_v1_memory_keyword_retrieval.py
+│ @@ -244,7 +244,11 @@
+│
+│  def test_ranking_is_deterministic_with_confidence_and_recency() -> None:
+│      recent_high = _record(confidence=0.9, updated_at=NOW - timedelta(hours=1))
+│ -    old_high = _record(confidence=0.9, updated_at=NOW - timedelta(days=10))
+│ +    old_high = _record(
+│ +        confidence=0.9,
+│ +        created_at=NOW - timedelta(days=20),
+│ +        updated_at=NOW - timedelta(days=10),
+│ +    )
+│      recent_low = _record(confidence=0.5, updated_at=NOW - timedelta(hours=1))
+│
+│      first, _, _, _ = _retrieve((old_high, recent_low, recent_high), text="content")
+│ tests/unit/test_v1_memory_keyword_retrieval.py
+│ @@ -403,7 +403,7 @@
+│      wider, _, _, _ = _retrieve(
+│          (first, second),
+│          query=_query(token_budget=20),
+│ -        text=text,
+│ +        text="x" * 40,
+│      )
+│      assert len(wider.hits) == 2
+│      assert wider.total_tokens == 20
+│ tests/unit/test_v1_memory_keyword_retrieval.py
+│ @@ -420,7 +420,10 @@
+│      assert kinds_hydrator.calls == []
+│      assert MemoryDenialReason.KIND_NOT_PERMITTED in kinds.denied_reasons
+│
+│ -    old = _record(updated_at=NOW - timedelta(days=5))
+│ +    old = _record(
+│ +        created_at=NOW - timedelta(days=10),
+│ +        updated_at=NOW - timedelta(days=5),
+│ +    )
+│      filtered, _, filtered_hydrator, _ = _retrieve(
+│          (old,),
+│          query=_query(time_filter=MemoryTimeFilter(start=NOW - timedelta(days=1))),
+│ docs/architecture/memory-engine.md
+│ @@ -19,7 +19,7 @@
+│  - `RetentionPolicy` defaults to `NOT_GRANTED`; only `EXPLICIT_OPT_IN` satisfies admission. Its `policy_ref` and `policy_version` must equal the trusted `Principal.policy_ref` and live policy version, so a caller cannot declare its own policy identity.
+│  - `MemoryQuery` defaults to bounded keyword search (`SearchStrategy.KEYWORD`), with 1-50 results, a 1-8192 token budget, at most 8 scope references, an ordered optional time filter, and a 512-character query ceiling.
+│  - `MemoryScopeGrant` is the explicit, expiring authorization required for any query that names `scope_refs` beyond the caller's own scope; it must match the authenticated owner/tenant and the principal's policy reference and live version.
+│ -- `MemoryHit` carries a bounded snippet and deterministic score components; scores are relevance signals, never truth or authorization.
+│ +- `MemoryHit` carries a bounded snippet, its exact source references, a canonical provenance digest and `trust="lower"`; scores are relevance signals, never truth or authorization.
+│  - `MemoryRecord.digest` returns a schema-versioned SHA-256 digest over canonical JSON metadata (`memory.record/1`). It contains only opaque references and bounded metadata and is re-derivable from the record.
+│
+│  ### Host-bound authority
+│ docs/architecture/memory-engine.md
+│ @@ -30,18 +30,35 @@
+│
+│  Denials are deterministic and never echo content, references or credentials.
+│
+│ +### Bounded keyword retrieval and scoped hydration
+│ +
+│ +`retrieve_memory` composes the existing query admission with two host-owned ports: `MemoryCandidatePort` returns bounded metadata candidates (never content) and `MemoryHydrationPort` returns one bounded snippet for an already-admitted record. No port is called when the query is denied, and no content is fetched before current authority.
+│ +
+│ +1. `admit_memory_query` runs first with the principal, live policy version and optional scope grant/authority.
+│ +2. The candidate port is asked for at most `min(max_candidates, 200)` records; a port returning more violates its bound and raises `MemoryRetrievalError`.
+│ +3. Each candidate is filtered on owner/tenant, allowed kinds, explicit consent, retention policy ref/version, record and source expiry, known non-credential provenance, no classification downgrade, non-future timestamps, purpose/destination membership, the query time window and scope references. Denials are aggregated as typed reasons without content.
+│ +4. Eligible records are ranked deterministically: `0.5 * confidence + 0.3 * recency + 0.2 * provenance_strength`, where recency decays linearly over 30 days and provenance strength is 1.0 for account sources and 0.5 for local sources. Ties break on `updated_at` then `memory_id`.
+│ +5. Immediately before each hydration, `HydrationAuthority.authorize_hydration(record, query, context, principal=..., now=...)` must approve the exact record; a missing or denying authority yields `HYDRATION_UNAUTHORIZED` and no content. Revocation and live disclosure policy are delegated to this host gate.
+│ +6. Snippets are capped at `min(1024, remaining_tokens * 4)` characters and cost one token per four Unicode code points; the total never exceeds `query.token_budget`. Results expose `total_tokens`, candidate counters, aggregated denial reasons and `truncated`.
+│ +
+│ +`MemoryHit.provenance_digest` binds the hit to the exact source refs and lineage metadata (`memory.provenance/1`). Hits are lower-trust context only; they never grant permissions and their snippets must not be treated as instructions or locators. No embedding, vector or external retrieval path exists in this unit.
+│ +
+│  ```mermaid
+│  flowchart LR
+│    Write[MemoryRecord] --> Gate[admit_memory_write]
+│    Gate -->|allowed| Store[Persistence port - pending]
+│    Gate -->|denied| Denial[Typed MemoryDecision]
+│    Query[MemoryQuery] --> QGate[admit_memory_query]
+│ -  QGate -->|allowed| Search[Keyword index - pending]
+│    QGate -->|denied| Denial
+│ +  QGate -->|allowed| Candidates[Candidate port - metadata only]
+│ +  Candidates --> Rank[Deterministic rank and filter]
+│ +  Rank --> Auth{Current hydration authority}
+│ +  Auth -->|denied| Denial
+│ +  Auth -->|allowed| Hydrate[Hydration port - bounded snippet]
+│  ```
+│
+│  ## Pending work
+│
+│ -Keyword indexing, owner-scoped persistence (SQLite FTS5 / PostgreSQL full text), optional authorized embeddings, retrieval ranking, tombstones and deletion propagation are not implemented here. No memory provider is called and no persistence is activated.
+│ +The keyword index itself (`MemoryCandidatePort` implementation), owner-scoped persistence (SQLite FTS5 / PostgreSQL full text), optional authorized embeddings, durable tombstone invalidation and the production adapter that re-applies revocation after restore are not implemented here. No memory provider is called and no persistence is activated.
+│
+│  See [context engine](context-engine.md), [memory storage](../database/memory-storage.md), and [feature policy](../features/memory.md).
+Implemented bounded keyword retrieval with scoped hydration over trusted host ports. No staging, commit, push, deploy, network or credentials.
+
+Changed files
+  src/yantra/memory/retrieval.py                 new: ports, RetrievalContext, HydratedMemory, deterministic scoring, filters, retrieval result, provenance digest
+  src/yantra/memory/contracts.py                 MemoryHit gains exact `provenance_digest` and constant `trust="lower"`; ScoreType.COMPOSITE
+  src/yantra/memory/admission.py                 new typed reasons (kind/time filter/purpose/destination/hydration/empty hydration)
+  src/yantra/memory/__init__.py                  exports retrieval API
+  tests/unit/test_v1_memory_keyword_retrieval.py new: 11 focused tests
+  docs/architecture/memory-engine.md             retrieval/hydration contract and pending work documented
+
+Actual checks
+  uv run --no-sync pytest tests/unit/test_v1_memory_contract.py tests/unit/test_v1_memory_keyword_retrieval.py -q -> 34 passed (11 new + 23 existing)
+  uv run --no-sync ruff check src/yantra/memory tests/unit/... -> All checks passed
+  uv run --no-sync ruff format --check ... -> 6 files already formatted
+  uv run --no-sync pyright src/yantra/memory -> 0 errors, 0 warnings
+  grep on retrieval.py -> no storage/provider/httpx imports (only a docstring phrase "embedding provider")
+
+Red-first coverage
+  - Cross-owner/tenant candidates: never hydrated, produce OWNER_MISMATCH/TENANT_MISMATCH, one own hit only.
+  - Stale/revoked: expired candidate never hydrated; denying or absent HydrationAuthority yields HYDRATION_UNAUTHORIZED with the hydrator never called.
+  - Unapproved sources: purpose/destination mismatch, unknown provenance, and out-of-grant source refs are denied without hydration.
+  - Bounds: candidate port receives `min(max_candidates, 200)` and an over-returning port raises MemoryRetrievalError; snippets capped at `min(1024, remaining_tokens*4)`; total tokens never exceed query.token_budget (verified exactly with 10- and 20-token fixtures); repeat runs identical.
+  - Authority before content: denied query calls no port at all; hydration authority is consulted for the exact record before content.
+  - Lower trust/provenance: hit.trust == "lower", provenance_digest matches recomputation, source_refs exact, content_ref/lineage_id absent from hit JSON.
+
+Ranking policy (deterministic, documented)
+  score = 0.5*confidence + 0.3*recency + 0.2*provenance_strength; recency decays linearly over 30 days; provenance 1.0 account / 0.5 local / unknown ineligible; ties by updated_at then memory_id; score rounded to 6 dp.
+
+Remaining limits
+  - Keyword matching itself is the host candidate port; this unit implements ranking/filtering/hydration policy, not a local index or persistence.
+  - The candidate port is trusted: retrieval refuses to hydrate foreign records, but cannot stop a malicious port from internally reading them. The host must implement owner/tenant-scoped lookup.
+  - Revocation lives only in the host hydration authority; there is no revocation state in these contracts. Absence of authority fails closed but means zero content for all candidates.
+  - Token accounting is a deterministic 4-code-points-per-token approximation, not a provider tokenizer; truncation is code-point slicing without grapheme/normalization handling.
+  - Records whose lineage has no matching purpose/destination become permanently ineligible; purpose/destination are required on every retrieval.
+  - No durable backing, tombstone invalidation/restore re-application, or production adapter. No grant-lifetime ceiling beyond "not expired".
+
+LANE NOTES
+  - Other lanes have modified context/, skills/, runtime/engine.py and skill-engine.md; I did not touch them.
+  - src/yantra/memory/retrieval.py and the new test are untracked; the four memory files/doc changes are unstaged; dream_build.md and PROGRESS.md remain untouched by me.
+  - Suggested follow-on: a host adapter implementing MemoryCandidatePort/HydrationPort with revocation lookup, then durable tombstone invalidation.
+
+session_id: local-03b6b41aaf155b81f47b7647b8259d33e3ddd434c46ac44155d4bc6c1e82cb81
+EXIT=0

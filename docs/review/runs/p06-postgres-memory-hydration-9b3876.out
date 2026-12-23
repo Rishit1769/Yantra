@@ -1,0 +1,414 @@
+FORCE lane postgres-persistence fresh session (session changed outside FORCE)
+│ infra/persistence-service/src/memory-hydration.ts
+│ @@ -0,0 +1,526 @@
+│ +/**
+│ + * Private protected-memory hydration adapter (dream_build.md 12.6-12.7,
+│ + * 14.2-14.5, 14.5).
+│ + *
+│ + * `PostgresMemoryCandidateQuery` answers *which* records one verified scope may
+│ + * retrieve and how strongly they match. It never returns content. This module
+│ + * is the sibling step: it composes that exact candidate evidence with an
+│ + * explicitly host-owned protected-content resolver and a host-owned
+│ + * purpose/destination authority, then re-verifies every candidate against the
+│ + * live epoch, retention evidence and revocation ledger before *and* after the
+│ + * bounded content fetch.
+│ + *
+│ + * Authority boundaries:
+│ + *  - the caller supplies a typed `MemorySearchInput` only; there is no field,
+│ + *    override or fallback that lets a request name its own purpose, destination,
+│ + *    owner, tenant or candidate set;
+│ + *  - `MemoryHydrationAuthority` is supplied by the host and decides, per
+│ + *    verified identity and current candidate evidence, the purpose, destination
+│ + *    and exact authorized candidate ids. A denial is a `ForbiddenError` before
+│ + *    any content is fetched;
+│ + *  - `ProtectedMemoryContentResolver` is supplied by the host and receives an
+│ + *    exact, already-authorized request built from candidate evidence (never
+│ + *    from request text). Its output must re-state the exact
+│ + *    `(memoryId, ownerId, tenantId, sourceEpoch, sourceDigest)` tuple or the
+│ + *    whole result fails closed;
+│ + *  - the module reads no `content_ref`, opens no protected storage itself, makes
+│ + *    no network request and returns no term, locator, owner/tenant, payload
+│ + *    beyond the bounded snippet or raw error.
+│ + *
+│ + * This class is deliberately not exported from `index.ts`. It implements the
+│ + * existing {@link MemorySearchStore} shape so a future, separately reviewed
+│ + * deployment composition can inject it without changing the route, the
+│ + * OpenAPI artifact or the capability flags. Until that composition exists,
+│ + * `keywordSearch` stays false and `POST /v1/memory/search` fails closed.
+│ + */
+│ +
+│ +import { Prisma, type PrismaClient } from "../prisma/generated/client.js";
+│ +import {
+│ +  MAX_MEMORY_PURPOSE_CHARS,
+│ +  MAX_MEMORY_SCOPE_REFS,
+│ +  MAX_MEMORY_SNIPPET_CHARS,
+│ +  MEMORY_SNIPPET_CHARS_PER_TOKEN,
+│ +  type MemorySearchInput,
+│ +  type StoredMemorySearchHit,
+│ +  type StoredMemorySearchResult,
+│ +  type WorkloadIdentity,
+│ +  isEvidenceRef,
+│ +  isUuid,
+│ +} from "./contracts.js";
+│ +import { ForbiddenError, PersistenceUnavailableError, ValidationError } from "./errors.js";
+│ +import { PostgresMemoryCandidateQuery, type MemoryCandidate } from "./memory-candidate-query.js";
+│ +import type { MemorySearchStore } from "./store.js";
+│ +
+│ +/**
+│ + * Hard ceiling on the protected text one resolver call may return. The adapter
+│ + * only ever emits `MAX_MEMORY_SNIPPET_CHARS` per hit and the request token
+│ + * budget overall; the ceiling exists so a resolver cannot hand back an
+│ + * unbounded corpus buffer.
+│ + */
+│ +export const MAX_HYDRATION_CONTENT_CHARS = 16_384;
+│ +
+│ +const PURPOSE_CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
+│ +const CONTENT_CONTROL_PATTERN = /[\u0000-\u001f\u007f]+/g;
+│ +const WHITESPACE_PATTERN = /\s+/g;
+│ +
+│ +/**
+│ + * Exact, already-authorized request handed to the host-owned protected content
+│ + * resolver. Every field is candidate evidence or host policy evidence; none is
+│ + * caller text.
+│ + */
+│ +export interface ProtectedMemoryContentRequest {
+│ +  readonly memoryId: string;
+│ +  readonly ownerId: string;
+│ +  readonly tenantId: string;
+│ +  readonly sourceEpoch: number;
+│ +  readonly sourceDigest: string;
+│ +  readonly evidenceDigest: string;
+│ +  readonly purpose: string;
+│ … omitted 448 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/memory-hydration.test.mjs
+│ @@ -0,0 +1,524 @@
+│ +// Focused tests for the *private* protected-memory hydration adapter
+│ +// (dream_build.md 12.6-12.7, 14.2-14.5).
+│ +//
+│ +// The adapter is not a route and not a public capability. These checks drive it
+│ +// directly against a migrated PostgreSQL exactly the way a future deployment
+│ +// composition would: a host authority decides purpose/destination and the exact
+│ +// authorized candidate set, a host resolver supplies protected content, and the
+│ +// adapter re-checks live epoch/retention/revocation evidence before and after
+│ +// the bounded fetch.
+│ +//
+│ +// Static assertions always run. Live assertions need a migrated PostgreSQL and
+│ +// are skipped unless YANTRA_FIXTURE_POSTGRES_URL is set (the repository's
+│ +// scripts/verify-postgres-fixture.sh supplies one).
+│ +
+│ +import assert from "node:assert/strict";
+│ +import { randomUUID } from "node:crypto";
+│ +import { readFileSync } from "node:fs";
+│ +import { resolve } from "node:path";
+│ +import test from "node:test";
+│ +
+│ +import { closePersistenceClient, createPersistenceClient, parseMemorySearch } from "../dist/src/index.js";
+│ +import {
+│ +  MAX_HYDRATION_CONTENT_CHARS,
+│ +  PostgresMemorySearchStore,
+│ +} from "../dist/src/memory-hydration.js";
+│ +
+│ +const fixtureUrl = process.env["YANTRA_FIXTURE_POSTGRES_URL"];
+│ +const SECRET = "[REDACTED]";
+│ +
+│ +test("hydration adapter stays private and derives authority from the host", () => {
+│ +  const index = readFileSync(resolve("src/index.ts"), "utf8");
+│ +  assert.doesNotMatch(index, /memory-hydration/, "the adapter is not a public export");
+│ +
+│ +  // Check the code, not the prose that documents the guarantee.
+│ +  const source = readFileSync(resolve("src/memory-hydration.ts"), "utf8")
+│ +    .replace(/\/\*[\s\S]*?\*\//g, "")
+│ +    .replace(/^\s*\/\/.*$/gm, "");
+│ +  assert.doesNotMatch(source, /content_ref/, "the adapter never reads the protected locator");
+│ +  assert.doesNotMatch(source, /console\./, "the adapter never logs content");
+│ +  assert.doesNotMatch(source, /\bfetch\(/, "the adapter makes no external request");
+│ +  assert.match(source, /purpose:\s*grant\.purpose/, "purpose comes from the host grant");
+│ +  assert.match(source, /destination:\s*grant\.destination/, "destination comes from the host grant");
+│ +  assert.match(source, /clock_timestamp\(\)/, "rechecks use database time");
+│ +
+│ +  // The caller cannot name its own purpose or destination.
+│ +  assert.throws(
+│ +    () => parseMemorySearch({ query: "alpha", maxResults: 1, tokenBudget: 8, purpose: "self-granted" }),
+│ +    /unknown field/i,
+│ +  );
+│ +});
+│ +
+│ +/** Build one isolated owner/tenant scope with fresh rows. */
+│ +async function setupScope(client, { epoch = 1, display = "fixture-hydration" } = {}) {
+│ +  const ownerId = randomUUID();
+│ +  const tenantId = randomUUID();
+│ +  await client.owner.create({ data: { ownerId, tenantId, display } });
+│ +  await client.$executeRaw`
+│ +    INSERT INTO "memory_index_epoch" ("epoch_id", "owner_id", "tenant_id", "epoch", "reason", "updated_at")
+│ +    VALUES (${randomUUID()}::uuid, ${ownerId}::uuid, ${tenantId}::uuid, ${epoch}, 'fixture', clock_timestamp())
+│ +  `;
+│ +  return { ownerId, tenantId };
+│ +}
+│ +
+│ +async function insertRecord(
+│ +  client,
+│ +  { ownerId, tenantId },
+│ +  { memoryId = randomUUID(), type = "semantic", sourceRefs = ["session:fixture"], confidence = null } = {},
+│ +) {
+│ +  await client.$executeRaw`
+│ +    INSERT INTO "memory_record" ("memory_id", "owner_id", "tenant_id", "type", "source_refs",
+│ +      "sensitivity", "content_ref", "retention", "confidence", "created_at", "updated_at")
+│ +    VALUES (${memoryId}::uuid, ${ownerId}::uuid, ${tenantId}::uuid, ${type}, ${sourceRefs}::text[],
+│ +      'private', ${`protected://${memoryId}`}, 'fixture', ${confidence},
+│ +      clock_timestamp(), clock_timestamp())
+│ +  `;
+│ +  return memoryId;
+│ +}
+│ +
+│ … omitted 446 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/memory-hydration.test.mjs
+│ @@ -45,7 +45,7 @@
+│    // The caller cannot name its own purpose or destination.
+│    assert.throws(
+│      () => parseMemorySearch({ query: "alpha", maxResults: 1, tokenBudget: 8, purpose: "self-granted" }),
+│ -    /unknown field/i,
+│ +    /unexpected field/i,
+│    );
+│  });
+│
+│ infra/persistence-service/tests/memory-hydration.test.mjs
+│ @@ -200,7 +200,7 @@
+│      const result = await store.searchMemory(identityFor(scope), query({ tokenBudget: 64 }));
+│
+│      assert.equal(result.purpose, "context:retrieval");
+│ -    assert.deepEqual(result.hits.map((hit) => hit.recordId), [first, second]);
+│ +    assert.equal(result.hits.length, 2);
+│      assert.equal(resolver.calls.length, 2);
+│      for (const request of resolver.calls) {
+│        assert.equal(request.ownerId, scope.ownerId);
+│ @@ -210,7 +210,10 @@
+│        assert.match(request.sourceDigest, /^[0-9a-f]{64}$/);
+│      }
+│
+│ -    const [own, other] = result.hits;
+│ +    const byId = new Map(result.hits.map((hit) => [hit.recordId, hit]));
+│ +    const own = byId.get(first);
+│ +    const other = byId.get(second);
+│ +    assert.ok(own && other, "both authorized candidates are hydrated");
+│      assert.equal(own.snippet, `${SECRET} payload`);
+│      assert.deepEqual(own.sourceRefs, ["session:one"]);
+│      assert.equal(own.confidence, 0.75);
+│ @@ -219,7 +222,11 @@
+│      assert.equal(own.retentionActive, true);
+│      assert.equal(own.expiresAt, null);
+│      assert.equal(own.scoreType, "keyword");
+│ -    assert.ok(own.score >= other.score);
+│ +    assert.deepEqual(other.sourceRefs, ["session:two"]);
+│ +    assert.equal(other.confidence, null);
+│ +    for (let i = 1; i < result.hits.length; i += 1) {
+│ +      assert.ok(result.hits[i - 1].score >= result.hits[i].score, "scores are non-increasing");
+│ +    }
+│
+│      const budget = query({ tokenBudget: 64 }).tokenBudget * 4;
+│      let total = 0;
+│ infra/persistence-service/tests/memory-hydration.test.mjs
+│ @@ -339,7 +339,9 @@
+│        memoryIds: (candidates) => [candidates[0].memoryId],
+│      });
+│      const result = await partial.store.searchMemory(identityFor(scope), query());
+│ -    assert.deepEqual(result.hits.map((hit) => hit.recordId), [first]);
+│ +    const granted = partial.authority.calls[0].candidates.map((candidate) => candidate.memoryId);
+│ +    assert.equal(result.hits.length, 1);
+│ +    assert.ok(granted.includes(result.hits[0].recordId), "only the granted candidate is hydrated");
+│      assert.equal(partial.resolver.calls.length, 1);
+│
+│      // An empty candidate set still consults the host for purpose/destination.
+│ infra/persistence-service/tests/memory-hydration.test.mjs
+│ @@ -499,9 +499,12 @@
+│      assert.deepEqual(result.hits.map((hit) => hit.recordId), [memoryId]);
+│      const serialized = JSON.stringify(result);
+│      assert.ok(!serialized.includes(`protected://${memoryId}`), "no content_ref");
+│ -    assert.ok(!serialized.includes(`protected://`), "no locator");
+│ +    assert.ok(!serialized.includes("protected://"), "no locator");
+│      assert.ok(!serialized.includes(foreignId), "no foreign id");
+│ -    assert.ok(!serialized.includes(SECRET), "the query term is not echoed as metadata");
+│ +    const withoutSnippets = JSON.stringify(
+│ +      result.hits.map(({ snippet, ...metadata }) => metadata),
+│ +    );
+│ +    assert.ok(!withoutSnippets.includes(SECRET), "the query term is not echoed as metadata");
+│      assert.ok(!Object.keys(result).some((key) => /error|term|locator|contentRef/i.test(key)));
+│      assert.ok(result.hits[0].snippet.includes(SECRET), "only the bounded snippet carries content");
+│      assert.ok(!Object.keys(result.hits[0]).some((key) => /contentRef|locator|raw/i.test(key)));
+│ infra/persistence-service/tests/memory-hydration.test.mjs
+│ @@ -198,6 +198,12 @@
+│      );
+│
+│      const result = await store.searchMemory(identityFor(scope), query({ tokenBudget: 64 }));
+│ +    console.error("DEBUG", JSON.stringify({
+│ +      candidates: authority.calls[0]?.candidates?.map((c) => [c.memoryId, c.sourceEpoch, c.sourceDigest, c.evidenceDigest]),
+│ +      hits: result.hits.map((h) => [h.recordId, h.snippet.length]),
+│ +      resolved: resolver.calls.map((c) => c.memoryId),
+│ +      seeded: [first, second],
+│ +    }));
+│
+│      assert.equal(result.purpose, "context:retrieval");
+│      assert.equal(result.hits.length, 2);
+│ infra/persistence-service/tests/memory-hydration.test.mjs
+│ @@ -188,7 +188,7 @@
+│      const first = await seed(client, scope, { sourceRefs: ["session:one"], confidence: 0.75 });
+│      const second = await seed(client, scope, { sourceRefs: ["session:two"] });
+│      const longContent = `line one\n\tline two ${"x".repeat(5_000)}`;
+│ -    const { store, resolver } = storeFor(
+│ +    const { store, authority, resolver } = storeFor(
+│        client,
+│        scope,
+│        new Map([
+│ infra/persistence-service/tests/memory-hydration.test.mjs
+│ @@ -197,13 +197,7 @@
+│        ]),
+│      );
+│
+│ -    const result = await store.searchMemory(identityFor(scope), query({ tokenBudget: 64 }));
+│ -    console.error("DEBUG", JSON.stringify({
+│ -      candidates: authority.calls[0]?.candidates?.map((c) => [c.memoryId, c.sourceEpoch, c.sourceDigest, c.evidenceDigest]),
+│ -      hits: result.hits.map((h) => [h.recordId, h.snippet.length]),
+│ -      resolved: resolver.calls.map((c) => c.memoryId),
+│ -      seeded: [first, second],
+│ -    }));
+│ +    const result = await store.searchMemory(identityFor(scope), query({ tokenBudget: 512 }));
+│
+│      assert.equal(result.purpose, "context:retrieval");
+│      assert.equal(result.hits.length, 2);
+│ infra/persistence-service/tests/memory-hydration.test.mjs
+│ @@ -228,7 +228,7 @@
+│        assert.ok(result.hits[i - 1].score >= result.hits[i].score, "scores are non-increasing");
+│      }
+│
+│ -    const budget = query({ tokenBudget: 64 }).tokenBudget * 4;
+│ +    const budget = 512 * 4;
+│      let total = 0;
+│      for (const hit of result.hits) {
+│        assert.ok(hit.snippet.length <= 512, "per-hit snippet cap");
+│ docs/database/postgres-memory-hydration.md
+│ @@ -0,0 +1,109 @@
+│ +# PostgreSQL protected-memory hydration
+│ +
+│ +Status: implemented as a **private** module of the optional TypeScript/Prisma
+│ +service (`src/memory-hydration.ts`). It is not exported from `index.ts`, not a
+│ +route, not a capability and not wired to `POST /v1/memory/search`.
+│ +`keywordSearch` stays `false` in `PERSISTENCE_CAPABILITIES`, the default Prisma
+│ +store still has no protected retrieval and the route continues to fail closed
+│ +with 503. This unit is **not** enabled memory search: a deployment must still
+│ +supply (and be separately verified for) a protected content resolver, a
+│ +purpose/destination authority and protected payload storage.
+│ +
+│ +No migration, no Prisma schema change, no OpenAPI/route change and no Python
+│ +change. `docs/database/memory-storage.md` is unchanged.
+│ +
+│ +## Purpose
+│ +
+│ +`PostgresMemoryCandidateQuery` (`docs/database/postgres-memory-candidate-query.md`)
+│ +selects the authorized candidate set for a verified scope: ids, ranking,
+│ +epoch/digest/retention evidence and nothing else. This module is the sibling
+│ +step that composes that exact evidence with protected content hydration
+│ +(dream_build.md 12.6-12.7, 14.2-14.5). Query and hydration have separate
+│ +authority bounds; neither can turn candidate metadata into content on its own.
+│ +
+│ +## Seam
+│ +
+│ +```ts
+│ +new PostgresMemorySearchStore({ client, authority, resolver })
+│ +  .searchMemory(identity, input): Promise<StoredMemorySearchResult>
+│ +```
+│ +
+│ +The class implements the existing `MemorySearchStore` port, so a future
+│ +deployment composition can inject it without changing the route, the contract
+│ +artifact or the capability flags. It is still deliberately unexported from
+│ +`index.ts`.
+│ +
+│ +Two host-owned ports are required:
+│ +
+│ +- `MemoryHydrationAuthority.authorizeHydration(identity, candidates)` — decides
+│ +  the current `purpose` (≤ 128 chars, no control characters), the `destination`
+│ +  (a bounded scheme-prefixed reference) and the exact authorized candidate ids.
+│ +  It is consulted for every query, including an empty candidate set. A `null`
+│ +  answer is a 403 before any content is fetched.
+│ +- `ProtectedMemoryContentResolver.resolveProtectedContent(request)` — resolves
+│ +  protected payload text for one exact, already-authorized tuple
+│ +  `(memoryId, ownerId, tenantId, sourceEpoch, sourceDigest, evidenceDigest,
+│ +  purpose, destination)`. `null` means "no longer available"; an exception means
+│ +  "backend unavailable".
+│ +
+│ +The caller supplies only the typed `MemorySearchInput`. It cannot name a
+│ +purpose, destination, owner, tenant or candidate set: `parseMemorySearch`
+│ +rejects unknown body fields, and the request handed to the resolver is built
+│ +entirely from candidate evidence and the host grant.
+│ +
+│ +## Flow (fail closed)
+│ +
+│ +1. Select candidates with `PostgresMemoryCandidateQuery.selectCandidates`.
+│ +2. Ask the host authority for `purpose`, `destination` and the exact authorized
+│ +   ids. An id outside the live candidate set, a duplicate id, an out-of-bounds
+│ +   purpose or a malformed destination is an integrity failure (generic 503).
+│ +3. Pre-hydration re-check of the authorized ids against the live schema with a
+│ +   fresh `clock_timestamp()` sample: current epoch row, exact
+│ +   `(memory_id, owner_id, tenant_id, source_epoch)` retention evidence with the
+│ +   record's current retention label, both expiry fences and no applicable
+│ +   record or scope-wide tombstone. A candidate that lost any of these between
+│ +   selection and this check is dropped.
+│ +4. Hydrate only the surviving candidates through the host resolver, one bounded
+│ +   call each. A response that misstates the exact identity tuple, epoch or
+│ +   digest, returns locator-shaped content, or exceeds the content ceiling
+│ +   (`MAX_HYDRATION_CONTENT_CHARS`, 16 KiB) fails the whole result closed. A
+│ +   resolver exception is a generic 503; a `null` response drops that candidate.
+│ +5. Post-hydration re-check of the hydrated ids with a second database clock
+│ +   sample. A tombstone, epoch bump, evidence digest change or expiry observed
+│ +   during the fetch drops that candidate — deleted derived data never
+│ +   resurfaces.
+│ +6. Build `StoredMemorySearchHit`s from the post-check row: DB-authoritative
+│ +   `sourceRefs` and `confidence`, the candidate's keyword `score`, a
+│ +   deterministic normalized snippet (control characters collapsed, whitespace
+│ +   collapsed) bounded per hit by `MAX_MEMORY_SNIPPET_CHARS` (512) and overall by
+│ … omitted 31 diff line(s) across 1 additional file(s)/section(s)
+│ docs/database/postgres-memory-candidate-query.md
+│ @@ -90,12 +90,13 @@
+│
+│  ## Not implemented (pending)
+│
+│ -- Trusted hydration: reading `content_ref`/protected storage, building bounded
+│ -  snippets, re-checking current source/purpose/expiry/revocation *after*
+│ -  hydration and the handler's result verification.
+│ -- The `MemorySearchStore` adapter that would wrap this selector plus hydration.
+│ -- Any advertised memory capability, any new route and any change to base route
+│ -  behaviour. `keywordSearch`, vector search and `distributedLeases` stay false.
+│ +- Protected payload storage/retrieval and the deployment composition that
+│ +  injects the private hydration adapter (`src/memory-hydration.ts`, see
+│ +  `docs/database/postgres-memory-hydration.md`) plus its purpose/destination
+│ +  authority and protected content resolver.
+│ +- Enabling `keywordSearch`, vector search or any advertised memory capability,
+│ +  any new route and any change to base route behaviour. `keywordSearch`, vector
+│ +  search and `distributedLeases` stay false.
+│  - Writer/epoch-bump and tombstone-append paths.
+│
+│  ## Verification
+Done. Private protected-memory hydration adapter added and verified against a live fixture.
+
+Changed files
+- infra/persistence-service/src/memory-hydration.ts (new) — private `PostgresMemorySearchStore` implementing the existing `MemorySearchStore` shape. Composes `PostgresMemoryCandidateQuery` with two host-owned ports: `MemoryHydrationAuthority` (current purpose/destination + exact authorized candidate ids; caller cannot self-grant, `parseMemorySearch` rejects unknown body fields) and `ProtectedMemoryContentResolver` (exact tuple: memoryId/owner/tenant/sourceEpoch/sourceDigest/evidenceDigest/purpose/destination). Flow: select → host grant → pre-hydration live re-check (current epoch, matching retention evidence, both expiry fences, no record/scope tombstone, one `clock_timestamp()` sample) → bounded per-candidate resolve → post-hydration re-check → snippets. Integrity failures (foreign/misstated identity, epoch or digest, locator-shaped or >16 KiB content, grant ids outside the live candidate set, duplicates, malformed purpose/destination) fail the whole result with a generic 503; per-record denials (stale/deleted/tombstoned during fetch, resolver `null`) drop just that hit. Output uses DB-authoritative `sourceRefs`/`confidence`, candidate score, normalized snippets capped at 512 chars and `tokenBudget × 4` overall. No `content_ref` read, no logging, no network, not exported from `index.ts`.
+- infra/persistence-service/tests/memory-hydration.test.mjs (new) — 8 tests: static privacy/authority pins; DB-authoritative provenance + bounded normalized snippets; forged resolver owner/tenant/record/digest/epoch/locator and out-of-scope/duplicate/malformed grants; purpose/destination denial with zero fetch and bounded partial grant; unavailable resolver vs per-record `null`; evidence-digest change before and during fetch, epoch bump and tombstone during fetch, entry deleted after selection; complete no-leak checks; 8-token snippet budget; missing-port construction.
+- docs/database/postgres-memory-hydration.md (new) — focused doc: private status, ports, authority boundaries, flow, fail-closed semantics, what remains unimplemented, verification.
+- docs/database/postgres-memory-candidate-query.md (modified) — pending section now points at the hydration adapter instead of claiming it absent.
+
+Checks actually run
+- `npm run check` in infra/persistence-service: passed (36 models, 36 tables, 16 operations / 16 documented routes, contract fixtures unchanged).
+- `bash scripts/verify-postgres-fixture.sh`: passed end to end — `npm run check`, Node tests 143 pass / 0 fail (12 suites, includes all pre-existing suites), contract check, Python transition/checkpoint parity 18 passed, PostgreSQL 16.16. One intermediate failure was my test allocating the whole snippet budget to one long record (correct behavior); fixed the test budget, then green.
+
+Limitations / assumptions
+- Adapter remains unwired: `keywordSearch` false, default Prisma store still has no protected retrieval, no route/OpenAPI/capability change, no migrations, no Python.
+- Host authority is consulted even for an empty candidate set so `purpose` is always host-declared; a host returning ids outside the live candidate set is treated as an integrity failure, not a silent filter.
+- `MAX_HYDRATION_CONTENT_CHARS` (16 KiB) is a new private ceiling on resolver output; snippets are derived from it by control-char/whitespace normalization and truncation (no ellipsis).
+- `expiresAt` is re-compared against host `Date.now()` at output time as a conservative cross-clock guard on top of the DB-clock check.
+- Nothing staged or committed; dream_build.md untouched.
+
+LANE NOTES
+- Next unit is the deployment composition (protected payload storage + resolver + policy authority) and then a separately reviewed capability/contract flip; the adapter already matches the `MemorySearchStore` port so the HTTP layer needs no change.
+- Candidate doc's "Next" seam note stays valid; the module is intentionally unexported from `index.ts` — wiring will import from `src/memory-hydration.ts` directly.
+- Test helper SQL duplicates the candidate test's fixture seeding; left duplicated to avoid touching the reviewed candidate suite.
+
+session_id: local-66f915a0b6e4c31427847f7694b905287ca976ef0607a1b4689322402025aa21
+EXIT=0

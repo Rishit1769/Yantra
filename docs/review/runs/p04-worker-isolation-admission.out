@@ -1,0 +1,315 @@
+FORCE lane workspace-execution--2 fresh session (new lane)
+│ tests/unit/test_v1_isolation_admission.py
+│ @@ -0,0 +1,440 @@
+│ +"""Focused tests for fail-closed isolated-worker capability admission.
+│ +
+│ +Every positive case uses a mock trusted host record: the suite proves the
+│ +admission contract, never that a real isolation backend exists. Negative cases
+│ +are expected to fail closed before any launch could be attempted.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +from pathlib import Path
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.tools import workspace
+│ +from yantra.tools.isolation import (
+│ +    CONTROL_ORDER,
+│ +    ISOLATION_ADMISSION_CONTRACT_VERSION,
+│ +    REQUIRED_ISOLATION_CONTROLS,
+│ +    CapabilityStatus,
+│ +    ExecutionClass,
+│ +    IsolationAdmission,
+│ +    IsolationBackend,
+│ +    IsolationCapability,
+│ +    IsolationControl,
+│ +    IsolationDenialReason,
+│ +    IsolationEvidenceError,
+│ +    IsolationNotAdmittedError,
+│ +    IsolationPlatform,
+│ +    IsolationRequest,
+│ +    TrustedIsolationHost,
+│ +    WorkspaceBinding,
+│ +)
+│ +from yantra.tools.workspace import WorkspaceRoot
+│ +
+│ +OWNER = UUID("123e4567-e89b-12d3-a456-426614174000")
+│ +OTHER_OWNER = UUID("0f8fad5b-d9cb-469f-a165-70867728950e")
+│ +INSTANCE_A = UUID("aaaaaaaa-1111-4111-8111-111111111111")
+│ +INSTANCE_B = UUID("bbbbbbbb-2222-4222-8222-222222222222")
+│ +SHA256 = "a" * 64
+│ +
+│ +WORKSPACE = WorkspaceBinding(owner_id=OWNER, device=16_777_218, inode=42)
+│ +
+│ +
+│ +class FakeClock:
+│ +    """Injectable monotonic clock so expiry and deadline tests never sleep."""
+│ +
+│ +    def __init__(self, now: float = 100.0) -> None:
+│ +        self.now = now
+│ +
+│ +    def __call__(self) -> float:
+│ +        return self.now
+│ +
+│ +    def advance(self, seconds: float) -> None:
+│ +        self.now += seconds
+│ +
+│ +
+│ +def _host(
+│ +    clock: FakeClock | None = None,
+│ +    *,
+│ +    platform: IsolationPlatform = IsolationPlatform.MACOS,
+│ +) -> TrustedIsolationHost:
+│ +    return TrustedIsolationHost(
+│ +        platform=platform, clock=clock if clock is not None else FakeClock()
+│ +    )
+│ +
+│ +
+│ +def _record(
+│ +    host: TrustedIsolationHost,
+│ +    *,
+│ +    controls: frozenset[IsolationControl] | None = None,
+│ +    status: CapabilityStatus = CapabilityStatus.VERIFIED,
+│ +    workspace_binding: WorkspaceBinding = WORKSPACE,
+│ +    ttl_seconds: float = 60.0,
+│ +    backend_instance_id: UUID = INSTANCE_A,
+│ +) -> IsolationCapability:
+│ … omitted 362 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/tools/isolation.py
+│ @@ -0,0 +1,556 @@
+│ +"""Fail-closed admission of isolated worker capability (§9.1–9.2, §9.7).
+│ +
+│ +This module is an **admission contract**, not an isolation backend. It never
+│ +launches, sandboxes, supervises or kills anything; it decides whether evidence
+│ +presented by a trusted host component is sufficient to admit untrusted code at
+│ +all. The approved specification requires that untrusted code be refused when a
+│ +verified isolation boundary is unavailable on the host, rather than simulated
+│ +with a subprocess.
+│ +
+│ +Trust model
+│ +-----------
+│ +:class:`TrustedIsolationHost` is constructed by trusted bootstrap code. It is
+│ +the only writer of capability evidence: :meth:`TrustedIsolationHost.record_capability`
+│ +records the enforced controls, platform, backend instance, workspace binding
+│ +and configuration generation observed by the platform probe. The host also
+│ +tracks the currently active backend and revokes evidence on request. Capability
+│ +records are data; a caller that fabricates one is outside the trust boundary.
+│ +
+│ +Admission policy
+│ +----------------
+│ +Every isolated-code request must present the canonical workspace binding
+│ +(owner plus resolved root device/inode) and the configuration generation the
+│ +caller observed. The admission intersects the mandatory control set with the
+│ +active capability's proven controls and denies on the first failing condition
+│ +in a documented order:
+│ +
+│ +1. trusted handler execution classes are never admitted here;
+│ +2. an already-expired caller deadline denies;
+│ +3. no active backend, or a deactivated one, denies;
+│ +4. a candidate or revoked capability denies;
+│ +5. a request or capability generation that is not the host's current
+│ +   generation denies (proof is retained only while the same configuration and
+│ +   backend remain active);
+│ +6. expired evidence denies;
+│ +7. a different owner or a substituted workspace root denies;
+│ +8. any missing mandatory control denies.
+│ +
+│ +Trusted in-process handlers and the fixed-handler subprocess boundary are
+│ +reviewed lifecycle separations, not security boundaries. They must not be
+│ +mapped onto an :class:`IsolationBackend`; unknown backend identifiers are
+│ +rejected by the type system rather than coerced into an isolation claim.
+│ +
+│ +Diagnostics are intentionally redacted: :meth:`IsolationAdmissionDecision.as_diagnostics`
+│ +exposes only control names, the backend/platform, generations and identity
+│ +match booleans. Capability identifiers, owner/workspace identifiers, paths and
+│ +evidence digests never appear in diagnostics or error messages.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import math
+│ +import time
+│ +from collections.abc import Callable, Iterable
+│ +from enum import StrEnum
+│ +from typing import TYPE_CHECKING, Final, Self
+│ +from uuid import UUID, uuid4
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+│ +
+│ +from yantra.core.errors import YantraError
+│ +
+│ +if TYPE_CHECKING:
+│ +    from yantra.tools.workspace import WorkspaceRoot
+│ +
+│ +#: Version of this admission contract; bump when the decision shape or the
+│ +#: mandatory control set changes.
+│ +ISOLATION_ADMISSION_CONTRACT_VERSION: Final = 1
+│ +
+│ +#: Conservative lifetime of one probe result when the trusted host does not
+│ +#: supply an explicit TTL. Evidence must be refreshed rather than assumed.
+│ +DEFAULT_CAPABILITY_TTL_SECONDS: Final = 300.0
+│ +
+│ +
+│ +class IsolationPlatform(StrEnum):
+│ +    """Host platform whose native or VM evidence is being presented."""
+│ +
+│ +    MACOS = "macos"
+│ +    WINDOWS = "windows"
+│ … omitted 478 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_isolation_admission.py
+│ @@ -197,9 +197,7 @@
+│
+│      decision = IsolationAdmission(host).decide(_request())
+│
+│ -    expected = tuple(
+│ -        control for control in CONTROL_ORDER if control in {*incomplete}.symmetric_difference(REQUIRED_ISOLATION_CONTROLS)
+│ -    )
+│ +    expected = tuple(control for control in CONTROL_ORDER if control not in incomplete)
+│      assert decision.allowed is False
+│      assert decision.reason is IsolationDenialReason.MISSING_CONTROL
+│      assert decision.missing_controls == expected
+│ tests/unit/test_v1_isolation_admission.py
+│ @@ -346,7 +346,7 @@
+│      assert str(OWNER) not in encoded
+│      assert str(capability.capability_id) not in encoded
+│      assert SHA256 not in encoded
+│ -    assert {"allowed": True, "reason": None, "evidence_present": True} <= {
+│ +    assert {"allowed": True, "reason": None, "evidence_present": True} == {
+│          key: diagnostics[key] for key in ("allowed", "reason", "evidence_present")
+│      }
+│      assert diagnostics["contract_version"] == ISOLATION_ADMISSION_CONTRACT_VERSION
+│ tests/unit/test_v1_isolation_admission.py
+│ @@ -357,7 +357,7 @@
+│      admission = IsolationAdmission(host)
+│
+│      with pytest.raises(IsolationNotAdmittedError) as caught:
+│ -        admission.require(_request(deadline=1.0))
+│ +        admission.require(_request())
+│
+│      error = caught.value
+│      assert error.code == "isolation_not_admitted"
+│ docs/security/worker-isolation-admission.md
+│ @@ -0,0 +1,191 @@
+│ +# Worker Isolation Admission
+│ +
+│ +`yantra.tools.isolation` implements the fail-closed admission contract for
+│ +isolated worker capability from the approved specification (§9.1 execution
+│ +classes and isolation; §9.2 verified cross-platform isolation contract; §9.7
+│ +verified host isolation). It decides whether a trusted host's probe evidence is
+│ +sufficient to admit untrusted code. It does **not** implement, launch, sandbox
+│ +or supervise an isolation backend, and it does not integrate with the runtime.
+│ +
+│ +Status: implemented and unit-tested as an admission contract. No isolation
+│ +backend is implemented or claimed. The positive test case uses a mock trusted
+│ +host record; it proves the decision path only.
+│ +
+│ +## Scope and non-claims
+│ +
+│ +* The existing interpreter subprocess boundary
+│ +  (`SubprocessExecutionBoundary`) is a fixed, trusted handler boundary. It runs
+│ +  reviewed handlers with structured argv, bounded JSON IPC and child cleanup;
+│ +  it is a lifecycle separation, not an OS sandbox. It is not an
+│ +  `IsolationBackend`, and a restricted-worker request is denied here.
+│ +* Trusted in-process handlers are governed by their own boundary. They never
+│ +  receive an isolation grant from this module.
+│ +* No VM, namespace, container, AppContainer, Job Object or sandbox helper is
+│ +  created, controlled or contacted.
+│ +* No network activity, credential access, process launch or file write occurs
+│ +  in this module or its tests.
+│ +* A `VERIFIED` capability means a trusted probe asserted the listed controls.
+│ +  It is not proof of resilience against an arbitrary hostile process; that
+│ +  requires the backend and negative tests named under integration
+│ +  prerequisites.
+│ +
+│ +## Flow
+│ +
+│ +```mermaid
+│ +flowchart TD
+│ +  Probe["Trusted platform probe"] --> Record["record_capability(status, controls, workspace, generation)"]
+│ +  Record --> Activate["activate(capability_id)"]
+│ +  Activate --> Decide["IsolationAdmission.decide(request)"]
+│ +  Decide -->|any check fails| Deny["Deny before launch (typed reason)"]
+│ +  Decide -->|all checks pass| Allow["Allowed (mock contract)"]
+│ +  Allow --> Revalidate["revalidate immediately before launch"]
+│ +  Revalidate -->|same active capability| Launch["Trusted launcher may start backend"]
+│ +  Revalidate -->|backend replaced or state changed| Deny
+│ +```
+│ +
+│ +## Required controls
+│ +
+│ +Every isolated-code request requires the full mandatory set; a caller cannot
+│ +reduce it. Admission intersects this set with the active capability's proven
+│ +controls and reports every missing control in canonical order.
+│ +
+│ +| Control | What the probe must have verified |
+│ +|---|---|
+│ +| `filesystem_workspace` | Worker sees only the explicit workspace mount/boundary |
+│ +| `network_egress` | Egress denied by default or restricted to an explicit policy |
+│ +| `credential_exclusion` | No host credentials, token environment or key store |
+│ +| `cpu_limit` | CPU time or share is enforced outside the worker |
+│ +| `memory_limit` | Memory ceiling is enforced outside the worker |
+│ +| `process_limit` | Process/thread creation is bounded |
+│ +| `disk_limit` | Workspace storage or quota is bounded |
+│ +| `descendant_termination` | Whole process tree/group/job is killed on timeout |
+│ +| `cleanup_confirmation` | Temp workspace teardown is confirmed, not assumed |
+│ +
+│ +## Capability evidence
+│ +
+│ +`TrustedIsolationHost` is constructed by trusted bootstrap code and is the only
+│ +writer of evidence. It records, per probe:
+│ +
+│ +* backend (`native_restricted` or `virtual_machine`) and the platform;
+│ +* the concrete `backend_instance_id` the probe ran against;
+│ +* the configuration generation current at probe time;
+│ +* the mandatory-control set actually verified and a SHA-256 evidence digest;
+│ +* the canonical workspace binding: owner UUID plus root device/inode;
+│ +* a `candidate`, `verified` or `revoked` status and an expiry instant.
+│ +
+│ +The host tracks the active capability and the current configuration
+│ +generation. `rotate_configuration()` advances the generation without touching
+│ +existing records, so old evidence becomes `stale_generation` rather than being
+│ … omitted 113 diff line(s) across 1 additional file(s)/section(s)
+Implementation complete and verified. No commit, no push, and `dream_build.md` was not touched.
+
+Files added (all three entirely new):
+
+  src/yantra/tools/isolation.py                      539 lines
+  tests/unit/test_v1_isolation_admission.py          442 lines
+  docs/security/worker-isolation-admission.md        191 lines
+
+What the contract does
+
+- `TrustedIsolationHost` is the only writer of evidence. `record_capability` binds backend (`native_restricted` | `virtual_machine`), backend instance UUID, configuration generation, proven control set, SHA-256 evidence digest, expiry and the canonical `WorkspaceBinding` (owner UUID + root device/inode). `activate`/`deactivate`/`revoke`/`rotate_configuration` manage the active proof; rotation leaves old records at the old generation so they become stale instead of being reused.
+- `IsolationAdmission.decide()` is pure and denies before any launch, in this fixed order: non-isolated execution class (`trusted_handler_only`), passed deadline, no active backend, candidate evidence, revoked evidence, stale request or capability generation, expired evidence, owner mismatch, root device/inode mismatch, missing mandatory controls (reported in canonical order). `require()` raises `IsolationNotAdmittedError` carrying the decision. `revalidate(decision, request)` re-evaluates immediately before launch and returns `backend_not_active` if a different capability became active in between.
+- Required controls are fixed (§9.2/§9.7): filesystem/workspace, network egress, credential exclusion, CPU, memory, process, disk, descendant termination, cleanup confirmation. A caller cannot request a weaker set.
+- `SubprocessExecutionBoundary` is deliberately not representable: `IsolationBackend` has no subprocess member, unknown enum values are rejected by Pydantic/`ValueError`, extra fields are forbidden, and restricted-worker requests are denied even with full evidence.
+- Diagnostics are redacted: `as_diagnostics()` emits only contract version, allowed/reason, backend/platform, control names, both generations and owner/workspace/evidence booleans. No UUIDs, paths or digests; error text contains only the reason.
+
+Verification actually run
+
+- Red first: the test module was written before the implementation and failed collection with `ModuleNotFoundError: yantra.tools.isolation`; then implemented.
+- `uv run pytest tests/unit/test_v1_isolation_admission.py -q` → 24 passed (including the real `WorkspaceRoot` identity-binding case, which ran, not skipped).
+- `uv run pytest -q` → 952 passed, exit 0.
+- `uv run ruff check .` → all checks passed; `uv run ruff format --check .` → 141 files already formatted.
+- `uv run pyright` (strict, whole project) → 0 errors, 0 warnings.
+- `uv build` was not run; this is an internal contract with no packaging change.
+
+Verification boundary
+
+The only positive case uses mock trusted-host evidence; it proves the decision contract, not that any isolation exists. No VM/namespace/AppContainer/Job Object backend, probe harness, launcher, network or credential access was added or exercised. This module is not wired into the runtime. Tests executed on macOS arm64 only; per §9.2 that establishes nothing for Windows or Linux, and macOS native mechanisms remain unproven as a universal guarantee — a real backend plus negative probe tests are prerequisites, listed in the docs.
+
+Integration prerequisites recorded in the doc: real per-platform backend producing these evidence digests, startup/post-change probe harness (file escape, egress, fork/CPU/memory/disk exhaustion, cancellation, descendant escape, cleanup), a launcher that must call `require`/`revalidate` and quarantine on unconfirmed cleanup, and composition with resource admission, workspace leases and the effect journal.
+
+LANE NOTES (for orchestrator)
+
+- Working tree also contains changes I did not make: modified `dream_build.md` (pre-existing), `src/yantra/runtime/engine.py`, `src/yantra/tools/approvals.py`, `src/yantra/tools/execution.py`, plus untracked `PROGRESS.md`, `docs/review/`, `docs/security/draft-only-mail.md`, `src/yantra/tools/draft_policy.py`, `tests/unit/test_v1_draft_policy.py` — apparently a concurrent worker. Untouched; no staging performed.
+- The global ruff/pyright/pytest results above include that concurrent work, so treat them as repository-wide, not solely attributable to this lane; the focused isolation suite is the attributable evidence.
+- `docs/security/sandbox-security.md` and `docs/architecture/scoped-workspace.md` exist and are consistent with this contract; no edits were needed outside scope.
+
+session_id: local-5df4cbfd0273d68e56fa2d0e23f2d1f700e5f957838a275e2cb60b46888262cf
+EXIT=0

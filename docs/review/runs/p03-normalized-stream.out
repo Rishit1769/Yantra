@@ -1,0 +1,215 @@
+ds: lane 'p03-normalized-stream-r20261130' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p03-normalized-stream-r20261130.md
+│ tests/unit/test_v1_normalized_stream.py
+│ @@ -0,0 +1,437 @@
+│ +"""Normalized stream lifecycle and bounded tool-fragment validation (YANTRA 5.4-5.6)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from collections.abc import AsyncIterator, Sequence
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.contracts import TokenUsage
+│ +from yantra.providers.base import (
+│ +    FinishReason,
+│ +    ModelStreamEvent,
+│ +    ModelStreamEventType,
+│ +    ToolCallDelta,
+│ +)
+│ +from yantra.providers.stream_validation import (
+│ +    StreamValidationError,
+│ +    StreamValidationLimits,
+│ +    StreamViolation,
+│ +    ValidatedStream,
+│ +    validate_stream,
+│ +)
+│ +
+│ +REQUEST_ID: UUID = uuid4()
+│ +PROVIDER_ID = "openai"
+│ +
+│ +
+│ +def event(
+│ +    event_type: ModelStreamEventType,
+│ +    *,
+│ +    request_id: UUID = REQUEST_ID,
+│ +    provider_id: str = PROVIDER_ID,
+│ +    model_id: str = "gpt-x",
+│ +    text_delta: str | None = None,
+│ +    tool_call_delta: ToolCallDelta | None = None,
+│ +    usage: TokenUsage | None = None,
+│ +    finish_reason: FinishReason | None = None,
+│ +) -> ModelStreamEvent:
+│ +    return ModelStreamEvent(
+│ +        event_type=event_type,
+│ +        request_id=request_id,
+│ +        provider_id=provider_id,
+│ +        model_id=model_id,
+│ +        text_delta=text_delta,
+│ +        tool_call_delta=tool_call_delta,
+│ +        usage=usage,
+│ +        finish_reason=finish_reason,
+│ +    )
+│ +
+│ +
+│ +def start(*, model_id: str = "gpt-x") -> ModelStreamEvent:
+│ +    return event(ModelStreamEventType.RESPONSE_STARTED, model_id=model_id)
+│ +
+│ +
+│ +def text(delta: str) -> ModelStreamEvent:
+│ +    return event(ModelStreamEventType.TEXT_DELTA, text_delta=delta)
+│ +
+│ +
+│ +def tool(
+│ +    index: int = 0,
+│ +    *,
+│ +    arguments: str = "",
+│ +    call_id: str | None = None,
+│ +    name: str | None = None,
+│ +) -> ModelStreamEvent:
+│ +    return event(
+│ +        ModelStreamEventType.TOOL_CALL_DELTA,
+│ +        tool_call_delta=ToolCallDelta(
+│ +            index=index, call_id=call_id, name_delta=name, arguments_delta=arguments
+│ +        ),
+│ +    )
+│ +
+│ +
+│ +def usage(input_tokens: int = 3, output_tokens: int = 5) -> ModelStreamEvent:
+│ +    return event(
+│ +        ModelStreamEventType.USAGE,
+│ … omitted 359 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_normalized_stream.py
+│ @@ -89,7 +89,7 @@
+│
+│
+│  def failed() -> ModelStreamEvent:
+│ -    return event(ModelStreamEventType.RESPONSE_FAILED, error_code="upstream_error")
+│ +    return event(ModelStreamEventType.RESPONSE_FAILED, finish_reason=FinishReason.UNKNOWN)
+│
+│
+│  async def replay(events: Sequence[ModelStreamEvent]) -> AsyncIterator[ModelStreamEvent]:
+│ src/yantra/providers/stream_validation.py
+│ @@ -0,0 +1,421 @@
+│ +"""Bounded validation of normalized provider stream lifecycles (specification 5.4-5.6).
+│ +
+│ +``ValidatedStream`` wraps a provider adapter's ``AsyncIterator[ModelStreamEvent]``
+│ +and enforces the normalized lifecycle before a consumer sees an event: a single
+│ +``response_started`` precedes every delta, exactly one terminal completion or
+│ +failure ends the stream, no event follows it, and tool-call fragments stay
+│ +inside byte, count and index bounds.
+│ +
+│ +Fragments are assembled only to validate canonical JSON arguments for a
+│ +completed ``tool_calls`` finish. The validator never dispatches tools, and its
+│ +diagnostics report counts and indices only, never stream payloads.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import inspect
+│ +from collections.abc import AsyncIterator, Awaitable, Callable
+│ +from dataclasses import dataclass, field
+│ +from enum import StrEnum
+│ +from typing import Final, NoReturn, cast
+│ +from uuid import UUID
+│ +
+│ +from pydantic import JsonValue
+│ +
+│ +from yantra.core.errors import ProviderProtocolError
+│ +from yantra.core.serialization import CanonicalJSONError, canonical_json_loads
+│ +from yantra.providers.base import (
+│ +    FinishReason,
+│ +    ModelStreamEvent,
+│ +    ModelStreamEventType,
+│ +    ToolCallDelta,
+│ +)
+│ +
+│ +_TERMINAL_EVENTS: Final[frozenset[ModelStreamEventType]] = frozenset(
+│ +    {ModelStreamEventType.RESPONSE_COMPLETED, ModelStreamEventType.RESPONSE_FAILED}
+│ +)
+│ +
+│ +
+│ +class StreamViolation(StrEnum):
+│ +    """Stable validation categories; each maps to one protocol rule."""
+│ +
+│ +    IDENTITY_MISMATCH = "identity_mismatch"
+│ +    EVENT_ORDER = "event_order"
+│ +    MISSING_TERMINAL = "missing_terminal"
+│ +    POST_TERMINAL_EVENT = "post_terminal_event"
+│ +    INVALID_EVENT_PAYLOAD = "invalid_event_payload"
+│ +    EVENT_LIMIT = "event_limit"
+│ +    TOOL_INDEX_LIMIT = "tool_index_limit"
+│ +    TOOL_COUNT_LIMIT = "tool_count_limit"
+│ +    TOOL_IDENTITY_CONFLICT = "tool_identity_conflict"
+│ +    ARGUMENT_SIZE_LIMIT = "argument_size_limit"
+│ +    INVALID_TOOL_ARGUMENTS = "invalid_tool_arguments"
+│ +
+│ +
+│ +class StreamValidationError(ProviderProtocolError):
+│ +    """Protocol violation carrying a bounded, payload-free category and message."""
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        message: str,
+│ +        *,
+│ +        violation: StreamViolation,
+│ +        provider_id: str | None = None,
+│ +    ) -> None:
+│ +        self.violation = violation
+│ +        super().__init__(message, provider_id=provider_id)
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class StreamValidationLimits:
+│ +    """Hard bounds applied before events or fragments are retained."""
+│ +
+│ +    max_events: int = 4096
+│ +    max_tool_calls: int = 64
+│ +    max_tool_index: int = 255
+│ +    max_argument_bytes_per_call: int = 131_072
+│ +    max_total_argument_bytes: int = 524_288
+│ … omitted 343 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/providers/stream_validation.py
+│ @@ -129,7 +129,7 @@
+│      index: int
+│      call_id: str | None = None
+│      name: str | None = None
+│ -    argument_parts: list[str] = field(default_factory=list)
+│ +    argument_parts: list[str] = field(default_factory=list[str])
+│      argument_bytes: int = 0
+│      arguments: JsonValue | None = None
+│
+│ tests/unit/test_v1_normalized_stream.py
+│ @@ -423,7 +423,7 @@
+│      assert closed is True
+│      assert stream.summary is None
+│      with pytest.raises(StopAsyncIteration):
+│ -        await stream.__anext__
+│ +        await stream.__anext__()
+│
+│
+│  async def test_validate_stream_returns_summary_after_terminal() -> None:
+│ docs/specifications/model-provider-contract.md
+│ @@ -5,3 +5,9 @@
+│  Capability set is explicit and deployment-specific: streaming, tool calls, structured output, cancellation, context limit, and usage may be unknown. Unknown does not mean supported; a required capability must be positively declared and otherwise fails before sending. An assistant response may contain no visible text when it has tool calls or non-empty provider-namespaced reasoning metadata; the adapter must not fabricate text. Refusal-only chat responses normalize the provider's visible refusal text. An otherwise empty response remains a protocol error with field/type diagnostics. Provider fallback is an explicitly approved gateway policy, never implicit adapter behavior. Credentials resolve at call time from a secret source and are excluded from persistence/logging. Provider errors map to stable typed categories: authentication, authorization, quota/rate-limit, timeout, unavailable/network, invalid request, model unavailable, unsupported capability, refusal, and unknown. YANTRA-002 provider HTTP tests use mocks; no live-compatibility claim is made.
+│
+│  Stream transports apply their byte ceiling to wire-decoded bytes as they arrive, before any line or SSE frame is retained or decoded, so an unterminated line or frame cannot exceed the limit by buffering until end of stream. Lines are split on LF, CRLF, or CR, fragmented UTF-8 and delimiters may span chunks, a final partial line is emitted at end of stream, and SSE comments/event fields are ignored while multiple `data:` lines join into one frame. Invalid UTF-8 and over-limit streams raise the typed provider protocol error without echoing stream contents. OpenAI-compatible, Gemini and Anthropic SSE adapters share this decoder, and the Ollama NDJSON stream uses the same bounded line reader.
+│ +
+│ +## Normalized stream validation
+│ +
+│ +`yantra.providers.stream_validation.ValidatedStream` wraps an adapter's normalized event iterator with an expected request and provider identity and enforces the lifecycle from specification sections 5.4-5.6 before a consumer sees an event: exactly one `response_started` precedes every delta, exactly one `response_completed` or `response_failed` ends the stream, no event follows that terminal event, and exhaustion without a terminal event is a protocol error. Every event must carry the expected request and provider identity. Provider-reported model IDs are preserved rather than compared with the request, and a mid-stream refinement is recorded in order, so an adapter may report the concrete deployment or dated snapshot it actually served.
+│ +
+│ +Bounds apply before fragments are retained: event count, distinct tool-call count, tool-call index, argument bytes per call and across the whole stream, plus depth and collection limits for decoded arguments. Defaults are 4096 events, 64 tool calls, index 255, 128 KiB per call, 512 KiB total, depth 32 and 10000 items; all are configurable through `StreamValidationLimits`. Argument byte counts measure UTF-8 encoding, not characters, and a violation is raised before the fragment is appended. Tool-call fragments are assembled only for validation and are never dispatched. A terminal `tool_calls` finish requires canonical JSON object arguments for every fully identified proposal (one with a stable call ID and name); conflicting call IDs for one index, malformed JSON, non-object JSON, or a truncated proposal under that finish is a validation error. Streams ending in length, refusal, failure or without a terminal event keep their deltas as partial presentation evidence, report no validated completion, and do not assert argument validity. Violations raise `StreamValidationError`, a `ProviderProtocolError` carrying a stable `StreamViolation` category and counts or indices only, never raw stream content. Owned iterators are closed when the validator is closed or cancelled. This validator is exercised offline in `tests/unit/test_v1_normalized_stream.py` and is not yet wired into gateway streaming.
+Files: src/yantra/providers/stream_validation.py (new validator: ValidatedStream, validate_stream, limits, AssembledToolCall/StreamValidationSummary, StreamViolation), tests/unit/test_v1_normalized_stream.py (26 tests), docs/specifications/model-provider-contract.md:9-13 (new "Normalized stream validation" section).
+Red: import error before module existed; then one test typo fixed (missing `__anext__()` call) — no implementation behavior changed to satisfy tests.
+Green: focused stream/adapter/transport pytest 73 passed; full suite 524 passed; `uv run ruff check .` clean; `uv run ruff format --check` clean on both new files; `uv run pyright` strict 0 errors, 0 warnings.
+Assumptions: provider model_id never compared to the request; only fully identified proposals (call_id + name) must decode to a canonical JSON object under a `tool_calls` finish; unidentified proposals are retained but unvalidated; limit defaults 4096 events / 64 calls / index 255 / 128 KiB per call / 512 KiB total.
+Skipped: no live providers (offline mock sequences only); gateway, routing and docs/features/model-routing.md changes in the tree belong to the parallel lane and were left untouched; nothing committed.
+Remaining wiring: gateway `stream()` does not yet wrap adapters with `ValidatedStream`; adapters (Anthropic, Ollama) that omit `response_started` will fail this validator until they emit it.
+LANE NOTES: Adapters emit `response_started` only in gemini.py and openai_compatible.py; anthropic.py and ollama.py start directly with deltas, so lifecycle validation requires adapter additions. `canonical_json_loads` in core/serialization.py is the approved decoder for tool arguments and already bounds bytes/depth/items. The routing lane concurrently edits providers/gateway.py, so a future task should rebase wire-up work on it rather than touching it here.
+
+session_id: local-211ebf36fb0fcbeb34780376f1e0373b6b8f1495d57585031d6adf47f7071777
+EXIT=0

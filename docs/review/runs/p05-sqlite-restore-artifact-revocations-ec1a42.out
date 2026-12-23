@@ -1,0 +1,1279 @@
+FORCE lane sqlite-persistence fresh session (context limit)
+│ src/yantra/storage/artifact_metadata.py
+│ @@ -247,18 +247,34 @@
+│
+│  @dataclass(frozen=True, slots=True)
+│  class ArtifactTombstoneRequest:
+│ -    """One compare-and-set revocation of committed artifact metadata."""
+│ +    """One compare-and-set revocation of committed artifact metadata.
+│ +
+│ +    ``expected_digest`` and ``expected_evidence_digest`` are optional exactness
+│ +    bindings for host reconciliation: when supplied, the row's content digest
+│ +    and immutable evidence digest must equal them as well as the version. A
+│ +    restore merge supplies both, so it cannot tombstone a different artifact
+│ +    that happens to share an id or a version.
+│ +    """
+│
+│      artifact_id: UUID
+│      expected_version: int
+│      reason: ArtifactTombstoneReason
+│      tombstoned_at: datetime
+│ +    expected_digest: str | None = None
+│ +    expected_evidence_digest: str | None = None
+│
+│      def __post_init__(self) -> None:
+│          if type(self.expected_version) is not int or not 1 <= self.expected_version <= 2**63 - 1:
+│              raise ValueError("expected_version must be a positive SQLite integer")
+│          if self.tombstoned_at.tzinfo is None or self.tombstoned_at.utcoffset() != timedelta(0):
+│              raise ValueError("tombstone time must be timezone-aware UTC")
+│ +        if self.expected_digest is not None and _SHA256_HEX.fullmatch(self.expected_digest) is None:
+│ +            raise ValueError("expected artifact digest must be 64 lowercase hexadecimal characters")
+│ +        if (
+│ +            self.expected_evidence_digest is not None
+│ +            and _SHA256_HEX.fullmatch(self.expected_evidence_digest) is None
+│ +        ):
+│ +            raise ValueError("expected evidence digest must be 64 lowercase hexadecimal characters")
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ src/yantra/storage/artifact_metadata.py
+│ @@ -495,6 +495,33 @@
+│      return _decode_row(row)
+│
+│
+│ +def load_artifact_metadata_record(
+│ +    connection: sqlite3.Connection,
+│ +    *,
+│ +    owner_id: UUID,
+│ +    tenant_id: UUID,
+│ +    artifact_id: UUID,
+│ +) -> ArtifactMetadataRecord:
+│ +    """Read one committed row regardless of its state, for host reconciliation.
+│ +
+│ +    Unlike :func:`get_artifact_metadata` this returns a tombstoned row as well,
+│ +    because a restore merge must be able to prove that an attested deletion was
+│ +    already applied. It is still owner/tenant-scoped: a foreign tenant is
+│ +    reported as missing, and a row that no longer matches its immutable
+│ +    evidence digest raises ``ArtifactMetadataIntegrityError``. This is a
+│ +    blocking read for trusted host code; it grants no access to the artifact.
+│ +    """
+│ +    try:
+│ +        row = _fetch_artifact_row(connection, owner_id, artifact_id)
+│ +    except sqlite3.Error:
+│ +        raise ArtifactMetadataError("artifact metadata read failed") from None
+│ +    if row is None:
+│ +        raise ArtifactMetadataNotFound("artifact metadata is not available")
+│ +    if str(row[1]) != str(tenant_id):
+│ +        raise ArtifactMetadataNotFound("artifact metadata is not available")
+│ +    return _decode_row(row)
+│ +
+│ +
+│  def tombstone_artifact_metadata(
+│      connection: sqlite3.Connection,
+│      *,
+│ @@ -511,51 +538,89 @@
+│      """
+│      try:
+│          with _immediate_transaction(connection, "tombstoning artifact metadata"):
+│ -            row = _fetch_artifact_row(connection, principal.owner_id, request.artifact_id)
+│ -            if row is None:
+│ -                raise ArtifactMetadataNotFound("artifact metadata is not available")
+│ -            _require_principal_tenant(row, principal)
+│ -            if str(row[6]) != ArtifactMetadataState.ACTIVE.value:
+│ -                raise ArtifactMetadataConflict("artifact metadata is already tombstoned")
+│ -            stored = _decode_row(row)
+│ -            if request.expected_version != stored.version:
+│ -                raise ArtifactMetadataConflict("artifact metadata version is stale")
+│ -            if request.tombstoned_at < stored.registered_at:
+│ -                raise ArtifactMetadataDenied("tombstone time precedes artifact registration")
+│ -            updated = connection.execute(
+│ -                "UPDATE artifact_metadata SET state = 'tombstoned', version = version + 1,"
+│ -                " tombstoned_at = ?, tombstone_reason = ?"
+│ -                " WHERE owner_id = ? AND tenant_id = ? AND artifact_id = ?"
+│ -                " AND state = 'active' AND version = ?",
+│ -                (
+│ -                    _utc_text(request.tombstoned_at),
+│ -                    request.reason.value,
+│ -                    str(principal.owner_id),
+│ -                    str(principal.tenant_id),
+│ -                    str(request.artifact_id),
+│ -                    stored.version,
+│ -                ),
+│ -            )
+│ -            if updated.rowcount != 1:
+│ -                raise ArtifactMetadataConflict("artifact metadata changed before the tombstone")
+│ -            return ArtifactTombstoneReceipt(
+│ -                artifact_id=stored.artifact_id,
+│ -                owner_id=stored.owner_id,
+│ -                tenant_id=stored.tenant_id,
+│ -                content_ref=stored.content_ref,
+│ -                digest=stored.digest,
+│ -                size_bytes=stored.size_bytes,
+│ -                version=stored.version + 1,
+│ -                tombstoned_at=request.tombstoned_at,
+│ -                reason=request.reason,
+│ -                evidence_digest=stored.evidence_digest,
+│ -            )
+│ +            return _tombstone_in_transaction(connection, principal=principal, request=request)
+│      except sqlite3.IntegrityError:
+│ … omitted 84 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/artifact_metadata.py
+│ @@ -847,7 +847,9 @@
+│      "EVIDENCE_SCHEMA_VERSION",
+│      "ensure_artifact_metadata_schema",
+│      "get_artifact_metadata",
+│ +    "load_artifact_metadata_record",
+│      "normalize_content_ref",
+│      "register_artifact_metadata",
+│      "tombstone_artifact_metadata",
+│ +    "tombstone_artifact_metadata_in_transaction",
+│  ]
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -80,6 +80,16 @@
+│  from uuid import UUID
+│
+│  from yantra.core.identity import Principal
+│ +from yantra.storage.artifact_metadata import (
+│ +    ArtifactMetadataIntegrityError,
+│ +    ArtifactMetadataNotFound,
+│ +    ArtifactMetadataState,
+│ +    ArtifactTombstoneReason,
+│ +    ArtifactTombstoneRequest,
+│ +    load_artifact_metadata_record,
+│ +    normalize_content_ref,
+│ +    tombstone_artifact_metadata_in_transaction,
+│ +)
+│  from yantra.storage.effect_contract import EvidenceKind
+│  from yantra.storage.effect_sql import (
+│      RecoveryEffectScope,
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -105,6 +105,7 @@
+│  _CLAIM_TABLE: Final = "yantra_restore_claim_invalidation"
+│  _TOMBSTONE_TABLE: Final = "yantra_restore_tombstone"
+│  _DISPOSITION_TABLE: Final = "yantra_restore_effect_disposition"
+│ +_ARTIFACT_DELETION_TABLE: Final = "yantra_restore_artifact_deletion"
+│
+│  _DIGEST_PATTERN: Final = re.compile(r"[0-9a-f]{64}\Z")
+│  _BUSY_TIMEOUT_MS: Final = 2000
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -169,6 +169,22 @@
+│      " classified_at TEXT NOT NULL,"
+│      " PRIMARY KEY (owner_id, tenant_id, effect_id)"
+│      ")",
+│ +    "CREATE TABLE IF NOT EXISTS yantra_restore_artifact_deletion ("
+│ +    " owner_id TEXT NOT NULL,"
+│ +    " tenant_id TEXT NOT NULL,"
+│ +    " artifact_id TEXT NOT NULL,"
+│ +    " expected_version INTEGER NOT NULL CHECK (expected_version >= 1),"
+│ +    " resulting_version INTEGER NOT NULL CHECK (resulting_version = expected_version + 1),"
+│ +    " content_ref TEXT NOT NULL,"
+│ +    " digest TEXT NOT NULL,"
+│ +    " evidence_digest TEXT NOT NULL,"
+│ +    " reason TEXT NOT NULL,"
+│ +    " tombstoned_at TEXT NOT NULL,"
+│ +    " marker_digest TEXT NOT NULL,"
+│ +    " bundle_digest TEXT NOT NULL,"
+│ +    " applied_at TEXT NOT NULL,"
+│ +    " PRIMARY KEY (owner_id, tenant_id, artifact_id)"
+│ +    ")",
+│  )
+│
+│  _EXPECTED_COLUMNS: Final[dict[str, tuple[str, ...]]] = {
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -235,6 +235,21 @@
+│          "evidence_digest",
+│          "classified_at",
+│      ),
+│ +    _ARTIFACT_DELETION_TABLE: (
+│ +        "owner_id",
+│ +        "tenant_id",
+│ +        "artifact_id",
+│ +        "expected_version",
+│ +        "resulting_version",
+│ +        "content_ref",
+│ +        "digest",
+│ +        "evidence_digest",
+│ +        "reason",
+│ +        "tombstoned_at",
+│ +        "marker_digest",
+│ +        "bundle_digest",
+│ +        "applied_at",
+│ +    ),
+│  }
+│
+│  # Attempt states the journal can persist without a final receipt or proven
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -375,6 +375,35 @@
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ +class RetainedArtifactDeletion:
+│ +    """One exact artifact revocation the host retained after the backup.
+│ +
+│ +    The generic :class:`RetainedTombstone` carries only a resource digest, which
+│ +    cannot distinguish two owner-scoped artifacts that alias the same content.
+│ +    This type instead names the exact metadata row: owner, tenant, artifact id,
+│ +    current version, content digest, normalized content reference and the
+│ +    immutable evidence digest that covers the stored lineage. The restore merge
+│ +    applies it only to that row, through the established metadata tombstone CAS,
+│ +    and never to another artifact that happens to share the content digest.
+│ +
+│ +    ``expires_at`` bounds how long the host treats this deletion as current.
+│ +    Physical bytes are not removed: revocation is immediate through the
+│ +    metadata state, and cleanup remains a later host sweep.
+│ +    """
+│ +
+│ +    owner_id: UUID
+│ +    tenant_id: UUID
+│ +    artifact_id: UUID
+│ +    expected_version: int
+│ +    digest: str
+│ +    content_ref: str
+│ +    evidence_digest: str
+│ +    reason: ArtifactTombstoneReason
+│ +    tombstoned_at: datetime
+│ +    expires_at: datetime | None = None
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│  class RetainedRestoreEvidence:
+│      """Trusted retained evidence for one exact owner/tenant/run scope."""
+│
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -611,6 +611,38 @@
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ +class RestoreArtifactDeletionAttestation:
+│ +    """A host verdict over one exact bundle and its exact artifact deletions.
+│ +
+│ +    ``artifact_ids`` is the complete sorted set of artifact ids the host
+│ +    actually retained deletion evidence for. It keeps an attestation for the
+│ +    effect bundle from being silently reused to authorize artifact deletions
+│ +    the host never reviewed.
+│ +    """
+│ +
+│ +    bundle_digest: str
+│ +    marker_digest: str
+│ +    provenance_sha256: str
+│ +    inventory_digest: str
+│ +    artifact_ids: tuple[UUID, ...]
+│ +
+│ +
+│ +class RestoreArtifactDeletionAuthority(Protocol):
+│ +    """Host-owned verifier of the artifact-deletion half of a restore bundle."""
+│ +
+│ +    def attest(
+│ +        self,
+│ +        *,
+│ +        bundle_digest: str,
+│ +        marker: RestoreQuarantineMarker,
+│ +        inventory: RestoreSnapshotInventory,
+│ +        deletions: tuple[RetainedArtifactDeletion, ...],
+│ +    ) -> RestoreArtifactDeletionAttestation | None:
+│ +        """Return the host verdict, or ``None`` when this host cannot vouch."""
+│ +        ...
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│  class OutstandingRestoreEffect:
+│      """One effect whose outcome still requires provider evidence or review."""
+│
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -584,6 +584,7 @@
+│      runs: tuple[RestoreRunReconciliationEvidence, ...]
+│      generated_at: datetime
+│      post_backup_runs: tuple[RetainedPostBackupRun, ...] = ()
+│ +    artifact_deletions: tuple[RetainedArtifactDeletion, ...] = ()
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -674,6 +674,7 @@
+│      first_merge: bool
+│      changed: bool
+│      post_backup_run_count: int = 0
+│ +    artifact_deletion_count: int = 0
+│
+│
+│  class _PersistedAttempt:
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -1831,6 +1831,22 @@
+│                  _post_backup_run_digest(run),
+│              )
+│          )
+│ +    for deletion in sorted(evidence.artifact_deletions, key=lambda item: str(item.artifact_id)):
+│ +        parts.extend(
+│ +            (
+│ +                "artifact-deletion",
+│ +                str(deletion.owner_id),
+│ +                str(deletion.tenant_id),
+│ +                str(deletion.artifact_id),
+│ +                str(deletion.expected_version),
+│ +                deletion.digest,
+│ +                deletion.content_ref,
+│ +                deletion.evidence_digest,
+│ +                deletion.reason.value,
+│ +                _utc_text(deletion.tombstoned_at),
+│ +                "" if deletion.expires_at is None else _utc_text(deletion.expires_at),
+│ +            )
+│ +        )
+│      return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()
+│
+│
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -181,7 +181,6 @@
+│      " reason TEXT NOT NULL,"
+│      " tombstoned_at TEXT NOT NULL,"
+│      " marker_digest TEXT NOT NULL,"
+│ -    " bundle_digest TEXT NOT NULL,"
+│      " applied_at TEXT NOT NULL,"
+│      " PRIMARY KEY (owner_id, tenant_id, artifact_id)"
+│      ")",
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -246,7 +246,6 @@
+│          "reason",
+│          "tombstoned_at",
+│          "marker_digest",
+│ -        "bundle_digest",
+│          "applied_at",
+│      ),
+│  }
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -169,6 +169,9 @@
+│      " classified_at TEXT NOT NULL,"
+│      " PRIMARY KEY (owner_id, tenant_id, effect_id)"
+│      ")",
+│ +)
+│ +
+│ +_ARTIFACT_DELETION_CREATE: Final = (
+│      "CREATE TABLE IF NOT EXISTS yantra_restore_artifact_deletion ("
+│      " owner_id TEXT NOT NULL,"
+│      " tenant_id TEXT NOT NULL,"
+│ @@ -183,7 +186,7 @@
+│      " marker_digest TEXT NOT NULL,"
+│      " applied_at TEXT NOT NULL,"
+│      " PRIMARY KEY (owner_id, tenant_id, artifact_id)"
+│ -    ")",
+│ +    ")"
+│  )
+│
+│  _EXPECTED_COLUMNS: Final[dict[str, tuple[str, ...]]] = {
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -81,6 +81,7 @@
+│
+│  from yantra.core.identity import Principal
+│  from yantra.storage.artifact_metadata import (
+│ +    ArtifactMetadataError,
+│      ArtifactMetadataIntegrityError,
+│      ArtifactMetadataNotFound,
+│      ArtifactMetadataState,
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -1891,6 +1891,300 @@
+│          )
+│
+│
+│ +def _require_artifact_deletion_authority(
+│ +    authority: RestoreArtifactDeletionAuthority | None,
+│ +    *,
+│ +    bundle_digest: str,
+│ +    marker: RestoreQuarantineMarker,
+│ +    inventory: RestoreSnapshotInventory,
+│ +    deletions: tuple[RetainedArtifactDeletion, ...],
+│ +) -> None:
+│ +    """Require a host verdict over the exact bundle and exact artifact ids.
+│ +
+│ +    A bundle without artifact deletions needs no artifact authority. A bundle
+│ +    with deletions refuses an absent authority, a negative verdict, or a verdict
+│ +    that echoes different artifact ids, so effect reconciliation alone can never
+│ +    authorize a revocation.
+│ +    """
+│ +    if not deletions:
+│ +        return
+│ +    if authority is None:
+│ +        raise RestoreEvidenceRefused(
+│ +            "retained artifact deletions require a host-owned attestation authority"
+│ +        )
+│ +    expected_ids = tuple(sorted((deletion.artifact_id for deletion in deletions), key=str))
+│ +    try:
+│ +        attestation = authority.attest(
+│ +            bundle_digest=bundle_digest,
+│ +            marker=marker,
+│ +            inventory=inventory,
+│ +            deletions=deletions,
+│ +        )
+│ +    except Exception as exc:
+│ +        raise RestoreEvidenceRefused(
+│ +            "host artifact authority could not attest the retained deletions"
+│ +        ) from exc
+│ +    if attestation is None:
+│ +        raise RestoreEvidenceRefused(
+│ +            "host artifact authority did not attest the retained deletions"
+│ +        )
+│ +    if (
+│ +        attestation.bundle_digest != bundle_digest
+│ +        or attestation.marker_digest != marker.marker_digest
+│ +        or attestation.provenance_sha256 != marker.provenance_sha256
+│ +        or attestation.inventory_digest != inventory.digest
+│ +        or attestation.artifact_ids != expected_ids
+│ +    ):
+│ +        raise RestoreEvidenceRefused(
+│ +            "host artifact authority attested a different bundle, marker or artifact set"
+│ +        )
+│ +
+│ +
+│ +def _existing_artifact_deletions(
+│ +    connection: sqlite3.Connection,
+│ +) -> dict[UUID, tuple[object, ...]]:
+│ +    """Read the durable deletion ledger, if this restore has applied one."""
+│ +    if not _table_present(connection, _ARTIFACT_DELETION_TABLE):
+│ +        return {}
+│ +    _require_table_shape(connection, _ARTIFACT_DELETION_TABLE)
+│ +    rows = connection.execute(
+│ +        "SELECT artifact_id, expected_version, resulting_version, content_ref, digest,"
+│ +        " evidence_digest, reason, tombstoned_at, marker_digest"
+│ +        " FROM yantra_restore_artifact_deletion"
+│ +    ).fetchall()
+│ +    result: dict[UUID, tuple[object, ...]] = {}
+│ +    for row in rows:
+│ +        try:
+│ +            artifact_id = UUID(str(row[0]))
+│ +        except (ValueError, TypeError) as exc:
+│ +            raise RestoreEvidenceRefused(
+│ +                "persisted restore artifact deletion rows are not readable"
+│ +            ) from exc
+│ +        result[artifact_id] = tuple(row)
+│ +    return result
+│ +
+│ +
+│ +def _artifact_deletion_matches(
+│ +    existing: tuple[object, ...],
+│ … omitted 222 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -2032,7 +2032,7 @@
+│              )
+│          try:
+│              expected_ref = normalize_content_ref(digest)
+│ -            request = ArtifactTombstoneRequest(
+│ +            ArtifactTombstoneRequest(
+│                  artifact_id=deletion.artifact_id,
+│                  expected_version=deletion.expected_version,
+│                  reason=deletion.reason,
+│ @@ -2044,7 +2044,6 @@
+│              raise RestoreEvidenceRefused(
+│                  "retained artifact deletion is not a valid tombstone request"
+│              ) from exc
+│ -        del request
+│          if deletion.content_ref != expected_ref:
+│              raise RestoreEvidenceRefused(
+│                  "retained artifact content reference is not the exact normalized form"
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -2419,6 +2419,7 @@
+│      evidence: RestoreReconciliationEvidence,
+│      clock: RestoreEvidenceClock,
+│      authority: RestoreReconciliationAuthority | None = None,
+│ +    artifact_authority: RestoreArtifactDeletionAuthority | None = None,
+│  ) -> RestoreReconciliationReport:
+│      """Reconcile the whole effect journal of one quarantined restored file.
+│
+│ @@ -2428,6 +2429,14 @@
+│      post-backup-only attempts in exactly one ``BEGIN IMMEDIATE`` transaction.
+│      Anything missing, stale, contradictory, foreign or expired refuses the
+│      whole call and leaves the file byte-for-byte quarantined.
+│ +
+│ +    A bundle may also carry exact :class:`RetainedArtifactDeletion` proposals.
+│ +    They require their own host-owned ``RestoreArtifactDeletionAuthority``
+│ +    verdict over the same bundle, marker and inventory, and are applied to the
+│ +    exact ``artifact_metadata`` rows through the established tombstone CAS in
+│ +    the same transaction. A stale or foreign proposal rolls back the effect
+│ +    merges too. Deletion is metadata revocation only: physical bytes are not
+│ +    removed and the quarantine marker is never removed here.
+│
+│      The quarantine marker is never removed here. A report with no
+│      ``outstanding`` effects is evidence that reconciliation is complete; it is
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -2469,6 +2469,13 @@
+│                  inventory=inventory,
+│                  run_ids=attested_run_ids,
+│              )
+│ +            _require_artifact_deletion_authority(
+│ +                artifact_authority,
+│ +                bundle_digest=evidence_digest,
+│ +                marker=marker,
+│ +                inventory=inventory,
+│ +                deletions=evidence.artifact_deletions,
+│ +            )
+│              durable_marker = read_quarantine_marker(connection)
+│              if durable_marker is None:
+│                  raise RestoreEvidenceRefused("database is not a quarantined restored snapshot")
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -2568,6 +2568,14 @@
+│          claim_count += report.claim_count
+│          tombstone_count += report.tombstone_count
+│          post_backup_count += len(later_run.attempts)
+│ +    artifact_deletion_count, artifacts_changed = _apply_artifact_deletions(
+│ +        connection,
+│ +        marker=marker,
+│ +        principal=principal,
+│ +        deletions=evidence.artifact_deletions,
+│ +        now=now,
+│ +    )
+│ +    changed = changed or artifacts_changed
+│      return RestoreReconciliationReport(
+│          marker_digest=marker.marker_digest,
+│          inventory_digest=inventory.digest,
+│ @@ -2582,6 +2590,7 @@
+│          first_merge=first_merge,
+│          changed=changed,
+│          post_backup_run_count=len(post_backup_runs),
+│ +        artifact_deletion_count=artifact_deletion_count,
+│      )
+│
+│
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -2740,6 +2740,8 @@
+│
+│  __all__ = [
+│      "OutstandingRestoreEffect",
+│ +    "RestoreArtifactDeletionAttestation",
+│ +    "RestoreArtifactDeletionAuthority",
+│      "RestoreEvidenceConflict",
+│      "RestoreEvidenceError",
+│      "RestoreEvidenceMergeReport",
+│ @@ -2752,6 +2754,7 @@
+│      "RestoreRunReconciliationEvidence",
+│      "RestoreSnapshotInventory",
+│      "RestoreUnresolvedAttempt",
+│ +    "RetainedArtifactDeletion",
+│      "RetainedEffectDisposition",
+│      "RetainedEffectOutcome",
+│      "RetainedEvidenceAttestation",
+│ src/yantra/storage/artifact_metadata.py
+│ @@ -561,9 +561,7 @@
+│      nothing, and rolling back the caller's transaction restores the prior row.
+│      """
+│      if not connection.in_transaction:
+│ -        raise ArtifactMetadataError(
+│ -            "in-transaction tombstone requires an active write transaction"
+│ -        )
+│ +        raise ArtifactMetadataError("in-transaction tombstone requires an active write transaction")
+│      return _tombstone_in_transaction(connection, principal=principal, request=request)
+│
+│
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -11,6 +11,7 @@
+│
+│  from __future__ import annotations
+│
+│ +import hashlib
+│  import sqlite3
+│  from dataclasses import dataclass, replace
+│  from datetime import UTC, datetime
+│ @@ -21,6 +22,18 @@
+│
+│  from yantra.core.events import RunCreatedEvent
+│  from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification, Lineage, SourceKind
+│ +from yantra.storage.artifact_bytes import ArtifactByteReceipt
+│ +from yantra.storage.artifact_metadata import (
+│ +    ArtifactMetadataNotFound,
+│ +    ArtifactTombstoneReason,
+│ +    ensure_artifact_metadata_schema,
+│ +    get_artifact_metadata,
+│ +    normalize_content_ref,
+│ +    register_artifact_metadata,
+│ +    tombstone_artifact_metadata,
+│ +    ArtifactTombstoneRequest,
+│ +)
+│  from yantra.storage.base import SessionRecord
+│  from yantra.storage.disk_reserve import (
+│      DEFAULT_RESERVE_FILENAME,
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -27,12 +27,12 @@
+│  from yantra.storage.artifact_metadata import (
+│      ArtifactMetadataNotFound,
+│      ArtifactTombstoneReason,
+│ +    ArtifactTombstoneRequest,
+│      ensure_artifact_metadata_schema,
+│      get_artifact_metadata,
+│      normalize_content_ref,
+│      register_artifact_metadata,
+│      tombstone_artifact_metadata,
+│ -    ArtifactTombstoneRequest,
+│  )
+│  from yantra.storage.base import SessionRecord
+│  from yantra.storage.disk_reserve import (
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -70,6 +70,8 @@
+│  )
+│  from yantra.storage.sqlite_restore_retained_evidence import (
+│      OutstandingRestoreEffect,
+│ +    RestoreArtifactDeletionAttestation,
+│ +    RestoreArtifactDeletionAuthority,
+│      RestoreEvidenceConflict,
+│      RestoreEvidenceRefused,
+│      RestoreReconciliationAttestation,
+│ @@ -77,6 +79,7 @@
+│      RestoreReconciliationReport,
+│      RestoreRunReconciliationEvidence,
+│      RestoreSnapshotInventory,
+│ +    RetainedArtifactDeletion,
+│      RetainedEffectDisposition,
+│      RetainedEffectOutcome,
+│      RetainedPostBackupAttempt,
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -118,6 +118,11 @@
+│  TENANT = UUID("00000000-0000-4000-8000-0000000000a2")
+│  INSTANCE = UUID("00000000-0000-4000-8000-0000000000c1")
+│  FOREIGN_RUN = UUID("00000000-0000-4000-8000-0000000000f1")
+│ +ARTIFACT_A = UUID("00000000-0000-4000-8000-0000000000e1")
+│ +ARTIFACT_B = UUID("00000000-0000-4000-8000-0000000000e2")
+│ +ARTIFACT_C = UUID("00000000-0000-4000-8000-0000000000e3")
+│ +ARTIFACT_SAMPLE = b"yantra restored artifact metadata fixture"
+│ +ARTIFACT_DIGEST = hashlib.sha256(ARTIFACT_SAMPLE).hexdigest()
+│
+│  POLICY = "v1"
+│  ACCOUNT = "synthetic-account"
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -531,12 +531,14 @@
+│      *,
+│      inventory_digest: str | None = None,
+│      post_backup_runs: tuple[RetainedPostBackupRun, ...] = (),
+│ +    artifact_deletions: tuple[RetainedArtifactDeletion, ...] = (),
+│  ) -> RestoreReconciliationEvidence:
+│      return RestoreReconciliationEvidence(
+│          inventory_digest=inventory.digest if inventory_digest is None else inventory_digest,
+│          runs=runs,
+│          generated_at=T0,
+│          post_backup_runs=post_backup_runs,
+│ +        artifact_deletions=artifact_deletions,
+│      )
+│
+│
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -592,12 +592,58 @@
+│          return replace(base, run_ids=tuple(run.scope.run_id for run in inventory.runs))
+│
+│
+│ +class HostArtifactDeletionAuthority:
+│ +    """Host-owned source that vouches for the exact artifact deletion set."""
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        evidence: RestoreReconciliationEvidence,
+│ +        inventory: RestoreSnapshotInventory,
+│ +        *,
+│ +        trusted: bool = True,
+│ +        artifact_ids: tuple[UUID, ...] | None = None,
+│ +    ) -> None:
+│ +        self._bundle_digest = canonical_restore_reconciliation_digest(evidence)
+│ +        self._inventory_digest = inventory.digest
+│ +        self._marker = inventory.marker
+│ +        self._artifact_ids = (
+│ +            tuple(sorted((item.artifact_id for item in evidence.artifact_deletions), key=str))
+│ +            if artifact_ids is None
+│ +            else artifact_ids
+│ +        )
+│ +        self._trusted = trusted
+│ +
+│ +    def attest(
+│ +        self,
+│ +        *,
+│ +        bundle_digest: str,
+│ +        marker: RestoreQuarantineMarker,
+│ +        inventory: RestoreSnapshotInventory,
+│ +        deletions: tuple[RetainedArtifactDeletion, ...],
+│ +    ) -> RestoreArtifactDeletionAttestation | None:
+│ +        del deletions
+│ +        if not self._trusted:
+│ +            return None
+│ +        if bundle_digest != self._bundle_digest or inventory.digest != self._inventory_digest:
+│ +            return None
+│ +        if marker != self._marker:
+│ +            return None
+│ +        return RestoreArtifactDeletionAttestation(
+│ +            bundle_digest=self._bundle_digest,
+│ +            marker_digest=marker.marker_digest,
+│ +            provenance_sha256=marker.provenance_sha256,
+│ +            inventory_digest=inventory.digest,
+│ +            artifact_ids=self._artifact_ids,
+│ +        )
+│ +
+│ +
+│  def _reconcile(
+│      restore: _Restored,
+│      inventory: RestoreSnapshotInventory,
+│      evidence: RestoreReconciliationEvidence,
+│      *,
+│      authority: HostReconciliationAuthority | None = None,
+│ +    artifact_authority: RestoreArtifactDeletionAuthority | None = None,
+│  ) -> RestoreReconciliationReport:
+│      return reconcile_restored_effect_evidence(
+│          restore.path,
+│ @@ -608,6 +654,7 @@
+│          authority=(
+│              authority if authority is not None else HostReconciliationAuthority(evidence, inventory)
+│          ),
+│ +        artifact_authority=artifact_authority,
+│      )
+│
+│
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -26,6 +26,7 @@
+│  from yantra.storage.artifact_bytes import ArtifactByteReceipt
+│  from yantra.storage.artifact_metadata import (
+│      ArtifactMetadataNotFound,
+│ +    ArtifactRegistrationRequest,
+│      ArtifactTombstoneReason,
+│      ArtifactTombstoneRequest,
+│      ensure_artifact_metadata_schema,
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -709,6 +709,107 @@
+│          await SQLiteStorage.open(path, principal=_principal())
+│
+│
+│ +def _artifact_lineage() -> Lineage:
+│ +    return Lineage(
+│ +        owner_id=OWNER,
+│ +        source_kind=SourceKind.LOCAL,
+│ +        source_ref="restore-artifact-source",
+│ +        source_version="v1",
+│ +        classification=Classification.USER_PRIVATE,
+│ +        provider_policy_version=1,
+│ +        purposes=("artifact.store",),
+│ +        destinations=("local",),
+│ +        content_digest=None,
+│ +        deletion_dependency_ids=(),
+│ +    )
+│ +
+│ +
+│ +def _register_restored_artifact(
+│ +    path: Path,
+│ +    artifact_id: UUID,
+│ +    *,
+│ +    digest: str = ARTIFACT_DIGEST,
+│ +) -> tuple[str, str, str]:
+│ +    """Commit real artifact metadata into the restored file before reconciliation."""
+│ +    connection = sqlite3.connect(path, timeout=5.0, isolation_level=None)
+│ +    try:
+│ +        ensure_artifact_metadata_schema(connection)
+│ +        receipt = ArtifactByteReceipt(
+│ +            digest=digest,
+│ +            size_bytes=len(ARTIFACT_SAMPLE),
+│ +            content_ref=normalize_content_ref(digest),
+│ +            deduplicated=False,
+│ +            file_fsynced=True,
+│ +            directory_fsynced=True,
+│ +        )
+│ +        committed = register_artifact_metadata(
+│ +            connection,
+│ +            principal=_principal(),
+│ +            request=ArtifactRegistrationRequest(
+│ +                artifact_id=artifact_id,
+│ +                receipt=receipt,
+│ +                lineage=_artifact_lineage(),
+│ +                registered_at=T0,
+│ +            ),
+│ +        )
+│ +        return (committed.digest, committed.content_ref, committed.evidence_digest)
+│ +    finally:
+│ +        connection.close()
+│ +
+│ +
+│ +def _deletion(
+│ +    artifact: tuple[str, str, str],
+│ +    *,
+│ +    artifact_id: UUID = ARTIFACT_A,
+│ +    expected_version: int = 1,
+│ +    owner_id: UUID = OWNER,
+│ +    tenant_id: UUID = TENANT,
+│ +    reason: ArtifactTombstoneReason = ArtifactTombstoneReason.USER_DELETED,
+│ +    tombstoned_at: datetime = T_LATER,
+│ +    expires_at: datetime | None = T_EVIDENCE_EXPIRY,
+│ +) -> RetainedArtifactDeletion:
+│ +    digest, content_ref, evidence_digest = artifact
+│ +    return RetainedArtifactDeletion(
+│ +        owner_id=owner_id,
+│ +        tenant_id=tenant_id,
+│ +        artifact_id=artifact_id,
+│ +        expected_version=expected_version,
+│ +        digest=digest,
+│ +        content_ref=content_ref,
+│ +        evidence_digest=evidence_digest,
+│ +        reason=reason,
+│ +        tombstoned_at=tombstoned_at,
+│ +        expires_at=expires_at,
+│ +    )
+│ +
+│ +
+│ +def _artifact_row(path: Path, artifact_id: UUID) -> tuple[object, ...]:
+│ … omitted 29 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -1592,3 +1592,261 @@
+│              clock=FixedClock(),
+│              authority=None,
+│          )
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Exact attested artifact deletions (bounded, atomic, metadata-only)
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +def _open_artifact_connection(path: Path) -> sqlite3.Connection:
+│ +    return sqlite3.connect(path, timeout=5.0, isolation_level=None)
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_attested_artifact_deletion_revokes_exact_metadata_and_keeps_quarantine(
+│ +    tmp_path: Path,
+│ +) -> None:
+│ +    restore = await _quarantined_restore(tmp_path, ())
+│ +    artifact = _register_restored_artifact(restore.path, ARTIFACT_A)
+│ +    inventory = inspect_restore_effect_inventory(restore.path)
+│ +    deletion = _deletion(artifact)
+│ +    evidence = _evidence(inventory, (), artifact_deletions=(deletion,))
+│ +
+│ +    report = _reconcile(
+│ +        restore,
+│ +        inventory,
+│ +        evidence,
+│ +        artifact_authority=HostArtifactDeletionAuthority(evidence, inventory),
+│ +    )
+│ +
+│ +    assert report.run_count == 0
+│ +    assert report.artifact_deletion_count == 1
+│ +    assert report.changed is True
+│ +    stored = _artifact_row(restore.path, ARTIFACT_A)
+│ +    assert stored[0] == "tombstoned"
+│ +    assert int(str(stored[1])) == 2
+│ +    assert str(stored[2]) == artifact[0]
+│ +    assert str(stored[5]) == T_LATER.isoformat()
+│ +    assert str(stored[6]) == ArtifactTombstoneReason.USER_DELETED.value
+│ +    assert _artifact_deletion_ledger(restore.path) == 1
+│ +    connection = _open_artifact_connection(restore.path)
+│ +    try:
+│ +        with pytest.raises(ArtifactMetadataNotFound):
+│ +            get_artifact_metadata(connection, principal=_principal(), artifact_id=ARTIFACT_A)
+│ +    finally:
+│ +        connection.close()
+│ +    await _assert_still_quarantined(restore.path, restore.marker)
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_deletion_of_one_content_alias_leaves_the_sibling_active(tmp_path: Path) -> None:
+│ +    restore = await _quarantined_restore(tmp_path, ())
+│ +    first = _register_restored_artifact(restore.path, ARTIFACT_A)
+│ +    second = _register_restored_artifact(restore.path, ARTIFACT_B)
+│ +    assert first[0] == second[0]  # same immutable content
+│ +    inventory = inspect_restore_effect_inventory(restore.path)
+│ +    evidence = _evidence(
+│ +        inventory, (), artifact_deletions=(_deletion(first, artifact_id=ARTIFACT_A),)
+│ +    )
+│ +
+│ +    _reconcile(
+│ +        restore,
+│ +        inventory,
+│ +        evidence,
+│ +        artifact_authority=HostArtifactDeletionAuthority(evidence, inventory),
+│ +    )
+│ +
+│ +    connection = _open_artifact_connection(restore.path)
+│ +    try:
+│ +        with pytest.raises(ArtifactMetadataNotFound):
+│ +            get_artifact_metadata(connection, principal=_principal(), artifact_id=ARTIFACT_A)
+│ +        sibling = get_artifact_metadata(
+│ +            connection, principal=_principal(), artifact_id=ARTIFACT_B
+│ +        )
+│ +        assert sibling.digest == second[0]
+│ +    finally:
+│ +        connection.close()
+│ … omitted 183 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -1691,7 +1691,6 @@
+│
+│      assert _merge_tables(restore.path) == set()
+│      assert _artifact_row(restore.path, ARTIFACT_A)[0] == "active"
+│ -    assert _artifact_deletion_ledger(restore.path) == 0 if False else True
+│      await _assert_still_quarantined(restore.path, restore.marker)
+│
+│
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -1848,4 +1848,4 @@
+│          )
+│
+│      assert _merge_tables(restore.path) == set()
+│ -    assert _artifact_deletion_ledger(restore.path) == 0
+│ +    assert _artifact_row(restore.path, ARTIFACT_A)[0] == "tombstoned"
+│ tests/unit/test_v1_artifact_metadata.py
+│ @@ -23,6 +23,7 @@
+│  from yantra.storage.artifact_metadata import (
+│      ArtifactMetadataConflict,
+│      ArtifactMetadataDenied,
+│ +    ArtifactMetadataError,
+│      ArtifactMetadataInitializationError,
+│      ArtifactMetadataIntegrityError,
+│      ArtifactMetadataNotFound,
+│ @@ -32,9 +33,11 @@
+│      ArtifactTombstoneRequest,
+│      ensure_artifact_metadata_schema,
+│      get_artifact_metadata,
+│ +    load_artifact_metadata_record,
+│      normalize_content_ref,
+│      register_artifact_metadata,
+│      tombstone_artifact_metadata,
+│ +    tombstone_artifact_metadata_in_transaction,
+│  )
+│
+│  SAMPLE = b"yantra protected artifact metadata fixture bytes"
+│ tests/unit/test_v1_artifact_metadata.py
+│ @@ -641,3 +641,76 @@
+│                  get_artifact_metadata(verifier, principal=principal(), artifact_id=artifact_id)
+│          finally:
+│              verifier.close()
+│ +
+│ +
+│ +def test_load_record_returns_a_tombstoned_row_for_reconciliation(
+│ +    database: sqlite3.Connection,
+│ +) -> None:
+│ +    committed = register_artifact_metadata(database, principal=principal(), request=registration())
+│ +    active = load_artifact_metadata_record(
+│ +        database, owner_id=OWNER, tenant_id=TENANT, artifact_id=ARTIFACT
+│ +    )
+│ +    assert active.state is ArtifactMetadataState.ACTIVE
+│ +    assert active.evidence_digest == committed.evidence_digest
+│ +
+│ +    tombstone_artifact_metadata(database, principal=principal(), request=tombstone_request())
+│ +    revoked = load_artifact_metadata_record(
+│ +        database, owner_id=OWNER, tenant_id=TENANT, artifact_id=ARTIFACT
+│ +    )
+│ +    assert revoked.state is ArtifactMetadataState.TOMBSTONED
+│ +    assert revoked.version == 2
+│ +    with pytest.raises(ArtifactMetadataNotFound):
+│ +        load_artifact_metadata_record(
+│ +            database, owner_id=OWNER, tenant_id=OTHER_TENANT, artifact_id=ARTIFACT
+│ +        )
+│ +
+│ +
+│ +def test_in_transaction_tombstone_reuses_the_exact_cas(database: sqlite3.Connection) -> None:
+│ +    committed = register_artifact_metadata(database, principal=principal(), request=registration())
+│ +    with pytest.raises(ArtifactMetadataError):
+│ +        tombstone_artifact_metadata_in_transaction(
+│ +            database, principal=principal(), request=tombstone_request()
+│ +        )
+│ +
+│ +    database.execute("BEGIN IMMEDIATE")
+│ +    try:
+│ +        with pytest.raises(ArtifactMetadataConflict):
+│ +            tombstone_artifact_metadata_in_transaction(
+│ +                database,
+│ +                principal=principal(),
+│ +                request=tombstone_request().with_expected_digest("f" * 64),
+│ +            )
+│ +        with pytest.raises(ArtifactMetadataConflict):
+│ +            tombstone_artifact_metadata_in_transaction(
+│ +                database,
+│ +                principal=principal(),
+│ +                request=tombstone_request().with_expected_digest(
+│ +                    committed.digest, "0" * 64
+│ +                ),
+│ +            )
+│ +    finally:
+│ +        database.execute("ROLLBACK")
+│ +    assert get_artifact_metadata(database, principal=principal(), artifact_id=ARTIFACT).version == 1
+│ +
+│ +    database.execute("BEGIN IMMEDIATE")
+│ +    try:
+│ +        revoked = tombstone_artifact_metadata_in_transaction(
+│ +            database,
+│ +            principal=principal(),
+│ +            request=ArtifactTombstoneRequest(
+│ +                artifact_id=ARTIFACT,
+│ +                expected_version=1,
+│ +                reason=ArtifactTombstoneReason.USER_DELETED,
+│ +                tombstoned_at=TOMBSTONED_AT,
+│ +                expected_digest=committed.digest,
+│ +                expected_evidence_digest=committed.evidence_digest,
+│ +            ),
+│ +        )
+│ +    except BaseException:
+│ +        database.execute("ROLLBACK")
+│ +        raise
+│ +    else:
+│ +        database.execute("COMMIT")
+│ +    assert revoked.version == 2
+│ +    with pytest.raises(ArtifactMetadataNotFound):
+│ +        get_artifact_metadata(database, principal=principal(), artifact_id=ARTIFACT)
+│ tests/unit/test_v1_artifact_metadata.py
+│ @@ -678,14 +678,25 @@
+│              tombstone_artifact_metadata_in_transaction(
+│                  database,
+│                  principal=principal(),
+│ -                request=tombstone_request().with_expected_digest("f" * 64),
+│ +                request=ArtifactTombstoneRequest(
+│ +                    artifact_id=ARTIFACT,
+│ +                    expected_version=1,
+│ +                    reason=ArtifactTombstoneReason.USER_DELETED,
+│ +                    tombstoned_at=TOMBSTONED_AT,
+│ +                    expected_digest="f" * 64,
+│ +                ),
+│              )
+│          with pytest.raises(ArtifactMetadataConflict):
+│              tombstone_artifact_metadata_in_transaction(
+│                  database,
+│                  principal=principal(),
+│ -                request=tombstone_request().with_expected_digest(
+│ -                    committed.digest, "0" * 64
+│ +                request=ArtifactTombstoneRequest(
+│ +                    artifact_id=ARTIFACT,
+│ +                    expected_version=1,
+│ +                    reason=ArtifactTombstoneReason.USER_DELETED,
+│ +                    tombstoned_at=TOMBSTONED_AT,
+│ +                    expected_digest=committed.digest,
+│ +                    expected_evidence_digest="0" * 64,
+│                  ),
+│              )
+│      finally:
+│ docs/architecture/sqlite-backup.md
+│ @@ -268,9 +268,9 @@
+│    attempted withdrawal: the durable merge scopes are re-read under the writer
+│    lock before any mutation, so a re-merge cannot drop claims or make the
+│    outstanding report falsely empty. Any attempt still possibly completed
+│ -  leaves its effect `reconciling` and listed as outstanding. Tombstones for a
+│ -  later-only run are not merged here; artifact revocation remains a separate
+│ -  unit.
+│ +  leaves its effect `reconciling` and listed as outstanding. Generic tombstones
+│ +  declared on a later-only run are not merged here; exact artifact revocations
+│ +  go through the whole-snapshot bundle described below.
+│  * `RestoreReconciliationAuthority` attests one exact
+│    `canonical_restore_reconciliation_digest` over the whole bundle and inventory.
+│    The verdict is sampled after the write lock is held. An absent authority, a
+│ docs/architecture/sqlite-backup.md
+│ @@ -287,10 +287,49 @@
+│  `outstanding` tuple means reconciliation is complete, not that the store may be
+│  resumed. Authorized release remains a separate unit.
+│
+│ +### Retained artifact deletions
+│ +
+│ +A generic digest tombstone cannot distinguish two owner-scoped artifact ids
+│ +that alias the same content, so the whole-snapshot bundle also accepts exact
+│ +`RetainedArtifactDeletion` proposals. Each names the owner, tenant, artifact
+│ +id, current version, content digest, normalized content reference and the
+│ +immutable evidence digest that covers the stored lineage, plus the tombstone
+│ +reason, time and optional expiry. The host constructs them from its retained
+│ +deletion record; the merge never derives an artifact id from a digest.
+│ +
+│ +* The bundle's canonical digest covers every deletion field, so one
+│ +  whole-bundle attestation cannot be reused for a different deletion set.
+│ +  Deletions additionally require a host-owned
+│ +  `RestoreArtifactDeletionAuthority`. Its verdict must echo the exact bundle
+│ +  digest, marker, inventory and the complete sorted artifact-id set. An absent
+│ +  authority, a negative verdict or an attestation for another set is refused;
+│ +  effect reconciliation alone never authorizes a revocation.
+│ +* Every proposal must match one current `artifact_metadata` row exactly on
+│ +  owner, tenant, id, version, digest, content reference and immutable evidence
+│ +  digest. A missing or foreign artifact, a stale version or digest, a duplicate
+│ +  proposal, a future-dated or expired record and a malformed content reference
+│ +  are refused before any write.
+│ +* Deletion uses the established metadata compare-and-set: the exact row moves
+│ +  `active -> tombstoned` with `version + 1`, and normal retrieval denies it
+│ +  immediately. Only that artifact id is touched. Another artifact aliasing the
+│ +  same content digest stays active and readable, and no deletion is inferred
+│ +  from content or from a cross-reference.
+│ +* The durable `yantra_restore_artifact_deletion` ledger records the applied
+│ +  evidence. An identical replay is idempotent (`changed = false`); a bundle that
+│ +  withdraws or contradicts a previously applied deletion is refused. A row that
+│ +  is already tombstoned without a matching restore record is refused rather
+│ +  than silently accepted.
+│ +* Deletions are applied inside the same `BEGIN IMMEDIATE` transaction as the
+│ +  effect merges. A stale or foreign artifact proposal rolls back the effect
+│ +  ledger too, leaving the quarantined file unchanged.
+│ +* This is metadata revocation only. Physical bytes are not unlinked, no cleanup
+│ +  is scheduled here, no network call is made and the quarantine marker is never
+│ +  removed. Ordinary `SQLiteStorage.open` continues to fail closed.
+│ +
+│  Limits: completeness of the host's revocation/deletion record is attested by the
+│ -authority over the exact bundle; this seam can reject malformed, expired,
+│ -withdrawn or foreign tombstones but cannot independently re-derive the host's
+│ -artifact store. A run created entirely after the backup is reconciled only from
+│ +authority over the exact bundle; this seam cannot independently re-derive the
+│ +host's artifact store. Artifact-manifest reconciliation, physical cleanup and
+│ +authorized release remain open. A run created entirely after the backup is reconciled only from
+│  the typed retained record the host attests: the merge can fence its claims and
+│  keep its effects outstanding, but it cannot prove the run's session or task
+│  metadata, which the restored file does not contain. Nothing creates those rows,
+│ docs/architecture/sqlite-backup.md
+│ @@ -329,12 +329,11 @@
+│  Limits: completeness of the host's revocation/deletion record is attested by the
+│  authority over the exact bundle; this seam cannot independently re-derive the
+│  host's artifact store. Artifact-manifest reconciliation, physical cleanup and
+│ -authorized release remain open. A run created entirely after the backup is reconciled only from
+│ -the typed retained record the host attests: the merge can fence its claims and
+│ -keep its effects outstanding, but it cannot prove the run's session or task
+│ -metadata, which the restored file does not contain. Nothing creates those rows,
+│ -and ordinary opens keep refusing the file. Artifact-manifest reconciliation
+│ -alongside the database snapshot remains open.
+│ +authorized release remain open. A run created entirely after the backup is
+│ +reconciled only from the typed retained record the host attests: the merge can
+│ +fence its claims and keep its effects outstanding, but it cannot prove the run's
+│ +session or task metadata, which the restored file does not contain. Nothing
+│ +creates those rows, and ordinary opens keep refusing the file.
+│
+│  ## Error taxonomy
+│
+│ docs/architecture/sqlite-backup.md
+│ @@ -417,7 +417,16 @@
+│  effect inside the same run while refusing the same effect in another run and a
+│  duplicate exact attempt, and it refuses an otherwise valid attested bundle that
+│  omits an already merged later-only run (proving the withdrawal refusal is atomic
+│ -and the outstanding report is unchanged).
+│ +and the outstanding report is unchanged). The same file covers exact retained
+│ +artifact deletions: an attested deletion tombstones only the named metadata row,
+│ +denies normal retrieval and keeps the quarantine marker; one content alias can
+│ +be deleted while a sibling with the same digest stays active; a stale version
+│ +rolls back the effect merge as well; a foreign owner, a missing artifact, a
+│ +duplicate proposal, a missing or mismatched artifact attestation are refused
+│ +without writes; identical evidence is idempotent; a later bundle cannot withdraw
+│ +an applied deletion; and an artifact already tombstoned without a restore record
+│ +is refused. `tests/unit/test_v1_artifact_metadata.py` covers the exact-digest
+│ +compare-and-set and the tombstoned-row read used by that path.
+│
+│  ## Remaining work
+│
+│ docs/architecture/sqlite-backup.md
+│ @@ -444,8 +444,10 @@
+│    reconciliation authority remain open;
+│  * later-only runs are reconciled as retained claims only: their session/task
+│    metadata does not exist in the restored file and this unit never fabricates
+│ -  it, so how such a run is re-provisioned or retired, and how its artifact
+│ -  tombstones are merged, remains host policy outside this seam;
+│ +  it, so how such a run is re-provisioned or retired remains host policy outside
+│ +  this seam. Exact artifact deletions are applied from the whole-snapshot
+│ +  bundle; physical cleanup of revoked bytes and artifact-manifest reconciliation
+│ +  remain open;
+│  * dedicated Windows and Linux verification.
+│
+│  Backup copying has a 30-second watchdog between SQLite page batches. Publication rejects an existing database or journal sidecar at the destination. Restore requires a self-contained snapshot and checks that its source digest stays unchanged during copying.
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -2098,7 +2098,7 @@
+│                      "retained evidence contradicts a previously applied artifact deletion"
+│                  )
+│              if (
+│ -                record.state is not ArtifactMetadataState.TOMBSTONED
+│ +                record.state != ArtifactMetadataState.TOMBSTONED
+│                  or record.version != deletion.expected_version + 1
+│              ):
+│                  raise RestoreEvidenceRefused(
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -2123,7 +2123,7 @@
+│                  )
+│              continue
+│
+│ -        if record.state is not ArtifactMetadataState.ACTIVE:
+│ +        if record.state != ArtifactMetadataState.ACTIVE:
+│              raise RestoreEvidenceRefused(
+│                  "restored artifact is already tombstoned without a matching deletion record"
+│              )
+│ src/yantra/storage/artifact_metadata.py
+│ @@ -562,7 +562,14 @@
+│      """
+│      if not connection.in_transaction:
+│          raise ArtifactMetadataError("in-transaction tombstone requires an active write transaction")
+│ -    return _tombstone_in_transaction(connection, principal=principal, request=request)
+│ +    try:
+│ +        return _tombstone_in_transaction(connection, principal=principal, request=request)
+│ +    except sqlite3.IntegrityError:
+│ +        raise ArtifactMetadataConflict("artifact metadata tombstone conflicted") from None
+│ +    except sqlite3.OperationalError:
+│ +        raise ArtifactMetadataError("artifact metadata write is unavailable") from None
+│ +    except sqlite3.Error:
+│ +        raise ArtifactMetadataError("artifact metadata tombstone failed") from None
+│
+│
+│  def _tombstone_in_transaction(
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -2148,18 +2148,23 @@
+│      _require_table_shape(connection, _ARTIFACT_DELETION_TABLE)
+│      now_text = _utc_text(now)
+│      for deletion in to_apply:
+│ -        tombstone_artifact_metadata_in_transaction(
+│ -            connection,
+│ -            principal=principal,
+│ -            request=ArtifactTombstoneRequest(
+│ -                artifact_id=deletion.artifact_id,
+│ -                expected_version=deletion.expected_version,
+│ -                reason=deletion.reason,
+│ -                tombstoned_at=deletion.tombstoned_at,
+│ -                expected_digest=deletion.digest,
+│ -                expected_evidence_digest=deletion.evidence_digest,
+│ -            ),
+│ -        )
+│ +        try:
+│ +            tombstone_artifact_metadata_in_transaction(
+│ +                connection,
+│ +                principal=principal,
+│ +                request=ArtifactTombstoneRequest(
+│ +                    artifact_id=deletion.artifact_id,
+│ +                    expected_version=deletion.expected_version,
+│ +                    reason=deletion.reason,
+│ +                    tombstoned_at=deletion.tombstoned_at,
+│ +                    expected_digest=deletion.digest,
+│ +                    expected_evidence_digest=deletion.evidence_digest,
+│ +                ),
+│ +            )
+│ +        except ArtifactMetadataError as exc:
+│ +            raise RestoreEvidenceRefused(
+│ +                "restored artifact could not be revoked atomically"
+│ +            ) from exc
+│          connection.execute(
+│              "INSERT INTO yantra_restore_artifact_deletion"
+│              " (owner_id, tenant_id, artifact_id, expected_version, resulting_version,"
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -1942,8 +1942,11 @@
+│
+│  def _existing_artifact_deletions(
+│      connection: sqlite3.Connection,
+│ +    *,
+│ +    owner_id: UUID,
+│ +    tenant_id: UUID,
+│  ) -> dict[UUID, tuple[object, ...]]:
+│ -    """Read the durable deletion ledger, if this restore has applied one."""
+│ +    """Read this principal's durable deletion ledger, if one was applied."""
+│      if not _table_present(connection, _ARTIFACT_DELETION_TABLE):
+│          return {}
+│      _require_table_shape(connection, _ARTIFACT_DELETION_TABLE)
+│ @@ -1951,6 +1954,8 @@
+│          "SELECT artifact_id, expected_version, resulting_version, content_ref, digest,"
+│          " evidence_digest, reason, tombstoned_at, marker_digest"
+│          " FROM yantra_restore_artifact_deletion"
+│ +        " WHERE owner_id = ? AND tenant_id = ?",
+│ +        (str(owner_id), str(tenant_id)),
+│      ).fetchall()
+│      result: dict[UUID, tuple[object, ...]] = {}
+│      for row in rows:
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -2005,7 +2005,9 @@
+│      other change too. Only the exact row is tombstoned, so another artifact
+│      aliasing the same content stays active and readable. No bytes are removed.
+│      """
+│ -    existing = _existing_artifact_deletions(connection)
+│ +    existing = _existing_artifact_deletions(
+│ +        connection, owner_id=principal.owner_id, tenant_id=principal.tenant_id
+│ +    )
+│      if not deletions:
+│          if existing:
+│              raise RestoreEvidenceConflict(
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -2039,6 +2039,8 @@
+│              )
+│          try:
+│              expected_ref = normalize_content_ref(digest)
+│ +            # Reuse the metadata request's bounded validation; the tombstone is
+│ +            # applied only after every proposal has been validated.
+│              ArtifactTombstoneRequest(
+│                  artifact_id=deletion.artifact_id,
+│                  expected_version=deletion.expected_version,
+Recoverable worker timeout after 20 minutes; review partial output before retry.
+
+session_id: local-8f9090e4a9f0e94982acaed8f52e86e7798190c476bf4b1f8540160534f8bab6
+EXIT=130

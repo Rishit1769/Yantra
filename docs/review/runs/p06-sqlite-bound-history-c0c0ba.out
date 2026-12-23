@@ -1,0 +1,441 @@
+FORCE lane context-compiler resuming local-4001452adefa9ca8b82d2104e6071e87b9357200657c301476fca112b19eda7c
+↻ Resumed session local-4001452adefa9ca8b82d2104e6071e87b9357200657c301476fca112b19eda7c (1 user message, 31 total messages)
+│ src/yantra/storage/sqlite.py
+│ @@ -108,7 +108,7 @@
+│  from dataclasses import dataclass
+│  from datetime import UTC, datetime
+│  from pathlib import Path
+│ -from typing import Any, Final, TypeVar, cast
+│ +from typing import TYPE_CHECKING, Any, Final, TypeVar, cast
+│  from uuid import UUID
+│
+│  from yantra.core.errors import RecordNotFoundError, StorageConflictError, StorageError
+│ src/yantra/storage/sqlite.py
+│ @@ -158,6 +158,9 @@
+│      TransitionResult,
+│      resolve_idempotent_replay,
+│  )
+│ +
+│ +if TYPE_CHECKING:
+│ +    from yantra.storage.sqlite_history import HistoryWindow
+│
+│  # Version of the additive migration ledger stored in the database file. It is
+│  # independent of the shared persistence protocol version reported by
+│ src/yantra/storage/sqlite.py
+│ @@ -2252,6 +2252,43 @@
+│          """Return messages in append order for a session owned by the bound principal."""
+│          return await self._engine.submit_read(
+│              functools.partial(_list_messages, self._principal, session_id)
+│ +        )
+│ +
+│ +    async def read_session_history_window(
+│ +        self,
+│ +        session_id: UUID,
+│ +        *,
+│ +        after_ordinal: int = 0,
+│ +        max_messages: int | None = None,
+│ +        max_bytes: int | None = None,
+│ +    ) -> HistoryWindow:
+│ +        """Return one bounded chronological history window for the bound principal.
+│ +
+│ +        The host supplies the session id and optional ordinal cursor and
+│ +        message/byte limits; the owner and tenant come only from this bound
+│ +        storage view. The read runs through the shared bounded reader pool via
+│ +        ``_engine.submit_read`` and re-checks session scope inside the reader's
+│ +        single read transaction, so foreign or absent sessions raise
+│ +        ``RecordNotFoundError`` exactly like a missing one. A closed storage
+│ +        refuses the read before dispatching, and the established
+│ +        :meth:`list_messages` behavior is unchanged. Omitted limits use the
+│ +        history reader's defaults.
+│ +        """
+│ +        from yantra.storage import sqlite_history
+│ +
+│ +        bounds: dict[str, int] = {}
+│ +        if max_messages is not None:
+│ +            bounds["max_messages"] = max_messages
+│ +        if max_bytes is not None:
+│ +            bounds["max_bytes"] = max_bytes
+│ +        return await self._engine.submit_read(
+│ +            functools.partial(
+│ +                sqlite_history.read_session_history_window,
+│ +                principal=self._principal,
+│ +                session_id=session_id,
+│ +                after_ordinal=after_ordinal,
+│ +                **bounds,
+│ +            )
+│          )
+│
+│      async def append_event(self, event: ExecutionEvent) -> None:
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -254,7 +254,7 @@
+│      session = SessionRecord()
+│      async with _opened(tmp_path / "empty.db", principal=principal) as storage:
+│          await storage.create_session(session)
+│ -        window = await _window(storage, principal, session.session_id)
+│ +        window = await _window(storage, session.session_id)
+│      assert window.messages == ()
+│      assert window.next_ordinal is None
+│      assert window.window_bytes == 0
+│ @@ -270,7 +270,7 @@
+│      )
+│      async with _opened(tmp_path / "order.db", principal=principal) as storage:
+│          await _seed(storage, session, messages)
+│ -        window = await _window(storage, principal, session.session_id)
+│ +        window = await _window(storage, session.session_id)
+│      assert _texts(window) == ["m0", "m1", "m2", "m3"]
+│      assert window.next_ordinal is None
+│
+│ @@ -288,7 +288,7 @@
+│      first_size = _payload_size(first)
+│      async with _opened(tmp_path / "bytes.db", principal=principal) as storage:
+│          await _seed(storage, session, (first, second))
+│ -        window = await _window(storage, principal, session.session_id, max_bytes=first_size + 1)
+│ +        window = await _window(storage, session.session_id, max_bytes=first_size + 1)
+│          assert _texts(window) == ["a" * 200]
+│          assert window.next_ordinal is not None
+│          continuation = await _window(
+│ @@ -326,7 +326,7 @@
+│          monkeypatch.setattr(sqlite_history, "_decode_message", explode)
+│
+│          with pytest.raises(HistoryWindowLimitError) as raised:
+│ -            await _window(storage, principal, session.session_id, max_bytes=64)
+│ +            await _window(storage, session.session_id, max_bytes=64)
+│      assert raised.value.reason is HistoryWindowLimitReason.MESSAGE_EXCEEDS_BYTE_BOUND
+│
+│
+│ @@ -348,7 +348,7 @@
+│          await storage._engine.submit_write(insert)  # pyright: ignore[reportPrivateUsage]
+│
+│          with pytest.raises(SQLiteIntegrityError):
+│ -            await _window(storage, principal, session.session_id)
+│ +            await _window(storage, session.session_id)
+│
+│
+│  # ---------------------------------------------------------------------------
+│ @@ -398,7 +398,7 @@
+│      async with _opened(tmp_path / "group-limit.db", principal=principal) as storage:
+│          await _seed(storage, session, messages)
+│
+│ -        first = await _window(storage, principal, session.session_id, max_messages=1)
+│ +        first = await _window(storage, session.session_id, max_messages=1)
+│          assert _texts(first) == ["before"]
+│          assert first.next_ordinal is not None
+│
+│ @@ -451,7 +451,7 @@
+│              {"max_bytes": 100 * 1024 * 1024},
+│          ):
+│              with pytest.raises(ValueError):
+│ -                await _window(storage, principal, session.session_id, **bounds)
+│ +                await _window(storage, session.session_id, **bounds)
+│
+│
+│  @pytest.mark.asyncio
+│ @@ -537,7 +537,7 @@
+│          await storage._engine.submit_write(seed)  # pyright: ignore[reportPrivateUsage]
+│
+│          with pytest.raises(HistoryWindowIntegrityError) as raised:
+│ -            await _window(storage, principal, session.session_id, after_ordinal=0)
+│ +            await _window(storage, session.session_id, after_ordinal=0)
+│      assert "call-1" not in str(raised.value)
+│      assert "before" not in str(raised.value)
+│
+│ @@ -551,7 +551,7 @@
+│      async with _opened(tmp_path / "pending-call.db", principal=principal) as storage:
+│          await _seed(storage, session, messages)
+│
+│ -        first = await _window(storage, principal, session.session_id, max_messages=1)
+│ +        first = await _window(storage, session.session_id, max_messages=1)
+│          assert _texts(first) == ["before"]
+│ … omitted 2 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -231,7 +231,6 @@
+│          while True:
+│              window = await _window(
+│                  storage,
+│ -                principal,
+│                  session.session_id,
+│                  after_ordinal=cursor,
+│                  max_messages=3,
+│ @@ -369,7 +368,6 @@
+│          while True:
+│              window = await _window(
+│                  storage,
+│ -                principal,
+│                  session.session_id,
+│                  after_ordinal=cursor,
+│                  max_messages=2,
+│ @@ -405,7 +403,6 @@
+│          with pytest.raises(HistoryWindowLimitError) as raised:
+│              await _window(
+│                  storage,
+│ -                principal,
+│                  session.session_id,
+│                  after_ordinal=first.next_ordinal,
+│                  max_messages=1,
+│ @@ -425,7 +422,6 @@
+│          with pytest.raises(HistoryWindowLimitError) as raised:
+│              await _window(
+│                  storage,
+│ -                principal,
+│                  session.session_id,
+│                  max_bytes=group_bytes - 1,
+│              )
+│ @@ -490,7 +486,6 @@
+│          with pytest.raises(HistoryCursorError) as raised:
+│              await _window(
+│                  storage,
+│ -                principal,
+│                  session.session_id,
+│                  after_ordinal=2,
+│                  max_messages=8,
+│ @@ -658,7 +653,6 @@
+│          with pytest.raises(HistoryWindowLimitError) as raised:
+│              await _window(
+│                  storage,
+│ -                principal,
+│                  session.session_id,
+│                  after_ordinal=first.next_ordinal,
+│                  max_messages=8,
+│ @@ -693,7 +687,6 @@
+│          with pytest.raises(HistoryWindowLimitError) as raised:
+│              await _window(
+│                  storage,
+│ -                principal,
+│                  session.session_id,
+│                  max_messages=8,
+│                  max_bytes=call_bytes * 2,
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -292,7 +292,6 @@
+│          assert window.next_ordinal is not None
+│          continuation = await _window(
+│              storage,
+│ -            principal,
+│              session.session_id,
+│              after_ordinal=window.next_ordinal,
+│              max_bytes=first_size + 1,
+│ @@ -497,7 +496,6 @@
+│          # (the preceding user message or the final tool result).
+│          linked = await _window(
+│              storage,
+│ -            principal,
+│              session.session_id,
+│              after_ordinal=1,
+│              max_messages=8,
+│ @@ -509,7 +507,6 @@
+│
+│          tail = await _window(
+│              storage,
+│ -            principal,
+│              session.session_id,
+│              after_ordinal=3,
+│              max_messages=8,
+│ @@ -554,7 +551,6 @@
+│          # its own unresolved group and paging resumes after it, not inside it.
+│          second = await _window(
+│              storage,
+│ -            principal,
+│              session.session_id,
+│              after_ordinal=first.next_ordinal,
+│              max_messages=1,
+│ @@ -564,7 +560,6 @@
+│
+│          third = await _window(
+│              storage,
+│ -            principal,
+│              session.session_id,
+│              after_ordinal=second.next_ordinal,
+│              max_messages=1,
+│ @@ -641,7 +636,6 @@
+│          # stop the window at the completed prefix rather than failing the page.
+│          first = await _window(
+│              storage,
+│ -            principal,
+│              session.session_id,
+│              max_messages=8,
+│              max_bytes=small_bytes * 2,
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -72,19 +72,11 @@
+│
+│
+│  async def _window(
+│ -    storage: SQLiteStorage,
+│ -    principal: Principal,
+│ +    storage: SQLiteStorage | BoundSQLiteStorage,
+│      session_id: UUID,
+│      **bounds: int,
+│  ) -> HistoryWindow:
+│ -    return await storage._engine.submit_read(  # pyright: ignore[reportPrivateUsage]
+│ -        functools.partial(
+│ -            read_session_history_window,
+│ -            principal=principal,
+│ -            session_id=session_id,
+│ -            **bounds,
+│ -        )
+│ -    )
+│ +    return await storage.read_session_history_window(session_id, **bounds)
+│
+│
+│  async def _seed(
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -32,7 +32,12 @@
+│  )
+│  from yantra.storage import sqlite_history
+│  from yantra.storage.base import SessionRecord
+│ -from yantra.storage.sqlite import SQLiteIntegrityError, SQLiteStorage
+│ +from yantra.storage.sqlite import (
+│ +    BoundSQLiteStorage,
+│ +    SQLiteClosedError,
+│ +    SQLiteIntegrityError,
+│ +    SQLiteStorage,
+│ +)
+│  from yantra.storage.sqlite_history import (
+│      HISTORY_WINDOW_QUERY,
+│      HistoryCursorError,
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -11,7 +11,6 @@
+│
+│  from __future__ import annotations
+│
+│ -import functools
+│  import sqlite3
+│  from collections.abc import AsyncGenerator, Iterator
+│  from contextlib import asynccontextmanager
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -44,7 +44,6 @@
+│      HistoryWindowIntegrityError,
+│      HistoryWindowLimitError,
+│      HistoryWindowLimitReason,
+│ -    read_session_history_window,
+│  )
+│
+│  BASE = datetime(2026, 2, 1, 9, 0, 0, tzinfo=UTC)
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -168,11 +168,14 @@
+│          )
+│
+│          for foreign in (other_owner, same_owner_other_tenant):
+│ +            foreign_view = storage.bind_principal(foreign)
+│ +            assert isinstance(foreign_view, BoundSQLiteStorage)
+│              with pytest.raises(RecordNotFoundError):
+│ -                await _window(storage, foreign, session.session_id)
+│ -
+│ -        # The owner can still read, and the whole-session API is unchanged.
+│ -        assert _texts(await _window(storage, owner, session.session_id)) == ["alpha"]
+│ +                await foreign_view.read_session_history_window(session.session_id)
+│ +
+│ +        # The owner's own bound view can read, and the whole-session API is unchanged.
+│ +        owner_view = storage.bind_principal(owner)
+│ +        assert _texts(await owner_view.read_session_history_window(session.session_id)) == ["alpha"]
+│          listed = await storage.list_messages(session.session_id)
+│          assert [_texts_message(message) for message in listed] == ["alpha"]
+│
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -226,9 +226,12 @@
+│          collected: list[str] = []
+│          cursor = 0
+│          windows = 0
+│ +        # Page through a BoundSQLiteStorage view over the same engine; the
+│ +        # principal is supplied only by the bound view, not per call.
+│ +        view = storage.bind_principal(principal)
+│          while True:
+│              window = await _window(
+│ -                storage,
+│ +                view,
+│                  session.session_id,
+│                  after_ordinal=cursor,
+│                  max_messages=3,
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -175,9 +175,28 @@
+│
+│          # The owner's own bound view can read, and the whole-session API is unchanged.
+│          owner_view = storage.bind_principal(owner)
+│ -        assert _texts(await owner_view.read_session_history_window(session.session_id)) == ["alpha"]
+│ +        assert _texts(await owner_view.read_session_history_window(session.session_id)) == [
+│ +            "alpha"
+│ +        ]
+│          listed = await storage.list_messages(session.session_id)
+│          assert [_texts_message(message) for message in listed] == ["alpha"]
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_bound_history_reader_refuses_closed_storage(tmp_path: Path) -> None:
+│ +    principal = _principal()
+│ +    session = SessionRecord()
+│ +    storage = await SQLiteStorage.open(tmp_path / "closed.db", principal=principal)
+│ +    await _seed(storage, session, (_user("alpha"),))
+│ +    view = storage.bind_principal(principal)
+│ +
+│ +    await storage.close()
+│ +    assert storage.closed is True
+│ +
+│ +    with pytest.raises(SQLiteClosedError):
+│ +        await storage.read_session_history_window(session.session_id)
+│ +    with pytest.raises(SQLiteClosedError):
+│ +        await view.read_session_history_window(session.session_id)
+│
+│
+│  def _texts_message(message: Message) -> str:
+│ docs/architecture/context-compiler.md
+│ @@ -118,9 +118,9 @@
+│
+│  ## Indexed history window (storage seam, 7.1-7.4)
+│
+│ -`yantra.storage.sqlite_history.read_session_history_window` is a private, read-only seam over the durable message log. It supplies the already-authorized chronological window that bounded assembly expects; it does not assemble, summarize or retrieve anything itself and is not wired into the runtime or storage protocol.
+│ +`yantra.storage.sqlite_history.read_session_history_window` is the bounded history reader over the durable message log. It is exposed to hosts as `SQLiteStorage.read_session_history_window` and `BoundSQLiteStorage.read_session_history_window` (both through `_PrincipalBoundSQLiteOperations`): the host supplies the session id plus optional `after_ordinal`, `max_messages` and `max_bytes`, and the owner/tenant scope comes only from the already-bound storage view. The read goes through the shared bounded reader pool via `_engine.submit_read`, so reader-pool limits, shutdown refusal (`SQLiteClosedError`) and restore quarantine behavior are unchanged. It supplies the already-authorized chronological window that bounded assembly expects; it does not assemble, summarize or retrieve anything itself and is not wired into the runtime, storage protocol or `list_messages`.
+│
+│ -- The bound `Principal` owner and tenant are re-checked with the adapter's existing scope test inside one short read transaction, so a foreign or absent session raises `RecordNotFoundError` exactly like a missing one.
+│ +- The bound `Principal` owner and tenant are re-checked with the adapter's existing scope test inside one short read transaction, so a foreign or absent session raises `RecordNotFoundError` exactly like a missing one, including from a `bind_principal` view with the same owner and another tenant.
+│  - Rows are selected through `messages_session_order` by the stored append `ordinal` (`WHERE session_id = ? AND ordinal > ? ORDER BY ordinal LIMIT ?`), so pagination is stable and index-backed rather than timestamp-based or a full scan.
+│  - Each SQL page is `LIMIT`-bounded and iterated lazily. A row's stored payload byte length is computed in SQL and checked against the window byte bound **before** the payload is decoded: a payload above the bound is projected as `NULL` so it never crosses the driver boundary into Python, and a corrupt stored payload raises `SQLiteIntegrityError` rather than returning a partial window.
+│  - A window is returned only when complete: the caller receives an immutable `HistoryWindow` with messages, the total payload bytes, and a `next_ordinal` continuation cursor (`None` when the log ends).
+│ docs/architecture/context-compiler.md
+│ @@ -131,4 +131,4 @@
+│
+│  ## Not in this slice
+│
+│ -Provider-aware tokenizers, memory/history retrieval, summaries, redaction, vector caches and provider request rendering. The definition cache is a standalone seam; runtime assembly does not consume it yet, and `assemble_host_request_context` accepts host-supplied records rather than composing memory or skills itself. The runtime supplement port selects those records per turn, but concrete skill/memory adapters, default admission and any durable retrieval remain separate work. The indexed history window is likewise a storage read seam with no runtime or storage-protocol wiring yet. The compiler is pure so those layers can compose it without changing these contracts.
+│ +Provider-aware tokenizers, memory/history retrieval, summaries, redaction, vector caches and provider request rendering. The definition cache is a standalone seam; runtime assembly does not consume it yet, and `assemble_host_request_context` accepts host-supplied records rather than composing memory or skills itself. The runtime supplement port selects those records per turn, but concrete skill/memory adapters, default admission and any durable retrieval remain separate work. The indexed history window is exposed on the bound SQLite storage views but has no runtime composition or storage-protocol wiring yet. The compiler is pure so those layers can compose it without changing these contracts.
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -175,9 +175,7 @@
+│
+│          # The owner's own bound view can read, and the whole-session API is unchanged.
+│          owner_view = storage.bind_principal(owner)
+│ -        assert _texts(await owner_view.read_session_history_window(session.session_id)) == [
+│ -            "alpha"
+│ -        ]
+│ +        assert _texts(await owner_view.read_session_history_window(session.session_id)) == ["alpha"]
+│          listed = await storage.list_messages(session.session_id)
+│          assert [_texts_message(message) for message in listed] == ["alpha"]
+│
+Completed the bound SQLite history reader host entry point within scope.
+
+Changes:
+- src/yantra/storage/sqlite.py
+  - Added `read_session_history_window(session_id, *, after_ordinal=0, max_messages=None, max_bytes=None)` to `_PrincipalBoundSQLiteOperations`, so both `SQLiteStorage` and `BoundSQLiteStorage` expose it under their existing bound principal.
+  - Delegates through `_engine.submit_read` with a lazy import of `yantra.storage.sqlite_history` to avoid an import loop; omitted limits fall through to the reader's defaults.
+  - Owner/tenant come only from the bound view; existing reader-pool, closed-engine and scope checks are reused unchanged. `list_messages` and the storage protocol are untouched.
+- tests/unit/test_v1_sqlite_history_window.py
+  - `_window` helper now calls the public bound `read_session_history_window` method; existing tests exercise it directly.
+  - Foreign same-owner/other-tenant and different-owner denials now go through `storage.bind_principal(...)` views; owner bound view read and `list_messages` parity asserted.
+  - Same-scope pagination now pages through a `BoundSQLiteStorage` view.
+  - Added closed-storage test asserting `SQLiteClosedError` for both `SQLiteStorage` and its bound view.
+  - Kept low-level projection, query-plan, parameter-binding and lazy-page tests.
+- docs/architecture/context-compiler.md
+  - Indexed history window section now documents the host entry point, optional parameters, bound-principal scope, shared reader pool and closed refusal; "Not in this slice" updated to say exposed on bound storage views with no runtime/storage-protocol wiring yet.
+
+Verification actually run:
+- `uv run pytest tests/unit/test_v1_sqlite_history_window.py tests/unit/test_v1_sqlite_storage.py -q` → 36 passed (exit 0).
+- After final formatting adjustment: `uv run pytest tests/unit/test_v1_sqlite_history_window.py -q` → 22 passed (exit 0).
+- `uv run ruff check src/yantra/storage/sqlite.py tests/unit/test_v1_sqlite_history_window.py` → All checks passed (exit 0).
+- `uv run ruff format --check src/yantra/storage/sqlite.py tests/unit/test_v1_sqlite_history_window.py` → 2 files already formatted (exit 0).
+- `uv run pyright src/yantra/storage/sqlite.py tests/unit/test_v1_sqlite_history_window.py` → 0 errors (exit 0).
+
+Untouched: dream_build.md and unrelated lane files; no staging or commits.
+
+LANE NOTES:
+- No new abstractions; method added to existing `_PrincipalBoundSQLiteOperations`, lazy import avoids sqlite/sqlite_history cycle.
+- Optional limits use `None` sentinel to preserve single-source defaults in `sqlite_history`.
+- Concurrency note: other lanes modified skill/memory/persistence files during this task; scoped files were only edited here.
+
+session_id: local-4001452adefa9ca8b82d2104e6071e87b9357200657c301476fca112b19eda7c
+EXIT=0

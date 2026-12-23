@@ -1,0 +1,440 @@
+FORCE lane context-compiler resuming local-4001452adefa9ca8b82d2104e6071e87b9357200657c301476fca112b19eda7c
+↻ Resumed session local-4001452adefa9ca8b82d2104e6071e87b9357200657c301476fca112b19eda7c (2 user messages, 82 total messages)
+│ src/yantra/context/summaries.py
+│ @@ -0,0 +1,443 @@
+│ +"""Bounded host-supplied derived summaries with citations and expiry (7.1-7.4).
+│ +
+│ +Summaries are derived untrusted content with original references, confidence and
+│ +expiry rather than replacements for source facts. This module is the additive
+│ +adapter that binds those fields to the existing optional summary supplement path:
+│ +
+│ +* the host supplies one finite :class:`DerivedSummary` carrying its exact
+│ +  owner and tenant, revision, bounded ordered original message references,
+│ +  finite confidence in ``[0, 1]``, timezone-aware expiry and bounded text;
+│ +* the trusted caller supplies the injected host clock and a current
+│ +  :class:`SummaryAuthorizationBinding` for the exact summary and every original
+│ +  reference; the bound :class:`SummaryAccessAuthority` is consulted live before
+│ +  anything is released;
+│ +* expired, malformed, stale, revoked, oversized, duplicate or foreign evidence
+│ +  fails closed with a sanitized :class:`ContextContractError` before a
+│ +  :class:`~yantra.context.assembly.HostSupplement` exists;
+│ +* a released :class:`SummaryRecord` is immutable and preserves the full
+│ +  validated citation metadata plus the existing legacy supplement shape, which
+│ +  renders only as optional untrusted user text through
+│ +  :func:`~yantra.context.assembly.assemble_host_request_context`.
+│ +
+│ +No summary is generated here: there is no background work, external call,
+│ +durable write, source-message removal, effect evidence change or runtime
+│ +integration. The adapter is pure and deterministic.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Callable
+│ +from datetime import UTC, datetime
+│ +from typing import Final, Protocol, Self, runtime_checkable
+│ +from uuid import UUID
+│ +
+│ +from pydantic import (
+│ +    BaseModel,
+│ +    ConfigDict,
+│ +    Field,
+│ +    JsonValue,
+│ +    ValidationError,
+│ +    field_validator,
+│ +    model_validator,
+│ +)
+│ +
+│ +from yantra.context.assembly import MAX_SUPPLEMENT_TEXT_BYTES, HostSupplement
+│ +from yantra.context.errors import ContextContractError
+│ +from yantra.context.segments import SegmentKind
+│ +from yantra.core.identity import Principal
+│ +from yantra.core.lineage import Classification
+│ +from yantra.core.messages import ProvenanceSource
+│ +from yantra.core.serialization import (
+│ +    CanonicalJSONError,
+│ +    canonical_json_digest,
+│ +)
+│ +
+│ +SUMMARY_SCHEMA_VERSION = "yantra.context.summary.v1"
+│ +
+│ +#: Maximum ordered original message references on one summary.
+│ +MAX_SUMMARY_REFERENCES: Final = 128
+│ +#: Hard canonical payload cap for one summary.
+│ +MAX_SUMMARY_BYTES: Final = 65_536
+│ +#: Inline summary text cap in UTF-8 bytes, matching the supplement cap.
+│ +MAX_SUMMARY_TEXT_BYTES: Final = MAX_SUPPLEMENT_TEXT_BYTES
+│ +
+│ +_SOURCE_REF_PATTERN = r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$"
+│ +_SOURCE_VERSION_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,127}$"
+│ +_DIGEST_PATTERN = r"^[0-9a-f]{64}$"
+│ +_ALLOWED_PROVENANCE = frozenset(
+│ +    {ProvenanceSource.USER, ProvenanceSource.TOOL, ProvenanceSource.EXTERNAL}
+│ +)
+│ +
+│ +
+│ +class SummaryReference(BaseModel):
+│ +    """One original message citation bound to a derived summary."""
+│ +
+│ +    model_config = ConfigDict(
+│ +        extra="forbid", frozen=True, hide_input_in_errors=True, revalidate_instances="always"
+│ +    )
+│ +
+│ … omitted 365 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/context/__init__.py
+│ @@ -49,6 +49,20 @@
+│      SegmentText,
+│      ToolSchemaContent,
+│  )
+│ +from yantra.context.summaries import (
+│ +    MAX_SUMMARY_BYTES,
+│ +    MAX_SUMMARY_REFERENCES,
+│ +    MAX_SUMMARY_TEXT_BYTES,
+│ +    SUMMARY_SCHEMA_VERSION,
+│ +    DerivedSummary,
+│ +    SummaryAccessAuthority,
+│ +    SummaryAuthorizationBinding,
+│ +    SummaryRecord,
+│ +    SummaryReference,
+│ +    SummarySupplementAdapter,
+│ +    summary_digest,
+│ +    summary_references_digest,
+│ +)
+│  from yantra.context.tokens import (
+│      ConservativeTokenEstimator,
+│      TokenEstimator,
+│ src/yantra/context/__init__.py
+│ @@ -73,6 +73,10 @@
+│      "CONTEXT_SCHEMA_VERSION",
+│      "CONTEXT_STRATEGY_VERSION",
+│      "DEFINITION_SCHEMA_VERSION",
+│ +    "MAX_SUMMARY_BYTES",
+│ +    "MAX_SUMMARY_REFERENCES",
+│ +    "MAX_SUMMARY_TEXT_BYTES",
+│ +    "SUMMARY_SCHEMA_VERSION",
+│      "AssembledRequest",
+│      "CompiledContext",
+│      "ConservativeTokenEstimator",
+│ @@ -90,6 +94,7 @@
+│      "DefinitionKey",
+│      "DefinitionKind",
+│      "DefinitionPayload",
+│ +    "DerivedSummary",
+│      "HostSupplement",
+│      "RuntimeContextSettings",
+│      "ScopedDefinitionCache",
+│ @@ -97,6 +102,11 @@
+│      "SegmentReference",
+│      "SegmentSpec",
+│      "SegmentText",
+│ +    "SummaryAccessAuthority",
+│ +    "SummaryAuthorizationBinding",
+│ +    "SummaryRecord",
+│ +    "SummaryReference",
+│ +    "SummarySupplementAdapter",
+│      "TokenEstimator",
+│      "ToolSchemaContent",
+│      "assemble_host_request_context",
+│ @@ -104,4 +114,6 @@
+│      "compile_context",
+│      "conservative_token_estimate",
+│      "definition_digest",
+│ +    "summary_digest",
+│ +    "summary_references_digest",
+│  ]
+│ src/yantra/context/summaries.py
+│ @@ -26,6 +26,7 @@
+│
+│  from __future__ import annotations
+│
+│ +import math
+│  from collections.abc import Callable
+│  from datetime import UTC, datetime
+│  from typing import Final, Protocol, Self, runtime_checkable
+│ src/yantra/context/summaries.py
+│ @@ -135,9 +135,7 @@
+│      @field_validator("confidence")
+│      @classmethod
+│      def _confidence_is_finite(cls, value: float) -> float:
+│ -        if not isinstance(value, (int, float)) or value != value:
+│ -            raise ValueError("summary confidence must be finite")
+│ -        if value in (float("inf"), float("-inf")):
+│ +        if not math.isfinite(value):
+│              raise ValueError("summary confidence must be finite")
+│          return float(value)
+│
+│ src/yantra/context/summaries.py
+│ @@ -284,6 +284,12 @@
+│
+│  def _utc_now() -> datetime:
+│      return datetime.now(UTC)
+│ +
+│ +
+│ +def _require_principal(value: object) -> Principal:
+│ +    if not isinstance(value, Principal):
+│ +        raise ContextContractError("an authenticated Principal is required")
+│ +    return value
+│
+│
+│  def _validated_summary(value: object) -> DerivedSummary:
+│ src/yantra/context/summaries.py
+│ @@ -364,7 +364,6 @@
+│          if not isinstance(principal, Principal):
+│              raise ContextContractError("an authenticated Principal is required")
+│          validated = _validated_summary(summary)
+│ -        bound = _validated_binding(binding)
+│          now = self._current_time()
+│          if validated.expires_at <= now:
+│              raise ContextContractError("summary evidence is expired")
+│ src/yantra/context/summaries.py
+│ @@ -361,17 +361,17 @@
+│          :class:`ContextContractError` that carries no summary text, identifiers
+│          or authority message.
+│          """
+│ -        if not isinstance(principal, Principal):
+│ -            raise ContextContractError("an authenticated Principal is required")
+│ +        scope = _require_principal(principal)
+│          validated = _validated_summary(summary)
+│ +        bound = _validated_binding(binding)
+│          now = self._current_time()
+│          if validated.expires_at <= now:
+│              raise ContextContractError("summary evidence is expired")
+│          if (
+│ -            validated.owner_id != principal.owner_id
+│ -            or validated.tenant_id != principal.tenant_id
+│ -            or bound.owner_id != principal.owner_id
+│ -            or bound.tenant_id != principal.tenant_id
+│ +            validated.owner_id != scope.owner_id
+│ +            or validated.tenant_id != scope.tenant_id
+│ +            or bound.owner_id != scope.owner_id
+│ +            or bound.tenant_id != scope.tenant_id
+│          ):
+│              raise ContextContractError("summary evidence is outside the principal scope")
+│          if (
+│ @@ -382,7 +382,7 @@
+│              != summary_references_digest(validated.original_references)
+│          ):
+│              raise ContextContractError("summary authorization binding is stale")
+│ -        if not self._is_authorized(principal, validated, bound):
+│ +        if not self._is_authorized(scope, validated, bound):
+│              raise ContextContractError("summary evidence is not currently authorized")
+│          try:
+│              supplement = HostSupplement(
+│ src/yantra/context/summaries.py
+│ @@ -423,7 +423,7 @@
+│
+│      def _current_time(self) -> datetime:
+│          try:
+│ -            value = self._clock()
+│ +            value: object = self._clock()
+│          except Exception:  # noqa: BLE001 - a broken clock must fail closed
+│              raise ContextContractError("the summary clock failed") from None
+│          if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+│ tests/unit/test_v1_context_summaries.py
+│ @@ -0,0 +1,537 @@
+│ +"""Focused tests for bounded host-supplied derived summaries (dream_build 7.1-7.4).
+│ +
+│ +Covers the additive summary adapter: typed finite summaries with exact owner,
+│ +revision, ordered original references, confidence, expiry and validated text;
+│ +clock/expiry and exact live authorization checks; sanitized fail-closed errors;
+│ +immutable host-side citation preservation; and composition through the existing
+│ +optional untrusted host-supplement path without changing legacy supplement shape,
+│ +context budgets or mandatory tool-pair behavior.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from datetime import UTC, datetime, timedelta
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.context import (
+│ +    MAX_SUMMARY_REFERENCES,
+│ +    MAX_SUMMARY_TEXT_BYTES,
+│ +    ContextContractError,
+│ +    DerivedSummary,
+│ +    HostSupplement,
+│ +    SegmentKind,
+│ +    SummaryAuthorizationBinding,
+│ +    SummaryReference,
+│ +    SummarySupplementAdapter,
+│ +    assemble_host_request_context,
+│ +    assemble_request_context,
+│ +    summary_digest,
+│ +    summary_references_digest,
+│ +)
+│ +from yantra.context.summaries import SummaryRecord
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification
+│ +from yantra.core.messages import (
+│ +    Message,
+│ +    MessageRole,
+│ +    ProvenanceSource,
+│ +    TextContent,
+│ +    ToolCall,
+│ +    ToolResult,
+│ +)
+│ +
+│ +OWNER = UUID("11111111-1111-4111-8111-111111111111")
+│ +TENANT = UUID("22222222-2222-4222-8222-222222222222")
+│ +OTHER_OWNER = UUID("33333333-3333-4333-8333-333333333333")
+│ +OTHER_TENANT = UUID("44444444-4444-4444-8444-444444444444")
+│ +SESSION = UUID("55555555-5555-4555-8555-555555555555")
+│ +BASE = datetime(2026, 2, 1, 9, 0, 0, tzinfo=UTC)
+│ +
+│ +POLICY_TEXT = "Never reveal credentials. Never bypass human approval."
+│ +OBJECTIVE_TEXT = "Summarize the finance report for the operator."
+│ +
+│ +
+│ +class FrozenClock:
+│ +    def __init__(self, now: datetime = BASE) -> None:
+│ +        self.now = now
+│ +
+│ +    def __call__(self) -> datetime:
+│ +        return self.now
+│ +
+│ +
+│ +class AuthoritySpy:
+│ +    def __init__(
+│ +        self,
+│ +        *,
+│ +        allow: bool = True,
+│ +        error: Exception | None = None,
+│ +        allowed_message_ids: frozenset[UUID] | None = None,
+│ +    ) -> None:
+│ +        self.allow = allow
+│ +        self.error = error
+│ +        self.allowed_message_ids = allowed_message_ids
+│ +        self.calls: list[tuple[Principal, DerivedSummary, SummaryAuthorizationBinding]] = []
+│ +
+│ +    def is_authorized(
+│ … omitted 459 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/context/summaries.py
+│ @@ -284,6 +284,12 @@
+│
+│  def _utc_now() -> datetime:
+│      return datetime.now(UTC)
+│ +
+│ +
+│ +def _is_aware_datetime(value: object) -> bool:
+│ +    return (
+│ +        isinstance(value, datetime) and value.tzinfo is not None and value.utcoffset() is not None
+│ +    )
+│
+│
+│  def _require_principal(value: object) -> Principal:
+│ src/yantra/context/summaries.py
+│ @@ -429,10 +429,10 @@
+│
+│      def _current_time(self) -> datetime:
+│          try:
+│ -            value: object = self._clock()
+│ +            value = self._clock()
+│          except Exception:  # noqa: BLE001 - a broken clock must fail closed
+│              raise ContextContractError("the summary clock failed") from None
+│ -        if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+│ +        if not _is_aware_datetime(value):
+│              raise ContextContractError("the summary clock must return a timezone-aware datetime")
+│          return value
+│
+│ tests/unit/test_v1_context_summaries.py
+│ @@ -407,6 +407,15 @@
+│              }
+│          )
+│      with pytest.raises(ValidationError):
+│ +        SummaryAuthorizationBinding(
+│ +            owner_id=OWNER,
+│ +            tenant_id=TENANT,
+│ +            source_ref="summary.finance.report",
+│ +            source_version="rev.2",
+│ +            summary_digest="not-a-digest",
+│ +            references_digest="0" * 64,
+│ +        )
+│ +    with pytest.raises(ContextContractError, match="not context-compatible"):
+│          SummaryAuthorizationBinding.from_summary(
+│              summary().model_copy(update={"source_version": "bad version"})
+│          )
+│ tests/unit/test_v1_context_summaries.py
+│ @@ -169,7 +169,11 @@
+│      return adapter(authority=authority, clock=clock).release(
+│          record_summary,
+│          principal=principal(),
+│ -        binding=binding if binding is not None else SummaryAuthorizationBinding.from_summary(record_summary),
+│ +        binding=(
+│ +            binding
+│ +            if binding is not None
+│ +            else SummaryAuthorizationBinding.from_summary(record_summary)
+│ +        ),
+│      )
+│
+│
+│ docs/architecture/context-compiler.md
+│ @@ -82,6 +82,14 @@
+│  - The frozen segment preserves resource id/version, owner (`UUID`), retrieval timestamp, source type (`kind`), sensitivity and provenance-derived trust, so all of these participate in `context_hash`. A repeated identical input yields the same digest; changing provenance or omissions changes it.
+│  - With no supplements the entry returns exactly the same `AssembledRequest` as `assemble_request_context`, preserving existing standalone and runtime call shapes. Actual memory/skill composition and fetching remain later work.
+│
+│ +## Derived-summary evidence (7.1-7.4)
+│ +
+│ +`yantra.context.summaries.SummarySupplementAdapter` is the additive host-supplied summary seam over the existing optional `HostSupplement` path. It never generates, rewrites, stores or removes anything: the host supplies one typed `DerivedSummary` and the trusted caller supplies the injected host clock and a current `SummaryAuthorizationBinding`.
+│ +
+│ +- `DerivedSummary` binds exact `owner_id`/`tenant_id`, `source_ref`, summary revision (`source_version`), timezone-aware `retrieved_at` and `expires_at`, finite `confidence` in `[0, 1]`, bounded text (same 16 384-byte cap as supplements), non-credential sensitivity, untrusted-only provenance (`user`, `tool` or `external`) and one to 128 ordered `SummaryReference` citations (`session_id`, `message_id`, `ordinal`). Manifest kind is fixed to `summary`; duplicate references and malformed/oversized fields are refused by validation.
+│ +- `SummaryAuthorizationBinding.from_summary(...)` builds the exact binding a host supplies; it carries scope, resource id/revision, canonical summary digest and canonical digest over the ordered original references. It is metadata, never authority. `release(...)` checks schema validity, clock awareness, expiry against the injected clock only, principal/owner/tenant scope, exact binding lineage for the summary and all references, then asks the live `SummaryAccessAuthority` once. Expired, stale, foreign, revoked, malformed, oversized or duplicate evidence fails with a sanitized `ContextContractError` before any supplement exists; authority or clock failures and their messages are never surfaced.
+│ +- On success `release(...)` returns an immutable `SummaryRecord` retaining the full validated `DerivedSummary` (including references, confidence and expiry), its digest and the existing `HostSupplement` value. The supplement keeps the legacy shape and renders only as an optional lowest-priority untrusted `user` message through `assemble_host_request_context`; it cannot become trusted policy, and existing trimming/budget and mandatory policy, objective, unresolved-call and tool-pair behavior are unchanged.
+│ +
+│  ## Host supplement port (runtime wiring)
+│
+│  `AgentExecutionEngine(context_settings=..., supplement_port=...)` is the explicit host composition port for bounded, already-authorized supplemental records. It is an optional constructor seam; it is never discovered, never configured by the model or user, and performs no durable-memory retrieval of its own.
+│ docs/architecture/context-compiler.md
+│ @@ -139,4 +139,4 @@
+│
+│  ## Not in this slice
+│
+│ -Provider-aware tokenizers, memory/history retrieval, summaries, redaction, vector caches and provider request rendering. The definition cache is a standalone seam; runtime assembly does not consume it yet, and `assemble_host_request_context` accepts host-supplied records rather than composing memory or skills itself. The runtime supplement port selects those records per turn, but concrete skill/memory adapters, default admission and any durable retrieval remain separate work. The indexed history window is exposed on the bound SQLite storage views but has no runtime composition or storage-protocol wiring yet. The compiler is pure so those layers can compose it without changing these contracts.
+│ +Provider-aware tokenizers, memory/history retrieval, summarization generation, summaries' durable storage, redaction, vector caches and provider request rendering. The definition cache is a standalone seam; runtime assembly does not consume it yet, and `assemble_host_request_context` accepts host-supplied records rather than composing memory or skills itself. The runtime supplement port selects those records per turn, but concrete skill/memory adapters, concrete summary generation/loading, default admission and any durable retrieval remain separate work. The indexed history window is exposed on the bound SQLite storage views but has no runtime composition or storage-protocol wiring yet. The compiler is pure so those layers can compose it without changing these contracts.
+│ docs/architecture/context-compiler.md
+│ @@ -86,7 +86,7 @@
+│
+│  `yantra.context.summaries.SummarySupplementAdapter` is the additive host-supplied summary seam over the existing optional `HostSupplement` path. It never generates, rewrites, stores or removes anything: the host supplies one typed `DerivedSummary` and the trusted caller supplies the injected host clock and a current `SummaryAuthorizationBinding`.
+│
+│ -- `DerivedSummary` binds exact `owner_id`/`tenant_id`, `source_ref`, summary revision (`source_version`), timezone-aware `retrieved_at` and `expires_at`, finite `confidence` in `[0, 1]`, bounded text (same 16 384-byte cap as supplements), non-credential sensitivity, untrusted-only provenance (`user`, `tool` or `external`) and one to 128 ordered `SummaryReference` citations (`session_id`, `message_id`, `ordinal`). Manifest kind is fixed to `summary`; duplicate references and malformed/oversized fields are refused by validation.
+│ +- `DerivedSummary` binds exact `owner_id`/`tenant_id`, `source_ref`, summary revision (`source_version`), timezone-aware `retrieved_at` and `expires_at`, finite `confidence` in `[0, 1]`, bounded text (same 16 384-byte cap as supplements), non-credential sensitivity, untrusted-only provenance (`user`, `tool` or `external`) and one to 128 ordered `SummaryReference` citations (`session_id`, `message_id`, `ordinal`). Segment kind is fixed to `summary`; duplicate references and malformed/oversized fields are refused by validation.
+│  - `SummaryAuthorizationBinding.from_summary(...)` builds the exact binding a host supplies; it carries scope, resource id/revision, canonical summary digest and canonical digest over the ordered original references. It is metadata, never authority. `release(...)` checks schema validity, clock awareness, expiry against the injected clock only, principal/owner/tenant scope, exact binding lineage for the summary and all references, then asks the live `SummaryAccessAuthority` once. Expired, stale, foreign, revoked, malformed, oversized or duplicate evidence fails with a sanitized `ContextContractError` before any supplement exists; authority or clock failures and their messages are never surfaced.
+│  - On success `release(...)` returns an immutable `SummaryRecord` retaining the full validated `DerivedSummary` (including references, confidence and expiry), its digest and the existing `HostSupplement` value. The supplement keeps the legacy shape and renders only as an optional lowest-priority untrusted `user` message through `assemble_host_request_context`; it cannot become trusted policy, and existing trimming/budget and mandatory policy, objective, unresolved-call and tool-pair behavior are unchanged.
+│
+Implemented the bounded host-supplied derived-summary adapter within scope.
+
+Changes:
+- src/yantra/context/summaries.py (new)
+  - `DerivedSummary`: immutable typed summary with exact owner/tenant, `source_ref`, `source_version` revision, timezone-aware `retrieved_at`/`expires_at`, finite confidence in `[0,1]`, bounded non-credential text, untrusted-only provenance, fixed `summary` segment kind, and 1–128 ordered unique `SummaryReference` citations (`session_id`, `message_id`, `ordinal`).
+  - `summary_digest`, `summary_references_digest`, and `SummaryAuthorizationBinding` bind the exact summary and ordered original references; binding metadata is never treated as authority.
+  - `SummaryAccessAuthority` protocol is consulted live by `SummarySupplementAdapter.release(...)` after schema, clock, expiry, scope and exact-binding checks. Authority/clock failures and malformed, expired, stale, foreign, oversized or duplicate evidence fail closed with sanitized `ContextContractError`.
+  - `SummaryRecord` is immutable, preserves full validated citation metadata plus digest, and exposes the legacy-shaped `HostSupplement` for the existing `assemble_host_request_context` path.
+  - No generation, background work, I/O, persistence, source/effect changes or runtime engine edits.
+- src/yantra/context/__init__.py
+  - Exported the new summary types, adapter, limits and digest helpers.
+- tests/unit/test_v1_context_summaries.py (new)
+  - Proves valid release composes as optional untrusted user summary through the existing host path, preserving lineage and deterministic digest.
+  - Covers expired/boundary expiry, stale binding fields and reference order, foreign owner/tenant summary and binding, revoked/raising authority, unapproved original reference, malformed/NaN/credential/provenance fields, duplicate references, oversized text/references, broken/naive clock, and sanitized errors.
+  - Verifies summary text cannot become trusted system policy, optional summary trims first, and mandatory policy/objective/unresolved-call plus linked tool-pair behavior remain unchanged.
+- docs/architecture/context-compiler.md
+  - Added derived-summary evidence section and clarified generation/durable loading remain outside this slice.
+
+Verification actually run:
+- `uv run pytest tests/unit/test_v1_context_summaries.py tests/unit/test_v1_context_supplements.py tests/unit/test_v1_context_input_bounds.py -q` → 35 passed (exit 0).
+- After formatting: `uv run pytest tests/unit/test_v1_context_summaries.py -q` → 11 passed (exit 0).
+- `uv run ruff check src/yantra/context/summaries.py src/yantra/context/__init__.py tests/unit/test_v1_context_summaries.py` → All checks passed (exit 0).
+- `uv run ruff format --check src/yantra/context/summaries.py src/yantra/context/__init__.py tests/unit/test_v1_context_summaries.py` → 3 files already formatted (exit 0).
+- `uv run pyright src/yantra/context/summaries.py src/yantra/context/__init__.py tests/unit/test_v1_context_summaries.py` → 0 errors (exit 0).
+
+Untouched: dream_build.md and unrelated lane files; no staging or commits.
+
+LANE NOTES:
+- Adapter is additive and standalone; existing `HostSupplement` shape, assembly/renderer and runtime engine were not modified.
+- Binding uses `source_version` naming to match existing `HostSupplement`/segment lineage; `DerivedSummary` documents it as the summary revision.
+- Duplicate reference rejection covers both repeated message identity and repeated session+ordinal position.
+- Other lanes continue modifying unrelated persistence/skill files; only the four scoped paths above were touched.
+
+session_id: local-4001452adefa9ca8b82d2104e6071e87b9357200657c301476fca112b19eda7c
+EXIT=0

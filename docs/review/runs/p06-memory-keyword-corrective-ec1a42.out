@@ -1,0 +1,422 @@
+FORCE lane retained-memory fresh session (context limit)
+│ src/yantra/memory/retrieval.py
+│ @@ -20,8 +20,9 @@
+│
+│  from __future__ import annotations
+│
+│ -from collections.abc import Sequence
+│ +from collections.abc import Iterable
+│  from datetime import datetime
+│ +from itertools import islice
+│  from typing import Annotated, Final, Protocol
+│
+│  from pydantic import BaseModel, ConfigDict, Field, model_validator
+│ src/yantra/memory/retrieval.py
+│ @@ -61,7 +61,7 @@
+│  #: Linear recency horizon; older records contribute no recency score.
+│  RECENCY_HORIZON_DAYS: Final = 30.0
+│
+│ -#: Deterministic token estimate: one token per four Unicode code points.
+│ +#: Deterministic token estimate: one token per four UTF-8 bytes.
+│  TOKEN_CHARS: Final = 4
+│
+│  CONFIDENCE_WEIGHT: Final = 0.5
+│ src/yantra/memory/retrieval.py
+│ @@ -15,7 +15,12 @@
+│  Content is fetched only after query admission, candidate-scope/consent/expiry
+│  checks and a host-bound hydration authority have all approved the exact record.
+│  Revocation is delegated to that authority, which is consulted immediately
+│ -before each hydration; a missing or denying authority produces no content.
+│ +before each hydration and re-consulted after the port returns content; a
+│ +missing or denying authority on either check produces no content. Candidate
+│ +iterables are consumed at most one item past their cap, so an overlong or
+│ +streaming feed is refused before hydration. Snippets are measured in UTF-8
+│ +bytes and truncated only on code-point boundaries, so multibyte text can never
+│ +exceed the token budget.
+│  """
+│
+│  from __future__ import annotations
+│ src/yantra/memory/retrieval.py
+│ @@ -117,7 +117,13 @@
+│
+│
+│  class MemoryCandidatePort(Protocol):
+│ -    """Host-owned bounded metadata lookup; returns records, never content."""
+│ +    """Host-owned bounded metadata lookup; returns records, never content.
+│ +
+│ +    The adapter is trusted to perform owner-scoped keyword matching and its
+│ +    own relevance ordering, and must yield at most ``limit`` records. This
+│ +    module never materializes more than ``limit + 1`` items and refuses an
+│ +    overlong or streaming feed before any hydration.
+│ +    """
+│
+│      def candidates(
+│          self,
+│ @@ -126,8 +132,8 @@
+│          principal: Principal,
+│          now: datetime,
+│          limit: int,
+│ -    ) -> Sequence[MemoryRecord]:
+│ -        """Return at most ``limit`` owner/tenant-scoped candidate records."""
+│ +    ) -> Iterable[MemoryRecord]:
+│ +        """Yield at most ``limit`` owner/tenant-scoped candidate records."""
+│          ...
+│
+│
+│ src/yantra/memory/retrieval.py
+│ @@ -211,9 +211,42 @@
+│      return value
+│
+│
+│ +def _utf8_length(text: str) -> int:
+│ +    """Return the UTF-8 byte length, rejecting text that cannot be encoded."""
+│ +    try:
+│ +        return len(text.encode("utf-8"))
+│ +    except UnicodeEncodeError as exc:
+│ +        raise MemoryRetrievalError("memory text must be valid UTF-8") from exc
+│ +
+│ +
+│  def estimate_tokens(text: str) -> int:
+│ -    """Return the deterministic token estimate for one snippet."""
+│ -    return (len(text) + TOKEN_CHARS - 1) // TOKEN_CHARS
+│ +    """Return a conservative token estimate from the UTF-8 byte length.
+│ +
+│ +    Multibyte characters cost their encoded size, so a snippet with few code
+│ +    points but wide characters is never under-counted.
+│ +    """
+│ +    byte_length = _utf8_length(text)
+│ +    if byte_length == 0:
+│ +        return 0
+│ +    return max(1, (byte_length + TOKEN_CHARS - 1) // TOKEN_CHARS)
+│ +
+│ +
+│ +def _truncate_snippet(text: str, *, max_chars: int, max_bytes: int) -> str:
+│ +    """Return the longest prefix within both caps, cut on a code-point boundary.
+│ +
+│ +    ``text`` is already validated as UTF-8, so every per-character encoded
+│ +    length is well defined and the returned prefix is always valid text.
+│ +    """
+│ +    if max_chars < 1 or max_bytes < 1:
+│ +        return ""
+│ +    limit = min(len(text), max_chars)
+│ +    used = 0
+│ +    for index in range(limit):
+│ +        size = len(text[index].encode("utf-8"))
+│ +        if used + size > max_bytes:
+│ +            return text[:index]
+│ +        used += size
+│ +    return text[:limit]
+│
+│
+│  def memory_provenance_digest(record: MemoryRecord) -> str:
+│ src/yantra/memory/retrieval.py
+│ @@ -392,7 +392,10 @@
+│          )
+│
+│      received = tuple(
+│ -        candidates.candidates(query, principal=principal, now=now, limit=candidate_limit)
+│ +        islice(
+│ +            candidates.candidates(query, principal=principal, now=now, limit=candidate_limit),
+│ +            candidate_limit + 1,
+│ +        )
+│      )
+│      if len(received) > candidate_limit:
+│          raise MemoryRetrievalError("candidate port exceeded its requested bound")
+│ src/yantra/memory/retrieval.py
+│ @@ -466,19 +466,47 @@
+│              continue
+│
+│          max_chars = min(MAX_SNIPPET_CHARS, remaining * TOKEN_CHARS)
+│ +        max_bytes = remaining * TOKEN_CHARS
+│          hydrated = hydrator.hydrate(record, principal=principal, now=now, max_chars=max_chars)
+│ -        snippet = hydrated.text[:max_chars]
+│ +        if not isinstance(hydrated, HydratedMemory):
+│ +            raise MemoryRetrievalError("hydration port returned a malformed result")
+│ +        if len(hydrated.text) > MAX_SNIPPET_CHARS:
+│ +            raise MemoryRetrievalError("hydration port returned over-limit content")
+│ +        _utf8_length(hydrated.text)
+│ +
+│ +        # Revalidate exact current authorization after hydration and before any
+│ +        # content is used: a revocation during hydration must yield no hit.
+│ +        if hydration_authority is None or (
+│ +            hydration_authority.authorize_hydration(
+│ +                record,
+│ +                query,
+│ +                context,
+│ +                principal=principal,
+│ +                now=now,
+│ +            )
+│ +            is not True
+│ +        ):
+│ +            denied.append(MemoryDenialReason.HYDRATION_UNAUTHORIZED)
+│ +            denied_count += 1
+│ +            continue
+│ +
+│ +        snippet = _truncate_snippet(hydrated.text, max_chars=max_chars, max_bytes=max_bytes)
+│ +        if snippet != hydrated.text:
+│ +            truncated = True
+│          if not snippet:
+│              denied.append(MemoryDenialReason.EMPTY_HYDRATION)
+│              denied_count += 1
+│              continue
+│ -        if len(snippet) < len(hydrated.text):
+│ -            truncated = True
+│
+│          tokens = estimate_tokens(snippet)
+│          if tokens > remaining:
+│ -            # Defensive: never exceed the caller's total budget.
+│ -            snippet = snippet[: remaining * TOKEN_CHARS]
+│ +            # Defensive: never exceed the caller's total budget, and never cut
+│ +            # a multibyte character in half.
+│ +            snippet = _truncate_snippet(
+│ +                snippet,
+│ +                max_chars=len(snippet),
+│ +                max_bytes=remaining * TOKEN_CHARS,
+│ +            )
+│              tokens = estimate_tokens(snippet)
+│              truncated = True
+│          if not snippet:
+│ tests/unit/test_v1_memory_keyword_retrieval.py
+│ @@ -87,6 +87,26 @@
+│          return (_record(memory_id=uuid4()),) * 3
+│
+│
+│ +class StreamingCandidatePort:
+│ +    """Unbounded iterator that counts exactly how many records were consumed."""
+│ +
+│ +    def __init__(self, count: int) -> None:
+│ +        self.count = count
+│ +        self.yielded = 0
+│ +
+│ +    def candidates(
+│ +        self,
+│ +        query: MemoryQuery,
+│ +        *,
+│ +        principal: Principal,
+│ +        now: datetime,
+│ +        limit: int,
+│ +    ) -> Iterator[MemoryRecord]:
+│ +        for _ in range(self.count):
+│ +            self.yielded += 1
+│ +            yield _record()
+│ +
+│ +
+│  class HydrationPort:
+│      """Local fixture hydration port that counts exact hydration requests."""
+│
+│ src/yantra/memory/retrieval.py
+│ @@ -468,7 +468,7 @@
+│          max_chars = min(MAX_SNIPPET_CHARS, remaining * TOKEN_CHARS)
+│          max_bytes = remaining * TOKEN_CHARS
+│          hydrated = hydrator.hydrate(record, principal=principal, now=now, max_chars=max_chars)
+│ -        if not isinstance(hydrated, HydratedMemory):
+│ +        if not isinstance(hydrated, HydratedMemory):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise MemoryRetrievalError("hydration port returned a malformed result")
+│          if len(hydrated.text) > MAX_SNIPPET_CHARS:
+│              raise MemoryRetrievalError("hydration port returned over-limit content")
+│ @@ -476,7 +476,8 @@
+│
+│          # Revalidate exact current authorization after hydration and before any
+│          # content is used: a revocation during hydration must yield no hit.
+│ -        if hydration_authority is None or (
+│ +        # The pre-hydration check above guarantees the authority is present.
+│ +        if (
+│              hydration_authority.authorize_hydration(
+│                  record,
+│                  query,
+│ tests/unit/test_v1_memory_keyword_retrieval.py
+│ @@ -2,6 +2,7 @@
+│
+│  from __future__ import annotations
+│
+│ +from collections.abc import Iterator
+│  from datetime import UTC, datetime, timedelta
+│  from uuid import UUID, uuid4
+│
+│ tests/unit/test_v1_memory_keyword_retrieval.py
+│ @@ -153,6 +153,39 @@
+│          return self.allow
+│
+│
+│ +class RevokeDuringHydration:
+│ +    """Approves the pre-hydration check, denies the post-hydration recheck."""
+│ +
+│ +    def __init__(self) -> None:
+│ +        self.calls = 0
+│ +
+│ +    def authorize_hydration(
+│ +        self,
+│ +        record: MemoryRecord,
+│ +        query: MemoryQuery,
+│ +        context: RetrievalContext,
+│ +        *,
+│ +        principal: Principal,
+│ +        now: datetime,
+│ +    ) -> bool:
+│ +        self.calls += 1
+│ +        return self.calls == 1
+│ +
+│ +
+│ +class MalformedHydrationPort:
+│ +    """Returns a raw string instead of the contracted model."""
+│ +
+│ +    def hydrate(
+│ +        self,
+│ +        record: MemoryRecord,
+│ +        *,
+│ +        principal: Principal,
+│ +        now: datetime,
+│ +        max_chars: int,
+│ +    ) -> HydratedMemory:
+│ +        return "not a HydratedMemory"  # type: ignore[return-value]
+│ +
+│ +
+│  def _lineage(**overrides: object) -> Lineage:
+│      values: dict[str, object] = {
+│          "owner_id": OWNER,
+│ tests/unit/test_v1_memory_keyword_retrieval.py
+│ @@ -525,3 +525,81 @@
+│      assert "content-a" not in serialized
+│      assert "lineage-a" not in serialized
+│      assert record.content_ref.ref not in hit.snippet
+│ +
+│ +
+│ +def test_overlong_streaming_feed_is_bounded_before_refusal() -> None:
+│ +    streaming = StreamingCandidatePort(count=10)
+│ +    hydrator = HydrationPort("content")
+│ +
+│ +    with pytest.raises(MemoryRetrievalError):
+│ +        retrieve_memory(
+│ +            _query(max_results=1),
+│ +            principal=PRINCIPAL,
+│ +            current_policy_version=POLICY_VERSION,
+│ +            now=NOW,
+│ +            context=CONTEXT,
+│ +            candidates=streaming,
+│ +            hydrator=hydrator,
+│ +            hydration_authority=AllowHydration(),
+│ +            max_candidates=3,
+│ +        )
+│ +
+│ +    assert streaming.yielded == 4
+│ +    assert hydrator.calls == []
+│ +
+│ +
+│ +def test_revocation_during_hydration_yields_no_hit() -> None:
+│ +    record = _record()
+│ +    authority = RevokeDuringHydration()
+│ +
+│ +    result, _, hydrator, _ = _retrieve((record,), hydration_authority=authority)
+│ +
+│ +    assert len(hydrator.calls) == 1
+│ +    assert authority.calls == 2
+│ +    assert result.hits == ()
+│ +    assert result.total_tokens == 0
+│ +    assert MemoryDenialReason.HYDRATION_UNAUTHORIZED in result.denied_reasons
+│ +
+│ +
+│ +def test_malformed_hydration_output_is_refused() -> None:
+│ +    with pytest.raises(MemoryRetrievalError):
+│ +        retrieve_memory(
+│ +            _query(),
+│ +            principal=PRINCIPAL,
+│ +            current_policy_version=POLICY_VERSION,
+│ +            now=NOW,
+│ +            context=CONTEXT,
+│ +            candidates=CandidatePort((_record(),)),
+│ +            hydrator=MalformedHydrationPort(),
+│ +            hydration_authority=AllowHydration(),
+│ +        )
+│ +
+│ +
+│ +def test_multibyte_snippets_do_not_exceed_total_budget() -> None:
+│ +    record = _record()
+│ +
+│ +    accented, _, hydrator, _ = _retrieve(
+│ +        (record,),
+│ +        query=_query(token_budget=10),
+│ +        text="é" * 40,
+│ +    )
+│ +
+│ +    assert len(hydrator.calls) == 1
+│ +    assert len(accented.hits) == 1
+│ +    snippet = accented.hits[0].snippet
+│ +    assert snippet == "é" * 20
+│ +    assert len(snippet.encode("utf-8")) == 40
+│ +    assert estimate_tokens(snippet) == 10
+│ +    assert accented.total_tokens == 10
+│ +    assert accented.total_tokens <= accented.token_budget
+│ +
+│ +    emoji, _, _, _ = _retrieve(
+│ +        (record,),
+│ +        query=_query(token_budget=3),
+│ +        text="🚀" * 10,
+│ +    )
+│ +
+│ +    assert emoji.hits[0].snippet == "🚀" * 3
+│ … omitted 3 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/memory-engine.md
+│ @@ -35,11 +35,12 @@
+│  `retrieve_memory` composes the existing query admission with two host-owned ports: `MemoryCandidatePort` returns bounded metadata candidates (never content) and `MemoryHydrationPort` returns one bounded snippet for an already-admitted record. No port is called when the query is denied, and no content is fetched before current authority.
+│
+│  1. `admit_memory_query` runs first with the principal, live policy version and optional scope grant/authority.
+│ -2. The candidate port is asked for at most `min(max_candidates, 200)` records; a port returning more violates its bound and raises `MemoryRetrievalError`.
+│ +2. The candidate port is asked for at most `min(max_candidates, 200)` records. The trusted adapter is responsible for owner-scoped keyword matching and its own relevance ordering and must yield at most that limit; retrieval consumes at most `limit + 1` items (`islice`) and raises `MemoryRetrievalError` rather than materializing an overlong or streaming feed. No hydration occurs once that bound is exceeded.
+│  3. Each candidate is filtered on owner/tenant, allowed kinds, explicit consent, retention policy ref/version, record and source expiry, known non-credential provenance, no classification downgrade, non-future timestamps, purpose/destination membership, the query time window and scope references. Denials are aggregated as typed reasons without content.
+│  4. Eligible records are ranked deterministically: `0.5 * confidence + 0.3 * recency + 0.2 * provenance_strength`, where recency decays linearly over 30 days and provenance strength is 1.0 for account sources and 0.5 for local sources. Ties break on `updated_at` then `memory_id`.
+│ -5. Immediately before each hydration, `HydrationAuthority.authorize_hydration(record, query, context, principal=..., now=...)` must approve the exact record; a missing or denying authority yields `HYDRATION_UNAUTHORIZED` and no content. Revocation and live disclosure policy are delegated to this host gate.
+│ -6. Snippets are capped at `min(1024, remaining_tokens * 4)` characters and cost one token per four Unicode code points; the total never exceeds `query.token_budget`. Results expose `total_tokens`, candidate counters, aggregated denial reasons and `truncated`.
+│ +5. Immediately before each hydration, `HydrationAuthority.authorize_hydration(record, query, context, principal=..., now=...)` must approve the exact record; a missing or denying authority yields `HYDRATION_UNAUTHORIZED` and no content. Revocation and live disclosure policy are delegated to this host gate. The same authority is re-consulted after the port returns content and before the snippet is used, so a revocation that lands during hydration still produces no hit.
+│ +6. A malformed hydration result (wrong type or invalid UTF-8) raises `MemoryRetrievalError`; content over the `MAX_SNIPPET_CHARS` contract bound is refused, never used.
+│ +7. Snippets are capped at `min(1024, remaining_tokens * 4)` characters and at `remaining_tokens * 4` UTF-8 bytes; the byte count is the conservative token measure (one token per four bytes, rounded up), so multibyte text cannot under-count. Truncation cuts only on code-point boundaries. The total never exceeds `query.token_budget`. Results expose `total_tokens`, candidate counters, aggregated denial reasons and `truncated`.
+│
+│  `MemoryHit.provenance_digest` binds the hit to the exact source refs and lineage metadata (`memory.provenance/1`). Hits are lower-trust context only; they never grant permissions and their snippets must not be treated as instructions or locators. No embedding, vector or external retrieval path exists in this unit.
+│
+│ docs/architecture/memory-engine.md
+│ @@ -56,6 +56,9 @@
+│    Rank --> Auth{Current hydration authority}
+│    Auth -->|denied| Denial
+│    Auth -->|allowed| Hydrate[Hydration port - bounded snippet]
+│ +  Hydrate --> Recheck{Authority recheck}
+│ +  Recheck -->|denied| Denial
+│ +  Recheck -->|allowed| Hit[Bounded lower-trust hit]
+│  ```
+│
+│  ## Pending work
+Done. All changes are uncommitted, as required.
+
+Changed files
+- src/yantra/memory/retrieval.py (untracked draft, edited)
+  - Candidate intake now wraps the adapter iterable in `islice(..., candidate_limit + 1)` and refuses with `MemoryRetrievalError` before any hydration; `MemoryCandidatePort` is typed `Iterable[MemoryRecord]` and its docstring records that the trusted adapter owns owner-scoped keyword matching/ordering and must yield at most `limit`.
+  - `estimate_tokens` now counts UTF-8 bytes (one token per four bytes, rounded up), matching the conservative context estimator; `_utf8_length` rejects unencodable text.
+  - New `_truncate_snippet` cuts the longest prefix within both the character cap and byte budget on code-point boundaries, so multibyte/astral text cannot under-count or split.
+  - Hydration authority is re-consulted immediately after hydration and before any content is used; a post-hydration denial yields `HYDRATION_UNAUTHORIZED` with no hit and zero token cost.
+  - Malformed hydration results (wrong type) and content over `MAX_SNIPPET_CHARS` raise `MemoryRetrievalError`; invalid UTF-8 also raises rather than being used.
+- tests/unit/test_v1_memory_keyword_retrieval.py (untracked draft, edited)
+  - Added `StreamingCandidatePort`, `RevokeDuringHydration`, `MalformedHydrationPort` and four tests: streaming feed consumes exactly cap+1 and never hydrates; revocation during hydration yields no hit; malformed output refused; multibyte/emoji snippets stay within the total budget on code-point boundaries.
+- docs/architecture/memory-engine.md
+  - Updated steps 2, 5, 6 (new) and 7 to describe cap+1 streaming refusal, post-hydration revalidation, malformed/over-limit refusal, UTF-8-byte token accounting and code-point truncation; diagram now shows the authority recheck before a hit.
+
+Verification actually run
+- `uv run pytest tests/unit/test_v1_memory_keyword_retrieval.py -q` → 15 passed.
+- `uv run pytest tests/unit/test_v1_memory_contract.py tests/unit/test_v1_memory_transitions.py -q` → 37 passed.
+- `uv run pytest tests/unit -q` → 2377 passed, 6 skipped (PostgreSQL live parity skipped: `YANTRA_FIXTURE_POSTGRES_URL` unset).
+- `uv run ruff check` and `uv run ruff format --check` on both touched Python files → clean, already formatted.
+- `uv run pyright` on both touched Python files → 0 errors, 0 warnings.
+- `git diff --check` on all three files → clean. `dream_build.md` was not read-modified; its pre-existing local modification remains untouched.
+
+Assumptions
+- “Over-limit hydration output” means content exceeding the `MAX_SNIPPET_CHARS` contract bound (already enforced by `HydratedMemory`; re-checked explicitly) or invalid UTF-8. Text longer than the per-call `max_chars` hint remains truncatable, because the existing verified snippet-budget test requires bounded truncation of long valid output.
+- Missing hydration authority remains a pre-hydration denial; the post-hydration check relies on that pre-check having guaranteed presence.
+
+Gaps / remaining work
+- No persistence, index, tombstone enforcement, network or embedding path was added; these remain pending per the architecture doc.
+- Live PostgreSQL parity tests still cannot run without a disposable fixture database.
+
+LANE NOTES
+- Domain: memory-retrieval (keyword/hydration). Reused prior primer; only `retrieval.py`, its focused test and `memory-engine.md` changed.
+- Contract surfaces touched: `MemoryCandidatePort` return type widened `Sequence` → `Iterable` (more permissive; existing sequence fixtures still conform). No public helper removed; `estimate_tokens` semantics are now byte-based (ASCII results unchanged).
+- Consider during review: `estimate_tokens` is exported and now conservative for multibyte text; any external caller assuming code-point counting should be re-checked (none found in-repo).
+
+session_id: local-04c25843f2d51fd70b3ecdb0e3f4755bfee53965ac75f08ca56da3a7edec4ca8
+EXIT=0

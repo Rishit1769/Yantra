@@ -1,0 +1,329 @@
+ds: lane 'yantra-p03-continuation-v1' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/yantra-p03-continuation-v1.md
+│ src/yantra/routing/continuation.py
+│ @@ -0,0 +1,203 @@
+│ +"""Deterministic cross-provider reconstruction of committed conversation history.
+│ +
+│ +Implements the continuation contract of the approved specification (dream_build
+│ +6.4-6.5) without dispatching anything:
+│ +
+│ +* the immutable history that will actually be forwarded is rebuilt in order and
+│ +  keeps every message identifier, text block and validated tool pair;
+│ +* source-provider extensions (private reasoning, thinking signatures, vendor
+│ +  blocks) and opaque provider options are removed before the destination sees
+│ +  them; nothing is synthesized, summarized or replayed;
+│ +* only content the built-in translations can represent is accepted (they all
+│ +  translate text blocks, tool proposals and tool results; structured data and
+│ +  media references are rejected rather than silently dropped);
+│ +* when host lineage authority is configured, every contributing source is
+│ +  checked with :func:`authorize_lineage_access` and any denial fails closed.
+│ +
+│ +The builder performs no model or tool call, no remote action, no policy decision
+│ +and no observation synthesis. Wiring it into gateway dispatch and the actual
+│ +provider capability declarations remain later units.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import re
+│ +from datetime import datetime
+│ +from uuid import UUID
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator
+│ +
+│ +from yantra.core.lineage import (
+│ +    ConfigEpoch,
+│ +    DenialReason,
+│ +    DerivedLineage,
+│ +    DisclosureSurface,
+│ +    Lineage,
+│ +    authorize_lineage_access,
+│ +)
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.providers.base import ModelRequest
+│ +
+│ +_PROVIDER_ID = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
+│ +
+│ +
+│ +class ContinuationError(ValueError):
+│ +    """Raised when committed history cannot be forwarded to another provider."""
+│ +
+│ +
+│ +class ContinuationRepresentationError(ContinuationError):
+│ +    """The normalized history cannot be represented faithfully by the destination."""
+│ +
+│ +
+│ +class ContinuationLineageError(ContinuationError):
+│ +    """A configured source lineage refused disclosure to the destination."""
+│ +
+│ +    def __init__(self, reasons: tuple[DenialReason, ...]) -> None:
+│ +        super().__init__("continuation blocked by lineage disclosure policy")
+│ +        self.reasons = reasons
+│ +
+│ +
+│ +def _require_provider_id(value: str, *, name: str) -> str:
+│ +    if _PROVIDER_ID.fullmatch(value) is None:
+│ +        raise ContinuationRepresentationError(f"{name} provider id is not a valid identifier")
+│ +    return value
+│ +
+│ +
+│ +class ContinuationAuthority(BaseModel):
+│ +    """Trusted host disclosure facts for the history being forwarded.
+│ +
+│ +    ``sources`` maps each contributing source provider id to the immutable
+│ +    lineage record that produced its payload. The caller authenticates the
+│ +    owner, resolves the live provider policy and supplies an aware ``now``;
+│ +    this model only carries those trusted values into the shared verifier.
+│ +    """
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    owner_id: UUID
+│ +    current_provider_policy_version: int = Field(ge=1)
+│ … omitted 125 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_routing_continuation.py
+│ @@ -0,0 +1,301 @@
+│ +"""Deterministic cross-provider history reconstruction (dream_build 6.4-6.5)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from datetime import UTC, datetime, timedelta
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.lineage import (
+│ +    Classification,
+│ +    ConfigEpoch,
+│ +    DenialReason,
+│ +    Lineage,
+│ +    SourceKind,
+│ +)
+│ +from yantra.core.messages import (
+│ +    MediaRefContent,
+│ +    Message,
+│ +    MessageRole,
+│ +    StructuredDataContent,
+│ +    TextContent,
+│ +    ToolCall,
+│ +    ToolResult,
+│ +)
+│ +from yantra.providers.base import ModelRequest
+│ +from yantra.routing.continuation import (
+│ +    ContinuationAuthority,
+│ +    ContinuationLineageError,
+│ +    ContinuationRepresentationError,
+│ +    build_cross_provider_history,
+│ +)
+│ +
+│ +REQUEST_ID = UUID("b3d9f0b4-2f8e-4f0b-9a5a-0d5c1c9c8a11")
+│ +OWNER = UUID("123e4567-e89b-12d3-a456-426614174000")
+│ +NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│ +EXPIRES = NOW + timedelta(hours=2)
+│ +DIGEST = "c" * 64
+│ +
+│ +
+│ +def _lineage(**overrides: object) -> Lineage:
+│ +    values: dict[str, object] = {
+│ +        "owner_id": OWNER,
+│ +        "account_id": "account-one",
+│ +        "source_kind": SourceKind.ACCOUNT,
+│ +        "source_ref": "document-1",
+│ +        "source_version": "v1",
+│ +        "classification": Classification.PUBLIC,
+│ +        "purposes": ("chat",),
+│ +        "destinations": ("model",),
+│ +        "provider_policy_version": 7,
+│ +        "expires_at": EXPIRES,
+│ +        "deletion_dependency_ids": (),
+│ +        "content_digest": None,
+│ +    }
+│ +    values.update(overrides)
+│ +    return Lineage.model_validate(values)
+│ +
+│ +
+│ +def _epoch(**overrides: object) -> ConfigEpoch:
+│ +    values: dict[str, object] = {
+│ +        "version": 4,
+│ +        "schema_version": 1,
+│ +        "preference_digest": DIGEST,
+│ +        "policy_version": 7,
+│ +        "grant_version": 2,
+│ +        "resource_ceiling_version": 3,
+│ +    }
+│ +    values.update(overrides)
+│ +    return ConfigEpoch.model_validate(values)
+│ +
+│ +
+│ +def _authority(**overrides: object) -> ContinuationAuthority:
+│ +    values: dict[str, object] = {
+│ +        "owner_id": OWNER,
+│ +        "current_provider_policy_version": 7,
+│ +        "purpose": "chat",
+│ +        "destination": "model",
+│ … omitted 223 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/routing/continuation.py
+│ @@ -145,7 +145,9 @@
+│              if result.call_id not in unresolved:
+│                  raise ContinuationRepresentationError("orphan tool result in history")
+│              if unresolved[result.call_id] != result.name:
+│ -                raise ContinuationRepresentationError("tool result name does not match its proposal")
+│ +                raise ContinuationRepresentationError(
+│ +                    "tool result name does not match its proposal"
+│ +                )
+│              del unresolved[result.call_id]
+│              settled.add(result.call_id)
+│
+│ tests/unit/test_v1_routing_continuation.py
+│ @@ -277,8 +277,10 @@
+│  def test_prohibited_lineage_destination_denies_forwarding() -> None:
+│      authority = _authority(sources={"alpha": _lineage(destinations=("local",))})
+│
+│ +    request = _request(Message(role=MessageRole.USER, content=(TextContent(text="hi"),)))
+│ +
+│      with pytest.raises(ContinuationLineageError) as denied:
+│ -        _build(_request(Message(role=MessageRole.USER, content=(TextContent(text="hi"),))), authority)
+│ +        _build(request, authority)
+│
+│      assert denied.value.reasons == (DenialReason.DESTINATION_NOT_PERMITTED,)
+│
+│ @@ -286,8 +288,10 @@
+│  def test_stale_epoch_denies_forwarding_even_with_permitted_destination() -> None:
+│      authority = _authority(current=_epoch(version=3))
+│
+│ +    request = _request(Message(role=MessageRole.USER, content=(TextContent(text="hi"),)))
+│ +
+│      with pytest.raises(ContinuationLineageError) as denied:
+│ -        _build(_request(Message(role=MessageRole.USER, content=(TextContent(text="hi"),))), authority)
+│ +        _build(request, authority)
+│
+│      assert denied.value.reasons == (DenialReason.STALE_AUTHORIZATION,)
+│
+│ @@ -295,7 +299,9 @@
+│  def test_configured_authority_must_cover_the_forwarding_source() -> None:
+│      authority = _authority(sources={"beta": _lineage()})
+│
+│ +    request = _request(Message(role=MessageRole.USER, content=(TextContent(text="hi"),)))
+│ +
+│      with pytest.raises(ContinuationLineageError) as denied:
+│ -        _build(_request(Message(role=MessageRole.USER, content=(TextContent(text="hi"),))), authority)
+│ +        _build(request, authority)
+│
+│      assert denied.value.reasons == (DenialReason.UNKNOWN_PROVENANCE,)
+│ docs/architecture/fallback-continuation.md
+│ @@ -0,0 +1,102 @@
+│ +# Cross-provider continuation (YANTRA 6.4-6.5)
+│ +
+│ +Status: helper implemented in `src/yantra/routing/continuation.py`; tested in
+│ +`tests/unit/test_v1_routing_continuation.py`. Specification reference:
+│ +dream_build §6.4-6.5. The helper is **not yet wired into gateway dispatch**;
+│ +that integration is a separate unit.
+│ +
+│ +`build_cross_provider_history` rebuilds the immutable history that will actually
+│ +be forwarded to a different provider. It performs no model or tool call, no
+│ +remote action, no policy decision and no observation synthesis. It does not
+│ +decide whether fallback is authorized; the gateway/policy path must settle that
+│ +first and then call this builder for an approved attempt.
+│ +
+│ +## Contract
+│ +
+│ +    build_cross_provider_history(
+│ +        request,
+│ +        *,
+│ +        source_provider_id,
+│ +        destination_provider_id,
+│ +        authority: ContinuationAuthority | None = None,
+│ +    ) -> ModelRequest
+│ +
+│ +- `request` is the normalized `ModelRequest` (the model id, tools, generation
+│ +  settings, capability requirements and schema are preserved unchanged).
+│ +- The result keeps the request id, every `message_id`, role and content order.
+│ +  No message is inserted, removed, summarized or reordered.
+│ +- `source_provider_id` and `destination_provider_id` must be distinct,
+│ +  lower-case provider identifiers; passing the same provider twice is rejected
+│ +  because this is a cross-provider reconstruction, not an in-place retry.
+│ +- `provider_options` are opaque source-provider settings and are cleared.
+│ +  `provider_extensions` on every message are cleared, which removes private
+│ +  reasoning, thinking signatures and vendor content blocks in one place.
+│ +  Host-assigned `metadata` and `created_at` are retained.
+│ +
+│ +## History validation
+│ +
+│ +Committed assistant tool proposals and tool observations are matched by
+│ +`call_id`:
+│ +
+│ +- a tool result must follow exactly one unresolved proposal for that id
+│ +  (otherwise it is an orphan);
+│ +- a tool result's `name` must equal the proposal's `name`;
+│ +- call ids must be unique across the whole forwarded history, including ids
+│ +  that were already settled;
+│ +- every proposal must be resolved before the history ends.
+│ +
+│ +Any of these failures, an assistant message with neither content nor tool calls
+│ +(reasoning-only), or a message carrying a content block that the built-in
+│ +translations cannot represent raises `ContinuationRepresentationError`.
+│ +
+│ +The failure messages are bounded and never echo payloads, arguments or results.
+│ +
+│ +## Lineage authority
+│ +
+│ +`ContinuationAuthority` carries the trusted host facts: authenticated
+│ +`owner_id`, `current_provider_policy_version`, `purpose`, destination policy
+│ +term, disclosure `surface` (defaults to `model`), snapshot and current
+│ +`ConfigEpoch`, an aware `now`, and a map of source provider id to its
+│ +`Lineage`/`DerivedLineage` record.
+│ +
+│ +When `authority` is supplied:
+│ +
+│ +- the forwarding source must have an entry (otherwise the history cannot be
+│ +  validated and the call is denied with `UNKNOWN_PROVENANCE`);
+│ +- every configured source is checked with `authorize_lineage_access` in sorted
+│ +  id order, so identical input always produces the same first denial;
+│ +- any denial fails closed with `ContinuationLineageError`, whose `reasons`
+│ +  tuple carries the deterministic `DenialReason` values. A prohibited
+│ +  destination, stale/rolled-back epoch, mismatched provider policy, expiry,
+│ +  unknown provenance, owner mismatch or credential disclosure all deny even
+│ +  when the rest of the configuration is valid.
+│ +
+│ +`authority=None` means the caller is forwarding history it asserts is
+│ +host-authored or otherwise out of scope for lineage disclosure; it still gets
+│ +the structural checks. Supplying authority is therefore strictly safer and is
+│ +expected for real cross-provider fallback.
+│ +
+│ … omitted 24 diff line(s) across 1 additional file(s)/section(s)
+Implemented the F03 continuation helper and its docs.
+
+Changed files
+
+- src/yantra/routing/continuation.py:1 — new pure builder.
+  - `ContinuationAuthority` (:66) carries trusted owner id, policy version, purpose, destination term, disclosure surface (default `model`), snapshot/current `ConfigEpoch`, aware `now`, and a per-source map of `Lineage`/`DerivedLineage`.
+  - `build_cross_provider_history` (:169) preserves `request_id`, message ids, roles, content order, tool calls/results; clears `provider_options` and every `provider_extensions` (reasoning/signature/vendor blocks); requires distinct source/destination provider ids.
+  - `_verify_lineage` (:105) requires the forwarding source to be covered, then calls `authorize_lineage_access` per configured source in sorted order and raises `ContinuationLineageError` carrying the deterministic `DenialReason` tuple on any denial.
+  - `_reconstruct` (:125) rejects reasoning-only assistant turns, orphan/duplicate/unresolved call ids, result-name mismatches, and non-text content blocks (matching what the built-in adapters' `text_content_parts` translations actually accept).
+- tests/unit/test_v1_routing_continuation.py:127 — 13 mocked tests: multi-tool turn identity/order/results, extension+vendor-option stripping, orphan, duplicate, unresolved and mismatched call ids, reasoning-only refusal, structured/media rejection, same-provider rejection, lineage allow, prohibited destination, stale epoch, uncovered source.
+- docs/architecture/fallback-continuation.md:1 — contract, history validation, lineage authority semantics, representability limits, and an explicit “not wired into gateway / no live claims” boundary.
+
+Checks (actual)
+
+- `uv run pytest tests/unit/test_v1_routing_continuation.py tests/unit/test_v1_messages.py tests/unit/test_v1_lineage.py -q` → 39 passed (13 new + 26 existing message/lineage).
+- `uv run ruff check src/yantra/routing/continuation.py tests/unit/test_v1_routing_continuation.py` → all passed.
+- `uv run ruff format --check` (same two files) → 2 files already formatted.
+- `uv run pyright src/yantra/routing/continuation.py` → 0 errors, 0 warnings; full `uv run pyright` → 0 errors.
+- Repo-wide `ruff check .` passed; repo-wide `ruff format --check .` reports one unrelated unformatted file, src/yantra/providers/gateway.py:488, which is another worker's uncommitted work and out of scope.
+- Not run: full pytest suite (concurrent worker edits to adapters/gateway/contracts are present in the tree and unrelated to this unit).
+
+Assumptions
+
+- “Per-source” means source provider id → lineage record; when authority is configured, the forwarding source must be covered and every configured record is validated (extra records deny conservatively).
+- `authority=None` is allowed only for callers forwarding history they assert is host-authored; it still gets all structural checks.
+- Destination policy term is host-supplied policy vocabulary (e.g. `model`), not the provider id; provider ids use the existing `^[a-z][a-z0-9-]{0,63}$` shape.
+- Same-provider continuation is rejected because this helper is specifically cross-provider; in-place retries keep the original request.
+- Built-in translations are text-only (`text_content_parts` in adapters), so structured data and media refs are refused here rather than being passed to an adapter that would reject or drop them; protocol-specific ordering (Anthropic/Gemini system-message placement) stays with the adapters.
+- Tests were written alongside the implementation rather than executed red first; pre-change the module did not exist, so the suite could not have passed.
+
+Skipped: gateway wiring, provider capability declarations, live provider checks, commits/pushes — all out of scope.
+
+LANE NOTES: `build_cross_provider_history` returns a `ModelRequest` ready for dispatch and expects the caller to pass already-validated `ContinuationAuthority`; gateway integration is still pending. Built-in adapters translate only text blocks plus tool calls/results keyed by `call_id`, and Anthropic/Gemini additionally require result-name equality and leading system messages. `src/yantra/routing/__init__.py` does not re-export the new module; import it as `yantra.routing.continuation`.
+
+session_id: local-9420b41f742fc417a2a6fbf179b343b0c511d1fe2717d58891377244e87ab6bc
+EXIT=0

@@ -1,0 +1,675 @@
+FORCE lane runtime-host resuming local-cbf6f015e4503e4ea1b48d533eb3369f17da52b8888266e1625b31f22c42d8da
+↻ Resumed session local-cbf6f015e4503e4ea1b48d533eb3369f17da52b8888266e1625b31f22c42d8da (1 user message, 129 total messages)
+│ src/yantra/runtime/host.py
+│ @@ -21,6 +21,7 @@
+│  import os
+│  import re
+│  from collections.abc import Callable, Coroutine
+│ +from dataclasses import dataclass, field
+│  from enum import StrEnum
+│  from pathlib import Path
+│  from types import TracebackType
+│ @@ -33,8 +34,10 @@
+│  from yantra.storage.sqlite import (
+│      DEFAULT_READER_POOL_SIZE,
+│      DEFAULT_WRITER_CAPACITY,
+│ +    SQLiteReserveConfig,
+│      SQLiteStorage,
+│  )
+│ +from yantra.storage.sqlite_effects import EffectAuthoritySource, SQLiteEffectJournal
+│  from yantra.storage.transitions import (
+│      PersistenceCapabilities,
+│      PersistenceCapabilityError,
+│ src/yantra/runtime/host.py
+│ @@ -65,11 +65,66 @@
+│      code = "local_host_closed"
+│
+│
+│ +class LocalHostEffectUnavailableError(LocalHostConfigurationError):
+│ +    """Durable effect support was not configured for this host."""
+│ +
+│ +    code = "local_host_effect_unavailable"
+│ +
+│ +
+│  class LocalPersistenceMode(StrEnum):
+│      """Explicit persistence selection for one local host instance."""
+│
+│      SQLITE = "sqlite"
+│      MEMORY = "memory"
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class LocalHostEffectConfig:
+│ +    """Host-owned pairing of a trusted authority source and emergency reserve.
+│ +
+│ +    The host constructs this from its own objects; both members are live
+│ +    Python capabilities rather than strings, numbers or mappings. No agent,
+│ +    model or transport parameter can express or parse one, so consequential
+│ +    effect support cannot be requested through model-visible configuration.
+│ +
+│ +    ``authority`` supplies the trusted clock, policy version and authority
+│ +    epoch sampled inside each effect write. ``reserve`` is the measured
+│ +    same-volume emergency reserve that gates new consequential work. Selecting
+│ +    one without the other is refused; there is no partially configured mode.
+│ +    """
+│ +
+│ +    authority: EffectAuthoritySource
+│ +    reserve: SQLiteReserveConfig
+│ +
+│ +    def __post_init__(self) -> None:
+│ +        if not isinstance(self.reserve, SQLiteReserveConfig):
+│ +            raise LocalHostConfigurationError(
+│ +                "durable effect support requires a SQLiteReserveConfig reserve"
+│ +            )
+│ +        if not callable(getattr(self.authority, "sample", None)):
+│ +            raise LocalHostConfigurationError(
+│ +                "durable effect support requires an authority source with sample()"
+│ +            )
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class LocalHostEffectSupport:
+│ +    """Trusted host seam for one principal-bound durable effect journal.
+│ +
+│ +    ``journal`` stays reachable for settlement and pre-dispatch proof after
+│ +    reserve pressure makes :meth:`capability` report
+│ +    ``durable_effect_journal=False``: settlement runs on the reserved critical
+│ +    writer lane, which the host does not disable. Only new consequential work
+│ +    must consult the live capability. Access to this seam is granted once at
+│ +    ``LocalHost.open`` and never depends on a per-operation argument.
+│ +    """
+│ +
+│ +    journal: SQLiteEffectJournal
+│ +    _storage: HostStorage = field(repr=False)
+│ +
+│ +    async def capability(self) -> PersistenceCapabilities:
+│ +        """Return the backend's live guarantees, not the startup snapshot."""
+│ +        return await self._storage.capabilities()
+│
+│
+│  @runtime_checkable
+│ src/yantra/runtime/host.py
+│ @@ -97,7 +97,7 @@
+│      reserve: SQLiteReserveConfig
+│
+│      def __post_init__(self) -> None:
+│ -        if not isinstance(self.reserve, SQLiteReserveConfig):
+│ +        if not isinstance(self.reserve, SQLiteReserveConfig):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise LocalHostConfigurationError(
+│                  "durable effect support requires a SQLiteReserveConfig reserve"
+│              )
+│ src/yantra/runtime/host.py
+│ @@ -154,12 +154,14 @@
+│          capabilities: PersistenceCapabilities,
+│          database_path: Path | None,
+│          release: _StorageRelease,
+│ +        effects: LocalHostEffectSupport | None = None,
+│      ) -> None:
+│          self._principal = principal
+│          self._mode = mode
+│          self._storage = storage
+│          self._capabilities = capabilities
+│          self._database_path = database_path
+│ +        self._effects = effects
+│          self._release: _StorageRelease | None = release
+│          self._closed = False
+│          self._close_lock = asyncio.Lock()
+│ @@ -175,6 +177,7 @@
+│          writer_capacity: int = DEFAULT_WRITER_CAPACITY,
+│          reader_pool_size: int = DEFAULT_READER_POOL_SIZE,
+│          allow_rollback_journal: bool = False,
+│ +        effects: LocalHostEffectConfig | None = None,
+│      ) -> LocalHost:
+│          """Acquire one storage adapter and negotiate its capabilities.
+│
+│ @@ -184,9 +187,21 @@
+│          accident. Any failure after acquisition releases the adapter before the
+│          original exception propagates, so a failed durable open never leaves a
+│          writer running or silently becomes memory mode.
+│ +
+│ +        ``effects`` is the host-owned pairing of a trusted authority source and
+│ +        a measured emergency reserve. It is off by default: without it the host
+│ +        exposes ordinary storage only, and any effect-journal operation fails
+│ +        closed. It is rejected for memory mode, and SQLite startup fails closed
+│ +        unless the adapter reports a durable effect journal with the reserve
+│ +        currently verified. Model and transport parameters have no way to
+│ +        express this option.
+│          """
+│          resolved_mode = _resolve_mode(mode)
+│ -        storage, release, database_path = await _acquire(
+│ +        if effects is not None and resolved_mode is LocalPersistenceMode.MEMORY:
+│ +            raise LocalHostEffectUnavailableError(
+│ +                "memory mode cannot provide a durable effect journal"
+│ +            )
+│ +        storage, release, database_path, journal = await _acquire(
+│              resolved_mode,
+│              principal=principal,
+│              data_directory=data_directory,
+│ @@ -194,10 +209,17 @@
+│              writer_capacity=writer_capacity,
+│              reader_pool_size=reader_pool_size,
+│              allow_rollback_journal=allow_rollback_journal,
+│ +            effects=effects,
+│          )
+│          try:
+│              capabilities = await storage.capabilities()
+│              _require_compatible_capabilities(resolved_mode, capabilities)
+│ +            effect_support: LocalHostEffectSupport | None = None
+│ +            if effects is not None:
+│ +                _require_effect_support(capabilities)
+│ +                effect_support = LocalHostEffectSupport(
+│ +                    journal=_require_journal(journal), storage=storage
+│ +                )
+│          except BaseException:
+│              await _release_after_failed_startup(release)
+│              raise
+│ @@ -208,6 +230,7 @@
+│              capabilities=capabilities,
+│              database_path=database_path,
+│              release=release,
+│ +            effects=effect_support,
+│          )
+│
+│      @property
+│ src/yantra/runtime/host.py
+│ @@ -107,7 +107,6 @@
+│              )
+│
+│
+│ -@dataclass(frozen=True, slots=True)
+│  class LocalHostEffectSupport:
+│      """Trusted host seam for one principal-bound durable effect journal.
+│
+│ @@ -119,8 +118,16 @@
+│      ``LocalHost.open`` and never depends on a per-operation argument.
+│      """
+│
+│ -    journal: SQLiteEffectJournal
+│ -    _storage: HostStorage = field(repr=False)
+│ +    __slots__ = ("_journal", "_storage")
+│ +
+│ +    def __init__(self, journal: SQLiteEffectJournal, storage: HostStorage) -> None:
+│ +        self._journal = journal
+│ +        self._storage = storage
+│ +
+│ +    @property
+│ +    def journal(self) -> SQLiteEffectJournal:
+│ +        """Return the owner-bound journal; never gated on current capability."""
+│ +        return self._journal
+│
+│      async def capability(self) -> PersistenceCapabilities:
+│          """Return the backend's live guarantees, not the startup snapshot."""
+│ src/yantra/runtime/host.py
+│ @@ -21,7 +21,7 @@
+│  import os
+│  import re
+│  from collections.abc import Callable, Coroutine
+│ -from dataclasses import dataclass, field
+│ +from dataclasses import dataclass
+│  from enum import StrEnum
+│  from pathlib import Path
+│  from types import TracebackType
+│ src/yantra/runtime/host.py
+│ @@ -316,13 +316,18 @@
+│      writer_capacity: int,
+│      reader_pool_size: int,
+│      allow_rollback_journal: bool,
+│ -) -> tuple[HostStorage, _StorageRelease, Path | None]:
+│ +    effects: LocalHostEffectConfig | None,
+│ +) -> tuple[HostStorage, _StorageRelease, Path | None, SQLiteEffectJournal | None]:
+│      """Acquire the adapter for the selected mode without negotiating it."""
+│      if mode is LocalPersistenceMode.MEMORY:
+│          if data_directory is not None:
+│              raise LocalHostConfigurationError("memory mode does not accept a data directory")
+│ +        if effects is not None:
+│ +            raise LocalHostEffectUnavailableError(
+│ +                "memory mode cannot provide a durable effect journal"
+│ +            )
+│          view: HostStorage = InMemoryStorage().bind_principal(principal)
+│ -        return view, _release_nothing, None
+│ +        return view, _release_nothing, None, None
+│
+│      database_path = _database_path_for(data_directory, database_name)
+│      _validate_capacity(writer_capacity, "writer_capacity")
+│ @@ -333,8 +338,11 @@
+│          writer_capacity=writer_capacity,
+│          reader_pool_size=reader_pool_size,
+│          allow_rollback_journal=allow_rollback_journal,
+│ +        emergency_reserve=effects.reserve if effects is not None else None,
+│ +        effect_authority=effects.authority if effects is not None else None,
+│      )
+│ -    return durable, durable.close, database_path
+│ +    journal = durable.effect_journal if effects is not None else None
+│ +    return durable, durable.close, database_path, journal
+│
+│
+│  def _database_path_for(data_directory: str | os.PathLike[str] | None, database_name: str) -> Path:
+│ src/yantra/runtime/host.py
+│ @@ -378,6 +378,23 @@
+│          raise PersistenceCapabilityError("memory mode must not report a durable backend")
+│
+│
+│ +def _require_effect_support(capabilities: PersistenceCapabilities) -> None:
+│ +    """Fail closed unless the backend proves durable effect support now."""
+│ +    if not capabilities.durable:
+│ +        raise PersistenceCapabilityError("durable effect support requires a durable backend")
+│ +    if not capabilities.durable_effect_journal:
+│ +        raise PersistenceCapabilityError(
+│ +            "durable effect support requires a verified emergency reserve and trusted authority"
+│ +        )
+│ +
+│ +
+│ +def _require_journal(journal: SQLiteEffectJournal | None) -> SQLiteEffectJournal:
+│ +    """Return the composed journal or fail closed if selection missed it."""
+│ +    if journal is None:
+│ +        raise PersistenceCapabilityError("durable effect journal was not composed")
+│ +    return journal
+│ +
+│ +
+│  async def _release_nothing() -> None:
+│      """Memory mode owns no external resource to release."""
+│
+│ src/yantra/runtime/host.py
+│ @@ -259,8 +259,30 @@
+│
+│      @property
+│      def capabilities(self) -> PersistenceCapabilities:
+│ -        """Return the guarantees negotiated at startup."""
+│ +        """Return the guarantees negotiated at startup.
+│ +
+│ +        This is a startup snapshot. A host that selected effect support must
+│ +        use :meth:`LocalHostEffectSupport.capability` before admitting new
+│ +        consequential work, because reserve pressure can withdraw the effect
+│ +        guarantee without failing ordinary storage.
+│ +        """
+│          return self._capabilities
+│ +
+│ +    @property
+│ +    def effects(self) -> LocalHostEffectSupport:
+│ +        """Return the trusted effect seam or raise when it was not configured.
+│ +
+│ +        Access is decided once at ``open``. It is deliberately not re-gated on
+│ +        the live capability, so settlement and pre-dispatch proof remain
+│ +        reachable after reserve pressure stops new effect admission.
+│ +        """
+│ +        if self._closed:
+│ +            raise LocalHostClosedError("local host storage is closed")
+│ +        if self._effects is None:
+│ +            raise LocalHostEffectUnavailableError(
+│ +                "this host was opened without a durable effect configuration"
+│ +            )
+│ +        return self._effects
+│
+│      @property
+│      def database_path(self) -> Path | None:
+│ src/yantra/runtime/host.py
+│ @@ -463,5 +463,8 @@
+│      "LocalHost",
+│      "LocalHostClosedError",
+│      "LocalHostConfigurationError",
+│ +    "LocalHostEffectConfig",
+│ +    "LocalHostEffectSupport",
+│ +    "LocalHostEffectUnavailableError",
+│      "LocalPersistenceMode",
+│  ]
+│ tests/unit/test_v1_local_effect_host.py
+│ @@ -0,0 +1,463 @@
+│ +"""Focused tests for durable effect support through the LocalHost boundary.
+│ +
+│ +Every durable case uses an explicit temporary directory, a real same-volume
+│ +emergency reserve and a scripted volume model, so reserve pressure is
+│ +deterministic and no host file outside ``tmp_path`` is touched.
+│ +"""
+│ +
+│ +# pyright: reportPrivateUsage=false
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import functools
+│ +import os
+│ +from collections.abc import AsyncGenerator
+│ +from contextlib import asynccontextmanager
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from typing import Any, cast
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.events import RunCreatedEvent
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.runtime import (
+│ +    AgentRunConfig,
+│ +    LocalHost,
+│ +    LocalHostClosedError,
+│ +    LocalHostConfigurationError,
+│ +    LocalPersistenceMode,
+│ +)
+│ +from yantra.runtime import host as host_module
+│ +from yantra.runtime.host import (
+│ +    LocalHostEffectConfig,
+│ +    LocalHostEffectSupport,
+│ +    LocalHostEffectUnavailableError,
+│ +)
+│ +from yantra.storage import sqlite as sqlite_module
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.disk_reserve import (
+│ +    DEFAULT_RESERVE_FILENAME,
+│ +    DiskReservePolicy,
+│ +    SpaceSample,
+│ +)
+│ +from yantra.storage.effect_contract import (
+│ +    EffectBinding,
+│ +    EffectEvidence,
+│ +    EvidenceKind,
+│ +    LeaseFence,
+│ +)
+│ +from yantra.storage.effect_sql import PreDispatchFailureRequest, TrustedAuthority
+│ +from yantra.storage.sqlite import SQLiteReserveConfig, SQLiteStorage
+│ +from yantra.storage.sqlite_effects import EffectJournalDenied, SQLiteEffectJournal
+│ +from yantra.storage.transitions import (
+│ +    PersistenceCapabilities,
+│ +    PersistenceCapabilityError,
+│ +)
+│ +
+│ +MIB = 1024 * 1024
+│ +RESERVE = 1 * MIB
+│ +MARGIN = 1 * MIB
+│ +CHUNK = 64 * 1024
+│ +MAX_DEMAND = 4 * MIB
+│ +ORDINARY_DEMAND = 1 * MIB
+│ +CRITICAL_DEMAND = 1 * MIB
+│ +CRITICAL_REQUIRED = CRITICAL_DEMAND + MARGIN
+│ +
+│ +NOW = datetime(2026, 4, 1, 9, 0, tzinfo=UTC)
+│ +POLICY = "policy:demo:v1"
+│ +
+│ +
+│ +def _principal(*, owner_id: UUID | None = None) -> Principal:
+│ +    owner = owner_id or uuid4()
+│ +    return Principal(
+│ +        owner_id=owner,
+│ +        tenant_id=owner,
+│ +        instance_id=uuid4(),
+│ … omitted 385 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_local_effect_host.py
+│ @@ -12,8 +12,6 @@
+│  import asyncio
+│  import functools
+│  import os
+│ -from collections.abc import AsyncGenerator
+│ -from contextlib import asynccontextmanager
+│  from datetime import UTC, datetime, timedelta
+│  from pathlib import Path
+│  from typing import Any, cast
+│ @@ -23,6 +21,7 @@
+│
+│  from yantra.core.events import RunCreatedEvent
+│  from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│  from yantra.runtime import (
+│      AgentRunConfig,
+│      LocalHost,
+│ @@ -50,8 +49,17 @@
+│      LeaseFence,
+│  )
+│  from yantra.storage.effect_sql import PreDispatchFailureRequest, TrustedAuthority
+│ -from yantra.storage.sqlite import SQLiteReserveConfig, SQLiteStorage
+│ -from yantra.storage.sqlite_effects import EffectJournalDenied, SQLiteEffectJournal
+│ +from yantra.storage.sqlite import (
+│ +    SQLiteDiskReserveError,
+│ +    SQLiteInitializationError,
+│ +    SQLiteReserveConfig,
+│ +    SQLiteStorage,
+│ +)
+│ +from yantra.storage.sqlite_effects import (
+│ +    EffectJournalDenied,
+│ +    EffectJournalUnavailableError,
+│ +    SQLiteEffectJournal,
+│ +)
+│  from yantra.storage.transitions import (
+│      PersistenceCapabilities,
+│      PersistenceCapabilityError,
+│ @@ -92,9 +100,7 @@
+│
+│      def sample(self) -> TrustedAuthority:
+│          self.calls += 1
+│ -        return TrustedAuthority(
+│ -            now=NOW, policy_version=self.policy, authority_epoch=self.epoch
+│ -        )
+│ +        return TrustedAuthority(now=NOW, policy_version=self.policy, authority_epoch=self.epoch)
+│
+│
+│  class VolumeModelProbe:
+│ @@ -142,35 +148,32 @@
+│      )
+│
+│
+│ -@asynccontextmanager
+│ -async def _opened_effect_host(
+│ +async def _open_effect_host(
+│      tmp_path: Path, *, pool: int = 8 * MIB
+│ -) -> AsyncGenerator[tuple[LocalHost, VolumeModelProbe, FixedAuthority]]:
+│ -    principal = _principal()
+│ +) -> tuple[LocalHost, VolumeModelProbe, FixedAuthority]:
+│      probe = VolumeModelProbe(tmp_path, pool=pool)
+│      authority = FixedAuthority()
+│      host = await LocalHost.open(
+│ -        principal=principal,
+│ +        principal=_principal(),
+│          data_directory=tmp_path,
+│          effects=LocalHostEffectConfig(
+│              authority=authority, reserve=_reserve_config(tmp_path, probe)
+│          ),
+│      )
+│ -    try:
+│ -        yield host, probe, authority
+│ -    finally:
+│ -        await host.close()
+│ +    return host, probe, authority
+│
+│
+│  async def _seed_session_and_run(host: LocalHost, run_id: UUID) -> UUID:
+│      session_id = uuid4()
+│      await host.storage.create_session(SessionRecord(session_id=session_id))
+│ … omitted 195 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_local_effect_host.py
+│ @@ -356,8 +356,7 @@
+│
+│
+│  async def test_another_owner_gets_a_differently_bound_journal(tmp_path: Path) -> None:
+│ -    async with_effects = await _open_effect_host(tmp_path)
+│ -    first = async_with_effects[0]
+│ +    first, _probe, _authority = await _open_effect_host(tmp_path)
+│      try:
+│          other = _principal()
+│          probe = VolumeModelProbe(tmp_path / "sub", pool=8 * MIB)
+│ tests/unit/test_v1_local_effect_host.py
+│ @@ -259,13 +259,13 @@
+│      probe = VolumeModelProbe(tmp_path, pool=8 * MIB)
+│      reserve = _reserve_config(tmp_path, probe)
+│      with pytest.raises(LocalHostConfigurationError):
+│ -        LocalHostEffectConfig(**{"authority": FixedAuthority(), "reserve": None})
+│ +        LocalHostEffectConfig(authority=FixedAuthority(), reserve=cast(Any, None))
+│      with pytest.raises(LocalHostConfigurationError):
+│ -        LocalHostEffectConfig(**{"authority": object(), "reserve": reserve})
+│ +        LocalHostEffectConfig(authority=cast(Any, object()), reserve=reserve)
+│      with pytest.raises(LocalHostConfigurationError):
+│ -        LocalHostEffectConfig(**{"authority": "policy:trusted", "reserve": reserve})
+│ +        LocalHostEffectConfig(authority=cast(Any, "policy:trusted"), reserve=reserve)
+│      with pytest.raises(TypeError):
+│ -        LocalHostEffectConfig(**{"authority": FixedAuthority()})
+│ +        LocalHostEffectConfig(authority=FixedAuthority())
+│
+│
+│  def test_effect_config_is_not_model_or_transport_configuration() -> None:
+│ tests/unit/test_v1_local_effect_host.py
+│ @@ -263,7 +263,7 @@
+│      with pytest.raises(LocalHostConfigurationError):
+│          LocalHostEffectConfig(authority=cast(Any, "policy:trusted"), reserve=reserve)
+│      with pytest.raises(TypeError):
+│ -        LocalHostEffectConfig(authority=FixedAuthority())
+│ +        LocalHostEffectConfig(authority=FixedAuthority())  # pyright: ignore[reportCallIssue]
+│
+│
+│  def test_effect_config_is_not_model_or_transport_configuration() -> None:
+│ docs/architecture/local-host-persistence.md
+│ @@ -49,7 +49,8 @@
+│  3. `capabilities()` is negotiated and validated:
+│     - `require_transition_support()` must pass (atomic transitions and a known schema version);
+│     - SQLite mode must report `durable=True`;
+│ -   - memory mode must report `durable=False`.
+│ +   - memory mode must report `durable=False`;
+│ +   - when effect support was requested, the backend must also report `durable_effect_journal=True`.
+│
+│  If negotiation fails — or the open itself fails — startup raises the typed persistence or configuration error. SQLite initialization failure propagates as `SQLiteInitializationError` and is never converted into an implicit memory host. When the adapter was already acquired, it is released before the exception propagates, including when the failure is cancellation: the caller's cancellation is re-raised only after the release completes.
+│
+│ docs/architecture/local-host-persistence.md
+│ @@ -57,8 +57,9 @@
+│  Error taxonomy:
+│
+│  - `LocalHostConfigurationError` — incoherent host configuration, including a missing or invalid data directory, a non-plain database name or a non-positive capacity. Subclass of `ConfigurationError`.
+│ +- `LocalHostEffectUnavailableError` — durable effect support was not configured for this host, or memory mode was asked for it. Subclass of `LocalHostConfigurationError` with code `local_host_effect_unavailable`.
+│  - `SQLiteInitializationError` and the other `SQLiteStorageError` subclasses — the durable backend could not provide its required guarantees; propagated unchanged.
+│ -- `PersistenceCapabilityError` / `PersistenceSchemaError` — the backend contradicts the requested mode, cannot commit atomic transitions, or reports an unknown schema version.
+│ +- `PersistenceCapabilityError` / `PersistenceSchemaError` — the backend contradicts the requested mode, cannot commit atomic transitions, reports an unknown schema version, or cannot currently prove the durable effect journal that the host requested.
+│  - `LocalHostClosedError` — the host's storage was already released. Subclass of `StorageError`.
+│  - `RunSettlementUncertainError` — a durable transition did not confirm inside its bounded wait and may still commit on the writer. Subclass of `StorageError`; see below.
+│
+│ docs/architecture/local-host-persistence.md
+│ @@ -91,7 +91,46 @@
+│
+│  Recovery of an ambiguous in-flight commit (for example a hard task cancellation while a commit has been sent but not acknowledged) remains outside this boundary; the last confirmed commit is the durable evidence. A commit that outruns its bound surfaces as `RunSettlementUncertainError` and recovery must read the durable record rather than retry from the caller's stale version. Cooperative cancellation through `CancellationToken` settles `CANCELLED` durably inside the settlement allowance; a hard task cancellation no longer cancels an already-issued terminal commit, but the caller still observes the cancellation.
+│
+│ -## Shutdown
+│ +## Durable effect support
+│ +
+│ +Effect support is an explicit, host-owned option on the same host composition:
+│ +
+│ +```python
+│ +from pathlib import Path
+│ +
+│ +from yantra.runtime.host import LocalHost, LocalHostEffectConfig
+│ +from yantra.storage.disk_reserve import DiskReservePolicy
+│ +from yantra.storage.sqlite import SQLiteReserveConfig
+│ +
+│ +effects = LocalHostEffectConfig(
+│ +    authority=my_trusted_authority,          # EffectAuthoritySource
+│ +    reserve=SQLiteReserveConfig(             # measured same-volume reserve
+│ +        directory=Path("/var/lib/yantra/reserve"),
+│ +        policy=DiskReservePolicy(...),
+│ +    ),
+│ +)
+│ +
+│ +async with await LocalHost.open(
+│ +    principal=principal,
+│ +    data_directory=Path("/var/lib/yantra"),
+│ +    effects=effects,
+│ +) as host:
+│ +    support = host.effects
+│ +    if (await support.capability()).durable_effect_journal:
+│ +        await support.journal.authorize_effect_attempt(request)
+│ +```
+│ +
+│ +- `LocalHostEffectConfig` pairs one trusted `EffectAuthoritySource` with one `SQLiteReserveConfig`. Both members are live host objects with behaviour, not strings, numbers or mappings, so no agent, model or transport parameter can construct or parse the configuration. Selecting one member without the other is refused with `LocalHostConfigurationError`.
+│ +- `effects` is off by default. Without it the host exposes ordinary session/message/event/transition storage only, `capabilities.durable_effect_journal` is false, and `host.effects` raises `LocalHostEffectUnavailableError`. The adapter still composes its journal surface internally, but every journal operation fails closed with `EffectJournalUnavailableError` because no host authority was bound.
+│ +- Memory mode rejects the option; ephemeral state cannot provide a durable journal.
+│ +- With SQLite selected, startup binds the reserve and authority once, then requires `durable_effect_journal=True` before returning. An unverified reserve, a failed allocation, a foreign-volume reserve or a missing authority fails the whole open with `PersistenceCapabilityError` or the adapter's typed `SQLiteInitializationError`, after releasing the acquired writer.
+│ +- `host.capabilities` is the startup snapshot. Reserve pressure can release the reserve without failing ordinary storage, so new consequential work must consult `await host.effects.capability()`. That value is read from the writer-owned cached reserve snapshot and performs no filesystem probe.
+│ +- `host.effects` is not re-gated on the live capability. The already-configured journal stays reachable for settlement and pre-dispatch proof, which run on the reserved critical writer lane; only admission of new consequential work is withdrawn while the reserve is unverified.
+│ +- The exposed journal is owner/tenant-bound: every operation joins the committed run to its owning session and samples the bound authority inside the writer transaction. `journal.principal` is the host principal.
+│ +- Closing the host releases the writer and removes the owned reserve file exactly as before. After `close`, `host.effects` raises `LocalHostClosedError`. Cancellation during close is still re-raised only after the release completes.
+│ +
+│ +Starting external dispatch, provider reconciliation, engine wiring and automatic approval replay remain outside this boundary: this option grants access to the reviewed journal contract, not to an executor.
+│ +
+│
+│  `close` is idempotent and safe to call concurrently. Repeated calls return after the first release, and a second call never opens or re-releases the adapter. A cancellation delivered during close is re-raised only after the underlying writer and reader pool are released, so ownership is never abandoned mid-shutdown. Once close begins, `host.closed` is true and `host.storage` raises `LocalHostClosedError`.
+│
+│ docs/architecture/local-host-persistence.md
+│ @@ -131,6 +131,7 @@
+│
+│  Starting external dispatch, provider reconciliation, engine wiring and automatic approval replay remain outside this boundary: this option grants access to the reviewed journal contract, not to an executor.
+│
+│ +## Shutdown
+│
+│  `close` is idempotent and safe to call concurrently. Repeated calls return after the first release, and a second call never opens or re-releases the adapter. A cancellation delivered during close is re-raised only after the underlying writer and reader pool are released, so ownership is never abandoned mid-shutdown. Once close begins, `host.closed` is true and `host.storage` raises `LocalHostClosedError`.
+│
+│ docs/architecture/local-host-persistence.md
+│ @@ -141,7 +141,7 @@
+│
+│  - One host instance owns one adapter and one database file. A single process writer is assumed, matching the SQLite adapter's bounded writer model; other processes must use authenticated IPC rather than opening the same writer.
+│  - There is no process-global host and no lazy singleton. Applications compose a host explicitly per principal and lifetime.
+│ -- The host-backed run persists state transitions and their sanitized events only. Recovery of an ambiguous commit, full message history, checkpoints/resume, durable effect authorization/execution, disk-reserve integration and the optional remote (Prisma/PostgreSQL) backend remain follow-up work.
+│ +- The host-backed run persists state transitions and their sanitized events only. Recovery of an ambiguous commit, full message history, checkpoints/resume, engine wiring for durable effect authorization/settlement and the optional remote (Prisma/PostgreSQL) backend remain follow-up work. The explicit `effects` option exposes the reviewed journal through the host, but no engine or tool starts external dispatch from it.
+│  - The host does not create directories, credentials or provider clients. Configuration and authentication remain the embedding application's responsibility.
+│  - No CLI command selects a host mode yet.
+│
+│ docs/architecture/local-host-persistence.md
+│ @@ -150,3 +150,5 @@
+│  - [Persistence architecture](persistence-architecture.md) — modes, guarantees and transport.
+│  - [Persistence transition contract](persistence-transition-contract.md) — atomic request, CAS, idempotency and checkpoints.
+│  - [SQLite storage](sqlite-storage.md) — adapter lifecycle, pragmas and migrations.
+│ +- [SQLite effect authorization](sqlite-effect-authorization.md) and [SQLite effect redemption](sqlite-effect-redemption.md) — transaction A/B semantics and the reserved settlement lane.
+│ +- [Effect journal contract](effect-journal-contract.md) — logical effects, attempts, claims and receipts.
+│ src/yantra/runtime/host.py
+│ @@ -9,8 +9,11 @@
+│  Startup performs capability negotiation before the host is returned. A backend
+│  that cannot commit atomic domain transitions, or that contradicts the requested
+│  mode, fails closed with a typed persistence error after the acquired adapter is
+│ -released. Event sourcing inside the run loop, durable effect execution and the
+│ -optional remote backend remain separate concerns.
+│ +released. Durable effect support is an explicit host option that pairs a trusted
+│ +authority source with a measured emergency reserve; without it the journal
+│ +surface is unreachable and fails closed. Event sourcing inside the run loop,
+│ +external effect dispatch and the optional remote backend remain separate
+│ +concerns.
+│
+│  See ``docs/architecture/local-host-persistence.md`` for the public contract.
+│  """
+Done. The host now composes durable effect support only through an explicit host-owned option; nothing staged, committed, or pushed.
+
+## Changed files
+
+    M src/yantra/runtime/host.py
+    A tests/unit/test_v1_local_effect_host.py
+    M docs/architecture/local-host-persistence.md
+
+No storage or engine edits. `dream_build.md` is untouched by me (its pre-existing approval-header diff predates this session).
+
+## What changed
+
+- `LocalHostEffectConfig` — frozen host-owned pair of `EffectAuthoritySource` + `SQLiteReserveConfig`. Both members are behaviour objects, not strings/numbers/mappings; `__post_init__` refuses a missing/foreign reserve or authority without `sample()`. No model or transport surface can express it (`AgentRunConfig` has no such field).
+- `LocalHost.open(..., effects=...)` — off by default. Memory mode rejects it with `LocalHostEffectUnavailableError` before acquisition. For SQLite, the reserve and authority are bound once at `SQLiteStorage.open`; startup then requires `durable_effect_journal=True`, otherwise the acquired writer is released and `PersistenceCapabilityError` propagates. No implicit memory fallback, no downgrade.
+- `LocalHostEffectSupport` (`host.effects`) — trusted seam exposing the principal-bound `SQLiteEffectJournal` plus `await capability()` read live from the backend. The property is gated only on configuration and close, never on the dynamic capability, so settlement/pre-dispatch on the reserved critical lane stays reachable after pressure withdraws new-work admission. `host.capabilities` remains the documented startup snapshot.
+- Untouched: `host.storage`, transition/event APIs, close idempotency, cancellation handling, reserve shutdown/removal.
+
+## Verification actually run
+
+    uv run pytest tests/unit/test_v1_local_effect_host.py                    13 passed
+    uv run pytest tests/unit/test_v1_local_host.py \
+        tests/unit/test_v1_local_run_transitions.py                          53 passed
+    uv run pytest tests/unit/test_v1_sqlite_effect_writer.py \
+        tests/unit/test_v1_sqlite_reserve_writer.py \
+        tests/unit/test_v1_sqlite_critical_queue.py                          27 passed
+    uv run ruff check src tests                                              All checks passed
+    uv run ruff format --check src tests                                     191 files already formatted
+    uv run pyright (strict, src)                                             0 errors, 0 warnings
+    uv run pytest -q                                                         2008 passed
+
+The new tests cover: default SQLite off (capability false, seam raises, internal journal fails closed with `EffectJournalUnavailableError`), explicit memory and memory+effects rejection, config member validation and non-model typing, oversized reserve failing open closed, a monkeypatched adapter reporting an unverified capability failing closed with the writer released, a real verified-reserve host exposing an owner-bound journal, a second owner getting a differently bound journal, the pressure case (reserve released → live capability false while the startup snapshot stays true and a critical-lane pre-dispatch call still samples host authority and reaches the journal), idempotent close removing the reserve and hiding the seam, and cancellation during close still releasing everything.
+
+## Assumptions
+
+- "Verified reserve and authority" is judged by the adapter's `durable_effect_journal` at open, which already requires a configured, allocated, same-volume reserve; the host does not re-probe the filesystem, matching the writer-owned snapshot design.
+- The settlement seam is exposed as `host.effects.journal`; it is not re-exported from `yantra.runtime.__init__` because that file is outside this unit's scope.
+- `LocalHostEffectConfig` takes the reviewed `SQLiteReserveConfig` directly rather than a convenience directory string, keeping reserve policy/probe ownership with the host.
+
+## LANE NOTES
+
+- Suggested follow-up: re-export `LocalHostEffectConfig`, `LocalHostEffectSupport`, `LocalHostEffectUnavailableError` from `yantra.runtime` once the orchestration layer wires the journal; tests currently import them from `yantra.runtime.host`.
+- `LocalHostEffectSupport.capability()` is the intended live gate for new consequential work; engine/tool integration should consult it immediately before transaction A, not `host.capabilities`.
+- Engine wiring, external dispatch, provider reconciliation and approval replay remain explicitly out of scope and unimplemented.
+
+session_id: local-cbf6f015e4503e4ea1b48d533eb3369f17da52b8888266e1625b31f22c42d8da
+EXIT=0

@@ -1,0 +1,453 @@
+FORCE lane postgres-persistence resuming local-dba3c6480503fab42893a67e4b344554bee96873078f3bbafce84f1b93261b51
+↻ Resumed session local-dba3c6480503fab42893a67e4b344554bee96873078f3bbafce84f1b93261b51 (1 user message, 146 total messages)
+│ src/yantra/storage/postgres_transitions.py
+│ @@ -0,0 +1,445 @@
+│ +"""Atomic transition port over the optional v1 persistence service.
+│ +
+│ +This module is the small, typed bridge between the backend-neutral
+│ +:class:`yantra.storage.transitions.PersistenceTransitionPort` contract and the
+│ +optional Python wire client in :mod:`yantra.storage.postgres_client`. It adds no
+│ +route, no SQL, no migration and no engine: the TypeScript/Prisma service remains
+│ +the sole owner of PostgreSQL, and the default runtime never imports this module.
+│ +
+│ +What the port guarantees, and what it does not
+│ +----------------------------------------------
+│ +
+│ +* Owner and tenant always come from the host-supplied
+│ +  :class:`~yantra.core.identity.Principal` bound to the client. A request that
+│ +  does not bind that exact owner/tenant is refused before any network call.
+│ +* The request's run, session, current/next state, expected/next version, expected
+│ +  event cursor and event identity (id, sequence, type, occurred at) are sent
+│ +  unchanged. Nothing is shifted, synthesized or reinterpreted, and the returned
+│ +  result is re-verified against the request before it is mapped.
+│ +* The service's canonical request digest (dream_build.md 12.4) is computed by
+│ +  the service over the wire document. To make a changed canonical
+│ +  ``ExecutionEvent`` payload impossible to mistake for an identical replay, the
+│ +  event is referenced through a bounded payload reference that is bound to its
+│ +  canonical content: the default derivation is a SHA-256 content address over
+│ +  the exact canonical event document, and an injected producer must preserve
+│ +  that binding. The port validates the produced reference's syntax and length
+│ +  and refuses an event it cannot represent.
+│ +* Outcomes are never guessed. A rejection the service reports is translated to
+│ +  a shared typed error; a time-out, transport failure or unusable reply raises
+│ +  :class:`PersistenceTransitionOutcomeUnknownError` carrying
+│ +  ``operation_may_have_committed`` so the caller reconciles by replaying the
+│ +  same idempotency key instead of duplicating work.
+│ +
+│ +Deliberately out of scope: this is not a ``Storage`` implementation, does not
+│ +provide the durable effect journal, memory search or distributed leases, and
+│ +does not claim capability parity beyond the guarantees listed above
+│ +(dream_build.md 12.1, 12.9).
+│ +
+│ +Run provisioning boundary
+│ +-------------------------
+│ +
+│ +The service always creates a run together with its ``run.created`` admission
+│ +event at sequence 1 (``POST /v1/runs``). A shared local request may instead
+│ +begin with its first state event at sequence 1. Those are different durable
+│ +histories, so the port neither renumbers a local cursor nor fabricates an
+│ +admission event: a request whose ``expected_event_sequence`` is 1 is refused
+│ +locally. Provision the remote run through
+│ +:meth:`yantra.storage.postgres_client.PostgresServiceClient.create_run` and start
+│ +transitions at sequence 2 with the admission event already committed.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import inspect
+│ +import re
+│ +from collections.abc import Awaitable, Mapping
+│ +from datetime import UTC
+│ +from typing import Final, Protocol, cast
+│ +
+│ +from pydantic import JsonValue
+│ +
+│ +from yantra.core.errors import RecordNotFoundError, StorageConflictError
+│ +from yantra.core.events import ExecutionEvent
+│ +from yantra.core.identity import Principal
+│ +from yantra.core.serialization import CanonicalJSONError, canonical_json_digest
+│ +from yantra.storage.postgres_client import (
+│ +    PostgresAuthorizationError,
+│ +    PostgresClientError,
+│ +    PostgresConflictError,
+│ +    PostgresNotFoundError,
+│ +    PostgresProtocolError,
+│ +    PostgresRequestError,
+│ +    PostgresServerError,
+│ +    PostgresServiceClient,
+│ +    PostgresTimeoutError,
+│ +    PostgresTransportError,
+│ +    PostgresUnavailableError,
+│ +    TransitionCheckpointReference,
+│ +)
+│ … omitted 367 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/postgres_transitions.py
+│ @@ -52,7 +52,7 @@
+│
+│  import inspect
+│  import re
+│ -from collections.abc import Awaitable, Mapping
+│ +from collections.abc import Awaitable
+│  from datetime import UTC
+│  from typing import Final, Protocol, cast
+│
+│ @@ -74,10 +74,12 @@
+│      PostgresTimeoutError,
+│      PostgresTransportError,
+│      PostgresUnavailableError,
+│ +    ServiceTransitionResult,
+│      TransitionCheckpointReference,
+│  )
+│  from yantra.storage.transitions import (
+│      PersistenceCapabilities,
+│ +    PersistenceSchemaError,
+│      PersistenceTransitionError,
+│      TransitionRequest,
+│      TransitionResult,
+│ src/yantra/storage/postgres_transitions.py
+│ @@ -250,7 +250,9 @@
+│          except PostgresProtocolError:
+│              # The health model pins the numeric schema version. Anything else is
+│              # an expired or unknown schema we must not commit against.
+│ -            raise _schema_error() from None
+│ +            raise PersistenceSchemaError(
+│ +                "persistence service did not report a supported schema version"
+│ +            ) from None
+│          except PostgresClientError:
+│              raise PersistenceBackendUnavailableError(
+│                  "persistence backend capability probe failed"
+│ @@ -265,12 +267,7 @@
+│              distributed_leases=False,
+│              schema_version=health.schema_version,
+│          )
+│ -        try:
+│ -            capabilities.require_transition_support()
+│ -        except PersistenceTransitionError:
+│ -            raise
+│ -        except Exception:  # pragma: no cover - defensive, pydantic already validated
+│ -            raise _schema_error() from None
+│ +        capabilities.require_transition_support()
+│          return capabilities
+│
+│      async def transition(self, request: TransitionRequest) -> TransitionResult:
+│ src/yantra/storage/postgres_transitions.py
+│ @@ -387,18 +387,9 @@
+│      @staticmethod
+│      def _verified_result(
+│          request: TransitionRequest,
+│ -        remote: object,
+│ +        remote: ServiceTransitionResult,
+│      ) -> TransitionResult:
+│          """Return the mapped result only when it describes this exact commit."""
+│ -        # Imported lazily by type: the wire models are intentionally not part of
+│ -        # this module's public surface.
+│ -        from yantra.storage.postgres_client import ServiceTransitionResult
+│ -
+│ -        if not isinstance(remote, ServiceTransitionResult):
+│ -            raise PersistenceTransitionOutcomeUnknownError(
+│ -                "persistence service returned an unexpected transition result",
+│ -                operation_may_have_committed=True,
+│ -            )
+│          expected_checkpoint = (
+│              None if request.checkpoint is None else request.checkpoint.checkpoint_id
+│          )
+│ @@ -423,14 +414,6 @@
+│          )
+│
+│
+│ -def _schema_error() -> PersistenceTransitionError:
+│ -    from yantra.storage.transitions import PersistenceSchemaError
+│ -
+│ -    return PersistenceSchemaError(
+│ -        "persistence service did not report a supported schema version"
+│ -    )
+│ -
+│ -
+│  __all__ = [
+│      "EVENT_REFERENCE_SCHEMA_VERSION",
+│      "EventReferenceProducer",
+│ tests/unit/test_v1_postgres_transition_port.py
+│ @@ -0,0 +1,658 @@
+│ +"""Offline contract tests for the service-backed atomic transition port.
+│ +
+│ +Every case uses ``httpx.MockTransport`` only. No service, PostgreSQL instance or
+│ +real credential is involved. The fixture token exists solely to prove it is
+│ +never required for the port's own validation paths.
+│ +
+│ +These tests pin the delta between the shared transition contract and the
+│ +versioned wire API: the host principal is exact, versions/cursors/event identity
+│ +are sent unchanged, the admission boundary at sequence 1 is explicit, the
+│ +payload reference is bound to the canonical event, a returned result is verified
+│ +before it is mapped, and an unconfirmed mutation never looks like a failure.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +from collections.abc import Callable
+│ +from datetime import UTC, datetime
+│ +from typing import Any, cast
+│ +from uuid import UUID
+│ +
+│ +import httpx
+│ +import pytest
+│ +
+│ +from yantra.core.errors import RecordNotFoundError, StorageConflictError
+│ +from yantra.core.events import RunTransitionEvent
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.states import RunState
+│ +from yantra.storage.postgres_client import PostgresServiceClient
+│ +from yantra.storage.postgres_transitions import (
+│ +    PersistenceBackendUnavailableError,
+│ +    PersistenceTransitionOutcomeUnknownError,
+│ +    PostgresTransitionPort,
+│ +    canonical_event_reference,
+│ +)
+│ +from yantra.storage.transitions import (
+│ +    IdempotencyConflictError,
+│ +    PersistenceSchemaError,
+│ +    PersistenceTransitionError,
+│ +    PersistenceTransitionPort,
+│ +    TransitionCheckpoint,
+│ +    TransitionRequest,
+│ +    TransitionResult,
+│ +)
+│ +
+│ +BASE_URL = "https://persistence.fixture.test"
+│ +TOKEN = "[REDACTED]"
+│ +RECORDED_AT = "2026-12-02T00:00:00+00:00"
+│ +OCCURRED_AT = datetime(2026, 12, 2, tzinfo=UTC)
+│ +CHECKPOINT_DIGEST = "c" * 64
+│ +
+│ +OWNER_ID = UUID("11111111-1111-4111-8111-111111111111")
+│ +TENANT_ID = UUID("22222222-2222-4222-8222-222222222222")
+│ +INSTANCE_ID = UUID("44444444-4444-4444-8444-444444444444")
+│ +OTHER_OWNER_ID = UUID("33333333-3333-4333-8333-333333333333")
+│ +SESSION_ID = UUID("55555555-5555-4555-8555-555555555555")
+│ +RUN_ID = UUID("66666666-6666-4666-8666-666666666666")
+│ +EVENT_ID = UUID("88888888-8888-4888-8888-888888888888")
+│ +CHECKPOINT_ID = UUID("99999999-9999-4999-8999-999999999999")
+│ +
+│ +PRINCIPAL = Principal(
+│ +    owner_id=OWNER_ID,
+│ +    tenant_id=TENANT_ID,
+│ +    instance_id=INSTANCE_ID,
+│ +    channel="test",
+│ +    policy_ref="test:none",
+│ +    trust_level=TrustLevel.STANDARD,
+│ +)
+│ +
+│ +OTHER_PRINCIPAL = Principal(
+│ +    owner_id=OTHER_OWNER_ID,
+│ +    tenant_id=OTHER_OWNER_ID,
+│ +    instance_id=INSTANCE_ID,
+│ +    channel="test",
+│ +    policy_ref="test:none",
+│ +    trust_level=TrustLevel.STANDARD,
+│ +)
+│ +
+│ … omitted 580 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_postgres_transition_port.py
+│ @@ -148,7 +148,7 @@
+│                      checkpoint_id=(
+│                          None
+│                          if not isinstance(checkpoint, dict)
+│ -                        else UUID(checkpoint["checkpointId"])
+│ +                        else UUID(cast("dict[str, Any]", checkpoint)["checkpointId"])
+│                      ),
+│                      idempotency_key=str(body["idempotencyKey"]),
+│                  ),
+│ /Users/rishitsingh/.hermes/cache/scratch/probe_canonical.py
+│ @@ -0,0 +1,22 @@
+│ +from datetime import UTC, datetime
+│ +from uuid import UUID
+│ +
+│ +from yantra.core.events import RunTransitionEvent
+│ +from yantra.core.serialization import canonical_json_digest, canonical_json_dumps
+│ +from yantra.core.states import RunState
+│ +
+│ +event = RunTransitionEvent(
+│ +    event_id=UUID("88888888-8888-4888-8888-888888888888"),
+│ +    session_id=UUID("55555555-5555-4555-8555-555555555555"),
+│ +    run_id=UUID("66666666-6666-4666-8666-666666666666"),
+│ +    sequence=2,
+│ +    occurred_at=datetime(2026, 12, 2, tzinfo=UTC),
+│ +    activity="start",
+│ +    state=RunState.READY,
+│ +)
+│ +document = event.model_dump(mode="json")
+│ +print(document)
+│ +try:
+│ +    print(canonical_json_dumps(document, schema_version="yantra.persistence-event-reference.v1"))
+│ +except Exception as exc:
+│ +    print(type(exc).__name__, exc)
+│ src/yantra/storage/postgres_transitions.py
+│ @@ -161,16 +161,17 @@
+│  def canonical_event_reference(event: ExecutionEvent) -> str:
+│      """Return a content-addressed reference to the canonical event document.
+│
+│ -    The default derivation is ``event:sha256:<hex>``: a bounded digest of the
+│ -    exact canonical payload. It is not a storage pointer by itself; a host that
+│ -    must retrieve the payload later should stage the document and inject a
+│ -    producer that returns that store's reference instead. Either way a changed
+│ -    event payload yields a different reference, so the service cannot treat it
+│ -    as an identical replay.
+│ +    The default derivation is ``event:sha256:<hex>``: a digest of a versioned
+│ +    envelope containing the exact canonical payload. It is not a storage pointer
+│ +    by itself; a host that must retrieve the payload later should stage the
+│ +    document and inject a producer that returns that store's reference instead.
+│ +    Either way a changed event payload yields a different reference, so the
+│ +    service cannot treat it as an identical replay.
+│      """
+│      try:
+│          digest = canonical_json_digest(
+│ -            canonical_event_document(event), schema_version=EVENT_REFERENCE_SCHEMA_VERSION
+│ +            {"event": canonical_event_document(event)},
+│ +            schema_version=EVENT_REFERENCE_SCHEMA_VERSION,
+│          )
+│      except CanonicalJSONError:
+│          raise PersistenceTransitionError(
+│ docs/database/postgres-transition-port.md
+│ @@ -0,0 +1,217 @@
+│ +# PostgreSQL Persistence Service — Atomic Transition Port
+│ +
+│ +`yantra.storage.postgres_transitions.PostgresTransitionPort` binds the
+│ +backend-neutral `PersistenceTransitionPort` contract
+│ +(`yantra.storage.transitions`) to the optional authenticated Python wire client
+│ +(`yantra.storage.postgres_client`). It is the only place where a shared
+│ +`TransitionRequest` becomes the service's `/v1/runs/{id}/transitions` call, and
+│ +the only place where the service's reply becomes a shared `TransitionResult`.
+│ +
+│ +It adds no route, SQL, migration or engine. The TypeScript/Prisma service stays
+│ +the sole owner of PostgreSQL and of its migrations (dream_build.md 12.1, 12.9);
+│ +the default runtime never imports this module.
+│ +
+│ +## Status
+│ +
+│ +| Part | State |
+│ +|---|---|
+│ +| Typed `capabilities()` / `transition()` over the v1 wire client | Implemented in `src/yantra/storage/postgres_transitions.py` |
+│ +| Exact principal, run/session, state, version, cursor and event-identity mapping | Implemented |
+│ +| Admission-boundary validation (sequence 1 is reserved) | Implemented; remote runs must be provisioned through `create_run` |
+│ +| Payload reference bound to the canonical event document | Implemented; default content address, optional trusted producer |
+│ +| Backend schema re-verified before every mutation | Implemented through the unauthenticated health route |
+│ +| Returned-result verification before mapping | Implemented |
+│ +| Typed rejection mapping and unconfirmed-outcome preservation | Implemented |
+│ +| Full `Storage` adapter | Not implemented; separate task |
+│ +| Remote effect journal, memory search, distributed leases | Not implemented; capabilities report `False` |
+│ +| Live cross-language interop | Not exercised here; all tests are offline |
+│ +
+│ +## Usage
+│ +
+│ +```python
+│ +from yantra.storage.postgres_client import PostgresServiceClient
+│ +from yantra.storage.postgres_transitions import PostgresTransitionPort
+│ +
+│ +client = PostgresServiceClient(
+│ +    "https://persistence.internal.example",
+│ +    principal=principal,
+│ +    token_supplier=load_token,
+│ +)
+│ +port = PostgresTransitionPort(client)
+│ +
+│ +# The run was provisioned through client.create_run(...) with its admission
+│ +# event at sequence 1, so its first transition is sequence 2.
+│ +result = await port.transition(
+│ +    TransitionRequest.for_principal(
+│ +        principal,
+│ +        session_id=session_id,
+│ +        run_id=run_id,
+│ +        current_state=run.state,
+│ +        next_state=RunState.READY,
+│ +        expected_version=run.state_version,
+│ +        next_version=run.state_version + 1,
+│ +        expected_event_sequence=2,
+│ +        event=event,
+│ +        idempotency_key="run-42-step-7",
+│ +    )
+│ +)
+│ +```
+│ +
+│ +The port is not a `Storage` adapter and returns reference-only transitions. It
+│ +uses the client's bound principal; identity is never accepted from the request.
+│ +
+│ +## Wire mapping
+│ +
+│ +| `TransitionRequest` | Wire field |
+│ +|---|---|
+│ +| `owner_id`, `tenant_id` | `ownerId`, `tenantId` cross-check assertions (from the authenticated principal) |
+│ +| `session_id`, `run_id` | `sessionId`, `runId` (run also in the path) |
+│ +| `current_state`, `next_state` | `currentState`, `nextState` |
+│ +| `expected_version`, `next_version` | `expectedVersion`, `nextVersion` |
+│ +| `expected_event_sequence` | `expectedEventSequence` |
+│ +| `event.event_id`, `sequence`, `event_type`, `occurred_at` | `event.eventId`, `sequence`, `type`, `occurredAt` |
+│ +| canonical event document | `event.payloadRef` (see below) |
+│ +| `checkpoint.*` | `checkpoint.checkpointId`, `runId`, `stateVersion`, `eventCursor`, `digest`, `stateRef` |
+│ +| `idempotency_key` | `idempotencyKey` |
+│ +
+│ +The event actor is not synthesized: local `ExecutionEvent` records carry no
+│ +actor, so `actor` is omitted rather than fabricated.
+│ … omitted 139 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_postgres_transition_port.py
+│ @@ -546,7 +546,7 @@
+│      assert service.transition_bodies == []
+│
+│
+│ -async def test_transition_ignores_no_alternative_backend() -> None:
+│ +async def test_unavailable_transition_is_not_downgraded_to_another_backend() -> None:
+│      service = _Service()
+│      service.behavior = lambda body: httpx.Response(
+│          503, json={"error": {"code": "persistence_unavailable", "message": "fixture"}}
+│ src/yantra/storage/postgres_transitions.py
+│ @@ -20,10 +20,10 @@
+│    the service over the wire document. To make a changed canonical
+│    ``ExecutionEvent`` payload impossible to mistake for an identical replay, the
+│    event is referenced through a bounded payload reference that is bound to its
+│ -  canonical content: the default derivation is a SHA-256 content address over
+│ -  the exact canonical event document, and an injected producer must preserve
+│ -  that binding. The port validates the produced reference's syntax and length
+│ -  and refuses an event it cannot represent.
+│ +  canonical content: the default derivation is a SHA-256 content address over a
+│ +  versioned envelope containing the exact canonical event document, and an
+│ +  injected producer must preserve that binding. The port validates the produced
+│ +  reference's syntax and length and refuses an event it cannot represent.
+│  * Outcomes are never guessed. A rejection the service reports is translated to
+│    a shared typed error; a time-out, transport failure or unusable reply raises
+│    :class:`PersistenceTransitionOutcomeUnknownError` carrying
+Done. Three new files, nothing committed or pushed, and no edits outside the assigned scope.
+
+## Changed files
+
+- `src/yantra/storage/postgres_transitions.py` (new) — `PostgresTransitionPort`
+  - Binds only `client.principal`; `request.require_principal()` refuses any other owner/tenant before I/O.
+  - Sends run/session, current→next state, expected→next version, expected cursor and event identity unchanged; maps `TransitionCheckpoint` 1:1 and re-verifies the returned `ServiceTransitionResult` field by field (including the checkpoint-is-None case the client does not check) before building `TransitionResult.from_request(...)`.
+  - Explicit admission boundary: `expected_event_sequence < 2` is refused locally (the service always owns sequence 1 for `run.created`); a plausible-but-stale cursor is sent unchanged so the service 409s rather than the client shifting it.
+  - Replay safety: default `canonical_event_reference()` returns `event:sha256:<digest>` over a versioned envelope containing the exact UTC-normalized canonical event document; an injectable trusted producer is validated for opaque-ref syntax and the 512-char bound; an unencodable event is refused.
+  - `capabilities()` reads `/v1/health`, reports durable/atomic true and effect-journal/search/leases false; `transition()` re-verifies the schema before every mutation (`PersistenceSchemaError` on unknown, `PersistenceBackendUnavailableError` when the probe fails). No fallback path exists.
+  - Typed mapping: 404→`RecordNotFoundError`, 409→`StorageConflictError` (the service conflates stale state and key reuse, so `IdempotencyConflictError` is not claimed), 401/403/400/405/413/422→`PersistenceTransitionError`, 503→`PersistenceBackendUnavailableError`, timeout/transport/protocol/5xx→`PersistenceTransitionOutcomeUnknownError` carrying `operation_may_have_committed`/`retryable`.
+- `tests/unit/test_v1_postgres_transition_port.py` (new) — 22 offline tests: capabilities/no-over-claim, unknown schema before mutation, typed happy path with exact wire body, checkpoint preservation, foreign principal, sequence-1 refusal, stale version and stale cursor sent unchanged, missing run, exact replay, changed canonical payload → different reference + conflict, remote result mismatches, unavailable without downgrade, timeout/connect/malformed-reply ambiguity, trusted and invalid producers.
+- `docs/database/postgres-transition-port.md` (new) — status, usage, wire mapping, provisioning boundary, reference/replay semantics, capability validation, error table, limitations, verification.
+
+## Verification actually run
+
+```
+uv run pytest tests/unit/test_v1_postgres_transition_port.py -q   -> 22 passed in 0.06s
+uv run ruff check src/.../postgres_transitions.py tests/...        -> All checks passed!
+uv run ruff format --check ...                                     -> 2 files already formatted
+uv run pyright                                                     -> 0 errors, 0 warnings
+uv run pytest -q                                                   -> 1879 passed, 3 failed
+```
+
+The 3 full-suite failures are all in another lane's in-progress SQLite migration-ledger work (`test_v1_sqlite_migration_backup.py` ×2, `test_v1_sqlite_transitions.py` ×1); that lane also made the tree transiently unimportable mid-task (`sqlite_effects`/`effect_contract`), which I waited out rather than touching their files. Full Pyright went green again after their fix.
+
+## Assumptions
+
+- "Exact host principal" means the client's bound `Principal`; the port takes no separate identity parameter.
+- Remote runs are always created with the admission event, so sequence 1 can never be a transition; refusing it locally is the conservative reading of "do not silently shift".
+- The default `event:sha256:` reference is a content binding, not a storage pointer; a host needing durable retrieval injects a producer backed by real storage. Custom producers are trusted by contract, validated only for syntax/bounds.
+- 5xx during a mutation is treated as an unconfirmed outcome (commit-after-commit-point cannot be excluded).
+
+LANE NOTES: the service's canonical transition digest covers only the wire event subset, so `payloadRef` is the sole carrier of the rest of the canonical event — any future change to the wire event shape must extend the binding check. `ServiceHealth.schema_version` is the only schema signal in the contract and is pinned to 1, so unknown schemas surface as `PersistenceSchemaError` via a health protocol error. The port performs one unauthenticated health probe per transition (documented cost). It is intentionally not exported from `yantra.storage` and imports nothing into the default runtime.
+
+session_id: local-dba3c6480503fab42893a67e4b344554bee96873078f3bbafce84f1b93261b51
+EXIT=0

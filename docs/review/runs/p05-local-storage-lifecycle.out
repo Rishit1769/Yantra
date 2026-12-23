@@ -1,0 +1,449 @@
+FORCE lane runtime-host fresh session (new lane)
+│ tests/unit/test_v1_local_host.py
+│ @@ -0,0 +1,342 @@
+│ +"""Focused tests for the local host persistence lifecycle.
+│ +
+│ +The host composes exactly one storage adapter per instance and never chooses a
+│ +location on the caller's behalf. Every fixture supplies an explicit temporary
+│ +directory, so no test touches a real user data directory.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from datetime import UTC, datetime
+│ +from pathlib import Path
+│ +from typing import Any
+│ +from uuid import uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.errors import RecordNotFoundError
+│ +from yantra.core.events import RunCreatedEvent, RunStartedEvent
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.states import RunState
+│ +from yantra.runtime import (
+│ +    HostStorage,
+│ +    LocalHost,
+│ +    LocalHostClosedError,
+│ +    LocalHostConfigurationError,
+│ +    LocalPersistenceMode,
+│ +)
+│ +from yantra.runtime import host as host_module
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.sqlite import SQLiteInitializationError
+│ +from yantra.storage.transitions import (
+│ +    SUPPORTED_BACKEND_SCHEMA_VERSION,
+│ +    PersistenceCapabilities,
+│ +    PersistenceCapabilityError,
+│ +    PersistenceSchemaError,
+│ +    TransitionRequest,
+│ +)
+│ +
+│ +FIXED_TIME = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+│ +
+│ +
+│ +def _principal() -> Principal:
+│ +    owner_id = uuid4()
+│ +    return Principal(
+│ +        owner_id=owner_id,
+│ +        tenant_id=owner_id,
+│ +        instance_id=uuid4(),
+│ +        channel="test",
+│ +        policy_ref="test:none",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +    )
+│ +
+│ +
+│ +def _created_event(session_id: Any, run_id: Any, sequence: int = 1) -> RunCreatedEvent:
+│ +    return RunCreatedEvent(
+│ +        session_id=session_id,
+│ +        run_id=run_id,
+│ +        sequence=sequence,
+│ +        occurred_at=FIXED_TIME,
+│ +        agent_id="host.test",
+│ +    )
+│ +
+│ +
+│ +class _FakeStorage:
+│ +    """Minimal stand-in for capability negotiation and cleanup assertions."""
+│ +
+│ +    def __init__(self, capabilities: PersistenceCapabilities) -> None:
+│ +        self._capabilities = capabilities
+│ +        self.closed = False
+│ +
+│ +    async def capabilities(self) -> PersistenceCapabilities:
+│ +        return self._capabilities
+│ +
+│ +    async def transition(self, request: TransitionRequest) -> object:
+│ +        raise AssertionError("startup must not commit transitions")
+│ +
+│ +    async def close(self) -> None:
+│ … omitted 264 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/host.py
+│ @@ -0,0 +1,339 @@
+│ +"""Composition root for the local runtime host and its persistence lifecycle.
+│ +
+│ +The host owns exactly one storage adapter for one trusted principal. SQLite is
+│ +the default durable backend and must be given an explicit data directory; the
+│ +in-memory backend is only selected by an explicit ``LocalPersistenceMode.MEMORY``
+│ +request. There is no process-global host, no implicit home-directory write and
+│ +no downgrade from a failed durable open to ephemeral state.
+│ +
+│ +Startup performs capability negotiation before the host is returned. A backend
+│ +that cannot commit atomic domain transitions, or that contradicts the requested
+│ +mode, fails closed with a typed persistence error after the acquired adapter is
+│ +released. Event sourcing inside the run loop, durable effect execution and the
+│ +optional remote backend remain separate concerns.
+│ +
+│ +See ``docs/architecture/local-host-persistence.md`` for the public contract.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import os
+│ +import re
+│ +from collections.abc import Callable
+│ +from enum import StrEnum
+│ +from pathlib import Path
+│ +from types import TracebackType
+│ +from typing import Any, Coroutine, Final, Protocol, runtime_checkable
+│ +
+│ +from yantra.core.errors import ConfigurationError, StorageError
+│ +from yantra.core.identity import Principal
+│ +from yantra.storage.base import Storage
+│ +from yantra.storage.memory import InMemoryStorage
+│ +from yantra.storage.sqlite import (
+│ +    DEFAULT_READER_POOL_SIZE,
+│ +    DEFAULT_WRITER_CAPACITY,
+│ +    SQLiteStorage,
+│ +)
+│ +from yantra.storage.transitions import (
+│ +    PersistenceCapabilities,
+│ +    PersistenceCapabilityError,
+│ +    PersistenceTransitionPort,
+│ +)
+│ +
+│ +# File name used when the host is given a data directory but no explicit name.
+│ +DEFAULT_DATABASE_NAME: Final = "yantra.db"
+│ +
+│ +# A bounded plain file name; separators, drive letters and traversal are denied.
+│ +_DATABASE_NAME_PATTERN: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+│ +
+│ +_StorageRelease = Callable[[], Coroutine[Any, Any, None]]
+│ +
+│ +
+│ +class LocalHostConfigurationError(ConfigurationError):
+│ +    """The local host was asked to compose an incoherent configuration."""
+│ +
+│ +    code = "local_host_configuration_error"
+│ +
+│ +
+│ +class LocalHostClosedError(StorageError):
+│ +    """The host's storage was already released by ``close``."""
+│ +
+│ +    code = "local_host_closed"
+│ +
+│ +
+│ +class LocalPersistenceMode(StrEnum):
+│ +    """Explicit persistence selection for one local host instance."""
+│ +
+│ +    SQLITE = "sqlite"
+│ +    MEMORY = "memory"
+│ +
+│ +
+│ +@runtime_checkable
+│ +class HostStorage(Storage, PersistenceTransitionPort, Protocol):
+│ +    """Public storage surface exposed by a local host.
+│ +
+│ +    Embedding code depends on this port instead of importing an internal
+│ +    adapter. Every implementation is bound to the host-supplied principal and
+│ +    reports its own guarantees through :meth:`capabilities`.
+│ … omitted 261 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/__init__.py
+│ @@ -2,6 +2,14 @@
+│
+│  from yantra.runtime.diagnostics import format_run_result
+│  from yantra.runtime.engine import AgentExecutionEngine, CancellationToken
+│ +from yantra.runtime.host import (
+│ +    DEFAULT_DATABASE_NAME,
+│ +    HostStorage,
+│ +    LocalHost,
+│ +    LocalHostClosedError,
+│ +    LocalHostConfigurationError,
+│ +    LocalPersistenceMode,
+│ +)
+│  from yantra.runtime.models import (
+│      AgentRunConfig,
+│      AgentRunResult,
+│ @@ -11,6 +19,7 @@
+│  )
+│
+│  __all__ = [
+│ +    "DEFAULT_DATABASE_NAME",
+│      "AgentExecutionEngine",
+│      "AgentRunConfig",
+│      "AgentRunResult",
+│ @@ -18,5 +27,10 @@
+│      "AgentTerminationReason",
+│      "CancellationToken",
+│      "ExecutionTraceEntry",
+│ +    "HostStorage",
+│ +    "LocalHost",
+│ +    "LocalHostClosedError",
+│ +    "LocalHostConfigurationError",
+│ +    "LocalPersistenceMode",
+│      "format_run_result",
+│  ]
+│ tests/unit/test_v1_local_host.py
+│ @@ -20,6 +20,7 @@
+│  from yantra.core.identity import Principal, TrustLevel
+│  from yantra.core.states import RunState
+│  from yantra.runtime import (
+│ +    DEFAULT_DATABASE_NAME,
+│      HostStorage,
+│      LocalHost,
+│      LocalHostClosedError,
+│ tests/unit/test_v1_local_host.py
+│ @@ -124,7 +124,7 @@
+│      host = await LocalHost.open(principal=principal, data_directory=tmp_path)
+│      try:
+│          assert host.mode is LocalPersistenceMode.SQLITE
+│ -        assert host.database_path == tmp_path / "yantra.db"
+│ +        assert host.database_path == tmp_path / DEFAULT_DATABASE_NAME
+│          assert host.capabilities.durable is True
+│          assert host.capabilities.atomic_transitions is True
+│          assert host.closed is False
+│ tests/unit/test_v1_local_host.py
+│ @@ -107,13 +107,12 @@
+│
+│
+│  class _FakeMemoryStore:
+│ -    """Replacement for the in-memory store used by the host module."""
+│ -
+│ -    def __init__(self, storage: _FakeStorage) -> None:
+│ -        self._storage = storage
+│ +    """Replacement for the in-memory store instance used by the host module."""
+│ +
+│ +    storage: _FakeStorage
+│
+│      def bind_principal(self, principal: Principal) -> Any:
+│ -        return self._storage
+│ +        return self.storage
+│
+│
+│  async def test_default_sqlite_host_reopens_durable_state(tmp_path: Path) -> None:
+│ tests/unit/test_v1_local_host.py
+│ @@ -305,7 +305,9 @@
+│      fake = _FakeStorage(
+│          PersistenceCapabilities(durable=True, atomic_transitions=True, schema_version=1)
+│      )
+│ -    monkeypatch.setattr(host_module, "InMemoryStorage", _FakeMemoryStore(fake))
+│ +    store = _FakeMemoryStore()
+│ +    store.storage = fake
+│ +    monkeypatch.setattr(host_module, "InMemoryStorage", lambda: store)
+│
+│      with pytest.raises(PersistenceCapabilityError):
+│          await LocalHost.open(principal=_principal(), mode=LocalPersistenceMode.MEMORY)
+│ src/yantra/runtime/host.py
+│ @@ -20,11 +20,11 @@
+│  import asyncio
+│  import os
+│  import re
+│ -from collections.abc import Callable
+│ +from collections.abc import Callable, Coroutine
+│  from enum import StrEnum
+│  from pathlib import Path
+│  from types import TracebackType
+│ -from typing import Any, Coroutine, Final, Protocol, runtime_checkable
+│ +from typing import Any, Final, Protocol, runtime_checkable
+│
+│  from yantra.core.errors import ConfigurationError, StorageError
+│  from yantra.core.identity import Principal
+│ docs/architecture/local-host-persistence.md
+│ @@ -0,0 +1,81 @@
+│ +# Local Host Persistence
+│ +
+│ +`yantra.runtime.host.LocalHost` is the composition root for one local runtime host. It acquires exactly one persistence adapter for one trusted principal, negotiates that adapter's capabilities before returning, and owns the adapter until the host is closed. It does not start providers, tools or the agent loop.
+│ +
+│ +## Public surface
+│ +
+│ +```python
+│ +from pathlib import Path
+│ +
+│ +from yantra.core.identity import Principal
+│ +from yantra.runtime import LocalHost, LocalPersistenceMode
+│ +
+│ +principal: Principal = ...  # host authentication result
+│ +
+│ +async with await LocalHost.open(
+│ +    principal=principal,
+│ +    data_directory=Path("/var/lib/yantra"),
+│ +) as host:
+│ +    assert host.capabilities.durable is True
+│ +    await host.storage.create_session(session)
+│ +    await host.storage.transition(request)
+│ +```
+│ +
+│ +`LocalHost.open` is the only supported constructor. It returns a host whose `storage` property is a `HostStorage` port: the existing `Storage` session/message/event contract plus the `PersistenceTransitionPort` capability and transition contract. Embedding code does not import `SQLiteStorage`, `InMemoryStorage` or their bound views directly.
+│ +
+│ +Properties:
+│ +
+│ +- `principal` — the trusted principal every storage operation is bound to.
+│ +- `mode` — the explicitly selected `LocalPersistenceMode`.
+│ +- `storage` — the composed storage port; raises `LocalHostClosedError` after close.
+│ +- `capabilities` — the `PersistenceCapabilities` validated at startup.
+│ +- `database_path` — the durable database file, or `None` in memory mode.
+│ +- `closed` — whether close has begun releasing storage.
+│ +
+│ +`LocalHost` is also an async context manager; `close` runs on exit.
+│ +
+│ +## Modes
+│ +
+│ +`LocalPersistenceMode.SQLITE` is the default. The caller must pass an explicit `data_directory`; the host never chooses a home-directory or application-support location on its own. The database file is `data_directory / database_name` with `database_name` defaulting to `yantra.db`. The data directory must already exist and be a directory, and `database_name` must be a plain file name (letters, digits, `.`, `_`, `-`), so traversal and drive-qualified names are rejected before any open. `writer_capacity`, `reader_pool_size` and `allow_rollback_journal` are passed to the adapter unchanged.
+│ +
+│ +`LocalPersistenceMode.MEMORY` is explicit ephemeral state. It rejects a `data_directory` argument rather than silently ignoring it, and it reports `durable=False` with `atomic_transitions=True`. Nothing survives process exit, so consequential external effects must not be authorized against this mode.
+│ +
+│ +The mode is validated before acquisition; an unknown value raises `LocalHostConfigurationError`.
+│ +
+│ +## Startup and failure semantics
+│ +
+│ +1. Configuration is validated (mode, data directory, database name, capacities).
+│ +2. The adapter is acquired: `SQLiteStorage.open` for SQLite, an `InMemoryStorage` view bound to the principal for memory.
+│ +3. `capabilities()` is negotiated and validated:
+│ +   - `require_transition_support()` must pass (atomic transitions and a known schema version);
+│ +   - SQLite mode must report `durable=True`;
+│ +   - memory mode must report `durable=False`.
+│ +
+│ +If negotiation fails — or the open itself fails — startup raises the typed persistence or configuration error. SQLite initialization failure propagates as `SQLiteInitializationError` and is never converted into an implicit memory host. When the adapter was already acquired, it is released before the exception propagates, including when the failure is cancellation: the caller's cancellation is re-raised only after the release completes.
+│ +
+│ +Error taxonomy:
+│ +
+│ +- `LocalHostConfigurationError` — incoherent host configuration, including a missing or invalid data directory, a non-plain database name or a non-positive capacity. Subclass of `ConfigurationError`.
+│ +- `SQLiteInitializationError` and the other `SQLiteStorageError` subclasses — the durable backend could not provide its required guarantees; propagated unchanged.
+│ +- `PersistenceCapabilityError` / `PersistenceSchemaError` — the backend contradicts the requested mode, cannot commit atomic transitions, or reports an unknown schema version.
+│ +- `LocalHostClosedError` — the host's storage was already released. Subclass of `StorageError`.
+│ +
+│ +## Shutdown
+│ +
+│ +`close` is idempotent and safe to call concurrently. Repeated calls return after the first release, and a second call never opens or re-releases the adapter. A cancellation delivered during close is re-raised only after the underlying writer and reader pool are released, so ownership is never abandoned mid-shutdown. Once close begins, `host.closed` is true and `host.storage` raises `LocalHostClosedError`.
+│ +
+│ +Memory mode has no external resource; its close path is a completed no-op.
+│ +
+│ +## Limitations
+│ +
+│ +- One host instance owns one adapter and one database file. A single process writer is assumed, matching the SQLite adapter's bounded writer model; other processes must use authenticated IPC rather than opening the same writer.
+│ +- There is no process-global host and no lazy singleton. Applications compose a host explicitly per principal and lifetime.
+│ +- Event sourcing inside the agent loop, durable effect authorization/execution, checkpoint recovery, disk-reserve integration and the optional remote (Prisma/PostgreSQL) backend are not wired by this boundary. The host exposes the transition port; it does not drive the run loop.
+│ +- The host does not create directories, credentials or provider clients. Configuration and authentication remain the embedding application's responsibility.
+│ +- No CLI command selects a host mode yet.
+│ +
+│ +## Related contracts
+│ +
+│ … omitted 3 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/host.py
+│ @@ -296,7 +296,7 @@
+│              # The caller is already unwinding, but ownership still requires a
+│              # completed release before the failure is allowed to propagate.
+│              continue
+│ -        except Exception:
+│ +        except BaseException:
+│              break
+│      if shutdown.done() and not shutdown.cancelled():
+│          shutdown.exception()
+│ tests/unit/test_v1_local_host.py
+│ @@ -94,6 +94,20 @@
+│          return self._capabilities
+│
+│
+│ +class _BlockingCloseStorage(_FakeStorage):
+│ +    """Fake adapter whose close waits until the test allows it to finish."""
+│ +
+│ +    def __init__(self, capabilities: PersistenceCapabilities) -> None:
+│ +        super().__init__(capabilities)
+│ +        self.closing = asyncio.Event()
+│ +        self.release_close = asyncio.Event()
+│ +
+│ +    async def close(self) -> None:
+│ +        self.closing.set()
+│ +        await self.release_close.wait()
+│ +        self.closed = True
+│ +
+│ +
+│  class _FakeAdapter:
+│      """Replacement for the SQLite adapter class used by the host module."""
+│
+│ tests/unit/test_v1_local_host.py
+│ @@ -354,3 +354,23 @@
+│      with pytest.raises(asyncio.CancelledError):
+│          await task
+│      assert fake.closed is True
+│ +
+│ +
+│ +async def test_cancelled_close_finishes_the_release_before_propagating(
+│ +    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+│ +) -> None:
+│ +    fake = _BlockingCloseStorage(
+│ +        PersistenceCapabilities(durable=True, atomic_transitions=True, schema_version=1)
+│ +    )
+│ +    monkeypatch.setattr(host_module, "SQLiteStorage", _FakeAdapter(fake))
+│ +
+│ +    host = await LocalHost.open(principal=_principal(), data_directory=tmp_path)
+│ +    task = asyncio.create_task(host.close())
+│ +    await fake.closing.wait()
+│ +    task.cancel()
+│ +    fake.release_close.set()
+│ +    with pytest.raises(asyncio.CancelledError):
+│ +        await task
+│ +    assert fake.closed is True
+│ +    assert host.closed is True
+│ +    await host.close()
+FORCE-Task: T-F08-local-storage-lifecycle — complete (uncommitted, per brief)
+
+CHANGED FILES
+  src/yantra/runtime/host.py                  (new)
+  src/yantra/runtime/__init__.py              (export host boundary)
+  tests/unit/test_v1_local_host.py            (new, 23 tests)
+  docs/architecture/local-host-persistence.md (new)
+
+IMPLEMENTATION
+  - LocalHost.open(principal=..., mode=SQLITE|MEMORY, data_directory=..., database_name="yantra.db", writer_capacity, reader_pool_size, allow_rollback_journal).
+  - SQLite is the default; it requires an existing explicit data directory and a plain database file name (no separators, traversal or drive letters). No implicit HOME/CWD location, no directory creation.
+  - Memory mode is only obtained via the explicit enum and rejects a data_directory instead of ignoring it.
+  - Capability negotiation runs before the host is returned: require_transition_support plus mode/durability consistency (SQLite durable, memory non-durable). Failures propagate as ConfigurationError / SQLite* / PersistenceCapabilityError / PersistenceSchemaError subclasses; never a memory downgrade.
+  - Any failure after acquisition releases the adapter first, including cancellation. close() is idempotent, lock-serialized and completes the shielded release before re-raising cancellation.
+  - host.storage exposes a public HostStorage port (Storage + PersistenceTransitionPort); embedding code does not import SQLiteStorage/BoundInMemoryStorage. Host is an async context manager; closed storage raises LocalHostClosedError.
+  - dream_build.md untouched; sha256 = 7166dd3e059e538f6a0e59351564890f0d827d3500068fbce38cbe5db3431f99 (matches approved spec).
+
+VERIFICATION (actually run, macOS arm64 / CPython 3.12.15)
+  .venv/bin/pytest tests/unit/test_v1_local_host.py -q
+    23 passed; repeated 5x consecutively, stable
+  .venv/bin/pytest tests/unit/test_v1_local_host.py tests/unit/test_v1_sqlite_storage.py tests/unit/test_v1_sqlite_transitions.py tests/unit/test_v1_memory_transitions.py tests/unit/test_storage.py tests/unit/test_v1_identity.py -q
+    75 passed in 25.06s
+  .venv/bin/pytest -q
+    1493 passed in 37.22s
+  .venv/bin/ruff check <four scoped files>            -> All checks passed
+  .venv/bin/ruff format --check <four scoped files>   -> 3 files already formatted / all formatted
+  uv run pyright src/yantra/runtime/host.py src/yantra/runtime/__init__.py
+    0 errors, 0 warnings, 0 informations
+  git diff --check -> clean
+
+ASSUMPTIONS
+  - "Explicit host data path" = callers supply the data directory; the host composes <dir>/<plain name>. Relative directories are accepted as given (resolved against process CWD by the adapter); no expansion of "~".
+  - The host does not create the data directory and does not write anywhere unless SQLite mode is selected.
+  - writer_capacity/reader_pool_size/allow_rollback_journal are SQLite-only pass-throughs; documented as such. Memory mode ignores them (no external resource).
+  - Close is closed-once: after a close failure the host stays closed; repeated close is a no-op.
+
+OUT-OF-SCOPE OBSERVATIONS
+  - The worktree contains concurrent lane edits I did not touch: src/yantra/storage/effect_sql.py, src/yantra/storage/sqlite_backup.py (untracked), infra/persistence-service/*, docs/database/persistence-service.md, plus other untracked review artifacts. Full-repo `ruff check .` fails on pre-existing F821 `replace` in untracked src/yantra/storage/sqlite_backup.py:524, not in my scope; scoped code is clean.
+  - Full `.venv/bin/pyright` without a resolved environment reports thousands of pydantic/httpx import errors; `uv run pyright` resolves correctly and reports 0 errors for the changed source.
+
+LANE NOTES
+  - Public surface is exported from yantra.runtime: LocalHost, LocalPersistenceMode, HostStorage, DEFAULT_DATABASE_NAME, LocalHostConfigurationError, LocalHostClosedError.
+  - Startup cleanup uses a shielded release task so a cancelled open never leaves the SQLite writer running; a cancelled close finishes the release then re-raises CancelledError.
+  - Tests cover durable close/reopen including a CAS transition, ephemeral memory loss, missing/invalid path and name rejection, non-durable/non-atomic/unknown-schema rejection with an assertion that storage was closed, idempotent and concurrent close, and cancellation during startup and during close.
+  - Not wired (follow-up): event sourcing in the run loop, durable effect execution, disk-reserve writer integration, optional remote backend, CLI selection. No commit, push or deploy performed.
+
+session_id: local-b1ad353a24a74f4382adf4b0e3812c83ddae37f058cc1dedc0b95fdfbe67524f
+EXIT=0

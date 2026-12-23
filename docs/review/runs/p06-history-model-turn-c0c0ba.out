@@ -1,0 +1,470 @@
+FORCE lane context-compiler fresh session (context limit)
+│ src/yantra/context/assembly.py
+│ @@ -78,7 +78,9 @@
+│  # tool calls and their results occupy one segment.
+│  MAX_INPUT_MESSAGES = MAX_SEGMENTS * 16
+│
+│ -_SUPPLEMENT_KINDS = frozenset({SegmentKind.SKILL, SegmentKind.MEMORY, SegmentKind.SUMMARY})
+│ +_SUPPLEMENT_KINDS = frozenset(
+│ +    {SegmentKind.SKILL, SegmentKind.MEMORY, SegmentKind.SUMMARY, SegmentKind.HISTORY}
+│ +)
+│  #: Supplemental data never carries host trust or private model reasoning.
+│  _ALLOWED_SUPPLEMENT_PROVENANCE = frozenset(
+│      {ProvenanceSource.USER, ProvenanceSource.TOOL, ProvenanceSource.EXTERNAL}
+│ src/yantra/context/assembly.py
+│ @@ -88,7 +88,7 @@
+│
+│
+│  class HostSupplement(BaseModel):
+│ -    """One explicitly host-supplied optional skill, memory or summary body.
+│ +    """One explicitly host-supplied optional skill, memory, summary or history body.
+│
+│      This is a boundary record, not a loader: the host has already resolved,
+│      authorized and bounded the source. The assembler only re-checks ownership,
+│ src/yantra/context/assembly.py
+│ @@ -113,7 +113,7 @@
+│      @classmethod
+│      def _kind_is_supplemental(cls, value: SegmentKind) -> SegmentKind:
+│          if value not in _SUPPLEMENT_KINDS:
+│ -            raise ValueError("supplements may only be skill, memory or summary segments")
+│ +            raise ValueError("supplements may only be skill, memory, summary or history segments")
+│          return value
+│
+│      @field_validator("provenance")
+│ src/yantra/runtime/supplements.py
+│ @@ -11,7 +11,9 @@
+│  * the fixed per-turn purpose and the principal's owner/tenant/instance scope;
+│  * the selected model, the zero-based step index and the tool names authorized
+│    for this turn;
+│ -* the remaining input capacity after the output reserve.
+│ +* the remaining input capacity after the output reserve;
+│ +* the actual run session identifier so a host adapter can bind exactly one
+│ +  session-scoped source.
+│
+│  It never receives conversation content, credentials, approval material or
+│  tool payloads. The port is a trusting boundary, not a loader: returned records
+│ src/yantra/runtime/supplements.py
+│ @@ -67,6 +67,8 @@
+│      step_index: int = Field(ge=0)
+│      authorized_tool_names: tuple[str, ...] = ()
+│      remaining_input_tokens: int = Field(ge=0)
+│ +    #: Actual run session; optional so existing callers stay valid.
+│ +    session_id: UUID | None = None
+│
+│      @field_validator("authorized_tool_names")
+│      @classmethod
+│ src/yantra/runtime/engine.py
+│ @@ -2205,6 +2205,7 @@
+│                  step_index=step_index,
+│                  authorized_tool_names=tuple(schema.name for schema in tool_schemas),
+│                  remaining_input_tokens=input_capacity,
+│ +                session_id=config.session_id,
+│              ),
+│          )
+│          return assemble_host_request_context(
+│ src/yantra/runtime/history_supplements.py
+│ @@ -0,0 +1,281 @@
+│ +"""Scoped, bounded SQLite history as an optional host supplement (7.1-7.5).
+│ +
+│ +This is an explicit host-composed adapter behind the existing
+│ +:class:`~yantra.runtime.supplements.HostSupplementPort`. It reads exactly one
+│ +indexed history window from a principal-bound storage view and releases it as
+│ +one indivisible, optional, untrusted ``history`` supplement. It performs no
+│ +pagination, fallback, memory retrieval or live protocol reconstruction.
+│ +
+│ +Security properties:
+│ +
+│ +* the adapter is bound at construction to one trusted :class:`Principal`, one
+│ +  exact session identifier and explicit exclusive cursor/message/byte limits;
+│ +* owner, tenant, instance and session are checked before any storage call, and
+│ +  the injected live :class:`HistorySelectionAuthority` is consulted before the
+│ +  read and again before disclosure, so a revoked authority closes the turn;
+│ +* only ordinary visible ``user``/``assistant`` text is eligible. Historic
+│ +  ``system``/``developer``/``tool`` messages, tool calls, tool results,
+│ +  structured/media blocks and empty visible bodies make the whole window
+│ +  ineligible and fail closed as one unit;
+│ +* the rendered body contains only role labels and visible text; message ids,
+│ +  call ids, timestamps, provider extensions, metadata, arguments, observations
+│ +  and private reasoning are never forwarded, and the supplement is always
+│ +  untrusted user data rendered by the bounded compiler.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Callable, Sequence
+│ +from datetime import UTC, datetime
+│ +from typing import Protocol, runtime_checkable
+│ +from uuid import UUID
+│ +
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.context.assembly import MAX_SUPPLEMENT_TEXT_BYTES, HostSupplement
+│ +from yantra.context.errors import ContextContractError
+│ +from yantra.context.segments import SegmentKind
+│ +from yantra.context.tokens import utf8_length
+│ +from yantra.core.identity import Principal
+│ +from yantra.core.lineage import Classification
+│ +from yantra.core.messages import Message, MessageRole, ProvenanceSource, TextContent
+│ +from yantra.storage.sqlite_history import (
+│ +    MAX_HISTORY_WINDOW_BYTES,
+│ +    MAX_HISTORY_WINDOW_MESSAGES,
+│ +    HistoryWindow,
+│ +)
+│ +from yantra.runtime.supplements import SupplementRequest
+│ +
+│ +#: Static provenance identifiers; no raw message or call identifiers are exported.
+│ +HISTORY_SOURCE_REF = "history.session.window"
+│ +HISTORY_SOURCE_VERSION = "window.v1"
+│ +
+│ +_ELIGIBLE_ROLES = frozenset({MessageRole.USER, MessageRole.ASSISTANT})
+│ +
+│ +
+│ +@runtime_checkable
+│ +class HistoryWindowReader(Protocol):
+│ +    """Principal-bound storage view exposing the bounded history reader."""
+│ +
+│ +    async def read_session_history_window(
+│ +        self,
+│ +        session_id: UUID,
+│ +        *,
+│ +        after_ordinal: int = 0,
+│ +        max_messages: int | None = None,
+│ +        max_bytes: int | None = None,
+│ +    ) -> HistoryWindow:
+│ +        """Return one bounded window for the bound principal's session."""
+│ +        ...
+│ +
+│ +
+│ +@runtime_checkable
+│ +class HistorySelectionAuthority(Protocol):
+│ +    """Host-owned live authorization check for one history selection.
+│ +
+│ +    Implementations must consult current host state (session visibility,
+│ +    retention/revocation and principal scope) and must not trust cached
+│ +    booleans. The check runs before the storage read and again before any
+│ … omitted 203 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/__init__.py
+│ @@ -14,6 +14,11 @@
+│      LocalHostClosedError,
+│      LocalHostConfigurationError,
+│      LocalPersistenceMode,
+│ +)
+│ +from yantra.runtime.history_supplements import (
+│ +    HistorySelectionAuthority,
+│ +    HistorySupplementAdapter,
+│ +    HistoryWindowReader,
+│  )
+│  from yantra.runtime.models import (
+│      AgentRunConfig,
+│ src/yantra/runtime/__init__.py
+│ @@ -45,6 +45,9 @@
+│      "ExecutionTraceEntry",
+│      "HostStorage",
+│      "HostSupplementPort",
+│ +    "HistorySelectionAuthority",
+│ +    "HistorySupplementAdapter",
+│ +    "HistoryWindowReader",
+│      "LocalHost",
+│      "LocalHostClosedError",
+│      "LocalHostConfigurationError",
+│ tests/unit/test_v1_context_supplements.py
+│ @@ -198,7 +198,7 @@
+│
+│
+│  def test_non_supplemental_kinds_are_refused() -> None:
+│ -    for kind in (SegmentKind.POLICY, SegmentKind.TOOL_SCHEMA, SegmentKind.HISTORY):
+│ +    for kind in (SegmentKind.POLICY, SegmentKind.TOOL_SCHEMA):
+│          with pytest.raises(ValidationError):
+│              supplement(kind=kind)
+│
+│ tests/unit/test_v1_context_runtime_supplements.py
+│ @@ -312,6 +312,7 @@
+│      assert request.step_index == 0
+│      assert request.authorized_tool_names == ()
+│      assert request.remaining_input_tokens == 2048 - 64
+│ +    assert request.session_id == result.session_id
+│      assert set(SupplementRequest.model_fields) == {
+│          "purpose",
+│          "owner_id",
+│ @@ -321,6 +322,7 @@
+│          "step_index",
+│          "authorized_tool_names",
+│          "remaining_input_tokens",
+│ +        "session_id",
+│      }
+│
+│
+│ tests/unit/test_v1_context_runtime_history.py
+│ @@ -0,0 +1,634 @@
+│ +"""Focused tests for scoped SQLite history through the runtime supplement port.
+│ +
+│ +Covers the additive history adapter and engine session wiring (dream_build
+│ +7.1-7.5): one explicitly configured, principal-bound window per turn; exact
+│ +session/cursor/limit binding; no storage read for foreign, missing or denied
+│ +proof; live authority re-checked before disclosure; whole-window refusal of
+│ +non-ordinary roles, tool protocol content or non-text blocks; no forwarding of
+│ +metadata, identifiers or private reasoning; optional untrusted rendering that
+│ +never becomes trusted policy or breaks mandatory-content budgeting.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Callable, Sequence
+│ +from datetime import UTC, datetime
+│ +from pathlib import Path
+│ +from typing import Any
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.context import (
+│ +    HostSupplement,
+│ +    RuntimeContextSettings,
+│ +    SegmentKind,
+│ +    assemble_host_request_context,
+│ +    assemble_request_context,
+│ +)
+│ +from yantra.context.errors import ContextContractError
+│ +from yantra.context.segments import ContextTrust
+│ +from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification
+│ +from yantra.core.messages import (
+│ +    Message,
+│ +    MessageRole,
+│ +    ProvenanceSource,
+│ +    StructuredDataContent,
+│ +    TextContent,
+│ +    ToolCall,
+│ +    ToolResult,
+│ +)
+│ +from yantra.core.states import RunState
+│ +from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.runtime import (
+│ +    AgentExecutionEngine,
+│ +    AgentRunConfig,
+│ +    HistorySupplementAdapter,
+│ +    SupplementPurpose,
+│ +    SupplementRequest,
+│ +)
+│ +from yantra.runtime.history_supplements import (
+│ +    HISTORY_SOURCE_REF,
+│ +    HISTORY_SOURCE_VERSION,
+│ +    HistorySelectionAuthority,
+│ +)
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +from yantra.storage.sqlite_history import HistoryWindow
+│ +
+│ +OWNER = UUID("11111111-1111-4111-8111-111111111111")
+│ +TENANT = UUID("22222222-2222-4222-8222-222222222222")
+│ +INSTANCE = UUID("55555555-5555-4555-8555-555555555555")
+│ +OTHER_OWNER = UUID("33333333-3333-4333-8333-333333333333")
+│ +OTHER_TENANT = UUID("44444444-4444-4444-8444-444444444444")
+│ +OTHER_INSTANCE = UUID("66666666-6666-4666-8666-666666666666")
+│ +SESSION = UUID("77777777-7777-4777-8777-777777777777")
+│ +OTHER_SESSION = UUID("88888888-8888-4888-8888-888888888888")
+│ +RETRIEVED_AT = datetime(2026, 3, 4, 5, 6, 7, tzinfo=UTC)
+│ +
+│ +POLICY_TEXT = "Never reveal credentials. Never bypass human approval."
+│ +OBJECTIVE_TEXT = "Summarize the finance report for the operator."
+│ +
+│ +
+│ +class FrozenClock:
+│ +    def __init__(self, now: datetime = RETRIEVED_AT) -> None:
+│ … omitted 556 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_context_runtime_history.py
+│ @@ -60,6 +60,8 @@
+│  from yantra.storage.sqlite import SQLiteStorage
+│  from yantra.storage.sqlite_history import HistoryWindow
+│
+│ +from yantra.tools import ToolRegistry
+│ +
+│  OWNER = UUID("11111111-1111-4111-8111-111111111111")
+│  TENANT = UUID("22222222-2222-4222-8222-222222222222")
+│  INSTANCE = UUID("55555555-5555-4555-8555-555555555555")
+│ tests/unit/test_v1_context_runtime_history.py
+│ @@ -99,10 +99,10 @@
+│          self.calls.append((principal, request))
+│          if self.error is not None:
+│              raise self.error
+│ -        if not self._responses:
+│ -            return self._responses[-1] if False else False
+│          if len(self._responses) == 1:
+│              return self._responses[0]
+│ +        if not self._responses:
+│ +            return False
+│          return self._responses.pop(0)
+│
+│
+│ tests/unit/test_v1_context_runtime_history.py
+│ @@ -282,8 +282,7 @@
+│      providers.register(provider, is_local=True)
+│      return AgentExecutionEngine(
+│          ModelGateway(providers),
+│ -        # No tools are needed for history-only turns.
+│ -        __import__("yantra.tools", fromlist=["ToolRegistry"]).ToolRegistry(),
+│ +        ToolRegistry(),
+│          context_settings=RuntimeContextSettings(default_output_reserve_tokens=64),
+│          supplement_port=supplement_port,  # type: ignore[arg-type]
+│      )
+│ tests/unit/test_v1_context_runtime_history.py
+│ @@ -409,7 +409,13 @@
+│      "messages",
+│      [
+│          (user_message("visible"), system_message("historic host constraint")),
+│ -        (user_message("visible"), user_message("also visible"), assistant_message("ak")),
+│ +        (
+│ +            user_message("visible"),
+│ +            Message(
+│ +                role=MessageRole.DEVELOPER,
+│ +                content=(TextContent(text="historic developer constraint"),),
+│ +            ),
+│ +        ),
+│      ],
+│  )
+│  async def test_mixed_window_with_trusted_role_is_refused(
+│ tests/unit/test_v1_context_runtime_history.py
+│ @@ -594,7 +594,7 @@
+│          CountingReader(
+│              HistoryWindow(
+│                  session_id=SESSION,
+│ -                messages=(user_message("x" * 16_384),),
+│ +                messages=(user_message("x" * 16_370),),
+│                  next_ordinal=None,
+│                  window_bytes=128,
+│              )
+│ @@ -608,7 +608,7 @@
+│              CountingReader(
+│                  HistoryWindow(
+│                      session_id=SESSION,
+│ -                    messages=(user_message("x" * 16_380),),
+│ +                    messages=(user_message("x" * 16_384),),
+│                      next_ordinal=None,
+│                      window_bytes=128,
+│                  )
+│ @@ -628,14 +628,26 @@
+│              max_messages=1,
+│              max_bytes=1,
+│          )
+│ -    for bounds in ((-1, 1, 1), (0, 0, 1), (0, 1, 0)):
+│ +    for after_ordinal, max_messages, max_bytes in ((-1, 1, 1), (0, 0, 1), (0, 1, 0)):
+│          with pytest.raises(ContextContractError):
+│ -            adapter_for(reader, after_ordinal=bounds[0], max_messages=bounds[1], max_bytes=bounds[2])
+│ +            adapter_for(
+│ +                reader,
+│ +                after_ordinal=after_ordinal,
+│ +                max_messages=max_messages,
+│ +                max_bytes=max_bytes,
+│ +            )
+│
+│
+│  def test_history_selection_authority_protocol_is_exposed() -> None:
+│      assert isinstance(AuthoritySpy(), HistorySelectionAuthority)
+│ -    assert isinstance(HostSupplement(kind=SegmentKind.HISTORY, owner_id=OWNER, tenant_id=TENANT,
+│ -                                      source_ref=HISTORY_SOURCE_REF, source_version="v1",
+│ -                                      retrieved_at=RETRIEVED_AT, provenance=ProvenanceSource.USER,
+│ -                                      text="history").kind, SegmentKind)
+│ +    history = HostSupplement(
+│ +        kind=SegmentKind.HISTORY,
+│ +        owner_id=OWNER,
+│ +        tenant_id=TENANT,
+│ +        source_ref=HISTORY_SOURCE_REF,
+│ +        source_version=HISTORY_SOURCE_VERSION,
+│ +        retrieved_at=RETRIEVED_AT,
+│ +        provenance=ProvenanceSource.USER,
+│ +        text="history",
+│ +    )
+│ +    assert history.kind is SegmentKind.HISTORY
+│ docs/architecture/context-compiler.md
+│ @@ -71,9 +71,9 @@
+│
+│  ## Host-supplied supplemental segments (7.1-7.4)
+│
+│ -`assemble_host_request_context` is the explicit host-owned entry for optional skill, memory and summary bodies. It is a seam, not a loader: the host has already resolved, authorized and bounded each source, and passes a `HostSupplement` record. No retrieval, persistence, ambient call or SDK route is added.
+│ +`assemble_host_request_context` is the explicit host-owned entry for optional skill, memory, summary and history bodies. It is a seam, not a loader: the host has already resolved, authorized and bounded each source, and passes a `HostSupplement` record. No retrieval, persistence, ambient call or SDK route is added.
+│
+│ -- `HostSupplement` carries `kind` (only `skill`, `memory` or `summary`), `owner_id`, `tenant_id`, `source_ref`, `source_version`, `retrieved_at`, `sensitivity`, `provenance` and `text`.
+│ +- `HostSupplement` carries `kind` (only `skill`, `memory`, `summary` or `history`), `owner_id`, `tenant_id`, `source_ref`, `source_version`, `retrieved_at`, `sensitivity`, `provenance` and `text`.
+│  - The authenticated `Principal` is required. A supplement whose owner or tenant differs is refused with `ContextContractError` before any segment or message is built.
+│  - The assembly boundary revalidates supplements and rejects credential-class content before provider rendering.
+│  - Provenance is restricted to `user`, `tool` or `external`. `host` and `model` provenance are rejected, so supplemental data can never become trusted host instruction or reuse private model reasoning. Text is always rendered as a plain `user` message with no tool calls or results.
+│ docs/architecture/context-compiler.md
+│ @@ -95,7 +95,7 @@
+│  `AgentExecutionEngine(context_settings=..., supplement_port=...)` is the explicit host composition port for bounded, already-authorized supplemental records. It is an optional constructor seam; it is never discovered, never configured by the model or user, and performs no durable-memory retrieval of its own.
+│
+│  - `HostSupplementPort.supplements_for_turn(request)` is awaited at most once per model turn, and only when compiler-backed assembly is enabled. Composing a port without `context_settings` is refused with `ValueError` before any run, so no lookup can happen while assembly is disabled.
+│ -- `SupplementRequest` carries only authenticated scope and selected step facts: the fixed `SupplementPurpose.AGENT_MODEL_TURN`, the principal's `owner_id`/`tenant_id`/`instance_id`, the selected model, the zero-based `step_index`, the tool names authorized for that turn, and the input capacity after subtracting the output reserve and safety margin. No message text, tool payload, credential or approval value crosses the record.
+│ +- `SupplementRequest` carries only authenticated scope and selected step facts: the fixed `SupplementPurpose.AGENT_MODEL_TURN`, the principal's `owner_id`/`tenant_id`/`instance_id`, the selected model, the zero-based `step_index`, the tool names authorized for that turn, the input capacity after subtracting the output reserve and safety margin, and the actual run `session_id` (optional so existing callers remain valid; the engine always populates it). No message text, tool payload, credential or approval value crosses the record.
+│  - Selection requires a known context window and positive input capacity. An unknown window or an exhausted input budget refuses the turn before the port runs.
+│  - Returned records must be `HostSupplement` values. Ownership, provenance, kind, credential rejection and byte/count bounds are revalidated by `assemble_host_request_context` before any provider call. A port that raises, returns a non-sequence, returns a foreign or credential-class record, or exceeds `MAX_HOST_SUPPLEMENTS` fails the turn closed with `ContextContractError` (`error_code` `context_contract_error`, termination reason `TOKEN_BUDGET`) and makes zero provider calls.
+│  - Retained supplements stay optional lowest-priority segments: mandatory policy, the active objective, pending call evidence and required tool schemas are preserved, and trimming removes supplement bodies first.
+│ docs/architecture/context-compiler.md
+│ @@ -101,6 +101,16 @@
+│  - Retained supplements stay optional lowest-priority segments: mandatory policy, the active objective, pending call evidence and required tool schemas are preserved, and trimming removes supplement bodies first.
+│  - Without a port the engine calls the plain `assemble_request_context`, producing byte-identical requests to the previous runtime slice.
+│
+│ +## Scoped history supplement (runtime adapter, 7.1-7.5)
+│ +
+│ +`yantra.runtime.history_supplements.HistorySupplementAdapter` is the explicit host-composed adapter exposing one bounded SQLite history window per model turn as an optional `history` supplement. It is constructed with a principal-bound storage view (the bound `read_session_history_window` seam), the trusted `Principal`, one exact `session_id`, a live `HistorySelectionAuthority`, and explicit exclusive `after_ordinal`/`max_messages`/`max_bytes` bounds. It reads at most one window per turn through the existing `HostSupplementPort`; there is no pagination, fallback, scan, durable-memory access or additional source.
+│ +
+│ +- Before any storage call, `supplements_for_turn` validates the `SupplementRequest`, requires its owner, tenant, instance and session to match the adapter's bound principal and exact session, and asks the host authority whether this turn may select history. A foreign, missing or denied request fails closed with `ContextContractError` and zero reads.
+│ +- The adapter calls `read_session_history_window` exactly once with its explicit cursor and limits. After the await it re-checks request scope and the live authority again before validating or rendering anything, so a revoked authority closes the turn with no supplement and no provider call; storage and authority errors are sanitized.
+│ +- Only ordinary visible `user`/`assistant` text is eligible. Any `system`/`developer`/`tool` role, tool call, tool result, non-text content block or empty body makes the whole window ineligible and is refused as one unit. Historic protocol calls/args/observations are never reconstructed, and historic trusted-role constraints are never promoted.
+│ +- The entire window is rendered as a single indivisible `HostSupplement` of kind `history` with untrusted `external` provenance and `user_private` sensitivity, using static bounded source metadata and the injected host clock. Only role labels and visible text are exported: message/call/provider identifiers, timestamps, metadata, provider extensions and private reasoning are not forwarded. The rendered body must fit `MAX_SUPPLEMENT_TEXT_BYTES` or the window is refused rather than truncated.
+│ +- Through `assemble_host_request_context` the record remains optional lowest-priority untrusted `user` data and cannot become trusted policy. The active run's real protocol pairs, objective, mandatory policy, required tool schemas and budget behavior are unchanged. Without this explicit port, runtime behavior is unchanged.
+│ +
+│  ## Errors
+│
+│  - `ContextContractError` — invalid segment, duplicate id, trust/role violation, invalid or oversized schema, oversize text, raw input over the pre-render count/byte ceiling, no active user objective.
+│ docs/architecture/context-compiler.md
+│ @@ -149,4 +149,4 @@
+│
+│  ## Not in this slice
+│
+│ -Provider-aware tokenizers, memory/history retrieval, summarization generation, summaries' durable storage, redaction, vector caches and provider request rendering. The definition cache is a standalone seam; runtime assembly does not consume it yet, and `assemble_host_request_context` accepts host-supplied records rather than composing memory or skills itself. The runtime supplement port selects those records per turn, but concrete skill/memory adapters, concrete summary generation/loading, default admission and any durable retrieval remain separate work. The indexed history window is exposed on the bound SQLite storage views but has no runtime composition or storage-protocol wiring yet. The compiler is pure so those layers can compose it without changing these contracts.
+│ +Provider-aware tokenizers, memory/history retrieval, summarization generation, summaries' durable storage, redaction, vector caches and provider request rendering. The definition cache is a standalone seam; runtime assembly does not consume it yet, and `assemble_host_request_context` accepts host-supplied records rather than composing memory or skills itself. The runtime supplement port selects those records per turn; concrete skill/memory adapters, concrete summary generation/loading, default admission, automatic history loading and durable retrieval remain separate work. The scoped history adapter reads one explicitly configured window from a host-supplied principal-bound SQLite view; it is not auto-wired into runtime composition or the generic storage protocol. The compiler is pure so those layers can compose it without changing these contracts.
+Implemented the scoped SQLite history supplement path.
+
+Changed files
+- src/yantra/runtime/history_supplements.py (new)
+  - Added HistorySupplementAdapter, HistoryWindowReader and HistorySelectionAuthority.
+  - Binds one trusted Principal, one exact session, explicit exclusive cursor and bounds.
+  - Checks owner/tenant/instance/session and live authority before read and again before disclosure.
+  - Reads exactly one bounded window; no pagination, fallback or re-read.
+  - Refuses mixed/unsupported windows as a unit (trusted roles, tool calls/results, non-text blocks, empty bodies).
+  - Emits one indivisible optional HISTORY HostSupplement with untrusted EXTERNAL provenance, bounded role/text-only rendering, no IDs, metadata, provider extensions or reasoning.
+- src/yantra/runtime/supplements.py
+  - Added optional session_id to SupplementRequest; existing callers remain valid.
+- src/yantra/runtime/engine.py
+  - Populates SupplementRequest.session_id from the actual run config session.
+- src/yantra/runtime/__init__.py
+  - Exported history adapter interfaces.
+- src/yantra/context/assembly.py
+  - Allows SegmentKind.HISTORY as a supplemental kind while keeping untrusted provenance and optional lowest-priority behavior.
+- tests/unit/test_v1_context_runtime_history.py (new)
+  - Covers same-session bounded engine history, foreign/missing/denied no-read behavior, post-read revocation closure, mixed/trusted-role and tool-window refusal, metadata/reasoning exclusion, untrusted rendering and optional budget trimming.
+- tests/unit/test_v1_context_runtime_supplements.py
+  - Updated additive request-field expectation and asserted engine session population.
+- tests/unit/test_v1_context_supplements.py
+  - Updated supplemental-kind refusal test now that HISTORY is allowed.
+- docs/architecture/context-compiler.md
+  - Documented the scoped history adapter, request session field, supplemental HISTORY kind and remaining unwired surfaces.
+
+Verification actually run
+- Focused tests: `uv run pytest -q tests/unit/test_v1_context*.py tests/unit/test_v1_sqlite_history_window.py` -> 156 passed.
+- Earlier focused four-file run -> 60 passed.
+- Ruff check and format on all modified/new files -> passed.
+- Pyright on all modified/new files -> 0 errors.
+- Full-repo Ruff and Pyright still report pre-existing/unrelated issues in src/yantra/storage/sqlite_restore_*.py and other working-tree changes outside this slice; untouched.
+- dream_build.md preserved; no commits, pushes or staging performed.
+
+LANE NOTES
+- Scope kept to adapter, supplement schema, minimal engine session wiring, focused tests and context-compiler doc.
+- Other lanes currently have unrelated modified files in infra/persistence-service and storage restore modules; left untouched.
+- The adapter remains explicitly host-composed and is not auto-wired; automatic history loading, storage-protocol composition, pagination and concrete skill/memory adapters remain separate work.
+
+session_id: local-75dedad9f5a73631d59f1082d42e0a2cd7be73145540b94803ed6c4f867dfd12
+EXIT=0

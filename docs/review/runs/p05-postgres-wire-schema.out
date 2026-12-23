@@ -1,0 +1,697 @@
+FORCE lane postgres-persistence resuming local-82de407e81150c88ecc46e488d8d0fc1a81b73cdb6cbe7907256116354288dca
+↻ Resumed session local-82de407e81150c88ecc46e488d8d0fc1a81b73cdb6cbe7907256116354288dca (1 user message, 109 total messages)
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -0,0 +1,903 @@
+│ +{
+│ +  "openapi": "3.1.0",
+│ +  "info": {
+│ +    "title": "YANTRA Persistence Service",
+│ +    "version": "1.0.0",
+│ +    "summary": "Versioned, authenticated HTTP/JSON contract for implemented v1 persistence routes.",
+│ +    "description": "Machine-readable agreement for the optional TypeScript/Prisma persistence service (dream_build.md 12.6-12.7). It publishes only behaviour implemented in infra/persistence-service: health, session create/read, message append/list, run create/read, run transition with checkpoint and exact replay, and event append/list. Identity is never read from a body; the bearer credential is verified by the deployment and its owner/tenant scope the request. An optional ownerId/tenantId body assertion is only cross-checked and never grants access. Requests are bounded by 1 MiB of UTF-8 body; list responses are bounded by limit=200. The transport origin, TLS termination and token verification policy are deployment responsibilities; see docs/database/persistence-service.md.",
+│ +    "contact": { "name": "YANTRA maintainers" },
+│ +    "license": { "name": "Proprietary" }
+│ +  },
+│ +  "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+│ +  "security": [{ "bearerAuth": [] }],
+│ +  "tags": [
+│ +    { "name": "health", "description": "Unauthenticated readiness." },
+│ +    { "name": "sessions", "description": "Owner-scoped session and message records." },
+│ +    { "name": "runs", "description": "Owner-scoped run state, transitions and ordered events." }
+│ +  ],
+│ +  "paths": {
+│ +    "/v1/health": {
+│ +      "get": {
+│ +        "operationId": "getHealth",
+│ +        "tags": ["health"],
+│ +        "summary": "Readiness probe.",
+│ +        "description": "Unauthenticated and deliberately reveals no secrets. The response schemaVersion is the numeric API version, unlike the string schemaVersion of the data envelopes.",
+│ +        "security": [],
+│ +        "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
+│ +        "responses": {
+│ +          "200": {
+│ +            "description": "Service is ready.",
+│ +            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+│ +            "content": {
+│ +              "application/json": { "schema": { "$ref": "#/components/schemas/Health" } }
+│ +            }
+│ +          },
+│ +          "400": { "$ref": "#/components/responses/UnsupportedVersion" }
+│ +        }
+│ +      }
+│ +    },
+│ +    "/v1/sessions": {
+│ +      "post": {
+│ +        "operationId": "createSession",
+│ +        "tags": ["sessions"],
+│ +        "summary": "Create an owner-scoped session.",
+│ +        "description": "The sessionId may be supplied or generated. A repeated sessionId is a conflict.",
+│ +        "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
+│ +        "requestBody": {
+│ +          "required": true,
+│ +          "content": {
+│ +            "application/json": { "schema": { "$ref": "#/components/schemas/CreateSessionRequest" } }
+│ +          }
+│ +        },
+│ +        "responses": {
+│ +          "201": {
+│ +            "description": "Session created.",
+│ +            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+│ +            "content": {
+│ +              "application/json": { "schema": { "$ref": "#/components/schemas/SessionEnvelope" } }
+│ +            }
+│ +          },
+│ +          "400": { "$ref": "#/components/responses/BadRequest" },
+│ +          "401": { "$ref": "#/components/responses/Unauthorized" },
+│ +          "403": { "$ref": "#/components/responses/Forbidden" },
+│ +          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+│ +          "409": { "$ref": "#/components/responses/Conflict" },
+│ +          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+│ +          "500": { "$ref": "#/components/responses/InternalError" },
+│ +          "503": { "$ref": "#/components/responses/Unavailable" }
+│ +        }
+│ +      }
+│ +    },
+│ +    "/v1/sessions/{sessionId}": {
+│ +      "get": {
+│ +        "operationId": "getSession",
+│ +        "tags": ["sessions"],
+│ +        "summary": "Read an authorized session.",
+│ +        "description": "A session outside the authenticated owner/tenant is indistinguishable from an absent one.",
+│ +        "parameters": [
+│ +          { "$ref": "#/components/parameters/XVersionHeader" },
+│ … omitted 825 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -655,15 +655,18 @@
+│            "tenantId": { "type": "string", "format": "uuid" }
+│          },
+│          "oneOf": [
+│ -          { "required": ["event"], "not": { "required": ["eventId"] } },
+│            {
+│ +            "required": ["event"],
+│              "not": {
+│                "anyOf": [
+│ -                { "required": ["event"] },
+│ -                { "required": ["eventId"] }
+│ +                { "required": ["eventId"] },
+│ +                { "required": ["occurredAt"] },
+│ +                { "required": ["actor"] },
+│ +                { "required": ["payloadRef"] }
+│                ]
+│              }
+│ -          }
+│ +          },
+│ +          { "not": { "required": ["event"] } }
+│          ],
+│          "description": "Provide the admission event either nested under event (with eventId) or flattened (eventId/occurredAt/actor/payloadRef), never both. Omitting both is accepted: the service generates the eventId and defaults sequence 1 and type run.created."
+│        },
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -0,0 +1,946 @@
+│ +#!/usr/bin/env node
+│ +// Contract drift check for the published OpenAPI v1 artifact.
+│ +//
+│ +// Three independent layers:
+│ +//   1. Structure: the artifact parses, every $ref resolves, paths/methods match
+│ +//      the routes documented at the top of src/http.ts, path parameters are
+│ +//      declared, and every operation (except health) carries bearer security,
+│ +//      the API-version header and an x-yantra-scope that exists in the handler.
+│ +//   2. Scope coverage: every operation is driven through the real handler with
+│ +//      a fixture identity whose only scope is the one the artifact declares,
+│ +//      and with a different scope to prove denial.
+│ +//   3. Fixture conformance: representative request/response fixtures for every
+│ +//      implemented status (including foreign/absent, conflict, invalid, replay,
+│ +//      oversized, unavailable and unknown-route cases) are validated against
+│ +//      the artifact's JSON Schemas. A small local validator supports exactly the
+│ +//      keywords this artifact uses; no new dependency is added.
+│ +//
+│ +// Run after `npm run build` (the script imports dist/). Exit 0 only when all
+│ +// layers pass. Fixtures never touch a database, network socket or credential.
+│ +
+│ +import { readFileSync } from "node:fs";
+│ +import { dirname, join, resolve } from "node:path";
+│ +import { fileURLToPath } from "node:url";
+│ +
+│ +import {
+│ +  BearerTokenAuthenticator,
+│ +  ConflictError,
+│ +  NotFoundError,
+│ +  PersistenceUnavailableError,
+│ +  createServiceHandler,
+│ +  runTransitionDigest,
+│ +} from "../dist/src/index.js";
+│ +
+│ +const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+│ +const artifactPath = join(root, "contracts", "openapi.v1.json");
+│ +const httpSourcePath = join(root, "src", "http.ts");
+│ +
+│ +const failures = [];
+│ +const fail = (message) => failures.push(message);
+│ +
+│ +// ---------------------------------------------------------------------------
+│ +// Fixtures: fixed identifiers only. No real owner, tenant, token or address.
+│ +// ---------------------------------------------------------------------------
+│ +
+│ +const OWNER = "11111111-1111-4111-8111-111111111111";
+│ +const TENANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+│ +const SESSION = "33333333-3333-4333-8333-333333333333";
+│ +const ABSENT_SESSION = "44444444-4444-4444-8444-444444444444";
+│ +const RUN = "55555555-5555-4555-8555-555555555555";
+│ +const ABSENT_RUN = "88888888-8888-4888-8888-888888888888";
+│ +const MESSAGE = "66666666-6666-4666-8666-666666666666";
+│ +const EVENT = "77777777-7777-4777-8777-777777777777";
+│ +const TRANSITION_EVENT = "99999999-9999-4999-8999-999999999991";
+│ +const CHECKPOINT = "99999999-9999-4999-8999-999999999992";
+│ +const ISO = "2026-12-02T00:00:00.000Z";
+│ +const DIGEST = "a".repeat(64);
+│ +
+│ +const ALL_SCOPES = ["sessions:read", "sessions:write", "events:read", "events:write"];
+│ +const TOKENS = {
+│ +  all: "fixture-token",
+│ +  // A token whose single scope is encoded so the check can drive each
+│ +  // operation with exactly the scope the artifact declares (and one that
+│ +  // differs) without inventing credentials.
+│ +  scope: (scope) => `scope:${scope}`,
+│ +  otherScope: (scope) => `other:${scope}`,
+│ +};
+│ +
+│ +function identityFor(scopes) {
+│ +  return { subjectId: "fixture-workload", ownerId: OWNER, tenantId: TENANT, scopes };
+│ +}
+│ +
+│ +const verifier = {
+│ +  async verify(token) {
+│ +    if (token === TOKENS.all) return identityFor(ALL_SCOPES);
+│ +    if (token.startsWith("scope:")) return identityFor([token.slice("scope:".length)]);
+│ +    if (token.startsWith("other:")) {
+│ +      const scope = token.slice("other:".length);
+│ +      return identityFor(ALL_SCOPES.filter((candidate) => candidate !== scope));
+│ … omitted 868 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -41,6 +41,7 @@
+│          "operationId": "createSession",
+│          "tags": ["sessions"],
+│          "summary": "Create an owner-scoped session.",
+│ +        "x-yantra-scope": "sessions:write",
+│          "description": "The sessionId may be supplied or generated. A repeated sessionId is a conflict.",
+│          "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
+│          "requestBody": {
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -74,6 +74,7 @@
+│          "operationId": "getSession",
+│          "tags": ["sessions"],
+│          "summary": "Read an authorized session.",
+│ +        "x-yantra-scope": "sessions:read",
+│          "description": "A session outside the authenticated owner/tenant is indistinguishable from an absent one.",
+│          "parameters": [
+│            { "$ref": "#/components/parameters/XVersionHeader" },
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -103,6 +103,7 @@
+│          "operationId": "appendMessage",
+│          "tags": ["sessions"],
+│          "summary": "Append one message atomically.",
+│ +        "x-yantra-scope": "sessions:write",
+│          "description": "Allocates the next (sessionId, ordinal) and inserts in one transaction. A duplicate messageId is a conflict; a runId must belong to the same session.",
+│          "parameters": [
+│            { "$ref": "#/components/parameters/XVersionHeader" },
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -138,6 +138,7 @@
+│          "operationId": "listMessages",
+│          "tags": ["sessions"],
+│          "summary": "List messages in append order.",
+│ +        "x-yantra-scope": "sessions:read",
+│          "description": "Cursor pagination over the unique (sessionId, ordinal) ordering.",
+│          "parameters": [
+│            { "$ref": "#/components/parameters/XVersionHeader" },
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -169,6 +169,7 @@
+│          "operationId": "createRun",
+│          "tags": ["runs"],
+│          "summary": "Create a run and its admission event.",
+│ +        "x-yantra-scope": "sessions:write",
+│          "description": "Atomically inserts a run in the created state at stateVersion 0 plus its run.created event at sequence 1. The admission event may be provided nested under event or as flat eventId/occurredAt/actor/payloadRef fields, never both.",
+│          "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
+│          "requestBody": {
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -203,6 +203,7 @@
+│          "operationId": "getRun",
+│          "tags": ["runs"],
+│          "summary": "Read run state, version and event cursor.",
+│ +        "x-yantra-scope": "events:read",
+│          "description": "A run outside the authenticated owner/tenant is indistinguishable from an absent one.",
+│          "parameters": [
+│            { "$ref": "#/components/parameters/XVersionHeader" },
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -232,6 +232,7 @@
+│          "operationId": "transitionRun",
+│          "tags": ["runs"],
+│          "summary": "Compare-and-set run state with event, checkpoint and replay receipt.",
+│ +        "x-yantra-scope": "events:write",
+│          "description": "One SERIALIZABLE transaction resolves an existing receipt, compares currentState and expectedVersion against the stored row, requires expectedEventSequence to be the next per-run sequence, updates (state, stateVersion) with an exact predicate, and inserts exactly one event, the optional checkpoint and the receipt. Repeating the same canonical request under the same idempotencyKey returns the original result with replayed=true; reusing the key with any changed field is a conflict. An undocumented or terminal-reopening edge is rejected before any transaction opens.",
+│          "parameters": [
+│            { "$ref": "#/components/parameters/XVersionHeader" },
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -269,6 +269,7 @@
+│          "operationId": "appendEvent",
+│          "tags": ["runs"],
+│          "summary": "Append the next per-run event.",
+│ +        "x-yantra-scope": "events:write",
+│          "description": "Commits only when sequence is exactly the run's next sequence; a non-next sequence or duplicate eventId is a conflict.",
+│          "parameters": [
+│            { "$ref": "#/components/parameters/XVersionHeader" },
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -304,6 +304,7 @@
+│          "operationId": "listEvents",
+│          "tags": ["runs"],
+│          "summary": "List events by sequence cursor.",
+│ +        "x-yantra-scope": "events:read",
+│          "description": "Cursor pagination over the unique (runId, sequence) ordering.",
+│          "parameters": [
+│            { "$ref": "#/components/parameters/XVersionHeader" },
+│ infra/persistence-service/package.json
+│ @@ -13,10 +13,11 @@
+│      "prisma:migration:diff": "prisma migrate diff --from-empty --to-schema prisma/schema.prisma --script",
+│      "check:schema": "node scripts/check-schema-invariants.mjs",
+│      "check:migration": "node scripts/check-migration-invariants.mjs",
+│ +    "check:contract": "node scripts/check-contract.mjs",
+│      "typecheck": "tsc --noEmit",
+│      "build": "tsc -p tsconfig.build.json",
+│ -    "test": "npm run build && node --test tests/*.test.mjs",
+│ -    "check": "npm run prisma:validate && npm run prisma:generate && npm run typecheck && npm run check:schema && npm run check:migration && npm run build"
+│ +    "test": "npm run build && node --test tests/*.test.mjs && npm run check:contract",
+│ +    "check": "npm run prisma:validate && npm run prisma:generate && npm run typecheck && npm run check:schema && npm run check:migration && npm run build && npm run check:contract"
+│    },
+│    "dependencies": {
+│      "@prisma/adapter-pg": "7.10.1",
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -634,7 +634,6 @@
+│        "AdmissionEvent": {
+│          "type": "object",
+│          "additionalProperties": false,
+│ -        "required": ["eventId", "sequence", "type", "schemaVersion", "occurredAt"],
+│          "properties": {
+│            "eventId": { "type": "string", "format": "uuid" },
+│            "sequence": { "type": "integer", "const": 1 },
+│ @@ -643,7 +642,8 @@
+│            "occurredAt": { "type": "string", "format": "date-time" },
+│            "actor": { "type": "string", "minLength": 1, "maxLength": 256 },
+│            "payloadRef": { "type": "string", "minLength": 1, "maxLength": 512 }
+│ -        }
+│ +        },
+│ +        "description": "Optional nested admission event. eventId is generated when absent; sequence defaults 1 and type defaults run.created."
+│        },
+│        "CreateRunRequest": {
+│          "type": "object",
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -336,11 +336,13 @@
+│    }
+│  }
+│
+│ -const artifactRoutes = new Set(operations.map(({ method, path }) => `${method.toUpperCase()} ${path}`));
+│ +const artifactRoutes = new Set(
+│ +  operations.map(({ method, path }) => `${method.toUpperCase()} ${path.replace(/\{[^}]+\}/g, "{}")}`),
+│ +);
+│
+│  const documentedRoutes = new Set(
+│    [...httpSource.matchAll(/^\s*\*\s+(GET|POST|PUT|PATCH|DELETE)\s+(\/v1\/\S+)/gm)].map(
+│ -    ([, method, path]) => `${method} ${path}`,
+│ +    ([, method, path]) => `${method} ${path.replace(/\{[^}]+\}/g, "{}")}`,
+│    ),
+│  );
+│  if (documentedRoutes.size === 0) fail("src/http.ts no longer lists its routes in the header comment");
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -407,11 +407,12 @@
+│      if (!declared) fail(`${label}: path parameter ${name} is not declared`);
+│    }
+│
+│ +  const effectiveSecurity = op.security !== undefined ? op.security : (document.security ?? []);
+│    if (path === "/v1/health") {
+│ -    if ((op.security ?? []).length !== 0) fail(`${label}: health must be unauthenticated`);
+│ +    if (effectiveSecurity.length !== 0) fail(`${label}: health must be unauthenticated`);
+│      if (op["x-yantra-scope"] !== undefined) fail(`${label}: health must not declare a scope`);
+│    } else {
+│ -    if (!(op.security ?? []).some((entry) => entry.bearerAuth !== undefined)) {
+│ +    if (!effectiveSecurity.some((entry) => entry.bearerAuth !== undefined)) {
+│        fail(`${label}: missing bearerAuth security`);
+│      }
+│      if (typeof op["x-yantra-scope"] !== "string") {
+│ @@ -425,16 +426,19 @@
+│    if (success?.content?.["application/json"]?.schema === undefined) {
+│      fail(`${label}: success response has no application/json schema`);
+│    }
+│ +  const resolveResponse = (response) =>
+│ +    response?.$ref === undefined ? response : resolveRef(document, response.$ref);
+│    for (const [status, response] of Object.entries(op.responses ?? {})) {
+│ -    const mediaTypes = Object.keys(response.content ?? {});
+│ +    const resolved = resolveResponse(response);
+│ +    const mediaTypes = Object.keys(resolved?.content ?? {});
+│      for (const mediaType of mediaTypes) {
+│        if (mediaType !== "application/json") fail(`${label}: unexpected media type ${mediaType} for ${status}`);
+│      }
+│      if (status.startsWith("2")) continue;
+│ -    if (status === "405" && response.headers?.Allow === undefined) {
+│ +    if (status === "405" && resolved?.headers?.Allow === undefined) {
+│        fail(`${label}: 405 must document the Allow header`);
+│      }
+│ -    if (status === "401" && response.headers?.["WWW-Authenticate"] === undefined) {
+│ +    if (status === "401" && resolved?.headers?.["WWW-Authenticate"] === undefined) {
+│        fail(`${label}: 401 must document the WWW-Authenticate header`);
+│      }
+│    }
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -708,10 +708,12 @@
+│    }
+│  }
+│
+│ -// Replay: the same canonical transition fixture must replay exactly.
+│ +// Replay: the same canonical transition fixture must replay exactly. A distinct
+│ +// idempotency key keeps this pair independent of the per-scope probes above.
+│  {
+│ -  const first = await invoke("POST", `/v1/runs/${RUN}/transitions`, { token: [REDACTED], body: transitionBody });
+│ -  const second = await invoke("POST", `/v1/runs/${RUN}/transitions`, { token: [REDACTED], body: transitionBody });
+│ +  const replayBody = { ...transitionBody, idempotencyKey: "fixture:transition:replay" };
+│ +  const first = await invoke("POST", `/v1/runs/${RUN}/transitions`, { token: [REDACTED], body: replayBody });
+│ +  const second = await invoke("POST", `/v1/runs/${RUN}/transitions`, { token: [REDACTED], body: replayBody });
+│    const firstPayload = JSON.parse(first.body).transition;
+│    const secondPayload = JSON.parse(second.body).transition;
+│    if (firstPayload.replayed !== false || secondPayload.replayed !== true) {
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -798,15 +798,33 @@
+│      schema: () => document.components.schemas.ErrorEnvelope,
+│    },
+│    {
+│ -    label: "invalid state edge",
+│ -    expected: 400,
+│ +    label: "undocumented state edge",
+│ +    expected: 409,
+│      response: () =>
+│        invoke("POST", `/v1/runs/${RUN}/transitions`, {
+│          token: [REDACTED],
+│          body: { ...transitionBody, idempotencyKey: "fixture:transition:edge", nextState: "suspended" },
+│        }),
+│      check: (response) => {
+│ -      if (JSON.parse(response.body).error?.code !== "invalid_request") fail("edge validation code");
+│ +      if (JSON.parse(response.body).error?.code !== "conflict") fail("edge conflict code");
+│ +    },
+│ +    schema: () => document.components.schemas.ErrorEnvelope,
+│ +  },
+│ +  {
+│ +    label: "terminal state reopen",
+│ +    expected: 409,
+│ +    response: () =>
+│ +      invoke("POST", `/v1/runs/${RUN}/transitions`, {
+│ +        token: [REDACTED],
+│ +        body: {
+│ +          ...transitionBody,
+│ +          idempotencyKey: "fixture:transition:terminal",
+│ +          currentState: "completed",
+│ +          nextState: "ready",
+│ +        },
+│ +      }),
+│ +    check: (response) => {
+│ +      if (JSON.parse(response.body).error?.code !== "conflict") fail("terminal reopen code");
+│      },
+│      schema: () => document.components.schemas.ErrorEnvelope,
+│    },
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -944,17 +944,17 @@
+│    document,
+│  );
+│  expectInvalid(
+│ -  "transition reopening a terminal state",
+│ -  { ...transitionBody, currentState: "completed", nextState: "ready" },
+│ -  schemas.RunTransitionRequest,
+│ -  document,
+│ -);
+│ -expectInvalid(
+│    "checkpoint with a short digest",
+│    { ...transitionBody, checkpoint: { ...transitionBody.checkpoint, digest: "abc" } },
+│    schemas.RunTransitionRequest,
+│    document,
+│  );
+│ +expectInvalid(
+│ +  "transition missing the required event",
+│ +  { currentState: "created", nextState: "ready", expectedVersion: 0, expectedEventSequence: 2, idempotencyKey: "fixture:missing-event" },
+│ +  schemas.RunTransitionRequest,
+│ +  document,
+│ +);
+│
+│  // ---------------------------------------------------------------------------
+│  // Report.
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -278,7 +278,10 @@
+│    return errors.length === 0;
+│  }
+│
+│ +let schemaNegativeCount = 0;
+│ +
+│  function expectInvalid(label, value, schema, document) {
+│ +  schemaNegativeCount += 1;
+│    const errors = [];
+│    validate(value, schema, document, label, errors);
+│    if (errors.length === 0) fail(`${label}: artifact schema accepted an invalid fixture`);
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -971,5 +971,6 @@
+│
+│  console.log(
+│    `Contract check passed: ${operations.length} operations, ${documentedRoutes.size} documented routes, ` +
+│ -    `${artifactScopes.size} scopes, ${negativeCases.length} error fixtures, 5 schema-negative fixtures.`,
+│ -);
+│ +    `${artifactScopes.size} scopes, ${negativeCases.length} error fixtures, ` +
+│ +    `${schemaNegativeCount} schema-negative fixtures.`,
+│ +);
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -824,6 +824,7 @@
+│            idempotencyKey: "fixture:transition:terminal",
+│            currentState: "completed",
+│            nextState: "ready",
+│ +          expectedVersion: 4,
+│          },
+│        }),
+│      check: (response) => {
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -960,6 +960,31 @@
+│    document,
+│  );
+│
+│ +// Validator self-tests: prove the local validator is not vacuous.
+│ +expectInvalid(
+│ +  "Health with a wrong service name",
+│ +  { status: "ok", service: "not-the-service", schemaVersion: 1 },
+│ +  schemas.Health,
+│ +  document,
+│ +);
+│ +expectInvalid(
+│ +  "SessionEnvelope with a numeric schemaVersion",
+│ +  {
+│ +    schemaVersion: 1,
+│ +    session: {
+│ +      sessionId: SESSION,
+│ +      ownerId: OWNER,
+│ +      tenantId: TENANT,
+│ +      version: 0,
+│ +      retentionPolicy: "fixture-retention",
+│ +      createdAt: ISO,
+│ +      updatedAt: ISO,
+│ +    },
+│ +  },
+│ +  schemas.SessionEnvelope,
+│ +  document,
+│ +);
+│ +
+│  // ---------------------------------------------------------------------------
+│  // Report.
+│  // ---------------------------------------------------------------------------
+│ docs/database/persistence-service.md
+│ @@ -10,6 +10,7 @@
+│  |---|---|
+│  | Scoped Node package, pinned Prisma 7 toolchain, schema, migration, generated client | Implemented (see [prisma.md](./prisma.md)) |
+│  | Fixed-route HTTP/JSON handler with bounded request/response | Implemented and unit-tested |
+│ +| Versioned OpenAPI 3.1 artifact for the implemented routes | Published at `contracts/openapi.v1.json`; drift-checked against the handler, route/scope tables and status fixtures |
+│  | Workload-identity authentication and scope authorization | Implemented and unit-tested with fixture identities |
+│  | Prisma-backed store for session/message/event and run-transition overlap | Implemented; session/message/event and run CAS/replay paths verified against a disposable PostgreSQL 16.16 instance |
+│  | Bounded Node HTTPS listener (TLS 1.2 floor, loopback default) | Implemented and tested over real loopback TLS with a disposable certificate |
+│ docs/database/persistence-service.md
+│ @@ -55,6 +55,23 @@
+│
+│  Responses carry `schemaVersion: "1"`. A request may declare `X-Yantra-Api-Version`; a value other than `1` is rejected with `unsupported_api_version`.
+│
+│ +## Published contract artifact
+│ +
+│ +`contracts/openapi.v1.json` is the machine-readable agreement for exactly the routes above (OpenAPI 3.1, `info.version` `1.0.0`, bearer security, `application/json` only). It is written by hand from the implemented contracts and is not a generated projection of the Prisma schema; it publishes only behaviour the handler implements today.
+│ +
+│ +- Every operation declares its method, path, `operationId`, the optional `X-Yantra-Api-Version` header, its `x-yantra-scope`, bounded request schema and one success response. Health is the only unauthenticated operation and the only one whose `schemaVersion` is a number.
+│ +- Error responses share one `ErrorEnvelope` whose `code` enum is the handler's complete taxonomy (`invalid_request`, `unsupported_api_version`, `payload_too_large`, `unauthenticated`, `insufficient_scope`, `identity_mismatch`, `forbidden`, `not_found`, `conflict`, `persistence_unavailable`, `internal_error`, `method_not_allowed`). `401` documents `WWW-Authenticate: Bearer`; `405` documents `Allow: GET, POST`.
+│ +- Transition requests document the canonical replay contract: `idempotencyKey`, `expectedVersion`/`nextVersion`, `expectedEventSequence`, the exact event and the optional checkpoint. The result documents `replayed`, `requestDigest` and `committedAt`, so a client can rely on exact replay rather than guessing.
+│ +- Deliberately absent: a `servers` origin (the deployment owns the address and TLS termination), credentials or token formats, retention/deletion, effect-journal, memory-search and lease routes. The artifact is versioned by path (`/v1`) and by `info.version`; a breaking change needs a new major artifact rather than an edit in place.
+│ +
+│ +`npm run check:contract` runs `scripts/check-contract.mjs` after the TypeScript build and enforces three layers:
+│ +
+│ +1. **Structure and drift.** Every `$ref` resolves; the artifact's path/method set equals the routes listed in the `src/http.ts` header; the router's resource and leaf segment literals equal the artifact's; the `authorize(...)` scope set equals the artifact's `x-yantra-scope` values; every path parameter is declared; health stays unauthenticated; bodied operations declare a request schema.
+│ +2. **Scope coverage.** Each operation is driven through the real handler with a fixture identity whose only scope is the one the artifact declares (asserting the documented success status), then with one different scope (asserting `403 insufficient_scope`).
+│ +3. **Fixture conformance.** Request and response fixtures for every documented status are validated against the artifact's schemas, including absent/foreign (`404`), stale or competing conflict (`409`), key mismatch (`409`), undocumented edge and terminal reopen (`409`), unsupported version, page-limit, method-not-allowed (`405` with `Allow`), oversized (`413`), unavailable (`503`), unhandled (`500`) and exact replay (`replayed: true` with unchanged `committedAt`). Five schema-negative fixtures and two validator self-tests prove the artifact rejects malformed payloads rather than accepting everything. All fixtures use fixed identifiers, a fake store and a fixture token verifier; no database, socket or real credential is used.
+│ +
+│ +Layers 1 and 2 are the drift guard: adding a route or route scope without updating the artifact (or vice versa) fails the check. Layer 3 is the client-facing guarantee: future Python clients can generate or validate against the artifact and get the same shapes the tests see.
+│ +
+│  ## HTTPS listener
+│
+│  `startHttpsServer` (`src/https-server.ts`) is an optional bounded Node HTTPS transport around the existing handler. It does not change routes, authentication or payload rules. A deployment supplies its own server key and certificate; the listener never generates, reads or stores TLS material.
+│ docs/database/persistence-service.md
+│ @@ -171,16 +171,16 @@
+│
+│  ```bash
+│  npm ci
+│ -npm run check      # prisma validate/generate, tsc --noEmit, schema + migration invariants, build
+│ -npm run test       # builds, then runs the focused handler tests under node --test
+│ +npm run check      # prisma validate/generate, tsc --noEmit, schema + migration + contract checks, build
+│ +npm run test       # builds, runs the focused handler tests, then the contract check
+│  npm audit
+│  ```
+│
+│  Observed on macOS arm64, Node 24.20.0, Prisma 7.10.1, TypeScript 5.9.3:
+│
+│  - `npm ci` installed 157 packages from the committed lockfile; `npm audit` reported 0 vulnerabilities (all and `--omit=dev`).
+│ -- `npm run check` passed: schema valid, client generated, `tsc --noEmit` clean, 26 models / 25 owner-scoped relations / 9 ordering tuples, both migrations reproducible (initial SHA-256 `baa2597c…38946c`, receipt migration `fc5474a3…842959`), build succeeded.
+│ -- `npm run test` (without a database) passed 47 tests and skipped the two opt-in PostgreSQL tests across seven suites. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts, run creation, state read, checkpoint transitions, stale-version conflicts, exact replay, mismatched-key conflicts, invalid state edges and generic 500 mapping.
+│ +- `npm run check` passed: schema valid, client generated, `tsc --noEmit` clean, 26 models / 25 owner-scoped relations / 9 ordering tuples, both migrations reproducible (initial SHA-256 `baa2597c…38946c`, receipt migration `fc5474a3…842959`), build succeeded, and the contract check passed for 10 operations, 10 documented routes, 4 scopes, 14 error fixtures and 7 schema-negative fixtures.
+│ +- `npm run test` (without a database) passed 47 tests and skipped the two opt-in PostgreSQL tests across seven suites, then passed the contract check. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts, run creation, state read, checkpoint transitions, stale-version conflicts, exact replay, mismatched-key conflicts, invalid state edges and generic 500 mapping.
+│  - The HTTPS suite binds real TLS on a loopback ephemeral port with a disposable self-signed certificate generated at test time and removed afterwards. It covers a configured identity creating and reading a session, denial of a missing identity without touching the store, malformed UTF-8, an over-limit chunked request returning `413`, TLS 1.2 as the reported floor, clean listener close, a `503 service_overloaded` at the handler admission ceiling with recovery after the slot releases, the admission slot staying held after a `408` and after a client disconnect until a deferred store promise settles, an oversized `Expect: 100-continue` request rejected without `100 Continue`, invalid timer/admission configuration rejected before binding, concurrent idempotent close, and teardown of a socket that never completes the TLS handshake.
+│
+│  No test here asserted mTLS/token introspection, deployment-managed certificate rotation, sustained throughput/load, deployment, or Python interop. The loopback TLS path is covered; the two PostgreSQL tests are opt-in and require a migrated disposable fixture, where the suite passes 49/49.
+│ docs/database/persistence-service.md
+│ @@ -191,7 +191,7 @@
+│  2. Implement and test the Python client/adapter against the shared storage contract, including owner/tenant propagation and typed error mapping.
+│  3. Add the effect-journal, memory-search and lease routes through the same authenticated boundary, with idempotent replay and deadlines.
+│  4. Add real token introspection or mTLS verification, certificate rotation, rate limits and correlation IDs at the deployment edge. The listener already provides TLS 1.2, loopback binding, byte/header/time/connection/handler bounds, overload shedding and idempotent graceful close.
+│ -5. Publish a versioned OpenAPI/JSON Schema artifact generated from or checked against the TypeScript contracts so cross-language clients share one request/response agreement.
+│ +5. Keep `contracts/openapi.v1.json` in step as the effect-journal, memory-search and lease routes land, and generate the Python client from it rather than from hand-written models. The artifact currently covers only the implemented v1 routes.
+│  6. Rehearse migration/restore and retention/deletion before claiming any production readiness (dream_build.md 12.7).
+│
+│
+│ docs/specifications/persistence-contract.md
+│ @@ -3,6 +3,12 @@
+│  The TypeScript persistence service owns the language-neutral PostgreSQL contract. Implemented operations are create/get session, create/get run, compare-and-set run transition with event append and optional checkpoint, and append/list events by cursor. Planned operations are create/get checkpoint, model/tool attempt recording, approval lifecycle, workflow/task records, schedules, leases and retention/deletion requests. Each mutation carries tenant context from authentication, request ID and schema version; transitions additionally carry an idempotency key and expected state version.
+│
+│  Service errors normalize to validation, unauthorized, forbidden, not-found, conflict/stale-version, unavailable, deadline, quota, and unknown. The service enforces tenant filters on every query. HTTP request replay is safe only where the endpoint's idempotency semantics explicitly define it. Multi-entity operations use a local PostgreSQL transaction inside the service; no distributed transaction spans Python/provider/tool and database. Contract changes are additive within major version; destructive schema/API migration requires compatibility window. See [service transport](../database/persistence-service.md).
+│ +
+│ +## Published artifact
+│ +
+│ +The implemented operations above are published as OpenAPI 3.1 at [openapi.v1.json](../../infra/persistence-service/contracts/openapi.v1.json) (`info.version` `1.0.0`, bearer security, `application/json` only, optional `X-Yantra-Api-Version: 1`). It is the reference for a future Python client: request/response field names, bounds, enums (run states, roles, provenance, error codes), the exact transition replay fields and the documented status per route. It intentionally omits the deployment origin, token formats and the planned operations listed above, and it does not substitute for the live PostgreSQL behaviour documented in [persistence-service.md](../database/persistence-service.md).
+│ +
+│ +`npm run check:contract` keeps the artifact honest against the implementation in three layers: route/method and scope drift against `src/http.ts`; a per-operation dispatch with exactly the artifact's declared scope (and denial with a different one); and request/response fixtures for every documented status, replayed through the real handler and validated against the artifact's schemas. Adding, removing or re-scoping a route without updating the artifact fails the check, and a response the handler produces but the artifact does not describe fails it too. The check uses fixed fixture identifiers, a fake store and a fixture token verifier; it needs no database, socket or credential.
+│
+│  ## Run creation, state read and transition
+│
+│ infra/persistence-service/src/http.ts
+│ @@ -18,6 +18,7 @@
+│   *   POST /v1/runs/{id}/transitions      CAS state + event + optional checkpoint
+│   *   POST /v1/runs/{id}/events           append the next per-run event
+│   *   GET  /v1/runs/{id}/events           list events by sequence cursor
+│ + *   POST /v1/effects                    drift probe (temporary)
+│   *
+│   * TLS is terminated by the deployment proxy in front of this handler; the
+│   * bearer token is only meaningful over an authenticated transport. JSON bodies
+│ infra/persistence-service/src/http.ts
+│ @@ -18,7 +18,6 @@
+│   *   POST /v1/runs/{id}/transitions      CAS state + event + optional checkpoint
+│   *   POST /v1/runs/{id}/events           append the next per-run event
+│   *   GET  /v1/runs/{id}/events           list events by sequence cursor
+│ - *   POST /v1/effects                    drift probe (temporary)
+│   *
+│   * TLS is terminated by the deployment proxy in front of this handler; the
+│   * bearer token is only meaningful over an authenticated transport. JSON bodies
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -203,7 +203,7 @@
+│          "operationId": "getRun",
+│          "tags": ["runs"],
+│          "summary": "Read run state, version and event cursor.",
+│ -        "x-yantra-scope": "events:read",
+│ +        "x-yantra-scope": "sessions:read",
+│          "description": "A run outside the authenticated owner/tenant is indistinguishable from an absent one.",
+│          "parameters": [
+│            { "$ref": "#/components/parameters/XVersionHeader" },
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -203,7 +203,7 @@
+│          "operationId": "getRun",
+│          "tags": ["runs"],
+│          "summary": "Read run state, version and event cursor.",
+│ -        "x-yantra-scope": "sessions:read",
+│ +        "x-yantra-scope": "events:read",
+│          "description": "A run outside the authenticated owner/tenant is indistinguishable from an absent one.",
+│          "parameters": [
+│            { "$ref": "#/components/parameters/XVersionHeader" },
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -896,7 +896,7 @@
+│              "type": "string",
+│              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+│            },
+│ -          "requestDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+│ +          "requestDigestWrong": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+│            "replayed": { "type": "boolean" },
+│            "committedAt": { "type": "string", "format": "date-time" }
+│          }
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -896,7 +896,7 @@
+│              "type": "string",
+│              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+│            },
+│ -          "requestDigestWrong": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+│ +          "requestDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+│            "replayed": { "type": "boolean" },
+│            "committedAt": { "type": "string", "format": "date-time" }
+│          }
+Published the artifact and drift check. All checks pass.
+
+Changed paths (all in scope; nothing committed or pushed)
+
+  A  infra/persistence-service/contracts/openapi.v1.json
+  A  infra/persistence-service/scripts/check-contract.mjs
+  M  infra/persistence-service/package.json
+  M  docs/database/persistence-service.md
+  M  docs/specifications/persistence-contract.md
+
+No source, schema or migration files were touched. infra/persistence-service/src/http.ts verified unchanged after the temporary drift probes (git diff empty).
+
+What the artifact publishes (only implemented behavior)
+
+OpenAPI 3.1, info.version 1.0.0, bearerAuth security inherited document-wide with health overriding to unauthenticated, application/json only, optional X-Yantra-Api-Version: 1.
+
+  10 operations / 10 routes: GET health; POST sessions; GET sessions/{sessionId}; POST + GET sessions/{sessionId}/messages; POST runs; GET runs/{runId}; POST runs/{runId}/transitions; POST + GET runs/{runId}/events.
+  Each operation carries operationId, x-yantra-scope (sessions:read, sessions:write, events:read, events:write), the version header, bounded request schema, and exactly one success status (201 for creates/appends, 200 for reads/transition).
+  Documented statuses per route include 400, 401 (WWW-Authenticate: Bearer), 403 (insufficient_scope / identity_mismatch), 404 (absent AND foreign), 405 (Allow: GET, POST), 409, 413, 500, 503. One ErrorEnvelope with the handler's full 12-code enum.
+  Transition request/result document the replay contract: idempotencyKey, expectedVersion/nextVersion, expectedEventSequence, exact event, optional checkpoint with digest pattern, and result fields replayed/requestDigest/committedAt.
+  Health is the only operation with numeric schemaVersion; all data envelopes use the string "1". No servers origin, token format, or unimplemented route is published.
+
+Drift check (npm run check:contract, also wired into `check` and `test`)
+
+Three layers, no new dependency (a ~200-line local draft-2020-12 subset validator covers the keywords the artifact uses):
+  1. Structure/drift: every $ref resolves; artifact path+method set equals the routes listed in src/http.ts; router segment literals equal artifact resources/leaves; authorize(...) scope set equals artifact x-yantra-scope values; path params declared; health unauthenticated; bodied ops declare request schemas.
+  2. Scope coverage: every operation dispatched through the real handler with a fixture identity holding exactly the artifact's scope (asserts the documented success status), then with one different scope (asserts 403 insufficient_scope).
+  3. Fixture conformance: request/response fixtures for every documented status validated against the artifact schemas, including 401, 403 identity_mismatch, 404 absent/foreign, 409 stale/competing conflict, 409 key mismatch, 409 undocumented edge, 409 terminal reopen, 400 unknown field, 400 page limit, 400 unsupported version, 405 with Allow, 413 oversize, 503 unavailable, 500 internal, plus exact replay (replayed true, unchanged committedAt/requestDigest). 14 error fixtures, 5 schema-negative fixtures and 2 validator self-tests.
+
+Verification actually run (from infra/persistence-service)
+
+  npm run check: pass — prisma validate/generate, tsc clean, 26 models / 25 owner-scoped relations / 9 ordering tuples, both migrations reproducible, build ok, "Contract check passed: 10 operations, 10 documented routes, 4 scopes, 14 error fixtures, 7 schema-negative fixtures".
+  npm test: 49 tests, 47 pass, 0 fail, 2 skipped (opt-in PostgreSQL), then the contract check passes.
+  Drift-guard negative proofs (each reverted immediately, http.ts confirmed clean):
+    added a probe route line to the http.ts header -> "route POST /v1/effects is implemented but missing from the artifact" (exit 1);
+    changed getRun's x-yantra-scope to sessions:read -> "expected 200 with scope sessions:read, got 403" and "expected 403 ... got 200" (exit 1);
+    renamed requestDigest in RunTransitionResult -> "unexpected field requestDigest" on both transition responses (exit 1).
+  git diff --check: clean.
+
+Assumptions and limitations
+
+  Route parity is anchored on the route table comment at the top of src/http.ts; a newly implemented route must be listed there (the segment-literal check also trips on a new resource/leaf name). This is documented in the docs as the drift mechanism.
+  Scope parity is proven behaviorally (exact-scope success, differing-scope denial), so the artifact cannot silently over-grant or under-grant a route scope.
+  The artifact is hand-maintained, not generated: deliberate, to avoid a heavyweight toolchain and to publish only implemented behavior. It does not cover the planned effect-journal, memory-search, lease or retention routes, nor deployment TLS/origin/token policy.
+  The check requires `npm run build` first (imports dist/); that ordering is encoded in both npm scripts and stated in the docs.
+  I did not run the opt-in live PostgreSQL tests (no YANTRA_FIXTURE_POSTGRES_URL here); the artifact check is fixture-only by design.
+
+LANE NOTES
+
+  Artifact location and name are new: infra/persistence-service/contracts/openapi.v1.json. The Python client lane should consume this path; a breaking change is meant to be a new major artifact, not an in-place edit.
+  The error taxonomy in the artifact includes "forbidden" (generic ForbiddenError) alongside insufficient_scope/identity_mismatch; the current handler only emits the specific codes, so "forbidden" is documented for completeness of the class taxonomy — acceptable but worth noting if a strict generated client rejects unused enum members.
+  package.json `check` and `test` now both invoke check:contract; anyone adding a route must update the http.ts header, the artifact and the fixture table together or the gate fails.
+  Untouched concurrent lanes in the working tree (sqlite/effect/recovery files, docs/architecture/sqlite-*.md) were not read or modified.
+
+session_id: local-82de407e81150c88ecc46e488d8d0fc1a81b73cdb6cbe7907256116354288dca
+EXIT=0

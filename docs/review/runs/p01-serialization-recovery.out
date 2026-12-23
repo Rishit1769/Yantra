@@ -1,0 +1,175 @@
+ds: lane 'p01-serializer-r20261130' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p01-serializer-r20261130.md
+│ tests/unit/test_v1_serialization.py
+│ @@ -109,6 +109,46 @@
+│          canonical_json_loads("{not json")
+│
+│
+│ +def test_canonical_decoding_rejects_escaped_unpaired_surrogates() -> None:
+│ +    with pytest.raises(CanonicalJSONError):
+│ +        canonical_json_loads('{"value":"\\ud800"}')
+│ +    with pytest.raises(CanonicalJSONError):
+│ +        canonical_json_loads('{"value":"\\udc00"}')
+│ +    with pytest.raises(CanonicalJSONError):
+│ +        canonical_json_loads('{"value":"\\ude00\\ud83d"}')
+│ +    with pytest.raises(CanonicalJSONError):
+│ +        canonical_json_loads('{"\\ud800":1}')
+│ +    with pytest.raises(CanonicalJSONError):
+│ +        canonical_json_loads('{"\\udfff":1}')
+│ +
+│ +
+│ +def test_canonical_decoding_retains_escaped_surrogate_pairs() -> None:
+│ +    assert canonical_json_loads('{"value":"\\ud83d\\ude00"}') == {"value": "\U0001f600"}
+│ +    assert canonical_json_loads('{"\\ud83d\\ude00":"\\ud83d\\ude00"}') == {
+│ +        "\U0001f600": "\U0001f600"
+│ +    }
+│ +
+│ +
+│ +def test_duplicate_key_diagnostics_exclude_the_key() -> None:
+│ +    sensitive_key = "[REDACTED]"
+│ +    payload = '{"' + sensitive_key + '":1,"' + sensitive_key + '":2}'
+│ +    with pytest.raises(CanonicalJSONError) as excinfo:
+│ +        canonical_json_loads(payload)
+│ +    message = str(excinfo.value)
+│ +    assert sensitive_key not in message
+│ +    assert sensitive_key[:8] not in message
+│ +
+│ +
+│ +def test_canonical_decoding_rejects_oversized_bytes_before_utf8_decode() -> None:
+│ +    with pytest.raises(CanonicalJSONLimitError):
+│ +        canonical_json_loads(b"\xff" * 128, max_bytes=64)
+│ +
+│ +
+│ +def test_canonical_decoding_rejects_integer_conversion_bounds() -> None:
+│ +    with pytest.raises(CanonicalJSONError):
+│ +        canonical_json_loads('{"value":' + "9" * 5000 + "}")
+│ +
+│ +
+│  def test_canonical_decoding_rejects_over_limit_input() -> None:
+│      with pytest.raises(CanonicalJSONLimitError):
+│          canonical_json_loads("[1,2,3]", max_collection_items=2)
+│ src/yantra/core/serialization.py
+│ @@ -11,8 +11,9 @@
+│  normalize application values (for example ``1`` and ``1.0`` stay distinct, as
+│  do Unicode strings that differ only in normalization form).
+│
+│ -Decoding additionally rejects duplicate object keys, malformed UTF-8, and the
+│ -non-standard ``NaN``/``Infinity`` constants before callers see a value.
+│ +Decoding additionally rejects duplicate object keys, malformed UTF-8, escaped
+│ +lone surrogates, and the non-standard ``NaN``/``Infinity`` constants before
+│ +callers see a value.
+│  """
+│
+│  from __future__ import annotations
+│ src/yantra/core/serialization.py
+│ @@ -58,6 +58,11 @@
+│  def _check_schema_version(schema_version: str) -> None:
+│      if not _SCHEMA_VERSION_PATTERN.fullmatch(schema_version):
+│          raise CanonicalJSONError("schema_version must be 1-64 printable ASCII characters")
+│ +
+│ +
+│ +def _is_unicode_scalar_string(value: str) -> bool:
+│ +    """Return whether every code point is a Unicode scalar (no lone surrogates)."""
+│ +    return not any("\ud800" <= char <= "\udfff" for char in value)
+│
+│
+│  def _validate_value(
+│ src/yantra/core/serialization.py
+│ @@ -84,6 +84,10 @@
+│          for key, child in mapping.items():
+│              if not isinstance(key, str):
+│                  raise CanonicalJSONError("canonical JSON object keys must be strings")
+│ +            if not _is_unicode_scalar_string(key):
+│ +                raise CanonicalJSONError(
+│ +                    "canonical JSON object keys must be Unicode scalar strings"
+│ +                )
+│              _validate_value(
+│                  child,
+│                  depth=next_depth,
+│ src/yantra/core/serialization.py
+│ @@ -112,7 +112,11 @@
+│                  max_collection_items=max_collection_items,
+│              )
+│          return
+│ -    if value is None or isinstance(value, (bool, str, int)):
+│ +    if value is None or isinstance(value, (bool, int)):
+│ +        return
+│ +    if isinstance(value, str):
+│ +        if not _is_unicode_scalar_string(value):
+│ +            raise CanonicalJSONError("canonical JSON requires Unicode scalar strings")
+│          return
+│      if isinstance(value, float):
+│          if not math.isfinite(value):
+│ src/yantra/core/serialization.py
+│ @@ -191,7 +191,7 @@
+│      seen: set[str] = set()
+│      for key, _value in pairs:
+│          if key in seen:
+│ -            raise CanonicalJSONError(f"duplicate JSON object key {key[:32]!r}")
+│ +            raise CanonicalJSONError("duplicate JSON object key")
+│          seen.add(key)
+│      return dict(pairs)
+│
+│ src/yantra/core/serialization.py
+│ @@ -217,6 +217,8 @@
+│      text: str
+│      if isinstance(data, bytes):
+│          raw = data
+│ +        if len(raw) > max_bytes:
+│ +            raise CanonicalJSONLimitError(f"canonical JSON exceeds the byte limit of {max_bytes}")
+│          try:
+│              text = raw.decode("utf-8")
+│          except UnicodeDecodeError as exc:
+│ @@ -227,20 +229,24 @@
+│              raw = text.encode("utf-8")
+│          except UnicodeEncodeError as exc:
+│              raise CanonicalJSONError("canonical JSON requires valid UTF-8") from exc
+│ -    if len(raw) > max_bytes:
+│ -        raise CanonicalJSONLimitError(f"canonical JSON exceeds the byte limit of {max_bytes}")
+│ +        if len(raw) > max_bytes:
+│ +            raise CanonicalJSONLimitError(f"canonical JSON exceeds the byte limit of {max_bytes}")
+│      try:
+│          value: JsonValue = json.loads(
+│              text,
+│              object_pairs_hook=_reject_duplicate_keys,
+│              parse_constant=_reject_constant,
+│          )
+│ +    except CanonicalJSONError:
+│ +        raise
+│      except RecursionError as exc:
+│          raise CanonicalJSONLimitError(
+│              f"JSON nesting exceeds the depth limit of {max_depth}"
+│          ) from exc
+│      except json.JSONDecodeError as exc:
+│          raise CanonicalJSONError(f"malformed JSON at character {exc.pos}") from exc
+│ +    except ValueError as exc:
+│ +        raise CanonicalJSONError("canonical JSON contains an out-of-range number") from exc
+│      _validate_value(
+│          value,
+│          depth=0,
+│ docs/specifications/compatibility-policy.md
+│ @@ -10,7 +10,7 @@
+│
+│  The helper enforces JSON primitives only: `null`, booleans, finite numbers, UTF-8 strings, and string-keyed objects/arrays. Application values must already be normalized by their schema validator — for example `1` and `1.0` remain distinct, as do Unicode strings that differ only in normalization form. Encoding rejects non-finite numbers, non-string keys, and other Python types instead of coercing them.
+│
+│ -Limits default to 1 MiB encoded size, nesting depth 32, and 10,000 items per object or array; callers may lower them and every failure is explicit. Decoding additionally rejects duplicate object keys, malformed UTF-8, and the non-standard `NaN`/`Infinity` constants before any schema validation runs. This behavior is deterministic, offline, and locale-independent.
+│ +Limits default to 1 MiB encoded size, nesting depth 32, and 10,000 items per object or array; callers may lower them and every failure is explicit. Decoding additionally rejects duplicate object keys, malformed UTF-8, escaped lone surrogates (valid surrogate pairs are retained), and the non-standard `NaN`/`Infinity` constants before any schema validation runs; oversized input is rejected before UTF-8 decoding. Error messages carry no input payload or key material. This behavior is deterministic, offline, and locale-independent.
+│
+│  ## Event schema versions
+│
+Changed files:
+- src/yantra/core/serialization.py:63,87,118 (Unicode scalar validation for keys+values), :194 (payload-free duplicate key), :221 (byte check before UTF-8 decode), :249 (wrapped integer-bound ValueError; CanonicalJSONError re-raised first)
+- tests/unit/test_v1_serialization.py:112,125,132,142,147 (5 new tests: lone surrogates both positions, valid pairs, key-free diagnostics, pre-decode size limit, integer bound)
+- docs/specifications/compatibility-policy.md:13 (documents lone-surrogate rejection, payload-free errors, pre-decode size check)
+
+Red: 4 failed, 20 passed (focused file) before the fix. Green: 24 passed focused; full suite 283 passed. Ruff check and format --check clean on both Python files. Pyright via `uvx --pythonpath .venv/bin/python`: 0 errors (the project's `uv run pyright` launcher fails its Python probe with `No module named 'encodings'` — pre-existing venv quirk, not code).
+
+Parity retained: byte-stable re-encoding of valid documents confirmed; lone surrogates rejected in both dumps and loads; finite/depth/collection limits untouched. Assumptions: integer-conversion overflow maps to plain CanonicalJSONError, not the limit subclass; duplicate-key message carries no key material at all. Pre-existing dirty files (events.py, dream_build.md, lineage, PROGRESS, docs/review) were preserved and not edited.
+
+LANE NOTES:
+- The .venv is a Docker-built venv (`base_prefix=/install`), so `uv run pyright` misprobes Python; use `uvx --pythonpath .venv/bin/python pyright` instead.
+- `canonical_json_dumps` injects `schema_version`, so round-trip comparisons must add that key.
+- json.loads combines valid surrogate pairs but preserves escaped lone surrogates, which is why decode-time scalar validation is required.
+
+session_id: local-ea07fb2952098f6519b6f0b7ee2bb2dd118d4734cb3116b8557e8c79810d8ce3
+EXIT=0

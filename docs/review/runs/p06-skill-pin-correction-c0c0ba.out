@@ -1,0 +1,268 @@
+FORCE lane skill-registry resuming local-beebcff40bf5eecfed86213e24e942748c06440f55cc2aceda4e66517d98b5de
+↻ Resumed session local-beebcff40bf5eecfed86213e24e942748c06440f55cc2aceda4e66517d98b5de (1 user message, 77 total messages)
+│ src/yantra/skills/registry.py
+│ @@ -258,6 +258,17 @@
+│      """
+│
+│      code = "skill_package_unavailable"
+│ +
+│ +
+│ +class SkillResolutionPinMismatchError(SkillRegistryError):
+│ +    """The live resolved graph digest does not match a caller's captured pin.
+│ +
+│ +    Raised inside the resolution lock before any package loader callback when
+│ +    a caller supplies an expected resolution digest and the current exact graph
+│ +    (root, manifests, dependencies and effective capability set) differs.
+│ +    """
+│ +
+│ +    code = "skill_resolution_pin_mismatch"
+│
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/skills/registry.py
+│ @@ -927,16 +927,21 @@
+│          runtime_version: str,
+│          paths: object,
+│          available_tools: set[str] | frozenset[str] = frozenset(),
+│ +        expected_resolution_digest: str | None = None,
+│      ) -> SkillResourceLoad:
+│          """Lazily load only explicitly selected declared paths after checks.
+│
+│          The full exact dependency graph, approvals, pins, runtime compatibility
+│          and policy/tool authority are re-checked from stored metadata first; if
+│ -        any check fails, the host loader is never called. Only then is the
+│ -        loader asked for exactly ``paths`` of this root package. Every returned
+│ -        byte set is verified against the manifest (and, for the instruction, a
+│ -        host-pinned digest); extra, missing, foreign or mismatched output fails
+│ -        closed. The result is inert lower-trust content and grants nothing.
+│ +        any check fails, the host loader is never called. When the caller
+│ +        supplies ``expected_resolution_digest``, it is compared against the
+│ +        freshly computed graph digest inside this lock immediately before any
+│ +        loader call, so a stale captured graph pin fails closed with zero
+│ +        reads. Only then is the loader asked for exactly ``paths`` of this
+│ +        root package. Every returned byte set is verified against the manifest
+│ +        (and, for the instruction, a host-pinned digest); extra, missing,
+│ +        foreign or mismatched output fails closed. The result is inert
+│ +        lower-trust content and grants nothing.
+│          """
+│          owner = _require_principal(principal)
+│          effective_policy = _require_policy(policy)
+│ @@ -945,6 +950,11 @@
+│          exact_version = _require_identifier(version, "version", _VERSION_PATTERN)
+│          runtime = parse_runtime_version(runtime_version)
+│          selected = _require_selected_paths(paths)
+│ +        expected_digest: str | None = None
+│ +        if expected_resolution_digest is not None:
+│ +            expected_digest = _require_sha256(
+│ +                expected_resolution_digest, "expected_resolution_digest"
+│ +            )
+│
+│          with self._lock:
+│              graph = self._resolve_graph(
+│ @@ -956,6 +966,12 @@
+│                  available,
+│                  runtime_version,
+│              )
+│ +            if expected_digest is not None and not hmac.compare_digest(
+│ +                graph.resolution_digest, expected_digest
+│ +            ):
+│ +                raise SkillResolutionPinMismatchError(
+│ +                    "the resolved dependency graph or capability set does not match the captured pin"
+│ +                )
+│              files = self._load_selected(graph.root_record, selected)
+│              return SkillResourceLoad(
+│                  root=graph.root,
+│ src/yantra/skills/registry.py
+│ @@ -1763,6 +1763,7 @@
+│      "SkillRegistryInvalidError",
+│      "SkillRegistryLimitExceededError",
+│      "SkillResolution",
+│ +    "SkillResolutionPinMismatchError",
+│      "SkillResourceLoad",
+│      "SkillReviewAction",
+│      "SkillReviewAuthority",
+│ src/yantra/skills/__init__.py
+│ @@ -113,6 +113,7 @@
+│      SkillRegistryInvalidError,
+│      SkillRegistryLimitExceededError,
+│      SkillResolution,
+│ +    SkillResolutionPinMismatchError,
+│      SkillResourceLoad,
+│      SkillReviewAction,
+│      SkillReviewAuthority,
+│ src/yantra/skills/__init__.py
+│ @@ -221,6 +221,7 @@
+│      "SkillRegistryInvalidError",
+│      "SkillRegistryLimitExceededError",
+│      "SkillResolution",
+│ +    "SkillResolutionPinMismatchError",
+│      "SkillResource",
+│      "SkillResourceLoad",
+│      "SkillReviewAction",
+│ src/yantra/skills/supplements.py
+│ @@ -73,6 +73,7 @@
+│      MAX_AVAILABLE_TOOLS,
+│      SkillMetadataResolution,
+│      SkillRegistry,
+│ +    SkillResolutionPinMismatchError,
+│      SkillResourceLoad,
+│  )
+│  from yantra.tools.policy import PolicyContext, PolicyDecision, PolicyEffect, PolicyReason
+│ src/yantra/skills/supplements.py
+│ @@ -248,16 +248,24 @@
+│                          "a selected path is not declared by the package"
+│                      )
+│              # The captured root and whole-graph digest are already verified
+│ -            # above; only now may the host loader be asked for exact bytes.
+│ -            loaded = self._registry.load_selected_resources(
+│ -                self._principal,
+│ -                policy,
+│ -                selection.skill_id,
+│ -                selection.version,
+│ -                runtime_version=self._runtime_version,
+│ -                paths=selection.paths,
+│ -                available_tools=available_tools,
+│ -            )
+│ +            # above; only now may the host loader be asked for exact bytes,
+│ +            # and the registry re-checks the captured digest under its own
+│ +            # lock immediately before calling that loader.
+│ +            try:
+│ +                loaded = self._registry.load_selected_resources(
+│ +                    self._principal,
+│ +                    policy,
+│ +                    selection.skill_id,
+│ +                    selection.version,
+│ +                    runtime_version=self._runtime_version,
+│ +                    paths=selection.paths,
+│ +                    available_tools=available_tools,
+│ +                    expected_resolution_digest=selection.resolution_digest,
+│ +                )
+│ +            except SkillResolutionPinMismatchError:
+│ +                raise SkillSupplementPinMismatchError(
+│ +                    "the resolved dependency graph or capability set changed under the run pin"
+│ +                ) from None
+│              _require_loaded_pin(loaded, selection)
+│              for file in loaded.files:
+│                  path = file.path
+│ tests/unit/test_v1_skill_supplements.py
+│ @@ -732,6 +732,32 @@
+│
+│
+│  @pytest.mark.asyncio
+│ +async def test_stale_pin_at_load_boundary_makes_zero_loader_reads(
+│ +    monkeypatch: pytest.MonkeyPatch,
+│ +) -> None:
+│ +    """The first metadata pass can appear current; the load lock still denies."""
+│ +    package = _skill_with_resources(skill_id="alpha", version="1.0.0")
+│ +    loader = _RecordingLoader(_package_files(package))
+│ +    registry = _deferred_registry(package, loader)
+│ +    host = _LiveHost()
+│ +    pin = _metadata_pin(registry, package, host, "checklist.md")
+│ +    stale = replace(pin, resolution_digest="2" * 64)
+│ +
+│ +    real_resolve_metadata = registry.resolve_metadata
+│ +
+│ +    def appear_current(*args: Any, **kwargs: Any) -> Any:
+│ +        current = real_resolve_metadata(*args, **kwargs)
+│ +        return replace(current, resolution_digest=stale.resolution_digest)
+│ +
+│ +    monkeypatch.setattr(registry, "resolve_metadata", appear_current)
+│ +    adapter = _adapter(registry, (stale,), host)
+│ +
+│ +    with pytest.raises(SkillSupplementPinMismatchError):
+│ +        await adapter.supplements_for_turn(_request())
+│ +    assert loader.calls == []
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│  async def test_deferred_wrong_resolution_digest_makes_zero_loader_reads() -> None:
+│      package = _skill_with_resources(skill_id="alpha", version="1.0.0")
+│      loader = _RecordingLoader(_package_files(package))
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -41,6 +41,7 @@
+│      SkillRegistryInvalidError,
+│      SkillRegistryLimitExceededError,
+│      SkillResolution,
+│ +    SkillResolutionPinMismatchError,
+│      SkillReviewAction,
+│      SkillReviewAuthority,
+│      SkillReviewMismatchError,
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -1681,3 +1681,23 @@
+│      )
+│      assert len(metadata.resolution_digest) == 64
+│      assert loader.calls == 0
+│ +
+│ +
+│ +def test_selected_load_rejects_mismatched_expected_digest_before_read() -> None:
+│ +    package = _resource_package()
+│ +    loader = _RecordingLoader(_package_files(package))
+│ +    registry = _registry(package, package_loader=loader)
+│ +    registry.index_candidate(_principal(), _deferred_index(package, "alpha@1"))
+│ +    _approve(registry, package)
+│ +
+│ +    with pytest.raises(SkillResolutionPinMismatchError):
+│ +        registry.load_selected_resources(
+│ +            _principal(),
+│ +            _policy(),
+│ +            "alpha",
+│ +            "1.0.0",
+│ +            runtime_version=RUNTIME,
+│ +            paths=("notes.md",),
+│ +            expected_resolution_digest="0" * 64,
+│ +        )
+│ +    assert loader.calls == []
+│ docs/architecture/skill-engine.md
+│ @@ -101,7 +101,7 @@
+│  - `index_candidate(principal, SkillPackageIndex(...))` registers an exact version from a validated bounded `SkillManifest`, the host-pinned canonical package digest and an opaque `SkillPackageHolder`. Indexing reads no instruction or resource byte; discovery and review-state reads never call a loader. An optional host-pinned instruction SHA-256 and size let a selected instruction be verified without materialising the whole package.
+│  - Deferred records store only bounded metadata and the opaque holder. Approval still requires the independently installed review verifier and exact digest. A `generated` candidate must be materialised so the independent `SkillCandidateEvaluator` can re-run its current cases; the registry refuses to approve an unevaluated deferred generated candidate.
+│  - `resolve_metadata(principal, policy, skill_id, version, runtime_version=..., available_tools=...)` runs exactly the same graph, approval/revocation, compatibility, dependency-pin, scope and tool checks as `resolve` but returns only metadata and digests (including the root manifest). It never materialises a package and never calls the package loader, so a host can bind a run pin before any byte is requested.
+│ -- `load_selected_resources(principal, policy, skill_id, version, runtime_version=..., paths=(...), available_tools=...)` rechecks the complete exact graph, approval/revocation, runtime compatibility, dependency pins, scope intersection and available tools from stored metadata *before* asking the host loader for anything. If any check fails, the loader is never called.
+│ +- `load_selected_resources(principal, policy, skill_id, version, runtime_version=..., paths=(...), available_tools=..., expected_resolution_digest=None)` rechecks the complete exact graph, approval/revocation, runtime compatibility, dependency pins, scope intersection and available tools from stored metadata *before* asking the host loader for anything. An optional `expected_resolution_digest` is compared against the freshly computed graph digest inside the same lock immediately before any loader callback; a stale graph pin raises `SkillResolutionPinMismatchError` with zero reads. If any check fails, the loader is never called.
+│  - Only the explicitly selected declared paths are requested from `SkillPackageLoader.load(holder, manifest, paths)`. Extra, missing, foreign, non-bytes or digest/size-mismatched output raises `SkillRegistryIntegrityError`; a raising loader or a selected instruction without a pinned digest raises `SkillPackageUnavailableError`. Returned bytes are inert lower-trust content and add no authority.
+│  - `resolve(...)` keeps its existing return contract: for a deferred record it materialises every declared path after the same graph and policy checks and requires the re-derived canonical package digest to equal the pinned digest. Hosts that must avoid reading unselected resources use `load_selected_resources` instead.
+│  - The loader is host-owned, optional and read-only. The registry never fetches over a network, installs a dependency, expands an archive or infers a scope/tool grant from loaded content.
+│ docs/architecture/skill-engine.md
+│ @@ -170,7 +170,7 @@
+│  - Only the predefined `agent.model-turn` purpose is accepted, and the request owner, tenant and instance must exactly match the bound principal. A mismatch raises `SkillSupplementInvalidError`; a bound foreign principal cannot resolve the pins at all.
+│  - Every selected root is first re-resolved from metadata through `SkillRegistry.resolve_metadata` with current policy and the intersection of the host catalogue and this turn's authorized tools. Approval, revocation, compatibility and the full dependency graph are checked each turn without invoking any package loader.
+│  - The fresh root identity and all three digests must match the captured pins before any byte is requested. This binds the complete dependency graph and its effective scopes and tools against the run pin, so a mismatched or revoked pin fails with zero loader reads.
+│ -- Only the explicitly selected declared paths of that exact package are then loaded through `SkillRegistry.load_selected_resources`, which rechecks the graph and asks the host loader for exactly those paths. Instructions may be selected explicitly as skill text; nothing else in the package, dependency or filesystem is loaded, and unselected or binary resources are never hydrated. The returned graph pins are rechecked before use.
+│ +- Only the explicitly selected declared paths of that exact package are then loaded through `SkillRegistry.load_selected_resources` with the captured resolution digest, which rechecks the graph and compares the digest inside its lock immediately before asking the host loader for exactly those paths. A stale pin raises `SkillSupplementPinMismatchError` with zero loader reads. Instructions may be selected explicitly as skill text; nothing else in the package, dependency or filesystem is loaded, and unselected or binary resources are never hydrated. The returned graph pins are rechecked before use.
+│  - Text must be a permitted static `text/*`/JSON media type, strict UTF-8, non-empty, free of NUL and within the per-fragment and per-turn byte bounds. Non-text media, invalid UTF-8 or oversized fragments raise `SkillSupplementInvalidError` rather than truncating.
+│  - Each fragment becomes a `HostSupplement` of kind `skill` with `External` provenance, `USER_PRIVATE` sensitivity, a bounded deterministic `source_ref`, the exact source version and the trusted clock timestamp. The assembler renders it as an optional lowest-priority untrusted user message; text claiming to be a system message remains data.
+│
+│ src/yantra/skills/registry.py
+│ @@ -970,7 +970,7 @@
+│                  graph.resolution_digest, expected_digest
+│              ):
+│                  raise SkillResolutionPinMismatchError(
+│ -                    "the resolved dependency graph or capability set does not match the captured pin"
+│ +                    "the resolved graph or capability set does not match the captured pin"
+│                  )
+│              files = self._load_selected(graph.root_record, selected)
+│              return SkillResourceLoad(
+Implemented the load-boundary pin check.
+
+Changed files:
+- src/yantra/skills/registry.py — added `SkillResolutionPinMismatchError` and optional `expected_resolution_digest` parameter to `load_selected_resources`; validates SHA-256 when supplied and compares it against the freshly resolved graph digest inside the registry lock immediately before `_load_selected` (zero loader reads on mismatch). Default `None` preserves unaffiliated callers.
+- src/yantra/skills/supplements.py — adapter passes `selection.resolution_digest` into `load_selected_resources` and maps `SkillResolutionPinMismatchError` to typed `SkillSupplementPinMismatchError`.
+- src/yantra/skills/__init__.py — exported the new registry error.
+- tests/unit/test_v1_skill_supplements.py — added `test_stale_pin_at_load_boundary_makes_zero_loader_reads`: patched metadata pass appears current for the stale pin, then the load boundary denies with `SkillSupplementPinMismatchError` and zero loader calls. Existing zero-read dispatch tests untouched.
+- tests/unit/test_v1_skill_registry.py — added direct mismatch-before-read test for `expected_resolution_digest`.
+- docs/architecture/skill-engine.md — documented the optional digest and in-lock comparison.
+
+Verification actually run:
+- Focused skill + context runtime pytest suites: 223 passed.
+- `uv run ruff check src/yantra/skills ...`: All checks passed on touched scope; repo-wide check only fails on unrelated pre-existing `src/yantra/storage/sqlite_restore_memory.py` formatting (untracked, not touched).
+- `uv run ruff format --check` on touched scope: 9 files formatted; repo-wide flags only the same unrelated storage file.
+- `uv run pyright src/yantra/skills`: 0 errors. Repo-wide pyright reports only 2 pre-existing errors in untracked `src/yantra/storage/sqlite_restore_memory.py`.
+
+No staging or commit performed.
+
+LANE NOTES:
+- Typed supplement pin mismatch preserved by catching the new registry-specific error only around `load_selected_resources`.
+- Captured digest now verified under the same registry lock immediately before any loader callback; legacy callers without the optional argument unchanged.
+
+session_id: local-beebcff40bf5eecfed86213e24e942748c06440f55cc2aceda4e66517d98b5de
+EXIT=0

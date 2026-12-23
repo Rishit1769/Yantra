@@ -1,0 +1,846 @@
+FORCE lane postgres-persistence fresh session (context limit)
+│ src/yantra/storage/postgres_client.py
+│ @@ -36,6 +36,7 @@
+│  import asyncio
+│  import inspect
+│  import json
+│ +import re
+│  from collections.abc import Awaitable, Mapping
+│  from datetime import datetime
+│  from typing import Any, Final, Literal, Protocol, Self, cast
+│ src/yantra/storage/postgres_client.py
+│ @@ -72,11 +72,20 @@
+│  DEFAULT_PAGE_LIMIT: Final = 50
+│  DEFAULT_TIMEOUT_SECONDS: Final = 30.0
+│  MAX_TIMEOUT_SECONDS: Final = 300.0
+│ +# Mirrors the service's bearer-token bound (``MAX_TOKEN_LENGTH`` in
+│ +# ``infra/persistence-service/src/auth.ts``); a longer value is refused locally
+│ +# instead of being transmitted and rejected with a remote 401.
+│ +MAX_BEARER_TOKEN_LENGTH: Final = 8_192
+│
+│  _EVENT_TYPE_PATTERN: Final = r"^[a-z][a-z0-9_.-]{0,127}$"
+│  _SHA256_HEX_PATTERN: Final = r"^[0-9a-f]{64}$"
+│  _OPAQUE_REFERENCE_PATTERN: Final = r"^[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9_.:/-]{1,479}$"
+│  _IDEMPOTENCY_KEY_PATTERN: Final = r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+│ +# The service accepts one non-empty, whitespace-free single-line token. HTTP
+│ +# header values can only carry visible ASCII, so a token with a control,
+│ +# whitespace or non-ASCII character can never round-trip and is rejected before
+│ +# the header is constructed.
+│ +_VISIBLE_ASCII_TOKEN = [REDACTED]"[\x21-\x7e]+")
+│
+│  # Only these error codes may be copied from a service response. Anything else
+│  # is discarded so an arbitrary upstream string is never surfaced.
+│ src/yantra/storage/postgres_client.py
+│ @@ -114,8 +114,16 @@
+│  class TokenSupplier(Protocol):
+│      """Host-supplied source of the current workload bearer token.
+│
+│ -    The supplier is called per request. It may be synchronous or asynchronous;
+│ -    the returned value is used once and never retained by the client.
+│ +    The supplier is called once per request, inside that request's absolute
+│ +    deadline. An asynchronous supplier is awaited within the same deadline, so a
+│ +    slow credential lookup cannot extend the configured wait; if it times out
+│ +    nothing has been transmitted and the failure is a non-committing
+│ +    :class:`PostgresTimeoutError`.
+│ +
+│ +    A synchronous supplier is trusted host code and is called directly on the
+│ +    event loop. It must be local and non-blocking (for example a read from
+│ +    already-loaded memory); a blocking or unbounded synchronous supplier cannot
+│ +    be interrupted by the client deadline.
+│      """
+│
+│      def __call__(self) -> str | Awaitable[str]: ...
+│ src/yantra/storage/postgres_client.py
+│ @@ -219,15 +219,48 @@
+│
+│
+│  class PostgresProtocolError(PostgresClientError):
+│ -    """The service returned a malformed, redirected or incompatible response."""
+│ +    """The service returned a malformed, redirected or incompatible response.
+│ +
+│ +    ``operation_may_have_committed`` is true when a mutating request was already
+│ +    transmitted and the unusable response arrived afterwards: the service may
+│ +    have committed the write even though its reply could not be trusted. The
+│ +    caller must reconcile through the operation's idempotency key rather than
+│ +    assume the mutation failed.
+│ +    """
+│
+│      code = "postgres_protocol_error"
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        message: str,
+│ +        *,
+│ +        operation_may_have_committed: bool = False,
+│ +        http_status: int | None = None,
+│ +        service_error_code: str | None = None,
+│ +    ) -> None:
+│ +        self.operation_may_have_committed = operation_may_have_committed
+│ +        super().__init__(message, http_status=http_status, service_error_code=service_error_code)
+│
+│
+│  def _safe_service_code(value: str | None) -> str | None:
+│      if value is None or value not in _SAFE_SERVICE_CODES:
+│          return None
+│      return value
+│ +
+│ +
+│ +def _validate_bearer_token(token: [REDACTED] -> str:
+│ +    """Return a usable bearer token or raise the generic redacted failure.
+│ +
+│ +    The rules mirror ``BearerTokenAuthenticator`` in the service: exactly one
+│ +    non-empty, whitespace-free token of at most :data:`MAX_BEARER_TOKEN_LENGTH`
+│ +    characters, restricted here to visible ASCII because anything else cannot be
+│ +    carried in an HTTP header. The message never includes the rejected value.
+│ +    """
+│ +    if not isinstance(token, str) or not 0 < len(token) <= MAX_BEARER_TOKEN_LENGTH:
+│ +        raise PostgresAuthorizationError("persistence workload token is unavailable")
+│ +    if _VISIBLE_ASCII_TOKEN.fullmatch(token) is None:
+│ +        raise PostgresAuthorizationError("persistence workload token is unavailable")
+│ +    return token
+│
+│
+│  def _require_wire_version(value: str) -> str:
+│ src/yantra/storage/postgres_client.py
+│ @@ -602,13 +602,17 @@
+│
+│
+│  def _validate_response[WireModelT: BaseModel](
+│ -    model: type[WireModelT], payload: Mapping[str, JsonValue]
+│ +    model: type[WireModelT],
+│ +    payload: Mapping[str, JsonValue],
+│ +    *,
+│ +    operation_may_have_committed: bool = False,
+│  ) -> WireModelT:
+│      try:
+│          return model.model_validate(payload)
+│      except ValidationError:
+│          raise PostgresProtocolError(
+│ -            "persistence service response did not match the v1 contract"
+│ +            "persistence service response did not match the v1 contract",
+│ +            operation_may_have_committed=operation_may_have_committed,
+│          ) from None
+│
+│
+│ @@ -627,13 +631,19 @@
+│      return encoded
+│
+│
+│ -def _parse_object(body: bytes) -> dict[str, JsonValue]:
+│ +def _parse_object(body: bytes, *, operation_may_have_committed: bool = False) -> dict[str, JsonValue]:
+│      try:
+│          decoded: Any = json.loads(body)
+│      except (UnicodeDecodeError, json.JSONDecodeError):
+│ -        raise PostgresProtocolError("persistence service returned invalid JSON") from None
+│ +        raise PostgresProtocolError(
+│ +            "persistence service returned invalid JSON",
+│ +            operation_may_have_committed=operation_may_have_committed,
+│ +        ) from None
+│      if not isinstance(decoded, dict):
+│ -        raise PostgresProtocolError("persistence service returned an unexpected JSON root")
+│ +        raise PostgresProtocolError(
+│ +            "persistence service returned an unexpected JSON root",
+│ +            operation_may_have_committed=operation_may_have_committed,
+│ +        )
+│      return cast("dict[str, JsonValue]", decoded)
+│
+│
+│ src/yantra/storage/postgres_client.py
+│ @@ -631,7 +631,9 @@
+│      return encoded
+│
+│
+│ -def _parse_object(body: bytes, *, operation_may_have_committed: bool = False) -> dict[str, JsonValue]:
+│ +def _parse_object(
+│ +    body: bytes, *, operation_may_have_committed: bool = False
+│ +) -> dict[str, JsonValue]:
+│      try:
+│          decoded: Any = json.loads(body)
+│      except (UnicodeDecodeError, json.JSONDecodeError):
+│ src/yantra/storage/postgres_client.py
+│ @@ -1077,11 +1077,16 @@
+│              token = [REDACTED]
+│              if inspect.isawaitable(token):
+│                  token = await token
+│ +        except TimeoutError:
+│ +            # A supplier with its own deadline expired before anything was sent;
+│ +            # no request can have been transmitted, so nothing may have committed.
+│ +            raise PostgresTimeoutError(
+│ +                "persistence workload token acquisition timed out",
+│ +                operation_may_have_committed=False,
+│ +            ) from None
+│          except Exception:
+│              raise PostgresAuthorizationError("persistence workload token is unavailable") from None
+│ -        if not token or any(character.isspace() for character in token):
+│ -            raise PostgresAuthorizationError("persistence workload token is unavailable")
+│ -        return token
+│ +        return _validate_bearer_token(token)
+│
+│      async def _request(
+│          self,
+│ @@ -1093,20 +1098,32 @@
+│          mutation: bool = False,
+│          authenticated: bool = True,
+│      ) -> dict[str, JsonValue]:
+│ -        headers: dict[str, str] = {"X-Yantra-Api-Version": API_VERSION}
+│ -        if authenticated:
+│ -            token = await self._resolve_token()
+│ -            # The token is used once here and never stored on the client.
+│ -            headers["Authorization"] = f"Bearer {token}"
+│ +        headers: dict[str, str] = {
+│ +            "X-Yantra-Api-Version": API_VERSION,
+│ +            # Ask for an identity (unencoded) body: the client bounds the raw
+│ +            # bytes it reads and refuses a compressed response rather than let
+│ +            # HTTPX expand a small compressed payload past that bound.
+│ +            "Accept-Encoding": "identity",
+│ +        }
+│          content: bytes | None = None
+│          if body is not None:
+│              content = _encode_json(body, self._max_request_bytes)
+│              headers["Content-Type"] = "application/json"
+│
+│ +        # One absolute deadline covers token acquisition, connect, send and the
+│ +        # bounded response read. ``request_dispatched`` records whether the
+│ +        # request was handed to the transport, so a deadline that expires while
+│ +        # only local work was pending is never reported as a possible commit.
+│ +        request_dispatched = False
+│          status: int
+│          body_bytes: bytes
+│          try:
+│              async with asyncio.timeout(self._timeout_seconds):
+│ +                if authenticated:
+│ +                    token = await self._resolve_token()
+│ +                    # The token is used once here and never stored on the client.
+│ +                    headers["Authorization"] = f"Bearer {token}"
+│ +                request_dispatched = True
+│                  async with self._client.stream(
+│                      method,
+│                      path,
+│ @@ -1118,11 +1135,11 @@
+│                      ),
+│                  ) as response:
+│                      status = response.status_code
+│ -                    body_bytes = await self._read_bounded(response)
+│ +                    body_bytes = await self._read_bounded(response, mutation=mutation)
+│          except TimeoutError:
+│              raise PostgresTimeoutError(
+│                  "persistence service request exceeded its deadline",
+│ -                operation_may_have_committed=mutation,
+│ +                operation_may_have_committed=mutation if request_dispatched else False,
+│              ) from None
+│          except (httpx.ConnectTimeout, httpx.PoolTimeout):
+│              raise PostgresTransportError(
+│ @@ -1147,27 +1164,40 @@
+│
+│          if not 200 <= status < 300:
+│              self._raise_for_status(status, _try_parse_object(body_bytes), mutation=mutation)
+│ -        return _parse_object(body_bytes)
+│ -
+│ -    async def _read_bounded(self, response: httpx.Response) -> bytes:
+│ … omitted 41 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/postgres_client.py
+│ @@ -812,7 +812,9 @@
+│              body=self._body(request),
+│              mutation=True,
+│          )
+│ -        session = _validate_response(_SessionEnvelope, payload).session
+│ +        session = _validate_response(
+│ +            _SessionEnvelope, payload, operation_may_have_committed=True
+│ +        ).session
+│          self._require_scope(session.owner_id, session.tenant_id)
+│          return session
+│
+│ src/yantra/storage/postgres_client.py
+│ @@ -857,11 +857,19 @@
+│              body=self._body(request),
+│              mutation=True,
+│          )
+│ -        message = _validate_response(_MessageEnvelope, payload).message
+│ +        message = _validate_response(
+│ +            _MessageEnvelope, payload, operation_may_have_committed=True
+│ +        ).message
+│          if message.session_id != session_id:
+│ -            raise PostgresProtocolError("persistence service returned a different session")
+│ +            raise PostgresProtocolError(
+│ +                "persistence service returned a different session",
+│ +                operation_may_have_committed=True,
+│ +            )
+│          if run_id is not None and message.run_id != run_id:
+│ -            raise PostgresProtocolError("persistence service returned a different run")
+│ +            raise PostgresProtocolError(
+│ +                "persistence service returned a different run",
+│ +                operation_may_have_committed=True,
+│ +            )
+│          return message
+│
+│      async def list_messages(
+│ src/yantra/storage/postgres_client.py
+│ @@ -921,11 +921,17 @@
+│              body=self._body(request),
+│              mutation=True,
+│          )
+│ -        run = _validate_response(_RunEnvelope, payload).run
+│ +        run = _validate_response(_RunEnvelope, payload, operation_may_have_committed=True).run
+│          if run.session_id != session_id:
+│ -            raise PostgresProtocolError("persistence service returned a different session")
+│ +            raise PostgresProtocolError(
+│ +                "persistence service returned a different session",
+│ +                operation_may_have_committed=True,
+│ +            )
+│          if run_id is not None and run.run_id != run_id:
+│ -            raise PostgresProtocolError("persistence service returned a different run")
+│ +            raise PostgresProtocolError(
+│ +                "persistence service returned a different run",
+│ +                operation_may_have_committed=True,
+│ +            )
+│          self._require_scope(run.owner_id, run.tenant_id)
+│          return run
+│
+│ src/yantra/storage/postgres_client.py
+│ @@ -1001,21 +1001,44 @@
+│              body=self._body(request),
+│              mutation=True,
+│          )
+│ -        result = _validate_response(_TransitionEnvelope, payload).transition
+│ +        result = _validate_response(
+│ +            _TransitionEnvelope, payload, operation_may_have_committed=True
+│ +        ).transition
+│          if result.run_id != run_id:
+│ -            raise PostgresProtocolError("persistence service returned a different run")
+│ +            raise PostgresProtocolError(
+│ +                "persistence service returned a different run",
+│ +                operation_may_have_committed=True,
+│ +            )
+│          if session_id is not None and result.session_id != session_id:
+│ -            raise PostgresProtocolError("persistence service returned a different session")
+│ +            raise PostgresProtocolError(
+│ +                "persistence service returned a different session",
+│ +                operation_may_have_committed=True,
+│ +            )
+│          if result.idempotency_key != idempotency_key:
+│ -            raise PostgresProtocolError("persistence service returned a different idempotency key")
+│ +            raise PostgresProtocolError(
+│ +                "persistence service returned a different idempotency key",
+│ +                operation_may_have_committed=True,
+│ +            )
+│          if result.state != next_state:
+│ -            raise PostgresProtocolError("persistence service returned a different state")
+│ +            raise PostgresProtocolError(
+│ +                "persistence service returned a different state",
+│ +                operation_may_have_committed=True,
+│ +            )
+│          if result.version != expected_next_version:
+│ -            raise PostgresProtocolError("persistence service returned a different version")
+│ +            raise PostgresProtocolError(
+│ +                "persistence service returned a different version",
+│ +                operation_may_have_committed=True,
+│ +            )
+│          if result.event_sequence != expected_event_sequence:
+│ -            raise PostgresProtocolError("persistence service returned a different event sequence")
+│ +            raise PostgresProtocolError(
+│ +                "persistence service returned a different event sequence",
+│ +                operation_may_have_committed=True,
+│ +            )
+│          if checkpoint is not None and result.checkpoint_id != checkpoint.checkpoint_id:
+│ -            raise PostgresProtocolError("persistence service returned a different checkpoint")
+│ +            raise PostgresProtocolError(
+│ +                "persistence service returned a different checkpoint",
+│ +                operation_may_have_committed=True,
+│ +            )
+│          return result
+│
+│      # -- events (reference-only) ----------------------------------------
+│ src/yantra/storage/postgres_client.py
+│ @@ -1071,9 +1071,14 @@
+│              body=self._body(request),
+│              mutation=True,
+│          )
+│ -        event = _validate_response(_EventEnvelope, payload).event
+│ +        event = _validate_response(
+│ +            _EventEnvelope, payload, operation_may_have_committed=True
+│ +        ).event
+│          if event.run_id != run_id:
+│ -            raise PostgresProtocolError("persistence service returned a different run")
+│ +            raise PostgresProtocolError(
+│ +                "persistence service returned a different run",
+│ +                operation_may_have_committed=True,
+│ +            )
+│          return event
+│
+│      async def list_events(
+│ src/yantra/storage/postgres_client.py
+│ @@ -1318,6 +1318,7 @@
+│      "DEFAULT_PAGE_LIMIT",
+│      "DEFAULT_TIMEOUT_SECONDS",
+│      "EventReference",
+│ +    "MAX_BEARER_TOKEN_LENGTH",
+│      "MAX_PAGE_LIMIT",
+│      "MAX_REQUEST_BYTES",
+│      "MAX_RESPONSE_BYTES",
+│ src/yantra/storage/postgres_client.py
+│ @@ -18,17 +18,23 @@
+│    ignored when the internal HTTPX client is built.
+│  * Redirects are never followed; every route is fixed and every identifier is a
+│    validated UUID interpolated into the path.
+│ -* The workload token is obtained per request from an injected host supplier,
+│ -  placed only in the ``Authorization`` header, never in a URL and never stored
+│ -  on the client or surfaced in representations or errors.
+│ +* The workload token is obtained per request from an injected host supplier
+│ +  inside the request's single absolute deadline, validated against the
+│ +  service's bounded ASCII bearer syntax before the header is built, and placed
+│ +  only in the ``Authorization`` header. It is never in a URL, never stored on
+│ +  the client and never surfaced in representations or errors.
+│  * Request and response bodies are bounded, waits are bounded, response shape and
+│    schema version are validated, and owner/tenant expectations come from the
+│ -  trusted :class:`~yantra.core.identity.Principal`.
+│ +  trusted :class:`~yantra.core.identity.Principal`. Requests ask for an identity
+│ +  encoding and a compressed or oversized response is rejected before it is
+│ +  decoded, so the raw byte bound holds.
+│
+│  A timed-out mutation is ambiguous: the service may have committed it. The
+│  client never retries implicitly and raises :class:`PostgresTimeoutError` with
+│  ``operation_may_have_committed`` so the caller can reconcile through the
+│ -operation's idempotency key instead of duplicating work.
+│ +operation's idempotency key instead of duplicating work. A mutation whose reply
+│ +arrived but could not be trusted (oversized, compressed, malformed or
+│ +schema-inconsistent) raises :class:`PostgresProtocolError` with the same flag.
+│  """
+│
+│  from __future__ import annotations
+│ /Users/rishitsingh/.hermes/cache/scratch/probe_httpx.py
+│ @@ -0,0 +1,15 @@
+│ +import asyncio
+│ +
+│ +import httpx
+│ +
+│ +
+│ +async def main() -> None:
+│ +    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"a": 1}))
+│ +
+│ +    async with httpx.AsyncClient(base_url="https://x.test", transport=transport) as client:
+│ +        async with client.stream("GET", "/v1/health") as response:
+│ +            print("consumed", response.is_stream_consumed, "closed", response.is_closed)
+│ +            print("has _content", hasattr(response, "_content"))
+│ +
+│ +
+│ +asyncio.run(main())
+│ src/yantra/storage/postgres_client.py
+│ @@ -1240,6 +1240,16 @@
+│                  ) from None
+│          chunks: list[bytes] = []
+│          size = 0
+│ +        if response.is_stream_consumed:
+│ +            # A pre-buffered transport (the trusted fixture seam) already holds
+│ +            # the body; the same raw bound still applies to those bytes.
+│ +            buffered = response.content
+│ +            if len(buffered) > self._max_response_bytes:
+│ +                raise PostgresProtocolError(
+│ +                    "persistence service response exceeds the configured limit",
+│ +                    operation_may_have_committed=mutation,
+│ +                )
+│ +            return buffered
+│          # ``aiter_raw`` yields the bytes as received; ``aiter_bytes`` would apply
+│          # content decoding first and defeat the raw byte bound.
+│          async for chunk in response.aiter_raw():
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -965,6 +965,298 @@
+│      assert raised.value.operation_may_have_committed is True
+│
+│
+│ +# -- workload-token deadline and syntax -------------------------------------
+│ +
+│ +
+│ +async def test_async_token_supplier_wait_is_bounded_and_non_committing() -> None:
+│ +    calls: list[httpx.Request] = []
+│ +
+│ +    def handler(request: httpx.Request) -> httpx.Response:
+│ +        calls.append(request)
+│ +        return httpx.Response(201, json=_session_payload())
+│ +
+│ +    async def slow_supplier() -> str:
+│ +        await asyncio.sleep(0.3)
+│ +        return TOKEN
+│ +
+│ +    client = PostgresServiceClient(
+│ +        BASE_URL,
+│ +        principal=PRINCIPAL,
+│ +        token_supplier=slow_supplier,
+│ +        transport=httpx.MockTransport(handler),
+│ +        timeout_seconds=0.05,
+│ +    )
+│ +    try:
+│ +        with pytest.raises(PostgresTimeoutError) as raised:
+│ +            await client.create_session(retention_policy="standard")
+│ +    finally:
+│ +        await client.aclose()
+│ +
+│ +    # Nothing was transmitted, so a mutation cannot have committed.
+│ +    assert raised.value.operation_may_have_committed is False
+│ +    assert raised.value.retryable is True
+│ +    assert calls == []
+│ +
+│ +
+│ +async def test_supplier_and_request_share_one_absolute_deadline() -> None:
+│ +    calls: list[httpx.Request] = []
+│ +
+│ +    async def handler(request: httpx.Request) -> httpx.Response:
+│ +        calls.append(request)
+│ +        await asyncio.sleep(0.15)
+│ +        return httpx.Response(201, json=_session_payload())
+│ +
+│ +    async def moderately_slow_supplier() -> str:
+│ +        await asyncio.sleep(0.15)
+│ +        return TOKEN
+│ +
+│ +    # 0.15 s + 0.15 s is longer than the single 0.25 s budget; each phase alone
+│ +    # would fit, so success here would prove two separate deadlines.
+│ +    client = PostgresServiceClient(
+│ +        BASE_URL,
+│ +        principal=PRINCIPAL,
+│ +        token_supplier=moderately_slow_supplier,
+│ +        transport=httpx.MockTransport(handler),
+│ +        timeout_seconds=0.25,
+│ +    )
+│ +    try:
+│ +        with pytest.raises(PostgresTimeoutError) as raised:
+│ +            await client.create_session(retention_policy="standard")
+│ +    finally:
+│ +        await client.aclose()
+│ +
+│ +    assert raised.value.operation_may_have_committed is True
+│ +    assert len(calls) == 1
+│ +
+│ +
+│ +async def test_supplier_raised_timeout_is_typed_and_non_committing() -> None:
+│ +    calls: list[httpx.Request] = []
+│ +
+│ +    def handler(request: httpx.Request) -> httpx.Response:
+│ +        calls.append(request)
+│ +        return httpx.Response(201, json=_session_payload())
+│ +
+│ +    async def timed_out_supplier() -> str:
+│ +        raise TimeoutError("fixture supplier deadline")
+│ +
+│ +    client = PostgresServiceClient(
+│ … omitted 220 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -9,7 +9,7 @@
+│
+│  import asyncio
+│  import json
+│ -from collections.abc import Awaitable, Callable
+│ +from collections.abc import AsyncIterator, Awaitable, Callable
+│  from datetime import UTC, datetime
+│  from typing import Any, cast
+│  from uuid import UUID
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -1127,7 +1127,7 @@
+│      def __init__(self, chunks: list[bytes]) -> None:
+│          self._chunks = chunks
+│
+│ -    async def __aiter__(self) -> Any:
+│ +    async def __aiter__(self) -> AsyncIterator[bytes]:
+│          for chunk in self._chunks:
+│              yield chunk
+│
+│ /Users/rishitsingh/.hermes/cache/scratch/probe_gzip.py
+│ @@ -0,0 +1,30 @@
+│ +import asyncio
+│ +import traceback
+│ +
+│ +import httpx
+│ +
+│ +
+│ +async def main() -> None:
+│ +    transport = httpx.MockTransport(
+│ +        lambda request: httpx.Response(
+│ +            201,
+│ +            headers={"content-encoding": "gzip"},
+│ +            content=b"plain bytes",
+│ +        )
+│ +    )
+│ +
+│ +    async with httpx.AsyncClient(base_url="https://x.test", transport=transport) as client:
+│ +        try:
+│ +            async with client.stream("POST", "/v1/sessions", json={"a": 1}) as response:
+│ +                print("status", response.status_code)
+│ +                print("encoding", response.headers.get("content-encoding"))
+│ +                print("consumed", response.is_stream_consumed)
+│ +                try:
+│ +                    print("content", response.content)
+│ +                except Exception:
+│ +                    traceback.print_exc()
+│ +        except Exception:
+│ +            traceback.print_exc()
+│ +
+│ +
+│ +asyncio.run(main())
+│ src/yantra/storage/postgres_client.py
+│ @@ -1185,7 +1185,16 @@
+│                      ),
+│                  ) as response:
+│                      status = response.status_code
+│ -                    body_bytes = await self._read_bounded(response, mutation=mutation)
+│ +                    try:
+│ +                        body_bytes = await self._read_bounded(response, mutation=mutation)
+│ +                    except PostgresProtocolError:
+│ +                        # A non-2xx status stays authoritative even when its error
+│ +                        # body cannot be trusted; the mapping is preserved without
+│ +                        # an optional service code. A 2xx body is the result, so an
+│ +                        # unusable one must surface.
+│ +                        if 200 <= status < 300:
+│ +                            raise
+│ +                        body_bytes = b""
+│          except TimeoutError:
+│              raise PostgresTimeoutError(
+│                  "persistence service request exceeded its deadline",
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -1137,10 +1137,12 @@
+│
+│      def handler(request: httpx.Request) -> httpx.Response:
+│          seen["accept_encoding"] = request.headers.get("accept-encoding")
+│ +        # Streamed so the fixture never decodes the body; a client that read it
+│ +        # would hit a decoding failure instead of rejecting the encoding.
+│          return httpx.Response(
+│              201,
+│              headers={"content-encoding": "gzip"},
+│ -            content=b"plain bytes that were never actually compressed",
+│ +            stream=_ChunkedBody([b"\x1f\x8b\x08\x00not-actually-gzip"]),
+│          )
+│
+│      client = _client(handler)
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -1160,8 +1160,6 @@
+│
+│
+│  async def test_streamed_response_is_bounded_by_raw_bytes() -> None:
+│ -    def handler(request: httpx.Request) -> httpx.Response:
+│ -        return httpx.Response(200, stream=_ChunkedBody([b'{"schemaVersion":"1",', b'"x":"' + b"y" * 64]))
+│
+│      client = PostgresServiceClient(
+│          BASE_URL,
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -1159,7 +1159,33 @@
+│      assert raised.value.operation_may_have_committed is True
+│
+│
+│ +async def test_compressed_error_body_preserves_the_stable_status_mapping() -> None:
+│ +    def handler(request: httpx.Request) -> httpx.Response:
+│ +        return httpx.Response(
+│ +            409,
+│ +            headers={"content-encoding": "gzip"},
+│ +            stream=_ChunkedBody([b"\x1f\x8b\x08\x00not-actually-gzip"]),
+│ +        )
+│ +
+│ +    client = _client(handler)
+│ +    try:
+│ +        with pytest.raises(PostgresConflictError) as raised:
+│ +            await client.create_session(retention_policy="standard")
+│ +    finally:
+│ +        await client.aclose()
+│ +
+│ +    # The status still maps, without an optional service code from the
+│ +    # undecodable body.
+│ +    assert raised.value.http_status == 409
+│ +    assert raised.value.service_error_code is None
+│ +
+│ +
+│  async def test_streamed_response_is_bounded_by_raw_bytes() -> None:
+│ +    def handler(request: httpx.Request) -> httpx.Response:
+│ +        return httpx.Response(
+│ +            200,
+│ +            stream=_ChunkedBody([b'{"schemaVersion":"1",', b'"x":"' + b"y" * 64]),
+│ +        )
+│
+│      client = PostgresServiceClient(
+│          BASE_URL,
+│ docs/database/postgres-python-client.md
+│ @@ -21,11 +21,13 @@
+│  | Offline contract tests over `httpx.MockTransport` | Implemented in `tests/unit/test_v1_postgres_client.py` |
+│  | TLS verification, redirect denial and ambient-proxy opt-out | Implemented through the internally owned HTTPX client |
+│  | Injected per-request workload token supplier | Implemented; the token is never stored, logged or placed in a URL |
+│ +| Bounded ASCII bearer-token validation | Implemented; invalid tokens fail locally with a generic redacted error |
+│  | Principal owner/tenant assertions and returned-scope checks | Implemented |
+│  | Typed error mapping, response schema/version validation and bounds | Implemented |
+│  | Full `Storage` adapter, capability negotiation, lifecycle | Not implemented; separate task |
+│  | Live cross-language interop against a running service | Not tested here; all tests are offline |
+│  | Effect-journal, memory-search and lease routes | Not present in the service contract; not implemented |
+│ +| Custom/private trust roots | Not implemented; the optional `transport=` parameter is a trusted in-process fixture seam, not a user-facing CA setting |
+│
+│  ## Usage
+│
+│ docs/database/postgres-python-client.md
+│ @@ -60,8 +60,15 @@
+│  ```
+│
+│  `load_token` is host code. It may read a workload credential from memory, a
+│ -secret manager or an agent, but the client calls it per request and does not
+│ -retain the result.
+│ +secret manager or an agent, but the client calls it once per request, inside
+│ +that request's single absolute deadline, and does not retain the result. An
+│ +asynchronous supplier's wait counts against the same deadline as the HTTP call:
+│ +a slow or stalled lookup cannot extend the configured wait, and because nothing
+│ +was transmitted the resulting `PostgresTimeoutError` reports
+│ +`operation_may_have_committed=False`. A synchronous supplier is trusted host
+│ +code invoked directly on the event loop, so it must be local and non-blocking
+│ +(for example, reading an already-loaded value); the client deadline cannot
+│ +interrupt a blocking one.
+│
+│  ## Operations
+│
+│ docs/database/postgres-python-client.md
+│ @@ -109,17 +109,32 @@
+│  - **Fixed routes and safe identifiers.** Every path is a constant template and
+│    every identifier is a validated `UUID`.
+│  - **Token hygiene.** The `Authorization` header is built per request from the
+│ -  injected supplier. The token never appears in a URL, the client stores only
+│ +  injected supplier. Before the header is constructed the token must be a single
+│ +  non-empty value of at most 8,192 visible-ASCII characters with no whitespace —
+│ +  the service's bearer syntax and length bound. A missing, non-string, empty,
+│ +  whitespace-bearing, non-ASCII or over-long value raises the same generic
+│ +  `PostgresAuthorizationError` ("token is unavailable") without echoing it, and
+│ +  no request is sent. The token never appears in a URL, the client stores only
+│    the supplier, `__repr__` omits credentials, and public errors use fixed
+│    messages rather than upstream bodies. `health()` omits the header entirely.
+│ +- **Identity encoding.** Every request sends `Accept-Encoding: identity`. A
+│ +  response carrying any other `Content-Encoding` is rejected as
+│ +  `PostgresProtocolError` before it is decoded, so HTTPX cannot expand a small
+│ +  compressed payload into a large in-memory body ahead of the byte bound.
+│  - **Identity from the host.** Owner and tenant come from the trusted
+│    `Principal`. They are sent only as optional cross-check assertions, and every
+│    returned session/run is checked against the same owner/tenant; a foreign
+│    record raises `PostgresAuthorizationError`.
+│  - **Bounded input and output.** Request bodies are limited to 1 MiB of UTF-8
+│ -  and rejected locally before sending. Response bodies are read in chunks up to
+│ -  1 MiB. Page cursors are non-negative and page limits are 1–200. Default wait
+│ -  is 30 s; the configurable maximum is 300 s.
+│ +  and rejected locally before sending. Response bodies are read as raw bytes in
+│ +  chunks up to 1 MiB. Page cursors are non-negative and page limits are 1–200.
+│ +  The wait is one absolute deadline covering token acquisition, connect, send
+│ +  and the bounded read: default 30 s, configurable maximum 300 s.
+│ +- **Trusted transport seam.** The optional `transport=` argument exists for
+│ +  offline tests and host-owned transports. It bypasses the internally built
+│ +  TLS policy, so it must only ever be supplied by trusted host code, never from
+│ +  configuration or model output. No custom trust root or insecure-TLS switch is
+│ +  offered; the internal client keeps certificate and hostname verification on.
+│
+│  ## Errors
+│
+│ docs/database/postgres-python-client.md
+│ @@ -152,11 +152,14 @@
+│  | Unhandled service failure (5xx) | `PostgresServerError` | `postgres_server_error` |
+│  | Deadline expired (transport timeout or HTTP 408/504) | `PostgresTimeoutError` | `postgres_timeout` |
+│  | Connect/transport failure | `PostgresTransportError` | `postgres_transport_error` |
+│ -| Malformed JSON, redirect, unknown shape or schema version | `PostgresProtocolError` | `postgres_protocol_error` |
+│ +| Malformed JSON, redirect, compressed/oversized body, unknown shape or schema version | `PostgresProtocolError` | `postgres_protocol_error` |
+│
+│  Errors expose `http_status` and, for known values only, `service_error_code`.
+│  An arbitrary upstream `error.code` is discarded. Response bodies, SQL, row
+│ -contents and credentials are never echoed.
+│ +contents and credentials are never echoed. A non-2xx response whose error body
+│ +cannot be read within the bounds (compressed, oversized, malformed) still maps
+│ +from its status alone, with `service_error_code=None`, so 401/403/404/409
+│ +semantics do not degrade into a protocol error.
+│
+│  ## Ambiguous mutations
+│
+│ docs/database/postgres-python-client.md
+│ @@ -179,6 +179,15 @@
+│  Connect failures are reported as `PostgresTransportError` with
+│  `operation_may_have_committed=False`, because no request reached the service.
+│
+│ +A mutation can also be transmitted and then answered with something unusable: an
+│ +oversized, compressed, malformed-JSON or schema-inconsistent 2xx response. Those
+│ +raise `PostgresProtocolError` with `operation_may_have_committed=True`, because
+│ +the commit may be durable even though the reply could not be trusted. Reconcile
+│ +exactly as for a timeout; do not assume the write failed. A deadline that
+│ +expires before the request is handed to the transport (for example while an
+│ +async token supplier is still waiting) is reported with
+│ +`operation_may_have_committed=False`.
+│ +
+│  ## Response validation
+│
+│  Every data envelope must carry `schemaVersion: "1"`; health must carry the
+│ docs/database/postgres-python-client.md
+│ @@ -196,7 +196,9 @@
+│  times, and check that a page's `count` equals the returned item count. A
+│  transition result must match the requested run, session (when supplied), state,
+│  version, event sequence, idempotency key and checkpoint. Any mismatch or schema
+│ -drift is `PostgresProtocolError`, never a partially trusted result.
+│ +drift is `PostgresProtocolError`, never a partially trusted result. Compressed
+│ +responses are refused before decoding and bodies are bounded on the raw bytes
+│ +received, not on a post-decompression size.
+│
+│  ## Limitations
+│
+│ docs/database/postgres-python-client.md
+│ @@ -226,13 +226,13 @@
+│  uv run pytest -q
+│  ```
+│
+│ -Observed on macOS arm64 with HTTPX 0.28.1, Pydantic 2.14.0 and the project
+│ -`uv` environment:
+│ -
+│ -- Focused client suite: **45 passed**.
+│ -- Full repository suite: **1684 passed** at the time of the run.
+│ +Observed on macOS arm64 with Python 3.12.15, HTTPX 0.28.1, Pydantic 2.14.0 and
+│ +the project `uv` environment:
+│ +
+│ +- Focused client suite: **64 passed**.
+│ +- Full repository suite: **1769 passed** at the time of the run.
+│  - Ruff check and format check: clean.
+│ -- Strict Pyright on the client module: **0 errors, 0 warnings**.
+│ +- Strict Pyright: **0 errors, 0 warnings**.
+│
+│  The focused suite covers unsafe base URLs, TLS/redirect/proxy policy, token
+│  redaction, missing auth, 401/403 mapping, not-found, conflict, unavailable,
+│ @@ -240,4 +240,11 @@
+│  validation, schema-version and unknown-field rejection, count mismatch, session
+│  and run scope checks, message/event reference shapes, transition request/response
+│  shape, exact-replay passthrough, mutation/read timeout ambiguity, HTTP 408
+│ -deadline status ambiguity and connect failure classification.
+│ +deadline status ambiguity, connect failure classification, a delayed async token
+│ +supplier bounded by the single request deadline, supplier-raised timeouts,
+│ +malformed/short/long/non-ASCII/non-string token rejection before send, the
+│ +maximum accepted token length, identity-encoding requests, compressed-response
+│ +rejection before decoding (with the stable 409 mapping preserved for an
+│ +undecodable error body), raw-byte bounds on a streamed response, and
+│ +post-transmit uncertainty for malformed, oversized or invalid-JSON mutation
+│ +responses.
+Done. The client, its tests and its doc page are corrected; nothing committed.
+
+## Changed files (all still untracked, as found)
+
+- `src/yantra/storage/postgres_client.py`
+  - `PostgresProtocolError` now carries `operation_may_have_committed`.
+  - New `MAX_BEARER_TOKEN_LENGTH=*** and `_validate_bearer_token()`: visible-ASCII (`\x21-\x7e`), non-empty, ≤ 8,192 chars, rejected before the `Authorization` header is built with the same generic `PostgresAuthorizationError` ("token is unavailable") that never echoes the value. Non-string, empty, whitespace, non-ASCII, control and over-long tokens are refused with zero requests sent (the old code also crashed with `AttributeError` on non-str supplier output).
+  - Token resolution moved inside the one `asyncio.timeout` that also covers connect/send/read. A `TimeoutError` (outer deadline or raised inside the supplier) before the transport is entered raises `PostgresTimeoutError(operation_may_have_committed=False, retryable=True)`; a `request_dispatched` flag keeps that distinction after a 0.15 s supplier + 0.15 s response budget test.
+  - Every request sends `Accept-Encoding: identity`; `_read_bounded` rejects any non-identity `Content-Encoding` before reading, bounds `Content-Length` and raw streamed bytes via `aiter_raw()` (pre-buffered fixture responses are bounded through `response.content`), all flagged for mutations.
+  - `_parse_object`, `_validate_response` and the post-shape binding checks in all five mutation methods pass `operation_may_have_committed=True`, so a transmitted mutation answered with invalid JSON, an oversized body or a schema-inconsistent 2xx reports uncertainty. Reads remain `False`.
+  - Non-2xx error bodies that cannot be decoded stay mapped from status alone with `service_error_code=None`, preserving 401/403/404/409 shapes.
+  - `TokenSupplier` docstring documents the async wait as bounded and the sync form as trusted, local, non-blocking.
+- `tests/unit/test_v1_postgres_client.py` — 19 new cases (45 → 64): delayed supplier, shared absolute deadline, supplier-raised timeout, 10 malformed-token shapes, max-length token, identity-encoding request, compressed 2xx (streamed, never decoded), compressed 409 mapping, raw-byte bound on a real async stream, malformed/oversized/invalid-JSON mutation responses flagged, malformed read not flagged.
+- `docs/database/postgres-python-client.md` — status table, token/deadline/identity-encoding/trusted-seam posture, error table, ambiguity section, response validation, verified counts and coverage list.
+
+## Verification actually run
+
+```
+uv run pytest tests/unit/test_v1_postgres_client.py -q   -> 64 passed in 0.44s
+uv run ruff check src/.../postgres_client.py tests/...    -> All checks passed!
+uv run ruff format --check ...                            -> 2 files already formatted
+uv run pyright                                            -> 0 errors, 0 warnings, 0 informations
+uv run pytest -q                                          -> 1769 passed in 124.04s (exit 0)
+```
+
+One earlier full-suite run in the same window reported 69 failures, all in `tests/unit/test_v1_sqlite_wal_pressure.py` (another lane's uncommitted SQLite/WAL work). That file passes standalone 10/10 twice and the full rerun passed, so it is timing-sensitive and unrelated to this module; flagged rather than hidden.
+
+## Assumptions (conservative reading)
+
+- No private trust-root option was added; `transport=` is documented as a trusted in-process fixture/host seam, and no insecure-TLS switch exists.
+- Bearer syntax = 1–8,192 visible-ASCII, no whitespace, mirroring the service's `MAX_TOKEN_LENGTH=8192` and `^\S+$` while restricting to what an HTTP header can carry.
+- A deadline expiring after the request is handed to the transport is treated as possibly committed for mutations; HTTPX connect/pool timeouts remain non-committing.
+
+LANE NOTES: service-side token bound is `MAX_TOKEN_LENGTH = 8_192` in `infra/persistence-service/src/auth.ts`; no compression support exists server-side, so `identity` is safe to require. Routes, status mapping and `operation_may_have_committed` semantics on timeout/transport errors are unchanged. Outstanding: cross-language interop and the remaining storage-client tasks; `dream_build.md` and all other lanes' files were left untouched.
+
+session_id: local-dba3c6480503fab42893a67e4b344554bee96873078f3bbafce84f1b93261b51
+EXIT=0

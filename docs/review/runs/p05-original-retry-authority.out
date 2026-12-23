@@ -1,0 +1,551 @@
+FORCE lane effect-recovery fresh session (context limit)
+│ src/yantra/storage/effect_sql.py
+│ @@ -19,6 +19,9 @@
+│  * for a bounded retry, requires a predecessor attempt carrying durable
+│    pre-dispatch failure evidence and an independently persisted original retry
+│    authority, never a still-issued claim or a caller-invented retry budget;
+│ +* persists a host-verified original retry grant only with the first attempt,
+│ +  atomically with the approval debit, and refuses a late, stale, inflated or
+│ +  mismatched grant;
+│  * inserts or advances the logical effect, records the attempt whose claim
+│    digest is derived from the supplied invocation and claim identifiers, and
+│    appends one ordered authorization event;
+│ src/yantra/storage/effect_sql.py
+│ @@ -137,7 +137,12 @@
+│
+│  Both writers sample the host authority after ``BEGIN IMMEDIATE`` and never
+│  mint retry authority: a retry still requires the retry authority persisted with
+│ -the original authorization.
+│ +the original authorization. That grant enters the journal only through the
+│ +optional ``original_retry_grant`` argument of transaction A: the host
+│ +authenticates it independently and transaction A persists it once, atomically
+│ +with the first approval debit, so a later verified non-dispatch can retry. A
+│ +grant presented for any later attempt, or one that is stale, inflated,
+│ +mismatched or already recorded, is refused.
+│
+│  Recovery evidence (``read_effect_recovery_evidence``) is the read-only
+│  companion of those commits. Under one consistent read transaction it loads a
+│ src/yantra/storage/effect_sql.py
+│ @@ -171,9 +171,10 @@
+│  writers only, plus the read-only recovery snapshot. Provider reconciliation,
+│  recovery runs, protected reconciliation evidence, restore fencing, journal
+│  migrations and the database writer pool are not implemented here. The caller
+│ -supplies SQLite connections and the trusted approval/lease inputs; retry
+│ -authority provisioning, runtime writer integration and mapping the snapshot
+│ -into a recovery proposal remain separate obligations.
+│ +supplies SQLite connections and the trusted approval/lease inputs; the runtime
+│ +trust source that authenticates an original retry grant, retry-authority
+│ +provisioning outside transaction A, runtime writer integration and mapping the
+│ +snapshot into a recovery proposal remain separate obligations.
+│  """
+│
+│  from __future__ import annotations
+│ src/yantra/storage/effect_sql.py
+│ @@ -211,6 +211,7 @@
+│      ReceiptOutcome,
+│      RedeemClaimReceipt,
+│      RedeemClaimRequest,
+│ +    RetryAuthority,
+│      SettleAttemptReceipt,
+│      SettleAttemptRequest,
+│      SettlementConflict,
+│ src/yantra/storage/effect_sql.py
+│ @@ -403,6 +403,34 @@
+│      preview_digest: str
+│      expires_at: datetime
+│      provisioned_at: datetime
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class OriginalRetryGrant:
+│ +    """Host-verified retry authority to persist with the first authorization.
+│ +
+│ +    This is a host/boundary seam, like the trusted approval and lease writers:
+│ +    the runtime authenticates the original approved retry budget outside the
+│ +    journal (for example from the exact policy decision that authorized the
+│ +    effect) and passes it here. Transaction A never derives a grant from a retry
+│ +    request, never mints one, and never widens one; it only persists the
+│ +    supplied value once, under the exact owner/tenant/effect scope, and every
+│ +    later retry must equal the persisted row.
+│ +
+│ +    ``authority.max_attempts`` is the finite attempt ceiling,
+│ +    ``authority.expires_at`` is the last usable instant, and
+│ +    ``authority.proposal_digest`` / ``authority.policy_version`` bind the
+│ +    immutable original authorization.
+│ +    """
+│ +
+│ +    owner_id: UUID
+│ +    tenant_id: UUID
+│ +    effect_id: UUID
+│ +    authority: RetryAuthority
+│ +
+│ +    def __post_init__(self) -> None:
+│ +        if not isinstance(self.authority, RetryAuthority):
+│ +            raise ValueError("original retry grant requires typed retry authority")
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ src/yantra/storage/effect_sql.py
+│ @@ -944,6 +944,81 @@
+│      if cursor.rowcount != 1:
+│          raise EffectJournalConflict("effect version conflict")
+│      return next_sequence
+│ +
+│ +
+│ +def _require_initial_retry_grant(
+│ +    request: AuthorizeAttemptRequest,
+│ +    grant: OriginalRetryGrant,
+│ +    trusted: TrustedAuthority,
+│ +) -> None:
+│ +    """Refuse a grant that is not the exact bounded authority for this effect.
+│ +
+│ +    The grant must name the same owner/tenant/effect scope, bind the immutable
+│ +    proposal digest and the live policy version, fit inside the contract's
+│ +    attempt ceiling and expire after the sampled clock. It is judged under the
+│ +    write lock, so a stale policy version or an already-expired grant cannot be
+│ +    persisted by back-dating ``authorized_at``.
+│ +    """
+│ +    binding = request.effect.binding
+│ +    if grant.owner_id != binding.owner_id or grant.tenant_id != binding.tenant_id:
+│ +        raise EffectJournalDenied("retry authority belongs to a different owner scope")
+│ +    if grant.effect_id != request.effect.effect_id:
+│ +        raise EffectJournalDenied("retry authority belongs to a different effect")
+│ +    authority = grant.authority
+│ +    bound_digest = proposal_digest(request.proposal, binding.policy_version)
+│ +    if authority.proposal_digest != bound_digest:
+│ +        raise EffectJournalDenied("retry authority does not bind the exact proposal")
+│ +    if authority.policy_version != binding.policy_version:
+│ +        raise EffectJournalDenied(
+│ +            "retry authority policy version does not match the authorization"
+│ +        )
+│ +    if authority.policy_version != trusted.policy_version:
+│ +        raise EffectJournalDenied("retry authority policy version is stale")
+│ +    if authority.max_attempts > MAX_EFFECT_ATTEMPTS:
+│ +        raise EffectJournalDenied("retry authority exceeds the attempt ceiling")
+│ +    if authority.expires_at <= trusted.now:
+│ +        raise EffectJournalDenied("retry authority has expired")
+│ +
+│ +
+│ +def _persist_original_retry_grant(
+│ +    connection: sqlite3.Connection,
+│ +    request: AuthorizeAttemptRequest,
+│ +    grant: OriginalRetryGrant,
+│ +    approval_expires_at: datetime,
+│ +) -> None:
+│ +    """Insert the one original grant row for this effect, or refuse.
+│ +
+│ +    The grant may not outlive the approval it was bound into: a retry is only
+│ +    admissible while the original approval is still live, so a later expiry is
+│ +    an inflated grant rather than a usable one. Exactly one row is stored per
+│ +    effect, so a second insertion conflicts instead of widening the budget.
+│ +    """
+│ +    binding = request.effect.binding
+│ +    authority = grant.authority
+│ +    if authority.expires_at > approval_expires_at:
+│ +        raise EffectJournalDenied("retry authority outlives the original approval")
+│ +    existing = _fetch_one(
+│ +        connection,
+│ +        "SELECT 1 FROM effect_journal_retry_authority WHERE owner_id = ? AND effect_id = ?",
+│ +        (str(binding.owner_id), str(request.effect.effect_id)),
+│ +    )
+│ +    if existing is not None:
+│ +        raise EffectJournalConflict("retry authority is already recorded for this effect")
+│ +    connection.execute(
+│ +        "INSERT INTO effect_journal_retry_authority ("
+│ +        " owner_id, tenant_id, effect_id, proposal_digest, policy_version,"
+│ +        " max_attempts, expires_at"
+│ +        ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+│ +        (
+│ +            str(binding.owner_id),
+│ +            str(binding.tenant_id),
+│ +            str(request.effect.effect_id),
+│ +            authority.proposal_digest,
+│ +            authority.policy_version,
+│ +            authority.max_attempts,
+│ +            _utc_text(authority.expires_at),
+│ +        ),
+│ +    )
+│ … omitted 3 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/effect_sql.py
+│ @@ -1663,6 +1663,7 @@
+│      invocation_id: UUID,
+│      claim_id: UUID,
+│      sample_authority: Callable[[], TrustedAuthority],
+│ +    original_retry_grant: OriginalRetryGrant | None = None,
+│  ) -> AuthorizeAttemptReceipt:
+│      """Commit transaction A and return the authorized attempt and claim shape.
+│
+│ @@ -1677,11 +1678,23 @@
+│      trusted host-generated identifiers; the persisted claim digest is re-derived
+│      from them and must match before commit. On any failure nothing is consumed
+│      and no journal row is written.
+│ +
+│ +    ``original_retry_grant`` is the host-verified original retry authority. It
+│ +    is accepted only on the first attempt, validated under the same write lock,
+│ +    and persisted once in the same commit as the first approval debit and
+│ +    attempt, so an approval failure rolls the grant back with everything else.
+│ +    A retry still has to present its own matching ``RetryAuthority`` and carry
+│ +    durable pre-dispatch failure evidence; this argument never authorizes a
+│ +    dispatch by itself.
+│      """
+│      binding = request.effect.binding
+│      if principal.owner_id != binding.owner_id or principal.tenant_id != binding.tenant_id:
+│          raise EffectJournalDenied("authenticated principal does not own the effect journal scope")
+│      _require_exact_effect_binding(request)
+│ +    if original_retry_grant is not None and request.effect.current_attempt_sequence != 0:
+│ +        raise EffectJournalDenied(
+│ +            "retry authority can only be recorded with the first authorization"
+│ +        )
+│
+│      try:
+│          with _immediate_transaction(connection):
+│ @@ -1689,6 +1702,8 @@
+│              _require_trusted_authority(request, trusted)
+│              now = trusted.now
+│              _require_live_lease(connection, request, trusted)
+│ +            if original_retry_grant is not None:
+│ +                _require_initial_retry_grant(request, original_retry_grant, trusted)
+│              if request.effect.current_attempt_sequence >= 1:
+│                  _require_retry_basis(
+│                      connection,
+│ @@ -1700,6 +1715,10 @@
+│              approval_expires_at = _consume_or_confirm_approval(
+│                  connection, request, attempt_sequence, invocation_id, trusted
+│              )
+│ +            if original_retry_grant is not None:
+│ +                _persist_original_retry_grant(
+│ +                    connection, request, original_retry_grant, approval_expires_at
+│ +                )
+│              claim = _build_claim(
+│                  request,
+│                  invocation_id,
+│ src/yantra/storage/effect_sql.py
+│ @@ -427,10 +427,6 @@
+│      tenant_id: UUID
+│      effect_id: UUID
+│      authority: RetryAuthority
+│ -
+│ -    def __post_init__(self) -> None:
+│ -        if not isinstance(self.authority, RetryAuthority):
+│ -            raise ValueError("original retry grant requires typed retry authority")
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ tests/unit/test_v1_effect_sql_original_retry.py
+│ @@ -0,0 +1,619 @@
+│ +"""Red-first SQLite transaction A fixtures for the original retry grant.
+│ +
+│ +A bounded retry needs authority that was persisted with the *original*
+│ +authorization. These tests cover the only seam that writes it: an explicit,
+│ +host-verified grant accepted by transaction A on the first attempt and stored
+│ +atomically with the approval debit, attempt and event. Nothing here mints a
+│ +grant from a retry request, and nothing here dispatches anything external.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import sqlite3
+│ +from collections.abc import Iterator
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.storage.effect_contract import (
+│ +    ApprovalConsumption,
+│ +    ApprovalState,
+│ +    AttemptState,
+│ +    AuthorizeAttemptReceipt,
+│ +    AuthorizeAttemptRequest,
+│ +    EffectBinding,
+│ +    EffectEvidence,
+│ +    EffectState,
+│ +    EvidenceKind,
+│ +    LeaseFence,
+│ +    LogicalEffect,
+│ +    RetryAuthority,
+│ +)
+│ +from yantra.storage.effect_sql import (
+│ +    EffectJournalConflict,
+│ +    EffectJournalDenied,
+│ +    OriginalRetryGrant,
+│ +    PreDispatchFailureRequest,
+│ +    TrustedAuthority,
+│ +    authorize_effect_attempt,
+│ +    ensure_effect_journal_schema,
+│ +    record_pre_dispatch_failure,
+│ +)
+│ +from yantra.tools.policy import (
+│ +    CanonicalResource,
+│ +    EffectClass,
+│ +    ExactPolicyDecision,
+│ +    GrantProposal,
+│ +    PolicyEffect,
+│ +    PolicyReason,
+│ +    ResourceKind,
+│ +    proposal_digest,
+│ +)
+│ +
+│ +OWNER = UUID("00000000-0000-4000-8000-0000000000a1")
+│ +TENANT = UUID("00000000-0000-4000-8000-0000000000a2")
+│ +OTHER_OWNER = UUID("00000000-0000-4000-8000-0000000000b1")
+│ +OTHER_TENANT = UUID("00000000-0000-4000-8000-0000000000b2")
+│ +RUN = UUID("00000000-0000-4000-8000-0000000000a3")
+│ +TASK = UUID("00000000-0000-4000-8000-0000000000a4")
+│ +EFFECT = UUID("00000000-0000-4000-8000-0000000000a5")
+│ +OTHER_EFFECT = UUID("00000000-0000-4000-8000-0000000000b5")
+│ +INVOCATION = UUID("00000000-0000-4000-8000-0000000000a6")
+│ +CLAIM_ID = UUID("00000000-0000-4000-8000-0000000000a7")
+│ +SECOND_INVOCATION = UUID("00000000-0000-4000-8000-0000000000b6")
+│ +SECOND_CLAIM_ID = UUID("00000000-0000-4000-8000-0000000000b7")
+│ +HOLDER = UUID("00000000-0000-4000-8000-0000000000a8")
+│ +APPROVAL = UUID("00000000-0000-4000-8000-0000000000a9")
+│ +
+│ +POLICY = "v1"
+│ +STALE_POLICY = "v0"
+│ +ACCOUNT = "synthetic-account"
+│ +SCOPE = "mail.draft.create"
+│ +DIGEST_A = "a" * 64
+│ +DIGEST_B = "b" * 64
+│ +DIGEST_C = "c" * 64
+│ +DIGEST_D = "d" * 64
+│ … omitted 541 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_effect_sql_original_retry.py
+│ @@ -142,6 +142,9 @@
+│      )
+│
+│
+│ +BOUND_DIGEST = proposal_digest(proposal(), POLICY)
+│ +
+│ +
+│  def fence() -> LeaseFence:
+│      return LeaseFence(holder_id=HOLDER, fence=7, expires_at=T_LATER)
+│
+│ tests/unit/test_v1_effect_sql_original_retry.py
+│ @@ -168,14 +168,11 @@
+│      *,
+│      max_attempts: int = 4,
+│      expires_at: datetime = T_EXPIRES,
+│ -    proposal_digest_value: str = DIGEST_A,
+│ +    bound_digest: str = BOUND_DIGEST,
+│      policy: str = POLICY,
+│  ) -> RetryAuthority:
+│ -    bound = (
+│ -        proposal_digest(proposal(), POLICY) if proposal_digest_value == DIGEST_A else DIGEST_D
+│ -    )
+│      return RetryAuthority(
+│ -        proposal_digest=bound,
+│ +        proposal_digest=bound_digest,
+│          policy_version=policy,
+│          max_attempts=max_attempts,
+│          expires_at=expires_at,
+│ tests/unit/test_v1_effect_sql_original_retry.py
+│ @@ -408,7 +408,7 @@
+│          (original_grant(tenant=OTHER_TENANT), "different owner scope"),
+│          (original_grant(effect_id=OTHER_EFFECT), "different effect"),
+│          (
+│ -            original_grant(authority=retry_authority(proposal_digest_value=DIGEST_D)),
+│ +            original_grant(authority=retry_authority(bound_digest=DIGEST_D)),
+│              "exact proposal",
+│          ),
+│          (
+│ tests/unit/test_v1_effect_sql_original_retry.py
+│ @@ -220,16 +220,15 @@
+│      )
+│
+│
+│ -def predispatch_proof(claim: object) -> PreDispatchFailureRequest:
+│ -    effect_id = getattr(claim, "effect_id")
+│ +def predispatch_proof(claim: DispatchClaim) -> PreDispatchFailureRequest:
+│      return PreDispatchFailureRequest(
+│ -        binding=getattr(claim, "binding"),
+│ -        effect_id=effect_id,
+│ -        invocation_id=getattr(claim, "invocation_id"),
+│ -        attempt_sequence=getattr(claim, "attempt_sequence"),
+│ -        claim_digest=getattr(claim, "digest")(),
+│ +        binding=claim.binding,
+│ +        effect_id=claim.effect_id,
+│ +        invocation_id=claim.invocation_id,
+│ +        attempt_sequence=claim.attempt_sequence,
+│ +        claim_digest=claim.digest(),
+│          expected_version=1,
+│ -        lease_fence=getattr(claim, "lease_fence"),
+│ +        lease_fence=claim.lease_fence,
+│          evidence=EffectEvidence(
+│              kind=EvidenceKind.PRE_DISPATCH_FAILED,
+│              evidence_digest=DIGEST_C,
+│ tests/unit/test_v1_effect_sql_original_retry.py
+│ @@ -24,6 +24,7 @@
+│      AttemptState,
+│      AuthorizeAttemptReceipt,
+│      AuthorizeAttemptRequest,
+│ +    DispatchClaim,
+│      EffectBinding,
+│      EffectEvidence,
+│      EffectState,
+│ docs/architecture/sqlite-effect-authorization.md
+│ @@ -79,7 +79,19 @@
+│     retry authority to match the original authority persisted in
+│     `effect_journal_retry_authority`. A caller-inflated budget, a still-issued
+│     claim or an unsettled attempt is refused.
+│ -8. **Effect and attempt.** The logical effect becomes `AUTHORIZED` with the new
+│ +8. **Original retry grant.** The optional `original_retry_grant` argument is
+│ +   the only way a retry budget enters the journal. It is a host/boundary seam:
+│ +   the runtime authenticates the original approved grant outside the journal,
+│ +   and transaction A accepts it **only on the first attempt**. Under the same
+│ +   write lock it must name the exact owner/tenant/effect scope, bind the
+│ +   immutable proposal digest and the live policy version, sit inside the
+│ +   contract's attempt ceiling and expire after the sampled clock but no later
+│ +   than the persisted approval expiry. It is then inserted once, in the same
+│ +   commit as the first approval debit and attempt, so an approval rollback
+│ +   removes the grant too. A grant presented on a later attempt (late) or one
+│ +   that is stale, mismatched, expired, outliving the approval or already
+│ +   recorded is refused, and a retry can never widen or replace it.
+│ +9. **Effect and attempt.** The logical effect becomes `AUTHORIZED` with the new
+│     attempt sequence and `version + 1`. The attempt row stores the claim id,
+│     claim digest, proposal digest, claim/fence timestamps, approval reference and
+│     the canonical authorization digest. Every persisted timestamp
+│ docs/architecture/sqlite-effect-authorization.md
+│ @@ -98,7 +98,7 @@
+│     (`created_at`, `updated_at`, `recorded_at`, claim `issued_at`) comes from the
+│     sampled clock, while the caller-authored `authorized_at` remains inside the
+│     request digest used as authorization evidence.
+│ -9. **Claim derivation check.** The claim is derived from the trusted
+│ +10. **Claim derivation check.** The claim is derived from the trusted
+│     `invocation_id`/`claim_id` plus request fields and bounded by the persisted
+│     approval expiry, then read back from the attempt row and compared
+│     field-by-field and by digest. Any mismatch aborts the transaction.
+│ docs/architecture/sqlite-effect-authorization.md
+│ @@ -102,7 +102,7 @@
+│     `invocation_id`/`claim_id` plus request fields and bounded by the persisted
+│     approval expiry, then read back from the attempt row and compared
+│     field-by-field and by digest. Any mismatch aborts the transaction.
+│ -10. **Authorization event.** One `effect.authorized` event is appended with the
+│ +11. **Authorization event.** One `effect.authorized` event is appended with the
+│      next `(owner_id, run_id)` sequence and the authorization digest as evidence.
+│
+│  `COMMIT` returns the receipt. Any exception rolls back the approval update,
+│ docs/architecture/sqlite-effect-authorization.md
+│ @@ -121,7 +121,7 @@
+│  | `effect_journal_attempt` | Invocation/claim IDs, claim digest, proposal digest, fence metadata, approval reference, authorization digest, optional settlement evidence |
+│  | `effect_journal_approval` | Host-provisioned approvals, their exact proposal/run/task/policy/epoch binding and single consumption |
+│  | `effect_journal_lease` | Host-provided live fence snapshot per `(owner, run)` with policy/epoch stamp |
+│ -| `effect_journal_retry_authority` | Host-provided original bounded retry authority per effect |
+│ +| `effect_journal_retry_authority` | Host-verified original bounded retry authority per effect, written once by transaction A with the first authorization |
+│  | `effect_journal_event` | Ordered authorization evidence per `(owner, run)` |
+│
+│  The attempt and event tables reference the effect through a composite
+│ docs/architecture/sqlite-effect-authorization.md
+│ @@ -162,6 +162,16 @@
+│    matching original authority permits the next attempt, which consumes no
+│    second approval, advances the effect sequence and version, and appends a
+│    second event.
+│ +- The first authorization can persist a host-verified original retry grant
+│ +  atomically with the approval debit; the stored digest, policy version,
+│ +  ceiling and expiry equal the grant. An expired, stale-policy, foreign-scope,
+│ +  wrong-digest or approval-outliving grant is refused with no debit, and an
+│ +  injected grant-insert failure rolls back the approval and every journal row.
+│ +- An effect authorized without a grant can never retry (even after a proven
+│ +  non-dispatch), a grant present without a `PRE_DISPATCH_FAILED` proof cannot
+│ +  retry, and a grant presented on a retry is refused without widening or
+│ +  replacing the persisted row. The persisted grant alone admits exactly one
+│ +  bounded retry that reuses the original approval invocation.
+│  - Invocation/claim identifier reuse conflicts via owner-scoped uniqueness.
+│  - A child journal row presenting a different tenant than its effect fails the
+│    composite foreign key.
+│ docs/architecture/sqlite-effect-authorization.md
+│ @@ -183,12 +183,11 @@
+│
+│  - Transaction B (claim redemption and outbound intent), transaction C (receipt
+│    settlement), reconciliation and recovery.
+│ -- Approval, lease and retry-authority minting: the host seeds
+│ -  `effect_journal_approval`, `effect_journal_lease` and
+│ -  `effect_journal_retry_authority` from its own subsystems. This module never
+│ -  invents a grant, a lease or a retry budget. The retry-authority row references
+│ -  an existing effect, so it is seeded after the first attempt commits and before
+│ -  any retry.
+│ +- Approval and lease minting: the host provisions `effect_journal_approval` and
+│ +  `effect_journal_lease` from its own subsystems. This module never invents an
+│ +  approval or a lease. Retry authority is likewise minted outside the journal:
+│ +  transaction A only persists a grant the host has already authenticated, once,
+│ +  with the first authorization, and never derives one from a retry request.
+│  - The database writer pool, WAL/synchronous configuration and migration
+│    ledger. Callers supply an already configured connection (for example the
+│    foundation's single writer); integration follows when that foundation is
+│ docs/architecture/sqlite-effect-authority.md
+│ @@ -183,7 +183,10 @@
+│  ## Deliberately out of scope
+│
+│  - Journal migration tooling and the migration ledger (version 5 → 6).
+│ -- Retry-authority provisioning; transaction A continues to require the
+│ +- The runtime trust source that authenticates an original retry grant before
+│ +  transaction A persists it, and retry-authority provisioning outside the first
+│ +  authorization (for example re-issuing a budget for an effect already
+│ +  authorized without one). Transaction A otherwise continues to require the
+│    authority persisted with the original authorization.
+│  - The runtime approval/lease lifecycle (who calls these writers, when, and how
+│    a suspended run resumes), and the single-writer integration.
+│ docs/architecture/sqlite-effect-authority.md
+│ @@ -1,8 +1,8 @@
+│  # SQLite effect authority provisioning (trusted approval and lease writes)
+│
+│  Status: implemented and tested on local SQLite fixture databases. Journal
+│ -migrations, retry-authority provisioning, the runtime approval/lease lifecycle
+│ -and the database writer pool are not implemented.
+│ +migrations, the runtime trust source for retry authority, the runtime
+│ +approval/lease lifecycle and the database writer pool are not implemented.
+│
+│  This document describes the two trusted internal writers in
+│  `yantra.storage.effect_sql` that persist the authority transactions A and B
+│ docs/architecture/sqlite-effect-authority.md
+│ @@ -158,8 +158,10 @@
+│    transaction A;
+│  - lease expiry must be live and within `MAX_LEASE_LIFETIME`, and owner-scope or
+│    stale-policy requests are refused before writing;
+│ -- provisioning never writes `effect_journal_retry_authority`, and a retry with
+│ -  caller-supplied authority but no persisted original authority is denied;
+│ +- provisioning never writes `effect_journal_retry_authority` (only transaction A
+│ +  persists an authenticated original grant, and only with the first
+│ +  authorization), and a retry with caller-supplied authority but no persisted
+│ +  original authority is denied;
+│  - two connections racing to provision the same approval commit exactly once,
+│    and two racing rotations produce exactly one fence advance.
+│
+│ docs/architecture/sqlite-effect-authorization.md
+│ @@ -210,3 +210,7 @@
+│    a consumed approval.
+│  - Writer integration must route this function through the single durable writer
+│    and keep the fixture schema in the migration ledger.
+│ +- The runtime trust source must authenticate the original retry grant (who
+│ +  mints it, what approves it and when it may be passed) before calling
+│ +  transaction A; the journal only refuses anything that is not exact and
+│ +  bounded.
+Done. Transaction A now persists a host-verified original retry grant atomically with the first authorization.
+
+Changed files
+- src/yantra/storage/effect_sql.py
+  - New `OriginalRetryGrant` (owner/tenant/effect + typed `RetryAuthority`) — the only seam that can write retry authority.
+  - `authorize_effect_attempt(..., original_retry_grant=None)`: the grant is accepted only on the first attempt and validated under the same `BEGIN IMMEDIATE` sample — exact owner/tenant/effect scope, immutable proposal digest, live policy version, contract attempt ceiling, expiry after the trusted clock and no later than the persisted approval expiry. It is inserted once, after the approval debit, in the same commit, with a pre-insert "already recorded" conflict and FK/scope from the request binding. No schema, migration constant, digest, or event shape changed.
+- tests/unit/test_v1_effect_sql_original_retry.py (new, 15 tests): typed positive grant; grant-insert failure rolls back the approval debit, attempt/effect/event rows, then succeeds after removing the fault; expired / stale-policy / wrong-digest / foreign owner, tenant and effect / approval-outliving grants refused with no debit; no grant → retry refused even with real pre-dispatch proof; grant without proof → retry refused; late grant (and inflated late grant) refused without replacing the persisted row; a bounded retry through the real journal (`record_pre_dispatch_failure`, no raw seeding) succeeds with attempt 2, version 3, events authorized→pre_dispatch_failed→authorized and the original consumed approval invocation; retry with inflated authority refused; an attempt beyond the finite maximum is not expressible.
+- docs/architecture/sqlite-effect-authorization.md: grant step in the transaction contents, table description, verified guarantees, scope/out-of-scope and the runtime trust-source obligation.
+- docs/architecture/sqlite-effect-authority.md: status, guarantee wording and out-of-scope note now distinguish "persist an authenticated grant" from "mint retry authority".
+
+Verification actually run
+- uv run pytest tests/unit/test_v1_effect_sql_original_retry.py -q → 15 passed
+- uv run pytest (effect group: contract, authorize, redeem, settle, predispatch, authority provisioning, recovery evidence, original retry, sqlite writer) → 210 passed
+- uv run pytest tests/unit -q → 1935 passed in 147.65s
+- uv run ruff check . → All checks passed; uv run ruff format --check . → 199 files already formatted
+- uv run pyright → 0 errors, 0 warnings (strict, src); pyright on the new test file → 0 errors
+- git diff --check on the three edited files → clean
+- Not committed; dream_build.md untouched by this task (its pre-existing modification was already in the working tree).
+
+LANE NOTES
+- Assumed `RetryAuthority` is the right persisted shape (reused, no schema change, `MAX_EFFECT_ATTEMPTS` ceiling). The grant is not folded into the request/event digest: the existing contract forbids `retry_authority` on a first attempt, and the row itself is the evidence the retry path revalidates.
+- Conservative reading: a grant expiring after the persisted approval is rejected as "inflated", because retry A already requires the original approval to be live, so such a grant is unusable rather than merely wider. Said so in code and docs.
+- `max_attempts == 1` is accepted (valid, just admits no retry); exhaustion at the contract layer is covered by a constructibility test.
+- sqlite_effects.py wrapper does not forward `original_retry_grant` (out of scope) — runtime/writer integration still has to pass an authenticated grant through that seam.
+
+session_id: local-4d56fd8978a6ce9eb04d3b68939670ebc2cf26a19bc573f17d200da159053213
+EXIT=0

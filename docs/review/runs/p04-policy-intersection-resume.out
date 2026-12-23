@@ -1,0 +1,437 @@
+FORCE lane tool-authorization--2 fresh session (new lane)
+│ src/yantra/tools/policy.py
+│ @@ -2,10 +2,22 @@
+│
+│  from __future__ import annotations
+│
+│ +import hashlib
+│ +import json
+│ +import re
+│  from enum import StrEnum
+│  from typing import Annotated, Protocol
+│ -
+│ -from pydantic import BaseModel, ConfigDict, StringConstraints
+│ +from uuid import UUID
+│ +
+│ +from pydantic import (
+│ +    BaseModel,
+│ +    ConfigDict,
+│ +    Field,
+│ +    StringConstraints,
+│ +    ValidationInfo,
+│ +    field_validator,
+│ +    model_validator,
+│ +)
+│
+│  PermissionScope = Annotated[
+│      str,
+│ @@ -15,6 +27,44 @@
+│          pattern=r"^[a-z][a-z0-9]*(?:[._:-][a-z0-9]+)*$",
+│      ),
+│  ]
+│ +
+│ +AccountRef = Annotated[
+│ +    str,
+│ +    StringConstraints(
+│ +        min_length=1,
+│ +        max_length=128,
+│ +        pattern=r"^[a-z0-9][a-z0-9._-]{0,127}$",
+│ +    ),
+│ +]
+│ +
+│ +PolicyVersion = Annotated[
+│ +    str,
+│ +    StringConstraints(
+│ +        min_length=1,
+│ +        max_length=64,
+│ +        pattern=r"^[a-z0-9][a-z0-9._:-]{0,63}$",
+│ +    ),
+│ +]
+│ +
+│ +BoundaryId = Annotated[
+│ +    str,
+│ +    StringConstraints(
+│ +        min_length=3,
+│ +        max_length=64,
+│ +        pattern=r"^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$",
+│ +    ),
+│ +]
+│ +
+│ +ToolVersion = Annotated[
+│ +    str,
+│ +    StringConstraints(
+│ +        min_length=1,
+│ +        max_length=64,
+│ +        pattern=r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$",
+│ +    ),
+│ +]
+│ +
+│ +Sha256Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+│
+│
+│  class ToolRiskLevel(StrEnum):
+│ @@ -41,6 +91,11 @@
+│      MISSING_CONTEXT = "missing_context"
+│      INVALID_POLICY = "invalid_policy"
+│      EVALUATOR_ERROR = "evaluator_error"
+│ +    MISSING_BINDING = "missing_binding"
+│ +    AMBIGUOUS_BINDING = "ambiguous_binding"
+│ +    REVOKED_GRANT = "revoked_grant"
+│ +    UNSAFE_BOUNDARY = "unsafe_boundary"
+│ +    DURABILITY_UNAVAILABLE = "durability_unavailable"
+│ … omitted 478 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_tool_grants.py
+│ @@ -0,0 +1,729 @@
+│ +"""Red-first contracts for exact grant intersection and default effect policy."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Sequence
+│ +from typing import Any
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.tools.policy import (
+│ +    BoundaryId,
+│ +    CanonicalResource,
+│ +    DefaultPolicyEvaluator,
+│ +    EffectClass,
+│ +    EffectPolicy,
+│ +    EffectPolicyRule,
+│ +    ExactGrant,
+│ +    ExactGrantEvaluator,
+│ +    ExactPolicyDecision,
+│ +    GrantCondition,
+│ +    GrantProposal,
+│ +    GrantRequest,
+│ +    GrantSource,
+│ +    PolicyContext,
+│ +    PolicyDecision,
+│ +    PolicyEffect,
+│ +    PolicyReason,
+│ +    PolicyRequest,
+│ +    ResourceKind,
+│ +    ToolRiskLevel,
+│ +    TrustedAuthority,
+│ +    default_effect_policy,
+│ +    proposal_digest,
+│ +)
+│ +
+│ +POLICY = default_effect_policy()
+│ +EPOCH = 7
+│ +PRINCIPAL = UUID("00000000-0000-4000-8000-000000000001")
+│ +ARGUMENTS_DIGEST = "a" * 64
+│ +FILE_RESOURCE = CanonicalResource(kind=ResourceKind.FILE, identifier="/workspace/notes.txt")
+│ +WORKSPACE_RESOURCE = CanonicalResource(kind=ResourceKind.WORKSPACE, identifier="/workspace")
+│ +MAIL_DRAFT_RESOURCE = CanonicalResource(kind=ResourceKind.MAIL_DRAFT, identifier="draft-7f3")
+│ +ENDPOINT_RESOURCE = CanonicalResource(
+│ +    kind=ResourceKind.ENDPOINT, identifier="https://api.example.com/v1/resources"
+│ +)
+│ +WORKER_RESOURCE = CanonicalResource(kind=ResourceKind.WORKER, identifier="worker-runner-1")
+│ +
+│ +
+│ +def _grant(
+│ +    source: GrantSource,
+│ +    effect_class: EffectClass = EffectClass.READ,
+│ +    *,
+│ +    resource: CanonicalResource = FILE_RESOURCE,
+│ +    account: str | None = None,
+│ +    scopes: frozenset[str] = frozenset({"filesystem.read"}),
+│ +    epoch: int = EPOCH,
+│ +    tool_name: str | None = None,
+│ +) -> ExactGrant:
+│ +    return ExactGrant(
+│ +        source=source,
+│ +        effect_class=effect_class,
+│ +        resource=resource,
+│ +        account=account,
+│ +        scopes=scopes,
+│ +        epoch=epoch,
+│ +        tool_name=tool_name,
+│ +    )
+│ +
+│ +
+│ +def _grants(
+│ +    effect_class: EffectClass = EffectClass.READ,
+│ +    *,
+│ +    sources: Sequence[GrantSource] = (
+│ +        GrantSource.OWNER,
+│ +        GrantSource.AGENT,
+│ +        GrantSource.TOOL,
+│ … omitted 651 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_tool_grants.py
+│ @@ -541,7 +541,7 @@
+│          EffectClass.PRIVILEGED,
+│          resource=WORKER_RESOURCE,
+│          scopes=frozenset({"worker.command"}),
+│ -        boundary=BoundaryId("isolated.worker"),
+│ +        boundary="isolated.worker",
+│          tool_name="worker.run",
+│      )
+│      grants = _grants(
+│ tests/unit/test_v1_tool_grants.py
+│ @@ -10,7 +10,6 @@
+│  from pydantic import ValidationError
+│
+│  from yantra.tools.policy import (
+│ -    BoundaryId,
+│      CanonicalResource,
+│      DefaultPolicyEvaluator,
+│      EffectClass,
+│ tests/unit/test_v1_tool_grants.py
+│ @@ -638,33 +638,41 @@
+│  @pytest.mark.parametrize(
+│      ("required", "context", "effect", "reason"),
+│      [
+│ -        ({"filesystem.read"}, {"granted_scopes": {"filesystem.read"}}, "allow", "allowed"),
+│ -        ({"filesystem.read"}, {}, "deny", "missing_scope"),
+│          (
+│ -            {"filesystem.read"},
+│ -            {"granted_scopes": {"filesystem.read"}, "denied_scopes": {"filesystem.read"}},
+│ +            frozenset({"filesystem.read"}),
+│ +            {"granted_scopes": frozenset({"filesystem.read"})},
+│ +            "allow",
+│ +            "allowed",
+│ +        ),
+│ +        (frozenset({"filesystem.read"}), {}, "deny", "missing_scope"),
+│ +        (
+│ +            frozenset({"filesystem.read"}),
+│ +            {
+│ +                "granted_scopes": frozenset({"filesystem.read"}),
+│ +                "denied_scopes": frozenset({"filesystem.read"}),
+│ +            },
+│              "deny",
+│              "explicit_deny",
+│          ),
+│          (
+│ -            {"filesystem.read"},
+│ +            frozenset({"filesystem.read"}),
+│              {
+│ -                "granted_scopes": {"filesystem.read"},
+│ -                "approval_required_scopes": {"filesystem.read"},
+│ +                "granted_scopes": frozenset({"filesystem.read"}),
+│ +                "approval_required_scopes": frozenset({"filesystem.read"}),
+│              },
+│              "approval_required",
+│              "approval_required",
+│          ),
+│          (
+│ -            set(),
+│ -            {"approval_required_risks": {ToolRiskLevel.CRITICAL}},
+│ +            frozenset(),
+│ +            {"approval_required_risks": frozenset({ToolRiskLevel.CRITICAL})},
+│              "approval_required",
+│              "risk_restricted",
+│          ),
+│      ],
+│  )
+│  def test_legacy_default_evaluator_behavior_is_unchanged(
+│ -    required: set[str],
+│ +    required: frozenset[str],
+│      context: dict[str, Any],
+│      effect: str,
+│      reason: str,
+│ tests/unit/test_v1_tool_grants.py
+│ @@ -609,42 +609,42 @@
+│      )
+│
+│
+│ -@pytest.mark.parametrize(
+│ -    ("required", "context", "effect", "reason"),
+│ -    [
+│ -        (
+│ -            frozenset({"filesystem.read"}),
+│ -            {"granted_scopes": frozenset({"filesystem.read"})},
+│ -            "allow",
+│ -            "allowed",
+│ -        ),
+│ -        (frozenset({"filesystem.read"}), {}, "deny", "missing_scope"),
+│ -        (
+│ -            frozenset({"filesystem.read"}),
+│ -            {
+│ -                "granted_scopes": frozenset({"filesystem.read"}),
+│ -                "denied_scopes": frozenset({"filesystem.read"}),
+│ -            },
+│ -            "deny",
+│ -            "explicit_deny",
+│ -        ),
+│ -        (
+│ -            frozenset({"filesystem.read"}),
+│ -            {
+│ -                "granted_scopes": frozenset({"filesystem.read"}),
+│ -                "approval_required_scopes": frozenset({"filesystem.read"}),
+│ -            },
+│ -            "approval_required",
+│ -            "approval_required",
+│ -        ),
+│ -        (
+│ -            frozenset(),
+│ -            {"approval_required_risks": frozenset({ToolRiskLevel.CRITICAL})},
+│ -            "approval_required",
+│ -            "risk_restricted",
+│ -        ),
+│ -    ],
+│ -)
+│ +LEGACY_CASES: list[tuple[frozenset[str], dict[str, Any], str, str]] = [
+│ +    (
+│ +        frozenset({"filesystem.read"}),
+│ +        {"granted_scopes": frozenset({"filesystem.read"})},
+│ +        "allow",
+│ +        "allowed",
+│ +    ),
+│ +    (frozenset({"filesystem.read"}), {}, "deny", "missing_scope"),
+│ +    (
+│ +        frozenset({"filesystem.read"}),
+│ +        {
+│ +            "granted_scopes": frozenset({"filesystem.read"}),
+│ +            "denied_scopes": frozenset({"filesystem.read"}),
+│ +        },
+│ +        "deny",
+│ +        "explicit_deny",
+│ +    ),
+│ +    (
+│ +        frozenset({"filesystem.read"}),
+│ +        {
+│ +            "granted_scopes": frozenset({"filesystem.read"}),
+│ +            "approval_required_scopes": frozenset({"filesystem.read"}),
+│ +        },
+│ +        "approval_required",
+│ +        "approval_required",
+│ +    ),
+│ +    (
+│ +        frozenset(),
+│ +        {"approval_required_risks": frozenset({ToolRiskLevel.CRITICAL})},
+│ +        "approval_required",
+│ +        "risk_restricted",
+│ +    ),
+│ +]
+│ +
+│ +
+│ +@pytest.mark.parametrize(("required", "context", "effect", "reason"), LEGACY_CASES)
+│  def test_legacy_default_evaluator_behavior_is_unchanged(
+│      required: frozenset[str],
+│      context: dict[str, Any],
+│ docs/architecture/tool-grants.md
+│ @@ -0,0 +1,100 @@
+│ +# Tool Grants
+│ +
+│ +The tool grant contracts define the opt-in exact authorization surface for tool dispatch: a trusted application host supplies the principal, policy version, revocation epoch, resource, account and grants, and `ExactGrantEvaluator` intersects them. Model arguments only identify the proposed target; they never contribute authority.
+│ +
+│ +Status: implemented as typed offline contracts in `src/yantra/tools/policy.py`, opt-in for callers that supply all trusted bindings. The runtime engine still composes the pre-existing scoped policy path (`DefaultPolicyEvaluator`) until a later integration task wires these contracts in. No connector delivery, approval store or durable effect journal behavior is implemented here.
+│ +
+│ +## Why exact grants
+│ +
+│ +Specification §8.2 requires effective permissions to be an intersection, not a union:
+│ +
+│ +* owner policy,
+│ +* agent allowlist,
+│ +* task allocation,
+│ +* selected account grants,
+│ +* exact resource scope, and
+│ +* tool policy.
+│ +
+│ +A broad provider OAuth grant never authorizes all of those actions for an agent. Missing or ambiguous scope denies. Because the authority arrives from the trusted host rather than the model, a proposal cannot widen its own rights by naming extra scopes, accounts or resources.
+│ +
+│ +## Typed model
+│ +
+│ +All models are frozen, reject unknown fields, and compare by value.
+│ +
+│ +| Type | Purpose |
+│ +| --- | --- |
+│ +| `EffectClass` | `read`, `local_write`, `local_overwrite`, `external_write`, `destructive`, `privileged`. Callers classify at registration; names alone are never classified. |
+│ +| `ResourceKind` | `file`, `workspace`, `mailbox`, `mail_draft`, `calendar`, `endpoint`, `worker`. |
+│ +| `CanonicalResource` | Exact `(kind, identifier)` identity. Path kinds must be absolute POSIX paths without `.`/`..` segments, repeated separators, trailing separators, wildcards, percent escapes, backslashes, control characters or surrounding whitespace. Endpoints must be canonical lowercase `https` URLs without query or fragment. Opaque kinds use a restricted canonical token. |
+│ +| `AccountRef` | Lowercase canonical account token. No wildcards, whitespace, separators or case variants, so an account name can never match two ways. |
+│ +| `ExactGrant` | One source's grant: `source`, `effect_class`, `resource`, optional `account`, exact `scopes`, `epoch`, and (tool source only) `tool_name`. Account-scoped resources require an account. |
+│ +| `EffectPolicyRule` / `EffectPolicy` | Versioned default behavior per effect class, including mandatory grant sources. Must define exactly one rule per class. |
+│ +| `TrustedAuthority` | Principal UUID, policy version, revocation epoch, effect policy, grants, verified isolation boundaries and durable-effect-journal availability. Rejects grants that contradict each other for the same exact binding. |
+│ +| `GrantProposal` | Trusted description of the call: tool name/version, effect class, required scopes, resource, account, required boundary for privileged effects, and the caller-computed argument digest. |
+│ +| `GrantRequest` | Proposal plus the grant sources the host considers applicable in this run. |
+│ +| `ExactPolicyDecision` | `effect`, `reason`, `policy_version`, `effective_scopes`, `proposal_digest` and outstanding `conditions`. |
+│ +
+│ +`GrantSource` values are `owner`, `agent`, `task`, `connector` and `tool`. Each source is modeled independently even when one trusted store produces several of them; the evaluator never merges sources.
+│ +
+│ +## Default effect policy
+│ +
+│ +`default_effect_policy()` returns version `v1`. Versioned policy is explicit: `TrustedAuthority` requires an `EffectPolicy` whose version equals `policy_version`, and the advisory `proposal_digest` includes the policy version.
+│ +
+│ +| Effect class | Mandatory sources | Approval | Durable journal | Verified boundary |
+│ +| --- | --- | --- | --- | --- |
+│ +| read | owner, agent, tool | no | no | no |
+│ +| local_write | owner, agent, tool | no | no | no |
+│ +| local_overwrite | owner, agent, tool | yes | no | no |
+│ +| external_write | owner, agent, task, connector, tool | yes | yes | no |
+│ +| destructive | owner, agent, task, tool | yes | yes | no |
+│ +| privileged | owner, agent, task, tool | no | no | yes |
+│ +
+│ +`GrantRequest.applicable_sources` adds further required sources for a specific run; it cannot remove a mandatory source. This keeps per-run narrowing conjunctive.
+│ +
+│ +Effect policy rules are data, not code paths keyed by tool name. A host that needs stricter behavior supplies a different versioned policy rather than editing classification heuristics.
+│ +
+│ +## Evaluation
+│ +
+│ +`ExactGrantEvaluator.evaluate(request, authority)` is deterministic and synchronous:
+│ +
+│ +1. Compute the proposal digest over the canonical JSON of the proposal and policy version.
+│ +2. Apply effect-policy preconditions. An effect that requires a durable journal is denied with `durability_unavailable` when the host reports no verified journal. A privileged effect is denied with `unsafe_boundary` unless its declared boundary is in `verified_boundaries`.
+│ +3. Required sources are the policy rule's mandatory sources union the request's applicable sources.
+│ +4. For each source, match grants on source, effect class, exact resource, exact account and (for the tool source) exact tool name. No wildcard, prefix or case-insensitive matching exists.
+│ +5. Missing match denies `missing_binding`. Candidates at more than one epoch, or a single epoch newer than the authority's revocation epoch, deny `ambiguous_binding`. Candidates older than `revocation_epoch` deny `revoked_grant`.
+│ +6. Effective scopes start at the proposal's required scopes and are intersected with each source's scopes. If any required scope is lost, deny `missing_scope`.
+│ +7. An approval-required effect returns `approval_required` with `GrantCondition.APPROVAL` and, for journaled effects, `GrantCondition.VERIFIED_DURABILITY`. Otherwise the evaluator returns `allow`.
+│ +
+│ +Decision invariants are validated on construction: `allow` carries no outstanding conditions, `approval_required` must include approval, and `deny` carries no effective scopes or conditions.
+│ +
+│ +### Affirmative binding
+│ +
+│ +`ExactPolicyDecision.proposal_digest` is the SHA-256 of canonical JSON containing tool name, tool version, effect class, required scopes, resource kind and identifier, account, required boundary, argument digest and policy version. Changing any bound field, including the recipient-resolving account or resource, invalidates the digest and therefore any approval or dispatch claim built from it. `policy_version` is carried on every decision, including denials, for audit.
+│ +
+│ +The digest is advisory contract data only. Minting and atomically consuming a single-use dispatch claim, approval preview, effect journal record and handler dispatch remain downstream integration work.
+│ +
+│ +## Fail-closed properties
+│ +
+│ +* No legacy fallback: `ExactGrantEvaluator` never consults `DefaultPolicyEvaluator`. Scopes granted in a `PolicyContext` cannot produce an affirmative exact decision without matching grants from every mandatory source.
+│ … omitted 22 diff line(s) across 1 additional file(s)/section(s)
+Implemented the exact-grant intersection and versioned effect-policy contracts. No commit, push, or spec changes.
+
+Changed files (only these three):
+  src/yantra/tools/policy.py            legacy contracts untouched; +528 lines appended
+  tests/unit/test_v1_tool_grants.py     new, 56 tests
+  docs/architecture/tool-grants.md      new
+
+What the contracts add:
+  - EffectClass: read, local_write, local_overwrite, external_write, destructive, privileged.
+  - CanonicalResource: exact (kind, identifier) identity. Path kinds must be absolute, reject traversal, repeated/trailing separators, wildcards, percent escapes, backslashes, control chars, edge whitespace; endpoints must be canonical lowercase https URLs without query/fragment; no normalization is applied.
+  - AccountRef and BoundaryId: canonical lowercase exact tokens.
+  - ExactGrant tagged owner/agent/task/connector/tool; tool grants require an exact tool name, account-scoped kinds require an exact account; contradictory duplicate grants are rejected at construction.
+  - EffectPolicy/EffectPolicyRule: complete versioned rule set (one rule per effect class, tool grant mandatory), default v1 with mandatory-source sets per class.
+  - TrustedAuthority: principal UUID, policy version, revocation epoch, grants, verified boundaries, durable-journal flag; policy version must match the embedded effect policy.
+  - GrantProposal/GrantRequest: trusted tool version, effect class, scopes, resource, account, required boundary, caller-computed arguments digest; unknown authority fields are rejected, so model arguments cannot self-grant.
+  - ExactPolicyDecision: effect, reason, policy_version, effective_scopes, SHA-256 proposal_digest, and conditions. ALLOW must carry no conditions; APPROVAL_REQUIRED must carry APPROVAL; DENY carries neither scopes nor conditions.
+  - ExactGrantEvaluator: intersects scopes across mandatory ∪ applicable sources; denies missing/ambiguous/revoked bindings, cross-account, cross-resource, cross-tool, and narrowed scope intersections, with no legacy fallback.
+
+Red-first coverage in tests: malformed/ambiguous identities, contradictory grants, policy-version mismatch, missing per-source grants, cross-account/resource/tool denial, exact allow, revocation (older epoch), future and mixed epochs (ambiguous), scope intersection, local write vs overwrite approval, external write approval + durability, destructive approval + durability, privileged verified boundary, applicable-source extension, digest determinism/field binding, model-supplied authority rejection, strict-vs-legacy divergence, and legacy DefaultPolicyEvaluator regressions.
+
+Verification actually run (uv, macOS):
+  uv run pytest tests/unit/test_v1_tool_grants.py tests/unit/test_tool_policy.py -q  -> 86 passed
+  uv run pytest -q                                                               -> 874 passed
+  uv run ruff check .                                                            -> all checks passed
+  uv run ruff format --check .                                                   -> 137 files formatted
+  uv run pyright                                                                 -> 0 errors, 0 warnings
+
+Decisions reviewers should confirm:
+  1. Opt-in by construction: ExactGrantEvaluator is separate and never delegates to DefaultPolicyEvaluator; AgentEngine._authorize remains unchanged, so strict exact mode is not active in the runtime yet.
+  2. Default v1 mandatory sources: read/local_write/local_overwrite = owner+agent+tool; external_write = owner+agent+task+connector+tool; destructive/privileged = owner+agent+task+tool. Privileged is isolation-gated, not approval-gated, matching §8.4.
+  3. Durability and isolation are hard preconditions checked from host assertions; approvals get conditions (APPROVAL, plus VERIFIED_DURABILITY for journaled effects).
+  4. Resource/account identity is byte-exact and non-normalizing; hosts must supply platform-canonical values (notably Windows case handling).
+  5. Proposal digest is advisory contract data; approval consumption, claim minting and journaling remain downstream.
+
+LANE NOTES:
+  - Required integration: engine composition of TrustedAuthority/GrantProposal from owner, agent, task and connector stores; approval preview + digest revalidation; durable effect journal; revocation propagation; §8.5 connector classification and delivery prohibition (deliberately not implemented here).
+  - Proof limits: offline contracts only; verified_boundaries and durable_effect_journal are host claims; no engine wiring or isolation enforcement is proven.
+  - Unrelated concurrent lane output appeared untracked in the tree (src/yantra/tools/workspace.py, tests/unit/test_v1_workspace.py, docs/architecture/scoped-workspace.md, PROGRESS.md, PDF, docs/review/). I did not inspect or modify them. dream_build.md remains as it was at session start.
+
+session_id: local-1a5a1cae889c6bc13e058bdae9fcb92ff2b3dcece40c6017b2cca25a5025d1b5
+EXIT=0

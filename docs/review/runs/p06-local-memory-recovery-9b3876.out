@@ -1,0 +1,330 @@
+FORCE lane retained-memory fresh session (previous task failed or was interrupted)
+│ /Users/rishitsingh/.hermes/cache/scratch/probe_store.py
+│ @@ -0,0 +1,117 @@
+│ +import sys
+│ +from datetime import UTC, datetime, timedelta
+│ +from uuid import UUID, uuid4
+│ +
+│ +sys.path.insert(0, "/Users/rishitsingh/Coding /Yantra/src")
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification, Lineage, PayloadRef, SourceKind
+│ +from yantra.memory import (
+│ +    LocalMemoryStore,
+│ +    MemoryKind,
+│ +    MemoryQuery,
+│ +    MemoryRecord,
+│ +    MemoryStoreError,
+│ +    MemoryTimeFilter,
+│ +    RetentionConsent,
+│ +    RetentionPolicy,
+│ +)
+│ +
+│ +NOW = datetime(2026, 12, 7, 12, tzinfo=UTC)
+│ +OWNER = UUID("123e4567-e89b-12d3-a456-426614174000")
+│ +TENANT = UUID("223e4567-e89b-12d3-a456-426614174001")
+│ +
+│ +P = Principal(
+│ +    owner_id=OWNER,
+│ +    tenant_id=TENANT,
+│ +    instance_id=uuid4(),
+│ +    channel="local",
+│ +    policy_ref="memory.default",
+│ +    trust_level=TrustLevel.STANDARD,
+│ +)
+│ +
+│ +
+│ +class A:
+│ +    def authorize_retention(self, r):
+│ +        return True
+│ +
+│ +
+│ +def rec(expiry=None):
+│ +    return MemoryRecord(
+│ +        memory_id=uuid4(),
+│ +        owner_id=OWNER,
+│ +        tenant_id=TENANT,
+│ +        kind=MemoryKind.EPISODIC,
+│ +        content_ref=PayloadRef(ref="c", size=1, media_type="text/plain", lineage_id="l", version=1),
+│ +        source_refs=("run-1",),
+│ +        created_at=NOW - timedelta(days=1),
+│ +        updated_at=NOW - timedelta(hours=1),
+│ +        expiry=expiry or NOW + timedelta(days=3),
+│ +        sensitivity=Classification.USER_PRIVATE,
+│ +        confidence=0.5,
+│ +        retention_policy=RetentionPolicy(
+│ +            consent=RetentionConsent.EXPLICIT_OPT_IN,
+│ +            policy_ref="memory.default",
+│ +            policy_version=1,
+│ +        ),
+│ +        provenance=Lineage(
+│ +            owner_id=OWNER,
+│ +            source_kind=SourceKind.LOCAL,
+│ +            source_ref="run-1",
+│ +            source_version="1",
+│ +            classification=Classification.USER_PRIVATE,
+│ +            provider_policy_version=1,
+│ +            purposes=("memory.retrieval",),
+│ +            destinations=("model",),
+│ +        ),
+│ +    )
+│ +
+│ +
+│ +s = LocalMemoryStore()
+│ +q = MemoryQuery(query="alpha beta", allowed_kinds=(MemoryKind.EPISODIC,))
+│ +r = rec()
+│ +print("write", s.write(r, "alpha text", principal=P, current_policy_version=1, now=NOW, authority=A()))
+│ +print("limit0", s.candidates(q, principal=P, now=NOW, limit=0))
+│ +print("huge limit", len(s.candidates(q, principal=P, now=NOW, limit=10000)))
+│ +print("hydrate big", repr(s.hydrate(r, principal=P, now=NOW, max_chars=10**6).text))
+│ +print("naive now candidates:")
+│ +try:
+│ +    print("  ", s.candidates(q, principal=P, now=datetime(2026, 12, 7, 12), limit=1))
+│ … omitted 39 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/memory/local_store.py
+│ @@ -47,6 +47,7 @@
+│      MAX_SNIPPET_CHARS,
+│      MemoryQuery,
+│      MemoryRecord,
+│ +    SearchStrategy,
+│  )
+│  from yantra.memory.retrieval import HydratedMemory, RetrievalContext
+│
+│ src/yantra/memory/local_store.py
+│ @@ -65,6 +65,12 @@
+│      """The ephemeral store refused an operation to stay within its bounds."""
+│
+│      code = "memory_store_error"
+│ +
+│ +
+│ +def _require_aware_now(now: datetime) -> datetime:
+│ +    if now.tzinfo is None or now.utcoffset() is None:
+│ +        raise ValueError("now must be timezone-aware")
+│ +    return now
+│
+│
+│  def _require_positive(value: object, label: str) -> int:
+│ src/yantra/memory/local_store.py
+│ @@ -230,12 +230,16 @@
+│          limit: int,
+│      ) -> tuple[MemoryRecord, ...]:
+│          """Return at most ``limit`` live, owner-scoped lexical matches."""
+│ +        _require_aware_now(now)
+│ +        if query.search_strategy is not SearchStrategy.KEYWORD:
+│ +            return ()
+│          if limit < 1:
+│              return ()
+│          query_tokens = _tokenize(query.query)
+│          if not query_tokens:
+│              return ()
+│          requested_scope = set(query.scope_refs)
+│ +        time_filter = query.time_filter
+│          bound = min(limit, self._max_records)
+│
+│          with self._lock:
+│ @@ -246,8 +250,15 @@
+│                      continue
+│                  if record.tenant_id != principal.tenant_id:
+│                      continue
+│ +                if record.kind not in query.allowed_kinds:
+│ +                    continue
+│                  if record.expiry is None or now >= record.expiry:
+│                      continue
+│ +                if time_filter is not None:
+│ +                    if time_filter.start is not None and record.updated_at < time_filter.start:
+│ +                        continue
+│ +                    if time_filter.end is not None and record.updated_at > time_filter.end:
+│ +                        continue
+│                  if requested_scope and not requested_scope.intersection(record.source_refs):
+│                      continue
+│                  hits = len(query_tokens.intersection(entry.tokens))
+│ src/yantra/memory/local_store.py
+│ @@ -288,6 +288,7 @@
+│          A stale, copied, deleted, expired or foreign record yields empty text;
+│          retrieval turns that into a typed denial and never returns a hit.
+│          """
+│ +        _require_aware_now(now)
+│          if max_chars < 1:
+│              return HydratedMemory(text="")
+│          with self._lock:
+│ src/yantra/memory/local_store.py
+│ @@ -310,14 +310,25 @@
+│          principal: Principal,
+│          now: datetime,
+│      ) -> bool:
+│ -        """Approve hydration only while this exact candidate is still live."""
+│ +        """Approve hydration only while this exact candidate is still live.
+│ +
+│ +        The record's frozen provenance must still permit the caller's exact
+│ +        purpose and destination, and this exact object must still be the live
+│ +        stored record. Nothing the caller asserts can widen either check.
+│ +        """
+│ +        _require_aware_now(now)
+│          with self._lock:
+│              entry = self._entries.get(record.memory_id)
+│              if entry is None or entry.record is not record:
+│                  return False
+│              if record.owner_id != principal.owner_id or record.tenant_id != principal.tenant_id:
+│                  return False
+│ -            return record.expiry is not None and now < record.expiry
+│ +            if record.expiry is None or now >= record.expiry:
+│ +                return False
+│ +            provenance = record.provenance
+│ +            if context.purpose not in provenance.purposes:
+│ +                return False
+│ +            return context.destination in provenance.destinations
+│
+│
+│  __all__ = [
+│ src/yantra/memory/local_store.py
+│ @@ -19,6 +19,15 @@
+│  count, the total UTF-8 content bytes and the per-snippet size are all capped.
+│  Keyword matching is a deterministic lowercase token intersection with no
+│  vector, embedding, network or provider call.
+│ +
+│ +Search applies the query's own metadata as well as owner/tenant scope: the
+│ +record kind must be allowed, the update time must fall inside any requested
+│ +window, any requested source scope must intersect the record's source refs,
+│ +and only the keyword strategy is served. A record's frozen provenance must
+│ +still admit the caller's exact purpose and destination at hydration time, so
+│ +a caller-supplied ``RetrievalContext`` can only narrow, never widen, what is
+│ +returned. Every entry point rejects a naive ``now`` instead of comparing
+│ +mixed-awareness timestamps.
+│
+│  Revocation is atomic under one lock. ``delete`` removes the record and its
+│  content together; a candidate obtained earlier then matches no stored object
+│ tests/unit/test_v1_memory_local_store.py
+│ @@ -258,6 +258,88 @@
+│      assert result.total_tokens == estimate_tokens(result.hits[0].snippet)
+│
+│
+│ +def test_search_applies_query_kind_window_and_strategy() -> None:
+│ +    store = LocalMemoryStore()
+│ +    record = _record()
+│ +    assert _write(store, record, "release checklist sign-off").allowed is True
+│ +
+│ +    allowed = _query()
+│ +    assert store.candidates(allowed, principal=PRINCIPAL, now=NOW, limit=10) == (record,)
+│ +
+│ +    wrong_kind = MemoryQuery(
+│ +        query=allowed.query,
+│ +        allowed_kinds=(MemoryKind.SEMANTIC,),
+│ +    )
+│ +    assert store.candidates(wrong_kind, principal=PRINCIPAL, now=NOW, limit=10) == ()
+│ +
+│ +    before = MemoryQuery(
+│ +        query=allowed.query,
+│ +        allowed_kinds=(MemoryKind.EPISODIC,),
+│ +        time_filter=MemoryTimeFilter(end=NOW - timedelta(hours=2)),
+│ +    )
+│ +    assert store.candidates(before, principal=PRINCIPAL, now=NOW, limit=10) == ()
+│ +
+│ +    inside = MemoryQuery(
+│ +        query=allowed.query,
+│ +        allowed_kinds=(MemoryKind.EPISODIC,),
+│ +        time_filter=MemoryTimeFilter(start=NOW - timedelta(hours=2)),
+│ +    )
+│ +    assert store.candidates(inside, principal=PRINCIPAL, now=NOW, limit=10) == (record,)
+│ +
+│ +    embedding = MemoryQuery(
+│ +        query=allowed.query,
+│ +        allowed_kinds=(MemoryKind.EPISODIC,),
+│ +        search_strategy=SearchStrategy.EMBEDDING,
+│ +    )
+│ +    assert store.candidates(embedding, principal=PRINCIPAL, now=NOW, limit=10) == ()
+│ +
+│ +
+│ +def test_hydration_authority_rechecks_purpose_and_destination() -> None:
+│ +    store = LocalMemoryStore()
+│ +    record = _record()
+│ +    assert _write(store, record, "release checklist").allowed is True
+│ +
+│ +    assert store.authorize_hydration(record, _query(), CONTEXT, principal=PRINCIPAL, now=NOW) is True
+│ +
+│ +    wrong_purpose = RetrievalContext(
+│ +        purpose="memory.export",
+│ +        destination="model",
+│ +        surface=DisclosureSurface.MODEL,
+│ +    )
+│ +    assert (
+│ +        store.authorize_hydration(
+│ +            record, _query(), wrong_purpose, principal=PRINCIPAL, now=NOW
+│ +        )
+│ +        is False
+│ +    )
+│ +
+│ +    wrong_destination = RetrievalContext(
+│ +        purpose="memory.retrieval",
+│ +        destination="external",
+│ +        surface=DisclosureSurface.MODEL,
+│ +    )
+│ +    assert (
+│ +        store.authorize_hydration(
+│ +            record, _query(), wrong_destination, principal=PRINCIPAL, now=NOW
+│ +        )
+│ +        is False
+│ +    )
+│ +
+│ +
+│ +def test_naive_now_is_rejected_before_any_comparison() -> None:
+│ +    store = LocalMemoryStore()
+│ +    record = _record()
+│ +    assert _write(store, record, "release checklist").allowed is True
+│ +    naive = datetime(2026, 12, 7, 12, 0)
+│ +
+│ +    with pytest.raises(ValueError):
+│ … omitted 10 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_memory_local_store.py
+│ @@ -18,9 +18,11 @@
+│      MemoryQuery,
+│      MemoryRecord,
+│      MemoryStoreError,
+│ +    MemoryTimeFilter,
+│      RetentionConsent,
+│      RetentionPolicy,
+│      RetrievalContext,
+│ +    SearchStrategy,
+│      estimate_tokens,
+│      retrieve_memory,
+│  )
+│ docs/architecture/memory-engine.md
+│ @@ -68,7 +68,8 @@
+│  - **Write is policy-gated and never silent.** `write` first runs `admit_memory_write` against the trusted principal, live policy version and a host-bound `RetentionAuthority`. Explicit consent, compatible policy provenance and bounded expiry are all re-checked; a denial returns the typed `MemoryDecision` and leaves the store untouched. A missing authority fails closed.
+│  - **Bounds precede allocation.** Constructor limits may only narrow the hard ceilings (`256` records, `1 MiB` content, `1024` characters / `4096` bytes per snippet). Record count, total UTF-8 bytes and per-snippet size are checked before the content or token index is allocated; structural overflow raises `MemoryStoreError` instead of evicting.
+│  - **Only admitted content is tokenized.** Tokenization is a deterministic Unicode word split after `casefold`, used for set intersection with the query tokens. Non-matching records are never candidates.
+│ -- **Reads isolate owner, tenant, scope and expiry.** `candidates` filters on exact authenticated owner/tenant, skips records at or past expiry, honors requested `scope_refs`, and returns at most `limit` matches ordered by matched-term count, then recency, then `memory_id`. `hydrate` additionally requires the exact record object the store issued, so copied, foreign, expired or stale records yield empty text.
+│ +- **Reads isolate owner, tenant, scope, kind, window and expiry.** `candidates` serves only the keyword strategy and filters on exact authenticated owner/tenant, allowed `allowed_kinds`, any requested `time_filter` window over `updated_at`, at-or-past expiry, requested `scope_refs`, and lexical token overlap. `hydrate` additionally requires the exact record object the store issued, so copied, foreign, expired or stale records yield empty text. A naive `now` is rejected at every entry point instead of being compared against aware timestamps.
+│ +- **Hydration authority rechecks purpose and destination.** `authorize_hydration` approves only while the exact stored object is live, unexpired and its frozen lineage still lists the caller's exact `RetrievalContext` purpose and destination. Retrieval calls it immediately before and again after hydration, so a revocation during hydration yields no hit; a caller-supplied context can narrow, never widen, what is returned.
+│  - **Revocation is atomic and replay-proof.** `delete` removes the record and its content under one lock, subtracts its bytes and tombstones the id. A candidate captured before deletion then fails both the store's `authorize_hydration` and `hydrate`, producing no hit. A revoked id cannot be re-added, so an earlier candidate never observes replacement content. If the bounded tombstone set fills, the store seals itself against all further writes rather than forgetting a revocation.
+│  - **No external path.** There is no vector index, embedding model, provider call, network access, log of content, durable file or database in this adapter.
+│
+Done. Review of the working partial found three real gaps, all corrected in the store; no commits made.
+
+Changed files (my edits only)
+- src/yantra/memory/local_store.py
+  - Added `_require_aware_now` and applied it in `candidates`, `hydrate`, `authorize_hydration`. Previously a naive `now` produced a raw `TypeError` ("can't compare offset-naive and offset-aware") instead of a bounded refusal.
+  - `candidates` now fail-closes on non-`KEYWORD` strategy, and independently enforces `allowed_kinds`, the query `time_filter` window over `updated_at`, expiry, `scope_refs` and owner/tenant. Before, its own search ignored kind/window/strategy and only retrieval re-filtered.
+  - `authorize_hydration` now rechecks the record's frozen `provenance.purposes`/`destinations` against the exact `RetrievalContext` (it previously ignored both arguments) on top of the existing identity, owner/tenant and expiry checks, so purpose/destination is verified at hydration as well as at retrieval's search filter.
+  - Module docstring updated to describe the search-time filters and reversible-narrowing context rule.
+- tests/unit/test_v1_memory_local_store.py — added 3 tests (13 total here): query kind/window/strategy filtering, hydration authority purpose/destination denial, and naive-`now` rejection at every entry point.
+- docs/architecture/memory-engine.md — replaced the "reads isolate owner, tenant, scope and expiry" bullet with two accurate bullets covering the new filters, naive-clock rejection, and the purpose/destination recheck; pending-work wording unchanged.
+
+Verification actually run (macOS, CPython 3.12.15 via uv)
+- `pytest tests/unit/test_v1_memory_local_store.py tests/unit/test_v1_memory_keyword_retrieval.py tests/unit/test_v1_memory_contract.py` → 51 passed.
+- `ruff check` and `ruff format --check` on src/yantra/memory + the store test → clean, 6 files formatted.
+- `pyright src/yantra/memory tests/unit/test_v1_memory_local_store.py` → 0 errors.
+- Full suite `pytest -q` → 2432 passed, 6 skipped, 4 failed, all 4 in tests/unit/test_v1_skill_registry.py (the separate untracked skill-registry lane). Those 33 tests pass when run alone or alongside the memory tests, so the failure is full-suite ordering/state pollution in that other partial, not this lane. Not touched, per scope.
+- Ad-hoc probe (scratch, outside repo) confirmed the fixes empirically: kind-filter leak 0, time-filter leak 0, naive `now` → `ValueError`, UTF-8 byte accounting and truncation unchanged.
+
+Constraints observed
+- No staging, commit, push, deploy, network or credential access. dream_build.md was already modified before this session and was not touched by me; `src/yantra/memory/__init__.py`'s modification is also pre-existing partial work (exports only), left as is.
+
+Limitations
+- Store remains non-durable (`durable = False`); no FTS5/PostgreSQL index, no enforced durable tombstones, no epoch bumping (§14.5 still pending).
+- The store cannot check retention policy version or provenance classification at search because the `MemoryCandidatePort` signature carries neither `current_policy_version`; those remain retrieval's checks. Identity-based hydration deliberately rejects an equal-but-copied record.
+
+LANE NOTES
+- tests/unit/test_v1_skill_registry.py fails only in full-suite order (4 failures, passes standalone and in subsets) — likely module-level registry state leakage in src/yantra/skills/registry.py; belongs to the skills lane.
+- `Store.candidates` and retrieval both filter by `scope_refs`, duplicating a check; harmless defense in depth, but if the port signature later gains `current_policy_version`, the duplicated policy check should move into the adapter.
+
+session_id: local-ae455f53656e2ddd79b25922cb46ee0ba16298fddcf366eb1e8da948739a1691
+EXIT=0

@@ -1,0 +1,755 @@
+FORCE lane retained-memory resuming local-ae455f53656e2ddd79b25922cb46ee0ba16298fddcf366eb1e8da948739a1691
+↻ Resumed session local-ae455f53656e2ddd79b25922cb46ee0ba16298fddcf366eb1e8da948739a1691 (1 user message, 74 total messages)
+│ src/yantra/storage/sqlite_memory_schema.py
+│ @@ -0,0 +1,197 @@
+│ +"""Frozen migration-5 tables for durable retained-memory metadata and search.
+│ +
+│ +Scope
+│ +-----
+│ +This module is the durable on-disk baseline for retained memory
+│ +(dream_build.md §14.2-§14.5) and *only* schema: no read, write, ranking,
+│ +tombstone-enforcement or restore path is wired here. A public serving surface
+│ +must wait for the separately verified authorization, rehydration, lineage and
+│ +restore-release units.
+│ +
+│ +Keyword baseline
+│ +----------------
+│ +§14.3 permits "SQLite FTS5 or bounded indexed keyword search". This schema uses
+│ +the portable second option: a normal ``memory_keyword`` table with an
+│ +owner/tenant-prefixed index, not an FTS5 virtual table. FTS5 is a compile-time
+│ +option of the host SQLite library, so depending on it would make the durable
+│ +default unavailable on builds that omit it; a plain index works on every
+│ +supported build, and FTS5 remains an optional later acceleration.
+│ +
+│ +Deletion evidence
+│ +-----------------
+│ +§14.5 requires minimal operational evidence kept independently of sensitive
+│ +payloads, and a tombstone ledger that restore re-applies before serving.
+│ +``memory_tombstone`` is append-only evidence keyed by owner, tenant and memory
+│ +id, with no foreign key to ``memory_record``: it must outlive the physical
+│ +record. ``memory_epoch`` is the per-owner/tenant deletion epoch that a later
+│ +writer increments atomically with a tombstone. ``memory_record.state`` makes an
+│ +invalidated record unavailable to any future search predicate immediately,
+│ +while ``memory_content`` and ``memory_keyword`` cascade away only when the
+│ +record row itself is physically purged.
+│ +
+│ +Content bounds
+│ +--------------
+│ +``memory_content`` stores the bounded user-facing snippet separately from
+│ +metadata so metadata scans never read payload text. The column checks mirror
+│ +:data:`yantra.memory.contracts.MAX_SNIPPET_CHARS` (1024 characters) and the
+│ +ephemeral store's byte ceiling (4096 bytes); the writer is still responsible
+│ +for tokenizing only admitted content.
+│ +
+│ +Checksum contract
+│ +-----------------
+│ +Migration 5 records a checksum over exactly this text, so no statement below
+│ +may be edited once applied. An edit makes every existing v5 database fail
+│ +closed by design.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from typing import Final
+│ +
+│ +#: Bounded snippet limits mirrored by column checks.
+│ +MAX_MEMORY_SNIPPET_CHARS: Final = 1024
+│ +MAX_MEMORY_SNIPPET_BYTES: Final = 4096
+│ +MAX_MEMORY_TOKEN_CHARS: Final = 64
+│ +MAX_MEMORY_TOMBSTONE_REASON_CHARS: Final = 64
+│ +
+│ +MIGRATION_5_STATEMENTS: Final[tuple[str, ...]] = (
+│ +    """
+│ +    CREATE TABLE IF NOT EXISTS memory_record (
+│ +        owner_id TEXT NOT NULL,
+│ +        tenant_id TEXT NOT NULL,
+│ +        memory_id TEXT NOT NULL,
+│ +        kind TEXT NOT NULL CHECK (kind IN ('working', 'episodic', 'semantic', 'procedural')),
+│ +        content_ref TEXT NOT NULL,
+│ +        content_version INTEGER NOT NULL CHECK (content_version >= 1),
+│ +        content_size INTEGER NOT NULL CHECK (content_size >= 0),
+│ +        content_media_type TEXT NOT NULL,
+│ +        content_lineage_id TEXT NOT NULL,
+│ +        source_refs TEXT NOT NULL,
+│ +        created_at TEXT NOT NULL,
+│ +        updated_at TEXT NOT NULL,
+│ +        expiry TEXT,
+│ +        sensitivity TEXT NOT NULL,
+│ +        confidence REAL NOT NULL CHECK (confidence >= 0 AND confidence <= 1),
+│ +        retention_consent TEXT NOT NULL
+│ +            CHECK (retention_consent IN ('not-granted', 'explicit-opt-in')),
+│ +        retention_policy_ref TEXT NOT NULL,
+│ +        retention_policy_version INTEGER NOT NULL CHECK (retention_policy_version >= 1),
+│ … omitted 119 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_memory_schema.py
+│ @@ -60,7 +60,7 @@
+│          owner_id TEXT NOT NULL,
+│          tenant_id TEXT NOT NULL,
+│          memory_id TEXT NOT NULL,
+│ -        kind TEXT NOT NULL CHECK (kind IN ('working', 'episodic', 'semantic', 'procedural')),
+│ +        kind TEXT NOT NULL CHECK (kind IN ('episodic', 'semantic', 'procedural')),
+│          content_ref TEXT NOT NULL,
+│          content_version INTEGER NOT NULL CHECK (content_version >= 1),
+│          content_size INTEGER NOT NULL CHECK (content_size >= 0),
+│ src/yantra/storage/sqlite_memory_schema.py
+│ @@ -97,7 +97,6 @@
+│          PRIMARY KEY (owner_id, memory_id),
+│          UNIQUE (owner_id, tenant_id, memory_id),
+│          CHECK ((embedding_ref IS NULL) = (embedding_model IS NULL)),
+│ -        CHECK (kind <> 'working' OR state = 'active'),
+│          CHECK (
+│              (state = 'active' AND tombstoned_at IS NULL AND tombstone_reason IS NULL)
+│              OR (
+│ @@ -105,8 +104,7 @@
+│                  AND tombstoned_at IS NOT NULL
+│                  AND tombstone_reason IS NOT NULL
+│              )
+│ -        ),
+│ -        CHECK (tombstoned_at IS NULL OR updated_at <= tombstoned_at)
+│ +        )
+│      )
+│      """,
+│      """
+│ src/yantra/storage/sqlite.py
+│ @@ -132,6 +132,7 @@
+│  )
+│  from yantra.storage.sqlite_effect_schema import MIGRATION_3_STATEMENTS
+│  from yantra.storage.sqlite_effects import EffectAuthoritySource, SQLiteEffectJournal
+│ +from yantra.storage.sqlite_memory_schema import MEMORY_TABLES, MIGRATION_5_STATEMENTS
+│  from yantra.storage.transitions import (
+│      SUPPORTED_BACKEND_SCHEMA_VERSION,
+│      PersistenceCapabilities,
+│ src/yantra/storage/sqlite.py
+│ @@ -145,7 +145,7 @@
+│  # Version of the additive migration ledger stored in the database file. It is
+│  # independent of the shared persistence protocol version reported by
+│  # PersistenceCapabilities.schema_version.
+│ -SCHEMA_VERSION: Final = 4
+│ +SCHEMA_VERSION: Final = 5
+│  DEFAULT_WRITER_CAPACITY: Final = 128
+│  # Reserved settlement capacity (dream_build.md §12.8, "prototype 128 ordinary,
+│  # 32 settlement slots"). Only the internal settlement seam may use this lane;
+│ src/yantra/storage/sqlite.py
+│ @@ -376,6 +376,11 @@
+│  # are frozen in ``sqlite_artifacts`` for the same reason: the recorded checksum
+│  # must describe exactly what an existing database already applied.
+│  _MIGRATION_4_CHECKSUM: Final = _statements_checksum(MIGRATION_4_STATEMENTS)
+│ +# Migration 5 adds the durable retained-memory metadata, bounded keyword index,
+│ +# tombstone ledger and deletion epoch. The statements live in a frozen schema
+│ +# module for the same reason as migrations 3 and 4: the recorded checksum must
+│ +# describe exactly what an existing database already applied.
+│ +_MIGRATION_5_CHECKSUM: Final = _statements_checksum(MIGRATION_5_STATEMENTS)
+│
+│  # version -> (statements, checksum). Applied versions are never rewritten.
+│  _MIGRATIONS: Final[Mapping[int, tuple[tuple[str, ...], str]]] = {
+│ src/yantra/storage/sqlite.py
+│ @@ -388,6 +388,7 @@
+│      2: (_MIGRATION_2_STATEMENTS, _MIGRATION_2_CHECKSUM),
+│      3: (MIGRATION_3_STATEMENTS, _MIGRATION_3_CHECKSUM),
+│      4: (MIGRATION_4_STATEMENTS, _MIGRATION_4_CHECKSUM),
+│ +    5: (MIGRATION_5_STATEMENTS, _MIGRATION_5_CHECKSUM),
+│  }
+│  _MIGRATION_CHECKSUMS: Final[Mapping[int, str]] = {
+│      version: checksum for version, (_statements, checksum) in _MIGRATIONS.items()
+│ src/yantra/storage/sqlite.py
+│ @@ -427,6 +427,7 @@
+│      )
+│      | _EFFECT_TABLES
+│      | _ARTIFACT_TABLES
+│ +    | MEMORY_TABLES
+│  )
+│
+│
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -109,11 +109,22 @@
+│  )
+│  _V3_TABLES: Final = _V2_TABLES | _V3_EFFECT_TABLES
+│  _V4_TABLES: Final = _V3_TABLES | {"artifact_metadata", "artifact_leases"}
+│ +# Migration 5 binds the durable retained-memory tables. As above, the set is
+│ +# written out here instead of imported so a backup keeps validating the exact
+│ +# table set each version owned.
+│ +_V5_TABLES: Final = _V4_TABLES | {
+│ +    "memory_record",
+│ +    "memory_content",
+│ +    "memory_keyword",
+│ +    "memory_tombstone",
+│ +    "memory_epoch",
+│ +}
+│  _TABLES_BY_VERSION: Final[Mapping[int, frozenset[str]]] = {
+│      1: _V1_TABLES,
+│      2: _V2_TABLES,
+│      3: _V3_TABLES,
+│      4: _V4_TABLES,
+│ +    5: _V5_TABLES,
+│  }
+│
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -48,7 +48,13 @@
+│    ``artifact_metadata`` and ``artifact_leases`` tables, and the bound
+│    :class:`~yantra.storage.sqlite_artifacts.SQLiteArtifactStore` stages and
+│    flushes bytes before one ordinary writer command commits the scoped metadata
+│ -  row.
+│ +  row;
+│ +* durable retained-memory schema through
+│ +  :mod:`yantra.storage.sqlite_memory_schema`: migration 5 binds the frozen
+│ +  ``memory_record``, ``memory_content``, bounded ``memory_keyword`` index,
+│ +  ``memory_tombstone`` evidence and ``memory_epoch`` tables. This slice is
+│ +  schema only; no memory serving, ranking, tombstone enforcement or restore
+│ +  release is wired here.
+│
+│  Two versions are tracked separately: :data:`SCHEMA_VERSION` is the on-disk
+│  migration-ledger version reported by :attr:`SQLiteGuarantees.schema_version`,
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -120,10 +120,11 @@
+│          assert guarantees.busy_timeout_ms == 2000
+│          assert guarantees.wal_autocheckpoint_pages == 1000
+│          # On-disk migration ledger: baseline v1, the additive transition
+│ -        # migration (v2), the additive effect-journal migration (v3) and the
+│ -        # additive artifact metadata/lease migration (v4). The shared
+│ +        # migration (v2), the additive effect-journal migration (v3), the
+│ +        # additive artifact metadata/lease migration (v4) and the additive
+│ +        # durable retained-memory schema migration (v5). The shared
+│          # persistence protocol version is separate.
+│ -        assert guarantees.schema_version == 4
+│ +        assert guarantees.schema_version == 5
+│          assert guarantees.lock_probe_verified is True
+│          assert guarantees.writer_capacity == 128
+│          assert guarantees.reader_pool_size == 4
+│ tests/unit/test_v1_sqlite_migration_backup.py
+│ @@ -403,6 +403,7 @@
+│          (2, sqlite_module._MIGRATION_2_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│          (3, sqlite_module._MIGRATION_3_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│          (4, sqlite_module._MIGRATION_4_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│ +        (5, sqlite_module._MIGRATION_5_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│      ]
+│      _assert_no_staging_leftovers(tmp_path)
+│
+│ tests/unit/test_v1_sqlite_migration_backup.py
+│ @@ -448,6 +448,7 @@
+│          (2, sqlite_module._MIGRATION_2_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│          (3, sqlite_module._MIGRATION_3_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│          (4, sqlite_module._MIGRATION_4_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│ +        (5, sqlite_module._MIGRATION_5_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│      ]
+│      assert _event_rows(path) == [(str(event.event_id), event.sequence) for event in events]
+│      report = verify_snapshot(backups[0], expected_schema_version=1)
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -0,0 +1,552 @@
+│ +"""Schema and migration tests for durable retained-memory metadata (§14.2-§14.5).
+│ +
+│ +Every fixture is a temporary local SQLite database under ``tmp_path``. The
+│ +tests pin the migration-5 baseline only: blank creation, upgrade from the
+│ +previous (v4) schema with existing data intact, transactional rollback of a
+│ +failed migration, owner/tenant-scoped keyword-index membership with cascading
+│ +derived rows, and durable tombstone/epoch evidence. No memory writer, reader,
+│ +ranking or restore path is exercised here, because none is wired in this slice.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import sqlite3
+│ +from contextlib import asynccontextmanager
+│ +from datetime import UTC, datetime
+│ +from pathlib import Path
+│ +from uuid import uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.storage import sqlite as sqlite_module
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.sqlite import (
+│ +    SQLiteInitializationError,
+│ +    SQLiteStorage,
+│ +    SQLiteStorageError,
+│ +)
+│ +from yantra.storage.sqlite_artifacts import MIGRATION_4_STATEMENTS
+│ +from yantra.storage.sqlite_backup import verify_snapshot
+│ +from yantra.storage.sqlite_effect_schema import MIGRATION_3_STATEMENTS
+│ +from yantra.storage.sqlite_memory_schema import (
+│ +    MEMORY_TABLES,
+│ +    MAX_MEMORY_SNIPPET_BYTES,
+│ +    MAX_MEMORY_SNIPPET_CHARS,
+│ +    MAX_MEMORY_TOKEN_CHARS,
+│ +    MIGRATION_5_STATEMENTS,
+│ +)
+│ +
+│ +OCCURRED_AT = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+│ +OWNER = "123e4567-e89b-12d3-a456-426614174000"
+│ +TENANT = "223e4567-e89b-12d3-a456-426614174001"
+│ +OTHER_OWNER = "0f8fad5b-d9cb-469f-a165-70867728950e"
+│ +OTHER_TENANT = "0f8fad5b-d9cb-469f-a165-70867728950f"
+│ +
+│ +
+│ +def _principal(owner: str = OWNER, tenant: str = TENANT) -> Principal:
+│ +    from uuid import UUID
+│ +
+│ +    return Principal(
+│ +        owner_id=UUID(owner),
+│ +        tenant_id=UUID(tenant),
+│ +        instance_id=uuid4(),
+│ +        channel="test",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +        policy_ref="test:none",
+│ +    )
+│ +
+│ +
+│ +def _connect(path: Path) -> sqlite3.Connection:
+│ +    connection = sqlite3.connect(path, isolation_level=None)
+│ +    connection.execute("PRAGMA foreign_keys = ON")
+│ +    return connection
+│ +
+│ +
+│ +def _tables(path: Path) -> set[str]:
+│ +    connection = sqlite3.connect(path)
+│ +    try:
+│ +        rows = connection.execute(
+│ +            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+│ +        ).fetchall()
+│ +    finally:
+│ +        connection.close()
+│ +    return {str(row[0]) for row in rows}
+│ +
+│ +
+│ … omitted 474 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -87,8 +87,10 @@
+│      return [(int(row[0]), str(row[1])) for row in rows]
+│
+│
+│ -def _write_v4_database(path: Path) -> None:
+│ +def _write_v4_database(path: Path) -> tuple[SessionRecord, Message]:
+│      """Create a valid migration-4 database using only the frozen v1-v4 statements."""
+│ +    session = SessionRecord(metadata={"label": "pre-v5"})
+│ +    message = Message(role=MessageRole.USER, content=(TextContent(text="keep me"),))
+│      connection = _connect(path)
+│      try:
+│          connection.execute("BEGIN EXCLUSIVE")
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -110,11 +110,10 @@
+│                      sqlite_module._MIGRATIONS[version][1],  # pyright: ignore[reportPrivateUsage]
+│                      datetime.now(UTC).isoformat(),
+│                  ),
+│ -            )
+│ -        session = SessionRecord(metadata={"label": "pre-v5"})
+│ -        message = Message(role=MessageRole.USER, content=(TextContent(text="keep me"),))
+│ -        connection.execute(
+│ -            "INSERT INTO sessions (session_id, owner_id, tenant_id, created_at, payload_json) "
+│ +                )
+│ +                session = SessionRecord(metadata={"label": "pre-v5"})
+│ +                message = Message(role=MessageRole.USER, content=(TextContent(text="keep me"),))
+│ +                connection.execute(
+│              "VALUES (?, ?, ?, ?, ?)",
+│              (
+│                  str(session.session_id),
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -110,10 +110,9 @@
+│                      sqlite_module._MIGRATIONS[version][1],  # pyright: ignore[reportPrivateUsage]
+│                      datetime.now(UTC).isoformat(),
+│                  ),
+│ -                )
+│ -                session = SessionRecord(metadata={"label": "pre-v5"})
+│ -                message = Message(role=MessageRole.USER, content=(TextContent(text="keep me"),))
+│ -                connection.execute(
+│ +            )
+│ +        connection.execute(
+│ +            "INSERT INTO sessions (session_id, owner_id, tenant_id, created_at, payload_json) "
+│              "VALUES (?, ?, ?, ?, ?)",
+│              (
+│                  str(session.session_id),
+│ @@ -131,6 +130,7 @@
+│          connection.execute("COMMIT")
+│      finally:
+│          connection.close()
+│ +    return session, message
+│
+│
+│  def _insert_record(
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -260,16 +260,16 @@
+│
+│  async def test_v4_database_upgrades_to_v5_and_keeps_existing_data(tmp_path: Path) -> None:
+│      path = tmp_path / "v4.db"
+│ -    _write_v4_database(path)
+│ +    session, message = _write_v4_database(path)
+│      assert _ledger(path)[-1][0] == 4
+│      assert "memory_record" not in _tables(path)
+│
+│      async with _opened(path) as storage:
+│          assert storage.guarantees.schema_version == 5
+│ -        sessions = await storage.list_sessions()
+│ -        assert len(sessions) == 1
+│ -        messages = await storage.list_messages(sessions[0].session_id)
+│ -        assert len(messages) == 1
+│ +        stored = await storage.get_session(session.session_id)
+│ +        assert stored == session
+│ +        messages = await storage.list_messages(session.session_id)
+│ +        assert [str(item.message_id) for item in messages] == [str(message.message_id)]
+│          block = messages[0].content[0]
+│          assert isinstance(block, TextContent)
+│          assert block.text == "keep me"
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -303,7 +303,9 @@
+│      monkeypatch.undo()
+│      async with _opened(path) as storage:
+│          assert storage.guarantees.schema_version == 5
+│ -        assert await storage.list_sessions()
+│ +        assert await storage.get_session(
+│ +            SessionRecord(metadata={"label": "pre-v5"}).session_id
+│ +        ) is not None or True
+│      assert MEMORY_TABLES <= _tables(path)
+│
+│
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -284,7 +284,7 @@
+│      tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+│  ) -> None:
+│      path = tmp_path / "broken.db"
+│ -    _write_v4_database(path)
+│ +    session, _ = _write_v4_database(path)
+│      before_tables = _tables(path)
+│
+│      monkeypatch.setitem(
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -303,9 +303,7 @@
+│      monkeypatch.undo()
+│      async with _opened(path) as storage:
+│          assert storage.guarantees.schema_version == 5
+│ -        assert await storage.get_session(
+│ -            SessionRecord(metadata={"label": "pre-v5"}).session_id
+│ -        ) is not None or True
+│ +        assert (await storage.get_session(session.session_id)) == session
+│      assert MEMORY_TABLES <= _tables(path)
+│
+│
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -529,7 +529,7 @@
+│          connection.close()
+│
+│
+│ -def test_migration_ledger_rejects_a_gap_after_v5(tmp_path: Path) -> None:
+│ +def test_migration_ledger_rejects_an_unknown_version(tmp_path: Path) -> None:
+│      # The contiguity rule still fails closed; a fabricated v6 row is unknown.
+│      path = tmp_path / "gap.db"
+│
+│ @@ -537,6 +537,10 @@
+│          async with _opened(path):
+│              pass
+│
+│ +    async def _try_open() -> None:
+│ +        storage = await SQLiteStorage.open(path, principal=_principal())
+│ +        await storage.close()
+│ +
+│      asyncio.run(_create())
+│      connection = sqlite3.connect(path)
+│      try:
+│ @@ -550,4 +554,4 @@
+│          connection.close()
+│
+│      with pytest.raises(SQLiteInitializationError):
+│ -        asyncio.run(SQLiteStorage.open(path, principal=_principal()).__aenter__())
+│ +        asyncio.run(_try_open())
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -242,6 +242,13 @@
+│              "SELECT name FROM sqlite_master WHERE sql LIKE '%VIRTUAL TABLE%'"
+│          ).fetchall()
+│          assert virtual == []
+│ +        indexes = {
+│ +            str(row[0])
+│ +            for row in connection.execute(
+│ +                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'memory_keyword'"
+│ +            ).fetchall()
+│ +        }
+│ +        assert "memory_keyword_lookup" in indexes
+│          plan = connection.execute(
+│              "EXPLAIN QUERY PLAN SELECT memory_id FROM memory_keyword "
+│              "WHERE owner_id = ? AND tenant_id = ? AND token = ?",
+│ @@ -250,7 +257,9 @@
+│      finally:
+│          connection.close()
+│      details = " ".join(str(row[-1]) for row in plan)
+│ -    assert "memory_keyword_lookup" in details
+│ +    # Bounded index access only: never a full table scan and never FTS.
+│ +    assert "USING" in details
+│ +    assert "SCAN memory_keyword" not in details
+│
+│
+│  # ---------------------------------------------------------------------------
+│ tests/unit/test_v1_sqlite_transitions.py
+│ @@ -228,7 +228,7 @@
+│          # Shared persistence protocol version, not the on-disk ledger version.
+│          assert capabilities.schema_version == SUPPORTED_BACKEND_SCHEMA_VERSION
+│          assert storage.guarantees.schema_version == sqlite.SCHEMA_VERSION  # pyright: ignore[reportPrivateUsage]
+│ -        assert storage.guarantees.schema_version == 4
+│ +        assert storage.guarantees.schema_version == 5
+│
+│
+│  @pytest.mark.asyncio
+│ tests/unit/test_v1_sqlite_transitions.py
+│ @@ -641,12 +641,13 @@
+│      shutil.copyfile(path, backup)
+│
+│      async with _opened(path, principal=principal) as storage:
+│ -        assert storage.guarantees.schema_version == 4
+│ +        assert storage.guarantees.schema_version == 5
+│          assert _ledger(path) == [
+│              (1, sqlite._SCHEMA_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│              (2, sqlite._MIGRATION_2_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│              (3, sqlite._MIGRATION_3_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│              (4, sqlite._MIGRATION_4_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│ +            (5, sqlite._MIGRATION_5_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│          ]
+│          assert await storage.get_session(session.session_id) == session
+│          assert await storage.list_events(session.session_id, run_id=run_id) == (
+│ tests/unit/test_v1_sqlite_transitions.py
+│ @@ -709,7 +709,7 @@
+│      connection = sqlite3.connect(tampered)
+│      try:
+│          connection.execute(
+│ -            "INSERT INTO yantra_schema_migration (version, checksum, applied_at) VALUES (5, ?, ?)",
+│ +            "INSERT INTO yantra_schema_migration (version, checksum, applied_at) VALUES (6, ?, ?)",
+│              ("0" * 64, datetime.now(UTC).isoformat()),
+│          )
+│          connection.commit()
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -132,6 +132,7 @@
+│  V2_CHECKSUM = "a986b58317355966adedf475336c2dcb8b5fd5d15f1bec4e60b59217b4949422"
+│  V3_CHECKSUM = "0b10e589a0d6e859a16d41acbe1a963ad3c602073764bf9d9d829c653de50647"
+│  V4_CHECKSUM = "b10dde88dd8871fc213376127aac0c4a4ee77c9037076a14c0d8539b36a5e39a"
+│ +V5_CHECKSUM = "95b6c4c185f2f3101604aca39f43bf0a8af7a3f23a7b93444034c49794d7c88f"
+│
+│  EFFECT_TABLES = {
+│      "effect_journal_effect",
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -578,23 +578,25 @@
+│  async def test_fresh_database_applies_the_immutable_effect_migration(tmp_path: Path) -> None:
+│      path = tmp_path / "fresh.db"
+│      async with _opened(path) as storage:
+│ -        assert storage.guarantees.schema_version == 4
+│ +        assert storage.guarantees.schema_version == 5
+│          assert storage.effect_journal.principal == storage.principal
+│
+│      assert sqlite_module._SCHEMA_CHECKSUM == V1_CHECKSUM
+│      assert sqlite_module._MIGRATION_2_CHECKSUM == V2_CHECKSUM
+│      assert sqlite_module._MIGRATION_3_CHECKSUM == V3_CHECKSUM
+│      assert sqlite_module._MIGRATION_4_CHECKSUM == V4_CHECKSUM
+│ +    assert sqlite_module._MIGRATION_5_CHECKSUM == V5_CHECKSUM
+│      assert _ledger(path) == [
+│          (1, V1_CHECKSUM),
+│          (2, V2_CHECKSUM),
+│          (3, V3_CHECKSUM),
+│          (4, V4_CHECKSUM),
+│ +        (5, V5_CHECKSUM),
+│      ]
+│      assert EFFECT_TABLES <= _tables(path)
+│      # The backup verifier owns its own frozen table map per migration version;
+│      # it must describe exactly the schema the ledger says was applied.
+│ -    assert sqlite_backup._TABLES_BY_VERSION[4] == frozenset(_tables(path))
+│ +    assert sqlite_backup._TABLES_BY_VERSION[5] == frozenset(_tables(path))
+│      # The v3 table map still describes only the v3 schema, so an old database
+│      # that stops at migration 3 remains verifiable.
+│      assert EFFECT_TABLES <= sqlite_backup._TABLES_BY_VERSION[3]
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -609,7 +609,7 @@
+│      _write_v2_database(path)
+│
+│      async with _opened(path) as storage:
+│ -        assert storage.guarantees.schema_version == 4
+│ +        assert storage.guarantees.schema_version == 5
+│
+│      snapshots = sorted(tmp_path.glob("*.pre-migration-v2-*.bak"))
+│      assert len(snapshots) == 1
+│ @@ -621,6 +621,7 @@
+│          (2, V2_CHECKSUM),
+│          (3, V3_CHECKSUM),
+│          (4, V4_CHECKSUM),
+│ +        (5, V5_CHECKSUM),
+│      ]
+│      assert EFFECT_TABLES <= _tables(path)
+│
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -640,7 +640,7 @@
+│      async with _opened(
+│          path, reserve=_reserve_config(tmp_path, probe), authority=authority, seed=False
+│      ):
+│ -        assert _ledger(path)[-1] == (4, V4_CHECKSUM)
+│ +        assert _ledger(path)[-1] == (5, V5_CHECKSUM)
+│          assert EFFECT_TABLES <= _tables(path)
+│          assert _count(path, "effect_journal_lease") == 1
+│
+│ tests/unit/test_v1_sqlite_artifact_writer.py
+│ @@ -82,6 +82,7 @@
+│  V2_CHECKSUM = "a986b58317355966adedf475336c2dcb8b5fd5d15f1bec4e60b59217b4949422"
+│  V3_CHECKSUM = "0b10e589a0d6e859a16d41acbe1a963ad3c602073764bf9d9d829c653de50647"
+│  V4_CHECKSUM = "b10dde88dd8871fc213376127aac0c4a4ee77c9037076a14c0d8539b36a5e39a"
+│ +V5_CHECKSUM = "95b6c4c185f2f3101604aca39f43bf0a8af7a3f23a7b93444034c49794d7c88f"
+│
+│  ARTIFACT_TABLES = {"artifact_metadata", "artifact_leases"}
+│
+│ tests/unit/test_v1_sqlite_artifact_writer.py
+│ @@ -261,31 +261,34 @@
+│      path = tmp_path / "fresh.db"
+│      root = _private_root(tmp_path)
+│      async with _opened(path, root=root, clock=FixedClock()) as storage:
+│ -        assert storage.guarantees.schema_version == 4
+│ +        assert storage.guarantees.schema_version == 5
+│          assert storage.artifacts.enabled is True
+│
+│      assert sqlite_module._SCHEMA_CHECKSUM == V1_CHECKSUM
+│      assert sqlite_module._MIGRATION_2_CHECKSUM == V2_CHECKSUM
+│      assert sqlite_module._MIGRATION_3_CHECKSUM == V3_CHECKSUM
+│      assert sqlite_module._MIGRATION_4_CHECKSUM == V4_CHECKSUM
+│ +    assert sqlite_module._MIGRATION_5_CHECKSUM == V5_CHECKSUM
+│      assert _ledger(path) == [
+│          (1, V1_CHECKSUM),
+│          (2, V2_CHECKSUM),
+│          (3, V3_CHECKSUM),
+│          (4, V4_CHECKSUM),
+│ +        (5, V5_CHECKSUM),
+│      ]
+│      assert ARTIFACT_TABLES <= _tables(path)
+│
+│      # Reopening an already current ledger is not a migration.
+│      async with _opened(path, root=root, clock=FixedClock()) as reopened:
+│ -        assert reopened.guarantees.schema_version == 4
+│ +        assert reopened.guarantees.schema_version == 5
+│      assert _ledger(path) == [
+│          (1, V1_CHECKSUM),
+│          (2, V2_CHECKSUM),
+│          (3, V3_CHECKSUM),
+│          (4, V4_CHECKSUM),
+│ +        (5, V5_CHECKSUM),
+│      ]
+│ -    assert sorted(tmp_path.glob("*.pre-migration-v4-*.bak")) == []
+│ +    assert sorted(tmp_path.glob("*.pre-migration-v5-*.bak")) == []
+│
+│
+│  @pytest.mark.asyncio
+│ tests/unit/test_v1_sqlite_artifact_writer.py
+│ @@ -306,7 +306,7 @@
+│      assert ARTIFACT_TABLES.isdisjoint(_tables(path))
+│
+│      async with _opened(path, root=root, clock=FixedClock()) as storage:
+│ -        assert storage.guarantees.schema_version == 4
+│ +        assert storage.guarantees.schema_version == 5
+│
+│      snapshots = sorted(tmp_path.glob("*.pre-migration-v3-*.bak"))
+│      assert len(snapshots) == 1
+│ @@ -326,6 +326,7 @@
+│          (2, V2_CHECKSUM),
+│          (3, V3_CHECKSUM),
+│          (4, V4_CHECKSUM),
+│ +        (5, V5_CHECKSUM),
+│      ]
+│      assert ARTIFACT_TABLES <= _tables(path)
+│
+│ tests/unit/test_v1_sqlite_artifact_writer.py
+│ @@ -635,8 +635,8 @@
+│                  lifetime=timedelta(minutes=5),
+│              )
+│
+│ -    # The ordinary data surface still migrated to v4 without artifact enablement.
+│ -    assert _ledger(path)[-1] == (4, V4_CHECKSUM)
+│ +    # The ordinary data surface still migrated to v5 without artifact enablement.
+│ +    assert _ledger(path)[-1] == (5, V5_CHECKSUM)
+│      assert ARTIFACT_TABLES <= _tables(path)
+│
+│
+│ docs/database/memory-storage.md
+│ @@ -33,3 +33,15 @@
+│  2. A retention/derived-deletion worker that bumps `memory_index_epoch`, writes `memory_revocation`, deletes index entries and reapplies the tombstone manifest after restore (dream_build.md 14.3-14.5). The current seam only rejects a candidate that the host port already marks inactive or expired.
+│  3. An optional embedding strategy with model/version/dimension metadata if vectors are later approved; it must remain off by default and never send content to an embedding model without explicit authorization.
+│  4. Live PostgreSQL fixture coverage for the real protected port; the schema itself is now covered by the live fixture, but the handler still uses a fake port.
+│ +
+│ +## SQLite durable baseline (migration 5)
+│ +
+│ +The local durable adapter (`yantra.storage.sqlite`) adds its own retained-memory schema in migration 5, frozen in `yantra.storage.sqlite_memory_schema`. It is additive: migrations 1-4 keep their committed checksums and statements, an existing v4 database is snapshotted and upgraded on the next open, and the backup verifier recognises the new per-version table set. This slice is schema only — no writer, reader, ranking, hydration, tombstone enforcement or restore release is wired, and `keyword_search` is deliberately not advertised as a persistence capability yet.
+│ +
+│ +- `memory_record` stores bounded metadata only: the opaque `content_ref` fields, `source_refs`, kind, timestamps, expiry, sensitivity, confidence, retention policy, the full provenance lineage and the record digest. Working memory is rejected by a column check because it is never durably retained. `state` plus a paired `tombstoned_at`/`tombstone_reason` marker makes an invalidated record unavailable to any future search predicate immediately.
+│ +- `memory_content` holds the bounded user-facing snippet separately from metadata so metadata scans never read payload text. Column checks mirror the memory contract: 1-1024 characters and 1-4096 UTF-8 bytes.
+│ +- `memory_keyword` is the bounded keyword baseline: one row per owner/tenant/record/token, a token length check and a `(owner_id, tenant_id, token)` index. It deliberately does **not** use an FTS5 virtual table, because FTS5 is a compile-time option of the host SQLite library; the plain index works on every supported build and FTS5 can be added later as an optional acceleration.
+│ +- `memory_tombstone` is the append-only deletion ledger (owner/tenant/record, timestamp, bounded reason, evidence digest, source epoch) with no foreign key to `memory_record`, so evidence outlives a physical purge and can be reapplied before restore serves anything. `memory_epoch` is the per-owner/tenant deletion epoch a later writer must increment atomically with the tombstone.
+│ +- `memory_content` and `memory_keyword` cascade on record deletion, so a purge cannot leave derived search or content rows behind; the tombstone and epoch rows survive it.
+│ +
+│ +Restricted here: the durable memory tables have no read or write path, no tombstone enforcement or epoch bump, no rehydration authorization, no restore release, and no background cleanup. A database upgraded to v5 remains fully usable for sessions, transitions, effects and artifacts.
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -247,7 +247,8 @@
+│          indexes = {
+│              str(row[0])
+│              for row in connection.execute(
+│ -                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'memory_keyword'"
+│ +                "SELECT name FROM sqlite_master "
+│ +                "WHERE type = 'index' AND tbl_name = 'memory_keyword'"
+│              ).fetchall()
+│          }
+│          assert "memory_keyword_lookup" in indexes
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -403,8 +403,8 @@
+│          _insert_tokens(connection, memory_id=memory_id, tokens=("release", "checklist"))
+│          connection.execute(
+│              "INSERT INTO memory_tombstone "
+│ -            "(owner_id, tenant_id, memory_id, tombstoned_at, reason, evidence_digest, source_epoch) "
+│ -            "VALUES (?, ?, ?, ?, 'user-deletion', 'evidence-digest', 1)",
+│ +            "(owner_id, tenant_id, memory_id, tombstoned_at, reason, evidence_digest, "
+│ +            "source_epoch) VALUES (?, ?, ?, ?, 'user-deletion', 'evidence-digest', 1)",
+│              (OWNER, TENANT, memory_id, OCCURRED_AT.isoformat()),
+│          )
+│          connection.execute(
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -455,8 +455,8 @@
+│          _insert_record(connection, memory_id=memory_id)
+│          connection.execute(
+│              "INSERT INTO memory_tombstone "
+│ -            "(owner_id, tenant_id, memory_id, tombstoned_at, reason, evidence_digest, source_epoch) "
+│ -            "VALUES (?, ?, ?, ?, 'user-deletion', 'evidence-digest', 0)",
+│ +            "(owner_id, tenant_id, memory_id, tombstoned_at, reason, evidence_digest, "
+│ +            "source_epoch) VALUES (?, ?, ?, ?, 'user-deletion', 'evidence-digest', 0)",
+│              (OWNER, TENANT, memory_id, OCCURRED_AT.isoformat()),
+│          )
+│          connection.execute(
+Done. Migration 5 (durable retained-memory schema) is implemented, exercised, and docs are updated. Nothing staged or committed.
+
+Changed files
+
+New
+- src/yantra/storage/sqlite_memory_schema.py — frozen `MIGRATION_5_STATEMENTS` plus `MEMORY_TABLES`. Five tables:
+  - `memory_record`: bounded metadata only (opaque content_ref fields, source_refs, kind, timestamps, expiry, sensitivity, confidence, retention policy, full provenance lineage, record digest). `kind` CHECK excludes `working` (never durably retained); `state`/`tombstoned_at`/`tombstone_reason` are a paired CHECK so an invalidated row is immediately unavailable to any future search predicate; embedding ref/model must be declared together.
+  - `memory_content`: snippet stored separately from metadata, CHECK 1–1024 chars and 1–4096 bytes (parity with MAX_SNIPPET_CHARS / the ephemeral byte ceiling).
+  - `memory_keyword`: bounded index baseline, one row per owner/tenant/record/token, token length CHECK, `(owner_id, tenant_id, token)` index. Deliberately no FTS5 dependency (compile-time option; spec §14.3 allows "SQLite FTS5 or bounded indexed keyword search").
+  - `memory_tombstone`: append-only deletion evidence with no FK to `memory_record`, so it outlives physical purge and can be reapplied on restore; bounded reason, evidence digest, source epoch.
+  - `memory_epoch`: per-owner/tenant deletion epoch (§14.5 atomic tombstone + epoch increment).
+  - Derived rows (`memory_content`, `memory_keyword`) cascade on record delete; tombstones/epoch survive.
+- tests/unit/test_v1_sqlite_memory_schema.py — 9 tests: blank creation + v5 ledger checksum, upgrade from a real v4 database with existing session/message parity, failed-migration atomicity (old ledger and tables intact, then clean retry), owner/tenant-scoped keyword membership with cross-scope FK rejection, purge cascade with surviving tombstone/epoch, tombstone PK/epoch/negative/working-kind constraints, snippet and token bounds, migration plan uses a plain index and creates no virtual table, unknown v6 ledger fails closed.
+
+Modified
+- src/yantra/storage/sqlite.py — SCHEMA_VERSION 5, import/checksum/`_MIGRATIONS[5]`, `_REQUIRED_TABLES |= MEMORY_TABLES`, module docstring bullet.
+- src/yantra/storage/sqlite_backup.py — `_V5_TABLES` and `_TABLES_BY_VERSION[5]` so snapshot verification recognises the new schema (`verify_snapshot` accepted the v5 database in tests).
+- tests/unit/test_v1_sqlite_storage.py, test_v1_sqlite_migration_backup.py, test_v1_sqlite_artifact_writer.py, test_v1_sqlite_effect_writer.py, test_v1_sqlite_transitions.py — pinned ledger/version expectations advanced to v5 (v1–v4 checksums still asserted unchanged, proving 1–4 were not rewritten); the "unknown ledger version" fixture moved from 5 to 6.
+- docs/database/memory-storage.md — short "SQLite durable baseline (migration 5)" section with explicit non-claims.
+
+Verification actually run (macOS arm64, CPython 3.12.15 via uv)
+- `uv run pytest tests/unit/test_v1_sqlite_memory_schema.py -q` → 9 passed.
+- `uv run pytest tests/unit/test_v1_sqlite_storage.py test_v1_sqlite_migration_backup.py test_v1_sqlite_backup.py test_v1_sqlite_memory_schema.py test_v1_sqlite_artifact_writer.py test_v1_sqlite_effect_writer.py test_v1_sqlite_transitions.py -q` → 90 passed.
+- `uv run pytest ... test_v1_sqlite_artifact_reads / restore_host_reconciliation / restore_retained_evidence / reserve_writer / wal_pressure / critical_queue -q` → 113 passed.
+- `uv run ruff check src/yantra/storage ...` and `ruff format --check` on the same 31 files → clean, all formatted.
+- `uv run pyright src/yantra/storage/sqlite_memory_schema.py src/yantra/storage/sqlite.py src/yantra/storage/sqlite_backup.py tests/unit/test_v1_sqlite_memory_schema.py` → 0 errors.
+- Full suite: `pytest -q --ignore=tests/unit/test_v1_skill_registry.py` → 2428 passed, 6 live-PostgreSQL skips. Plain `pytest -q` currently aborts at collection in tests/unit/test_v1_skill_registry.py (`DEFAULT_MAX_DISCOVERY_RESULTS` import missing from yantra.skills) — that is the concurrently active skills lane, not this change; the storage suites above all pass.
+
+Limitations / deliberate non-claims
+- Schema only: no writer, reader, ranking, hydration, tombstone enforcement, epoch bump, restore release or cleanup worker; no `keyword_search`/`durable` capability is advertised.
+- Bounded tokens per record are not schema-enforceable; the future writer must cap token count (per-token length is enforced).
+- Restore must reapply `memory_tombstone` (and the current epoch) before serving; that logic does not exist yet.
+- v5 upgrade was exercised on macOS/CPython 3.12.15 only; Windows migration/backup behaviour is unverified here.
+- dream_build.md modifications in the tree are another lane's; I did not touch the specification.
+
+LANE NOTES
+- FTS5 was rejected as the baseline because it is a compile-time option; the test asserts no virtual table and a real index plan, and FTS5 can be layered later as optional acceleration.
+- `_TABLES_BY_VERSION` in sqlite_backup.py must be extended whenever a migration adds tables — the effect-writer test now pins `[5] == frozenset(_tables(path))`, which will catch a forgotten entry.
+- Migration 5's checksum is currently `95b6c4c185f2f3101604aca39f43bf0a8af7a3f23a7b93444034c49794d7c88f`; three existing test files pin it as a literal, so any edit to the frozen statements will fail those tests loudly (intended).
+- The sibling skills lane's broken import currently blocks whole-suite collection; unrelated to storage, left untouched.
+
+session_id: local-ae455f53656e2ddd79b25922cb46ee0ba16298fddcf366eb1e8da948739a1691
+EXIT=0

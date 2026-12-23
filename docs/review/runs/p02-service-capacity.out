@@ -1,0 +1,216 @@
+ds: lane 'p02-service-capacity-r20261130' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p02-service-capacity-r20261130.md
+│ tests/unit/test_v1_host_capacity.py
+│ @@ -372,6 +372,124 @@
+│      assert (await scheduler.snapshot()).reserved.is_zero()
+│
+│
+│ +def test_default_policy_leaves_provider_and_worker_caps_at_zero() -> None:
+│ +    policy = HostCapacityPolicy()
+│ +    assert policy.provider_request_cap == 0
+│ +    assert policy.worker_slot_cap == 0
+│ +
+│ +
+│ +def test_policy_rejects_negative_capacity_caps() -> None:
+│ +    with pytest.raises(ValueError, match="provider_request_cap"):
+│ +        HostCapacityPolicy(provider_request_cap=-1)
+│ +    with pytest.raises(ValueError, match="worker_slot_cap"):
+│ +        HostCapacityPolicy(worker_slot_cap=-1)
+│ +
+│ +
+│ +async def test_trusted_configured_caps_apply_on_a_measured_host() -> None:
+│ +    clock = FakeClock()
+│ +    sampler = ScriptedSampler(_normal_sample())
+│ +    policy = HostCapacityPolicy(provider_request_cap=6, worker_slot_cap=3)
+│ +    controller = HostCapacityController(policy=policy, sampler=sampler, clock=clock)
+│ +    scheduler = _permissive_scheduler(clock)
+│ +
+│ +    snapshot = await controller.refresh(scheduler)
+│ +
+│ +    assert snapshot.pressure is MemoryPressure.NORMAL
+│ +    assert snapshot.capacity.provider_requests == 6
+│ +    assert snapshot.capacity.worker_slots == 3
+│ +    assert snapshot.as_diagnostics()["capacity"]["provider_requests"] == 6
+│ +    assert snapshot.as_diagnostics()["capacity"]["worker_slots"] == 3
+│ +    assert scheduler.capacity == snapshot.capacity
+│ +
+│ +
+│ +async def test_unknown_memory_disables_worker_caps_but_keeps_provider_cap() -> None:
+│ +    clock = FakeClock()
+│ +    sampler = ScriptedSampler(
+│ +        HostSample(
+│ +            cpu_count=4,
+│ +            load_average_1m=0.5,
+│ +            disk_free_bytes=10 * GIB,
+│ +            pressure=MemoryPressure.NORMAL,
+│ +            source="test",
+│ +        )
+│ +    )
+│ +    policy = HostCapacityPolicy(provider_request_cap=5, worker_slot_cap=2)
+│ +    controller = HostCapacityController(policy=policy, sampler=sampler, clock=clock)
+│ +
+│ +    snapshot = await controller.refresh()
+│ +
+│ +    assert "memory_bytes" in snapshot.unknown_dimensions
+│ +    assert snapshot.capacity.worker_slots == 0
+│ +    assert snapshot.capacity.provider_requests == 5
+│ +
+│ +
+│ +async def test_stale_sample_disables_worker_caps() -> None:
+│ +    clock = FakeClock()
+│ +    sampler = ScriptedSampler(_normal_sample())
+│ +    policy = HostCapacityPolicy(provider_request_cap=4, worker_slot_cap=2)
+│ +    controller = HostCapacityController(policy=policy, sampler=sampler, clock=clock)
+│ +
+│ +    fresh = await controller.refresh()
+│ +    assert fresh.capacity.worker_slots == 2
+│ +
+│ +    clock.advance(6.0)  # beyond the 5 second staleness bound
+│ +    stale = controller.view()
+│ +
+│ +    assert stale.stale is True
+│ +    assert stale.capacity.worker_slots == 0
+│ +    assert stale.capacity.provider_requests == 4
+│ +
+│ +
+│ +async def test_pressure_constrains_caps_without_reclaiming_existing_leases() -> None:
+│ +    clock = FakeClock()
+│ +    sampler = SwitchableSampler(_sample_at_used_ratio(0.25, cpu=4))
+│ +    policy = HostCapacityPolicy(provider_request_cap=6, worker_slot_cap=4)
+│ +    controller = HostCapacityController(policy=policy, sampler=sampler, clock=clock)
+│ +    scheduler = AdmissionScheduler(
+│ +        ResourceVector(
+│ … omitted 46 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_host_capacity.py
+│ @@ -397,8 +397,9 @@
+│      assert snapshot.pressure is MemoryPressure.NORMAL
+│      assert snapshot.capacity.provider_requests == 6
+│      assert snapshot.capacity.worker_slots == 3
+│ -    assert snapshot.as_diagnostics()["capacity"]["provider_requests"] == 6
+│ -    assert snapshot.as_diagnostics()["capacity"]["worker_slots"] == 3
+│ +    mapping = snapshot.capacity.to_mapping()
+│ +    assert mapping["provider_requests"] == 6
+│ +    assert mapping["worker_slots"] == 3
+│      assert scheduler.capacity == snapshot.capacity
+│
+│
+│ src/yantra/runtime/host_capacity.py
+│ @@ -144,6 +144,8 @@
+│      recovery_hold_seconds: float = 15.0
+│      max_active_tasks: int = 8
+│      min_active_tasks: int = 1
+│ +    provider_request_cap: int = 0
+│ +    worker_slot_cap: int = 0
+│      memory_ceiling_bytes: int | None = None
+│      cpu_millicores_ceiling: int | None = None
+│
+│ src/yantra/runtime/host_capacity.py
+│ @@ -130,6 +130,13 @@
+│      pressure values follow §4.7: headroom ``max(256 MiB, 10% RAM)``, a 128 MiB
+│      emergency runtime allocation, soft pressure at 80%, critical at 90% and
+│      recovery below 70% sustained for 15 seconds.
+│ +
+│ +    ``provider_request_cap`` and ``worker_slot_cap`` are finite non-negative
+│ +    concurrency ceilings supplied by trusted host configuration. Both default
+│ +    to zero because provider and worker availability cannot be inferred from
+│ +    host measurements. Provider concurrency is lightweight and survives memory
+│ +    unknown/stale; worker capacity additionally requires a fresh memory
+│ +    measurement and is serialized under warning pressure.
+│      """
+│
+│      headroom_floor_bytes: int = 256 * MIB
+│ src/yantra/runtime/host_capacity.py
+│ @@ -183,6 +183,10 @@
+│              raise ValueError("min_active_tasks must be non-negative")
+│          if self.max_active_tasks < max(self.min_active_tasks, 1):
+│              raise ValueError("max_active_tasks must be at least 1 and >= min_active_tasks")
+│ +        if self.provider_request_cap < 0:
+│ +            raise ValueError("provider_request_cap must be non-negative")
+│ +        if self.worker_slot_cap < 0:
+│ +            raise ValueError("worker_slot_cap must be non-negative")
+│          if self.memory_ceiling_bytes is not None and self.memory_ceiling_bytes < 0:
+│              raise ValueError("memory_ceiling_bytes must be non-negative")
+│          if self.cpu_millicores_ceiling is not None and self.cpu_millicores_ceiling < 0:
+│ src/yantra/runtime/host_capacity.py
+│ @@ -680,19 +680,32 @@
+│          else:
+│              disk_bytes = max(0, disk_free - policy.disk_reserve_bytes)
+│
+│ +        # Provider and worker concurrency come only from trusted host
+│ +        # configuration; no value is inferred from host measurements.
+│ +        provider_requests = policy.provider_request_cap
+│ +        worker_slots = policy.worker_slot_cap
+│ +        if "memory_bytes" in unknown:
+│ +            # Worker capacity needs a fresh memory measurement.
+│ +            worker_slots = 0
+│ +
+│          if pressure is MemoryPressure.WARNING:
+│              slots = min(slots, 1)
+│ +            worker_slots = min(worker_slots, 1)
+│          if pressure is MemoryPressure.CRITICAL:
+│              slots = 0
+│              cpu_millicores = 0
+│              memory_bytes = 0
+│              disk_bytes = 0
+│ +            provider_requests = 0
+│ +            worker_slots = 0
+│
+│          capacity = ResourceVector(
+│              execution=slots,
+│              memory_bytes=memory_bytes,
+│              cpu_millicores=cpu_millicores,
+│              disk_bytes=disk_bytes,
+│ +            provider_requests=provider_requests,
+│ +            worker_slots=worker_slots,
+│          )
+│          return capacity, slots, tuple(unknown)
+│
+│ src/yantra/runtime/host_capacity.py
+│ @@ -371,9 +371,9 @@
+│
+│      ``capacity`` is the vector handed to the scheduler. A dimension measured as
+│      unknown is ``0`` (no positive evidence), so demand in that dimension is
+│ -    rejected rather than queued. ``provider_requests`` and ``worker_slots`` are
+│ -    not host-governed here and stay ``0``; callers compose those with the
+│ -    provider and worker pools.
+│ +    rejected rather than queued. ``provider_requests`` and ``worker_slots``
+│ +    come from trusted policy caps and stay ``0`` unless configured; the engine
+│ +    still composes them with the provider and worker pools.
+│      """
+│
+│      capacity: ResourceVector
+│ docs/architecture/host-capacity.md
+│ @@ -17,6 +17,16 @@
+│  without taking resources away from leases already granted. These limits are
+│  configurable prototype values.
+│
+│ +Provider and worker concurrency are separate, trusted host-configuration
+│ +ceilings (`provider_request_cap`, `worker_slot_cap`). Both default to zero
+│ +because neither provider nor worker availability can be inferred from host
+│ +measurements. When configured, provider requests stay available for
+│ +lightweight work through unknown/stale memory and warning pressure but drop to
+│ +zero under critical pressure. Worker slots additionally require a fresh memory
+│ +measurement, are limited to at most one under warning pressure, and drop to
+│ +zero when memory is unknown/stale or pressure is critical. A reduced cap only
+│ +affects future grants; leases already held are never reclaimed.
+│ +
+│  Sampling and pressure feedback still need to be wired into the runtime host.
+│  Tests use fixed measurements and a controlled clock. The built-in memory
+│  probe has been exercised on macOS.
+Changed:
+- src/yantra/runtime/host_capacity.py:126-189,684-712 — added validated `provider_request_cap`/`worker_slot_cap` (default 0); worker slots zero on unknown/stale memory, ≤1 at warning, both zero at critical; nowhere inferred from measurements.
+- tests/unit/test_v1_host_capacity.py:375-489 — 6 red-first tests (initially TypeError), now green.
+- docs/architecture/host-capacity.md:20-29 — documented caps and pressure behavior.
+
+Checks: pytest tests/unit/test_v1_host_capacity.py 27 passed; test_v1_engine_admission.py 17 passed; ruff check + format pass; strict pyright 0 errors with .venv interpreter.
+
+Assumptions: provider cap stays through unknown/stale and warning, zero only at critical; worker cap requires fresh memory and serializes at warning; reduced caps never reclaim existing leases.
+Skipped: full suite, live probes, commit/push.
+
+LANE NOTES:
+- ResourceVector already carries provider_requests and worker_slots; host capacity supplies both, defaulting to zero.
+- HostCapacityPolicy caps are trusted configuration only; engine/provider-pool composition is a follow-up.
+- Worker caps depend on "memory_bytes" being absent from unknown_dimensions, so staleness disables them.
+
+session_id: local-7aeaa8b9dfe00e631de1988bba402a2c5777a0172b64288ee06c343eaf1f954e
+EXIT=0

@@ -1,0 +1,543 @@
+FORCE lane accounts resuming local-f97e33e9e3cef3533107ba9167bcf44bbbb73a17b837db7499bf6465552c44c1
+↻ Resumed session local-f97e33e9e3cef3533107ba9167bcf44bbbb73a17b837db7499bf6465552c44c1 (1 user message, 48 total messages)
+│ src/yantra/integrations/accounts/oauth.py
+│ @@ -0,0 +1,863 @@
+│ +"""Native OAuth connection flows for account bindings (dream_build.md §17.1–17.4).
+│ +
+│ +Implements public-client authorization-code + PKCE (S256) with a loopback
+│ +redirect bound to 127.0.0.1, single-use state/pending validation, ID-token
+│ +claim validation with an injected signature verifier, and Microsoft
+│ +device-code polling. Google device flow is refused (optional broker instead).
+│ +Tokens and verifiers are held as ``SecretStr`` and never logged or echoed.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import base64
+│ +import binascii
+│ +import hashlib
+│ +import hmac
+│ +import json
+│ +import logging
+│ +import secrets
+│ +from collections.abc import Awaitable, Callable, Mapping, Sequence
+│ +from datetime import UTC, datetime, timedelta
+│ +from typing import Any, Literal, Protocol
+│ +from urllib.parse import parse_qs, urlencode, urlsplit
+│ +
+│ +import httpx
+│ +from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, field_validator
+│ +
+│ +from yantra.core.errors import YantraError
+│ +
+│ +from .bindings import (
+│ +    AccountBinding,
+│ +    AccountRegistry,
+│ +    AccountStatus,
+│ +    canonical_account_key,
+│ +)
+│ +from .policy import ProviderDataPolicy
+│ +from .vault import StoredToken, TokenVault
+│ +
+│ +logger = logging.getLogger(__name__)
+│ +
+│ +GOOGLE_AUTHORIZATION_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
+│ +GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
+│ +GOOGLE_ISSUER = "https://accounts.google.com"
+│ +MICROSOFT_AUTHORIZATION_ENDPOINT = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+│ +MICROSOFT_TOKEN_ENDPOINT = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+│ +MICROSOFT_DEVICE_AUTHORIZATION_ENDPOINT = (
+│ +    "https://login.microsoftonline.com/common/oauth2/v2.0/devicecode"
+│ +)
+│ +
+│ +_PENDING_TTL = timedelta(minutes=10)
+│ +_MAX_DEVICE_POLL_SECONDS = 900.0
+│ +_STATIC_CALLBACK_PAGE = (
+│ +    "<!doctype html><html><head><meta charset='utf-8'><title>YANTRA</title></head>"
+│ +    "<body><p>Authorization complete. You can close this window.</p></body></html>"
+│ +)
+│ +
+│ +
+│ +class OAuthError(YantraError):
+│ +    """Base error for native OAuth connection failures."""
+│ +
+│ +    code = "oauth_error"
+│ +
+│ +
+│ +class OAuthStateError(OAuthError):
+│ +    """Callback state was missing or did not match the pending authorization."""
+│ +
+│ +    code = "oauth_state_invalid"
+│ +
+│ +
+│ +class OAuthRedirectError(OAuthError):
+│ +    """Callback redirect or path did not exactly match the pending authorization."""
+│ +
+│ +    code = "oauth_redirect_mismatch"
+│ +
+│ +
+│ +class OAuthPendingExpiredError(OAuthError):
+│ +    """Pending authorization expired before completion."""
+│ +
+│ … omitted 785 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/accounts/oauth.py
+│ @@ -95,6 +95,18 @@
+│      """Provider token endpoint exchange failed."""
+│
+│      code = "oauth_token_exchange_failed"
+│ +
+│ +
+│ +class ConsentDeniedError(OAuthError):
+│ +    """User denied consent at the provider."""
+│ +
+│ +    code = "oauth_consent_denied"
+│ +
+│ +
+│ +class AdminApprovalRequiredError(OAuthError):
+│ +    """Provider requires administrator consent or interactive approval."""
+│ +
+│ +    code = "oauth_admin_approval_required"
+│
+│
+│  class OAuthIdTokenError(OAuthError):
+│ src/yantra/integrations/accounts/oauth.py
+│ @@ -29,6 +29,7 @@
+│
+│  from .bindings import (
+│      AccountBinding,
+│ +    AccountNotFoundError,
+│      AccountRegistry,
+│      AccountStatus,
+│      canonical_account_key,
+│ src/yantra/integrations/accounts/oauth.py
+│ @@ -540,7 +540,7 @@
+│          raise OAuthAccountConflictError("account identity is already connected")
+│      try:
+│          bound = registry.get(account_id)
+│ -    except AccountError_placeholder:  # pragma: no cover - replaced below
+│ +    except AccountNotFoundError:
+│          bound = None
+│      if bound is not None:
+│          raise OAuthAccountConflictError("account identity is already bound to another owner")
+│ src/yantra/integrations/accounts/oauth.py
+│ @@ -584,10 +584,6 @@
+│          connected.provider,
+│      )
+│      return connected
+│ -
+│ -
+│ -class AccountError_placeholder(Exception):
+│ -    """Internal marker replaced by AccountNotFoundError at runtime."""
+│
+│
+│  def _parse_json_object(response: httpx.Response, operation: str) -> dict[str, Any]:
+│ src/yantra/integrations/accounts/oauth.py
+│ @@ -19,7 +19,7 @@
+│  import secrets
+│  from collections.abc import Awaitable, Callable, Mapping, Sequence
+│  from datetime import UTC, datetime, timedelta
+│ -from typing import Any, Literal, Protocol
+│ +from typing import Any, Literal, Protocol, cast
+│  from urllib.parse import parse_qs, urlencode, urlsplit
+│
+│  import httpx
+│ src/yantra/integrations/accounts/oauth.py
+│ @@ -337,12 +337,12 @@
+│      try:
+│          padded = segment + "=" * (-len(segment) % 4)
+│          raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+│ -        decoded = json.loads(raw.decode("utf-8"))
+│ +        decoded: Any = json.loads(raw.decode("utf-8"))
+│      except (ValueError, binascii.Error, UnicodeError) as exc:
+│          raise OAuthIdTokenError(f"identity token {label} is malformed") from exc
+│      if not isinstance(decoded, dict):
+│          raise OAuthIdTokenError(f"identity token {label} is not a JSON object")
+│ -    return decoded
+│ +    return cast(dict[str, Any], decoded)
+│
+│
+│  def _validate_id_token(
+│ src/yantra/integrations/accounts/oauth.py
+│ @@ -375,7 +375,11 @@
+│      if isinstance(audience, str):
+│          audience_ok = audience == provider_config.client_id
+│      elif isinstance(audience, list):
+│ -        audience_ok = any(item == provider_config.client_id for item in audience if isinstance(item, str))
+│ +        audience_items = cast(list[Any], audience)
+│ +        audience_ok = any(
+│ +            isinstance(item, str) and item == provider_config.client_id
+│ +            for item in audience_items
+│ +        )
+│      else:
+│          audience_ok = False
+│      if not audience_ok:
+│ src/yantra/integrations/accounts/oauth.py
+│ @@ -592,12 +592,12 @@
+│
+│  def _parse_json_object(response: httpx.Response, operation: str) -> dict[str, Any]:
+│      try:
+│ -        payload = response.json()
+│ +        payload: Any = response.json()
+│      except ValueError as exc:
+│          raise OAuthTokenExchangeError(f"provider {operation} response was not JSON") from exc
+│      if not isinstance(payload, dict):
+│          raise OAuthTokenExchangeError(f"provider {operation} response was not an object")
+│ -    return payload
+│ +    return cast(dict[str, Any], payload)
+│
+│
+│  class LoopbackCallbackServer:
+│ src/yantra/integrations/accounts/__init__.py
+│ @@ -1,4 +1,4 @@
+│ -"""Account bindings, token vault, refresh lifecycle and connector quotas (§17)."""
+│ +"""Account bindings, token vault, refresh lifecycle, native OAuth and quotas (§17)."""
+│
+│  from .bindings import (
+│      AccountBinding,
+│ @@ -15,6 +15,39 @@
+│      RevocationResult,
+│      WritePreviewAccount,
+│      canonical_account_key,
+│ +)
+│ +from .oauth import (
+│ +    GOOGLE_AUTHORIZATION_ENDPOINT,
+│ +    GOOGLE_ISSUER,
+│ +    GOOGLE_TOKEN_ENDPOINT,
+│ +    MICROSOFT_AUTHORIZATION_ENDPOINT,
+│ +    MICROSOFT_DEVICE_AUTHORIZATION_ENDPOINT,
+│ +    MICROSOFT_TOKEN_ENDPOINT,
+│ +    AdminApprovalRequiredError,
+│ +    ConsentDeniedError,
+│ +    DeviceAuthorization,
+│ +    DeviceFlowDeclinedError,
+│ +    DeviceFlowExpiredError,
+│ +    DeviceFlowResult,
+│ +    HeadlessUnavailableError,
+│ +    IdTokenVerifier,
+│ +    LoopbackCallbackServer,
+│ +    OAuthAccountConflictError,
+│ +    OAuthCallbackTimeoutError,
+│ +    OAuthError,
+│ +    OAuthIdTokenError,
+│ +    OAuthOwnerMismatchError,
+│ +    OAuthPendingConsumedError,
+│ +    OAuthPendingExpiredError,
+│ +    OAuthRedirectError,
+│ +    OAuthStateError,
+│ +    OAuthTokenExchangeError,
+│ +    PendingAuthorization,
+│ +    ProviderOAuthConfig,
+│ +    complete_authorization,
+│ +    poll_device_flow,
+│ +    start_authorization,
+│ +    start_device_flow,
+│  )
+│  from .policy import ConnectorPolicyError, PolicyDecision, ProviderDataPolicy, ScopePolicyError
+│  from .quota import (
+│ @@ -36,6 +69,12 @@
+│  from .vault import KeyringTokenVault, StoredToken, TokenVault, TokenVaultError
+│
+│  __all__ = [
+│ +    "GOOGLE_AUTHORIZATION_ENDPOINT",
+│ +    "GOOGLE_ISSUER",
+│ +    "GOOGLE_TOKEN_ENDPOINT",
+│ +    "MICROSOFT_AUTHORIZATION_ENDPOINT",
+│ +    "MICROSOFT_DEVICE_AUTHORIZATION_ENDPOINT",
+│ +    "MICROSOFT_TOKEN_ENDPOINT",
+│      "AccessToken",
+│      "AccountBinding",
+│      "AccountConflictError",
+│ @@ -44,15 +83,36 @@
+│      "AccountRegistry",
+│      "AccountSelectionError",
+│      "AccountStatus",
+│ +    "AdminApprovalRequiredError",
+│      "ConnectorPolicyError",
+│      "ConnectorQuota",
+│      "ConnectorTool",
+│ +    "ConsentDeniedError",
+│ +    "DeviceAuthorization",
+│ +    "DeviceFlowDeclinedError",
+│ +    "DeviceFlowExpiredError",
+│ +    "DeviceFlowResult",
+│ +    "HeadlessUnavailableError",
+│ +    "IdTokenVerifier",
+│      "InvalidAccountStateError",
+│      "InvalidGrantError",
+│      "KeyringTokenVault",
+│ +    "LoopbackCallbackServer",
+│ +    "OAuthAccountConflictError",
+│ … omitted 26 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_account_oauth.py
+│ @@ -0,0 +1,843 @@
+│ +"""Red-first tests for native OAuth connection flows (dream_build.md §17.1–17.4)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import base64
+│ +import json
+│ +import logging
+│ +from collections.abc import Mapping
+│ +from datetime import UTC, datetime, timedelta
+│ +from typing import Any
+│ +from urllib.parse import parse_qs, urlsplit
+│ +
+│ +import httpx
+│ +import pytest
+│ +from pydantic import SecretStr, ValidationError
+│ +
+│ +from yantra.integrations.accounts import (
+│ +    GOOGLE_AUTHORIZATION_ENDPOINT,
+│ +    GOOGLE_ISSUER,
+│ +    GOOGLE_TOKEN_ENDPOINT,
+│ +    MICROSOFT_DEVICE_AUTHORIZATION_ENDPOINT,
+│ +    MICROSOFT_TOKEN_ENDPOINT,
+│ +    AccountRegistry,
+│ +    AccountStatus,
+│ +    AdminApprovalRequiredError,
+│ +    ConsentDeniedError,
+│ +    DeviceFlowDeclinedError,
+│ +    DeviceFlowExpiredError,
+│ +    HeadlessUnavailableError,
+│ +    IdTokenVerifier,
+│ +    LoopbackCallbackServer,
+│ +    OAuthAccountConflictError,
+│ +    OAuthCallbackTimeoutError,
+│ +    OAuthIdTokenError,
+│ +    OAuthOwnerMismatchError,
+│ +    OAuthPendingConsumedError,
+│ +    OAuthPendingExpiredError,
+│ +    OAuthRedirectError,
+│ +    OAuthStateError,
+│ +    PendingAuthorization,
+│ +    ProviderOAuthConfig,
+│ +    ScopePolicyError,
+│ +    StoredToken,
+│ +    complete_authorization,
+│ +    poll_device_flow,
+│ +    start_authorization,
+│ +    start_device_flow,
+│ +)
+│ +
+│ +T0 = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+│ +CLIENT_ID = "client-123.apps.googleusercontent.com"
+│ +REDIRECT_URI = "http://127.0.0.1:43210/callback"
+│ +SCOPES = ("https://www.googleapis.com/auth/gmail.readonly",)
+│ +ACCESS_SECRET = "[REDACTED]"
+│ +REFRESH_SECRET = "[REDACTED]"
+│ +ID_TOKEN_SECRET_SUFFIX = "SECRET_ID_TOKEN_SIGNATURE_33333"
+│ +AUTH_CODE = "SECRET_AUTH_CODE_44444"
+│ +
+│ +
+│ +class FakeVault:
+│ +    def __init__(self) -> None:
+│ +        self.records: dict[str, StoredToken] = {}
+│ +        self.writes = 0
+│ +        self.deleted: list[str] = []
+│ +
+│ +    def load(self, reference: str) -> StoredToken | None:
+│ +        return self.records.get(reference)
+│ +
+│ +    def store(self, reference: str, token: [REDACTED] -> None:
+│ +        self.writes += 1
+│ +        self.records[reference] = token
+│ +
+│ +    def delete(self, reference: str) -> None:
+│ +        self.deleted.append(reference)
+│ +        self.records.pop(reference, None)
+│ +
+│ +
+│ … omitted 765 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/accounts/oauth.py
+│ @@ -646,11 +646,9 @@
+│          try:
+│              params = await asyncio.wait_for(self._future, timeout=limit)
+│          except TimeoutError as exc:
+│ -            await self.close()
+│              raise OAuthCallbackTimeoutError("loopback callback timed out") from exc
+│          finally:
+│ -            pass
+│ -        await self.close()
+│ +            await self.close()
+│          return params
+│
+│      async def close(self) -> None:
+│ tests/unit/test_v1_account_oauth.py
+│ @@ -28,7 +28,6 @@
+│      DeviceFlowDeclinedError,
+│      DeviceFlowExpiredError,
+│      HeadlessUnavailableError,
+│ -    IdTokenVerifier,
+│      LoopbackCallbackServer,
+│      OAuthAccountConflictError,
+│      OAuthCallbackTimeoutError,
+│ tests/unit/test_v1_account_oauth.py
+│ @@ -586,23 +586,23 @@
+│                  id_token_verifier=FakeVerifier(),
+│                  callback_redirect_uri=REDIRECT_URI,
+│              )
+│ -        # force an error path whose message must not leak the token secret
+│ -        pending2 = start_authorization(
+│ -            "owner-1", config, SCOPES, redirect_uri=REDIRECT_URI, now=T0
+│ -        )
+│ -        with pytest.raises(OAuthIdTokenError) as exc_info:
+│ -            await complete_authorization(
+│ -                pending2,
+│ -                {"state": pending2.state, "code": AUTH_CODE},
+│ -                http=http,
+│ -                now=T0 + timedelta(seconds=5),
+│ -                owner_id="owner-1",
+│ -                registry=registry,
+│ -                vault=vault,
+│ -                provider_config=config,
+│ -                id_token_verifier=FakeVerifier(),
+│ -                callback_redirect_uri=REDIRECT_URI,
+│ -            )
+│ +            # force an error path whose message must not leak the token secret
+│ +            pending2 = start_authorization(
+│ +                "owner-1", config, SCOPES, redirect_uri=REDIRECT_URI, now=T0
+│ +            )
+│ +            with pytest.raises(OAuthIdTokenError) as exc_info:
+│ +                await complete_authorization(
+│ +                    pending2,
+│ +                    {"state": pending2.state, "code": AUTH_CODE},
+│ +                    http=http,
+│ +                    now=T0 + timedelta(seconds=5),
+│ +                    owner_id="owner-1",
+│ +                    registry=registry,
+│ +                    vault=vault,
+│ +                    provider_config=config,
+│ +                    id_token_verifier=FakeVerifier(),
+│ +                    callback_redirect_uri=REDIRECT_URI,
+│ +                )
+│      logged = "\n".join(record.getMessage() for record in caplog.records)
+│      haystack = " ".join(
+│          [
+│ docs/architecture/accounts.md
+│ @@ -1,9 +1,9 @@
+│  # Account Bindings and Token Lifecycle
+│
+│  Status: **Implemented and tested** for the in-memory binding lifecycle,
+│ -keyring token vault adapter and single-flight token refresher
+│ -(`yantra.integrations.accounts`, dream_build.md §17.5–17.6). Native OAuth
+│ -flows, the optional OAuth broker and persistence adapters are **Planned** and
+│ +keyring token vault adapter, single-flight token refresher and native OAuth
+│ +connection flows (`yantra.integrations.accounts`, dream_build.md §17.1–17.6).
+│ +The optional OAuth broker and persistent registry adapters are **Planned** and
+│  not implemented in this package yet.
+│
+│  ## Implemented
+│ docs/architecture/accounts.md
+│ @@ -54,11 +54,61 @@
+│    action cancellers. Logs carry only account ids and exception class names —
+│    never token values, and error messages omit token material.
+│
+│ +## Native OAuth connection flows (`oauth.py`)
+│ +
+│ +Status: implemented and tested with `httpx.MockTransport`; real provider
+│ +network calls and JWKS signature verification are not bundled here.
+│ +
+│ +- `ProviderOAuthConfig` is strictly a public-client configuration: `provider`
+│ +  (`google` | `microsoft`), `client_id`, HTTPS-only `authorization_endpoint`,
+│ +  `token_endpoint`, `issuer`, optional HTTPS
+│ +  `device_authorization_endpoint`, `redirect_mode: loopback`, and default
+│ +  `scopes`. Extra fields (including `client_secret`) are rejected. Built-in
+│ +  Google/Microsoft endpoint constants are exported for maintainer config; no
+│ +  client IDs are embedded.
+│ +- `start_authorization(owner_id, config, requested_scopes, *, redirect_uri,
+│ +  now)` validates scopes through `ProviderDataPolicy.validate_requested_scopes`
+│ +  (send-capable scopes are refused before any URL is built), creates 32-byte
+│ +  urlsafe `state`, a 43–128 character PKCE S256 `code_verifier` (SecretStr in
+│ +  repr/export), `nonce`, at most a 10-minute expiry and the provider
+│ +  authorization URL with no client secret.
+│ +- `LoopbackCallbackServer` binds `asyncio.start_server` to `127.0.0.1` on an
+│ +  ephemeral port only, accepts one GET request on the exact callback path,
+│ +  rejects duplicate parameters, returns a static page without echoing query
+│ +  parameters, and closes after the first valid/invalid callback or timeout.
+│ +- `complete_authorization(pending, callback_params, *, http, now, owner_id,
+│ +  registry, vault, provider_config, id_token_verifier, ...)` consumes the
+│ +  pending pairing immediately (single-use even on failure), checks owner,
+│ +  expiry, exact redirect URI, provider error codes (`access_denied` =>
+│ +  `ConsentDeniedError`; `admin_consent_required`/`interaction_required` =>
+│ +  `AdminApprovalRequiredError`), constant-time state, then exchanges the code
+│ +  at `token_endpoint` as a public client using `code_verifier` (no secret).
+│ +  The ID token is parsed without a JWT dependency: header/payload decode,
+│ +  `alg` not `none`, injected `IdTokenVerifier.verify_signature` call, then
+│ +  exact `iss`, `aud == client_id`, `nonce`, future `exp` and non-empty `sub`
+│ +  checks. Microsoft bindings require `tid` and record it as `tenant_hint`.
+│ +  Only after all checks pass is the refresh token written to the vault
+│ +  (`keyring://yantra-accounts/<account_id>`) and the binding connected; an
+│ +  existing identity under this or another owner is refused before any vault
+│ +  write. Error signatures are delegated to the injected verifier: production
+│ +  must supply JWKS signature verification.
+│ +- `start_device_flow` / `poll_device_flow` implement Microsoft device-code
+│ +  authorization only when `provider == microsoft` and
+│ +  `device_authorization_endpoint` is configured. Google device flow is
+│ +  refused with `HeadlessUnavailableError` pointing at the optional OAuth
+│ +  broker. Polling handles `authorization_pending`, `slow_down` (interval +5s),
+│ +  `expired_token`, `authorization_declined`/`access_denied` and is bounded by
+│ +  the device-code expiry and `max_wait_seconds`.
+│ +- Tokens, authorization codes, device codes and PKCE verifiers are held as
+│ +  `SecretStr` or transient strings and never appear in logs, exception
+│ +  messages or model reprs/exports.
+│ +
+│  ## Planned / not yet implemented
+│
+│ -- Official native OAuth authorization-code + PKCE flows and browser account
+│ -  selection, state/redirect/pairing validation (§17.7.1 bullets 1–2).
+│ -- Optional OAuth broker/relay integration.
+│ +- Production JWKS-backed `IdTokenVerifier` implementation and real provider
+│ +  HTTP clients for token/device endpoints.
+│ +- Optional OAuth broker/relay integration for Google headless/server flows
+│ +  (§17.3–17.4); browser UI wiring for starting/selecting connections.
+│  - Persistent `AccountRegistry` storage adapter behind the registry port.
+│  - Provider-specific token endpoint adapters implementing
+│    `ProviderTokenEndpoint` and revocation ports; Gmail/Microsoft connectors.
+│ src/yantra/integrations/accounts/oauth.py
+│ @@ -815,7 +815,10 @@
+│          raise HeadlessUnavailableError("device-code flow is only available for Microsoft")
+│      clock = now if now is not None else _utc_now
+│      sleeper = sleep if sleep is not None else asyncio.sleep
+│ -    deadline = min(_aware(authorization.expires_at), _aware(clock()) + timedelta(seconds=max_wait_seconds))
+│ +    deadline = min(
+│ +        _aware(authorization.expires_at),
+│ +        _aware(clock()) + timedelta(seconds=max_wait_seconds),
+│ +    )
+│      interval = authorization.interval
+│      slow_down_interval_max = 60
+│      while True:
+│ tests/unit/test_v1_account_oauth.py
+│ @@ -220,7 +220,9 @@
+│
+│
+│  def test_start_authorization_creates_pkce_state_and_safe_url() -> None:
+│ -    pending = start_authorization("owner-1", google_config(), SCOPES, redirect_uri=REDIRECT_URI, now=T0)
+│ +    pending = start_authorization(
+│ +        "owner-1", google_config(), SCOPES, redirect_uri=REDIRECT_URI, now=T0
+│ +    )
+│      parsed = urlsplit(pending.authorization_url)
+│      query = parse_qs(parsed.query)
+│      verifier = pending.code_verifier.get_secret_value()
+│ tests/unit/test_v1_account_oauth.py
+│ @@ -285,7 +285,9 @@
+│
+│  async def test_microsoft_binding_uses_tenant_id_as_tenant_hint() -> None:
+│      config = microsoft_config(with_device=False)
+│ -    pending = start_authorization("owner-1", config, ("User.Read",), redirect_uri=REDIRECT_URI, now=T0)
+│ +    pending = start_authorization(
+│ +        "owner-1", config, ("User.Read",), redirect_uri=REDIRECT_URI, now=T0
+│ +    )
+│      claims = base_claims(
+│          pending,
+│          iss=config.issuer,
+Files: src/yantra/integrations/accounts/oauth.py (new), src/yantra/integrations/accounts/__init__.py (exports), tests/unit/test_v1_account_oauth.py (new), docs/architecture/accounts.md (OAuth section).
+Tests: `uv run pytest -q tests/unit/test_v1_account_oauth.py tests/unit/test_v1_account_bindings.py` -> 43 passed (24 new OAuth tests).
+Checks: `ruff check src/yantra/integrations/accounts tests/unit/test_v1_account_oauth.py tests/unit/test_v1_account_bindings.py` passed; format check on all 6 owned files passed; `pyright src/yantra/integrations/accounts` 0 errors.
+Repo-wide caveats: `ruff check .` flags only unrelated untracked src/yantra/integrations/mail/drafts.py:97 (another worker).
+No commits made; dream_build.md untouched (pre-existing modification remains).
+LANE NOTES: oauth.py exports ProviderOAuthConfig, PendingAuthorization, LoopbackCallbackServer, complete_authorization, start/poll_device_flow, IdTokenVerifier Protocol, endpoint constants, and typed errors (ConsentDenied, AdminApprovalRequired, state/redirect/expired/consumed/owner/id-token/conflict/headless/device-flow/callback-timeout). Pending single-use tracked via PrivateAttr; code_verifier is SecretStr. Account IDs are deterministic (`acct-<account_key[:32]>`) and credential_ref is `keyring://yantra-accounts/<account_id>`; cross-owner conflict detection relies on this deterministic id plus same-owner key scan (bindings.py has no list-all API). Signatures delegated to injected IdTokenVerifier (production JWKS verifier is Planned; documented). Google device flow refused; Microsoft requires device endpoint; polling bounded by expiry/max_wait_seconds.
+
+session_id: local-f97e33e9e3cef3533107ba9167bcf44bbbb73a17b837db7499bf6465552c44c1
+EXIT=0

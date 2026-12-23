@@ -1,0 +1,1385 @@
+FORCE lane postgres-persistence resuming local-aec1b5c1aa55a4d2e092cb9d56ef6276101d707ff93e15d5f03cc29a038df10c
+↻ Resumed session local-aec1b5c1aa55a4d2e092cb9d56ef6276101d707ff93e15d5f03cc29a038df10c (1 user message, 63 total messages)
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -359,10 +359,38 @@
+│
+│    invocation Invocation @relation(fields: [invocationId, ownerId, tenantId], references: [invocationId, ownerId, tenantId], onDelete: Cascade)
+│    approvals  Approval[]
+│ +  outcomeReceipts ExecutionReceipt[]
+│
+│    @@unique([executionId, ownerId, tenantId])
+│    @@index([invocationId, status])
+│    @@map("tool_execution")
+│ +}
+│ +
+│ +/// Exactly one durable settlement and its exact-replay receipts per tool
+│ +/// execution. `version` is 1 for the single committed settlement; an execution
+│ +/// is version 0 while it is still DISPATCHED. The unique execution tuple makes
+│ +/// a second settlement impossible, and the unique idempotency tuple lets an
+│ +/// identical retry return the original result.
+│ +model ExecutionReceipt {
+│ +  receiptId      String              @id @map("receipt_id") @db.Uuid
+│ +  executionId    String              @map("execution_id") @db.Uuid
+│ +  invocationId   String              @map("invocation_id") @db.Uuid
+│ +  ownerId        String              @map("owner_id") @db.Uuid
+│ +  tenantId       String              @map("tenant_id") @db.Uuid
+│ +  version        Int                 @map("version")
+│ +  status         ToolExecutionStatus @map("status")
+│ +  evidenceRef    String?             @map("evidence_ref")
+│ +  idempotencyKey String              @map("idempotency_key")
+│ +  requestDigest  String              @map("request_digest")
+│ +  resultJson     Json                @map("result_json")
+│ +  committedAt    DateTime            @map("committed_at") @db.Timestamptz(6)
+│ +
+│ +  execution ToolExecution @relation(fields: [executionId, ownerId, tenantId], references: [executionId, ownerId, tenantId], onDelete: Restrict)
+│ +
+│ +  @@unique([executionId, ownerId, tenantId])
+│ +  @@unique([ownerId, tenantId, idempotencyKey])
+│ +  @@index([executionId, committedAt])
+│ +  @@map("execution_receipt")
+│  }
+│
+│  /// Single-use authorization bound to one exact execution and proposal digest.
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -366,11 +366,11 @@
+│    @@map("tool_execution")
+│  }
+│
+│ -/// Exactly one durable settlement and its exact-replay receipts per tool
+│ -/// execution. `version` is 1 for the single committed settlement; an execution
+│ -/// is version 0 while it is still DISPATCHED. The unique execution tuple makes
+│ -/// a second settlement impossible, and the unique idempotency tuple lets an
+│ -/// identical retry return the original result.
+│ +/// Exactly one durable settlement receipt per tool execution. `version` is 1
+│ +/// for the single committed settlement; an execution is version 0 while it is
+│ +/// still DISPATCHED. The unique execution tuple makes a second settlement
+│ +/// impossible, and the unique idempotency tuple lets an identical retry return
+│ +/// the original result.
+│  model ExecutionReceipt {
+│    receiptId      String              @id @map("receipt_id") @db.Uuid
+│    executionId    String              @map("execution_id") @db.Uuid
+│ infra/persistence-service/prisma/migrations/20261202020000_execution_outcome_receipts/migration.sql
+│ @@ -0,0 +1,34 @@
+│ +-- Additive settlement receipt for one dispatched tool execution.
+│ +--
+│ +-- No existing table or enum is altered. The receipt is the durable exact-replay
+│ +-- evidence and the barrier that allows exactly one settlement per execution.
+│ +
+│ +-- CreateTable
+│ +CREATE TABLE "execution_receipt" (
+│ +    "receipt_id" UUID NOT NULL,
+│ +    "execution_id" UUID NOT NULL,
+│ +    "invocation_id" UUID NOT NULL,
+│ +    "owner_id" UUID NOT NULL,
+│ +    "tenant_id" UUID NOT NULL,
+│ +    "version" INTEGER NOT NULL,
+│ +    "status" "ToolExecutionStatus" NOT NULL,
+│ +    "evidence_ref" TEXT,
+│ +    "idempotency_key" TEXT NOT NULL,
+│ +    "request_digest" TEXT NOT NULL,
+│ +    "result_json" JSONB NOT NULL,
+│ +    "committed_at" TIMESTAMPTZ(6) NOT NULL,
+│ +
+│ +    CONSTRAINT "execution_receipt_pkey" PRIMARY KEY ("receipt_id")
+│ +);
+│ +
+│ +-- CreateIndex
+│ +CREATE INDEX "execution_receipt_execution_id_committed_at_idx" ON "execution_receipt"("execution_id", "committed_at");
+│ +
+│ +-- CreateIndex
+│ +CREATE UNIQUE INDEX "execution_receipt_execution_id_owner_id_tenant_id_key" ON "execution_receipt"("execution_id", "owner_id", "tenant_id");
+│ +
+│ +-- CreateIndex
+│ +CREATE UNIQUE INDEX "execution_receipt_owner_id_tenant_id_idempotency_key_key" ON "execution_receipt"("owner_id", "tenant_id", "idempotency_key");
+│ +
+│ +-- AddForeignKey
+│ +ALTER TABLE "execution_receipt" ADD CONSTRAINT "execution_receipt_execution_id_owner_id_tenant_id_fkey" FOREIGN KEY ("execution_id", "owner_id", "tenant_id") REFERENCES "tool_execution"("execution_id", "owner_id", "tenant_id") ON DELETE RESTRICT ON UPDATE CASCADE;
+│ infra/persistence-service/scripts/check-schema-invariants.mjs
+│ @@ -93,6 +93,8 @@
+│    ["WorkerLease", ["taskId", "fencingVersion"], "monotonic fencing token"],
+│    ["Effect", ["ownerId", "idempotencyRef"], "idempotent retry key per owner"],
+│    ["TransitionReceipt", ["ownerId", "tenantId", "idempotencyKey"], "exact run-transition replay key"],
+│ +  ["ExecutionReceipt", ["executionId", "ownerId", "tenantId"], "one settlement per tool execution"],
+│ +  ["ExecutionReceipt", ["ownerId", "tenantId", "idempotencyKey"], "exact execution-outcome replay key"],
+│  ];
+│  for (const [model, tuple, why] of REQUIRED_UNIQUE_TUPLES) {
+│    const body = models.get(model);
+│ infra/persistence-service/scripts/check-migration-invariants.mjs
+│ @@ -165,6 +165,8 @@
+│    ["worker_lease", ["task_id", "fencing_version"], "fencing token"],
+│    ["effect", ["owner_id", "idempotency_ref"], "owner idempotency key"],
+│    ["transition_receipt", ["owner_id", "tenant_id", "idempotency_key"], "exact transition replay key"],
+│ +  ["execution_receipt", ["execution_id", "owner_id", "tenant_id"], "one settlement per tool execution"],
+│ +  ["execution_receipt", ["owner_id", "tenant_id", "idempotency_key"], "exact execution-outcome replay key"],
+│  ];
+│  for (const [table, tuple, why] of REQUIRED_UNIQUE) {
+│    if (!hasUnique(table, tuple)) fail(`${table} is missing unique(${tuple.join(", ")}) for ${why}`);
+│ infra/persistence-service/src/contracts.ts
+│ @@ -289,6 +289,40 @@
+│    readonly action: WorkerLeaseOutcome;
+│  }
+│
+│ +/** Versioned execution-outcome payload label, accepted beside `"1"`. */
+│ +export const EXECUTION_OUTCOME_SCHEMA_VERSION = "yantra.execution-outcome.v1" as const;
+│ +
+│ +/**
+│ + * Normalized attempt result. `unknown` is distinct from `failed`: an ambiguous
+│ + * external outcome must never be recorded as a proven failure or success.
+│ + */
+│ +export const EXECUTION_OUTCOMES = ["succeeded", "failed", "unknown"] as const;
+│ +export type ExecutionOutcome = (typeof EXECUTION_OUTCOMES)[number];
+│ +
+│ +export interface RecordExecutionOutcomeInput {
+│ +  readonly outcome: ExecutionOutcome;
+│ +  readonly expectedVersion: number;
+│ +  readonly idempotencyKey: string;
+│ +  /** Bounded opaque evidence reference; required for `succeeded`. */
+│ +  readonly evidenceRef?: string;
+│ +}
+│ +
+│ +/**
+│ + * Committed settlement. `version` is 1 for the single terminal settlement; an
+│ + * execution is version 0 while still DISPATCHED.
+│ + */
+│ +export interface StoredExecutionOutcome {
+│ +  readonly executionId: string;
+│ +  readonly invocationId: string;
+│ +  readonly status: ExecutionOutcome;
+│ +  readonly version: number;
+│ +  readonly evidenceRef: string | null;
+│ +  readonly idempotencyKey: string;
+│ +  readonly requestDigest: string;
+│ +  readonly replayed: boolean;
+│ +  readonly committedAt: string;
+│ +}
+│ +
+│  export interface CreateRunInput {
+│    readonly runId: string;
+│    readonly sessionId: string;
+│ infra/persistence-service/src/contracts.ts
+│ @@ -804,8 +804,7 @@
+│    return { action, taskId, durationSeconds };
+│  }
+│
+│ -function parseBudget(value: unknown): Record<string, unknown> | undefined {
+│ -  if (value === undefined || value === null) {
+│ +function parseBudget(value: unknown): Record<string, unknown> | undefined {  if (value === undefined || value === null) {
+│      return undefined;
+│    }
+│    return asObject(value);
+│ infra/persistence-service/src/contracts.ts
+│ @@ -804,7 +804,8 @@
+│    return { action, taskId, durationSeconds };
+│  }
+│
+│ -function parseBudget(value: unknown): Record<string, unknown> | undefined {  if (value === undefined || value === null) {
+│ +function parseBudget(value: unknown): Record<string, unknown> | undefined {
+│ +  if (value === undefined || value === null) {
+│      return undefined;
+│    }
+│    return asObject(value);
+│ infra/persistence-service/src/contracts.ts
+│ @@ -804,6 +804,61 @@
+│    return { action, taskId, durationSeconds };
+│  }
+│
+│ +/**
+│ + * Parse one execution-outcome request.
+│ + *
+│ + * The success claim is never trusted from the payload: `evidenceRef` is only a
+│ + * bounded opaque pointer and the store refuses a `succeeded` outcome until a
+│ + * trusted scoped outcome recorder can validate it. `failed` and `unknown` are
+│ + * recordable because they assert no positive external effect.
+│ + */
+│ +export function parseRecordExecutionOutcome(
+│ +  body: Record<string, unknown>,
+│ +): RecordExecutionOutcomeInput {
+│ +  assertKnownKeys(body, [
+│ +    "schemaVersion",
+│ +    "outcome",
+│ +    "expectedVersion",
+│ +    "evidenceRef",
+│ +    "idempotencyKey",
+│ +  ]);
+│ +
+│ +  if (body["schemaVersion"] !== undefined) {
+│ +    const version = body["schemaVersion"];
+│ +    if (version !== "1" && version !== EXECUTION_OUTCOME_SCHEMA_VERSION) {
+│ +      throw new ValidationError(
+│ +        `schemaVersion must be "1" or ${EXECUTION_OUTCOME_SCHEMA_VERSION}`,
+│ +        "unsupported_api_version",
+│ +      );
+│ +    }
+│ +  }
+│ +
+│ +  const outcome = body["outcome"];
+│ +  if (typeof outcome !== "string" || !(EXECUTION_OUTCOMES as readonly string[]).includes(outcome)) {
+│ +    throw new ValidationError("outcome must be succeeded, failed or unknown");
+│ +  }
+│ +  const expectedVersion = requireSafeInteger(
+│ +    body["expectedVersion"],
+│ +    "expectedVersion",
+│ +    { min: 0 },
+│ +  );
+│ +  const idempotencyKey = parseIdempotencyKey(body["idempotencyKey"]);
+│ +
+│ +  const evidenceRef = optionalString(body["evidenceRef"], "evidenceRef", { max: 480 });
+│ +  if (outcome === "succeeded") {
+│ +    if (evidenceRef === undefined || !OPAQUE_REFERENCE_PATTERN.test(evidenceRef)) {
+│ +      throw new ValidationError(
+│ +        "a succeeded outcome requires a scheme-prefixed evidenceRef",
+│ +      );
+│ +    }
+│ +    return { outcome: "succeeded", expectedVersion, idempotencyKey, evidenceRef };
+│ +  }
+│ +  if (evidenceRef !== undefined) {
+│ +    throw new ValidationError("evidenceRef is only valid with a succeeded outcome");
+│ +  }
+│ +  return { outcome: outcome as ExecutionOutcome, expectedVersion, idempotencyKey };
+│ +}
+│ +
+│  function parseBudget(value: unknown): Record<string, unknown> | undefined {
+│    if (value === undefined || value === null) {
+│      return undefined;
+│ infra/persistence-service/src/contracts.ts
+│ @@ -1005,6 +1005,31 @@
+│    return createHash("sha256").update(canonicalJson(document)).digest("hex");
+│  }
+│
+│ +/**
+│ + * Digest the exact normalized execution-outcome request, including identity,
+│ + * execution, linked invocation and idempotency key. A retry replays only when
+│ + * this value is unchanged; a changed outcome/version/evidence path conflicts.
+│ + */
+│ +export function executionOutcomeDigest(
+│ +  identity: WorkloadIdentity,
+│ +  executionId: string,
+│ +  invocationId: string,
+│ +  input: RecordExecutionOutcomeInput,
+│ +): string {
+│ +  const document = {
+│ +    schemaVersion: EXECUTION_OUTCOME_SCHEMA_VERSION,
+│ +    ownerId: identity.ownerId,
+│ +    tenantId: identity.tenantId,
+│ +    executionId,
+│ +    invocationId,
+│ +    outcome: input.outcome,
+│ +    expectedVersion: input.expectedVersion,
+│ +    evidenceRef: input.evidenceRef ?? null,
+│ +    idempotencyKey: input.idempotencyKey,
+│ +  };
+│ +  return createHash("sha256").update(canonicalJson(document)).digest("hex");
+│ +}
+│ +
+│  /** Validate an optional ISO timestamp and normalize it to a UTC instant. */
+│  function parseTimestamp(value: unknown, field: string): string {
+│    if (value === undefined || value === null) {
+│ infra/persistence-service/src/store.ts
+│ @@ -20,10 +20,12 @@
+│    AppendMessageInput,
+│    CreateRunInput,
+│    CreateSessionInput,
+│ +  RecordExecutionOutcomeInput,
+│    RunTransitionInput,
+│    RunTransitionResult,
+│    StoredCheckpoint,
+│    StoredEvent,
+│ +  StoredExecutionOutcome,
+│    StoredMessage,
+│    StoredRun,
+│    StoredSession,
+│ infra/persistence-service/src/store.ts
+│ @@ -81,6 +81,20 @@
+│    ): Promise<StoredCheckpoint>;
+│
+│    /**
+│ +   * Record one normalized settlement for a pre-admitted, already DISPATCHED
+│ +   * tool execution. The execution and its linked `kind=TOOL` invocation are
+│ +   * updated with durable exact-replay evidence in one transaction; a stale
+│ +   * version, terminal execution, foreign/absent execution or changed
+│ +   * key/digest conflicts. A `succeeded` outcome is refused until a trusted
+│ +   * scoped outcome recorder can validate its evidence reference.
+│ +   */
+│ +  recordExecutionOutcome(
+│ +    identity: WorkloadIdentity,
+│ +    executionId: string,
+│ +    input: RecordExecutionOutcomeInput,
+│ +  ): Promise<StoredExecutionOutcome>;
+│ +
+│ +  /**
+│     * Claim or renew one fenced task lease.
+│     *
+│     * The worker is the authenticated `identity.subjectId`; the task and every
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -19,9 +19,12 @@
+│
+│  import { Prisma, type PrismaClient } from "../prisma/generated/client.js";
+│  import {
+│ +  InvocationKind as DbInvocationKind,
+│ +  InvocationOutcome as DbInvocationOutcome,
+│    MessageRole as DbMessageRole,
+│    ProvenanceSource as DbProvenanceSource,
+│    RunState as DbRunState,
+│ +  ToolExecutionStatus as DbToolExecutionStatus,
+│  } from "../prisma/generated/enums.js";
+│  import type {
+│    AcquireWorkerLeaseInput,
+│ @@ -29,13 +32,16 @@
+│    AppendMessageInput,
+│    CreateRunInput,
+│    CreateSessionInput,
+│ +  ExecutionOutcome,
+│    MessageRole,
+│    ProvenanceSource,
+│ +  RecordExecutionOutcomeInput,
+│    RunState,
+│    RunTransitionInput,
+│    RunTransitionResult,
+│    StoredCheckpoint,
+│    StoredEvent,
+│ +  StoredExecutionOutcome,
+│    StoredMessage,
+│    StoredRun,
+│    StoredSession,
+│ @@ -43,7 +49,11 @@
+│    WorkerLeaseOutcome,
+│    WorkloadIdentity,
+│  } from "./contracts.js";
+│ -import { RUN_STATES, runTransitionDigest } from "./contracts.js";
+│ +import {
+│ +  RUN_STATES,
+│ +  executionOutcomeDigest,
+│ +  runTransitionDigest,
+│ +} from "./contracts.js";
+│  import {
+│    ConflictError,
+│    NotFoundError,
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -78,6 +78,19 @@
+│    TOOL: "tool",
+│  };
+│
+│ +/** Wire outcome names map to the stored ToolExecution/Invocation enums. */
+│ +const OUTCOME_TO_EXECUTION: Record<ExecutionOutcome, DbToolExecutionStatus> = {
+│ +  succeeded: DbToolExecutionStatus.SUCCEEDED,
+│ +  failed: DbToolExecutionStatus.FAILED,
+│ +  unknown: DbToolExecutionStatus.UNKNOWN,
+│ +};
+│ +
+│ +const OUTCOME_TO_INVOCATION: Record<ExecutionOutcome, DbInvocationOutcome> = {
+│ +  succeeded: DbInvocationOutcome.SUCCEEDED,
+│ +  failed: DbInvocationOutcome.FAILED,
+│ +  unknown: DbInvocationOutcome.UNKNOWN,
+│ +};
+│ +
+│  const PROVENANCE_TO_DB: Record<ProvenanceSource, DbProvenanceSource> = {
+│    host: DbProvenanceSource.HOST,
+│    user: DbProvenanceSource.USER,
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -484,6 +484,173 @@
+│      return toStoredCheckpoint(row);
+│    }
+│
+│ +  async recordExecutionOutcome(
+│ +    identity: WorkloadIdentity,
+│ +    executionId: string,
+│ +    input: RecordExecutionOutcomeInput,
+│ +  ): Promise<StoredExecutionOutcome> {
+│ +    return this.write("execution outcome", async (tx) => {
+│ +      // Lock the execution row first. This serializes concurrent settlements of
+│ +      // the same execution across independent connections; a competing key then
+│ +      // observes the committed terminal state instead of racing it.
+│ +      const rows = await tx.$queryRaw<
+│ +        Array<{ invocation_id: string; status: string }>
+│ +      >`
+│ +        SELECT "invocation_id"::text AS "invocation_id", "status"::text AS "status"
+│ +        FROM "tool_execution"
+│ +        WHERE "execution_id" = ${executionId}::uuid
+│ +          AND "owner_id" = ${identity.ownerId}::uuid
+│ +          AND "tenant_id" = ${identity.tenantId}::uuid
+│ +        FOR UPDATE
+│ +      `;
+│ +      const execution = rows[0];
+│ +      if (execution === undefined) {
+│ +        // Absent and foreign are indistinguishable.
+│ +        throw new NotFoundError();
+│ +      }
+│ +
+│ +      const requestDigest = executionOutcomeDigest(
+│ +        identity,
+│ +        executionId,
+│ +        execution.invocation_id,
+│ +        input,
+│ +      );
+│ +      const receipt = await tx.executionReceipt.findUnique({
+│ +        where: {
+│ +          ownerId_tenantId_idempotencyKey: {
+│ +            ownerId: identity.ownerId,
+│ +            tenantId: identity.tenantId,
+│ +            idempotencyKey: input.idempotencyKey,
+│ +          },
+│ +        },
+│ +        select: {
+│ +          executionId: true,
+│ +          requestDigest: true,
+│ +          resultJson: true,
+│ +        },
+│ +      });
+│ +      if (receipt !== null) {
+│ +        if (receipt.executionId !== executionId || receipt.requestDigest !== requestDigest) {
+│ +          throw new ConflictError(
+│ +            "idempotency key was reused with a different execution outcome",
+│ +          );
+│ +        }
+│ +        return parseExecutionReceiptResult(
+│ +          receipt.resultJson,
+│ +          executionId,
+│ +          input.idempotencyKey,
+│ +          requestDigest,
+│ +        );
+│ +      }
+│ +
+│ +      // Success is never granted from an unvalidated claim. No trusted scoped
+│ +      // outcome recorder exists yet, so even a bounded evidence pointer is
+│ +      // insufficient; fail closed and leave the execution DISPATCHED.
+│ +      if (input.outcome === "succeeded") {
+│ +        throw new ConflictError(
+│ +          "a succeeded tool outcome requires validated evidence from a trusted " +
+│ +            "outcome recorder, which is not implemented in this service",
+│ +        );
+│ +      }
+│ +
+│ +      if (execution.status !== DbToolExecutionStatus.DISPATCHED) {
+│ +        throw new ConflictError(
+│ +          `a tool execution in state ${execution.status} cannot be settled again`,
+│ +        );
+│ +      }
+│ +      const currentVersion = 0;
+│ … omitted 95 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -1075,6 +1075,48 @@
+│    };
+│  }
+│
+│ +/** Validate a stored exact-replay receipt before returning it verbatim. */
+│ +function parseExecutionReceiptResult(
+│ +  value: Prisma.JsonValue,
+│ +  executionId: string,
+│ +  idempotencyKey: string,
+│ +  requestDigest: string,
+│ +): StoredExecutionOutcome {
+│ +  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+│ +    throw new PersistenceUnavailableError("the stored execution receipt is invalid");
+│ +  }
+│ +  const record = value as Record<string, unknown>;
+│ +  const invocationId = record["invocationId"];
+│ +  const status = record["status"];
+│ +  const version = record["version"];
+│ +  const evidenceRef = record["evidenceRef"];
+│ +  const committedAt = record["committedAt"];
+│ +  if (
+│ +    record["executionId"] !== executionId ||
+│ +    record["idempotencyKey"] !== idempotencyKey ||
+│ +    record["requestDigest"] !== requestDigest ||
+│ +    typeof invocationId !== "string" ||
+│ +    typeof status !== "string" ||
+│ +    !["succeeded", "failed", "unknown"].includes(status) ||
+│ +    version !== 1 ||
+│ +    (evidenceRef !== null && typeof evidenceRef !== "string") ||
+│ +    typeof committedAt !== "string"
+│ +  ) {
+│ +    throw new PersistenceUnavailableError("the stored execution receipt is invalid");
+│ +  }
+│ +  return {
+│ +    executionId,
+│ +    invocationId,
+│ +    status: status as ExecutionOutcome,
+│ +    version,
+│ +    evidenceRef,
+│ +    idempotencyKey,
+│ +    requestDigest,
+│ +    replayed: true,
+│ +    committedAt,
+│ +  };
+│ +}
+│ +
+│  /** Read the committing transaction's wall clock; never trust the client.
+│   *
+│   * `clock_timestamp()` is evaluated when the statement runs, so a claim that
+│ infra/persistence-service/src/http.ts
+│ @@ -21,6 +21,7 @@
+│   *   GET  /v1/runs/{id}/events           list events by sequence cursor
+│   *   GET  /v1/runs/{id}/checkpoints/{id} read one committed safe-boundary checkpoint
+│   *   POST /v1/workers/leases            claim or renew one fenced task lease
+│ + *   POST /v1/executions/{id}/outcome    settle one dispatched tool execution
+│   *
+│   * TLS is terminated by the deployment proxy in front of this handler; the
+│   * bearer token is only meaningful over an authenticated transport. JSON bodies
+│ infra/persistence-service/src/http.ts
+│ @@ -51,6 +51,7 @@
+│    parseCreateSession,
+│    parseCursor,
+│    parsePageLimit,
+│ +  parseRecordExecutionOutcome,
+│    parseRunTransition,
+│    type Scope,
+│    type WorkloadIdentity,
+│ infra/persistence-service/src/http.ts
+│ @@ -289,6 +289,17 @@
+│          return await acquireWorkerLease(context);
+│        }
+│
+│ +      if (
+│ +        segments.length === 4 &&
+│ +        segments[1] === "executions" &&
+│ +        segments[3] === "outcome"
+│ +      ) {
+│ +        if (method !== "POST") {
+│ +          throw new MethodNotAllowedError();
+│ +        }
+│ +        return await recordExecutionOutcome(context);
+│ +      }
+│ +
+│        throw new NotFoundError("the requested route does not exist");
+│      } catch (error) {
+│        return errorResponse(error);
+│ infra/persistence-service/src/http.ts
+│ @@ -437,6 +437,22 @@
+│    return json(200, versionEnvelope({ lease }));
+│  }
+│
+│ +async function recordExecutionOutcome(context: RouteContext): Promise<ServiceResponse> {
+│ +  // Settlement is a dedicated grant: session/event/lease scopes do not imply the
+│ +  // right to declare an external effect's outcome. Identity is authenticated;
+│ +  // the body may assert owner/tenant only for cross-checking.
+│ +  authorize(context.identity, "executions:write");
+│ +  const executionId = requirePathUuid(context.segment, "executionId");
+│ +  const body = requireBody(context.request);
+│ +  crossCheckIdentity(body, context.identity);
+│ +  const outcome = await context.store.recordExecutionOutcome(
+│ +    context.identity,
+│ +    executionId,
+│ +    parseRecordExecutionOutcome(body),
+│ +  );
+│ +  return json(200, versionEnvelope({ outcome }));
+│ +}
+│ +
+│  function requirePathUuid(value: string | undefined, field: string): string {
+│    if (!isUuid(value)) {
+│      throw new ValidationError(`${field} path segment must be a UUID`);
+│ infra/persistence-service/src/contracts.ts
+│ @@ -49,7 +49,8 @@
+│    | "sessions:write"
+│    | "events:read"
+│    | "events:write"
+│ -  | "leases:write";
+│ +  | "leases:write"
+│ +  | "executions:write";
+│
+│  /**
+│   * Wire run states. The values are the exact lowercase strings serialized by
+│ infra/persistence-service/src/index.ts
+│ @@ -21,6 +21,8 @@
+│  export {
+│    API_VERSION,
+│    DEFAULT_PAGE_LIMIT,
+│ +  EXECUTION_OUTCOMES,
+│ +  EXECUTION_OUTCOME_SCHEMA_VERSION,
+│    MAX_PAGE_LIMIT,
+│    MAX_REQUEST_BYTES,
+│    MESSAGE_ROLES,
+│ @@ -33,6 +35,7 @@
+│    SERVICE_NAME,
+│    WORKER_LEASE_SCHEMA_VERSION,
+│    asObject,
+│ +  executionOutcomeDigest,
+│    isTerminalRunState,
+│    isUuid,
+│    parseAcquireWorkerLease,
+│ @@ -40,6 +43,7 @@
+│    parseAppendMessage,
+│    parseCreateRun,
+│    parseCreateSession,
+│ +  parseRecordExecutionOutcome,
+│    parseRunState,
+│    parseRunTransition,
+│    runTransitionDigest,
+│ @@ -49,9 +53,11 @@
+│    type AcquireWorkerLeaseInput,
+│    type CreateRunInput,
+│    type CreateSessionInput,
+│ +  type ExecutionOutcome,
+│    type MessageRole,
+│    type PersistenceCapabilities,
+│    type ProvenanceSource,
+│ +  type RecordExecutionOutcomeInput,
+│    type RunState,
+│    type RunTransitionCheckpointInput,
+│    type RunTransitionInput,
+│ @@ -59,6 +65,7 @@
+│    type Scope,
+│    type StoredCheckpoint,
+│    type StoredEvent,
+│ +  type StoredExecutionOutcome,
+│    type StoredMessage,
+│    type StoredRun,
+│    type StoredSession,
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -419,6 +419,43 @@
+│            "503": { "$ref": "#/components/responses/Unavailable" }
+│          }
+│        }
+│ +    },
+│ +    "/v1/executions/{executionId}/outcome": {
+│ +      "post": {
+│ +        "operationId": "recordExecutionOutcome",
+│ +        "tags": ["executions"],
+│ +        "summary": "Settle one dispatched tool execution with exact replay.",
+│ +        "x-yantra-scope": "executions:write",
+│ +        "description": "Records the normalized result of a pre-admitted, already DISPATCHED tool execution in the authenticated owner/tenant scope (dream_build.md 12.4). One SERIALIZABLE transaction locks the execution row, resolves an existing receipt, CASes DISPATCHED to the terminal status, updates the linked kind=TOOL invocation from PENDING, and inserts the durable exact-replay receipt. expectedVersion must be 0 while the execution is dispatched (the single settlement is version 1); a stale version, an already terminal execution, a non-tool/missing invocation, a foreign/absent execution and a reused key with a changed digest all conflict. Repeating the same canonical request under the same idempotencyKey returns the original result with replayed=true. unknown is a distinct terminal outcome from failed and succeeded; a terminal execution cannot reopen. succeeded is refused because no trusted scoped outcome recorder exists to validate its evidenceRef, so success is never inferred from a caller flag or path. No raw payload is accepted or stored; only a bounded opaque evidence reference is modeled.",
+│ +        "parameters": [
+│ +          { "$ref": "#/components/parameters/XVersionHeader" },
+│ +          { "$ref": "#/components/parameters/ExecutionIdPath" }
+│ +        ],
+│ +        "requestBody": {
+│ +          "required": true,
+│ +          "content": {
+│ +            "application/json": { "schema": { "$ref": "#/components/schemas/ExecutionOutcomeRequest" } }
+│ +          }
+│ +        },
+│ +        "responses": {
+│ +          "200": {
+│ +            "description": "The committed settlement, or the original result for an exact replay.",
+│ +            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+│ +            "content": {
+│ +              "application/json": { "schema": { "$ref": "#/components/schemas/ExecutionOutcomeEnvelope" } }
+│ +            }
+│ +          },
+│ +          "400": { "$ref": "#/components/responses/BadRequest" },
+│ +          "401": { "$ref": "#/components/responses/Unauthorized" },
+│ +          "403": { "$ref": "#/components/responses/Forbidden" },
+│ +          "404": { "$ref": "#/components/responses/NotFound" },
+│ +          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+│ +          "409": { "$ref": "#/components/responses/Conflict" },
+│ +          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+│ +          "500": { "$ref": "#/components/responses/InternalError" },
+│ +          "503": { "$ref": "#/components/responses/Unavailable" }
+│ +        }
+│ +      }
+│      }
+│    },
+│    "components": {
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -15,7 +15,8 @@
+│      { "name": "capabilities", "description": "Authenticated advertisement of implemented persistence guarantees." },
+│      { "name": "sessions", "description": "Owner-scoped session and message records." },
+│      { "name": "runs", "description": "Owner-scoped run state, transitions, ordered events and checkpoints." },
+│ -    { "name": "workers", "description": "Authenticated fenced task lease claim and renewal." }
+│ +    { "name": "workers", "description": "Authenticated fenced task lease claim and renewal." },
+│ +    { "name": "executions", "description": "Authenticated settlement of a dispatched tool execution." }
+│    ],
+│    "paths": {
+│      "/v1/health": {
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -494,6 +494,12 @@
+│          "required": true,
+│          "schema": { "type": "string", "format": "uuid" }
+│        },
+│ +      "ExecutionIdPath": {
+│ +        "name": "executionId",
+│ +        "in": "path",
+│ +        "required": true,
+│ +        "schema": { "type": "string", "format": "uuid" }
+│ +      },
+│        "AfterOrdinal": {
+│          "name": "afterOrdinal",
+│          "in": "query",
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -1167,6 +1167,56 @@
+│            "schemaVersion": { "type": "string", "const": "1" },
+│            "lease": { "$ref": "#/components/schemas/WorkerLease" }
+│          }
+│ +      },
+│ +      "ExecutionOutcomeRequest": {
+│ +        "type": "object",
+│ +        "additionalProperties": false,
+│ +        "required": ["outcome", "expectedVersion", "idempotencyKey"],
+│ +        "properties": {
+│ +          "schemaVersion": { "type": "string", "enum": ["1", "yantra.execution-outcome.v1"] },
+│ +          "outcome": { "type": "string", "enum": ["succeeded", "failed", "unknown"] },
+│ +          "expectedVersion": { "type": "integer", "minimum": 0 },
+│ +          "evidenceRef": { "type": "string", "minLength": 3, "maxLength": 480 },
+│ +          "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 128 },
+│ +          "ownerId": { "type": "string", "format": "uuid" },
+│ +          "tenantId": { "type": "string", "format": "uuid" }
+│ +        },
+│ +        "description": "Normalized settlement of one dispatched execution. expectedVersion is 0 while the execution is dispatched; the committed settlement is version 1. evidenceRef is required only for succeeded and is a bounded scheme-prefixed pointer, never a raw payload or model-supplied success flag. No worker/invocation identity is accepted from the body."
+│ +      },
+│ +      "ExecutionOutcome": {
+│ +        "type": "object",
+│ +        "additionalProperties": false,
+│ +        "required": [
+│ +          "executionId",
+│ +          "invocationId",
+│ +          "status",
+│ +          "version",
+│ +          "evidenceRef",
+│ +          "idempotencyKey",
+│ +          "requestDigest",
+│ +          "replayed",
+│ +          "committedAt"
+│ +        ],
+│ +        "properties": {
+│ +          "executionId": { "type": "string", "format": "uuid" },
+│ +          "invocationId": { "type": "string", "format": "uuid" },
+│ +          "status": { "type": "string", "enum": ["succeeded", "failed", "unknown"] },
+│ +          "version": { "type": "integer", "const": 1 },
+│ +          "evidenceRef": { "type": ["string", "null"], "maxLength": 480 },
+│ +          "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 128 },
+│ +          "requestDigest": { "type": "string", "minLength": 64, "maxLength": 64 },
+│ +          "replayed": { "type": "boolean" },
+│ +          "committedAt": { "type": "string", "format": "date-time" }
+│ +        }
+│ +      },
+│ +      "ExecutionOutcomeEnvelope": {
+│ +        "type": "object",
+│ +        "additionalProperties": false,
+│ +        "required": ["schemaVersion", "outcome"],
+│ +        "properties": {
+│ +          "schemaVersion": { "type": "string", "const": "1" },
+│ +          "outcome": { "$ref": "#/components/schemas/ExecutionOutcome" }
+│ +        }
+│        }
+│      }
+│    }
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -28,6 +28,7 @@
+│    NotFoundError,
+│    PersistenceUnavailableError,
+│    createServiceHandler,
+│ +  executionOutcomeDigest,
+│    runTransitionDigest,
+│  } from "../dist/src/index.js";
+│
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -56,10 +56,13 @@
+│  const ABSENT_CHECKPOINT = "88888888-8888-4888-8888-888888888889";
+│  const TASK = "aaaaaaa1-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
+│  const LEASE = "bbbbbbb1-bbbb-4bbb-8bbb-bbbbbbbbbbb1";
+│ +const EXECUTION = "aaaaaaa2-aaaa-4aaa-8aaa-aaaaaaaaaaa2";
+│ +const INVOCATION = "bbbbbbb2-bbbb-4bbb-8bbb-bbbbbbbbbbb2";
+│ +const ABSENT_EXECUTION = "ccccccc2-cccc-4ccc-8ccc-ccccccccccc2";
+│  const ISO = "2026-12-02T00:00:00.000Z";
+│  const DIGEST = "a".repeat(64);
+│
+│ -const ALL_SCOPES = ["sessions:read", "sessions:write", "events:read", "events:write", "leases:write"];
+│ +const ALL_SCOPES = ["sessions:read", "sessions:write", "events:read", "events:write", "leases:write", "executions:write"];
+│  const TOKENS = {
+│    all: "fixture-token",
+│    // A token whose single scope is encoded so the check can drive each
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -155,6 +155,20 @@
+│    taskId: TASK,
+│    durationSeconds: 300,
+│    fencingVersion: 1,
+│ +};
+│ +
+│ +const outcomeBody = {
+│ +  schemaVersion: "yantra.execution-outcome.v1",
+│ +  outcome: "failed",
+│ +  expectedVersion: 0,
+│ +  idempotencyKey: "fixture:outcome:1",
+│ +};
+│ +
+│ +const outcomeSuccessBody = {
+│ +  outcome: "succeeded",
+│ +  expectedVersion: 0,
+│ +  evidenceRef: `artifact:sha256:${"c".repeat(64)}`,
+│ +  idempotencyKey: "fixture:outcome:success",
+│  };
+│
+│  // ---------------------------------------------------------------------------
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -677,6 +677,35 @@
+│        expiresAt: "2026-12-02T00:05:00.000Z",
+│        action: input.action === "renew" ? "renewed" : "claimed",
+│      };
+│ +  }
+│ +
+│ +  async recordExecutionOutcome(identity, executionId, input) {
+│ +    this.#gate();
+│ +    if (executionId === ABSENT_EXECUTION) throw new NotFoundError();
+│ +    if (input.outcome === "succeeded") {
+│ +      throw new ConflictError("fixture refuses unvalidated success");
+│ +    }
+│ +    if (input.expectedVersion !== 0) throw new ConflictError("fixture stale version");
+│ +    const digest = executionOutcomeDigest(identity, executionId, INVOCATION, input);
+│ +    const key = `${identity.ownerId}|${identity.tenantId}|${input.idempotencyKey}`;
+│ +    const stored = this.receipts.get(key);
+│ +    if (stored !== undefined) {
+│ +      if (stored.digest !== digest) throw new ConflictError("fixture key reuse");
+│ +      return { ...stored.result, replayed: true };
+│ +    }
+│ +    const result = {
+│ +      executionId,
+│ +      invocationId: INVOCATION,
+│ +      status: input.outcome,
+│ +      version: 1,
+│ +      evidenceRef: input.evidenceRef ?? null,
+│ +      idempotencyKey: input.idempotencyKey,
+│ +      requestDigest: digest,
+│ +      replayed: false,
+│ +      committedAt: ISO,
+│ +    };
+│ +    this.receipts.set(key, { digest, result });
+│ +    return result;
+│    }
+│  }
+│
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -757,6 +757,8 @@
+│        return { method: "GET", path: `/v1/runs/${RUN}/checkpoints/${CHECKPOINT}` };
+│      case "acquireWorkerLease":
+│        return { method: "POST", path: "/v1/workers/leases", body: leaseBody };
+│ +    case "recordExecutionOutcome":
+│ +      return { method: "POST", path: `/v1/executions/${EXECUTION}/outcome`, body: outcomeBody };
+│      default:
+│        throw new Error(`no fixture for ${operationId}`);
+│    }
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -835,6 +835,28 @@
+│    );
+│  }
+│
+│ +// Replay: an identical execution-outcome request must return the original
+│ +// settlement; a changed key send against the same fixture store conflicts.
+│ +{
+│ +  const replayBody = { ...outcomeBody, idempotencyKey: "fixture:outcome:replay" };
+│ +  const first = await invoke("POST", `/v1/executions/${EXECUTION}/outcome`, { token: [REDACTED], body: replayBody });
+│ +  const second = await invoke("POST", `/v1/executions/${EXECUTION}/outcome`, { token: [REDACTED], body: replayBody });
+│ +  const firstPayload = JSON.parse(first.body).outcome;
+│ +  const secondPayload = JSON.parse(second.body).outcome;
+│ +  if (firstPayload.replayed !== false || secondPayload.replayed !== true) {
+│ +    fail("execution-outcome fixture did not replay: first must be replayed=false, second replayed=true");
+│ +  }
+│ +  if (firstPayload.committedAt !== secondPayload.committedAt || firstPayload.requestDigest !== secondPayload.requestDigest) {
+│ +    fail("execution-outcome replay changed committedAt or requestDigest");
+│ +  }
+│ +  expectValid(
+│ +    "execution-outcome replay response",
+│ +    JSON.parse(second.body),
+│ +    document.components.schemas.ExecutionOutcomeEnvelope,
+│ +    document,
+│ +  );
+│ +}
+│ +
+│  // Negative fixtures. Each documents the status the artifact publishes.
+│  const negativeCases = [
+│    {
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -1046,6 +1046,64 @@
+│      schema: () => document.components.schemas.ErrorEnvelope,
+│    },
+│    {
+│ +    label: "absent or foreign execution outcome",
+│ +    expected: 404,
+│ +    response: async () => {
+│ +      const store = new FixtureStore();
+│ +      store.scenario = "notFound";
+│ +      const scoped = createServiceHandler({ authenticator: new BearerTokenAuthenticator(verifier), store });
+│ +      return scoped({
+│ +        method: "POST",
+│ +        path: `/v1/executions/${EXECUTION}/outcome`,
+│ +        headers: { authorization: *** ${TOKENS.all}` },
+│ +        body: JSON.stringify({ ...outcomeBody, idempotencyKey: "fixture:outcome:absent" }),
+│ +      });
+│ +    },
+│ +    check: (response) => {
+│ +      if (JSON.parse(response.body).error?.code !== "not_found") fail("absent execution code");
+│ +    },
+│ +    schema: () => document.components.schemas.ErrorEnvelope,
+│ +  },
+│ +  {
+│ +    label: "unvalidated success claim",
+│ +    expected: 409,
+│ +    response: () =>
+│ +      invoke("POST", `/v1/executions/${EXECUTION}/outcome`, {
+│ +        token: [REDACTED],
+│ +        body: outcomeSuccessBody,
+│ +      }),
+│ +    check: (response) => {
+│ +      if (JSON.parse(response.body).error?.code !== "conflict") fail("unvalidated success code");
+│ +    },
+│ +    schema: () => document.components.schemas.ErrorEnvelope,
+│ +  },
+│ +  {
+│ +    label: "stale execution version",
+│ +    expected: 409,
+│ +    response: () =>
+│ +      invoke("POST", `/v1/executions/${EXECUTION}/outcome`, {
+│ +        token: [REDACTED],
+│ +        body: { ...outcomeBody, expectedVersion: 1, idempotencyKey: "fixture:outcome:stale" },
+│ +      }),
+│ +    check: (response) => {
+│ +      if (JSON.parse(response.body).error?.code !== "conflict") fail("stale execution version code");
+│ +    },
+│ +    schema: () => document.components.schemas.ErrorEnvelope,
+│ +  },
+│ +  {
+│ +    label: "raw outcome payload or success flag",
+│ +    expected: 400,
+│ +    response: () =>
+│ +      invoke("POST", `/v1/executions/${EXECUTION}/outcome`, {
+│ +        token: [REDACTED],
+│ +        body: { ...outcomeBody, success: true, payload: { raw: "evidence" } },
+│ +      }),
+│ +    check: (response) => {
+│ +      if (JSON.parse(response.body).error?.code !== "invalid_request") fail("raw payload code");
+│ +    },
+│ +    schema: () => document.components.schemas.ErrorEnvelope,
+│ +  },
+│ +  {
+│      label: "unknown route",
+│      expected: 404,
+│      response: () => invoke("GET", "/v1/does-not-exist", { token: [REDACTED] }),
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -1055,7 +1055,7 @@
+│        return scoped({
+│          method: "POST",
+│          path: `/v1/executions/${EXECUTION}/outcome`,
+│ -        headers: { authorization: *** ${TOKENS.all}` },
+│ +        headers: { authorization: [REDACTED] ${TOKENS.all}` },
+│          body: JSON.stringify({ ...outcomeBody, idempotencyKey: "fixture:outcome:absent" }),
+│        });
+│      },
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -1272,6 +1272,37 @@
+│    schemas.WorkerLeaseEnvelope,
+│    document,
+│  );
+│ +expectInvalid(
+│ +  "execution outcome with an unknown status",
+│ +  { ...outcomeBody, outcome: "maybe" },
+│ +  schemas.ExecutionOutcomeRequest,
+│ +  document,
+│ +);
+│ +expectInvalid(
+│ +  "execution outcome without an expected version",
+│ +  { outcome: "failed", idempotencyKey: "fixture:outcome:invalid" },
+│ +  schemas.ExecutionOutcomeRequest,
+│ +  document,
+│ +);
+│ +expectInvalid(
+│ +  "execution outcome envelope with version zero",
+│ +  {
+│ +    schemaVersion: "1",
+│ +    outcome: {
+│ +      executionId: EXECUTION,
+│ +      invocationId: INVOCATION,
+│ +      status: "failed",
+│ +      version: 0,
+│ +      evidenceRef: null,
+│ +      idempotencyKey: "fixture:outcome:invalid",
+│ +      requestDigest: DIGEST,
+│ +      replayed: false,
+│ +      committedAt: ISO,
+│ +    },
+│ +  },
+│ +  schemas.ExecutionOutcomeEnvelope,
+│ +  document,
+│ +);
+│
+│  // Validator self-tests: prove the local validator is not vacuous.
+│  expectInvalid(
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -13,6 +13,7 @@
+│    BearerTokenAuthenticator,
+│    ConflictError,
+│    createServiceHandler,
+│ +  executionOutcomeDigest,
+│    NotFoundError,
+│    runTransitionDigest,
+│  } from "../dist/src/index.js";
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -37,6 +37,7 @@
+│    "events:read",
+│    "events:write",
+│    "leases:write",
+│ +  "executions:write",
+│  ];
+│
+│  function identity(overrides = {}) {
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -60,6 +60,8 @@
+│      this.checkpoints = [];
+│      this.tasks = new Map();
+│      this.leases = [];
+│ +    this.executions = new Map();
+│ +    this.executionReceipts = new Map();
+│      this.calls = 0;
+│    }
+│
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -352,6 +352,91 @@
+│      };
+│    }
+│
+│ +  seedExecution(
+│ +    executionId,
+│ +    invocationId,
+│ +    { ownerId = OWNER_A, tenantId = TENANT_A, status = "DISPATCHED", kind = "TOOL", invocationOutcome = "PENDING" } = {},
+│ +  ) {
+│ +    const key = FakeStore.key(ownerId, tenantId, executionId);
+│ +    this.executions.set(key, {
+│ +      executionId,
+│ +      invocationId,
+│ +      ownerId,
+│ +      tenantId,
+│ +      status,
+│ +      scope: key,
+│ +    });
+│ +    this.executions.set(
+│ +      FakeStore.key(ownerId, tenantId, invocationId),
+│ +      {
+│ +        invocationId,
+│ +        ownerId,
+│ +        tenantId,
+│ +        kind,
+│ +        outcome: invocationOutcome,
+│ +        scope: FakeStore.key(ownerId, tenantId, invocationId),
+│ +      },
+│ +    );
+│ +  }
+│ +
+│ +  async recordExecutionOutcome(identity, executionId, input) {
+│ +    this.calls += 1;
+│ +    const key = FakeStore.key(identity.ownerId, identity.tenantId, executionId);
+│ +    const execution = this.executions.get(key);
+│ +    if (execution === undefined || execution.executionId === undefined) {
+│ +      throw new NotFoundError();
+│ +    }
+│ +    const receiptKey = `${identity.ownerId}|${identity.tenantId}|${input.idempotencyKey}`;
+│ +    const digest = executionOutcomeDigest(
+│ +      identity,
+│ +      executionId,
+│ +      execution.invocationId,
+│ +      input,
+│ +    );
+│ +    const stored = this.executionReceipts.get(receiptKey);
+│ +    if (stored !== undefined) {
+│ +      if (stored.digest !== digest || stored.executionId !== executionId) {
+│ +        throw new ConflictError("idempotency key was reused with a different outcome");
+│ +      }
+│ +      return { ...stored.result, replayed: true };
+│ +    }
+│ +    if (input.outcome === "succeeded") {
+│ +      throw new ConflictError("success requires a trusted outcome recorder");
+│ +    }
+│ +    if (execution.status !== "DISPATCHED") {
+│ +      throw new ConflictError("the execution is already terminal");
+│ +    }
+│ +    if (input.expectedVersion !== 0) {
+│ +      throw new ConflictError("stale execution version");
+│ +    }
+│ +    const invocation = this.executions.get(
+│ +      FakeStore.key(identity.ownerId, identity.tenantId, execution.invocationId),
+│ +    );
+│ +    if (
+│ +      invocation === undefined ||
+│ +      invocation.kind !== "TOOL" ||
+│ +      invocation.outcome !== "PENDING"
+│ +    ) {
+│ +      throw new ConflictError("the linked invocation cannot be settled");
+│ +    }
+│ +    const status = input.outcome.toUpperCase();
+│ +    execution.status = status;
+│ +    invocation.outcome = status;
+│ +    const result = {
+│ +      executionId,
+│ +      invocationId: execution.invocationId,
+│ +      status: input.outcome,
+│ +      version: 1,
+│ … omitted 13 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -1611,3 +1611,198 @@
+│      assert.deepEqual(foreign.payload, absent.payload);
+│    });
+│  });
+│ +
+│ +describe("tool execution outcome settlement", () => {
+│ +  const EXECUTION_A = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1";
+│ +  const INVOCATION_A = "ffffffff-ffff-4fff-8fff-fffffffffff1";
+│ +  const ABSENT_EXECUTION = "dddddddd-dddd-4ddd-8ddd-ddddddddddd3";
+│ +
+│ +  function outcomeBody(overrides = {}) {
+│ +    return {
+│ +      schemaVersion: "yantra.execution-outcome.v1",
+│ +      outcome: "failed",
+│ +      expectedVersion: 0,
+│ +      idempotencyKey: "fixture:outcome:failed",
+│ +      ...overrides,
+│ +    };
+│ +  }
+│ +
+│ +  async function settle(service, token = "[REDACTED]", overrides = {}, executionId = EXECUTION_A) {
+│ +    return invoke(service, "POST", `/v1/executions/${executionId}/outcome`, {
+│ +      headers: auth(token),
+│ +      body: outcomeBody(overrides),
+│ +    });
+│ +  }
+│ +
+│ +  it("requires the dedicated settlement scope and refuses unproven success", async () => {
+│ +    const store = new FakeStore();
+│ +    store.seedExecution(EXECUTION_A, INVOCATION_A);
+│ +    const service = freshHandler(store);
+│ +
+│ +    const denied = await settle(service, "fixture-token-read-a");
+│ +    assert.equal(denied.status, 403);
+│ +    assert.equal(denied.payload.error.code, "insufficient_scope");
+│ +
+│ +    const foreignOwner = await settle(service, "fixture-token-full-a", { ownerId: OWNER_B });
+│ +    assert.equal(foreignOwner.status, 403);
+│ +    assert.equal(foreignOwner.payload.error.code, "identity_mismatch");
+│ +
+│ +    // A raw success flag or payload path is not a settlement contract.
+│ +    const smuggled = await settle(service, "fixture-token-full-a", {
+│ +      success: true,
+│ +      payload: { raw: "evidence" },
+│ +    });
+│ +    assert.equal(smuggled.status, 400);
+│ +    assert.equal(smuggled.payload.error.code, "invalid_request");
+│ +
+│ +    const noEvidence = await settle(service, "fixture-token-full-a", {
+│ +      outcome: "succeeded",
+│ +    });
+│ +    assert.equal(noEvidence.status, 400);
+│ +    assert.equal(noEvidence.payload.error.code, "invalid_request");
+│ +
+│ +    // Even a bounded evidence pointer cannot prove success without a trusted
+│ +    // outcome recorder, so the store fails closed and leaves it dispatched.
+│ +    const unproven = await settle(service, "fixture-token-full-a", {
+│ +      outcome: "succeeded",
+│ +      evidenceRef: `artifact:sha256:${"a".repeat(64)}`,
+│ +      idempotencyKey: "fixture:outcome:unproven",
+│ +    });
+│ +    assert.equal(unproven.status, 409);
+│ +    assert.equal(unproven.payload.error.code, "conflict");
+│ +    assert.equal(store.executions.get(FakeStore.key(OWNER_A, TENANT_A, EXECUTION_A)).status, "DISPATCHED");
+│ +  });
+│ +
+│ +  it("settles failed and unknown distinctly, replays exactly and rejects changes", async () => {
+│ +    const store = new FakeStore();
+│ +    store.seedExecution(EXECUTION_A, INVOCATION_A);
+│ +    const service = freshHandler(store);
+│ +
+│ +    const first = await settle(service);
+│ +    assert.equal(first.status, 200);
+│ +    assert.equal(first.payload.schemaVersion, "1");
+│ +    assert.deepEqual(Object.keys(first.payload.outcome).sort(), [
+│ +      "committedAt",
+│ +      "evidenceRef",
+│ +      "executionId",
+│ +      "idempotencyKey",
+│ … omitted 120 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/prisma-live.test.mjs
+│ @@ -481,6 +481,203 @@
+│    });
+│  }
+│
+│ +test("PostgreSQL settles a dispatched tool execution with exact replay and preserved unknown", {
+│ +  skip: !fixtureUrl,
+│ +}, async () => {
+│ +  const client = createPersistenceClient({ connectionString: fixtureUrl });
+│ +  const secondClient = createPersistenceClient({ connectionString: fixtureUrl });
+│ +  const identity = { subjectId: "fixture-worker-a", ownerId: randomUUID(), tenantId: randomUUID(), scopes: [] };
+│ +  const foreign = { ...identity, ownerId: randomUUID(), tenantId: randomUUID() };
+│ +  const store = new PrismaPersistenceStore(client);
+│ +  const secondStore = new PrismaPersistenceStore(secondClient);
+│ +
+│ +  try {
+│ +    await client.owner.create({
+│ +      data: { ownerId: identity.ownerId, tenantId: identity.tenantId, display: "fixture" },
+│ +    });
+│ +    const execution = await provisionExecution(client, store, identity);
+│ +
+│ +    const settled = await store.recordExecutionOutcome(identity, execution.executionId, {
+│ +      outcome: "unknown",
+│ +      expectedVersion: 0,
+│ +      idempotencyKey: "fixture:outcome:1",
+│ +    });
+│ +    assert.equal(settled.status, "unknown");
+│ +    assert.equal(settled.version, 1);
+│ +    assert.equal(settled.replayed, false);
+│ +    assert.equal(settled.evidenceRef, null);
+│ +    assert.equal(settled.invocationId, execution.invocationId);
+│ +
+│ +    const executionRow = await client.toolExecution.findUnique({
+│ +      where: {
+│ +        executionId_ownerId_tenantId: {
+│ +          executionId: execution.executionId,
+│ +          ownerId: identity.ownerId,
+│ +          tenantId: identity.tenantId,
+│ +        },
+│ +      },
+│ +    });
+│ +    assert.equal(executionRow.status, "UNKNOWN");
+│ +    assert.ok(executionRow.endedAt instanceof Date);
+│ +    const invocationRow = await client.invocation.findUnique({
+│ +      where: {
+│ +        invocationId_ownerId_tenantId: {
+│ +          invocationId: execution.invocationId,
+│ +          ownerId: identity.ownerId,
+│ +          tenantId: identity.tenantId,
+│ +        },
+│ +      },
+│ +    });
+│ +    assert.equal(invocationRow.outcome, "UNKNOWN");
+│ +    assert.ok(invocationRow.endedAt instanceof Date);
+│ +
+│ +    // Exact replay returns the original result and does not insert a second row.
+│ +    const replay = await store.recordExecutionOutcome(identity, execution.executionId, {
+│ +      outcome: "unknown",
+│ +      expectedVersion: 0,
+│ +      idempotencyKey: "fixture:outcome:1",
+│ +    });
+│ +    assert.equal(replay.replayed, true);
+│ +    assert.equal(replay.committedAt, settled.committedAt);
+│ +    assert.equal(replay.requestDigest, settled.requestDigest);
+│ +    assert.equal(
+│ +      await client.executionReceipt.count({
+│ +        where: { executionId: execution.executionId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+│ +      }),
+│ +      1,
+│ +    );
+│ +
+│ +    await assert.rejects(
+│ +      store.recordExecutionOutcome(identity, execution.executionId, {
+│ +        outcome: "failed",
+│ +        expectedVersion: 0,
+│ +        idempotencyKey: "fixture:outcome:1",
+│ +      }),
+│ +      { status: 409 },
+│ +    );
+│ +    await assert.rejects(
+│ … omitted 125 diff line(s) across 1 additional file(s)/section(s)
+│ docs/database/postgres-execution-outcome.md
+│ @@ -0,0 +1,189 @@
+│ +# PostgreSQL tool execution outcomes
+│ +
+│ +Status: implemented in `infra/persistence-service` and exercised by live
+│ +PostgreSQL tests behind `YANTRA_FIXTURE_POSTGRES_URL`. This is one settlement
+│ +port for a pre-admitted, already dispatched tool execution. It does not call
+│ +providers, run tools, store raw payloads or advertise new distributed
+│ +capabilities.
+│ +
+│ +## Scope
+│ +
+│ +The service exposes one authenticated route:
+│ +
+│ +```
+│ +POST /v1/executions/{executionId}/outcome
+│ +```
+│ +
+│ +The caller must hold the dedicated `executions:write` scope; session, event and
+│ +lease scopes do not imply settlement authority. `ownerId`/`tenantId` come from
+│ +the verified identity. A matching body assertion is cross-checked only. An
+│ +absent execution and an execution owned by another scope are the same 404.
+│ +
+│ +Prerequisites, provisioned by an authorized path outside this route:
+│ +
+│ +- an `Invocation` with `kind = TOOL` in the authenticated owner/tenant scope;
+│ +- a `ToolExecution` linked to that invocation, `status = DISPATCHED`.
+│ +
+│ +The route never creates, admits, authorizes or dispatches an execution.
+│ +
+│ +## Wire contract
+│ +
+│ +The versioned artifact is `infra/persistence-service/contracts/openapi.v1.json`.
+│ +`npm run check:contract` dispatches the real handler against the published
+│ +schemas.
+│ +
+│ +Request:
+│ +
+│ +```json
+│ +{
+│ +  "schemaVersion": "yantra.execution-outcome.v1",
+│ +  "outcome": "failed",
+│ +  "expectedVersion": 0,
+│ +  "idempotencyKey": "run-42:tool-7:attempt-1"
+│ +}
+│ +```
+│ +
+│ +- `schemaVersion` is optional; `"1"` and `"yantra.execution-outcome.v1"` are
+│ +  accepted.
+│ +- `outcome` is `succeeded`, `failed` or `unknown`.
+│ +- `expectedVersion` is the version the caller observed. A dispatched execution
+│ +  is version `0`; the single committed settlement is version `1`.
+│ +- `idempotencyKey` is 1-128 characters matching
+│ +  `[A-Za-z0-9][A-Za-z0-9_.:-]*` and is unique per owner/tenant.
+│ +- `evidenceRef` is a bounded scheme-prefixed pointer. It is required for
+│ +  `succeeded`, rejected for `failed`/`unknown`, and is never a raw payload.
+│ +- There is no `workerId`, `invocationId`, `success` flag or free-form result
+│ +  field. Unknown fields are 400.
+│ +
+│ +Response (200):
+│ +
+│ +```json
+│ +{
+│ +  "schemaVersion": "1",
+│ +  "outcome": {
+│ +    "executionId": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1",
+│ +    "invocationId": "ffffffff-ffff-4fff-8fff-fffffffffff1",
+│ +    "status": "failed",
+│ +    "version": 1,
+│ +    "evidenceRef": null,
+│ +    "idempotencyKey": "run-42:tool-7:attempt-1",
+│ +    "requestDigest": "…64 hex…",
+│ +    "replayed": false,
+│ +    "committedAt": "2026-12-02T00:00:00.000Z"
+│ +  }
+│ +}
+│ +```
+│ +
+│ +## Semantics
+│ +
+│ … omitted 111 diff line(s) across 1 additional file(s)/section(s)
+Implemented the execution-outcome settlement route. No commit or push.
+
+Changed files
+  infra/persistence-service/prisma/schema.prisma
+    - Added ExecutionReceipt model (execution_receipt): one settlement per execution, unique owner/tenant/idempotency key, stored version/digest/result; relation from ToolExecution.
+  infra/persistence-service/prisma/migrations/20261202020000_execution_outcome_receipts/migration.sql
+    - Additive-only CREATE TABLE/indexes/FK generated from the schema diff.
+  infra/persistence-service/src/contracts.ts
+    - Added executions:write scope, EXECUTION_OUTCOME_SCHEMA_VERSION, EXECUTION_OUTCOMES, RecordExecutionOutcomeInput, StoredExecutionOutcome, parseRecordExecutionOutcome, executionOutcomeDigest.
+  infra/persistence-service/src/store.ts, prisma-store.ts
+    - recordExecutionOutcome: locks the execution row FOR UPDATE, resolves replay receipts, CASes DISPATCHED→FAILED/UNKNOWN, updates the linked TOOL invocation PENDING→terminal, inserts one receipt, all in one SERIALIZABLE transaction with database-clock ended_at.
+    - success is refused (409) even with a bounded evidenceRef; documented fail-closed limitation.
+  infra/persistence-service/src/http.ts, index.ts
+    - POST /v1/executions/{id}/outcome with executions:write, identity cross-check, exports.
+  infra/persistence-service/contracts/openapi.v1.json
+    - New path, ExecutionIdPath, request/response schemas; capability text unchanged (flags stay false).
+  infra/persistence-service/scripts/check-contract.mjs, check-schema-invariants.mjs, check-migration-invariants.mjs
+    - Route fixture + replay/negative/schema-negative cases; new uniqueness invariants.
+  infra/persistence-service/tests/service.test.mjs, tests/prisma-live.test.mjs
+    - Handler fakes/tests for scope, success refusal, failed/unknown, exact replay, changed digest, stale version, terminal reopen, non-tool, foreign/absent.
+    - Live tests for atomic execution+invocation settlement, replay, concurrent settlement, preserved unknown, success refusal.
+  docs/database/postgres-execution-outcome.md
+    - Contract, semantics, success-authority limitation, migration/freeze and verification notes.
+
+Verification actually run (from infra/persistence-service)
+  npm run check → PASS: prisma validate/generate, tsc --noEmit, schema invariants (27 models), migration invariants (27 tables) with fresh-diff reproducibility, immutable init sha256 baa2597c… unchanged and receipt migration fc5474a3… unchanged, build, contract check (14 operations/routes, 6 scopes, 22 error fixtures, 16 schema-negative).
+  npm test → PASS 60, fail 0, skipped 8 (7 live PostgreSQL tests + https-server cert test), contract check passed again.
+
+Fixture limitation: YANTRA_FIXTURE_POSTGRES_URL is unset and no local PostgreSQL is reachable here, so the live tests compiled/loaded but did not execute. They remain runnable with that env var for the orchestrator's fresh disposable database.
+
+LANE NOTES
+  - Version model is 0 = DISPATCHED, 1 = settled. There is no version column on the frozen tool_execution table; changing it would have broken the migration-set/fresh-diff reproducibility invariant, so the settled version/digest live in execution_receipt and expectedVersion must be 0 for a first record.
+  - Success is deliberately fail-closed: schema has receipt_ref but there is no trusted scoped outcome recorder table/writer, so accepting evidenceRef would invent authority. All succeeded requests are 409 with no state change; document states the exact prerequisite for enabling it.
+  - Terminal statuses are SUCCEEDED/FAILED/UNKNOWN; unknown is preserved and never rewritten. Any second key on a settled execution conflicts; same key+digest replays from the receipt.
+  - Receipt is resolved before state checks, so same-key retries after a commit replay; different-key races serialize on the execution FOR UPDATE lock and yield exactly one receipt.
+  - Migration only creates execution_receipt; init SQL and both existing checksums are unchanged. Capabilities durableEffectJournal/distributedLeases remain false.
+  - Scope check passed route-table parity: http.ts header comment, router segment literals and OpenAPI 14 routes agree.
+
+session_id: local-aec1b5c1aa55a4d2e092cb9d56ef6276101d707ff93e15d5f03cc29a038df10c
+EXIT=0

@@ -1,0 +1,537 @@
+FORCE lane multi-agent resuming local-d10d9d1f11c659a398245e5f5755f13ececd964e5dfbb0e5ed429f45f65d3351
+↻ Resumed session local-d10d9d1f11c659a398245e5f5755f13ececd964e5dfbb0e5ed429f45f65d3351 (1 user message, 30 total messages)
+│ src/yantra/agents/delegation.py
+│ @@ -0,0 +1,771 @@
+│ +"""Bounded logical-agent delegation tree, joining and cancellation.
+│ +
+│ +Implements the task-topology portion of dream_build.md §16.2-§16.5 on top of
+│ +the verified :mod:`yantra.agents.factory`: reservations are atomic under an
+│ +``asyncio.Lock``, child usage is settled with an opaque attempt token so stale
+│ +results never overwrite terminal state, cancellation propagates to all
+│ +descendants, and no API lets a child result approve external effects.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import hashlib
+│ +import json
+│ +import secrets
+│ +from collections.abc import Callable, Coroutine, Sequence
+│ +from dataclasses import dataclass, field
+│ +from datetime import datetime
+│ +from enum import StrEnum
+│ +from typing import Any, Annotated, Literal
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+│ +
+│ +from yantra.agents.factory import AgentBudget, AgentDefinition
+│ +from yantra.core.states import TERMINAL_STATES, RunState, is_terminal_state, validate_transition
+│ +
+│ +ID_PATTERN = r"^[a-z][a-z0-9_.-]{0,63}$"
+│ +REF_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}$"
+│ +MAX_OBJECTIVE_BYTES = 8 * 1024
+│ +MAX_OUTPUT_BYTES = 64 * 1024
+│ +MAX_ERROR_CHARS = 2048
+│ +MAX_REFS = 32
+│ +MAX_TREE_DEPTH = 16
+│ +MAX_TREE_CHILDREN = 64
+│ +MAX_TREE_DESCENDANTS = 1024
+│ +MAX_TREE_CONCURRENT = 128
+│ +MAX_MESSAGE_BYTES_CAP = 1024 * 1024
+│ +
+│ +TaskId = Annotated[str, Field(pattern=ID_PATTERN)]
+│ +RefStr = Annotated[str, Field(pattern=REF_PATTERN)]
+│ +
+│ +
+│ +class DelegationError(Exception):
+│ +    """Base error for delegation-tree operations."""
+│ +
+│ +
+│ +class UnknownTaskError(DelegationError):
+│ +    """Raised when a task id is not present in the tree."""
+│ +
+│ +
+│ +class ReservationRejectedError(DelegationError):
+│ +    """Raised when an atomic child reservation violates a tree constraint."""
+│ +
+│ +
+│ +class BudgetReservationError(ReservationRejectedError):
+│ +    """Raised when aggregated child allocations exceed the parent's remaining budget."""
+│ +
+│ +
+│ +class DelegationDepthError(ReservationRejectedError):
+│ +    """Raised when a delegation would exceed maximum depth."""
+│ +
+│ +
+│ +class CycleError(ReservationRejectedError):
+│ +    """Raised when a delegation repeats an ancestor definition and objective."""
+│ +
+│ +
+│ +class ScopeWideningError(ReservationRejectedError):
+│ +    """Raised when a child would grant authority beyond its parent definition."""
+│ +
+│ +
+│ +class JoinError(DelegationError):
+│ +    """Raised when a join request is invalid for the current tree state."""
+│ +
+│ +
+│ +class TaskStatus(StrEnum):
+│ +    SUCCEEDED = "succeeded"
+│ +    FAILED = "failed"
+│ +    CANCELLED = "cancelled"
+│ … omitted 693 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/agents/delegation.py
+│ @@ -12,12 +12,13 @@
+│  import asyncio
+│  import hashlib
+│  import json
+│ +import re
+│  import secrets
+│ -from collections.abc import Callable, Coroutine, Sequence
+│ +from collections.abc import Callable, Sequence
+│  from dataclasses import dataclass, field
+│  from datetime import datetime
+│  from enum import StrEnum
+│ -from typing import Any, Annotated, Literal
+│ +from typing import Annotated, Any
+│
+│  from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+│
+│ src/yantra/agents/delegation.py
+│ @@ -367,8 +367,8 @@
+│          root_budget: AgentBudget,
+│          limits: TreeLimits | None = None,
+│      ) -> None:
+│ -        root_id = TaskId.__metadata__[0]  # noqa: B018 - placeholder removed below
+│ -        del root_id
+│ +        if re.fullmatch(ID_PATTERN, root_task_id) is None:
+│ +            raise ValueError("invalid root task id")
+│          self._root_task_id = root_task_id
+│          self._limits = limits if limits is not None else TreeLimits()
+│          self._lock = asyncio.Lock()
+│ src/yantra/agents/delegation.py
+│ @@ -556,9 +556,12 @@
+│
+│      async def mark_dispatched_effects(self, task_id: str, effects: Sequence[str]) -> None:
+│          """Record external effects dispatched by a node for later reconciliation."""
+│ -        refs = tuple(RefStr(value) for value in effects)  # type: ignore[valid-type]
+│ +        refs = tuple(effects)
+│          if len(refs) > MAX_REFS:
+│              raise ValueError("too many unresolved effects")
+│ +        for ref in refs:
+│ +            if re.fullmatch(REF_PATTERN, ref) is None:
+│ +                raise ValueError("invalid effect reference")
+│          async with self._lock:
+│              node = self._node(task_id)
+│              if is_terminal_state(node.state):
+│ src/yantra/agents/delegation.py
+│ @@ -703,8 +703,9 @@
+│              selected = policy.required | policy.optional
+│              if not selected <= set(child_ids):
+│                  raise JoinError("join policy references unknown child")
+│ -
+│ -        if policy.mode is JoinMode.FAIL_FAST:
+│ +            parent_terminal = is_terminal_state(parent.state)
+│ +
+│ +        if not parent_terminal and policy.mode is JoinMode.FAIL_FAST:
+│              pending: dict[asyncio.Task[None], str] = {}
+│              for child_id in child_ids:
+│                  node = self._nodes[child_id]
+│ @@ -718,20 +719,15 @@
+│                  for task in done:
+│                      child_id = pending.pop(task)
+│                      node = self._nodes[child_id]
+│ -                    if (
+│ -                        child_id in policy.required
+│ -                        and node.result is not None
+│ -                        and self._is_failure(node.result)
+│ -                    ) or (
+│ -                        child_id in policy.required
+│ -                        and is_terminal_state(node.state)
+│ -                        and node.result is None
+│ -                        and not is_terminal_state(node.state)
+│ -                    ):
+│ +                    if child_id not in policy.required:
+│ +                        continue
+│ +                    if node.result is not None:
+│ +                        bad = self._is_failure(node.result)
+│ +                    else:
+│ +                        bad = is_terminal_state(node.state)
+│ +                    if bad:
+│                          cancel_remaining = True
+│                          break
+│ -                if cancel_remaining:
+│ -                    break
+│              for task in pending:
+│                  task.cancel()
+│              if cancel_remaining:
+│ @@ -742,7 +738,7 @@
+│                  ]
+│                  for child_id in remaining:
+│                      await self.cancel(child_id)
+│ -        else:
+│ +        elif not parent_terminal:
+│              waits = [
+│                  asyncio.create_task(self._nodes[child_id].done_event.wait())
+│                  for child_id in child_ids
+│ src/yantra/agents/__init__.py
+│ @@ -1,5 +1,27 @@
+│  """Bounded multi-agent definitions and dynamic specialist factory."""
+│
+│ +from yantra.agents.delegation import (
+│ +    BudgetReservationError,
+│ +    CycleError,
+│ +    Delegation,
+│ +    DelegationDepthError,
+│ +    DelegationError,
+│ +    DelegationTree,
+│ +    JoinError,
+│ +    JoinMode,
+│ +    JoinOutcome,
+│ +    JoinPolicy,
+│ +    JoinResult,
+│ +    NodeSnapshot,
+│ +    Reservation,
+│ +    ReservationRejectedError,
+│ +    ScopeWideningError,
+│ +    TaskResult,
+│ +    TaskStatus,
+│ +    TreeLimits,
+│ +    UnknownTaskError,
+│ +    verify_claim,
+│ +)
+│  from yantra.agents.factory import (
+│      AgentBudget,
+│      AgentCandidate,
+│ @@ -22,6 +44,26 @@
+│      "AgentFactory",
+│      "AgentFactoryError",
+│      "AgentTemplate",
+│ +    "BudgetReservationError",
+│ +    "CycleError",
+│ +    "Delegation",
+│ +    "DelegationDepthError",
+│ +    "DelegationError",
+│ +    "DelegationTree",
+│ +    "JoinError",
+│ +    "JoinMode",
+│ +    "JoinOutcome",
+│ +    "JoinPolicy",
+│ +    "JoinResult",
+│ +    "NodeSnapshot",
+│      "ParentAuthority",
+│ +    "Reservation",
+│ +    "ReservationRejectedError",
+│ +    "ScopeWideningError",
+│ +    "TaskResult",
+│ +    "TaskStatus",
+│ +    "TreeLimits",
+│      "UnknownAgentTemplateError",
+│ +    "UnknownTaskError",
+│ +    "verify_claim",
+│  ]
+│ tests/unit/test_v1_agent_delegation.py
+│ @@ -0,0 +1,464 @@
+│ +"""Tests for the bounded logical-agent delegation tree (§16.2-§16.5)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from datetime import UTC, datetime, timedelta
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.agents import (
+│ +    AgentBudget,
+│ +    AgentCandidate,
+│ +    AgentDefinition,
+│ +    AgentFactory,
+│ +    AgentTemplate,
+│ +    BudgetReservationError,
+│ +    CycleError,
+│ +    Delegation,
+│ +    DelegationDepthError,
+│ +    DelegationTree,
+│ +    JoinMode,
+│ +    JoinOutcome,
+│ +    JoinPolicy,
+│ +    ParentAuthority,
+│ +    ScopeWideningError,
+│ +    TaskResult,
+│ +    TaskStatus,
+│ +    TreeLimits,
+│ +    UnknownTaskError,
+│ +    verify_claim,
+│ +)
+│ +from yantra.core.states import RunState
+│ +
+│ +
+│ +def _budget(**overrides: int) -> AgentBudget:
+│ +    values = {
+│ +        "max_steps": 10,
+│ +        "max_model_attempts": 5,
+│ +        "max_tool_attempts": 10,
+│ +        "max_cost_micros": 1000,
+│ +        "max_parallel": 4,
+│ +        "max_depth": 4,
+│ +    }
+│ +    values.update(overrides)
+│ +    return AgentBudget(**values)
+│ +
+│ +
+│ +def _limits(**overrides: int) -> TreeLimits:
+│ +    values = {
+│ +        "max_depth": 4,
+│ +        "max_children_per_node": 8,
+│ +        "max_total_descendants": 32,
+│ +        "max_concurrent": 8,
+│ +        "max_message_bytes": 64 * 1024,
+│ +    }
+│ +    values.update(overrides)
+│ +    return TreeLimits(**values)
+│ +
+│ +
+│ +def _template(template_id: str, tools: set[str], skills: set[str], scopes: set[str]) -> AgentTemplate:
+│ +    return AgentTemplate(
+│ +        template_id=template_id,
+│ +        version="1.0.0",
+│ +        role="worker",
+│ +        instructions_ref=f"instructions://{template_id}",
+│ +        allowed_models=("provider/balanced",),
+│ +        allowed_tools=frozenset(tools),
+│ +        allowed_skills=frozenset(skills),
+│ +        allowed_scopes=frozenset(scopes),
+│ +        policy_ref="policy://default",
+│ +        max_budget=_budget(max_steps=6, max_depth=4),
+│ +    )
+│ +
+│ +
+│ +def _definition(
+│ +    template_id: str = "narrow",
+│ +    *,
+│ … omitted 386 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/multi-agent.md
+│ @@ -2,21 +2,19 @@
+│
+│  ## Implemented
+│
+│ -The dynamic specialist agent factory (`src/yantra/agents/factory.py`, milestone §16.1/§16.3/§16.4) validates candidate specialist definitions against trusted operator templates and parent authority:
+│ +The bounded logical-agent delegation tree (`src/yantra/agents/delegation.py`) builds on the factory for §16.2–§16.5:
+│
+│ -- `AgentBudget` — finite, frozen bounds (`max_steps`, `max_model_attempts`, `max_tool_attempts`, `max_cost_micros`, `max_parallel`, `max_depth` ≤ 16).
+│ -- `AgentTemplate` — trusted operator configuration: role, instructions reference (plus optional allow-list), allowed models/tools/skills/scopes, policy reference and maximum budget.
+│ -- `AgentCandidate` — untrusted proposal carrying role, instructions_ref, model preference, requested tools/skills/scopes, bounded JSON `output_schema` (≤ 16 KiB) and estimated budget.
+│ -- `AgentDefinition` — immutable validated result with intersect-granted tools/skills/scopes, clamped budget and deterministic SHA-256 `digest` over canonical JSON.
+│ -- `AgentFactory` — rejects unknown templates, depth overflow, disallowed models/instructions and out-of-authority requests (mode `reject`), or drops out-of-authority items (mode `reduce`) while rejecting definitions left with no tools or skills.
+│ -
+│ -Effective authority is always the intersection of template allowance, parent authority and candidate request. The factory never creates tool handlers, accounts, credentials or infrastructure.
+│ +- `DelegationTree(root_task_id, root_budget, limits)` tracks logical agent nodes in-process (asyncio) with `RunState` snapshots; a parent delegating enters `WAITING_FOR_CHILDREN` and holds no execution permit.
+│ +- `reserve_children(parent, delegations)` reserves all children atomically under an asyncio lock: elementwise budget sums must fit the parent's remaining budget, and depth, breadth, descendant, concurrency, message-size, recursive-cycle and scope-widening limits reject the whole batch without partial mutation. Each reservation returns an opaque attempt token.
+│ +- `settle(child, result, attempt_token)` accepts a settlement only for a live reservation with the current token; stale or terminal settlements return `False` and never overwrite state. Unused allocation (`allocated - usage`, capped at the free remainder) returns to the parent only at settlement; spent amounts are never recycled.
+│ +- `cancel(task)` marks the node and all descendants cancelled (or `OUTCOME_UNKNOWN` when dispatched external effects were recorded, preserving them for reconciliation), stops new reservations, invokes registered cancel callbacks and `asyncio.Task.cancel`, and awaits bounded cleanup.
+│ +- `join(parent, JoinPolicy)` awaits terminals, returns results in reservation order, cancels remaining siblings on `fail_fast`, and returns `PARTIAL` when a required child failed. `verify_claim(result)` exposes only evidence refs; there is no API for a child result to approve external effects.
+│
+│  ## Planned
+│
+│ -- Task decomposition proposal flow, delegation records and atomic parent budget reservation (§16.2, §16.4).
+│ -- Child joining, cancellation propagation and unknown-effect reconciliation (§16.5).
+│ -- Admission integration with the shared scheduler queue.
+│ +- Persistent delegation records, effect-journal integration and cross-process admission (§16.4, §16.5).
+│ +- Durable scheduling of parallel roots and workspace write leases.
+│ +- Verification-agent workflow that consumes `verify_claim` evidence refs for coordinator review.
+│
+│  ## Error handling
+│
+│ src/yantra/agents/delegation.py
+│ @@ -23,7 +23,7 @@
+│  from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+│
+│  from yantra.agents.factory import AgentBudget, AgentDefinition
+│ -from yantra.core.states import TERMINAL_STATES, RunState, is_terminal_state, validate_transition
+│ +from yantra.core.states import RunState, is_terminal_state, validate_transition
+│
+│  ID_PATTERN = r"^[a-z][a-z0-9_.-]{0,63}$"
+│  REF_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}$"
+│ src/yantra/agents/delegation.py
+│ @@ -337,12 +337,12 @@
+│      budget_remaining: AgentBudget
+│      objective_digest: str | None
+│      attempt_token: str | None = None
+│ -    children: list[str] = field(default_factory=list)
+│ +    children: list[str] = field(default_factory=list[str])
+│      result: TaskResult | None = None
+│      unresolved_effects: tuple[str, ...] = ()
+│ -    active_effects: list[str] = field(default_factory=list)
+│ -    tasks: list[asyncio.Task[Any]] = field(default_factory=list)
+│ -    callbacks: list[Callable[[], object]] = field(default_factory=list)
+│ +    active_effects: list[str] = field(default_factory=list[str])
+│ +    tasks: list[asyncio.Task[Any]] = field(default_factory=list[asyncio.Task[Any]])
+│ +    callbacks: list[Callable[[], object]] = field(default_factory=list[Callable[[], object]])
+│      done_event: asyncio.Event = field(default_factory=asyncio.Event)
+│
+│
+│ src/yantra/agents/delegation.py
+│ @@ -706,12 +706,24 @@
+│              parent_terminal = is_terminal_state(parent.state)
+│
+│          if not parent_terminal and policy.mode is JoinMode.FAIL_FAST:
+│ -            pending: dict[asyncio.Task[None], str] = {}
+│ +            cancel_remaining = False
+│              for child_id in child_ids:
+│                  node = self._nodes[child_id]
+│ -                if not node.done_event.is_set():
+│ -                    pending[asyncio.create_task(node.done_event.wait())] = child_id
+│ -            cancel_remaining = False
+│ +                if child_id in policy.required and node.done_event.is_set():
+│ +                    bad = (
+│ +                        self._is_failure(node.result)
+│ +                        if node.result is not None
+│ +                        else is_terminal_state(node.state)
+│ +                    )
+│ +                    if bad:
+│ +                        cancel_remaining = True
+│ +                        break
+│ +            pending: dict[asyncio.Task[bool], str] = {}
+│ +            if not cancel_remaining:
+│ +                for child_id in child_ids:
+│ +                    node = self._nodes[child_id]
+│ +                    if not node.done_event.is_set():
+│ +                        pending[asyncio.create_task(node.done_event.wait())] = child_id
+│              while pending and not cancel_remaining:
+│                  done, _ = await asyncio.wait(
+│                      pending.keys(), return_when=asyncio.FIRST_COMPLETED
+│ @@ -728,8 +740,10 @@
+│                      if bad:
+│                          cancel_remaining = True
+│                          break
+│ -            for task in pending:
+│ -                task.cancel()
+│ +            if pending:
+│ +                for task in pending:
+│ +                    task.cancel()
+│ +                await asyncio.gather(*pending, return_exceptions=True)
+│              if cancel_remaining:
+│                  remaining = [
+│                      child_id
+│ tests/unit/test_v1_agent_delegation.py
+│ @@ -293,7 +293,7 @@
+│          max_parallel=0,
+│          max_depth=0,
+│      )
+│ -    (res) = await tree.reserve_children(
+│ +    (res,) = await tree.reserve_children(
+│          "root", [_delegation("root", "child-1", definition, allocated=alloc)]
+│      )
+│      assert tree.snapshot("root").budget_remaining.max_steps == 4
+│ tests/unit/test_v1_agent_delegation.py
+│ @@ -384,7 +384,7 @@
+│  async def test_verifier_approved_output_produces_no_approval() -> None:
+│      tree = DelegationTree("root", _budget(), _limits())
+│      definition = _definition()
+│ -    (res) = await tree.reserve_children(
+│ +    (res,) = await tree.reserve_children(
+│          "root", [_delegation("root", "verifier-1", definition, objective="verify")]
+│      )
+│      before = tree.snapshot("root")
+│ src/yantra/agents/delegation.py
+│ @@ -510,7 +510,7 @@
+│                      task_id=delegation.child_task_id,
+│                      parent_task_id=parent_task_id,
+│                      definition=delegation.definition_snapshot,
+│ -                    state=RunState.READY,
+│ +                    state=RunState.RUNNING,
+│                      depth=parent.depth + 1,
+│                      allocated_budget=delegation.allocated_budget,
+│                      budget_remaining=delegation.allocated_budget,
+│ tests/unit/test_v1_agent_delegation.py
+│ @@ -120,6 +120,16 @@
+│          depth=0,
+│      )
+│      return factory.build(candidate, template_id=template_id, parent=parent)
+│ +
+│ +
+│ +def _large_root() -> AgentBudget:
+│ +    return _budget(
+│ +        max_steps=30,
+│ +        max_model_attempts=20,
+│ +        max_tool_attempts=30,
+│ +        max_cost_micros=5000,
+│ +        max_parallel=12,
+│ +    )
+│
+│
+│  def _delegation(
+│ tests/unit/test_v1_agent_delegation.py
+│ @@ -355,7 +355,7 @@
+│
+│
+│  async def test_collect_partial_returns_partial_without_cancelling_siblings() -> None:
+│ -    tree = DelegationTree("root", _budget(), _limits())
+│ +    tree = DelegationTree("root", _large_root(), _limits())
+│      definition = _definition()
+│      reservations = await tree.reserve_children(
+│          "root",
+│ tests/unit/test_v1_agent_delegation.py
+│ @@ -390,7 +390,7 @@
+│
+│
+│  async def test_fail_fast_cancels_remaining_siblings() -> None:
+│ -    tree = DelegationTree("root", _budget(), _limits())
+│ +    tree = DelegationTree("root", _large_root(), _limits())
+│      definition = _definition()
+│      reservations = await tree.reserve_children(
+│          "root",
+│ tests/unit/test_v1_agent_delegation.py
+│ @@ -129,6 +129,7 @@
+│          max_tool_attempts=30,
+│          max_cost_micros=5000,
+│          max_parallel=12,
+│ +        max_depth=16,
+│      )
+│
+│
+│ tests/unit/test_v1_agent_delegation.py
+│ @@ -260,7 +260,8 @@
+│      definition = _definition()
+│      (root_res,) = await tree.reserve_children("root", [_delegation("root", "child-1", definition)])
+│      (grand_res,) = await tree.reserve_children(
+│ -        "child-1", [_delegation("child-1", "grandchild-1", definition)]
+│ +        "child-1",
+│ +        [_delegation("child-1", "grandchild-1", definition, objective="summarize thread")],
+│      )
+│
+│      async def never() -> None:
+│ tests/unit/test_v1_agent_delegation.py
+│ @@ -23,6 +23,7 @@
+│      JoinOutcome,
+│      JoinPolicy,
+│      ParentAuthority,
+│ +    ReservationRejectedError,
+│      ScopeWideningError,
+│      TaskResult,
+│      TaskStatus,
+│ tests/unit/test_v1_agent_delegation.py
+│ @@ -294,7 +294,7 @@
+│      assert tree.snapshot("grandchild-1").budget_remaining == definition.budget
+│
+│      # A cancelled root rejects new reservations.
+│ -    with pytest.raises(Exception):
+│ +    with pytest.raises(ReservationRejectedError):
+│          await tree.reserve_children(
+│              "child-1", [_delegation("child-1", "greatgrandchild", definition)]
+│          )
+Implemented delegation tree in src/yantra/agents/delegation.py, exported from src/yantra/agents/__init__.py, added tests/unit/test_v1_agent_delegation.py (12 tests), updated docs/architecture/multi-agent.md. No commits made; factory.py and dream_build.md untouched.
+
+Verification: 23/23 passed (delegation + factory), ruff check/format and pyright clean on my files. Note: `uv run ruff check .` still reports a pre-existing I001 import-order error in src/yantra/storage/sqlite.py (modified by another worker, not in my scope).
+
+LANE NOTES:
+- Children start RUNNING (not READY) because READY has no transition to WAITING_FOR_CHILDREN in core states; settle still accepts READY via READY→RUNNING→target.
+- reserve_children returns tuple[Reservation(child_task_id, attempt_token)]; all validation occurs before any mutation (atomic).
+- Budget returned at settle is elementwise min(usage, node's free remaining), so grandchild sub-allocations are not double-refunded; cancellation holds allocation (no refund without settle).
+- Grandchild cycle detection = same definition digest + same objective digest on ancestor path; scope widening also rejects wider tools/skills.
+- Join waits on terminal events; fail_fast pre-checks already-terminal required failures before waiting; verify_claim returns only evidence_refs for succeeded results and no approval API exists.
+
+session_id: local-d10d9d1f11c659a398245e5f5755f13ececd964e5dfbb0e5ed429f45f65d3351
+EXIT=0

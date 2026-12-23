@@ -1,0 +1,1031 @@
+FORCE lane effect-recovery fresh session (context limit)
+│ src/yantra/storage/effect_sql.py
+│ @@ -151,10 +151,11 @@
+│  import json
+│  import re
+│  import sqlite3
+│ -from collections.abc import Callable, Generator
+│ +from collections.abc import Callable, Generator, Mapping
+│  from contextlib import contextmanager
+│  from dataclasses import dataclass
+│  from datetime import UTC, datetime, timedelta
+│ +from enum import StrEnum
+│  from typing import Final, cast
+│  from uuid import UUID
+│
+│ src/yantra/storage/effect_sql.py
+│ @@ -200,6 +200,7 @@
+│  )
+│  from yantra.tools.policy import (
+│      CanonicalResource,
+│ +    EffectClass,
+│      GrantProposal,
+│      PolicyEffect,
+│      ResourceKind,
+│ src/yantra/storage/effect_sql.py
+│ @@ -136,14 +136,36 @@
+│  mint retry authority: a retry still requires the retry authority persisted with
+│  the original authorization.
+│
+│ -Scope
+│ ------
+│ +Recovery evidence (``read_effect_recovery_evidence``) is the read-only
+│ +companion of those commits. Under one consistent read transaction it loads a
+│ +complete, bounded owner/tenant/run snapshot of the persisted effect, attempt,
+│ +approval, outbound-intent, settlement, observation, pre-dispatch-evidence and
+│ +lease rows, re-derives every stored digest from the persisted metadata, and
+│ +classifies each attempt conservatively:
+│ +
+│ +* a granted, never-consumed approval is the before-A boundary;
+│ +* a ``CLAIMED`` attempt is unresolved until a dedicated non-dispatch proof
+│ +  exists, so a claim is never treated as permission;
+│ +* a committed ``pre_dispatch_failed`` proof is the only resolved "no external
+│ +  request" evidence;
+│ +* a redeemed attempt without a committed receipt stays unknown, and an
+│ +  ``accepted`` receipt stays unreconciled rather than completed;
+│ +* only ``confirmed``, ``partial``, ``failed`` and proven non-dispatch count as
+│ +  resolved outcomes.
+│ +
+│ +The read never writes, never contacts a provider, never replays a claim and
+│ +samples no clock: an expired lease or approval is reported as persisted
+│ +evidence and judged by the recovery caller. A refused, interrupted, over-limit
+│ +or internally inconsistent read raises instead of returning a short or empty
+│ +snapshot, so an inaccessible scope can never be mistaken for "no evidence".
+│ +
+│  Transactions A, B, C, the pre-dispatch proof and the two trusted authority
+│ -writers only. Provider reconciliation, recovery runs, protected reconciliation
+│ -evidence, restore fencing, journal migrations and the database writer pool are
+│ -not implemented here. The caller supplies SQLite connections and the trusted
+│ -approval/lease inputs; retry authority provisioning and full runtime writer
+│ -integration remain separate obligations.
+│ +writers only, plus the read-only recovery snapshot. Provider reconciliation,
+│ +recovery runs, protected reconciliation evidence, restore fencing, journal
+│ +migrations and the database writer pool are not implemented here. The caller
+│ +supplies SQLite connections and the trusted approval/lease inputs; retry
+│ +authority provisioning, runtime writer integration and mapping the snapshot
+│ +into a recovery proposal remain separate obligations.
+│  """
+│
+│  from __future__ import annotations
+│ src/yantra/storage/effect_sql.py
+│ @@ -236,6 +236,10 @@
+│  # Upper bound on a provisioned lease expiry relative to the trusted clock, so a
+│  # caller cannot mint an effectively permanent fence.
+│  MAX_LEASE_LIFETIME: Final = timedelta(minutes=15)
+│ +# Bounded recovery snapshot sizes. A run read retrieves at most one row more
+│ +# than the bound so an over-limit scope is refused instead of truncated.
+│ +RECOVERY_EVIDENCE_MAX_EFFECTS: Final = 256
+│ +RECOVERY_EVIDENCE_MAX_APPROVALS: Final = 64
+│
+│  _AUTHORIZED_EVENT_KIND: Final = "effect.authorized"
+│  _REDEEMED_EVENT_KIND: Final = "effect.redeemed"
+│ src/yantra/storage/effect_sql.py
+│ @@ -2641,6 +2641,997 @@
+│          raise EffectJournalError("effect journal storage operation failed") from exc
+│
+│
+│ +# ---------------------------------------------------------------------------
+│ +# Recovery evidence snapshot (read-only)
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +class EffectJournalRecoveryError(EffectJournalError):
+│ +    """Recovery evidence is unavailable: unreadable, incomplete or inconsistent."""
+│ +
+│ +    code = "effect_journal_recovery_error"
+│ +
+│ +
+│ +class RecoveryAttemptEvidenceClass(StrEnum):
+│ +    """Conservative recovery classification of one persisted attempt.
+│ +
+│ +    ``CLAIM_UNRESOLVED`` is neither resolved nor reconcilable: the attempt was
+│ +    authorized but never proven not to have dispatched, so the host must obtain
+│ +    dedicated non-dispatch proof (or treat the outcome as unknown). ``ACCEPTED``
+│ +    is a provider acknowledgment only and needs reconciliation before it counts
+│ +    as completed; ``DISPATCH_UNSETTLED`` and ``UNKNOWN`` stay unknown.
+│ +    """
+│ +
+│ +    CLAIM_UNRESOLVED = "claim_unresolved"
+│ +    NO_EXTERNAL_REQUEST = "no_external_request"
+│ +    DISPATCH_UNSETTLED = "dispatch_unsettled"
+│ +    ACCEPTED = "accepted"
+│ +    CONFIRMED = "confirmed"
+│ +    PARTIAL = "partial"
+│ +    FAILED = "failed"
+│ +    UNKNOWN = "unknown"
+│ +
+│ +    @property
+│ +    def is_resolved(self) -> bool:
+│ +        """True only for a proven, final outcome recovery may build on."""
+│ +        return self in _RESOLVED_RECOVERY_CLASSES
+│ +
+│ +    @property
+│ +    def requires_reconciliation(self) -> bool:
+│ +        """True when only provider evidence or human review can settle the attempt."""
+│ +        return self in _RECONCILING_RECOVERY_CLASSES
+│ +
+│ +
+│ +_RESOLVED_RECOVERY_CLASSES: Final[frozenset[RecoveryAttemptEvidenceClass]] = frozenset(
+│ +    {
+│ +        RecoveryAttemptEvidenceClass.NO_EXTERNAL_REQUEST,
+│ +        RecoveryAttemptEvidenceClass.CONFIRMED,
+│ +        RecoveryAttemptEvidenceClass.PARTIAL,
+│ +        RecoveryAttemptEvidenceClass.FAILED,
+│ +    }
+│ +)
+│ +_RECONCILING_RECOVERY_CLASSES: Final[frozenset[RecoveryAttemptEvidenceClass]] = frozenset(
+│ +    {
+│ +        RecoveryAttemptEvidenceClass.ACCEPTED,
+│ +        RecoveryAttemptEvidenceClass.DISPATCH_UNSETTLED,
+│ +        RecoveryAttemptEvidenceClass.UNKNOWN,
+│ +    }
+│ +)
+│ +_RECOVERY_CLASS_BY_OUTCOME: Final[Mapping[ReceiptOutcome, RecoveryAttemptEvidenceClass]] = {
+│ +    ReceiptOutcome.ACCEPTED: RecoveryAttemptEvidenceClass.ACCEPTED,
+│ +    ReceiptOutcome.CONFIRMED: RecoveryAttemptEvidenceClass.CONFIRMED,
+│ +    ReceiptOutcome.PARTIAL: RecoveryAttemptEvidenceClass.PARTIAL,
+│ +    ReceiptOutcome.FAILED: RecoveryAttemptEvidenceClass.FAILED,
+│ +    ReceiptOutcome.UNKNOWN: RecoveryAttemptEvidenceClass.UNKNOWN,
+│ +}
+│ +# A settled receipt always implies the current attempt reached
+│ +# ``RECEIPT_RECORDED``; the effect row may still be mid-reconciliation.
+│ +_RECOVERY_CLASSES_BY_EFFECT_STATE: Final[
+│ +    Mapping[EffectState, frozenset[RecoveryAttemptEvidenceClass]]
+│ +] = {
+│ +    EffectState.AUTHORIZED: frozenset(
+│ +        {
+│ +            RecoveryAttemptEvidenceClass.CLAIM_UNRESOLVED,
+│ +            RecoveryAttemptEvidenceClass.NO_EXTERNAL_REQUEST,
+│ +        }
+│ +    ),
+│ +    EffectState.IN_PROGRESS: frozenset(
+│ … omitted 919 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/effect_sql.py
+│ @@ -3639,16 +3639,27 @@
+│      "EffectJournalDenied",
+│      "EffectJournalError",
+│      "EffectJournalInitializationError",
+│ +    "EffectJournalRecoveryError",
+│      "MAX_LEASE_LIFETIME",
+│ +    "RECOVERY_EVIDENCE_MAX_APPROVALS",
+│ +    "RECOVERY_EVIDENCE_MAX_EFFECTS",
+│      "LeaseProvisioningRequest",
+│      "PreDispatchFailureReceipt",
+│      "PreDispatchFailureRequest",
+│ +    "RecoveryAttemptEvidence",
+│ +    "RecoveryAttemptEvidenceClass",
+│ +    "RecoveryEffectEvidence",
+│ +    "RecoveryEffectScope",
+│ +    "RecoveryGrantEvidence",
+│ +    "RecoveryJournalSnapshot",
+│ +    "RecoveryLeaseEvidence",
+│      "TrustedApprovalGrant",
+│      "TrustedAuthority",
+│      "authorize_effect_attempt",
+│      "ensure_effect_journal_schema",
+│      "persist_trusted_approval",
+│      "provision_lease_fence",
+│ +    "read_effect_recovery_evidence",
+│      "record_pre_dispatch_failure",
+│      "redeem_effect_claim",
+│      "settle_effect_attempt",
+│ src/yantra/storage/effect_sql.py
+│ @@ -197,6 +197,7 @@
+│      EffectState,
+│      EvidenceKind,
+│      LeaseFence,
+│ +    LogicalEffect,
+│      OutboundIntent,
+│      ReceiptOutcome,
+│      RedeemClaimReceipt,
+│ src/yantra/storage/effect_sql.py
+│ @@ -2906,6 +2906,7 @@
+│          return any(attempt.classification.requires_reconciliation for attempt in self.attempts)
+│
+│
+│ +@contextmanager
+│  def _read_transaction(connection: sqlite3.Connection) -> Generator[None, None, None]:
+│      """Hold one consistent SQLite read snapshot; never writes or upgrades."""
+│      if connection.in_transaction:
+│ tests/unit/test_v1_effect_recovery_evidence.py
+│ @@ -0,0 +1,284 @@
+│ +"""Read-only recovery evidence snapshots over the SQLite effect journal.
+│ +
+│ +Covers dream_build.md 13.1/13.4 recovery evidence: a complete bounded
+│ +owner/tenant/run snapshot, conservative classification of every crash
+│ +boundary, and the refusal to infer an empty scope from an unreadable one.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import sqlite3
+│ +from collections.abc import Iterator
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.storage.effect_contract import (
+│ +    ApprovalConsumption,
+│ +    ApprovalState,
+│ +    AttemptState,
+│ +    AuthorizeAttemptReceipt,
+│ +    AuthorizeAttemptRequest,
+│ +    DispatchClaim,
+│ +    DispatchClaimState,
+│ +    EffectBinding,
+│ +    EffectEvidence,
+│ +    EffectState,
+│ +    EvidenceKind,
+│ +    LeaseFence,
+│ +    LogicalEffect,
+│ +    OutboundIntent,
+│ +    ReceiptOutcome,
+│ +    RedeemClaimRequest,
+│ +    RetryAuthority,
+│ +    SettleAttemptRequest,
+│ +    SettlementReceipt,
+│ +    UncertaintyReason,
+│ +)
+│ +from yantra.storage.effect_sql import (
+│ +    EffectJournalDenied,
+│ +    EffectJournalRecoveryError,
+│ +    RecoveryAttemptEvidenceClass,
+│ +    RecoveryEffectScope,
+│ +    authorize_effect_attempt,
+│ +    ensure_effect_journal_schema,
+│ +    read_effect_recovery_evidence,
+│ +    record_pre_dispatch_failure,
+│ +    redeem_effect_claim,
+│ +    settle_effect_attempt,
+│ +)
+│ +from yantra.tools.policy import (
+│ +    CanonicalResource,
+│ +    EffectClass,
+│ +    ExactPolicyDecision,
+│ +    GrantProposal,
+│ +    PolicyEffect,
+│ +    PolicyReason,
+│ +    ResourceKind,
+│ +    proposal_digest,
+│ +)
+│ +
+│ +OWNER = UUID("00000000-0000-4000-8000-0000000000a1")
+│ +TENANT = UUID("00000000-0000-4000-8000-0000000000a2")
+│ +OTHER_OWNER = UUID("00000000-0000-4000-8000-0000000000b1")
+│ +OTHER_TENANT = UUID("00000000-0000-4000-8000-0000000000b2")
+│ +RUN = UUID("00000000-0000-4000-8000-0000000000a3")
+│ +TASK = UUID("00000000-0000-4000-8000-0000000000a4")
+│ +EFFECT = UUID("00000000-0000-4000-8000-0000000000a5")
+│ +INVOCATION = UUID("00000000-0000-4000-8000-0000000000a6")
+│ +CLAIM_ID = UUID("00000000-0000-4000-8000-0000000000a7")
+│ +HOLDER = UUID("00000000-0000-4000-8000-0000000000a8")
+│ +APPROVAL = UUID("00000000-0000-4000-8000-0000000000a9")
+│ +SECOND_INVOCATION = UUID("00000000-0000-4000-8000-0000000000d6")
+│ +SECOND_CLAIM_ID = UUID("00000000-0000-4000-8000-0000000000d7")
+│ +
+│ +POLICY = "v1"
+│ … omitted 206 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_effect_recovery_evidence.py
+│ @@ -43,6 +43,7 @@
+│      EffectJournalRecoveryError,
+│      RecoveryAttemptEvidenceClass,
+│      RecoveryEffectScope,
+│ +    TrustedAuthority,
+│      authorize_effect_attempt,
+│      ensure_effect_journal_schema,
+│      read_effect_recovery_evidence,
+│ tests/unit/test_v1_effect_recovery_evidence.py
+│ @@ -271,13 +271,14 @@
+│          request=authorize_request(),
+│          invocation_id=INVOCATION,
+│          claim_id=CLAIM_ID,
+│ -        sample_authority=lambda: __import__("yantra.storage.effect_sql", fromlist=["x"]).TrustedAuthority(  # noqa: E501
+│ -            now=T0, policy_version=POLICY, authority_epoch=3
+│ -        ),
+│ -    )
+│ -
+│ -
+│ -def read(connection: sqlite3.Connection, *, candidate: RecoveryEffectScope | None = None):
+│ +        sample_authority=lambda: TrustedAuthority(now=T0, policy_version=POLICY, authority_epoch=3),
+│ +    )
+│ +
+│ +
+│ +def read(
+│ +    connection: sqlite3.Connection, *, candidate: RecoveryEffectScope | None = None
+│ +):
+│ +    """Read the recovery snapshot for the fixture principal and scope."""
+│      return read_effect_recovery_evidence(
+│          connection,
+│          principal=principal(),
+│ tests/unit/test_v1_effect_recovery_evidence.py
+│ @@ -275,12 +275,45 @@
+│      )
+│
+│
+│ -def read(
+│ -    connection: sqlite3.Connection, *, candidate: RecoveryEffectScope | None = None
+│ -):
+│ -    """Read the recovery snapshot for the fixture principal and scope."""
+│ -    return read_effect_recovery_evidence(
+│ +def redeem(connection: sqlite3.Connection, authorized: AuthorizeAttemptReceipt) -> None:
+│ +    redeem_effect_claim(
+│          connection,
+│          principal=principal(),
+│ -        scope=candidate or scope(),
+│ -    )
+│ +        request=RedeemClaimRequest(
+│ +            effect_id=authorized.claim.effect_id,
+│ +            invocation_id=authorized.claim.invocation_id,
+│ +            attempt_sequence=authorized.claim.attempt_sequence,
+│ +            claim=authorized.claim,
+│ +            lease_fence=authorized.claim.lease_fence,
+│ +            expected_policy_version=POLICY,
+│ +            redeemed_at=T0,
+│ +        ),
+│ +        sample_authority=lambda: TrustedAuthority(
+│ +            now=T0, policy_version=POLICY, authority_epoch=3
+│ +        ),
+│ +    )
+│ +
+│ +
+│ +def predispatch(connection: sqlite3.Connection, authorized: AuthorizeAttemptReceipt) -> None:
+│ +    record_pre_dispatch_failure(
+│ +        connection,
+│ +        principal=principal(),
+│ +        request=__import__("yantra.storage.effect_sql", fromlist=["x"]).PreDispatchFailureRequest(
+│ +            binding=authorized.claim.binding,
+│ +            effect_id=authorized.claim.effect_id,
+│ +            invocation_id=authorized.claim.invocation_id,
+│ +            attempt_sequence=authorized.claim.attempt_sequence,
+│ +            claim_digest=authorized.claim.digest(),
+│ +            expected_version=1,
+│ +            lease_fence=authorized.claim.lease_fence,
+│ +            evidence=EffectEvidence(
+│ +                kind=EvidenceKind.PRE_DISPATCH_FAILED,
+│ +                evidence_digest=DIGEST_C,
+│ +                observed_at=T0,
+│ +                trusted_executor=True,
+│ +            ),
+│ +        ),
+│ +        sample_authority=lambda: TrustedAuthority(
+│ +            now=T0 + timedelta(seconds=2), policy_version=POLICY, authority_epoch=3
+│ +        ),
+│ +    )
+│ tests/unit/test_v1_effect_recovery_evidence.py
+│ @@ -43,6 +43,7 @@
+│      EffectJournalRecoveryError,
+│      RecoveryAttemptEvidenceClass,
+│      RecoveryEffectScope,
+│ +    PreDispatchFailureRequest,
+│      TrustedAuthority,
+│      authorize_effect_attempt,
+│      ensure_effect_journal_schema,
+│ tests/unit/test_v1_effect_recovery_evidence.py
+│ @@ -299,7 +299,7 @@
+│      record_pre_dispatch_failure(
+│          connection,
+│          principal=principal(),
+│ -        request=__import__("yantra.storage.effect_sql", fromlist=["x"]).PreDispatchFailureRequest(
+│ +        request=PreDispatchFailureRequest(
+│              binding=authorized.claim.binding,
+│              effect_id=authorized.claim.effect_id,
+│              invocation_id=authorized.claim.invocation_id,
+│ tests/unit/test_v1_effect_recovery_evidence.py
+│ @@ -318,3 +318,104 @@
+│              now=T0 + timedelta(seconds=2), policy_version=POLICY, authority_epoch=3
+│          ),
+│      )
+│ +
+│ +
+│ +def settle_evidence(outcome: ReceiptOutcome) -> EffectEvidence:
+│ +    if outcome is ReceiptOutcome.FAILED:
+│ +        return EffectEvidence(
+│ +            kind=EvidenceKind.PRE_DISPATCH_FAILED,
+│ +            evidence_digest=DIGEST_B,
+│ +            observed_at=T0,
+│ +            provider_reference=None,
+│ +            trusted_executor=True,
+│ +        )
+│ +    kind = {
+│ +        ReceiptOutcome.ACCEPTED: EvidenceKind.PROVIDER_ACKNOWLEDGED,
+│ +        ReceiptOutcome.CONFIRMED: EvidenceKind.PROVIDER_CONFIRMED,
+│ +        ReceiptOutcome.PARTIAL: EvidenceKind.PROVIDER_ACKNOWLEDGED,
+│ +        ReceiptOutcome.UNKNOWN: EvidenceKind.DISPATCH_UNCERTAIN,
+│ +    }[outcome]
+│ +    return EffectEvidence(
+│ +        kind=kind,
+│ +        evidence_digest=DIGEST_C,
+│ +        observed_at=T0,
+│ +        provider_reference="provider-message-1",
+│ +        trusted_executor=False,
+│ +    )
+│ +
+│ +
+│ +def settle(
+│ +    connection: sqlite3.Connection,
+│ +    authorized: AuthorizeAttemptReceipt,
+│ +    outcome: ReceiptOutcome = ReceiptOutcome.ACCEPTED,
+│ +) -> None:
+│ +    claim = authorized.claim
+│ +    settle_effect_attempt(
+│ +        connection,
+│ +        principal=principal(),
+│ +        request=SettleAttemptRequest(
+│ +            binding=claim.binding,
+│ +            effect_id=claim.effect_id,
+│ +            invocation_id=claim.invocation_id,
+│ +            attempt_sequence=claim.attempt_sequence,
+│ +            claim_digest=claim.digest(),
+│ +            expected_attempt_state=AttemptState.REDEEMED,
+│ +            receipt=SettlementReceipt(
+│ +                effect_id=claim.effect_id,
+│ +                invocation_id=claim.invocation_id,
+│ +                attempt_sequence=claim.attempt_sequence,
+│ +                claim_digest=claim.digest(),
+│ +                outcome=outcome,
+│ +                evidence=settle_evidence(outcome),
+│ +                uncertainty_reason=(
+│ +                    UncertaintyReason.RECEIPT_NOT_RECORDED
+│ +                    if outcome is ReceiptOutcome.UNKNOWN
+│ +                    else None
+│ +                ),
+│ +                settled_at=T0,
+│ +            ),
+│ +            expected_version=2,
+│ +            continuation=None,
+│ +        ),
+│ +        sample_authority=lambda: TrustedAuthority(
+│ +            now=T0, policy_version=POLICY, authority_epoch=3
+│ +        ),
+│ +    )
+│ +
+│ +
+│ +def read(
+│ +    connection: sqlite3.Connection, *, candidate: RecoveryEffectScope | None = None
+│ +):
+│ +    """Read the recovery snapshot for the fixture principal and scope."""
+│ +    return read_effect_recovery_evidence(
+│ +        connection,
+│ +        principal=principal(),
+│ +        scope=candidate or scope(),
+│ +    )
+│ +
+│ … omitted 26 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_effect_recovery_evidence.py
+│ @@ -170,7 +170,12 @@
+│      return LeaseFence(holder_id=HOLDER, fence=7, expires_at=T_LATER)
+│
+│
+│ -def effect_model(effect_id: UUID = EFFECT) -> LogicalEffect:
+│ +def effect_model(
+│ +    effect_id: UUID = EFFECT,
+│ +    *,
+│ +    state: EffectState = EffectState.PROPOSED,
+│ +    sequence: int = 0,
+│ +) -> LogicalEffect:
+│      return LogicalEffect(
+│          effect_id=effect_id,
+│          binding=binding(),
+│ @@ -179,8 +184,8 @@
+│          operation="mail.create_draft",
+│          proposal_digest=EFFECT_PROPOSAL,
+│          idempotency_reference=DIGEST_B,
+│ -        state=EffectState.PROPOSED,
+│ -        current_attempt_sequence=0,
+│ +        state=state,
+│ +        current_attempt_sequence=sequence,
+│      )
+│
+│
+│ tests/unit/test_v1_effect_recovery_evidence.py
+│ @@ -424,3 +424,237 @@
+│      ensure_effect_journal_schema(connection)
+│      yield connection
+│      connection.close()
+│ +
+│ +
+│ +def test_authorized_claim_is_unresolved_before_revocation_proof(
+│ +    connection: sqlite3.Connection,
+│ +) -> None:
+│ +    authorized = authorize(connection)
+│ +
+│ +    snapshot = read(connection)
+│ +
+│ +    assert snapshot.scope == scope()
+│ +    assert len(snapshot.effects) == 1
+│ +    effect_snapshot = snapshot.effects[0]
+│ +    assert effect_snapshot.effect_id == EFFECT
+│ +    assert effect_snapshot.effect_state is EffectState.AUTHORIZED
+│ +    assert effect_snapshot.version == 1
+│ +    assert effect_snapshot.current_attempt_sequence == 1
+│ +    assert effect_snapshot.binding == binding()
+│ +    assert effect_snapshot.proposal_digest == EFFECT_PROPOSAL
+│ +
+│ +    (attempt,) = effect_snapshot.attempts
+│ +    assert attempt.classification is RecoveryAttemptEvidenceClass.CLAIM_UNRESOLVED
+│ +    assert attempt.classification.is_resolved is False
+│ +    assert attempt.classification.requires_reconciliation is False
+│ +    assert attempt.attempt_state is AttemptState.CLAIMED
+│ +    assert attempt.claim_state is DispatchClaimState.ISSUED
+│ +    assert attempt.claim_digest == authorized.claim.digest()
+│ +    assert attempt.outbound_intent is None
+│ +    assert attempt.settlement is None
+│ +    assert attempt.predispatch_evidence is None
+│ +    assert attempt.completion_confirmed is False
+│ +    assert attempt.expires_at == authorized.claim.expires_at
+│ +
+│ +    assert snapshot.attempts == (attempt,)
+│ +    assert snapshot.unresolved_attempts == (attempt,)
+│ +    assert snapshot.requires_reconciliation is False
+│ +    assert snapshot.awaiting_dispatch == ()
+│ +
+│ +    (grant,) = snapshot.grants
+│ +    assert grant.approval_id == APPROVAL
+│ +    assert grant.state is ApprovalState.CONSUMED
+│ +    assert grant.consumed_at is not None
+│ +    assert grant.awaits_dispatch is False
+│ +    assert grant.proposal_digest == EFFECT_PROPOSAL
+│ +
+│ +    assert snapshot.lease is not None
+│ +    assert snapshot.lease.fence == 7
+│ +    assert snapshot.lease.holder_id == HOLDER
+│ +    assert snapshot.lease.expires_at == T_LATER
+│ +
+│ +
+│ +def test_pre_dispatch_proof_is_the_only_proven_non_dispatch(
+│ +    connection: sqlite3.Connection,
+│ +) -> None:
+│ +    authorized = authorize(connection)
+│ +    predispatch(connection, authorized)
+│ +
+│ +    snapshot = read(connection)
+│ +
+│ +    (attempt,) = snapshot.attempts
+│ +    assert attempt.classification is RecoveryAttemptEvidenceClass.NO_EXTERNAL_REQUEST
+│ +    assert attempt.classification.is_resolved is True
+│ +    assert attempt.classification.requires_reconciliation is False
+│ +    assert attempt.attempt_state is AttemptState.PRE_DISPATCH_FAILED
+│ +    assert attempt.claim_state is DispatchClaimState.REVOKED
+│ +    assert attempt.outbound_intent is None
+│ +    assert attempt.settlement is None
+│ +    assert attempt.predispatch_evidence is not None
+│ +    assert attempt.predispatch_evidence.kind is EvidenceKind.PRE_DISPATCH_FAILED
+│ +    assert attempt.predispatch_evidence.trusted_executor is True
+│ +    assert attempt.predispatch_evidence.evidence_digest == DIGEST_C
+│ +
+│ +    assert snapshot.unresolved_attempts == ()
+│ +    assert snapshot.requires_reconciliation is False
+│ +    assert snapshot.effects[0].effect_state is EffectState.AUTHORIZED
+│ +    assert snapshot.effects[0].version == 2
+│ … omitted 159 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/effect_sql.py
+│ @@ -2945,14 +2945,14 @@
+│
+│
+│  def _index_recovery_rows(
+│ -    rows: list[tuple[object, ...]], label: str
+│ +    rows: list[tuple[object, ...]], label: str, *, key_index: int = 0
+│  ) -> dict[int, tuple[object, ...]]:
+│      """Index per-attempt rows by sequence and refuse an over-limit join."""
+│      if len(rows) > MAX_EFFECT_ATTEMPTS:
+│          raise EffectJournalRecoveryError(f"effect exceeds the bounded {label} evidence limit")
+│      indexed: dict[int, tuple[object, ...]] = {}
+│      for row in rows:
+│ -        sequence = int(str(row[0]))
+│ +        sequence = int(str(row[key_index]))
+│          if sequence in indexed:
+│              raise EffectJournalRecoveryError(f"duplicate {label} evidence for one attempt")
+│          indexed[sequence] = row
+│ src/yantra/storage/effect_sql.py
+│ @@ -3108,7 +3108,7 @@
+│      settlements = _index_recovery_rows(
+│          _fetch_all(
+│              connection,
+│ -            "SELECT attempt_sequence, invocation_id, claim_digest, outcome,"
+│ +            "SELECT invocation_id, attempt_sequence, claim_digest, outcome,"
+│              " receipt_digest, settled_at"
+│              " FROM effect_journal_settlement"
+│              " WHERE owner_id = ? AND tenant_id = ? AND effect_id = ?"
+│ @@ -3117,6 +3117,7 @@
+│              (*parameters, MAX_EFFECT_ATTEMPTS + 1),
+│          ),
+│          "settlement",
+│ +        key_index=1,
+│      )
+│      observations = _index_recovery_rows(
+│          _fetch_all(
+│ src/yantra/storage/effect_sql.py
+│ @@ -3323,7 +3323,7 @@
+│          raise EffectJournalRecoveryError("a committed settlement is missing its observation")
+│      receipt = _rebuild_settlement_receipt(
+│          effect_id=effect_id,
+│ -        settlement_row=settlement_row[1:],
+│ +        settlement_row=settlement_row,
+│          observation_row=observation_row[1:],
+│      )
+│      if receipt.invocation_id != claim.invocation_id:
+│ src/yantra/storage/effect_sql.py
+│ @@ -3244,8 +3244,9 @@
+│          predispatch=predispatch,
+│          attempt_evidence_digest=_recovery_optional_text(evidence_digest),
+│      )
+│ -    if str(evidence_kind) == EvidenceKind.PRE_DISPATCH_FAILED.value and (
+│ -        predispatch is None or predispatch.evidence_digest != str(evidence_digest)
+│ +    if attempt_state is AttemptState.PRE_DISPATCH_FAILED and (
+│ +        predispatch is None
+│ +        or predispatch.evidence_digest != _recovery_optional_text(evidence_digest)
+│      ):
+│          raise EffectJournalRecoveryError(
+│              "persisted attempt pre-dispatch evidence does not match its proof"
+│ src/yantra/storage/effect_sql.py
+│ @@ -3205,7 +3205,7 @@
+│          fence_expiry_text,
+│          approval_text,
+│          approval_version,
+│ -        evidence_kind,
+│ +        _evidence_kind,
+│          evidence_digest,
+│      ) = row
+│      if str(tenant_text) != str(binding.tenant_id):
+│ tests/unit/test_v1_effect_recovery_evidence.py
+│ @@ -658,3 +658,141 @@
+│      assert attempt.settlement is not None
+│      assert snapshot.requires_reconciliation is False
+│      assert snapshot.effects[0].effect_state is EffectState(outcome.value)
+│ +
+│ +
+│ +def seed_effect_row(
+│ +    connection: sqlite3.Connection, effect_id: UUID, *, created_at: datetime = T0
+│ +) -> None:
+│ +    model = effect_model(effect_id)
+│ +    connection.execute(
+│ +        "INSERT INTO effect_journal_effect ("
+│ +        " owner_id, tenant_id, effect_id, run_id, task_id, account, policy_version,"
+│ +        " authority_epoch, effect_class, target_kind, target_identifier, operation,"
+│ +        " proposal_digest, idempotency_reference, state, current_attempt_sequence,"
+│ +        " version, binding_digest, effect_digest, created_at, updated_at"
+│ +        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+│ +        (
+│ +            str(OWNER),
+│ +            str(TENANT),
+│ +            str(effect_id),
+│ +            str(RUN),
+│ +            str(TASK),
+│ +            ACCOUNT,
+│ +            POLICY,
+│ +            3,
+│ +            EffectClass.EXTERNAL_WRITE.value,
+│ +            RESOURCE.kind.value,
+│ +            RESOURCE.identifier,
+│ +            "mail.create_draft",
+│ +            EFFECT_PROPOSAL,
+│ +            DIGEST_B,
+│ +            EffectState.PROPOSED.value,
+│ +            0,
+│ +            1,
+│ +            model.binding.digest(),
+│ +            model.digest(),
+│ +            created_at.isoformat(),
+│ +            created_at.isoformat(),
+│ +        ),
+│ +    )
+│ +
+│ +
+│ +def test_owner_and_tenant_scope_are_authenticated_and_exact(
+│ +    connection: sqlite3.Connection,
+│ +) -> None:
+│ +    authorize(connection)
+│ +
+│ +    with pytest.raises(EffectJournalDenied, match="recovery scope"):
+│ +        read_effect_recovery_evidence(
+│ +            connection,
+│ +            principal=principal(owner=OTHER_OWNER),
+│ +            scope=scope(),
+│ +        )
+│ +    with pytest.raises(EffectJournalDenied, match="recovery scope"):
+│ +        read_effect_recovery_evidence(
+│ +            connection,
+│ +            principal=principal(),
+│ +            scope=scope(owner=OTHER_OWNER),
+│ +        )
+│ +
+│ +    other_tenant = read_effect_recovery_evidence(
+│ +        connection,
+│ +        principal=principal(tenant=OTHER_TENANT),
+│ +        scope=scope(tenant=OTHER_TENANT),
+│ +    )
+│ +    assert other_tenant.effects == ()
+│ +    assert other_tenant.grants == ()
+│ +    assert other_tenant.lease is None
+│ +
+│ +    other_run = read(connection, candidate=scope(run=UUID(int=0x9999)))
+│ +    assert other_run.effects == ()
+│ +    assert other_run.grants == ()
+│ +
+│ +    own = read(connection)
+│ +    assert len(own.effects) == 1
+│ +
+│ +
+│ +def test_effect_rows_are_returned_completely_in_creation_order(
+│ … omitted 63 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/effect_sql.py
+│ @@ -3565,8 +3565,8 @@
+│      row = _fetch_one(
+│          connection,
+│          "SELECT tenant_id, holder_id, fence, expires_at, policy_version, authority_epoch"
+│ -        " FROM effect_journal_lease WHERE owner_id = ? AND run_id = ?",
+│ -        (str(scope.owner_id), str(scope.run_id)),
+│ +        " FROM effect_journal_lease WHERE owner_id = ? AND tenant_id = ? AND run_id = ?",
+│ +        (str(scope.owner_id), str(scope.tenant_id), str(scope.run_id)),
+│      )
+│      if row is None:
+│          return None
+│ tests/unit/test_v1_effect_recovery_evidence.py
+│ @@ -796,3 +796,149 @@
+│
+│      with pytest.raises(EffectJournalRecoveryError, match="bounded attempt evidence limit"):
+│          read(connection)
+│ +
+│ +
+│ +def test_redeemed_attempt_without_outbound_intent_is_unavailable(
+│ +    connection: sqlite3.Connection,
+│ +) -> None:
+│ +    authorized = authorize(connection)
+│ +    redeem(connection, authorized)
+│ +    connection.execute("DELETE FROM effect_journal_outbound_intent")
+│ +
+│ +    with pytest.raises(EffectJournalRecoveryError, match="without committed intent"):
+│ +        read(connection)
+│ +
+│ +
+│ +def test_claimed_attempt_with_outbound_intent_is_unavailable(
+│ +    connection: sqlite3.Connection,
+│ +) -> None:
+│ +    authorized = authorize(connection)
+│ +    intent = OutboundIntent(
+│ +        effect_id=EFFECT,
+│ +        invocation_id=INVOCATION,
+│ +        attempt_sequence=1,
+│ +        claim_digest=authorized.claim.digest(),
+│ +        target=RESOURCE,
+│ +        operation="mail.create_draft",
+│ +        idempotency_reference=DIGEST_B,
+│ +        created_at=T0,
+│ +    )
+│ +    connection.execute(
+│ +        "INSERT INTO effect_journal_outbound_intent ("
+│ +        " owner_id, tenant_id, effect_id, invocation_id, attempt_sequence,"
+│ +        " claim_digest, target_kind, target_identifier, operation,"
+│ +        " idempotency_reference, intent_digest, created_at"
+│ +        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+│ +        (
+│ +            str(OWNER),
+│ +            str(TENANT),
+│ +            str(EFFECT),
+│ +            str(INVOCATION),
+│ +            1,
+│ +            intent.claim_digest,
+│ +            intent.target.kind.value,
+│ +            intent.target.identifier,
+│ +            intent.operation,
+│ +            intent.idempotency_reference,
+│ +            intent.digest(),
+│ +            T0.isoformat(),
+│ +        ),
+│ +    )
+│ +
+│ +    with pytest.raises(EffectJournalRecoveryError, match="claimed attempt carries later"):
+│ +        read(connection)
+│ +
+│ +
+│ +def test_revoked_attempt_without_proof_is_unavailable(connection: sqlite3.Connection) -> None:
+│ +    authorized = authorize(connection)
+│ +    predispatch(connection, authorized)
+│ +    connection.execute("DELETE FROM effect_journal_predispatch_evidence")
+│ +
+│ +    with pytest.raises(EffectJournalRecoveryError, match="no trusted pre-dispatch proof"):
+│ +        read(connection)
+│ +
+│ +
+│ +def test_missing_observation_makes_recovery_unavailable(
+│ +    connection: sqlite3.Connection,
+│ +) -> None:
+│ +    authorized = authorize(connection)
+│ +    redeem(connection, authorized)
+│ +    settle(connection, authorized, ReceiptOutcome.ACCEPTED)
+│ +    connection.execute("DELETE FROM effect_journal_observation")
+│ +
+│ +    with pytest.raises(EffectJournalRecoveryError, match="missing its observation"):
+│ +        read(connection)
+│ +
+│ +
+│ +def test_tampered_receipt_evidence_makes_recovery_unavailable(
+│ … omitted 71 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_effect_recovery_evidence.py
+│ @@ -381,7 +381,11 @@
+│      )
+│
+│
+│ -def read(connection: sqlite3.Connection, *, candidate: RecoveryEffectScope | None = None):
+│ +def read(
+│ +    connection: sqlite3.Connection,
+│ +    *,
+│ +    candidate: RecoveryEffectScope | None = None,
+│ +) -> RecoveryJournalSnapshot:
+│      """Read the recovery snapshot for the fixture principal and scope."""
+│      return read_effect_recovery_evidence(
+│          connection,
+│ tests/unit/test_v1_effect_recovery_evidence.py
+│ @@ -43,6 +43,7 @@
+│      PreDispatchFailureRequest,
+│      RecoveryAttemptEvidenceClass,
+│      RecoveryEffectScope,
+│ +    RecoveryJournalSnapshot,
+│      TrustedAuthority,
+│      authorize_effect_attempt,
+│      ensure_effect_journal_schema,
+│ docs/architecture/sqlite-effect-recovery-evidence.md
+│ @@ -0,0 +1,167 @@
+│ +# SQLite effect recovery evidence
+│ +
+│ +Status: implemented and tested on local SQLite fixture databases.
+│ +Reconciliation, recovery-run admission, restore fencing, provider lookup and
+│ +runtime wiring are not implemented.
+│ +
+│ +`read_effect_recovery_evidence(connection, principal=..., scope=...)` in
+│ +`yantra.storage.effect_sql` reads one complete, bounded, owner/tenant/run-scoped
+│ +snapshot of the effect journal for a recovery decision. It is the read-only
+│ +companion of the four journal commits documented in
+│ +[sqlite effect authorization](sqlite-effect-authorization.md),
+│ +[sqlite effect redemption](sqlite-effect-redemption.md),
+│ +[sqlite effect settlement](sqlite-effect-settlement.md) and
+│ +[sqlite effect pre-dispatch revocation](sqlite-effect-predispatch.md); the
+│ +request/receipt shapes live in
+│ +[effect journal contracts](effect-journal-contract.md).
+│ +
+│ +dream_build.md 13.1 requires recovery to inspect unresolved external attempts
+│ +and reconcile or mark them unknown before resuming, and 13.2/13.4 require a
+│ +crash between claim redemption and socket dispatch to be treated as unknown
+│ +unless the executor can prove no external request occurred. This snapshot
+│ +supplies that evidence; it performs no reconciliation and dispatches nothing.
+│ +
+│ +## Read boundary
+│ +
+│ +The read runs inside one `BEGIN` (deferred) transaction on an idle
+│ +caller-supplied `sqlite3.Connection`. Every query therefore observes a single
+│ +consistent SQLite snapshot: a writer committing between two of the queries can
+│ +never produce a partly old, partly new evidence set. The read:
+│ +
+│ +- never upgrades to a write lock, never mutates a row and never samples a
+│ +  clock;
+│ +- never contacts a provider, never replays a claim and never re-admits work;
+│ +- raises `EffectJournalRecoveryError` if the connection is already in a
+│ +  transaction, if a statement fails, or if the scope is internally
+│ +  inconsistent;
+│ +- returns `EffectJournalDenied` when the authenticated `Principal` owner/tenant
+│ +  does not own the explicit `RecoveryEffectScope`.
+│ +
+│ +A returned snapshot is always complete for its scope: an empty snapshot means
+│ +the journal confirmed no evidence for this exact owner, tenant and run. A
+│ +failed, interrupted, unreadable or over-limit read raises instead, so recovery
+│ +must treat every exception as "recovery unavailable" and never as "nothing
+│ +happened".
+│ +
+│ +## Scope and bounds
+│ +
+│ +`RecoveryEffectScope(owner_id, tenant_id, run_id)` is explicit and must match
+│ +the authenticated principal's owner and tenant. Queries filter on all three
+│ +identities, so one tenant cannot observe another tenant's effects, approvals or
+│ +lease even when a run identifier collides.
+│ +
+│ +| Evidence | Bound | Constant |
+│ +| --- | --- | --- |
+│ +| logical effects per run | 256 | `RECOVERY_EVIDENCE_MAX_EFFECTS` |
+│ +| approvals per run | 64 | `RECOVERY_EVIDENCE_MAX_APPROVALS` |
+│ +| attempts per effect | 8 (`MAX_EFFECT_ATTEMPTS`) | contract constant |
+│ +
+│ +Each query retrieves at most one row more than its bound. Exceeding the bound
+│ +raises `EffectJournalRecoveryError` instead of returning a truncated snapshot,
+│ +because a partial evidence set could make an unresolved effect look finalized.
+│ +Rows are ordered deterministically: effects by `(created_at, effect_id)`,
+│ +attempts by sequence, per-attempt evidence by sequence.
+│ +
+│ +## What the snapshot contains
+│ +
+│ +`RecoveryJournalSnapshot` carries `scope`, `effects`, `grants` and `lease`, plus
+│ +the derived `attempts`, `awaiting_dispatch`, `unresolved_attempts` and
+│ +`requires_reconciliation` views.
+│ +
+│ +- `RecoveryEffectEvidence` — effect id, exact rebuilt `EffectBinding`, effect
+│ +  state, version, proposal digest and the ordered attempts.
+│ +- `RecoveryAttemptEvidence` — invocation, attempt state, derived claim state,
+│ +  claim digest, approval id/version, claim issue and expiry instants, lease
+│ +  fence, classification and, when committed, the rebuilt `OutboundIntent`,
+│ +  `EffectEvidence` pre-dispatch proof and `SettlementReceipt`.
+│ +- `RecoveryGrantEvidence` — every approval row granted against the exact run:
+│ +  state, version, proposal/policy/epoch, argument, authorization and preview
+│ … omitted 89 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/sqlite-effect-recovery-evidence.md
+│ @@ -117,7 +117,7 @@
+│  for a still-claimable attempt, `REVOKED` for proven non-dispatch and `REDEEMED`
+│  once redemption committed.
+│
+│ -| Crush boundary | Persisted evidence | Classification | Resolved |
+│ +| Crash boundary | Persisted evidence | Classification | Resolved |
+│  | --- | --- | --- | --- |
+│  | before A | granted approval, no attempt | `awaits_dispatch` grant | n/a |
+│  | after A before B | `claimed`, no intent, no proof | `claim_unresolved` | no |
+│ tests/unit/test_v1_effect_recovery_evidence.py
+│ @@ -563,6 +563,23 @@
+│      assert snapshot.effects[0].version == 2
+│
+│
+│ +def test_explicitly_unknown_attempt_is_unresolved(connection: sqlite3.Connection) -> None:
+│ +    authorized = authorize(connection)
+│ +    redeem(connection, authorized)
+│ +    connection.execute(
+│ +        "UPDATE effect_journal_attempt SET state = ?", (AttemptState.UNKNOWN.value,)
+│ +    )
+│ +
+│ +    snapshot = read(connection)
+│ +
+│ +    (attempt,) = snapshot.attempts
+│ +    assert attempt.classification is RecoveryAttemptEvidenceClass.UNKNOWN
+│ +    assert attempt.classification.is_resolved is False
+│ +    assert attempt.classification.requires_reconciliation is True
+│ +    assert attempt.claim_state is DispatchClaimState.REDEEMED
+│ +    assert snapshot.requires_reconciliation is True
+│ +
+│ +
+│  def test_granted_approval_without_attempt_is_the_before_a_boundary(
+│      connection: sqlite3.Connection,
+│  ) -> None:
+Now the test file:
+Done. Nothing committed or pushed.
+
+CHANGED FILES (only these three)
+  M src/yantra/storage/effect_sql.py                        (+1028/-8)
+  A tests/unit/test_v1_effect_recovery_evidence.py          (23 tests / 24 cases)
+  A docs/architecture/sqlite-effect-recovery-evidence.md
+
+WHAT WAS ADDED (effect_sql.py, read-only section after record_pre_dispatch_failure)
+- `read_effect_recovery_evidence(connection, principal=, scope=)` plus
+  `RecoveryEffectScope`, `RecoveryGrantEvidence`, `RecoveryAttemptEvidence`,
+  `RecoveryEffectEvidence`, `RecoveryLeaseEvidence`, `RecoveryJournalSnapshot`,
+  `RecoveryAttemptEvidenceClass`, `EffectJournalRecoveryError`, and the bounds
+  `RECOVERY_EVIDENCE_MAX_EFFECTS = 256`, `RECOVERY_EVIDENCE_MAX_APPROVALS = 64`.
+- One consistent `BEGIN` (deferred) read transaction on an idle connection; refuses
+  a connection already in a transaction. No writes, no `BEGIN IMMEDIATE`, no clock
+  sampling, no provider lookup, no claim replay (grep confirms zero write statements
+  in the section; the test asserts full-table dumps and `total_changes` are unchanged).
+- Scope: explicit owner/tenant/run, cross-checked against the authenticated
+  `Principal` (`EffectJournalDenied`), and every query filters all three identities.
+- Bounded max+1 retrieval on effects, approvals, attempts, intents, settlements,
+  observations and pre-dispatch rows; over-limit raises instead of truncating.
+- Exact joins with digest re-derivation: effect binding + effect digest, each
+  attempt's `DispatchClaim`, outbound intent, and settlement/observation receipt.
+  Missing settlement observation, redeemed-without-intent, claimed-with-intent,
+  revoked-without-proof, settlement without `receipt_recorded`, incomplete attempt
+  series, and effect-state/attempt disagreement all raise
+  `EffectJournalRecoveryError` — a failed/inconsistent read never yields an empty
+  snapshot.
+- Classification: `claim_unresolved` (after A, resolved=False, reconcilable=False),
+  `no_external_request` (only with committed trusted pre-dispatch proof),
+  `dispatch_unsettled` (after B, no receipt), `accepted` (needs reconciliation,
+  not completion), `confirmed`/`partial`/`failed` resolved, `unknown` unresolved.
+  Claim state is derived (ISSUED/REVOKED/REDEEMED) because the journal stores no
+  claim row. `awaiting_dispatch` exposes the before-A granted-but-unconsumed grant.
+
+VERIFICATION ACTUALLY RUN
+  uv run ruff check .                     All checks passed
+  uv run ruff format --check .            189 files already formatted
+  uv run pyright (strict, src)            0 errors, 0 warnings
+  focused A/B/C/predispatch/contract/safe-recovery/recovery-evidence pytest
+                                          209 passed (before the last added case)
+  uv run pytest (full)                    1817 passed in 128s
+  new file alone                          24 passed
+Pre-existing working-tree changes (dream_build.md "Status: APPROVED", other lanes'
+untracked files) were left untouched; HEAD advanced by three unrelated lane commits
+while I worked, none of which touched effect_sql.py.
+
+ASSUMPTIONS
+- Expiry of lease/approval/claim is reported, not judged (no trusted clock is
+  sampled in a read); the caller decides with its own clock.
+- Grants carry digests + timestamps only; approver identity stays in the approval
+  journal's provenance.
+- The effect-state/attempt cross-check uses an allow-list that already admits
+  reconciliation upgrades (e.g. effect CONFIRMED with receipt ACCEPTED).
+
+LANE NOTES
+- Remaining integration (deliberately out of scope): mapping the snapshot into
+  `runtime.recovery.EffectAttemptEvidence`/`OpaqueReference` and `propose_recovery`,
+  runtime writer wiring, provider reconciliation, restore fencing, migrations.
+- Doc table (`docs/architecture/sqlite-effect-recovery-evidence.md`) is the
+  contract for reviewers: crash boundary -> classification -> resolved flag.
+- No commits made; orchestrator can stage the three paths above.
+
+session_id: local-d14f1b846c98927055dfa25ab7bb8d48548195c3bd4719a6b70914281aac9bfb
+EXIT=0

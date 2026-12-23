@@ -1,0 +1,778 @@
+FORCE lane artifact-persistence fresh session (previous task failed or was interrupted)
+│ src/yantra/storage/artifact_read.py
+│ @@ -96,6 +96,12 @@
+│      MAX_ARTIFACT_BYTES,
+│      ArtifactByteError,
+│      ArtifactByteReader,
+│ +)
+│ +from yantra.storage.artifact_leases import (
+│ +    ArtifactLease,
+│ +    ArtifactLeaseError,
+│ +    ArtifactLeaseState,
+│ +    get_artifact_lease,
+│  )
+│  from yantra.storage.artifact_metadata import (
+│      ArtifactMetadataError,
+│ src/yantra/storage/artifact_read.py
+│ @@ -183,6 +183,17 @@
+│      """Access was revoked or could not be revalidated after the bytes were read."""
+│
+│      code = "artifact_read_revoked"
+│ +
+│ +
+│ +class ArtifactReadLeaseUnavailable(ArtifactReadError):
+│ +    """The required in-flight read lease is absent, foreign, stale or mismatched.
+│ +
+│ +    A lease protects bytes for one in-flight read against cleanup; it never
+│ +    authorizes a read and never defeats a tombstone, a revoked lineage or an
+│ +    epoch change. This error is raised before any byte is read.
+│ +    """
+│ +
+│ +    code = "artifact_read_lease_unavailable"
+│
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/storage/artifact_read.py
+│ @@ -385,6 +385,12 @@
+│  def _require_artifact_id(value: object) -> None:
+│      if not isinstance(value, UUID):
+│          raise ValueError("artifact_id must be a UUID")
+│ +
+│ +
+│ +def _require_lease_id(value: object) -> UUID:
+│ +    if not isinstance(value, UUID):
+│ +        raise ValueError("lease_id must be a UUID")
+│ +    return value
+│
+│
+│  def _require_limit(value: object) -> None:
+│ src/yantra/storage/artifact_read.py
+│ @@ -439,21 +439,32 @@
+│      reader: ArtifactByteReader,
+│      sampler: ArtifactAuthoritySampler,
+│      request: ArtifactReadRequest,
+│ +    lease_id: UUID | None = None,
+│  ) -> ArtifactReadResult:
+│      """Return one artifact's verified bytes after scoped, current authorization.
+│
+│      Order is deliberate: active scoped metadata, a fresh trusted authority
+│ -    sample, lineage authorization against immutable requested terms, a bounded
+│ -    verified byte read, a second fresh sample that must agree with the first,
+│ -    and then a metadata re-read plus access decision on an idle connection
+│ -    before anything is returned.
+│ +    sample, lineage authorization against immutable requested terms, an exact
+│ +    live in-flight lease when one is required, a bounded verified byte read, a
+│ +    second fresh sample that must agree with the first, a lease re-read that
+│ +    must still be live and unchanged, and then a metadata re-read plus access
+│ +    decision on an idle connection before anything is returned.
+│ +
+│ +    ``lease_id`` binds the read to one lease already issued by the artifact
+│ +    writer against the exact active owner/tenant/version/digest. It protects
+│ +    the bytes for this call only: it never authorizes the read, never survives
+│ +    a tombstone, a revoked lineage, an epoch change or its own expiry, and any
+│ +    post-read difference discards the bytes. A caller that does not supply a
+│ +    lease gets the strictly weaker unleased read seam.
+│
+│      A missing/foreign/tombstoned row raises ``ArtifactMetadataNotFound``; a
+│      denial raises ``ArtifactReadDenied``; unavailable bytes raise
+│      ``ArtifactReadUnavailable``; unprovable or revoked dependency evidence
+│ -    before the read raises ``ArtifactReadAuthorityUnavailable``; a non-idle
+│ -    connection raises ``ArtifactReadSnapshotError``; any change observed after
+│ -    the read raises ``ArtifactReadRevoked`` and returns no bytes.
+│ +    before the read raises ``ArtifactReadAuthorityUnavailable``; a missing,
+│ +    foreign or expired lease raises ``ArtifactReadLeaseUnavailable``; a
+│ +    non-idle connection raises ``ArtifactReadSnapshotError``; any change
+│ +    observed after the read raises ``ArtifactReadRevoked`` and returns no
+│ +    bytes.
+│
+│      Blocking: run it on a worker thread with a caller-owned idle connection.
+│      """
+│ @@ -461,6 +472,7 @@
+│      byte_reader = _require_reader(reader)
+│      authority = _require_sampler(sampler)
+│      resolved = _require_request(request)
+│ +    bound_lease = None if lease_id is None else _require_lease_id(lease_id)
+│
+│      _require_idle_connection(connection)
+│      record = get_artifact_metadata(
+│ @@ -485,6 +497,15 @@
+│          terms=resolved.access,
+│          sample=before,
+│      )
+│ +    if bound_lease is not None:
+│ +        _require_read_lease(
+│ +            connection,
+│ +            principal=authenticated,
+│ +            record=record,
+│ +            lease_id=bound_lease,
+│ +            now=before.now,
+│ +            error=ArtifactReadLeaseUnavailable,
+│ +        )
+│
+│      if record.size_bytes > resolved.max_bytes:
+│          raise ArtifactReadLimitExceeded(
+│ @@ -503,6 +524,14 @@
+│          key="after",
+│          error=ArtifactReadRevoked,
+│      )
+│ +    if bound_lease is not None:
+│ +        _confirm_read_lease(
+│ +            connection,
+│ +            principal=authenticated,
+│ +            record=record,
+│ +            lease_id=bound_lease,
+│ +            now=after.now,
+│ +        )
+│      _confirm_unchanged_authorization(
+│          connection,
+│          principal=authenticated,
+│ src/yantra/storage/artifact_read.py
+│ @@ -498,7 +498,7 @@
+│          sample=before,
+│      )
+│      if bound_lease is not None:
+│ -        _require_read_lease(
+│ +        before_lease = _require_read_lease(
+│              connection,
+│              principal=authenticated,
+│              record=record,
+│ @@ -506,6 +506,8 @@
+│              now=before.now,
+│              error=ArtifactReadLeaseUnavailable,
+│          )
+│ +    else:
+│ +        before_lease = None
+│
+│      if record.size_bytes > resolved.max_bytes:
+│          raise ArtifactReadLimitExceeded(
+│ src/yantra/storage/artifact_read.py
+│ @@ -531,6 +531,7 @@
+│              connection,
+│              principal=authenticated,
+│              record=record,
+│ +            lease=before_lease,
+│              lease_id=bound_lease,
+│              now=after.now,
+│          )
+│ src/yantra/storage/artifact_read.py
+│ @@ -673,6 +673,90 @@
+│          )
+│
+│
+│ +def _fetch_read_lease(
+│ +    connection: sqlite3.Connection,
+│ +    *,
+│ +    principal: Principal,
+│ +    record: ArtifactMetadataRecord,
+│ +    lease_id: UUID,
+│ +    now: datetime,
+│ +    error: type[ArtifactReadError],
+│ +) -> ArtifactLease:
+│ +    """Load one scoped lease and require an exact live match for this record.
+│ +
+│ +    A missing lease, another owner's or tenant's lease, a stale version, a
+│ +    different digest and an expired or released lease are all collapsed into
+│ +    one typed read failure without disclosing which condition applied.
+│ +    """
+│ +    try:
+│ +        lease = get_artifact_lease(connection, principal=principal, lease_id=lease_id)
+│ +    except ArtifactLeaseError:
+│ +        raise error("artifact read lease is not available") from None
+│ +    if (
+│ +        lease.owner_id != principal.owner_id
+│ +        or lease.tenant_id != principal.tenant_id
+│ +        or lease.artifact_id != record.artifact_id
+│ +        or lease.artifact_version != record.version
+│ +        or lease.digest != record.digest
+│ +        or lease.state is not ArtifactLeaseState.LIVE
+│ +        or not lease.is_live(now)
+│ +    ):
+│ +        raise error("artifact read lease does not cover this read")
+│ +    return lease
+│ +
+│ +
+│ +def _require_read_lease(
+│ +    connection: sqlite3.Connection,
+│ +    *,
+│ +    principal: Principal,
+│ +    record: ArtifactMetadataRecord,
+│ +    lease_id: UUID,
+│ +    now: datetime,
+│ +    error: type[ArtifactReadError],
+│ +) -> ArtifactLease:
+│ +    """Require the in-flight lease before any byte is read."""
+│ +    return _fetch_read_lease(
+│ +        connection,
+│ +        principal=principal,
+│ +        record=record,
+│ +        lease_id=lease_id,
+│ +        now=now,
+│ +        error=error,
+│ +    )
+│ +
+│ +
+│ +def _confirm_read_lease(
+│ +    connection: sqlite3.Connection,
+│ +    *,
+│ +    principal: Principal,
+│ +    record: ArtifactMetadataRecord,
+│ +    lease: ArtifactLease | None,
+│ +    lease_id: UUID,
+│ +    now: datetime,
+│ +) -> None:
+│ +    """Re-read the lease in a fresh snapshot and discard bytes on any change.
+│ +
+│ +    The lease must still be live at the post-read trusted time and must be the
+│ +    exact same committed evidence observed before the read. Release, expiry,
+│ +    reassignment or a replaced lease all revoke the result.
+│ +    """
+│ +    if lease is None:
+│ +        raise ArtifactReadRevoked("artifact access could not be revalidated during the read")
+│ +    try:
+│ +        current = _fetch_read_lease(
+│ +            connection,
+│ +            principal=principal,
+│ +            record=record,
+│ +            lease_id=lease_id,
+│ … omitted 12 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/artifact_read.py
+│ @@ -9,6 +9,12 @@
+│    active, owner- and tenant-scoped metadata row (``get_artifact_metadata``), so
+│    a missing row, a foreign row, another tenant and a tombstone all stay in the
+│    shared ``record_not_found`` category;
+│ +* when a lease id is supplied, requires one exact live lease issued by the
+│ +  artifact writer against the same owner, tenant, artifact version and digest.
+│ +  The lease is re-read after the bytes in a fresh snapshot and must still be
+│ +  live and unchanged. It is not an authority of its own: it never authorizes a
+│ +  read and never defeats a tombstone, a revoked lineage, an epoch change or its
+│ +  own expiry;
+│  * takes a fresh, caller-supplied trusted authority sample *before* touching
+│    bytes: the live configuration epoch, the live provider policy version, the
+│    trusted current time and one proof per declared deletion dependency. The
+│ src/yantra/storage/artifact_read.py
+│ @@ -60,11 +60,13 @@
+│
+│  What this module deliberately does not claim
+│  --------------------------------------------
+│ -* It does not take a lease. Revocation is enforced at the end of this call; a
+│ -  tombstone or dependency revocation committed after the final sample and
+│ -  metadata recheck but before the caller uses the returned bytes is a residual
+│ -  in-flight window that a later read/lease lifecycle unit must close. Bytes
+│ -  that were already returned cannot be recalled.
+│ +* It does not itself take or release a lease. The composed SQLite surface
+│ +  issues one existing lease through the writer and passes its id here, so
+│ +  revocation is enforced before and after the byte read; a tombstone or
+│ +  dependency revocation committed after the final sample and metadata recheck
+│ +  but before the caller uses the returned bytes is a residual in-flight window
+│ +  that a later purge/lease lifecycle unit must close. Bytes that were already
+│ +  returned cannot be recalled.
+│  * It does not write, move, unlink, sweep, encrypt or back up artifact bytes, and
+│    it does not integrate the main SQLite writer, migration ledger or connection
+│    pool. The connection is caller-owned and must be idle with autocommit
+│ src/yantra/storage/artifact_read.py
+│ @@ -805,6 +805,7 @@
+│      "ArtifactReadAuthorityUnavailable",
+│      "ArtifactReadDenied",
+│      "ArtifactReadError",
+│ +    "ArtifactReadLeaseUnavailable",
+│      "ArtifactReadLimitExceeded",
+│      "ArtifactReadRequest",
+│      "ArtifactReadResult",
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -75,7 +75,9 @@
+│  from yantra.core.identity import Principal
+│  from yantra.core.lineage import Lineage
+│  from yantra.storage.artifact_bytes import (
+│ +    ArtifactByteError,
+│      ArtifactByteInvalidRequestError,
+│ +    ArtifactByteReader,
+│      ArtifactByteReceipt,
+│      ArtifactByteStager,
+│  )
+│ @@ -98,6 +100,12 @@
+│      get_artifact_metadata,
+│      register_artifact_metadata,
+│      tombstone_artifact_metadata,
+│ +)
+│ +from yantra.storage.artifact_read import (
+│ +    ArtifactAuthoritySampler,
+│ +    ArtifactReadRequest,
+│ +    ArtifactReadResult,
+│ +    read_artifact_bytes,
+│  )
+│
+│  _ResultT = TypeVar("_ResultT")
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -484,11 +484,41 @@
+│          *,
+│          stager: ArtifactByteStager | None,
+│          clock: ArtifactClockSource | None,
+│ +        reader: ArtifactByteReader | None = None,
+│ +        authority_sampler: ArtifactAuthoritySampler | None = None,
+│      ) -> None:
+│          self._engine = engine
+│          self._principal = principal
+│          self._stager = stager
+│          self._clock = clock
+│ +        self._reader = reader
+│ +        self._authority_sampler = authority_sampler
+│ +
+│ +    def bind_verified_read(
+│ +        self,
+│ +        *,
+│ +        reader: ArtifactByteReader | None = None,
+│ +        authority_sampler: ArtifactAuthoritySampler | None = None,
+│ +    ) -> SQLiteArtifactStore:
+│ +        """Return a copy with the host-trusted verified-read seams bound.
+│ +
+│ +        This is a trusted host-composition entry point: the reader must be an
+│ +        already-open reader over the same protected store, and the sampler must
+│ +        be the host's live authority source. Neither is ever accepted from a
+│ +        request or model surface, and neither widens what a read may request.
+│ +        The bound reader stays host-owned; when it is omitted the read opens
+│ +        the verified root that was host-bound with the stager.
+│ +        """
+│ +        return SQLiteArtifactStore(
+│ +            self._engine,
+│ +            self._principal,
+│ +            stager=self._stager,
+│ +            clock=self._clock,
+│ +            reader=self._reader if reader is None else reader,
+│ +            authority_sampler=(
+│ +                self._authority_sampler if authority_sampler is None else authority_sampler
+│ +            ),
+│ +        )
+│
+│      @property
+│      def principal(self) -> Principal:
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -653,6 +653,69 @@
+│              )
+│          )
+│
+│ +    async def read(
+│ +        self,
+│ +        *,
+│ +        request: ArtifactReadRequest,
+│ +        lease_id: UUID,
+│ +    ) -> ArtifactReadResult:
+│ +        """Return one artifact's verified bytes under a live in-flight lease.
+│ +
+│ +        Runs on one bounded reader-pool connection in autocommit mode, which is
+│ +        what makes the post-read metadata and lease rechecks see fresh
+│ +        committed state. The request carries only the artifact id, an explicit
+│ +        byte limit and pinned access terms; the lease id names a lease the
+│ +        writer already issued against the exact active owner/tenant/version and
+│ +        digest. The lease protects the bytes for this call and is re-verified
+│ +        after the read, but it never authorizes the read: a tombstoned,
+│ +        revoked, expired or foreign artifact fails closed exactly as it does
+│ +        without a lease.
+│ +
+│ +        Fails closed with ``ArtifactStoreUnavailableError`` when the host did
+│ +        not bind an authority sampler or any protected root/reader.
+│ +        """
+│ +        resolved = _require_read_request(request)
+│ +        target = _require_lease_id(lease_id)
+│ +        sampler = self._authority_sampler
+│ +        if sampler is None:
+│ +            raise ArtifactStoreUnavailableError(
+│ +                "no host artifact authority sampler is configured for this store"
+│ +            )
+│ +        bound_reader = self._reader
+│ +        if bound_reader is None and self._stager is None:
+│ +            raise ArtifactStoreUnavailableError("no host artifact root is configured for this store")
+│ +
+│ +        def operation(connection: sqlite3.Connection) -> ArtifactReadResult:
+│ +            reader = bound_reader
+│ +            owned: ArtifactByteReader | None = None
+│ +            if reader is None:
+│ +                stager = self._stager
+│ +                if stager is None:  # pragma: no cover - guarded before submit
+│ +                    raise ArtifactStoreUnavailableError(
+│ +                        "no host artifact root is configured for this store"
+│ +                    )
+│ +                try:
+│ +                    owned = ArtifactByteReader.open(stager.directory)
+│ +                except ArtifactByteError:
+│ +                    raise ArtifactStoreUnavailableError(
+│ +                        "the host artifact root is not readable"
+│ +                    ) from None
+│ +                reader = owned
+│ +            try:
+│ +                return read_artifact_bytes(
+│ +                    connection,
+│ +                    principal=self._principal,
+│ +                    reader=reader,
+│ +                    sampler=sampler,
+│ +                    request=resolved,
+│ +                    lease_id=target,
+│ +                )
+│ +            finally:
+│ +                if owned is not None:
+│ +                    owned.close()
+│ +
+│ +        return await self._engine.submit_read(operation)
+│ +
+│      async def get_artifact(self, artifact_id: UUID) -> ArtifactMetadataRecord:
+│          """Return one active, scoped metadata record from the reader pool."""
+│          target = _require_artifact_id(artifact_id)
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -338,6 +338,12 @@
+│      return value
+│
+│
+│ +def _require_read_request(value: object) -> ArtifactReadRequest:
+│ +    if not isinstance(value, ArtifactReadRequest):
+│ +        raise TypeError("request must be an ArtifactReadRequest")
+│ +    return value
+│ +
+│ +
+│  def _require_lineage(value: object) -> Lineage:
+│      if not isinstance(value, Lineage):
+│          raise TypeError("lineage must be a validated Lineage")
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -54,9 +54,12 @@
+│  * A tombstone revokes metadata access immediately and is retained as pending
+│    cleanup evidence, but the physical bytes stay until a later purge proves
+│    eligibility.
+│ -* ``ArtifactByteReader`` and ``read_artifact_bytes`` are not wired here. The
+│ -  authorized read seam still requires its own host sampler and in-flight lease
+│ -  coverage.
+│ +* ``ArtifactByteReader`` and ``read_artifact_bytes`` are composed here only
+│ +  when the host binds an authority sampler and a protected reader (or the
+│ +  artifact root). A read additionally requires a live lease the writer issued
+│ +  for the exact active owner/tenant/version/digest; the lease is re-verified
+│ +  after the bytes and never authorizes the read. Hosts that bind neither still
+│ +  have metadata and lease reads but fail closed on read.
+│  * Disaster recovery is unchanged: the pre-migration snapshot covers the
+│    database file only, and this module does not add an artifact manifest.
+│  """
+│ tests/unit/test_v1_sqlite_artifact_reads.py
+│ @@ -0,0 +1,482 @@
+│ +"""Principal-bound verified artifact reads through the SQLite artifact surface.
+│ +
+│ +These tests exercise one real, temporary SQLite database with a private
+│ +artifact root under ``tmp_path`` and the real published bytes. They prove that
+│ +the composed read seam:
+│ +
+│ +* returns the exact verified blob exactly once for a valid live lease and a
+│ +  consistent trusted authority sample;
+│ +* refuses a missing, expired, foreign-owner or wrong-version lease before any
+│ +  byte is read;
+│ +* refuses a tombstone committed before the read even when a live lease exists,
+│ +  because a lease protects bytes and never authorizes a read;
+│ +* discards the bytes when the lease is released or expires during the read and
+│ +  when a tombstone is committed during the read;
+│ +* refuses truncated or corrupted bytes;
+│ +* fails closed when the host did not bind the trusted sampler.
+│ +
+│ +No production database, root or path outside the test directory is used, and
+│ +nothing is unlinked, swept or exported.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import os
+│ +import sqlite3
+│ +from collections.abc import AsyncGenerator, Callable, Iterator
+│ +from contextlib import asynccontextmanager
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification, ConfigEpoch, DisclosureSurface, Lineage, SourceKind
+│ +from yantra.storage.artifact_bytes import ArtifactByteReader
+│ +from yantra.storage.artifact_leases import release_artifact_lease
+│ +from yantra.storage.artifact_metadata import (
+│ +    ArtifactMetadataNotFound,
+│ +    ArtifactTombstoneReason,
+│ +    tombstone_artifact_metadata,
+│ +)
+│ +from yantra.storage.artifact_read import (
+│ +    ArtifactAccessTerms,
+│ +    ArtifactAuthoritySample,
+│ +    ArtifactReadDenied,
+│ +    ArtifactReadLeaseUnavailable,
+│ +    ArtifactReadRequest,
+│ +    ArtifactReadRevoked,
+│ +    ArtifactReadUnavailable,
+│ +)
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +from yantra.storage.sqlite_artifacts import ArtifactStoreUnavailableError
+│ +
+│ +SAMPLE = b"yantra sqlite composed artifact read fixture bytes"
+│ +SAMPLE_DIGEST = hashlib.sha256(SAMPLE).hexdigest()
+│ +
+│ +OWNER = UUID("00000000-0000-4000-8000-0000000000a1")
+│ +TENANT = UUID("00000000-0000-4000-8000-0000000000a2")
+│ +OTHER_OWNER = UUID("00000000-0000-4000-8000-0000000000b1")
+│ +OTHER_TENANT = UUID("00000000-0000-4000-8000-0000000000b2")
+│ +ARTIFACT = UUID("00000000-0000-4000-8000-0000000000c1")
+│ +INSTANCE = UUID("00000000-0000-4000-8000-0000000000d1")
+│ +
+│ +REGISTERED_AT = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│ +READ_AT = REGISTERED_AT + timedelta(minutes=1)
+│ +LIFETIME = timedelta(minutes=5)
+│ +
+│ +EPOCH = ConfigEpoch(
+│ +    version=1,
+│ +    schema_version=1,
+│ +    preference_digest="a" * 32,
+│ +    policy_version=1,
+│ +    grant_version=1,
+│ +    resource_ceiling_version=1,
+│ +)
+│ +
+│ … omitted 404 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_artifact_reads.py
+│ @@ -24,8 +24,8 @@
+│  import hashlib
+│  import os
+│  import sqlite3
+│ -from collections.abc import AsyncGenerator, Callable, Iterator
+│ -from contextlib import asynccontextmanager
+│ +from collections.abc import AsyncGenerator, Callable
+│ +from contextlib import asynccontextmanager, contextmanager
+│  from datetime import UTC, datetime, timedelta
+│  from pathlib import Path
+│  from uuid import UUID, uuid4
+│ tests/unit/test_v1_sqlite_artifact_reads.py
+│ @@ -190,6 +190,7 @@
+│          await storage.close()
+│
+│
+│ +@contextmanager
+│  def _write_connection(path: Path) -> Iterator[sqlite3.Connection]:
+│      connection = sqlite3.connect(path, timeout=5.0, isolation_level=None)
+│      try:
+│ tests/unit/test_v1_sqlite_artifact_reads.py
+│ @@ -24,7 +24,7 @@
+│  import hashlib
+│  import os
+│  import sqlite3
+│ -from collections.abc import AsyncGenerator, Callable
+│ +from collections.abc import AsyncGenerator, Callable, Iterator
+│  from contextlib import asynccontextmanager, contextmanager
+│  from datetime import UTC, datetime, timedelta
+│  from pathlib import Path
+│ tests/unit/test_v1_sqlite_artifact_reads.py
+│ @@ -39,6 +39,7 @@
+│  from yantra.storage.artifact_metadata import (
+│      ArtifactMetadataNotFound,
+│      ArtifactTombstoneReason,
+│ +    ArtifactTombstoneRequest,
+│      tombstone_artifact_metadata,
+│  )
+│  from yantra.storage.artifact_read import (
+│ tests/unit/test_v1_sqlite_artifact_reads.py
+│ @@ -24,7 +24,7 @@
+│  import hashlib
+│  import os
+│  import sqlite3
+│ -from collections.abc import AsyncGenerator, Callable, Iterator
+│ +from collections.abc import AsyncGenerator, Callable, Generator
+│  from contextlib import asynccontextmanager, contextmanager
+│  from datetime import UTC, datetime, timedelta
+│  from pathlib import Path
+│ tests/unit/test_v1_sqlite_artifact_reads.py
+│ @@ -192,7 +192,7 @@
+│
+│
+│  @contextmanager
+│ -def _write_connection(path: Path) -> Iterator[sqlite3.Connection]:
+│ +def _write_connection(path: Path) -> Generator[sqlite3.Connection]:
+│      connection = sqlite3.connect(path, timeout=5.0, isolation_level=None)
+│      try:
+│          connection.execute("PRAGMA busy_timeout = 5000")
+│ tests/unit/test_v1_sqlite_artifact_reads.py
+│ @@ -389,9 +389,7 @@
+│                  tombstone_artifact_metadata(
+│                      connection,
+│                      principal=principal(),
+│ -                    request=__import__(
+│ -                        "yantra.storage.artifact_metadata", fromlist=["ArtifactTombstoneRequest"]
+│ -                    ).ArtifactTombstoneRequest(
+│ +                    request=ArtifactTombstoneRequest(
+│                          artifact_id=ARTIFACT,
+│                          expected_version=1,
+│                          reason=ArtifactTombstoneReason.USER_DELETED,
+│ tests/unit/test_v1_sqlite_artifact_reads.py
+│ @@ -462,7 +462,6 @@
+│          lease = await storage.artifacts.acquire_lease(
+│              artifact_id=ARTIFACT, expected_version=1, lifetime=LIFETIME
+│          )
+│ -        denied = read_request()
+│          denied = ArtifactReadRequest(
+│              artifact_id=ARTIFACT,
+│              max_bytes=len(SAMPLE),
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -692,7 +692,9 @@
+│              )
+│          bound_reader = self._reader
+│          if bound_reader is None and self._stager is None:
+│ -            raise ArtifactStoreUnavailableError("no host artifact root is configured for this store")
+│ +            raise ArtifactStoreUnavailableError(
+│ +                "no host artifact root is configured for this store"
+│ +            )
+│
+│          def operation(connection: sqlite3.Connection) -> ArtifactReadResult:
+│              reader = bound_reader
+│ tests/unit/test_v1_sqlite_artifact_reads.py
+│ @@ -115,7 +115,9 @@
+│      )
+│
+│
+│ -def read_request(*, artifact_id: UUID = ARTIFACT, max_bytes: int = len(SAMPLE)) -> ArtifactReadRequest:
+│ +def read_request(
+│ +    *, artifact_id: UUID = ARTIFACT, max_bytes: int = len(SAMPLE)
+│ +) -> ArtifactReadRequest:
+│      return ArtifactReadRequest(artifact_id=artifact_id, max_bytes=max_bytes, access=access())
+│
+│
+│ tests/unit/test_v1_sqlite_artifact_reads.py
+│ @@ -364,7 +364,7 @@
+│      async with _opened(tmp_path) as (storage, root):
+│          await storage.artifacts.publish(SAMPLE, artifact_id=ARTIFACT, lineage=lineage())
+│          lease = await storage.artifacts.acquire_lease(
+│ -            artifact_id=ARTIFACT, expected_version=1, lifetime=timedelta(minutes=1)
+│ +            artifact_id=ARTIFACT, expected_version=1, lifetime=LIFETIME
+│          )
+│          with ArtifactByteReader.open(root) as reader:
+│              store = storage.artifacts.bind_verified_read(
+│ docs/architecture/sqlite-artifact-reads.md
+│ @@ -0,0 +1,90 @@
+│ +# SQLite Artifact Reads
+│ +
+│ +Status: implemented and tested as the composed, principal-bound read seam on
+│ +the SQLite artifact surface. The read requires a live lease issued by the
+│ +artifact writer, is re-authorized before and after the bytes, and fails closed
+│ +when the host did not bind a trusted authority sampler and a protected reader
+│ +(or the host-bound artifact root).
+│ +
+│ +The standalone primitives remain documented in `artifact-verified-read.md`,
+│ +`artifact-metadata.md`, `artifact-leases.md` (lease behavior) and
+│ +`artifact-byte-staging.md`. This document covers only the composition in
+│ +`yantra.storage.sqlite_artifacts.SQLiteArtifactStore.read`.
+│ +
+│ +## What the composition adds
+│ +
+│ +`SQLiteArtifactStore.read(request=..., lease_id=...)` runs one
+│ +`read_artifact_bytes` call on a single bounded reader-pool connection:
+│ +
+│ +1. `ArtifactReadRequest` is re-validated (artifact id, explicit `max_bytes`
+│ +   bound, immutable access terms). No owner, tenant, path, digest, callback or
+│ +   SQL text is accepted from the request.
+│ +2. If a host reader was bound, it is used; otherwise an `ArtifactByteReader`
+│ +   is opened from the artifact root that the host bound with the stager, used
+│ +   for this call and closed. No caller path is involved.
+│ +3. The lease id names one lease that the writer already issued through
+│ +   `acquire_artifact_lease` against an exact active owner/tenant/version row.
+│ +   The read requires it to match the resolved record's owner, tenant, artifact
+│ +   id, version and digest, to be `live`, and to be unexpired at the pre-read
+│ +   trusted time.
+│ +4. Existing metadata authorization, dependency evidence and full byte
+│ +   verification run unchanged.
+│ +5. After the bytes, the authority sample must agree with the first sample, the
+│ +   lease is re-read in a fresh autocommit snapshot and must be the same
+│ +   committed evidence and still live at the post-read trusted time, and the
+│ +   metadata row plus access decision are re-read.
+│ +
+│ +A lease protects the digest from cleanup for the duration of the read. It is
+│ +never an authority: a tombstoned, revoked, epoch-drifted, expired or
+│ +foreign-owner read fails closed exactly as it would without a lease, and
+│ +nothing is disclosed before the existing authorization and full byte
+│ +verification.
+│ +
+│ +## Errors
+│ +
+│ +| Outcome | Error |
+│ +|---|---|
+│ +| Missing/foreign/tombstoned metadata | `ArtifactMetadataNotFound` |
+│ +| Lineage/purpose/destination denial | `ArtifactReadDenied` |
+│ +| Missing, foreign, stale or mismatched lease (pre-read) | `ArtifactReadLeaseUnavailable` |
+│ +| Unprovable dependency evidence before the read | `ArtifactReadAuthorityUnavailable` |
+│ +| Truncated, corrupt or absent bytes | `ArtifactReadUnavailable` |
+│ +| Lease released/expired, tombstone, epoch change or metadata change during the read | `ArtifactReadRevoked` |
+│ +| Host did not bind a sampler/root/reader | `ArtifactStoreUnavailableError` |
+│ +
+│ +Errors carry no filesystem path, payload, digest or credential. Byte-layer
+│ +detail is collapsed into the single unavailable outcome.
+│ +
+│ +## Trust boundary
+│ +
+│ +* The authenticated `Principal` bound to the SQLite view is the only source of
+│ +  owner and tenant. `bind_verified_read` is a trusted host-composition entry
+│ +  point for the reader and the live authority sampler; neither is accepted
+│ +  from a request, model surface or transport caller.
+│ +* The artifact root is host-provisioned and already validated by
+│ +  `ArtifactByteStager.open` at `SQLiteStorage.open`. A derived reader
+│ +  revalidates the same root; it never creates, writes or unlinks anything.
+│ +* The lease id is not a capability by itself: a foreign, missing, released,
+│ +  expired or mismatched lease cannot produce bytes, and the lease cannot
+│ +  outlive a tombstone.
+│ +* The connection used is the adapter's reader pool connection, configured in
+│ +  autocommit with `query_only`. The read refuses any connection that is in a
+│ +  transaction, so the post-read metadata and lease checks cannot be served
+│ +  from a stale snapshot.
+│ +
+│ +## Deliberate limits
+│ +
+│ +* `SQLiteStorage.artifacts` does not yet bind a sampler or reader; hosts that
+│ +  need the read call `bind_verified_read` on a store obtained for the
+│ … omitted 12 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/sqlite-artifact-reads.md
+│ @@ -7,7 +7,7 @@
+│  (or the host-bound artifact root).
+│
+│  The standalone primitives remain documented in `artifact-verified-read.md`,
+│ -`artifact-metadata.md`, `artifact-leases.md` (lease behavior) and
+│ +`artifact-metadata.md`, the lease module docstring and
+│  `artifact-byte-staging.md`. This document covers only the composition in
+│  `yantra.storage.sqlite_artifacts.SQLiteArtifactStore.read`.
+│
+Done. Scope kept to the four allowed paths; no commits, no edits to `sqlite.py`, `sqlite_backup.py`, manifest, migrations or the pre-existing PostgreSQL draft.
+
+Changed files
+
+  src/yantra/storage/artifact_read.py
+    - `read_artifact_bytes` gains optional keyword `lease_id: UUID | None`.
+    - Pre-read: loads the lease through the scoped `get_artifact_lease` and requires exact owner, tenant, artifact id, version, digest, `LIVE` state and unexpired at the first trusted sample.
+    - Post-read: re-loads the lease in a fresh autocommit snapshot, requires it still live at the second trusted time and byte-for-byte the same committed evidence; release, expiry, replacement or a tombstone/authority change revokes and returns no bytes.
+    - New typed `ArtifactReadLeaseUnavailable` (code `artifact_read_lease_unavailable`); exported. Lease never authorizes: metadata/lineage checks remain independent and tombstones win.
+
+  src/yantra/storage/sqlite_artifacts.py
+    - `SQLiteArtifactStore` accepts host-bound `reader` and `authority_sampler`; `bind_verified_read(...)` is the documented host-composition seam returning a copy with them bound.
+    - New `async read(request=..., lease_id=...)`: validates both inputs, requires a bound sampler and reader-or-host-bound-root, then runs `read_artifact_bytes` in one bounded reader-pool (`submit_read`) call. If no reader is bound it opens `ArtifactByteReader` over the host-bound stager root only, and closes it afterwards. Unbound host state fails closed with `ArtifactStoreUnavailableError`.
+
+  tests/unit/test_v1_sqlite_artifact_reads.py (new)
+    13 tests over real temporary SQLite + real staged bytes: exact verified blob with valid lease; missing/expired/foreign-owner/wrong-version lease refused before bytes; live lease does not permit a tombstoned read; lease released during read and lease expiring during read discard bytes; tombstone committed during read discards bytes; truncated and same-size corrupt bytes unavailable; unbound sampler fails closed; denied lineage with a live lease returns nothing.
+
+  docs/architecture/sqlite-artifact-reads.md (new)
+    Status (implemented/tested for the composed read), sequence, error table, trust boundary, deliberate limits (no purge/network/backup admission, no sqlite.py wiring yet, no Windows/macOS parity claim beyond this host).
+
+Verification actually run
+
+  uv run ruff check .                          -> All checks passed!
+  uv run ruff format --check .                 -> 216 files already formatted
+  uv run pyright                               -> 0 errors, 0 warnings, 0 informations
+  uv run pytest tests/unit/test_v1_sqlite_artifact_reads.py -q
+                                               -> 13 passed
+  uv run pytest test_v1_artifact_verified_read, test_v1_artifact_read_leases,
+       test_v1_sqlite_artifact_writer, test_v1_artifact_bytes,
+       test_v1_artifact_metadata -q            -> 137 passed
+  uv run pytest tests/unit -q -x               -> 2100 passed in 162.33s
+
+LANE NOTES
+
+  - Runtime host wiring is intentionally not in this lane: `SQLiteStorage.artifacts` / `SQLiteStorage.open` still pass only stager+clock, so production callers must obtain `storage.artifacts.bind_verified_read(reader=..., authority_sampler=...)` until the orchestrator-owned sqlite.py unit threads the reader/sampler through open. That is the one remaining integration point.
+  - `bind_verified_read` is a host-only composition seam, not a request input; read requests still carry only artifact id, max_bytes, pinned terms and lease id. No new trusted host input was added to the primitive.
+  - Lease is validated against the sampler's trusted `now`, not the writer clock; a host sampler using a different time base would surface as lease unavailable/revoked rather than bytes. Documented in the doc.
+  - A read still needs a lease acquired beforehand through `acquire_lease`; no automatic lease acquisition was added (would widen scope into lifecycle/sweep).
+  - Pre-existing dirty PostgreSQL/OpenAPI/Prisma files and `dream_build.md` were left untouched; `dream_build.md` remains modified exactly as found.
+
+session_id: local-a23e963491262249455f2ec22ca9f7597959af12bdc72e9a9ba77a65697319cb
+EXIT=0

@@ -1,0 +1,680 @@
+FORCE lane desktop fresh session (new lane)
+│ src/yantra/desktop/__init__.py
+│ @@ -0,0 +1,48 @@
+│ +"""Toolkit-neutral YANTRA desktop client core.
+│ +
+│ +This package is pure Python and contains no GUI toolkit dependency. It provides
+│ +view models and controllers over :class:`RuntimeServiceClient` for setup state,
+│ +sessions, agent task runs, Connect/Remote actions, digest-bound approvals and a
+│ +redacted, cursor-reconnecting event inspector. Closing the desktop client
+│ +detaches it and never stops the consented host service.
+│ +"""
+│ +
+│ +from yantra.desktop.client import DesktopClient, connect_desktop_client
+│ +from yantra.desktop.inspector import EventInspector, EventPage
+│ +from yantra.desktop.models import (
+│ +    AccountView,
+│ +    ApprovalResolution,
+│ +    ApprovalView,
+│ +    AuthorizationView,
+│ +    DesktopServiceError,
+│ +    DisconnectView,
+│ +    EventEntry,
+│ +    PairingView,
+│ +    RemoteBindingView,
+│ +    RemoteRevokeView,
+│ +    RemoteStatusView,
+│ +    SessionSummary,
+│ +    SetupStatus,
+│ +    TaskView,
+│ +)
+│ +
+│ +__all__ = [
+│ +    "AccountView",
+│ +    "ApprovalResolution",
+│ +    "ApprovalView",
+│ +    "AuthorizationView",
+│ +    "DesktopClient",
+│ +    "DesktopServiceError",
+│ +    "DisconnectView",
+│ +    "EventEntry",
+│ +    "EventInspector",
+│ +    "EventPage",
+│ +    "PairingView",
+│ +    "RemoteBindingView",
+│ +    "RemoteRevokeView",
+│ +    "RemoteStatusView",
+│ +    "SessionSummary",
+│ +    "SetupStatus",
+│ +    "TaskView",
+│ +    "connect_desktop_client",
+│ +]
+│ src/yantra/desktop/models.py
+│ @@ -0,0 +1,161 @@
+│ +"""Immutable, redaction-safe view models for the desktop client core.
+│ +
+│ +Only allowlisted scalar fields are represented here. Raw service payloads,
+│ +credentials, tokens and unrestricted event payloads are never stored on these
+│ +objects; rendered text is always produced through :mod:`yantra.cli_events`.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from dataclasses import dataclass
+│ +
+│ +
+│ +class DesktopServiceError(RuntimeError):
+│ +    """The desktop client could not attach to the local runtime service."""
+│ +
+│ +    def __init__(self, message: str) -> None:
+│ +        super().__init__(message)
+│ +        self.message = message
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class SetupStatus:
+│ +    """Active model/account/session/host/storage context shown by the shell."""
+│ +
+│ +    model: str | None = None
+│ +    account: str | None = None
+│ +    session: str | None = None
+│ +    host: str = "local runtime service"
+│ +    storage_mode: str = "local embedded"
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class SessionSummary:
+│ +    """One owner-scoped session known to this desktop client."""
+│ +
+│ +    session_id: str
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class TaskView:
+│ +    """Canonical view of one agent task run."""
+│ +
+│ +    run_id: str
+│ +    session_id: str
+│ +    state: str
+│ +    label: str
+│ +    done: bool
+│ +    cursor: int | None
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class AccountView:
+│ +    """Allowlisted projection of one connect account binding."""
+│ +
+│ +    account_id: str
+│ +    provider: str
+│ +    status: str
+│ +    alias: str | None
+│ +    display_email: str | None
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class AuthorizationView:
+│ +    """Public authorization attempt data (never tokens or verifiers)."""
+│ +
+│ +    attempt_id: str
+│ +    authorization_url: str
+│ +    expires_at: str | None
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class DisconnectView:
+│ +    """Result of disconnecting one account binding."""
+│ +
+│ +    account_id: str
+│ +    disconnected: bool
+│ +    provider_revoked: bool
+│ +    instructions: str | None
+│ … omitted 83 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/desktop/inspector.py
+│ @@ -0,0 +1,171 @@
+│ +"""Redacted event inspector with durable cursor reconnect and deduplication.
+│ +
+│ +The inspector re-reads event pages strictly after its durable cursor. If the
+│ +connection is lost it calls the injected connector and retries from the same
+│ +cursor; events already observed are never rendered twice. Rendering always
+│ +goes through :func:`yantra.cli_events.render_event`, which projects only
+│ +allowlisted scalar fields so credentials and raw payloads never surface.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Awaitable, Callable
+│ +from typing import cast
+│ +
+│ +from yantra.cli_events import render_event
+│ +from yantra.cli_runtime import ServiceClient
+│ +from yantra.desktop.models import EventEntry, EventPage
+│ +from yantra.runtime.service.ipc import RuntimeServiceError, ServiceConnectionError
+│ +from yantra.runtime.service.ipc import IpcProtocolError
+│ +
+│ +type Reconnector = Callable[[], Awaitable[ServiceClient]]
+│ +
+│ +_MAX_RECONNECT_ATTEMPTS = 3
+│ +
+│ +
+│ +class EventInspector:
+│ +    """Cursor-based event reader bound to one attached desktop client."""
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        client: ServiceClient,
+│ +        *,
+│ +        reconnect: Reconnector | None = None,
+│ +        page_limit: int = 100,
+│ +        cursor: int = 0,
+│ +    ) -> None:
+│ +        if not 1 <= page_limit <= 256:
+│ +            raise ValueError("page_limit must be between 1 and 256")
+│ +        if type(cursor) is not int or cursor < 0:
+│ +            raise ValueError("cursor must be a non-negative integer")
+│ +        self.client = client
+│ +        self._reconnect = reconnect
+│ +        self._page_limit = page_limit
+│ +        self._cursor = cursor
+│ +        self._seen: set[int] = set()
+│ +        self._run_id: str | None = None
+│ +        self._session_id: str | None = None
+│ +
+│ +    @property
+│ +    def cursor(self) -> int:
+│ +        """Durable cursor of the last consumed event sequence."""
+│ +        return self._cursor
+│ +
+│ +    @property
+│ +    def seen_sequences(self) -> frozenset[int]:
+│ +        """Sequences already rendered by this inspector instance."""
+│ +        return frozenset(self._seen)
+│ +
+│ +    def attach(self, run_id: str, session_id: str, *, cursor: int = 0) -> None:
+│ +        """Bind the inspector to one run/session from a durable cursor."""
+│ +        if not run_id.strip() or not session_id.strip():
+│ +            raise ValueError("run and session identifiers must be non-empty")
+│ +        if type(cursor) is not int or cursor < 0:
+│ +            raise ValueError("cursor must be a non-negative integer")
+│ +        self._run_id = run_id
+│ +        self._session_id = session_id
+│ +        self._cursor = cursor
+│ +        self._seen = {sequence for sequence in range(1, cursor + 1)}
+│ +
+│ +    def reset(self) -> None:
+│ +        """Clear cursor and deduplication state for a new run."""
+│ +        self._cursor = 0
+│ +        self._seen.clear()
+│ +
+│ +    async def poll(self) -> EventPage:
+│ +        """Read one page, reconnecting from the durable cursor on connection loss."""
+│ +        if self._run_id is None or self._session_id is None:
+│ +            return EventPage(
+│ … omitted 93 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/desktop/client.py
+│ @@ -0,0 +1,567 @@
+│ +"""Toolkit-neutral desktop client controller over the runtime service IPC.
+│ +
+│ +All mutations go through the same service client methods the CLI and SDK use.
+│ +The controller never starts a runtime or background service and never accesses
+│ +persistence directly. Closing the desktop detaches the client (``aclose``) and
+│ +leaves any consented host service running.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Awaitable, Callable, Mapping
+│ +from pathlib import Path
+│ +from typing import cast
+│ +from uuid import UUID
+│ +
+│ +from yantra.cli_events import render_approval, status_label
+│ +from yantra.cli_runtime import ServiceClient, valid_digest
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.desktop.inspector import EventInspector, Reconnector
+│ +from yantra.desktop.models import (
+│ +    AccountView,
+│ +    ApprovalResolution,
+│ +    ApprovalView,
+│ +    AuthorizationView,
+│ +    DesktopServiceError,
+│ +    DisconnectView,
+│ +    PairingView,
+│ +    RemoteBindingView,
+│ +    RemoteRevokeView,
+│ +    RemoteStatusView,
+│ +    SessionSummary,
+│ +    SetupStatus,
+│ +    TaskView,
+│ +)
+│ +from yantra.runtime.models import AgentRunConfig
+│ +from yantra.runtime.service.client import RuntimeServiceClient
+│ +from yantra.runtime.service.discovery import DiscoveryError
+│ +from yantra.runtime.service.ipc import RuntimeServiceError
+│ +
+│ +type ClientConnector = Callable[[], Awaitable[ServiceClient]]
+│ +type _ServiceClientFactory = Callable[[Path | None], Awaitable[ServiceClient]]
+│ +
+│ +
+│ +def _field_text(value: object, *, max_length: int = 200) -> str | None:
+│ +    """Return bounded printable text for one allowlisted scalar field."""
+│ +    if isinstance(value, bool):
+│ +        return None
+│ +    if isinstance(value, int):
+│ +        return str(value)
+│ +    if isinstance(value, str):
+│ +        cleaned = "".join(
+│ +            char if char.isprintable() and char not in "\r\n\t" else " " for char in value
+│ +        )
+│ +        cleaned = " ".join(cleaned.split())
+│ +        if not cleaned:
+│ +            return None
+│ +        return cleaned[:max_length]
+│ +    return None
+│ +
+│ +
+│ +def _uuid_text(value: str, label: str) -> str:
+│ +    try:
+│ +        return str(UUID(value))
+│ +    except ValueError as exc:
+│ +        raise ValueError(f"{label} must be a UUID") from exc
+│ +
+│ +
+│ +async def _discover_client(state_dir: Path | None) -> ServiceClient:
+│ +    """Attach to an existing runtime service; never starts a background service."""
+│ +    directory = state_dir if state_dir is not None else None
+│ +    try:
+│ +        if directory is None:
+│ +            client = await RuntimeServiceClient.connect(_default_state_dir(), client_kind="desktop")
+│ +        else:
+│ +            client = await RuntimeServiceClient.connect(directory, client_kind="desktop")
+│ +    except (DiscoveryError, RuntimeServiceError, OSError) as exc:
+│ +        detail = exc.message if isinstance(exc, (DiscoveryError, RuntimeServiceError)) else str(exc)
+│ +        raise DesktopServiceError(
+│ … omitted 489 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/desktop/client.py
+│ @@ -551,10 +551,6 @@
+│          )
+│
+│      # ------------------------------------------------------------- lifecycle
+│ -    async def poll_events(self) -> None:
+│ -        """Delegate is not needed; expose the bound inspector directly."""
+│ -        raise NotImplementedError
+│ -
+│      async def detach(self) -> None:
+│          """Detach the desktop client without stopping the consented host service."""
+│          if self._detached:
+│ src/yantra/desktop/client.py
+│ @@ -37,8 +37,6 @@
+│  from yantra.runtime.service.discovery import DiscoveryError
+│  from yantra.runtime.service.ipc import RuntimeServiceError
+│
+│ -type ClientConnector = Callable[[], Awaitable[ServiceClient]]
+│ -type _ServiceClientFactory = Callable[[Path | None], Awaitable[ServiceClient]]
+│
+│
+│  def _field_text(value: object, *, max_length: int = 200) -> str | None:
+│ src/yantra/desktop/client.py
+│ @@ -8,7 +8,7 @@
+│
+│  from __future__ import annotations
+│
+│ -from collections.abc import Awaitable, Callable, Mapping
+│ +from collections.abc import Mapping
+│  from pathlib import Path
+│  from typing import cast
+│  from uuid import UUID
+│ src/yantra/desktop/client.py
+│ @@ -455,11 +455,12 @@
+│                  binding=None,
+│                  bindings=tuple(bindings),
+│              )
+│ +        online_raw = result.get("online")
+│          binding = RemoteBindingView(
+│              binding_id=_field_text(result.get("binding_id")) or binding_id,
+│              channel=_field_text(result.get("channel")) or "unknown",
+│              state=_field_text(result.get("state")) or "unknown",
+│ -            online=result.get("online") if isinstance(result.get("online"), bool) else None,
+│ +            online=online_raw if isinstance(online_raw, bool) else None,
+│          )
+│          return RemoteStatusView(online=binding.online, binding=binding, bindings=(binding,))
+│
+│ scripts/desktop_toolkit_benchmark.py
+│ @@ -0,0 +1,537 @@
+│ +#!/usr/bin/env python3
+│ +"""Reproducible, toolkit-neutral desktop shell benchmark harness.
+│ +
+│ +Measures a candidate shell command without judging or ranking it:
+│ +
+│ +* cold and warm startup latency to readiness,
+│ +* idle and active process-tree resident set size sampled over a window
+│ +  (default 300 seconds, configurable),
+│ +* bundle size of a given path.
+│ +
+│ +Output is JSON only. Nothing in the output claims a benchmark "result" or
+│ +selects a toolkit. If ``psutil`` is not installed (it is not a YANTRA
+│ +dependency), stdlib-only platform fallbacks are used and any metric that
+│ +cannot be measured is reported as ``null``.
+│ +
+│ +The harness parses its optional ``--self-test`` mode with a Python subprocess
+│ +as the candidate; the unit test suite never benchmarks a real desktop shell.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import argparse
+│ +import json
+│ +import os
+│ +import platform
+│ +import shlex
+│ +import signal
+│ +import subprocess
+│ +import sys
+│ +import time
+│ +from collections.abc import Sequence
+│ +from pathlib import Path
+│ +from typing import Any
+│ +
+│ +SCHEMA_VERSION = 1
+│ +DEFAULT_DURATION_SECONDS = 300.0
+│ +DEFAULT_INTERVAL_SECONDS = 1.0
+│ +
+│ +
+│ +def _process_tree_rss_bytes(root_pid: int) -> int | None:
+│ +    """Return summed RSS bytes for root_pid and its descendants, or None."""
+│ +    try:
+│ +        import psutil  # type: ignore[import-not-found]
+│ +    except Exception:
+│ +        psutil = None
+│ +    if psutil is not None:
+│ +        try:
+│ +            process = psutil.Process(root_pid)
+│ +            total = process.memory_info().rss
+│ +            for child in process.children(recursive=True):
+│ +                try:
+│ +                    total += child.memory_info().rss
+│ +                except Exception:
+│ +                    continue
+│ +            return int(total)
+│ +        except Exception:
+│ +            return None
+│ +    if platform.system() == "Windows":
+│ +        return _windows_tree_rss_bytes(root_pid)
+│ +    return _posix_tree_rss_bytes(root_pid)
+│ +
+│ +
+│ +def _posix_tree_rss_bytes(root_pid: int) -> int | None:
+│ +    try:
+│ +        completed = subprocess.run(
+│ +            ["ps", "-axo", "pid=,ppid=,rss="],
+│ +            capture_output=True,
+│ +            text=True,
+│ +            timeout=10,
+│ +            check=False,
+│ +        )
+│ +    except (OSError, subprocess.SubprocessError):
+│ +        return None
+│ +    if completed.returncode != 0:
+│ +        return None
+│ +    parent_of: dict[int, int] = {}
+│ +    rss_kib: dict[int, int] = {}
+│ +    for line in completed.stdout.splitlines():
+│ … omitted 459 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_desktop.py
+│ @@ -0,0 +1,498 @@
+│ +"""Red-first tests for the toolkit-neutral v1 desktop client core and benchmark."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import json
+│ +import subprocess
+│ +import sys
+│ +from pathlib import Path
+│ +from uuid import UUID, uuid4
+│ +
+│ +from yantra.cli_events import status_label
+│ +from yantra.desktop import DesktopClient, DesktopServiceError, EventInspector
+│ +from yantra.runtime.service.ipc import ServiceConnectionError
+│ +
+│ +_SECRET = "[REDACTED]"
+│ +_DIGEST = "a" * 64
+│ +
+│ +
+│ +class FakeDesktopClient:
+│ +    """Structural stand-in for RuntimeServiceClient covering only client calls."""
+│ +
+│ +    def __init__(self) -> None:
+│ +        self.calls: list[tuple[str, object]] = []
+│ +        self.status_result: dict[str, object] = {
+│ +            "state": "waiting_for_approval",
+│ +            "done": False,
+│ +            "cursor": 4,
+│ +        }
+│ +        self.cancel_result: dict[str, object] = {"cancelled": True}
+│ +        self.accounts: dict[str, object] = {"accounts": []}
+│ +        self.account_detail: dict[str, object] = {}
+│ +        self.bindings: dict[str, object] = {"bindings": []}
+│ +        self.remote_status_result: dict[str, object] = {
+│ +            "bindings": [],
+│ +            "online": False,
+│ +        }
+│ +        self.approvals: dict[str, object] = {"approvals": []}
+│ +        self.approval_detail: dict[str, object] = {}
+│ +        self.resolve_result: dict[str, object] = {"decision": {"status": "approved"}}
+│ +        self.pages: list[dict[str, object] | Exception] = []
+│ +        self.closed = False
+│ +
+│ +    async def aclose(self) -> None:
+│ +        self.calls.append(("aclose", None))
+│ +        self.closed = True
+│ +
+│ +    async def shutdown(self) -> None:
+│ +        self.calls.append(("shutdown", None))
+│ +        raise AssertionError("desktop detach must never stop the host service")
+│ +
+│ +    async def create_session(self) -> UUID:
+│ +        session_id = uuid4()
+│ +        self.calls.append(("create_session", str(session_id)))
+│ +        return session_id
+│ +
+│ +    async def start_run(self, session_id: UUID | str, config: object) -> UUID:
+│ +        run_id = uuid4()
+│ +        self.calls.append(("start_run", (str(session_id), config)))
+│ +        return run_id
+│ +
+│ +    async def run_status(self, run_id: UUID | str, session_id: UUID | str) -> dict[str, object]:
+│ +        self.calls.append(("run_status", (str(run_id), str(session_id))))
+│ +        return self.status_result
+│ +
+│ +    async def cancel_run(self, run_id: UUID | str, session_id: UUID | str) -> dict[str, object]:
+│ +        self.calls.append(("cancel_run", (str(run_id), str(session_id))))
+│ +        return self.cancel_result
+│ +
+│ +    async def events_page(
+│ +        self,
+│ +        run_id: UUID | str,
+│ +        session_id: UUID | str,
+│ +        *,
+│ +        after_sequence: int = 0,
+│ +        limit: int = 256,
+│ +    ) -> dict[str, object]:
+│ +        self.calls.append(("events_page", (str(run_id), str(session_id), after_sequence, limit)))
+│ … omitted 420 diff line(s) across 1 additional file(s)/section(s)
+│ docs/features/desktop.md
+│ @@ -0,0 +1,152 @@
+│ +# Desktop client
+│ +
+│ +## Overview
+│ +
+│ +YANTRA's desktop surface is split into two toolkits-neutral pieces that exist
+│ +today: a pure-Python client core and a benchmark harness for candidate shell
+│ +toolkits. The shell toolkit itself has not been selected.
+│ +
+│ +Status summary:
+│ +
+│ +| Piece | Status |
+│ +|---|---|
+│ +| Desktop client core (`src/yantra/desktop/`) | **Implemented** |
+│ +| Shell toolkit (Tauri/system webview vs native alternatives) | **Candidate, pending benchmark — no toolkit selected** |
+│ +| Toolkit benchmark harness (`scripts/desktop_toolkit_benchmark.py`) | **Implemented, no results claimed** |
+│ +
+│ +## Client core
+│ +
+│ +`src/yantra/desktop/` is a pure-Python adapter over the same authenticated
+│ +local runtime service client used by the CLI, TUI and SDK. It imports no GUI
+│ +toolkit, and no core YANTRA module imports the desktop package.
+│ +
+│ +Implemented controllers and view models (`DesktopClient`, `EventInspector`):
+│ +
+│ +- Setup status showing the active model, account, session, host and storage
+│ +  mode.
+│ +- Sessions list (sessions created or attached through this client; the
+│ +  runtime service exposes `sessions.create` and no listing method, so the list
+│ +  is the client's in-memory view) and session create.
+│ +- Agent task runs started through the same `AgentRunConfig` contract as the
+│ +  CLI, with canonical status labels: `queued`, `running`, `waiting approval`,
+│ +  `completed`, `partial`, `cancelled` and `outcome unknown`.
+│ +- Connect actions reusing the `accounts_*` client methods exactly as the CLI
+│ +  does (`list`, `begin_connect`, `complete_connect`, `reauthorize`,
+│ +  `disconnect`), and Remote pairing actions reusing the `remote_*` methods
+│ +  (`list`, `begin_pair`, `status`, `revoke`). Views contain only allowlisted
+│ +  scalar fields; authorization callback URLs and tokens are forwarded to the
+│ +  service and never stored or rendered.
+│ +- Approval view rendering the exact preview through
+│ +  `yantra.cli_events.render_approval` plus digest-bound approve/deny. A
+│ +  lowercase sha256 digest is mandatory; missing, invalid or mismatched digests
+│ +  never call the service. Any ambiguous or non-exact approval decision defaults
+│ +  to `deny`.
+│ +- Event inspector using durable-cursor reconnect and sequence deduplication,
+│ +  rendering every event through `yantra.cli_events.render_event` so unknown
+│ +  outcomes remain visible and stream deltas are labelled non-terminal.
+│ +
+│ +Lifecycle: `DesktopClient.detach()` calls only the client's `aclose()` to
+│ +detach from the service; it never stops the consented host service and no
+│ +method starts a background service. `connect_desktop_client()` performs
+│ +discovery only and returns a clear error when no service is running.
+│ +
+│ +## Shell toolkit (candidate)
+│ +
+│ +Tauri/system webview is a candidate only, alongside native alternatives. The
+│ +approved specification requires cold/warm startup, idle/active process-tree
+│ +memory, bundle size, accessibility, IPC security, distribution/signing and
+│ +OS/architecture support to be measured before selecting a toolkit. **No shell
+│ +implementation exists yet and no toolkit has been selected.**
+│ +
+│ +## Benchmark harness
+│ +
+│ +`scripts/desktop_toolkit_benchmark.py` is a stdlib-only reproducible harness
+│ +that measures a candidate shell command:
+│ +
+│ +- cold and warm startup time to readiness (`--ready-output` marker or a short
+│ +  alive poll when omitted),
+│ +- idle and active process-tree RSS sampled over a configurable window
+│ +  (default 300 seconds, `--duration`/`--interval`); active sampling is triggered
+│ +  by an optional `--active-command`,
+│ +- bundle size of a `--bundle` path.
+│ +
+│ +It writes JSON only and claims no results or rankings. `psutil` is used only
+│ +when already importable; otherwise platform fallbacks (`ps` on POSIX,
+│ +PowerShell CIM on Windows) are used, and any unavailable metric is `null`. It
+│ +does not run in the test suite except for a tiny `--self-test` that uses a
+│ +Python subprocess as the candidate.
+│ +
+│ … omitted 74 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_desktop.py
+│ @@ -177,10 +177,6 @@
+│              "code": "AB12CD",
+│              "expires_at": "2027-01-01T00:05:00Z",
+│          }
+│ -
+│ -
+│ -class FakeClient(DesktopClient):
+│ -    """No-op subclass helper marker to keep imports explicit."""
+│
+│
+│  def test_status_labels_cover_all_canonical_states() -> None:
+│ tests/unit/test_v1_desktop.py
+│ @@ -266,7 +266,9 @@
+│          assert refused.decision == "deny"
+│          assert not any(name == "resolve_approval" for name, _ in client.calls)
+│
+│ -        bad_digest = await desktop.resolve_approval(approval_id, digest="not-a-digest", decision="approve")
+│ +        bad_digest = await desktop.resolve_approval(
+│ +            approval_id, digest="not-a-digest", decision="approve"
+│ +        )
+│          assert bad_digest.submitted is False
+│          assert not any(name == "resolve_approval" for name, _ in client.calls)
+│
+│ tests/unit/test_v1_desktop.py
+│ @@ -372,8 +372,8 @@
+│      async def scenario() -> None:
+│          first = FakeDesktopClient()
+│          second = FakeDesktopClient()
+│ -        first.pages = [
+│ -            ServiceConnectionError("connection lost"),
+│ +        first.pages = [ServiceConnectionError("connection lost")]
+│ +        second.pages = [
+│              {
+│                  "events": [
+│                      {
+│ @@ -387,8 +387,6 @@
+│                  "cursor": 2,
+│                  "has_more": True,
+│              },
+│ -        ]
+│ -        second.pages = [
+│              {
+│                  "events": [
+│                      {"sequence": 2, "event_type": "run.started", "state": "running"},
+│ @@ -401,7 +399,7 @@
+│                  ],
+│                  "cursor": 3,
+│                  "has_more": False,
+│ -            }
+│ +            },
+│          ]
+│          clients = iter([second])
+│
+│ tests/unit/test_v1_desktop.py
+│ @@ -425,7 +425,7 @@
+│          assert _SECRET not in page_text
+│          assert inspector.cursor == 3
+│          page_calls = [payload for name, payload in second.calls if name == "events_page"]
+│ -        assert page_calls[0][2] == 2
+│ +        assert [call[2] for call in page_calls] == [0, 2]
+│
+│      asyncio.run(scenario())
+│
+Implemented toolkit-neutral desktop client core, benchmark harness, tests and docs. No commits made; dream_build.md untouched.
+
+Files
+- src/yantra/desktop/__init__.py
+- src/yantra/desktop/models.py
+- src/yantra/desktop/client.py
+- src/yantra/desktop/inspector.py
+- scripts/desktop_toolkit_benchmark.py
+- tests/unit/test_v1_desktop.py
+- docs/features/desktop.md
+
+Verification actually run
+- uv run pytest -q tests/unit -k desktop -> 15 passed
+- uv run pytest -q -> 3421 passed, 37 skipped (8:07)
+- uv run ruff check src/yantra/desktop scripts/desktop_toolkit_benchmark.py tests/unit/test_v1_desktop.py -> passed
+- uv run ruff format --check (same paths) -> 6 files formatted
+- uv run pyright src/yantra/desktop -> 0 errors
+
+Deviations / caveats
+- Repo-wide `uv run ruff check .` currently fails on the parallel lane's src/yantra/inspector/projection.py (I001), and repo-wide `uv run pyright` fails on src/yantra/inspector (missing export/server modules and projection typing errors). Neither is in this task's scope; untouched.
+- Runtime service exposes only sessions.create, no sessions.list. The desktop session list is therefore the client's in-memory list of created/attached sessions; documented in docs/features/desktop.md.
+- Healthy code call path imports `yantra.cli_runtime.ServiceClient` and `valid_digest`; accounts_*/remote_* are invoked exactly as cli_runtime does.
+- Approval: only exact decision "approve" approves; anything else (including ambiguous text) resolves as "deny" when the digest is valid. Missing/invalid digest or digest mismatch with a loaded `preview_digest` refuses locally (submitted=False, no service call).
+- Benchmark: psutil is not a dependency, so stdlib fallbacks are used (ps on POSIX, PowerShell CIM on Windows), with unavailable metrics as null. Active-RSS sampling requires `--active-command`; readiness uses `--ready-output` or a short alive poll. Writes JSON only and claims no results. No benchmark results claimed in docs.
+
+LANE NOTES
+- Inspector lane: src/yantra/inspector/projection.py has a ruff I001 import-sort issue and pyright errors; src/yantra/inspector/__init__.py references missing export.py/server.py. Repo-wide lint/type gates stay red until that lane lands. Do not attribute these to desktop.
+- If a future runtime service adds `sessions.list`, swap DesktopClient._sessions for the service-backed list.
+- Desktop core is pure stdlib plus existing yantra modules; no GUI imports; import-boundary test guards core→desktop and GUI-toolkit imports.
+
+session_id: local-a22f498d95a28d05d0db8e61a00f08fc0601b2f4379bfb6a2a172ca5cc7891c6
+EXIT=0

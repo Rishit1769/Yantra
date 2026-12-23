@@ -1,0 +1,347 @@
+FORCE lane workspace-execution fresh session (session changed outside FORCE)
+│ src/yantra/tools/subprocess_boundary.py
+│ @@ -5,6 +5,7 @@
+│  import asyncio
+│  import json
+│  import os
+│ +import shutil
+│  import sys
+│  import tempfile
+│  from pathlib import Path
+│ @@ -13,6 +14,7 @@
+│
+│  from pydantic import BaseModel
+│
+│ +from yantra.tools._worker import WORKER_HANDLER_IDS
+│  from yantra.tools.base import ToolDefinition
+│  from yantra.tools.execution import (
+│      ExecutionLimits,
+│ src/yantra/tools/subprocess_boundary.py
+│ @@ -55,7 +55,7 @@
+│          if definition.execution_boundary != ToolExecutionBoundaryMode.SUBPROCESS:
+│              return ExecutionResult(status=ExecutionResultStatus.PROTOCOL_FAILURE)
+│          handler_id = definition.worker_handler_id
+│ -        if handler_id is None:
+│ +        if handler_id is None or handler_id not in WORKER_HANDLER_IDS:
+│              return ExecutionResult(status=ExecutionResultStatus.STARTUP_FAILURE)
+│          try:
+│              json_arguments = (
+│ src/yantra/tools/subprocess_boundary.py
+│ @@ -100,7 +100,58 @@
+│              self._workers.release()
+│
+│      async def _run_worker(self, request: bytes, invocation_id: UUID) -> ExecutionResult:
+│ -        spawn_task = asyncio.create_task(self._spawn_worker())
+│ +        try:
+│ +            workspace = self._create_worker_workspace()
+│ +        except OSError:
+│ +            return ExecutionResult(status=ExecutionResultStatus.STARTUP_FAILURE)
+│ +        cancelled = False
+│ +        result = ExecutionResult(status=ExecutionResultStatus.STARTUP_FAILURE)
+│ +        try:
+│ +            result = await self._run_worker_child(workspace, request, invocation_id)
+│ +        except asyncio.CancelledError:
+│ +            cancelled = True
+│ +        removed = await self._discard_worker_workspace(workspace)
+│ +        if cancelled:
+│ +            raise asyncio.CancelledError
+│ +        if not removed:
+│ +            return ExecutionResult(status=ExecutionResultStatus.CLEANUP_FAILURE)
+│ +        return result
+│ +
+│ +    def _create_worker_workspace(self) -> Path:
+│ +        """Create a private, per-invocation working directory for one child."""
+│ +        return Path(tempfile.mkdtemp(prefix="yantra-worker-"))
+│ +
+│ +    def _remove_worker_workspace(self, workspace: Path) -> None:
+│ +        """Remove one invocation workspace; raising reports unconfirmed cleanup."""
+│ +        shutil.rmtree(workspace, ignore_errors=False)
+│ +        if workspace.exists():
+│ +            raise OSError("worker workspace survived removal")
+│ +
+│ +    async def _discard_worker_workspace(self, workspace: Path) -> bool:
+│ +        """Remove the workspace off the event loop; report whether it is gone.
+│ +
+│ +        The removal task is shielded so repeated cancellation cannot abandon a
+│ +        temporary directory, and a fresh cancellation is re-raised only after
+│ +        removal settles.
+│ +        """
+│ +        removal = asyncio.create_task(
+│ +            asyncio.to_thread(self._remove_worker_workspace, workspace)
+│ +        )
+│ +        cancelled_again = False
+│ +        while not removal.done():
+│ +            try:
+│ +                await asyncio.shield(removal)
+│ +            except asyncio.CancelledError:
+│ +                cancelled_again = True
+│ +        removed = not removal.cancelled() and removal.exception() is None
+│ +        if cancelled_again:
+│ +            raise asyncio.CancelledError
+│ +        return removed
+│ +
+│ +    async def _run_worker_child(
+│ +        self, workspace: Path, request: bytes, invocation_id: UUID
+│ +    ) -> ExecutionResult:
+│ +        spawn_task = asyncio.create_task(self._spawn_worker(workspace))
+│          try:
+│              process = await asyncio.shield(spawn_task)
+│          except asyncio.CancelledError:
+│ src/yantra/tools/subprocess_boundary.py
+│ @@ -228,7 +228,7 @@
+│              cleanup = asyncio.create_task(self._cleanup_worker(process, readers))
+│              await self._await_cleanup(cleanup)
+│
+│ -    async def _spawn_worker(self) -> asyncio.subprocess.Process:
+│ +    async def _spawn_worker(self, workspace: Path) -> asyncio.subprocess.Process:
+│          env = {
+│              key: os.environ[key]
+│              for key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR")
+│ src/yantra/tools/subprocess_boundary.py
+│ @@ -245,7 +245,7 @@
+│              stdin=asyncio.subprocess.PIPE,
+│              stdout=asyncio.subprocess.PIPE,
+│              stderr=asyncio.subprocess.PIPE,
+│ -            cwd=tempfile.gettempdir(),
+│ +            cwd=workspace,
+│              env=env,
+│              close_fds=True,
+│              limit=max(self.limits.max_response_bytes, self.limits.max_diagnostic_bytes) + 1,
+│ src/yantra/tools/execution.py
+│ @@ -43,6 +43,7 @@
+│      REQUEST_TOO_LARGE = "request_too_large"
+│      RESPONSE_TOO_LARGE = "response_too_large"
+│      WORKER_LIMIT = "worker_limit"
+│ +    CLEANUP_FAILURE = "cleanup_failure"
+│
+│
+│  class ExecutionResult(BaseModel):
+│ src/yantra/tools/executor.py
+│ @@ -198,6 +198,10 @@
+│                  "tool_worker_limit",
+│                  "maximum concurrent worker capacity was reached",
+│              ),
+│ +            ExecutionResultStatus.CLEANUP_FAILURE: (
+│ +                "tool_worker_cleanup_failed",
+│ +                "tool worker temporary resources could not be removed",
+│ +            ),
+│              ExecutionResultStatus.TOOL_ERROR: ("tool_exception", "tool execution failed"),
+│          }
+│          code, message = errors.get(status, ("tool_worker_failed", "tool worker execution failed"))
+│ tests/unit/test_execution_boundary.py
+│ @@ -441,7 +441,8 @@
+│      boundary = SubprocessExecutionBoundary()
+│
+│      class StartupFailureBoundary(SubprocessExecutionBoundary):
+│ -        async def _spawn_worker(self):
+│ +        async def _spawn_worker(self, workspace: Path):
+│ +            del workspace
+│              raise FileNotFoundError("fixture startup failure")
+│
+│      missing_boundary = StartupFailureBoundary()
+│ tests/unit/test_execution_boundary.py
+│ @@ -591,10 +591,10 @@
+│      class PausedStartupBoundary(SubprocessExecutionBoundary):
+│          process: asyncio.subprocess.Process | None = None
+│
+│ -        async def _spawn_worker(self) -> asyncio.subprocess.Process:
+│ +        async def _spawn_worker(self, workspace: Path) -> asyncio.subprocess.Process:
+│              started.set()
+│              await continue_startup.wait()
+│ -            self.process = await super()._spawn_worker()
+│ +            self.process = await super()._spawn_worker(workspace)
+│              return self.process
+│
+│      boundary = PausedStartupBoundary()
+│ tests/unit/test_v1_restricted_worker.py
+│ @@ -0,0 +1,304 @@
+│ +"""Lifecycle tests for the fixed trusted-handler subprocess boundary.
+│ +
+│ +These tests exercise the real worker child on the local platform. They cover the
+│ +parent-side handler allowlist, the private per-invocation working directory, the
+│ +reduced child environment, and reported cleanup failure. They do not assert OS
+│ +sandboxing; the boundary is lifecycle separation only.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import os
+│ +import shutil
+│ +from pathlib import Path
+│ +from typing import Any
+│ +from uuid import uuid4
+│ +
+│ +import pytest
+│ +from pydantic import BaseModel
+│ +
+│ +import yantra.tools.subprocess_boundary as subprocess_boundary_module
+│ +from yantra.core.messages import ToolCall
+│ +from yantra.tools import (
+│ +    PolicyDecision,
+│ +    PolicyEffect,
+│ +    PolicyReason,
+│ +    SideEffect,
+│ +    SubprocessExecutionBoundary,
+│ +    ToolDefinition,
+│ +    ToolExecutionBoundaryMode,
+│ +    ToolRegistry,
+│ +    ToolRiskLevel,
+│ +)
+│ +from yantra.tools.execution import (
+│ +    ExecutionAuthorizationAuthority,
+│ +    ExecutionResult,
+│ +    ExecutionResultStatus,
+│ +    canonical_json_digest,
+│ +)
+│ +from yantra.tools.executor import _EngineToolExecutor
+│ +
+│ +
+│ +class ConcatInput(BaseModel):
+│ +    left: str
+│ +    right: str
+│ +
+│ +
+│ +class ConcatOutput(BaseModel):
+│ +    value: str
+│ +
+│ +
+│ +class EmptyInput(BaseModel):
+│ +    pass
+│ +
+│ +
+│ +def worker_tool(handler_id: str = "yantra.demo.concat") -> ToolDefinition:
+│ +    return ToolDefinition(
+│ +        name="worker.concat",
+│ +        input_model=ConcatInput,
+│ +        output_model=ConcatOutput,
+│ +        execution_boundary=ToolExecutionBoundaryMode.SUBPROCESS,
+│ +        worker_handler_id=handler_id,
+│ +        permission_scopes=frozenset({"demo.concat"}),
+│ +        risk_level=ToolRiskLevel.LOW,
+│ +        side_effect=SideEffect.READ_ONLY,
+│ +    )
+│ +
+│ +
+│ +def block_tool() -> ToolDefinition:
+│ +    return ToolDefinition(
+│ +        name="worker.block",
+│ +        input_model=EmptyInput,
+│ +        execution_boundary=ToolExecutionBoundaryMode.SUBPROCESS,
+│ +        worker_handler_id="yantra.demo.block",
+│ +        permission_scopes=frozenset({"demo.block"}),
+│ +    )
+│ +
+│ +
+│ … omitted 226 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/tools/subprocess_boundary.py
+│ @@ -143,6 +143,9 @@
+│                  await asyncio.shield(removal)
+│              except asyncio.CancelledError:
+│                  cancelled_again = True
+│ +            except Exception:
+│ +                # Removal failed; the outcome below reports it explicitly.
+│ +                break
+│          removed = not removal.cancelled() and removal.exception() is None
+│          if cancelled_again:
+│              raise asyncio.CancelledError
+│ docs/security/secure-tool-runtime.md
+│ @@ -92,13 +92,23 @@
+│
+│  Approval is required before handler dispatch. Tools may use either a trusted
+│  in-process callable or the fixed YANTRA worker subprocess. Subprocess handlers
+│ -must use a statically registered identifier; the model cannot choose a module,
+│ -executable, source string, shell command, or worker path. The worker is started
+│ -with the current interpreter in isolated/no-site mode, receives only a
+│ +must use an identifier from the source-controlled worker allowlist; the parent
+│ +rejects any other identifier before it creates a workspace or starts a process,
+│ +including when the boundary object is invoked directly. The model cannot choose
+│ +a module, executable, source string, shell command, or worker path. The worker is
+│ +started with the current interpreter in isolated/no-site mode, receives only a
+│  versioned bounded JSON request (never approval data), and returns bounded JSON.
+│  The parent applies request/response/diagnostic byte limits, an execution
+│  deadline, and a concurrent-worker cap. Errors are normalized and worker stderr
+│  is not returned as tool output.
+│ +
+│ +Each invocation runs in a newly created private temporary directory that is
+│ +used as the child's working directory. After the direct child is reaped, the
+│ +parent removes that directory off the event loop and verifies it is gone. If
+│ +removal cannot be confirmed, the invocation outcome becomes
+│ +`tool_worker_cleanup_failed` instead of a success that would imply the
+│ +temporary resources were released. Removing this directory is not descendant
+│ +cleanup, filesystem isolation, or an OS sandbox.
+│
+│  This is a restricted execution boundary, **not an OS sandbox**. The child still
+│  runs as the same user and may access filesystem, network, OS credentials, and
+│ @@ -108,6 +118,9 @@
+│  Process termination cannot roll back external effects. In-process synchronous
+│  handlers run in a thread and cannot be forcibly stopped. `SideEffect` and risk
+│  labels remain metadata unless trusted policy uses them to restrict access.
+│ +None of this satisfies the platform isolation contract in the specification:
+│ +a restricted subprocess is lifecycle separation only, so untrusted code remains
+│ +refused while no verified isolation backend is wired to launch.
+│
+│  ## V01–V04 security review
+│
+│ docs/security/secure-tool-runtime.md
+│ @@ -179,6 +179,7 @@
+│  | Name/scope policy, approvals, exact-call HMAC authorization | Implemented and tested | RR-004 local regression suites pass on macOS/Python 3.12–3.14; public standalone executor calls fail closed. This is regression verification, not an independent security certification. |
+│  | JSON protocol, static handlers, byte/time/concurrency limits | Implemented and tested | Full suite and offline worker tests pass locally on macOS/Python 3.12–3.14; hosted CI also passed the configured matrix. |
+│  | Direct-child timeout/cancellation cleanup, including startup and repeated cancellation | Implemented and tested | Execution-boundary tests pass locally on macOS/Python 3.12–3.14 and in the hosted OS/Python matrix. Descendant cleanup is not guaranteed. |
+│ +| Fixed-handler pre-launch allowlist, per-invocation temporary working directory, reduced child environment, reported cleanup failure | Implemented and tested | `tests/unit/test_v1_restricted_worker.py` exercises real children locally on macOS/Python 3.12: unknown handlers never spawn, concurrent invocations use distinct removed directories, timeout/cancellation remove the directory, and simulated removal failure surfaces `tool_worker_cleanup_failed`. Windows behavior was not revalidated in this change; this remains lifecycle separation, not isolation. |
+│  | Subprocess startup, termination, handles, and environment behavior on Windows | CI-tested for the covered suite | RR-003 Actions run [39114896871](https://github.com/Rishit1769/Yantra/actions/runs/39114896871), commit `2f07ec9`: Windows Python 3.12/3.13/3.14 test/build/CLI jobs passed. This is not a process-tree or Windows Job Object guarantee. |
+│  | Python 3.13 and 3.14 | Verified in hosted CI and RR-004 macOS tests | RR-004 full suite passed on macOS/Python 3.13.15 and 3.14.7; RR-003 hosted matrix passed those interpreters on Ubuntu, macOS, and Windows. |
+│  | Descendant/process-tree cleanup | Planned, not implemented | No process groups or Windows Job Objects; direct-child guarantee only. |
+│ docs/security/secure-tool-runtime.md
+│ @@ -107,7 +107,9 @@
+│  parent removes that directory off the event loop and verifies it is gone. If
+│  removal cannot be confirmed, the invocation outcome becomes
+│  `tool_worker_cleanup_failed` instead of a success that would imply the
+│ -temporary resources were released. Removing this directory is not descendant
+│ +temporary resources were released. A cancelled invocation still attempts the
+│ +same removal but, by design, has no result channel to report a failure.
+│ +Removing this directory is not descendant
+│  cleanup, filesystem isolation, or an OS sandbox.
+│
+│  This is a restricted execution boundary, **not an OS sandbox**. The child still
+│ docs/security/secure-tool-runtime.md
+│ @@ -109,8 +109,8 @@
+│  `tool_worker_cleanup_failed` instead of a success that would imply the
+│  temporary resources were released. A cancelled invocation still attempts the
+│  same removal but, by design, has no result channel to report a failure.
+│ -Removing this directory is not descendant
+│ -cleanup, filesystem isolation, or an OS sandbox.
+│ +Removing this directory is not descendant cleanup, filesystem isolation, or an
+│ +OS sandbox.
+│
+│  This is a restricted execution boundary, **not an OS sandbox**. The child still
+│  runs as the same user and may access filesystem, network, OS credentials, and
+Implemented and verified the trusted-handler subprocess hardening.
+
+Changed files
+- src/yantra/tools/subprocess_boundary.py: parent-side handler allowlist pre-check against WORKER_HANDLER_IDS before any workspace or process is created; per-invocation private temp cwd (mkdtemp) passed to the fixed child; shielded, off-loop removal after child termination on success/timeout/failure/cancellation; overridable _create_worker_workspace/_remove_worker_workspace hooks; _spawn_worker(workspace) now takes the workspace.
+- src/yantra/tools/execution.py: added ExecutionResultStatus.CLEANUP_FAILURE.
+- src/yantra/tools/executor.py: CLEANUP_FAILURE maps to tool_worker_cleanup_failed.
+- tests/unit/test_v1_restricted_worker.py (new): unknown handler spawns nothing (direct boundary call); concurrent real invocations get distinct private cwds that existed during spawn and are gone afterward; synthetic secret and PYTHONPATH excluded from the child env; timeout and cancellation remove the directory; simulated removal failure yields CLEANUP_FAILURE / tool_worker_cleanup_failed with no value; workspace creation failure returns STARTUP_FAILURE without spawning.
+- tests/unit/test_execution_boundary.py: only the two _spawn_worker fixtures updated for the new workspace parameter (permitted by the brief).
+- docs/security/secure-tool-runtime.md: pre-launch allowlist, temp cwd lifecycle, explicit cleanup-failure status, cancellation caveat that no result channel exists, and an explicit "lifecycle separation, not isolation" statement plus guarantees-matrix row.
+
+Verification actually run (macOS arm64, uv Python 3.12.15)
+- pytest tests/unit/test_v1_restricted_worker.py tests/unit/test_execution_boundary.py: 21 passed
+- pytest new + test_agent_engine + test_v1_tool_contract + test_v1_tool_grants: 138 passed
+- full suite: 1231 passed
+- uv run ruff check .: passed; ruff format --check on the five touched files: passed
+- uv run pyright (strict, src): 0 errors, 0 warnings
+
+Assumptions / boundaries
+- Unknown handler is treated as a startup/configuration failure (STARTUP_FAILURE) and is rejected before workspace creation, so no child and no temp directory exist.
+- Cleanup failure deliberately replaces an otherwise successful outcome; the boundary returns no value rather than implying the workspace was released.
+- Cancellation still attempts removal but cannot report failure (no result channel); documented.
+- Still lifecycle separation only: no process-group/descendant kill, no filesystem/network/CPU limits, no OS sandbox; no platform claim beyond local macOS verification. dream_build.md untouched.
+
+LANE NOTES
+- Domain: workspace-execution. No commit/push performed.
+- The repo is being edited concurrently by another lane (src/yantra/tools/registry.py, docs/architecture/scoped-http-read.md, docs/security/draft-only-mail.md, new http_read_tool files, new draft-registry tests). I did not touch those. One intermediate test run transiently saw another lane's in-flight rewrite of execution.py; the final verified state above includes my changes intact.
+
+session_id: local-b297dd2ac17d07759a8f238dd42f65c6f3d98a379917a54d619e061e54cd380f
+EXIT=0

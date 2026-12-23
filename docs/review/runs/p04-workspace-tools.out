@@ -1,0 +1,537 @@
+FORCE lane workspace-execution--2 fresh session (idle limit)
+│ src/yantra/tools/workspace_tools.py
+│ @@ -0,0 +1,530 @@
+│ +"""Registered read-only tools over one host-owned scoped workspace root.
+│ +
+│ +Scope
+│ +-----
+│ +This module exposes the read half of the F06 workspace primitives
+│ +(``yantra.tools.workspace``) through ordinary trusted tool registrations, as
+│ +required by the approved specification (§9.3 local filesystem and coding
+│ +tools; §9.7 workspace concurrency and verified host isolation).
+│ +
+│ +* The application constructs the root, constructs these definitions and
+│ +  registers them explicitly. Importing this module registers nothing, opens
+│ +  nothing, and probes no filesystem capability.
+│ +* Model input selects only a workspace-relative path. The root, owner,
+│ +  permission scopes, limits and policy are fixed by the host at construction
+│ +  time and are not represented in any input schema.
+│ +* Every read is bounded twice: by ``WorkspaceLimits`` on the root and by the
+│ +  tool-level ``WorkspaceReadLimits``/registry output ceiling. A result that
+│ +  cannot be represented within the declared canonical-JSON output ceiling is
+│ +  reported as a bounded denial instead of being truncated silently.
+│ +* Results are portable, normalized observations: ``/``-separated relative
+│ +  paths, strictly decoded UTF-8 text, a SHA-256 digest and a byte count.
+│ +* Denials are bounded codes with fixed messages. They never contain the
+│ +  canonical root path, raw OS errors, file content or the rejected input.
+│ +
+│ +What this module deliberately does not do
+│ +-----------------------------------------
+│ +* It registers no write, patch, command or process tool. Writes remain direct
+│ +  ``WorkspaceRoot`` primitives until a durable effect journal exists.
+│ +* It does not activate, probe, or repair the workspace root, and it does not
+│ +  install itself into any registry.
+│ +* Reading a file here is a trusted in-process observation, not an isolation
+│ +  boundary; this module adds no OS-level guarantees of its own.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +from collections.abc import Callable, Mapping
+│ +from dataclasses import dataclass
+│ +from enum import StrEnum
+│ +from typing import Final, Self, TypeVar
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, model_validator
+│ +
+│ +from yantra.core.errors import YantraError
+│ +from yantra.core.serialization import (
+│ +    MAX_CANONICAL_BYTES,
+│ +    CanonicalJSONError,
+│ +    CanonicalJSONLimitError,
+│ +    canonical_json_dumps,
+│ +)
+│ +from yantra.tools.base import (
+│ +    TOOL_OUTPUT_SCHEMA_VERSION,
+│ +    ExecutionMode,
+│ +    SideEffect,
+│ +    ToolDefinition,
+│ +)
+│ +from yantra.tools.policy import ToolRiskLevel
+│ +from yantra.tools.registry import ToolRegistry
+│ +from yantra.tools.workspace import WorkspaceError, WorkspaceRoot
+│ +
+│ +READ_FILE_TOOL_NAME: Final = "workspace.read_file"
+│ +READ_FILES_TOOL_NAME: Final = "workspace.read_files"
+│ +WORKSPACE_READ_SCOPE: Final = "filesystem.read"
+│ +
+│ +DEFAULT_MAX_FILE_BYTES: Final = 65_536
+│ +DEFAULT_MAX_TOTAL_BYTES: Final = 98_304
+│ +DEFAULT_MAX_FILES: Final = 8
+│ +DEFAULT_MAX_OUTPUT_BYTES: Final = 262_144
+│ +
+│ +# Absolute schema ceiling for one batch, independent of the configured limit.
+│ +MAX_BATCH_PATHS: Final = 64
+│ +_MAX_PATH_FIELD_LENGTH: Final = 4096
+│ +
+│ +
+│ +class WorkspaceToolConfigurationError(YantraError):
+│ +    """The host supplied an incoherent tool-level limit set."""
+│ +
+│ … omitted 452 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/tools/workspace_tools.py
+│ @@ -216,9 +216,7 @@
+│
+│      model_config = ConfigDict(extra="forbid", frozen=True)
+│
+│ -    relative_paths: tuple[
+│ -        str, ...
+│ -    ] = Field(  # noqa: UP006 - explicit tuple keeps the exported schema simple
+│ +    relative_paths: tuple[str, ...] = Field(
+│          min_length=1,
+│          max_length=MAX_BATCH_PATHS,
+│          description="Distinct paths relative to the workspace root, in requested order.",
+│ src/yantra/tools/workspace_tools.py
+│ @@ -324,7 +324,10 @@
+│  _ObservationT = TypeVar("_ObservationT", bound=BaseModel)
+│
+│
+│ -def _fits_output_ceiling(observation: _ObservationT, max_output_bytes: int) -> bool:
+│ +_ObservationT = TypeVar("_ObservationT", bound=BaseModel)
+│ +
+│ +
+│ +def _fits_output_ceiling(observation: BaseModel, max_output_bytes: int) -> bool:
+│      """Pre-check the exact envelope the executor will bound-check."""
+│      try:
+│          canonical_json_dumps(
+│ src/yantra/tools/workspace_tools.py
+│ @@ -319,12 +319,6 @@
+│          if code < 0x20 or code == 0x7F:
+│              return None
+│      return text
+│ -
+│ -
+│ -_ObservationT = TypeVar("_ObservationT", bound=BaseModel)
+│ -
+│ -
+│ -_ObservationT = TypeVar("_ObservationT", bound=BaseModel)
+│
+│
+│  def _fits_output_ceiling(observation: BaseModel, max_output_bytes: int) -> bool:
+│ src/yantra/tools/workspace_tools.py
+│ @@ -38,7 +38,7 @@
+│  from collections.abc import Callable, Mapping
+│  from dataclasses import dataclass
+│  from enum import StrEnum
+│ -from typing import Final, Self, TypeVar
+│ +from typing import Final, Self
+│
+│  from pydantic import BaseModel, ConfigDict, Field, model_validator
+│
+│ tests/unit/test_v1_workspace_tools.py
+│ @@ -0,0 +1,459 @@
+│ +"""Red-first tests for registered scoped workspace read tools.
+│ +
+│ +Every fixture uses a temporary root. The tests assert only the controls this
+│ +module actually provides: host-owned root binding, relative-only input,
+│ +bounded normalized observations, bounded denials, and no registration or
+│ +filesystem activation at construction time.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import json
+│ +from collections.abc import Sequence
+│ +from pathlib import Path
+│ +from typing import Any
+│ +from uuid import uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.contracts import ProviderCapabilities
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
+│ +from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.runtime import AgentExecutionEngine, AgentRunConfig
+│ +from yantra.tools import PolicyContext, SideEffect, ToolDefinition, ToolExecutor, ToolRegistry
+│ +from yantra.tools import workspace
+│ +from yantra.tools.workspace import (
+│ +    WorkspaceLimits,
+│ +    WorkspaceRoot,
+│ +    WorkspaceUnsupportedError,
+│ +)
+│ +from yantra.tools.workspace_tools import (
+│ +    READ_FILES_TOOL_NAME,
+│ +    READ_FILE_TOOL_NAME,
+│ +    WORKSPACE_READ_SCOPE,
+│ +    WorkspaceReadDenialCode,
+│ +    WorkspaceReadLimits,
+│ +    WorkspaceReadObservationStatus,
+│ +    WorkspaceToolConfigurationError,
+│ +    build_workspace_read_tools,
+│ +    effective_read_limits,
+│ +    register_workspace_read_tools,
+│ +)
+│ +
+│ +OWNER = uuid4()
+│ +_READ_SCOPES = frozenset({WORKSPACE_READ_SCOPE})
+│ +_TABLE = b"first line\nsecond line\n"
+│ +
+│ +requires_workspace_read = pytest.mark.skipif(
+│ +    not workspace.workspace_capabilities().safe_read,
+│ +    reason="host lacks the required workspace filesystem primitives",
+│ +)
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Harness.
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +class SequenceProvider:
+│ +    """Return scripted tool calls once, then a final text answer."""
+│ +
+│ +    provider_id = "workspace-tools-test"
+│ +    capabilities = ProviderCapabilities(tool_calling=True, token_usage=True)
+│ +
+│ +    def __init__(self, calls: Sequence[ToolCall]) -> None:
+│ +        self.calls = calls
+│ +        self.requests: list[ModelRequest] = []
+│ +
+│ +    async def complete(self, request: ModelRequest) -> ModelResponse:
+│ +        self.requests.append(request)
+│ +        observed = any(message.role == MessageRole.TOOL for message in request.messages)
+│ +        message = (
+│ +            Message(role=MessageRole.ASSISTANT, content=(TextContent(text="done"),))
+│ +            if observed
+│ +            else Message(role=MessageRole.ASSISTANT, tool_calls=tuple(self.calls))
+│ … omitted 381 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_workspace_tools.py
+│ @@ -18,6 +18,7 @@
+│  import pytest
+│
+│  from yantra.core.contracts import ProviderCapabilities
+│ +from yantra.core.errors import ToolValidationError
+│  from yantra.core.identity import Principal, TrustLevel
+│  from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
+│  from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│ @@ -26,11 +27,7 @@
+│  from yantra.runtime import AgentExecutionEngine, AgentRunConfig
+│  from yantra.tools import PolicyContext, SideEffect, ToolDefinition, ToolExecutor, ToolRegistry
+│  from yantra.tools import workspace
+│ -from yantra.tools.workspace import (
+│ -    WorkspaceLimits,
+│ -    WorkspaceRoot,
+│ -    WorkspaceUnsupportedError,
+│ -)
+│ +from yantra.tools.workspace import WorkspaceLimits, WorkspaceRoot, WorkspaceUnsupportedError
+│  from yantra.tools.workspace_tools import (
+│      READ_FILES_TOOL_NAME,
+│      READ_FILE_TOOL_NAME,
+│ @@ -104,9 +101,7 @@
+│
+│
+│  def root_for(path: Path, **limit_overrides: object) -> WorkspaceRoot:
+│ -    return WorkspaceRoot.open(
+│ -        path, owner_id=OWNER, limits=workspace_limits(**limit_overrides)
+│ -    )
+│ +    return WorkspaceRoot.open(path, owner_id=OWNER, limits=workspace_limits(**limit_overrides))
+│
+│
+│  def config(
+│ @@ -143,13 +138,18 @@
+│      raise AssertionError(f"tool {name!r} was not built")
+│
+│
+│ +def as_mapping(value: object) -> dict[str, Any]:
+│ +    assert isinstance(value, dict)
+│ +    return value
+│ +
+│ +
+│  def invoke(tool: ToolDefinition, arguments: dict[str, Any]) -> dict[str, Any]:
+│      """Run the registered handler through its declared input/output contract."""
+│      assert tool.executor is not None
+│      validated = tool.validate_input(arguments)
+│      output = tool.validate_output(tool.executor(validated))
+│      assert hasattr(output, "model_dump")
+│ -    return output.model_dump(mode="json")
+│ +    return as_mapping(output.model_dump(mode="json"))
+│
+│
+│  # ---------------------------------------------------------------------------
+│ @@ -159,13 +159,11 @@
+│
+│  @requires_workspace_read
+│  async def test_engine_delivers_bounded_typed_read(tmp_path: Path) -> None:
+│ -    (tmp_path / "notes.txt").write_text(_TABLE.decode("utf-8"), encoding="utf-8")
+│ +    (tmp_path / "notes.txt").write_bytes(_TABLE)
+│      root = root_for(tmp_path)
+│      registry = ToolRegistry()
+│      register_workspace_read_tools(registry, root)
+│ -    provider = SequenceProvider(
+│ -        (call(READ_FILE_TOOL_NAME, {"relative_path": "notes.txt"}),)
+│ -    )
+│ +    provider = SequenceProvider((call(READ_FILE_TOOL_NAME, {"relative_path": "notes.txt"}),))
+│
+│      result = await make_engine(provider, registry).run(
+│          config((READ_FILE_TOOL_NAME,), context=PolicyContext(granted_scopes=_READ_SCOPES))
+│ @@ -174,13 +172,14 @@
+│      assert result.tool_results
+│      observation = result.tool_results[0]
+│      assert observation.is_error is False
+│ -    payload = observation.result
+│ +    payload = as_mapping(observation.result)
+│      assert payload["status"] == WorkspaceReadObservationStatus.OK.value
+│      assert payload["denial"] is None
+│ -    assert payload["file"]["relative_path"] == "notes.txt"
+│ -    assert payload["file"]["text"] == _TABLE.decode("utf-8")
+│ -    assert payload["file"]["sha256"] == hashlib.sha256(_TABLE).hexdigest()
+│ … omitted 227 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_workspace_tools.py
+│ @@ -110,7 +110,7 @@
+│      context: PolicyContext | None = None,
+│  ) -> AgentRunConfig:
+│      return AgentRunConfig(
+│ -        model="workspace-tools/model",
+│ +        model="workspace-tools-test/model",
+│          messages=(Message(role=MessageRole.USER, content=(TextContent(text="run"),)),),
+│          max_steps=3,
+│          max_tool_calls=4,
+│ tests/unit/test_v1_workspace_tools.py
+│ @@ -405,8 +405,8 @@
+│      assert registry.list() == ()
+│      register_workspace_read_tools(registry, root_for(tmp_path))
+│      assert [tool.name for tool in registry.list()] == [
+│ +        READ_FILE_TOOL_NAME,
+│          READ_FILES_TOOL_NAME,
+│ -        READ_FILE_TOOL_NAME,
+│      ]
+│
+│
+│ tests/unit/test_v1_workspace_tools.py
+│ @@ -319,6 +319,22 @@
+│
+│
+│  @requires_workspace_read
+│ +def test_output_ceiling_denies_text_that_would_exceed_it(tmp_path: Path) -> None:
+│ +    # The file fits the byte cap, but JSON escaping pushes the delivered
+│ +    # observation past the declared output ceiling.
+│ +    (tmp_path / "quotes.txt").write_text('"' * 60, encoding="utf-8")
+│ +    limits = WorkspaceReadLimits(max_file_bytes=64, max_total_bytes=64, max_output_bytes=128)
+│ +    tool = tool_named(
+│ +        build_workspace_read_tools(root_for(tmp_path), limits=limits), READ_FILE_TOOL_NAME
+│ +    )
+│ +
+│ +    payload = invoke(tool, {"relative_path": "quotes.txt"})
+│ +
+│ +    assert payload["status"] == WorkspaceReadObservationStatus.DENIED.value
+│ +    assert as_mapping(payload["denial"])["code"] == WorkspaceReadDenialCode.LIMIT_EXCEEDED.value
+│ +
+│ +
+│ +@requires_workspace_read
+│  def test_batch_over_file_limit_is_denied_without_partial_content(tmp_path: Path) -> None:
+│      (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
+│      (tmp_path / "b.txt").write_text("beta\n", encoding="utf-8")
+│ tests/unit/test_v1_workspace_tools.py
+│ @@ -405,6 +405,7 @@
+│      for tool in tools:
+│          assert tool.side_effect is SideEffect.READ_ONLY
+│          assert tool.permission_scopes == _READ_SCOPES
+│ +        assert tool.max_output_bytes == WorkspaceReadLimits().max_output_bytes
+│          schema = tool.input_model.model_json_schema()
+│          assert set(schema["properties"]) in ({"relative_path"}, {"relative_paths"})
+│          rendered = json.dumps(schema)
+│ docs/architecture/scoped-workspace.md
+│ @@ -93,6 +93,43 @@
+│  failed (reported as `False`, not hidden). `atomic_commit` is always `True` for
+│  a successful call because each mode commits with a single link or replace.
+│
+│ +## Registered read tools (`yantra.tools.workspace_tools`)
+│ +
+│ +The primitives above are exposed to the agent loop through ordinary trusted
+│ +registrations. The host, not the model, owns every authorization fact:
+│ +
+│ +* The application constructs `WorkspaceRoot` itself, then either calls
+│ +  `build_workspace_read_tools(root, limits=...)` and registers the result with
+│ +  an explicit `ToolRegistry.register(...)`, or calls
+│ +  `register_workspace_read_tools(registry, root, ...)`.
+│ +* Constructing definitions performs no read, no capability probe and no
+│ +  registration; importing the module does nothing to a registry.
+│ +* Input schemas contain only the relative path fields. There is no field for
+│ +  the root, owner, scopes, limits or policy, so model text cannot select them.
+│ +* Both tools declare the `filesystem.read` scope, `read_only` side effect and
+│ +  low risk. No write, patch, command or process tool is registered here.
+│ +
+│ +| Tool | Input | Observation |
+│ +|---|---|---|
+│ +| `workspace.read_file` | `relative_path` | one `WorkspaceFileObservation` or one denial |
+│ +| `workspace.read_files` | `relative_paths` (bounded batch) | every file or one denial, never partial content |
+│ +
+│ +`WorkspaceReadLimits` sets the tool-level ceilings and intersects them with the
+│ +root's `WorkspaceLimits`: the per-file read cap is the smaller of
+│ +`max_file_bytes`, `max_read_bytes` and the aggregate budget; the batch size is
+│ +the smaller of `max_files` and `max_batch_files`. `max_output_bytes` is declared
+│ +on the `ToolDefinition` and is also checked by the handler against the exact
+│ +canonical-JSON envelope the executor uses, so a delivered observation cannot be
+│ +rejected later by a different ceiling. A value that would not fit is reported
+│ +as `workspace_limit_exceeded` rather than truncated silently.
+│ +
+│ +Observations are portable and normalized: `/`-separated relative paths,
+│ +strictly decoded UTF-8 text (no NUL or C0 control bytes; binary files are
+│ +refused), the SHA-256 digest and the byte count. Denials are one of a fixed set
+│ +of `WorkspaceReadDenialCode` values with fixed messages. They never include the
+│ +canonical root path, raw OS error text, file content, the owner identifier or
+│ +the rejected input.
+│ +
+│  ## Known limitations
+│
+│  * Not an OS sandbox. It does not isolate the process from the host and cannot
+│ docs/architecture/scoped-workspace.md
+│ @@ -142,8 +142,12 @@
+│  * Because `REPLACE` hashes the whole existing file within the byte cap, very
+│    large files are intentionally out of scope for this primitive.
+│  * Durable orchestration, journaling/reconciliation across process restarts,
+│ -  and tool-registry integration are separate later scopes. This module does
+│ -  not persist a journal or reconcile an interrupted rename across crashes.
+│ +  and durable write effects are separate later scopes. This module does not
+│ +  persist a journal or reconcile an interrupted rename across crashes.
+│ +* Only reads are registered as tools. Write, patch and command tools stay
+│ +  unregistered until a durable effect journal can record their effects before
+│ +  dispatch; `WorkspaceRoot.write` remains a direct primitive for trusted host
+│ +  code.
+│
+│  ## Platform parity
+│
+│ src/yantra/tools/workspace_tools.py
+│ @@ -183,7 +183,7 @@
+│      per_file = min(limits.max_file_bytes, root.limits.max_read_bytes, total)
+│      return EffectiveWorkspaceReadLimits(
+│          max_file_bytes=per_file,
+│ -        max_files=min(limits.max_files, root.limits.max_batch_files),
+│ +        max_files=min(limits.max_files, root.limits.max_batch_files, MAX_BATCH_PATHS),
+│          max_total_bytes=total,
+│          max_output_bytes=limits.max_output_bytes,
+│      )
+│ tests/unit/test_v1_workspace_tools.py
+│ @@ -35,6 +35,7 @@
+│  )
+│  from yantra.tools.workspace import WorkspaceLimits, WorkspaceRoot, WorkspaceUnsupportedError
+│  from yantra.tools.workspace_tools import (
+│ +    MAX_BATCH_PATHS,
+│      READ_FILE_TOOL_NAME,
+│      READ_FILES_TOOL_NAME,
+│      WORKSPACE_READ_SCOPE,
+│ tests/unit/test_v1_workspace_tools.py
+│ @@ -445,6 +445,21 @@
+│      assert effective.max_output_bytes == WorkspaceReadLimits().max_output_bytes
+│
+│
+│ +def test_batch_ceiling_never_exceeds_the_declared_schema(tmp_path: Path) -> None:
+│ +    root = root_for(tmp_path, max_batch_files=10_000)
+│ +    effective = effective_read_limits(
+│ +        root,
+│ +        WorkspaceReadLimits(
+│ +            max_file_bytes=1024,
+│ +            max_files=10_000,
+│ +            max_total_bytes=4096,
+│ +            max_output_bytes=8192,
+│ +        ),
+│ +    )
+│ +
+│ +    assert effective.max_files == MAX_BATCH_PATHS
+│ +
+│ +
+│  def test_incoherent_or_zero_limits_are_rejected() -> None:
+│      with pytest.raises(WorkspaceToolConfigurationError):
+│          WorkspaceReadLimits(max_files=0)
+│ src/yantra/tools/workspace_tools.py
+│ @@ -343,7 +343,7 @@
+│          result = root.read(relative_path, max_bytes=max_bytes)
+│      except WorkspaceError as error:
+│          return _denied_file(_denial_code(error))
+│ -    except Exception:  # noqa: BLE001 - any failure must stay bounded and root-free
+│ +    except Exception:  # any failure must stay bounded and root-free
+│          return _denied_file(WorkspaceReadDenialCode.READ_FAILED)
+│      text = _decode_text(result.data)
+│      if text is None:
+│ src/yantra/tools/workspace_tools.py
+│ @@ -353,7 +353,7 @@
+│          file=WorkspaceFileObservation(
+│              relative_path=result.relative_path,
+│              text=text,
+│ -            sha256=hashlib.sha256(result.data).hexdigest(),
+│ +            sha256=result.sha256,
+│              byte_count=result.byte_count,
+│          ),
+│      )
+│ src/yantra/tools/workspace_tools.py
+│ @@ -34,7 +34,6 @@
+│
+│  from __future__ import annotations
+│
+│ -import hashlib
+│  from collections.abc import Callable, Mapping
+│  from dataclasses import dataclass
+│  from enum import StrEnum
+│ docs/architecture/scoped-workspace.md
+│ @@ -167,3 +167,7 @@
+│  without these primitives fails closed instead of degrading to path-only
+│  checks. A local POSIX pass does not establish Windows guarantees; Windows
+│  support requires a verified handle-based backend and its own tests.
+│ +
+│ +The registered read tools inherit exactly these controls: they add no
+│ +filesystem mechanism of their own, and no read-tool test has been run on
+│ +Windows.
+Done. Summary of the lane work.
+
+Changed files (only my scope)
+
+  src/yantra/tools/workspace_tools.py           new  (522 lines)
+  tests/unit/test_v1_workspace_tools.py         new  (26 tests)
+  docs/architecture/scoped-workspace.md         +47/-2 (read-tool section, limits, limitations, parity note)
+
+dream_build.md was not touched; the working tree already carried out-of-scope edits from other lanes (engine.py, executor.py, approvals.py, execution.py, exact-tool-dispatch.md, test_v1_approval_preview.py) and I left all of them alone.
+
+What the module does
+
+  workspace.read_file / workspace.read_files are built by build_workspace_read_tools(root) or explicitly installed by register_workspace_read_tools(registry, root); importing the module registers nothing, opens nothing, probes nothing.
+  Input schemas carry only relative_path / relative_paths. Root, owner, scope (filesystem.read), risk and limits are fixed by the host at construction.
+  Both tools are read_only, low risk, v1, in-process trusted handlers; no write/patch/command tool exists here.
+  Effective caps intersect WorkspaceReadLimits with WorkspaceLimits (per-file, batch count, aggregate bytes). max_output_bytes is declared on the ToolDefinition and pre-checked by the handler against the identical canonical-JSON envelope the executor uses, so a delivered observation cannot be rejected later by a different ceiling; overflow becomes workspace_limit_exceeded, never silent truncation.
+  Observations are normalized: "/" relative path, strict UTF-8 text (NUL/C0 controls refused as workspace_non_text_content), SHA-256, byte count. Denials use a fixed code set with fixed messages; no root path, OS text, owner id, content or rejected input is echoed.
+  Batch is all-or-nothing, so no partial content leaks from a failing set.
+
+Verification actually run (macOS arm64, CPython 3.12.15 via uv)
+
+  uv run pytest tests/unit/test_v1_workspace_tools.py              26 passed
+  focused set (workspace, workspace_tools, exact_dispatch, tool_contract)   99 passed
+  uv run pytest -q                                                1171 passed
+  uv run ruff check on both new files                             clean
+  uv run ruff format --check on both new files                    clean
+  uv run pyright (src, strict)                                    0 errors
+  Independent smoke run through AgentExecutionEngine on a temp root: ok read delivered text+digest+bytes; ../outside.txt -> workspace_path_rejected; NUL binary -> workspace_non_text_content; canonical root absent from every payload.
+  Direct ToolExecutor without an engine claim: tool_not_permitted. Missing scope: denied before the handler with empty provider schema list.
+
+Two honest notes
+
+  Repo-wide `uv run ruff check .` currently reports F821 at tests/unit/test_v1_approval_preview.py:538. That file is untracked and belongs to another lane; I did not modify it. It does not affect pytest (full suite is green).
+  Windows not exercised. The read tools add no filesystem mechanism of their own and inherit the primitive's fail-closed host check; the doc now states this explicitly.
+
+Why some capabilities are unavailable
+
+  Write, patch and command tools are deliberately unregistered: there is still no durable effect journal to record an external or destructive effect before dispatch, so writes stay direct WorkspaceRoot primitives for trusted host code.
+  No process/shell, live egress, HTTP or interaction behavior was touched; this lane is disjoint from those workers.
+
+LANE NOTES for orchestrator review
+
+  Denials are returned as a typed observation (status "denied" plus a fixed code) rather than a raised exception. Raised WorkspaceError would collapse into the executor's generic tool_exception and lose the reason; this keeps the failure bounded and diagnosable without changing executor, registry, base or engine.
+  The output ceiling is intentionally checked twice: declared on the definition and re-derived in-handler from the same envelope, so the two numbers cannot drift.
+  Batch input schema caps at 64 paths absolutely; effective_read_limits additionally clamps the configured count so schema and runtime agree.
+  No commit created.
+
+session_id: local-cb357a3dc5117fbae134c8e31b5747fb3fdee794d2cbf9853ba31c9d0f0983b6
+EXIT=0

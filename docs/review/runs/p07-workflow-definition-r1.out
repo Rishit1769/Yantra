@@ -1,0 +1,731 @@
+FORCE lane workflows fresh session (new lane)
+│ src/yantra/workflows/predicates.py
+│ @@ -0,0 +1,283 @@
+│ +"""Safe, typed predicate AST for workflow conditions (§15.1-§15.2).
+│ +
+│ +Predicates are an explicit data structure, never a string language. There is
+│ +no ``eval``, no regular expression compiled from user input and no code
+│ +execution: a condition is only a bounded tree of comparisons over fields of
+│ +previously completed task results. Construction enforces the nesting depth
+│ +(``MAX_PREDICATE_DEPTH``) and node count (``MAX_PREDICATE_NODES``) bounds.
+│ +
+│ +Evaluation uses three-valued-ish conservative rules: a missing field yields
+│ +``False`` for the leaf comparison and a type mismatch also yields ``False``.
+│ +Composite nodes are ordinary boolean combinations of their children.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Mapping
+│ +from enum import Enum
+│ +from typing import Annotated, Literal, TypeAlias
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+│ +
+│ +MAX_PREDICATE_DEPTH = 8
+│ +MAX_PREDICATE_NODES = 64
+│ +MAX_FIELD_PATH_SEGMENTS = 8
+│ +
+│ +_TASK_ID_PATTERN = r"^[a-z][a-z0-9_-]{0,63}$"
+│ +_SEGMENT_PATTERN = r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$"
+│ +
+│ +
+│ +class PredicateOp(str, Enum):
+│ +    """Comparison operator for a single predicate leaf."""
+│ +
+│ +    EQ = "eq"
+│ +    NE = "ne"
+│ +    LT = "lt"
+│ +    LE = "le"
+│ +    GT = "gt"
+│ +    GE = "ge"
+│ +    IN = "in"
+│ +
+│ +
+│ +class FieldRef(BaseModel):
+│ +    """Reference to a bounded field path of a prior task's output."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    task_id: str = Field(pattern=_TASK_ID_PATTERN)
+│ +    path: tuple[str, ...] = Field(min_length=1, max_length=MAX_FIELD_PATH_SEGMENTS)
+│ +
+│ +    @field_validator("path")
+│ +    @classmethod
+│ +    def segments_are_bounded(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+│ +        import re
+│ +
+│ +        pattern = re.compile(_SEGMENT_PATTERN)
+│ +        for segment in values:
+│ +            if pattern.fullmatch(segment) is None:
+│ +                raise ValueError("invalid field path segment")
+│ +        return values
+│ +
+│ +
+│ +class ComparePredicate(BaseModel):
+│ +    """Compare one field reference against a literal JSON value."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    kind: Literal["compare"] = "compare"
+│ +    op: PredicateOp
+│ +    left: FieldRef
+│ +    right: JsonValue
+│ +
+│ +
+│ +class AllPredicate(BaseModel):
+│ +    """Logical conjunction over one or more child predicates."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    kind: Literal["all"] = "all"
+│ … omitted 205 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/workflows/definition.py
+│ @@ -0,0 +1,384 @@
+│ +"""Typed, versioned, immutable workflow definition model (§15.1-§15.2).
+│ +
+│ +A workflow is a bounded DAG of typed tasks with explicit dependencies, inputs,
+│ +conditions, timeout and step allocations. This module implements definition
+│ +parsing and validation only; scheduling and execution are not implemented
+│ +here. Every structural invariant that can be checked from the definition is
+│ +enforced before any work starts:
+│ +
+│ +* unique task ids matching the bounded identifier pattern;
+│ +* dependencies that exist, with no cycles (repetition is expressed only via
+│ +  :class:`BoundedRepeat`, never as a graph cycle);
+│ +* bounded task count, fan-out, nesting depth and repeated iterations;
+│ +* the sum of task step allocations within the workflow step budget;
+│ +* conditions and input bindings that reference only transitive dependencies'
+│ +  outputs;
+│ +* optional nested workflow validation through a trusted resolver, rejecting
+│ +  nested cycles and excessive depth.
+│ +
+│ +All semantic failures raise one typed :class:`WorkflowValidationError` with a
+│ +fixed message that never echoes caller-provided strings.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import heapq
+│ +import re
+│ +from collections.abc import Callable, Mapping
+│ +from enum import Enum
+│ +from types import MappingProxyType
+│ +from typing import Annotated, Any, Literal, TypeAlias, cast
+│ +
+│ +from pydantic import (
+│ +    BaseModel,
+│ +    ConfigDict,
+│ +    Field,
+│ +    JsonValue,
+│ +    field_serializer,
+│ +    field_validator,
+│ +    model_validator,
+│ +)
+│ +
+│ +from yantra.core.errors import YantraError
+│ +from yantra.workflows.predicates import (
+│ +    FieldRef,
+│ +    PredicateNode,
+│ +    predicate_field_refs,
+│ +    validate_predicate_bounds,
+│ +)
+│ +
+│ +MAX_WORKFLOW_TASKS = 256
+│ +MAX_FAN_OUT = 32
+│ +MAX_DEPTH = 8
+│ +MAX_REPEAT_ITERATIONS = 16
+│ +MAX_TASK_TIMEOUT_SECONDS = 86_400.0
+│ +
+│ +_WORKFLOW_ID_PATTERN = r"^[a-z][a-z0-9_-]{0,63}$"
+│ +_TASK_ID_PATTERN = r"^[a-z][a-z0-9_-]{0,63}$"
+│ +_AGENT_REF_PATTERN = r"^[a-z][a-z0-9_-]{0,63}@[1-9][0-9]{0,5}$"
+│ +_TOOL_NAME_PATTERN = r"^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$"
+│ +_INPUT_KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+│ +
+│ +
+│ +class WorkflowValidationError(YantraError):
+│ +    """A workflow definition violated a structural or policy invariant."""
+│ +
+│ +    code = "workflow_validation_error"
+│ +
+│ +    def __init__(self, message: str = "invalid workflow definition") -> None:
+│ +        super().__init__(message)
+│ +
+│ +
+│ +class JoinPolicy(str, Enum):
+│ +    """Explicit failure policy for a join node."""
+│ +
+│ +    FAIL_FAST = "fail_fast"
+│ +    SKIP_DEPENDENTS = "skip_dependents"
+│ +    CONTINUE_PARTIAL = "continue_partial"
+│ +
+│ … omitted 306 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/workflows/predicates.py
+│ @@ -13,9 +13,9 @@
+│
+│  from __future__ import annotations
+│
+│ -from collections.abc import Mapping
+│ +from collections.abc import Mapping, Sequence
+│  from enum import Enum
+│ -from typing import Annotated, Literal, TypeAlias
+│ +from typing import Annotated, Any, Literal, TypeAlias, cast
+│
+│  from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+│
+│ src/yantra/workflows/predicates.py
+│ @@ -209,13 +209,13 @@
+│      if left_family in ("null", "bool", "number", "string"):
+│          return bool(left == right)
+│      if left_family == "array":
+│ -        left_seq = list(left) if isinstance(left, (list, tuple)) else []
+│ -        right_seq = list(right) if isinstance(right, (list, tuple)) else []
+│ +        left_seq = _as_sequence(left)
+│ +        right_seq = _as_sequence(right)
+│          if len(left_seq) != len(right_seq):
+│              return False
+│          return all(_json_equal(a, b) for a, b in zip(left_seq, right_seq, strict=True))
+│ -    left_map = left if isinstance(left, Mapping) else {}
+│ -    right_map = right if isinstance(right, Mapping) else {}
+│ +    left_map = _as_mapping(left)
+│ +    right_map = _as_mapping(right)
+│      if set(left_map.keys()) != set(right_map.keys()):
+│          return False
+│      return all(_json_equal(left_map[key], right_map[key]) for key in left_map)
+│ src/yantra/workflows/predicates.py
+│ @@ -201,6 +201,24 @@
+│      return None
+│
+│
+│ +def _as_sequence(value: object) -> tuple[object, ...]:
+│ +    if isinstance(value, (list, tuple)):
+│ +        raw: list[object] | tuple[object, ...] = value
+│ +        return tuple(raw)
+│ +    return ()
+│ +
+│ +
+│ +def _as_mapping(value: object) -> Mapping[str, object]:
+│ +    if isinstance(value, Mapping):
+│ +        mapping: Mapping[object, object] = cast(Mapping[object, object], value)
+│ +        items: dict[str, object] = {}
+│ +        for key, item in mapping.items():
+│ +            if isinstance(key, str):
+│ +                items[key] = item
+│ +        return items
+│ +    return {}
+│ +
+│ +
+│  def _json_equal(left: object, right: object) -> bool:
+│      left_family = _type_family(left)
+│      right_family = _type_family(right)
+│ src/yantra/workflows/predicates.py
+│ @@ -281,7 +281,7 @@
+│      if op is PredicateOp.IN:
+│          if literal_family != "array":
+│              return False
+│ -        items = literal if isinstance(literal, (list, tuple)) else ()
+│ +        items = _as_sequence(literal)
+│          return any(_json_equal(value, item) for item in items)
+│      return False
+│
+│ src/yantra/workflows/predicates.py
+│ @@ -202,9 +202,12 @@
+│
+│
+│  def _as_sequence(value: object) -> tuple[object, ...]:
+│ -    if isinstance(value, (list, tuple)):
+│ -        raw: list[object] | tuple[object, ...] = value
+│ -        return tuple(raw)
+│ +    if isinstance(value, list):
+│ +        list_value: list[object] = cast(list[object], value)
+│ +        return tuple(list_value)
+│ +    if isinstance(value, tuple):
+│ +        tuple_value: tuple[object, ...] = cast(tuple[object, ...], value)
+│ +        return tuple_value
+│      return ()
+│
+│
+│ src/yantra/workflows/predicates.py
+│ @@ -13,9 +13,9 @@
+│
+│  from __future__ import annotations
+│
+│ -from collections.abc import Mapping, Sequence
+│ +from collections.abc import Mapping
+│  from enum import Enum
+│ -from typing import Annotated, Any, Literal, TypeAlias, cast
+│ +from typing import Annotated, Literal, TypeAlias, cast
+│
+│  from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+│
+│ src/yantra/workflows/predicates.py
+│ @@ -13,6 +13,7 @@
+│
+│  from __future__ import annotations
+│
+│ +import re
+│  from collections.abc import Mapping
+│  from enum import Enum
+│  from typing import Annotated, Literal, TypeAlias, cast
+│ src/yantra/workflows/predicates.py
+│ @@ -51,8 +51,6 @@
+│      @field_validator("path")
+│      @classmethod
+│      def segments_are_bounded(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+│ -        import re
+│ -
+│          pattern = re.compile(_SEGMENT_PATTERN)
+│          for segment in values:
+│              if pattern.fullmatch(segment) is None:
+│ src/yantra/workflows/definition.py
+│ @@ -27,7 +27,7 @@
+│  from collections.abc import Callable, Mapping
+│  from enum import Enum
+│  from types import MappingProxyType
+│ -from typing import Annotated, Any, Literal, TypeAlias, cast
+│ +from typing import Annotated, Any, Literal, NoReturn, TypeAlias, cast
+│
+│  from pydantic import (
+│      BaseModel,
+│ src/yantra/workflows/definition.py
+│ @@ -146,7 +146,7 @@
+│      if isinstance(value, (FieldRef, LiteralInput)):
+│          return value
+│      if isinstance(value, Mapping):
+│ -        mapping: Mapping[object, object] = value
+│ +        mapping: Mapping[object, object] = cast(Mapping[object, object], value)
+│          keys = set(mapping.keys())
+│          if keys == {"task_id", "path"}:
+│              return dict(mapping)
+│ src/yantra/workflows/definition.py
+│ @@ -184,7 +184,7 @@
+│              raw["target"] = {"kind": "agent", "agent": agent_ref}
+│          inputs = raw.get("inputs")
+│          if isinstance(inputs, Mapping):
+│ -            raw_inputs: Mapping[object, object] = inputs
+│ +            raw_inputs: Mapping[object, object] = cast(Mapping[object, object], inputs)
+│              normalized: dict[str, object] = {}
+│              for key, value in raw_inputs.items():
+│                  normalized[str(key)] = _normalize_input_value(value)
+│ src/yantra/workflows/definition.py
+│ @@ -225,7 +225,7 @@
+│  WorkflowResolver: TypeAlias = Callable[[str, int], WorkflowDefinition | None]
+│
+│
+│ -def _fail(reason: str) -> None:
+│ +def _fail(reason: str) -> NoReturn:
+│      raise WorkflowValidationError(reason)
+│
+│
+│ src/yantra/workflows/definition.py
+│ @@ -370,8 +370,6 @@
+│      resolver: WorkflowResolver | None = None,
+│  ) -> None:
+│      """Validate a workflow definition and optional nested workflow graph."""
+│ -    if not isinstance(defn, WorkflowDefinition):
+│ -        _fail("invalid workflow definition")
+│      _validate_structure(defn)
+│      if resolver is None:
+│          return
+│ src/yantra/workflows/__init__.py
+│ @@ -0,0 +1,83 @@
+│ +"""Typed, versioned, bounded workflow definitions (§15.1-§15.2).
+│ +
+│ +This package currently implements the immutable workflow definition model,
+│ +predicate AST and definition validation only. Graph scheduling, resource
+│ +reservation, execution and persistent schedule admission are not implemented
+│ +here.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from yantra.workflows.definition import (
+│ +    MAX_DEPTH,
+│ +    MAX_FAN_OUT,
+│ +    MAX_REPEAT_ITERATIONS,
+│ +    MAX_TASK_TIMEOUT_SECONDS,
+│ +    MAX_WORKFLOW_TASKS,
+│ +    AgentTarget,
+│ +    BoundedRepeat,
+│ +    InputValue,
+│ +    JoinPolicy,
+│ +    LiteralInput,
+│ +    TaskTarget,
+│ +    ToolTarget,
+│ +    WorkflowBudget,
+│ +    WorkflowDefinition,
+│ +    WorkflowResolver,
+│ +    WorkflowTarget,
+│ +    WorkflowTask,
+│ +    WorkflowValidationError,
+│ +    topological_order,
+│ +    validate_workflow,
+│ +)
+│ +from yantra.workflows.predicates import (
+│ +    MAX_FIELD_PATH_SEGMENTS,
+│ +    MAX_PREDICATE_DEPTH,
+│ +    MAX_PREDICATE_NODES,
+│ +    AllPredicate,
+│ +    AnyPredicate,
+│ +    ComparePredicate,
+│ +    FieldRef,
+│ +    NotPredicate,
+│ +    PredicateNode,
+│ +    PredicateOp,
+│ +    evaluate_predicate,
+│ +    predicate_field_refs,
+│ +    validate_predicate_bounds,
+│ +)
+│ +
+│ +__all__ = [
+│ +    "MAX_DEPTH",
+│ +    "MAX_FAN_OUT",
+│ +    "MAX_FIELD_PATH_SEGMENTS",
+│ +    "MAX_PREDICATE_DEPTH",
+│ +    "MAX_PREDICATE_NODES",
+│ +    "MAX_REPEAT_ITERATIONS",
+│ +    "MAX_TASK_TIMEOUT_SECONDS",
+│ +    "MAX_WORKFLOW_TASKS",
+│ +    "AgentTarget",
+│ +    "AllPredicate",
+│ +    "AnyPredicate",
+│ +    "BoundedRepeat",
+│ +    "ComparePredicate",
+│ +    "FieldRef",
+│ +    "InputValue",
+│ +    "JoinPolicy",
+│ +    "LiteralInput",
+│ +    "NotPredicate",
+│ +    "PredicateNode",
+│ +    "PredicateOp",
+│ +    "TaskTarget",
+│ +    "ToolTarget",
+│ +    "WorkflowBudget",
+│ +    "WorkflowDefinition",
+│ +    "WorkflowResolver",
+│ +    "WorkflowTarget",
+│ +    "WorkflowTask",
+│ +    "WorkflowValidationError",
+│ +    "evaluate_predicate",
+│ … omitted 5 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_workflow_definition.py
+│ @@ -0,0 +1,427 @@
+│ +"""Red-first contracts for typed workflow definitions and bounded predicates (§15.1-§15.2)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from typing import Any
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.workflows import (
+│ +    MAX_DEPTH,
+│ +    MAX_FAN_OUT,
+│ +    MAX_PREDICATE_DEPTH,
+│ +    MAX_PREDICATE_NODES,
+│ +    MAX_REPEAT_ITERATIONS,
+│ +    MAX_WORKFLOW_TASKS,
+│ +    AgentTarget,
+│ +    AllPredicate,
+│ +    AnyPredicate,
+│ +    ComparePredicate,
+│ +    FieldRef,
+│ +    JoinPolicy,
+│ +    LiteralInput,
+│ +    NotPredicate,
+│ +    PredicateOp,
+│ +    ToolTarget,
+│ +    WorkflowDefinition,
+│ +    WorkflowTarget,
+│ +    WorkflowTask,
+│ +    WorkflowValidationError,
+│ +    evaluate_predicate,
+│ +    topological_order,
+│ +    validate_predicate_bounds,
+│ +    validate_workflow,
+│ +)
+│ +
+│ +EXAMPLE: dict[str, Any] = {
+│ +    "workflow_id": "client-meeting",
+│ +    "version": 1,
+│ +    "budget": {"max_steps": 20, "max_parallel": 2, "max_depth": 2},
+│ +    "tasks": [
+│ +        {"id": "find_mail", "agent": "mail-reader@1"},
+│ +        {"id": "check_calendar", "depends_on": ["find_mail"], "agent": "scheduler@1"},
+│ +        {"id": "propose_event", "depends_on": ["check_calendar"], "agent": "scheduler@1"},
+│ +        {
+│ +            "id": "reply",
+│ +            "depends_on": ["propose_event"],
+│ +            "condition": {
+│ +                "kind": "compare",
+│ +                "op": "eq",
+│ +                "left": {"task_id": "propose_event", "path": ["confirmed"]},
+│ +                "right": True,
+│ +            },
+│ +            "agent": "mail-writer@1",
+│ +        },
+│ +    ],
+│ +}
+│ +
+│ +
+│ +def _task(task_id: str, **extra: Any) -> dict[str, Any]:
+│ +    return {"id": task_id, "agent": f"{task_id}-agent@1", **extra}
+│ +
+│ +
+│ +def _definition(tasks: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+│ +    return {
+│ +        "workflow_id": "wf",
+│ +        "version": 1,
+│ +        "budget": {"max_steps": 50, "max_parallel": 2, "max_depth": 2},
+│ +        "tasks": tasks,
+│ +        **extra,
+│ +    }
+│ +
+│ +
+│ +def _compare(**overrides: Any) -> ComparePredicate:
+│ +    data: dict[str, Any] = {
+│ +        "kind": "compare",
+│ +        "op": "eq",
+│ +        "left": {"task_id": "t", "path": ["value"]},
+│ … omitted 349 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_workflow_definition.py
+│ @@ -324,7 +324,7 @@
+│      with pytest.raises(ValidationError):
+│          FieldRef(task_id="Bad", path=("value",))
+│
+│ -    too_many = AllPredicate(items=tuple(_compare() for _ in range(MAX_PREDICATE_NODES)))
+│ +    too_many = AllPredicate(items=tuple(_compare() for _ in range(MAX_PREDICATE_NODES - 1)))
+│      assert too_many is not None
+│      with pytest.raises(ValidationError):
+│          NotPredicate(item=too_many)  # 65 nodes
+│ tests/unit/test_v1_workflow_definition.py
+│ @@ -58,7 +58,11 @@
+│
+│
+│  def _task(task_id: str, **extra: Any) -> dict[str, Any]:
+│ -    return {"id": task_id, "agent": f"{task_id}-agent@1", **extra}
+│ +    task: dict[str, Any] = {"id": task_id}
+│ +    if "target" not in extra:
+│ +        task["agent"] = f"{task_id}-agent@1"
+│ +    task.update(extra)
+│ +    return task
+│
+│
+│  def _definition(tasks: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+│ tests/unit/test_v1_workflow_definition.py
+│ @@ -136,7 +136,7 @@
+│      assert work.inputs["found"] == FieldRef(task_id="seed", path=("count",))
+│      assert work.join_policy is JoinPolicy.CONTINUE_PARTIAL
+│      assert work.repeat is not None and work.repeat.max_iterations == 3
+│ -    with pytest.raises(ValidationError):
+│ +    with pytest.raises(TypeError):
+│          seed.inputs["other"] = LiteralInput(value=1)  # type: ignore[index]
+│      with pytest.raises(ValidationError):
+│          defn.version = 2  # type: ignore[misc]
+│ tests/unit/test_v1_workflow_definition.py
+│ @@ -143,9 +143,7 @@
+│      with pytest.raises(ValidationError):
+│          WorkflowDefinition.model_validate({**EXAMPLE, "extra": True})
+│      with pytest.raises(ValidationError):
+│ -        WorkflowDefinition.model_validate(
+│ -            _definition([_task("a", target={"kind": "workflow", "workflow_id": "x", "version": 1})])
+│ -        )
+│ +        _task("a", target={"kind": "unknown", "name": "x"})
+│
+│
+│  def test_cycle_is_rejected_with_generic_error() -> None:
+│ tests/unit/test_v1_workflow_definition.py
+│ @@ -143,7 +143,9 @@
+│      with pytest.raises(ValidationError):
+│          WorkflowDefinition.model_validate({**EXAMPLE, "extra": True})
+│      with pytest.raises(ValidationError):
+│ -        _task("a", target={"kind": "unknown", "name": "x"})
+│ +        WorkflowDefinition.model_validate(
+│ +            _definition([_task("a", target={"kind": "unknown", "name": "x"})])
+│ +        )
+│
+│
+│  def test_cycle_is_rejected_with_generic_error() -> None:
+│ src/yantra/workflows/predicates.py
+│ @@ -15,8 +15,8 @@
+│
+│  import re
+│  from collections.abc import Mapping
+│ -from enum import Enum
+│ -from typing import Annotated, Literal, TypeAlias, cast
+│ +from enum import StrEnum
+│ +from typing import Annotated, Literal, cast
+│
+│  from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+│
+│ src/yantra/workflows/predicates.py
+│ @@ -28,7 +28,7 @@
+│  _SEGMENT_PATTERN = r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$"
+│
+│
+│ -class PredicateOp(str, Enum):
+│ +class PredicateOp(StrEnum):
+│      """Comparison operator for a single predicate leaf."""
+│
+│      EQ = "eq"
+│ src/yantra/workflows/predicates.py
+│ @@ -111,7 +111,7 @@
+│          return self
+│
+│
+│ -PredicateNode: TypeAlias = Annotated[
+│ +type PredicateNode = Annotated[
+│      ComparePredicate | AllPredicate | AnyPredicate | NotPredicate,
+│      Field(discriminator="kind"),
+│  ]
+│ src/yantra/workflows/definition.py
+│ @@ -25,7 +25,7 @@
+│  import heapq
+│  import re
+│  from collections.abc import Callable, Mapping
+│ -from enum import Enum
+│ +from enum import StrEnum
+│  from types import MappingProxyType
+│  from typing import Annotated, Any, Literal, NoReturn, TypeAlias, cast
+│
+│ src/yantra/workflows/definition.py
+│ @@ -27,7 +27,7 @@
+│  from collections.abc import Callable, Mapping
+│  from enum import StrEnum
+│  from types import MappingProxyType
+│ -from typing import Annotated, Any, Literal, NoReturn, TypeAlias, cast
+│ +from typing import Annotated, Any, Literal, NoReturn, cast
+│
+│  from pydantic import (
+│      BaseModel,
+│ src/yantra/workflows/definition.py
+│ @@ -69,7 +69,7 @@
+│          super().__init__(message)
+│
+│
+│ -class JoinPolicy(str, Enum):
+│ +class JoinPolicy(StrEnum):
+│      """Explicit failure policy for a join node."""
+│
+│      FAIL_FAST = "fail_fast"
+│ src/yantra/workflows/definition.py
+│ @@ -124,7 +124,7 @@
+│      version: int = Field(ge=1)
+│
+│
+│ -TaskTarget: TypeAlias = Annotated[
+│ +type TaskTarget = Annotated[
+│      AgentTarget | ToolTarget | WorkflowTarget,
+│      Field(discriminator="kind"),
+│  ]
+│ src/yantra/workflows/definition.py
+│ @@ -139,7 +139,7 @@
+│      value: JsonValue
+│
+│
+│ -InputValue: TypeAlias = FieldRef | LiteralInput
+│ +type InputValue = FieldRef | LiteralInput
+│
+│
+│  def _normalize_input_value(value: object) -> object:
+│ src/yantra/workflows/definition.py
+│ @@ -222,7 +222,7 @@
+│          return self
+│
+│
+│ -WorkflowResolver: TypeAlias = Callable[[str, int], WorkflowDefinition | None]
+│ +type WorkflowResolver = Callable[[str, int], WorkflowDefinition | None]
+│
+│
+│  def _fail(reason: str) -> NoReturn:
+│ docs/architecture/workflows.md
+│ @@ -0,0 +1,92 @@
+│ +# Workflows — Typed Definition Model and Validation
+│ +
+│ +Status: **Implemented** — typed, versioned workflow definition model, bounded
+│ +predicate AST and definition validation (`src/yantra/workflows/definition.py`,
+│ +`predicates.py`). **Planned** — graph scheduling, resource reservation,
+│ +execution, result aggregation, persistent schedule admission and recurring
+│ +tasks (§15.2–§15.6); none of that exists in this package yet and no scheduling
+│ +code is imported or invoked by these contracts.
+│ +
+│ +Specification anchors: dream_build.md §15.1–§15.2, §15.5.1 bullet 1
+│ +("Invalid graph, missing dependency and excessive depth are rejected before
+│ +work starts"). No execution or storage is performed here.
+│ +
+│ +## Implemented model
+│ +
+│ +All models are Pydantic v2 frozen models with `extra="forbid"`.
+│ +
+│ +- `WorkflowDefinition` carries `workflow_id`, `version`, a `WorkflowBudget`
+│ +  (`max_steps`, `max_parallel`, `max_depth`) and an ordered tuple of
+│ +  `WorkflowTask` values. `WorkflowDefinition.model_validate` accepts the
+│ +  YAML-shaped dict from §15.1 directly, including the `agent: "name@version"`
+│ +  task shorthand and a typed predicate object as `condition`. No YAML parser
+│ +  is added.
+│ +- `WorkflowTask` carries `id`, `depends_on`, optional `condition`, a typed
+│ +  `target` (`AgentTarget`, `ToolTarget` or `WorkflowTarget`), bounded `inputs`,
+│ +  `timeout_seconds`, `budget_steps`, `join_policy` (default `fail_fast`;
+│ +  alternatives `skip_dependents`, `continue_partial`) and optional
+│ +  `repeat: BoundedRepeat`. `inputs` maps bounded keys to either a `FieldRef`
+│ +  reference to a transitive dependency's output field or an explicit
+│ +  `LiteralInput` JSON value; raw JSON values are normalized to `LiteralInput`.
+│ +  The input mapping is exposed read-only via `MappingProxyType`.
+│ +- Bounds are module constants: `MAX_WORKFLOW_TASKS = 256`,
+│ +  `MAX_FAN_OUT = 32`, `MAX_DEPTH = 8`, `MAX_REPEAT_ITERATIONS = 16`,
+│ +  `MAX_TASK_TIMEOUT_SECONDS = 86400`. Task and workflow identifiers match
+│ +  `^[a-z][a-z0-9_-]{0,63}$`.
+│ +
+│ +## Validation
+│ +
+│ +Validation runs when a `WorkflowDefinition` is constructed and again through
+│ +`validate_workflow(defn, resolver=None)`. Semantic failures raise one typed
+│ +`WorkflowValidationError(YantraError)` with a fixed, generic message; caller
+│ +strings are never echoed.
+│ +
+│ +- Task ids are unique and count is at most `MAX_WORKFLOW_TASKS`.
+│ +- Every `depends_on` entry exists, dependency lists are duplicate-free, self
+│ +  dependencies are rejected and cycles are rejected (Kahn's algorithm through
+│ +  `topological_order`). Repetition is only via `BoundedRepeat`, never a cycle.
+│ +- Per-task dependency count and per-task dependent count are both at most
+│ +  `MAX_FAN_OUT`.
+│ +- The sum of task `budget_steps` does not exceed `budget.max_steps`;
+│ +  `budget.max_parallel >= 1`; `budget.max_depth` is between 1 and `MAX_DEPTH`.
+│ +- Every predicate field reference and every `FieldRef` input binding names a
+│ +  transitive dependency of the task (not itself, a sibling or a successor).
+│ +- `topological_order(defn)` returns a deterministic topological order of task
+│ +  ids with ties broken lexicographically by id.
+│ +
+│ +### Nested workflow validation
+│ +
+│ +`WorkflowTarget` references a pinned `workflow_id@version`. Passing an optional
+│ +trusted `resolver(workflow_id, version) -> WorkflowDefinition | None` to
+│ +`validate_workflow` recursively validates nested definitions, rejects
+│ +unresolved or mismatched resolutions, rejects cycles across nested workflows,
+│ +and rejects nesting beyond either the referencing definition's
+│ +`budget.max_depth` or the hard `MAX_DEPTH` cap. Without a resolver, only the
+│ +outer definition is structurally validated.
+│ +
+│ +## Bounded predicate AST
+│ +
+│ +`src/yantra/workflows/predicates.py` defines a typed AST, not a string
+│ +language and not `eval`/`exec`:
+│ +
+│ +- `FieldRef{task_id, path}` with at most 8 path segments.
+│ +- `ComparePredicate{op, left, right}` with `op` in `eq`, `ne`, `lt`, `le`,
+│ +  `gt`, `ge`, `in`; `right` is a JSON literal.
+│ +- `AllPredicate`, `AnyPredicate`, `NotPredicate` combinators bounded to depth
+│ +  8 and 64 nodes (`MAX_PREDICATE_DEPTH`, `MAX_PREDICATE_NODES`).
+│ +
+│ +`evaluate_predicate(pred, results) -> bool` evaluates against a mapping of task
+│ … omitted 14 diff line(s) across 1 additional file(s)/section(s)
+Files: src/yantra/workflows/__init__.py, definition.py, predicates.py; tests/unit/test_v1_workflow_definition.py; docs/architecture/workflows.md.
+Checks: focused pytest 18 passed; `uv run ruff check .` passed; `ruff format --check .` passed; `uv run pyright` clean (0 errors). Full suite attempt hit 300s timeout (unrelated concurrent lane files present); no commits made.
+Assumptions: MAX_REPEAT_ITERATIONS=16, timeout cap 86400s, budget.max_depth 1..8, task step sum checked raw; nested resolver optional and rejects None/mismatch/cycles/depth; predicate tree bounds fail pydantic ValidationError on standalone construction, semantic graph/ref/budget failures raise WorkflowValidationError with fixed messages.
+LANE NOTES: Pydantic recursive predicate union uses PEP 695 `type PredicateNode`; inputs exposed as MappingProxyType (`LiteralInput` wrapper, raw JSON normalized); `agent: "name@version"` shorthand accepted; `schedule.py` intentionally not created.
+LANE NOTES: Other working-tree changes (pyproject/uv.lock, agents, schedule tests, multi-agent doc) are not from this task.
+
+session_id: local-170a488d7371299ed1b0474d491c02288c490ea1cc32fda40d0925da6ce6217b
+EXIT=0

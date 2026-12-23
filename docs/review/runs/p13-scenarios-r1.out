@@ -1,0 +1,857 @@
+FORCE lane scenarios fresh session (new lane)
+│ tests/scenarios/test_scenario_a_local_coding.py
+│ @@ -0,0 +1,552 @@
+│ +"""Scenario A: local coding and verification across real YANTRA modules.
+│ +
+│ +Offline, deterministic composition of the workflow DAG executor, bounded agent
+│ +delegation tree, scoped workspace root and registered read tool, the real
+│ +subprocess test command and approval/store primitives. Only the temporary Git
+│ +repository, clock-independent test command and synthetic model-free runner are
+│ +test scaffolding; no provider, network or credential is used.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import os
+│ +import subprocess
+│ +import sys
+│ +from dataclasses import dataclass
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from typing import Any
+│ +from uuid import uuid4
+│ +
+│ +import pytest
+│ +from pydantic import BaseModel
+│ +
+│ +from yantra.agents import (
+│ +    AgentBudget,
+│ +    AgentCandidate,
+│ +    AgentDefinition,
+│ +    AgentFactory,
+│ +    AgentTemplate,
+│ +    Delegation,
+│ +    DelegationTree,
+│ +    JoinMode,
+│ +    JoinOutcome,
+│ +    JoinPolicy,
+│ +    ParentAuthority,
+│ +    TaskResult,
+│ +    TaskStatus,
+│ +)
+│ +from yantra.tools import (
+│ +    ApprovalDecision,
+│ +    ApprovalStatus,
+│ +    SideEffect,
+│ +    ToolDefinition,
+│ +    ToolExecutionBoundaryMode,
+│ +    ToolRegistry,
+│ +)
+│ +from yantra.tools.execution import ExecutionResultStatus
+│ +from yantra.tools.subprocess_boundary import SubprocessExecutionBoundary
+│ +from yantra.tools.workspace import WorkspaceLimits, WorkspaceRoot, WorkspaceWriteMode
+│ +from yantra.tools.workspace_tools import (
+│ +    READ_FILE_TOOL_NAME,
+│ +    build_workspace_read_tools,
+│ +    register_workspace_read_tools,
+│ +)
+│ +from yantra.workflows import (
+│ +    NodeState,
+│ +    TaskOutcome,
+│ +    TaskRunRequest,
+│ +    WorkflowDefinition,
+│ +    WorkflowStatus,
+│ +    execute_workflow,
+│ +)
+│ +
+│ +APPROVED_TEST_COMMAND = (
+│ +    sys.executable,
+│ +    "-m",
+│ +    "pytest",
+│ +    "-q",
+│ +    "-p",
+│ +    "no:cacheprovider",
+│ +    "test_calc.py",
+│ +)
+│ +GITHUB_TOOL_NAME = "github.pull_request.create"
+│ +
+│ +
+│ +def _git(repo: Path, *args: str) -> str:
+│ +    completed = subprocess.run(
+│ … omitted 474 diff line(s) across 1 additional file(s)/section(s)
+│ tests/scenarios/test_scenario_a_local_coding.py
+│ @@ -9,6 +9,7 @@
+│
+│  from __future__ import annotations
+│
+│ +import asyncio
+│  import hashlib
+│  import os
+│  import subprocess
+│ tests/scenarios/test_scenario_a_local_coding.py
+│ @@ -296,11 +296,11 @@
+│              return TaskOutcome(output={"diff_sha256": diff_digest, "evidence_ref": ref})
+│
+│          if request.task_id == "verify":
+│ -            proc = await __import__("asyncio").create_subprocess_exec(
+│ +            proc = await asyncio.create_subprocess_exec(
+│                  *APPROVED_TEST_COMMAND,
+│                  cwd=self._repo,
+│ -                stdout=__import__("asyncio").subprocess.PIPE,
+│ -                stderr=__import__("asyncio").subprocess.PIPE,
+│ +                stdout=asyncio.subprocess.PIPE,
+│ +                stderr=asyncio.subprocess.PIPE,
+│                  env={"PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1"},
+│              )
+│              stdout, stderr = await proc.communicate()
+│ tests/scenarios/test_scenario_a_local_coding.py
+│ @@ -421,16 +421,6 @@
+│      )
+│
+│
+│ -@dataclass
+│ -class _RunTestsInput(BaseModel):
+│ -    command: tuple[str, ...]
+│ -
+│ -
+│ -@dataclass
+│ -class _RunTestsOutput(BaseModel):
+│ -    exit_code: int
+│ -
+│ -
+│  async def test_approved_tests_pass_and_workspace_tools_produce_a_diff(tmp_path: Path) -> None:
+│      outcome = await _run_scenario(
+│          tmp_path, implementation="def add(a, b):\n    return a + b\n"
+│ tests/scenarios/test_scenario_a_local_coding.py
+│ @@ -369,7 +369,17 @@
+│      register_workspace_read_tools(registry, root)
+│
+│      definition = _worker_definition()
+│ -    tree = DelegationTree("root", _budget(max_steps=30, max_model_attempts=30, max_tool_attempts=30))
+│ +    tree = DelegationTree(
+│ +        "root",
+│ +        _budget(
+│ +            max_steps=30,
+│ +            max_model_attempts=30,
+│ +            max_tool_attempts=30,
+│ +            max_cost_micros=300,
+│ +            max_parallel=3,
+│ +            max_depth=6,
+│ +        ),
+│ +    )
+│      reservations = await tree.reserve_children(
+│          "root",
+│          [
+│ tests/scenarios/test_scenario_b_phone_assistant.py
+│ @@ -0,0 +1,832 @@
+│ +"""Scenario B: phone email and calendar assistant across real modules.
+│ +
+│ +Offline composition of Telegram/remote ingress, independent local owner
+│ +approval, the calendar contract preview, the SQLite durable effect journal and
+│ +coordinator, the draft-only mail boundary, Gmail connector over a fake MCP
+│ +adapter and the offline relay router. No live account, provider or network is
+│ +used.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import hashlib
+│ +import json
+│ +import os
+│ +import random
+│ +import sqlite3
+│ +from collections.abc import Callable
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from typing import Any, cast
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.events import RunCreatedEvent
+│ +from yantra.core.identity import Principal
+│ +from yantra.integrations.accounts.bindings import AccountBinding
+│ +from yantra.integrations.accounts.policy import ProviderDataPolicy
+│ +from yantra.integrations.accounts.quota import ConnectorQuota, QuotaConfig
+│ +from yantra.integrations.calendar.contract import (
+│ +    CalendarBinding,
+│ +    CalendarEvent,
+│ +    EventMutation,
+│ +    EventResult,
+│ +    EventState,
+│ +    build_event_preview,
+│ +)
+│ +from yantra.integrations.calendar.effects import CalendarEffectExecutor
+│ +from yantra.integrations.mail.drafts import DraftKind, DraftState, MailDraftInput
+│ +from yantra.integrations.mail.gmail import GMAIL_TOOL_SEMANTICS, GmailMcpConnector
+│ +from yantra.integrations.mcp.adapter import (
+│ +    AdapterState,
+│ +    AdapterStatus,
+│ +    AuthorizedExternalCall,
+│ +    CancellationReceipt,
+│ +    ExternalToolDescriptor,
+│ +    ExternalToolResult,
+│ +    ExternalToolStatus,
+│ +    ToolDefinitionPage,
+│ +)
+│ +from yantra.integrations.mcp.catalog import ExternalToolCatalog, TrustedServerConfig
+│ +from yantra.remote.approval import (
+│ +    LocalApprovalBroker,
+│ +    LocalOwnerSession,
+│ +)
+│ +from yantra.remote.contracts import (
+│ +    BindingState,
+│ +    DecisionOutcome,
+│ +    DeliveryState,
+│ +    RelayBinding,
+│ +    RemoteChannel,
+│ +    RemoteCommand,
+│ +    RemoteEnvelope,
+│ +    RemoteResult,
+│ +    RemoteScope,
+│ +    ResultStatus,
+│ +)
+│ +from yantra.remote.ingress import (
+│ +    RemoteIngress,
+│ +    RemoteScopePolicy,
+│ +    ReplayLedger,
+│ +)
+│ +from yantra.remote.relay_core import (
+│ +    RelayEvent,
+│ +    RelayOwnerSettings,
+│ +    RelayOutcome,
+│ +    RelayRouter,
+│ … omitted 754 diff line(s) across 1 additional file(s)/section(s)
+│ tests/scenarios/test_scenario_b_phone_assistant.py
+│ @@ -17,9 +17,6 @@
+│  import sqlite3
+│  from collections.abc import Callable
+│  from datetime import UTC, datetime, timedelta
+│ -from pathlib import Path
+│ -from typing import Any, cast
+│ -from uuid import UUID, uuid4
+│
+│  import pytest
+│
+│ tests/scenarios/test_scenario_b_phone_assistant.py
+│ @@ -15,8 +15,10 @@
+│  import os
+│  import random
+│  import sqlite3
+│ -from collections.abc import Callable
+│  from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from typing import Any, cast
+│ +from uuid import UUID, uuid4
+│
+│  import pytest
+│
+│ tests/scenarios/test_scenario_b_phone_assistant.py
+│ @@ -79,8 +79,6 @@
+│  from yantra.runtime.durable_effects import (
+│      DurableEffectCoordinator,
+│      DurableEffectStatus,
+│ -    ExecutorReceipt,
+│ -    SealedDispatch,
+│  )
+│  from yantra.storage.base import SessionRecord
+│  from yantra.storage.disk_reserve import (
+│ tests/scenarios/test_scenario_b_phone_assistant.py
+│ @@ -111,6 +111,7 @@
+│      approval_preview_digest,
+│  )
+│  from yantra.tools.draft_policy import (
+│ +    MailAuthorizationContext,
+│      MailAuthorizationReason,
+│      MailDraftGrant,
+│      MailDraftOperation,
+│ tests/scenarios/test_scenario_b_phone_assistant.py
+│ @@ -678,7 +678,12 @@
+│          max_occurrences=2,
+│          occurrences_used=0,
+│      )
+│ -    context = MailAuthorizationContextFactory.context()
+│ +    context = MailAuthorizationContext(
+│ +        account=MAIL_ACCOUNT,
+│ +        policy_version=POLICY,
+│ +        grant_epoch=AUTHORITY_EPOCH,
+│ +        now=NOW,
+│ +    )
+│      operation = MailOperation(
+│          kind=MailOperationKind.CREATE_DRAFT,
+│          account=MAIL_ACCOUNT,
+│ tests/scenarios/test_scenario_b_phone_assistant.py
+│ @@ -748,19 +748,6 @@
+│      )
+│
+│
+│ -class MailAuthorizationContextFactory:
+│ -    @staticmethod
+│ -    def context() -> Any:
+│ -        from yantra.tools.draft_policy import MailAuthorizationContext
+│ -
+│ -        return MailAuthorizationContext(
+│ -            account=MAIL_ACCOUNT,
+│ -            policy_version=POLICY,
+│ -            grant_epoch=AUTHORITY_EPOCH,
+│ -            now=NOW,
+│ -        )
+│ -
+│ -
+│  class _FakeConnections:
+│      def __init__(self) -> None:
+│          self.online: set[str] = set()
+│ tests/scenarios/test_scenario_b_phone_assistant.py
+│ @@ -722,13 +722,7 @@
+│
+│      # No send is possible: delivery is structurally denied despite a valid grant,
+│      # the draft states and pinned connector semantics contain no send operation.
+│ -    deliver = MailOperation(
+│ -        kind=MailOperationKind.DELIVER,
+│ -        account=MAIL_ACCOUNT,
+│ -        purpose="meeting_reply",
+│ -        recipients=frozenset({MAIL_RECIPIENT}),
+│ -        grant_version=1,
+│ -    )
+│ +    deliver = MailOperation(kind=MailOperationKind.DELIVER, account=MAIL_ACCOUNT)
+│      denied = authorize_mail_operation(deliver, context, grant)
+│      assert denied.effect is PolicyEffect.DENY
+│      assert denied.reason is MailAuthorizationReason.DENIED_DELIVERY
+│ tests/scenarios/test_scenario_b_phone_assistant.py
+│ @@ -19,8 +19,6 @@
+│  from pathlib import Path
+│  from typing import Any, cast
+│  from uuid import UUID, uuid4
+│ -
+│ -import pytest
+│
+│  from yantra.core.events import RunCreatedEvent
+│  from yantra.core.identity import Principal
+│ tests/scenarios/test_scenario_b_phone_assistant.py
+│ @@ -100,7 +100,6 @@
+│  )
+│  from yantra.storage.sqlite import SQLiteReserveConfig, SQLiteStorage
+│  from yantra.tools.approvals import (
+│ -    ApprovalDecision,
+│      ApprovalPreview,
+│      ApprovalPreviewArgument,
+│      ApprovalRequest,
+│ tests/scenarios/test_scenario_c_schedule_recovery.py
+│ @@ -0,0 +1,612 @@
+│ +"""Scenario C: scheduled workflow, durable claims and crash reconciliation.
+│ +
+│ +Real SQLite schedule admission, pinned workflow execution and the SQLite effect
+│ +journal recovery evidence are composed offline with a fixed clock. No scheduler
+│ +daemon, network or provider is used.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import sqlite3
+│ +from dataclasses import replace
+│ +from datetime import UTC, datetime, time, timedelta
+│ +from decimal import Decimal
+│ +from pathlib import Path
+│ +from typing import Any
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.states import RunState
+│ +from yantra.runtime.admission import ResourceVector
+│ +from yantra.runtime.recovery import (
+│ +    BudgetEnvelope,
+│ +    EffectDisposition,
+│ +    EffectReconciliation,
+│ +    ReconciliationSource,
+│ +    RecoveryAuthority,
+│ +    RecoveryUnresolvedEffectError,
+│ +    RetainedCheckpoint,
+│ +)
+│ +from yantra.runtime.recovery_journal import (
+│ +    JournalRecoveryRequest,
+│ +    RecoveryReconciliationAttestation,
+│ +    RecoveryReconciliationScope,
+│ +    propose_journal_recovery,
+│ +    recovery_journal_snapshot_digest,
+│ +)
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.effect_contract import (
+│ +    ApprovalConsumption,
+│ +    ApprovalState,
+│ +    AttemptState,
+│ +    AuthorizeAttemptRequest,
+│ +    EffectBinding,
+│ +    EffectEvidence,
+│ +    EffectState,
+│ +    EvidenceKind,
+│ +    LeaseFence,
+│ +    LogicalEffect,
+│ +    ReceiptOutcome,
+│ +    RedeemClaimRequest,
+│ +    SettleAttemptRequest,
+│ +    SettlementReceipt,
+│ +    UncertaintyReason,
+│ +)
+│ +from yantra.storage.effect_sql import (
+│ +    RecoveryEffectScope,
+│ +    RecoveryJournalSnapshot,
+│ +    TrustedAuthority,
+│ +    authorize_effect_attempt,
+│ +    ensure_effect_journal_schema,
+│ +    read_effect_recovery_evidence,
+│ +    redeem_effect_claim,
+│ +    settle_effect_attempt,
+│ +)
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +from yantra.storage.transitions import TransitionCheckpoint
+│ +from yantra.tools.policy import (
+│ +    CanonicalResource,
+│ +    EffectClass,
+│ +    ExactPolicyDecision,
+│ +    GrantProposal,
+│ +    PolicyEffect,
+│ +    PolicyReason,
+│ +    ResourceKind,
+│ +    proposal_digest,
+│ +)
+│ … omitted 534 diff line(s) across 1 additional file(s)/section(s)
+│ tests/scenarios/test_scenario_c_schedule_recovery.py
+│ @@ -8,7 +8,6 @@
+│  from __future__ import annotations
+│
+│  import sqlite3
+│ -from dataclasses import replace
+│  from datetime import UTC, datetime, time, timedelta
+│  from decimal import Decimal
+│  from pathlib import Path
+│ tests/scenarios/test_scenario_c_schedule_recovery.py
+│ @@ -189,7 +189,11 @@
+│      path = tmp_path / "schedule.db"
+│      principal = _principal()
+│      due = datetime(2024, 5, 1, 9, 0, tzinfo=UTC)
+│ -    async with SQLiteStorage.open(path, principal=principal) as storage:
+│ +    async def _open() -> SQLiteStorage:
+│ +        return await SQLiteStorage.open(path, principal=principal)
+│ +
+│ +    storage = await SQLiteStorage.open(path, principal=principal)
+│ +    try:
+│          await storage.create_session(SessionRecord(session_id=uuid4()))
+│          definition = _definition()
+│          await storage.schedules.upsert(definition, now_utc=datetime(2024, 5, 1, 8, 0, tzinfo=UTC))
+│ @@ -213,9 +217,12 @@
+│          assert result.run_id == str(run_id)
+│          assert result.status is WorkflowStatus.SUCCEEDED
+│          assert result.nodes[0].state is NodeState.SUCCEEDED
+│ +    finally:
+│ +        await storage.close()
+│
+│      # Reopen proves the unique occurrence claim is durable across restarts.
+│ -    async with SQLiteStorage.open(path, principal=principal) as storage:
+│ +    storage = await _open()
+│ +    try:
+│          assert await storage.schedules.claim_due(due) == ()
+│          assert await storage.schedules.claim_due(due + timedelta(minutes=1)) == ()
+│          await storage.schedules.disable(SCHEDULE_ID, now_utc=datetime(2024, 5, 2, 8, 0, tzinfo=UTC))
+│ @@ -223,21 +230,29 @@
+│          assert (
+│              await storage.schedules.claim_due(datetime(2024, 5, 10, 9, 30, tzinfo=UTC))
+│          ) == ()
+│ +    finally:
+│ +        await storage.close()
+│
+│      # Bounded catch-up after a restart: at most catch_up_cap occurrences run,
+│      # the rest are recorded as missed and never imply success.
+│      catchup_path = tmp_path / "catchup.db"
+│      catchup_definition = _definition(schedule_id=uuid4(), catch_up_cap=3)
+│ -    async with SQLiteStorage.open(catchup_path, principal=principal) as storage:
+│ +    storage = await SQLiteStorage.open(catchup_path, principal=principal)
+│ +    try:
+│          await storage.create_session(SessionRecord(session_id=uuid4()))
+│          await storage.schedules.upsert(
+│              catchup_definition,
+│              now_utc=datetime(2024, 5, 1, 8, 59, tzinfo=UTC),
+│          )
+│ -    async with SQLiteStorage.open(catchup_path, principal=principal) as storage:
+│ +    finally:
+│ +        await storage.close()
+│ +    storage = await SQLiteStorage.open(catchup_path, principal=principal)
+│ +    try:
+│          catchup = await storage.schedules.claim_due(datetime(2024, 5, 10, 9, 30, tzinfo=UTC))
+│          assert len(catchup) == 3
+│          assert [item.occurrence.local_time.day for item in catchup] == [8, 9, 10]
+│ +    finally:
+│ +        await storage.close()
+│
+│      connection = sqlite3.connect(catchup_path)
+│      try:
+│ tests/scenarios/test_scenario_c_schedule_recovery.py
+│ @@ -533,7 +533,8 @@
+│      schedule_path = tmp_path / "schedule.db"
+│      principal = _principal()
+│      due = datetime(2024, 5, 1, 9, 0, tzinfo=UTC)
+│ -    async with SQLiteStorage.open(schedule_path, principal=principal) as storage:
+│ +    storage = await SQLiteStorage.open(schedule_path, principal=principal)
+│ +    try:
+│          await storage.create_session(SessionRecord(session_id=uuid4()))
+│          await storage.schedules.upsert(
+│              _definition(),
+│ tests/scenarios/test_scenario_c_schedule_recovery.py
+│ @@ -625,3 +625,5 @@
+│          third = await storage.schedules.claim_due(due + timedelta(days=2))
+│          assert len(third) == 1
+│          assert third[0].run_id != run_id
+│ +    finally:
+│ +        await storage.close()
+│ tests/scenarios/test_scenario_c_schedule_recovery.py
+│ @@ -562,7 +562,7 @@
+│          attempt = effect.attempts[0]
+│          assert effect.effect_state is EffectState.ACCEPTED
+│          assert attempt.settlement is not None
+│ -        assert attempt.settlement.provider_reference == provider_reference
+│ +        assert attempt.settlement.evidence.provider_reference == provider_reference
+│          assert attempt.settlement.outcome is ReceiptOutcome.ACCEPTED
+│          assert attempt.classification.requires_reconciliation is True
+│          assert snapshot.requires_reconciliation is True
+│ tests/scenarios/test_scenario_c_schedule_recovery.py
+│ @@ -430,7 +430,7 @@
+│          state=RunState.WAITING_FOR_TOOL,
+│          state_version=1,
+│          event_cursor=2,
+│ -        definition_id="workflow:mail-summary@1",
+│ +        definition_id="workflow:mail-summary-v1",
+│          definition_digest=DEFINITION_DIGEST,
+│          policy_ref=POLICY,
+│          policy_digest=POLICY_DIGEST,
+│ tests/scenarios/test_scenario_d_evaluated_skill.py
+│ @@ -0,0 +1,491 @@
+│ +"""Scenario D: evaluated strategy and skill reuse across real modules.
+│ +
+│ +Offline evaluation, held-out candidate comparison, versioned adaptation with
+│ +explicit human review and rollback, plus manifest-validated skill candidates
+│ +that remain quarantined pending review. Only provider responses are mocked via
+│ +the approved MockProvider; no network, account or credential is used.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import json
+│ +from decimal import Decimal
+│ +from typing import Any
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.adaptation import (
+│ +    AdaptationCandidate,
+│ +    AdaptationConfig,
+│ +    AdaptationQuarantineError,
+│ +    CandidateStatus,
+│ +    EvidenceRecord,
+│ +    InMemoryAdaptationRegistry,
+│ +    ModelRoutingParameters,
+│ +    SkillParameters,
+│ +    SkillResource,
+│ +    StrategyTarget,
+│ +)
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.evaluation import (
+│ +    Budget,
+│ +    CandidateConfig,
+│ +    EvaluationCase,
+│ +    EvaluationConfig,
+│ +    EvaluationFixture,
+│ +    EvaluationMode,
+│ +    FixtureStore,
+│ +    RubricCriterion,
+│ +    SuccessCriteria,
+│ +    EvaluationRunner,
+│ +    EvaluationSuite,
+│ +    compare_candidates,
+│ +)
+│ +from yantra.integrations.accounts.policy import ProviderDataPolicy
+│ +from yantra.providers.base import ModelProvider, ModelRequest
+│ +from yantra.providers.mock import MockProvider
+│ +from yantra.runtime.admission import AdmissionScheduler, ResourceVector
+│ +from yantra.skills import (
+│ +    SkillBuilder,
+│ +    SkillCaseCheck,
+│ +    SkillCaseExpectation,
+│ +    SkillEvaluationCase,
+│ +    SkillManifestInvalidError,
+│ +    SkillNotApprovedError,
+│ +    SkillRegistry,
+│ +    SkillReviewState,
+│ +    parse_skill_manifest,
+│ +)
+│ +from yantra.tools.policy import PolicyContext
+│ +
+│ +RUNTIME = "1.5.0"
+│ +SKILL_OWNER = UUID(int=1)
+│ +SKILL_TENANT = UUID(int=2)
+│ +
+│ +
+│ +class _SteppingClock:
+│ +    def __init__(self, step: float = 0.5) -> None:
+│ +        self._now = 0.0
+│ +        self._step = step
+│ +
+│ +    def __call__(self) -> float:
+│ +        current = self._now
+│ +        self._now += self._step
+│ +        return current
+│ +
+│ +
+│ … omitted 413 diff line(s) across 1 additional file(s)/section(s)
+│ tests/scenarios/test_scenario_d_evaluated_skill.py
+│ @@ -10,9 +10,11 @@
+│
+│  import hashlib
+│  import json
+│ +from datetime import timedelta
+│  from decimal import Decimal
+│ +from pathlib import Path
+│  from typing import Any
+│ -from uuid import UUID, uuid4
+│ +from uuid import UUID
+│
+│  import pytest
+│
+│ tests/scenarios/test_scenario_d_evaluated_skill.py
+│ @@ -19,6 +19,7 @@
+│  import pytest
+│
+│  from yantra.adaptation import (
+│ +    AdaptationApprovalRequiredError,
+│      AdaptationCandidate,
+│      AdaptationConfig,
+│      AdaptationQuarantineError,
+│ tests/scenarios/test_scenario_d_evaluated_skill.py
+│ @@ -130,7 +130,7 @@
+│
+│
+│  def _scheduler() -> AdmissionScheduler:
+│ -    return AdmissionScheduler(ResourceVector(execution=2, worker_slots=2, model_calls=2))
+│ +    return AdmissionScheduler(ResourceVector(execution=2, worker_slots=2, provider_requests=2))
+│
+│
+│  def _factory(text: str) -> Any:
+│ tests/scenarios/test_scenario_d_evaluated_skill.py
+│ @@ -337,9 +337,10 @@
+│      assert baseline_epoch.version == 1
+│
+│      policy = ProviderDataPolicy()
+│ -    policy_before = policy.check(
+│ +    before_decision = policy.check(
+│          "google", "mail", "persistent_memory", "local", disclosure_consent=False
+│ -    ).model_dump()
+│ +    )
+│ +    assert before_decision.allowed is False
+│      existing_pin = registry.pin_for_run("run-existing")
+│      assert existing_pin.epoch_for(StrategyTarget.MODEL_ROUTING) == 1
+│      assert existing_pin.parameters_for(StrategyTarget.MODEL_ROUTING) == baseline_parameters
+│ tests/scenarios/test_scenario_d_evaluated_skill.py
+│ @@ -369,7 +369,7 @@
+│      assert evaluated.evaluation is not None
+│      assert evaluated.evaluation.accepted_for_review is True
+│
+│ -    with pytest.raises(Exception):
+│ +    with pytest.raises(AdaptationApprovalRequiredError):
+│          registry.activate_candidate(
+│              adapted_candidate.candidate_id,
+│              adapted_candidate.version,
+│ tests/scenarios/test_scenario_d_evaluated_skill.py
+│ @@ -486,10 +486,20 @@
+│      assert (
+│          registry.pin_for_run("run-latest").epoch_for(StrategyTarget.MODEL_ROUTING) == 1
+│      )
+│ -    policy_after = policy.check(
+│ +    after_decision = policy.check(
+│          "google", "mail", "persistent_memory", "local", disclosure_consent=False
+│ -    ).model_dump()
+│ -    assert policy_after == policy_before
+│ -    assert policy_after["allowed"] is False
+│ +    )
+│ +    assert (
+│ +        after_decision.allowed,
+│ +        after_decision.reason,
+│ +        after_decision.requires_disclosure_consent,
+│ +        after_decision.max_retention,
+│ +    ) == (
+│ +        before_decision.allowed,
+│ +        before_decision.reason,
+│ +        before_decision.requires_disclosure_consent,
+│ +        before_decision.max_retention,
+│ +    )
+│ +    assert after_decision.allowed is False
+│      serialized = json.dumps([event.model_dump(mode="json") for event in registry.audit_log()])
+│      assert "policy_violation" not in serialized
+│ tests/scenarios/test_scenario_d_evaluated_skill.py
+│ @@ -10,9 +10,7 @@
+│
+│  import hashlib
+│  import json
+│ -from datetime import timedelta
+│  from decimal import Decimal
+│ -from pathlib import Path
+│  from typing import Any
+│  from uuid import UUID
+│
+│ tests/scenarios/test_scenario_d_evaluated_skill.py
+│ @@ -54,6 +54,7 @@
+│      SkillCaseExpectation,
+│      SkillEvaluationCase,
+│      SkillManifestInvalidError,
+│ +    SkillManifestUnsupportedError,
+│      SkillNotApprovedError,
+│      SkillRegistry,
+│      SkillReviewState,
+│ tests/scenarios/test_scenario_d_evaluated_skill.py
+│ @@ -440,8 +440,10 @@
+│      builder, document, files = _skill_builder()
+│      manifest = parse_skill_manifest(document)
+│      assert manifest.digest == parse_skill_manifest(document).digest
+│ +    with pytest.raises(SkillManifestUnsupportedError):
+│ +        parse_skill_manifest({**document, "schema_version": "999"})
+│      with pytest.raises(SkillManifestInvalidError):
+│ -        parse_skill_manifest({**document, "schema_version": "999"})
+│ +        parse_skill_manifest({**document, "unknown_field": True})
+│      package = builder.build(document, files)
+│      report = builder.evaluate(package)
+│      assert report.passed is True
+│ docs/guides/v1-scenarios.md
+│ @@ -0,0 +1,158 @@
+│ +# V1 end-to-end scenarios (offline evidence)
+│ +
+│ +These offline, deterministic integration tests live in `tests/scenarios/` and
+│ +compose the real YANTRA modules for the four approved scenarios of
+│ +`dream_build.md` chapter 28. Mocking is limited to model providers
+│ +(`MockProvider`), fake external platform adapters (Gmail/calendar/relay) and
+│ +explicit clocks. No live account, provider credential, network call, or
+│ +external service is used.
+│ +
+│ +## Scenario A — local coding and verification
+│ +
+│ +File: `tests/scenarios/test_scenario_a_local_coding.py`
+│ +
+│ +What the tests prove:
+│ +
+│ +- A host-selected workspace root with granted scopes is opened with real
+│ +  `WorkspaceRoot` primitives; registered `workspace.read_file` tools return a
+│ +  bounded typed observation (relative path, text, SHA-256, byte count) rather
+│ +  than a host path.
+│ +- A root workflow DAG with `read`, `implement` and `verify` tasks executes via
+│ +  `execute_workflow`, while a real `DelegationTree` reserves and settles the
+│ +  same child tasks with bounded budgets and evidence refs.
+│ +- The implement step uses the scoped `WorkspaceRoot.write` replace primitive
+│ +  with the expected content digest and produces a real `git diff` in a
+│ +  temporary repository.
+│ +- An approved test command (`pytest`) runs against the temporary repository;
+│ +  the verifier uses its actual exit code. A passing run yields a succeeded
+│ +  workflow, while a failing run yields `PARTIAL` workflow status, a failed
+│ +  verify node, and a receipt evidence ref derived from the real exit code and
+│ +  output.
+│ +- No pull-request proposal is produced without a configured registered GitHub
+│ +  tool and an explicit approved decision; missing tool, denied approval and
+│ +  missing approval all return no proposal.
+│ +
+│ +Known gap (strict xfail):
+│ +
+│ +- `test_approved_test_command_runs_in_restricted_worker` is marked
+│ +  `xfail(strict=True)`: the repository's fixed-handler restricted worker
+│ +  boundary (`SubprocessExecutionBoundary` and `tools/_worker.py`) has no
+│ +  handler that executes an approved test command. Adding arbitrary command
+│ +  execution is a security-sensitive source change outside this scenario lane.
+│ +
+│ +## Scenario B — phone email and calendar assistant
+│ +
+│ +File: `tests/scenarios/test_scenario_b_phone_assistant.py`
+│ +
+│ +What the tests prove:
+│ +
+│ +- A Telegram remote request is accepted by the host `RemoteIngress` with replay
+│ +  protection and yields an untrusted restricted `Principal`.
+│ +- A calendar create effect requires independent local owner approval:
+│ +  `LocalApprovalBroker` issues a single-use challenge; the remote hint contains
+│ +  only the host alias and opaque reference (no timezone, attendees or preview
+│ +  content); only an authenticated local owner session with the correct nonce
+│ +  and action digest can approve.
+│ +- The trusted calendar preview (`build_event_preview`) includes the IANA
+│ +  timezone, attendees and notification consequence; the approval preview binds
+│ +  those facts and the exact proposal digest.
+│ +- The approved calendar effect is journaled through the real SQLite durable
+│ +  effect journal and `DurableEffectCoordinator`: lease fence and trusted
+│ +  approval are provisioned, transactions A/B/C run, the fake calendar backend
+│ +  is invoked once with the exact effect id, and the settlement row is persisted
+│ +  with an accepted provider acknowledgement.
+│ +- The reply draft is authorized by `authorize_mail_operation` under a bounded
+│ +  `MailDraftGrant`, saved by the real Gmail connector's draft-only boundary,
+│ +  and only the provider draft reference (not body content) is returned.
+│ +- No mail send is possible: delivery is denied with `denied_delivery` even
+│ +  with a valid draft grant, draft states contain no SENT/DELIVERED value, and
+│ +  the pinned Gmail connector semantics contain no send operation.
+│ +- When the host instance is offline, the relay router returns `UNAVAILABLE`
+│ +  (or `QUEUED`/pending when bounded queueing is enabled) and never delivers or
+│ +  settles the task; the envelope remains undelivered/unread.
+│ +
+│ +Live-only remaining:
+│ +
+│ +- Real Telegram/Discord bot tokens, webhook signatures and network delivery.
+│ +- Real Google/Microsoft OAuth accounts, mailbox read/search and real calendar
+│ +  event creation.
+│ … omitted 80 diff line(s) across 1 additional file(s)/section(s)
+│ tests/scenarios/test_scenario_a_local_coding.py
+│ @@ -143,7 +143,9 @@
+│      return factory.build(candidate, template_id="workspace-worker", parent=parent)
+│
+│
+│ -def _delegation(parent_id: str, child_id: str, definition: AgentDefinition, objective: str) -> Delegation:
+│ +def _delegation(
+│ +    parent_id: str, child_id: str, definition: AgentDefinition, objective: str
+│ +) -> Delegation:
+│      return Delegation(
+│          parent_task_id=parent_id,
+│          child_task_id=child_id,
+Files
+  tests/scenarios/test_scenario_a_local_coding.py
+  tests/scenarios/test_scenario_b_phone_assistant.py
+  tests/scenarios/test_scenario_c_schedule_recovery.py
+  tests/scenarios/test_scenario_d_evaluated_skill.py
+  docs/guides/v1-scenarios.md
+
+Test counts
+  tests/scenarios: 10 passed, 1 strict xfailed
+    A: 3 passed, 1 strict xfail
+    B: 3 passed
+    C: 2 passed
+    D: 2 passed
+  Full suite: 3629 passed, 42 skipped, 2 xfailed (includes the pre-existing tests/security xfail)
+
+SOURCE FIXES
+  None. No src/ files modified by this lane.
+  Pre-existing unrelated working-tree changes (dream_build.md, src/yantra/core/errors.py, src/yantra/observability/logging.py, docs/security/*, tests/security/*, PROGRESS.md, etc.) were left untouched.
+
+XFAILS
+  tests/scenarios/test_scenario_a_local_coding.py::test_approved_test_command_runs_in_restricted_worker
+  Strict xfail. Integration gap: the fixed-handler restricted worker boundary (SubprocessExecutionBoundary / tools/_worker.py) has no handler that executes an approved test command, and arbitrary command execution is a security-sensitive source change outside this scenario lane.
+
+Verification run
+  uv run ruff check .                     passed
+  uv run ruff format --check .            passed (436 files)
+  uv run pyright                          passed (0 errors)
+  uv run pytest -q tests/scenarios        passed (10 passed, 1 xfailed)
+  uv run pytest -q                        passed (3629 passed, 42 skipped, 2 xfailed)
+
+LANE NOTES
+  Scenario A composes WorkspaceRoot, registered workspace read tools, WorkflowDefinition/execute_workflow DAG, DelegationTree child reservations, real git diff in a tmp repo and a real pytest subprocess whose exit code drives PARTIAL status and test-receipt evidence refs. PR gate is tested at composition level because no GitHub tool adapter exists in src.
+  Scenario B composes RemoteIngress, LocalApprovalBroker/InMemoryApprovalStore with calendar EventPreview (timezone/attendees/notification consequence), real SQLiteEffectJournal + DurableEffectCoordinator A/B/C for a calendar effect, draft-only MailDraftGrant authorization + Gmail connector fake adapter (only draft ref returned, DELIVER denied), and RelayRouter offline/queued non-settlement.
+  Scenario C composes SQLiteScheduleStore unique claims across restart, pinned workflow execution, disable stops admissions, bounded catch-up (3 claimed / 7 missed), SQLite effect journal accepted-notification evidence requiring reconciliation, propose_journal_recovery refusing unresolved attempts and producing a linked new run only with host-attested reconciliation evidence; repeat claim is blocked while the prior occurrence remains claimed.
+  Scenario D composes EvaluationRunner + compare_candidates on holdout cases with MockProvider, InMemoryAdaptationRegistry review/activation/pinning/rollback, executable skill adaptation quarantine, SkillBuilder/SkillRegistry manifest validation + quarantined import, and ProviderDataPolicy invariance.
+  No commits made.
+
+session_id: local-8b4494775504c946f326e5ea59ed88ecb80824a8e7edd1806b0226e0bb58e002
+EXIT=0

@@ -1,0 +1,1798 @@
+FORCE lane postgres-coordination fresh session (new lane)
+│ /Users/rishitsingh/.hermes/cache/scratch/openapi-peek.mjs
+│ @@ -0,0 +1,13 @@
+│ +import { readFileSync } from "node:fs";
+│ +const p = "/Users/rishitsingh/Coding /Yantra/infra/persistence-service/contracts/openapi.v1.json";
+│ +const d = JSON.parse(readFileSync(p, "utf8"));
+│ +console.log("PATHS", Object.keys(d.paths));
+│ +console.log("SCHEMAS", Object.keys(d.components.schemas));
+│ +console.log("COMPONENTS", Object.keys(d.components));
+│ +console.log("LEASE PATH", JSON.stringify(d.paths["/v1/workers/leases"], null, 1).slice(0, 3000));
+│ +console.log("PARAMS", JSON.stringify(d.components.parameters, null, 1).slice(0, 1500));
+│ +console.log("RESPONSES", JSON.stringify(d.components.responses, null, 1).slice(0, 2000));
+│ +console.log("CAP", JSON.stringify(d.paths["/v1/capabilities"], null, 1).slice(0, 1500));
+│ +for (const name of ["StoredWorkerLease", "WorkerLeaseEnvelope", "ErrorEnvelope", "HealthResponse"]) {
+│ +  if (d.components.schemas[name]) console.log(name, JSON.stringify(d.components.schemas[name], null, 1));
+│ +}
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -178,6 +178,7 @@
+│    artifacts       Artifact[]
+│    evaluations     Evaluation[]
+│    transitionReceipts TransitionReceipt[]
+│ +  coordinationTasks CoordinationTask[]
+│
+│    @@unique([ownerId, tenantId])
+│    @@map("owner")
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -985,6 +985,78 @@
+│    @@map("migration")
+│  }
+│
+│ +/// Authoritative distributed task coordination record (dream_build.md 26.2,
+│ +/// 26.5). `fence` is monotonic per task and the current lease is the newest
+│ +/// `coordination_lease` row; `definition` stores the immutable task snapshot.
+│ +/// Composite owner/tenant scoping keeps every read and CAS write bounded to the
+│ +/// authenticated workload identity.
+│ +model CoordinationTask {
+│ +  taskId       String   @id @map("task_id") @db.Uuid
+│ +  ownerId      String   @map("owner_id") @db.Uuid
+│ +  tenantId     String   @map("tenant_id") @db.Uuid
+│ +  definition   Json     @map("definition")
+│ +  fence        Int      @default(0) @map("fence")
+│ +  status       String   @map("status")
+│ +  resultDigest String?  @map("result_digest")
+│ +  createdAt    Float    @map("created_at")
+│ +  updatedAt    Float    @map("updated_at")
+│ +
+│ +  owner  Owner                @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Restrict)
+│ +  leases CoordinationLease[]
+│ +  effects CoordinationEffect[]
+│ +
+│ +  @@unique([taskId, ownerId, tenantId])
+│ +  @@index([ownerId, tenantId])
+│ +  @@map("coordination_task")
+│ +}
+│ +
+│ +/// One fenced task claim. A partial unique index (in the custom migration
+│ +/// block) allows at most one ACTIVE claim per task, and a trigger rejects any
+│ +/// insert whose fence is not strictly greater than the task's existing maximum.
+│ +model CoordinationLease {
+│ +  leaseId    String @id @map("lease_id") @db.Uuid
+│ +  taskId     String @map("task_id") @db.Uuid
+│ +  ownerId    String @map("owner_id") @db.Uuid
+│ +  tenantId   String @map("tenant_id") @db.Uuid
+│ +  workerId   String @map("worker_id") @db.Uuid
+│ +  fence      Int    @map("fence")
+│ +  state      String @map("state")
+│ +  claimedAt  Float  @map("claimed_at")
+│ +  expiresAt  Float  @map("expires_at")
+│ +  createdAt  Float  @map("created_at")
+│ +
+│ +  task CoordinationTask @relation(fields: [taskId, ownerId, tenantId], references: [taskId, ownerId, tenantId], onDelete: Cascade)
+│ +
+│ +  @@unique([taskId, fence])
+│ +  @@unique([leaseId, taskId, ownerId, tenantId])
+│ +  @@index([taskId, state])
+│ +  @@index([taskId, expiresAt])
+│ +  @@map("coordination_lease")
+│ +}
+│ +
+│ +/// One authorized external effect under a live lease/fence. `state` records
+│ +/// in-flight, terminal and `outcome_unknown`; (task_id, effect_id) is the
+│ +/// idempotent authorization key and a duplicate authorization is a typed code.
+│ +model CoordinationEffect {
+│ +  effectId     String  @map("effect_id") @db.Uuid
+│ +  taskId       String  @map("task_id") @db.Uuid
+│ +  ownerId      String  @map("owner_id") @db.Uuid
+│ +  tenantId     String  @map("tenant_id") @db.Uuid
+│ +  leaseId      String  @map("lease_id") @db.Uuid
+│ +  fence        Int     @map("fence")
+│ +  state        String  @map("state")
+│ +  authorizedAt Float   @map("authorized_at")
+│ +  resolvedAt   Float?  @map("resolved_at")
+│ +  createdAt    Float   @map("created_at")
+│ +
+│ +  task CoordinationTask @relation(fields: [taskId, ownerId, tenantId], references: [taskId, ownerId, tenantId], onDelete: Cascade)
+│ +
+│ +  @@id([taskId, effectId])
+│ +  @@index([taskId, state])
+│ +  @@index([ownerId, tenantId, state])
+│ +  @@map("coordination_effect")
+│ +}
+│ +
+│  /// Exact replay receipt for one committed run transition. The canonical request
+│  /// digest is stored beside the committed result; a repeated idempotency key
+│  /// returns the original result only when the digest matches. Keyed by the
+│ infra/persistence-service/prisma/migrations/20261202070000_distributed_coordination/migration.sql
+│ @@ -0,0 +1,152 @@
+│ +-- Distributed task coordination persistence (dream_build.md 26.2, 26.5):
+│ +-- PostgreSQL-authoritative tasks, fenced leases and external effects. Every
+│ +-- table carries owner_id/tenant_id for the authenticated workload scope, and
+│ +-- the custom block below enforces strictly monotonic fencing tokens per task
+│ +-- and at most one ACTIVE lease per task. No route, Python runtime change or
+│ +-- capability advertisement is part of this migration alone.
+│ +--
+│ +-- The frozen earlier migrations are untouched; every statement in the
+│ +-- Prisma-managed section is the output of `prisma migrate diff` from the
+│ +-- previous schema.
+│ +
+│ +-- CreateTable
+│ +CREATE TABLE "coordination_task" (
+│ +    "task_id" UUID NOT NULL,
+│ +    "owner_id" UUID NOT NULL,
+│ +    "tenant_id" UUID NOT NULL,
+│ +    "definition" JSONB NOT NULL,
+│ +    "fence" INTEGER NOT NULL DEFAULT 0,
+│ +    "status" TEXT NOT NULL,
+│ +    "result_digest" TEXT,
+│ +    "created_at" DOUBLE PRECISION NOT NULL,
+│ +    "updated_at" DOUBLE PRECISION NOT NULL,
+│ +
+│ +    CONSTRAINT "coordination_task_pkey" PRIMARY KEY ("task_id")
+│ +);
+│ +
+│ +-- CreateTable
+│ +CREATE TABLE "coordination_lease" (
+│ +    "lease_id" UUID NOT NULL,
+│ +    "task_id" UUID NOT NULL,
+│ +    "owner_id" UUID NOT NULL,
+│ +    "tenant_id" UUID NOT NULL,
+│ +    "worker_id" UUID NOT NULL,
+│ +    "fence" INTEGER NOT NULL,
+│ +    "state" TEXT NOT NULL,
+│ +    "claimed_at" DOUBLE PRECISION NOT NULL,
+│ +    "expires_at" DOUBLE PRECISION NOT NULL,
+│ +    "created_at" DOUBLE PRECISION NOT NULL,
+│ +
+│ +    CONSTRAINT "coordination_lease_pkey" PRIMARY KEY ("lease_id")
+│ +);
+│ +
+│ +-- CreateTable
+│ +CREATE TABLE "coordination_effect" (
+│ +    "effect_id" UUID NOT NULL,
+│ +    "task_id" UUID NOT NULL,
+│ +    "owner_id" UUID NOT NULL,
+│ +    "tenant_id" UUID NOT NULL,
+│ +    "lease_id" UUID NOT NULL,
+│ +    "fence" INTEGER NOT NULL,
+│ +    "state" TEXT NOT NULL,
+│ +    "authorized_at" DOUBLE PRECISION NOT NULL,
+│ +    "resolved_at" DOUBLE PRECISION,
+│ +
+│ +    CONSTRAINT "coordination_effect_pkey" PRIMARY KEY ("task_id","effect_id")
+│ +);
+│ +
+│ +-- CreateIndex
+│ +CREATE INDEX "coordination_task_owner_id_tenant_id_idx" ON "coordination_task"("owner_id", "tenant_id");
+│ +
+│ +-- CreateIndex
+│ +CREATE UNIQUE INDEX "coordination_task_task_id_owner_id_tenant_id_key" ON "coordination_task"("task_id", "owner_id", "tenant_id");
+│ +
+│ +-- CreateIndex
+│ +CREATE INDEX "coordination_lease_task_id_state_idx" ON "coordination_lease"("task_id", "state");
+│ +
+│ +-- CreateIndex
+│ +CREATE INDEX "coordination_lease_task_id_expires_at_idx" ON "coordination_lease"("task_id", "expires_at");
+│ +
+│ +-- CreateIndex
+│ +CREATE UNIQUE INDEX "coordination_lease_task_id_fence_key" ON "coordination_lease"("task_id", "fence");
+│ +
+│ +-- CreateIndex
+│ +CREATE UNIQUE INDEX "coordination_lease_lease_id_task_id_owner_id_tenant_id_key" ON "coordination_lease"("lease_id", "task_id", "owner_id", "tenant_id");
+│ +
+│ +-- CreateIndex
+│ +CREATE INDEX "coordination_effect_task_id_state_idx" ON "coordination_effect"("task_id", "state");
+│ +
+│ … omitted 74 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/scripts/check-schema-invariants.mjs
+│ @@ -104,6 +104,8 @@
+│    ["MemoryRetentionEvidence", ["memoryId", "ownerId", "tenantId", "sourceEpoch"], "one retention evidence per memory and epoch"],
+│    ["MemoryRevocation", ["revocationId", "ownerId", "tenantId"], "addressable revocation evidence"],
+│    ["MemoryRecord", ["memoryId", "ownerId", "tenantId"], "scoped exact memory tuple for evidence binding"],
+│ +  ["CoordinationTask", ["taskId", "ownerId", "tenantId"], "scoped exact coordination task tuple"],
+│ +  ["CoordinationLease", ["taskId", "fence"], "strictly increasing fence per task"],
+│  ];
+│  for (const [model, tuple, why] of REQUIRED_UNIQUE_TUPLES) {
+│    const body = models.get(model);
+│ infra/persistence-service/scripts/check-migration-invariants.mjs
+│ @@ -202,6 +202,8 @@
+│    ["memory_index_entry", ["memory_id", "owner_id", "tenant_id", "source_epoch"], "one index entry per memory and epoch"],
+│    ["memory_retention_evidence", ["memory_id", "owner_id", "tenant_id", "source_epoch"], "one retention evidence per memory and epoch"],
+│    ["memory_revocation", ["revocation_id", "owner_id", "tenant_id"], "addressable revocation evidence"],
+│ +  ["coordination_task", ["task_id", "owner_id", "tenant_id"], "scoped exact coordination task tuple"],
+│ +  ["coordination_lease", ["task_id", "fence"], "strictly increasing fence per task"],
+│  ];
+│  for (const [table, tuple, why] of REQUIRED_UNIQUE) {
+│    if (!hasUnique(table, tuple)) fail(`${table} is missing unique(${tuple.join(", ")}) for ${why}`);
+│ infra/persistence-service/scripts/check-migration-invariants.mjs
+│ @@ -224,6 +224,9 @@
+│  for (const table of ["memory_index_epoch", "memory_index_entry", "memory_retention_evidence", "memory_revocation"]) {
+│    if (!tables.has(table)) fail(`protected memory foundation table ${table} is missing`);
+│  }
+│ +for (const table of ["coordination_task", "coordination_lease", "coordination_effect"]) {
+│ +  if (!tables.has(table)) fail(`distributed coordination table ${table} is missing`);
+│ +}
+│
+│  // Custom (non-Prisma-expressible) invariants for protected keyword memory. The
+│  // full-text access path must pin an explicit text search configuration, and the
+│ infra/persistence-service/scripts/check-migration-invariants.mjs
+│ @@ -274,6 +274,18 @@
+│        "a nonnegative revocation epoch check",
+│        /ADD CONSTRAINT "memory_revocation_source_epoch_nonnegative" CHECK \("source_epoch" >= 0\)/,
+│      ],
+│ +    [
+│ +      "a single ACTIVE coordination lease per task",
+│ +      /CREATE UNIQUE INDEX "coordination_lease_single_active_idx"\s+ON "coordination_lease"\("task_id"\) WHERE "state" = 'active';/,
+│ +    ],
+│ +    [
+│ +      "a strictly monotonic coordination lease fence trigger",
+│ +      /CREATE FUNCTION "yantra_coordination_lease_fence_monotonic"\(\) RETURNS trigger[\s\S]*?RAISE EXCEPTION 'coordination lease fence must increase monotonically';\s*END;[\s\S]*?CREATE TRIGGER "coordination_lease_fence_monotonic_trigger"\s+BEFORE INSERT ON "coordination_lease"/,
+│ +    ],
+│ +    [
+│ +      "a nondecreasing coordination task fence trigger",
+│ +      /CREATE TRIGGER "coordination_task_fence_monotonic_trigger"\s+BEFORE UPDATE OF "fence" ON "coordination_task"/,
+│ +    ],
+│    ];
+│    for (const [label, pattern] of CUSTOM_REQUIRED) {
+│      if (!pattern.test(customSql)) fail(`custom DDL is missing ${label}`);
+│ /Users/rishitsingh/.hermes/cache/scratch/contracts-append.ts
+│ @@ -0,0 +1,454 @@
+│ +
+│ +/**
+│ + * Distributed coordination contract (dream_build.md 26.2, 26.5).
+│ + *
+│ + * These are the wire shapes for the PostgreSQL-authoritative `LeaseStore`
+│ + * port. They mirror the frozen Python contracts in `yantra.distributed.models`
+│ + * and the typed CAS codes in `yantra.distributed.store`; mutations always
+│ + * answer 200 with a typed `code` (including stale fence, expired lease and
+│ + * duplicate claim) rather than an HTTP conflict.
+│ + */
+│ +export const COORDINATION_SCHEMA_VERSION = "yantra.coordination.v1" as const;
+│ +
+│ +export const COORDINATION_CODES = [
+│ +  "ok",
+│ +  "task_not_found",
+│ +  "task_not_claimable",
+│ +  "duplicate_claim",
+│ +  "blocked_unknown_effect",
+│ +  "stale_fence",
+│ +  "lease_expired",
+│ +  "task_cancelled",
+│ +  "deadline_exceeded",
+│ +  "duplicate_effect",
+│ +  "effect_not_found",
+│ +  "effect_not_in_flight",
+│ +  "effect_not_unknown",
+│ +  "in_flight_effects",
+│ +] as const;
+│ +export type CoordinationCode = (typeof COORDINATION_CODES)[number];
+│ +
+│ +export const COORDINATION_TASK_STATUSES = [
+│ +  "pending",
+│ +  "leased",
+│ +  "reconciliation_required",
+│ +  "completed",
+│ +  "cancelled",
+│ +] as const;
+│ +export type CoordinationTaskStatus = (typeof COORDINATION_TASK_STATUSES)[number];
+│ +
+│ +export const COORDINATION_LEASE_STATES = [
+│ +  "active",
+│ +  "expired",
+│ +  "released",
+│ +  "cancelled",
+│ +] as const;
+│ +export type CoordinationLeaseState = (typeof COORDINATION_LEASE_STATES)[number];
+│ +
+│ +export const COORDINATION_EFFECT_STATES = [
+│ +  "in_flight",
+│ +  "succeeded",
+│ +  "failed",
+│ +  "outcome_unknown",
+│ +  "not_executed",
+│ +] as const;
+│ +export type CoordinationEffectState = (typeof COORDINATION_EFFECT_STATES)[number];
+│ +
+│ +export const COORDINATION_RESOLUTIONS = ["succeeded", "failed", "not_executed"] as const;
+│ +export type CoordinationResolution = (typeof COORDINATION_RESOLUTIONS)[number];
+│ +
+│ +export const COORDINATION_EFFECT_OUTCOMES = ["succeeded", "failed"] as const;
+│ +export type CoordinationEffectOutcome = (typeof COORDINATION_EFFECT_OUTCOMES)[number];
+│ +
+│ +export interface CoordinationResourceVector {
+│ +  readonly execution: number;
+│ +  readonly memoryBytes: number;
+│ +  readonly cpuMillicores: number;
+│ +  readonly diskBytes: number;
+│ +  readonly providerRequests: number;
+│ +  readonly workerSlots: number;
+│ +}
+│ +
+│ +export interface CoordinationArtifactRef {
+│ +  readonly artifactId: string;
+│ +  readonly uri: string;
+│ +  readonly sha256: string;
+│ +  readonly expiresAt: number;
+│ +  readonly scope: string;
+│ +  readonly lineage: readonly string[];
+│ … omitted 376 diff line(s) across 1 additional file(s)/section(s)
+│ /Users/rishitsingh/.hermes/cache/scratch/contracts-append.ts
+│ @@ -274,17 +274,14 @@
+│      if (!Array.isArray(lineageRaw) || lineageRaw.length > 64) {
+│        throw new ValidationError(`${field}[${index}].lineage must be an array of at most 64 strings`);
+│      }
+│ +    const sha256 = requireString(item["sha256"], `${field}[${index}].sha256`, { max: 64 });
+│ +    if (!/^[0-9a-f]{64}$/.test(sha256)) {
+│ +      throw new ValidationError(`${field}[${index}].sha256 must be 64 lowercase hex characters`);
+│ +    }
+│      return {
+│        artifactId: requireString(item["artifactId"], `${field}[${index}].artifactId`, { max: 128 }),
+│        uri: requireString(item["uri"], `${field}[${index}].uri`, { max: 1024 }),
+│ -      sha256: requireString(item["sha256"], `${field}[${index}].uri`, { max: 1024 }) &&
+│ -        (() => {
+│ -          const digest = requireString(item["sha256"], `${field}[${index}].sha256`, { max: 64 });
+│ -          if (!/^[0-9a-f]{64}$/.test(digest)) {
+│ -            throw new ValidationError(`${field}[${index}].sha256 must be 64 lowercase hex characters`);
+│ -          }
+│ -          return digest;
+│ -        })(),
+│ +      sha256,
+│        expiresAt: requireFiniteNumber(item["expiresAt"], `${field}[${index}].expiresAt`, { min: 0 }),
+│        scope: requireString(item["scope"], `${field}[${index}].scope`, { max: 128 }),
+│        lineage: lineageRaw.map((ref, refIndex) =>
+│ infra/persistence-service/src/store.ts
+│ @@ -18,13 +18,31 @@
+│    AcquireWorkerLeaseInput,
+│    AppendEventInput,
+│    AppendMessageInput,
+│ +  AuthorizeCoordinationEffectInput,
+│    AuthorizeEffectAttemptInput,
+│ +  CancelCoordinationTaskInput,
+│ +  ClaimCoordinationTaskInput,
+│ +  CoordinationCancelResult,
+│ +  CoordinationClaimResult,
+│ +  CoordinationEffectRecord,
+│ +  CoordinationEffectResult,
+│ +  CoordinationExpireResult,
+│ +  CoordinationLeaseResult,
+│ +  CoordinationReconcileResult,
+│ +  CoordinationSettleResult,
+│ +  CoordinationTaskRecord,
+│    CreateRunInput,
+│    CreateSessionInput,
+│ +  ExpireCoordinationInput,
+│    MemorySearchInput,
+│ +  ReconcileCoordinationEffectInput,
+│ +  RecordCoordinationEffectOutcomeInput,
+│    RecordExecutionOutcomeInput,
+│ +  RegisterCoordinationTaskInput,
+│ +  RenewCoordinationLeaseInput,
+│    RunTransitionInput,
+│    RunTransitionResult,
+│ +  SettleCoordinationTaskInput,
+│    StoredAuthorizedEffectAttempt,
+│    StoredCheckpoint,
+│    StoredEvent,
+│ infra/persistence-service/src/store.ts
+│ @@ -195,6 +195,66 @@
+│  }
+│
+│  /**
+│ + * Optional PostgreSQL-authoritative distributed coordination capability
+│ + * (dream_build.md 26.2, 26.5). It implements the Python `LeaseStore` protocol:
+│ + * every mutation is a transaction conditional on `(task_id, fence, lease_id)`
+│ + * and returns a typed `code` result (including stale fence/expired lease)
+│ + * rather than an HTTP conflict. All records are owner/tenant scoped by the
+│ + * authenticated identity; `ownerId` in the task definition is cross-checked
+│ + * against it. A store that does not implement this port fails closed with 503.
+│ + */
+│ +export interface CoordinationLeaseStore {
+│ +  registerTask(
+│ +    identity: WorkloadIdentity,
+│ +    input: RegisterCoordinationTaskInput,
+│ +  ): Promise<CoordinationTaskRecord>;
+│ +  getTask(identity: WorkloadIdentity, taskId: string): Promise<CoordinationTaskRecord | null>;
+│ +  listEffects(
+│ +    identity: WorkloadIdentity,
+│ +    taskId: string,
+│ +  ): Promise<readonly CoordinationEffectRecord[]>;
+│ +  claim(
+│ +    identity: WorkloadIdentity,
+│ +    taskId: string,
+│ +    input: ClaimCoordinationTaskInput,
+│ +  ): Promise<CoordinationClaimResult>;
+│ +  renew(
+│ +    identity: WorkloadIdentity,
+│ +    taskId: string,
+│ +    input: RenewCoordinationLeaseInput,
+│ +  ): Promise<CoordinationLeaseResult>;
+│ +  authorizeEffect(
+│ +    identity: WorkloadIdentity,
+│ +    taskId: string,
+│ +    input: AuthorizeCoordinationEffectInput,
+│ +  ): Promise<CoordinationEffectResult>;
+│ +  recordEffectOutcome(
+│ +    identity: WorkloadIdentity,
+│ +    taskId: string,
+│ +    input: RecordCoordinationEffectOutcomeInput,
+│ +  ): Promise<CoordinationEffectResult>;
+│ +  settle(
+│ +    identity: WorkloadIdentity,
+│ +    taskId: string,
+│ +    input: SettleCoordinationTaskInput,
+│ +  ): Promise<CoordinationSettleResult>;
+│ +  cancel(
+│ +    identity: WorkloadIdentity,
+│ +    taskId: string,
+│ +    input: CancelCoordinationTaskInput,
+│ +  ): Promise<CoordinationCancelResult>;
+│ +  expire(
+│ +    identity: WorkloadIdentity,
+│ +    input: ExpireCoordinationInput,
+│ +  ): Promise<CoordinationExpireResult>;
+│ +  reconcileEffect(
+│ +    identity: WorkloadIdentity,
+│ +    taskId: string,
+│ +    input: ReconcileCoordinationEffectInput,
+│ +  ): Promise<CoordinationReconcileResult>;
+│ +}
+│ +
+│ +/**
+│   * Optional host-owned protected memory retrieval capability.
+│   *
+│   * The relational metadata row stores only a protected `contentRef`, never
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -33,7 +33,23 @@
+│    AcquireWorkerLeaseInput,
+│    AppendEventInput,
+│    AppendMessageInput,
+│ +  AuthorizeCoordinationEffectInput,
+│    AuthorizeEffectAttemptInput,
+│ +  CancelCoordinationTaskInput,
+│ +  ClaimCoordinationTaskInput,
+│ +  CoordinationCancelResult,
+│ +  CoordinationClaimResult,
+│ +  CoordinationCode,
+│ +  CoordinationEffectRecord,
+│ +  CoordinationEffectResult,
+│ +  CoordinationExpireResult,
+│ +  CoordinationLeaseResult,
+│ +  CoordinationLeaseState,
+│ +  CoordinationReconcileResult,
+│ +  CoordinationSettleResult,
+│ +  CoordinationTaskDefinition,
+│ +  CoordinationTaskRecord,
+│ +  CoordinationTaskStatus,
+│    CreateRunInput,
+│    CreateSessionInput,
+│    EffectClaimBinding,
+│ @@ -41,14 +57,20 @@
+│    EffectEvidenceKind,
+│    EffectOutcome,
+│    ExecutionOutcome,
+│ +  ExpireCoordinationInput,
+│    MessageRole,
+│    ProvenanceSource,
+│ +  ReconcileCoordinationEffectInput,
+│ +  RecordCoordinationEffectOutcomeInput,
+│    RecordEffectEvidenceInput,
+│    RecordExecutionOutcomeInput,
+│    RedeemEffectClaimInput,
+│ +  RegisterCoordinationTaskInput,
+│ +  RenewCoordinationLeaseInput,
+│    RunState,
+│    RunTransitionInput,
+│    RunTransitionResult,
+│ +  SettleCoordinationTaskInput,
+│    SettleEffectAttemptInput,
+│    StoredAuthorizedEffectAttempt,
+│    StoredCheckpoint,
+│ @@ -82,6 +104,7 @@
+│    executionOutcomeDigest,
+│    isTerminalRunState,
+│    parseAuthorizeEffectAttempt,
+│ +  parseCoordinationTaskDefinition,
+│    parseRecordEffectEvidence,
+│    parseRedeemEffectClaim,
+│    parseSettleEffectAttempt,
+│ @@ -95,6 +118,7 @@
+│    PersistenceUnavailableError,
+│  } from "./errors.js";
+│  import type {
+│ +  CoordinationLeaseStore,
+│    EffectAuthorizationStore,
+│    EventPage,
+│    MessagePage,
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -278,7 +278,9 @@
+│
+│  type Transaction = Prisma.TransactionClient;
+│
+│ -export class PrismaPersistenceStore implements PersistenceStore, EffectAuthorizationStore {
+│ +export class PrismaPersistenceStore
+│ +  implements PersistenceStore, EffectAuthorizationStore, CoordinationLeaseStore
+│ +{
+│    readonly #client: PrismaClient;
+│    readonly #effectAuthority: TrustedEffectAuthority | null;
+│
+│ /Users/rishitsingh/.hermes/cache/scratch/prisma-coordination-methods.ts
+│ @@ -0,0 +1,725 @@
+│ +  // -- distributed coordination (dream_build.md 26.2, 26.5) ---------------
+│ +
+│ +  async registerTask(
+│ +    identity: WorkloadIdentity,
+│ +    input: RegisterCoordinationTaskInput,
+│ +  ): Promise<CoordinationTaskRecord> {
+│ +    if (input.definition.ownerId !== identity.ownerId) {
+│ +      throw new ForbiddenError(
+│ +        "identity_mismatch",
+│ +        "definition.ownerId does not match the authenticated identity",
+│ +      );
+│ +    }
+│ +    const row = await this.write("coordination task", (tx) =>
+│ +      tx.coordinationTask.create({
+│ +        data: {
+│ +          taskId: input.definition.taskId,
+│ +          ownerId: identity.ownerId,
+│ +          tenantId: identity.tenantId,
+│ +          definition: input.definition as unknown as Prisma.InputJsonValue,
+│ +          fence: 0,
+│ +          status: "pending",
+│ +          createdAt: input.now,
+│ +          updatedAt: input.now,
+│ +        },
+│ +      }),
+│ +    );
+│ +    return toCoordinationTaskRecord(row, null);
+│ +  }
+│ +
+│ +  async getTask(
+│ +    identity: WorkloadIdentity,
+│ +    taskId: string,
+│ +  ): Promise<CoordinationTaskRecord | null> {
+│ +    return this.run(async () => {
+│ +      const task = await this.#client.coordinationTask.findFirst({
+│ +        where: { taskId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+│ +      });
+│ +      if (task === null) {
+│ +        return null;
+│ +      }
+│ +      const lease = await this.#client.coordinationLease.findFirst({
+│ +        where: { taskId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+│ +        orderBy: { fence: "desc" },
+│ +      });
+│ +      return toCoordinationTaskRecord(task, lease);
+│ +    });
+│ +  }
+│ +
+│ +  async listEffects(
+│ +    identity: WorkloadIdentity,
+│ +    taskId: string,
+│ +  ): Promise<readonly CoordinationEffectRecord[]> {
+│ +    return this.run(async () => {
+│ +      const effects = await this.#client.coordinationEffect.findMany({
+│ +        where: { taskId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+│ +        orderBy: [{ authorizedAt: "asc" }, { effectId: "asc" }],
+│ +      });
+│ +      return effects.map(toCoordinationEffectRecord);
+│ +    });
+│ +  }
+│ +
+│ +  async claim(
+│ +    identity: WorkloadIdentity,
+│ +    taskId: string,
+│ +    input: ClaimCoordinationTaskInput,
+│ +  ): Promise<CoordinationClaimResult> {
+│ +    return this.write("coordination claim", async (tx) => {
+│ +      const state = await this.coordinationState(tx, identity, taskId, true);
+│ +      if (state === null) {
+│ +        return { code: "task_not_found", task: null, lease: null };
+│ +      }
+│ +      let { task, latest, effects } = state;
+│ +      if (task.status === "completed" || task.status === "cancelled") {
+│ +        return {
+│ +          code: "task_not_claimable",
+│ +          task: toCoordinationTaskRecord(task, latest),
+│ +          lease: null,
+│ +        };
+│ … omitted 647 diff line(s) across 1 additional file(s)/section(s)
+│ /Users/rishitsingh/.hermes/cache/scratch/insert-coordination.mjs
+│ @@ -0,0 +1,19 @@
+│ +import { readFileSync, writeFileSync } from "node:fs";
+│ +
+│ +const targetPath = "/Users/rishitsingh/Coding /Yantra/infra/persistence-service/src/prisma-store.ts";
+│ +const methodsPath = "/Users/rishitsingh/.hermes/cache/scratch/prisma-coordination-methods.ts";
+│ +const helpersPath = "/Users/rishitsingh/.hermes/cache/scratch/prisma-coordination-helpers.ts";
+│ +let source = readFileSync(targetPath, "utf8");
+│ +const methods = readFileSync(methodsPath, "utf8");
+│ +const helpers = readFileSync(helpersPath, "utf8");
+│ +
+│ +const methodMarker = "  private async requireSession(identity: WorkloadIdentity, sessionId: string): Promise<void> {";
+│ +if (!source.includes(methodMarker)) throw new Error("method marker not found");
+│ +source = source.replace(methodMarker, `${methods}${methodMarker}`);
+│ +
+│ +const helperMarker = "function toStoredSession(row: {";
+│ +if (!source.includes(helperMarker)) throw new Error("helper marker not found");
+│ +source = source.replace(helperMarker, `${helpers}${helperMarker}`);
+│ +
+│ +writeFileSync(targetPath, source);
+│ +console.log("inserted", methods.length, helpers.length);
+│ /Users/rishitsingh/.hermes/cache/scratch/prisma-coordination-helpers.ts
+│ @@ -0,0 +1,79 @@
+│ +interface CoordinationTaskRow {
+│ +  taskId: string;
+│ +  ownerId: string;
+│ +  tenantId: string;
+│ +  definition: Prisma.JsonValue;
+│ +  fence: number;
+│ +  status: string;
+│ +  resultDigest: string | null;
+│ +  createdAt: number;
+│ +  updatedAt: number;
+│ +}
+│ +
+│ +interface CoordinationLeaseRow {
+│ +  leaseId: string;
+│ +  taskId: string;
+│ +  ownerId: string;
+│ +  tenantId: string;
+│ +  workerId: string;
+│ +  fence: number;
+│ +  state: string;
+│ +  claimedAt: number;
+│ +  expiresAt: number;
+│ +  createdAt: number;
+│ +}
+│ +
+│ +interface CoordinationEffectRow {
+│ +  effectId: string;
+│ +  taskId: string;
+│ +  ownerId: string;
+│ +  tenantId: string;
+│ +  leaseId: string;
+│ +  fence: number;
+│ +  state: string;
+│ +  authorizedAt: number;
+│ +  resolvedAt: number | null;
+│ +  createdAt: number;
+│ +}
+│ +
+│ +function toCoordinationLeaseView(row: CoordinationLeaseRow): CoordinationLeaseView {
+│ +  return {
+│ +    leaseId: row.leaseId,
+│ +    taskId: row.taskId,
+│ +    workerId: row.workerId,
+│ +    fence: row.fence,
+│ +    state: row.state as CoordinationLeaseState,
+│ +    claimedAt: row.claimedAt,
+│ +    expiresAt: row.expiresAt,
+│ +  };
+│ +}
+│ +
+│ +function toCoordinationEffectRecord(row: CoordinationEffectRow): CoordinationEffectRecord {
+│ +  return {
+│ +    effectId: row.effectId,
+│ +    taskId: row.taskId,
+│ +    leaseId: row.leaseId,
+│ +    fence: row.fence,
+│ +    state: row.state as CoordinationEffectRecord["state"],
+│ +    authorizedAt: row.authorizedAt,
+│ +    resolvedAt: row.resolvedAt,
+│ +  };
+│ +}
+│ +
+│ +function toCoordinationTaskRecord(
+│ +  row: CoordinationTaskRow,
+│ +  latest: CoordinationLeaseRow | null,
+│ +): CoordinationTaskRecord {
+│ +  const definition: CoordinationTaskDefinition = parseCoordinationTaskDefinition(row.definition);
+│ +  return {
+│ +    taskId: row.taskId,
+│ +    definition,
+│ +    fence: row.fence,
+│ +    status: row.status as CoordinationTaskStatus,
+│ +    lease: latest === null ? null : toCoordinationLeaseView(latest),
+│ +    resultDigest: row.resultDigest,
+│ +    createdAt: row.createdAt,
+│ +    updatedAt: row.updatedAt,
+│ +  };
+│ +}
+│ … omitted 1 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -45,6 +45,7 @@
+│    CoordinationExpireResult,
+│    CoordinationLeaseResult,
+│    CoordinationLeaseState,
+│ +  CoordinationLeaseView,
+│    CoordinationReconcileResult,
+│    CoordinationSettleResult,
+│    CoordinationTaskDefinition,
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -3225,6 +3225,9 @@
+│            current,
+│            input.now,
+│          );
+│ +        if (expired.lease === null) {
+│ +          continue;
+│ +        }
+│          expiredLeases.push(toCoordinationLeaseView(expired.lease));
+│          for (const effect of expired.unknown) {
+│            unknownEffects.push(toCoordinationEffectRecord(effect));
+│ infra/persistence-service/src/http.ts
+│ @@ -54,14 +54,30 @@
+│    parseAppendEvent,
+│    parseAppendMessage,
+│    parseAcquireWorkerLease,
+│ +  parseAuthorizeCoordinationEffect,
+│    parseAuthorizeEffectAttempt,
+│ +  parseCancelCoordinationTask,
+│ +  parseClaimCoordinationTask,
+│    parseCreateRun,
+│    parseCreateSession,
+│    parseCursor,
+│ +  parseExpireCoordination,
+│    parseMemorySearch,
+│    parsePageLimit,
+│ +  parseReconcileCoordinationEffect,
+│ +  parseRecordCoordinationEffectOutcome,
+│    parseRecordExecutionOutcome,
+│ +  parseRegisterCoordinationTask,
+│ +  parseRenewCoordinationLease,
+│    parseRunTransition,
+│ +  parseSettleCoordinationTask,
+│ +  type CoordinationCancelResult,
+│ +  type CoordinationClaimResult,
+│ +  type CoordinationEffectResult,
+│ +  type CoordinationExpireResult,
+│ +  type CoordinationLeaseResult,
+│ +  type CoordinationReconcileResult,
+│ +  type CoordinationSettleResult,
+│    type MemorySearchHit,
+│    type MemorySearchInput,
+│    type Scope,
+│ infra/persistence-service/src/http.ts
+│ @@ -98,6 +98,7 @@
+│  import {
+│    isMemorySearchBackendIdentity,
+│    type AdmittedMemorySearchStore,
+│ +  type CoordinationLeaseStore,
+│    type EffectAuthorizationStore,
+│    type MemorySearchStore,
+│    type PersistenceStore,
+│ infra/persistence-service/src/http.ts
+│ @@ -24,6 +24,17 @@
+│   *   POST /v1/executions/{id}/outcome    settle one dispatched tool execution
+│   *   POST /v1/effects/authorize-attempt  admit one pre-provisioned first effect attempt
+│   *   POST /v1/memory/search              bounded owner-scoped keyword memory search
+│ + *   POST /v1/coordination/tasks         register one coordination task snapshot
+│ + *   GET  /v1/coordination/{taskId}      read one coordination task or null
+│ + *   GET  /v1/coordination/{taskId}/effects list effects for a task
+│ + *   POST /v1/coordination/{taskId}/claim CAS claim a pending task with next fence
+│ + *   POST /v1/coordination/{taskId}/renew CAS renew a live lease
+│ + *   POST /v1/coordination/{taskId}/effects CAS authorize an in-flight effect
+│ + *   POST /v1/coordination/{taskId}/outcomes CAS record a known effect outcome
+│ + *   POST /v1/coordination/{taskId}/settle CAS settle a task under its lease
+│ + *   POST /v1/coordination/{taskId}/cancel cancel a task and revoke its lease
+│ + *   POST /v1/coordination/{taskId}/reconcile resolve an outcome-unknown effect
+│ + *   POST /v1/coordination/expire        expire overdue leases and report unknowns
+│   *
+│   * TLS is terminated by the deployment proxy in front of this handler; the
+│   * bearer token is only meaningful over an authenticated transport. JSON bodies
+│ infra/persistence-service/src/http.ts
+│ @@ -384,6 +384,10 @@
+│          return await searchMemory(context);
+│        }
+│
+│ +      if (segments[1] === "coordination") {
+│ +        return await routeCoordination(context, method);
+│ +      }
+│ +
+│        throw new NotFoundError("the requested route does not exist");
+│      } catch (error) {
+│        return errorResponse(error);
+│ /Users/rishitsingh/.hermes/cache/scratch/http-coordination.ts
+│ @@ -0,0 +1,220 @@
+│ +async function routeCoordination(
+│ +  context: RouteContext,
+│ +  method: string,
+│ +): Promise<ServiceResponse> {
+│ +  const segments = context.segments;
+│ +  if (segments.length === 3 && segments[2] === "tasks") {
+│ +    if (method !== "POST") {
+│ +      throw new MethodNotAllowedError();
+│ +    }
+│ +    return await registerCoordinationTask(context);
+│ +  }
+│ +  if (segments.length === 3 && segments[2] === "expire") {
+│ +    if (method !== "POST") {
+│ +      throw new MethodNotAllowedError();
+│ +    }
+│ +    return await expireCoordination(context);
+│ +  }
+│ +  if (segments.length === 3) {
+│ +    if (method !== "GET") {
+│ +      throw new MethodNotAllowedError();
+│ +    }
+│ +    return await getCoordinationTask(context);
+│ +  }
+│ +  if (segments.length === 4) {
+│ +    if (segments[3] === "effects") {
+│ +      if (method === "GET") {
+│ +        return await listCoordinationEffects(context);
+│ +      }
+│ +      if (method === "POST") {
+│ +        return await authorizeCoordinationEffect(context);
+│ +      }
+│ +      throw new MethodNotAllowedError();
+│ +    }
+│ +    if (segments[3] === "claim") {
+│ +      if (method !== "POST") {
+│ +        throw new MethodNotAllowedError();
+│ +      }
+│ +      return await claimCoordinationTask(context);
+│ +    }
+│ +    if (segments[3] === "renew") {
+│ +      if (method !== "POST") {
+│ +        throw new MethodNotAllowedError();
+│ +      }
+│ +      return await renewCoordinationLease(context);
+│ +    }
+│ +    if (segments[3] === "outcomes") {
+│ +      if (method !== "POST") {
+│ +        throw new MethodNotAllowedError();
+│ +      }
+│ +      return await recordCoordinationEffectOutcome(context);
+│ +    }
+│ +    if (segments[3] === "settle") {
+│ +      if (method !== "POST") {
+│ +        throw new MethodNotAllowedError();
+│ +      }
+│ +      return await settleCoordinationTask(context);
+│ +    }
+│ +    if (segments[3] === "cancel") {
+│ +      if (method !== "POST") {
+│ +        throw new MethodNotAllowedError();
+│ +      }
+│ +      return await cancelCoordinationTask(context);
+│ +    }
+│ +    if (segments[3] === "reconcile") {
+│ +      if (method !== "POST") {
+│ +        throw new MethodNotAllowedError();
+│ +      }
+│ +      return await reconcileCoordinationEffect(context);
+│ +    }
+│ +  }
+│ +  throw new NotFoundError("the requested route does not exist");
+│ +}
+│ +
+│ +async function registerCoordinationTask(context: RouteContext): Promise<ServiceResponse> {
+│ +  authorize(context.identity, "leases:write");
+│ +  const body = requireBody(context.request);
+│ +  crossCheckIdentity(body, context.identity);
+│ +  const task = await requireCoordinationStore(context.store).registerTask(
+│ … omitted 142 diff line(s) across 1 additional file(s)/section(s)
+│ /Users/rishitsingh/.hermes/cache/scratch/insert-http.mjs
+│ @@ -0,0 +1,10 @@
+│ +import { readFileSync, writeFileSync } from "node:fs";
+│ +
+│ +const target = "/Users/rishitsingh/Coding /Yantra/infra/persistence-service/src/http.ts";
+│ +const insert = readFileSync("/Users/rishitsingh/.hermes/cache/scratch/http-coordination.ts", "utf8");
+│ +let source = readFileSync(target, "utf8");
+│ +const marker = "function requireEffectAuthorization(store: PersistenceStore): EffectAuthorizationStore {";
+│ +if (!source.includes(marker)) throw new Error("marker not found");
+│ +source = source.replace(marker, `${insert}${marker}`);
+│ +writeFileSync(target, source);
+│ +console.log("inserted");
+│ /Users/rishitsingh/.hermes/cache/scratch/update-index.mjs
+│ @@ -0,0 +1,16 @@
+│ +import { readFileSync, writeFileSync } from "node:fs";
+│ +const p = "/Users/rishitsingh/Coding /Yantra/infra/persistence-service/src/index.ts";
+│ +let s = readFileSync(p, "utf8");
+│ +const names = [
+│ +  "COORDINATION_CODES","COORDINATION_EFFECT_OUTCOMES","COORDINATION_EFFECT_STATES","COORDINATION_LEASE_STATES","COORDINATION_RESOLUTIONS","COORDINATION_SCHEMA_VERSION","COORDINATION_TASK_STATUSES",
+│ +  "parseAuthorizeCoordinationEffect","parseCancelCoordinationTask","parseClaimCoordinationTask","parseCoordinationTaskDefinition","parseExpireCoordination","parseReconcileCoordinationEffect","parseRecordCoordinationEffectOutcome","parseRegisterCoordinationTask","parseRenewCoordinationLease","parseSettleCoordinationTask",
+│ +  "type AuthorizeCoordinationEffectInput","type CancelCoordinationTaskInput","type ClaimCoordinationTaskInput","type CoordinationArtifactRef","type CoordinationCancelResult","type CoordinationClaimResult","type CoordinationCode","type CoordinationEffectOutcome","type CoordinationEffectRecord","type CoordinationEffectResult","type CoordinationEffectState","type CoordinationExpireResult","type CoordinationLeaseResult","type CoordinationLeaseState","type CoordinationLeaseView","type CoordinationReconcileResult","type CoordinationResolution","type CoordinationResourceVector","type CoordinationSettleResult","type CoordinationTaskDefinition","type CoordinationTaskRecord","type CoordinationTaskStatus","type ExpireCoordinationInput","type ReconcileCoordinationEffectInput","type RecordCoordinationEffectOutcomeInput","type RegisterCoordinationTaskInput","type RenewCoordinationLeaseInput","type SettleCoordinationTaskInput",
+│ +];
+│ +const marker = "  API_VERSION,\n";
+│ +if (!s.includes(marker)) throw new Error("marker");
+│ +s = s.replace(marker, `  API_VERSION,\n${names.map((n) => `  ${n},\n`).join("")}`);
+│ +const storeMarker = "  AdmittedMemorySearchStore,\n";
+│ +if (!s.includes(storeMarker)) throw new Error("store marker");
+│ +s = s.replace(storeMarker, "  AdmittedMemorySearchStore,\n  CoordinationLeaseStore,\n");
+│ +writeFileSync(p, s);
+│ +console.log("index updated");
+│ /Users/rishitsingh/.hermes/cache/scratch/update-openapi.mjs
+│ @@ -0,0 +1,429 @@
+│ +import { readFileSync, writeFileSync } from "node:fs";
+│ +
+│ +const p = "/Users/rishitsingh/Coding /Yantra/infra/persistence-service/contracts/openapi.v1.json";
+│ +const d = JSON.parse(readFileSync(p, "utf8"));
+│ +
+│ +const codes = [
+│ +  "ok","task_not_found","task_not_claimable","duplicate_claim","blocked_unknown_effect",
+│ +  "stale_fence","lease_expired","task_cancelled","deadline_exceeded","duplicate_effect",
+│ +  "effect_not_found","effect_not_in_flight","effect_not_unknown","in_flight_effects",
+│ +];
+│ +const taskStatuses = ["pending","leased","reconciliation_required","completed","cancelled"];
+│ +const leaseStates = ["active","expired","released","cancelled"];
+│ +const effectStates = ["in_flight","succeeded","failed","outcome_unknown","not_executed"];
+│ +const resolutions = ["succeeded","failed","not_executed"];
+│ +const outcomes = ["succeeded","failed"];
+│ +
+│ +const nullableRef = (name) => ({ oneOf: [{ $ref: `#/components/schemas/${name}` }, { type: "null" }] });
+│ +const ref = (name) => ({ $ref: `#/components/schemas/${name}` });
+│ +const arrayOf = (name) => ({ type: "array", items: ref(name) });
+│ +
+│ +const identityKeys = {
+│ +  ownerId: { type: "string", format: "uuid" },
+│ +  tenantId: { type: "string", format: "uuid" },
+│ +};
+│ +
+│ +const schemas = {
+│ +  CoordinationResourceVector: {
+│ +    type: "object", additionalProperties: false,
+│ +    required: ["execution","memoryBytes","cpuMillicores","diskBytes","providerRequests","workerSlots"],
+│ +    properties: Object.fromEntries(["execution","memoryBytes","cpuMillicores","diskBytes","providerRequests","workerSlots"].map((k) => [k, { type: "integer", minimum: 0 }])),
+│ +  },
+│ +  CoordinationArtifactRef: {
+│ +    type: "object", additionalProperties: false,
+│ +    required: ["artifactId","uri","sha256","expiresAt","scope"],
+│ +    properties: {
+│ +      artifactId: { type: "string", minLength: 1, maxLength: 128 },
+│ +      uri: { type: "string", minLength: 1, maxLength: 1024 },
+│ +      sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
+│ +      expiresAt: { type: "number" },
+│ +      scope: { type: "string", minLength: 1, maxLength: 128 },
+│ +      lineage: { type: "array", maxItems: 64, items: { type: "string", maxLength: 256 } },
+│ +    },
+│ +  },
+│ +  CoordinationTaskDefinition: {
+│ +    type: "object", additionalProperties: false,
+│ +    required: ["ownerId","runId","taskId","definitionDigest","resourceReservation","deadline","policyEpoch"],
+│ +    properties: {
+│ +      ownerId: { type: "string", format: "uuid" },
+│ +      runId: { type: "string", format: "uuid" },
+│ +      taskId: { type: "string", format: "uuid" },
+│ +      definitionDigest: { type: "string", minLength: 1, maxLength: 128 },
+│ +      allowedTools: { type: "array", maxItems: 256, items: { type: "string", maxLength: 256 } },
+│ +      resourceReservation: ref("CoordinationResourceVector"),
+│ +      deadline: { type: "number" },
+│ +      policyEpoch: { type: "integer", minimum: 0 },
+│ +      artifactRefs: { type: "array", maxItems: 64, items: ref("CoordinationArtifactRef") },
+│ +      requiredCapabilities: { type: "array", maxItems: 256, items: { type: "string", maxLength: 256 } },
+│ +    },
+│ +  },
+│ +  CoordinationTaskStatus: { type: "string", enum: taskStatuses },
+│ +  CoordinationLeaseState: { type: "string", enum: leaseStates },
+│ +  CoordinationEffectState: { type: "string", enum: effectStates },
+│ +  CoordinationResolution: { type: "string", enum: resolutions },
+│ +  CoordinationEffectOutcome: { type: "string", enum: outcomes },
+│ +  CoordinationCode: { type: "string", enum: codes },
+│ +  CoordinationLeaseView: {
+│ +    type: "object", additionalProperties: false,
+│ +    required: ["leaseId","taskId","workerId","fence","state","claimedAt","expiresAt"],
+│ +    properties: {
+│ +      leaseId: { type: "string", format: "uuid" },
+│ +      taskId: { type: "string", format: "uuid" },
+│ +      workerId: { type: "string", format: "uuid" },
+│ +      fence: { type: "integer", minimum: 1 },
+│ +      state: ref("CoordinationLeaseState"),
+│ +      claimedAt: { type: "number" },
+│ +      expiresAt: { type: "number" },
+│ +    },
+│ +  },
+│ … omitted 351 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/scripts/check-migration-invariants.mjs
+│ @@ -280,7 +280,7 @@
+│      ],
+│      [
+│        "a strictly monotonic coordination lease fence trigger",
+│ -      /CREATE FUNCTION "yantra_coordination_lease_fence_monotonic"\(\) RETURNS trigger[\s\S]*?RAISE EXCEPTION 'coordination lease fence must increase monotonically';\s*END;[\s\S]*?CREATE TRIGGER "coordination_lease_fence_monotonic_trigger"\s+BEFORE INSERT ON "coordination_lease"/,
+│ +      /CREATE FUNCTION "yantra_coordination_lease_fence_monotonic"\(\) RETURNS trigger[\s\S]*?RAISE EXCEPTION 'coordination lease fence must increase monotonically';[\s\S]*?END;[\s\S]*?CREATE TRIGGER "coordination_lease_fence_monotonic_trigger"\s+BEFORE INSERT ON "coordination_lease"/,
+│      ],
+│      [
+│        "a nondecreasing coordination task fence trigger",
+│ infra/persistence-service/prisma/migrations/20261202070000_distributed_coordination/migration.sql
+│ @@ -51,6 +51,7 @@
+│      "state" TEXT NOT NULL,
+│      "authorized_at" DOUBLE PRECISION NOT NULL,
+│      "resolved_at" DOUBLE PRECISION,
+│ +    "created_at" DOUBLE PRECISION NOT NULL,
+│
+│      CONSTRAINT "coordination_effect_pkey" PRIMARY KEY ("task_id","effect_id")
+│  );
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -212,6 +212,62 @@
+│      expiresAt: CLAIM_EXPIRES,
+│    },
+│    eventId: EFFECT_EVENT,
+│ +};
+│ +
+│ +const WORKER = "ccccccc1-cccc-4ccc-8ccc-ccccccccccc1";
+│ +const COORD_NOW = 50;
+│ +const coordinationDefinition = {
+│ +  ownerId: OWNER,
+│ +  runId: RUN,
+│ +  taskId: TASK,
+│ +  definitionDigest: "fixture.definition.v1",
+│ +  allowedTools: [],
+│ +  resourceReservation: {
+│ +    execution: 0,
+│ +    memoryBytes: 0,
+│ +    cpuMillicores: 500,
+│ +    diskBytes: 0,
+│ +    providerRequests: 0,
+│ +    workerSlots: 1,
+│ +  },
+│ +  deadline: 1000,
+│ +  policyEpoch: 1,
+│ +  artifactRefs: [],
+│ +  requiredCapabilities: [],
+│ +};
+│ +const registerCoordinationBody = { definition: coordinationDefinition, now: COORD_NOW };
+│ +const claimCoordinationBody = {
+│ +  workerId: WORKER,
+│ +  leaseId: LEASE,
+│ +  now: COORD_NOW,
+│ +  leaseTtl: 10,
+│ +};
+│ +const renewCoordinationBody = { leaseId: LEASE, fence: 1, now: COORD_NOW, leaseTtl: 10 };
+│ +const authorizeCoordinationBody = {
+│ +  leaseId: LEASE,
+│ +  fence: 1,
+│ +  effectId: EFFECT,
+│ +  now: COORD_NOW,
+│ +};
+│ +const effectOutcomeCoordinationBody = {
+│ +  leaseId: LEASE,
+│ +  fence: 1,
+│ +  effectId: EFFECT,
+│ +  outcome: "succeeded",
+│ +  now: COORD_NOW,
+│ +};
+│ +const settleCoordinationBody = {
+│ +  leaseId: LEASE,
+│ +  fence: 1,
+│ +  resultDigest: "fixture-result-digest",
+│ +  now: COORD_NOW,
+│ +};
+│ +const cancelCoordinationBody = { now: COORD_NOW };
+│ +const expireCoordinationBody = { now: COORD_NOW };
+│ +const reconcileCoordinationBody = {
+│ +  effectId: EFFECT,
+│ +  resolution: "not_executed",
+│ +  now: COORD_NOW,
+│  };
+│
+│  const memorySearchBody = {
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -903,6 +903,143 @@
+│      }
+│      return { purpose: "fixture.retrieval", hits: [this.#memoryHit()] };
+│    }
+│ +
+│ +  #coordinationLease(state = "active") {
+│ +    return {
+│ +      leaseId: LEASE,
+│ +      taskId: TASK,
+│ +      workerId: WORKER,
+│ +      fence: 1,
+│ +      state,
+│ +      claimedAt: COORD_NOW,
+│ +      expiresAt: COORD_NOW + 10,
+│ +    };
+│ +  }
+│ +
+│ +  #coordinationEffect(state = "in_flight", resolvedAt = null) {
+│ +    return {
+│ +      effectId: EFFECT,
+│ +      taskId: TASK,
+│ +      leaseId: LEASE,
+│ +      fence: 1,
+│ +      state,
+│ +      authorizedAt: COORD_NOW,
+│ +      resolvedAt,
+│ +    };
+│ +  }
+│ +
+│ +  #coordinationTask(overrides = {}) {
+│ +    return {
+│ +      taskId: TASK,
+│ +      definition: coordinationDefinition,
+│ +      fence: 0,
+│ +      status: "pending",
+│ +      lease: null,
+│ +      resultDigest: null,
+│ +      createdAt: COORD_NOW,
+│ +      updatedAt: COORD_NOW,
+│ +      ...overrides,
+│ +    };
+│ +  }
+│ +
+│ +  async registerTask(identity, input) {
+│ +    this.#gate();
+│ +    return this.#coordinationTask({
+│ +      definition: { ...coordinationDefinition, ...input.definition },
+│ +      createdAt: input.now,
+│ +      updatedAt: input.now,
+│ +    });
+│ +  }
+│ +
+│ +  async getTask() {
+│ +    this.#gate();
+│ +    return this.#coordinationTask();
+│ +  }
+│ +
+│ +  async listEffects() {
+│ +    this.#gate();
+│ +    return [];
+│ +  }
+│ +
+│ +  async claim(identity, taskId, input) {
+│ +    this.#gate();
+│ +    const lease = this.#coordinationLease();
+│ +    return {
+│ +      code: "ok",
+│ +      task: this.#coordinationTask({ fence: 1, status: "leased", lease }),
+│ +      lease: { ...lease, workerId: input.workerId, claimedAt: input.now },
+│ +    };
+│ +  }
+│ +
+│ +  async renew(identity, taskId, input) {
+│ +    this.#gate();
+│ +    const lease = this.#coordinationLease();
+│ +    return {
+│ +      code: "ok",
+│ +      task: this.#coordinationTask({ fence: 1, status: "leased", lease }),
+│ +      lease,
+│ … omitted 65 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -1100,6 +1100,28 @@
+│        return { method: "POST", path: "/v1/effects/authorize-attempt", body: effectAttemptBody };
+│      case "searchMemory":
+│        return { method: "POST", path: "/v1/memory/search", body: memorySearchBody };
+│ +    case "registerCoordinationTask":
+│ +      return { method: "POST", path: "/v1/coordination/tasks", body: registerCoordinationBody };
+│ +    case "getCoordinationTask":
+│ +      return { method: "GET", path: `/v1/coordination/${TASK}` };
+│ +    case "listCoordinationEffects":
+│ +      return { method: "GET", path: `/v1/coordination/${TASK}/effects` };
+│ +    case "claimCoordinationTask":
+│ +      return { method: "POST", path: `/v1/coordination/${TASK}/claim`, body: claimCoordinationBody };
+│ +    case "renewCoordinationLease":
+│ +      return { method: "POST", path: `/v1/coordination/${TASK}/renew`, body: renewCoordinationBody };
+│ +    case "authorizeCoordinationEffect":
+│ +      return { method: "POST", path: `/v1/coordination/${TASK}/effects`, body: authorizeCoordinationBody };
+│ +    case "recordCoordinationEffectOutcome":
+│ +      return { method: "POST", path: `/v1/coordination/${TASK}/outcomes`, body: effectOutcomeCoordinationBody };
+│ +    case "settleCoordinationTask":
+│ +      return { method: "POST", path: `/v1/coordination/${TASK}/settle`, body: settleCoordinationBody };
+│ +    case "cancelCoordinationTask":
+│ +      return { method: "POST", path: `/v1/coordination/${TASK}/cancel`, body: cancelCoordinationBody };
+│ +    case "reconcileCoordinationEffect":
+│ +      return { method: "POST", path: `/v1/coordination/${TASK}/reconcile`, body: reconcileCoordinationBody };
+│ +    case "expireCoordination":
+│ +      return { method: "POST", path: "/v1/coordination/expire", body: expireCoordinationBody };
+│      default:
+│        throw new Error(`no fixture for ${operationId}`);
+│    }
+│ /Users/rishitsingh/.hermes/cache/scratch/update-openapi.mjs
+│ @@ -329,7 +329,9 @@
+│        summary,
+│        "x-yantra-scope": "leases:write",
+│        description,
+│ -      parameters: [identityHeaderParam, taskPathParam].filter((p) => operationId !== "registerCoordinationTask" && operationId !== "expireCoordination"),
+│ +      parameters: operationId === "registerCoordinationTask" || operationId === "expireCoordination"
+│ +        ? [identityHeaderParam]
+│ +        : [identityHeaderParam, taskPathParam],
+│        requestBody: {
+│          required: true,
+│          content: { "application/json": { schema: ref(requestSchema) } },
+│ src/yantra/distributed/postgres_store.py
+│ @@ -0,0 +1,890 @@
+│ +"""PostgreSQL-authoritative :class:`LeaseStore` over the persistence service.
+│ +
+│ +The optional TypeScript/Prisma service owns PostgreSQL; this async adapter
+│ +implements the same CAS-oriented :class:`~yantra.distributed.store.LeaseStore`
+│ +protocol as :class:`~yantra.distributed.store.InMemoryLeaseStore` over its
+│ +authenticated v1 wire API (``infra/persistence-service/contracts``). Every
+│ +mutation is a single service transaction conditional on
+│ +``(task_id, fence, lease_id)`` and returns a typed result ``Code``; stale
+│ +fences, expired leases and duplicate claims are results rather than transport
+│ +conflicts.
+│ +
+│ +Transport follows the existing Python persistence client conventions:
+│ +
+│ +* HTTPS is required, TLS verification stays on, ambient proxy configuration is
+│ +  ignored and redirects are not followed.
+│ +* The workload bearer token is obtained per request from an injected supplier
+│ +  and only ever placed in the ``Authorization`` header.
+│ +* Request and response bodies and waits are bounded and response shape and
+│ +  schema version are validated strictly.
+│ +
+│ +No PostgreSQL driver or database credential is used by the runtime; only the
+│ +authenticated service origin and workload token supply are needed.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import inspect
+│ +import json
+│ +import re
+│ +from collections.abc import Awaitable, Mapping
+│ +from enum import StrEnum
+│ +from typing import Any, Final, Literal, Self, cast
+│ +from urllib.parse import urlsplit
+│ +from uuid import UUID
+│ +
+│ +import httpx
+│ +from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+│ +from pydantic.alias_generators import to_camel
+│ +
+│ +from yantra.distributed.errors import DuplicateTaskError
+│ +from yantra.distributed.models import (
+│ +    ArtifactRef,
+│ +    EffectRecord,
+│ +    EffectState,
+│ +    LeaseState,
+│ +    LeaseView,
+│ +    ReconcileResolution,
+│ +    TaskDefinition,
+│ +    TaskRecord,
+│ +    TaskStatus,
+│ +)
+│ +from yantra.distributed.store import (
+│ +    CancelResult,
+│ +    ClaimResult,
+│ +    Code,
+│ +    EffectResult,
+│ +    ExpireResult,
+│ +    LeaseResult,
+│ +    ReconcileResult,
+│ +    SettleResult,
+│ +)
+│ +from yantra.runtime.admission import ResourceVector
+│ +from yantra.storage.postgres_client import (
+│ +    MAX_BEARER_TOKEN_LENGTH,
+│ +    PostgresAuthorizationError,
+│ +    PostgresConflictError,
+│ +    PostgresProtocolError,
+│ +    PostgresRequestError,
+│ +    PostgresTimeoutError,
+│ +    PostgresTransportError,
+│ +    PostgresUnavailableError,
+│ +    TokenSupplier,
+│ +)
+│ +
+│ +WIRE_SCHEMA_VERSION: Final = "1"
+│ +API_VERSION: Final = "1"
+│ +DEFAULT_TIMEOUT_SECONDS: Final = 30.0
+│ … omitted 812 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/distributed/postgres_store.py
+│ @@ -113,7 +113,14 @@
+│
+│      @classmethod
+│      def from_model(cls, vector: ResourceVector) -> dict[str, int]:
+│ -        return cast("dict[str, int]", vector.model_dump(by_alias=True))
+│ +        return {
+│ +            "execution": vector.execution,
+│ +            "memoryBytes": vector.memory_bytes,
+│ +            "cpuMillicores": vector.cpu_millicores,
+│ +            "diskBytes": vector.disk_bytes,
+│ +            "providerRequests": vector.provider_requests,
+│ +            "workerSlots": vector.worker_slots,
+│ +        }
+│
+│
+│  class _ArtifactRef(_WireModel):
+│ src/yantra/distributed/postgres_store.py
+│ @@ -462,16 +462,22 @@
+│      # -- task registration --------------------------------------------------
+│
+│      async def register_task(self, definition: TaskDefinition, *, now: float) -> TaskRecord:
+│ -        payload = await self._request(
+│ -            "POST",
+│ -            "/v1/coordination/tasks",
+│ -            body={
+│ -                "definition": _TaskDefinition.from_model(definition),
+│ -                "now": now,
+│ -                **self._identity_assertion(),
+│ -            },
+│ -            mutation=True,
+│ -        )
+│ +        try:
+│ +            payload = await self._request(
+│ +                "POST",
+│ +                "/v1/coordination/tasks",
+│ +                body={
+│ +                    "definition": _TaskDefinition.from_model(definition),
+│ +                    "now": now,
+│ +                    **self._identity_assertion(),
+│ +                },
+│ +                mutation=True,
+│ +            )
+│ +        except PostgresConflictError:
+│ +            raise DuplicateTaskError(
+│ +                f"task {definition.task_id} is already registered",
+│ +                task_id=definition.task_id,
+│ +            ) from None
+│          envelope = _validate_response(_TaskEnvelope, payload, operation_may_have_committed=True)
+│          if envelope.task is None:
+│              raise PostgresProtocolError(
+│ src/yantra/distributed/__init__.py
+│ @@ -1,6 +1,7 @@
+│  """YANTRA v1 F20 distributed task coordination core (in-memory reference store)."""
+│
+│  from yantra.distributed.coordinator import Coordinator, WorkerLease
+│ +from yantra.distributed.postgres_store import PostgresLeaseStore
+│  from yantra.distributed.errors import (
+│      ArtifactExpiredError,
+│      CredentialExpiredError,
+│ src/yantra/distributed/__init__.py
+│ @@ -102,6 +102,7 @@
+│      "LeaseState",
+│      "LeaseStore",
+│      "LeaseView",
+│ +    "PostgresLeaseStore",
+│      "QueueSaturatedError",
+│      "ReassignmentBlockedError",
+│      "ReconcileResolution",
+│ infra/persistence-service/tests/fixtures/live-transition-server.mjs
+│ @@ -41,7 +41,7 @@
+│
+│  const primaryToken = [REDACTED]
+│  const foreignToken = [REDACTED]
+│ -const scopes = ["sessions:read", "sessions:write", "events:read", "events:write"];
+│ +const scopes = ["sessions:read", "sessions:write", "events:read", "events:write", "leases:write"];
+│
+│  const primary = {
+│    subjectId: "fixture-primary",
+│ tests/unit/test_v1_distributed_store_parity.py
+│ @@ -0,0 +1,463 @@
+│ +"""Shared coordination-store parity across memory and PostgreSQL authorities.
+│ +
+│ +The same LeaseStore scenarios run against:
+│ +
+│ +* :class:`InMemoryLeaseStore` always; and
+│ +* :class:`PostgresLeaseStore` only when the live fixture environment is present
+│ +  (``YANTRA_FIXTURE_POSTGRES_URL`` pointing at a disposable migrated database,
+│ +  with the built persistence service and a TLS certificate generated for the
+│ +  loopback listener). ``YANTRA_REQUIRE_LIVE_PG=1`` turns a missing fixture URL
+│ +  into a failure so a required run cannot silently pass.
+│ +
+│ +Scenarios: stale fence after reassignment, split-lease concurrent claim with
+│ +one winner, duplicate claim rejection, expiry and cleanup, and an in-flight
+│ +effect becoming unknown and blocking reassignment until reconciliation.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import json
+│ +import os
+│ +import shutil
+│ +import ssl
+│ +import subprocess
+│ +import tempfile
+│ +import time
+│ +from collections.abc import AsyncGenerator
+│ +from contextlib import asynccontextmanager
+│ +from dataclasses import dataclass
+│ +from pathlib import Path
+│ +from typing import cast
+│ +from uuid import UUID, uuid4
+│ +
+│ +import httpx
+│ +import pytest
+│ +
+│ +from yantra.distributed.models import (
+│ +    EffectState,
+│ +    LeaseState,
+│ +    ReconcileResolution,
+│ +    TaskDefinition,
+│ +    TaskStatus,
+│ +)
+│ +from yantra.distributed.postgres_store import PostgresLeaseStore
+│ +from yantra.distributed.store import Code, InMemoryLeaseStore, LeaseStore
+│ +from yantra.runtime.admission import ResourceVector
+│ +
+│ +LIVE_URL_ENV = "YANTRA_FIXTURE_POSTGRES_URL"
+│ +LIVE_REQUIRED_ENV = "YANTRA_REQUIRE_LIVE_PG"
+│ +ADAPTERS = ("memory", "prisma-postgres")
+│ +
+│ +
+│ +def _repository_root() -> Path:
+│ +    return Path(__file__).resolve().parents[2]
+│ +
+│ +
+│ +def _service_directory() -> Path:
+│ +    return _repository_root() / "infra" / "persistence-service"
+│ +
+│ +
+│ +def _live_fixture_script() -> Path:
+│ +    return _service_directory() / "tests" / "fixtures" / "live-transition-server.mjs"
+│ +
+│ +
+│ +def _require_live_fixture() -> None:
+│ +    if os.environ.get(LIVE_URL_ENV, "").strip():
+│ +        return
+│ +    message = (
+│ +        f"{LIVE_URL_ENV} must point at a disposable, migrated PostgreSQL to run the live "
+│ +        "PostgresLeaseStore arm; set YANTRA_REQUIRE_LIVE_PG=1 to make its absence an error"
+│ +    )
+│ +    if os.environ.get(LIVE_REQUIRED_ENV, "").strip().lower() in {"1", "true", "yes", "on"}:
+│ +        pytest.fail(message)
+│ +    pytest.skip(message)
+│ +
+│ +
+│ +def _generate_certificate(directory: Path) -> tuple[Path, Path]:
+│ +    openssl = shutil.which("openssl")
+│ … omitted 385 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_distributed_store_parity.py
+│ @@ -331,24 +331,13 @@
+│                  now=10.0,
+│                  lease_ttl=10.0,
+│              ),
+│ -            return_exceptions=True,
+│ -        )
+│ -        winners = [result for result in results if not isinstance(result, Exception)]
+│ -        errors = [result for result in results if isinstance(result, Exception)]
+│ +        )
+│ +        codes = sorted(result.code.value for result in results)
+│ +        assert codes == ["duplicate_claim", "ok"]
+│ +        winners = [result for result in results if result.code is Code.OK]
+│          assert len(winners) == 1
+│ -        assert len(errors) == 0
+│ -        codes = sorted(result.code.value for result in winners)
+│ -        assert codes == ["ok"] or len(winners) == 1
+│ -        # Exactly one claim committed; the loser is an explicit duplicate code.
+│ -        assert len(results) == 2
+│ -        assert sum(1 for result in winners if result.code is Code.OK) == 1
+│ -        # Gather returns both results; the non-winner is checked separately below.
+│ -        other_results = [result for result in results if isinstance(result, Exception)]
+│ -        assert other_results == []
+│ -        # Re-run with both results inspected through return_exceptions=False shape.
+│ -        assert not isinstance(results[0], Exception) and not isinstance(results[1], Exception)
+│ -        claimed_codes = sorted([results[0].code.value, results[1].code.value])
+│ -        assert claimed_codes == ["duplicate_claim", "ok"]
+│ +        assert winners[0].lease is not None
+│ +        assert winners[0].lease.fence == 1
+│
+│
+│  @_ADAPTER_MARK
+│ tests/unit/test_v1_distributed_store_parity.py
+│ @@ -379,7 +379,7 @@
+│              view for view in late.expired_leases if view.lease_id == lease_id
+│          )
+│          assert expired_view.state is LeaseState.EXPIRED
+│ -        updated_task = next(task for task in late.tasks if task.task_id == task.task_id)
+│ +        updated_task = next(item for item in late.tasks if item.task_id == task.task_id)
+│          assert updated_task.status is TaskStatus.PENDING
+│
+│          renewed = await store.renew(
+│ tests/unit/test_v1_distributed_store_parity.py
+│ @@ -208,9 +208,6 @@
+│      return name
+│
+│
+│ -_OPEN_LIVE: PostgresLeaseStore | None = None
+│ -
+│ -
+│  @asynccontextmanager
+│  async def _open_case(adapter: str) -> AsyncGenerator[_Case]:
+│      if adapter == "memory":
+│ infra/persistence-service/tests/coordination-route.test.mjs
+│ @@ -0,0 +1,310 @@
+│ +// Focused route tests for the distributed coordination endpoints.
+│ +//
+│ +// They drive the real handler with a fixture bearer identity and an in-memory
+│ +// fake of the optional coordination capability. They never open PostgreSQL,
+│ +// never listen on a socket and never use a real credential.
+│ +
+│ +import assert from "node:assert/strict";
+│ +import { describe, it } from "node:test";
+│ +
+│ +import {
+│ +  BearerTokenAuthenticator,
+│ +  createServiceHandler,
+│ +} from "../dist/src/index.js";
+│ +
+│ +const OWNER_A = "11111111-1111-4111-8111-111111111111";
+│ +const TENANT_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+│ +const OWNER_B = "22222222-2222-4222-8222-222222222222";
+│ +const TENANT_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+│ +const TASK = "aaaaaaa1-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
+│ +const WORKER = "ccccccc1-cccc-4ccc-8ccc-ccccccccccc1";
+│ +const LEASE = "bbbbbbb1-bbbb-4bbb-8bbb-bbbbbbbbbbb1";
+│ +const EFFECT = "aaaaaaa3-aaaa-4aaa-8aaa-aaaaaaaaaaa3";
+│ +
+│ +const SCOPES = [
+│ +  "sessions:read",
+│ +  "sessions:write",
+│ +  "events:read",
+│ +  "events:write",
+│ +  "leases:write",
+│ +  "executions:write",
+│ +  "effects:write",
+│ +];
+│ +
+│ +const identity = (overrides = {}) => ({
+│ +  subjectId: "fixture-worker",
+│ +  ownerId: OWNER_A,
+│ +  tenantId: TENANT_A,
+│ +  scopes: SCOPES,
+│ +  ...overrides,
+│ +});
+│ +
+│ +const fixtures = new Map([
+│ +  ["fixture-token-full", identity()],
+│ +  ["fixture-token-other", identity({ scopes: SCOPES.filter((scope) => scope !== "leases:write") })],
+│ +  ["fixture-token-foreign", identity({ ownerId: OWNER_B, tenantId: TENANT_B })],
+│ +]);
+│ +
+│ +const verifier = {
+│ +  async verify(token) {
+│ +    return fixtures.get(token) ?? null;
+│ +  },
+│ +};
+│ +
+│ +const definition = {
+│ +  ownerId: OWNER_A,
+│ +  runId: "55555555-5555-4555-8555-555555555555",
+│ +  taskId: TASK,
+│ +  definitionDigest: "fixture.definition.v1",
+│ +  allowedTools: [],
+│ +  resourceReservation: {
+│ +    execution: 0,
+│ +    memoryBytes: 0,
+│ +    cpuMillicores: 500,
+│ +    diskBytes: 0,
+│ +    providerRequests: 0,
+│ +    workerSlots: 1,
+│ +  },
+│ +  deadline: 1000,
+│ +  policyEpoch: 1,
+│ +  artifactRefs: [],
+│ +  requiredCapabilities: [],
+│ +};
+│ +
+│ +const taskRecord = (overrides = {}) => ({
+│ +  taskId: TASK,
+│ +  definition,
+│ +  fence: 1,
+│ +  status: "leased",
+│ … omitted 232 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/coordination-store.test.mjs
+│ @@ -0,0 +1,136 @@
+│ +// Opt-in live PostgreSQL checks for the coordination store.
+│ +//
+│ +// Skipped unless YANTRA_FIXTURE_POSTGRES_URL points at a disposable migrated
+│ +// database (scripts/verify-postgres-fixture.sh sets it). No credentials are
+│ +// printed and no network beyond the fixture database is used.
+│ +
+│ +import assert from "node:assert/strict";
+│ +import { randomUUID } from "node:crypto";
+│ +import test from "node:test";
+│ +
+│ +import {
+│ +  closePersistenceClient,
+│ +  createPersistenceClient,
+│ +  PrismaPersistenceStore,
+│ +} from "../dist/src/index.js";
+│ +
+│ +const fixtureUrl = process.env["YANTRA_FIXTURE_POSTGRES_URL"];
+│ +
+│ +const definition = (identity) => ({
+│ +  ownerId: identity.ownerId,
+│ +  runId: randomUUID(),
+│ +  taskId: randomUUID(),
+│ +  definitionDigest: "fixture.definition.v1",
+│ +  allowedTools: [],
+│ +  resourceReservation: {
+│ +    execution: 0,
+│ +    memoryBytes: 0,
+│ +    cpuMillicores: 500,
+│ +    diskBytes: 0,
+│ +    providerRequests: 0,
+│ +    workerSlots: 1,
+│ +  },
+│ +  deadline: 1000,
+│ +  policyEpoch: 1,
+│ +  artifactRefs: [],
+│ +  requiredCapabilities: [],
+│ +});
+│ +
+│ +test("PostgreSQL coordination enforces stale fences, duplicate claims and unknown effects", {
+│ +  skip: !fixtureUrl,
+│ +}, async () => {
+│ +  const client = createPersistenceClient({ connectionString: fixtureUrl });
+│ +  const identity = {
+│ +    subjectId: "coordination-fixture",
+│ +    ownerId: randomUUID(),
+│ +    tenantId: randomUUID(),
+│ +    scopes: ["leases:write"],
+│ +  };
+│ +  const foreign = {
+│ +    ...identity,
+│ +    subjectId: "coordination-foreign",
+│ +    ownerId: randomUUID(),
+│ +    tenantId: randomUUID(),
+│ +  };
+│ +  const store = new PrismaPersistenceStore(client);
+│ +
+│ +  try {
+│ +    await client.owner.create({
+│ +      data: { ownerId: identity.ownerId, tenantId: identity.tenantId, display: "coordination-fixture" },
+│ +    });
+│ +    const taskDefinition = definition(identity);
+│ +    const taskId = taskDefinition.taskId;
+│ +    const registered = await store.registerTask(identity, { definition: taskDefinition, now: 10 });
+│ +    assert.equal(registered.status, "pending");
+│ +    assert.equal(registered.fence, 0);
+│ +    assert.equal(await store.getTask(foreign, taskId), null);
+│ +
+│ +    const leaseId = randomUUID();
+│ +    const claimed = await store.claim(identity, taskId, {
+│ +      workerId: randomUUID(),
+│ +      leaseId,
+│ +      now: 10,
+│ +      leaseTtl: 10,
+│ +    });
+│ +    assert.equal(claimed.code, "ok");
+│ +    assert.equal(claimed.lease.fence, 1);
+│ +
+│ +    const duplicate = await store.claim(identity, taskId, {
+│ … omitted 58 diff line(s) across 1 additional file(s)/section(s)
+│ scripts/verify-postgres-fixture.sh
+│ @@ -40,6 +40,7 @@
+│  readonly REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+│  readonly SERVICE_DIR="$REPO_ROOT/infra/persistence-service"
+│  readonly PARITY_TEST="tests/unit/test_v1_persistence_transition_parity.py"
+│ +readonly STORE_PARITY_TEST="tests/unit/test_v1_distributed_store_parity.py"
+│
+│  log() { printf '[verify-postgres] %s\n' "$*" >&2; }
+│  die() { printf '[verify-postgres] ERROR: %s\n' "$*" >&2; exit 1; }
+│ scripts/verify-postgres-fixture.sh
+│ @@ -102,6 +102,7 @@
+│  [ -f "$SERVICE_DIR/prisma/schema.prisma" ] || die "missing Prisma schema"
+│  [ -d "$SERVICE_DIR/prisma/migrations" ] || die "missing Prisma migrations"
+│  [ -f "$REPO_ROOT/$PARITY_TEST" ] || die "missing $PARITY_TEST"
+│ +[ -f "$REPO_ROOT/$STORE_PARITY_TEST" ] || die "missing $STORE_PARITY_TEST"
+│
+│  # A short, fixed base keeps the Unix socket within the platform address limit.
+│  WORK="$(mktemp -d /tmp/yantra-pg-fixture.XXXXXX)"
+│ scripts/verify-postgres-fixture.sh
+│ @@ -283,4 +283,12 @@
+│    uv run pytest "$PARITY_TEST" -q -p no:cacheprovider
+│  )
+│
+│ +log "running Python distributed-store parity against the fixture"
+│ +(
+│ +  cd "$REPO_ROOT"
+│ +  YANTRA_FIXTURE_POSTGRES_URL="$FIXTURE_URL" \
+│ +  YANTRA_REQUIRE_LIVE_PG=1 \
+│ +  uv run pytest "$STORE_PARITY_TEST" -q -p no:cacheprovider
+│ +)
+│ +
+│  log "live PostgreSQL verification passed (PostgreSQL $PG_VERSION, $PG_SOURCE)"
+│ src/yantra/distributed/postgres_store.py
+│ @@ -28,7 +28,7 @@
+│  import inspect
+│  import json
+│  import re
+│ -from collections.abc import Awaitable, Mapping
+│ +from collections.abc import Mapping
+│  from enum import StrEnum
+│  from typing import Any, Final, Literal, Self, cast
+│  from urllib.parse import urlsplit
+│ src/yantra/distributed/postgres_store.py
+│ @@ -692,16 +692,16 @@
+│          return {"ownerId": str(self._owner_id), "tenantId": str(self._tenant_id)}
+│
+│      def _lease_outcome(self, payload: Mapping[str, Any]) -> _LeaseOutcome:
+│ -        return cast("_LeaseOutcome", self._result(payload, _LeaseOutcome, _ResultKind.LEASE))
+│ +        return self._result(payload, _LeaseOutcome, _ResultKind.LEASE)
+│
+│      def _effect_outcome(self, payload: Mapping[str, Any]) -> _EffectOutcome:
+│ -        return cast("_EffectOutcome", self._result(payload, _EffectOutcome, _ResultKind.EFFECT))
+│ +        return self._result(payload, _EffectOutcome, _ResultKind.EFFECT)
+│
+│      def _settle_outcome(self, payload: Mapping[str, Any]) -> _SettleOutcome:
+│ -        return cast("_SettleOutcome", self._result(payload, _SettleOutcome, _ResultKind.SETTLE))
+│ +        return self._result(payload, _SettleOutcome, _ResultKind.SETTLE)
+│
+│      def _expire_outcome(self, payload: Mapping[str, Any]) -> _ExpireOutcome:
+│ -        return cast("_ExpireOutcome", self._result(payload, _ExpireOutcome, _ResultKind.EXPIRE))
+│ +        return self._result(payload, _ExpireOutcome, _ResultKind.EXPIRE)
+│
+│      @staticmethod
+│      def _result[ResultT](
+│ src/yantra/distributed/__init__.py
+│ @@ -1,7 +1,6 @@
+│  """YANTRA v1 F20 distributed task coordination core (in-memory reference store)."""
+│
+│  from yantra.distributed.coordinator import Coordinator, WorkerLease
+│ -from yantra.distributed.postgres_store import PostgresLeaseStore
+│  from yantra.distributed.errors import (
+│      ArtifactExpiredError,
+│      CredentialExpiredError,
+│ src/yantra/distributed/__init__.py
+│ @@ -52,6 +52,7 @@
+│      WorkerIdentity,
+│      WorkerLimits,
+│  )
+│ +from yantra.distributed.postgres_store import PostgresLeaseStore
+│  from yantra.distributed.store import (
+│      CancelResult,
+│      ClaimResult,
+│ tests/unit/test_v1_distributed_store_parity.py
+│ @@ -427,7 +427,7 @@
+│              outcome="succeeded",
+│              now=25.0,
+│          )
+│ -        assert stale_outcome.code is Code.STALE_FENCE
+│ +        assert stale_outcome.code is Code.LEASE_EXPIRED
+│
+│          reconciled = await store.reconcile_effect(
+│              task.task_id,
+│ docs/features/distributed-workers.md
+│ @@ -3,7 +3,7 @@
+│  ## Overview
+│  YANTRA v1 F20 distributed task coordination core for approved spec sections 26.2, 26.4.1 and 26.5 (first paragraph). Implements leased, fenced task claims, worker enrollment with scoped credential references, compatibility-checked assignment, effect authorization, CAS settlement, cancellation propagation, bounded queues and reconciliation of outcome-unknown effects.
+│
+│ -Status: in-memory reference implementation (`src/yantra/distributed/`). The `LeaseStore` protocol is async and CAS-oriented; `InMemoryLeaseStore` is implemented and unit-tested for single-host and test use. A PostgreSQL-backed durable store is planned and not yet implemented. No network services, Postgres or Redis are required by this slice.
+│ +Status: the local reference implementation (`src/yantra/distributed/`) is in-memory only; a PostgreSQL-authoritative `LeaseStore` is also implemented over the optional persistence service (`PostgresLeaseStore` in `src/yantra/distributed/postgres_store.py`). The `LeaseStore` protocol is async and CAS-oriented; `InMemoryLeaseStore` is implemented and unit-tested for single-host and test use. The optional PostgreSQL arm requires a migrated service database and an authenticated service origin; no PostgreSQL driver or database credential is exposed to the Python runtime. No network services, Postgres or Redis are required by the default runtime slice.
+│
+│  ## Functional requirements
+│  1. Trusted worker enrollment requires an owner-approved identity (`approved_by_owner=True`), a verified capability manifest (`verified=True`), resource limits and a scoped credential *reference* (`vault://`, `secret://`, `keyring://` or `credential://` URI; never a raw secret). Credential rotation revokes the old reference; worker revocation invalidates all credentials.
+│ docs/features/distributed-workers.md
+│ @@ -21,11 +21,13 @@
+│  - `src/yantra/distributed/models.py`: frozen, extra-forbid Pydantic contracts and enums for credentials, manifests, limits, enrollment, artifact refs, task definitions, task envelopes, lease/task/effect records, settle receipts and reconciliation resolutions.
+│  - `src/yantra/distributed/store.py`: `LeaseStore` async protocol and `InMemoryLeaseStore`. Every mutation is conditional on `(task_id, fence, lease_id)` and returns a typed `ClaimResult`, `LeaseResult`, `EffectResult`, `SettleResult`, `CancelResult`, `ExpireResult` or `ReconcileResult` with a `Code`; stale fences are reported as codes rather than exceptions at the store layer.
+│  - `src/yantra/distributed/coordinator.py`: `Coordinator` orchestrates enrollment, credential lifecycle, allocation accounting, compatibility, bounded queueing, expiry cleanup, cancellation signals and reconciliation. `WorkerLease` is the worker-side handle for the immutable envelope and scoped lease operations; its public methods raise typed `DistributedError` subclasses.
+│ +- `src/yantra/distributed/postgres_store.py`: `PostgresLeaseStore`, the PostgreSQL-authoritative implementation of `LeaseStore` over the persistence service's authenticated wire API. It requires HTTPS, keeps TLS verification on, ignores ambient proxies, uses a per-request injected workload bearer token, bounds bodies/waits and validates strict response schemas. Every mutation returns the same typed `Code` results as the in-memory store; duplicate task registration maps to `DuplicateTaskError`.
+│ +- `infra/persistence-service`: migration `20261202070000_distributed_coordination` adds owner/tenant-scoped `coordination_task`, `coordination_lease` and `coordination_effect` tables. Custom SQL constraints enforce strictly increasing fences per task (triggers), a single ACTIVE lease per task (partial unique index), and valid fence/state bounds. Prisma store methods implement the CAS transitions in serializable transactions with per-task row locks; authenticated v1 routes expose every `LeaseStore` method under the `leases:write` scope and report stale fences/expired leases/duplicate claims as typed results rather than HTTP conflicts.
+│  - `src/yantra/distributed/errors.py`: typed error hierarchy.
+│  - Reuses `yantra.runtime.admission.ResourceVector` for reservations and limits without modifying it. Outcome-unknown handling follows the same conservative principle as `yantra.runtime.durable_effects` (no blind replay; reconcile before continuing).
+│
+│  ## Persistence
+│ -In-memory only in this slice (`InMemoryLeaseStore`). PostgreSQL-backed durable coordination is planned behind the same CAS-oriented `LeaseStore` protocol. Redis is not required.
+│ +`InMemoryLeaseStore` remains the zero-infrastructure reference store. `PostgresLeaseStore` shares the same CAS semantics using the optional persistence service as the authoritative durable coordinator. Redis is not used. The database holds tasks, fenced leases with expiry and effects with state including `outcome_unknown`; every read and write is scoped to the authenticated owner/tenant identity.
+│
+│  ## Configuration
+│  `Coordinator(store, *, clock=time.monotonic, default_lease_ttl=30.0, queue_limit=64)`. The clock is injectable so expiry, deadlines and credential expiry are deterministic in tests. No new dependencies.
+│ docs/features/distributed-workers.md
+│ @@ -44,8 +44,9 @@
+│  Typed errors: `EnrollmentError`, `WorkerNotFoundError`, `WorkerAlreadyEnrolledError`, `WorkerRevokedError` (with `CredentialRevokedError`, `CredentialExpiredError`, `CredentialScopeError`), `IncompatibleWorkerError`, `DuplicateTaskError`, `TaskNotFoundError`, `TaskNotClaimableError`, `TaskDeadlineExceededError`, `ArtifactExpiredError`, `DuplicateClaimError`, `StaleFenceError`, `LeaseExpiredError`, `TaskCancelledError`, `ReassignmentBlockedError`, `QueueSaturatedError`, `DuplicateEffectError`, `UnknownEffectError`, `EffectNotActiveError`, `InFlightEffectUnknownError`, `InvalidAllocationError`.
+│
+│  ## Known limitations
+│ -- Postgres-backed `LeaseStore` is planned, not implemented; state is process-local and not shared across hosts yet.
+│ -- `Coordinator` uses one in-process asyncio lock around mutations; the store protocol itself is CAS-oriented for a future durable implementation.
+│ +- The PostgreSQL arm requires deploying/configuring the optional persistence service (with its migrated database) and injecting a workload token supplier; a misconfigured or capability-less service fails closed with 503.
+│ +- The Python `PostgresLeaseStore` transport is exercised end-to-end only by the opt-in live fixture (`YANTRA_FIXTURE_POSTGRES_URL` / `scripts/verify-postgres-fixture.sh`); the default test run exercises the shared scenarios against memory only unless the fixture is supplied.
+│ +- `Coordinator` uses one in-process asyncio lock around mutations; the store protocol itself is CAS-oriented and the PostgreSQL implementation serializes each task's CAS in a database transaction with row locks.
+│  - Credential scope names are defined by this module (`distributed:*`); integration with the existing security credential manager is not wired yet.
+│  - Worker transport/relay, artifact byte transfer and owner/worker identity provider binding are out of scope for this slice.
+│  - Requeueing an expired or reconciled task intentionally does not consume the queue-limit admission slot (the bound applies to newly registered work).
+│ @@ -53,5 +54,9 @@
+│  ## Testing
+│  `tests/unit/test_v1_distributed.py` covers stale worker settle/authorize after reassignment, concurrent split-lease claims with exactly one winner, duplicate claim rejection, network partition/missed heartbeat expiry, in-flight effect becoming unknown and blocking reassignment until reconciliation, settle with in-flight effects, strictly increasing fences across reassignment, envelope credential-field absence and extra-field rejection, incompatible worker capability/resource/concurrency checks, revoked/rotated/expired/scoped credential enforcement, enrollment approval/manifest validation, cancellation propagation, bounded queue saturation, and allocation release on settle and cleanup.
+│
+│ +`tests/unit/test_v1_distributed_store_parity.py` runs shared store scenarios against `InMemoryLeaseStore` always and against `PostgresLeaseStore` when the live fixture environment is present: stale fence after reassignment, split-lease concurrent claims, duplicate claim, expiry/cleanup, and unknown-effect blocking/reconciliation.
+│ +
+│ +`infra/persistence-service/tests/coordination-route.test.mjs` covers route authentication/scope, validation, identity checks, typed 200 results and fail-closed 503; `coordination-store.test.mjs` covers the live Prisma coordination store when the fixture URL is present. `scripts/verify-postgres-fixture.sh` runs both the Node suite and the Python distributed-store parity against a fresh disposable PostgreSQL.
+│ +
+│  ## Dependencies
+│  `yantra.runtime.admission.ResourceVector`, `yantra.core.errors.YantraError`, Pydantic v2 and the standard library. No new dependencies.
+│ docs/features/distributed-workers.md
+│ @@ -59,4 +59,4 @@
+│  `infra/persistence-service/tests/coordination-route.test.mjs` covers route authentication/scope, validation, identity checks, typed 200 results and fail-closed 503; `coordination-store.test.mjs` covers the live Prisma coordination store when the fixture URL is present. `scripts/verify-postgres-fixture.sh` runs both the Node suite and the Python distributed-store parity against a fresh disposable PostgreSQL.
+│
+│  ## Dependencies
+│ -`yantra.runtime.admission.ResourceVector`, `yantra.core.errors.YantraError`, Pydantic v2 and the standard library. No new dependencies.
+│ +`yantra.runtime.admission.ResourceVector`, `yantra.core.errors.YantraError`, Pydantic v2, the existing optional HTTPX client dependency and the standard library. No new dependencies.
+Recoverable worker timeout after 20 minutes; review partial output before retry.
+
+session_id: local-76a92f168f83ceb8fa59e62ea4a07e3f43cf664b749a1aff5894292638d258f8
+EXIT=130

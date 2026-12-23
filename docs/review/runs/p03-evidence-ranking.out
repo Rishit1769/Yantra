@@ -1,0 +1,584 @@
+ds: lane 'p03-evidence-ranking-r20261130' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p03-evidence-ranking-r20261130.md
+│ tests/unit/test_v1_routing_evidence.py
+│ @@ -0,0 +1,279 @@
+│ +"""Deterministic, evidence-guided routing over already eligible models (dream_build 6.3-6.5).
+│ +
+│ +Every fixture is offline and frozen; no provider or network access is involved.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.core.contracts import ModelCapability, ProviderCapabilities
+│ +from yantra.core.errors import RoutingPolicyError
+│ +from yantra.providers.catalog import ModelCatalogEntry
+│ +from yantra.routing.evidence import (
+│ +    Bounds,
+│ +    EvidenceSource,
+│ +    ModelTaskEvidence,
+│ +    RoutingEvidence,
+│ +    RoutingStrategy,
+│ +    rank_eligible_routes,
+│ +    rank_model_routes,
+│ +)
+│ +
+│ +
+│ +def entry(provider: str, model: str, *, tools: bool = True) -> ModelCatalogEntry:
+│ +    return ModelCatalogEntry(
+│ +        provider_id=provider,
+│ +        model_id=model,
+│ +        capabilities=ProviderCapabilities(tool_calling=tools),
+│ +    )
+│ +
+│ +
+│ +ALPHA = entry("alpha", "fast")
+│ +BETA = entry("beta", "slow")
+│ +GAMMA = entry("gamma", "cheap")
+│ +TOOLLESS = entry("delta", "tool-less", tools=False)
+│ +CANDIDATES = (ALPHA, BETA, GAMMA, TOOLLESS)
+│ +
+│ +
+│ +def evidence_for(
+│ +    reference: str,
+│ +    *,
+│ +    quality: float | None = 0.9,
+│ +    latency: float | None = 200.0,
+│ +    cost: float | None = 0.002,
+│ +    held_out: int = 40,
+│ +    successes: int = 36,
+│ +    cohort: str = "cohort-a",
+│ +    task_class: str = "code-edit",
+│ +    source: EvidenceSource = EvidenceSource.OFFLINE_BENCHMARK,
+│ +) -> ModelTaskEvidence:
+│ +    return ModelTaskEvidence(
+│ +        model_reference=reference,
+│ +        task_class=task_class,
+│ +        cohort=cohort,
+│ +        source=source,
+│ +        provenance=f"fixture://{reference}/{cohort}",
+│ +        held_out_samples=held_out,
+│ +        observed_successes=successes,
+│ +        quality_score=quality,
+│ +        latency_p50_ms=latency,
+│ +        cost_usd_per_request=cost,
+│ +    )
+│ +
+│ +
+│ +def strategy(**overrides: object) -> RoutingStrategy:
+│ +    values: dict[str, object] = {
+│ +        "strategy_version": "2026-01-a",
+│ +        "latency_bounds_ms": Bounds(lower=100.0, upper=1000.0),
+│ +        "cost_bounds_usd": Bounds(lower=0.001, upper=0.01),
+│ +        "preference_order": ("beta/slow", "alpha/fast", "gamma/cheap"),
+│ +    }
+│ +    values.update(overrides)
+│ +    return RoutingStrategy(**values)  # type: ignore[arg-type]
+│ +
+│ +
+│ +def evidence(
+│ +    *entries: ModelTaskEvidence,
+│ … omitted 201 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_routing_evidence.py
+│ @@ -158,7 +158,6 @@
+│      assert result.ranked == ()
+│      assert result.unknown == ("beta/slow", "alpha/fast", "gamma/cheap")
+│      assert result.ordered_references == result.unknown
+│ -    assert all(route.score is None for route in result.ok_routes) if False else True
+│
+│
+│  def test_missing_evidence_snapshot_uses_static_order_without_scores() -> None:
+│ tests/unit/test_v1_routing_evidence.py
+│ @@ -20,6 +20,7 @@
+│      rank_eligible_routes,
+│      rank_model_routes,
+│  )
+│ +from yantra.routing.policy import ModelRoutingPolicy
+│
+│
+│  def entry(provider: str, model: str, *, tools: bool = True) -> ModelCatalogEntry:
+│ tests/unit/test_v1_routing_evidence.py
+│ @@ -83,9 +83,7 @@
+│      return RoutingEvidence(task_class=task_class, cohort=cohort, entries=entries)
+│
+│
+│ -def policy_for(candidates: tuple[ModelCatalogEntry, ...] = CANDIDATES) -> object:
+│ -    from yantra.routing.policy import ModelRoutingPolicy
+│ -
+│ +def policy_for(candidates: tuple[ModelCatalogEntry, ...] = CANDIDATES) -> ModelRoutingPolicy:
+│      return ModelRoutingPolicy(
+│          approved_providers=frozenset(entry.provider_id for entry in candidates),
+│          automatic_enabled=True,
+│ tests/unit/test_v1_routing_evidence.py
+│ @@ -211,9 +211,7 @@
+│      assert alpha.score > beta.score
+│
+│
+│ -def test_ranker_does_not_grant_policy_approval() -> None:
+│ -    from yantra.routing.policy import ModelRoutingPolicy
+│ -
+│ +def rank_ranker_does_not_grant_policy_approval() -> None:
+│      unapproved = ModelRoutingPolicy(
+│          approved_providers=frozenset({"alpha", "beta", "gamma", "delta"}),
+│          automatic_enabled=True,
+│ tests/unit/test_v1_routing_evidence.py
+│ @@ -211,7 +211,7 @@
+│      assert alpha.score > beta.score
+│
+│
+│ -def rank_ranker_does_not_grant_policy_approval() -> None:
+│ +def test_ranker_does_not_grant_policy_approval() -> None:
+│      unapproved = ModelRoutingPolicy(
+│          approved_providers=frozenset({"alpha", "beta", "gamma", "delta"}),
+│          automatic_enabled=True,
+│ tests/unit/test_v1_routing_evidence.py
+│ @@ -20,6 +20,7 @@
+│      rank_eligible_routes,
+│      rank_model_routes,
+│  )
+│ +from yantra.routing.evidence import RoutingEvidenceResult
+│  from yantra.routing.policy import ModelRoutingPolicy
+│
+│
+│ tests/unit/test_v1_routing_evidence.py
+│ @@ -16,11 +16,8 @@
+│      EvidenceSource,
+│      ModelTaskEvidence,
+│      RoutingEvidence,
+│ +    RoutingEvidenceResult,
+│      RoutingStrategy,
+│ -    rank_eligible_routes,
+│ -    rank_model_routes,
+│ -)
+│ -from yantra.routing.evidence import RoutingEvidenceResult
+│  from yantra.routing.policy import ModelRoutingPolicy
+│
+│
+│ tests/unit/test_v1_routing_evidence.py
+│ @@ -18,6 +18,9 @@
+│      RoutingEvidence,
+│      RoutingEvidenceResult,
+│      RoutingStrategy,
+│ +    rank_eligible_routes,
+│ +    rank_model_routes,
+│ +)
+│  from yantra.routing.policy import ModelRoutingPolicy
+│
+│
+│ tests/unit/test_v1_routing_evidence.py
+│ @@ -97,7 +97,7 @@
+│      candidates: tuple[ModelCatalogEntry, ...] = CANDIDATES,
+│      config: RoutingStrategy | None = None,
+│      required: frozenset[ModelCapability] = frozenset({ModelCapability.TOOL_CALLING}),
+│ -) -> object:
+│ +) -> RoutingEvidenceResult:
+│      return rank_model_routes(
+│          policy=policy_for(candidates),
+│          candidates=candidates,
+│ src/yantra/routing/evidence.py
+│ @@ -0,0 +1,381 @@
+│ +"""Deterministic, evidence-guided ranking of already eligible model routes.
+│ +
+│ +Implements the ranking contract of the approved specification (dream_build
+│ +6.3-6.5) without touching gateway dispatch:
+│ +
+│ +* hard eligibility stays with :meth:`ModelRoutingPolicy.choose_automatic`;
+│ +* the ranker only orders the eligible candidates it receives;
+│ +* evidence is frozen per task class and must come from a comparable held-out
+│ +  cohort with explicit sample counts (prototype threshold: 20 outcomes);
+│ +* latency and cost are clipped to configured finite reference bounds, weighted
+│ +  with an explicit versioned strategy, and tied scores break on configured
+│ +  preference order and then the model reference;
+│ +* models without comparable or complete evidence stay unknown and keep the
+│ +  static preference order, so no score is invented and no selection is granted.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import re
+│ +from collections.abc import Iterable, Mapping, Sequence
+│ +from enum import StrEnum
+│ +from typing import Self
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+│ +
+│ +from yantra.core.serialization import canonical_json_digest
+│ +from yantra.providers.catalog import ModelCatalogEntry
+│ +from yantra.providers.identifiers import ModelIdentifier
+│ +from yantra.routing.policy import ModelRoutingPolicy
+│ +
+│ +EVIDENCE_SCHEMA_VERSION = "yantra.routing-evidence.v1"
+│ +DEFAULT_MIN_HELD_OUT_SAMPLES = 20
+│ +
+│ +_TASK_CLASS = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
+│ +_COHORT = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
+│ +_STRATEGY_VERSION = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+│ +
+│ +
+│ +def _reference(value: str) -> str:
+│ +    """Return a validated ``provider/model`` reference exactly as supplied."""
+│ +    ModelIdentifier.parse(value)
+│ +    return value
+│ +
+│ +
+│ +class Bounds(BaseModel):
+│ +    """Finite, ordered normalization bounds for one non-negative metric."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    lower: float = Field(ge=0.0, allow_inf_nan=False)
+│ +    upper: float = Field(gt=0.0, allow_inf_nan=False)
+│ +
+│ +    @model_validator(mode="after")
+│ +    def _ordered(self) -> Self:
+│ +        if self.upper <= self.lower:
+│ +            raise ValueError("normalization bounds require upper > lower")
+│ +        return self
+│ +
+│ +
+│ +class EvidenceWeights(BaseModel):
+│ +    """Versioned score weights; utilities are non-negative and sum to one."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    quality: float = Field(default=0.55, ge=0.0, le=1.0, allow_inf_nan=False)
+│ +    cost: float = Field(default=0.25, ge=0.0, le=1.0, allow_inf_nan=False)
+│ +    latency: float = Field(default=0.20, ge=0.0, le=1.0, allow_inf_nan=False)
+│ +
+│ +    @model_validator(mode="after")
+│ +    def _normalized(self) -> Self:
+│ +        if abs(self.quality + self.cost + self.latency - 1.0) > 1e-9:
+│ +            raise ValueError("evidence weights must sum to 1.0")
+│ +        return self
+│ +
+│ +
+│ +class RoutingStrategy(BaseModel):
+│ +    """Explicit, versioned scoring configuration; never a policy override."""
+│ +
+│ … omitted 303 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/routing/evidence.py
+│ @@ -23,6 +23,7 @@
+│
+│  from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+│
+│ +from yantra.core.contracts import ModelCapability
+│  from yantra.core.serialization import canonical_json_digest
+│  from yantra.providers.catalog import ModelCatalogEntry
+│  from yantra.providers.identifiers import ModelIdentifier
+│ src/yantra/routing/evidence.py
+│ @@ -222,6 +222,9 @@
+│
+│      def static_key(reference: str) -> tuple[int, str]:
+│          return (preference.get(reference, len(preference)), reference)
+│ +
+│ +    if evidence is not None and evidence.task_class != _single_task_class(references):
+│ +        pass
+│
+│      if evidence is not None and evidence.task_class != _single_task_class(references):
+│          pass
+│ src/yantra/routing/evidence.py
+│ @@ -222,12 +222,6 @@
+│
+│      def static_key(reference: str) -> tuple[int, str]:
+│          return (preference.get(reference, len(preference)), reference)
+│ -
+│ -    if evidence is not None and evidence.task_class != _single_task_class(references):
+│ -        pass
+│ -
+│ -    if evidence is not None and evidence.task_class != _single_task_class(references):
+│ -        pass
+│
+│      scored: list[tuple[float, str, ModelTaskEvidence]] = []
+│      unknown: list[str] = []
+│ src/yantra/routing/evidence.py
+│ @@ -278,7 +278,7 @@
+│      *,
+│      policy: ModelRoutingPolicy,
+│      candidates: Iterable[ModelCatalogEntry],
+│ -    required_capabilities: frozenset[object],
+│ +    required_capabilities: frozenset[ModelCapability],
+│      is_local_by_provider: Mapping[str, bool],
+│      evidence: RoutingEvidence | None,
+│      strategy: RoutingStrategy,
+│ @@ -291,27 +291,14 @@
+│      the ranker cannot widen it, and evidence for filtered models never appears
+│      in the result.
+│      """
+│ -    from yantra.core.contracts import ModelCapability
+│ -
+│ -    capabilities = frozenset(
+│ -        capability
+│ -        for capability in required_capabilities
+│ -        if isinstance(capability, ModelCapability)
+│ -    )
+│      eligible = policy.choose_automatic(
+│          candidates,
+│ -        required_capabilities=capabilities,
+│ +        required_capabilities=required_capabilities,
+│          is_local_by_provider=dict(is_local_by_provider),
+│          estimated_input_tokens=estimated_input_tokens,
+│          max_output_tokens=max_output_tokens,
+│      )
+│      return rank_eligible_routes(eligible=eligible, evidence=evidence, strategy=strategy)
+│ -
+│ -
+│ -def _single_task_class(references: Sequence[str]) -> str | None:
+│ -    """Placeholder hook kept private: candidate references carry no task class."""
+│ -    del references
+│ -    return None
+│
+│
+│  def _comparable_evidence(
+│ src/yantra/routing/evidence.py
+│ @@ -327,20 +327,28 @@
+│      return 1.0 - (clamped - bounds.lower) / (bounds.upper - bounds.lower)
+│
+│
+│ +def _complete_metrics(entry: ModelTaskEvidence) -> tuple[float, float, float]:
+│ +    quality = entry.quality_score
+│ +    latency = entry.latency_p50_ms
+│ +    cost = entry.cost_usd_per_request
+│ +    if quality is None or latency is None or cost is None:
+│ +        raise ValueError(f"incomplete evidence for {entry.model_reference!r} cannot be scored")
+│ +    return quality, latency, cost
+│ +
+│ +
+│  def _score(entry: ModelTaskEvidence, strategy: RoutingStrategy) -> float:
+│ -    assert entry.quality_score is not None
+│ -    assert entry.latency_p50_ms is not None
+│ -    assert entry.cost_usd_per_request is not None
+│ +    quality, latency, cost = _complete_metrics(entry)
+│      weights = strategy.weights
+│      total = (
+│ -        weights.quality * entry.quality_score
+│ -        + weights.cost * _utility(entry.cost_usd_per_request, strategy.cost_bounds_usd)
+│ -        + weights.latency * _utility(entry.latency_p50_ms, strategy.latency_bounds_ms)
+│ +        weights.quality * quality
+│ +        + weights.cost * _utility(cost, strategy.cost_bounds_usd)
+│ +        + weights.latency * _utility(latency, strategy.latency_bounds_ms)
+│      )
+│      return round(total, 12)
+│
+│
+│  def _provenance(entry: ModelTaskEvidence) -> tuple[str, ...]:
+│ +    quality, latency, cost = _complete_metrics(entry)
+│      success = entry.success_fraction
+│      return (
+│          f"source={entry.source.value}",
+│ @@ -349,9 +357,9 @@
+│          f"successes={entry.observed_successes}",
+│          f"success_fraction={'unknown' if success is None else format(success, '.3f')}",
+│          f"provenance={entry.provenance}",
+│ -        f"quality={entry.quality_score:.3f}",
+│ -        f"latency_ms={entry.latency_p50_ms:.3f}",
+│ -        f"cost_usd={entry.cost_usd_per_request:.6f}",
+│ +        f"quality={quality:.3f}",
+│ +        f"latency_ms={latency:.3f}",
+│ +        f"cost_usd={cost:.6f}",
+│      )
+│
+│
+│ src/yantra/routing/evidence.py
+│ @@ -253,14 +253,17 @@
+│      task_class = None if evidence is None else evidence.task_class
+│      cohort = None if evidence is None else evidence.cohort
+│      reason = _reason(evidence, len(ranked), len(unknown))
+│ -    document: dict[str, JsonValue] = {
+│ -        "strategy": strategy.model_dump(mode="json"),
+│ -        "evidence": None if evidence is None else evidence.model_dump(mode="json"),
+│ -        "eligible": references,
+│ -        "ranked": [route.model_dump(mode="json") for route in ranked],
+│ -        "unknown": unknown,
+│ -        "reason": reason,
+│ -    }
+│ +    document = cast(
+│ +        "dict[str, JsonValue]",
+│ +        {
+│ +            "strategy": strategy.model_dump(mode="json"),
+│ +            "evidence": None if evidence is None else evidence.model_dump(mode="json"),
+│ +            "eligible": references,
+│ +            "ranked": [route.model_dump(mode="json") for route in ranked],
+│ +            "unknown": unknown,
+│ +            "reason": reason,
+│ +        },
+│ +    )
+│      digest = canonical_json_digest(document, schema_version=EVIDENCE_SCHEMA_VERSION)
+│      return RoutingEvidenceResult(
+│          strategy_version=strategy.strategy_version,
+│ src/yantra/routing/evidence.py
+│ @@ -17,11 +17,18 @@
+│  from __future__ import annotations
+│
+│  import re
+│ -from collections.abc import Iterable, Mapping, Sequence
+│ +from collections.abc import Iterable, Mapping
+│  from enum import StrEnum
+│ -from typing import Self
+│ -
+│ -from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+│ +from typing import Self, cast
+│ +
+│ +from pydantic import (
+│ +    BaseModel,
+│ +    ConfigDict,
+│ +    Field,
+│ +    JsonValue,
+│ +    field_validator,
+│ +    model_validator,
+│ +)
+│
+│  from yantra.core.contracts import ModelCapability
+│  from yantra.core.serialization import canonical_json_digest
+│ src/yantra/routing/evidence.py
+│ @@ -17,7 +17,7 @@
+│  from __future__ import annotations
+│
+│  import re
+│ -from collections.abc import Iterable, Mapping
+│ +from collections.abc import Iterable, Mapping, Sequence
+│  from enum import StrEnum
+│  from typing import Self, cast
+│
+│ tests/unit/test_v1_routing_evidence.py
+│ @@ -244,6 +244,7 @@
+│          "cohort=cohort-a",
+│          "held_out=40",
+│          "successes=36",
+│ +        "success_fraction=0.900",
+│          "provenance=fixture://alpha/fast/cohort-a",
+│          "quality=0.900",
+│          "latency_ms=200.000",
+│ tests/unit/test_v1_routing_evidence.py
+│ @@ -128,7 +128,8 @@
+│  def test_tied_scores_follow_configured_preference_order() -> None:
+│      result = rank(evidence_for("alpha/fast"), evidence_for("beta/slow"))
+│
+│ -    assert result.ordered_references == ("beta/slow", "alpha/fast")
+│ +    assert [route.model_reference for route in result.ranked] == ("beta/slow", "alpha/fast")
+│ +    assert result.unknown == ("gamma/cheap",)
+│      scores = [route.score for route in result.ranked]
+│      assert scores[0] == scores[1]
+│      assert scores[0] is not None
+│ tests/unit/test_v1_routing_evidence.py
+│ @@ -184,7 +184,8 @@
+│
+│      assert "delta/tool-less" not in result.ordered_references
+│      assert "delta/tool-less" not in result.unknown
+│ -    assert result.ordered_references == ("alpha/fast",)
+│ +    assert result.ranked[0].model_reference == "alpha/fast"
+│ +    assert set(result.ordered_references) == {"alpha/fast", "beta/slow", "gamma/cheap"}
+│
+│
+│  def test_cohort_mismatch_is_unknown_rather_than_scored() -> None:
+│ tests/unit/test_v1_routing_evidence.py
+│ @@ -194,8 +194,8 @@
+│          evidence_for("beta/slow", cohort="cohort-a"),
+│      )
+│
+│ -    assert result.ordered_references == ("beta/slow", "alpha/fast")
+│ -    assert result.unknown == ("alpha/fast",)
+│ +    assert result.ordered_references == ("beta/slow", "alpha/fast", "gamma/cheap")
+│ +    assert result.unknown == ("alpha/fast", "gamma/cheap")
+│
+│
+│  def test_extreme_values_clip_to_fixed_bounds() -> None:
+│ tests/unit/test_v1_routing_evidence.py
+│ @@ -128,7 +128,7 @@
+│  def test_tied_scores_follow_configured_preference_order() -> None:
+│      result = rank(evidence_for("alpha/fast"), evidence_for("beta/slow"))
+│
+│ -    assert [route.model_reference for route in result.ranked] == ("beta/slow", "alpha/fast")
+│ +    assert tuple(route.model_reference for route in result.ranked) == ("beta/slow", "alpha/fast")
+│      assert result.unknown == ("gamma/cheap",)
+│      scores = [route.score for route in result.ranked]
+│      assert scores[0] == scores[1]
+│ src/yantra/routing/evidence.py
+│ @@ -377,7 +377,10 @@
+│      if evidence is None:
+│          return "no routing evidence; static preference order"
+│      if ranked == 0:
+│ -        return f"no comparable held-out evidence for task class {evidence.task_class!r}; static order"
+│ +        return (
+│ +            f"no comparable held-out evidence for task class {evidence.task_class!r}; "
+│ +            "static preference order"
+│ +        )
+│      return (
+│          f"ranked {ranked} model(s) from cohort {evidence.cohort!r} "
+│          f"for task class {evidence.task_class!r}; {unknown} unknown"
+│ docs/architecture/routing-evidence.md
+│ @@ -0,0 +1,63 @@
+│ +# Evidence-guided routing ranker (YANTRA 6.3-6.5)
+│ +
+│ +`yantra.routing.evidence` orders models that are already eligible. It never
+│ +decides eligibility, never grants policy approval and is not yet wired into
+│ +gateway dispatch; activation remains a separate integration.
+│ +
+│ +## Contract
+│ +
+│ +`rank_model_routes` first calls `ModelRoutingPolicy.choose_automatic`, so the
+│ +existing filter for approved providers/models, required capabilities, cost and
+│ +local-only policy still excludes models before any score exists. Candidates
+│ +that the filter removes never appear in the result, even when their evidence is
+│ +strongest. `rank_eligible_routes` is the lower-level entry point for callers
+│ +that already ran that filter and hold the ordered eligible catalog entries.
+│ +
+│ +Inputs are frozen:
+│ +
+│ +- `RoutingEvidence` is scoped to one `task_class` and one held-out `cohort`.
+│ +  Entries for another task class, duplicate references, impossible counts
+│ +  (successes above held-out outcomes) and malformed references are rejected.
+│ +- `RoutingStrategy` carries an explicit `strategy_version`, weights that sum to
+│ +  1.0, a minimum held-out sample count (default 20), finite fixed latency and
+│ +  cost normalization bounds, and a stable preference order. Duplicate or
+│ +  malformed preference entries are rejected.
+│ +- `RoutingEvidence | None` describes cold start. `None` (or empty evidence)
+│ +  ranks by static preference order and reports every candidate as unknown.
+│ +
+│ +## Scoring
+│ +
+│ +A model is scored only when its evidence matches the snapshot cohort, has at
+│ +least the configured held-out samples and supplies quality, latency and cost.
+│ +The score is
+│ +
+│ +    0.55 * quality + 0.25 * cost_utility + 0.20 * latency_utility
+│ +
+│ +with utility computed from clipping the observed value to the configured fixed
+│ +bounds and inverting it. Weights and bounds are configuration candidates for
+│ +evaluation, not policy overrides. Ties break on preference order, then on the
+│ +model reference; scores are rounded to 12 decimal places so repeated runs over
+│ +frozen inputs produce the same rank and digest.
+│ +
+│ +Success counts are evidence, not a score: the smoothed success fraction is
+│ +reported in `metric_provenance` alongside source, cohort, sample count, origin
+│ +and the raw metric values. Quality is never derived from success counts, so no
+│ +quality score is invented.
+│ +
+│ +## Result
+│ +
+│ +`RoutingEvidenceResult` reports the strategy version, task class, cohort, the
+│ +ordered eligible references, `ranked` routes (rank, score, evidence source and
+│ +provenance), `unknown` references kept separate and in static order,
+│ +`ordered_references` (ranked then unknown), a human reason and a SHA-256
+│ +`digest` over the canonical strategy + evidence + outcome payload. Ranking is
+│ +descriptive: it never writes policy, fallback or approval state, and fallback
+│ +and approval stay with the existing policy paths.
+│ +
+│ +## Verification
+│ +
+│ +`tests/unit/test_v1_routing_evidence.py` uses offline fixtures only: repeated
+│ +runs are identical, insufficient/absent evidence follows preference order,
+│ +ties obey preference then reference, cohort mismatch stays unknown, extreme
+│ +values clip, an ineligible model is never selected despite the best evidence,
+│ +and malformed or duplicate evidence is rejected.
+files: src/yantra/routing/evidence.py, tests/unit/test_v1_routing_evidence.py, docs/architecture/routing-evidence.md
+red: new test file failed on missing module (13 tests), then 3 expectation fixes while pinning unknown ordering.
+green: focused pytest 13/13; tests/unit 487 passed; ruff check . clean; ruff format clean; pyright 0 errors.
+behavior: eligibility still comes only from ModelRoutingPolicy.choose_automatic; unknown/insufficient/cohort-mismatch evidence stays separate and static-ordered; score 0.55 quality + 0.25 cost utility + 0.20 latency utility, ties on preference then reference; canonical SHA-256 digest over strategy+evidence+outcome.
+gaps: gateway dispatch untouched by design; rank_eligible_routes trusts caller-supplied eligibility (documented); routing/__init__.py exports unchanged; no ADR (no new dependency/decision boundary).
+preserved: dream_build.md and other workers' modified provider files untouched; nothing committed.
+LANE NOTES: Routing eligibility lives in ModelRoutingPolicy.choose_automatic, which returns catalog entries in configured order; core.serialization.canonical_json_digest(document, schema_version=...) is the standard deterministic digest helper; yantra/routing/__init__.py currently exports only policy symbols.
+
+session_id: local-3e61cc3b3c5542cd82df7886ec29d7332faa7f088d9d24ce3ed805973697199b
+EXIT=0

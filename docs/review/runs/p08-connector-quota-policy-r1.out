@@ -1,0 +1,652 @@
+FORCE lane connector-quota fresh session (new lane)
+│ src/yantra/integrations/accounts/quota.py
+│ @@ -0,0 +1,359 @@
+│ +"""Connector quota coordination for official provider integrations.
+│ +
+│ +This module enforces locally known per-account and per-project daily weighted
+│ +units, bounded concurrency and a per-account/project circuit breaker for
+│ +provider quota pressure. It deliberately does not claim to know project-wide
+│ +consumption across independent installations (approved spec section 17.8).
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import math
+│ +import time
+│ +from collections import OrderedDict
+│ +from collections.abc import Callable, Mapping
+│ +from dataclasses import dataclass
+│ +from typing import Self
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator
+│ +
+│ +from yantra.core.errors import YantraError
+│ +
+│ +SECONDS_PER_DAY = 86_400.0
+│ +MAX_TRACKED_ACCOUNTS = 4096
+│ +_MAX_IDENTIFIER_LENGTH = 256
+│ +DEFAULT_OPERATION_WEIGHTS: Mapping[str, int] = {"list_drafts": 10, "search_threads": 10}
+│ +
+│ +
+│ +class QuotaError(YantraError):
+│ +    """Base class for connector quota coordination failures."""
+│ +
+│ +    code = "connector_quota_error"
+│ +
+│ +
+│ +class QuotaExhaustedError(QuotaError):
+│ +    """Quota or a provider-requested block prevents this acquisition now.
+│ +
+│ +    ``reset_at`` is the UTC epoch second at which the block or daily window is
+│ +    expected to end, suitable for display. ``cost_uncertain`` is always true
+│ +    for local estimates because provider-side accounting is not observable and
+│ +    debited units are never refunded.
+│ +    """
+│ +
+│ +    code = "connector_quota_exhausted"
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        reset_at: float,
+│ +        *,
+│ +        cost_uncertain: bool = True,
+│ +        reason: str = "quota_exhausted",
+│ +    ) -> None:
+│ +        deadline = float(reset_at)
+│ +        if not math.isfinite(deadline):
+│ +            raise ValueError("reset_at must be finite")
+│ +        self.reset_at = deadline
+│ +        self.cost_uncertain = bool(cost_uncertain)
+│ +        self.reason = reason
+│ +        super().__init__("Connector quota is unavailable until the displayed reset time.")
+│ +
+│ +
+│ +class QuotaTrackingLimitError(QuotaError):
+│ +    """The bounded account table is full of in-flight accounts."""
+│ +
+│ +    code = "connector_quota_tracking_limit"
+│ +
+│ +
+│ +def _validate_identifier(value: str, label: str) -> str:
+│ +    if not isinstance(value, str):
+│ +        raise ValueError(f"{label} must be a string")
+│ +    if not value.strip() or len(value) > _MAX_IDENTIFIER_LENGTH:
+│ +        raise ValueError(f"{label} must be non-empty and bounded")
+│ +    if any(character.isspace() and character != " " for character in value):
+│ +        raise ValueError(f"{label} contains control whitespace")
+│ +    return value
+│ +
+│ +
+│ +class QuotaConfig(BaseModel):
+│ … omitted 281 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/accounts/quota.py
+│ @@ -177,12 +177,12 @@
+│          """Honor a provider Retry-After value for this account."""
+│
+│          delay = _validate_seconds(seconds)
+│ -        self._quota._block_account_until_after(delay)
+│ +        self._quota._block_account_until_after(self._account_key, delay)
+│
+│      def record_quota_exhausted(self, *, project_wide: bool = False) -> None:
+│          """Circuit-break this account, or the whole project, until day reset."""
+│
+│ -        self._quota._block_until_reset(project_wide=project_wide)
+│ +        self._quota._block_until_reset(self._account_key, project_wide=project_wide)
+│
+│
+│  def _validate_seconds(value: float) -> float:
+│ src/yantra/integrations/accounts/quota.py
+│ @@ -334,19 +334,19 @@
+│              state.in_flight -= 1
+│          self._accounts.move_to_end(account_key)
+│
+│ -    def _block_account_until_after(self, delay_seconds: float) -> None:
+│ +    def _block_account_until_after(self, account_key: str, delay_seconds: float) -> None:
+│          now = self._now()
+│ -        deadline = now + delay_seconds
+│ -        for state in self._accounts.values():
+│ -            if state.in_flight > 0:
+│ -                state.blocked_until = max(state.blocked_until, deadline)
+│ -        # Block the most recently touched account even if recording after release.
+│ -        if self._accounts:
+│ -            latest_key, latest_state = next(reversed(self._accounts.items()))
+│ -            latest_state.blocked_until = max(latest_state.blocked_until, deadline)
+│ -            del latest_key
+│ -
+│ -    def _block_until_reset(self, *, project_wide: bool) -> None:
+│ +        day = self._day_of(now)
+│ +        self._sync_project(day, now)
+│ +        state = self._accounts.get(account_key)
+│ +        if state is None:
+│ +            return
+│ +        if state.day != day:
+│ +            state.day = day
+│ +            state.used_units = 0
+│ +        state.blocked_until = max(state.blocked_until, now + delay_seconds)
+│ +
+│ +    def _block_until_reset(self, account_key: str, *, project_wide: bool) -> None:
+│          now = self._now()
+│          deadline = self._next_reset(now)
+│          day = self._day_of(now)
+│ @@ -354,6 +354,10 @@
+│          if project_wide:
+│              self._project_blocked_until = max(self._project_blocked_until, deadline)
+│              return
+│ -        if self._accounts:
+│ -            _, latest_state = next(reversed(self._accounts.items()))
+│ -            latest_state.blocked_until = max(latest_state.blocked_until, deadline)
+│ +        state = self._accounts.get(account_key)
+│ +        if state is None:
+│ +            return
+│ +        if state.day != day:
+│ +            state.day = day
+│ +            state.used_units = 0
+│ +        state.blocked_until = max(state.blocked_until, deadline)
+│ src/yantra/integrations/accounts/policy.py
+│ @@ -0,0 +1,202 @@
+│ +"""Provider data-processing policy and scope gates for connectors.
+│ +
+│ +Implements the Google Workspace agentic-use restrictions, disclosure consent
+│ +boundary for remote/cloud model destinations and send-capability scope refusal
+│ +from approved spec sections 17.2 and 17.7.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Iterable
+│ +from dataclasses import dataclass
+│ +from datetime import timedelta
+│ +
+│ +from yantra.core.errors import YantraError
+│ +
+│ +_SUPPORTED_PROVIDERS = frozenset({"google", "microsoft"})
+│ +_GOOGLE_DATA_CLASSES = frozenset({"mail", "calendar", "technical_info"})
+│ +_MICROSOFT_DATA_CLASSES = frozenset({"mail", "calendar", "technical_info"})
+│ +_GOOGLE_ALLOWED_PURPOSES = frozenset({"transient_task_context"})
+│ +_GOOGLE_DENIED_PURPOSES = frozenset(
+│ +    {
+│ +        "persistent_memory",
+│ +        "adaptation",
+│ +        "training",
+│ +        "evaluation_dataset",
+│ +        "distillation",
+│ +    }
+│ +)
+│ +_GLOBALLY_PROHIBITED_PURPOSES = frozenset({"training", "evaluation_dataset", "distillation"})
+│ +_MICROSOFT_ALLOWED_PURPOSES = frozenset({"transient_task_context", "persistent_memory"})
+│ +_GOOGLE_SEND_CAPABLE_TOKENS = frozenset({"gmail.send", "gmail.modify"})
+│ +_GOOGLE_FULL_MAILBOX_SCOPES = frozenset({"https://mail.google.com/", "https://mail.google.com"})
+│ +_TECHNICAL_INFO_RETENTION = timedelta(days=30)
+│ +_MAX_SCOPE_LENGTH = 512
+│ +
+│ +
+│ +class ConnectorPolicyError(YantraError):
+│ +    """Base class for connector data-policy and scope-gate failures."""
+│ +
+│ +    code = "connector_policy_error"
+│ +
+│ +
+│ +class ScopePolicyError(ConnectorPolicyError):
+│ +    """Requested scopes include a prohibited send capability or malformed scope."""
+│ +
+│ +    code = "connector_scope_prohibited"
+│ +
+│ +    def __init__(self) -> None:
+│ +        super().__init__("Requested connector scopes violate the provider connector policy.")
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class PolicyDecision:
+│ +    """Explicit allow or deny for one connector data-processing combination."""
+│ +
+│ +    allowed: bool
+│ +    reason: str
+│ +    requires_disclosure_consent: bool = False
+│ +    max_retention: timedelta | None = None
+│ +
+│ +
+│ +def _normalize(value: str) -> str:
+│ +    if not isinstance(value, str):
+│ +        return ""
+│ +    return value.strip().lower()
+│ +
+│ +
+│ +def _is_remote_destination(destination: str) -> bool:
+│ +    """Conservatively treat any non-local destination as remote/cloud."""
+│ +
+│ +    if destination in {"local", "local_model", "local_only", "device", "on_device"}:
+│ +        return False
+│ +    return not (destination.startswith("local_") or destination.startswith("local-"))
+│ +
+│ +
+│ +def _token(scope: str) -> str:
+│ +    return scope.strip().lower().rsplit("/", 1)[-1]
+│ +
+│ … omitted 124 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/accounts/policy.py
+│ @@ -60,8 +60,6 @@
+│
+│
+│  def _normalize(value: str) -> str:
+│ -    if not isinstance(value, str):
+│ -        return ""
+│      return value.strip().lower()
+│
+│
+│ src/yantra/integrations/accounts/policy.py
+│ @@ -170,20 +170,21 @@
+│              return timedelta(0)
+│          return None
+│
+│ -    def validate_requested_scopes(self, provider: str, scopes: Iterable[str]) -> tuple[str, ...]:
+│ +    def validate_requested_scopes(
+│ +        self, provider: str, scopes: Iterable[str] | str
+│ +    ) -> tuple[str, ...]:
+│          """Refuse send-capable or malformed scopes and return unique valid scopes."""
+│
+│          prov = _normalize(provider)
+│          if prov not in _SUPPORTED_PROVIDERS:
+│              raise ScopePolicyError()
+│ -        if isinstance(scopes, (str, bytes)):
+│ +        if isinstance(scopes, str):
+│              raise ScopePolicyError()
+│          result: list[str] = []
+│          seen: set[str] = set()
+│          for scope in scopes:
+│              if (
+│ -                not isinstance(scope, str)
+│ -                or not scope.strip()
+│ +                not scope.strip()
+│                  or len(scope) > _MAX_SCOPE_LENGTH
+│                  or any(character.isspace() for character in scope)
+│                  or any(ord(character) < 32 for character in scope)
+│ src/yantra/integrations/accounts/quota.py
+│ @@ -66,8 +66,6 @@
+│
+│
+│  def _validate_identifier(value: str, label: str) -> str:
+│ -    if not isinstance(value, str):
+│ -        raise ValueError(f"{label} must be a string")
+│      if not value.strip() or len(value) > _MAX_IDENTIFIER_LENGTH:
+│          raise ValueError(f"{label} must be non-empty and bounded")
+│      if any(character.isspace() and character != " " for character in value):
+│ src/yantra/integrations/accounts/quota.py
+│ @@ -184,7 +184,7 @@
+│
+│
+│  def _validate_seconds(value: float) -> float:
+│ -    if isinstance(value, bool) or not isinstance(value, (int, float)):
+│ +    if isinstance(value, bool):
+│          raise ValueError("seconds must be a finite non-negative number")
+│      seconds = float(value)
+│      if not math.isfinite(seconds) or seconds < 0:
+│ src/yantra/integrations/accounts/quota.py
+│ @@ -92,9 +92,9 @@
+│      def _validate_operation_weights(cls, value: Mapping[str, int]) -> Mapping[str, int]:
+│          cleaned: dict[str, int] = {}
+│          for name, weight in value.items():
+│ -            if not isinstance(name, str) or not name.strip() or len(name) > 128:
+│ +            if not name.strip() or len(name) > 128:
+│                  raise ValueError("operation weight names must be bounded non-empty strings")
+│ -            if isinstance(weight, bool) or not isinstance(weight, int) or weight < 1:
+│ +            if weight < 1:
+│                  raise ValueError("operation weights must be positive integers")
+│              cleaned[name] = weight
+│          return cleaned
+│ src/yantra/integrations/accounts/quota.py
+│ @@ -168,7 +168,7 @@
+│          if self._released:
+│              return False
+│          self._released = True
+│ -        self._quota._release(self._account_key)
+│ +        self._quota.release_permit(self._account_key)
+│          return True
+│
+│      def record_retry_after(self, seconds: float) -> None:
+│ src/yantra/integrations/accounts/quota.py
+│ @@ -175,17 +175,15 @@
+│          """Honor a provider Retry-After value for this account."""
+│
+│          delay = _validate_seconds(seconds)
+│ -        self._quota._block_account_until_after(self._account_key, delay)
+│ +        self._quota.record_account_retry_after(self._account_key, delay)
+│
+│      def record_quota_exhausted(self, *, project_wide: bool = False) -> None:
+│          """Circuit-break this account, or the whole project, until day reset."""
+│
+│ -        self._quota._block_until_reset(self._account_key, project_wide=project_wide)
+│ +        self._quota.record_quota_exhausted(self._account_key, project_wide=project_wide)
+│
+│
+│  def _validate_seconds(value: float) -> float:
+│ -    if isinstance(value, bool):
+│ -        raise ValueError("seconds must be a finite non-negative number")
+│      seconds = float(value)
+│      if not math.isfinite(seconds) or seconds < 0:
+│          raise ValueError("seconds must be a finite non-negative number")
+│ src/yantra/integrations/accounts/quota.py
+│ @@ -320,7 +320,9 @@
+│          self._accounts[key] = created
+│          return created
+│
+│ -    def _release(self, account_key: str) -> None:
+│ +    def release_permit(self, account_key: str) -> None:
+│ +        """Release concurrency slots held by a permit (units stay debited)."""
+│ +
+│          self._project_semaphore.release()
+│          state = self._accounts.get(account_key)
+│          if state is None:
+│ @@ -330,7 +332,9 @@
+│              state.in_flight -= 1
+│          self._accounts.move_to_end(account_key)
+│
+│ -    def _block_account_until_after(self, account_key: str, delay_seconds: float) -> None:
+│ +    def record_account_retry_after(self, account_key: str, delay_seconds: float) -> None:
+│ +        """Block one account until now plus a provider Retry-After delay."""
+│ +
+│          now = self._now()
+│          day = self._day_of(now)
+│          self._sync_project(day, now)
+│ @@ -342,7 +346,9 @@
+│              state.used_units = 0
+│          state.blocked_until = max(state.blocked_until, now + delay_seconds)
+│
+│ -    def _block_until_reset(self, account_key: str, *, project_wide: bool) -> None:
+│ +    def record_quota_exhausted(self, account_key: str, *, project_wide: bool) -> None:
+│ +        """Block one account or the shared project until the next UTC reset."""
+│ +
+│          now = self._now()
+│          deadline = self._next_reset(now)
+│          day = self._day_of(now)
+│ tests/unit/test_v1_connector_quota.py
+│ @@ -0,0 +1,228 @@
+│ +"""Focused tests for connector quota coordination (approved spec section 17.8)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.integrations.accounts.quota import (
+│ +    ConnectorQuota,
+│ +    QuotaConfig,
+│ +    QuotaExhaustedError,
+│ +    QuotaTrackingLimitError,
+│ +)
+│ +
+│ +DAY = 86_400.0
+│ +BASE = 1_700_006_400.0  # exact UTC midnight
+│ +NEXT_RESET = BASE + DAY
+│ +
+│ +
+│ +class FakeClock:
+│ +    def __init__(self, now: float = BASE) -> None:
+│ +        self.now = now
+│ +
+│ +    def __call__(self) -> float:
+│ +        return self.now
+│ +
+│ +    def advance(self, seconds: float) -> None:
+│ +        self.now += seconds
+│ +
+│ +
+│ +async def _consume(quota: ConnectorQuota, account: str, operation: str) -> None:
+│ +    async with await quota.acquire(account, operation):
+│ +        pass
+│ +
+│ +
+│ +async def test_weighted_units_exhaust_account_while_other_continues() -> None:
+│ +    clock = FakeClock()
+│ +    quota = ConnectorQuota(
+│ +        QuotaConfig(per_account_daily_units=20, project_daily_units=100),
+│ +        clock=clock,
+│ +    )
+│ +    await _consume(quota, "acct-a", "list_drafts")
+│ +    await _consume(quota, "acct-a", "search_threads")
+│ +
+│ +    with pytest.raises(QuotaExhaustedError) as exhausted:
+│ +        await quota.acquire("acct-a", "list_drafts")
+│ +    assert exhausted.value.reset_at == NEXT_RESET
+│ +    assert exhausted.value.cost_uncertain is True
+│ +
+│ +    async with await quota.acquire("acct-b", "list_drafts") as permit:
+│ +        assert permit.cost == 10
+│ +        assert permit.account_key == "acct-b"
+│ +    assert quota.reset_at() == NEXT_RESET
+│ +
+│ +
+│ +async def test_project_cap_blocks_every_account() -> None:
+│ +    clock = FakeClock()
+│ +    quota = ConnectorQuota(
+│ +        QuotaConfig(per_account_daily_units=100, project_daily_units=15),
+│ +        clock=clock,
+│ +    )
+│ +    await _consume(quota, "acct-a", "list_drafts")
+│ +    with pytest.raises(QuotaExhaustedError):
+│ +        await quota.acquire("acct-b", "list_drafts")
+│ +    with pytest.raises(QuotaExhaustedError):
+│ +        await quota.acquire("acct-a", "list_drafts")
+│ +
+│ +
+│ +async def test_retry_after_blocks_until_time_passes_and_other_account_continues() -> None:
+│ +    clock = FakeClock()
+│ +    quota = ConnectorQuota(QuotaConfig(), clock=clock)
+│ +    permit = await quota.acquire("acct-a", "get_message")
+│ +    assert permit.cost == 1
+│ +    permit.record_retry_after(120)
+│ +    assert permit.release() is True
+│ +    assert permit.release() is False
+│ … omitted 150 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_provider_data_policy.py
+│ @@ -0,0 +1,155 @@
+│ +"""Focused tests for provider data-processing policy and scope gates (spec 17.2/17.7)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from datetime import timedelta
+│ +
+│ +import pytest
+│ +
+│ +from yantra.integrations.accounts.policy import (
+│ +    ProviderDataPolicy,
+│ +    ScopePolicyError,
+│ +)
+│ +from yantra.core.errors import YantraError
+│ +
+│ +
+│ +@pytest.fixture
+│ +def policy() -> ProviderDataPolicy:
+│ +    return ProviderDataPolicy()
+│ +
+│ +
+│ +@pytest.mark.parametrize(
+│ +    "purpose",
+│ +    ["persistent_memory", "adaptation", "training", "evaluation_dataset", "distillation"],
+│ +)
+│ +@pytest.mark.parametrize("data_class", ["mail", "calendar"])
+│ +@pytest.mark.parametrize("destination", ["local", "cloud_model"])
+│ +def test_google_workspace_purposes_denied_even_with_consent(
+│ +    policy: ProviderDataPolicy,
+│ +    purpose: str,
+│ +    data_class: str,
+│ +    destination: str,
+│ +) -> None:
+│ +    decision = policy.check(
+│ +        "google",
+│ +        data_class,
+│ +        purpose,
+│ +        destination,
+│ +        disclosure_consent=True,
+│ +    )
+│ +    assert decision.allowed is False
+│ +    assert decision.reason == "provider_policy_denied"
+│ +
+│ +
+│ +def test_google_transient_task_context_allowed_locally(policy: ProviderDataPolicy) -> None:
+│ +    decision = policy.check("google", "mail", "transient_task_context", "local")
+│ +    assert decision.allowed is True
+│ +    assert decision.reason == "allowed"
+│ +
+│ +
+│ +def test_cloud_model_destination_requires_disclosure_consent(policy: ProviderDataPolicy) -> None:
+│ +    denied = policy.check("google", "mail", "transient_task_context", "cloud_model")
+│ +    assert denied.allowed is False
+│ +    assert denied.reason == "disclosure_consent_required"
+│ +    assert denied.requires_disclosure_consent is True
+│ +
+│ +    allowed = policy.check(
+│ +        "google",
+│ +        "mail",
+│ +        "transient_task_context",
+│ +        "cloud_model",
+│ +        disclosure_consent=True,
+│ +    )
+│ +    assert allowed.allowed is True
+│ +    assert allowed.reason == "allowed_with_disclosure_consent"
+│ +    assert allowed.requires_disclosure_consent is False
+│ +
+│ +
+│ +def test_google_technical_info_retention_is_thirty_days(policy: ProviderDataPolicy) -> None:
+│ +    assert policy.max_retention("google", "technical_info") == timedelta(days=30)
+│ +    assert policy.max_retention("google", "mail") == timedelta(0)
+│ +    assert policy.max_retention("microsoft", "mail") is None
+│ +
+│ +    decision = policy.check(
+│ +        "google",
+│ +        "technical_info",
+│ +        "transient_task_context",
+│ +        "local",
+│ +    )
+│ … omitted 77 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/connector-quota.md
+│ @@ -0,0 +1,109 @@
+│ +# Connector Quota Coordination and Provider Data Policy
+│ +
+│ +Status: implemented for the approved v1.0.0 connector slice (spec sections
+│ +17.2, 17.7, 17.8). Scope and limitation notes are recorded at the end.
+│ +
+│ +This document describes `yantra.integrations.accounts.quota` and
+│ +`yantra.integrations.accounts.policy`. Both are local, in-process building
+│ +blocks; they do not coordinate across independent installations and do not
+│ +persist state.
+│ +
+│ +## Quota configuration
+│ +
+│ +`QuotaConfig` (frozen Pydantic model, `extra="forbid"`):
+│ +
+│ +| Field | Default | Meaning |
+│ +|---|---|---|
+│ +| `project_daily_units` | `5000` | Shared project daily weighted units (official Standard Tier figure) |
+│ +| `per_account_daily_units` | `2000` | Per-account daily weighted units |
+│ +| `max_concurrent_per_account` | `2` | Concurrent requests per account |
+│ +| `max_concurrent_project` | `4` | Concurrent requests across the project |
+│ +| `operation_weights` | `{"list_drafts": 10, "search_threads": 10}` | Weighted units per operation; unknown operations use the `"default"` entry or `1` |
+│ +| `max_tracked_accounts` | `4096` | Hard ceiling for tracked accounts (LRU eviction of idle accounts) |
+│ +
+│ +All numeric fields are bounded positive integers. `ConnectorQuota(config,
+│ +clock=...)` accepts an injectable clock returning UTC epoch seconds (default
+│ +`time.time`), so day boundaries and Retry-After blocks are deterministic in
+│ +tests.
+│ +
+│ +## Permit semantics
+│ +
+│ +`await quota.acquire(account_key, operation)` returns a `QuotaPermit` usable as
+│ +an async context manager (or released with `permit.release()`).
+│ +
+│ +- Daily windows reset at UTC midnight; `quota.reset_at()` and
+│ +  `QuotaExhaustedError.reset_at` display the next reset epoch second.
+│ +- Weighted units are debited from both the account and project counters at
+│ +  acquire time and are never refunded, even if the operation fails or is
+│ +  cancelled. This is conservative because provider-side consumption is not
+│ +  observable locally; `QuotaExhaustedError.cost_uncertain` is therefore `True`.
+│ +- Project and account concurrency semaphores are acquired in a fixed order
+│ +  (project then account) to avoid deadlock.
+│ +- Acquiring while blocked or out of units raises `QuotaExhaustedError`
+│ +  immediately; it never waits for the deadline.
+│ +- `permit.record_retry_after(seconds)` blocks the account until `now +
+│ +  seconds`. `permit.record_quota_exhausted(project_wide=False)` blocks the
+│ +  account until the next UTC reset; `project_wide=True` blocks every account in
+│ +  the shared project. Combined blocks keep the later deadline, so a Retry-After
+│ +  and a reset together block until `max(retry_after, reset)`. Unrelated accounts
+│ +  and other connectors continue to operate.
+│ +- Idle accounts are evicted least-recently-used once `max_tracked_accounts` is
+│ +  reached. If every tracked account is in flight, acquire raises
+│ +  `QuotaTrackingLimitError` instead of growing memory.
+│ +
+│ +Errors derive from `YantraError`: `QuotaError`, `QuotaExhaustedError`
+│ +(`connector_quota_exhausted`), and `QuotaTrackingLimitError`
+│ +(`connector_quota_tracking_limit`). Messages are generic and contain no
+│ +identifiers or tokens.
+│ +
+│ +## Provider data policy
+│ +
+│ +`ProviderDataPolicy.check(provider, data_class, purpose, destination,
+│ +disclosure_consent=False) -> PolicyDecision` returns an explicit allow/deny. It
+│ +defaults to deny for unknown providers, data classes, purposes, and malformed
+│ +inputs.
+│ +
+│ +Google Workspace data (`provider="google"`, `data_class` in `mail`,
+│ +`calendar`, `technical_info`):
+│ +
+│ +- `transient_task_context` is the only allowed purpose.
+│ +- `persistent_memory`, `adaptation`, `training`, `evaluation_dataset` and
+│ +  `distillation` are denied with reason `provider_policy_denied`, regardless of
+│ +  `disclosure_consent` or destination.
+│ +- Any non-local destination (anything not labelled `local`, `local_model`,
+│ +  `local_only`, `device`, `on_device`, or prefixed `local_`/`local-`) is treated
+│ +  as remote/cloud and requires `disclosure_consent=True`; without it the
+│ +  decision is `disclosure_consent_required`. Consent only satisfies the
+│ +  disclosure gate and never overrides a provider-policy denial.
+│ +
+│ … omitted 31 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_connector_quota.py
+│ @@ -125,7 +125,7 @@
+│  async def test_concurrency_is_bounded_per_account_and_project() -> None:
+│      clock = FakeClock()
+│      quota = ConnectorQuota(
+│ -        QuotaConfig(max_concurrent_per_account=1, max_concurrent_project=2),
+│ +        QuotaConfig(max_concurrent_per_account=1, max_concurrent_project=3),
+│          clock=clock,
+│      )
+│      held_a = await quota.acquire("acct-a", "get_message")
+│ tests/unit/test_v1_connector_quota.py
+│ @@ -145,6 +145,25 @@
+│      second_a.release()
+│      third_c = await asyncio.wait_for(waiting_c, timeout=1.0)
+│      third_c.release()
+│ +    held_b.release()
+│ +
+│ +
+│ +async def test_project_concurrency_cap_blocks_across_accounts() -> None:
+│ +    clock = FakeClock()
+│ +    quota = ConnectorQuota(
+│ +        QuotaConfig(max_concurrent_per_account=2, max_concurrent_project=2),
+│ +        clock=clock,
+│ +    )
+│ +    held_a = await quota.acquire("acct-a", "get_message")
+│ +    held_b = await quota.acquire("acct-b", "get_message")
+│ +    waiting_c = asyncio.create_task(quota.acquire("acct-c", "get_message"))
+│ +    for _ in range(10):
+│ +        await asyncio.sleep(0)
+│ +    assert not waiting_c.done()
+│ +
+│ +    held_a.release()
+│ +    permit_c = await asyncio.wait_for(waiting_c, timeout=1.0)
+│ +    permit_c.release()
+│      held_b.release()
+│
+│
+Files: src/yantra/integrations/accounts/quota.py (ConnectorQuota/QuotaConfig/QuotaPermit + typed errors), src/yantra/integrations/accounts/policy.py (ProviderDataPolicy), tests/unit/test_v1_connector_quota.py, tests/unit/test_v1_provider_data_policy.py, docs/architecture/connector-quota.md (new).
+Tests: 46 passed (11 quota + 35 policy); `ruff check .`, `ruff format --check .`, `pyright` all clean. dream_build.md untouched by me (pre-existing modification).
+LANE NOTES:
+- Added QuotaTrackingLimitError for the case where the 4096-account table is full of in-flight accounts; idle accounts evict LRU.
+- Block semantics: record_retry_after blocks now+seconds; record_quota_exhausted blocks to UTC reset; combined keeps the later deadline. Project-wide flag blocks all accounts.
+- Policy defaults to deny unknown provider/data_class/purpose and treats any non-local destination as remote requiring disclosure_consent; Google denials stand regardless of consent. Google mail/calendar max_retention returns timedelta(0); technical_info 30 days; Microsoft returns None.
+- validate_requested_scopes refuses Microsoft Mail.Send* and Google gmail.send*/gmail.modify/https://mail.google.com/ (gmail.modify included as send-capable, slightly broader than brief's literal list). Also refuses bare-string/empty scope input.
+- Did not touch accounts/__init__.py; needs exports for ConnectorQuota, QuotaConfig, QuotaPermit, QuotaError/QuotaExhaustedError/QuotaTrackingLimitError, ProviderDataPolicy, PolicyDecision, ConnectorPolicyError, ScopePolicyError.
+
+session_id: local-aa73d34bc6ec5d19c87f74e1eff49fcd10765e83eacf454a6e17ca64686d0850
+EXIT=0

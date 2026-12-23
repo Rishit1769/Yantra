@@ -1,0 +1,618 @@
+FORCE lane mcp fresh session (new lane)
+│ src/yantra/integrations/mcp/errors.py
+│ @@ -0,0 +1,97 @@
+│ +"""Typed MCP adapter errors with generic, payload-free messages."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from yantra.core.errors import YantraError
+│ +
+│ +__all__ = [
+│ +    "DuplicateExternalToolError",
+│ +    "ExternalInvocationFailedError",
+│ +    "ExternalProtocolError",
+│ +    "ExternalServiceUnavailableError",
+│ +    "ExternalTransportError",
+│ +    "InvalidServerIdentityError",
+│ +    "InvalidToolDescriptorError",
+│ +    "McpAdapterError",
+│ +    "ProhibitedExternalOperationError",
+│ +    "ToolChangePendingReviewError",
+│ +    "UnknownExternalToolError",
+│ +]
+│ +
+│ +
+│ +class McpAdapterError(YantraError):
+│ +    """Base class for external tool adapter boundary failures."""
+│ +
+│ +    code = "mcp_adapter_error"
+│ +
+│ +
+│ +class InvalidServerIdentityError(McpAdapterError):
+│ +    """A server identity or negotiated protocol version was rejected."""
+│ +
+│ +    code = "invalid_server_identity"
+│ +
+│ +
+│ +class InvalidToolDescriptorError(McpAdapterError):
+│ +    """A discovered tool descriptor violated a structural bound."""
+│ +
+│ +    code = "invalid_tool_descriptor"
+│ +
+│ +
+│ +class ExternalProtocolError(McpAdapterError):
+│ +    """The external service violated the bounded discovery protocol."""
+│ +
+│ +    code = "external_protocol_error"
+│ +
+│ +
+│ +class ExternalServiceUnavailableError(McpAdapterError):
+│ +    """The external service is unavailable; new invocations are refused."""
+│ +
+│ +    code = "external_service_unavailable"
+│ +
+│ +
+│ +class ExternalTransportError(McpAdapterError):
+│ +    """Transport failed after or during a call; acceptance may be unknown.
+│ +
+│ +    Adapters raise this bare typed error without embedding server-supplied
+│ +    text. Callers normalize it into a classified outcome.
+│ +    """
+│ +
+│ +    code = "external_transport_error"
+│ +
+│ +
+│ +class DuplicateExternalToolError(McpAdapterError):
+│ +    """A server advertised two tools that resolve to the same name."""
+│ +
+│ +    code = "duplicate_external_tool"
+│ +
+│ +
+│ +class UnknownExternalToolError(McpAdapterError):
+│ +    """A requested external tool is not approved or not currently offered."""
+│ +
+│ +    code = "unknown_external_tool"
+│ +
+│ +
+│ +class ToolChangePendingReviewError(McpAdapterError):
+│ +    """A pinned tool's definition changed and awaits explicit review."""
+│ +
+│ +    code = "tool_change_pending_review"
+│ +
+│ … omitted 19 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/mcp/adapter.py
+│ @@ -0,0 +1,240 @@
+│ +"""Transport-agnostic external tool adapter contract and bounded metadata models."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Mapping
+│ +from enum import StrEnum
+│ +from typing import Protocol, runtime_checkable
+│ +from uuid import UUID
+│ +
+│ +from pydantic import (
+│ +    BaseModel,
+│ +    ConfigDict,
+│ +    Field,
+│ +    JsonValue,
+│ +    field_validator,
+│ +    model_validator,
+│ +)
+│ +
+│ +from yantra.core.serialization import (
+│ +    CanonicalJSONError,
+│ +    CanonicalJSONLimitError,
+│ +    canonical_json_dumps,
+│ +)
+│ +from yantra.integrations.mcp.errors import InvalidToolDescriptorError
+│ +
+│ +__all__ = [
+│ +    "MAX_DESCRIPTOR_ANNOTATION_BYTES",
+│ +    "MAX_DESCRIPTOR_SCHEMA_BYTES",
+│ +    "MAX_DISCOVERY_PAGE",
+│ +    "MAX_SCHEMA_DEPTH",
+│ +    "AdapterState",
+│ +    "AdapterStatus",
+│ +    "AuthorizedExternalCall",
+│ +    "CancellationReceipt",
+│ +    "ExternalToolAdapter",
+│ +    "ExternalToolDescriptor",
+│ +    "ExternalToolResult",
+│ +    "ExternalToolStatus",
+│ +    "ServerIdentity",
+│ +    "ToolDefinitionPage",
+│ +]
+│ +
+│ +MAX_DISCOVERY_PAGE = 100
+│ +MAX_DESCRIPTOR_SCHEMA_BYTES = 64 * 1024
+│ +MAX_DESCRIPTOR_ANNOTATION_BYTES = 4 * 1024
+│ +MAX_SCHEMA_DEPTH = 32
+│ +MAX_ARGUMENTS_BYTES = 64 * 1024
+│ +MAX_RESULT_CONTENT_BYTES = 64 * 1024
+│ +MAX_SCHEMA_PROPERTIES = 256
+│ +
+│ +_SLUG_PATTERN = r"^[a-z][a-z0-9_-]{0,63}$"
+│ +_TOOL_NAME_PATTERN = r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$"
+│ +_DIGEST_PATTERN = r"^[0-9a-f]{64}$"
+│ +_TOKEN_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+│ +_ERROR_CLASS_PATTERN = r"^[a-z][a-z0-9_.-]{0,63}$"
+│ +
+│ +
+│ +def _check_json_object_bounds(
+│ +    value: Mapping[str, JsonValue],
+│ +    *,
+│ +    schema_version: str,
+│ +    max_bytes: int,
+│ +    max_depth: int,
+│ +    subject: str,
+│ +) -> None:
+│ +    try:
+│ +        canonical_json_dumps(
+│ +            {"value": value},
+│ +            schema_version=schema_version,
+│ +            max_bytes=max_bytes,
+│ +            max_depth=max_depth,
+│ +        )
+│ +    except (CanonicalJSONLimitError, CanonicalJSONError) as exc:
+│ +        raise ValueError(f"{subject} violates the bounded canonical-JSON limits") from exc
+│ +
+│ +
+│ +class AdapterState(StrEnum):
+│ +    """Operational state of one configured external service."""
+│ … omitted 162 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/mcp/adapter.py
+│ @@ -3,6 +3,7 @@
+│  from __future__ import annotations
+│
+│  from collections.abc import Mapping
+│ +from datetime import datetime
+│  from enum import StrEnum
+│  from typing import Protocol, runtime_checkable
+│  from uuid import UUID
+│ src/yantra/integrations/mcp/adapter.py
+│ @@ -233,7 +233,7 @@
+│      async def discover(self, limit: int, cursor: str | None) -> ToolDefinitionPage: ...
+│
+│      async def invoke(
+│ -        self, authorized_call: AuthorizedExternalCall, deadline: object
+│ +        self, authorized_call: AuthorizedExternalCall, deadline: datetime
+│      ) -> ExternalToolResult: ...
+│
+│      async def cancel(self, execution_id: str) -> CancellationReceipt: ...
+│ src/yantra/integrations/mcp/adapter.py
+│ @@ -65,8 +65,9 @@
+│      subject: str,
+│  ) -> None:
+│      try:
+│ +        document: dict[str, JsonValue] = {"value": dict(value)}
+│          canonical_json_dumps(
+│ -            {"value": value},
+│ +            document,
+│              schema_version=schema_version,
+│              max_bytes=max_bytes,
+│              max_depth=max_depth,
+│ src/yantra/integrations/mcp/__init__.py
+│ @@ -1 +1,59 @@
+│  """MCP external tool adapter boundary (approved spec chapter 11)."""
+│ +
+│ +from yantra.integrations.mcp.adapter import (
+│ +    AdapterState,
+│ +    AdapterStatus,
+│ +    AuthorizedExternalCall,
+│ +    CancellationReceipt,
+│ +    ExternalToolAdapter,
+│ +    ExternalToolDescriptor,
+│ +    ExternalToolResult,
+│ +    ExternalToolStatus,
+│ +    ServerIdentity,
+│ +    ToolDefinitionPage,
+│ +)
+│ +from yantra.integrations.mcp.catalog import (
+│ +    ExternalToolCatalog,
+│ +    ToolSemantics,
+│ +    TrustedServerConfig,
+│ +)
+│ +from yantra.integrations.mcp.errors import (
+│ +    DuplicateExternalToolError,
+│ +    ExternalInvocationFailedError,
+│ +    ExternalProtocolError,
+│ +    ExternalServiceUnavailableError,
+│ +    ExternalTransportError,
+│ +    InvalidServerIdentityError,
+│ +    InvalidToolDescriptorError,
+│ +    McpAdapterError,
+│ +    ProhibitedExternalOperationError,
+│ +    ToolChangePendingReviewError,
+│ +    UnknownExternalToolError,
+│ +)
+│ +
+│ +__all__ = [
+│ +    "AdapterState",
+│ +    "AdapterStatus",
+│ +    "AuthorizedExternalCall",
+│ +    "CancellationReceipt",
+│ +    "DuplicateExternalToolError",
+│ +    "ExternalInvocationFailedError",
+│ +    "ExternalProtocolError",
+│ +    "ExternalServiceUnavailableError",
+│ +    "ExternalToolAdapter",
+│ +    "ExternalToolCatalog",
+│ +    "ExternalToolDescriptor",
+│ +    "ExternalToolResult",
+│ +    "ExternalToolStatus",
+│ +    "ExternalTransportError",
+│ +    "InvalidServerIdentityError",
+│ +    "InvalidToolDescriptorError",
+│ +    "McpAdapterError",
+│ +    "ProhibitedExternalOperationError",
+│ +    "ServerIdentity",
+│ +    "ToolChangePendingReviewError",
+│ +    "ToolDefinitionPage",
+│ +    "ToolSemantics",
+│ +    "TrustedServerConfig",
+│ +    "UnknownExternalToolError",
+│ +]
+│ src/yantra/integrations/mcp/catalog.py
+│ @@ -0,0 +1,571 @@
+│ +"""Operator-governed external tool catalog with pinned definitions and lifecycle."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import re
+│ +from collections.abc import Awaitable, Callable, Mapping
+│ +from dataclasses import dataclass
+│ +from datetime import UTC, datetime, timedelta
+│ +from enum import StrEnum
+│ +from typing import Any
+│ +from uuid import UUID, uuid4
+│ +
+│ +from pydantic import (
+│ +    BaseModel,
+│ +    ConfigDict,
+│ +    Field,
+│ +    JsonValue,
+│ +    field_validator,
+│ +    model_validator,
+│ +    create_model,
+│ +)
+│ +
+│ +from yantra.core.serialization import canonical_json_digest
+│ +from yantra.integrations.mcp.adapter import (
+│ +    MAX_DISCOVERY_PAGE,
+│ +    AdapterState,
+│ +    AdapterStatus,
+│ +    AuthorizedExternalCall,
+│ +    ExternalToolAdapter,
+│ +    ExternalToolDescriptor,
+│ +    ExternalToolResult,
+│ +    ExternalToolStatus,
+│ +)
+│ +from yantra.integrations.mcp.errors import (
+│ +    DuplicateExternalToolError,
+│ +    ExternalInvocationFailedError,
+│ +    ExternalProtocolError,
+│ +    ExternalServiceUnavailableError,
+│ +    ExternalTransportError,
+│ +    InvalidToolDescriptorError,
+│ +    ProhibitedExternalOperationError,
+│ +    ToolChangePendingReviewError,
+│ +    UnknownExternalToolError,
+│ +)
+│ +from yantra.tools.base import ExecutionMode, SideEffect, ToolDefinition
+│ +from yantra.tools.draft_policy import PROHIBITED_MAIL_OPERATIONS, MailOperationKind
+│ +from yantra.tools.policy import PermissionScope, ToolRiskLevel
+│ +
+│ +__all__ = [
+│ +    "DEFAULT_MAX_PAGES",
+│ +    "DEFAULT_MAX_RECONNECT_ATTEMPTS",
+│ +    "DEFAULT_PAGE_LIMIT",
+│ +    "DEFAULT_TOOL_TIMEOUT_SECONDS",
+│ +    "MAX_RECONNECT_BACKOFF_SECONDS",
+│ +    "ExternalToolCatalog",
+│ +    "ToolReviewState",
+│ +    "ToolSemantics",
+│ +    "TrustedServerConfig",
+│ +]
+│ +
+│ +DEFAULT_MAX_PAGES = 10
+│ +DEFAULT_PAGE_LIMIT = MAX_DISCOVERY_PAGE
+│ +DEFAULT_MAX_RECONNECT_ATTEMPTS = 5
+│ +MAX_RECONNECT_BACKOFF_SECONDS = 30.0
+│ +DEFAULT_RECONNECT_BASE_SECONDS = 0.5
+│ +DEFAULT_TOOL_TIMEOUT_SECONDS = 30.0
+│ +
+│ +_SLUG_PATTERN = r"^[a-z][a-z0-9_-]{0,63}$"
+│ +_TOOL_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$")
+│ +_DESCRIPTOR_SCHEMA_VERSION = "mcp.tool_descriptor/1"
+│ +
+│ +_RISK_BY_SIDE_EFFECT: dict[SideEffect, ToolRiskLevel] = {
+│ +    SideEffect.READ_ONLY: ToolRiskLevel.LOW,
+│ +    SideEffect.REVERSIBLE: ToolRiskLevel.MEDIUM,
+│ +    SideEffect.IRREVERSIBLE: ToolRiskLevel.HIGH,
+│ +    SideEffect.UNKNOWN: ToolRiskLevel.CRITICAL,
+│ +}
+│ … omitted 493 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/mcp/catalog.py
+│ @@ -326,7 +326,6 @@
+│                  entry.present = False
+│
+│          self._status = AdapterStatus(state=AdapterState.AVAILABLE)
+│ -        del semantics  # bound in loop above; keep name defined for clarity
+│
+│      def resolve(self, name: str) -> ExternalToolDescriptor:
+│          """Resolve the approved descriptor for a new run; refuse pending changes."""
+│ src/yantra/integrations/mcp/catalog.py
+│ @@ -8,7 +8,7 @@
+│  from dataclasses import dataclass
+│  from datetime import UTC, datetime, timedelta
+│  from enum import StrEnum
+│ -from typing import Any
+│ +from typing import Any, cast
+│  from uuid import UUID, uuid4
+│
+│  from pydantic import (
+│ @@ -16,9 +16,8 @@
+│      ConfigDict,
+│      Field,
+│      JsonValue,
+│ +    create_model,
+│      field_validator,
+│ -    model_validator,
+│ -    create_model,
+│  )
+│
+│  from yantra.core.serialization import canonical_json_digest
+│ src/yantra/integrations/mcp/catalog.py
+│ @@ -159,7 +159,7 @@
+│      )
+│      fields: dict[str, Any] = {}
+│      for key in sorted(properties):
+│ -        if not isinstance(key, str) or not key.isidentifier():
+│ +        if not key.isidentifier():
+│              # Non-identifier JSON property names cannot become model fields;
+│              # they remain unmapped and extra arguments are refused.
+│              continue
+│ src/yantra/integrations/mcp/catalog.py
+│ @@ -275,7 +275,7 @@
+│          for _ in range(max_pages):
+│              page = await self.adapter.discover(page_limit, cursor)
+│              if page.next_cursor is not None:
+│ -                if page.next_cursor == cursor or page.next_cursor in seen_cursors:
+│ +                if page.next_cursor in seen_cursors:
+│                      raise ExternalProtocolError("external discovery repeated a page cursor")
+│              for descriptor in page.tools:
+│                  if descriptor.name in seen_raw_names:
+│ src/yantra/integrations/mcp/catalog.py
+│ @@ -452,8 +452,9 @@
+│          async def _execute(arguments: Any) -> Any:
+│              if isinstance(arguments, BaseModel):
+│                  payload: dict[str, JsonValue] = arguments.model_dump(mode="json")
+│ -            elif isinstance(arguments, dict):
+│ -                payload = {str(key): value for key, value in arguments.items()}
+│ +            elif isinstance(arguments, Mapping):
+│ +                raw = cast(Mapping[object, object], arguments)
+│ +                payload = {str(key): cast(JsonValue, value) for key, value in raw.items()}
+│              else:
+│                  raise InvalidToolDescriptorError("external tool arguments are not an object")
+│              deadline = datetime.now(UTC) + timedelta(seconds=timeout_seconds)
+│ src/yantra/integrations/mcp/catalog.py
+│ @@ -526,13 +526,17 @@
+│          for attempt in range(attempts):
+│              remaining = (deadline - datetime.now(UTC)).total_seconds()
+│              if remaining <= 0:
+│ -                return ExternalToolResult(status=ExternalToolStatus.TIMED_OUT, error_class="deadline")
+│ +                return ExternalToolResult(
+│ +                    status=ExternalToolStatus.TIMED_OUT, error_class="deadline"
+│ +                )
+│              try:
+│                  result = await asyncio.wait_for(
+│                      self.adapter.invoke(call, deadline), timeout=remaining
+│                  )
+│              except TimeoutError:
+│ -                return ExternalToolResult(status=ExternalToolStatus.TIMED_OUT, error_class="timeout")
+│ +                return ExternalToolResult(
+│ +                    status=ExternalToolStatus.TIMED_OUT, error_class="timeout"
+│ +                )
+│              except asyncio.CancelledError:
+│                  await self._safe_cancel(execution_id)
+│                  return ExternalToolResult(
+│ tests/unit/test_v1_mcp_catalog.py
+│ @@ -0,0 +1,519 @@
+│ +"""External MCP tool adapter boundary: classification, pinning and outcomes."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from collections.abc import Awaitable, Callable
+│ +from datetime import UTC, datetime, timedelta
+│ +from typing import Any
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +from pydantic import JsonValue
+│ +
+│ +from yantra.integrations.mcp.adapter import (
+│ +    AdapterState,
+│ +    AdapterStatus,
+│ +    AuthorizedExternalCall,
+│ +    CancellationReceipt,
+│ +    ExternalToolDescriptor,
+│ +    ExternalToolResult,
+│ +    ExternalToolStatus,
+│ +    ToolDefinitionPage,
+│ +)
+│ +from yantra.integrations.mcp.catalog import (
+│ +    ExternalToolCatalog,
+│ +    ToolReviewState,
+│ +    ToolSemantics,
+│ +    TrustedServerConfig,
+│ +)
+│ +from yantra.integrations.mcp.errors import (
+│ +    DuplicateExternalToolError,
+│ +    ExternalServiceUnavailableError,
+│ +    ExternalTransportError,
+│ +    ProhibitedExternalOperationError,
+│ +    ToolChangePendingReviewError,
+│ +    UnknownExternalToolError,
+│ +)
+│ +from yantra.tools.base import SideEffect
+│ +from yantra.tools.draft_policy import MailOperationKind
+│ +
+│ +OWNER = UUID("00000000-0000-0000-0000-000000000001")
+│ +DIGEST = "0" * 64
+│ +
+│ +
+│ +def descriptor(
+│ +    name: str,
+│ +    *,
+│ +    description: str = "a tool",
+│ +    schema: dict[str, JsonValue] | None = None,
+│ +    annotations: dict[str, JsonValue] | None = None,
+│ +) -> ExternalToolDescriptor:
+│ +    return ExternalToolDescriptor(
+│ +        name=name,
+│ +        title=name,
+│ +        description=description,
+│ +        input_schema=schema
+│ +        if schema is not None
+│ +        else {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]},
+│ +        annotations=annotations or {},
+│ +    )
+│ +
+│ +
+│ +class FakeAdapter:
+│ +    """Scripted transport-agnostic adapter for catalog tests."""
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        pages: list[ToolDefinitionPage] | None = None,
+│ +        *,
+│ +        health: AdapterStatus | None = None,
+│ +        invoke_impl: Callable[
+│ +            [AuthorizedExternalCall, datetime], Awaitable[ExternalToolResult]
+│ +        ]
+│ +        | None = None,
+│ +    ) -> None:
+│ +        self.pages = pages or []
+│ +        self.health_status = health or AdapterStatus(state=AdapterState.AVAILABLE)
+│ +        self.health_responses: list[AdapterStatus] = []
+│ … omitted 441 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/mcp/catalog.py
+│ @@ -502,12 +502,12 @@
+│          tool: it is reported as ``ambiguous``. Read-only tools may retry once.
+│          """
+│          _require_aware(deadline, "deadline")
+│ +        if self._status.state is not AdapterState.AVAILABLE:
+│ +            raise ExternalServiceUnavailableError("external tool service is unavailable")
+│          descriptor = self.pinned(tool, pinned_digest)
+│          entry = self._entries.get(tool)
+│          if descriptor is None or entry is None:
+│              raise UnknownExternalToolError("pinned external tool definition is unavailable")
+│ -        if self._status.state is not AdapterState.AVAILABLE:
+│ -            raise ExternalServiceUnavailableError("external tool service is unavailable")
+│
+│          call = AuthorizedExternalCall(
+│              execution_id=execution_id,
+│ tests/unit/test_v1_mcp_catalog.py
+│ @@ -6,7 +6,7 @@
+│  from collections.abc import Awaitable, Callable
+│  from datetime import UTC, datetime, timedelta
+│  from typing import Any
+│ -from uuid import UUID, uuid4
+│ +from uuid import UUID
+│
+│  import pytest
+│  from pydantic import JsonValue
+│ tests/unit/test_v1_mcp_catalog.py
+│ @@ -500,4 +500,3 @@
+│                  deadline=datetime.now(UTC) + timedelta(seconds=5),
+│              )
+│          )
+│ -    assert uuid4()  # keep uuid import local to test module usage explicit
+│ docs/architecture/mcp-adapter.md
+│ @@ -0,0 +1,62 @@
+│ +# MCP external tool adapter boundary
+│ +
+│ +Status: Implemented and unit-tested against a fake adapter. No live MCP
+│ +transport client is implemented here yet; this module is the
+│ +transport-agnostic boundary described by approved specification chapter 11
+│ +(§11.1–11.3.1 and the semantic-classification rule in §11.4).
+│ +
+│ +## Modules
+│ +
+│ +- `src/yantra/integrations/mcp/adapter.py` — bounded pydantic models and the
+│ +  `ExternalToolAdapter` protocol:
+│ +  `discover(limit, cursor)`, `invoke(authorized_call, deadline)`,
+│ +  `cancel(execution_id)`, `health()`.
+│ +- `src/yantra/integrations/mcp/catalog.py` — operator-configured
+│ +  `ExternalToolCatalog(TrustedServerConfig, adapter)`.
+│ +- `src/yantra/integrations/mcp/errors.py` — typed errors derived from
+│ +  `YantraError`; messages are generic and never echo server text.
+│ +
+│ +## Classification boundary
+│ +
+│ +`ToolSemantics` in operator configuration is the only source of a tool's
+│ +`side_effect`, `required_scopes` and `mail_operation`. Descriptor
+│ +`annotations` (such as `readOnlyHint`) and `description` are untrusted data:
+│ +they are bounded and retained for display only, never consulted for policy.
+│ +A discovered tool absent from `allowed_tools` is hidden; a configured tool
+│ +with prohibited mail semantics is refused at refresh.
+│ +
+│ +## Pinning and change review
+│ +
+│ +Discovery is paginated with at most 10 pages of at most 100 descriptors;
+│ +duplicate tool names within one server are refused. The first approved
+│ +descriptor pins a SHA-256 digest over name, description and input schema.
+│ +A later refresh that changes that digest marks the tool
+│ +`CHANGED_PENDING_REVIEW`: `resolve()` for new runs raises
+│ +`ToolChangePendingReviewError`, while `pinned(name, old_digest)` still returns
+│ +the old approved descriptor for active runs. `approve_change(name)` pins the
+│ +new digest and re-enables resolution.
+│ +
+│ +## Availability and invocation outcomes
+│ +
+│ +Adapter health or a transport failure marks the catalog unavailable; new
+│ +invocations raise `ExternalServiceUnavailableError`. `reconnect()` retries
+│ +health and rediscovery up to 5 times with exponential backoff capped at 30s
+│ +(injectable sleep) before becoming available again.
+│ +
+│ +`ExternalToolCatalog.invoke()` normalizes outcomes: adapter timeout or elapsed
+│ +deadline becomes `timed_out`; cancellation calls `adapter.cancel` and becomes
+│ +`cancelled`; a transport failure after send becomes `ambiguous` and is never
+│ +retried for non-read-only tools. Read-only tools may retry once.
+│ +
+│ +`to_tool_definitions(owner)` exports approved non-mail tools as async
+│ +`ToolDefinition`s with operator-declared scopes, risk and side-effect; an
+│ +executor invokes the adapter with the captured pinned digest and a deadline
+│ +derived from `timeout_seconds`.
+│ +
+│ +## Known limitations
+│ +
+│ +- Only the adapter boundary and catalog lifecycle exist; concrete stdio and
+│ +  Streamable HTTP transports, protocol-version negotiation (§11.4) and mail
+│ +  adapter registration are not implemented in this module.
+│ +- Non-identifier JSON schema property names are not mapped into the generated
+│ +  local input model and are refused as extra arguments.
+│ tests/unit/test_v1_mcp_catalog.py
+│ @@ -238,8 +238,8 @@
+│      adapter.health_responses = [
+│          AdapterStatus(state=AdapterState.UNAVAILABLE),
+│          AdapterStatus(state=AdapterState.UNAVAILABLE),
+│ -        AdapterStatus(state=AdapterState.AVAILABLE),
+│      ]
+│ +    adapter.health_status = AdapterStatus(state=AdapterState.AVAILABLE)
+│      assert await catalog.reconnect() is True
+│      assert delays == pytest.approx([0.5, 1.0])
+│      assert catalog.status.state is AdapterState.AVAILABLE
+Files: src/yantra/integrations/mcp/{adapter.py,catalog.py,errors.py,__init__.py}, tests/unit/test_v1_mcp_catalog.py, docs/architecture/mcp-adapter.md.
+Tests: 16 passed in tests/unit/test_v1_mcp_catalog.py; ruff check/format clean on touched files; pyright 0 errors.
+LANE NOTES:
+- `uv run ruff check .` reports a pre-existing I001 in another agent's untracked tests/unit/test_v1_provider_data_policy.py (unrelated, not touched).
+- Interface additions beyond brief: `ExternalToolCatalog.update` not added; `invoke()` takes pinned_digest explicitly; `to_tool_definitions(owner, *, tenant_id=None, timeout_seconds=30)`; `pinned_digest(name)`/`review_state(name)`/`pending_review()` helpers; adapter `ExternalTransportError` raised by transports.
+- Assumed `owner_id`/`tenant_id` are UUID; non-identifier schema property names are unmapped and refused as extras; discovery over max_pages raises ExternalProtocolError.
+- No commit/stage performed.
+
+session_id: local-96009a1fa8213933b280ac6a1fcc2a6296f4e7c14bd73d439cedfe640c13cf9c
+EXIT=0

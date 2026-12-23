@@ -1,0 +1,898 @@
+FORCE lane effect-recovery fresh session (previous task failed or was interrupted)
+│ src/yantra/runtime/recovery.py
+│ @@ -60,6 +60,8 @@
+│  SAFE_CHECKPOINT_SCHEMA_VERSION: Final = "yantra.safe-checkpoint.v1"
+│  # Versioned payload contract covered by the proposal digest.
+│  RECOVERY_PROPOSAL_SCHEMA_VERSION: Final = "yantra.recovery-proposal.v1"
+│ +# Versioned payload contract covered by a reconciliation-evidence digest.
+│ +EFFECT_RECONCILIATION_SCHEMA_VERSION: Final = "yantra.effect-reconciliation.v1"
+│
+│  MAX_OBSERVATION_REFS: Final = 256
+│  MAX_REQUIRED_EVIDENCE: Final = 256
+│ src/yantra/runtime/recovery.py
+│ @@ -211,12 +211,19 @@
+│
+│
+│  class EffectDisposition(StrEnum):
+│ -    """Reconciled outcome of one external attempt."""
+│ +    """Reconciled outcome of one external attempt.
+│ +
+│ +    ``ACCEPTED`` is deliberately distinct from ``CONFIRMED``: provider
+│ +    acknowledgment is not verified completion and never admits recovery on its
+│ +    own. ``UNRECONCILED`` covers an attempt whose claim never produced a
+│ +    persisted outbound intent, so no provider identity exists to reconcile.
+│ +    """
+│
+│      NO_EXTERNAL_REQUEST = "no_external_request"
+│      CONFIRMED = "confirmed"
+│      PARTIAL = "partial"
+│      FAILED = "failed"
+│ +    ACCEPTED = "accepted"
+│      UNKNOWN = "unknown"
+│      UNRECONCILED = "unreconciled"
+│
+│ @@ -224,6 +231,31 @@
+│  _TERMINAL_EFFECT_DISPOSITIONS: Final[frozenset[EffectDisposition]] = frozenset(
+│      {
+│          EffectDisposition.NO_EXTERNAL_REQUEST,
+│ +        EffectDisposition.CONFIRMED,
+│ +        EffectDisposition.PARTIAL,
+│ +        EffectDisposition.FAILED,
+│ +    }
+│ +)
+│ +
+│ +
+│ +class ReconciliationSource(StrEnum):
+│ +    """Trusted provenance of one attempt reconciliation (§13.3).
+│ +
+│ +    The three values are exactly the evidence channels the specification
+│ +    allows: a provider receipt, a deterministic external identifier, or an
+│ +    explicit human review decision. Nothing else may settle an unknown effect.
+│ +    """
+│ +
+│ +    PROVIDER_RECEIPT = "provider_receipt"
+│ +    DETERMINISTIC_EXTERNAL_ID = "deterministic_external_id"
+│ +    HUMAN_REVIEW = "human_review"
+│ +
+│ +
+│ +# Only these terminal dispositions may be asserted by reconciliation evidence.
+│ +# ``NO_EXTERNAL_REQUEST`` is excluded: only the trusted executor's pre-dispatch
+│ +# proof may claim that no request crossed the boundary.
+│ +_RECONCILABLE_DISPOSITIONS: Final[frozenset[EffectDisposition]] = frozenset(
+│ +    {
+│          EffectDisposition.CONFIRMED,
+│          EffectDisposition.PARTIAL,
+│          EffectDisposition.FAILED,
+│ src/yantra/runtime/recovery.py
+│ @@ -436,6 +436,100 @@
+│      def is_resolved(self) -> bool:
+│          """True only for a reconciled terminal disposition."""
+│          return self.disposition in _TERMINAL_EFFECT_DISPOSITIONS
+│ +
+│ +
+│ +class EffectReconciliation(BaseModel):
+│ +    """Host-attested settlement of one attempt whose outcome is not yet final.
+│ +
+│ +    A reconciliation is the only runtime input that may turn a persisted
+│ +    ``accepted``, ``unknown`` or outbound-unsettled attempt into a terminal
+│ +    disposition. It is exact and single-attempt: owner, tenant, run, task,
+│ +    effect, attempt identity, attempt sequence and claim digest must all name a
+│ +    row the verified journal snapshot already holds, and it may never target an
+│ +    attempt that already carries a terminal receipt.
+│ +
+│ +    The model refuses an untrusted assertion outright. Digest-only evidence is
+│ +    carried as ``evidence_digest`` plus ``source``; no provider payload,
+│ +    message body, argument or credential is representable here. ``expires_at``
+│ +    bounds how long the host treats the evidence as authoritative, and
+│ +    ``observed_at`` must be no earlier than the attempt's issue time and no
+│ +    later than the trusted admission clock.
+│ +
+│ +    This model performs no I/O. Obtaining the provider receipt or the human
+│ +    decision, and converting retained storage evidence into this shape, remain
+│ +    host obligations.
+│ +    """
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    owner_id: UUID
+│ +    tenant_id: UUID
+│ +    run_id: UUID
+│ +    task_id: UUID
+│ +    effect_id: UUID
+│ +    attempt_id: UUID
+│ +    attempt_sequence: int = Field(strict=True, ge=1, le=2**31 - 1)
+│ +    claim_digest: Sha256Digest
+│ +    source: ReconciliationSource
+│ +    disposition: EffectDisposition
+│ +    evidence_digest: Sha256Digest
+│ +    trusted: bool = Field(strict=True)
+│ +    observed_at: datetime
+│ +    expires_at: datetime
+│ +
+│ +    @field_validator("disposition")
+│ +    @classmethod
+│ +    def disposition_is_settleable(cls, value: EffectDisposition) -> EffectDisposition:
+│ +        if value not in _RECONCILABLE_DISPOSITIONS:
+│ +            raise ValueError(
+│ +                "reconciliation evidence may only settle confirmed, partial or failed"
+│ +            )
+│ +        return value
+│ +
+│ +    @field_validator("trusted")
+│ +    @classmethod
+│ +    def trusted_is_attested(cls, value: bool) -> bool:
+│ +        if value is not True:
+│ +            raise ValueError("reconciliation evidence must be produced by the trusted host")
+│ +        return value
+│ +
+│ +    @field_validator("observed_at", "expires_at")
+│ +    @classmethod
+│ +    def timestamps_are_timezone_aware(cls, value: datetime) -> datetime:
+│ +        return _require_timezone_aware(value)
+│ +
+│ +    @model_validator(mode="after")
+│ +    def window_is_ordered(self) -> EffectReconciliation:
+│ +        if self.expires_at <= self.observed_at:
+│ +            raise ValueError("reconciliation evidence must expire after it was observed")
+│ +        return self
+│ +
+│ +    def canonical_document(self) -> dict[str, JsonValue]:
+│ +        """Return the deterministic JSON view covered by :attr:`digest`."""
+│ +        return {
+│ +            "schema_version": EFFECT_RECONCILIATION_SCHEMA_VERSION,
+│ +            "owner_id": str(self.owner_id),
+│ +            "tenant_id": str(self.tenant_id),
+│ +            "run_id": str(self.run_id),
+│ … omitted 22 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/recovery.py
+│ @@ -21,9 +21,12 @@
+│
+│  A terminal run is never reopened: the proposal always names a caller-supplied
+│  ``new_run_id`` distinct from the original run and records
+│ -``reopens_original=False``. Restoration of state, automatic approval replay,
+│ -provider reconciliation implementation, persistent schema changes, engine
+│ -wiring and dispatch remain outside this module.
+│ +``reopens_original=False``. :class:`EffectReconciliation` is the only input
+│ +that may settle an unresolved attempt into ``confirmed``, ``partial`` or
+│ +``failed``; obtaining provider evidence or a human decision and mapping
+│ +retained storage evidence into it remain host obligations. Restoration of
+│ +state, automatic approval replay, network reconciliation, persistent schema
+│ +changes, engine wiring and dispatch remain outside this module.
+│
+│  Every refusal is typed. Denials raise a :class:`RecoveryError` subclass;
+│  missing retained evidence raises :class:`RecoveryUserInputRequired`, which
+│ src/yantra/runtime/recovery.py
+│ @@ -987,6 +987,7 @@
+│
+│
+│  __all__ = [
+│ +    "EFFECT_RECONCILIATION_SCHEMA_VERSION",
+│      "MAX_APPROVALS",
+│      "MAX_EFFECT_ATTEMPTS",
+│      "MAX_EVIDENCE_REFS",
+│ @@ -1000,8 +1001,10 @@
+│      "BudgetEnvelope",
+│      "EffectAttemptEvidence",
+│      "EffectDisposition",
+│ +    "EffectReconciliation",
+│      "ObservationKind",
+│      "ObservationRef",
+│ +    "ReconciliationSource",
+│      "RecoveryApprovalError",
+│      "RecoveryAuthority",
+│      "RecoveryBudgetError",
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -23,10 +23,19 @@
+│  ``PARTIAL``             ``partial``                          resolved
+│  ``FAILED``              ``failed``                           resolved
+│  ``CLAIM_UNRESOLVED``    ``unreconciled``                     refused
+│ -``ACCEPTED``            ``unreconciled``                     refused
+│ +``ACCEPTED``            ``accepted``                         refused
+│  ``DISPATCH_UNSETTLED``  ``unknown``                          refused
+│  ``UNKNOWN``             ``unknown``                          refused
+│  ======================  ===================================  =================
+│ +
+│ +The one exception is explicit reconciliation. An ``ACCEPTED``, ``ACCEPTED``-class
+│ +receipt, outbound-unsettled or ``UNKNOWN`` attempt may be settled by a trusted
+│ +:class:`~yantra.runtime.recovery.EffectReconciliation` that names the exact
+│ +persisted attempt identity and carries provider-receipt, deterministic-external
+│ +-ID or human-review evidence. Reconciliation can only yield ``confirmed``,
+│ +``partial`` or ``failed``; it can never claim proven non-dispatch, can never
+│ +target a settled attempt, and can never be supplied for an attempt the snapshot
+│ +does not hold.
+│
+│  Resolved attempt references are opaque SHA-256 references to the exact receipt
+│  or pre-dispatch proof that the verified snapshot joined, never raw provider
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -28,14 +28,14 @@
+│  ``UNKNOWN``             ``unknown``                          refused
+│  ======================  ===================================  =================
+│
+│ -The one exception is explicit reconciliation. An ``ACCEPTED``, ``ACCEPTED``-class
+│ -receipt, outbound-unsettled or ``UNKNOWN`` attempt may be settled by a trusted
+│ +The one exception is explicit reconciliation. An ``ACCEPTED`` receipt, an
+│ +outbound-unsettled attempt or an ``UNKNOWN`` attempt may be settled by a trusted
+│  :class:`~yantra.runtime.recovery.EffectReconciliation` that names the exact
+│ -persisted attempt identity and carries provider-receipt, deterministic-external
+│ --ID or human-review evidence. Reconciliation can only yield ``confirmed``,
+│ -``partial`` or ``failed``; it can never claim proven non-dispatch, can never
+│ -target a settled attempt, and can never be supplied for an attempt the snapshot
+│ -does not hold.
+│ +persisted attempt identity and carries provider-receipt,
+│ +deterministic-external-ID or human-review evidence. Reconciliation can only
+│ +yield ``confirmed``, ``partial`` or ``failed``; it can never claim proven
+│ +non-dispatch, can never target a settled attempt, and can never be supplied for
+│ +an attempt the snapshot does not hold.
+│
+│  Resolved attempt references are opaque SHA-256 references to the exact receipt
+│  or pre-dispatch proof that the verified snapshot joined, never raw provider
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -68,6 +68,7 @@
+│      BudgetEnvelope,
+│      EffectAttemptEvidence,
+│      EffectDisposition,
+│ +    EffectReconciliation,
+│      OpaqueReference,
+│      RecoveryAuthority,
+│      RecoveryError,
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -105,6 +105,18 @@
+│      """The verified snapshot is incomplete, over-bounded or self-contradictory."""
+│
+│      code = "recovery_journal_evidence"
+│ +
+│ +
+│ +class RecoveryReconciliationError(RecoveryError):
+│ +    """Explicit reconciliation evidence is absent, stale or does not fit the journal.
+│ +
+│ +    Raised when reconciliation names an attempt the snapshot does not hold,
+│ +    targets an attempt that is already settled or never dispatched, does not
+│ +    match the persisted attempt identity, predates the attempt, lies in the
+│ +    future or has expired. It never means a provider call was made here.
+│ +    """
+│ +
+│ +    code = "recovery_reconciliation_invalid"
+│
+│
+│  # Explicit, total mapping from every journal class to a recovery disposition.
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -128,7 +128,7 @@
+│      RecoveryAttemptEvidenceClass.PARTIAL: EffectDisposition.PARTIAL,
+│      RecoveryAttemptEvidenceClass.FAILED: EffectDisposition.FAILED,
+│      RecoveryAttemptEvidenceClass.CLAIM_UNRESOLVED: EffectDisposition.UNRECONCILED,
+│ -    RecoveryAttemptEvidenceClass.ACCEPTED: EffectDisposition.UNRECONCILED,
+│ +    RecoveryAttemptEvidenceClass.ACCEPTED: EffectDisposition.ACCEPTED,
+│      RecoveryAttemptEvidenceClass.DISPATCH_UNSETTLED: EffectDisposition.UNKNOWN,
+│      RecoveryAttemptEvidenceClass.UNKNOWN: EffectDisposition.UNKNOWN,
+│  }
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -177,6 +177,9 @@
+│      snapshot: RecoveryJournalSnapshot
+│      approvals: tuple[ApprovalEvidence, ...] = Field(default=(), max_length=MAX_APPROVALS)
+│      retained_evidence: tuple[OpaqueReference, ...] = Field(default=(), max_length=MAX_EVIDENCE_REFS)
+│ +    reconciliations: tuple[EffectReconciliation, ...] = Field(
+│ +        default=(), max_length=MAX_EFFECT_ATTEMPTS
+│ +    )
+│      new_run_id: UUID
+│      allocation: BudgetEnvelope
+│      now: datetime = Field(default_factory=lambda: datetime.now(UTC))
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -200,6 +200,9 @@
+│              raise ValueError("current approval decisions must be unique")
+│          if len(set(self.retained_evidence)) != len(self.retained_evidence):
+│              raise ValueError("retained evidence references must be unique")
+│ +        reconciled = [item.attempt_id for item in self.reconciliations]
+│ +        if len(set(reconciled)) != len(reconciled):
+│ +            raise ValueError("reconciliation evidence must name each attempt at most once")
+│          return self
+│
+│
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -218,8 +218,10 @@
+│      """
+│      _require_snapshot_scope(request)
+│      _require_snapshot_authority(request)
+│ -    _require_snapshot_bounds(request.snapshot)
+│ -    effects, derived_evidence = _snapshot_effect_evidence(request.snapshot)
+│ +    _require_snapshot_bounds(request)
+│ +    effects, derived_evidence = _snapshot_effect_evidence(
+│ +        request.snapshot, request.reconciliations, request.now
+│ +    )
+│      evidence = _merge_evidence(request.retained_evidence, derived_evidence)
+│      return propose_recovery(
+│          RecoveryRequest(
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -293,11 +293,14 @@
+│              )
+│
+│
+│ -def _require_snapshot_bounds(snapshot: RecoveryJournalSnapshot) -> None:
+│ +def _require_snapshot_bounds(request: JournalRecoveryRequest) -> None:
+│ +    snapshot = request.snapshot
+│      if len(snapshot.effects) > RECOVERY_EVIDENCE_MAX_EFFECTS:
+│          raise RecoveryJournalEvidenceError("the snapshot exceeds the bounded effect limit")
+│      if len(snapshot.grants) > RECOVERY_EVIDENCE_MAX_APPROVALS:
+│          raise RecoveryJournalEvidenceError("the snapshot exceeds the bounded approval limit")
+│ +    if len(request.reconciliations) > MAX_EFFECT_ATTEMPTS:
+│ +        raise RecoveryReconciliationError("reconciliation evidence exceeds the bounded limit")
+│      effect_ids = [effect.effect_id for effect in snapshot.effects]
+│      if len(set(effect_ids)) != len(effect_ids):
+│          raise RecoveryJournalEvidenceError("the snapshot repeats an effect identifier")
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -313,41 +313,115 @@
+│
+│  def _snapshot_effect_evidence(
+│      snapshot: RecoveryJournalSnapshot,
+│ +    reconciliations: tuple[EffectReconciliation, ...],
+│ +    now: datetime,
+│  ) -> tuple[tuple[EffectAttemptEvidence, ...], tuple[OpaqueReference, ...]]:
+│ -    """Derive recovery evidence strictly from the persisted attempts."""
+│ -    evidence: list[EffectAttemptEvidence] = []
+│ -    references: list[OpaqueReference] = []
+│ -    seen_invocations: set[UUID] = set()
+│ +    """Derive recovery evidence strictly from the persisted attempts.
+│ +
+│ +    Each attempt is first validated and indexed by its exact invocation
+│ +    identity. Explicit reconciliation evidence may then replace the unverified
+│ +    disposition of an attempt the journal already classifies as requiring
+│ +    reconciliation; every other attempt keeps its journal-derived disposition.
+│ +    """
+│ +    facts: dict[UUID, tuple[RecoveryEffectEvidence, RecoveryAttemptEvidence]] = {}
+│      for effect in snapshot.effects:
+│          _require_effect_series(effect)
+│          for attempt in effect.attempts:
+│ -            if attempt.invocation_id in seen_invocations:
+│ +            if attempt.invocation_id in facts:
+│                  raise RecoveryJournalEvidenceError(
+│                      "the snapshot repeats an attempt invocation identifier"
+│                  )
+│ -            seen_invocations.add(attempt.invocation_id)
+│              _require_attempt_links(effect, attempt)
+│              derived = _derive_attempt(attempt)
+│              if attempt.classification is not derived[0] or attempt.claim_state is not derived[1]:
+│                  raise RecoveryJournalEvidenceError(
+│                      "a persisted attempt contradicts its recorded evidence class"
+│                  )
+│ +            facts[attempt.invocation_id] = (effect, attempt)
+│ +
+│ +    reconciled = {item.attempt_id: item for item in reconciliations}
+│ +    for attempt_id in reconciled:
+│ +        if attempt_id not in facts:
+│ +            raise RecoveryReconciliationError(
+│ +                "reconciliation evidence names an attempt the snapshot does not hold"
+│ +            )
+│ +
+│ +    evidence: list[EffectAttemptEvidence] = []
+│ +    references: list[OpaqueReference] = []
+│ +    for invocation_id, (effect, attempt) in facts.items():
+│ +        reconciliation = reconciled.get(invocation_id)
+│ +        if reconciliation is None:
+│              disposition = _DISPOSITION_BY_CLASS[attempt.classification]
+│              reference = _attempt_evidence_ref(attempt)
+│ -            evidence.append(
+│ -                EffectAttemptEvidence(
+│ -                    attempt_id=attempt.invocation_id,
+│ -                    owner_id=effect.binding.owner_id,
+│ -                    tenant_id=effect.binding.tenant_id,
+│ -                    run_id=effect.binding.run_id,
+│ -                    effect_id=effect.effect_id,
+│ -                    disposition=disposition,
+│ -                    evidence_ref=reference,
+│ -                )
+│ -            )
+│ -            if reference is not None:
+│ -                references.append(reference)
+│ +        else:
+│ +            _require_reconciliation(effect, attempt, reconciliation, now)
+│ +            disposition = reconciliation.disposition
+│ +            reference = _reconciliation_ref(reconciliation)
+│ +        evidence.append(
+│ +            EffectAttemptEvidence(
+│ +                attempt_id=attempt.invocation_id,
+│ +                owner_id=effect.binding.owner_id,
+│ +                tenant_id=effect.binding.tenant_id,
+│ +                run_id=effect.binding.run_id,
+│ +                effect_id=effect.effect_id,
+│ +                disposition=disposition,
+│ +                evidence_ref=reference,
+│ +            )
+│ +        )
+│ +        if reference is not None:
+│ … omitted 56 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -43,10 +43,12 @@
+│  permit for the new one: approvals reach the proposal only through the caller's
+│  explicitly supplied current decisions.
+│
+│ -Nothing here writes, reconciles, retries, dispatches, samples a clock, opens a
+│ -connection or changes schema. A returned proposal is still only a linked plan:
+│ -the caller must obtain a fresh scoped lifecycle read, current authority and an
+│ -admission CAS before any new run is created.
+│ +Nothing here writes, retries, dispatches, samples a clock, opens a connection
+│ +or changes schema. Supplied :class:`EffectReconciliation` evidence is only
+│ +applied to the snapshot's conservative classification; obtaining it from a
+│ +provider or a human reviewer is the host's obligation. A returned proposal is
+│ +still only a linked plan: the caller must obtain a fresh scoped lifecycle read,
+│ +current authority and an admission CAS before any new run is created.
+│  """
+│
+│  from __future__ import annotations
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -166,7 +166,10 @@
+│      ``read_effect_recovery_evidence`` for the authenticated principal and the
+│      exact run. ``approvals`` and ``retained_evidence`` remain explicit current
+│      inputs: snapshot grants never become permits and no amount of snapshot
+│ -    metadata can stand in for a current approval decision.
+│ +    metadata can stand in for a current approval decision. ``reconciliations``
+│ +    are exact, host-attested settlements for attempts the snapshot cannot
+│ +    resolve on its own; they can only settle an attempt into confirmed, partial
+│ +    or failed and can never create a retry right.
+│      """
+│
+│      model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -558,5 +558,6 @@
+│  __all__ = [
+│      "JournalRecoveryRequest",
+│      "RecoveryJournalEvidenceError",
+│ +    "RecoveryReconciliationError",
+│      "propose_journal_recovery",
+│  ]
+│ tests/unit/test_v1_recovery_journal_admission.py
+│ @@ -26,8 +26,11 @@
+│      ApprovalEvidence,
+│      ApprovalStatus,
+│      BudgetEnvelope,
+│ +    EffectDisposition,
+│ +    EffectReconciliation,
+│      ObservationKind,
+│      ObservationRef,
+│ +    ReconciliationSource,
+│      RecoveryApprovalError,
+│      RecoveryAuthority,
+│      RecoveryPolicyDriftError,
+│ @@ -39,6 +42,7 @@
+│  from yantra.runtime.recovery_journal import (
+│      JournalRecoveryRequest,
+│      RecoveryJournalEvidenceError,
+│ +    RecoveryReconciliationError,
+│      propose_journal_recovery,
+│  )
+│  from yantra.storage.effect_contract import (
+│ tests/unit/test_v1_recovery_journal_admission.py
+│ @@ -382,6 +382,7 @@
+│      snapshot: RecoveryJournalSnapshot | None = None,
+│      approvals: tuple[ApprovalEvidence, ...] = (),
+│      retained_evidence: tuple[str, ...] = (),
+│ +    reconciliations: tuple[EffectReconciliation, ...] = (),
+│      allocation: BudgetEnvelope | None = None,
+│  ) -> JournalRecoveryRequest:
+│      retained = retained or _retained()
+│ @@ -394,6 +395,7 @@
+│          snapshot=snapshot or _snapshot(),
+│          approvals=approvals,
+│          retained_evidence=retained_evidence,
+│ +        reconciliations=reconciliations,
+│          new_run_id=NEW_RUN,
+│          allocation=allocation or _allocation(),
+│          now=NOW,
+│ tests/unit/test_v1_recovery_journal_admission.py
+│ @@ -374,6 +374,26 @@
+│      )
+│
+│
+│ +def _reconciliation(**updates: object) -> EffectReconciliation:
+│ +    base = EffectReconciliation(
+│ +        owner_id=OWNER,
+│ +        tenant_id=TENANT,
+│ +        run_id=RUN,
+│ +        task_id=TASK,
+│ +        effect_id=EFFECT,
+│ +        attempt_id=INVOCATION,
+│ +        attempt_sequence=1,
+│ +        claim_digest=CLAIM_DIGEST,
+│ +        source=ReconciliationSource.PROVIDER_RECEIPT,
+│ +        disposition=EffectDisposition.CONFIRMED,
+│ +        evidence_digest="5" * 64,
+│ +        trusted=True,
+│ +        observed_at=NOW,
+│ +        expires_at=NOW + timedelta(hours=1),
+│ +    )
+│ +    return base.model_copy(update=updates) if updates else base
+│ +
+│ +
+│  def _request(
+│      *,
+│      retained: RetainedCheckpoint | None = None,
+│ tests/unit/test_v1_recovery_journal_admission.py
+│ @@ -375,23 +375,24 @@
+│
+│
+│  def _reconciliation(**updates: object) -> EffectReconciliation:
+│ -    base = EffectReconciliation(
+│ -        owner_id=OWNER,
+│ -        tenant_id=TENANT,
+│ -        run_id=RUN,
+│ -        task_id=TASK,
+│ -        effect_id=EFFECT,
+│ -        attempt_id=INVOCATION,
+│ -        attempt_sequence=1,
+│ -        claim_digest=CLAIM_DIGEST,
+│ -        source=ReconciliationSource.PROVIDER_RECEIPT,
+│ -        disposition=EffectDisposition.CONFIRMED,
+│ -        evidence_digest="5" * 64,
+│ -        trusted=True,
+│ -        observed_at=NOW,
+│ -        expires_at=NOW + timedelta(hours=1),
+│ -    )
+│ -    return base.model_copy(update=updates) if updates else base
+│ +    fields: dict[str, object] = {
+│ +        "owner_id": OWNER,
+│ +        "tenant_id": TENANT,
+│ +        "run_id": RUN,
+│ +        "task_id": TASK,
+│ +        "effect_id": EFFECT,
+│ +        "attempt_id": INVOCATION,
+│ +        "attempt_sequence": 1,
+│ +        "claim_digest": CLAIM_DIGEST,
+│ +        "source": ReconciliationSource.PROVIDER_RECEIPT,
+│ +        "disposition": EffectDisposition.CONFIRMED,
+│ +        "evidence_digest": "5" * 64,
+│ +        "trusted": True,
+│ +        "observed_at": NOW,
+│ +        "expires_at": NOW + timedelta(hours=1),
+│ +    }
+│ +    fields.update(updates)
+│ +    return EffectReconciliation.model_validate(fields)
+│
+│
+│  def _request(
+│ tests/unit/test_v1_recovery_journal_admission.py
+│ @@ -578,6 +578,220 @@
+│      assert raised.value.attempt_ids == (INVOCATION,)
+│
+│
+│ +def test_reconciliation_settles_an_accepted_receipt_into_a_linked_run() -> None:
+│ +    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.ACCEPTED),), state=EffectState.ACCEPTED)
+│ +    reconciliation = _reconciliation()
+│ +
+│ +    proposal = propose_journal_recovery(
+│ +        _request(snapshot=_snapshot(effects=(effect,)), reconciliations=(reconciliation,))
+│ +    )
+│ +
+│ +    assert proposal.new_run_id == NEW_RUN
+│ +    assert proposal.original_run_id == RUN
+│ +    assert proposal.reopens_original is False
+│ +
+│ +
+│ +def test_human_review_settles_an_unknown_attempt_without_authorizing_replay() -> None:
+│ +    effect = _effect(
+│ +        (_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN
+│ +    )
+│ +    reconciliation = _reconciliation(
+│ +        source=ReconciliationSource.HUMAN_REVIEW, disposition=EffectDisposition.FAILED
+│ +    )
+│ +
+│ +    proposal = propose_journal_recovery(
+│ +        _request(snapshot=_snapshot(effects=(effect,)), reconciliations=(reconciliation,))
+│ +    )
+│ +
+│ +    assert proposal.reopens_original is False
+│ +    assert "reconciliations" not in type(proposal).model_fields
+│ +    assert not hasattr(proposal, "retry_authority")
+│ +
+│ +
+│ +def test_reconciliation_reference_satisfies_required_evidence() -> None:
+│ +    reference = f"effect-reconciliation:sha256:{_reconciliation().digest}"
+│ +    retained = _retained(
+│ +        observations=(ObservationRef(kind=ObservationKind.RECEIPT, ref=reference),),
+│ +        required_evidence=(reference,),
+│ +    )
+│ +    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.ACCEPTED),), state=EffectState.ACCEPTED)
+│ +
+│ +    proposal = propose_journal_recovery(
+│ +        _request(
+│ +            retained=retained,
+│ +            checkpoint=_checkpoint(retained),
+│ +            snapshot=_snapshot(effects=(effect,)),
+│ +            reconciliations=(_reconciliation(),),
+│ +        )
+│ +    )
+│ +
+│ +    assert reference not in proposal.unavailable_observations
+│ +    assert [item.ref for item in proposal.observations] == [reference]
+│ +
+│ +
+│ +def test_untrusted_reconciliation_assertion_is_refused() -> None:
+│ +    with pytest.raises(ValidationError):
+│ +        _reconciliation(trusted=False)
+│ +
+│ +
+│ +@pytest.mark.parametrize(
+│ +    "disposition",
+│ +    [
+│ +        EffectDisposition.NO_EXTERNAL_REQUEST,
+│ +        EffectDisposition.UNKNOWN,
+│ +        EffectDisposition.ACCEPTED,
+│ +    ],
+│ +)
+│ +def test_reconciliation_cannot_assert_a_nonterminal_or_nondispatch_outcome(
+│ +    disposition: EffectDisposition,
+│ +) -> None:
+│ +    with pytest.raises(ValidationError):
+│ +        _reconciliation(disposition=disposition)
+│ +
+│ +
+│ +def test_reconciliation_for_a_foreign_owner_is_denied() -> None:
+│ +    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+│ +
+│ +    with pytest.raises(RecoveryScopeDeniedError):
+│ … omitted 142 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_recovery_journal_admission.py
+│ @@ -1033,7 +1033,10 @@
+│
+│
+│  def _sql_journal_request(
+│ -    connection: sqlite3.Connection, outcome: ReceiptOutcome
+│ +    connection: sqlite3.Connection,
+│ +    outcome: ReceiptOutcome,
+│ +    *,
+│ +    reconciling: bool = False,
+│  ) -> JournalRecoveryRequest:
+│      authorized = _sql_authorize(connection)
+│      _sql_redeem(connection, authorized)
+│ @@ -1044,6 +1047,18 @@
+│          scope=RecoveryEffectScope(owner_id=OWNER, tenant_id=TENANT, run_id=RUN),
+│      )
+│      retained = _retained()
+│ +    attempt = snapshot.effects[0].attempts[0]
+│ +    reconciliations: tuple[EffectReconciliation, ...] = ()
+│ +    if reconciling:
+│ +        reconciliations = (
+│ +            _reconciliation(
+│ +                attempt_id=attempt.invocation_id,
+│ +                attempt_sequence=attempt.attempt_sequence,
+│ +                claim_digest=attempt.claim_digest,
+│ +                observed_at=attempt.issued_at,
+│ +                expires_at=NOW + timedelta(hours=1),
+│ +            ),
+│ +        )
+│      return JournalRecoveryRequest(
+│          principal=_principal(),
+│          checkpoint=_checkpoint(retained),
+│ @@ -1051,6 +1066,7 @@
+│          authority=_authority(),
+│          original_state=RunState.FAILED,
+│          snapshot=snapshot,
+│ +        reconciliations=reconciliations,
+│          new_run_id=NEW_RUN,
+│          allocation=_allocation(),
+│          now=NOW,
+│ tests/unit/test_v1_recovery_journal_admission.py
+│ @@ -1102,3 +1102,24 @@
+│          propose_journal_recovery(request)
+│
+│      assert raised.value.attempt_ids == (INVOCATION,)
+│ +
+│ +
+│ +def test_real_sqlite_accepted_receipt_admits_recovery_with_reconciliation(
+│ +    journal_connection: sqlite3.Connection,
+│ +) -> None:
+│ +    request = _sql_journal_request(journal_connection, ReceiptOutcome.ACCEPTED, reconciling=True)
+│ +
+│ +    proposal = propose_journal_recovery(request)
+│ +
+│ +    assert proposal.original_run_id == RUN
+│ +    assert proposal.new_run_id == NEW_RUN
+│ +    assert proposal.reopens_original is False
+│ +
+│ +
+│ +def test_real_sqlite_confirmed_receipt_is_not_relabelled_by_reconciliation(
+│ +    journal_connection: sqlite3.Connection,
+│ +) -> None:
+│ +    request = _sql_journal_request(journal_connection, ReceiptOutcome.CONFIRMED, reconciling=True)
+│ +
+│ +    with pytest.raises(RecoveryReconciliationError):
+│ +        propose_journal_recovery(request)
+│ docs/architecture/safe-checkpoint-recovery.md
+│ @@ -83,9 +83,10 @@
+│     is no longer the verified current definition.
+│  5. `RecoveryPolicyDriftError` — the retained policy reference or digest is no
+│     longer the current verified policy.
+│ -6. `RecoveryUnresolvedEffectError` — any external attempt is `unknown` or
+│ -   `unreconciled`. The error lists the attempt identifiers; recovery never
+│ -   guesses at an in-flight effect.
+│ +6. `RecoveryUnresolvedEffectError` — any external attempt is `accepted`,
+│ +   `unknown` or `unreconciled`. The error lists the attempt identifiers;
+│ +   recovery never guesses at an in-flight effect and never treats a provider
+│ +   acknowledgment as completion.
+│  7. `RecoveryApprovalError` — a required approval is expired (including an
+│     unexpired record whose `expires_at` is at or before the supplied clock),
+│     revoked, consumed, or recorded against a different scope digest.
+│ docs/architecture/safe-checkpoint-recovery.md
+│ @@ -124,7 +124,9 @@
+│
+│  - Restoring run state, messages or tool results from the checkpoint.
+│  - Automatically replaying or re-granting approvals.
+│ -- Provider reconciliation, compensation tools or effect re-execution.
+│ +- Querying a provider, compensating an effect or re-executing it. The pure API
+│ +  accepts reconciliation evidence a trusted host already obtained; it never
+│ +  fetches it.
+│  - New persistent schema or changes to `TransitionCheckpoint`.
+│  - Engine/`LocalHost` wiring or dispatching the proposed run.
+│  - Returning raw model buffers or secrets as observations.
+│ docs/architecture/safe-checkpoint-recovery.md
+│ @@ -29,7 +29,7 @@
+│  | `retained` | Canonical `RetainedCheckpoint` metadata written by the committing transition writer in the same atomic commit that stored the checkpoint digest. It is derived from persisted facts, never from model output. |
+│  | `authority` | The host's verified current definition, policy identity and authority epoch (the same authority the runtime uses at admission). |
+│  | `approvals` | The approval journal's current decision for each required approval, including its exact scope digest and expiry. |
+│ -| `effects` | Reconciled attempt outcomes from the trusted effect executor, provider receipts/idempotency evidence, or explicit human review. An unreconciled attempt is `unknown`/`unreconciled`, never assumed successful. |
+│ +| `effects` | Reconciled attempt outcomes from the trusted effect executor, provider receipts/idempotency evidence, or explicit human review. An unreconciled attempt is `accepted`, `unknown` or `unreconciled`, never assumed successful. |
+│  | `retained_evidence` | The set of opaque references the trusted store still retains. A required reference absent from it means the evidence is gone. |
+│  | `original_state` | The committed run state read from persistence. |
+│
+│ docs/architecture/recovery-journal-admission.md
+│ @@ -68,13 +68,50 @@
+│  | `PARTIAL` | `partial` | resolved |
+│  | `FAILED` | `failed` | resolved |
+│  | `CLAIM_UNRESOLVED` | `unreconciled` | `RecoveryUnresolvedEffectError` |
+│ -| `ACCEPTED` | `unreconciled` | `RecoveryUnresolvedEffectError` |
+│ +| `ACCEPTED` | `accepted` | `RecoveryUnresolvedEffectError` |
+│  | `DISPATCH_UNSETTLED` | `unknown` | `RecoveryUnresolvedEffectError` |
+│  | `UNKNOWN` | `unknown` | `RecoveryUnresolvedEffectError` |
+│
+│ -`ACCEPTED` is a provider acknowledgment, not completion. A redeemed or outbound
+│ -attempt without a receipt stays `unknown`. The mapping is checked at import
+│ -time, so a new journal class cannot silently default to recoverable.
+│ +`ACCEPTED` is a provider acknowledgment, not completion, and is kept distinct
+│ +from both `confirmed` and `unknown`. A redeemed or outbound attempt without a
+│ +receipt stays `unknown`. The mapping is checked at import time, so a new journal
+│ +class cannot silently default to recoverable.
+│ +
+│ +## Reconciliation evidence
+│ +
+│ +An `ACCEPTED`, `ACCEPTED`-receipt, outbound-unsettled or `UNKNOWN` attempt is
+│ +the only thing an explicit `EffectReconciliation` may settle. The request has a
+│ +bounded `reconciliations` tuple; each entry names one exact persisted attempt
+│ +(`owner/tenant/run/task/effect`, `attempt_id`, `attempt_sequence`, `claim_digest`)
+│ +and carries:
+│ +
+│ +- a `source` of `provider_receipt`, `deterministic_external_id` or
+│ +  `human_review` — the three channels §13.3 permits;
+│ +- a `disposition` of `confirmed`, `partial` or `failed` only;
+│ +- a digest-only `evidence_digest`, both `observed_at` and `expires_at`.
+│ +
+│ +The model refuses `trusted=False`, so a bare caller assertion cannot exist.
+│ +`_require_reconciliation` then enforces, in order:
+│ +
+│ +1. `RecoveryScopeDeniedError` — the reconciliation names another owner, tenant,
+│ +   run, task or effect than the persisted binding.
+│ +2. `RecoveryReconciliationError` — the reconciliation does not match the
+│ +   persisted attempt identity, targets an attempt that is already settled or
+│ +   that never persisted an outbound intent (`CLAIM_UNRESOLVED`), was observed
+│ +   before the attempt was issued, was observed after the trusted admission
+│ +   clock, or has expired.
+│ +
+│ +A reconciliation therefore cannot claim proven non-dispatch (only the trusted
+│ +executor's pre-dispatch proof can), cannot relabel a resolved receipt, cannot
+│ +reconcile a claim that never crossed the network boundary, and cannot be replayed
+│ +against the same attempt twice. It settles the *evidence*, never a retry right:
+│ +the proposal exposes no retry authority and still requires a fresh scoped
+│ +lifecycle read, current authority and admission CAS.
+│ +
+│ +Settled attempts contribute `effect-reconciliation:sha256:<digest>` to the
+│ +merged evidence set, so a checkpoint that requires exactly the retained
+│ +provider/human decision is satisfied by the same evidence that settled the
+│ +attempt.
+│
+│  ## Evidence references
+│
+│ docs/architecture/recovery-journal-admission.md
+│ @@ -79,9 +79,10 @@
+│
+│  ## Reconciliation evidence
+│
+│ -An `ACCEPTED`, `ACCEPTED`-receipt, outbound-unsettled or `UNKNOWN` attempt is
+│ -the only thing an explicit `EffectReconciliation` may settle. The request has a
+│ -bounded `reconciliations` tuple; each entry names one exact persisted attempt
+│ +An attempt the snapshot classifies as `ACCEPTED`, `DISPATCH_UNSETTLED` or
+│ +`UNKNOWN` is the only thing an explicit `EffectReconciliation` may settle. The
+│ +request has a bounded `reconciliations` tuple; each entry names one exact
+│ +persisted attempt
+│  (`owner/tenant/run/task/effect`, `attempt_id`, `attempt_sequence`, `claim_digest`)
+│  and carries:
+│
+│ docs/architecture/recovery-journal-admission.md
+│ @@ -29,12 +29,14 @@
+│  | `authority` | The host's current verified definition, policy and authority epoch. |
+│  | `approvals` | The current explicit decision for each retained approval. The snapshot's grants are **not** used. |
+│  | `retained_evidence` | The current set of references the trusted store still holds. |
+│ +| `reconciliations` | Exact host-attested settlements for attempts the snapshot cannot resolve. The host obtains them from a provider receipt, deterministic external identifier or explicit human review; `trusted` must be `True`. |
+│  | `original_state` | The committed terminal state of the old run. |
+│  | `new_run_id`, `allocation`, `now` | Caller-supplied new allocation, foreign clock is never read here. |
+│
+│  The request model has no `effects` field. Caller-supplied attempt
+│ -classifications cannot exist, so no input can upgrade acceptance to completion
+│ -or turn an unsettled outbound attempt into a proven non-dispatch.
+│ +classifications cannot exist; the only way an unresolved attempt becomes
+│ +terminal is a fully-scoped `EffectReconciliation`, which is restricted to
+│ +`confirmed`, `partial` and `failed`.
+│
+│  ## Snapshot binding checks
+│
+│ docs/architecture/recovery-journal-admission.md
+│ @@ -146,7 +146,12 @@
+│  This module intentionally does not:
+│
+│  - create the recovery run, restore state or advance a cursor;
+│ -- retry, compensate, reconcile with a provider or contact any external service;
+│ +- query a provider, obtain a human decision, retry, compensate or otherwise
+│ +  reconcile an effect itself — it only applies exact evidence the host already
+│ +  holds;
+│ +- convert storage-lane retained evidence (`RetainedEffectOutcome`) into
+│ +  `EffectReconciliation`: that adapter is not implemented yet, so until it
+│ +  exists the host must construct the reconciliation from its own trusted source;
+│  - obtain or provision approval/retry authority for the new run;
+│  - change the journal schema or the main writer;
+│  - replace the required fresh lifecycle read and admission CAS.
+│ tests/unit/test_v1_recovery_journal_admission.py
+│ @@ -779,7 +779,10 @@
+│      with pytest.raises(ValidationError):
+│          _request(
+│              snapshot=_snapshot(effects=(effect,)),
+│ -            reconciliations=(_reconciliation(), _reconciliation(source=ReconciliationSource.HUMAN_REVIEW)),
+│ +            reconciliations=(
+│ +                _reconciliation(),
+│ +                _reconciliation(source=ReconciliationSource.HUMAN_REVIEW),
+│ +            ),
+│          )
+│
+│
+│ src/yantra/runtime/recovery.py
+│ @@ -264,6 +264,7 @@
+│          EffectDisposition.FAILED,
+│      }
+│  )
+│ +
+│  _BUDGET_DIMENSIONS: Final[tuple[str, ...]] = ("tokens", "cost_usd", *DIMENSIONS)
+│
+│
+Done. Files changed (5, all in scope):
+
+    src/yantra/runtime/recovery.py                 +141/-?   contract only
+    src/yantra/runtime/recovery_journal.py         +169/-   seam
+    tests/unit/test_v1_recovery_journal_admission.py +281   tests
+    docs/architecture/recovery-journal-admission.md         docs
+    docs/architecture/safe-checkpoint-recovery.md           docs
+
+What changed
+
+recovery.py
+- `EffectDisposition.ACCEPTED` added as a distinct non-terminal outcome, so accepted, unknown, unreconciled, confirmed, partial and failed stay separate (ACCEPTED never admits recovery, never means completion).
+- New `ReconciliationSource` (provider_receipt / deterministic_external_id / human_review) and `EffectReconciliation`: exact owner/tenant/run/task/effect, `attempt_id`, `attempt_sequence`, `claim_digest`, disposition limited to confirmed|partial|failed, digest-only `evidence_digest`, `observed_at`/`expires_at`. It refuses `trusted=False`, rejects `no_external_request`/`unknown`/`accepted` dispositions and a non-positive validity window, and exposes a canonical `digest` under `yantra.effect-reconciliation.v1`. No raw payload, argument or credential is representable.
+
+recovery_journal.py
+- Journal class `ACCEPTED` now maps to `accepted` instead of collapsing into `unreconciled`.
+- `JournalRecoveryRequest.reconciliations` bounded tuple, unique per attempt; `RecoveryReconciliationError` added.
+- `_snapshot_effect_evidence` now indexes attempts by invocation and applies reconciliation only when the classification actually `requires_reconciliation` (ACCEPTED / DISPATCH_UNSETTLED / UNKNOWN). Rejections in order: scope mismatch → `RecoveryScopeDeniedError`; attempt identity (sequence/claim digest) mismatch, already-settled attempt, `CLAIM_UNRESOLVED` (never persisted outbound intent), observation before attempt issue, observation after the trusted `now`, or expired evidence → `RecoveryReconciliationError`.
+- Settled attempts contribute `effect-reconciliation:sha256:<digest>` to merged evidence, so a checkpoint requiring exactly that retained decision is satisfied.
+- Proposal still has no retry field: reconciliation settles evidence, never a retry right; unknown can never authorize a replay.
+
+Verification actually run
+- `pytest` focused: test_v1_recovery_journal_admission, test_v1_safe_recovery, test_v1_checkpoint_runtime, test_v1_checkpoint_boundary, test_v1_effect_recovery_evidence → 129 passed.
+- Full `pytest tests/unit` → 2210 passed, 6 skipped (live-PostgreSQL fixture absent; unrelated lane).
+- `ruff check` + `ruff format --check` on the three touched Python files → clean.
+- `pyright` on the two runtime modules and the test file → 0 errors.
+- Tests include real SQLite journal reads through `read_effect_journal`→`propose_journal_recovery`: accepted receipt denied without reconciliation, admitted with exact reconciliation, confirmed receipt not relabelled.
+
+Did not touch: SQLite restore/storage files, PostgreSQL/persistence-service files, engine composition, dream_build.md, or any other lane's working-tree changes; nothing staged/committed.
+
+LANE NOTES
+- Fail-closed gap documented, not papered over: no adapter yet from storage-lane `RetainedEffectOutcome` to `EffectReconciliation`; the host must construct it from its own trusted source. `docs/architecture/sqlite-effect-recovery-evidence.md` (storage-owned) still says the snapshot→proposal mapping is a runtime obligation; this lane now supplies the proposal side, so the SQLite worker may want to point that doc at `EffectReconciliation`.
+- Deliberate conservative reading: `CLAIM_UNRESOLVED` is *not* reconcilable even with provider evidence, because no outbound intent was persisted (no provider identity to query); it still requires A's dedicated pre-dispatch proof path.
+- `NO_EXTERNAL_REQUEST` is excluded from reconciliation so only the trusted executor's pre-dispatch proof can assert non-dispatch.
+- Trust model is the existing one: `trusted=True` is an attestation flag on a frozen model, the host is the trust boundary; no key/signature scheme was invented here.
+- Working tree contains concurrent, unrelated modifications from other lanes (persistence-service, sqlite restore); untouched and unstaged.
+
+session_id: local-5afe9a136143ec26d9d73aee4232f5390166045559ffbc6dd2fd1f36d1dd4572
+EXIT=0

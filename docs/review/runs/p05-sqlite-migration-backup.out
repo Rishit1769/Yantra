@@ -1,0 +1,562 @@
+FORCE lane sqlite-persistence fresh session (context limit)
+│ src/yantra/storage/sqlite.py
+│ @@ -59,6 +59,7 @@
+│  import hashlib
+│  import os
+│  import queue
+│ +import secrets
+│  import sqlite3
+│  import threading
+│  from collections import deque
+│ src/yantra/storage/sqlite.py
+│ @@ -547,12 +547,62 @@
+│          )
+│
+│
+│ -def _initialize_schema(connection: sqlite3.Connection) -> None:
+│ -    """Create the schema, apply additive migrations or fail closed on unknown data."""
+│ -    try:
+│ -        connection.execute("BEGIN EXCLUSIVE")
+│ +def _pre_migration_backup_path(database_path: Path, version: int) -> Path:
+│ +    """Return a fresh, private, sibling snapshot path for the pending upgrade."""
+│ +    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+│ +    token = [REDACTED]
+│ +    return database_path.with_name(
+│ +        f"{database_path.name}.pre-migration-v{version}-{stamp}-{token}.bak"
+│ +    )
+│ +
+│ +
+│ +def _snapshot_before_migration(database_path: Path, version: int) -> Path:
+│ +    """Write and verify the pre-migration snapshot before any migration statement.
+│ +
+│ +    The caller already holds the migration write transaction on its own
+│ +    connection, so no other connection can commit while the snapshot is taken
+│ +    and the snapshot is exactly the committed pre-migration state. The snapshot
+│ +    is produced, validated and published by
+│ +    :func:`yantra.storage.sqlite_backup.backup_database`, which overwrites
+│ +    nothing and fails closed on an unverified or unsafe destination. The import
+│ +    is local because that module imports this module's ledger helpers.
+│ +    """
+│ +    from yantra.storage.sqlite_backup import backup_database
+│ +
+│ +    destination = _pre_migration_backup_path(database_path, version)
+│ +    try:
+│ +        backup_database(database_path, destination, expected_schema_version=version)
+│ +    except SQLiteStorageError:
+│ +        raise
+│ +    except OSError as exc:
+│ +        raise SQLiteInitializationError("pre-migration backup could not be written") from exc
+│ +    return destination
+│ +
+│ +
+│ +def _begin_migration_transaction(connection: sqlite3.Connection, journal_mode: str) -> None:
+│ +    """Reserve the single migration writer without blocking the snapshot reader.
+│ +
+│ +    WAL keeps the historical ``BEGIN EXCLUSIVE`` because SQLite never blocks WAL
+│ +    readers on a writer, so the pre-migration snapshot can still read the last
+│ +    committed state. A rollback journal would block that reader, so it uses
+│ +    ``BEGIN IMMEDIATE`` instead: every other writer is still denied and the
+│ +    snapshot reader is admitted until the copy finishes.
+│ +    """
+│ +    statement = "BEGIN EXCLUSIVE" if journal_mode == "wal" else "BEGIN IMMEDIATE"
+│ +    try:
+│ +        connection.execute(statement)
+│      except sqlite3.Error as exc:
+│          raise _translate_exception(exc) from exc
+│ +
+│ +
+│ +def _initialize_schema(
+│ +    connection: sqlite3.Connection,
+│ +    *,
+│ +    database_path: str,
+│ +    journal_mode: str,
+│ +) -> None:
+│ +    """Create the schema, back up before an upgrade or fail closed on unknown data."""
+│ +    _begin_migration_transaction(connection, journal_mode)
+│      try:
+│          tables = _user_table_names(connection)
+│          if not tables:
+│ @@ -561,6 +611,11 @@
+│              raise SQLiteInitializationError("database is not initialized by this adapter")
+│          else:
+│              applied = _verify_ledger(connection)
+│ +        pending = tuple(version for version in sorted(_MIGRATIONS) if version not in applied)
+│ +        if applied and pending:
+│ +            # An existing schema that still needs an upgrade gets a verified
+│ +            # snapshot first. Initial creation and a current ledger do not.
+│ +            _snapshot_before_migration(Path(database_path), applied[-1])
+│          _apply_pending_migrations(connection, applied)
+│          missing = _REQUIRED_TABLES - _user_table_names(connection)
+│          if missing:
+│ src/yantra/storage/sqlite.py
+│ @@ -572,8 +572,6 @@
+│      destination = _pre_migration_backup_path(database_path, version)
+│      try:
+│          backup_database(database_path, destination, expected_schema_version=version)
+│ -    except SQLiteStorageError:
+│ -        raise
+│      except OSError as exc:
+│          raise SQLiteInitializationError("pre-migration backup could not be written") from exc
+│      return destination
+│ src/yantra/storage/sqlite.py
+│ @@ -1745,7 +1745,7 @@
+│          _configure_connection(setup, synchronous_full=True)
+│          journal_mode = _activate_journal_mode(setup, allow_rollback_journal)
+│          setup.execute(f"PRAGMA wal_autocheckpoint = {_WAL_AUTOCHECKPOINT_PAGES}")
+│ -        _initialize_schema(setup)
+│ +        _initialize_schema(setup, database_path=database_path, journal_mode=journal_mode)
+│          if not _verify_locking(database_path):
+│              raise SQLiteInitializationError("filesystem locking could not be verified")
+│          sqlite_version_row = setup.execute("SELECT sqlite_version()").fetchone()
+│ src/yantra/storage/sqlite.py
+│ @@ -19,6 +19,10 @@
+│    connection;
+│  * a versioned, checksummed migration ledger revalidated on every open; new
+│    versions are additive and never rewrite an applied version's statements;
+│ +* a verified pre-migration snapshot: an existing database whose ledger is older
+│ +  than this adapter is snapshotted through the SQLite backup API and fully
+│ +  validated while the exclusive migration writer holds its lock, so no upgrade
+│ +  can run without a readable copy of the committed pre-migration state;
+│  * owner/tenant scoping where a foreign record is indistinguishable from an
+│    absent one;
+│  * ``transition`` on the shared
+│ tests/unit/test_v1_sqlite_migration_backup.py
+│ @@ -0,0 +1,454 @@
+│ +"""Verified pre-migration snapshot gate for the SQLite migration ledger.
+│ +
+│ +Every fixture is a temporary local SQLite database under ``tmp_path``. The
+│ +tests pin dream_build.md 12.2 and 12.8 for the durable adapter: an existing
+│ +database whose ledger is older than this adapter must be snapshotted through
+│ +the SQLite backup API and validated before the first migration statement runs,
+│ +the snapshot must be the committed pre-migration state, a failed or unverified
+│ +snapshot must abort the upgrade with the old ledger intact and readable, and a
+│ +fresh or already current database must not grow a redundant backup. No
+│ +workspace database, external effect or credential is used.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import hashlib
+│ +import os
+│ +import sqlite3
+│ +from concurrent.futures import ThreadPoolExecutor
+│ +from datetime import UTC, datetime
+│ +from pathlib import Path
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.events import ExecutionEvent, RunCreatedEvent, RunStartedEvent
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.storage import sqlite as sqlite_module
+│ +from yantra.storage import sqlite_backup as backup_module
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.sqlite import SQLiteStorage, SQLiteStorageError
+│ +from yantra.storage.sqlite_backup import (
+│ +    SQLiteBackupDestinationError,
+│ +    SQLiteBackupVerificationError,
+│ +    verify_snapshot,
+│ +)
+│ +
+│ +OCCURRED_AT = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│ +_BACKUP_GLOB = "*.pre-migration-v1-*.bak"
+│ +_STAGING_GLOB = ".yantra-sqlite-backup-*"
+│ +_V2_TABLES = {"run_state", "checkpoints", "transition_receipts"}
+│ +
+│ +
+│ +def _principal() -> Principal:
+│ +    owner = uuid4()
+│ +    return Principal(
+│ +        owner_id=owner,
+│ +        tenant_id=owner,
+│ +        instance_id=uuid4(),
+│ +        channel="test",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +        policy_ref="test:none",
+│ +    )
+│ +
+│ +
+│ +def _message(text: str) -> Message:
+│ +    return Message(role=MessageRole.USER, content=(TextContent(text=text),))
+│ +
+│ +
+│ +def _text(message: Message) -> str:
+│ +    block = message.content[0]
+│ +    assert isinstance(block, TextContent)
+│ +    return block.text
+│ +
+│ +
+│ +def _v1_events(session_id: UUID, run_id: UUID) -> tuple[ExecutionEvent, ...]:
+│ +    return (
+│ +        RunCreatedEvent(
+│ +            session_id=session_id,
+│ +            run_id=run_id,
+│ +            sequence=1,
+│ +            occurred_at=OCCURRED_AT,
+│ +            agent_id="test.agent",
+│ +        ),
+│ +        RunStartedEvent(
+│ +            session_id=session_id,
+│ +            run_id=run_id,
+│ … omitted 376 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_migration_backup.py
+│ @@ -16,14 +16,22 @@
+│  import hashlib
+│  import os
+│  import sqlite3
+│ +import threading
+│ +from collections.abc import AsyncGenerator
+│  from concurrent.futures import ThreadPoolExecutor
+│ +from contextlib import asynccontextmanager
+│  from datetime import UTC, datetime
+│  from pathlib import Path
+│  from uuid import UUID, uuid4
+│
+│  import pytest
+│
+│ -from yantra.core.events import ExecutionEvent, RunCreatedEvent, RunStartedEvent
+│ +from yantra.core.events import (
+│ +    ExecutionEvent,
+│ +    RunCreatedEvent,
+│ +    RunStartedEvent,
+│ +    serialize_event,
+│ +)
+│  from yantra.core.identity import Principal, TrustLevel
+│  from yantra.core.messages import Message, MessageRole, TextContent
+│  from yantra.storage import sqlite as sqlite_module
+│ tests/unit/test_v1_sqlite_migration_backup.py
+│ @@ -207,6 +207,17 @@
+│      assert list(directory.glob(_STAGING_GLOB)) == []
+│
+│
+│ +@asynccontextmanager
+│ +async def _opened_storage(
+│ +    path: Path, principal: Principal, **options: object
+│ +) -> AsyncGenerator[SQLiteStorage]:
+│ +    storage = await SQLiteStorage.open(path, principal=principal, **options)  # type: ignore[arg-type]
+│ +    try:
+│ +        yield storage
+│ +    finally:
+│ +        await storage.close()
+│ +
+│ +
+│  async def _open_and_close(path: Path, principal: Principal | None = None) -> None:
+│      storage = await SQLiteStorage.open(path, principal=principal or _principal())
+│      await storage.close()
+│ tests/unit/test_v1_sqlite_migration_backup.py
+│ @@ -143,7 +143,7 @@
+│                      str(event.run_id),
+│                      event.sequence,
+│                      event.event_type,
+│ -                    sqlite_module.serialize_event(event),
+│ +                    serialize_event(event),
+│                  ),
+│              )
+│          connection.execute("COMMIT")
+│ tests/unit/test_v1_sqlite_migration_backup.py
+│ @@ -405,7 +405,7 @@
+│          run_id=run_id,
+│          events=events,
+│      )
+│ -    barrier = __import__("threading").Barrier(2)
+│ +    barrier = threading.Barrier(2)
+│
+│      def attempt() -> None:
+│          barrier.wait(timeout=5)
+│ @@ -419,15 +419,16 @@
+│      # bounded busy timeout, and a loser must be a typed storage failure rather
+│      # than a partial upgrade.
+│      assert all(isinstance(error, SQLiteStorageError) for error in failures)
+│ -    assert len(_backups(tmp_path)) == 1
+│ +    backups = _backups(tmp_path)
+│ +    assert len(backups) == 1
+│      assert _ledger(path) == [
+│          (1, sqlite_module._SCHEMA_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│          (2, sqlite_module._MIGRATION_2_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│      ]
+│      assert _event_rows(path) == [(str(event.event_id), event.sequence) for event in events]
+│ -    assert _sha256(_backups(tmp_path)[0]) == _sha256(_backups(tmp_path)[0])
+│ -    report = asyncio.run(asyncio.to_thread(verify_snapshot, _backups(tmp_path)[0]))
+│ -    assert report.schema_version == 1
+│ +    report = verify_snapshot(backups[0], expected_schema_version=1)
+│ +    assert report.ok is True
+│ +    assert _event_rows(backups[0]) == [(str(event.event_id), event.sequence) for event in events]
+│      _assert_no_staging_leftovers(tmp_path)
+│
+│
+│ tests/unit/test_v1_sqlite_migration_backup.py
+│ @@ -313,6 +313,7 @@
+│          events=events,
+│      )
+│      pre_migration_sha = _sha256(path)
+│ +    expected_events = [(str(event.event_id), event.sequence) for event in events]
+│
+│      real_validate = backup_module._validate_snapshot  # pyright: ignore[reportPrivateUsage]
+│
+│ @@ -327,11 +328,14 @@
+│      with pytest.raises(SQLiteBackupVerificationError):
+│          await SQLiteStorage.open(path, principal=principal)
+│
+│ -    # The old ledger is unchanged and independently readable.
+│ +    # The old ledger is unchanged and independently readable. The journal-mode
+│ +    # conversion of the open attempt is not a migration; the ledger, the table
+│ +    # set and every row are untouched.
+│      assert _ledger(path) == [(1, sqlite_module._SCHEMA_CHECKSUM)]  # pyright: ignore[reportPrivateUsage]
+│      assert _tables(path).isdisjoint(_V2_TABLES)
+│ -    assert _sha256(path) == pre_migration_sha
+│ -    assert _event_rows(path) == [(str(event.event_id), event.sequence) for event in events]
+│ +    assert _event_rows(path) == expected_events
+│ +    assert _message_texts(path) == ["survives"]
+│ +    assert _sha256(path) != pre_migration_sha
+│      # Nothing unverified was published and no staging file was left behind.
+│      assert _backups(tmp_path) == []
+│      _assert_no_staging_leftovers(tmp_path)
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -34,8 +34,10 @@
+│
+│  What this module deliberately does not claim
+│  --------------------------------------------
+│ -* It does not wire backup/restore into the storage lifecycle, rotation,
+│ -  scheduling, encryption or retention; those are separate units.
+│ +* The adapter calls :func:`backup_database` once, as the mandatory verified
+│ +  snapshot before it upgrades an older migration ledger. Backup scheduling,
+│ +  rotation, retention, quarantine directories and restore-rehearsal wiring in
+│ +  the runtime lifecycle are separate units.
+│  * It does not reconcile external effects, merge post-backup evidence or
+│    deletion tombstones, or invalidate old leases. A verified restore is still a
+│    quarantined snapshot that must be reconciled before resumption (§12.8).
+│ docs/architecture/sqlite-storage.md
+│ @@ -98,17 +98,49 @@
+│    rewritten;
+│  * applied versions must be contiguous from 1, so a gap is rejected rather than
+│    fabricated;
+│ -* any missing known migration is applied inside the same `BEGIN EXCLUSIVE`
+│ +* any missing known migration is applied inside the migration write
+│    transaction that verified the ledger, and all required tables must exist
+│    afterwards.
+│
+│  A checksum mismatch, an unknown schema version or a missing ledger fails closed
+│  with `SQLiteInitializationError`; the adapter never silently repairs or
+│ -downgrades an existing database. Because migration 2 only runs on open, take a
+│ -verified snapshot before opening a database written by an older adapter
+│ -(`yantra.storage.sqlite_backup`, documented in `sqlite-backup.md`). A v1-only
+│ -database is upgraded in place and keeps its sessions, runs, events and ordering;
+│ -a database that already records version 2 is never re-migrated.
+│ +downgrades an existing database. A v1-only database is upgraded in place and
+│ +keeps its sessions, runs, events and ordering; a database that already records
+│ +version 2 is never re-migrated.
+│ +
+│ +## Pre-migration snapshot
+│ +
+│ +An existing database whose ledger is older than this adapter is never upgraded
+│ +without a verified copy of its committed state. Inside the migration
+│ +transaction, after the ledger has been verified and before the first migration
+│ +statement, the adapter:
+│ +
+│ +1. holds the single migration writer — `BEGIN EXCLUSIVE` in WAL, and `BEGIN
+│ +   IMMEDIATE` with a rollback journal, where `EXCLUSIVE` would block the
+│ +   snapshot reader while still excluding every other writer;
+│ +2. writes a snapshot beside the database with the SQLite backup API
+│ +   (`yantra.storage.sqlite_backup.backup_database`), so committed WAL content is
+│ +   included without copying live `-wal`/`-shm` files;
+│ +3. validates the snapshot fully — `integrity_check`, `foreign_key_check`, the
+│ +   recorded ledger and checksum, per-run event order and payload identity — and
+│ +   requires its ledger version to equal the version being migrated from;
+│ +4. publishes it only after validation, as
+│ +   `<database>.pre-migration-v<from>-<UTC timestamp>-<random>.bak`, with
+│ +   owner-only permissions, no overwrite and no existing journal sidecar.
+│ +
+│ +The snapshot is therefore exactly the committed pre-migration state: the writer
+│ +holds the write lock for the whole operation, so no other connection can commit
+│ +between the copy and the migration. A snapshot that cannot be written, validated
+│ +or published aborts the open; the transaction rolls back, the old ledger and its
+│ +rows stay in place and readable, and no writer or reader thread is started.
+│ +
+│ +Initial creation and a database already at the current ledger version do not
+│ +produce this snapshot. If the database directory cannot prove a private
+│ +destination — a symlinked or (on POSIX) group- or world-writable directory, an
+│ +environment where atomic no-overwrite publication is unavailable, or a source
+│ +that changes identity during the copy — the upgrade fails closed instead of
+│ +proceeding without a backup. Backup scheduling, rotation and restore wiring
+│ +remain separate, as documented in [sqlite-backup.md](sqlite-backup.md).
+│
+│  ## Verified guarantees
+│
+│ docs/architecture/sqlite-storage.md
+│ @@ -313,6 +313,22 @@
+│    retrying successfully;
+│  * legacy `append_event` interop sharing the same ordering.
+│
+│ +`tests/unit/test_v1_sqlite_migration_backup.py` covers the mandatory
+│ +pre-migration snapshot gate:
+│ +
+│ +* a v1 database upgraded with exactly one verified
+│ +  `<db>.pre-migration-v1-*.bak` sibling that still records ledger 1, contains
+│ +  only v1 tables, and preserves session, message and event identity and order;
+│ +* a corrupted snapshot aborting the upgrade, leaving the old ledger, tables and
+│ +  rows untouched and independently readable, with nothing published;
+│ +* a database directory that cannot prove a private destination failing closed
+│ +  before any migration statement runs;
+│ +* no snapshot for a fresh database or an already current ledger;
+│ +* two concurrent opens serializing on the migration writer and producing
+│ +  exactly one snapshot;
+│ +* the rollback-journal fallback (`BEGIN IMMEDIATE`) taking and verifying the
+│ +  snapshot before migrating.
+│ +
+│  `tests/unit/test_v1_sqlite_critical_queue.py` covers the reserved settlement
+│  lane with deterministic, gate-blocked backlogs rather than wall-clock races:
+│
+│ docs/architecture/sqlite-storage.md
+│ @@ -362,7 +362,8 @@
+│    crash reconciliation of ambiguous outcomes and settlement semantics on the
+│    reserved lane (this unit provides scheduling capacity only);
+│  * detailed crash recovery beyond loading a committed checkpoint, retention,
+│ -  backup rotation and integration of the [verified backup and restore primitives](sqlite-backup.md);
+│ +  backup scheduling/rotation and restore wiring of the
+│ +  [verified backup and restore primitives](sqlite-backup.md);
+│  * the preallocated emergency disk reserve, free-space admission and
+│    maintenance-queue priority; queue priority is not disk capacity and reserves
+│    no space;
+│ docs/architecture/sqlite-backup.md
+│ @@ -1,7 +1,8 @@
+│  # SQLite Backup and Restore
+│
+│ -Status: implemented and tested as standalone primitives. They are not yet wired
+│ -into the storage lifecycle, migration path or runtime default.
+│ +Status: implemented and tested. `backup_database` is wired into the adapter's
+│ +migration path as the mandatory pre-migration snapshot; restore is still a
+│ +standalone primitive with no lifecycle wiring.
+│
+│  This module implements the backup and restore requirements of the approved
+│  specification (dream_build.md §12.7, §12.7.1 and §12.8): a verified backup
+│ @@ -9,9 +10,10 @@
+│  quarantine-before-availability, and a truthful statement that a restored
+│  snapshot is not a reconciled store.
+│
+│ -The SQLite adapter (`yantra.storage.sqlite`) does not import this module yet.
+│ -Lifecycle integration, rotation, encryption, retention and effect
+│ -reconciliation remain separate units.
+│ +The SQLite adapter (`yantra.storage.sqlite`) calls `backup_database` from inside
+│ +its migration transaction, exactly once, before it upgrades an older ledger
+│ +(see [sqlite-storage.md](sqlite-storage.md#pre-migration-snapshot)). Restore
+│ +wiring, scheduling, rotation, encryption and retention remain separate units.
+│
+│  ## Public surface
+│
+│ docs/architecture/sqlite-backup.md
+│ @@ -124,6 +124,24 @@
+│  symlinks. Rotation must choose a new name. Restore targets must be on a
+│  directory that exists and is not group- or world-writable on POSIX; the database file is
+│  created with mode `0600`.
+│ +
+│ +## Pre-migration snapshot (adapter integration)
+│ +
+│ +When `SQLiteStorage.open` finds an existing database whose migration ledger is
+│ +older than the adapter, it takes one snapshot before the first migration
+│ +statement:
+│ +
+│ +* the migration writer already holds the exclusive write transaction, so no
+│ +  other connection can commit and the copy is the committed pre-migration
+│ +  state; WAL uses `BEGIN EXCLUSIVE`, the rollback-journal fallback uses `BEGIN
+│ +  IMMEDIATE` because `EXCLUSIVE` would also block the snapshot reader;
+│ +* the destination is a fresh sibling named
+│ +  `<database>.pre-migration-v<from>-<UTC timestamp>-<random>.bak`, validated
+│ +  with `expected_schema_version` set to the version being migrated from;
+│ +* a snapshot that cannot be written, validated or published aborts the open
+│ +  before the migration runs; the old ledger, tables and rows remain readable
+│ +  and no runtime writer starts;
+│ +* a fresh database and an already current ledger produce no snapshot.
+│
+│  ## Restore is not reconciliation
+│
+│ docs/architecture/sqlite-backup.md
+│ @@ -216,8 +216,8 @@
+│
+│  ## Remaining work
+│
+│ -* lifecycle wiring: pre-migration backup, quarantine directory, restore
+│ -  rehearsal and resumption gating;
+│ +* lifecycle wiring beyond the pre-migration snapshot: quarantine directory,
+│ +  restore rehearsal and resumption gating;
+│  * backup rotation, scheduling, retention and expiry, with an explicit
+│    limitation statement for expired backups;
+│  * snapshot encryption and key management;
+│ docs/architecture/sqlite-backup.md
+│ @@ -209,7 +209,13 @@
+│  * a missing, directory or in-memory source refused;
+│  * a v1 pre-migration snapshot verified, restored and upgraded in place on the
+│    next adapter open while keeping its session;
+│ -* no staging file or journal sidecar left behind after success or failure.
+│ +* no staging file or journal sidecar left behind after success or failure;
+│ +* the adapter's own migration gate
+│ +  (`tests/unit/test_v1_sqlite_migration_backup.py`): one verified sibling
+│ +  snapshot before a v1→v2 upgrade, a corrupted snapshot aborting the upgrade
+│ +  with the old ledger still readable, no snapshot for a fresh or current
+│ +  database, concurrent opens serializing to one snapshot, and the
+│ +  rollback-journal path.
+│
+│  The tests use only temporary local files under `tmp_path`. No production
+│  database, backup or credential is touched.
+│ tests/unit/test_v1_sqlite_migration_backup.py
+│ @@ -176,7 +176,9 @@
+│  def _event_rows(path: Path) -> list[tuple[str, int]]:
+│      connection = sqlite3.connect(path)
+│      try:
+│ -        rows = connection.execute("SELECT event_id, sequence FROM events ORDER BY ordinal").fetchall()
+│ +        rows = connection.execute(
+│ +            "SELECT event_id, sequence FROM events ORDER BY ordinal"
+│ +        ).fetchall()
+│      finally:
+│          connection.close()
+│      return [(str(row[0]), int(row[1])) for row in rows]
+│ src/yantra/storage/sqlite.py
+│ @@ -48,6 +48,8 @@
+│    capacity.
+│  * It cannot encrypt the database file; OS ACLs and disk encryption remain host
+│    responsibilities.
+│ +* It takes one verified snapshot before an upgrade but does not schedule or
+│ +  rotate backups or wire restore; those remain separate units.
+│  * Cross-platform behavior is capability-checked per connection. Windows has no
+│    verification in this repository yet, so no Windows durability claim is made
+│    beyond the checks the code actually performs.
+Done. Scoped change implemented and verified; nothing committed.
+
+## What changed
+
+`src/yantra/storage/sqlite.py`
+- `_initialize_schema(connection, *, database_path, journal_mode)` now detects a ledger strictly older than `SCHEMA_VERSION` *inside* the migration transaction and, before the first migration statement, calls `sqlite_backup.backup_database(database, fresh_sibling, expected_schema_version=applied[-1])`. Fresh databases and already-current ledgers take no snapshot.
+- `_begin_migration_transaction`: WAL keeps the historical `BEGIN EXCLUSIVE`; a rollback journal uses `BEGIN IMMEDIATE`, which still excludes every other writer but lets the snapshot reader in. (Measured on this host: WAL+EXCLUSIVE reader OK; DELETE+EXCLUSIVE reader BUSY after deadline; DELETE+IMMEDIATE reader OK.)
+- `_pre_migration_backup_path`: `<db>.pre-migration-v<from>-<UTC stamp>-<rand8>.bak`, sibling, no overwrite, published at mode 0600 by the existing verified-publish path.
+- `_snapshot_before_migration`: local import to avoid the `sqlite ⇄ sqlite_backup` cycle; `OSError` becomes a payload-free `SQLiteInitializationError`. Any failure rolls the migration transaction back and propagates before the writer/reader threads ever start.
+
+`src/yantra/storage/sqlite_backup.py` (docstrings only): the lifecycle claim now states the adapter calls `backup_database` once as the migration gate; scheduling/rotation/restore wiring stay separate.
+
+`docs/architecture/sqlite-storage.md`, `docs/architecture/sqlite-backup.md`: removed the old "take a snapshot yourself before opening" instruction; documented the gate, its ordering, naming, fail-closed behaviour and the new test coverage.
+
+`tests/unit/test_v1_sqlite_migration_backup.py` (new, 6 tests): v1→v2 upgrade yielding exactly one verified `.bak` that still records ledger 1, only v1 tables, and identical session/message/event identity and order; a corrupted snapshot aborting the upgrade with the old ledger, tables and rows readable and nothing published; a group/world-writable directory failing closed; no snapshot for fresh or current databases; two concurrent opens serializing to one snapshot; the forced rollback-journal path.
+
+## Verification actually run
+
+    uv run pytest tests/unit/test_v1_sqlite_migration_backup.py -q                  -> 6 passed (repeated 5x, stable)
+    uv run pytest tests/unit/test_v1_sqlite_{storage,transitions,backup}.py \
+        tests/unit/test_v1_{local_host,local_run_transitions,memory_transitions}.py  -> 100 passed
+    uv run pytest -q                                                               -> 1567 passed
+    uv run ruff check .                                                            -> All checks passed
+    uv run ruff format --check .                                                   -> 176 files already formatted
+    uv run pyright                                                                 -> 0 errors, 0 warnings
+
+macOS 26.5.1 arm64, CPython 3.12, stdlib SQLite. Windows unverified; no parity claimed.
+
+## LANE NOTES
+
+- Self-deadlock confirmed and avoided: calling `Connection.backup` on the connection that holds the write transaction never returns (Python retries BUSY internally). The snapshot therefore always uses a separate read-only source connection while the writer lock is held, which is safe in WAL and in rollback mode under `BEGIN IMMEDIATE`.
+- Failure leaves only one observable side effect: the open attempt's DELETE→WAL header conversion (pre-existing behaviour, and not a migration). The test asserts ledger/table/row invariants rather than byte equality, and says so in a comment.
+- "Private destination" reuses `_fresh_destination` policy, so a POSIX group/world-writable or symlinked database directory fails the upgrade closed rather than proceeding without a backup. Assumption: that is the intended reading of "cannot prove backup safety".
+- One snapshot per upgrade, left in place afterwards; rotation/retention, restore wiring, WAL pressure and effect settlement remain separate units.
+- `dream_build.md` is still modified in the worktree and was not touched by me; four other commits landed from other lanes during this session (`c3edd57`, `193db64`, `a6162c5`, `fd72408`). `docs/architecture/local-host-persistence.md` (another lane's file) may still describe the old manual pre-open backup; out of scope here.
+- No commit, push, deploy or credential access.
+
+session_id: local-a090a0868a7418ae3dd2f29fbd4a7c4b72b158bc5d269959e311fce4a53af5f6
+EXIT=0

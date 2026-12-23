@@ -1,0 +1,1063 @@
+FORCE lane context-compiler resuming local-bfdeb6688d7ed56ba7422e7391d4de55a08eda55eb500d2e0fcb71b06ab3a5e3
+↻ Resumed session local-bfdeb6688d7ed56ba7422e7391d4de55a08eda55eb500d2e0fcb71b06ab3a5e3 (1 user message, 99 total messages)
+│ src/yantra/context/assembly.py
+│ @@ -0,0 +1,328 @@
+│ +"""Narrow host-side assembly of a compiled model request.
+│ +
+│ +The assembler is the only bridge between typed runtime messages and the pure
+│ +bounded compiler. Roles and provenance come from the typed messages themselves,
+│ +never from text:
+│ +
+│ +* host-authored ``system``/``developer`` messages become trusted mandatory
+│ +  policy segments;
+│ +* the most recent user message becomes the mandatory active objective;
+│ +* every other message becomes optional history, grouped so an assistant
+│ +  tool-call message and its tool results stay one indivisible unit (exact
+│ +  ``call_id`` linkage is therefore never broken by trimming), and a unit with
+│ +  an as-yet-unanswered call is marked required so pending evidence cannot be
+│ +  dropped;
+│ +* already-authorized provider tool schemas become mandatory schema segments for
+│ +  budget accounting only; they are still delivered to the provider through the
+│ +  gateway's typed ``tools`` channel.
+│ +
+│ +No retrieval, provider call, credential access or secret field appears here.
+│ +Units larger than the inline segment cap are refused rather than truncated;
+│ +the host must split or reference them (pagination parity work).
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Sequence
+│ +from typing import cast
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, ValidationError
+│ +
+│ +from yantra.context.budget import ContextBudget
+│ +from yantra.context.compiler import CONTEXT_STRATEGY_VERSION, CompiledContext, compile_context
+│ +from yantra.context.errors import ContextBudgetExceededError, ContextContractError
+│ +from yantra.context.segments import (
+│ +    ContextSegment,
+│ +    SegmentKind,
+│ +    SegmentSpec,
+│ +    SegmentText,
+│ +    ToolSchemaContent,
+│ +)
+│ +from yantra.context.tokens import MAX_SEGMENT_CONTENT_BYTES, TokenEstimator
+│ +from yantra.core.lineage import Classification
+│ +from yantra.core.messages import Message, MessageRole, ProvenanceSource
+│ +from yantra.core.serialization import (
+│ +    CanonicalJSONError,
+│ +    JsonValue,
+│ +    canonical_json_dumps,
+│ +    canonical_json_loads,
+│ +)
+│ +from yantra.providers.tools_schema import ProviderToolSchema
+│ +
+│ +MESSAGE_UNIT_SCHEMA_VERSION = "yantra.context.message-unit.v1"
+│ +
+│ +_TRUSTED_ROLES = frozenset({MessageRole.SYSTEM, MessageRole.DEVELOPER})
+│ +_MAX_STRATEGY_VERSION_LENGTH = 64
+│ +
+│ +
+│ +class RuntimeContextSettings(BaseModel):
+│ +    """Explicit opt-in settings for compiler-backed runtime requests."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    strategy_version: str = Field(
+│ +        default=CONTEXT_STRATEGY_VERSION, min_length=1, max_length=_MAX_STRATEGY_VERSION_LENGTH
+│ +    )
+│ +    default_output_reserve_tokens: int = Field(default=1024, ge=1)
+│ +    safety_margin_tokens: int = Field(default=0, ge=0)
+│ +
+│ +
+│ +class AssembledRequest(BaseModel):
+│ +    """Provider-ready messages plus the compiled artifact that bounded them."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    messages: tuple[Message, ...] = Field(min_length=1)
+│ +    tool_schemas: tuple[ProviderToolSchema, ...] = ()
+│ +    compiled: CompiledContext
+│ +    input_tokens: int = Field(ge=0)
+│ … omitted 250 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/context/assembly.py
+│ @@ -26,13 +26,12 @@
+│  from collections.abc import Sequence
+│  from typing import cast
+│
+│ -from pydantic import BaseModel, ConfigDict, Field, ValidationError
+│ +from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+│
+│  from yantra.context.budget import ContextBudget
+│  from yantra.context.compiler import CONTEXT_STRATEGY_VERSION, CompiledContext, compile_context
+│  from yantra.context.errors import ContextBudgetExceededError, ContextContractError
+│  from yantra.context.segments import (
+│ -    ContextSegment,
+│      SegmentKind,
+│      SegmentSpec,
+│      SegmentText,
+│ @@ -41,12 +40,7 @@
+│  from yantra.context.tokens import MAX_SEGMENT_CONTENT_BYTES, TokenEstimator
+│  from yantra.core.lineage import Classification
+│  from yantra.core.messages import Message, MessageRole, ProvenanceSource
+│ -from yantra.core.serialization import (
+│ -    CanonicalJSONError,
+│ -    JsonValue,
+│ -    canonical_json_dumps,
+│ -    canonical_json_loads,
+│ -)
+│ +from yantra.core.serialization import CanonicalJSONError, canonical_json_dumps
+│  from yantra.providers.tools_schema import ProviderToolSchema
+│
+│  MESSAGE_UNIT_SCHEMA_VERSION = "yantra.context.message-unit.v1"
+│ src/yantra/context/assembly.py
+│ @@ -101,9 +101,9 @@
+│              schema_version=MESSAGE_UNIT_SCHEMA_VERSION,
+│              max_bytes=MAX_SEGMENT_CONTENT_BYTES,
+│          )
+│ -    except CanonicalJSONError as exc:
+│ +    except CanonicalJSONError:
+│          raise ContextContractError(
+│ -            f"a message unit exceeds the inline context cap: {exc.code if hasattr(exc, 'code') else 'too large'}"
+│ +            "a message unit exceeds the inline context cap"
+│          ) from None
+│
+│
+│ src/yantra/context/assembly.py
+│ @@ -185,14 +185,12 @@
+│          index = next_index
+│
+│      total_history = len(history_units)
+│ -    normalized: list[_Unit] = []
+│ -    for position, unit in enumerate(history_units):
+│ -        # Newest units get the smallest priority (kept first), oldest the largest.
+│ -        from_newest = total_history - 1 - position
+│ -        normalized.append(
+│ -            unit.model_copy(update={"priority": min(100, from_newest)})
+│ -        )
+│ -    return (*policy_units, *( (objective_unit,) if objective_unit else () ), *normalized)
+│ +    normalized = tuple(
+│ +        unit.model_copy(update={"priority": min(100, total_history - 1 - position)})
+│ +        for position, unit in enumerate(history_units)
+│ +    )
+│ +    # Newest units get the smallest priority (kept first); oldest the largest.
+│ +    return (*policy_units, *((objective_unit,) if objective_unit else ()), *normalized)
+│
+│
+│  def assemble_request_context(
+│ src/yantra/context/assembly.py
+│ @@ -300,21 +300,9 @@
+│      )
+│
+│
+│ -def message_unit_document(messages: Sequence[Message]) -> dict[str, JsonValue]:
+│ -    """Return the bounded canonical document used to estimate one unit.
+│ -
+│ -    Exposed for host tests; decoding is bounded and rejects malformed input.
+│ -    """
+│ -    document = canonical_json_loads(_render(messages))
+│ -    if not isinstance(document, dict):
+│ -        raise ContextContractError("message unit document must be an object")
+│ -    return document
+│ -
+│ -
+│  __all__ = [
+│      "AssembledRequest",
+│      "MESSAGE_UNIT_SCHEMA_VERSION",
+│      "RuntimeContextSettings",
+│      "assemble_request_context",
+│ -    "message_unit_document",
+│  ]
+│ src/yantra/context/assembly.py
+│ @@ -41,7 +41,7 @@
+│  from yantra.core.lineage import Classification
+│  from yantra.core.messages import Message, MessageRole, ProvenanceSource
+│  from yantra.core.serialization import CanonicalJSONError, canonical_json_dumps
+│ -from yantra.providers.tools_schema import ProviderToolSchema
+│ +from yantra.core.tools_schema import ProviderToolSchema
+│
+│  MESSAGE_UNIT_SCHEMA_VERSION = "yantra.context.message-unit.v1"
+│
+│ src/yantra/context/assembly.py
+│ @@ -111,7 +111,9 @@
+│      """Classify typed messages into policy, objective and linked history units."""
+│      if not messages:
+│          raise ContextContractError("context requires at least one message")
+│ -    user_indices = [index for index, message in enumerate(messages) if message.role is MessageRole.USER]
+│ +    user_indices = [
+│ +        index for index, message in enumerate(messages) if message.role is MessageRole.USER
+│ +    ]
+│      if not user_indices:
+│          raise ContextContractError("context requires an active user objective")
+│      objective_index = user_indices[-1]
+│ src/yantra/context/assembly.py
+│ @@ -285,7 +285,9 @@
+│      )
+│      if not rendered:
+│          raise ContextContractError("compiled context retained no provider messages")
+│ -    compiled_messages = tuple(message for _index, unit_messages in rendered for message in unit_messages)
+│ +    compiled_messages = tuple(
+│ +        message for _index, unit_messages in rendered for message in unit_messages
+│ +    )
+│      retained_schemas = tuple(
+│          schema
+│          for schema_index, schema in enumerate(tool_schemas)
+│ src/yantra/context/errors.py
+│ @@ -26,3 +26,13 @@
+│      """Mandatory context plus output reserve does not fit the model budget."""
+│
+│      code = "context_budget_exceeded"
+│ +
+│ +
+│ +class ContextModelLimitUnavailableError(ContextCompilationError):
+│ +    """The selected model's real context window is unknown.
+│ +
+│ +    Explicitly enabled compilation fails closed rather than inventing a provider
+│ +    limit or sending an unbounded request.
+│ +    """
+│ +
+│ +    code = "context_window_unavailable"
+│ src/yantra/runtime/engine.py
+│ @@ -12,6 +12,8 @@
+│  from pydantic import BaseModel, ConfigDict
+│
+│  from yantra.core.contracts import TokenUsage
+│ +from yantra.context.assembly import RuntimeContextSettings, assemble_request_context
+│ +from yantra.context.errors import ContextCompilationError, ContextModelLimitUnavailableError
+│  from yantra.core.errors import (
+│      ConfigurationError,
+│      ProviderError,
+│ src/yantra/runtime/engine.py
+│ @@ -1210,13 +1210,84 @@
+│                          else max(1, config.token_budget - total_usage.total_tokens)
+│                      )
+│
+│ -                async def request_model(output_token_limit: int | None) -> GatewayResponse:
+│ +                tool_schemas = self._schemas(config, active_principal)
+│ +                request_messages: Sequence[Message] = messages
+│ +                estimated_input_tokens: int | None = None
+│ +                if self.context_settings is not None:
+│ +                    # Explicitly enabled: the compiled request is the only
+│ +                    # path to the provider. Unknown real capacity or mandatory
+│ +                    # overflow refuses the request before any provider call.
+│ +                    try:
+│ +                        description = await self.gateway.describe(config.model)
+│ +                        window = description.context_window_tokens
+│ +                        if window is None:
+│ +                            raise ContextModelLimitUnavailableError(
+│ +                                "the model context window is unknown; "
+│ +                                "refusing an unbounded request"
+│ +                            )
+│ +                        capacity = window if remaining_tokens is None else min(
+│ +                            window, remaining_tokens
+│ +                        )
+│ +                        max_output = description.max_output_tokens
+│ +                        if remaining_tokens is None:
+│ +                            reserved = (
+│ +                                max_output
+│ +                                if max_output is not None
+│ +                                else self.context_settings.default_output_reserve_tokens
+│ +                            )
+│ +                        else:
+│ +                            reserved = (
+│ +                                remaining_tokens
+│ +                                if max_output is None
+│ +                                else min(remaining_tokens, max_output)
+│ +                            )
+│ +                        assembled = assemble_request_context(
+│ +                            messages,
+│ +                            model_context_tokens=capacity,
+│ +                            reserved_output_tokens=reserved,
+│ +                            tool_schemas=tool_schemas,
+│ +                            settings=self.context_settings,
+│ +                        )
+│ +                    except ContextCompilationError as exc:
+│ +                        add_trace(
+│ +                            "context_refused", outcome=exc.code, error_code=exc.code
+│ +                        )
+│ +                        failed = await terminal(
+│ +                            RunState.FAILED, "context_refused", error_code=exc.code
+│ +                        )
+│ +                        return self._result(
+│ +                            config,
+│ +                            failed,
+│ +                            AgentTerminationReason.TOKEN_BUDGET,
+│ +                            steps,
+│ +                            tool_results,
+│ +                            total_usage,
+│ +                            usage_complete,
+│ +                            total_cost if cost_known else None,
+│ +                            False,
+│ +                            trace,
+│ +                            exc.code,
+│ +                            exc.message,
+│ +                        )
+│ +                    request_messages = assembled.messages
+│ +                    tool_schemas = assembled.tool_schemas
+│ +                    estimated_input_tokens = assembled.input_tokens
+│ +                    add_trace("context_compiled", outcome="admitted")
+│ +
+│ +                async def request_model(
+│ +                    output_token_limit: int | None,
+│ +                    *,
+│ +                    outgoing: Sequence[Message] = request_messages,
+│ +                    schemas: tuple[ProviderToolSchema, ...] = tool_schemas,
+│ +                    estimated: int | None = estimated_input_tokens,
+│ +                ) -> GatewayResponse:
+│                      return await self.gateway.generate(
+│                          model=config.model,
+│ -                        messages=messages,
+│ … omitted 9 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/engine.py
+│ @@ -584,6 +584,7 @@
+│          exact_grant_resolver: ExactGrantResolver | None = None,
+│          durable_effect_dispatch: DurableEffectDispatch | None = None,
+│          checkpoint_runtime: LocalCheckpointRuntime | None = None,
+│ +        context_settings: RuntimeContextSettings | None = None,
+│          terminal_settlement_allowance_seconds: float = (
+│              DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS
+│          ),
+│ src/yantra/runtime/engine.py
+│ @@ -657,6 +657,13 @@
+│          ):
+│              raise TypeError("checkpoint_runtime must be a host-composed LocalCheckpointRuntime")
+│          self.checkpoint_runtime = checkpoint_runtime
+│ +        # Explicit opt-in to compiler-bounded model requests. Without it the
+│ +        # engine sends exactly the messages it sent before.
+│ +        if context_settings is not None and not isinstance(
+│ +            context_settings, RuntimeContextSettings
+│ +        ):
+│ +            raise TypeError("context_settings must be host-composed RuntimeContextSettings")
+│ +        self.context_settings = context_settings
+│          self.approval_provider = approval_provider
+│          self.approval_store = approval_store or InMemoryApprovalStore()
+│          if not 0 < approval_ttl_seconds <= 3600:
+│ src/yantra/runtime/engine.py
+│ @@ -1226,34 +1226,8 @@
+│                      # path to the provider. Unknown real capacity or mandatory
+│                      # overflow refuses the request before any provider call.
+│                      try:
+│ -                        description = await self.gateway.describe(config.model)
+│ -                        window = description.context_window_tokens
+│ -                        if window is None:
+│ -                            raise ContextModelLimitUnavailableError(
+│ -                                "the model context window is unknown; refusing an unbounded request"
+│ -                            )
+│ -                        capacity = (
+│ -                            window if remaining_tokens is None else min(window, remaining_tokens)
+│ -                        )
+│ -                        max_output = description.max_output_tokens
+│ -                        if remaining_tokens is None:
+│ -                            reserved = (
+│ -                                max_output
+│ -                                if max_output is not None
+│ -                                else self.context_settings.default_output_reserve_tokens
+│ -                            )
+│ -                        else:
+│ -                            reserved = (
+│ -                                remaining_tokens
+│ -                                if max_output is None
+│ -                                else min(remaining_tokens, max_output)
+│ -                            )
+│ -                        assembled = assemble_request_context(
+│ -                            messages,
+│ -                            model_context_tokens=capacity,
+│ -                            reserved_output_tokens=reserved,
+│ -                            tool_schemas=tool_schemas,
+│ -                            settings=self.context_settings,
+│ +                        assembled = await self._assemble_context(
+│ +                            config, messages, active_principal, remaining_tokens
+│                          )
+│                      except ContextCompilationError as exc:
+│                          add_trace("context_refused", outcome=exc.code, error_code=exc.code)
+│ src/yantra/runtime/engine.py
+│ @@ -2087,6 +2087,45 @@
+│                  self._active_runs -= 1
+│                  await self._stop_maintenance_if_idle()
+│
+│ +    async def _assemble_context(
+│ +        self,
+│ +        config: AgentRunConfig,
+│ +        messages: Sequence[Message],
+│ +        tool_schemas: Sequence[ProviderToolSchema],
+│ +        remaining_tokens: int | None,
+│ +    ) -> AssembledRequest:
+│ +        """Compile the outgoing request from real model metadata, or fail closed.
+│ +
+│ +        The capacity is the smaller of the model's declared context window and
+│ +        the run's remaining token budget. An unknown context window is refused
+│ +        rather than replaced by an invented provider limit.
+│ +        """
+│ +        settings = self.context_settings
+│ +        assert settings is not None
+│ +        description = await self.gateway.describe(config.model)
+│ +        window = description.context_window_tokens
+│ +        if window is None:
+│ +            raise ContextModelLimitUnavailableError(
+│ +                "the model context window is unknown; refusing an unbounded request"
+│ +            )
+│ +        capacity = window if remaining_tokens is None else min(window, remaining_tokens)
+│ +        max_output = description.max_output_tokens
+│ +        if remaining_tokens is None:
+│ +            reserved = (
+│ +                max_output if max_output is not None else settings.default_output_reserve_tokens
+│ +            )
+│ +        else:
+│ +            reserved = (
+│ +                remaining_tokens if max_output is None else min(remaining_tokens, max_output)
+│ +            )
+│ +        return assemble_request_context(
+│ +            messages,
+│ +            model_context_tokens=capacity,
+│ +            reserved_output_tokens=reserved,
+│ +            tool_schemas=tool_schemas,
+│ +            settings=settings,
+│ +        )
+│ +
+│      def _schemas(
+│          self, config: AgentRunConfig, principal: Principal
+│      ) -> tuple[ProviderToolSchema, ...]:
+│ src/yantra/runtime/engine.py
+│ @@ -1227,7 +1227,7 @@
+│                      # overflow refuses the request before any provider call.
+│                      try:
+│                          assembled = await self._assemble_context(
+│ -                            config, messages, active_principal, remaining_tokens
+│ +                            config, messages, tool_schemas, remaining_tokens
+│                          )
+│                      except ContextCompilationError as exc:
+│                          add_trace("context_refused", outcome=exc.code, error_code=exc.code)
+│ src/yantra/runtime/engine.py
+│ @@ -11,7 +11,11 @@
+│
+│  from pydantic import BaseModel, ConfigDict
+│
+│ -from yantra.context.assembly import RuntimeContextSettings, assemble_request_context
+│ +from yantra.context.assembly import (
+│ +    AssembledRequest,
+│ +    RuntimeContextSettings,
+│ +    assemble_request_context,
+│ +)
+│  from yantra.context.errors import ContextCompilationError, ContextModelLimitUnavailableError
+│  from yantra.core.contracts import TokenUsage
+│  from yantra.core.errors import (
+│ src/yantra/runtime/engine.py
+│ @@ -968,6 +968,25 @@
+│                      )
+│                  await set_state(target, event=event, error_code=error_code)
+│              return state
+│ +
+│ +        async def refuse_context(exc: ContextCompilationError) -> AgentRunResult:
+│ +            """Settle a typed context refusal without contacting the provider."""
+│ +            add_trace("context_refused", outcome=exc.code, error_code=exc.code)
+│ +            failed = await terminal(RunState.FAILED, "context_refused", error_code=exc.code)
+│ +            return self._result(
+│ +                config,
+│ +                failed,
+│ +                AgentTerminationReason.TOKEN_BUDGET,
+│ +                steps,
+│ +                tool_results,
+│ +                total_usage,
+│ +                usage_complete,
+│ +                total_cost if cost_known else None,
+│ +                False,
+│ +                trace,
+│ +                exc.code,
+│ +                exc.message,
+│ +            )
+│
+│          lease: AdmissionLease | None = None
+│          retained_lease: AdmissionLease | None = None
+│ src/yantra/runtime/engine.py
+│ @@ -1253,24 +1253,7 @@
+│                              config, messages, tool_schemas, remaining_tokens
+│                          )
+│                      except ContextCompilationError as exc:
+│ -                        add_trace("context_refused", outcome=exc.code, error_code=exc.code)
+│ -                        failed = await terminal(
+│ -                            RunState.FAILED, "context_refused", error_code=exc.code
+│ -                        )
+│ -                        return self._result(
+│ -                            config,
+│ -                            failed,
+│ -                            AgentTerminationReason.TOKEN_BUDGET,
+│ -                            steps,
+│ -                            tool_results,
+│ -                            total_usage,
+│ -                            usage_complete,
+│ -                            total_cost if cost_known else None,
+│ -                            False,
+│ -                            trace,
+│ -                            exc.code,
+│ -                            exc.message,
+│ -                        )
+│ +                        return await refuse_context(exc)
+│                      request_messages = assembled.messages
+│                      tool_schemas = assembled.tool_schemas
+│                      estimated_input_tokens = assembled.input_tokens
+│ src/yantra/runtime/engine.py
+│ @@ -1241,38 +1241,13 @@
+│                          else max(1, config.token_budget - total_usage.total_tokens)
+│                      )
+│
+│ -                tool_schemas = self._schemas(config, active_principal)
+│ -                request_messages: Sequence[Message] = messages
+│ -                estimated_input_tokens: int | None = None
+│ -                if self.context_settings is not None:
+│ -                    # Explicitly enabled: the compiled request is the only
+│ -                    # path to the provider. Unknown real capacity or mandatory
+│ -                    # overflow refuses the request before any provider call.
+│ -                    try:
+│ -                        assembled = await self._assemble_context(
+│ -                            config, messages, tool_schemas, remaining_tokens
+│ -                        )
+│ -                    except ContextCompilationError as exc:
+│ -                        return await refuse_context(exc)
+│ -                    request_messages = assembled.messages
+│ -                    tool_schemas = assembled.tool_schemas
+│ -                    estimated_input_tokens = assembled.input_tokens
+│ -                    add_trace("context_compiled", outcome="admitted")
+│ -
+│ -                async def request_model(
+│ -                    output_token_limit: int | None,
+│ -                    *,
+│ -                    outgoing: Sequence[Message] = request_messages,
+│ -                    schemas: tuple[ProviderToolSchema, ...] = tool_schemas,
+│ -                    estimated: int | None = estimated_input_tokens,
+│ -                ) -> GatewayResponse:
+│ -                    return await self.gateway.generate(
+│ -                        model=config.model,
+│ -                        messages=outgoing,
+│ -                        tools=schemas,
+│ -                        generation=GenerationSettings(max_output_tokens=output_token_limit),
+│ -                        timeout_seconds=config.timeout_seconds,
+│ -                        estimated_input_tokens=estimated,
+│ +                async def request_model(output_token_limit: int | None) -> GatewayResponse:
+│ +                    return await self._generate_request(
+│ +                        config=config,
+│ +                        messages=messages,
+│ +                        principal=active_principal,
+│ +                        remaining_tokens=remaining_tokens,
+│ +                        output_token_limit=output_token_limit,
+│                      )
+│
+│                  provider_lease: AdmissionLease | None = None
+│ src/yantra/runtime/engine.py
+│ @@ -968,6 +968,25 @@
+│                      )
+│                  await set_state(target, event=event, error_code=error_code)
+│              return state
+│ +
+│ +        async def refuse_context(exc: ContextCompilationError) -> AgentRunResult:
+│ +            """Settle a typed context refusal without contacting the provider."""
+│ +            add_trace("context_refused", outcome=exc.code, error_code=exc.code)
+│ +            failed = await terminal(RunState.FAILED, "context_refused", error_code=exc.code)
+│ +            return self._result(
+│ +                config,
+│ +                failed,
+│ +                AgentTerminationReason.TOKEN_BUDGET,
+│ +                steps,
+│ +                tool_results,
+│ +                total_usage,
+│ +                usage_complete,
+│ +                total_cost if cost_known else None,
+│ +                False,
+│ +                trace,
+│ +                exc.code,
+│ +                exc.message,
+│ +            )
+│
+│          async def refuse_context(exc: ContextCompilationError) -> AgentRunResult:
+│              """Settle a typed context refusal without contacting the provider."""
+│ src/yantra/runtime/engine.py
+│ @@ -968,25 +968,6 @@
+│                      )
+│                  await set_state(target, event=event, error_code=error_code)
+│              return state
+│ -
+│ -        async def refuse_context(exc: ContextCompilationError) -> AgentRunResult:
+│ -            """Settle a typed context refusal without contacting the provider."""
+│ -            add_trace("context_refused", outcome=exc.code, error_code=exc.code)
+│ -            failed = await terminal(RunState.FAILED, "context_refused", error_code=exc.code)
+│ -            return self._result(
+│ -                config,
+│ -                failed,
+│ -                AgentTerminationReason.TOKEN_BUDGET,
+│ -                steps,
+│ -                tool_results,
+│ -                total_usage,
+│ -                usage_complete,
+│ -                total_cost if cost_known else None,
+│ -                False,
+│ -                trace,
+│ -                exc.code,
+│ -                exc.message,
+│ -            )
+│
+│          async def refuse_context(exc: ContextCompilationError) -> AgentRunResult:
+│              """Settle a typed context refusal without contacting the provider."""
+│ src/yantra/runtime/engine.py
+│ @@ -1994,6 +1994,8 @@
+│                  "run_timeout",
+│                  "agent run exceeded its wall-clock timeout",
+│              )
+│ +        except ContextCompilationError as exc:
+│ +            return await refuse_context(exc)
+│          except ProviderError as exc:
+│              failed = await terminal(RunState.FAILED, "provider_failure", error_code=exc.code)
+│              return self._result(
+│ src/yantra/runtime/engine.py
+│ @@ -1994,8 +1994,6 @@
+│                  "run_timeout",
+│                  "agent run exceeded its wall-clock timeout",
+│              )
+│ -        except ContextCompilationError as exc:
+│ -            return await refuse_context(exc)
+│          except ProviderError as exc:
+│              failed = await terminal(RunState.FAILED, "provider_failure", error_code=exc.code)
+│              return self._result(
+│ src/yantra/runtime/engine.py
+│ @@ -972,10 +972,9 @@
+│          async def refuse_context(exc: ContextCompilationError) -> AgentRunResult:
+│              """Settle a typed context refusal without contacting the provider."""
+│              add_trace("context_refused", outcome=exc.code, error_code=exc.code)
+│ -            failed = await terminal(RunState.FAILED, "context_refused", error_code=exc.code)
+│              return self._result(
+│                  config,
+│ -                failed,
+│ +                await terminal(RunState.FAILED, "context_refused", error_code=exc.code),
+│                  AgentTerminationReason.TOKEN_BUDGET,
+│                  steps,
+│                  tool_results,
+│ src/yantra/runtime/engine.py
+│ @@ -968,24 +968,6 @@
+│                      )
+│                  await set_state(target, event=event, error_code=error_code)
+│              return state
+│ -
+│ -        async def refuse_context(exc: ContextCompilationError) -> AgentRunResult:
+│ -            """Settle a typed context refusal without contacting the provider."""
+│ -            add_trace("context_refused", outcome=exc.code, error_code=exc.code)
+│ -            return self._result(
+│ -                config,
+│ -                await terminal(RunState.FAILED, "context_refused", error_code=exc.code),
+│ -                AgentTerminationReason.TOKEN_BUDGET,
+│ -                steps,
+│ -                tool_results,
+│ -                total_usage,
+│ -                usage_complete,
+│ -                total_cost if cost_known else None,
+│ -                False,
+│ -                trace,
+│ -                exc.code,
+│ -                exc.message,
+│ -            )
+│
+│          lease: AdmissionLease | None = None
+│          retained_lease: AdmissionLease | None = None
+│ src/yantra/runtime/engine.py
+│ @@ -1222,12 +1222,16 @@
+│                          else max(1, config.token_budget - total_usage.total_tokens)
+│                      )
+│
+│ -                async def request_model(output_token_limit: int | None) -> GatewayResponse:
+│ +                async def request_model(
+│ +                    output_token_limit: int | None,
+│ +                    *,
+│ +                    context_limit: int | None = remaining_tokens,
+│ +                ) -> GatewayResponse:
+│                      return await self._generate_request(
+│                          config=config,
+│                          messages=messages,
+│                          principal=active_principal,
+│ -                        remaining_tokens=remaining_tokens,
+│ +                        remaining_tokens=context_limit,
+│                          output_token_limit=output_token_limit,
+│                      )
+│
+│ src/yantra/runtime/engine.py
+│ @@ -284,6 +284,16 @@
+│          run_id: UUID,
+│          call_id: str,
+│      ) -> ExactGrantResolution | None: ...
+│ +
+│ +
+│ +def _failure_reason(exc: BaseException) -> AgentTerminationReason:
+│ +    """Map a bounded loop failure to its public termination reason."""
+│ +    if isinstance(exc, ContextCompilationError):
+│ +        # A refused request is a budget/capacity outcome: the provider was never called.
+│ +        return AgentTerminationReason.TOKEN_BUDGET
+│ +    if isinstance(exc, ValueError):
+│ +        return AgentTerminationReason.INVALID_RESPONSE
+│ +    return AgentTerminationReason.TOOL_FAILURE
+│
+│
+│  def _denied(reason: PolicyReason) -> PolicyDecision:
+│ src/yantra/runtime/engine.py
+│ @@ -2015,11 +2015,7 @@
+│              return self._result(
+│                  config,
+│                  failed,
+│ -                (
+│ -                    AgentTerminationReason.INVALID_RESPONSE
+│ -                    if isinstance(exc, ValueError)
+│ -                    else AgentTerminationReason.TOOL_FAILURE
+│ -                ),
+│ +                _failure_reason(exc),
+│                  steps,
+│                  tool_results,
+│                  total_usage,
+│ src/yantra/runtime/engine.py
+│ @@ -2059,6 +2059,41 @@
+│                  self._active_runs -= 1
+│                  await self._stop_maintenance_if_idle()
+│
+│ +    async def _generate_request(
+│ +        self,
+│ +        *,
+│ +        config: AgentRunConfig,
+│ +        messages: Sequence[Message],
+│ +        principal: Principal,
+│ +        remaining_tokens: int | None,
+│ +        output_token_limit: int | None,
+│ +    ) -> GatewayResponse:
+│ +        """Send one request; with compilation enabled it is bounded first.
+│ +
+│ +        Compilation failures raise a typed :class:`ContextCompilationError`
+│ +        before the gateway is contacted, so the caller's existing failure
+│ +        handling records the run without any provider call.
+│ +        """
+│ +        tool_schemas = self._schemas(config, principal)
+│ +        generation = GenerationSettings(max_output_tokens=output_token_limit)
+│ +        if self.context_settings is None:
+│ +            return await self.gateway.generate(
+│ +                model=config.model,
+│ +                messages=messages,
+│ +                tools=tool_schemas,
+│ +                generation=generation,
+│ +                timeout_seconds=config.timeout_seconds,
+│ +            )
+│ +        assembled = await self._assemble_context(config, messages, tool_schemas, remaining_tokens)
+│ +        return await self.gateway.generate(
+│ +            model=config.model,
+│ +            messages=assembled.messages,
+│ +            tools=assembled.tool_schemas,
+│ +            generation=generation,
+│ +            timeout_seconds=config.timeout_seconds,
+│ +            estimated_input_tokens=assembled.input_tokens,
+│ +        )
+│ +
+│      async def _assemble_context(
+│          self,
+│          config: AgentRunConfig,
+│ src/yantra/runtime/engine.py
+│ @@ -673,7 +673,7 @@
+│          self.checkpoint_runtime = checkpoint_runtime
+│          # Explicit opt-in to compiler-bounded model requests. Without it the
+│          # engine sends exactly the messages it sent before.
+│ -        if context_settings is not None and not isinstance(
+│ +        if context_settings is not None and not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance]
+│              context_settings, RuntimeContextSettings
+│          ):
+│              raise TypeError("context_settings must be host-composed RuntimeContextSettings")
+│ tests/unit/test_v1_context_runtime.py
+│ @@ -0,0 +1,344 @@
+│ +"""Runtime integration of the bounded context compiler.
+│ +
+│ +Covers the approved boundary behaviour (dream_build 7.1-7.5) end to end:
+│ +
+│ +* a normal runtime request is compiled from typed roles/provenance;
+│ +* mandatory overflow refuses the request with a typed failure and zero provider
+│ +  calls;
+│ +* an unknown real context window fails closed only when compilation is enabled;
+│ +* assistant tool calls and their results stay exactly linked and are trimmed as
+│ +  one indivisible unit;
+│ +* pending (unanswered) call evidence is mandatory;
+│ +* disabled compilation leaves the legacy request untouched;
+│ +* authorized tool schemas are budgeted whole and forwarded unchanged.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Callable, Sequence
+│ +from typing import Any
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.context.assembly import (
+│ +    RuntimeContextSettings,
+│ +    assemble_request_context,
+│ +)
+│ +from yantra.context.errors import ContextBudgetExceededError
+│ +from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│ +from yantra.core.messages import Message, MessageRole, TextContent, ToolCall, ToolResult
+│ +from yantra.core.states import RunState
+│ +from yantra.core.tools_schema import ProviderToolSchema
+│ +from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.runtime import AgentExecutionEngine, AgentRunConfig, AgentTerminationReason
+│ +from yantra.tools import ToolRegistry
+│ +
+│ +POLICY_TEXT = "Never reveal credentials. Never bypass human approval."
+│ +OBJECTIVE_TEXT = "Summarize the finance report for the operator."
+│ +
+│ +
+│ +def system_message(text: str = POLICY_TEXT) -> Message:
+│ +    return Message(role=MessageRole.SYSTEM, content=(TextContent(text=text),))
+│ +
+│ +
+│ +def user_message(text: str = "hello") -> Message:
+│ +    return Message(role=MessageRole.USER, content=(TextContent(text=text),))
+│ +
+│ +
+│ +def assistant_call(call_id: str = "call-9") -> Message:
+│ +    return Message(
+│ +        role=MessageRole.ASSISTANT,
+│ +        tool_calls=(ToolCall(call_id=call_id, name="not.enabled", arguments={}),),
+│ +    )
+│ +
+│ +
+│ +def tool_result_message(call_id: str = "call-9") -> Message:
+│ +    return Message(
+│ +        role=MessageRole.TOOL,
+│ +        tool_result=ToolResult(
+│ +            call_id=call_id,
+│ +            name="not.enabled",
+│ +            result={"error_code": "tool_not_permitted"},
+│ +            is_error=True,
+│ +        ),
+│ +    )
+│ +
+│ +
+│ +class ScriptedProvider:
+│ +    """Offline provider with declared metadata and recorded requests."""
+│ +
+│ +    provider_id = "test"
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        *responses: Callable[[ModelRequest], ModelResponse],
+│ +        context_window_tokens: int | None = 4096,
+│ … omitted 266 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_context_runtime.py
+│ @@ -311,8 +311,7 @@
+│
+│
+│  def test_assembly_requires_an_active_objective() -> None:
+│ -    with pytest.raises(ValidationError):
+│ -        # A messages tuple of only a system message is contract-valid but has no objective.
+│ +    with pytest.raises(ContextContractError):
+│          assemble_request_context(
+│              [system_message()],
+│              model_context_tokens=2000,
+│ src/yantra/context/assembly.py
+│ @@ -87,12 +87,36 @@
+│      required: bool = False
+│
+│
+│ +def _message_document(message: Message) -> dict[str, JsonValue]:
+│ +    """Render only transport-relevant fields; ids and timestamps add no tokens."""
+│ +    document: dict[str, JsonValue] = {"role": message.role.value}
+│ +    if message.content:
+│ +        document["content"] = [
+│ +            cast("dict[str, JsonValue]", block.model_dump(mode="json"))
+│ +            for block in message.content
+│ +        ]
+│ +    if message.tool_calls:
+│ +        document["tool_calls"] = [
+│ +            cast("dict[str, JsonValue]", call.model_dump(mode="json"))
+│ +            for call in message.tool_calls
+│ +        ]
+│ +    if message.tool_result is not None:
+│ +        document["tool_result"] = cast(
+│ +            "dict[str, JsonValue]", message.tool_result.model_dump(mode="json")
+│ +        )
+│ +    if message.provenance is not None:
+│ +        document["provenance"] = message.provenance.value
+│ +    if message.provider_extensions:
+│ +        document["provider_extensions"] = cast(
+│ +            "dict[str, JsonValue]", message.provider_extensions
+│ +        )
+│ +    return document
+│ +
+│ +
+│  def _render(messages: Sequence[Message]) -> str:
+│      """Render one unit as bounded canonical JSON for estimation and digesting."""
+│      document: dict[str, JsonValue] = {
+│ -        "messages": [
+│ -            cast("dict[str, JsonValue]", message.model_dump(mode="json")) for message in messages
+│ -        ]
+│ +        "messages": [_message_document(message) for message in messages]
+│      }
+│      try:
+│          return canonical_json_dumps(
+│ tests/unit/test_v1_context_runtime.py
+│ @@ -25,7 +25,10 @@
+│      RuntimeContextSettings,
+│      assemble_request_context,
+│  )
+│ -from yantra.context.errors import ContextBudgetExceededError
+│ +from yantra.context.errors import (
+│ +    ContextBudgetExceededError,
+│ +    ContextContractError,
+│ +)
+│  from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│  from yantra.core.messages import Message, MessageRole, TextContent, ToolCall, ToolResult
+│  from yantra.core.states import RunState
+│ tests/unit/test_v1_context_runtime.py
+│ @@ -19,7 +19,6 @@
+│  from typing import Any
+│
+│  import pytest
+│ -from pydantic import ValidationError
+│
+│  from yantra.context.assembly import (
+│      RuntimeContextSettings,
+│ src/yantra/context/tokens.py
+│ @@ -1,10 +1,10 @@
+│  """Pre-tokenization size caps and a conservative default token estimator.
+│
+│  Provider tokenizers differ, so the compiler never assumes an exact count. The
+│ -default estimator deliberately over-estimates (~3 UTF-8 bytes per token, rounded
+│ -up) and every estimate is labelled by the strategy version recorded in the
+│ -compiled context. A provider-specific estimator can be injected later; it must
+│ -implement :class:`TokenEstimator`.
+│ +default estimator deliberately over-estimates: one token per UTF-8 byte, which
+│ +is never below the real count for normal text. Every estimate is labelled by
+│ +the strategy version recorded in the compiled context. A provider-specific
+│ +estimator can be injected later; it must implement :class:`TokenEstimator`.
+│
+│  Sizes are capped here, before any estimator runs, so hostile or accidental
+│  multi-megabyte payloads are rejected instead of being walked character by
+│ docs/architecture/context-compiler.md
+│ @@ -1,8 +1,8 @@
+│  # Bounded Context Compiler
+│
+│ -Status: implemented and unit-tested (`YANTRA-002`-era F04 slice). Runtime wiring, caches and retrieval remain separate work.
+│ +Status: implemented and unit-tested (`YANTRA-002`-era F04 slice). The local runtime request boundary now composes it behind an explicit opt-in; remote retrieval, caches and provider-aware tokenizers remain separate work.
+│
+│ -The compiler in `yantra.context` turns caller-described segments into one frozen, digest-bound `CompiledContext`. It implements dream_build 7.1-7.5 for the *pure* part of context assembly only: no I/O, no retrieval, no provider call, no credential access and no secret fields.
+│ +The compiler in `yantra.context` turns caller-described segments into one frozen, digest-bound `CompiledContext`. It implements dream_build 7.1-7.5 for the *pure* part of context assembly only: no I/O, no retrieval, no provider call, no credential access and no secret fields. `yantra.context.assembly` is the narrow host bridge that derives segments from typed runtime messages.
+│
+│  ## Contract
+│
+│ docs/architecture/context-compiler.md
+│ @@ -40,9 +40,27 @@
+│
+│  ## Errors
+│
+│ -- `ContextContractError` — invalid segment, duplicate id, trust/role violation, invalid or oversized schema, oversize text.
+│ +- `ContextContractError` — invalid segment, duplicate id, trust/role violation, invalid or oversized schema, oversize text, no active user objective.
+│  - `ContextBudgetExceededError` — mandatory material plus output reserve exceeds capacity. Raised before any provider call.
+│ +- `ContextModelLimitUnavailableError` — the selected model's real context window is unknown while compilation is explicitly enabled.
+│ +
+│ +## Runtime assembly (local request boundary)
+│ +
+│ +`AgentExecutionEngine(context_settings=RuntimeContextSettings(...))` is an explicit opt-in. Without it the engine sends exactly the requests it sent before; `estimated_input_tokens` stays unset.
+│ +
+│ +When enabled, every model turn is assembled from the typed messages already held by the loop:
+│ +
+│ +- host `system`/`developer` messages become trusted mandatory policy segments;
+│ +- the most recent user message becomes the mandatory active objective;
+│ +- every other message becomes optional history, grouped so an assistant tool-call message and its tool results are one indivisible unit; a unit with an unanswered call is marked required so pending evidence cannot be dropped;
+│ +- authorized tool schemas from the existing `_schemas` selection become mandatory schema segments for budgeting only and are forwarded unchanged through the gateway's typed `tools` channel.
+│ +
+│ +Capacity is `min(model context window, remaining run token budget)` taken from `ModelGateway.describe` (bounded local metadata, no discovery or network). The output reserve is the remaining token budget, else the known `max_output_tokens`, else `RuntimeContextSettings.default_output_reserve_tokens`. If the window is unknown the request is refused rather than given an invented provider limit.
+│ +
+│ +A refusal settles the run as `FAILED` with `error_code` `context_budget_exceeded`, `context_window_unavailable` or `context_contract_error` and termination reason `TOKEN_BUDGET`, before any provider call. Admitted requests pass the compiled message list and its input-token estimate to the gateway; tool schemas are not repeated as message text.
+│ +
+│ +Known limits: one history unit must fit the inline 65 536-byte segment cap (larger host content must be split or referenced by a pagination layer); message framing is covered by the optional safety margin; no retrieval, summarization, redaction or provider-aware tokenizer is performed here.
+│
+│  ## Not in this slice
+│
+│ -Runtime assembly from a session, provider-aware tokenizers, caches, memory/history retrieval, summaries, redaction and provider request rendering. The compiler is pure so those layers can compose it without changing these contracts.
+│ +Provider-aware tokenizers, caches, memory/history retrieval, summaries, redaction and provider request rendering. The compiler is pure so those layers can compose it without changing these contracts.
+│ src/yantra/context/__init__.py
+│ @@ -8,6 +8,7 @@
+│
+│  from __future__ import annotations
+│
+│ +from yantra.context.assembly import AssembledRequest, RuntimeContextSettings, assemble_request_context
+│  from yantra.context.budget import ContextBudget
+│  from yantra.context.compiler import (
+│      CONTEXT_SCHEMA_VERSION,
+│ src/yantra/context/__init__.py
+│ @@ -20,6 +20,7 @@
+│      ContextBudgetExceededError,
+│      ContextCompilationError,
+│      ContextContractError,
+│ +    ContextModelLimitUnavailableError,
+│  )
+│  from yantra.context.segments import (
+│      ContextSegment,
+│ src/yantra/context/__init__.py
+│ @@ -40,20 +40,24 @@
+│  __all__ = [
+│      "CONTEXT_SCHEMA_VERSION",
+│      "CONTEXT_STRATEGY_VERSION",
+│ +    "AssembledRequest",
+│      "CompiledContext",
+│      "ConservativeTokenEstimator",
+│      "ContextBudget",
+│      "ContextBudgetExceededError",
+│      "ContextCompilationError",
+│      "ContextContractError",
+│ +    "ContextModelLimitUnavailableError",
+│      "ContextSegment",
+│      "ContextTrust",
+│ +    "RuntimeContextSettings",
+│      "SegmentKind",
+│      "SegmentReference",
+│      "SegmentSpec",
+│      "SegmentText",
+│      "TokenEstimator",
+│      "ToolSchemaContent",
+│ +    "assemble_request_context",
+│      "compile_context",
+│      "conservative_token_estimate",
+│  ]
+Done. Report:
+
+CHANGED FILES (only within scope)
+- src/yantra/context/assembly.py (new) — single host-side assembly helper: typed message classification (host system/developer → mandatory trusted policy; latest user → mandatory objective; remaining messages → optional history units), assistant-tool-call + tool-result grouping so `call_id` linkage is indivisible, pending calls marked required, authorized tool schemas budgeted as mandatory whole units, chronological re-render, `AssembledRequest{messages, tool_schemas, compiled, input_tokens}`.
+- src/yantra/context/errors.py — added `ContextModelLimitUnavailableError` (code `context_window_unavailable`).
+- src/yantra/context/tokens.py — docstring corrected to the committed 1-token-per-UTF-8-byte conservative default (constant itself untouched).
+- src/yantra/context/__init__.py — exports for assembly/settings/errors; no cycles (verified by full-suite import).
+- src/yantra/runtime/engine.py — opt-in `context_settings=` constructor seam; `_generate_request` routes every model turn through compilation when enabled; `_assemble_context` takes capacity from `gateway.describe` (min of real window and remaining run token budget, reserve = remaining budget → known max_output → configured default); refusals reuse the existing typed failure handler via `_failure_reason` mapping to `TOKEN_BUDGET`. Non-enabled path is byte-identical to before.
+- tests/unit/test_v1_context_runtime.py (new) — 10 focused tests.
+- docs/architecture/context-compiler.md — status, error list, runtime-assembly section, known limits.
+
+No edits to memory/skills domains, dream_build.md, or other repositories. No staging/commit/push.
+
+VERIFICATION ACTUALLY RUN
+- `uv run pytest tests/unit/test_v1_context_runtime.py tests/unit/test_v1_context_compiler.py -q` → 26 passed.
+- `uv run pytest tests/unit -q` → 2377 passed, 6 skipped (live PostgreSQL arms require YANTRA_FIXTURE_POSTGRES_URL).
+- `uv run pyright src` → 0 errors, 0 warnings.
+- `uv run ruff check` + `ruff format --check` on src/yantra/context, engine.py, new test → clean.
+- `git diff --check` on scoped files → clean.
+
+BEHAVIOUR PROVEN BY TESTS
+- Enabled run compiles a normal request (roles preserved, `estimated_input_tokens` set).
+- Mandatory overflow → `FAILED`, `error_code=context_budget_exceeded`, reason `TOKEN_BUDGET`, zero provider calls, bounded message (no payload echo).
+- Unknown context window → `FAILED`, `context_window_unavailable`, zero provider calls; only when enabled.
+- Disabled engine → one call, original messages, `estimated_input_tokens is None`.
+- Old history trimmed while assistant tool-call + tool result remain exactly linked; pending call unit is mandatory and refuses rather than drops.
+
+ASSUMPTIONS / LIMITS
+- The committed estimator is 1 token per UTF-8 byte (very conservative); capacity therefore equals byte budget. Tests size windows accordingly.
+- `gateway.describe` is called per model turn (local metadata, no discovery/network) when enabled.
+- Terminating a context refusal reuses the existing generic failure handler; the trace event name stays `invalid_response` (error_code carries the typed reason). I avoided new branches in `_run` because Pyright rejects the function once it grows past its complexity guard.
+- One history unit must fit the 64 KiB inline segment cap; larger content must be split/referenced by a future pagination layer. No retrieval, summaries, redaction or provider tokenizer here.
+- If remaining run token budget is smaller than the output reserve + 1, the request is refused as `context_budget_exceeded` rather than silently shrinking the reserve.
+
+LANE NOTES
+- `RuntimeContextSettings` is exported from `yantra.context`; engine rejects anything else by type.
+- Tool schemas are accounted in the compiled budget but still travel through the gateway's typed `tools` channel; they are never duplicated as message text.
+- If runtime wiring later needs retries/continuations, compile at the same boundary so every attempt re-runs capacity checks; the digest is per-assembly, not cached.
+- Pre-existing uncommitted memory/skill work was present throughout (including newly appearing `src/yantra/memory/retrieval.py`); I left all of it untouched.
+
+session_id: local-bfdeb6688d7ed56ba7422e7391d4de55a08eda55eb500d2e0fcb71b06ab3a5e3
+EXIT=0

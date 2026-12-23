@@ -1,0 +1,469 @@
+FORCE lane artifact-persistence fresh session (context limit)
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -0,0 +1,608 @@
+│ +"""Principal-bound artifact publication, metadata and read leases on the main writer.
+│ +
+│ +Scope
+│ +-----
+│ +This module wires the reviewed artifact primitives
+│ +(:mod:`yantra.storage.artifact_bytes`, :mod:`yantra.storage.artifact_metadata`
+│ +and :mod:`yantra.storage.artifact_leases`) to the real single-writer SQLite
+│ +adapter:
+│ +
+│ +* migration 4 adds the artifact metadata and read-lease tables to the adapter's
+│ +  checksummed ledger. The statements below are frozen; migrations 1-3 keep their
+│ +  committed checksums and are never rewritten;
+│ +* ``publish`` performs the approved artifact transaction protocol in order:
+│ +  bytes are staged, validated, flushed and published by
+│ +  :class:`~yantra.storage.artifact_bytes.ArtifactByteStager` (which re-verifies
+│ +  existing bytes before treating them as a duplicate), and only afterwards does
+│ +  one ordinary writer command commit the owner/tenant-scoped metadata row with
+│ +  the producer's immutable lineage. Nothing is visible through metadata before
+│ +  that commit;
+│ +* tombstoning, lease acquisition and lease release are ordinary writer commands
+│ +  as well, so they serialise with every other write in this store and can never
+│ +  interleave with a publication commit;
+│ +* reads of committed metadata and leases use the bounded reader pool only.
+│ +
+│ +Trust boundary
+│ +--------------
+│ +* The authenticated ``Principal`` is supplied by the host and is the only
+│ +  source of owner and tenant. No operation accepts an owner, tenant, path,
+│ +  connection, SQL string or callback.
+│ +* The trusted clock is bound once by the host at ``SQLiteStorage.open`` and is
+│ +  sampled *inside* each writer command, on the writer thread, immediately
+│ +  before the metadata or lease transaction starts. A caller cannot supply or
+│ +  age a registration, issue, release or tombstone time.
+│ +* The artifact root is host-provisioned and absolute. It is opened once as a
+│ +  private, same-volume, no-follow directory tree. No path is ever accepted per
+│ +  operation and no path, directory identity or content reference is returned
+│ +  through the public surface.
+│ +* Publication returns typed evidence only (artifact id, digest, size, version,
+│ +  registration time, evidence digest and replay/dedup flags). A typed receipt
+│ +  is not proof of bytes by itself, so this module always composes it with the
+│ +  actual staged publish.
+│ +* Exact replay reuses the originally committed canonical evidence: when an
+│ +  active row already exists, its stored registration time is used again instead
+│ +  of a fresh one, so re-publishing the same bytes and lineage is idempotent
+│ +  rather than a conflict. Different lineage, size or digest is a conflict.
+│ +
+│ +What this module deliberately does not claim
+│ +--------------------------------------------
+│ +* It never unlinks, moves, truncates, sweeps or backs up bytes. A publication
+│ +  whose metadata commit fails leaves durable orphan bytes, exactly like a crash
+│ +  between publish and commit; only a later grace-aware sweep may collect them.
+│ +* A tombstone revokes metadata access immediately and is retained as pending
+│ +  cleanup evidence, but the physical bytes stay until a later purge proves
+│ +  eligibility.
+│ +* ``ArtifactByteReader`` and ``read_artifact_bytes`` are not wired here. The
+│ +  authorized read seam still requires its own host sampler and in-flight lease
+│ +  coverage.
+│ +* Disaster recovery is unchanged: the pre-migration snapshot covers the
+│ +  database file only, and this module does not add an artifact manifest.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import hashlib
+│ +import sqlite3
+│ +from collections.abc import Callable
+│ +from dataclasses import dataclass
+│ +from datetime import UTC, datetime, timedelta
+│ +from typing import Final, Protocol, TypeVar
+│ +from uuid import UUID
+│ +
+│ +from yantra.core.errors import StorageError
+│ +from yantra.core.identity import Principal
+│ +from yantra.core.lineage import Lineage
+│ +from yantra.storage.artifact_bytes import ArtifactByteReceipt, ArtifactByteStager
+│ +from yantra.storage.artifact_leases import (
+│ +    ArtifactLease,
+│ … omitted 530 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -78,11 +78,10 @@
+│      ArtifactLease,
+│      ArtifactLeaseRequest,
+│      acquire_artifact_lease,
+│ +    get_artifact_lease,
+│      release_artifact_lease,
+│ -    get_artifact_lease,
+│  )
+│  from yantra.storage.artifact_metadata import (
+│ -    ArtifactMetadataConflict,
+│      ArtifactMetadataNotFound,
+│      ArtifactMetadataRecord,
+│      ArtifactRegistrationRequest,
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -598,7 +598,6 @@
+│
+│  __all__ = [
+│      "ArtifactClockSource",
+│ -    "ArtifactMetadataConflict",
+│      "ArtifactPublication",
+│      "ArtifactStoreUnavailableError",
+│      "ArtifactWriter",
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -269,7 +269,7 @@
+│          raise ArtifactStoreUnavailableError(
+│              "no host artifact clock is configured for this store"
+│          )
+│ -    value = clock.now()
+│ +    value: object = clock.now()
+│      if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() != timedelta(0):
+│          raise ArtifactStoreUnavailableError(
+│              "the host artifact clock did not return timezone-aware UTC time"
+│ @@ -277,14 +277,13 @@
+│      return value.astimezone(UTC)
+│
+│
+│ -def _require_payload(payload: object) -> memoryview:
+│ -    """Accept only an in-memory payload and return one stable memory view."""
+│ -    if not isinstance(payload, (bytes, bytearray, memoryview)):
+│ -        raise TypeError("artifact payload must be bytes, bytearray or memoryview")
+│ -    view = memoryview(payload)
+│ -    if view.ndim != 1 or view.itemsize != 1:
+│ -        raise ValueError("artifact payload must be one-dimensional bytes")
+│ -    return view.cast("B") if view.format != "B" else view
+│ +def _require_payload(payload: object) -> bytes:
+│ +    """Accept only an in-memory byte payload and return an immutable copy."""
+│ +    if isinstance(payload, bytes):
+│ +        return payload
+│ +    if isinstance(payload, (bytearray, memoryview)):
+│ +        return bytes(payload)
+│ +    raise TypeError("artifact payload must be bytes, bytearray or memoryview")
+│
+│
+│  def _require_artifact_id(value: object) -> UUID:
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -281,8 +281,10 @@
+│      """Accept only an in-memory byte payload and return an immutable copy."""
+│      if isinstance(payload, bytes):
+│          return payload
+│ -    if isinstance(payload, (bytearray, memoryview)):
+│ +    if isinstance(payload, bytearray):
+│          return bytes(payload)
+│ +    if isinstance(payload, memoryview):
+│ +        return payload.tobytes()
+│      raise TypeError("artifact payload must be bytes, bytearray or memoryview")
+│
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -42,7 +42,13 @@
+│    ordinary writes under pressure, and admits a bounded critical settlement only
+│    after measuring that it fits — releasing the reserve at most once when that
+│    is the only way to commit, then refusing ordinary writes until the reserve has
+│ -  been recreated and verified.
+│ +  been recreated and verified;
+│ +* optional artifact publication, metadata and read leases through
+│ +  :mod:`yantra.storage.sqlite_artifacts`: migration 4 binds the frozen
+│ +  ``artifact_metadata`` and ``artifact_leases`` tables, and the bound
+│ +  :class:`~yantra.storage.sqlite_artifacts.SQLiteArtifactStore` stages and
+│ +  flushes bytes before one ordinary writer command commits the scoped metadata
+│ +  row.
+│
+│  Two versions are tracked separately: :data:`SCHEMA_VERSION` is the on-disk
+│  migration-ledger version reported by :attr:`SQLiteGuarantees.schema_version`,
+│ src/yantra/storage/sqlite.py
+│ @@ -68,6 +68,12 @@
+│    journal's settlement/pre-dispatch operations. The optional emergency reserve
+│    gates admission and settlement by measured space, and without a configured,
+│    verified reserve the journal cannot declare or admit new consequential work.
+│ +* Artifact bytes are staged by :mod:`yantra.storage.artifact_bytes`; that store
+│ +  is opened only when the host binds an ``artifact_root`` and a trusted
+│ +  ``artifact_clock`` at ``open``. Without them the ordinary data surface still
+│ +  works and every artifact publication or lease/tombstone transition fails
+│ +  closed. Orphan sweeping, physical purge, retention and artifact backup
+│ +  manifests stay outside this module.
+│  * It cannot encrypt the database file; OS ACLs and disk encryption remain host
+│    responsibilities.
+│  * It takes one verified snapshot before an upgrade but does not schedule or
+│ src/yantra/storage/sqlite.py
+│ @@ -118,6 +118,12 @@
+│      DiskReservePolicy,
+│      ReserveState,
+│      SpaceProbe,
+│ +)
+│ +from yantra.storage.artifact_bytes import ArtifactByteStager
+│ +from yantra.storage.sqlite_artifacts import (
+│ +    MIGRATION_4_STATEMENTS,
+│ +    ArtifactClockSource,
+│ +    SQLiteArtifactStore,
+│  )
+│  from yantra.storage.sqlite_effect_schema import MIGRATION_3_STATEMENTS
+│  from yantra.storage.sqlite_effects import EffectAuthoritySource, SQLiteEffectJournal
+│ src/yantra/storage/sqlite.py
+│ @@ -139,7 +139,7 @@
+│  # Version of the additive migration ledger stored in the database file. It is
+│  # independent of the shared persistence protocol version reported by
+│  # PersistenceCapabilities.schema_version.
+│ -SCHEMA_VERSION: Final = 3
+│ +SCHEMA_VERSION: Final = 4
+│  DEFAULT_WRITER_CAPACITY: Final = 128
+│  # Reserved settlement capacity (dream_build.md §12.8, "prototype 128 ordinary,
+│  # 32 settlement slots"). Only the internal settlement seam may use this lane;
+│ src/yantra/storage/sqlite.py
+│ @@ -110,6 +110,7 @@
+│  from yantra.core.identity import Principal
+│  from yantra.core.messages import Message
+│  from yantra.core.states import RunState
+│ +from yantra.storage.artifact_bytes import ArtifactByteStager
+│  from yantra.storage.base import SessionRecord
+│  from yantra.storage.disk_reserve import (
+│      DiskPressure,
+│ @@ -119,7 +120,6 @@
+│      ReserveState,
+│      SpaceProbe,
+│  )
+│ -from yantra.storage.artifact_bytes import ArtifactByteStager
+│  from yantra.storage.sqlite_artifacts import (
+│      MIGRATION_4_STATEMENTS,
+│      ArtifactClockSource,
+│ src/yantra/storage/sqlite.py
+│ @@ -360,12 +360,17 @@
+│  # imported from the live effect-journal setup tuple: migration 3 records this
+│  # checksum forever, so a later effect-journal change must never rewrite it.
+│  _MIGRATION_3_CHECKSUM: Final = _statements_checksum(MIGRATION_3_STATEMENTS)
+│ +# Migration 4 adds the artifact metadata and read-lease tables. Its statements
+│ +# are frozen in ``sqlite_artifacts`` for the same reason: the recorded checksum
+│ +# must describe exactly what an existing database already applied.
+│ +_MIGRATION_4_CHECKSUM: Final = _statements_checksum(MIGRATION_4_STATEMENTS)
+│
+│  # version -> (statements, checksum). Applied versions are never rewritten.
+│  _MIGRATIONS: Final[Mapping[int, tuple[tuple[str, ...], str]]] = {
+│      1: (_SCHEMA_STATEMENTS, _SCHEMA_CHECKSUM),
+│      2: (_MIGRATION_2_STATEMENTS, _MIGRATION_2_CHECKSUM),
+│      3: (MIGRATION_3_STATEMENTS, _MIGRATION_3_CHECKSUM),
+│ +    4: (MIGRATION_4_STATEMENTS, _MIGRATION_4_CHECKSUM),
+│  }
+│  _MIGRATION_CHECKSUMS: Final[Mapping[int, str]] = {
+│      version: checksum for version, (_statements, checksum) in _MIGRATIONS.items()
+│ src/yantra/storage/sqlite.py
+│ @@ -392,6 +392,8 @@
+│      }
+│  )
+│
+│ +_ARTIFACT_TABLES: Final[frozenset[str]] = frozenset({"artifact_metadata", "artifact_leases"})
+│ +
+│  _REQUIRED_TABLES: Final[frozenset[str]] = (
+│      frozenset(
+│          {
+│ @@ -406,6 +408,7 @@
+│          }
+│      )
+│      | _EFFECT_TABLES
+│ +    | _ARTIFACT_TABLES
+│  )
+│
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -1909,10 +1909,14 @@
+│          soft_limit_bytes: int,
+│          reserve_gate: _ReserveGate | None,
+│          effect_authority: EffectAuthoritySource | None = None,
+│ +        artifact_stager: ArtifactByteStager | None = None,
+│ +        artifact_clock: ArtifactClockSource | None = None,
+│      ) -> None:
+│          self.path = Path(path)
+│          self.guarantees = guarantees
+│          self.effect_authority = effect_authority
+│ +        self.artifact_stager = artifact_stager
+│ +        self.artifact_clock = artifact_clock
+│          self._loop = loop
+│          self._writer_capacity = writer_capacity
+│          self._critical_capacity = guarantees.critical_writer_capacity
+│ src/yantra/storage/sqlite.py
+│ @@ -1996,6 +1996,8 @@
+│          finally:
+│              if self._reserve_gate is not None:
+│                  self._reserve_gate.close()
+│ +            if self.artifact_stager is not None:
+│ +                self.artifact_stager.close()
+│
+│      async def close(self) -> None:
+│          if self._close_task is None:
+│ src/yantra/storage/sqlite.py
+│ @@ -2234,6 +2234,28 @@
+│          """
+│          return SQLiteEffectJournal(self._engine, self._principal, self._engine.effect_authority)
+│
+│ +    @property
+│ +    def artifacts(self) -> SQLiteArtifactStore:
+│ +        """Return the principal-bound artifact store for this view.
+│ +
+│ +        Publication stages, validates and flushes bytes on a worker thread and
+│ +        then commits the owner/tenant-scoped metadata row with one ordinary
+│ +        writer command; tombstone, lease acquisition and lease release are
+│ +        ordinary writer commands too. Reads use the bounded reader pool. No
+│ +        operation accepts a callback, path, key or connection: the artifact
+│ +        root and trusted clock are bound once by the host at ``open``.
+│ +
+│ +        When the host did not bind both, the store still exists so callers can
+│ +        read already-committed metadata, but every mutating artifact operation
+│ +        fails closed with a typed unavailable error.
+│ +        """
+│ +        return SQLiteArtifactStore(
+│ +            self._engine,
+│ +            self._principal,
+│ +            stager=self._engine.artifact_stager,
+│ +            clock=self._engine.artifact_clock,
+│ +        )
+│ +
+│
+│  async def _wait_after_cancellation[T](task: asyncio.Task[T]) -> None:
+│      while not task.done():
+│ src/yantra/storage/sqlite.py
+│ @@ -2294,6 +2294,8 @@
+│          wal_soft_limit_bytes: int = DEFAULT_WAL_SOFT_LIMIT_BYTES,
+│          emergency_reserve: SQLiteReserveConfig | None = None,
+│          effect_authority: EffectAuthoritySource | None = None,
+│ +        artifact_root: str | os.PathLike[str] | None = None,
+│ +        artifact_clock: ArtifactClockSource | None = None,
+│      ) -> SQLiteStorage:
+│          """Open or initialize a durable local database without blocking the loop.
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -2316,6 +2316,14 @@
+│          It is bound once here, never accepted per operation; when omitted the
+│          ordinary data surface still works but every effect operation fails
+│          closed with a typed unavailable error.
+│ +
+│ +        `artifact_root` and `artifact_clock` enable artifact publication,
+│ +        tombstones and read leases. The root must be an absolute, existing,
+│ +        private directory on one volume; it is validated and opened before the
+│ +        database is touched, so a bad root never triggers a migration. The
+│ +        clock is sampled on the writer thread inside each artifact write. When
+│ +        either is omitted the data surface is unchanged and every mutating
+│ +        artifact operation fails closed.
+│          """
+│          if writer_capacity < 1:
+│              raise ValueError("writer_capacity must be at least 1")
+│ @@ -2327,30 +2335,42 @@
+│              raise ValueError("wal_soft_limit_bytes must exceed wal_checkpoint_bytes")
+│          effective_readers = min(reader_pool_size, MAX_READER_POOL_SIZE)
+│          loop = asyncio.get_running_loop()
+│ -        startup = asyncio.create_task(
+│ -            asyncio.to_thread(
+│ -                _initialize_engine,
+│ -                Path(path),
+│ -                loop,
+│ -                writer_capacity,
+│ -                effective_readers,
+│ -                allow_rollback_journal,
+│ -                wal_checkpoint_bytes,
+│ -                wal_soft_limit_bytes,
+│ -                emergency_reserve,
+│ -                effect_authority,
+│ +        artifact_stager: ArtifactByteStager | None = None
+│ +        if artifact_root is not None:
+│ +            # Validate and create the private store layout off the loop before
+│ +            # any database migration runs; a rejected root fails the open.
+│ +            artifact_stager = await asyncio.to_thread(ArtifactByteStager.open, artifact_root)
+│ +        try:
+│ +            startup = asyncio.create_task(
+│ +                asyncio.to_thread(
+│ +                    _initialize_engine,
+│ +                    Path(path),
+│ +                    loop,
+│ +                    writer_capacity,
+│ +                    effective_readers,
+│ +                    allow_rollback_journal,
+│ +                    wal_checkpoint_bytes,
+│ +                    wal_soft_limit_bytes,
+│ +                    emergency_reserve,
+│ +                    effect_authority,
+│ +                    artifact_stager,
+│ +                    artifact_clock,
+│ +                )
+│              )
+│ -        )
+│ -        try:
+│ -            engine = await asyncio.shield(startup)
+│ -        except asyncio.CancelledError:
+│ -            # The thread may have opened a writer and reader pool. Take
+│ -            # ownership of their shutdown even when the opening caller exits.
+│ -            await _wait_after_cancellation(startup)
+│ -            if not startup.cancelled() and startup.exception() is None:
+│ -                shutdown = asyncio.create_task(startup.result().close())
+│ -                await _wait_after_cancellation(shutdown)
+│ -                shutdown.result()
+│ +            try:
+│ +                engine = await asyncio.shield(startup)
+│ +            except asyncio.CancelledError:
+│ +                # The thread may have opened a writer and reader pool. Take
+│ +                # ownership of their shutdown even when the opening caller exits.
+│ +                await _wait_after_cancellation(startup)
+│ +                if not startup.cancelled() and startup.exception() is None:
+│ +                    shutdown = asyncio.create_task(startup.result().close())
+│ +                    await _wait_after_cancellation(shutdown)
+│ +                    shutdown.result()
+│ +                raise
+│ +        except BaseException:
+│ +            if artifact_stager is not None:
+│ +                artifact_stager.close()
+│              raise
+│ … omitted 2 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite.py
+│ @@ -2517,6 +2517,8 @@
+│      wal_soft_limit_bytes: int,
+│      reserve_config: SQLiteReserveConfig | None,
+│      effect_authority: EffectAuthoritySource | None,
+│ +    artifact_stager: ArtifactByteStager | None,
+│ +    artifact_clock: ArtifactClockSource | None,
+│  ) -> _SQLiteEngine:
+│      database_path = _validated_database_path(path)
+│      setup: sqlite3.Connection | None = None
+│ src/yantra/storage/sqlite.py
+│ @@ -2575,6 +2575,8 @@
+│              soft_limit_bytes=wal_soft_limit_bytes,
+│              reserve_gate=reserve_gate,
+│              effect_authority=effect_authority,
+│ +            artifact_stager=artifact_stager,
+│ +            artifact_clock=artifact_clock,
+│          )
+│          try:
+│              engine.start()
+│ src/yantra/storage/sqlite.py
+│ @@ -2597,12 +2597,14 @@
+│
+│
+│  __all__ = [
+│ +    "ArtifactClockSource",
+│      "BoundSQLiteStorage",
+│      "DEFAULT_RESERVE_CRITICAL_DEMAND_BYTES",
+│      "DEFAULT_RESERVE_ORDINARY_DEMAND_BYTES",
+│      "DEFAULT_WAL_CHECKPOINT_BYTES",
+│      "DEFAULT_WAL_SOFT_LIMIT_BYTES",
+│      "EffectAuthoritySource",
+│ +    "SQLiteArtifactStore",
+│      "SQLiteBusyError",
+│      "SQLiteClosedError",
+│      "SQLiteCorruptError",
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -120,9 +120,10 @@
+│          assert guarantees.busy_timeout_ms == 2000
+│          assert guarantees.wal_autocheckpoint_pages == 1000
+│          # On-disk migration ledger: baseline v1, the additive transition
+│ -        # migration (v2) and the additive effect-journal migration (v3). The
+│ -        # shared persistence protocol version is separate.
+│ -        assert guarantees.schema_version == 3
+│ +        # migration (v2), the additive effect-journal migration (v3) and the
+│ +        # additive artifact metadata/lease migration (v4). The shared
+│ +        # persistence protocol version is separate.
+│ +        assert guarantees.schema_version == 4
+│          assert guarantees.lock_probe_verified is True
+│          assert guarantees.writer_capacity == 128
+│          assert guarantees.reader_pool_size == 4
+│ tests/unit/test_v1_sqlite_transitions.py
+│ @@ -228,7 +228,7 @@
+│          # Shared persistence protocol version, not the on-disk ledger version.
+│          assert capabilities.schema_version == SUPPORTED_BACKEND_SCHEMA_VERSION
+│          assert storage.guarantees.schema_version == sqlite.SCHEMA_VERSION  # pyright: ignore[reportPrivateUsage]
+│ -        assert storage.guarantees.schema_version == 3
+│ +        assert storage.guarantees.schema_version == 4
+│
+│
+│  @pytest.mark.asyncio
+
+session_id: local-6553c45ce2d0184e67bc1b167744e7681ef2492f6d71c0246241eb8cc587df41
+EXIT=130

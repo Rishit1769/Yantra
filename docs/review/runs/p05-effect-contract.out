@@ -1,0 +1,392 @@
+FORCE lane effect-recovery fresh session (new lane)
+│ tests/unit/test_v1_effect_contract.py
+│ @@ -0,0 +1,658 @@
+│ +"""Red-first contracts for the durable effect journal (spec 12.5 / 13.4)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from datetime import UTC, datetime
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.core.serialization import CanonicalJSONLimitError
+│ +from yantra.storage.effect_contract import (
+│ +    MAX_EFFECT_ATTEMPTS,
+│ +    ApprovalConsumption,
+│ +    ApprovalState,
+│ +    AttemptState,
+│ +    AuthorizeAttemptReceipt,
+│ +    AuthorizeAttemptRequest,
+│ +    BatchContinuation,
+│ +    DispatchClaim,
+│ +    DispatchClaimState,
+│ +    EffectAttempt,
+│ +    EffectBinding,
+│ +    EffectEvidence,
+│ +    EffectState,
+│ +    EvidenceKind,
+│ +    LeaseFence,
+│ +    LogicalEffect,
+│ +    OutboundIntent,
+│ +    ReceiptOutcome,
+│ +    RedeemClaimReceipt,
+│ +    RedeemClaimRequest,
+│ +    RetryAuthority,
+│ +    SettlementConflict,
+│ +    SettlementReceipt,
+│ +    SettleAttemptReceipt,
+│ +    SettleAttemptRequest,
+│ +    TransactionKind,
+│ +    UncertaintyReason,
+│ +    approval_transition_allowed,
+│ +    attempt_transition_allowed,
+│ +    claim_transition_allowed,
+│ +    effect_contract_digest,
+│ +    effect_transition_allowed,
+│ +    require_effect_transition,
+│ +    settlement_is_exact_replay,
+│ +)
+│ +from yantra.tools.policy import (
+│ +    CanonicalResource,
+│ +    EffectClass,
+│ +    ExactPolicyDecision,
+│ +    GrantProposal,
+│ +    PolicyEffect,
+│ +    PolicyReason,
+│ +    ResourceKind,
+│ +    proposal_digest,
+│ +)
+│ +
+│ +OWNER = UUID("00000000-0000-4000-8000-0000000000a1")
+│ +TENANT = UUID("00000000-0000-4000-8000-0000000000a2")
+│ +RUN = UUID("00000000-0000-4000-8000-0000000000a3")
+│ +TASK = UUID("00000000-0000-4000-8000-0000000000a4")
+│ +EFFECT = UUID("00000000-0000-4000-8000-0000000000a5")
+│ +INVOCATION = UUID("00000000-0000-4000-8000-0000000000a6")
+│ +CLAIM = UUID("00000000-0000-4000-8000-0000000000a7")
+│ +CLAIM_HOLDER = UUID("00000000-0000-4000-8000-0000000000a8")
+│ +APPROVAL = UUID("00000000-0000-4000-8000-0000000000a9")
+│ +OTHER_ID = UUID("00000000-0000-4000-8000-0000000000b1")
+│ +
+│ +POLICY = "v1"
+│ +ACCOUNT = "synthetic-account"
+│ +SCOPE = "mail.send"
+│ +DIGEST_A = "a" * 64
+│ +DIGEST_B = "b" * 64
+│ +EVIDENCE = "c" * 64
+│ +T0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│ +T_EXPIRES = datetime(2026, 1, 1, 12, 5, tzinfo=UTC)
+│ +T_LATER = datetime(2026, 1, 1, 12, 10, tzinfo=UTC)
+│ … omitted 580 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/effect_contract.py
+│ @@ -0,0 +1,980 @@
+│ +"""Immutable effect-journal transaction contracts (specification 12.5 and 13.4).
+│ +
+│ +The durable effect journal splits one consequential action across three commits:
+│ +
+│ +* Transaction A (``AuthorizeAttemptRequest``/``AuthorizeAttemptReceipt``) revalidates
+│ +  the exact proposal, consumes one approval, records the attempt and mints the
+│ +  single-use dispatch claim.
+│ +* Transaction B (``RedeemClaimRequest``/``RedeemClaimReceipt``) redeems the claim
+│ +  once against the current fence and policy, and persists outbound intent before
+│ +  the network boundary is crossed.
+│ +* Transaction C (``SettleAttemptRequest``/``SettleAttemptReceipt``) records one
+│ +  receipt, attempt/effect settlement, event and batch cursor.
+│ +
+│ +This module defines data shapes and fail-closed transition predicates only. It
+│ +does not persist records, mint live claims, dispatch effects, or integrate with
+│ +the runtime. The existing process-local ``ExecutionAuthorization`` claim in
+│ +``yantra.tools.execution`` remains a separate, non-durable API.
+│ +
+│ +Records intentionally carry no raw arguments or credential payloads: proposal
+│ +and evidence are represented by canonical digests, and every timestamp must be
+│ +timezone-aware UTC.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Mapping
+│ +from datetime import UTC, datetime, timedelta
+│ +from enum import StrEnum
+│ +from typing import Annotated, Final, Literal
+│ +from uuid import UUID
+│ +
+│ +from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue, StrictBool, model_validator
+│ +
+│ +from yantra.core.serialization import canonical_json_digest
+│ +from yantra.tools.policy import (
+│ +    AccountRef,
+│ +    CanonicalResource,
+│ +    EffectClass,
+│ +    ExactPolicyDecision,
+│ +    GrantProposal,
+│ +    PolicyEffect,
+│ +    PolicyVersion,
+│ +    Sha256Digest,
+│ +    proposal_digest,
+│ +)
+│ +
+│ +EFFECT_CONTRACT_SCHEMA_VERSION: Final = "storage.effect-journal/1"
+│ +MAX_EFFECT_ATTEMPTS: Final = 8
+│ +MAX_EFFECT_DOCUMENT_BYTES: Final = 65_536
+│ +MAX_EFFECT_DOCUMENT_DEPTH: Final = 16
+│ +MAX_EFFECT_DOCUMENT_ITEMS: Final = 256
+│ +
+│ +
+│ +class EffectContractError(ValueError):
+│ +    """Rejected effect-journal transition, binding, or replay; messages are payload-free."""
+│ +
+│ +
+│ +class SettlementConflict(EffectContractError):
+│ +    """A different settlement is already recorded for the same attempt."""
+│ +
+│ +
+│ +class EffectState(StrEnum):
+│ +    """Logical effect lifecycle; durable state survives retries and recovery runs."""
+│ +
+│ +    PROPOSED = "proposed"
+│ +    AUTHORIZED = "authorized"
+│ +    IN_PROGRESS = "in_progress"
+│ +    ACCEPTED = "accepted"
+│ +    CONFIRMED = "confirmed"
+│ +    PARTIAL = "partial"
+│ +    FAILED = "failed"
+│ +    UNKNOWN = "unknown"
+│ +    RECONCILING = "reconciling"
+│ +    DENIED = "denied"
+│ +    CANCELLED = "cancelled"
+│ +
+│ +
+│ +class AttemptState(StrEnum):
+│ … omitted 902 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/effect_contract.py
+│ @@ -717,8 +717,10 @@
+│      def authorization_binds_exact_identity(self) -> AuthorizeAttemptRequest:
+│          if self.principal_id != self.effect.binding.owner_id:
+│              raise ValueError("principal does not own the effect binding")
+│ -        if self.effect.state is not EffectState.PROPOSED:
+│ -            raise ValueError("authorization requires a PROPOSED logical effect")
+│ +        if self.effect.state not in {EffectState.PROPOSED, EffectState.AUTHORIZED}:
+│ +            raise ValueError("authorization requires a PROPOSED or retryable AUTHORIZED effect")
+│ +        if self.effect.state is EffectState.AUTHORIZED and self.effect.current_attempt_sequence < 1:
+│ +            raise ValueError("a retryable effect must record its current attempt")
+│          bound_digest = proposal_digest(self.proposal, self.effect.binding.policy_version)
+│          if self.decision.policy_version != self.effect.binding.policy_version:
+│              raise ValueError("decision policy version does not match the effect binding")
+│ tests/unit/test_v1_effect_contract.py
+│ @@ -296,7 +296,9 @@
+│
+│  def test_invalid_receipt_outcome_enum_is_rejected() -> None:
+│      with pytest.raises(ValidationError):
+│ -        receipt(ReceiptOutcome.ACCEPTED, outcome="delivered")
+│ +        SettlementReceipt.model_validate(
+│ +            {**receipt(ReceiptOutcome.ACCEPTED).model_dump(), "outcome": "delivered"}
+│ +        )
+│
+│
+│  # --- owner and version bindings ---------------------------------------------
+│ tests/unit/test_v1_effect_contract.py
+│ @@ -322,7 +322,11 @@
+│  def test_proposal_account_must_match_binding() -> None:
+│      candidate = proposal(account="other-account")
+│      with pytest.raises(ValidationError, match="account"):
+│ -        authorize_request(proposal=candidate, decision=decision(candidate))
+│ +        authorize_request(
+│ +            proposal=candidate,
+│ +            decision=decision(candidate),
+│ +            effect=logical_effect(proposal=candidate),
+│ +        )
+│
+│
+│  def test_external_write_requires_account_binding() -> None:
+│ src/yantra/storage/effect_contract.py
+│ @@ -763,6 +763,7 @@
+│          return self
+│
+│      def digest(self) -> Sha256Digest:
+│ +        bound_digest = proposal_digest(self.proposal, self.effect.binding.policy_version)
+│          return effect_contract_digest(
+│              {
+│                  "approval_id": str(self.approval.approval_id),
+│ @@ -773,7 +774,7 @@
+│                  "expected_version": self.expected_version,
+│                  "lease_fence": _fence_document(self.lease_fence),
+│                  "principal_id": str(self.principal_id),
+│ -                "proposal_digest": proposal_digest(self.proposal, self.effect.binding.policy_version),
+│ +                "proposal_digest": bound_digest,
+│                  "transaction": self.transaction.value,
+│              }
+│          )
+│ tests/unit/test_v1_effect_contract.py
+│ @@ -451,7 +451,9 @@
+│      with pytest.raises(SettlementConflict, match="different settlement"):
+│          settlement_is_exact_replay(committed, receipt(ReceiptOutcome.CONFIRMED))
+│      with pytest.raises(ValueError, match="different attempts"):
+│ -        settlement_is_exact_replay(committed, receipt(ReceiptOutcome.ACCEPTED, invocation_id=OTHER_ID))
+│ +        settlement_is_exact_replay(
+│ +            committed, receipt(ReceiptOutcome.ACCEPTED, invocation_id=OTHER_ID)
+│ +        )
+│
+│
+│  def test_settlement_receipt_hides_raw_arguments_and_credentials() -> None:
+│ tests/unit/test_v1_effect_contract.py
+│ @@ -553,26 +553,31 @@
+│
+│
+│  def test_retry_authority_is_bounded_and_digest_bound() -> None:
+│ +    effect_digest = proposal_digest(proposal(), POLICY)
+│      authority = RetryAuthority(
+│ -        proposal_digest=proposal_digest(proposal(), POLICY),
+│ +        proposal_digest=effect_digest,
+│          policy_version=POLICY,
+│          max_attempts=3,
+│          expires_at=T_LATER,
+│      )
+│      assert authority.permits(
+│ -        attempt_sequence=2, at=T0, effect_digest=proposal_digest(proposal(), POLICY), policy_version=POLICY
+│ +        attempt_sequence=2, at=T0, effect_digest=effect_digest, policy_version=POLICY
+│      )
+│      assert not authority.permits(
+│ -        attempt_sequence=1, at=T0, effect_digest=proposal_digest(proposal(), POLICY), policy_version=POLICY
+│ +        attempt_sequence=1, at=T0, effect_digest=effect_digest, policy_version=POLICY
+│      )
+│      assert not authority.permits(
+│ -        attempt_sequence=4, at=T0, effect_digest=proposal_digest(proposal(), POLICY), policy_version=POLICY
+│ -    )
+│ -    assert not authority.permits(attempt_sequence=2, at=T_LATER, effect_digest=proposal_digest(proposal(), POLICY), policy_version=POLICY)
+│ -    assert not authority.permits(attempt_sequence=2, at=T0, effect_digest=DIGEST_B, policy_version=POLICY)
+│ +        attempt_sequence=4, at=T0, effect_digest=effect_digest, policy_version=POLICY
+│ +    )
+│ +    assert not authority.permits(
+│ +        attempt_sequence=2, at=T_LATER, effect_digest=effect_digest, policy_version=POLICY
+│ +    )
+│ +    assert not authority.permits(
+│ +        attempt_sequence=2, at=T0, effect_digest=DIGEST_B, policy_version=POLICY
+│ +    )
+│      with pytest.raises(ValidationError):
+│          RetryAuthority(
+│ -            proposal_digest=proposal_digest(proposal(), POLICY),
+│ +            proposal_digest=effect_digest,
+│              policy_version=POLICY,
+│              max_attempts=MAX_EFFECT_ATTEMPTS + 1,
+│              expires_at=T_LATER,
+│ docs/architecture/effect-journal-contract.md
+│ @@ -0,0 +1,128 @@
+│ +# Effect journal transaction contracts
+│ +
+│ +Status: implemented and tested as fixture-only data contracts
+│ +(`yantra.storage.effect_contract`, specification 12.5 and 13.4). No storage
+│ +adapter, claim issuance or runtime dispatch is implemented by this module.
+│ +Durable SQLite/Prisma writers, live claim minting and engine integration remain
+│ +future work.
+│ +
+│ +## Purpose
+│ +
+│ +A consequential external action cannot be one database transaction: the network
+│ +call sits between two commits. The effect journal therefore splits the action
+│ +into three commits, and this module defines the immutable request/receipt
+│ +shapes each commit exchanges:
+│ +
+│ +1. **Transaction A — authorize.** Revalidate the exact proposal, policy
+│ +   version, approval, lease fence and deadline; record the attempt; mint the
+│ +   single-use dispatch claim. `AuthorizeAttemptRequest` /
+│ +   `AuthorizeAttemptReceipt`.
+│ +2. **Transaction B — redeem.** Redeem the claim once against the current fence,
+│ +   expiry and policy, and persist outbound intent before crossing the external
+│ +   boundary. `RedeemClaimRequest` / `RedeemClaimReceipt`.
+│ +3. **Transaction C — settle.** Store the receipt, settle the attempt and
+│ +   logical effect, and advance the event/cursor. `SettleAttemptRequest` /
+│ +   `SettleAttemptReceipt`.
+│ +
+│ +Each request carries a `TransactionKind` discriminator and a canonical digest;
+│ +the three shapes are not interchangeable and their digests differ even when
+│ +they reference the same attempt.
+│ +
+│ +## Identity and bindings
+│ +
+│ +- `EffectBinding` pins owner, tenant, run, task, account, policy version and
+│ +  authority epoch. It is written once and never rewritten by retries or
+│ +  recovery runs.
+│ +- `LogicalEffect.effect_id` is the stable logical effect ID; it survives retries
+│ +  and linked recovery runs. `LogicalEffect.digest()` is stable across equivalent
+│ +  construction and changes when a bound field changes.
+│ +- `EffectAttempt.invocation_id` is new for every external attempt, and
+│ +  `sequence` is bounded by `MAX_EFFECT_ATTEMPTS` (8). The same effect may have
+│ +  several attempts but only one effect identity.
+│ +- `DispatchClaim` binds the proposal digest, claim expiry, lease fence
+│ +  (holder, fence and expiry), effect, invocation and attempt sequence. Its
+│ +  `digest()` covers all of those fields.
+│ +- Transaction A rejects a principal that does not own the binding, a decision
+│ +  or logical effect whose policy version or proposal digest disagrees, a
+│ +  denied decision, an account mismatch, an expired fence or approval, a
+│ +  non-`GRANTED` approval (including `CONSUMED`), and retries without explicit
+│ +  bounded `RetryAuthority`.
+│ +
+│ +## Receipt evidence
+│ +
+│ +`SettlementReceipt` combines one `ReceiptOutcome` with an `EffectEvidence` kind:
+│ +
+│ +| Outcome | Permitted evidence | Meaning |
+│ +|---|---|---|
+│ +| `ACCEPTED` | `PROVIDER_ACKNOWLEDGED` | Provider acknowledged; completion is not verified. |
+│ +| `CONFIRMED` | `PROVIDER_CONFIRMED` | Provider evidence confirms completion. |
+│ +| `PARTIAL` | `PROVIDER_ACKNOWLEDGED` / `PROVIDER_CONFIRMED` | Some of the intended effect exists. |
+│ +| `FAILED` | `PRE_DISPATCH_FAILED` (trusted executor proof) / `PROVIDER_REJECTED` | No effect, or a definitive provider refusal. |
+│ +| `UNKNOWN` | `DISPATCH_UNCERTAIN` | Outcome cannot be proven; reconciliation required. |
+│ +
+│ +Properties make the distinction explicit:
+│ +
+│ +- `completion_confirmed` is true only for `CONFIRMED`.
+│ +- `needs_reconciliation` is true only for `UNKNOWN`.
+│ +- `permits_automatic_retry` is true only for `FAILED` with a trusted
+│ +  pre-dispatch proof, and even then only under a matching `RetryAuthority`.
+│ +
+│ +An `UNKNOWN` receipt requires an `UncertaintyReason`. A `PRE_DISPATCH_FAILED`
+│ +evidence record requires `trusted_executor=True` and must not carry a provider
+│ +reference. Receipts, evidence and claims contain digests and bounded provider
+│ +references only — never raw arguments, payloads or credentials.
+│ +
+│ +## Replay and conflict
+│ +
+│ +`settlement_is_exact_replay(committed, incoming)` returns `True` only for a
+│ +byte-identical receipt digest for the same effect/invocation/attempt. Replaying
+│ … omitted 50 diff line(s) across 1 additional file(s)/section(s)
+Done. Effect-journal contracts are implemented, tested and documented; nothing committed or pushed.
+
+Files (only these three touched)
+  src/yantra/storage/effect_contract.py (new, 38 KB)
+  tests/unit/test_v1_effect_contract.py (new, 42 tests)
+  docs/architecture/effect-journal-contract.md (new)
+
+What was defined
+  - EffectBinding (owner/tenant/run/task/account/policy/authority epoch), LogicalEffect with stable effect_id and stable digest(), EffectAttempt with fresh invocation_id and bounded sequence (max 8).
+  - DispatchClaim binding proposal digest, expiry and LeaseFence(holder, fence, expiry); claim digest covers all fields.
+  - A/B/C shapes: AuthorizeAttemptRequest/Receipt (PROPOSED or retryable AUTHORIZED effect -> AUTHORIZED + CLAIMED attempt + ISSUED claim), RedeemClaimRequest/Receipt (ISSUED -> REDEEMED, IN_PROGRESS effect, OutboundIntent persisted), SettleAttemptRequest/Receipt (receipt + RECEIPT_RECORDED attempt + cursor; effect_state derived from outcome).
+  - Evidence: ACCEPTED (provider acknowledged), CONFIRMED (provider confirmed), PARTIAL, FAILED (trusted pre-dispatch proof or provider rejection), UNKNOWN (dispatch-uncertain plus mandatory UncertaintyReason). Properties completion_confirmed / needs_reconciliation / permits_automatic_retry encode the distinction.
+  - Fail-closed transition maps and require_* helpers for effect, attempt, approval and claim states; UNKNOWN -> RECONCILING -> resolved; terminal states refuse further movement.
+  - Exact replay: settlement_is_exact_replay returns True only for identical receipt digests; divergent settlement raises SettlementConflict.
+  - All digests go through yantra.core.serialization canonical JSON with schema "storage.effect-journal/1" and 64 KiB / depth 16 / 256-item limits. Three transaction kinds are Literal-discriminated and produce distinct digests.
+  - No raw arguments, payloads or credentials: proposals/evidence are digests plus bounded provider references; timestamps must be aware UTC.
+
+Verification actually run (uv, macOS)
+  - Red first: pytest failed with ModuleNotFoundError before implementation.
+  - uv run pytest tests/unit/test_v1_effect_contract.py -q -> 42 passed.
+  - Adjacent contracts: effect + tool_policy + execution_boundary + storage -> 93 passed.
+  - uv run pytest -q (full tree) -> 1355 passed in 4.93s.
+  - uv run ruff check <both files> -> All checks passed; ruff format --check -> already formatted.
+  - uv run pyright src/yantra/storage/effect_contract.py (strict) -> 0 errors.
+
+Open integration
+  - No storage adapter, SQLite/Prisma writer, claim minting/signing, retention, reconciliation or engine wiring; those remain follow-on units and must prove atomicity/crash evidence against these shapes.
+  - Runtime ExecutionAuthorization claims stay process-local and separate, as decided.
+  - I did not touch the other workers' untracked files (sqlite.py, transitions.py, persistence service docs/tests) or the pre-existing dream_build.md status-line diff.
+
+LANE NOTES
+  - Assumption: a retried attempt is authorized while the logical effect is AUTHORIZED with current_attempt_sequence >= 1; FAILED remains terminal for the effect, and only a proven pre-dispatch attempt failure plus RetryAuthority permits a new attempt. If the orchestrator prefers effect state FAILED -> AUTHORIZED for retries, the transition map and one validator branch need a deliberate change.
+  - B's committed attempt state is REDEEMED (intent persisted before the boundary); OUTBOUND_STARTED exists in the transition map for the executor's post-boundary evidence path.
+  - digests are method-based (no stored digest field), so storage workers should persist digest() results in their columns if they need stored evidence.
+
+session_id: local-d5f712815dfebe59ab280d3cf99b27e67f0eff73ec568641bf6d4bddf213581e
+EXIT=0

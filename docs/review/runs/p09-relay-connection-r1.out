@@ -1,0 +1,434 @@
+FORCE lane remote resuming local-a2e14cf14894f395cd5b353dc4ba16da3965fe9d3d19a641f9ed6341fa5d98dc
+↻ Resumed session local-a2e14cf14894f395cd5b353dc4ba16da3965fe9d3d19a641f9ed6341fa5d98dc (1 user message, 71 total messages)
+│ src/yantra/remote/connection.py
+│ @@ -0,0 +1,1167 @@
+│ +"""Host-side outbound authenticated relay connection (spec 21.4, 21.5, 21.7).
+│ +
+│ +The host always dials out over authenticated TLS; it never opens an inbound
+│ +listening socket. ``cryptography`` and ``websockets`` are optional ``remote``
+│ +extra dependencies imported lazily so ``import yantra.remote`` works without
+│ +installing the extra.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import base64
+│ +import hashlib
+│ +import importlib
+│ +import re
+│ +from collections.abc import Awaitable, Callable
+│ +from dataclasses import dataclass
+│ +from datetime import datetime, timedelta
+│ +from enum import StrEnum
+│ +from typing import Annotated, Any, Literal, Protocol
+│ +from urllib.parse import urlsplit
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
+│ +from pydantic import SecretStr
+│ +
+│ +from yantra.core.errors import YantraError
+│ +from yantra.remote.contracts import (
+│ +    MAX_CONTENT_REFS,
+│ +    MAX_SAFE_TEXT,
+│ +    BoundedRemoteId,
+│ +    DecisionOutcome,
+│ +    RemoteEnvelope,
+│ +    RemoteResult,
+│ +    make_safe_result,
+│ +)
+│ +from yantra.remote.ingress import RemoteDecision, RemoteIngress
+│ +from yantra.security.credentials import CredentialManager, CredentialUnavailableError
+│ +
+│ +MAX_FRAME_BYTES = 256 * 1024
+│ +DEFAULT_HEARTBEAT_INTERVAL = 30.0
+│ +MISSED_HEARTBEATS_OFFLINE = 2
+│ +MIN_BACKOFF_SECONDS = 1.0
+│ +MAX_BACKOFF_SECONDS = 60.0
+│ +MAX_RELAY_QUEUE_ITEMS = 64
+│ +DEFAULT_RELAY_QUEUE_BYTES = 256 * 1024
+│ +DEFAULT_RELAY_QUEUE_TTL = timedelta(minutes=5)
+│ +DEFAULT_KEYRING_SERVICE = "yantra-remote-instance"
+│ +_MAX_BACKOFF_EXPONENT = 30
+│ +_MAX_B64_BODY_LENGTH = 128 * 1024
+│ +
+│ +_HEX64 = r"^[0-9a-f]{64}$"
+│ +_HEX128 = r"^[0-9a-f]{128}$"
+│ +_INSTANCE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$")
+│ +_RELAY_TIME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,63}$")
+│ +
+│ +
+│ +class RelayConnectionError(YantraError):
+│ +    """Base error for outbound relay connection failures."""
+│ +
+│ +    code = "relay_connection_error"
+│ +
+│ +
+│ +class RelayProtocolError(RelayConnectionError):
+│ +    """Malformed, unexpected or unauthenticated relay protocol message."""
+│ +
+│ +    code = "relay_protocol_error"
+│ +
+│ +
+│ +class RelaySecurityError(RelayConnectionError):
+│ +    """Handshake authentication, key storage or key rotation refusal."""
+│ +
+│ +    code = "relay_security_error"
+│ +
+│ +
+│ +class RelayState(StrEnum):
+│ +    """Lifecycle state of the host relay connection."""
+│ +
+│ +    DISCONNECTED = "disconnected"
+│ … omitted 1089 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/remote/__init__.py
+│ @@ -8,6 +8,40 @@
+│      LocalOwnerAuthenticator,
+│      LocalOwnerSession,
+│      UnavailableAuthenticator,
+│ +)
+│ +from yantra.remote.connection import (
+│ +    AckFrame,
+│ +    AcceptanceFrame,
+│ +    AuthFrame,
+│ +    BusyFrame,
+│ +    ChallengeFrame,
+│ +    CredentialManagerKeyStore,
+│ +    EnvelopeFrame,
+│ +    HeartbeatAckFrame,
+│ +    HeartbeatFrame,
+│ +    InboundDisposition,
+│ +    InboundOutcome,
+│ +    InboundQueueItem,
+│ +    InstanceIdentity,
+│ +    KeyRotationProof,
+│ +    KeyStore,
+│ +    RelayConnection,
+│ +    RelayConnectionError,
+│ +    RelayProtocolError,
+│ +    RelayQueueOutcome,
+│ +    RelaySecurityError,
+│ +    RelayState,
+│ +    RelayTransport,
+│ +    ResultAckFrame,
+│ +    ResultFrame,
+│ +    WebsocketsRelayTransport,
+│ +    decode_frame,
+│ +    encode_frame,
+│ +    handshake_signing_bytes,
+│ +    public_key_fingerprint,
+│ +    rotation_signing_bytes,
+│ +    verify_handshake_response,
+│ +    verify_signature,
+│  )
+│  from yantra.remote.contracts import (
+│      MAX_CONTENT_REFS,
+│ src/yantra/remote/__init__.py
+│ @@ -81,10 +81,25 @@
+│  )
+│
+│  __all__ = [
+│ +    "AckFrame",
+│ +    "AcceptanceFrame",
+│ +    "AuthFrame",
+│      "BindingState",
+│ +    "BusyFrame",
+│ +    "ChallengeFrame",
+│      "ConfirmedIdentity",
+│ +    "CredentialManagerKeyStore",
+│      "DecisionOutcome",
+│      "DeliveryState",
+│ +    "EnvelopeFrame",
+│ +    "HeartbeatAckFrame",
+│ +    "HeartbeatFrame",
+│ +    "InboundDisposition",
+│ +    "InboundOutcome",
+│ +    "InboundQueueItem",
+│ +    "InstanceIdentity",
+│ +    "KeyRotationProof",
+│ +    "KeyStore",
+│      "LocalApprovalBroker",
+│      "LocalApprovalChallenge",
+│      "LocalApprovalDenied",
+│ @@ -103,6 +118,13 @@
+│      "QueueOutcome",
+│      "QueuedDelivery",
+│      "RelayBinding",
+│ +    "RelayConnection",
+│ +    "RelayConnectionError",
+│ +    "RelayProtocolError",
+│ +    "RelayQueueOutcome",
+│ +    "RelaySecurityError",
+│ +    "RelayState",
+│ +    "RelayTransport",
+│      "RemoteChannel",
+│      "RemoteCommand",
+│      "RemoteDecision",
+│ @@ -113,9 +135,19 @@
+│      "RemoteScope",
+│      "RemoteScopePolicy",
+│      "ReplayLedger",
+│ +    "ResultAckFrame",
+│ +    "ResultFrame",
+│      "ResultStatus",
+│      "SUPPORTED_SCHEMA_VERSION",
+│      "UnavailableAuthenticator",
+│ +    "WebsocketsRelayTransport",
+│      "build_remote_principal",
+│ +    "decode_frame",
+│ +    "encode_frame",
+│ +    "handshake_signing_bytes",
+│      "make_safe_result",
+│ +    "public_key_fingerprint",
+│ +    "rotation_signing_bytes",
+│ +    "verify_handshake_response",
+│ +    "verify_signature",
+│  ]
+│ src/yantra/remote/connection.py
+│ @@ -20,13 +20,10 @@
+│  from typing import Annotated, Any, Literal, Protocol
+│  from urllib.parse import urlsplit
+│
+│ -from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
+│ -from pydantic import SecretStr
+│ +from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, field_validator
+│
+│  from yantra.core.errors import YantraError
+│  from yantra.remote.contracts import (
+│ -    MAX_CONTENT_REFS,
+│ -    MAX_SAFE_TEXT,
+│      BoundedRemoteId,
+│      DecisionOutcome,
+│      RemoteEnvelope,
+│ src/yantra/remote/connection.py
+│ @@ -20,7 +20,7 @@
+│  from typing import Annotated, Any, Literal, Protocol
+│  from urllib.parse import urlsplit
+│
+│ -from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, field_validator
+│ +from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter
+│
+│  from yantra.core.errors import YantraError
+│  from yantra.remote.contracts import (
+│ tests/unit/test_v1_remote_connection.py
+│ @@ -0,0 +1,557 @@
+│ +"""Red-first tests for the outbound relay connection client (spec 21.4-21.7).
+│ +
+│ +All transports are in-memory fakes; no real network is used. Tests that need
+│ +Ed25519 keys skip when the optional ``remote`` extra is not installed.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import ast
+│ +import base64
+│ +import hashlib
+│ +from collections import deque
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +
+│ +import pytest
+│ +
+│ +from yantra.remote.connection import (
+│ +    AckFrame,
+│ +    AcceptanceFrame,
+│ +    AuthFrame,
+│ +    ChallengeFrame,
+│ +    EnvelopeFrame,
+│ +    HeartbeatAckFrame,
+│ +    InboundDisposition,
+│ +    InstanceIdentity,
+│ +    RelayConnection,
+│ +    RelayProtocolError,
+│ +    RelayQueueOutcome,
+│ +    RelaySecurityError,
+│ +    RelayState,
+│ +    RelayTransport,
+│ +    ResultFrame,
+│ +    WebsocketsRelayTransport,
+│ +    decode_frame,
+│ +    encode_frame,
+│ +    handshake_signing_bytes,
+│ +    verify_handshake_response,
+│ +    verify_signature,
+│ +)
+│ +from yantra.remote.contracts import (
+│ +    BindingState,
+│ +    DecisionOutcome,
+│ +    DeliveryState,
+│ +    RelayBinding,
+│ +    RemoteChannel,
+│ +    RemoteCommand,
+│ +    RemoteEnvelope,
+│ +    RemoteResult,
+│ +    RemoteScope,
+│ +    ResultStatus,
+│ +)
+│ +from yantra.remote.ingress import RemoteIngress, RemoteScopePolicy, ReplayLedger
+│ +
+│ +NOW = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+│ +CHANNEL = RemoteChannel.TELEGRAM
+│ +CONNECTION_SOURCE = (
+│ +    Path(__file__).resolve().parents[2] / "src" / "yantra" / "remote" / "connection.py"
+│ +)
+│ +
+│ +
+│ +class FakeClock:
+│ +    def __init__(self, now: datetime = NOW) -> None:
+│ +        self.now = now
+│ +
+│ +    def __call__(self) -> datetime:
+│ +        return self.now
+│ +
+│ +    def advance(self, delta: timedelta) -> None:
+│ +        self.now += delta
+│ +
+│ +
+│ +class MemoryKeyStore:
+│ +    def __init__(self) -> None:
+│ +        self.keys: dict[str, bytes] = {}
+│ +
+│ +    def load(self, instance_id: str) -> bytes | None:
+│ +        return self.keys.get(instance_id)
+│ … omitted 479 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_remote_connection.py
+│ @@ -200,6 +200,7 @@
+│              RemoteScopePolicy(),
+│              self.ledger,
+│              self.clock,
+│ +            rate_limit_max=1000,
+│          )
+│          self.scripted: list[list[bytes]] = []
+│          self.transports: list[FakeTransport] = []
+│ src/yantra/remote/connection.py
+│ @@ -298,7 +298,10 @@
+│          return self._fingerprint
+│
+│      def __repr__(self) -> str:
+│ -        return f"InstanceIdentity(instance_id={self._instance_id!r}, fingerprint={self._fingerprint!r})"
+│ +        return (
+│ +            f"InstanceIdentity(instance_id={self._instance_id!r}, "
+│ +            f"fingerprint={self._fingerprint!r})"
+│ +        )
+│
+│      @classmethod
+│      def generate(cls, instance_id: str, keystore: KeyStore) -> InstanceIdentity:
+│ docs/architecture/remote.md
+│ @@ -1,20 +1,25 @@
+│  # Remote Ingress, Pairing and Relay Contracts
+│
+│ -Status: host-side contracts, pairing and ingress implemented for the approved
+│ -v1.0.0 remote slice (spec sections 21.2-21.7, 22.3 and 22.4 boundaries).
+│ +Status: host-side contracts, pairing, ingress and the outbound authenticated
+│ +relay connection client implemented for the approved v1.0.0 remote slice (spec
+│ +sections 21.2-21.7, 22.3 and 22.4 boundaries).
+│
+│ -Scope implemented in this slice (transport-agnostic, no network I/O):
+│ +Scope implemented in this slice:
+│
+│  - `yantra.remote.contracts`: frozen wire models and output minimization.
+│  - `yantra.remote.pairing`: host pairing service with hashed challenges and
+│    revocable bindings.
+│  - `yantra.remote.ingress`: host ingress validation, replay ledger, scope
+│    policy, restricted principal mapping and bounded offline delivery queue.
+│ +- `yantra.remote.connection`: outbound-only authenticated relay client with
+│ +  Ed25519 handshake, key rotation proof, heartbeats, backoff, bounded queues
+│ +  and resume-cursor handling (optional `remote` extra: lazily imported
+│ +  `websockets` and `cryptography`).
+│
+│  Planned / not in this slice:
+│
+│ -- Relay connection and outbound authenticated TLS transport, heartbeats,
+│ -  reconnect backoff, key enrollment/rotation and relay service endpoints.
+│ +- Relay service endpoints and deployment (the wire frame contract lives in
+│ +  `yantra.remote.connection`; relay_* modules are a separate task).
+│  - Local approval UI/task integration (`src/yantra/remote/approval.py` is a
+│    separate task). Approval hints only produce `local_approval_required`.
+│  - Telegram and Discord adapter network clients and provider signature checks.
+│ docs/architecture/remote.md
+│ @@ -154,19 +154,95 @@
+│  - Enqueue enforces item count, per-item bytes and total bytes
+│    (`full`, `too_large`). Expired entries are purged on enqueue.
+│
+│ +## Outbound relay connection (`yantra.remote.connection`)
+│ +
+│ +`cryptography` and `websockets` belong to the optional `remote` extra and are
+│ +imported lazily; `import yantra.remote` works without the extra installed.
+│ +The host only dials out: `WebsocketsRelayTransport` accepts `wss://` URLs
+│ +only (no URL userinfo), and allows `ws://` only for host `127.0.0.1` when
+│ +`allow_insecure_localhost=True` in tests. Frames are capped at 256 KiB. No
+│ +inbound listening socket is ever opened.
+│ +
+│ +### Identity and keystore
+│ +
+│ +- `InstanceIdentity.generate(instance_id, keystore)` creates an Ed25519 key
+│ +  pair; the raw 32-byte private key is stored through the injected `KeyStore`
+│ +  Protocol. `load`, `load_or_create`, `sign`, `verify` are provided. The
+│ +  public key fingerprint is the SHA-256 hex of the raw public key; `repr`
+│ +  never includes private key material.
+│ +- `CredentialManagerKeyStore` (default store) uses the existing keyring
+│ +  credential scheme (`keyring://yantra-remote-instance/<instance_id>`) via
+│ +  `yantra.security.credentials.CredentialManager` with `SecretStr`; tests use
+│ +  an in-memory store.
+│ +- `InstanceIdentity.rotate(old_identity, keystore, owner_confirmed=...)`
+│ +  raises `RelaySecurityError` unless `owner_confirmed=True`. On success it
+│ +  stores a new key and returns `(new_identity, KeyRotationProof)`, where the
+│ +  proof signs `yantra-relay-key-rotation-v1|instance_id|old_fingerprint|
+│ +  new_fingerprint|new_public_key_hex` with the old key. `proof.verify(
+│ +  old_public_key)` checks the signature and both fingerprints.
+│ +
+│ +### Handshake and wire frames
+│ +
+│ +Relay sends `ChallengeFrame{nonce, relay_time, instance_id}`. The host
+│ +verifies the instance ID, signs canonical bytes
+│ +`yantra-relay-auth-v1|instance_id|nonce|relay_time|binding_version`, and sends
+│ +`AuthFrame{instance_id, public_key, fingerprint, binding_version, signature,
+│ +resume_from}`. Traffic is enabled only after `AcceptanceFrame{accepted: true}`
+│ +arrives; rejection or any protocol/instance mismatch closes the transport and
+│ +raises `RelaySecurityError`/`RelayProtocolError`. Relay-side verification is
+│ +`verify_handshake_response(challenge, response)`; signatures fail against any
+│ +other public key.
+│ +
+│ +Frames are discriminated JSON models (`encode_frame` / `decode_frame`):
+│ +`challenge`, `auth`, `accepted`, `heartbeat`, `heartbeat_ack`, `envelope`,
+│ +`ack`, `busy`, `result`, `result_ack`.
+│ +
+│ +### Connection behavior
+│ +
+│ +`RelayConnection(identity, transport_factory, ingress, clock, sleep, random,
+│ +*, heartbeat_interval=30, ...)`:
+│ +
+│ +- Heartbeat every 30 s by default; two missed heartbeats
+│ +  (`MISSED_HEARTBEATS_OFFLINE`) mark the connection `offline` and close the
+│ +  transport.
+│ +- Reconnect backoff uses exponential caps `min(60, 2**attempt)` seconds with
+│ +  full jitter normalized into `[1, cap]` from the injected `random` callable
+│ +  and `sleep` callable (`backoff_delay`, `wait_before_reconnect`).
+│ +- Inbound and outbound queues are bounded to 64 items and a byte cap
+│ +  (default 256 KiB, 5-minute TTL). Overflow returns `busy` / `BUSY` and never
+│ +  buffers without limit; a `BusyFrame` is sent for rejected inbound overflow
+│ +  and the cursor is not advanced.
+│ +- Every inbound `EnvelopeFrame` passes `RemoteIngress.accept` before anything
+│ +  else. Accepted requests enter the bounded inbound queue with their expiry;
+│ +  expired queued items are discarded on dequeue, and expired/rejected
+│ +  envelopes are rejected via ingress and acknowledged. Messages with
+│ +  `cursor <= last_acked_cursor` are ignored, and reconnect sends
+│ +  `resume_from = last_acked_cursor`.
+│ +- Outbound `RemoteResult` messages carry only `RemoteResult` fields with
+│ +  `safe_text` (and `approval_preview`) passed through `make_safe_result`, so
+│ +  secrets/tokens are redacted. A result remains queued, including while sent,
+│ +  until `ResultAckFrame` / `handle_result_ack(correlation_id)` removes it.
+│ +
+│  ## Tests and limitations
+│
+│ -Focused tests: `tests/unit/test_v1_remote_pairing.py` and
+│ -`tests/unit/test_v1_remote_ingress.py` cover wrong/expired/reused codes,
+│ +Focused tests: `tests/unit/test_v1_remote_pairing.py`,
+│ +`tests/unit/test_v1_remote_ingress.py` and
+│ … omitted 23 diff line(s) across 1 additional file(s)/section(s)
+Files: src/yantra/remote/connection.py, src/yantra/remote/__init__.py, tests/unit/test_v1_remote_connection.py, docs/architecture/remote.md. dream_build.md and relay_* untouched.
+Verification with `remote` extra: 17/17 connection tests pass; remote suite 96 passed; pyright and ruff clean on my files; ruff format clean on my files. After plain `uv sync --locked --all-groups`: 3 pass, 14 skip (importorskip cryptography) confirming lazy imports.
+LANE NOTES: Repo-wide `ruff check .`, `ruff format --check .`, and `pyright` currently fail only on another worker's off-limits relay_{core,discord,telegram}.py (unused imports, formatting, partial-unknown types); my files pass targeted checks. Wire frames use discriminated JSON (challenge/auth/accepted/heartbeat/heartbeat_ack/envelope/ack/busy/result/result_ack); inbound overflow returns BUSY without advancing cursor, outbound results stay queued until result_ack. `WebsocketsRelayTransport` is untested against a live relay and only validates URL policy/construction. Rotation overwrites the keystore entry with the new key and returns `(new_identity, KeyRotationProof)` verified against the old public key.
+
+session_id: local-a2e14cf14894f395cd5b353dc4ba16da3965fe9d3d19a641f9ed6341fa5d98dc
+EXIT=0

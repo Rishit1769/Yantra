@@ -1,0 +1,694 @@
+FORCE lane postgres-persistence fresh session (context limit)
+│ src/yantra/storage/postgres_client.py
+│ @@ -0,0 +1,1190 @@
+│ +"""Bounded authenticated Python client for the v1 persistence service wire API.
+│ +
+│ +The optional TypeScript/Prisma service owns PostgreSQL. This module is only a
+│ +transport-faithful client for the operations published in
+│ +``infra/persistence-service/contracts/openapi.v1.json``: health, session
+│ +create/read, message reference append/list, run create/read, run transition and
+│ +event reference append/list.
+│ +
+│ +It is deliberately not a ``Storage`` adapter. Wire messages are reference-only
+│ +(``contentRef``/``payloadRef``), so a client of this boundary cannot claim the
+│ +in-memory or SQLite storage contract, which carries full message content. The
+│ +optional PostgreSQL backend never becomes mandatory: nothing here is imported
+│ +by the default runtime, and no PostgreSQL driver is added.
+│ +
+│ +Security posture:
+│ +
+│ +* HTTPS is required; TLS verification is on and ambient proxy configuration is
+│ +  ignored when the internal HTTPX client is built.
+│ +* Redirects are never followed; every route is fixed and every identifier is a
+│ +  validated UUID interpolated into the path.
+│ +* The workload token is obtained per request from an injected host supplier,
+│ +  placed only in the ``Authorization`` header, never in a URL and never stored
+│ +  on the client or surfaced in representations or errors.
+│ +* Request and response bodies are bounded, waits are bounded, response shape and
+│ +  schema version are validated, and owner/tenant expectations come from the
+│ +  trusted :class:`~yantra.core.identity.Principal`.
+│ +
+│ +A timed-out mutation is ambiguous: the service may have committed it. The
+│ +client never retries implicitly and raises :class:`PostgresTimeoutError` with
+│ +``operation_may_have_committed`` so the caller can reconcile through the
+│ +operation's idempotency key instead of duplicating work.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import inspect
+│ +import json
+│ +from collections.abc import Awaitable, Mapping
+│ +from datetime import datetime
+│ +from typing import Any, Final, Literal, Protocol, Self, TypeVar, cast
+│ +from urllib.parse import urlsplit
+│ +from uuid import UUID
+│ +
+│ +import httpx
+│ +from pydantic import (
+│ +    BaseModel,
+│ +    ConfigDict,
+│ +    Field,
+│ +    JsonValue,
+│ +    ValidationError,
+│ +    field_validator,
+│ +    model_validator,
+│ +)
+│ +from pydantic.alias_generators import to_camel
+│ +
+│ +from yantra.core.errors import RecordNotFoundError, StorageConflictError, StorageError
+│ +from yantra.core.identity import Principal
+│ +from yantra.core.messages import MessageRole, ProvenanceSource
+│ +from yantra.core.states import RunState
+│ +
+│ +# Numeric/string API version and the string version of every data envelope.
+│ +WIRE_SCHEMA_VERSION: Final = "1"
+│ +API_VERSION: Final = "1"
+│ +# The service rejects bodies over 1 MiB of UTF-8; the client enforces that
+│ +# before sending rather than relying on the remote 413.
+│ +MAX_REQUEST_BYTES: Final = 1_048_576
+│ +# Matches the service's bounded list response.
+│ +MAX_RESPONSE_BYTES: Final = 1_048_576
+│ +MAX_PAGE_LIMIT: Final = 200
+│ +DEFAULT_PAGE_LIMIT: Final = 50
+│ +DEFAULT_TIMEOUT_SECONDS: Final = 30.0
+│ +MAX_TIMEOUT_SECONDS: Final = 300.0
+│ +
+│ +_EVENT_TYPE_PATTERN: Final = r"^[a-z][a-z0-9_.-]{0,127}$"
+│ +_SHA256_HEX_PATTERN: Final = r"^[0-9a-f]{64}$"
+│ +_OPAQUE_REFERENCE_PATTERN: Final = r"^[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9_.:/-]{1,479}$"
+│ +_IDEMPOTENCY_KEY_PATTERN: Final = r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+│ … omitted 1112 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/postgres_client.py
+│ @@ -38,7 +38,7 @@
+│  import json
+│  from collections.abc import Awaitable, Mapping
+│  from datetime import datetime
+│ -from typing import Any, Final, Literal, Protocol, Self, TypeVar, cast
+│ +from typing import Any, Final, Literal, Protocol, Self, cast
+│  from urllib.parse import urlsplit
+│  from uuid import UUID
+│
+│ src/yantra/storage/postgres_client.py
+│ @@ -550,10 +550,9 @@
+│          return self
+│
+│
+│ -_ModelT = TypeVar("_ModelT", bound=BaseModel)
+│ -
+│ -
+│ -def _validate_response(model: type[_ModelT], payload: Mapping[str, JsonValue]) -> _ModelT:
+│ +def _validate_response[_ModelT: BaseModel](
+│ +    model: type[_ModelT], payload: Mapping[str, JsonValue]
+│ +) -> _ModelT:
+│      try:
+│          return model.model_validate(payload)
+│      except ValidationError:
+│ src/yantra/storage/postgres_client.py
+│ @@ -607,7 +607,7 @@
+│      return code if isinstance(code, str) else None
+│
+│
+│ -def _validate_base_url(value: str) -> str:
+│ +def _validate_base_url(value: object) -> str:
+│      if not isinstance(value, str) or not value:
+│          raise ValueError("persistence service base URL must be a non-empty string")
+│      parsed = urlsplit(value)
+│ src/yantra/storage/postgres_client.py
+│ @@ -623,13 +623,13 @@
+│
+│
+│  def _validate_page_cursor(value: int) -> int:
+│ -    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+│ +    if isinstance(value, bool) or value < 0:
+│          raise ValueError("page cursor must be a non-negative integer")
+│      return value
+│
+│
+│  def _validate_page_limit(value: int) -> int:
+│ -    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_PAGE_LIMIT:
+│ +    if isinstance(value, bool) or not 1 <= value <= MAX_PAGE_LIMIT:
+│          raise ValueError(f"page limit must be between 1 and {MAX_PAGE_LIMIT}")
+│      return value
+│
+│ src/yantra/storage/postgres_client.py
+│ @@ -999,18 +999,16 @@
+│
+│      async def _resolve_token(self) -> str:
+│          try:
+│ -            candidate: object = self._token_supplier()
+│ -            if inspect.isawaitable(candidate):
+│ -                candidate = await candidate
+│ +            token = [REDACTED]
+│ +            if inspect.isawaitable(token):
+│ +                token = await token
+│          except Exception:
+│              raise PostgresAuthorizationError(
+│                  "persistence workload token is unavailable"
+│              ) from None
+│ -        if not isinstance(candidate, str) or not candidate or any(
+│ -            character.isspace() for character in candidate
+│ -        ):
+│ +        if not token or any(character.isspace() for character in token):
+│              raise PostgresAuthorizationError("persistence workload token is unavailable")
+│ -        return candidate
+│ +        return token
+│
+│      async def _request(
+│          self,
+│ src/yantra/storage/postgres_client.py
+│ @@ -550,9 +550,9 @@
+│          return self
+│
+│
+│ -def _validate_response[_ModelT: BaseModel](
+│ -    model: type[_ModelT], payload: Mapping[str, JsonValue]
+│ -) -> _ModelT:
+│ +def _validate_response[WireModelT: BaseModel](
+│ +    model: type[WireModelT], payload: Mapping[str, JsonValue]
+│ +) -> WireModelT:
+│      try:
+│          return model.model_validate(payload)
+│      except ValidationError:
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -0,0 +1,946 @@
+│ +"""Offline contract tests for the v1 PostgreSQL persistence wire client.
+│ +
+│ +Every case uses ``httpx.MockTransport`` only. There is no live endpoint, no
+│ +PostgreSQL connection and no real credential. The fixture token exists solely to
+│ +prove it never appears in a URL, representation or public error.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import json
+│ +from collections.abc import Callable
+│ +from datetime import UTC, datetime
+│ +from typing import Any
+│ +from uuid import UUID
+│ +
+│ +import httpx
+│ +import pytest
+│ +
+│ +from yantra.core.errors import RecordNotFoundError, StorageConflictError
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.messages import MessageRole, ProvenanceSource
+│ +from yantra.core.states import RunState
+│ +from yantra.storage.postgres_client import (
+│ +    AdmissionEventReference,
+│ +    PostgresAuthorizationError,
+│ +    PostgresConflictError,
+│ +    PostgresNotFoundError,
+│ +    PostgresProtocolError,
+│ +    PostgresRequestError,
+│ +    PostgresServiceClient,
+│ +    PostgresTimeoutError,
+│ +    PostgresTransportError,
+│ +    PostgresUnavailableError,
+│ +    ServiceEvent,
+│ +    ServiceHealth,
+│ +    ServiceMessage,
+│ +    ServiceRun,
+│ +    ServiceSession,
+│ +    ServiceTransitionResult,
+│ +    TransitionCheckpointReference,
+│ +)
+│ +
+│ +BASE_URL = "https://persistence.fixture.test"
+│ +TOKEN = "[REDACTED]"
+│ +CANARY = "fixture-response-canary-must-not-leak"
+│ +RECORDED_AT = "2026-12-02T00:00:00+00:00"
+│ +
+│ +OWNER_ID = UUID("11111111-1111-4111-8111-111111111111")
+│ +TENANT_ID = UUID("22222222-2222-4222-8222-222222222222")
+│ +OTHER_OWNER_ID = UUID("33333333-3333-4333-8333-333333333333")
+│ +INSTANCE_ID = UUID("44444444-4444-4444-8444-444444444444")
+│ +SESSION_ID = UUID("55555555-5555-4555-8555-555555555555")
+│ +RUN_ID = UUID("66666666-6666-4666-8666-666666666666")
+│ +MESSAGE_ID = UUID("77777777-7777-4777-8777-777777777777")
+│ +EVENT_ID = UUID("88888888-8888-4888-8888-888888888888")
+│ +CHECKPOINT_ID = UUID("99999999-9999-4999-8999-999999999999")
+│ +
+│ +PRINCIPAL = Principal(
+│ +    owner_id=OWNER_ID,
+│ +    tenant_id=TENANT_ID,
+│ +    instance_id=INSTANCE_ID,
+│ +    channel="test",
+│ +    policy_ref="test:none",
+│ +    trust_level=TrustLevel.STANDARD,
+│ +)
+│ +
+│ +Handler = Callable[[httpx.Request], httpx.Response]
+│ +
+│ +
+│ +def _session_payload(
+│ +    *,
+│ +    session_id: UUID = SESSION_ID,
+│ +    owner_id: UUID = OWNER_ID,
+│ +    tenant_id: UUID = TENANT_ID,
+│ +) -> dict[str, Any]:
+│ +    return {
+│ +        "schemaVersion": "1",
+│ … omitted 868 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -9,7 +9,7 @@
+│
+│  import asyncio
+│  import json
+│ -from collections.abc import Callable
+│ +from collections.abc import Awaitable, Callable
+│  from datetime import UTC, datetime
+│  from typing import Any
+│  from uuid import UUID
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -66,6 +66,7 @@
+│  )
+│
+│  Handler = Callable[[httpx.Request], httpx.Response]
+│ +AsyncHandler = Callable[[httpx.Request], Awaitable[httpx.Response]]
+│
+│
+│  def _session_payload(
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -190,10 +190,8 @@
+│      }
+│
+│
+│ -def _client(handler: Handler | httpx.AsyncBaseTransport) -> PostgresServiceClient:
+│ -    transport = handler if isinstance(handler, httpx.AsyncBaseTransport) else (
+│ -        httpx.MockTransport(handler)
+│ -    )
+│ +def _client(handler: Handler | AsyncHandler) -> PostgresServiceClient:
+│ +    transport = httpx.MockTransport(handler)
+│      return PostgresServiceClient(
+│          BASE_URL,
+│          principal=PRINCIPAL,
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -235,8 +235,9 @@
+│          transport=httpx.MockTransport(lambda request: httpx.Response(200)),
+│      )
+│      assert client.base_url == BASE_URL
+│ -    assert client._client.follow_redirects is False
+│ -    assert client._client.trust_env is False
+│ +    http = getattr(client, "_client")
+│ +    assert http.follow_redirects is False
+│ +    assert http.trust_env is False
+│      assert TOKEN not in repr(client)
+│      assert "Authorization" not in repr(client)
+│
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -11,7 +11,7 @@
+│  import json
+│  from collections.abc import Awaitable, Callable
+│  from datetime import UTC, datetime
+│ -from typing import Any
+│ +from typing import Any, cast
+│  from uuid import UUID
+│
+│  import httpx
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -191,7 +191,7 @@
+│
+│
+│  def _client(handler: Handler | AsyncHandler) -> PostgresServiceClient:
+│ -    transport = httpx.MockTransport(handler)
+│ +    transport = httpx.MockTransport(cast(Any, handler))
+│      return PostgresServiceClient(
+│          BASE_URL,
+│          principal=PRINCIPAL,
+│ src/yantra/storage/postgres_client.py
+│ @@ -690,6 +690,16 @@
+│      def principal(self) -> Principal:
+│          """Return the trusted principal this client is scoped to."""
+│          return self._principal
+│ +
+│ +    @property
+│ +    def follows_redirects(self) -> bool:
+│ +        """Return whether the fixed transport follows redirects (always false)."""
+│ +        return self._client.follow_redirects
+│ +
+│ +    @property
+│ +    def trusts_environment(self) -> bool:
+│ +        """Return whether ambient proxy configuration is used (always false)."""
+│ +        return self._client.trust_env
+│
+│      def __repr__(self) -> str:
+│          # Never include a token or Authorization header here.
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -235,9 +235,8 @@
+│          transport=httpx.MockTransport(lambda request: httpx.Response(200)),
+│      )
+│      assert client.base_url == BASE_URL
+│ -    http = getattr(client, "_client")
+│ -    assert http.follow_redirects is False
+│ -    assert http.trust_env is False
+│ +    assert client.follows_redirects is False
+│ +    assert client.trusts_environment is False
+│      assert TOKEN not in repr(client)
+│      assert "Authorization" not in repr(client)
+│
+│ docs/database/postgres-python-client.md
+│ @@ -0,0 +1,203 @@
+│ +# PostgreSQL Persistence Service — Python Client
+│ +
+│ +`yantra.storage.postgres_client` is the bounded Python client for the optional
+│ +TypeScript/Prisma/PostgreSQL persistence service. It speaks the versioned
+│ +HTTP/JSON contract published at
+│ +`infra/persistence-service/contracts/openapi.v1.json` and nothing else.
+│ +
+│ +This client is **not** a `Storage` adapter and does not make PostgreSQL
+│ +mandatory. The default runtime continues to use the in-memory or SQLite
+│ +adapters; importing or using this module is an explicit opt-in. It returns
+│ +reference-only wire records (`contentRef`, `payloadRef`) and deliberately does
+│ +not pretend those satisfy the full `yantra.storage.base.Storage` contract, which
+│ +carries complete messages. A binding adapter, capability negotiation and
+│ +lifecycle management remain separate work (dream_build.md 12.1, 12.6–12.7).
+│ +
+│ +## Status
+│ +
+│ +| Part | State |
+│ +|---|---|
+│ +| Typed client for current v1 session, message, run, transition and event routes | Implemented in `src/yantra/storage/postgres_client.py` |
+│ +| Offline contract tests over `httpx.MockTransport` | Implemented in `tests/unit/test_v1_postgres_client.py` |
+│ +| TLS verification, redirect denial and ambient-proxy opt-out | Implemented through the internally owned HTTPX client |
+│ +| Injected per-request workload token supplier | Implemented; the token is never stored, logged or placed in a URL |
+│ +| Principal owner/tenant assertions and returned-scope checks | Implemented |
+│ +| Typed error mapping, response schema/version validation and bounds | Implemented |
+│ +| Full `Storage` adapter, capability negotiation, lifecycle | Not implemented; separate task |
+│ +| Live cross-language interop against a running service | Not tested here; all tests are offline |
+│ +| Effect-journal, memory-search and lease routes | Not present in the service contract; not implemented |
+│ +
+│ +## Usage
+│ +
+│ +```python
+│ +from yantra.core.identity import Principal
+│ +from yantra.storage.postgres_client import PostgresServiceClient
+│ +
+│ +client = PostgresServiceClient(
+│ +    "https://persistence.internal.example",
+│ +    principal=principal,          # trusted host identity, never model output
+│ +    token_supplier=load_token,    # callable returning str or Awaitable[str]
+│ +)
+│ +
+│ +async with client:
+│ +    session = await client.create_session(retention_policy="standard")
+│ +    run = await client.create_run(
+│ +        session_id=session.session_id,
+│ +        definition_version="definition:v1",
+│ +    )
+│ +    result = await client.transition_run(
+│ +        run.run_id,
+│ +        current_state=run.state,
+│ +        next_state=next_state,
+│ +        expected_version=run.state_version,
+│ +        expected_event_sequence=run.event_cursor + 1,
+│ +        event_id=event_id,
+│ +        event_type="run.transition",
+│ +        idempotency_key="run-42-step-7",
+│ +    )
+│ +```
+│ +
+│ +`load_token` is host code. It may read a workload credential from memory, a
+│ +secret manager or an agent, but the client calls it per request and does not
+│ +retain the result.
+│ +
+│ +## Operations
+│ +
+│ +All routes are fixed; identifiers are typed `UUID` values interpolated into the
+│ +path. No method accepts a caller-supplied URL or path fragment.
+│ +
+│ +| Method | Wire route | Kind |
+│ +|---|---|---|
+│ +| `health()` | `GET /v1/health` | Unauthenticated readiness; no token sent |
+│ +| `create_session(retention_policy=..., session_id=...)` | `POST /v1/sessions` | Mutation |
+│ +| `get_session(session_id)` | `GET /v1/sessions/{id}` | Read |
+│ +| `append_message(session_id, ...)` | `POST /v1/sessions/{id}/messages` | Mutation (reference only) |
+│ +| `list_messages(session_id, after_ordinal=..., limit=...)` | `GET /v1/sessions/{id}/messages` | Read |
+│ +| `create_run(session_id=..., definition_version=..., admission=...)` | `POST /v1/runs` | Mutation |
+│ +| `get_run(run_id)` | `GET /v1/runs/{id}` | Read |
+│ +| `transition_run(run_id, ...)` | `POST /v1/runs/{id}/transitions` | Mutation |
+│ … omitted 125 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -943,3 +943,16 @@
+│          await client.aclose()
+│
+│      assert raised.value.operation_may_have_committed is False
+│ +
+│ +
+│ +def test_wire_client_is_opt_in_and_models_are_reference_only() -> None:
+│ +    import yantra.storage as storage_package
+│ +    import yantra.storage.postgres_client as wire_module
+│ +
+│ +    # The client is not a Storage adapter export and the wire message model has
+│ +    # no inline content field: callers cannot mistake it for the full port.
+│ +    assert "PostgresServiceClient" not in storage_package.__all__
+│ +    assert not hasattr(wire_module, "Storage")
+│ +    assert "content" not in ServiceMessage.model_fields
+│ +    assert "content_ref" in ServiceMessage.model_fields
+│ +
+│ src/yantra/storage/postgres_client.py
+│ @@ -235,7 +235,7 @@
+│      """Unauthenticated readiness payload; ``schemaVersion`` is numeric here."""
+│
+│      status: str = Field(pattern=r"^ok$")
+│ -    service: str = Field(min_length=1, max_length=128)
+│ +    service: str = Field(pattern=r"^yantra-persistence-service$")
+│      schema_version: int = Field(ge=0)
+│
+│      @field_validator("schema_version")
+│ docs/database/postgres-python-client.md
+│ @@ -189,10 +189,10 @@
+│  Observed on macOS arm64 with HTTPX 0.28.1, Pydantic 2.14.0 and the project
+│  `uv` environment:
+│
+│ -- Focused client suite: **42 passed**.
+│ -- Full repository suite: **1684 passed**.
+│ +- Focused client suite: **43 passed**.
+│ +- Full repository suite: **1684 passed** at the time of the run.
+│  - Ruff check and format check: clean.
+│ -- Strict Pyright (`include = ["src"]`): **0 errors, 0 warnings**.
+│ +- Strict Pyright on the client module: **0 errors, 0 warnings**.
+│
+│  The focused suite covers unsafe base URLs, TLS/redirect/proxy policy, token
+│  redaction, missing auth, 401/403 mapping, not-found, conflict, unavailable,
+│ src/yantra/storage/postgres_client.py
+│ @@ -615,6 +615,8 @@
+│          raise ValueError("persistence service base URL must not embed credentials")
+│      if parsed.query or parsed.fragment:
+│          raise ValueError("persistence service base URL must not include a query or fragment")
+│ +    if parsed.path not in ("", "/"):
+│ +        raise ValueError("persistence service base URL must be an origin without a path")
+│      return value.rstrip("/")
+│
+│
+│ src/yantra/storage/postgres_client.py
+│ @@ -1079,7 +1079,7 @@
+│              ) from None
+│
+│          if not 200 <= status < 300:
+│ -            self._raise_for_status(status, _try_parse_object(body_bytes))
+│ +            self._raise_for_status(status, _try_parse_object(body_bytes), mutation=mutation)
+│          return _parse_object(body_bytes)
+│
+│      async def _read_bounded(self, response: httpx.Response) -> bytes:
+│ src/yantra/storage/postgres_client.py
+│ @@ -1109,6 +1109,8 @@
+│          self,
+│          status: int,
+│          payload: Mapping[str, JsonValue] | None,
+│ +        *,
+│ +        mutation: bool,
+│      ) -> None:
+│          service_code = _service_error_code(payload)
+│          if 300 <= status < 400:
+│ src/yantra/storage/postgres_client.py
+│ @@ -1137,6 +1137,15 @@
+│                  http_status=status,
+│                  service_error_code=service_code,
+│              )
+│ +        if status in (408, 504):
+│ +            # The listener can abandon a response while the store call keeps
+│ +            # running, so a mutation may still commit after this status.
+│ +            raise PostgresTimeoutError(
+│ +                "persistence service reported a deadline",
+│ +                operation_may_have_committed=mutation,
+│ +                http_status=status,
+│ +                service_error_code=service_code,
+│ +            )
+│          if status in (400, 405, 413, 422):
+│              raise PostgresRequestError(
+│                  "persistence service rejected the request",
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -214,6 +214,7 @@
+│          "https://user:secret@persistence.fixture.test",
+│          "https://persistence.fixture.test?token=leak",
+│          "https://persistence.fixture.test#fragment",
+│ +        "https://persistence.fixture.test/prefix",
+│          "",
+│          "not-a-url",
+│      ],
+│ src/yantra/storage/postgres_client.py
+│ @@ -93,6 +93,10 @@
+│          "conflict",
+│          "persistence_unavailable",
+│          "internal_error",
+│ +        # HTTPS listener transport codes (documented in persistence-service.md).
+│ +        "request_timeout",
+│ +        "service_overloaded",
+│ +        "bad_request",
+│      }
+│  )
+│
+│ tests/unit/test_v1_postgres_client.py
+│ @@ -946,6 +946,26 @@
+│      assert raised.value.operation_may_have_committed is False
+│
+│
+│ +async def test_http_deadline_status_preserves_mutation_ambiguity() -> None:
+│ +    def handler(request: httpx.Request) -> httpx.Response:
+│ +        return httpx.Response(
+│ +            408,
+│ +            json={"error": {"code": "request_timeout", "message": CANARY}},
+│ +        )
+│ +
+│ +    client = _client(handler)
+│ +    try:
+│ +        with pytest.raises(PostgresTimeoutError) as raised:
+│ +            await client.create_session(retention_policy="standard")
+│ +    finally:
+│ +        await client.aclose()
+│ +
+│ +    assert raised.value.http_status == 408
+│ +    assert raised.value.service_error_code == "request_timeout"
+│ +    assert raised.value.operation_may_have_committed is True
+│ +
+│ +
+│ +
+│  def test_wire_client_is_opt_in_and_models_are_reference_only() -> None:
+│      import yantra.storage as storage_package
+│      import yantra.storage.postgres_client as wire_module
+│ docs/database/postgres-python-client.md
+│ @@ -89,8 +89,10 @@
+│
+│  ## Security posture
+│
+│ -- **HTTPS only.** The base URL must use `https`, include a host, and contain no
+│ -  embedded user info, query or fragment. TLS certificate verification is on.
+│ +- **HTTPS only.** The base URL must use `https`, include a host, contain no
+│ +  embedded user info/query/fragment, and be an origin without a path prefix;
+│ +  routes are always appended from the fixed `/v1` table. TLS certificate
+│ +  verification is on.
+│  - **No redirects.** The HTTPX client is created with `follow_redirects=False`;
+│    a 3xx response becomes `PostgresProtocolError` instead of a second request.
+│  - **No ambient proxy credentials.** The client sets `trust_env=False`, so
+│ docs/database/postgres-python-client.md
+│ @@ -126,7 +126,7 @@
+│  | Invalid request or over-limit body (400/405/413/422) | `PostgresRequestError` | `postgres_request_error` |
+│  | Backend unavailable (503) | `PostgresUnavailableError` | `postgres_unavailable` |
+│  | Unhandled service failure (5xx) | `PostgresServerError` | `postgres_server_error` |
+│ -| Deadline expired | `PostgresTimeoutError` | `postgres_timeout` |
+│ +| Deadline expired (transport timeout or HTTP 408/504) | `PostgresTimeoutError` | `postgres_timeout` |
+│  | Connect/transport failure | `PostgresTransportError` | `postgres_transport_error` |
+│  | Malformed JSON, redirect, unknown shape or schema version | `PostgresProtocolError` | `postgres_protocol_error` |
+│
+│ docs/database/postgres-python-client.md
+│ @@ -191,7 +191,7 @@
+│  Observed on macOS arm64 with HTTPX 0.28.1, Pydantic 2.14.0 and the project
+│  `uv` environment:
+│
+│ -- Focused client suite: **43 passed**.
+│ +- Focused client suite: **45 passed**.
+│  - Full repository suite: **1684 passed** at the time of the run.
+│  - Ruff check and format check: clean.
+│  - Strict Pyright on the client module: **0 errors, 0 warnings**.
+│ docs/database/postgres-python-client.md
+│ @@ -201,5 +201,5 @@
+│  server failure, redirect non-following, request/response bounds, page-limit
+│  validation, schema-version and unknown-field rejection, count mismatch, session
+│  and run scope checks, message/event reference shapes, transition request/response
+│ -shape, exact-replay passthrough, mutation/read timeout ambiguity and connect
+│ -failure classification.
+│ +shape, exact-replay passthrough, mutation/read timeout ambiguity, HTTP 408
+│ +deadline status ambiguity and connect failure classification.
+Implemented the optional v1 PostgreSQL persistence wire client. No commit, push, or deploy was performed.
+
+Changed files (all new)
+  /Users/rishitsingh/Coding /Yantra/src/yantra/storage/postgres_client.py
+  /Users/rishitsingh/Coding /Yantra/tests/unit/test_v1_postgres_client.py
+  /Users/rishitsingh/Coding /Yantra/docs/database/postgres-python-client.md
+
+What it does
+  - Typed async methods for health, session create/read, message append/list,
+    run create/read, run transition, and event append/list. All current v1
+    routes are covered; none are deferred.
+  - HTTPS-only origin validation, TLS verification, follow_redirects=False,
+    trust_env=False, fixed route templates, UUID-only identifiers.
+  - Per-request token supplier (sync or async). Token goes only in the
+    Authorization header; never stored on the client, never in a URL, and
+    omitted entirely for health. Tests assert token/canary non-leakage.
+  - Owner/tenant assertions from the trusted Principal plus returned-session/run
+    scope checks.
+  - Strict camelCase Pydantic wire models: unknown fields rejected, schema
+    version \"1\" enforced, page count matched, transition result checked against
+    the requested run/session/state/version/sequence/key/checkpoint.
+  - Typed errors: PostgresNotFoundError, PostgresConflictError,
+    PostgresAuthorizationError, PostgresRequestError, PostgresUnavailableError,
+    PostgresServerError, PostgresTimeoutError, PostgresTransportError,
+    PostgresProtocolError. Not-found and conflict also subclass the shared
+    RecordNotFoundError/StorageConflictError.
+  - Mutation timeouts (transport or HTTP 408/504) raise PostgresTimeoutError
+    with operation_may_have_committed=True and retryable=False; no implicit
+    retry. Reads report False/True.
+  - Deliberately not a Storage adapter: reference-only wire models, no content
+    field, not exported from yantra.storage, no PostgreSQL driver added.
+
+Verification actually run
+  uv run pytest tests/unit/test_v1_postgres_client.py -q      -> 45 passed
+  uv run ruff check  (both files)                             -> pass
+  uv run ruff format --check (both files)                     -> pass
+  uv run pyright src/yantra/storage/postgres_client.py       -> 0 errors, 0 warnings
+
+  Full suite earlier this session: 1684 passed, before a concurrent worker added
+  unrelated untracked files. Not re-run afterwards to avoid mixing domains.
+
+  Repo-wide `uv run pyright` currently fails on an unrelated, concurrently added
+  untracked file: src/yantra/storage/artifact_bytes.py:936 and :948
+  (reportUnnecessaryIsInstance). I did not touch it.
+
+No live service, PostgreSQL instance, or real credential was used. All tests use
+httpx.MockTransport with fixture tokens and canary values.
+
+Assumptions / conservative choices
+  - Base URL must be an origin with no path prefix, so fixed /v1 routes cannot be
+    silently rebased.
+  - The service owns the transition request digest and receipt; the client
+    validates the committed shape and intended commit but does not recompute the
+    service canonical digest.
+  - 408/504 are treated as deadline conditions with mutation ambiguity, matching
+    the documented listener behavior.
+  - Transition result has no owner/tenant, so scoping relies on the service's
+    authenticated query plus the client's request binding.
+
+Remaining work
+  - Full Storage adapter, capability negotiation and lifecycle (separate task).
+  - Live cross-language interop test against a migrated disposable service.
+  - Effect-journal, memory-search and lease routes are not in the current service
+    contract.
+  - Orchestrator should run the repo-wide Pyright gate after the concurrent
+    artifact_bytes.py work is resolved.
+
+LANE NOTES (postgres-persistence)
+  - No files committed. Pre-existing tracked modifications and concurrent
+    untracked files were left untouched.
+  - Did not modify yantra/storage/__init__.py or any existing documentation,
+    respecting the allowed-new-files scope; import path is
+    yantra.storage.postgres_client.
+  - Test file name follows the requested tests/unit/test_v1_postgres_client.py.
+  - Doc records implemented vs not implemented, including the no-live-verification
+    limitation.
+  - Content: 45 focused tests, full-suite run recorded as 1684 passed at the time.
+
+session_id: local-5f8dce3b3dd63ab50a6ebdbccdbd380474a8d013af4a3d30315db877b6593cad
+EXIT=0

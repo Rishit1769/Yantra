@@ -1,0 +1,664 @@
+FORCE lane skill-registry resuming local-b40b3fb943f79e38271ee1aecdeb0e64ef05997743231d0c6bb2c3601ba68ae4
+↻ Resumed session local-b40b3fb943f79e38271ee1aecdeb0e64ef05997743231d0c6bb2c3601ba68ae4 (1 user message, 64 total messages)
+│ src/yantra/skills/supplements.py
+│ @@ -66,8 +66,8 @@
+│      require_safe_skill_path,
+│  )
+│  from yantra.skills.package import SkillFile, SkillPackage
+│ -from yantra.skills.registry import MAX_AVAILABLE_TOOLS, SkillRegistry
+│ -from yantra.tools.policy import PolicyContext
+│ +from yantra.skills.registry import SkillRegistry, SkillResolution
+│ +from yantra.tools.policy import PolicyContext, PolicyDecision, PolicyEffect, PolicyReason
+│
+│  # ---------------------------------------------------------------------------
+│  # Public constants.
+│ src/yantra/skills/supplements.py
+│ @@ -269,32 +269,16 @@
+│          policy: PolicyContext,
+│          available_tools: frozenset[str],
+│      ) -> SkillPackage:
+│ -        """Re-resolve one pinned root and require both captured digests."""
+│ -        resolution = self._registry.resolve(
+│ +        """Re-resolve one pinned root and require every captured digest."""
+│ +        resolution = _resolve_pinned(
+│ +            self._registry,
+│              self._principal,
+│ +            selection,
+│              policy,
+│ -            selection.skill_id,
+│ -            selection.version,
+│ -            runtime_version=self._runtime_version,
+│ -            available_tools=available_tools,
+│ +            available_tools,
+│ +            self._runtime_version,
+│          )
+│          root = resolution.root
+│ -        if root.skill_id != selection.skill_id or root.version != selection.version:
+│ -            raise SkillSupplementPinMismatchError(
+│ -                "the resolved root identity is not the pinned one"
+│ -            )
+│ -        if not hmac.compare_digest(root.package_digest, selection.package_digest):
+│ -            raise SkillSupplementPinMismatchError(
+│ -                "the resolved package digest does not match the captured run pin"
+│ -            )
+│ -        if not hmac.compare_digest(root.manifest_digest, selection.manifest_digest):
+│ -            raise SkillSupplementPinMismatchError(
+│ -                "the resolved manifest digest does not match the captured run pin"
+│ -            )
+│ -        if not hmac.compare_digest(resolution.resolution_digest, selection.resolution_digest):
+│ -            raise SkillSupplementPinMismatchError(
+│ -                "the resolved dependency graph or capability set changed under the run pin"
+│ -            )
+│          for lock, package in zip(resolution.locks, resolution.packages, strict=True):
+│              if (
+│                  lock.skill_id == root.skill_id
+│ @@ -303,6 +287,134 @@
+│              ):
+│                  return package
+│          raise SkillSupplementPinMismatchError("the resolved package is absent from the resolution")
+│ +
+│ +
+│ +class PinnedSkillDispatchGuard:
+│ +    """Explicit host guard that narrows dispatch for pinned skill contributions.
+│ +
+│ +    Construction resolves every pinned root under the live policy and host
+│ +    catalogue to capture exactly which tools the contribution requires. Each
+│ +    authorization re-resolves the same exact pins; if any root no longer
+│ +    resolves (revoked, unapproved, incompatible, or lost scope/tool authority)
+│ +    the contributed tools are denied. Tools outside the contribution yield no
+│ +    opinion, so base run permissions are preserved and no package text or
+│ +    declaration can widen access.
+│ +    """
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        *,
+│ +        registry: object,
+│ +        principal: object,
+│ +        selections: object,
+│ +        runtime_version: object,
+│ +        policy_provider: Callable[[], PolicyContext],
+│ +        available_tools_provider: Callable[[], set[str] | frozenset[str]],
+│ +    ) -> None:
+│ +        if not isinstance(registry, SkillRegistry):
+│ +            raise SkillSupplementInvalidError("a SkillRegistry is required")
+│ +        if not isinstance(principal, Principal):
+│ +            raise SkillSupplementInvalidError("an authenticated Principal is required")
+│ +        self._registry = registry
+│ +        self._principal = principal
+│ +        self._selections = _configured_selections(selections)
+│ +        self._runtime_version = _require_runtime_version(runtime_version)
+│ +        if not callable(policy_provider):
+│ +            raise SkillSupplementInvalidError("policy_provider must be callable")
+│ +        if not callable(available_tools_provider):
+│ +            raise SkillSupplementInvalidError("available_tools_provider must be callable")
+│ … omitted 95 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/skills/supplements.py
+│ @@ -66,7 +66,7 @@
+│      require_safe_skill_path,
+│  )
+│  from yantra.skills.package import SkillFile, SkillPackage
+│ -from yantra.skills.registry import SkillRegistry, SkillResolution
+│ +from yantra.skills.registry import MAX_AVAILABLE_TOOLS, SkillRegistry, SkillResolution
+│  from yantra.tools.policy import PolicyContext, PolicyDecision, PolicyEffect, PolicyReason
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/skills/supplements.py
+│ @@ -346,8 +346,7 @@
+│          if tool_name not in self._contributed_tools:
+│              return None
+│          if (
+│ -            not isinstance(principal, Principal)
+│ -            or principal.owner_id != self._principal.owner_id
+│ +            principal.owner_id != self._principal.owner_id
+│              or principal.tenant_id != self._principal.tenant_id
+│              or principal.instance_id != self._principal.instance_id
+│          ):
+│ src/yantra/skills/supplements.py
+│ @@ -425,9 +425,6 @@
+│      if not isinstance(value, str) or pattern.fullmatch(value) is None:
+│          raise SkillSupplementInvalidError(f"a selected {name} is malformed")
+│      return value
+│ -
+│ -
+│ -def _require_selection_digest(value: object, name: str) -> str:
+│      if not isinstance(value, str) or _SHA256_PATTERN.fullmatch(value) is None:
+│          raise SkillSupplementInvalidError(f"a selected {name} is malformed")
+│      return value
+│ src/yantra/skills/supplements.py
+│ @@ -425,6 +425,19 @@
+│      if not isinstance(value, str) or pattern.fullmatch(value) is None:
+│          raise SkillSupplementInvalidError(f"a selected {name} is malformed")
+│      return value
+│ +
+│ +
+│ +def _require_runtime_version(value: object) -> str:
+│ +    if not isinstance(value, str) or not value:
+│ +        raise SkillSupplementInvalidError("runtime_version must be a dotted version")
+│ +    try:
+│ +        parse_runtime_version(value)
+│ +    except SkillManifestInvalidError:
+│ +        raise SkillSupplementInvalidError("runtime_version must be a dotted version") from None
+│ +    return value
+│ +
+│ +
+│ +def _require_selection_digest(value: object, name: str) -> str:
+│      if not isinstance(value, str) or _SHA256_PATTERN.fullmatch(value) is None:
+│          raise SkillSupplementInvalidError(f"a selected {name} is malformed")
+│      return value
+│ src/yantra/skills/supplements.py
+│ @@ -580,6 +580,7 @@
+│  __all__ = [
+│      "MAX_PATHS_PER_SELECTION_CEILING",
+│      "MAX_SELECTIONS_CEILING",
+│ +    "PinnedSkillDispatchGuard",
+│      "SkillResourceSelection",
+│      "SkillSupplementAdapter",
+│      "SkillSupplementError",
+│ src/yantra/skills/supplements.py
+│ @@ -186,13 +186,7 @@
+│          self._principal = principal
+│          self._registry = registry
+│          self._selections = _configured_selections(selections)
+│ -        if not isinstance(runtime_version, str) or not runtime_version:
+│ -            raise SkillSupplementInvalidError("runtime_version must be a dotted version")
+│ -        try:
+│ -            parse_runtime_version(runtime_version)
+│ -        except SkillManifestInvalidError:
+│ -            raise SkillSupplementInvalidError("runtime_version must be a dotted version") from None
+│ -        self._runtime_version = runtime_version
+│ +        self._runtime_version = _require_runtime_version(runtime_version)
+│          if not callable(policy_provider):
+│              raise SkillSupplementInvalidError("policy_provider must be callable")
+│          if not callable(available_tools_provider):
+│ src/yantra/runtime/engine.py
+│ @@ -292,6 +292,22 @@
+│          run_id: UUID,
+│          call_id: str,
+│      ) -> ExactGrantResolution | None: ...
+│ +
+│ +
+│ +class SkillContributionGuard(Protocol):
+│ +    """Trusted host hook that can only narrow dispatch for a skill contribution.
+│ +
+│ +    An explicit host composition installs a guard bound to one authenticated
+│ +    principal and one exact pinned skill graph. The engine asks it at every
+│ +    tool authorization point, including schema evaluation, reauthorization
+│ +    after an approval wait and the stale-dispatch check before an irreversible
+│ +    effect. A returned denial is final; ``None`` means no opinion; any other
+│ +    effect is ignored because a guard can never grant or escalate authority.
+│ +    """
+│ +
+│ +    def authorize_dispatch(
+│ +        self, *, principal: Principal, tool_name: str
+│ +    ) -> PolicyDecision | None: ...
+│
+│
+│  def _failure_reason(exc: BaseException) -> AgentTerminationReason:
+│ src/yantra/runtime/engine.py
+│ @@ -620,6 +620,7 @@
+│          provider_admission: bool = False,
+│          worker_admission: bool = False,
+│          exact_grant_resolver: ExactGrantResolver | None = None,
+│ +        skill_contribution_guard: SkillContributionGuard | None = None,
+│          durable_effect_dispatch: DurableEffectDispatch | None = None,
+│          checkpoint_runtime: LocalCheckpointRuntime | None = None,
+│          context_settings: RuntimeContextSettings | None = None,
+│ src/yantra/runtime/engine.py
+│ @@ -685,6 +685,14 @@
+│              )
+│          self.policy_evaluator = policy_evaluator or DefaultPolicyEvaluator()
+│          self.exact_grant_resolver = exact_grant_resolver
+│ +        # An explicit, host-composed guard for one exact pinned skill
+│ +        # contribution. It can only deny; without one every authorization path
+│ +        # behaves exactly as before.
+│ +        if skill_contribution_guard is not None and not callable(
+│ +            getattr(skill_contribution_guard, "authorize_dispatch", None)
+│ +        ):
+│ +            raise TypeError("skill_contribution_guard must expose a callable authorize_dispatch")
+│ +        self.skill_contribution_guard = skill_contribution_guard
+│          # The single explicit host seam allowed to dispatch a consequential
+│          # effect through the durable A/B/C journal. Without it such calls fail
+│          # closed before dispatch; no other path widens durability.
+│ src/yantra/runtime/engine.py
+│ @@ -2238,6 +2238,9 @@
+│          """Apply run authority before consulting a policy that can only restrict it."""
+│          if definition.owner_id is not None and definition.owner_id != principal.owner_id:
+│              return _denied(PolicyReason.MISSING_BINDING)
+│ +        narrowed = self._skill_dispatch_narrowing(principal, definition.name)
+│ +        if narrowed is not None:
+│ +            return narrowed
+│          required = definition.permission_scopes
+│          context = config.permission_context
+│          if not required:
+│ src/yantra/runtime/engine.py
+│ @@ -2294,6 +2294,32 @@
+│              )
+│          return decision
+│
+│ +    def _skill_dispatch_narrowing(
+│ +        self, principal: Principal, tool_name: str
+│ +    ) -> PolicyDecision | None:
+│ +        """Ask the host's explicit skill guard, which may only deny.
+│ +
+│ +        Failures and malformed returns fail closed. A non-denial is ignored:
+│ +        the guard can never add, approve or widen anything beyond the run's
+│ +        configured authority.
+│ +        """
+│ +        guard = self.skill_contribution_guard
+│ +        if guard is None:
+│ +            return None
+│ +        try:
+│ +            candidate = guard.authorize_dispatch(principal=principal, tool_name=tool_name)
+│ +        except Exception:
+│ +            return _denied(PolicyReason.INVALID_POLICY)
+│ +        if candidate is None:
+│ +            return None
+│ +        try:
+│ +            decision = PolicyDecision.model_validate(candidate)
+│ +        except Exception:
+│ +            return _denied(PolicyReason.INVALID_POLICY)
+│ +        if decision.effect is PolicyEffect.DENY:
+│ +            return decision
+│ +        return None
+│ +
+│      def _durable_available(self, authority: DurableEffectAuthority | None) -> bool:
+│          """A consequential effect needs this run's durable host and a dispatch seam."""
+│          return authority is not None and self.durable_effect_dispatch is not None
+│ tests/unit/test_v1_skill_dispatch_revocation.py
+│ @@ -0,0 +1,339 @@
+│ +"""Focused engine regressions: a lapsed pinned skill contribution cannot dispatch.
+│ +
+│ +Every skill package, registry, tool and provider is in memory. No network,
+│ +filesystem substitution, persistence, journal backend or provider credential is
+│ +exercised. Windows parity is not claimed.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +from collections.abc import Callable, Sequence
+│ +from typing import Any
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +from pydantic import BaseModel, Field
+│ +
+│ +from yantra.core.contracts import ProviderCapabilities
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
+│ +from yantra.core.states import RunState
+│ +from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.runtime import AgentExecutionEngine, AgentRunConfig
+│ +from yantra.skills.manifest import SCHEMA_VERSION, parse_skill_manifest
+│ +from yantra.skills.package import load_skill_package
+│ +from yantra.skills.registry import SkillRegistry, SkillReviewAuthority
+│ +from yantra.skills.supplements import (
+│ +    PinnedSkillDispatchGuard,
+│ +    SkillResourceSelection,
+│ +)
+│ +from yantra.tools import (
+│ +    ApprovalDecision,
+│ +    ApprovalStatus,
+│ +    ExecutionMode,
+│ +    PolicyContext,
+│ +    SideEffect,
+│ +    ToolDefinition,
+│ +    ToolRegistry,
+│ +    ToolRiskLevel,
+│ +)
+│ +from yantra.tools.policy import PolicyDecision, PolicyEffect, PolicyReason
+│ +
+│ +OWNER = UUID(int=1)
+│ +TENANT = UUID(int=2)
+│ +INSTANCE = UUID(int=3)
+│ +RUNTIME = "1.5.0"
+│ +READ_SCOPES = frozenset({"filesystem.read"})
+│ +WRITE_SCOPES = frozenset({"filesystem.write"})
+│ +
+│ +
+│ +class _AllowVerifier:
+│ +    def verify(self, request: Any) -> bool:
+│ +        return True
+│ +
+│ +
+│ +def _principal() -> Principal:
+│ +    return Principal(
+│ +        owner_id=OWNER,
+│ +        tenant_id=TENANT,
+│ +        instance_id=INSTANCE,
+│ +        channel="local",
+│ +        policy_ref="local:skills",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +    )
+│ +
+│ +
+│ +def _manifest(
+│ +    skill_id: str,
+│ +    version: str,
+│ +    *,
+│ +    tools: tuple[str, ...] = (),
+│ +    scopes: tuple[str, ...] = (),
+│ +    dependencies: tuple[dict[str, Any], ...] = (),
+│ +) -> tuple[dict[str, Any], dict[str, bytes]]:
+│ +    files = {"SKILL.md": b"# Skill\n\nUse the tool.\n"}
+│ +    document: dict[str, Any] = {
+│ … omitted 261 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_skill_dispatch_revocation.py
+│ @@ -7,13 +7,12 @@
+│
+│  from __future__ import annotations
+│
+│ -import hashlib
+│  from collections.abc import Callable, Sequence
+│  from typing import Any
+│ -from uuid import UUID, uuid4
+│ +from uuid import UUID
+│
+│  import pytest
+│ -from pydantic import BaseModel, Field
+│ +from pydantic import BaseModel
+│
+│  from yantra.core.contracts import ProviderCapabilities
+│  from yantra.core.identity import Principal, TrustLevel
+│ @@ -29,6 +28,7 @@
+│  from yantra.skills.supplements import (
+│      PinnedSkillDispatchGuard,
+│      SkillResourceSelection,
+│ +    SkillSupplementInvalidError,
+│  )
+│  from yantra.tools import (
+│      ApprovalDecision,
+│ @@ -46,7 +46,6 @@
+│  TENANT = UUID(int=2)
+│  INSTANCE = UUID(int=3)
+│  RUNTIME = "1.5.0"
+│ -READ_SCOPES = frozenset({"filesystem.read"})
+│  WRITE_SCOPES = frozenset({"filesystem.write"})
+│
+│
+│ @@ -162,11 +161,7 @@
+│      )
+│
+│
+│ -def _guard(
+│ -    registry: SkillRegistry,
+│ -    host: _Host,
+│ -    *packages: Any,
+│ -) -> PinnedSkillDispatchGuard:
+│ +def _guard(registry: SkillRegistry, host: _Host, *packages: Any) -> PinnedSkillDispatchGuard:
+│      return PinnedSkillDispatchGuard(
+│          registry=registry,
+│          principal=_principal(),
+│ @@ -207,13 +202,16 @@
+│      provider_id = "skill-dispatch-test"
+│      capabilities = ProviderCapabilities(tool_calling=True, token_usage=True)
+│
+│ -    def __init__(self, factories: Sequence[Callable[[], ModelResponse | Exception]]) -> None:
+│ +    def __init__(
+│ +        self,
+│ +        factories: Sequence[Callable[[ModelRequest], ModelResponse | Exception]],
+│ +    ) -> None:
+│          self.factories = list(factories)
+│          self.requests: list[ModelRequest] = []
+│
+│      async def complete(self, request: ModelRequest) -> ModelResponse:
+│          self.requests.append(request)
+│ -        outcome = self.factories.pop(0)()
+│ +        outcome = self.factories.pop(0)(request)
+│          if isinstance(outcome, Exception):
+│              raise outcome
+│          return outcome
+│ @@ -259,6 +257,8 @@
+│      provider: SequenceProvider,
+│      registry: ToolRegistry,
+│      guard: object | None,
+│ +    *,
+│ +    approval_provider: object | None = None,
+│  ) -> AgentExecutionEngine:
+│      providers = ProviderRegistry()
+│      providers.register(provider, is_local=True)
+│ @@ -266,6 +266,7 @@
+│          ModelGateway(providers),
+│          registry,
+│          principal=_principal(),
+│ +        approval_provider=approval_provider,  # pyright: ignore[reportArgumentType]
+│          skill_contribution_guard=guard,  # pyright: ignore[reportArgumentType]
+│ … omitted 320 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_skill_dispatch_revocation.py
+│ @@ -8,7 +8,7 @@
+│  from __future__ import annotations
+│
+│  from collections.abc import Callable, Sequence
+│ -from typing import Any
+│ +from typing import Any, cast
+│  from uuid import UUID
+│
+│  import pytest
+│ tests/unit/test_v1_skill_dispatch_revocation.py
+│ @@ -275,6 +275,11 @@
+│      return ToolCall(call_id=call_id, name=name, arguments={"value": 7})
+│
+│
+│ +def _payload(item: Any) -> dict[str, Any]:
+│ +    """Narrow a tool result payload for assertions; it is a JSON value."""
+│ +    return cast("dict[str, Any]", item.result)
+│ +
+│ +
+│  class _RevokingApprovalProvider:
+│      """Approves, but revokes the pinned skill while the engine waits."""
+│
+│ tests/unit/test_v1_skill_dispatch_revocation.py
+│ @@ -328,8 +328,8 @@
+│      assert invoked == []
+│      assert result.state == RunState.COMPLETED
+│      assert result.tool_results and result.tool_results[0].is_error
+│ -    assert result.tool_results[0].result["error_code"] == "tool_not_permitted"
+│ -    assert result.tool_results[0].result["policy_reason"] == PolicyReason.POLICY_RESTRICTED.value
+│ +    assert _payload(result.tool_results[0])["error_code"] == "tool_not_permitted"
+│ +    assert _payload(result.tool_results[0])["policy_reason"] == PolicyReason.POLICY_RESTRICTED.value
+│
+│
+│  @pytest.mark.asyncio
+│ tests/unit/test_v1_skill_dispatch_revocation.py
+│ @@ -368,8 +368,8 @@
+│      assert invoked == []
+│      failure = result.tool_results[0]
+│      assert failure.is_error
+│ -    assert failure.result["error_code"] == "tool_approval_mismatched"
+│ -    assert "approval no longer matches" in str(failure.result["message"])
+│ +    assert _payload(failure)["error_code"] == "tool_approval_mismatched"
+│ +    assert "approval no longer matches" in str(_payload(failure)["message"])
+│
+│
+│  @pytest.mark.asyncio
+│ tests/unit/test_v1_skill_dispatch_revocation.py
+│ @@ -495,8 +495,8 @@
+│      result = await _engine(provider, tools, guard).run(_config(("demo.echo",)))
+│
+│      assert invoked == []
+│ -    assert result.tool_results[0].result["error_code"] == "tool_not_permitted"
+│ -    assert result.tool_results[0].result["policy_reason"] == PolicyReason.POLICY_RESTRICTED.value
+│ +    assert _payload(result.tool_results[0])["error_code"] == "tool_not_permitted"
+│ +    assert _payload(result.tool_results[0])["policy_reason"] == PolicyReason.POLICY_RESTRICTED.value
+│
+│
+│  @pytest.mark.asyncio
+│ tests/unit/test_v1_skill_dispatch_revocation.py
+│ @@ -527,7 +527,7 @@
+│
+│      # Run policy still denies the missing scope; the guard's allow is ignored.
+│      assert invoked == []
+│ -    assert result.tool_results[0].result["policy_reason"] == PolicyReason.MISSING_SCOPE.value
+│ +    assert _payload(result.tool_results[0])["policy_reason"] == PolicyReason.MISSING_SCOPE.value
+│
+│
+│  @pytest.mark.asyncio
+│ tests/unit/test_v1_skill_dispatch_revocation.py
+│ @@ -551,7 +551,7 @@
+│      result = await _engine(provider, tools, AllowEverythingGuard()).run(_config(()))
+│
+│      assert invoked == []
+│ -    assert result.tool_results[0].result["error_code"] == "tool_not_permitted"
+│ +    assert _payload(result.tool_results[0])["error_code"] == "tool_not_permitted"
+│
+│
+│  # ---------------------------------------------------------------------------
+│ tests/unit/test_v1_skill_dispatch_revocation.py
+│ @@ -503,10 +503,6 @@
+│  async def test_skill_contribution_cannot_grant_or_escalate_tool_access() -> None:
+│      invoked: list[int] = []
+│
+│ -    def echo(arguments: Input) -> Output:
+│ -        invoked.append(arguments.value)
+│ -        return Output(value=arguments.value)
+│ -
+│      def write(arguments: Input) -> Output:
+│          invoked.append(arguments.value)
+│          return Output(value=arguments.value)
+│ tests/unit/test_v1_skill_dispatch_revocation.py
+│ @@ -570,8 +570,8 @@
+│              available_tools_provider=lambda: frozenset(),
+│          )
+│      with pytest.raises(SkillSupplementInvalidError):
+│ -        _guard(skills, host, package) if False else PinnedSkillDispatchGuard(
+│ -            registry=object(),
+│ +        PinnedSkillDispatchGuard(
+│ +            registry=object(),  # pyright: ignore[reportArgumentType]
+│              principal=_principal(),
+│              selections=(),
+│              runtime_version=RUNTIME,
+│ tests/unit/test_v1_skill_dispatch_revocation.py
+│ @@ -199,7 +199,7 @@
+│
+│
+│  class SequenceProvider:
+│ -    provider_id = "skill-dispatch-test"
+│ +    provider_id = "test"
+│      capabilities = ProviderCapabilities(tool_calling=True, token_usage=True)
+│
+│      def __init__(
+│ tests/unit/test_v1_skill_dispatch_revocation.py
+│ @@ -220,7 +220,7 @@
+│  def _tool_response(request: ModelRequest, calls: tuple[ToolCall, ...]) -> ModelResponse:
+│      return ModelResponse(
+│          request_id=request.request_id,
+│ -        provider_id="skill-dispatch-test",
+│ +        provider_id="test",
+│          model_id=request.model_id,
+│          message=Message(role=MessageRole.ASSISTANT, tool_calls=calls),
+│          finish_reason=FinishReason.TOOL_CALLS,
+│ @@ -230,7 +230,7 @@
+│  def _text_response(request: ModelRequest, text: str = "done") -> ModelResponse:
+│      return ModelResponse(
+│          request_id=request.request_id,
+│ -        provider_id="skill-dispatch-test",
+│ +        provider_id="test",
+│          model_id=request.model_id,
+│          message=Message(role=MessageRole.ASSISTANT, content=(TextContent(text=text),)),
+│          finish_reason=FinishReason.STOP,
+│ tests/unit/test_v1_skill_dispatch_revocation.py
+│ @@ -22,7 +22,7 @@
+│  from yantra.providers.gateway import ModelGateway
+│  from yantra.providers.registry import ProviderRegistry
+│  from yantra.runtime import AgentExecutionEngine, AgentRunConfig
+│ -from yantra.skills.manifest import SCHEMA_VERSION, parse_skill_manifest
+│ +from yantra.skills.manifest import SCHEMA_VERSION, SkillError, parse_skill_manifest
+│  from yantra.skills.package import load_skill_package
+│  from yantra.skills.registry import SkillRegistry, SkillReviewAuthority
+│  from yantra.skills.supplements import (
+│ tests/unit/test_v1_skill_dispatch_revocation.py
+│ @@ -560,7 +560,7 @@
+│      skills = _registry(package)
+│      host = _Host(tools=frozenset({"demo.echo"}))
+│
+│ -    with pytest.raises(SkillSupplementInvalidError):
+│ +    with pytest.raises(SkillError):
+│          PinnedSkillDispatchGuard(
+│              registry=skills,
+│              principal=_principal(),
+│ src/yantra/runtime/engine.py
+│ @@ -2238,7 +2238,7 @@
+│          """Apply run authority before consulting a policy that can only restrict it."""
+│          if definition.owner_id is not None and definition.owner_id != principal.owner_id:
+│              return _denied(PolicyReason.MISSING_BINDING)
+│ -        narrowed = self._skill_dispatch_narrowing(principal, definition.name)
+│ +        narrowed = None  # TEMP-RED
+│          if narrowed is not None:
+│              return narrowed
+│          required = definition.permission_scopes
+│ src/yantra/runtime/engine.py
+│ @@ -2238,7 +2238,7 @@
+│          """Apply run authority before consulting a policy that can only restrict it."""
+│          if definition.owner_id is not None and definition.owner_id != principal.owner_id:
+│              return _denied(PolicyReason.MISSING_BINDING)
+│ -        narrowed = None  # TEMP-RED
+│ +        narrowed = self._skill_dispatch_narrowing(principal, definition.name)
+│          if narrowed is not None:
+│              return narrowed
+│          required = definition.permission_scopes
+│ docs/architecture/skill-engine.md
+│ @@ -167,5 +167,27 @@
+│  ### Guarantees and limitations
+│
+│  - The adapter has no approve, revoke, resolve, install, register or grant operation. It never adds a tool, scope or permission, never executes package content and never talks to a provider.
+│ -- Revoking a skill or withdrawing policy/tool authority fails the next turn closed rather than serving stale text. Tool dispatch revocation after selection is a separate runtime integration and is not claimed here.
+│ +- Revoking a skill or withdrawing policy/tool authority fails the next turn closed rather than serving stale text. Dispatch-time revocation is covered by the guard below.
+│  - Focused evidence lives in `tests/unit/test_v1_skill_supplements.py`; macOS/POSIX behaviour is exercised, and Windows parity is not claimed.
+│ +
+│ +## Dispatch revocation for a pinned contribution (implemented)
+│ +
+│ +`yantra.skills.supplements.PinnedSkillDispatchGuard` is an optional host composition that closes the gap between per-turn resource selection and tool dispatch. It implements the engine's `SkillContributionGuard` port and is never installed by default.
+│ +
+│ +### Construction and captured contribution
+│ +
+│ +- The host binds one authenticated principal, one or more exact `SkillResourceSelection` pins, the runtime version and live policy/tool providers. Construction resolves every pinned root under current authority and records the union of effective required tools; if the pins cannot resolve now, composition fails.
+│ +- The captured tool set is only a narrowing boundary. The guard is not a loader, does not read package content, and never becomes a source of scopes or permissions.
+│ +
+│ +### Per-authorization behaviour
+│ +
+│ +- The engine asks the guard from its single `_authorize` path, so every authorization site is covered: provider tool-schema exposure, initial dispatch authorization, the reauthorization after an approval wait, and the stale-dispatch check before an irreversible effect.
+│ +- A tool outside the captured contribution yields no opinion. The run's configured tool allowlist, legacy scope policy, exact-grant resolver and approval machinery are unchanged.
+│ +- A contributed tool re-resolves the same exact pins under live policy and the current host catalogue. Revocation of the root or any pinned dependency, loss of a scope or tool, a malformed provider, or a failing provider denies that tool with `policy_restricted` (or `missing_binding` for a foreign principal). Failures fail closed before the handler runs; no partial dispatch occurs.
+│ +- The guard never returns `allow` or `approval_required`: denial is its only effect. The engine ignores any non-denial, so a contribution cannot grant, escalate or widen access. An approval obtained during a wait is invalidated by reauthorization if the contribution lapsed.
+│ +
+│ +### Limits
+│ +
+│ +- This is explicit host opt-in. Without the guard, dispatch behaviour is exactly as before; the adapter alone still cannot revoke a call that was already authorized.
+│ +- The guard rechecks synchronously before each authorization; it does not interrupt a handler already executing. Bounded in-memory registries and the existing effect journal/playback boundaries are reused unchanged.
+│ +- Focused evidence lives in `tests/unit/test_v1_skill_dispatch_revocation.py`; macOS/POSIX behaviour is exercised, and Windows parity is not claimed.
+Done. No staging, no commit, journal untouched.
+
+Changed paths
+  src/yantra/skills/supplements.py
+  src/yantra/runtime/engine.py
+  docs/architecture/skill-engine.md
+  tests/unit/test_v1_skill_dispatch_revocation.py (new)
+
+What changed
+  - Skills: added PinnedSkillDispatchGuard (host-composed, explicit opt-in). Construction binds one principal and exact SkillResourceSelection pins, resolves them under live policy/tools, and captures the union of effective required tools. authorize_dispatch returns DENY(POLICY_RESTRICTED) for a contributed tool when any pinned root or dependency no longer resolves (revocation, unapproved, incompatible, lost scope/tool, malformed or raising provider), DENY(MISSING_BINDING) for a foreign principal, and None otherwise. It never returns allow/approval. Extracted shared _resolve_pinned so adapter and guard verify the same root identity, package/manifest/resolution digests.
+  - Engine: new optional skill_contribution_guard port (Protocol SkillContributionGuard, callable validate at construction). Consulted inside the single _authorize path, which covers schema exposure, initial dispatch, reauthorization after approval waits and the stale check before durable/irreversible dispatch. Only DENY is honoured; exceptions/malformed returns deny with INVALID_POLICY; any non-denial is ignored so it cannot widen. Default None leaves every path byte-for-byte unchanged.
+  - Doc: added the dispatch-revocation section and replaced the old "not claimed here" limitation.
+
+Red-first evidence
+  Temporarily disabling the guard hook made exactly the five revocation/narrowing tests fail (handlers ran): revoked during model call, revoked during approval wait, pinned dependency revocation, unrelated-tool preservation assertion, missing live authority. Restored afterwards; all pass.
+
+Verification actually run
+  uv run pytest <4 skill files + dispatch-revocation + test_agent_engine + test_v1_exact_dispatch + engine states/admission/durable effects/coordinator> -q -> 264 passed
+  uv run pytest -q (full suite) -> 2643 passed, 6 skipped (PostgreSQL live-arm fixtures, env not set)
+  uv run ruff check (3 changed py files) -> All checks passed
+  uv run ruff format --check -> 3 files already formatted
+  uv run pyright -> 0 errors, 0 warnings, 0 informations
+  Windows parity: not claimed (in-memory, no platform-specific paths).
+
+LANE NOTES
+  - Assumption: "this skill's contribution" is the union of required tools across every pinned root/dependency at host composition time; only those tools can be narrowed. A tool outside it is no opinion, so base run permissions and unrelated tools are preserved (tested).
+  - The committed supplements.py differed from the earlier lane draft (MAX_AVAILABLE_TOOLS, MAX_REQUEST_TOOL_NAMES bounds); I adapted to the committed shape and kept the existing 17 supplement tests green.
+  - Guard is synchronous because SkillRegistry.resolve is sync, matching the exact-grant resolver precedent; it does not interrupt an in-flight handler, only later authorizations.
+  - Worktree still carries concurrent unrelated changes (other docs, storage TS/Python); I touched none of them, dream_build.md preserved as found.
+  - Remaining: no engine-side journal changes were needed; durable/exact reauthorization paths already route through _authorize, and the full durable suite passes.
+
+session_id: local-b40b3fb943f79e38271ee1aecdeb0e64ef05997743231d0c6bb2c3601ba68ae4
+EXIT=0

@@ -1,0 +1,300 @@
+FORCE lane effect-recovery fresh session (context limit)
+│ src/yantra/storage/effect_sql.py
+│ @@ -4,11 +4,18 @@
+│  call. In one ``BEGIN IMMEDIATE`` transaction this module:
+│
+│  * verifies the authenticated principal against the owner/tenant effect binding;
+│ -* verifies the supplied lease fence against the host-recorded live lease;
+│ +* rejects caller-authored clock drift and a stale policy version or authority
+│ +  epoch by comparing the request with a host-trusted ``TrustedAuthority``;
+│ +* verifies the supplied lease fence against the host-recorded live lease,
+│ +  including its policy/epoch stamp and expiry relative to the trusted clock;
+│  * compares the stored effect digest, policy version, authority epoch, attempt
+│    sequence and record version so a stale scope or replay is refused;
+│ -* consumes one fresh ``GRANTED`` approval exactly once (or, for a bounded
+│ -  retry, confirms the original approval was already consumed by this effect);
+│ +* consumes one fresh ``GRANTED`` approval exactly once, binding it to the exact
+│ +  owner/tenant, run/task, immutable proposal digest, policy version, authority
+│ +  epoch and expiry, and records the actual invocation that consumed it;
+│ +* for a bounded retry, requires a predecessor attempt carrying durable
+│ +  pre-dispatch failure evidence and an independently persisted original retry
+│ +  authority, never a still-issued claim or a caller-invented retry budget;
+│  * inserts or advances the logical effect, records the attempt whose claim
+│    digest is derived from the supplied invocation and claim identifiers, and
+│    appends one ordered authorization event;
+│ @@ -25,8 +32,9 @@
+│  Transaction A only. Transaction B (claim redemption / outbound intent),
+│  transaction C (receipt settlement), recovery and the database writer pool are
+│  not implemented here. The host supplies SQLite connections and seeds the
+│ -``effect_journal_lease`` and ``effect_journal_approval`` rows from its own
+│ -lease and approval subsystems; this module neither mints leases nor approvals.
+│ +``effect_journal_lease``, ``effect_journal_approval`` and
+│ +``effect_journal_retry_authority`` rows from its own lease, approval and retry
+│ +subsystems; this module neither mints leases, approvals nor retry authority.
+│  Writer integration follows once the SQLite foundation is committed.
+│  """
+│
+│ @@ -35,6 +43,7 @@
+│  import sqlite3
+│  from collections.abc import Generator
+│  from contextlib import contextmanager
+│ +from dataclasses import dataclass
+│  from datetime import UTC, datetime, timedelta
+│  from typing import Final
+│  from uuid import UUID
+│ @@ -50,9 +59,12 @@
+│      DispatchClaim,
+│      EffectAttempt,
+│      EffectState,
+│ +    EvidenceKind,
+│ +    RetryAuthority,
+│  )
+│ -
+│ -EFFECT_JOURNAL_SCHEMA_VERSION: Final = 1
+│ +from yantra.tools.policy import proposal_digest
+│ +
+│ +EFFECT_JOURNAL_SCHEMA_VERSION: Final = 2
+│  # Short-lived claim bound; a later redemption must still revalidate fence and
+│  # policy, so this only limits how long an unredeemed claim stays attemptable.
+│  CLAIM_LIFETIME: Final = timedelta(seconds=30)
+│ @@ -82,6 +94,28 @@
+│      """The journal conflicts with committed state; no state was changed."""
+│
+│      code = "effect_journal_conflict"
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class TrustedAuthority:
+│ +    """Host-trusted clock plus live policy version and authority epoch.
+│ +
+│ +    ``now`` must come from the host clock and ``policy_version`` /
+│ +    ``authority_epoch`` from the host's live policy state. Transaction A never
+│ +    trusts the timestamps or authority values carried inside a caller-built
+│ +    ``AuthorizeAttemptRequest``, so a caller cannot back-date an expiry or claim
+│ +    an obsolete epoch.
+│ +    """
+│ +
+│ +    now: datetime
+│ +    policy_version: str
+│ +    authority_epoch: int
+│ +
+│ +    def __post_init__(self) -> None:
+│ … omitted 401 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_effect_sql_authorize.py
+│ @@ -27,6 +27,7 @@
+│  from yantra.storage.effect_sql import (
+│      EffectJournalConflict,
+│      EffectJournalDenied,
+│ +    TrustedAuthority,
+│      authorize_effect_attempt,
+│      ensure_effect_journal_schema,
+│  )
+│ @@ -46,6 +47,7 @@
+│  OTHER_OWNER = UUID("00000000-0000-4000-8000-0000000000b1")
+│  OTHER_TENANT = UUID("00000000-0000-4000-8000-0000000000b2")
+│  RUN = UUID("00000000-0000-4000-8000-0000000000a3")
+│ +OTHER_RUN = UUID("00000000-0000-4000-8000-0000000000b3")
+│  TASK = UUID("00000000-0000-4000-8000-0000000000a4")
+│  EFFECT = UUID("00000000-0000-4000-8000-0000000000a5")
+│  SECOND_EFFECT = UUID("00000000-0000-4000-8000-0000000000b5")
+│ @@ -61,6 +63,7 @@
+│  SCOPE = "mail.send"
+│  DIGEST_A = "a" * 64
+│  DIGEST_B = "b" * 64
+│ +DIGEST_C = "c" * 64
+│  T0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│  T_EXPIRES = datetime(2026, 1, 1, 12, 5, tzinfo=UTC)
+│  T_LATER = datetime(2026, 1, 1, 12, 10, tzinfo=UTC)
+│ @@ -84,6 +87,12 @@
+│          policy_ref="local:none",
+│          trust_level=TrustLevel.STANDARD,
+│      )
+│ +
+│ +
+│ +def trusted(
+│ +    *, now: datetime = T0, policy: str = POLICY, epoch: int = 3
+│ +) -> TrustedAuthority:
+│ +    return TrustedAuthority(now=now, policy_version=policy, authority_epoch=epoch)
+│
+│
+│  def binding(**overrides: object) -> EffectBinding:
+│ @@ -212,12 +221,24 @@
+│      tenant: UUID = TENANT,
+│      fence_token: int = 7,
+│      expires_at: datetime = T_LATER,
+│ +    policy: str = POLICY,
+│ +    epoch: int = 3,
+│  ) -> None:
+│      connection.execute(
+│          "INSERT INTO effect_journal_lease"
+│ -        " (owner_id, tenant_id, run_id, holder_id, fence, expires_at)"
+│ -        " VALUES (?, ?, ?, ?, ?, ?)",
+│ -        (str(owner), str(tenant), str(RUN), str(HOLDER), fence_token, expires_at.isoformat()),
+│ +        " (owner_id, tenant_id, run_id, holder_id, fence, expires_at,"
+│ +        " policy_version, authority_epoch)"
+│ +        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+│ +        (
+│ +            str(owner),
+│ +            str(tenant),
+│ +            str(RUN),
+│ +            str(HOLDER),
+│ +            fence_token,
+│ +            expires_at.isoformat(),
+│ +            policy,
+│ +            epoch,
+│ +        ),
+│      )
+│
+│
+│ @@ -230,12 +251,80 @@
+│      version: int = 1,
+│      state: str = "granted",
+│      expires_at: datetime = T_EXPIRES,
+│ +    run_id: UUID = RUN,
+│ +    task_id: UUID = TASK,
+│ +    bound_digest: str = proposal_digest(proposal(), POLICY),
+│ +    policy: str = POLICY,
+│ +    epoch: int = 3,
+│  ) -> None:
+│      connection.execute(
+│          "INSERT INTO effect_journal_approval"
+│ -        " (owner_id, tenant_id, approval_id, version, state, expires_at)"
+│ -        " VALUES (?, ?, ?, ?, ?, ?)",
+│ … omitted 524 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/effect_sql.py
+│ @@ -60,7 +60,6 @@
+│      EffectAttempt,
+│      EffectState,
+│      EvidenceKind,
+│ -    RetryAuthority,
+│  )
+│  from yantra.tools.policy import proposal_digest
+│
+│ docs/architecture/sqlite-effect-authorization.md
+│ @@ -16,9 +16,16 @@
+│  network boundary is never inside this transaction, and a failure at any point
+│  must leave no approval debit and no journal rows.
+│
+│ -`authorize_effect_attempt(connection, principal=..., request=..., invocation_id=...,
+│ -claim_id=...)` performs the whole commit on a caller-supplied `sqlite3.Connection`
+│ -and returns the committed `AuthorizeAttemptReceipt` only after `COMMIT`.
+│ +`authorize_effect_attempt(connection, principal=..., request=...,
+│ +invocation_id=..., claim_id=..., trusted=...)` performs the whole commit on a
+│ +caller-supplied `sqlite3.Connection` and returns the committed
+│ +`AuthorizeAttemptReceipt` only after `COMMIT`.
+│ +
+│ +`trusted` is a `TrustedAuthority(now, policy_version, authority_epoch)` supplied
+│ +by the host from its own clock and live policy state. The request's
+│ +`authorized_at`, `policy_version` and `authority_epoch` are compared against
+│ +these trusted values, so a caller cannot back-date an expiry or claim an
+│ +obsolete epoch.
+│
+│  ## Transaction contents
+│
+│ @@ -27,29 +34,41 @@
+│  1. **Principal binding.** The authenticated `Principal.owner_id` and
+│     `tenant_id` must equal the owner/tenant of the request's `EffectBinding`.
+│     Foreign or mismatched principals are denied before any read.
+│ -2. **Live lease fence.** `effect_journal_lease` must hold a row for
+│ -   `(owner_id, run_id)` whose holder, fence token and expiry exactly match the
+│ -   request's `LeaseFence`, and the fence must not be expired at
+│ -   `authorized_at`.
+│ -3. **Effect scope and version.** The stored effect digest (which covers owner,
+│ +2. **Trusted authority.** `request.authorized_at` must equal the trusted host
+│ +   clock, and the binding's `policy_version` / `authority_epoch` must equal the
+│ +   live trusted values. Any drift or stale authority is denied.
+│ +3. **Live lease fence.** `effect_journal_lease` must hold a row for
+│ +   `(owner_id, run_id)` whose tenant, holder, fence token and expiry exactly
+│ +   match the request's `LeaseFence`, whose policy version and authority epoch
+│ +   equal the trusted values, and whose fence is not expired as of the trusted
+│ +   clock. A stale persisted lease is refused.
+│ +4. **Effect scope and version.** The stored effect digest (which covers owner,
+│     tenant, run, task, account, policy version and authority epoch), state,
+│     attempt sequence and record version must match the request. A new effect
+│     requires `PROPOSED`, sequence 0 and `expected_version == 0`.
+│ -4. **Approval debit.** A first attempt consumes one `GRANTED` approval with the
+│ -   expected version, tenant and unexpired timestamp
+│ -   (`state -> CONSUMED`, `version + 1`, effect/invocation recorded). A bounded
+│ -   retry does not debit again: it requires that the same approval was already
+│ -   consumed by the same effect at the expected version, which keeps retry
+│ -   authority distinct from approval replay.
+│ -5. **Effect and attempt.** The logical effect becomes `AUTHORIZED` with the new
+│ +5. **Approval binding and debit.** The persisted approval must bind the same
+│ +   owner/tenant, `run_id`/`task_id`, immutable proposal digest (which includes
+│ +   the account), policy version, authority epoch and an unexpired `expires_at`
+│ +   (against the trusted clock). A first attempt consumes one `GRANTED` approval
+│ +   with the expected version (`state -> CONSUMED`, `version + 1`) and records
+│ +   the effect, the **actual `invocation_id`** that consumed it and the trusted
+│ +   consume time. A consumed approval is never returned to `GRANTED` and is never
+│ +   replayed.
+│ +6. **Retry basis.** A retry does not debit again: it requires the same approval
+│ +   to have been consumed by this effect, the immediately preceding attempt to
+│ +   carry durable `PRE_DISPATCH_FAILED` settlement evidence, and the request's
+│ +   retry authority to match the original authority persisted in
+│ +   `effect_journal_retry_authority`. A caller-inflated budget, a still-issued
+│ +   claim or an unsettled attempt is refused.
+│ +7. **Effect and attempt.** The logical effect becomes `AUTHORIZED` with the new
+│     attempt sequence and `version + 1`. The attempt row stores the claim id,
+│ -   claim digest, proposal digest, claim/fence timestamps, approval reference
+│ -   and the canonical authorization digest.
+│ -6. **Claim derivation check.** The claim is derived from the trusted
+│ -   `invocation_id`/`claim_id` plus request fields, then read back from the
+│ -   attempt row and compared field-by-field and by digest. Any mismatch aborts
+│ -   the transaction.
+│ -7. **Authorization event.** One `effect.authorized` event is appended with the
+│ +   claim digest, proposal digest, claim/fence timestamps, approval reference and
+│ +   the canonical authorization digest.
+│ +8. **Claim derivation check.** The claim is derived from the trusted
+│ +   `invocation_id`/`claim_id` plus request fields and bounded by the persisted
+│ +   approval expiry, then read back from the attempt row and compared
+│ +   field-by-field and by digest. Any mismatch aborts the transaction.
+│ +9. **Authorization event.** One `effect.authorized` event is appended with the
+│     next `(owner_id, run_id)` sequence and the authorization digest as evidence.
+│ … omitted 88 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/effect_sql.py
+│ @@ -175,7 +175,9 @@
+│      effect_id TEXT,
+│      invocation_id TEXT,
+│      consumed_at TEXT,
+│ -    PRIMARY KEY (owner_id, approval_id)
+│ +    PRIMARY KEY (owner_id, approval_id),
+│ +    FOREIGN KEY (owner_id, tenant_id, effect_id)
+│ +        REFERENCES effect_journal_effect (owner_id, tenant_id, effect_id)
+│  )
+│  """
+│
+Implemented the transaction-A authority corrections. No commit or push performed.
+
+Changed files (all still untracked, inside scope only)
+- src/yantra/storage/effect_sql.py
+- tests/unit/test_v1_effect_sql_authorize.py
+- docs/architecture/sqlite-effect-authorization.md
+
+What changed in transaction A
+- Trusted authority input. `authorize_effect_attempt` now requires `trusted=TrustedAuthority(now, policy_version, authority_epoch)` from the host. The request's `authorized_at`, policy version and authority epoch must exactly match it, so caller-authored time drift, stale policy or stale epoch fail closed.
+- Approval binding. `effect_journal_approval` now carries `run_id`, `task_id`, `proposal_digest`, `policy_version`, `authority_epoch` and expires against the trusted clock. Consumption verifies the exact owner/tenant, run/task, immutable proposal digest (account included), policy and epoch. An approval for another proposal/run/account is refused.
+- Invocation identity. Consumption now stores the real `invocation_id` (previously the approval ID was recorded), asserted by a dedicated test.
+- Least-privilege claim bound. Claim expiry is derived from the persisted approval expiry (not the caller-supplied timestamp) plus lease expiry and the short claim lifetime.
+- Retry gate. A retry now requires: the predecessor attempt in durable `PRE_DISPATCH_FAILED` with `evidence_kind = pre_dispatch_failed` and an evidence digest; the approval already consumed by this same effect; and the caller's retry authority matching a separately persisted `effect_journal_retry_authority` row (proposal digest, policy, max attempts, expiry). A still-issued claim, an unsettled attempt, or an inflated/foreign retry budget is refused. A consumed approval is never re-granted.
+- Tenant-composite foreign keys. `effect_journal_attempt`, `effect_journal_event`, `effect_journal_approval` and `effect_journal_retry_authority` now reference `effect_journal_effect (owner_id, tenant_id, effect_id)`; the effect table gained the matching `UNIQUE (owner_id, tenant_id, effect_id)`.
+- Schema bumped to version 2; typed `EffectJournalDenied`/`EffectJournalConflict` fail-closed responses retained.
+
+Tests (red-first cases added, originals kept)
+- New: approval bound to another run; approval bound to another proposal/account; stale live epoch; stale epoch on retry; caller clock drift; stale lease epoch; claimed/unsettled predecessor refusal; mismatched original retry authority; correct stored invocation ID; cross-tenant foreign key rejection.
+- Kept: injected-failure rollback and competing-connection single-consumption tests.
+
+Verification actually run (uv)
+- `uv run pytest tests/unit/test_v1_effect_sql_authorize.py -q` -> 21 passed
+- `uv run pytest -q` -> 1441 passed
+- `uv run ruff check .` -> All checks passed
+- `uv run ruff format --check .` -> 167 files already formatted
+- `uv run pyright src/yantra/storage/effect_sql.py` -> 0 errors, 0 warnings
+
+Lane notes for orchestrator review
+- Assumption (conservative): trusted clock must exactly equal `request.authorized_at`; no tolerance was assumed.
+- `effect_journal_retry_authority` is host-seeded (like lease/approval) and references the effect by composite FK, so it must be seeded after the first attempt commits and before any retry. Writing it during first authorization would require allowing `retry_authority` on a first attempt, which `effect_contract.py` currently forbids; that file was not modified.
+- Transaction C is the writer of `PRE_DISPATCH_FAILED` evidence; this module only reads it. Transaction B, C, recovery and writer-pool wiring remain pending.
+- `effect_contract.py` and `dream_build.md` were not modified. Other lanes' commits (emergency disk reserve, persistence-service handlers) are present in the tree; I did not touch them.
+
+session_id: local-e34e2e7892f69ae54fbb819fe37f6384fe9b5e3b00cb0647e5ec2cd7ef1e0106
+EXIT=0

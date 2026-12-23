@@ -1,0 +1,825 @@
+FORCE lane postgres-persistence--2 fresh session (context limit)
+│ infra/persistence-service/src/contracts.ts
+│ @@ -1137,13 +1137,13 @@
+│  export const MAX_EFFECT_CLAIM_SECONDS = 30;
+│
+│  /**
+│ - * Host-owned sample of the authoritative clock and live policy version. It is
+│ - * sampled by the store *inside* the admission transaction after every row lock,
+│ - * so a value read before lock contention cannot be aged past an approval, claim
+│ - * or lease expiry.
+│ + * Host-owned live policy version. It is sampled synchronously by the store
+│ + * *inside* the admission transaction after every row lock, so the policy that
+│ + * authorized the attempt is the one live at the admission instant. Timing never
+│ + * comes from the host: the same database `clock_timestamp()` authority used by
+│ + * lease acquisition is read after the locks.
+│   */
+│  export interface TrustedEffectAuthoritySample {
+│ -  readonly now: Date;
+│    readonly policyVersion: string;
+│  }
+│
+│ infra/persistence-service/src/contracts.ts
+│ @@ -1167,6 +1167,7 @@
+│   * version, lease fence, worker and lifetime.
+│   */
+│  export interface EffectClaimBinding {
+│ +  readonly claimId: string;
+│    readonly ownerId: string;
+│    readonly tenantId: string;
+│    readonly effectId: string;
+│ @@ -1181,6 +1182,7 @@
+│    readonly target: string;
+│    readonly operation: string;
+│    readonly accountRef: string | null;
+│ +  readonly idempotencyRef: string;
+│    readonly leaseId: string;
+│    readonly fencingVersion: number;
+│    readonly workerId: string;
+│ infra/persistence-service/src/contracts.ts
+│ @@ -1247,6 +1247,7 @@
+│  export function effectClaimDigest(binding: EffectClaimBinding): string {
+│    const document = {
+│      schemaVersion: EFFECT_CLAIM_SCHEMA_VERSION,
+│ +    claimId: binding.claimId,
+│      ownerId: binding.ownerId,
+│      tenantId: binding.tenantId,
+│      effectId: binding.effectId,
+│ @@ -1261,6 +1262,7 @@
+│      target: binding.target,
+│      operation: binding.operation,
+│      accountRef: binding.accountRef,
+│ +    idempotencyRef: binding.idempotencyRef,
+│      leaseId: binding.leaseId,
+│      fencingVersion: binding.fencingVersion,
+│      workerId: binding.workerId,
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -956,30 +956,34 @@
+│          FOR UPDATE
+│        `;
+│        const effect = effects[0];
+│ -      if (effect !== undefined) {
+│ -        // A pre-provisioned logical effect may only be authorized once, and
+│ -        // every caller field must be its exact immutable binding.
+│ -        if (
+│ -          effect.run_id !== parsed.runId ||
+│ -          effect.task_id !== parsed.taskId ||
+│ -          effect.target !== parsed.target ||
+│ -          effect.operation !== parsed.operation ||
+│ -          effect.account_ref !== (parsed.accountRef ?? null) ||
+│ -          effect.proposal_digest !== parsed.proposalDigest ||
+│ -          effect.policy_version !== parsed.policyVersion ||
+│ -          effect.idempotency_ref !== parsed.idempotencyRef
+│ -        ) {
+│ -          throw new ForbiddenError(
+│ -            "effect_denied",
+│ -            "the effect binding does not match the authorized proposal",
+│ -          );
+│ -        }
+│ -        if (
+│ -          effect.state !== DbEffectState.PROPOSED ||
+│ -          effect.current_attempt !== parsed.expectedVersion
+│ -        ) {
+│ -          throw new ConflictError("effect version conflict");
+│ -        }
+│ +      if (effect === undefined) {
+│ +        // Transaction A never invents authority: the logical effect and its
+│ +        // immutable tuple are pre-provisioned with the admission intent. Absent
+│ +        // and foreign scope are indistinguishable.
+│ +        throw new NotFoundError();
+│ +      }
+│ +      // A pre-provisioned logical effect may only be authorized once, and every
+│ +      // caller field must be its exact immutable binding.
+│ +      if (
+│ +        effect.run_id !== parsed.runId ||
+│ +        effect.task_id !== parsed.taskId ||
+│ +        effect.target !== parsed.target ||
+│ +        effect.operation !== parsed.operation ||
+│ +        effect.account_ref !== (parsed.accountRef ?? null) ||
+│ +        effect.proposal_digest !== parsed.proposalDigest ||
+│ +        effect.policy_version !== parsed.policyVersion ||
+│ +        effect.idempotency_ref !== parsed.idempotencyRef
+│ +      ) {
+│ +        throw new ForbiddenError(
+│ +          "effect_denied",
+│ +          "the effect binding does not match the authorized proposal",
+│ +        );
+│ +      }
+│ +      if (
+│ +        effect.state !== DbEffectState.PROPOSED ||
+│ +        effect.current_attempt !== parsed.expectedVersion
+│ +      ) {
+│ +        throw new ConflictError("effect version conflict");
+│        }
+│
+│        const leases = await tx.$queryRaw<
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -1052,34 +1052,36 @@
+│          throw new ConflictError("the approval has already been consumed");
+│        }
+│
+│ -      // Sample the host authority only now: after lock contention, so freshness
+│ -      // is measured at the admission instant rather than at request receipt.
+│ -      let trusted: { now: Date; policyVersion: string };
+│ +      // Read the committing transaction's database clock only now, after every
+│ +      // row lock, using the same `clock_timestamp()` authority as lease
+│ +      // acquisition: a request that waited on a lock measures freshness from the
+│ +      // instant it can commit, not from transaction start. Only the live policy
+│ +      // version comes from the synchronous host source, also sampled after the
+│ +      // locks.
+│ +      const now = await readDatabaseNow(tx);
+│ +      let livePolicyVersion: string;
+│        try {
+│          const sample = authority.sample();
+│          if (
+│ -          !(sample.now instanceof Date) ||
+│ -          Number.isNaN(sample.now.getTime()) ||
+│            typeof sample.policyVersion !== "string" ||
+│            sample.policyVersion.length === 0
+│          ) {
+│            throw new PersistenceUnavailableError();
+│          }
+│ -        trusted = { now: sample.now, policyVersion: sample.policyVersion };
+│ +        livePolicyVersion = sample.policyVersion;
+│        } catch (error) {
+│          if (error instanceof PersistenceServiceError) {
+│            throw error;
+│          }
+│          throw new PersistenceUnavailableError();
+│        }
+│ -      const now = trusted.now;
+│ -      if (parsed.policyVersion !== trusted.policyVersion) {
+│ +      if (parsed.policyVersion !== livePolicyVersion) {
+│          throw new ForbiddenError(
+│            "effect_denied",
+│            "the proposed policy version is not the current live policy",
+│          );
+│        }
+│ -      if (effect !== undefined && effect.policy_version !== trusted.policyVersion) {
+│ +      if (effect.policy_version !== livePolicyVersion) {
+│          throw new ForbiddenError(
+│            "effect_denied",
+│            "the stored effect policy version is stale",
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -1126,8 +1126,12 @@
+│        if (claimExpiresAt.getTime() > approval.expires_at.getTime()) {
+│          throw new ForbiddenError("effect_denied", "the dispatch claim outlives the approval");
+│        }
+│ +      if (run.deadline !== null && claimExpiresAt.getTime() > run.deadline.getTime()) {
+│ +        throw new ForbiddenError("effect_denied", "the dispatch claim outlives the run deadline");
+│ +      }
+│
+│        const claimBinding: EffectClaimBinding = {
+│ +        claimId: parsed.claim.claimId,
+│          ownerId: identity.ownerId,
+│          tenantId: identity.tenantId,
+│          effectId: parsed.effectId,
+│ @@ -1138,10 +1142,11 @@
+│          approvalId: parsed.approvalId,
+│          attemptNumber: 1,
+│          proposalDigest: parsed.proposalDigest,
+│ -        policyVersion: trusted.policyVersion,
+│ +        policyVersion: livePolicyVersion,
+│          target: parsed.target,
+│          operation: parsed.operation,
+│          accountRef: parsed.accountRef ?? null,
+│ +        idempotencyRef: parsed.idempotencyRef,
+│          leaseId: lease.lease_id,
+│          fencingVersion: lease.fencing_version,
+│          workerId: identity.subjectId,
+│ @@ -1156,47 +1161,26 @@
+│          );
+│        }
+│
+│ -      if (effect === undefined) {
+│ -        // Inserting a new logical effect and authorizing it are one commit; the
+│ -        // unique (effect_id) / (owner_id, idempotency_ref) indexes make a
+│ -        // concurrent duplicate a conflict, never a silent second authority.
+│ -        await tx.effect.create({
+│ -          data: {
+│ -            effectId: parsed.effectId,
+│ -            ownerId: identity.ownerId,
+│ -            tenantId: identity.tenantId,
+│ -            runId: parsed.runId,
+│ -            taskId: parsed.taskId,
+│ -            proposalDigest: parsed.proposalDigest,
+│ -            accountRef: parsed.accountRef ?? null,
+│ -            target: parsed.target,
+│ -            operation: parsed.operation,
+│ -            state: DbEffectState.AUTHORIZED,
+│ -            currentAttempt: 1,
+│ -            policyVersion: trusted.policyVersion,
+│ -            idempotencyRef: parsed.idempotencyRef,
+│ -            createdAt: now,
+│ -          },
+│ -        });
+│ -      } else {
+│ -        const advanced = await tx.effect.updateMany({
+│ -          where: {
+│ -            effectId: parsed.effectId,
+│ -            ownerId: identity.ownerId,
+│ -            tenantId: identity.tenantId,
+│ -            state: DbEffectState.PROPOSED,
+│ -            currentAttempt: parsed.expectedVersion,
+│ -            proposalDigest: parsed.proposalDigest,
+│ -            policyVersion: trusted.policyVersion,
+│ -          },
+│ -          data: {
+│ -            state: DbEffectState.AUTHORIZED,
+│ -            currentAttempt: 1,
+│ -          },
+│ -        });
+│ -        if (advanced.count !== 1) {
+│ -          throw new ConflictError("effect version conflict");
+│ -        }
+│ +      // The effect is pre-provisioned; authorize it with an exact compare-and-set
+│ +      // over its immutable tuple and version. A missing or differing row never
+│ +      // becomes authority from the caller's target/operation/approval data.
+│ +      const advanced = await tx.effect.updateMany({
+│ +        where: {
+│ +          effectId: parsed.effectId,
+│ +          ownerId: identity.ownerId,
+│ +          tenantId: identity.tenantId,
+│ … omitted 15 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -1250,7 +1250,7 @@
+│          claimId: parsed.claim.claimId,
+│          claimIssuedAt: issuedAt.toISOString(),
+│          claimExpiresAt: claimExpiresAt.toISOString(),
+│ -        policyVersion: trusted.policyVersion,
+│ +        policyVersion: livePolicyVersion,
+│          proposalDigest: parsed.proposalDigest,
+│          target: parsed.target,
+│          operation: parsed.operation,
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -192,9 +192,10 @@
+│    readonly #effectAuthority: TrustedEffectAuthority | null;
+│
+│    /**
+│ -   * `effectAuthority` is the host-owned trusted clock/policy source for the
+│ -   * durable effect journal. Without it, transaction A is explicitly
+│ -   * unavailable and nothing is written; there is no caller-supplied fallback.
+│ +   * `effectAuthority` is the host-owned live policy source for the durable
+│ +   * effect journal; timing always comes from the database clock. Without it,
+│ +   * transaction A is explicitly unavailable and nothing is written; there is no
+│ +   * caller-supplied fallback.
+│     */
+│    constructor(client: PrismaClient, effectAuthority?: TrustedEffectAuthority) {
+│      this.#client = client;
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -804,15 +804,17 @@
+│     * This is a host-owned seam, deliberately absent from {@link PersistenceStore}
+│     * and the HTTP route table: only the trusted runtime can present the minted
+│     * single-use claim. Inside one SERIALIZABLE transaction it locks the exact
+│ -   * scoped run, task, tool execution/linked invocation, effect (if
+│ -   * pre-provisioned), latest lease and approval; samples the authoritative
+│ -   * clock/policy *after* the locks; revalidates scope, immutable proposal
+│ -   * digest, target/operation/account, expected version, live latest worker
+│ -   * fence, unconsumed and unexpired approval and a bounded claim hash; then
+│ -   * consumes the approval, records the attempt and appends the authorization
+│ -   * event together. Any failure (including a forced unique violation on the
+│ -   * event or attempt) rolls the whole transaction back, so no approval is
+│ -   * consumed and no claim becomes usable. Nothing external is called.
+│ +   * scoped run, task, tool execution/linked invocation, pre-provisioned effect,
+│ +   * latest lease and approval; reads the database clock and synchronous live
+│ +   * policy *after* the locks; revalidates scope, immutable proposal digest,
+│ +   * idempotency reference, target/operation/account, expected version, live
+│ +   * latest worker fence, unconsumed and unexpired approval, claim lifetime and a
+│ +   * bounded claim hash; then consumes the approval, records the attempt and
+│ +   * appends the authorization event together. An absent effect is refused, never
+│ +   * constructed from caller data. Any failure (including a forced unique
+│ +   * violation on the event or attempt) rolls the whole transaction back, so no
+│ +   * approval is consumed and no claim becomes usable. Nothing external is
+│ +   * called.
+│     */
+│    async authorizeEffectAttempt(
+│      identity: WorkloadIdentity,
+│ infra/persistence-service/tests/effect-transaction-a.test.mjs
+│ @@ -31,15 +31,22 @@
+│    return { subjectId: subject, ownerId: randomUUID(), tenantId: randomUUID(), scopes: [] };
+│  }
+│
+│ -/** Host-owned trusted clock/policy sample used by every live test. */
+│ +/** Host-owned live policy source used by every live test. Timing is the DB clock. */
+│  function authority(policyVersion = POLICY) {
+│ -  return { sample: () => ({ now: new Date(), policyVersion }) };
+│ +  return { sample: () => ({ policyVersion }) };
+│  }
+│
+│ -function admissionInput(source, identity, overrides = {}) {
+│ +/** Read the disposable fixture's authoritative clock. */
+│ +async function readDbNow(client) {
+│ +  const rows = await client.$queryRaw`SELECT clock_timestamp() AS "now"`;
+│ +  return rows[0].now;
+│ +}
+│ +
+│ +function admissionInput(source, identity, overrides = {}, reference = Date.now()) {
+│    const { claim: claimOverride, claimHash, ...rest } = overrides;
+│ -  const issuedAt = new Date(Date.now() - 2_000).toISOString();
+│ -  const expiresAt = new Date(Date.now() + 20_000).toISOString();
+│ +  const base = source.dbNow ?? reference;
+│ +  const issuedAt = new Date(base - 2_000).toISOString();
+│ +  const expiresAt = new Date(base + 20_000).toISOString();
+│    const input = {
+│      effectId: source.effectId ?? randomUUID(),
+│      runId: source.runId,
+│ @@ -67,6 +74,7 @@
+│    input.claim.dispatchClaimHash =
+│      claimHash ??
+│      effectClaimDigest({
+│ +      claimId: input.claim.claimId,
+│        ownerId: identity.ownerId,
+│        tenantId: identity.tenantId,
+│        effectId: input.effectId,
+│ @@ -81,6 +89,7 @@
+│        target: input.target,
+│        operation: input.operation,
+│        accountRef: input.accountRef ?? null,
+│ +      idempotencyRef: input.idempotencyRef,
+│        leaseId: input.leaseId,
+│        fencingVersion: input.fencingVersion,
+│        workerId: identity.subjectId,
+│ infra/persistence-service/tests/effect-transaction-a.test.mjs
+│ @@ -108,11 +108,13 @@
+│      runState,
+│      leaseExpiresInSeconds = 3_600,
+│      approvalExpiresInSeconds = 3_600,
+│ +    runDeadlineInSeconds,
+│      approvalConsumed = false,
+│      extraLease = false,
+│      accountRef = null,
+│      toolExecutionAccountRef = accountRef,
+│    } = options;
+│ +  const dbNow = await readDbNow(client);
+│    const sessionId = randomUUID();
+│    const runId = randomUUID();
+│    const taskId = randomUUID();
+│ infra/persistence-service/tests/effect-transaction-a.test.mjs
+│ @@ -131,6 +131,9 @@
+│      runId,
+│      sessionId,
+│      definitionVersion: "fixture.v1",
+│ +    ...(runDeadlineInSeconds === undefined
+│ +      ? {}
+│ +      : { deadline: new Date(dbNow.getTime() + runDeadlineInSeconds * 1_000).toISOString() }),
+│      event: {
+│        eventId: randomUUID(),
+│        sequence: 1,
+│ infra/persistence-service/tests/effect-transaction-a.test.mjs
+│ @@ -181,7 +181,7 @@
+│        tenantId: identity.tenantId,
+│        workerId: identity.subjectId,
+│        fencingVersion: 1,
+│ -      expiresAt: new Date(Date.now() + leaseExpiresInSeconds * 1_000),
+│ +      expiresAt: new Date(dbNow.getTime() + leaseExpiresInSeconds * 1_000),
+│      },
+│    });
+│    if (extraLease) {
+│ @@ -193,7 +193,7 @@
+│          tenantId: identity.tenantId,
+│          workerId: identity.subjectId,
+│          fencingVersion: 2,
+│ -        expiresAt: new Date(Date.now() + leaseExpiresInSeconds * 1_000),
+│ +        expiresAt: new Date(dbNow.getTime() + leaseExpiresInSeconds * 1_000),
+│        },
+│      });
+│    }
+│ @@ -205,7 +205,7 @@
+│        tenantId: identity.tenantId,
+│        proposalHash: proposalDigest,
+│        principalRef: identity.ownerId,
+│ -      expiresAt: new Date(Date.now() + approvalExpiresInSeconds * 1_000),
+│ +      expiresAt: new Date(dbNow.getTime() + approvalExpiresInSeconds * 1_000),
+│        consumedAt: approvalConsumed ? new Date() : null,
+│      },
+│    });
+│ @@ -221,6 +221,7 @@
+│      target,
+│      operation,
+│      accountRef,
+│ +    dbNow: dbNow.getTime(),
+│    };
+│  }
+│
+│ infra/persistence-service/tests/effect-transaction-a.test.mjs
+│ @@ -359,6 +359,7 @@
+│  test("the claim digest binds the exact scope, fence, policy, attempt and lifetime", () => {
+│    const identity = identityFor();
+│    const binding = {
+│ +    claimId: randomUUID(),
+│      ownerId: identity.ownerId,
+│      tenantId: identity.tenantId,
+│      effectId: randomUUID(),
+│ @@ -373,6 +374,7 @@
+│      target: "resource:calendar/primary",
+│      operation: "calendar.create_event",
+│      accountRef: null,
+│ +    idempotencyRef: `fixture:effect:${randomUUID()}`,
+│      leaseId: randomUUID(),
+│      fencingVersion: 1,
+│      workerId: identity.subjectId,
+│ @@ -382,6 +384,7 @@
+│    const digest = effectClaimDigest(binding);
+│    assert.match(digest, /^[0-9a-f]{64}$/);
+│    for (const mutation of [
+│ +    { claimId: randomUUID() },
+│      { tenantId: randomUUID() },
+│      { executionId: randomUUID() },
+│      { invocationId: randomUUID() },
+│ @@ -391,6 +394,7 @@
+│      { policyVersion: "policy.v2" },
+│      { target: "resource:calendar/other" },
+│      { accountRef: "account:other" },
+│ +    { idempotencyRef: `fixture:effect:${randomUUID()}` },
+│      { fencingVersion: 2 },
+│      { workerId: "fixture-worker-b" },
+│      { expiresAt: new Date(Date.now() + 21_000).toISOString() },
+│ infra/persistence-service/tests/effect-transaction-a.test.mjs
+│ @@ -412,7 +412,7 @@
+│  // Live PostgreSQL checks (opt-in disposable fixture)
+│  // --------------------------------------------------------------------------
+│
+│ -test("transaction A authorizes one first attempt for a new effect", { skip: !fixtureUrl }, async () => {
+│ +test("transaction A authorizes one first attempt for a pre-provisioned effect", { skip: !fixtureUrl }, async () => {
+│    const client = createPersistenceClient({ connectionString: fixtureUrl });
+│    const identity = identityFor();
+│    const store = new PrismaPersistenceStore(client, authority());
+│ @@ -421,6 +421,9 @@
+│        data: { ownerId: identity.ownerId, tenantId: identity.tenantId, display: "fixture" },
+│      });
+│      const source = await provisionWork(client, store, identity);
+│ +    const effectId = await provisionEffect(client, identity, source);
+│ +    source.effectId = effectId;
+│ +    source.idempotencyRef = `fixture:effect:${effectId}`;
+│      const input = admissionInput(source, identity);
+│
+│      const result = await store.authorizeEffectAttempt(identity, input);
+│ infra/persistence-service/tests/effect-transaction-a.test.mjs
+│ @@ -678,6 +678,9 @@
+│        data: { ownerId: identity.ownerId, tenantId: identity.tenantId, display: "fixture" },
+│      });
+│      const source = await provisionWork(client, store, identity);
+│ +    const effectId = await provisionEffect(client, identity, source);
+│ +    source.effectId = effectId;
+│ +    source.idempotencyRef = `fixture:effect:${effectId}`;
+│      const first = admissionInput(source, identity);
+│      const second = admissionInput(source, identity, { effectId: first.effectId });
+│
+│ infra/persistence-service/tests/effect-transaction-a.test.mjs
+│ @@ -716,6 +716,9 @@
+│        data: { ownerId: identity.ownerId, tenantId: identity.tenantId, display: "fixture" },
+│      });
+│      const source = await provisionWork(client, store, identity);
+│ +    const effectId = await provisionEffect(client, identity, source);
+│ +    source.effectId = effectId;
+│ +    source.idempotencyRef = `fixture:effect:${effectId}`;
+│      const input = admissionInput(source, identity);
+│      // Force the final insert to fail after approval consumption and attempt
+│      // creation have happened inside the transaction.
+│ infra/persistence-service/tests/effect-transaction-a.test.mjs
+│ @@ -741,7 +741,7 @@
+│      await assert.rejects(store.authorizeEffectAttempt(identity, input), { status: 409 });
+│
+│      const counts = await countRows(client, identity);
+│ -    assert.equal(counts.effects, 0);
+│ +    assert.equal(counts.effects, 1, "the pre-provisioned effect is not duplicated");
+│      assert.equal(counts.attempts, 0);
+│      await assertNothingCommitted(client, identity, source, input);
+│      assert.equal(
+│ infra/persistence-service/tests/effect-transaction-a.test.mjs
+│ @@ -531,8 +531,21 @@
+│      let source = await provisionWork(client, store, identity);
+│      await attempt(source, {}, 404, foreign);
+│
+│ +    // Every non-foreign rejection below requires the exact pre-provisioned
+│ +    // effect; without it transaction A refuses rather than inventing one.
+│ +    const withEffect = async (work) => {
+│ +      const effectId = await provisionEffect(client, identity, work);
+│ +      work.effectId = effectId;
+│ +      work.idempotencyRef = `fixture:effect:${effectId}`;
+│ +      return work;
+│ +    };
+│ +
+│ +    // An absent effect is refused, leaving the approval and attempt untouched.
+│ +    source = await provisionWork(client, store, identity);
+│ +    await attempt(source, {}, 404);
+│ +
+│      // Approval must bind the exact proposal and principal.
+│ -    source = await provisionWork(client, store, identity);
+│ +    source = await withEffect(await provisionWork(client, store, identity));
+│      await attempt(source, { proposalDigest: "1".repeat(64) }, 403);
+│      await client.approval.update({
+│        where: { approvalId: source.approvalId },
+│ @@ -541,7 +554,7 @@
+│      await attempt(source, {}, 403);
+│
+│      // The trusted live policy always wins over the asserted version.
+│ -    source = await provisionWork(client, store, identity);
+│ +    source = await withEffect(await provisionWork(client, store, identity));
+│      await attempt(source, { policyVersion: "policy.stale" }, 403);
+│      const staleStore = new PrismaPersistenceStore(client, authority("policy.v2"));
+│      const staleInput = admissionInput(source, identity);
+│ @@ -549,7 +562,7 @@
+│      await assertNothingCommitted(client, identity, source, staleInput);
+│
+│      // Execution account and status are exact.
+│ -    source = await provisionWork(client, store, identity);
+│ +    source = await withEffect(await provisionWork(client, store, identity));
+│      await attempt(source, { accountRef: "account:other" }, 403);
+│      source = await provisionWork(client, store, identity, { executionStatus: "DISPATCHED" });
+│      await attempt(source, {}, 409);
+│ infra/persistence-service/tests/effect-transaction-a.test.mjs
+│ @@ -603,23 +603,56 @@
+│      await client.owner.create({
+│        data: { ownerId: identity.ownerId, tenantId: identity.tenantId, display: "fixture" },
+│      });
+│ -
+│ -    let source = await provisionWork(client, store, identity, { leaseExpiresInSeconds: -1 });
+│ +    const withEffect = async (work) => {
+│ +      const effectId = await provisionEffect(client, identity, work);
+│ +      work.effectId = effectId;
+│ +      work.idempotencyRef = `fixture:effect:${effectId}`;
+│ +      return work;
+│ +    };
+│ +
+│ +    let source = await withEffect(
+│ +      await provisionWork(client, store, identity, { leaseExpiresInSeconds: -1 }),
+│ +    );
+│      await attempt(source, {}, 403);
+│
+│ -    source = await provisionWork(client, store, identity, { extraLease: true });
+│ +    source = await withEffect(await provisionWork(client, store, identity, { extraLease: true }));
+│      await attempt(source, {}, 403); // fence 1 is superseded by 2
+│
+│ -    source = await provisionWork(client, store, identity, { approvalExpiresInSeconds: -1 });
+│ +    source = await withEffect(
+│ +      await provisionWork(client, store, identity, { approvalExpiresInSeconds: -1 }),
+│ +    );
+│      await attempt(source, {}, 403);
+│
+│ -    source = await provisionWork(client, store, identity, { approvalConsumed: true });
+│ +    source = await withEffect(
+│ +      await provisionWork(client, store, identity, { approvalConsumed: true }),
+│ +    );
+│      await attempt(source, {}, 409);
+│
+│      // A hostile fence value (not the persisted lease) is denied.
+│ -    source = await provisionWork(client, store, identity);
+│ +    source = await withEffect(await provisionWork(client, store, identity));
+│      await attempt(source, { leaseId: randomUUID() }, 403);
+│      await attempt(source, { fencingVersion: 2 }, 403);
+│ +
+│ +    // An expired run deadline is refused even with a live lease and approval.
+│ +    source = await withEffect(
+│ +      await provisionWork(client, store, identity, { runDeadlineInSeconds: -1 }),
+│ +    );
+│ +    await attempt(source, {}, 403);
+│ +
+│ +    // A claim that outlives the run deadline is refused, not truncated.
+│ +    source = await withEffect(
+│ +      await provisionWork(client, store, identity, { runDeadlineInSeconds: 10 }),
+│ +    );
+│ +    await attempt(
+│ +      source,
+│ +      {
+│ +        claim: {
+│ +          issuedAt: new Date(source.dbNow - 1_000).toISOString(),
+│ +          expiresAt: new Date(source.dbNow + 20_000).toISOString(),
+│ +        },
+│ +      },
+│ +      403,
+│ +    );
+│    } finally {
+│      await closePersistenceClient(client);
+│    }
+│ infra/persistence-service/tests/effect-transaction-a.test.mjs
+│ @@ -672,38 +672,59 @@
+│      await client.owner.create({
+│        data: { ownerId: identity.ownerId, tenantId: identity.tenantId, display: "fixture" },
+│      });
+│ -    const source = await provisionWork(client, store, identity);
+│ +    const raw = await provisionWork(client, store, identity);
+│ +    const effectId = await provisionEffect(client, identity, raw);
+│ +    raw.effectId = effectId;
+│ +    raw.idempotencyRef = `fixture:effect:${effectId}`;
+│ +    const source = raw;
+│
+│      await attempt(source, { claimHash: "0".repeat(64) }, 403);
+│      await attempt(
+│        source,
+│ -      { claim: { issuedAt: new Date(Date.now() + 60_000).toISOString() } },
+│ +      { claim: { issuedAt: new Date(source.dbNow + 60_000).toISOString() } },
+│        403,
+│      );
+│      await attempt(
+│        source,
+│ -      { claim: { expiresAt: new Date(Date.now() - 1_000).toISOString() } },
+│ +      { claim: { expiresAt: new Date(source.dbNow - 1_000).toISOString() } },
+│        403,
+│      );
+│      await attempt(
+│        source,
+│        {
+│          claim: {
+│ -          issuedAt: new Date(Date.now() - 1_000).toISOString(),
+│ -          expiresAt: new Date(Date.now() + (MAX_EFFECT_CLAIM_SECONDS + 60) * 1_000).toISOString(),
+│ +          issuedAt: new Date(source.dbNow - 1_000).toISOString(),
+│ +          expiresAt: new Date(source.dbNow + (MAX_EFFECT_CLAIM_SECONDS + 60) * 1_000).toISOString(),
+│          },
+│        },
+│        403,
+│      );
+│
+│ +    // A changed claim UUID against the old hash must not admit: the UUID is
+│ +    // part of the hashed binding.
+│ +    const replayed = admissionInput(source, identity);
+│ +    replayed.claim.claimId = randomUUID();
+│ +    await assert.rejects(store.authorizeEffectAttempt(identity, replayed), { status: 403 });
+│ +    await assertNothingCommitted(client, identity, source, replayed);
+│ +
+│ +    // A changed immutable idempotency reference against the old hash is refused.
+│ +    const swapped = admissionInput(source, identity);
+│ +    swapped.idempotencyRef = `fixture:effect:${randomUUID()}`;
+│ +    await assert.rejects(store.authorizeEffectAttempt(identity, swapped), { status: 403 });
+│ +    await assertNothingCommitted(client, identity, source, swapped);
+│ +
+│      // The claim may not outlive the exact approval it is bound to.
+│ -    const short = await provisionWork(client, store, identity, { approvalExpiresInSeconds: 10 });
+│ +    const shortRaw = await provisionWork(client, store, identity, { approvalExpiresInSeconds: 10 });
+│ +    const shortEffectId = await provisionEffect(client, identity, shortRaw);
+│ +    shortRaw.effectId = shortEffectId;
+│ +    shortRaw.idempotencyRef = `fixture:effect:${shortEffectId}`;
+│ +    const short = shortRaw;
+│      await attempt(
+│        short,
+│        {
+│          claim: {
+│ -          issuedAt: new Date(Date.now() - 1_000).toISOString(),
+│ -          expiresAt: new Date(Date.now() + 20_000).toISOString(),
+│ +          issuedAt: new Date(short.dbNow - 1_000).toISOString(),
+│ +          expiresAt: new Date(short.dbNow + 20_000).toISOString(),
+│          },
+│        },
+│        403,
+│ docs/database/postgres-effect-transaction-a.md
+│ @@ -14,30 +14,38 @@
+│  2. Consume exactly one approval, record the first attempt and a bounded
+│     single-use dispatch-claim hash, and append the authorization event.
+│
+│ -It deliberately does **not** redeem the claim, dispatch, retry, settle a
+│ -receipt or serve a route. Those are separate units.
+│ +The logical effect and its immutable tuple (run, task, proposal digest,
+│ +target, operation, account, policy version, idempotency reference) are
+│ +pre-provisioned with the admission intent. Transaction A never constructs an
+│ +effect from caller data; an absent exact scoped effect is refused. It
+│ +deliberately does **not** redeem the claim, dispatch, retry, settle a receipt or
+│ +serve a route. Those are separate units.
+│
+│  ## Seam
+│
+│  `PrismaPersistenceStore.authorizeEffectAttempt(identity, input)` is a
+│  host-owned method, intentionally absent from the `PersistenceStore` interface,
+│  the HTTP handler and the route table. The store is constructed with an optional
+│ -`TrustedEffectAuthority`:
+│ +`TrustedEffectAuthority` supplying only the live policy version:
+│
+│  ```ts
+│  new PrismaPersistenceStore(client, {
+│ -  sample: () => ({ now: hostClock(), policyVersion: livePolicyVersion() }),
+│ +  sample: () => ({ policyVersion: livePolicyVersion() }),
+│  });
+│  ```
+│
+│  Without it, every call fails with `persistence_unavailable` (503) before any
+│  query runs. There is no caller-supplied clock or policy fallback, and the claim
+│ -is never accepted from a model, HTTP body, external callback or provider.
+│ +is never accepted from a model, HTTP body, external callback or provider. Time
+│ +always comes from the database, never from the host or the caller.
+│
+│  ## Admission rules (one SERIALIZABLE transaction)
+│
+│  Rows are locked in a stable order: run, task, tool execution/linked TOOL
+│ -invocation, pre-provisioned effect (if any), latest worker lease, approval.
+│ +invocation, pre-provisioned effect, latest worker lease, approval. Only after
+│ +every lock is held does the store read the database `clock_timestamp()` (the
+│ +same timing authority used by lease acquisition) and synchronously sample the
+│ +host live policy version.
+│
+│  Rejected fail-closed:
+│
+│ @@ -45,40 +53,40 @@
+│    owner/tenant (`404`, indistinguishable from absent);
+│  - terminal run or task; run deadline passed (`effect_denied`, 403);
+│  - execution not `PROPOSED`; task/invocation run or task mismatch; non-`TOOL`
+│ -  invocation (`409`);
+│ +  invocation (`409`); execution account not the exact authorized account
+│ +  (`effect_denied`, 403);
+│  - stored effect not `PROPOSED`, or `current_attempt` not the expected version
+│ -  (`0`); a second attempt is not admitted by this unit (`409`);
+│ +  (`0`); a second attempt is not admitted by this unit (`409`); any immutable
+│ +  binding mismatch (run, task, target, operation, account, proposal digest,
+│ +  policy version, idempotency reference) (`effect_denied`, 403);
+│  - stored or asserted policy version not the live sampled policy; stale stored
+│ -  effect policy; wrong target, operation, account or principal binding; any
+│ -  other effect/proposal/account mismatch (`effect_denied`, 403);
+│ +  effect policy (`effect_denied`, 403);
+│  - lease not the latest fencing generation, wrong worker, or expired
+│    (`effect_denied`, 403);
+│  - approval hash/principal mismatch or expired (`effect_denied`, 403), or
+│    already consumed (`409`);
+│ -- claim issued after the trusted clock, expired, longer than
+│ -  `MAX_EFFECT_CLAIM_SECONDS` (30 s), or outliving the lease/approval
+│ -  (`effect_denied`, 403);
+│ +- claim issued after the database clock, expired, longer than
+│ +  `MAX_EFFECT_CLAIM_SECONDS` (30 s), or outliving the lease, approval or run
+│ +  deadline (`effect_denied`, 403);
+│  - recomputed `effectClaimDigest(binding)` not equal to the supplied
+│    `dispatchClaimHash` (`effect_denied`, 403).
+│ -
+│ -The authority is sampled **after** every lock is held, so lock waiting cannot
+│ -age a policy, approval, lease or claim past its expiry before commit.
+│
+│  ## Committed by transaction A
+│
+│ … omitted 23 diff line(s) across 1 additional file(s)/section(s)
+│ docs/database/postgres-effect-transaction-a.md
+│ @@ -117,7 +117,6 @@
+│    row and the asserted value are both checked against the live sample; an
+│    approval cannot independently prove a policy version beyond its exact
+│    proposal hash and execution binding.
+│ -- For a brand-new effect the target/operation come from the trusted host
+│ -  payload; they are bound into the claim digest but cannot be re-derived from
+│ -  the pre-provisioned execution alone.
+│ +- The exact effect row, including its immutable idempotency reference, must be
+│ +  pre-provisioned before admission. There is no creation path in this unit.
+│  - No HTTP route, no Python client wiring, no live fixture executed here.
+│ infra/persistence-service/src/contracts.ts
+│ @@ -1162,9 +1162,10 @@
+│
+│  /**
+│   * Exact values a dispatch claim is bound to. The stored `dispatch_claim_hash`
+│ - * is the canonical digest of this document, so a claim can only name one
+│ - * owner/tenant scope, effect, execution, invocation, approval, attempt, policy
+│ - * version, lease fence, worker and lifetime.
+│ + * is the canonical digest of this document, so a claim can only name one claim
+│ + * UUID, owner/tenant scope, effect, execution, invocation, approval, attempt,
+│ + * proposal, policy version, target/operation/account, immutable idempotency
+│ + * reference, lease fence, worker and lifetime.
+│   */
+│  export interface EffectClaimBinding {
+│    readonly claimId: string;
+│ infra/persistence-service/src/contracts.ts
+│ @@ -1192,6 +1192,7 @@
+│  }
+│
+│  export interface AuthorizeEffectAttemptInput {
+│ +  /** Exact pre-provisioned logical effect; absent is refused, never created. */
+│    readonly effectId: string;
+│    readonly runId: string;
+│    readonly taskId: string;
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -1105,7 +1105,7 @@
+│        if (issuedAt.getTime() > now.getTime()) {
+│          throw new ForbiddenError(
+│            "effect_denied",
+│ -          "the dispatch claim was issued ahead of the trusted clock",
+│ +          "the dispatch claim was issued ahead of the database clock",
+│          );
+│        }
+│        if (claimExpiresAt.getTime() <= now.getTime()) {
+Transaction A draft corrected in place. No commit, no push, no Docker, no live DB.
+
+Changed files
+- infra/persistence-service/src/contracts.ts
+  - `TrustedEffectAuthoritySample` now supplies only the live policy version; host time removed.
+  - `EffectClaimBinding` and `effectClaimDigest` now bind the exact claim UUID and the immutable `idempotencyRef`.
+- infra/persistence-service/src/prisma-store.ts
+  - Effect is required pre-provisioned: absent scoped effect → `404`; inserted-effect path and caller-derived target/operation authority removed. CAS remains the only advance.
+  - Timing now reads the transaction's `clock_timestamp()` via `readDatabaseNow(tx)` after every row lock (same authority as lease acquisition); the synchronous host policy sample follows the locks.
+  - Claim expiry additionally must not exceed the run deadline, alongside approval and lease.
+  - Lock order (run → task → execution → effect → lease → approval), single SERIALIZABLE transaction and rollback semantics preserved; no external/network call added.
+- infra/persistence-service/tests/effect-transaction-a.test.mjs
+  - Fixtures use the DB clock for claim/approval/lease timestamps.
+  - Added live red-first cases: absent effect leaves approval/attempt untouched; changed claim UUID vs old hash refused; changed idempotency ref vs old hash refused; expired run deadline and claim-past-deadline refused.
+  - Digest unit test covers claim UUID and idempotency reference mutations.
+  - Concurrent CAS, rollback, and all prior negative cases retained and adapted to pre-provisioned effects.
+- docs/database/postgres-effect-transaction-a.md
+  - Reflects pre-provisioned-only effect, DB clock + host policy, claim UUID/idempotency binding, run-deadline bound, and removed the brand-new-effect limitation.
+
+Verification actually run (from infra/persistence-service)
+- `npm run check`: PASS — prisma validate/generate, tsc --noEmit, schema invariants (28 models), migration invariants + checksums, build, contract check (14 operations).
+- `npm test`: PASS — 81 tests, 65 pass, 0 fail, 16 skipped.
+- Skips: all 16 are the opt-in live PostgreSQL cases. `YANTRA_FIXTURE_POSTGRES_URL` is absent on this host; live committed-row assertions (including the new red-first cases, concurrent CAS, and forced rollback) were not executed here. Orchestrator should run PostgreSQL 16.16.
+- `dream_build.md` untouched; its pre-existing modification was not touched.
+
+Assumptions
+- Absent and foreign effect are both `404`, matching the existing scoped-row convention.
+- Claim expiry equal to the run deadline is allowed; only strictly later is refused.
+
+LANE NOTES
+- Capabilities unchanged: `durableEffectJournal` and `distributedLeases` remain false; asserted by an always-run test.
+- No HTTP route, redemption, dispatch or settlement code touched.
+- Live fixtures now depend on `provisionEffect` for every non-foreign case because transaction A no longer creates effects.
+
+session_id: local-cc87e2942632ff6577918c3a5600cbce24ac2c568e89c2911c5e250bbd9c38c9
+EXIT=0

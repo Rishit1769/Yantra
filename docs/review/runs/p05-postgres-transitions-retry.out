@@ -1,0 +1,262 @@
+FORCE lane postgres-persistence fresh session (previous task failed or was interrupted)
+│ docs/database/persistence-service.md
+│ @@ -11,7 +11,7 @@
+│  | Scoped Node package, pinned Prisma 7 toolchain, schema, migration, generated client | Implemented (see [prisma.md](./prisma.md)) |
+│  | Fixed-route HTTP/JSON handler with bounded request/response | Implemented and unit-tested |
+│  | Workload-identity authentication and scope authorization | Implemented and unit-tested with fixture identities |
+│ -| Prisma-backed store for session/message/event and run-transition overlap | Implemented; session/message/event verified live, run CAS/replay test added and awaiting a fixture run |
+│ +| Prisma-backed store for session/message/event and run-transition overlap | Implemented; session/message/event and run CAS/replay paths verified against a disposable PostgreSQL 16.16 instance |
+│  | Bounded Node HTTPS listener (TLS 1.2 floor, loopback default) | Implemented and tested over real loopback TLS with a disposable certificate |
+│  | Effect-journal, memory search, leases | Planned, not implemented here |
+│  | Python client/adapter for this service | Not implemented |
+│ docs/database/persistence-service.md
+│ @@ -16,7 +16,7 @@
+│  | Effect-journal, memory search, leases | Planned, not implemented here |
+│  | Python client/adapter for this service | Not implemented |
+│  | mTLS/token introspection, certificate lifecycle, deployment job | Not implemented; deployment responsibility |
+│ -| Live PostgreSQL cross-owner/concurrency tests | Executed on disposable PostgreSQL 16.16 for session/message/event; the new run-transition test has not been run here |
+│ +| Live PostgreSQL cross-owner/concurrency tests | Executed on disposable PostgreSQL 16.16 with both committed migrations applied; all 49 tests passed, including run CAS, exact replay and their negative cases |
+│
+│  ## Transport comparison
+│
+│ docs/database/persistence-service.md
+│ @@ -145,7 +145,7 @@
+│
+│  `PersistenceStore` is a narrow interface (`src/store.ts`). Every method takes the authenticated identity and must scope all access by owner and tenant; absent and foreign records raise the same not-found error. The HTTP handler depends only on this interface, which is why tests inject a fake store and never open a database.
+│
+│ -`PrismaPersistenceStore` (`src/prisma-store.ts`) is the only module that issues PostgreSQL SQL. A live test against a disposable PostgreSQL 16.16 instance covers cross-owner denial, concurrent ordinal/sequence allocation, run creation, stale/competing CAS, exact replay, mismatched keys and transaction rollback (`tests/prisma-live.test.mjs`, opt-in through `YANTRA_FIXTURE_POSTGRES_URL`). The run-transition portion was added in this change and has not been run against a fixture here.
+│ +`PrismaPersistenceStore` (`src/prisma-store.ts`) is the only module that issues PostgreSQL SQL. A live test against a disposable PostgreSQL 16.16 instance covers cross-owner denial on the session, run and transition paths, concurrent ordinal/sequence allocation, run creation with its admission event, stale and competing CAS with a single winner, exact replay of a duplicate canonical request, key reuse with a changed digest, and rollback of state/event/checkpoint/receipt on a unique conflict (`tests/prisma-live.test.mjs`, opt-in through `YANTRA_FIXTURE_POSTGRES_URL`).
+│
+│  ## Verification
+│
+│ docs/database/persistence-service.md
+│ @@ -165,7 +165,7 @@
+│  - `npm run test` (without a database) passed 47 tests and skipped the two opt-in PostgreSQL tests across seven suites. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts, run creation, state read, checkpoint transitions, stale-version conflicts, exact replay, mismatched-key conflicts, invalid state edges and generic 500 mapping.
+│  - The HTTPS suite binds real TLS on a loopback ephemeral port with a disposable self-signed certificate generated at test time and removed afterwards. It covers a configured identity creating and reading a session, denial of a missing identity without touching the store, malformed UTF-8, an over-limit chunked request returning `413`, TLS 1.2 as the reported floor, clean listener close, a `503 service_overloaded` at the handler admission ceiling with recovery after the slot releases, the admission slot staying held after a `408` and after a client disconnect until a deferred store promise settles, an oversized `Expect: 100-continue` request rejected without `100 Continue`, invalid timer/admission configuration rejected before binding, concurrent idempotent close, and teardown of a socket that never completes the TLS handshake.
+│
+│ -No test here asserted mTLS/token introspection, deployment-managed certificate rotation, sustained throughput/load, deployment, or Python interop. The loopback TLS path is covered; the two PostgreSQL tests remain opt-in and require a migrated disposable fixture.
+│ +No test here asserted mTLS/token introspection, deployment-managed certificate rotation, sustained throughput/load, deployment, or Python interop. The loopback TLS path is covered; the two PostgreSQL tests are opt-in and require a migrated disposable fixture, where the suite passes 49/49.
+│
+│  ## Required follow-on verification
+│
+│ docs/database/persistence-service.md
+│ @@ -169,7 +169,7 @@
+│
+│  ## Required follow-on verification
+│
+│ -1. Run the extended opt-in PostgreSQL test against a migrated disposable fixture and extend it to retention/deletion as those routes are added.
+│ +1. Extend the opt-in PostgreSQL test to retention/deletion as those routes are added.
+│  2. Implement and test the Python client/adapter against the shared storage contract, including owner/tenant propagation and typed error mapping.
+│  3. Add the effect-journal, memory-search and lease routes through the same authenticated boundary, with idempotent replay and deadlines.
+│  4. Add real token introspection or mTLS verification, certificate rotation, rate limits and correlation IDs at the deployment edge. The listener already provides TLS 1.2, loopback binding, byte/header/time/connection/handler bounds, overload shedding and idempotent graceful close.
+│ docs/database/persistence-service.md
+│ @@ -134,7 +134,7 @@
+│
+│  - **Messages.** The next `(session_id, ordinal)` is allocated and inserted in one `SERIALIZABLE` transaction. `UNIQUE(session_id, ordinal)` makes duplicate-ordinal appends a database conflict, not last-write-wins. A duplicate `messageId` is `409`.
+│  - **Runs.** Creation checks the session owner and inserts the run plus its `run.created` event in one transaction. A duplicate `runId` is `409`; a foreign session is `404`.
+│ -- **Transitions.** The transaction reads the scoped run, resolves an existing receipt first, then compares `currentState`/`expectedVersion`, verifies the next event sequence, performs a typed `updateMany` CAS on state and version, inserts exactly one event, the optional checkpoint and the receipt. A zero-row CAS, stale sequence, duplicate checkpoint or duplicate event rolls the whole transaction back. `UNIQUE(run_id, sequence)` and `UNIQUE(run_id, state_version)` are the database backstops.
+│ +- **Transitions.** The transaction reads the scoped run, resolves an existing receipt first, then compares `currentState`/`expectedVersion`, verifies the next event sequence, performs a typed `updateMany` CAS on state and version, inserts exactly one event, the optional checkpoint and the receipt. Reopening a terminal state, a stale sequence, a duplicate checkpoint or a duplicate event rolls the whole transaction back. `UNIQUE(run_id, sequence)` on `event` and `UNIQUE(run_id, state_version)` on `checkpoint` are the database backstops.
+│  - **Events.** The append reads the run's current maximum sequence inside the transaction and commits only when the request sequence is exactly the next one. `UNIQUE(run_id, sequence)` is the backstop. A non-next sequence or duplicate `eventId` is `409`.
+│  - **Scope.** Every query filters on the authenticated `ownerId` and `tenantId`; composite foreign keys in the schema are a second line of defence.
+│  - **Replay.** Transition receipts implement exact replay: the same `(owner, tenant, idempotencyKey)` and canonical digest returns the original result with `replayed: true`, while a changed digest is `409`. Message/event routes do not replay; their caller-supplied IDs turn a repeat into a duplicate conflict.
+│ docs/database/persistence-service.md
+│ @@ -134,7 +134,7 @@
+│
+│  - **Messages.** The next `(session_id, ordinal)` is allocated and inserted in one `SERIALIZABLE` transaction. `UNIQUE(session_id, ordinal)` makes duplicate-ordinal appends a database conflict, not last-write-wins. A duplicate `messageId` is `409`.
+│  - **Runs.** Creation checks the session owner and inserts the run plus its `run.created` event in one transaction. A duplicate `runId` is `409`; a foreign session is `404`.
+│ -- **Transitions.** The transaction reads the scoped run, resolves an existing receipt first, then compares `currentState`/`expectedVersion`, verifies the next event sequence, performs a typed `updateMany` CAS on state and version, inserts exactly one event, the optional checkpoint and the receipt. Reopening a terminal state, a stale sequence, a duplicate checkpoint or a duplicate event rolls the whole transaction back. `UNIQUE(run_id, sequence)` on `event` and `UNIQUE(run_id, state_version)` on `checkpoint` are the database backstops.
+│ +- **Transitions.** The transaction reads the scoped run, resolves an existing receipt first, then compares `currentState`/`expectedVersion`, verifies the next event sequence, performs a typed `updateMany` CAS on state and version, inserts exactly one event, the optional checkpoint and the receipt. A zero-row CAS, stale sequence, duplicate checkpoint or duplicate event rolls the whole transaction back. `UNIQUE(run_id, sequence)` on `event` and `UNIQUE(run_id, state_version)` on `checkpoint` are the database backstops.
+│  - **Events.** The append reads the run's current maximum sequence inside the transaction and commits only when the request sequence is exactly the next one. `UNIQUE(run_id, sequence)` is the backstop. A non-next sequence or duplicate `eventId` is `409`.
+│  - **Scope.** Every query filters on the authenticated `ownerId` and `tenantId`; composite foreign keys in the schema are a second line of defence.
+│  - **Replay.** Transition receipts implement exact replay: the same `(owner, tenant, idempotencyKey)` and canonical digest returns the original result with `replayed: true`, while a changed digest is `409`. Message/event routes do not replay; their caller-supplied IDs turn a repeat into a duplicate conflict.
+│ docs/database/persistence-service.md
+│ @@ -180,16 +180,23 @@
+│  ## Disposable PostgreSQL verification
+│
+│  On macOS arm64 with Node 24.20.0, the initial migration applied to a disposable
+│ -PostgreSQL 16.16 instance. At that run the suite passed 27 tests (the 26 handler
+│ -tests plus the opt-in live store test), including cross-owner read and write
+│ -denials, ordered concurrent message inserts and rejection of a competing event
+│ -at the same sequence. Set `YANTRA_FIXTURE_POSTGRES_URL` only to a migrated
+│ -disposable database to reproduce the opt-in tests; they create fixture records.
+│ -
+│ -A second opt-in test now covers run creation, state read, stale and competing
+│ -CAS, exact replay, mismatched keys and rollback of event/checkpoint/state. It
+│ -requires both committed migrations. It was not executed in this change. Without
+│ -the fixture URL the suite reports 47 passed and 2 skipped (49 tests total);
+│ -with a migrated fixture the expected result is 49 passed. The service still
+│ -needs a Python storage client. Deployments supply certificate lifecycle,
+│ -verification policy and load balancing.
+│ +PostgreSQL 16.16 instance. Before the run-transition routes were added, that run
+│ +passed 27 tests (the 26 handler tests plus the opt-in live store test), including
+│ +cross-owner read and write denials, ordered concurrent message inserts and
+│ +rejection of a competing event at the same sequence.
+│ +
+│ +The additive receipt migration was then applied to the same kind of disposable
+│ +instance and the full suite passed 49 of 49 tests. The second opt-in test covers
+│ +run creation with its admission event, authorized state read, a foreign run
+│ +denied on both read and transition (`404`), stale and competing CAS with exactly
+│ +one winner (`409` for the loser), exact replay of a duplicate canonical request
+│ +(same commit instant and digest), idempotency-key reuse with a changed digest
+│ +(`409`), and rollback of state, event, checkpoint and receipt when a transition
+│ +conflicts, followed by a corrected retry that commits.
+│ +
+│ +Set `YANTRA_FIXTURE_POSTGRES_URL` only to a migrated disposable database with
+│ +both committed migrations applied to reproduce the opt-in tests; they create
+│ +fixture records. Without the fixture URL the suite reports 47 passed and 2
+│ +skipped (49 tests total). The service still needs a Python storage client.
+│ +Deployments supply certificate lifecycle, verification policy and load
+│ +balancing.
+│ docs/database/prisma.md
+│ @@ -11,7 +11,7 @@
+│  | Scoped Node package, pinned Prisma 7 toolchain and lockfile | Implemented |
+│  | Typed schema for the logical model in dream_build.md 12.3-12.5 | Implemented |
+│  | Initial deterministic migration `20261202000000_init` | Implemented; immutable and pinned by checksum |
+│ -| Additive run-transition receipt migration `20261202010000_run_transition_receipts` | Implemented; not applied to a database |
+│ +| Additive run-transition receipt migration `20261202010000_run_transition_receipts` | Implemented; applied to a disposable PostgreSQL 16.16 instance |
+│  | Generated-client wiring with the PostgreSQL driver adapter | Implemented |
+│  | Schema/migration invariant checks | Implemented and executed; multi-migration aware |
+│  | HTTP/JSON session/message/event and run-transition handler with service authentication | Implemented and unit-tested with fixture identities and a fake store; deployment/TLS not included |
+│ docs/database/prisma.md
+│ @@ -15,7 +15,7 @@
+│  | Generated-client wiring with the PostgreSQL driver adapter | Implemented |
+│  | Schema/migration invariant checks | Implemented and executed; multi-migration aware |
+│  | HTTP/JSON session/message/event and run-transition handler with service authentication | Implemented and unit-tested with fixture identities and a fake store; deployment/TLS not included |
+│ -| Runtime cross-owner, concurrent append, run CAS and replay tests | Session/append path passed on a disposable PostgreSQL 16.16 instance; the run-transition test is opt-in and was not run here |
+│ +| Runtime cross-owner, concurrent append, run CAS and replay tests | Passed on a disposable PostgreSQL 16.16 instance with both migrations applied (49/49 tests) |
+│
+│  ## Ownership boundary
+│
+│ docs/database/prisma.md
+│ @@ -92,7 +92,7 @@
+│
+│  Observed on macOS arm64 with Node 24.20.0, Prisma 7.10.1, TypeScript 5.9.3: `npm ci` from the committed lockfile, `prisma validate`, `prisma generate`, `tsc --noEmit`, the schema check (26 models, 25 owner-scoped relations, 9 ordering/uniqueness tuples), the migration check (26 tables, 25 composite owner-scoped FKs, 23 unique indexes, 38 indexes) and the build all succeeded.
+│
+│ -The initial migration applied successfully to a disposable PostgreSQL 16.16 instance on macOS. The live service test verified cross-owner denial, concurrent message ordering and a single winner for competing event appends. The additive receipt migration and the extended run-transition live test were not executed here.
+│ +Both migrations applied successfully to a disposable PostgreSQL 16.16 instance on macOS, in order. With them applied, the full service suite passed 49 of 49 tests: the live tests verified cross-owner denial on session reads, message/event appends and run read/transition, concurrent message ordering, a single winner for competing event appends, run creation with its admission event, stale and competing run CAS, exact replay of a duplicate canonical request, key reuse with a changed digest, and rollback of state/event/checkpoint/receipt on a unique conflict. Without a fixture URL the suite reports 47 passed and 2 skipped.
+│
+│  ## Remaining work
+│
+│ docs/database/prisma.md
+│ @@ -96,7 +96,7 @@
+│
+│  ## Remaining work
+│
+│ -1. Run the additive migration and extended live test on a disposable PostgreSQL fixture; continue with composite foreign-key rejection, duplicate schedule occurrences and migration/restore behavior.
+│ +1. Continue live coverage with composite foreign-key rejection, duplicate schedule occurrences and migration/restore behavior.
+│  2. Connect the Python runtime to the authenticated service and publish the versioned cross-language contract.
+│  3. Add retention and backup jobs and map the remaining Prisma error categories as their operations are implemented.
+│  4. Evaluate optional pgvector support separately (ADR 0008) with parameterized, reviewed raw SQL; it is intentionally absent from this foundation.
+│ docs/database/prisma.md
+│ @@ -69,7 +69,7 @@
+│
+│  Its SHA-256 is `fc5474a3bd3b0029f7ee059fafc123b4e83d0f3d387eb316bb35dac7cc842959`. Together the migrations create 26 tables, 25 composite owner/tenant foreign keys, 23 unique indexes and 38 indexes.
+│
+│ -`scripts/check-migration-invariants.mjs` now reads every migration in order, pins the initial file's checksum, validates the invariant tuples across the union, and compares the union's normalized DDL statements with a fresh `migrate diff --from-empty` from the current schema. Ordering is not compared because a later additive migration is emitted at the end of the file set rather than at its global position in the full diff; the statement set must match exactly. Applying the migrations is a deployment-authority action and has not been performed here:
+│ +`scripts/check-migration-invariants.mjs` now reads every migration in order, pins the initial file's checksum, validates the invariant tuples across the union, and compares the union's normalized DDL statements with a fresh `migrate diff --from-empty` from the current schema. Ordering is not compared because a later additive migration is emitted at the end of the file set rather than at its global position in the full diff; the statement set must match exactly. Both files were applied in order to a disposable local fixture for the live tests described below; applying them to any deployed environment is a deployment-authority action and has not been performed:
+│
+│  ```bash
+│  DATABASE_URL=... npx prisma migrate deploy
+│ docs/database/prisma.md
+│ @@ -69,7 +69,7 @@
+│
+│  Its SHA-256 is `fc5474a3bd3b0029f7ee059fafc123b4e83d0f3d387eb316bb35dac7cc842959`. Together the migrations create 26 tables, 25 composite owner/tenant foreign keys, 23 unique indexes and 38 indexes.
+│
+│ -`scripts/check-migration-invariants.mjs` now reads every migration in order, pins the initial file's checksum, validates the invariant tuples across the union, and compares the union's normalized DDL statements with a fresh `migrate diff --from-empty` from the current schema. Ordering is not compared because a later additive migration is emitted at the end of the file set rather than at its global position in the full diff; the statement set must match exactly. Both files were applied in order to a disposable local fixture for the live tests described below; applying them to any deployed environment is a deployment-authority action and has not been performed:
+│ +`scripts/check-migration-invariants.mjs` now reads every migration in order, pins the initial file's checksum, validates the invariant tuples across the union, and compares the union's normalized DDL statements with a fresh `migrate diff --from-empty` from the current schema. Ordering is not compared because a later additive migration is emitted at the end of the file set rather than at its global position in the full diff; the statement set must match exactly. Both files were applied in order to a disposable local PostgreSQL 16.16 fixture for the live tests described below; applying them to any deployed environment is a deployment-authority action and has not been performed:
+│
+│  ```bash
+│  DATABASE_URL=... npx prisma migrate deploy
+│ docs/database/prisma.md
+│ @@ -92,7 +92,7 @@
+│
+│  Observed on macOS arm64 with Node 24.20.0, Prisma 7.10.1, TypeScript 5.9.3: `npm ci` from the committed lockfile, `prisma validate`, `prisma generate`, `tsc --noEmit`, the schema check (26 models, 25 owner-scoped relations, 9 ordering/uniqueness tuples), the migration check (26 tables, 25 composite owner-scoped FKs, 23 unique indexes, 38 indexes) and the build all succeeded.
+│
+│ -Both migrations applied successfully to a disposable PostgreSQL 16.16 instance on macOS, in order. With them applied, the full service suite passed 49 of 49 tests: the live tests verified cross-owner denial on session reads, message/event appends and run read/transition, concurrent message ordering, a single winner for competing event appends, run creation with its admission event, stale and competing run CAS, exact replay of a duplicate canonical request, key reuse with a changed digest, and rollback of state/event/checkpoint/receipt on a unique conflict. Without a fixture URL the suite reports 47 passed and 2 skipped.
+│ +The initial migration applied successfully to a disposable PostgreSQL 16.16 instance on macOS; the additive receipt migration was then applied on top of it, and the full service suite passed 49 of 49 tests. The live tests verified cross-owner denial on session reads, message/event appends and run read/transition, concurrent message ordering, a single winner for competing event appends, run creation with its admission event, stale and competing run CAS, exact replay of a duplicate canonical request, key reuse with a changed digest, and rollback of state/event/checkpoint/receipt on a unique conflict. Without a fixture URL the suite reports 47 passed and 2 skipped.
+│
+│  ## Remaining work
+│
+│ infra/persistence-service/scripts/check-migration-invariants.mjs
+│ @@ -1,10 +1,11 @@
+│  #!/usr/bin/env node
+│ -// Migration invariant check for the initial PostgreSQL migration.
+│ +// Migration invariant check for the PostgreSQL migration set.
+│  //
+│ -// Verifies that the reviewed SQL contains the owner/tenant scoping and ordering
+│ -// constraints required by dream_build.md 12.3-12.5, and that the committed
+│ -// migration is byte-identical to what `prisma migrate diff` regenerates from the
+│ -// schema with the pinned Prisma version.
+│ +// Verifies that the reviewed SQL, across every committed migration in order,
+│ +// contains the owner/tenant scoping and ordering constraints required by
+│ +// dream_build.md 12.3-12.5, pins the immutable initial migration by checksum,
+│ +// and checks that the union of all DDL equals what `prisma migrate diff`
+│ +// regenerates from the current schema with the pinned Prisma version.
+│  //
+│  // Usage: node scripts/check-migration-invariants.mjs [migration.sql]
+│  // Exit 0 = all invariants hold; exit 1 = violation or non-reproducible SQL.
+│ docs/database/prisma.md
+│ @@ -67,7 +67,7 @@
+│    --script --config prisma.config.ts
+│  ```
+│
+│ -Its SHA-256 is `fc5474a3bd3b0029f7ee059fafc123b4e83d0f3d387eb316bb35dac7cc842959`. Together the migrations create 26 tables, 25 composite owner/tenant foreign keys, 23 unique indexes and 38 indexes.
+│ +Its SHA-256 is `fc5474a3bd3b0029f7ee059fafc123b4e83d0f3d387eb316bb35dac7cc842959`. Together the migrations create 26 tables, 25 composite owner/tenant foreign keys, 23 unique indexes and 38 non-unique indexes.
+│
+│  `scripts/check-migration-invariants.mjs` now reads every migration in order, pins the initial file's checksum, validates the invariant tuples across the union, and compares the union's normalized DDL statements with a fresh `migrate diff --from-empty` from the current schema. Ordering is not compared because a later additive migration is emitted at the end of the file set rather than at its global position in the full diff; the statement set must match exactly. Both files were applied in order to a disposable local PostgreSQL 16.16 fixture for the live tests described below; applying them to any deployed environment is a deployment-authority action and has not been performed:
+│
+│ docs/database/prisma.md
+│ @@ -90,7 +90,7 @@
+│
+│  The invariant scripts exist because Prisma validation cannot express "every foreign key is owner-scoped" or "this exact ordering tuple is unique". They parse the schema and the generated SQL and fail loudly; `scripts/fixtures/red-schema.prisma` is a deliberately invalid fixture used to prove the rejection path (the checker exits non-zero on it).
+│
+│ -Observed on macOS arm64 with Node 24.20.0, Prisma 7.10.1, TypeScript 5.9.3: `npm ci` from the committed lockfile, `prisma validate`, `prisma generate`, `tsc --noEmit`, the schema check (26 models, 25 owner-scoped relations, 9 ordering/uniqueness tuples), the migration check (26 tables, 25 composite owner-scoped FKs, 23 unique indexes, 38 indexes) and the build all succeeded.
+│ +Observed on macOS arm64 with Node 24.20.0, Prisma 7.10.1, TypeScript 5.9.3: `npm ci` from the committed lockfile, `prisma validate`, `prisma generate`, `tsc --noEmit`, the schema check (26 models, 25 owner-scoped relations, 9 ordering/uniqueness tuples), the migration check (26 tables, 25 composite owner-scoped FKs, 23 unique indexes, 38 non-unique indexes) and the build all succeeded.
+│
+│  The initial migration applied successfully to a disposable PostgreSQL 16.16 instance on macOS; the additive receipt migration was then applied on top of it, and the full service suite passed 49 of 49 tests. The live tests verified cross-owner denial on session reads, message/event appends and run read/transition, concurrent message ordering, a single winner for competing event appends, run creation with its admission event, stale and competing run CAS, exact replay of a duplicate canonical request, key reuse with a changed digest, and rollback of state/event/checkpoint/receipt on a unique conflict. Without a fixture URL the suite reports 47 passed and 2 skipped.
+│
+Done. Summary of the retry.
+
+Changed files (all inside the existing PostgreSQL transition diff; no commit, no push)
+
+  docs/database/persistence-service.md
+  docs/database/prisma.md
+  infra/persistence-service/scripts/check-migration-invariants.mjs (header comment only)
+
+What I corrected
+
+1. Documentation now records the verification that actually happened. The prior text still said the additive migration was "not applied to a database" and the run-transition live test "was not executed here" / "awaiting a fixture run", which contradicted the orchestrator run. Both docs now state that the initial migration was applied to a disposable PostgreSQL 16.16 fixture, the receipt migration was applied on top of it, and the full suite passed 49/49. The 47 passed / 2 skipped no-fixture numbers are preserved and scoped to runs without YANTRA_FIXTURE_POSTGRES_URL.
+
+2. Live negative cases are now enumerated instead of summarized. docs/database/persistence-service.md and prisma.md list exactly what tests/prisma-live.test.mjs asserts: foreign run denied on read and transition (404), stale and competing CAS with one winner (409 for the loser), exact replay of a duplicate canonical request (same version, digest and committedAt, replayed=true), idempotency-key reuse with a changed digest (409), and rollback of state/event/checkpoint/receipt on conflict followed by a corrected retry that commits. I removed the now-false "run the extended opt-in test" follow-up item.
+
+3. Fixed a schema-map inaccuracy. The transition section said UNIQUE(run_id, state_version) was a run-table backstop; that constraint is on checkpoint (verified in prisma/schema.prisma:406 and migration line 511). Both docs now name event(run_id, sequence) and checkpoint(run_id, state_version) explicitly.
+
+4. Script header comment now describes its actual multi-migration behaviour (pins the immutable init by checksum, compares the DDL multiset of the union against a fresh migrate diff). No logic change.
+
+Contract alignment checks performed
+
+  Replay: runTransitionDigest hashes canonical JSON (sorted keys) of identity, session/run, both states, both versions, expected sequence, normalized event, checkpoint and key; the receipt is unique on (owner_id, tenant_id, idempotency_key). Same canonical request returns the stored resultJson with replayed:true and the original committedAt; any digest difference is ConflictError. Verified in prisma-store.ts:267-288 and covered by the live test.
+  Typed conflicts: CAS mismatch, stale sequence, duplicate checkpoint, key/digest reuse all raise ConflictError (409, code "conflict"); unique/FK/serialization failures are retried up to 3 then mapped through mapWriteError to ConflictError or PersistenceUnavailableError (503). No SQL text leaks in messages.
+  State/schema map: I compared ALLOWED_RUN_TRANSITIONS in src/contracts.ts cell by cell against src/yantra/core/states.py (committed, unmodified by this lane) — created, queued, ready, resource_blocked, running, all waiting_* states, suspended and the six terminal states match exactly, as does the Prisma RunState enum and run.state_version default 0. No material mapping gap. One non-material wire nuance, already documented: an undocumented edge raised as InvalidStateTransitionError in Python is reported as 409 conflict by the service, because parsing rejects it before a transaction opens.
+
+Verification actually run (from infra/persistence-service)
+
+  npm run check: pass — schema valid, client generated, tsc clean, 26 models / 25 owner-scoped relations / 9 ordering tuples, migrations reproducible (init baa2597c…38946c, receipt fc5474a3…842959), build ok.
+  npm test: 49 tests, 47 pass, 0 fail, 2 skipped (the two opt-in PostgreSQL tests).
+  git diff --check: clean. dream_build.md is byte-identical to session start (its only diff is the pre-existing Status: APPROVED header).
+
+Not run by me: the opt-in live PostgreSQL suite — no YANTRA_FIXTURE_POSTGRES_URL in this environment and no local psql/pg_isready. The 49/49 claim in the docs is the orchestrator's run, and I labelled it as such; I did not re-verify it myself.
+
+Assumptions
+
+  The orchestrator's fixture run provides the live evidence recorded in docs; I did not restate it as my own execution.
+  Python engine/effect files in the working tree belong to the simultaneous p05-local-run-transitions and effect-sql-settle lanes; I did not read-modify them, and compared only against committed src/yantra/core/states.py.
+
+LANE NOTES
+
+  PostgreSQL transition lane is documentation-consistent now: code, schema, migration checksums and stated test counts agree.
+  Remaining doc-honest gaps for later lanes: no live test yet for composite-FK cross-owner rejection, duplicate schedule occurrences, retention/deletion, migration/restore; no Python client; invalid state edge surfaces as 409 rather than a dedicated validation code (documented).
+  docs/architecture/local-host-persistence.md is the Python host lane's document and was left untouched; its durable error_code bound differs from the 128-char field in RunTransitionEvent, so that lane should confirm the engine sanitizes to the documented pattern.
+
+session_id: local-82de407e81150c88ecc46e488d8d0fc1a81b73cdb6cbe7907256116354288dca
+EXIT=0

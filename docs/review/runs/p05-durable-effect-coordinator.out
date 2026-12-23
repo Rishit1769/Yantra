@@ -1,0 +1,463 @@
+FORCE lane effect-recovery resuming local-4d56fd8978a6ce9eb04d3b68939670ebc2cf26a19bc573f17d200da159053213
+↻ Resumed session local-4d56fd8978a6ce9eb04d3b68939670ebc2cf26a19bc573f17d200da159053213 (1 user message, 131 total messages)
+│ src/yantra/runtime/durable_effects.py
+│ @@ -0,0 +1,716 @@
+│ +"""Host-only coordinator that runs one approved effect through A, B and C.
+│ +
+│ +Status: implemented and unit-tested against local controlled fixtures. It is a
+│ +host/boundary seam, not a model tool, CLI command or transport endpoint, and it
+│ +performs no network work of its own.
+│ +
+│ +What this module guarantees
+│ +---------------------------
+│ +``DurableEffectCoordinator.execute`` joins the reviewed journal commands for one
+│ +exact, host-approved effect:
+│ +
+│ +* transaction A authorizes the attempt and mints the single-use claim;
+│ +* transaction B redeems that exact claim and commits outbound intent;
+│ +* the trusted, sealed executor is invoked **outside every SQL transaction**,
+│ +  only after A and B confirmed, only with the exact committed claim, and only
+│ +  while the single monotone deadline and the cooperative cancellation signal
+│ +  still permit it;
+│ +* transaction C settles the receipt, and the caller only sees ``SETTLED`` once
+│ +  C confirmed.
+│ +
+│ +It never dispatches on a claim it did not redeem, never invokes the executor
+│ +twice, never retries automatically, never replays a redeemed claim and never
+│ +re-mints a claim. A failure, timeout or cancellation *after* B is conservatively
+│ +unknown: the coordinator persists a minimal dispatch-uncertain settlement on the
+│ +reserved lane when storage still confirms it, and otherwise returns the same
+│ +typed unknown with ``uncertainty_recorded`` false rather than guessing an
+│ +outcome.
+│ +
+│ +Deadline model
+│ +--------------
+│ +One absolute monotone deadline (``deadline``, a ``loop.time()`` value) is
+│ +supplied per call. Authorization, redemption and dispatch admission must start
+│ +inside it; a journal command that does not confirm inside it is abandoned and
+│ +raises :class:`DurableEffectDeadlineExceeded`. Terminal settlement (and the
+│ +pre-dispatch revocation) may use one finite
+│ +:data:`DEFAULT_SETTLEMENT_ALLOWANCE_SECONDS` grace beyond the deadline, because
+│ +a timeout or cancellation must still be able to record its outcome. The grace is
+│ +a persistence allowance, never extra dispatch time.
+│ +
+│ +Trust boundary
+│ +--------------
+│ +* The caller supplies typed, frozen evidence only: an ``AuthorizeAttemptRequest``
+│ +  (exact proposal, decision, approval, lease and effect binding), a host-generated
+│ +  ``invocation_id``/``claim_id``, the deadline and, where the original
+│ +  authorization provided one, the host-verified
+│ +  :class:`~yantra.storage.effect_sql.OriginalRetryGrant`.
+│ +* The executor is a trusted host component with a synchronous ``execute``
+│ +  method. It receives an immutable :class:`SealedDispatch` that repeats the
+│ +  committed claim and the exact target, operation, argument digest and proposal
+│ +  digest. A result can only settle through transaction C, which re-validates
+│ +  evidence against the persisted intent.
+│ +* The coordinator has no configuration for real providers or credentials. Tests
+│ +  use controlled in-process fixtures.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from collections.abc import Awaitable, Callable
+│ +from dataclasses import dataclass
+│ +from datetime import UTC, datetime
+│ +from enum import StrEnum
+│ +from typing import Final, Protocol, TypeVar
+│ +from uuid import UUID
+│ +
+│ +from yantra.storage.effect_contract import (
+│ +    AttemptState,
+│ +    AuthorizeAttemptReceipt,
+│ +    AuthorizeAttemptRequest,
+│ +    DispatchClaim,
+│ +    EffectEvidence,
+│ +    EvidenceKind,
+│ +    ReceiptOutcome,
+│ +    RedeemClaimReceipt,
+│ +    RedeemClaimRequest,
+│ +    SettleAttemptReceipt,
+│ +    SettleAttemptRequest,
+│ +    SettlementReceipt,
+│ … omitted 638 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/durable_effects.py
+│ @@ -479,7 +479,7 @@
+│      ) -> None:
+│          """Refuse a committed claim that is not the approved effect's claim."""
+│          claim = authorized.claim
+│ -        if authorized.effect_state.value != "authorized":
+│ +        if authorized.effect_state is not EffectState.AUTHORIZED:
+│              raise DurableEffectIntegrityError("authorization did not commit an authorized effect")
+│          if claim.binding != request.effect.binding:
+│              raise DurableEffectIntegrityError("committed claim belongs to a different binding")
+│ @@ -491,10 +491,6 @@
+│              raise DurableEffectIntegrityError("committed claim does not match its attempt")
+│          if claim.proposal_digest != request.effect.proposal_digest:
+│              raise DurableEffectIntegrityError("committed claim does not bind the approved proposal")
+│ -        if claim.target != request.proposal.resource:
+│ -            raise DurableEffectIntegrityError("committed claim targets a different resource")
+│ -        if claim.operation != canonical_operation(request.proposal):
+│ -            raise DurableEffectIntegrityError("committed claim names a different operation")
+│          if claim.attempt_sequence != request.effect.current_attempt_sequence + 1:
+│              raise DurableEffectIntegrityError("committed claim is not the next attempt")
+│
+│ src/yantra/runtime/durable_effects.py
+│ @@ -673,7 +673,7 @@
+│              )
+│          except asyncio.CancelledError:
+│              raise
+│ -        except (EffectJournalError, EffectJournalConflict, ValueError):
+│ +        except Exception:
+│              settled = None
+│          return DurableEffectResult(
+│              status=DurableEffectStatus.UNKNOWN,
+│ src/yantra/runtime/durable_effects.py
+│ @@ -69,6 +69,7 @@
+│      AuthorizeAttemptRequest,
+│      DispatchClaim,
+│      EffectEvidence,
+│ +    EffectState,
+│      EvidenceKind,
+│      ReceiptOutcome,
+│      RedeemClaimReceipt,
+│ @@ -81,7 +82,6 @@
+│      effect_contract_digest,
+│  )
+│  from yantra.storage.effect_sql import (
+│ -    EffectJournalConflict,
+│      EffectJournalError,
+│      OriginalRetryGrant,
+│      PreDispatchFailureReceipt,
+│ src/yantra/storage/sqlite_effects.py
+│ @@ -63,6 +63,7 @@
+│      EffectJournalDenied,
+│      EffectJournalError,
+│      LeaseProvisioningRequest,
+│ +    OriginalRetryGrant,
+│      PreDispatchFailureReceipt,
+│      PreDispatchFailureRequest,
+│      TrustedApprovalGrant,
+│ src/yantra/storage/sqlite_effects.py
+│ @@ -275,6 +275,7 @@
+│          *,
+│          invocation_id: UUID,
+│          claim_id: UUID,
+│ +        original_retry_grant: OriginalRetryGrant | None = None,
+│      ) -> AuthorizeAttemptReceipt:
+│          """Commit transaction A under a measured reserve (ordinary lane)."""
+│          return await self._engine.submit_effect_write(
+│ @@ -286,6 +287,7 @@
+│                      invocation_id=invocation_id,
+│                      claim_id=claim_id,
+│                      sample_authority=self._sample_authority,
+│ +                    original_retry_grant=original_retry_grant,
+│                  ),
+│                  run_id=request.effect.binding.run_id,
+│              )
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -0,0 +1,932 @@
+│ +"""Red-first fixtures for the host-only durable effect coordinator.
+│ +
+│ +These tests join transactions A, B and C for one exact approved effect through
+│ +the real SQLite journal and a controlled in-process executor. Nothing here
+│ +contacts a provider, mints a claim twice, retries automatically or runs a SQL
+│ +transaction while the executor is invoked.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import os
+│ +import sqlite3
+│ +from collections.abc import AsyncGenerator, Callable, Iterator
+│ +from contextlib import asynccontextmanager
+│ +from datetime import UTC, datetime
+│ +from pathlib import Path
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.events import RunCreatedEvent
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.runtime.durable_effects import (
+│ +    MAX_SETTLEMENT_ALLOWANCE_SECONDS,
+│ +    DurableEffectCancelled,
+│ +    DurableEffectCoordinator,
+│ +    DurableEffectDeadlineExceeded,
+│ +    DurableEffectIntegrityError,
+│ +    DurableEffectStatus,
+│ +    ExecutorReceipt,
+│ +    SealedDispatch,
+│ +)
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.disk_reserve import DiskReservePolicy, SpaceSample
+│ +from yantra.storage.effect_contract import (
+│ +    ApprovalConsumption,
+│ +    ApprovalState,
+│ +    AttemptState,
+│ +    AuthorizeAttemptReceipt,
+│ +    AuthorizeAttemptRequest,
+│ +    DispatchClaim,
+│ +    DispatchClaimState,
+│ +    EffectAttempt,
+│ +    EffectBinding,
+│ +    EffectEvidence,
+│ +    EffectState,
+│ +    EvidenceKind,
+│ +    LeaseFence,
+│ +    LogicalEffect,
+│ +    OutboundIntent,
+│ +    ReceiptOutcome,
+│ +    RedeemClaimReceipt,
+│ +    RedeemClaimRequest,
+│ +    SettleAttemptReceipt,
+│ +    SettleAttemptRequest,
+│ +    SettlementReceipt,
+│ +    UncertaintyReason,
+│ +)
+│ +from yantra.storage.effect_sql import (
+│ +    EffectJournalConflict,
+│ +    EffectJournalDenied,
+│ +    EffectJournalError,
+│ +    LeaseProvisioningRequest,
+│ +    OriginalRetryGrant,
+│ +    PreDispatchFailureReceipt,
+│ +    PreDispatchFailureRequest,
+│ +    TrustedAuthority,
+│ +)
+│ +from yantra.storage.sqlite import SQLiteReserveConfig, SQLiteStorage
+│ +from yantra.storage.sqlite_effects import SQLiteEffectJournal
+│ +from yantra.tools.approvals import (
+│ +    ApprovalDecision,
+│ +    ApprovalPreview,
+│ +    ApprovalPreviewArgument,
+│ +    ApprovalRequest,
+│ +    ApprovalStatus,
+│ +    approval_preview_digest,
+│ … omitted 854 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -531,34 +531,26 @@
+│
+│
+│  @pytest.mark.asyncio
+│ -async def test_signed_claim_that_is_not_the_next_attempt_is_refused() -> None:
+│ -    journal = ScriptedJournal()
+│ -    journal._claim = claim()
+│ -    executor = RecordingExecutor()
+│ -
+│ -    foreign_claim = claim()
+│ -    journal._claim = foreign_claim
+│ -    journal._redeemed = redemption(foreign_claim)
+│ -    journal._redeem_error = None
+│ -
+│ -    # A different invocation than the sealed attempt identity breaks the A/B link.
+│ +async def test_committed_claim_for_a_different_proposal_is_refused() -> None:
+│      other = DispatchClaim(
+│          claim_id=CLAIM_ID,
+│          effect_id=EFFECT,
+│ -        invocation_id=UUID("00000000-0000-4000-8000-0000000000ff"),
+│ +        invocation_id=INVOCATION,
+│          attempt_sequence=1,
+│          binding=binding(),
+│ -        proposal_digest=BOUND_DIGEST,
+│ +        proposal_digest=DIGEST_C,
+│          lease_fence=fence(),
+│          issued_at=T0,
+│          expires_at=T_EXPIRES,
+│      )
+│ -    journal._claim = other
+│ -    journal._redeemed = redemption(other)
+│ -
+│ -    with pytest.raises(DurableEffectIntegrityError, match="different effect|does not match"):
+│ +    journal = ScriptedJournal(dispatch_claim=other, redeemed=redemption(other))
+│ +    executor = RecordingExecutor()
+│ +
+│ +    with pytest.raises(DurableEffectIntegrityError, match="approved proposal"):
+│          await run(coordinator(journal, executor))
+│ +
+│      assert executor.calls == []
+│ +    assert journal.settle_requests == []
+│
+│
+│  @pytest.mark.asyncio
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -52,9 +52,9 @@
+│      ReceiptOutcome,
+│      RedeemClaimReceipt,
+│      RedeemClaimRequest,
+│ +    RetryAuthority,
+│      SettleAttemptReceipt,
+│      SettleAttemptRequest,
+│ -    SettlementReceipt,
+│      UncertaintyReason,
+│  )
+│  from yantra.storage.effect_sql import (
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -292,6 +292,15 @@
+│      )
+│
+│
+│ +def _retry_authority() -> RetryAuthority:
+│ +    return RetryAuthority(
+│ +        proposal_digest=BOUND_DIGEST,
+│ +        policy_version=POLICY,
+│ +        max_attempts=4,
+│ +        expires_at=T_EXPIRES,
+│ +    )
+│ +
+│ +
+│  # ---------------------------------------------------------------------------
+│  # Scripted journal and executor (no SQL, deterministic ordering)
+│  # ---------------------------------------------------------------------------
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -11,7 +11,7 @@
+│  import asyncio
+│  import os
+│  import sqlite3
+│ -from collections.abc import AsyncGenerator, Callable, Iterator
+│ +from collections.abc import AsyncGenerator, Callable
+│  from contextlib import asynccontextmanager
+│  from datetime import UTC, datetime
+│  from pathlib import Path
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -27,6 +27,7 @@
+│      DurableEffectCoordinator,
+│      DurableEffectDeadlineExceeded,
+│      DurableEffectIntegrityError,
+│ +    DurableEffectResult,
+│      DurableEffectStatus,
+│      ExecutorReceipt,
+│      SealedDispatch,
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -430,7 +430,7 @@
+│      coordinator_instance: DurableEffectCoordinator,
+│      *,
+│      deadline_offset: float = 10.0,
+│ -) -> object:
+│ +) -> DurableEffectResult:
+│      return await coordinator_instance.execute(
+│          authorize_request(),
+│          invocation_id=INVOCATION,
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -914,7 +914,9 @@
+│      async with opened(path) as storage:
+│          journal = storage.effect_journal
+│          lease = await provision(journal)
+│ -        coordinator_instance = DurableEffectCoordinator(journal, RecordingExecutor(), utcnow=lambda: T0)
+│ +        coordinator_instance = DurableEffectCoordinator(
+│ +            journal, RecordingExecutor(), utcnow=lambda: T0
+│ +        )
+│          grant = OriginalRetryGrant(
+│              owner_id=OWNER,
+│              tenant_id=TENANT,
+│ docs/architecture/durable-effect-coordinator.md
+│ @@ -0,0 +1,152 @@
+│ +# Durable effect coordinator (host-only A/B/C seam)
+│ +
+│ +Status: implemented and unit-tested against local controlled fixtures. Runtime
+│ +integration, live provider dispatch, recovery and reconciliation remain pending.
+│ +
+│ +`yantra.runtime.durable_effects` joins the reviewed journal transactions for one
+│ +exact, host-approved effect (`dream_build.md` 1199–1215, 2490–2509 and
+│ +2710–2776). It is a host/boundary seam: not a model tool, not a CLI command and
+│ +not a transport endpoint. It never calls a network itself and has no provider or
+│ +credential configuration. See [SQLite effect authorization](sqlite-effect-authorization.md),
+│ +[redemption](sqlite-effect-redemption.md) and [settlement](sqlite-effect-settlement.md)
+│ +for the individual commits.
+│ +
+│ +## Why this exists
+│ +
+│ +The three commits were implemented and tested separately, and the SQLite writer
+│ +adapter already routes them through the single writer with a measured reserve.
+│ +Nothing yet proved that a *real* host could run them in order for one approved
+│ +effect without invoking an external executor before A and B committed, without
+│ +dispatching on a replayed claim, and without reporting success before C
+│ +confirmed. This unit closes that gap with one small coordinator and a controlled
+│ +executor.
+│ +
+│ +## Public surface
+│ +
+│ +```python
+│ +coordinator = DurableEffectCoordinator(
+│ +    journal,                      # SQLiteEffectJournal (structural protocol)
+│ +    executor,                     # trusted SealedEffectExecutor (synchronous)
+│ +    settlement_allowance_seconds=5.0,
+│ +    cancellation=lambda: token.is_cancelled,
+│ +    monotone=None,                # loop.time by default
+│ +    utcnow=None,                  # datetime.now(UTC) by default
+│ +)
+│ +
+│ +result = await coordinator.execute(
+│ +    authorize_request,            # exact proposal/decision/approval/lease/effect
+│ +    invocation_id=...,            # host-generated attempt identity
+│ +    claim_id=...,
+│ +    deadline=loop.time() + 30.0,  # absolute monotone deadline
+│ +    original_retry_grant=grant,   # optional host-verified original retry budget
+│ +)
+│ +```
+│ +
+│ +`result.status` is one of:
+│ +
+│ +| Status | Meaning |
+│ +|---|---|
+│ +| `SETTLED` | Transaction C committed a known receipt; read `result.settlement.receipt`. |
+│ +| `NOT_DISPATCHED` | No external request could have left the host. A `PRE_DISPATCH_FAILED` proof is present when it committed (`result.pre_dispatch`). |
+│ +| `UNKNOWN` | A request may have left the host and no known receipt is confirmed. `result.uncertainty_reason` is always set; `result.uncertainty_recorded` is true only when C committed the `unknown` settlement. |
+│ +
+│ +`result` never implies a retry. Nothing in this module re-authorizes, re-redeems
+│ +or re-dispatches.
+│ +
+│ +## Flow and commit order
+│ +
+│ +1. **Pre-authorization guards.** Cooperative cancellation and the monotone
+│ +   deadline are checked before anything is written. A cancelled or expired call
+│ +   raises `DurableEffectCancelled` / `DurableEffectDeadlineExceeded` and touches
+│ +   neither the journal nor the executor.
+│ +2. **Transaction A.** `authorize_effect_attempt` runs on the writer (measured
+│ +   reserve lane), forwarding `original_retry_grant` when the host supplied one.
+│ +   The committed claim is re-validated against the approved binding, effect,
+│ +   invocation, attempt and proposal digest; a mismatch raises
+│ +   `DurableEffectIntegrityError` with nothing dispatched.
+│ +3. **Cancellation after A, before B.** The attempt is still `CLAIMED` with no
+│ +   outbound intent, so the only provable non-dispatch boundary is recorded with
+│ +   `record_pre_dispatch_failure` on the reserved lane and the result is
+│ +   `NOT_DISPATCHED`. If the proof cannot commit, the result is still
+│ +   `NOT_DISPATCHED` with `pre_dispatch = None`; the claim stays `CLAIMED` for
+│ +   recovery.
+│ +4. **Transaction B.** `redeem_effect_claim` rebuilds the exact persisted claim
+│ +   and commits outbound intent. The returned intent must repeat the claim
+│ +   digest, effect, invocation, attempt, approved target and exact tool name;
+│ +   otherwise the coordinator refuses before dispatch.
+│ +5. **Dispatch guard.** After B, cancellation, the deadline, or an executor
+│ +   exception can no longer prove absence of an external request, so the
+│ … omitted 74 diff line(s) across 1 additional file(s)/section(s)
+Done. The host-only coordinator now runs A/B/C for one exact approved effect through the real SQLite writer.
+
+Changed files
+- src/yantra/runtime/durable_effects.py (new): `DurableEffectCoordinator` + typed `SealedDispatch`, `ExecutorReceipt`, `DurableEffectResult`/`DurableEffectStatus`, `EffectJournalCommands` and `SealedEffectExecutor` protocols, and typed errors (`DurableEffectCancelled`, `DurableEffectDeadlineExceeded`, `DurableEffectIntegrityError`).
+  - A → B → executor → C in that order; the committed claim is re-validated (binding, effect, invocation, attempt, proposal digest) and the committed outbound intent must repeat claim/effect/invocation/attempt, the approved resource and the proposal's exact tool name before anything is dispatched.
+  - One absolute monotone deadline per call bounds authorization, redemption and dispatch admission; terminal settlement and the before-B proof get one finite, bounded grace (`5s` default, `60s` max) that never extends dispatch time.
+  - After A/before B: cancellation or deadline expiry is provable non-dispatch, so `record_pre_dispatch_failure` runs on the reserved lane (or the claim stays `CLAIMED` for recovery if the proof can't commit).
+  - After B: cancellation, deadline, executor exception/timeout, an executor claiming `PRE_DISPATCH_FAILED`, or a malformed receipt all persist a minimal `DISPATCH_UNCERTAIN`/`unknown` settlement on the reserved lane, or return the same typed unknown with `uncertainty_recorded = False`. A failed C after a real dispatch returns `UNKNOWN`/`RECEIPT_NOT_RECORDED`, never success, and nothing retries.
+  - Cancellation before A raises a typed cancellation with zero journal writes; the executor is a synchronous sealed host component invoked outside every SQL transaction.
+- src/yantra/storage/sqlite_effects.py: `SQLiteEffectJournal.authorize_effect_attempt` takes an optional `original_retry_grant` and forwards it into transaction A (3 added lines; no other behavior change).
+- tests/unit/test_v1_durable_effect_coordinator.py (new, 16 tests): commit order and exact sealed dispatch fields; duplicate claim conflicts with one executor call; fail-before-A/B never dispatch; committed-claim and committed-intent mismatches refused; cancellation before A, after A (proof), after B (unknown), plus uncommitted proof/unknown paths; executor failure/timeout, executor pre-dispatch claim, and C failure all typed unknown; settlement-allowance bounds; full A/B/C on the real writer with a provisioned approval/lease and an independent read connection inside the executor proving A/B committed; original retry grant forwarded and persisted.
+- docs/architecture/durable-effect-coordinator.md (new): surface, flow/commit order, deadline model, conservative readings, verified behavior, out-of-scope.
+
+Verification actually run
+- uv run pytest tests/unit/test_v1_durable_effect_coordinator.py -q → 16 passed
+- uv run pytest (coordinator + writer + authorize + redeem + settle + predispatch + original retry + authority provisioning + recovery evidence) → 179 passed
+- uv run pytest tests/unit -q → 2008 passed in 98.10s
+- uv run ruff check . → All checks passed; uv run ruff format --check . → 204 files already formatted
+- uv run pyright → 0 errors, 0 warnings (strict, whole src); new test file separately → 0 errors
+- git diff --check on changed files → clean; dream_build.md and engine.py untouched; nothing committed/pushed.
+
+LANE NOTES
+- Deadline is an absolute `loop.time()` value supplied per call (same convention as the engine); the settlement grace is a persistence allowance only. An abandoned A/B command raises `DurableEffectDeadlineExceeded` without claiming what committed — the journal remains the source of truth.
+- `utcnow` must be the same host clock the journal authority reports; mismatches fail closed in B/C rather than back-dating evidence (tests pin both to T0).
+- Conservative readings: after-B cancellation is reported `UNKNOWN` even when the coordinator never called the executor, because outbound intent is committed and the journal can't prove non-dispatch; an executor's `PRE_DISPATCH_FAILED` receipt after B is downgraded to `UNKNOWN`.
+- The executor is deliberately synchronous so no `await` can occur across the boundary; async hosts must seal their own runner. `runtime/__init__.py` was not touched, so this adds no broad runtime dispatch surface, and `sqlite_effects.py` forwarding is the only storage change.
+
+session_id: local-4d56fd8978a6ce9eb04d3b68939670ebc2cf26a19bc573f17d200da159053213
+EXIT=0

@@ -1,0 +1,1825 @@
+FORCE lane postgres-persistence resuming local-8d0e4fe401b28dbedb51b9207d73def9931f1b9d8ef4ebb2f91a9a87f35352e9
+↻ Resumed session local-8d0e4fe401b28dbedb51b9207d73def9931f1b9d8ef4ebb2f91a9a87f35352e9 (1 user message, 97 total messages)
+│ /private/tmp/yantra-prisma-probe/new.prisma
+│ @@ -163,6 +163,7 @@
+│    remoteBindings  RemoteBinding[]
+│    artifacts       Artifact[]
+│    evaluations     Evaluation[]
+│ +  probeReceipts   ProbeReceipt[]
+│
+│    @@unique([ownerId, tenantId])
+│    @@map("owner")
+│ /private/tmp/yantra-prisma-probe/new.prisma
+│ @@ -699,3 +699,18 @@
+│
+│    @@map("migration")
+│  }
+│ +
+│ +model ProbeReceipt {
+│ +  receiptId      String   @id @map("receipt_id") @db.Uuid
+│ +  ownerId        String   @map("owner_id") @db.Uuid
+│ +  tenantId       String   @map("tenant_id") @db.Uuid
+│ +  idempotencyKey String   @map("idempotency_key")
+│ +  requestDigest  String   @map("request_digest")
+│ +  resultJson     Json     @map("result_json")
+│ +  committedAt    DateTime @default(now()) @map("committed_at") @db.Timestamptz(6)
+│ +
+│ +  owner Owner @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Restrict)
+│ +
+│ +  @@unique([ownerId, tenantId, idempotencyKey])
+│ +  @@map("probe_receipt")
+│ +}
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -163,6 +163,7 @@
+│    remoteBindings  RemoteBinding[]
+│    artifacts       Artifact[]
+│    evaluations     Evaluation[]
+│ +  transitionReceipts TransitionReceipt[]
+│
+│    @@unique([ownerId, tenantId])
+│    @@map("owner")
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -257,6 +257,7 @@
+│    invocations         Invocation[]
+│    effects             Effect[]
+│    batchContinuations  BatchContinuation[]
+│ +  transitionReceipts  TransitionReceipt[]
+│
+│    @@unique([runId, ownerId, tenantId])
+│    @@unique([runId, sessionId, ownerId, tenantId])
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -700,3 +700,25 @@
+│
+│    @@map("migration")
+│  }
+│ +
+│ +/// Exact replay receipt for one committed run transition. The canonical request
+│ +/// digest is stored beside the committed result; a repeated idempotency key
+│ +/// returns the original result only when the digest matches. Keyed by the
+│ +/// authenticated owner and tenant so one workload cannot probe another's keys.
+│ +model TransitionReceipt {
+│ +  receiptId      String   @id @map("receipt_id") @db.Uuid
+│ +  runId          String   @map("run_id") @db.Uuid
+│ +  ownerId        String   @map("owner_id") @db.Uuid
+│ +  tenantId       String   @map("tenant_id") @db.Uuid
+│ +  idempotencyKey String   @map("idempotency_key")
+│ +  requestDigest  String   @map("request_digest")
+│ +  resultJson     Json     @map("result_json")
+│ +  committedAt    DateTime @map("committed_at") @db.Timestamptz(6)
+│ +
+│ +  owner Owner @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Restrict)
+│ +  run   Run   @relation(fields: [runId, ownerId, tenantId], references: [runId, ownerId, tenantId], onDelete: Cascade)
+│ +
+│ +  @@unique([ownerId, tenantId, idempotencyKey])
+│ +  @@index([runId, committedAt])
+│ +  @@map("transition_receipt")
+│ +}
+│ infra/persistence-service/prisma/migrations/20261202010000_run_transition_receipts/migration.sql
+│ @@ -0,0 +1,25 @@
+│ +-- CreateTable
+│ +CREATE TABLE "transition_receipt" (
+│ +    "receipt_id" UUID NOT NULL,
+│ +    "run_id" UUID NOT NULL,
+│ +    "owner_id" UUID NOT NULL,
+│ +    "tenant_id" UUID NOT NULL,
+│ +    "idempotency_key" TEXT NOT NULL,
+│ +    "request_digest" TEXT NOT NULL,
+│ +    "result_json" JSONB NOT NULL,
+│ +    "committed_at" TIMESTAMPTZ(6) NOT NULL,
+│ +
+│ +    CONSTRAINT "transition_receipt_pkey" PRIMARY KEY ("receipt_id")
+│ +);
+│ +
+│ +-- CreateIndex
+│ +CREATE INDEX "transition_receipt_run_id_committed_at_idx" ON "transition_receipt"("run_id", "committed_at");
+│ +
+│ +-- CreateIndex
+│ +CREATE UNIQUE INDEX "transition_receipt_owner_id_tenant_id_idempotency_key_key" ON "transition_receipt"("owner_id", "tenant_id", "idempotency_key");
+│ +
+│ +-- AddForeignKey
+│ +ALTER TABLE "transition_receipt" ADD CONSTRAINT "transition_receipt_owner_id_tenant_id_fkey" FOREIGN KEY ("owner_id", "tenant_id") REFERENCES "owner"("owner_id", "tenant_id") ON DELETE RESTRICT ON UPDATE CASCADE;
+│ +
+│ +-- AddForeignKey
+│ +ALTER TABLE "transition_receipt" ADD CONSTRAINT "transition_receipt_run_id_owner_id_tenant_id_fkey" FOREIGN KEY ("run_id", "owner_id", "tenant_id") REFERENCES "run"("run_id", "owner_id", "tenant_id") ON DELETE CASCADE ON UPDATE CASCADE;
+│ infra/persistence-service/scripts/check-migration-invariants.mjs
+│ @@ -18,25 +18,46 @@
+│  const failures = [];
+│  const fail = (message) => failures.push(message);
+│
+│ -function latestMigration() {
+│ -  if (process.argv[2]) return resolve(process.argv[2]);
+│ +// The initial migration is immutable: later work must add a new directory, not
+│ +// rewrite or regenerate this file. The pinned digest makes an accidental edit a
+│ +// hard failure rather than a silent change to already-applied DDL.
+│ +const INIT_MIGRATION = "20261202000000_init";
+│ +const INIT_SHA256 = "baa2597c4c5d7a9fd1e2b5e0d22ab8c3acc23900222ebd9b0299c358fa38946c";
+│ +
+│ +function migrationFiles() {
+│ +  if (process.argv[2]) return [resolve(process.argv[2])];
+│    const migrationsDir = join(root, "prisma", "migrations");
+│    const directories = readdirSync(migrationsDir, { withFileTypes: true })
+│      .filter((entry) => entry.isDirectory())
+│      .map((entry) => entry.name)
+│      .sort();
+│ -  const latest = directories.at(-1);
+│ -  if (latest === undefined) throw new Error("no migration directories found");
+│ -  return join(migrationsDir, latest, "migration.sql");
+│ -}
+│ -
+│ -let sqlPath;
+│ +  if (directories.length === 0) throw new Error("no migration directories found");
+│ +  return directories.map((directory) => join(migrationsDir, directory, "migration.sql"));
+│ +}
+│ +
+│ +function splitStatements(source) {
+│ +  // Prisma-generated PostgreSQL DDL has no procedural bodies, so statement
+│ +  // boundaries are semicolons outside comments. Normalize whitespace and
+│ +  // compare as multisets: later additive migrations can be emitted in a
+│ +  // different global order than `migrate diff --from-empty`, but they must
+│ +  // contain exactly the same DDL.
+│ +  const withoutComments = source.replace(/^\s*--.*$/gm, "");
+│ +  return withoutComments
+│ +    .split(";")
+│ +    .map((statement) => statement.replace(/\s+/g, " ").trim())
+│ +    .filter(Boolean)
+│ +    .sort();
+│ +}
+│ +
+│ +let sqlPaths;
+│  let sql;
+│ +let sqlSources;
+│  try {
+│ -  sqlPath = latestMigration();
+│ -  sql = readFileSync(sqlPath, "utf8");
+│ +  sqlPaths = migrationFiles();
+│ +  sqlSources = sqlPaths.map((path) => readFileSync(path, "utf8"));
+│ +  sql = sqlSources.join("\n");
+│  } catch (error) {
+│ -  console.error(`Cannot read migration: ${error.message}`);
+│ +  console.error(`Cannot read migrations: ${error.message}`);
+│    process.exit(1);
+│  }
+│
+│ infra/persistence-service/scripts/check-migration-invariants.mjs
+│ @@ -146,7 +146,8 @@
+│    ["effect_attempt", ["effect_id", "attempt_number"], "attempt numbering"],
+│    ["schedule_occurrence", ["schedule_id", "occurrence_key"], "schedule firing key"],
+│    ["worker_lease", ["task_id", "fencing_version"], "fencing token"],
+│ -  ["effect", ["owner_id", "idempotency_ref"], "owner idempotency key"],
+│ +  ["/effect", ["owner_id", "idempotency_ref"], "owner idempotency key"],
+│ +  ["transition_receipt", ["owner_id", "tenant_id", "idempotency_key"], "exact transition replay key"],
+│  ];
+│  for (const [table, tuple, why] of REQUIRED_UNIQUE) {
+│    if (!hasUnique(table, tuple)) fail(`${table} is missing unique(${tuple.join(", ")}) for ${why}`);
+│ infra/persistence-service/scripts/check-migration-invariants.mjs
+│ @@ -146,7 +146,7 @@
+│    ["effect_attempt", ["effect_id", "attempt_number"], "attempt numbering"],
+│    ["schedule_occurrence", ["schedule_id", "occurrence_key"], "schedule firing key"],
+│    ["worker_lease", ["task_id", "fencing_version"], "fencing token"],
+│ -  ["/effect", ["owner_id", "idempotency_ref"], "owner idempotency key"],
+│ +  ["effect", ["owner_id", "idempotency_ref"], "owner idempotency key"],
+│    ["transition_receipt", ["owner_id", "tenant_id", "idempotency_key"], "exact transition replay key"],
+│  ];
+│  for (const [table, tuple, why] of REQUIRED_UNIQUE) {
+│ infra/persistence-service/scripts/check-migration-invariants.mjs
+│ @@ -185,7 +185,10 @@
+│    if (!sql.includes(value)) fail(`ReceiptState is missing settlement value ${value}`);
+│  }
+│
+│ -// Reproducibility: the committed SQL must equal a fresh diff from the schema.
+│ +// Reproducibility: the union of all migration DDL must equal a fresh diff from
+│ +// the current schema. Ordering is not compared because `migrate diff
+│ +// --from-empty` may emit additive tables in a different global position than a
+│ +// later migration file, while the resulting schema is identical.
+│  if (failures.length === 0) {
+│    const npx = process.platform === "win32" ? "npx.cmd" : "npx";
+│    const diff = spawnSync(
+│ @@ -209,15 +212,25 @@
+│    if (diff.error !== undefined || diff.status !== 0) {
+│      fail(`prisma migrate diff failed: ${diff.error?.message ?? diff.stderr?.trim()}`);
+│    } else {
+│ -    const regenerated = diff.stdout.replace(/\r\n/g, "\n").trimEnd();
+│ -    const committed = sql.replace(/\r\n/g, "\n").trimEnd();
+│ -    if (regenerated !== committed) {
+│ -      fail("committed migration.sql differs from a fresh `prisma migrate diff` output");
+│ +    const committed = splitStatements(sql);
+│ +    const regenerated = splitStatements(diff.stdout);
+│ +    if (committed.length !== regenerated.length) {
+│ +      fail(
+│ +        `migration set has ${committed.length} DDL statements but a fresh diff has ${regenerated.length}`,
+│ +      );
+│ +    } else {
+│ +      const mismatch = committed.findIndex((statement, index) => statement !== regenerated[index]);
+│ +      if (mismatch !== -1) {
+│ +        fail(
+│ +          "migration set differs from a fresh `prisma migrate diff` output; " +
+│ +            `first differing statement: ${committed[mismatch].slice(0, 160)}`,
+│ +        );
+│ +      }
+│      }
+│    }
+│  }
+│
+│ -const digest = createHash("sha256").update(sql).digest("hex");
+│ +const digests = sqlSources.map((source) => createHash("sha256").update(source).digest("hex"));
+│
+│  if (failures.length > 0) {
+│    console.error(`Migration invariant check failed (${failures.length}):`);
+│ @@ -229,4 +242,6 @@
+│    `Migration invariants hold: ${tables.size} tables, ${foreignKeys.length} composite owner-scoped FKs, ` +
+│      `${uniqueIndexes.length} unique indexes, ${ordinaryIndexes.length} indexes.`,
+│  );
+│ -console.log(`migration.sql sha256 ${digest}`);
+│ +for (const [index, path] of sqlPaths.entries()) {
+│ +  console.log(`${path.slice(root.length + 1)} sha256 ${digests[index]}`);
+│ +}
+│ infra/persistence-service/scripts/check-migration-invariants.mjs
+│ @@ -59,6 +59,22 @@
+│  } catch (error) {
+│    console.error(`Cannot read migrations: ${error.message}`);
+│    process.exit(1);
+│ +}
+│ +
+│ +// When validating the repository's migration set, the initial migration must
+│ +// remain byte-identical. A custom path argument is treated as a focused probe
+│ +// and skips the repository-wide pin.
+│ +if (process.argv[2] === undefined) {
+│ +  const initIndex = sqlPaths.findIndex((path) => path.includes(INIT_MIGRATION));
+│ +  if (initIndex === -1) {
+│ +    fail(`the immutable ${INIT_MIGRATION} migration directory is missing`);
+│ +  } else if (digestOf(sqlSources[initIndex]) !== INIT_SHA256) {
+│ +    fail(`${INIT_MIGRATION}/migration.sql was modified; add a new migration instead`);
+│ +  }
+│ +}
+│ +
+│ +function digestOf(source) {
+│ +  return createHash("sha256").update(source).digest("hex");
+│  }
+│
+│  const normalize = (list) =>
+│ infra/persistence-service/scripts/check-schema-invariants.mjs
+│ @@ -92,6 +92,7 @@
+│    ["ScheduleOccurrence", ["scheduleId", "occurrenceKey"], "unique schedule firing key"],
+│    ["WorkerLease", ["taskId", "fencingVersion"], "monotonic fencing token"],
+│    ["Effect", ["ownerId", "idempotencyRef"], "idempotent retry key per owner"],
+│ +  ["TransitionReceipt", ["ownerId", "tenantId", "idempotencyKey"], "exact run-transition replay key"],
+│  ];
+│  for (const [model, tuple, why] of REQUIRED_UNIQUE_TUPLES) {
+│    const body = models.get(model);
+│ infra/persistence-service/src/contracts.ts
+│ @@ -9,10 +9,13 @@
+│   * rejected on mismatch; the assertion can never grant access.
+│   */
+│
+│ -import { ForbiddenError, ValidationError } from "./errors.js";
+│ +import { createHash } from "node:crypto";
+│ +
+│ +import { ConflictError, ForbiddenError, ValidationError } from "./errors.js";
+│
+│  export const API_VERSION = "1" as const;
+│  export const SERVICE_NAME = "yantra-persistence-service" as const;
+│ +export const RUN_TRANSITION_SCHEMA_VERSION = "yantra.persistence-transition.v1" as const;
+│
+│  /** Hard bound on a JSON request body, measured in UTF-8 bytes. */
+│  export const MAX_REQUEST_BYTES = 1_048_576;
+│ infra/persistence-service/src/contracts.ts
+│ @@ -24,6 +24,112 @@
+│
+│  /** Scopes a verified workload identity may carry. */
+│  export type Scope = "sessions:read" | "sessions:write" | "events:read" | "events:write";
+│ +
+│ +/**
+│ + * Wire run states. The values are the exact lowercase strings serialized by
+│ + * `yantra.core.states.RunState`; the Prisma enum maps to the same database
+│ + * labels. The transition table below is a direct port of the Python contract so
+│ + * the service cannot commit an edge the runtime would reject.
+│ + */
+│ +export const RUN_STATES = [
+│ +  "created",
+│ +  "queued",
+│ +  "ready",
+│ +  "resource_blocked",
+│ +  "running",
+│ +  "waiting_for_model",
+│ +  "waiting_for_tool",
+│ +  "waiting_for_approval",
+│ +  "waiting_for_children",
+│ +  "waiting_for_retry",
+│ +  "suspended",
+│ +  "completed",
+│ +  "failed",
+│ +  "cancelled",
+│ +  "budget_exhausted",
+│ +  "deadline_exceeded",
+│ +  "outcome_unknown",
+│ +] as const;
+│ +export type RunState = (typeof RUN_STATES)[number];
+│ +
+│ +const TERMINAL_RUN_STATES: ReadonlySet<RunState> = new Set([
+│ +  "completed",
+│ +  "failed",
+│ +  "cancelled",
+│ +  "budget_exhausted",
+│ +  "deadline_exceeded",
+│ +  "outcome_unknown",
+│ +]);
+│ +
+│ +const NONTERMINAL_STOP_TARGETS: readonly RunState[] = [
+│ +  "cancelled",
+│ +  "deadline_exceeded",
+│ +  "outcome_unknown",
+│ +];
+│ +
+│ +const ALLOWED_RUN_TRANSITIONS: Readonly<Record<RunState, readonly RunState[]>> = {
+│ +  created: [
+│ +    "ready",
+│ +    "resource_blocked",
+│ +    "failed",
+│ +    "queued",
+│ +    ...NONTERMINAL_STOP_TARGETS,
+│ +  ],
+│ +  queued: ["running", "failed", ...NONTERMINAL_STOP_TARGETS],
+│ +  ready: ["running", "resource_blocked", ...NONTERMINAL_STOP_TARGETS],
+│ +  resource_blocked: ["ready", "failed", ...NONTERMINAL_STOP_TARGETS],
+│ +  running: [
+│ +    "waiting_for_model",
+│ +    "waiting_for_tool",
+│ +    "waiting_for_approval",
+│ +    "waiting_for_children",
+│ +    "waiting_for_retry",
+│ +    "ready",
+│ +    "suspended",
+│ +    "completed",
+│ +    "failed",
+│ +    "budget_exhausted",
+│ +    ...NONTERMINAL_STOP_TARGETS,
+│ +  ],
+│ +  waiting_for_model: [
+│ +    "ready",
+│ +    "waiting_for_retry",
+│ +    "failed",
+│ +    "running",
+│ +    ...NONTERMINAL_STOP_TARGETS,
+│ +  ],
+│ +  waiting_for_tool: [
+│ … omitted 34 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/contracts.ts
+│ @@ -202,6 +202,69 @@
+│    readonly payloadRef?: string;
+│  }
+│
+│ +/** Owner-scoped run snapshot returned by create and state read. */
+│ +export interface StoredRun {
+│ +  readonly runId: string;
+│ +  readonly sessionId: string;
+│ +  readonly ownerId: string;
+│ +  readonly tenantId: string;
+│ +  readonly definitionVersion: string;
+│ +  readonly state: RunState;
+│ +  readonly stateVersion: number;
+│ +  readonly deadline: string | null;
+│ +  readonly budget: Record<string, unknown> | null;
+│ +  readonly eventCursor: number;
+│ +  readonly createdAt: string;
+│ +  readonly updatedAt: string;
+│ +}
+│ +
+│ +export interface CreateRunInput {
+│ +  readonly runId: string;
+│ +  readonly sessionId: string;
+│ +  readonly definitionVersion: string;
+│ +  readonly deadline?: string;
+│ +  readonly budget?: Record<string, unknown>;
+│ +  /** Admission event; sequence 1 and type `run.created` are enforced. */
+│ +  readonly event: AppendEventInput;
+│ +}
+│ +
+│ +export interface RunTransitionCheckpointInput {
+│ +  readonly checkpointId: string;
+│ +  /** Optional assertion; when present it must match the path run. */
+│ +  readonly runId?: string;
+│ +  readonly stateVersion: number;
+│ +  readonly eventCursor: number;
+│ +  readonly digest: string;
+│ +  readonly stateRef?: string;
+│ +}
+│ +
+│ +export interface RunTransitionInput {
+│ +  /** Optional assertions; when present they must match the stored run. */
+│ +  readonly sessionId?: string;
+│ +  readonly runId?: string;
+│ +  readonly currentState: RunState;
+│ +  readonly nextState: RunState;
+│ +  readonly expectedVersion: number;
+│ +  readonly expectedEventSequence: number;
+│ +  readonly event: AppendEventInput;
+│ +  readonly checkpoint?: RunTransitionCheckpointInput;
+│ +  readonly idempotencyKey: string;
+│ +}
+│ +
+│ +/** Committed outcome; `replayed` is true only for an exact receipt match. */
+│ +export interface RunTransitionResult {
+│ +  readonly runId: string;
+│ +  readonly sessionId: string;
+│ +  readonly state: RunState;
+│ +  readonly version: number;
+│ +  readonly eventSequence: number;
+│ +  readonly checkpointId: string | null;
+│ +  readonly idempotencyKey: string;
+│ +  readonly requestDigest: string;
+│ +  readonly replayed: boolean;
+│ +  readonly committedAt: string;
+│ +}
+│ +
+│  const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+│  const EVENT_TYPE_PATTERN = /^[a-z][a-z0-9_.-]{0,127}$/;
+│  const IDENTITY_KEYS = new Set(["ownerId", "tenantId"]);
+│ infra/persistence-service/src/contracts.ts
+│ @@ -267,6 +267,9 @@
+│
+│  const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+│  const EVENT_TYPE_PATTERN = /^[a-z][a-z0-9_.-]{0,127}$/;
+│ +const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+│ +const CHECKPOINT_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+│ +const OPAQUE_REFERENCE_PATTERN = /^[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9_.:/-]{1,479}$/;
+│  const IDENTITY_KEYS = new Set(["ownerId", "tenantId"]);
+│
+│  export function isUuid(value: unknown): value is string {
+│ infra/persistence-service/src/contracts.ts
+│ @@ -312,6 +312,46 @@
+│    return requireString(value, field, { min, max });
+│  }
+│
+│ +function requireSafeInteger(
+│ +  value: unknown,
+│ +  field: string,
+│ +  { min, max = Number.MAX_SAFE_INTEGER }: { min: number; max?: number },
+│ +): number {
+│ +  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
+│ +    throw new ValidationError(`${field} must be an integer between ${min} and ${max}`);
+│ +  }
+│ +  return value;
+│ +}
+│ +
+│ +function optionalSafeInteger(
+│ +  value: unknown,
+│ +  field: string,
+│ +  fallback: number,
+│ +  { min, max = Number.MAX_SAFE_INTEGER }: { min: number; max?: number },
+│ +): number {
+│ +  if (value === undefined || value === null) {
+│ +    return fallback;
+│ +  }
+│ +  return requireSafeInteger(value, field, { min, max });
+│ +}
+│ +
+│ +/** Parse a run state by its exact Python/Prisma wire label. */
+│ +export function parseRunState(value: unknown, field: string): RunState {
+│ +  if (typeof value !== "string" || !(RUN_STATES as readonly string[]).includes(value)) {
+│ +    throw new ValidationError(`${field} must be a known run state`);
+│ +  }
+│ +  return value as RunState;
+│ +}
+│ +
+│ +function parseIdempotencyKey(value: unknown): string {
+│ +  if (typeof value !== "string" || !IDEMPOTENCY_KEY_PATTERN.test(value)) {
+│ +    throw new ValidationError(
+│ +      "idempotencyKey must be 1-128 characters matching [A-Za-z0-9][A-Za-z0-9_.:-]*",
+│ +    );
+│ +  }
+│ +  return value;
+│ +}
+│ +
+│  export function asObject(value: unknown): Record<string, unknown> {
+│    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+│      throw new ValidationError("the request body must be a JSON object");
+│ infra/persistence-service/src/contracts.ts
+│ @@ -480,6 +480,265 @@
+│    };
+│  }
+│
+│ +export function parseCreateRun(body: Record<string, unknown>): CreateRunInput {
+│ +  assertKnownKeys(body, [
+│ +    "runId",
+│ +    "sessionId",
+│ +    "definitionVersion",
+│ +    "deadline",
+│ +    "budget",
+│ +    "eventId",
+│ +    "occurredAt",
+│ +    "actor",
+│ +    "payloadRef",
+│ +  ]);
+│ +  const runId = optionalUuid(body["runId"], "runId") ?? crypto.randomUUID();
+│ +  const sessionId = requireUuid(body["sessionId"], "sessionId");
+│ +  const deadline = parseOptionalTimestamp(body["deadline"], "deadline");
+│ +  const budget = parseBudget(body["budget"]);
+│ +  const event = parseAppendEvent({
+│ +    eventId: optionalUuid(body["eventId"], "eventId") ?? crypto.randomUUID(),
+│ +    sequence: 1,
+│ +    type: "run.created",
+│ +    ...(body["occurredAt"] === undefined ? {} : { occurredAt: body["occurredAt"] }),
+│ +    ...(body["actor"] === undefined ? {} : { actor: body["actor"] }),
+│ +    ...(body["payloadRef"] === undefined ? {} : { payloadRef: body["payloadRef"] }),
+│ +  });
+│ +  return {
+│ +    runId,
+│ +    sessionId,
+│ +    definitionVersion: requireString(body["definitionVersion"], "definitionVersion", {
+│ +      max: 256,
+│ +    }),
+│ +    ...(deadline === undefined ? {} : { deadline }),
+│ +    ...(budget === undefined ? {} : { budget }),
+│ +    event,
+│ +  };
+│ +}
+│ +
+│ +export function parseRunTransition(
+│ +  body: Record<string, unknown>,
+│ +  pathRunId: string,
+│ +): RunTransitionInput {
+│ +  assertKnownKeys(body, [
+│ +    "runId",
+│ +    "sessionId",
+│ +    "currentState",
+│ +    "nextState",
+│ +    "expectedVersion",
+│ +    "nextVersion",
+│ +    "expectedEventSequence",
+│ +    "event",
+│ +    "checkpoint",
+│ +    "idempotencyKey",
+│ +  ]);
+│ +
+│ +  const assertedRunId = optionalUuid(body["runId"], "runId");
+│ +  if (assertedRunId !== undefined && assertedRunId !== pathRunId) {
+│ +    throw new ValidationError("runId does not match the path run");
+│ +  }
+│ +  const sessionId = optionalUuid(body["sessionId"], "sessionId");
+│ +
+│ +  const currentState = parseRunState(body["currentState"], "currentState");
+│ +  const nextState = parseRunState(body["nextState"], "nextState");
+│ +  const expectedVersion = requireSafeInteger(body["expectedVersion"], "expectedVersion", {
+│ +    min: 0,
+│ +  });
+│ +  const nextVersion = optionalSafeInteger(
+│ +    body["nextVersion"],
+│ +    "nextVersion",
+│ +    expectedVersion + 1,
+│ +    { min: 1 },
+│ +  );
+│ +  if (!Number.isSafeInteger(nextVersion) || nextVersion !== expectedVersion + 1) {
+│ +    throw new ValidationError("nextVersion must be exactly expectedVersion + 1");
+│ +  }
+│ +  if (expectedVersion === 0 && currentState !== "created") {
+│ +    throw new ValidationError("version 0 is only coherent with the created state");
+│ … omitted 187 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/store.ts
+│ @@ -17,9 +17,13 @@
+│  import type {
+│    AppendEventInput,
+│    AppendMessageInput,
+│ +  CreateRunInput,
+│    CreateSessionInput,
+│ +  RunTransitionInput,
+│ +  RunTransitionResult,
+│    StoredEvent,
+│    StoredMessage,
+│ +  StoredRun,
+│    StoredSession,
+│    WorkloadIdentity,
+│  } from "./contracts.js";
+│ infra/persistence-service/src/store.ts
+│ @@ -43,6 +43,27 @@
+│
+│    getSession(identity: WorkloadIdentity, sessionId: string): Promise<StoredSession>;
+│
+│ +  /**
+│ +   * Create an owner-scoped run and its `run.created` admission event at
+│ +   * sequence 1 in one transaction. The session must belong to the caller.
+│ +   */
+│ +  createRun(identity: WorkloadIdentity, input: CreateRunInput): Promise<StoredRun>;
+│ +
+│ +  /** Read an authorized run state, version and event cursor. */
+│ +  getRun(identity: WorkloadIdentity, runId: string): Promise<StoredRun>;
+│ +
+│ +  /**
+│ +   * Compare-and-set `expectedVersion`, append exactly one event at
+│ +   * `expectedEventSequence`, optionally store a checkpoint and atomically record
+│ +   * the exact replay receipt. A repeated key with the same digest returns the
+│ +   * original result with `replayed: true`; any mismatch is a conflict.
+│ +   */
+│ +  transitionRun(
+│ +    identity: WorkloadIdentity,
+│ +    runId: string,
+│ +    input: RunTransitionInput,
+│ +  ): Promise<RunTransitionResult>;
+│ +
+│    /** Allocate the next `(sessionId, ordinal)` and insert in one transaction. */
+│    appendMessage(
+│      identity: WorkloadIdentity,
+│ infra/persistence-service/src/http.ts
+│ @@ -13,6 +13,9 @@
+│   *   GET  /v1/sessions/{id}              read an authorized session
+│   *   POST /v1/sessions/{id}/messages     append one message atomically
+│   *   GET  /v1/sessions/{id}/messages     list messages by ordinal cursor
+│ + *   POST /v1/runs                       create a run and its admission event
+│ + *   GET  /v1/runs/{id}                  read run state, version and cursor
+│ + *   POST /v1/runs/{id}/transitions      CAS state + event + optional checkpoint
+│   *   POST /v1/runs/{id}/events           append the next per-run event
+│   *   GET  /v1/runs/{id}/events           list events by sequence cursor
+│   *
+│ infra/persistence-service/src/http.ts
+│ @@ -41,9 +41,11 @@
+│    isUuid,
+│    parseAppendEvent,
+│    parseAppendMessage,
+│ +  parseCreateRun,
+│    parseCreateSession,
+│    parseCursor,
+│    parsePageLimit,
+│ +  parseRunTransition,
+│    type Scope,
+│    type WorkloadIdentity,
+│  } from "./contracts.js";
+│ infra/persistence-service/src/http.ts
+│ @@ -220,6 +220,31 @@
+│          throw new MethodNotAllowedError();
+│        }
+│
+│ +      if (segments.length === 2 && segments[1] === "runs") {
+│ +        if (method !== "POST") {
+│ +          throw new MethodNotAllowedError();
+│ +        }
+│ +        return await createRun(context);
+│ +      }
+│ +
+│ +      if (segments.length === 3 && segments[1] === "runs") {
+│ +        if (method !== "GET") {
+│ +          throw new MethodNotAllowedError();
+│ +        }
+│ +        return await getRun(context);
+│ +      }
+│ +
+│ +      if (
+│ +        segments.length === 4 &&
+│ +        segments[1] === "runs" &&
+│ +        segments[3] === "transitions"
+│ +      ) {
+│ +        if (method !== "POST") {
+│ +          throw new MethodNotAllowedError();
+│ +        }
+│ +        return await transitionRun(context);
+│ +      }
+│ +
+│        if (segments.length === 4 && segments[1] === "runs" && segments[3] === "events") {
+│          if (method === "POST") {
+│            return await appendEvent(context);
+│ infra/persistence-service/src/http.ts
+│ @@ -277,6 +277,36 @@
+│    return json(200, versionEnvelope({ session }));
+│  }
+│
+│ +async function createRun(context: RouteContext): Promise<ServiceResponse> {
+│ +  // Run creation is a write to the parent session; it needs the same grant as
+│ +  // appending to that session.
+│ +  authorize(context.identity, "sessions:write");
+│ +  const body = requireBody(context.request);
+│ +  crossCheckIdentity(body, context.identity);
+│ +  const run = await context.store.createRun(context.identity, parseCreateRun(body));
+│ +  return json(201, versionEnvelope({ run }));
+│ +}
+│ +
+│ +async function getRun(context: RouteContext): Promise<ServiceResponse> {
+│ +  authorize(context.identity, "events:read");
+│ +  const runId = requirePathUuid(context.segment, "runId");
+│ +  const run = await context.store.getRun(context.identity, runId);
+│ +  return json(200, versionEnvelope({ run }));
+│ +}
+│ +
+│ +async function transitionRun(context: RouteContext): Promise<ServiceResponse> {
+│ +  authorize(context.identity, "events:write");
+│ +  const runId = requirePathUuid(context.segment, "runId");
+│ +  const body = requireBody(context.request);
+│ +  crossCheckIdentity(body, context.identity);
+│ +  const transition = await context.store.transitionRun(
+│ +    context.identity,
+│ +    runId,
+│ +    parseRunTransition(body, runId),
+│ +  );
+│ +  return json(200, versionEnvelope({ transition }));
+│ +}
+│ +
+│  async function appendMessage(context: RouteContext): Promise<ServiceResponse> {
+│    authorize(context.identity, "sessions:write");
+│    const sessionId = requirePathUuid(context.segment, "sessionId");
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -15,22 +15,31 @@
+│   * before any claim of live correctness.
+│   */
+│
+│ +import { randomUUID } from "node:crypto";
+│ +
+│  import { Prisma, type PrismaClient } from "../prisma/generated/client.js";
+│  import {
+│    MessageRole as DbMessageRole,
+│    ProvenanceSource as DbProvenanceSource,
+│ +  RunState as DbRunState,
+│  } from "../prisma/generated/enums.js";
+│  import type {
+│    AppendEventInput,
+│    AppendMessageInput,
+│ +  CreateRunInput,
+│    CreateSessionInput,
+│    MessageRole,
+│    ProvenanceSource,
+│ +  RunState,
+│ +  RunTransitionInput,
+│ +  RunTransitionResult,
+│    StoredEvent,
+│    StoredMessage,
+│ +  StoredRun,
+│    StoredSession,
+│    WorkloadIdentity,
+│  } from "./contracts.js";
+│ +import { RUN_STATES, runTransitionDigest } from "./contracts.js";
+│  import {
+│    ConflictError,
+│    NotFoundError,
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -80,6 +80,52 @@
+│    EXTERNAL: "external",
+│  };
+│
+│ +const RUN_STATE_TO_DB: Record<RunState, DbRunState> = {
+│ +  created: DbRunState.CREATED,
+│ +  queued: DbRunState.QUEUED,
+│ +  ready: DbRunState.READY,
+│ +  resource_blocked: DbRunState.RESOURCE_BLOCKED,
+│ +  running: DbRunState.RUNNING,
+│ +  waiting_for_model: DbRunState.WAITING_FOR_MODEL,
+│ +  waiting_for_tool: DbRunState.WAITING_FOR_TOOL,
+│ +  waiting_for_approval: DbRunState.WAITING_FOR_APPROVAL,
+│ +  waiting_for_children: DbRunState.WAITING_FOR_CHILDREN,
+│ +  waiting_for_retry: DbRunState.WAITING_FOR_RETRY,
+│ +  suspended: DbRunState.SUSPENDED,
+│ +  completed: DbRunState.COMPLETED,
+│ +  failed: DbRunState.FAILED,
+│ +  cancelled: DbRunState.CANCELLED,
+│ +  budget_exhausted: DbRunState.BUDGET_EXHAUSTED,
+│ +  deadline_exceeded: DbRunState.DEADLINE_EXCEEDED,
+│ +  outcome_unknown: DbRunState.OUTCOME_UNKNOWN,
+│ +};
+│ +
+│ +const DB_RUN_STATE_TO_WIRE: Record<DbRunState, RunState> = {
+│ +  CREATED: "created",
+│ +  QUEUED: "queued",
+│ +  READY: "ready",
+│ +  RESOURCE_BLOCKED: "resource_blocked",
+│ +  RUNNING: "running",
+│ +  WAITING_FOR_MODEL: "waiting_for_model",
+│ +  WAITING_FOR_TOOL: "waiting_for_tool",
+│ +  WAITING_FOR_APPROVAL: "waiting_for_approval",
+│ +  WAITING_FOR_CHILDREN: "waiting_for_children",
+│ +  WAITING_FOR_RETRY: "waiting_for_retry",
+│ +  SUSPENDED: "suspended",
+│ +  COMPLETED: "completed",
+│ +  FAILED: "failed",
+│ +  CANCELLED: "cancelled",
+│ +  BUDGET_EXHAUSTED: "budget_exhausted",
+│ +  DEADLINE_EXCEEDED: "deadline_exceeded",
+│ +  OUTCOME_UNKNOWN: "outcome_unknown",
+│ +};
+│ +
+│ +/** Internal marker: a CAS race is retryable because a competing commit may have
+│ + * written the replay receipt. Exhausting retries maps to a normal conflict. */
+│ +class RetryableTransitionError extends Error {
+│ +  readonly code = "P2034";
+│ +}
+│ +
+│  const MAX_WRITE_ATTEMPTS = 3;
+│
+│  type Transaction = Prisma.TransactionClient;
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -168,6 +168,241 @@
+│      return toStoredSession(row);
+│    }
+│
+│ +  async createRun(identity: WorkloadIdentity, input: CreateRunInput): Promise<StoredRun> {
+│ +    if (input.event.sequence !== 1 || input.event.type !== "run.created") {
+│ +      throw new ConflictError("the admission event must be run.created at sequence 1");
+│ +    }
+│ +    return this.write("run", async (tx) => {
+│ +      const session = await tx.session.findFirst({
+│ +        where: {
+│ +          sessionId: input.sessionId,
+│ +          ownerId: identity.ownerId,
+│ +          tenantId: identity.tenantId,
+│ +        },
+│ +        select: { sessionId: true },
+│ +      });
+│ +      if (session === null) {
+│ +        throw new NotFoundError();
+│ +      }
+│ +
+│ +      const run = await tx.run.create({
+│ +        data: {
+│ +          runId: input.runId,
+│ +          sessionId: input.sessionId,
+│ +          ownerId: identity.ownerId,
+│ +          tenantId: identity.tenantId,
+│ +          definitionVersion: input.definitionVersion,
+│ +          deadline: input.deadline === undefined ? null : new Date(input.deadline),
+│ +          ...(input.budget === undefined
+│ +            ? {}
+│ +            : { budget: input.budget as Prisma.InputJsonValue }),
+│ +        },
+│ +      });
+│ +      await tx.event.create({
+│ +        data: {
+│ +          eventId: input.event.eventId,
+│ +          runId: input.runId,
+│ +          sessionId: input.sessionId,
+│ +          ownerId: identity.ownerId,
+│ +          tenantId: identity.tenantId,
+│ +          sequence: 1n,
+│ +          type: "run.created",
+│ +          schemaVersion: "1",
+│ +          occurredAt: new Date(input.event.occurredAt),
+│ +          actor: input.event.actor ?? null,
+│ +          payloadRef: input.event.payloadRef ?? null,
+│ +        },
+│ +      });
+│ +      return toStoredRun(run, 1n);
+│ +    });
+│ +  }
+│ +
+│ +  async getRun(identity: WorkloadIdentity, runId: string): Promise<StoredRun> {
+│ +    const found = await this.run(async () => {
+│ +      const row = await this.#client.run.findFirst({
+│ +        where: { runId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+│ +      });
+│ +      if (row === null) {
+│ +        return null;
+│ +      }
+│ +      const aggregate = await this.#client.event.aggregate({
+│ +        _max: { sequence: true },
+│ +        where: { runId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+│ +      });
+│ +      return { row, cursor: aggregate._max.sequence ?? 0n };
+│ +    });
+│ +    if (found === null) {
+│ +      throw new NotFoundError();
+│ +    }
+│ +    return toStoredRun(found.row, found.cursor);
+│ +  }
+│ +
+│ +  async transitionRun(
+│ +    identity: WorkloadIdentity,
+│ +    runId: string,
+│ +    input: RunTransitionInput,
+│ +  ): Promise<RunTransitionResult> {
+│ +    return this.write("run transition", async (tx) => {
+│ … omitted 163 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -624,6 +624,88 @@
+│    };
+│  }
+│
+│ +function toStoredRun(
+│ +  row: {
+│ +    runId: string;
+│ +    sessionId: string;
+│ +    ownerId: string;
+│ +    tenantId: string;
+│ +    definitionVersion: string;
+│ +    state: DbRunState;
+│ +    stateVersion: bigint;
+│ +    deadline: Date | null;
+│ +    budget: Prisma.JsonValue | null;
+│ +    createdAt: Date;
+│ +    updatedAt: Date;
+│ +  },
+│ +  eventCursor: bigint,
+│ +): StoredRun {
+│ +  const budget =
+│ +    row.budget !== null && typeof row.budget === "object" && !Array.isArray(row.budget)
+│ +      ? (row.budget as Record<string, unknown>)
+│ +      : null;
+│ +  return {
+│ +    runId: row.runId,
+│ +    sessionId: row.sessionId,
+│ +    ownerId: row.ownerId,
+│ +    tenantId: row.tenantId,
+│ +    definitionVersion: row.definitionVersion,
+│ +    state: DB_RUN_STATE_TO_WIRE[row.state],
+│ +    stateVersion: bigintToNumber(row.stateVersion, "run state version"),
+│ +    deadline: row.deadline === null ? null : row.deadline.toISOString(),
+│ +    budget,
+│ +    eventCursor: bigintToNumber(eventCursor, "event cursor"),
+│ +    createdAt: row.createdAt.toISOString(),
+│ +    updatedAt: row.updatedAt.toISOString(),
+│ +  };
+│ +}
+│ +
+│ +function parseTransitionReceiptResult(
+│ +  value: Prisma.JsonValue,
+│ +  runId: string,
+│ +  idempotencyKey: string,
+│ +  requestDigest: string,
+│ +): RunTransitionResult {
+│ +  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+│ +    throw new PersistenceUnavailableError("the stored transition receipt is invalid");
+│ +  }
+│ +  const record = value as Record<string, unknown>;
+│ +  const state = record["state"];
+│ +  const sessionId = record["sessionId"];
+│ +  const version = record["version"];
+│ +  const eventSequence = record["eventSequence"];
+│ +  const checkpointId = record["checkpointId"];
+│ +  const committedAt = record["committedAt"];
+│ +  if (
+│ +    record["runId"] !== runId ||
+│ +    record["idempotencyKey"] !== idempotencyKey ||
+│ +    record["requestDigest"] !== requestDigest ||
+│ +    typeof sessionId !== "string" ||
+│ +    typeof state !== "string" ||
+│ +    !(RUN_STATES as readonly string[]).includes(state) ||
+│ +    typeof version !== "number" ||
+│ +    !Number.isSafeInteger(version) ||
+│ +    typeof eventSequence !== "number" ||
+│ +    !Number.isSafeInteger(eventSequence) ||
+│ +    (checkpointId !== null && typeof checkpointId !== "string") ||
+│ +    typeof committedAt !== "string"
+│ +  ) {
+│ +    throw new PersistenceUnavailableError("the stored transition receipt is invalid");
+│ +  }
+│ +  return {
+│ +    runId,
+│ +    sessionId,
+│ +    state: state as RunState,
+│ +    version,
+│ +    eventSequence,
+│ +    checkpointId,
+│ … omitted 10 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/index.ts
+│ @@ -25,20 +25,34 @@
+│    MAX_REQUEST_BYTES,
+│    MESSAGE_ROLES,
+│    PROVENANCE_SOURCES,
+│ +  RUN_STATES,
+│ +  RUN_TRANSITION_SCHEMA_VERSION,
+│    SERVICE_NAME,
+│    asObject,
+│ +  isTerminalRunState,
+│    isUuid,
+│    parseAppendEvent,
+│    parseAppendMessage,
+│ +  parseCreateRun,
+│    parseCreateSession,
+│ +  parseRunState,
+│ +  parseRunTransition,
+│ +  runTransitionDigest,
+│ +  validateRunStateTransition,
+│    type AppendEventInput,
+│    type AppendMessageInput,
+│ +  type CreateRunInput,
+│    type CreateSessionInput,
+│    type MessageRole,
+│    type ProvenanceSource,
+│ +  type RunState,
+│ +  type RunTransitionCheckpointInput,
+│ +  type RunTransitionInput,
+│ +  type RunTransitionResult,
+│    type Scope,
+│    type StoredEvent,
+│    type StoredMessage,
+│ +  type StoredRun,
+│    type StoredSession,
+│    type WorkloadIdentity,
+│  } from "./contracts.js";
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -13,6 +13,7 @@
+│    ConflictError,
+│    createServiceHandler,
+│    NotFoundError,
+│ +  runTransitionDigest,
+│  } from "../dist/src/index.js";
+│
+│  const OWNER_A = "11111111-1111-4111-8111-111111111111";
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -25,6 +25,8 @@
+│  const RUN_A = "55555555-5555-4555-8555-555555555555";
+│  const MESSAGE_ID = "66666666-6666-4666-8666-666666666666";
+│  const EVENT_ID = "77777777-7777-4777-8777-777777777777";
+│ +const TRANSITION_EVENT_ID = "99999999-9999-4999-8999-999999999991";
+│ +const CHECKPOINT_ID = "99999999-9999-4999-8999-999999999992";
+│  const UNKNOWN_ID = "88888888-8888-4888-8888-888888888888";
+│
+│  const ALL_SCOPES = [
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -52,6 +52,8 @@
+│      this.messages = [];
+│      this.runs = new Map();
+│      this.events = [];
+│ +    this.receipts = new Map();
+│ +    this.checkpoints = [];
+│      this.calls = 0;
+│    }
+│
+│ @@ -59,8 +61,30 @@
+│      return `${ownerId}/${tenantId}/${id}`;
+│    }
+│
+│ -  seedRun(runId, sessionId, ownerId = OWNER_A, tenantId = TENANT_A) {
+│ -    this.runs.set(FakeStore.key(ownerId, tenantId, runId), { runId, sessionId });
+│ +  seedRun(runId, sessionId, ownerId = OWNER_A, tenantId = TENANT_A, overrides = {}) {
+│ +    const now = new Date().toISOString();
+│ +    this.runs.set(FakeStore.key(ownerId, tenantId, runId), {
+│ +      runId,
+│ +      sessionId,
+│ +      ownerId,
+│ +      tenantId,
+│ +      definitionVersion: "fixture.v1",
+│ +      state: "created",
+│ +      stateVersion: 0,
+│ +      deadline: null,
+│ +      budget: null,
+│ +      createdAt: now,
+│ +      updatedAt: now,
+│ +      ...overrides,
+│ +    });
+│ +  }
+│ +
+│ +  runSnapshot(run) {
+│ +    const key = FakeStore.key(run.ownerId, run.tenantId, run.runId);
+│ +    const eventCursor = this.events
+│ +      .filter((row) => row.scope === key)
+│ +      .reduce((max, row) => Math.max(max, row.sequence), 0);
+│ +    return { ...run, eventCursor };
+│    }
+│
+│    async createSession(identity, input) {
+│ @@ -90,6 +114,128 @@
+│        throw new NotFoundError();
+│      }
+│      return stored;
+│ +  }
+│ +
+│ +  async createRun(identity, input) {
+│ +    this.calls += 1;
+│ +    if (!this.sessions.has(FakeStore.key(identity.ownerId, identity.tenantId, input.sessionId))) {
+│ +      throw new NotFoundError();
+│ +    }
+│ +    const key = FakeStore.key(identity.ownerId, identity.tenantId, input.runId);
+│ +    if (this.runs.has(key)) {
+│ +      throw new ConflictError("run already exists");
+│ +    }
+│ +    const now = new Date().toISOString();
+│ +    const run = {
+│ +      runId: input.runId,
+│ +      sessionId: input.sessionId,
+│ +      ownerId: identity.ownerId,
+│ +      tenantId: identity.tenantId,
+│ +      definitionVersion: input.definitionVersion,
+│ +      state: "created",
+│ +      stateVersion: 0,
+│ +      deadline: input.deadline ?? null,
+│ +      budget: input.budget ?? null,
+│ +      createdAt: now,
+│ +      updatedAt: now,
+│ +    };
+│ +    this.runs.set(key, run);
+│ +    this.events.push({
+│ +      eventId: input.event.eventId,
+│ +      runId: input.runId,
+│ +      sessionId: input.sessionId,
+│ +      sequence: 1,
+│ +      type: "run.created",
+│ +      schemaVersion: "1",
+│ … omitted 92 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -756,17 +756,310 @@
+│      assert.equal(response.status, 404);
+│    });
+│
+│ -  it("maps an unexpected store failure to a generic 500", async () => {
+│ -    const store = new FakeStore();
+│ -    store.getSession = async () => {
+│ -      throw new Error("connection string postgres://secret@host leaked");
+│ +async function createSessionAndRun(
+│ +  service,
+│ +  { sessionId = SESSION_A, runId = RUN_A, eventId = EVENT_ID } = {},
+│ +) {
+│ +  const session = await invoke(service, "POST", "/v1/sessions", {
+│ +    headers: auth(),
+│ +    body: { sessionId, retentionPolicy: "standard" },
+│ +  });
+│ +  assert.equal(session.status, 201);
+│ +  const run = await invoke(service, "POST", "/v1/runs", {
+│ +    headers: auth(),
+│ +    body: {
+│ +      runId,
+│ +      sessionId,
+│ +      definitionVersion: "fixture.v1",
+│ +      eventId,
+│ +      occurredAt: "2026-12-02T09:00:00Z",
+│ +    },
+│ +  });
+│ +  assert.equal(run.status, 201);
+│ +  return run.payload.run;
+│ +}
+│ +
+│ +function transitionBody(overrides = {}) {
+│ +  return {
+│ +    currentState: "created",
+│ +    nextState: "ready",
+│ +    expectedVersion: 0,
+│ +    expectedEventSequence: 2,
+│ +    idempotencyKey: "transition:create:1",
+│ +    event: {
+│ +      eventId: TRANSITION_EVENT_ID,
+│ +      sequence: 2,
+│ +      type: "run.started",
+│ +      occurredAt: "2026-12-02T10:00:00Z",
+│ +    },
+│ +    ...overrides,
+│ +  };
+│ +}
+│ +
+│ +describe("run creation, state read and atomic transitions", () => {
+│ +  it("creates a run with its admission event and reads state/version/cursor", async () => {
+│ +    const store = new FakeStore();
+│ +    const service = freshHandler(store);
+│ +    const run = await createSessionAndRun(service);
+│ +
+│ +    assert.equal(run.runId, RUN_A);
+│ +    assert.equal(run.sessionId, SESSION_A);
+│ +    assert.equal(run.ownerId, OWNER_A);
+│ +    assert.equal(run.tenantId, TENANT_A);
+│ +    assert.equal(run.state, "created");
+│ +    assert.equal(run.stateVersion, 0);
+│ +    assert.equal(run.eventCursor, 1);
+│ +    assert.equal(store.events.length, 1);
+│ +    assert.equal(store.events[0].type, "run.created");
+│ +    assert.equal(store.events[0].sequence, 1);
+│ +
+│ +    const read = await invoke(service, "GET", `/v1/runs/${RUN_A}`, { headers: auth() });
+│ +    assert.equal(read.status, 200);
+│ +    assert.equal(read.payload.run.state, "created");
+│ +    assert.equal(read.payload.run.stateVersion, 0);
+│ +    assert.equal(read.payload.run.eventCursor, 1);
+│ +  });
+│ +
+│ +  it("commits state, ordered event and checkpoint atomically", async () => {
+│ +    const store = new FakeStore();
+│ +    const service = freshHandler(store);
+│ +    await createSessionAndRun(service);
+│ +
+│ +    const checkpoint = {
+│ +      checkpointId: CHECKPOINT_ID,
+│ … omitted 243 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -756,6 +756,21 @@
+│      assert.equal(response.status, 404);
+│    });
+│
+│ +  it("maps an unexpected store failure to a generic 500", async () => {
+│ +    const store = new FakeStore();
+│ +    store.getSession = async () => {
+│ +      throw new Error("connection string postgres://secret@host leaked");
+│ +    };
+│ +    const service = freshHandler(store);
+│ +    const response = await invoke(service, "GET", `/v1/sessions/${SESSION_A}`, {
+│ +      headers: auth(),
+│ +    });
+│ +    assert.equal(response.status, 500);
+│ +    assert.equal(response.payload.error.code, "internal_error");
+│ +    assert.equal(response.body.includes("secret"), false);
+│ +  });
+│ +});
+│ +
+│  async function createSessionAndRun(
+│    service,
+│    { sessionId = SESSION_A, runId = RUN_A, eventId = EVENT_ID } = {},
+│ infra/persistence-service/tests/prisma-live.test.mjs
+│ @@ -57,3 +57,210 @@
+│      await closePersistenceClient(client);
+│    }
+│  });
+│ +
+│ +function transitionInput({
+│ +  runId,
+│ +  idempotencyKey,
+│ +  eventId = randomUUID(),
+│ +  checkpointId = randomUUID(),
+│ +  includeCheckpoint = true,
+│ +  expectedVersion = 0,
+│ +  currentState = "created",
+│ +  nextState = "ready",
+│ +  sequence = 2,
+│ +}) {
+│ +  return {
+│ +    currentState,
+│ +    nextState,
+│ +    expectedVersion,
+│ +    expectedEventSequence: sequence,
+│ +    idempotencyKey,
+│ +    event: {
+│ +      eventId,
+│ +      sequence,
+│ +      type: "run.started",
+│ +      occurredAt: new Date().toISOString(),
+│ +    },
+│ +    ...(includeCheckpoint
+│ +      ? {
+│ +          checkpoint: {
+│ +            checkpointId,
+│ +            stateVersion: expectedVersion + 1,
+│ +            eventCursor: sequence,
+│ +            digest: "a".repeat(64),
+│ +            stateRef: `artifact:sha256:${"b".repeat(64)}`,
+│ +          },
+│ +        }
+│ +      : {}),
+│ +  };
+│ +}
+│ +
+│ +test("PostgreSQL commits run transitions with exact replay, CAS and rollback", {
+│ +  skip: !fixtureUrl,
+│ +}, async () => {
+│ +  const client = createPersistenceClient({ connectionString: fixtureUrl });
+│ +  const identity = { subjectId: "fixture", ownerId: randomUUID(), tenantId: randomUUID(), scopes: [] };
+│ +  const foreign = { ...identity, ownerId: randomUUID(), tenantId: randomUUID() };
+│ +  const sessionId = randomUUID();
+│ +  const store = new PrismaPersistenceStore(client);
+│ +
+│ +  try {
+│ +    await client.owner.create({
+│ +      data: { ownerId: identity.ownerId, tenantId: identity.tenantId, display: "fixture" },
+│ +    });
+│ +    await store.createSession(identity, { sessionId, retentionPolicy: "fixture" });
+│ +
+│ +    const runId = randomUUID();
+│ +    const created = await store.createRun(identity, {
+│ +      runId,
+│ +      sessionId,
+│ +      definitionVersion: "fixture.v1",
+│ +      deadline: new Date(Date.now() + 60_000).toISOString(),
+│ +      budget: { steps: 8 },
+│ +      event: {
+│ +        eventId: randomUUID(),
+│ +        sequence: 1,
+│ +        type: "run.created",
+│ +        occurredAt: new Date().toISOString(),
+│ +      },
+│ +    });
+│ +    assert.equal(created.state, "created");
+│ +    assert.equal(created.stateVersion, 0);
+│ +    assert.equal(created.eventCursor, 1);
+│ +    assert.deepEqual(created.budget, { steps: 8 });
+│ +    await assert.rejects(store.getRun(foreign, runId), { status: 404 });
+│ +
+│ +    const committedInput = transitionInput({ runId, idempotencyKey: "fixture:transition:1" });
+│ +    const committed = await store.transitionRun(identity, runId, committedInput);
+│ … omitted 132 diff line(s) across 1 additional file(s)/section(s)
+│ docs/database/persistence-service.md
+│ @@ -11,12 +11,12 @@
+│  | Scoped Node package, pinned Prisma 7 toolchain, schema, migration, generated client | Implemented (see [prisma.md](./prisma.md)) |
+│  | Fixed-route HTTP/JSON handler with bounded request/response | Implemented and unit-tested |
+│  | Workload-identity authentication and scope authorization | Implemented and unit-tested with fixture identities |
+│ -| Prisma-backed store for session/message/event overlap | Implemented and verified against a disposable PostgreSQL 16.16 instance |
+│ +| Prisma-backed store for session/message/event and run-transition overlap | Implemented; session/message/event verified live, run CAS/replay test added and awaiting a fixture run |
+│  | Bounded Node HTTPS listener (TLS 1.2 floor, loopback default) | Implemented and tested over real loopback TLS with a disposable certificate |
+│ -| Shared CAS/effect-journal endpoints, memory search, leases | Planned, not implemented here |
+│ +| Effect-journal, memory search, leases | Planned, not implemented here |
+│  | Python client/adapter for this service | Not implemented |
+│  | mTLS/token introspection, certificate lifecycle, deployment job | Not implemented; deployment responsibility |
+│ -| Live PostgreSQL cross-owner/concurrency tests | Executed on disposable PostgreSQL 16.16; 27 tests passed at that run (before the HTTPS listener tests) |
+│ +| Live PostgreSQL cross-owner/concurrency tests | Executed on disposable PostgreSQL 16.16 for session/message/event; the new run-transition test has not been run here |
+│
+│  ## Transport comparison
+│
+│ docs/database/persistence-service.md
+│ @@ -40,10 +40,17 @@
+│  | `GET` | `/v1/sessions/{id}` | `sessions:read` | Read an authorized session; `404` for absent **and** foreign |
+│  | `POST` | `/v1/sessions/{id}/messages` | `sessions:write` | Append one message and allocate its ordinal atomically; `201` |
+│  | `GET` | `/v1/sessions/{id}/messages` | `sessions:read` | List messages in append order with `afterOrdinal` and `limit` |
+│ +| `POST` | `/v1/runs` | `sessions:write` | Create a run with its immutable definition pointer and `run.created` admission event at sequence 1; `201` |
+│ +| `GET` | `/v1/runs/{id}` | `events:read` | Read authorized state, state version and event cursor; `404` for absent **and** foreign |
+│ +| `POST` | `/v1/runs/{id}/transitions` | `events:write` | Expected version/state CAS + exactly one next event + optional checkpoint + exact replay receipt; `200` |
+│  | `POST` | `/v1/runs/{id}/events` | `events:write` | Append the exact next per-run event sequence; `409` on non-next or duplicate |
+│  | `GET` | `/v1/runs/{id}/events` | `events:read` | List events with `afterSequence` and `limit` |
+│
+│ -Run/session creation beyond the session record and run admission is handled by the later CAS/transition boundary (dream_build.md 12.4, 12.6); this service only implements the existing session/message/event overlap.
+│ +Run creation is the admission boundary: the new run starts in `created` at version `0`, and the same transaction writes its `run.created` event at sequence `1`. The transition route is the only place that advances state. It compares both `expectedVersion` and `currentState` against the stored row, requires `expectedEventSequence` to be the next per-run sequence, and commits the state update, ordered event, optional checkpoint and replay receipt in one `SERIALIZABLE` transaction. An undocumented or terminal-reopening state edge is `409`.
+│ +
+│ +A transition body is bounded to the same identifiers as the event route plus `idempotencyKey`, `expectedVersion`, optional `nextVersion` (must equal `expectedVersion + 1`), `expectedEventSequence`, and an optional checkpoint whose `stateVersion`/`eventCursor` must describe the commit. The owner and tenant always come from the authenticated identity; an optional body assertion is only cross-checked. A foreign run is `404` before any state or receipt lookup.
+│ +
+│ +The transition receipt is keyed by `(owner_id, tenant_id, idempotency_key)` and stores a canonical request digest beside the original result. Repeating the exact normalized request returns the same result with `replayed: true`; reusing the key with any changed field is `409`. Receipt storage is the additive migration `20261202010000_run_transition_receipts`; the initial migration is unchanged and pinned by checksum.
+│
+│  Responses carry `schemaVersion: "1"`. A request may declare `X-Yantra-Api-Version`; a value other than `1` is rejected with `unsupported_api_version`.
+│
+│ docs/database/persistence-service.md
+│ @@ -133,9 +133,11 @@
+│  Within this boundary:
+│
+│  - **Messages.** The next `(session_id, ordinal)` is allocated and inserted in one `SERIALIZABLE` transaction. `UNIQUE(session_id, ordinal)` makes duplicate-ordinal appends a database conflict, not last-write-wins. A duplicate `messageId` is `409`.
+│ +- **Runs.** Creation checks the session owner and inserts the run plus its `run.created` event in one transaction. A duplicate `runId` is `409`; a foreign session is `404`.
+│ +- **Transitions.** The transaction reads the scoped run, resolves an existing receipt first, then compares `currentState`/`expectedVersion`, verifies the next event sequence, performs a typed `updateMany` CAS on state and version, inserts exactly one event, the optional checkpoint and the receipt. A zero-row CAS, stale sequence, duplicate checkpoint or duplicate event rolls the whole transaction back. `UNIQUE(run_id, sequence)` and `UNIQUE(run_id, state_version)` are the database backstops.
+│  - **Events.** The append reads the run's current maximum sequence inside the transaction and commits only when the request sequence is exactly the next one. `UNIQUE(run_id, sequence)` is the backstop. A non-next sequence or duplicate `eventId` is `409`.
+│  - **Scope.** Every query filters on the authenticated `ownerId` and `tenantId`; composite foreign keys in the schema are a second line of defence.
+│ -- **Replay.** Message/event IDs are supplied by the caller, so replaying a committed append is detected as a duplicate conflict. These routes do **not** yet implement idempotent result replay; that belongs to the CAS/transition and effect-journal boundary.
+│ +- **Replay.** Transition receipts implement exact replay: the same `(owner, tenant, idempotencyKey)` and canonical digest returns the original result with `replayed: true`, while a changed digest is `409`. Message/event routes do not replay; their caller-supplied IDs turn a repeat into a duplicate conflict.
+│
+│  Service authentication uses workload identity or mTLS plus scoped authorization; caller-supplied tenant IDs are cross-checked. Admin, migration, runtime, and read-only inspector roles are separated. Health endpoints reveal no secrets. See [persistence contract](../specifications/persistence-contract.md).
+│
+│ docs/database/persistence-service.md
+│ @@ -145,7 +145,7 @@
+│
+│  `PersistenceStore` is a narrow interface (`src/store.ts`). Every method takes the authenticated identity and must scope all access by owner and tenant; absent and foreign records raise the same not-found error. The HTTP handler depends only on this interface, which is why tests inject a fake store and never open a database.
+│
+│ -`PrismaPersistenceStore` (`src/prisma-store.ts`) is the only module that issues PostgreSQL SQL. A live test against a disposable PostgreSQL 16.16 instance covers cross-owner denial and concurrent ordinal/sequence allocation (`tests/prisma-live.test.mjs`, opt-in through `YANTRA_FIXTURE_POSTGRES_URL`).
+│ +`PrismaPersistenceStore` (`src/prisma-store.ts`) is the only module that issues PostgreSQL SQL. A live test against a disposable PostgreSQL 16.16 instance covers cross-owner denial, concurrent ordinal/sequence allocation, run creation, stale/competing CAS, exact replay, mismatched keys and transaction rollback (`tests/prisma-live.test.mjs`, opt-in through `YANTRA_FIXTURE_POSTGRES_URL`). The run-transition portion was added in this change and has not been run against a fixture here.
+│
+│  ## Verification
+│
+│ docs/database/persistence-service.md
+│ @@ -161,11 +161,11 @@
+│  Observed on macOS arm64, Node 24.20.0, Prisma 7.10.1, TypeScript 5.9.3:
+│
+│  - `npm ci` installed 157 packages from the committed lockfile; `npm audit` reported 0 vulnerabilities (all and `--omit=dev`).
+│ -- `npm run check` passed: schema valid, client generated, `tsc --noEmit` clean, 25 models / 23 owner-scoped relations / 8 ordering tuples, migration reproducible at sha256 `baa2597c…38946c`, build succeeded.
+│ -- `npm run test` (without a database) passed 39 tests and skipped the one opt-in PostgreSQL test across six suites. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts and generic 500 mapping.
+│ +- `npm run check` passed: schema valid, client generated, `tsc --noEmit` clean, 26 models / 25 owner-scoped relations / 9 ordering tuples, both migrations reproducible (initial SHA-256 `baa2597c…38946c`, receipt migration `fc5474a3…842959`), build succeeded.
+│ +- `npm run test` (without a database) passed 47 tests and skipped the two opt-in PostgreSQL tests across seven suites. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts, run creation, state read, checkpoint transitions, stale-version conflicts, exact replay, mismatched-key conflicts, invalid state edges and generic 500 mapping.
+│  - The HTTPS suite binds real TLS on a loopback ephemeral port with a disposable self-signed certificate generated at test time and removed afterwards. It covers a configured identity creating and reading a session, denial of a missing identity without touching the store, malformed UTF-8, an over-limit chunked request returning `413`, TLS 1.2 as the reported floor, clean listener close, a `503 service_overloaded` at the handler admission ceiling with recovery after the slot releases, the admission slot staying held after a `408` and after a client disconnect until a deferred store promise settles, an oversized `Expect: 100-continue` request rejected without `100 Continue`, invalid timer/admission configuration rejected before binding, concurrent idempotent close, and teardown of a socket that never completes the TLS handshake.
+│
+│ -No test asserted mTLS/token introspection, deployment-managed certificate rotation, sustained throughput/load, deployment, or Python interop. The live PostgreSQL and loopback TLS paths are covered.
+│ +No test here asserted mTLS/token introspection, deployment-managed certificate rotation, sustained throughput/load, deployment, or Python interop. The loopback TLS path is covered; the two PostgreSQL tests remain opt-in and require a migrated disposable fixture.
+│
+│  ## Required follow-on verification
+│
+│ docs/database/persistence-service.md
+│ @@ -169,9 +169,9 @@
+│
+│  ## Required follow-on verification
+│
+│ -1. Extend the live PostgreSQL test to more of the store surface (events across sessions, retention/deletion) as those routes are added.
+│ +1. Run the extended opt-in PostgreSQL test against a migrated disposable fixture and extend it to retention/deletion as those routes are added.
+│  2. Implement and test the Python client/adapter against the shared storage contract, including owner/tenant propagation and typed error mapping.
+│ -3. Add the CAS/transition, effect-journal, memory-search and lease routes through the same authenticated boundary, with idempotent replay and deadlines.
+│ +3. Add the effect-journal, memory-search and lease routes through the same authenticated boundary, with idempotent replay and deadlines.
+│  4. Add real token introspection or mTLS verification, certificate rotation, rate limits and correlation IDs at the deployment edge. The listener already provides TLS 1.2, loopback binding, byte/header/time/connection/handler bounds, overload shedding and idempotent graceful close.
+│  5. Publish a versioned OpenAPI/JSON Schema artifact generated from or checked against the TypeScript contracts so cross-language clients share one request/response agreement.
+│  6. Rehearse migration/restore and retention/deletion before claiming any production readiness (dream_build.md 12.7).
+│ docs/database/persistence-service.md
+│ @@ -184,10 +184,12 @@
+│  tests plus the opt-in live store test), including cross-owner read and write
+│  denials, ordered concurrent message inserts and rejection of a competing event
+│  at the same sequence. Set `YANTRA_FIXTURE_POSTGRES_URL` only to a migrated
+│ -disposable database to reproduce the opt-in test; it creates fixture records.
+│ +disposable database to reproduce the opt-in tests; they create fixture records.
+│
+│ -The combined suite passed all 40 tests against the same disposable fixture,
+│ -including 13 loopback HTTPS listener tests. Without the fixture URL, 39 tests
+│ -pass and the live PostgreSQL test skips. The service still needs a Python
+│ -storage client. Deployments supply certificate lifecycle, verification policy
+│ -and load balancing.
+│ +A second opt-in test now covers run creation, state read, stale and competing
+│ +CAS, exact replay, mismatched keys and rollback of event/checkpoint/state. It
+│ +requires both committed migrations. It was not executed in this change. Without
+│ +the fixture URL the suite reports 47 passed and 2 skipped (49 tests total);
+│ +with a migrated fixture the expected result is 49 passed. The service still
+│ +needs a Python storage client. Deployments supply certificate lifecycle,
+│ +verification policy and load balancing.
+│ docs/database/prisma.md
+│ @@ -10,11 +10,12 @@
+│  |---|---|
+│  | Scoped Node package, pinned Prisma 7 toolchain and lockfile | Implemented |
+│  | Typed schema for the logical model in dream_build.md 12.3-12.5 | Implemented |
+│ -| Initial deterministic migration `20261202000000_init` | Implemented; generated from the schema, not applied to a database |
+│ +| Initial deterministic migration `20261202000000_init` | Implemented; immutable and pinned by checksum |
+│ +| Additive run-transition receipt migration `20261202010000_run_transition_receipts` | Implemented; not applied to a database |
+│  | Generated-client wiring with the PostgreSQL driver adapter | Implemented |
+│ -| Schema/migration invariant checks | Implemented and executed |
+│ -| HTTP/JSON session/message/event handler and service authentication | Implemented and unit-tested with fixture identities and a fake store; deployment/TLS not included |
+│ -| Runtime cross-owner and concurrent append tests | Passed on a disposable PostgreSQL 16.16 instance using a private Unix socket |
+│ +| Schema/migration invariant checks | Implemented and executed; multi-migration aware |
+│ +| HTTP/JSON session/message/event and run-transition handler with service authentication | Implemented and unit-tested with fixture identities and a fake store; deployment/TLS not included |
+│ +| Runtime cross-owner, concurrent append, run CAS and replay tests | Session/append path passed on a disposable PostgreSQL 16.16 instance; the run-transition test is opt-in and was not run here |
+│
+│  ## Ownership boundary
+│
+│ docs/database/prisma.md
+│ @@ -38,6 +38,8 @@
+│
+│  - **Owner scope.** Every private model carries `owner_id` and `tenant_id`. Every foreign key is composite over both columns (`FOREIGN KEY (parent_id, owner_id, tenant_id) REFERENCES parent(...)`), so a row cannot reference another owner's or tenant's row even when its ID is known. The `Event` key additionally includes `session_id` so an event cannot be attached to a run in a different session.
+│  - **Ordering.** `message(session_id, ordinal)` is unique, which makes "append order" and duplicate-ordinal conflicts a database decision. `event(run_id, sequence)` is unique, so the next-sequence allocation in the committing transaction and a stale append cannot both commit. `checkpoint(run_id, state_version)` is unique.
+│ +- **Transition replay.** `transition_receipt(owner_id, tenant_id, idempotency_key)` is unique and stores the canonical request digest beside the committed result JSON. The owner/tenant key prevents one workload from probing another's idempotency space; the run relation is composite and cascades with the run.
+│ +- **Run CAS.** `run.state_version` is a `BIGINT` compare-and-set counter updated only with an exact `(state, state_version)` predicate inside the transition transaction. The state read returns the maximum event sequence as the cursor.
+│  - **Effect journal.** `effect(owner_id, idempotency_ref)` is unique; `effect_attempt(effect_id, attempt_number)` and `effect_attempt(invocation_id)` are unique. `approval(execution_id, proposal_hash)` binds one single-use approval to the exact execution and proposal; consumption is a compare-and-set on `consumed_at` by the service.
+│  - **Schedules.** `schedule_occurrence(schedule_id, occurrence_key)` is the unique firing key, so a replayed occurrence cannot create a second run for the same due instant. Claim scans use `(status, due_at)` and `(schedule_id, status, due_at)`.
+│  - **Indexes.** Owner/session/run lookups (`session(owner_id, updated_at)`, `run(session_id, created_at)`, `run(owner_id, state)`, `event(session_id, sequence)`), pending effects (`effect(owner_id, state)`), schedule due time (`schedule(enabled, next_due)`) and approval expiry (`approval(expires_at)`) are indexed. No broad JSONB GIN index exists without a measured query need.
+│ docs/database/prisma.md
+│ @@ -51,15 +51,25 @@
+│
+│  ## Migration
+│
+│ -`prisma/migrations/20261202000000_init/migration.sql` is generated deterministically with:
+│ +`prisma/migrations/20261202000000_init/migration.sql` is the frozen initial migration, generated from an empty schema with:
+│
+│  ```bash
+│  DATABASE_URL=postgresql://127.0.0.1:1/yantra_schema npx prisma migrate diff --from-empty --to-schema prisma/schema.prisma --script
+│  ```
+│
+│ -It creates 25 tables, 23 composite owner/tenant foreign keys and 22 unique indexes. The recorded SHA-256 of the committed file is `baa2597c4c5d7a9fd1e2b5e0d22ab8c3acc23900222ebd9b0299c358fa38946c`. `scripts/check-migration-invariants.mjs` regenerates the diff with the pinned Prisma version and fails if the fresh output differs, so the migration cannot silently drift from the schema.
+│ +Its recorded SHA-256 is `baa2597c4c5d7a9fd1e2b5e0d22ab8c3acc23900222ebd9b0299c358fa38946c`. It must not be edited; later changes add a new directory.
+│
+│ -Applying it is a deployment-authority action and has not been performed:
+│ +`prisma/migrations/20261202010000_run_transition_receipts/migration.sql` is additive and contains only the `transition_receipt` table, its two indexes and its owner/run foreign keys. It was generated offline from the pre-change schema to the current schema:
+│ +
+│ +```bash
+│ +DATABASE_URL=postgresql://127.0.0.1:1/yantra_schema \
+│ +  npx prisma migrate diff --from-schema <pre-change-schema> --to-schema prisma/schema.prisma \
+│ +  --script --config prisma.config.ts
+│ +```
+│ +
+│ +Its SHA-256 is `fc5474a3bd3b0029f7ee059fafc123b4e83d0f3d387eb316bb35dac7cc842959`. Together the migrations create 26 tables, 25 composite owner/tenant foreign keys, 23 unique indexes and 38 indexes.
+│ +
+│ +`scripts/check-migration-invariants.mjs` now reads every migration in order, pins the initial file's checksum, validates the invariant tuples across the union, and compares the union's normalized DDL statements with a fresh `migrate diff --from-empty` from the current schema. Ordering is not compared because a later additive migration is emitted at the end of the file set rather than at its global position in the full diff; the statement set must match exactly. Applying the migrations is a deployment-authority action and has not been performed here:
+│
+│  ```bash
+│  DATABASE_URL=... npx prisma migrate deploy
+│ docs/database/prisma.md
+│ @@ -90,9 +90,9 @@
+│
+│  The invariant scripts exist because Prisma validation cannot express "every foreign key is owner-scoped" or "this exact ordering tuple is unique". They parse the schema and the generated SQL and fail loudly; `scripts/fixtures/red-schema.prisma` is a deliberately invalid fixture used to prove the rejection path (the checker exits non-zero on it).
+│
+│ -Observed on macOS arm64 with Node 24.20.0, Prisma 7.10.1, TypeScript 5.9.3: `npm ci` from the committed lockfile, `prisma validate`, `prisma generate`, `tsc --noEmit`, the schema check (25 models, 23 owner-scoped relations, 8 ordering/uniqueness tuples), the migration check (25 tables, 23 composite owner-scoped FKs, 22 unique indexes) and the build all succeeded.
+│ +Observed on macOS arm64 with Node 24.20.0, Prisma 7.10.1, TypeScript 5.9.3: `npm ci` from the committed lockfile, `prisma validate`, `prisma generate`, `tsc --noEmit`, the schema check (26 models, 25 owner-scoped relations, 9 ordering/uniqueness tuples), the migration check (26 tables, 25 composite owner-scoped FKs, 23 unique indexes, 38 indexes) and the build all succeeded.
+│
+│ -The migration applied successfully to a disposable PostgreSQL 16.16 instance on macOS. The live service test verified cross-owner denial, concurrent message ordering and a single winner for competing event appends.
+│ +The initial migration applied successfully to a disposable PostgreSQL 16.16 instance on macOS. The live service test verified cross-owner denial, concurrent message ordering and a single winner for competing event appends. The additive receipt migration and the extended run-transition live test were not executed here.
+│
+│  ## Remaining work
+│
+│ docs/database/prisma.md
+│ @@ -96,8 +96,8 @@
+│
+│  ## Remaining work
+│
+│ -1. Verify composite foreign-key rejection, stale state versions, duplicate schedule occurrences, idempotent replay and migration/restore behavior against PostgreSQL.
+│ -2. Serve the authenticated versioned request handler over TLS and connect the Python runtime.
+│ +1. Run the additive migration and extended live test on a disposable PostgreSQL fixture; continue with composite foreign-key rejection, duplicate schedule occurrences and migration/restore behavior.
+│ +2. Connect the Python runtime to the authenticated service and publish the versioned cross-language contract.
+│  3. Add retention and backup jobs and map the remaining Prisma error categories as their operations are implemented.
+│  4. Evaluate optional pgvector support separately (ADR 0008) with parameterized, reviewed raw SQL; it is intentionally absent from this foundation.
+│
+│ docs/specifications/persistence-contract.md
+│ @@ -1,8 +1,28 @@
+│  # Persistence Contract
+│
+│ -The planned TypeScript persistence service owns the language-neutral PostgreSQL contract. Its operations include create/get session, create/get run, compare-and-set run transition with event append, append/list events by cursor, create/get checkpoint, record model/tool attempt, approval lifecycle, workflow/task records, and retention/deletion requests. Each mutation carries tenant context, request ID, idempotency key where meaningful, expected version, and schema version.
+│ +The TypeScript persistence service owns the language-neutral PostgreSQL contract. Implemented operations are create/get session, create/get run, compare-and-set run transition with event append and optional checkpoint, and append/list events by cursor. Planned operations are create/get checkpoint, model/tool attempt recording, approval lifecycle, workflow/task records, schedules, leases and retention/deletion requests. Each mutation carries tenant context from authentication, request ID and schema version; transitions additionally carry an idempotency key and expected state version.
+│
+│  Service errors normalize to validation, unauthorized, forbidden, not-found, conflict/stale-version, unavailable, deadline, quota, and unknown. The service enforces tenant filters on every query. HTTP request replay is safe only where the endpoint's idempotency semantics explicitly define it. Multi-entity operations use a local PostgreSQL transaction inside the service; no distributed transaction spans Python/provider/tool and database. Contract changes are additive within major version; destructive schema/API migration requires compatibility window. See [service transport](../database/persistence-service.md).
+│ +
+│ +## Run creation, state read and transition
+│ +
+│ +`POST /v1/runs` requires `sessions:write`, takes `sessionId` and `definitionVersion`, and atomically inserts a run in `created` at state version `0` plus its `run.created` event at sequence `1`. `GET /v1/runs/{id}` requires `events:read` and returns the authenticated owner's `state`, `stateVersion`, `eventCursor` and bounded definition/deadline/budget fields. A run outside the verified owner/tenant is indistinguishable from an absent run (`404`).
+│ +
+│ +`POST /v1/runs/{id}/transitions` requires `events:write` and accepts a bounded request:
+│ +
+│ +| Field | Meaning |
+│ +|---|---|
+│ +| `currentState`, `nextState` | Must be an edge in `yantra.core.states`; terminal states never reopen. Version `0` is only coherent with `created`. |
+│ +| `expectedVersion` | Exact CAS value of `run.state_version`; a stale caller gets `409`. |
+│ +| `nextVersion` | Optional; when present it must equal `expectedVersion + 1`. |
+│ +| `expectedEventSequence` | Must equal the run's next event sequence and the supplied event's `sequence`. |
+│ +| `event` | Bounded event identifier, schema version `1`, UTC timestamp and optional opaque actor/payload references. |
+│ +| `checkpoint` | Optional safe boundary: UUID, digest (64 lowercase hex), optional opaque `stateRef`; `stateVersion`/`eventCursor` must describe the commit. |
+│ +| `idempotencyKey` | Bounded owner-scoped key. |
+│ +
+│ +One transaction resolves an existing receipt, compares both `currentState`/`expectedVersion`, verifies the event cursor, performs a typed `(state, stateVersion)` compare-and-set, inserts exactly one event, the optional checkpoint and the receipt. Any stale version, competing writer, duplicate event/checkpoint or zero-row CAS rolls the transaction back; no partial state, event or checkpoint remains. State, event and checkpoint become visible together or not at all.
+│ +
+│ +The replay receipt is keyed by `(ownerId, tenantId, idempotencyKey)` and stores a canonical SHA-256 digest of the normalized request beside the committed result. Repeating the same canonical request returns the original result with `replayed: true` and the original commit instant; reusing the key with any changed field is `409`. The digest includes identity, run/session, both states, both versions, event cursor, event fields, checkpoint and key, so a replay cannot substitute different evidence. A request that never committed leaves no receipt and may be corrected under the same key.
+│
+│  ## In-memory ownership boundary
+│
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -249,6 +249,9 @@
+│        });
+│        if (run === null) {
+│          throw new NotFoundError();
+│ +      }
+│ +      if (input.runId !== undefined && input.runId !== runId) {
+│ +        throw new ConflictError("runId does not match the path run");
+│        }
+│        if (input.sessionId !== undefined && input.sessionId !== run.sessionId) {
+│          throw new ConflictError("a run cannot be associated with multiple sessions");
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -308,6 +308,9 @@
+│
+│        const checkpoint = input.checkpoint;
+│        if (checkpoint !== undefined) {
+│ +        if (checkpoint.runId !== undefined && checkpoint.runId !== runId) {
+│ +          throw new ConflictError("checkpoint belongs to a different run");
+│ +        }
+│          const duplicate = await tx.checkpoint.findFirst({
+│            where: {
+│              runId,
+│ infra/persistence-service/src/contracts.ts
+│ @@ -487,6 +487,7 @@
+│      "definitionVersion",
+│      "deadline",
+│      "budget",
+│ +    "event",
+│      "eventId",
+│      "occurredAt",
+│      "actor",
+│ @@ -496,14 +497,33 @@
+│    const sessionId = requireUuid(body["sessionId"], "sessionId");
+│    const deadline = parseOptionalTimestamp(body["deadline"], "deadline");
+│    const budget = parseBudget(body["budget"]);
+│ -  const event = parseAppendEvent({
+│ -    eventId: optionalUuid(body["eventId"], "eventId") ?? crypto.randomUUID(),
+│ -    sequence: 1,
+│ -    type: "run.created",
+│ -    ...(body["occurredAt"] === undefined ? {} : { occurredAt: body["occurredAt"] }),
+│ -    ...(body["actor"] === undefined ? {} : { actor: body["actor"] }),
+│ -    ...(body["payloadRef"] === undefined ? {} : { payloadRef: body["payloadRef"] }),
+│ -  });
+│ +
+│ +  let event: AppendEventInput;
+│ +  if (body["event"] !== undefined) {
+│ +    if (
+│ +      body["eventId"] !== undefined ||
+│ +      body["occurredAt"] !== undefined ||
+│ +      body["actor"] !== undefined ||
+│ +      body["payloadRef"] !== undefined
+│ +    ) {
+│ +      throw new ValidationError("provide the admission event nested or flat, not both");
+│ +    }
+│ +    const parsed = parseAppendEvent(asObject(body["event"]));
+│ +    if (parsed.sequence !== 1 || parsed.type !== "run.created") {
+│ +      throw new ValidationError("the admission event must be run.created at sequence 1");
+│ +    }
+│ +    event = parsed;
+│ +  } else {
+│ +    event = parseAppendEvent({
+│ +      eventId: optionalUuid(body["eventId"], "eventId") ?? crypto.randomUUID(),
+│ +      sequence: 1,
+│ +      type: "run.created",
+│ +      ...(body["occurredAt"] === undefined ? {} : { occurredAt: body["occurredAt"] }),
+│ +      ...(body["actor"] === undefined ? {} : { actor: body["actor"] }),
+│ +      ...(body["payloadRef"] === undefined ? {} : { payloadRef: body["payloadRef"] }),
+│ +    });
+│ +  }
+│ +
+│    return {
+│      runId,
+│      sessionId,
+│ infra/persistence-service/src/contracts.ts
+│ @@ -508,7 +508,13 @@
+│      ) {
+│        throw new ValidationError("provide the admission event nested or flat, not both");
+│      }
+│ -    const parsed = parseAppendEvent(asObject(body["event"]));
+│ +    const nested = asObject(body["event"]);
+│ +    const parsed = parseAppendEvent({
+│ +      ...nested,
+│ +      eventId: optionalUuid(nested["eventId"], "eventId") ?? crypto.randomUUID(),
+│ +      sequence: nested["sequence"] ?? 1,
+│ +      type: nested["type"] ?? "run.created",
+│ +    });
+│      if (parsed.sequence !== 1 || parsed.type !== "run.created") {
+│        throw new ValidationError("the admission event must be run.created at sequence 1");
+│      }
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -833,6 +833,29 @@
+│      assert.equal(read.payload.run.state, "created");
+│      assert.equal(read.payload.run.stateVersion, 0);
+│      assert.equal(read.payload.run.eventCursor, 1);
+│ +
+│ +    const nested = await invoke(service, "POST", "/v1/runs", {
+│ +      headers: auth(),
+│ +      body: {
+│ +        runId: UNKNOWN_ID,
+│ +        sessionId: SESSION_A,
+│ +        definitionVersion: "fixture.v1",
+│ +        event: { type: "run.created" },
+│ +      },
+│ +    });
+│ +    assert.equal(nested.status, 201);
+│ +    assert.equal(nested.payload.run.eventCursor, 1);
+│ +
+│ +    const ambiguous = await invoke(service, "POST", "/v1/runs", {
+│ +      headers: auth(),
+│ +      body: {
+│ +        sessionId: SESSION_A,
+│ +        definitionVersion: "fixture.v1",
+│ +        event: { type: "run.created" },
+│ +        eventId: TRANSITION_EVENT_ID,
+│ +      },
+│ +    });
+│ +    assert.equal(ambiguous.status, 400);
+│    });
+│
+│    it("commits state, ordered event and checkpoint atomically", async () => {
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -163,6 +163,7 @@
+│    remoteBindings  RemoteBinding[]
+│    artifacts       Artifact[]
+│    evaluations     Evaluation[]
+│ +  transitionReceipts TransitionReceipt[]
+│
+│    @@unique([ownerId, tenantId])
+│    @@map("owner")
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -257,6 +257,7 @@
+│    invocations         Invocation[]
+│    effects             Effect[]
+│    batchContinuations  BatchContinuation[]
+│ +  transitionReceipts  TransitionReceipt[]
+│
+│    @@unique([runId, ownerId, tenantId])
+│    @@unique([runId, sessionId, ownerId, tenantId])
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -700,3 +700,25 @@
+│
+│    @@map("migration")
+│  }
+│ +
+│ +/// Exact replay receipt for one committed run transition. The canonical request
+│ +/// digest is stored beside the committed result; a repeated idempotency key
+│ +/// returns the original result only when the digest matches. Keyed by the
+│ +/// authenticated owner and tenant so one workload cannot probe another's keys.
+│ +model TransitionReceipt {
+│ +  receiptId      String   @id @map("receipt_id") @db.Uuid
+│ +  runId          String   @map("run_id") @db.Uuid
+│ +  ownerId        String   @map("owner_id") @db.Uuid
+│ +  tenantId       String   @map("tenant_id") @db.Uuid
+│ +  idempotencyKey String   @map("idempotency_key")
+│ +  requestDigest  String   @map("request_digest")
+│ +  resultJson     Json     @map("result_json")
+│ +  committedAt    DateTime @map("committed_at") @db.Timestamptz(6)
+│ +
+│ +  owner Owner @relation(fields: [ownerId, tenantId], references: [ownerId, tenantId], onDelete: Restrict)
+│ +  run   Run   @relation(fields: [runId, ownerId, tenantId], references: [runId, ownerId, tenantId], onDelete: Cascade)
+│ +
+│ +  @@unique([ownerId, tenantId, idempotencyKey])
+│ +  @@index([runId, committedAt])
+│ +  @@map("transition_receipt")
+│ +}
+│ infra/persistence-service/src/contracts.ts
+│ @@ -480,6 +480,14 @@
+│    };
+│  }
+│
+│ +function assertNoNestedIdentity(body: Record<string, unknown>, field: string): void {
+│ +  if (body["ownerId"] !== undefined || body["tenantId"] !== undefined) {
+│ +    throw new ValidationError(
+│ +      `${field} must not assert ownerId or tenantId; assert identity at the request root`,
+│ +    );
+│ +  }
+│ +}
+│ +
+│  export function parseCreateRun(body: Record<string, unknown>): CreateRunInput {
+│    assertKnownKeys(body, [
+│      "runId",
+│ infra/persistence-service/src/contracts.ts
+│ @@ -517,6 +517,7 @@
+│        throw new ValidationError("provide the admission event nested or flat, not both");
+│      }
+│      const nested = asObject(body["event"]);
+│ +    assertNoNestedIdentity(nested, "event");
+│      const parsed = parseAppendEvent({
+│        ...nested,
+│        eventId: optionalUuid(nested["eventId"], "eventId") ?? crypto.randomUUID(),
+│ infra/persistence-service/src/contracts.ts
+│ @@ -603,7 +603,9 @@
+│    if (body["event"] === undefined) {
+│      throw new ValidationError("event is required");
+│    }
+│ -  const event = parseAppendEvent(asObject(body["event"]));
+│ +  const eventBody = asObject(body["event"]);
+│ +  assertNoNestedIdentity(eventBody, "event");
+│ +  const event = parseAppendEvent(eventBody);
+│    if (event.sequence !== expectedEventSequence) {
+│      throw new ValidationError("event.sequence must equal expectedEventSequence");
+│    }
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -218,19 +218,26 @@
+│    }
+│
+│    async getRun(identity: WorkloadIdentity, runId: string): Promise<StoredRun> {
+│ -    const found = await this.run(async () => {
+│ -      const row = await this.#client.run.findFirst({
+│ -        where: { runId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+│ -      });
+│ -      if (row === null) {
+│ -        return null;
+│ -      }
+│ -      const aggregate = await this.#client.event.aggregate({
+│ -        _max: { sequence: true },
+│ -        where: { runId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+│ -      });
+│ -      return { row, cursor: aggregate._max.sequence ?? 0n };
+│ -    });
+│ +    // One repeatable-read snapshot keeps the state/version and the event cursor
+│ +    // consistent if a transition commits between the two queries.
+│ +    const found = await this.run(() =>
+│ +      this.#client.$transaction(
+│ +        async (tx) => {
+│ +          const row = await tx.run.findFirst({
+│ +            where: { runId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+│ +          });
+│ +          if (row === null) {
+│ +            return null;
+│ +          }
+│ +          const aggregate = await tx.event.aggregate({
+│ +            _max: { sequence: true },
+│ +            where: { runId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+│ +          });
+│ +          return { row, cursor: aggregate._max.sequence ?? 0n };
+│ +        },
+│ +        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+│ +      ),
+│ +    );
+│      if (found === null) {
+│        throw new NotFoundError();
+│      }
+│ infra/persistence-service/src/contracts.ts
+│ @@ -556,6 +556,7 @@
+│    pathRunId: string,
+│  ): RunTransitionInput {
+│    assertKnownKeys(body, [
+│ +    "schemaVersion",
+│      "runId",
+│      "sessionId",
+│      "currentState",
+│ @@ -567,6 +568,16 @@
+│      "checkpoint",
+│      "idempotencyKey",
+│    ]);
+│ +
+│ +  if (body["schemaVersion"] !== undefined) {
+│ +    const version = body["schemaVersion"];
+│ +    if (version !== "1" && version !== RUN_TRANSITION_SCHEMA_VERSION) {
+│ +      throw new ValidationError(
+│ +        `schemaVersion must be "1" or ${RUN_TRANSITION_SCHEMA_VERSION}`,
+│ +        "unsupported_api_version",
+│ +      );
+│ +    }
+│ +  }
+│
+│    const assertedRunId = optionalUuid(body["runId"], "runId");
+│    if (assertedRunId !== undefined && assertedRunId !== pathRunId) {
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -796,6 +796,7 @@
+│
+│  function transitionBody(overrides = {}) {
+│    return {
+│ +    schemaVersion: "1",
+│      currentState: "created",
+│      nextState: "ready",
+│      expectedVersion: 0,
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -1095,6 +1095,13 @@
+│      });
+│      assert.equal(pathMismatch.status, 400);
+│
+│ +    const badSchema = await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+│ +      headers: auth(),
+│ +      body: transitionBody({ schemaVersion: "2" }),
+│ +    });
+│ +    assert.equal(badSchema.status, 400);
+│ +    assert.equal(badSchema.payload.error.code, "unsupported_api_version");
+│ +
+│      assert.equal(
+│        (await invoke(service, "GET", `/v1/runs/${RUN_A}`, { headers: auth() })).payload.run
+│          .stateVersion,
+│ docs/database/persistence-service.md
+│ @@ -48,7 +48,7 @@
+│
+│  Run creation is the admission boundary: the new run starts in `created` at version `0`, and the same transaction writes its `run.created` event at sequence `1`. The transition route is the only place that advances state. It compares both `expectedVersion` and `currentState` against the stored row, requires `expectedEventSequence` to be the next per-run sequence, and commits the state update, ordered event, optional checkpoint and replay receipt in one `SERIALIZABLE` transaction. An undocumented or terminal-reopening state edge is `409`.
+│
+│ -A transition body is bounded to the same identifiers as the event route plus `idempotencyKey`, `expectedVersion`, optional `nextVersion` (must equal `expectedVersion + 1`), `expectedEventSequence`, and an optional checkpoint whose `stateVersion`/`eventCursor` must describe the commit. The owner and tenant always come from the authenticated identity; an optional body assertion is only cross-checked. A foreign run is `404` before any state or receipt lookup.
+│ +A transition body is bounded to the same identifiers as the event route plus `idempotencyKey`, `expectedVersion`, optional `nextVersion` (must equal `expectedVersion + 1`), `expectedEventSequence`, an optional `schemaVersion` (`"1"` or the Python transition contract version), and an optional checkpoint whose `stateVersion`/`eventCursor` must describe the commit. The owner and tenant always come from the authenticated identity; an optional body assertion is only cross-checked. A foreign run is `404` before any state or receipt lookup.
+│
+│  The transition receipt is keyed by `(owner_id, tenant_id, idempotency_key)` and stores a canonical request digest beside the original result. Repeating the exact normalized request returns the same result with `replayed: true`; reusing the key with any changed field is `409`. Receipt storage is the additive migration `20261202010000_run_transition_receipts`; the initial migration is unchanged and pinned by checksum.
+│
+│ docs/specifications/persistence-contract.md
+│ @@ -12,6 +12,7 @@
+│
+│  | Field | Meaning |
+│  |---|---|
+│ +| `schemaVersion` | Optional; `"1"` or `yantra.persistence-transition.v1`. Any other value is `unsupported_api_version`. |
+│  | `currentState`, `nextState` | Must be an edge in `yantra.core.states`; terminal states never reopen. Version `0` is only coherent with `created`. |
+│  | `expectedVersion` | Exact CAS value of `run.state_version`; a stale caller gets `409`. |
+│  | `nextVersion` | Optional; when present it must equal `expectedVersion + 1`. |
+Recoverable worker timeout after 20 minutes; review partial output before retry.
+
+session_id: local-8d0e4fe401b28dbedb51b9207d73def9931f1b9d8ef4ebb2f91a9a87f35352e9
+EXIT=130

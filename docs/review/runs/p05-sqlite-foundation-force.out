@@ -1,0 +1,964 @@
+FORCE lane sqlite-persistence fresh session (new lane)
+│ /Users/rishitsingh/.hermes/cache/scratch/sqlite_probe.py
+│ @@ -0,0 +1,10 @@
+│ +import sqlite3
+│ +import sys
+│ +
+│ +print("python", sys.version.split()[0])
+│ +print("sqlite", sqlite3.sqlite_version)
+│ +print("threadsafety", sqlite3.threadsafety)
+│ +conn = sqlite3.connect(":memory:")
+│ +print("compile_options", [row[0] for row in conn.execute("PRAGMA compile_options") if "FTS" in row[0] or "OMIT" in row[0]])
+│ +print("journal", conn.execute("PRAGMA journal_mode").fetchone())
+│ +conn.close()
+│ src/yantra/storage/sqlite.py
+│ @@ -0,0 +1,1304 @@
+│ +"""Durable async SQLite storage with a single bounded writer and short reads.
+│ +
+│ +Scope
+│ +-----
+│ +This module implements the F08 SQLite persistence foundation from the approved
+│ +specification (dream_build.md §12.1, §12.2, §12.7.1 and §12.8) for sessions,
+│ +messages and execution events:
+│ +
+│ +* one dedicated writer thread that owns the only write connection;
+│ +* a bounded number of in-flight write commands with backpressure applied to the
+│ +  caller instead of an unbounded queue;
+│ +* a small bounded pool of read-only connections with short read transactions;
+│ +* foreign-key enforcement, WAL (or an explicit tested rollback-journal
+│ +  fallback), ``synchronous=FULL`` and a busy timeout verified on every
+│ +  connection;
+│ +* a versioned migration ledger whose checksum is revalidated on every open;
+│ +* owner/tenant scoping where a foreign record is indistinguishable from an
+│ +  absent one.
+│ +
+│ +What this module deliberately does not claim
+│ +--------------------------------------------
+│ +* It is not the runtime default yet; activation is a separate unit.
+│ +* It does not implement run state transitions, the durable effect journal,
+│ +  request/receipt settlement, detailed crash recovery, the emergency disk
+│ +  reserve, FTS5 search, retention, or artifact storage.
+│ +* It cannot encrypt the database file; OS ACLs and disk encryption remain host
+│ +  responsibilities.
+│ +* Cross-platform behavior is capability-checked per connection. Windows has no
+│ +  verification in this repository yet, so no Windows durability claim is made
+│ +  beyond the checks the code actually performs.
+│ +
+│ +All SQLite calls run on dedicated threads. The asyncio loop only schedules
+│ +commands and resolves futures, so no blocking database call runs on it.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import functools
+│ +import hashlib
+│ +import os
+│ +import queue
+│ +import sqlite3
+│ +import threading
+│ +from collections.abc import Callable, Iterator, Mapping
+│ +from contextlib import contextmanager
+│ +from dataclasses import dataclass
+│ +from datetime import UTC, datetime
+│ +from pathlib import Path
+│ +from typing import Any, Final, Generic, TypeVar, cast
+│ +from uuid import UUID
+│ +
+│ +from yantra.core.errors import RecordNotFoundError, StorageConflictError, StorageError
+│ +from yantra.core.events import ExecutionEvent, deserialize_event, serialize_event
+│ +from yantra.core.identity import Principal
+│ +from yantra.core.messages import Message
+│ +from yantra.storage.base import SessionRecord
+│ +
+│ +SCHEMA_VERSION: Final = 1
+│ +DEFAULT_WRITER_CAPACITY: Final = 128
+│ +DEFAULT_READER_POOL_SIZE: Final = 4
+│ +MAX_READER_POOL_SIZE: Final = 4
+│ +BUSY_TIMEOUT_MS: Final = 2000
+│ +_WAL_AUTOCHECKPOINT_PAGES: Final = 1000
+│ +_LOCK_PROBE_TIMEOUT_MS: Final = 250
+│ +_STARTUP_TIMEOUT_SECONDS: Final = 30.0
+│ +_SHUTDOWN_TIMEOUT_SECONDS: Final = 30.0
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Errors: typed, bounded and free of payloads, SQL text or host paths.
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +class SQLiteStorageError(StorageError):
+│ +    """Base class for SQLite adapter failures."""
+│ +
+│ +    code = "sqlite_storage_error"
+│ +
+│ … omitted 1226 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite.py
+│ @@ -812,7 +812,7 @@
+│                  )
+│
+│
+│ -class _ReaderThread(Generic[_ResultT]):
+│ +class _ReaderThread:
+│      """One read-only connection served by its own thread."""
+│
+│      def __init__(
+│ src/yantra/storage/sqlite.py
+│ @@ -834,13 +834,16 @@
+│          self._ready = ready
+│          self._errors = errors
+│          self._errors_lock = errors_lock
+│ +        self._started = False
+│          self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+│
+│      def start(self) -> None:
+│ +        self._started = True
+│          self._thread.start()
+│
+│      def stop(self) -> None:
+│ -        self._thread.join(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
+│ +        if self._started:
+│ +            self._thread.join(timeout=_SHUTDOWN_TIMEOUT_SECONDS)
+│
+│      def _run(self) -> None:
+│          connection: sqlite3.Connection | None = None
+│ src/yantra/storage/sqlite.py
+│ @@ -735,6 +735,7 @@
+│          self._ready = threading.Event()
+│          self._startup_error: BaseException | None = None
+│          self._connection: sqlite3.Connection | None = None
+│ +        self._started = False
+│          self._thread = threading.Thread(
+│              target=self._run, name="yantra-sqlite-writer", daemon=True
+│          )
+│ @@ -744,6 +745,7 @@
+│          return self._queue.qsize()
+│
+│      def start(self) -> None:
+│ +        self._started = True
+│          self._thread.start()
+│          if not self._ready.wait(timeout=_STARTUP_TIMEOUT_SECONDS):
+│              raise SQLiteInitializationError("sqlite writer did not start")
+│ @@ -757,6 +759,8 @@
+│              raise SQLiteStorageError("sqlite writer queue is full") from exc
+│
+│      def stop(self) -> None:
+│ +        if not self._started:
+│ +            return
+│          try:
+│              self._queue.put_nowait(_Shutdown())
+│          except queue.Full:
+│ @@ -775,15 +779,18 @@
+│              _close_quietly(connection)
+│              return
+│          self._ready.set()
+│ +        shutdown = False
+│          try:
+│              while True:
+│                  message = self._queue.get()
+│                  if isinstance(message, _Shutdown):
+│ +                    shutdown = True
+│                      _checkpoint(connection)
+│                      return
+│                  self._run_command(connection, message)
+│          finally:
+│ -            self._fail_pending()
+│ +            if not shutdown:
+│ +                self._fail_pending()
+│              self._connection = None
+│              _close_quietly(connection)
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -864,14 +864,17 @@
+│              _close_quietly(connection)
+│              return
+│          self._ready.set()
+│ +        shutdown = False
+│          try:
+│              while True:
+│                  message = self._commands.get()
+│                  if isinstance(message, _Shutdown):
+│ +                    shutdown = True
+│                      return
+│                  self._run_command(connection, message)
+│          finally:
+│ -            self._fail_pending()
+│ +            if not shutdown:
+│ +                self._fail_pending()
+│              _close_quietly(connection)
+│
+│      def _run_command(self, connection: sqlite3.Connection, command: _Command[Any]) -> None:
+│ src/yantra/storage/sqlite.py
+│ @@ -42,7 +42,7 @@
+│  import queue
+│  import sqlite3
+│  import threading
+│ -from collections.abc import Callable, Iterator, Mapping
+│ +from collections.abc import Callable, Generator, Mapping
+│  from contextlib import contextmanager
+│  from dataclasses import dataclass
+│  from datetime import UTC, datetime
+│ src/yantra/storage/sqlite.py
+│ @@ -361,7 +361,7 @@
+│
+│
+│  @contextmanager
+│ -def _write_transaction(connection: sqlite3.Connection) -> Iterator[None]:
+│ +def _write_transaction(connection: sqlite3.Connection) -> Generator[None, None, None]:
+│      """Run a bounded write transaction, rolling back on any failure."""
+│      connection.execute("BEGIN IMMEDIATE")
+│      try:
+│ src/yantra/storage/sqlite.py
+│ @@ -378,7 +378,7 @@
+│
+│
+│  @contextmanager
+│ -def _read_transaction(connection: sqlite3.Connection) -> Iterator[None]:
+│ +def _read_transaction(connection: sqlite3.Connection) -> Generator[None, None, None]:
+│      """Run a short read transaction so WAL snapshots stay consistent."""
+│      connection.execute("BEGIN")
+│      try:
+│ src/yantra/storage/sqlite.py
+│ @@ -1084,12 +1084,6 @@
+│      _engine: _SQLiteEngine
+│      _principal: Principal
+│
+│ -    def _write(self, operation: Callable[[sqlite3.Connection], _ResultT]) -> Any:
+│ -        return self._engine.submit_write(operation)
+│ -
+│ -    def _read(self, operation: Callable[[sqlite3.Connection], _ResultT]) -> Any:
+│ -        return self._engine.submit_read(operation)
+│ -
+│      async def create_session(self, session: SessionRecord) -> None:
+│          """Create a session owned by the bound principal or raise a storage conflict."""
+│          snapshot = session.model_copy(deep=True)
+│ src/yantra/storage/sqlite.py
+│ @@ -1224,12 +1224,12 @@
+│      @property
+│      def writer_capacity(self) -> int:
+│          """Return the bounded number of in-flight write commands."""
+│ -        return self._engine._writer_capacity
+│ +        return self._engine.guarantees.writer_capacity
+│
+│      @property
+│      def reader_pool_size(self) -> int:
+│          """Return the bounded number of read-only connections."""
+│ -        return self._engine._reader_pool_size
+│ +        return self._engine.guarantees.reader_pool_size
+│
+│
+│  class BoundSQLiteStorage(_PrincipalBoundSQLiteOperations):
+│ src/yantra/storage/sqlite.py
+│ @@ -672,9 +672,9 @@
+│
+│
+│  @dataclass(slots=True)
+│ -class _Command(Generic[_ResultT]):
+│ -    operation: Callable[[sqlite3.Connection], _ResultT]
+│ -    future: asyncio.Future[_ResultT]
+│ +class _Command[_CommandT]:
+│ +    operation: Callable[[sqlite3.Connection], _CommandT]
+│ +    future: asyncio.Future[_CommandT]
+│      loop: asyncio.AbstractEventLoop
+│
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -902,10 +902,10 @@
+│                  )
+│
+│
+│ -def _read_transaction_operation(
+│ +def _read_transaction_operation[_OperationT](
+│      connection: sqlite3.Connection,
+│ -    operation: Callable[[sqlite3.Connection], _ResultT],
+│ -) -> _ResultT:
+│ +    operation: Callable[[sqlite3.Connection], _OperationT],
+│ +) -> _OperationT:
+│      with _read_transaction(connection):
+│          return operation(connection)
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -47,7 +47,7 @@
+│  from dataclasses import dataclass
+│  from datetime import UTC, datetime
+│  from pathlib import Path
+│ -from typing import Any, Final, Generic, TypeVar, cast
+│ +from typing import Any, Final, TypeVar, cast
+│  from uuid import UUID
+│
+│  from yantra.core.errors import RecordNotFoundError, StorageConflictError, StorageError
+│ src/yantra/storage/sqlite.py
+│ @@ -672,9 +672,9 @@
+│
+│
+│  @dataclass(slots=True)
+│ -class _Command[_CommandT]:
+│ -    operation: Callable[[sqlite3.Connection], _CommandT]
+│ -    future: asyncio.Future[_CommandT]
+│ +class _Command[CommandT]:
+│ +    operation: Callable[[sqlite3.Connection], CommandT]
+│ +    future: asyncio.Future[CommandT]
+│      loop: asyncio.AbstractEventLoop
+│
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -902,10 +902,10 @@
+│                  )
+│
+│
+│ -def _read_transaction_operation[_OperationT](
+│ +def _read_transaction_operation[OperationT](
+│      connection: sqlite3.Connection,
+│ -    operation: Callable[[sqlite3.Connection], _OperationT],
+│ -) -> _OperationT:
+│ +    operation: Callable[[sqlite3.Connection], OperationT],
+│ +) -> OperationT:
+│      with _read_transaction(connection):
+│          return operation(connection)
+│
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -0,0 +1,444 @@
+│ +"""Focused tests for the durable SQLite session/message/event adapter.
+│ +
+│ +Every fixture uses a temporary local database path. The tests assert only
+│ +controls this module actually provides: verified pragmas, the migration
+│ +ledger, owner-scoped reads, bounded writer behavior and truthful cancellation.
+│ +No real user database or credential is touched.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import sqlite3
+│ +from collections.abc import AsyncIterator, Callable
+│ +from contextlib import asynccontextmanager
+│ +from pathlib import Path
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.errors import RecordNotFoundError, StorageConflictError
+│ +from yantra.core.events import RunCreatedEvent, RunStartedEvent
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.sqlite import (
+│ +    SQLiteClosedError,
+│ +    SQLiteInitializationError,
+│ +    SQLiteStorage,
+│ +)
+│ +
+│ +
+│ +def _principal() -> Principal:
+│ +    owner_id = uuid4()
+│ +    return Principal(
+│ +        owner_id=owner_id,
+│ +        tenant_id=owner_id,
+│ +        instance_id=uuid4(),
+│ +        channel="test",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +        policy_ref="test:none",
+│ +    )
+│ +
+│ +
+│ +@asynccontextmanager
+│ +async def _opened(
+│ +    path: Path,
+│ +    *,
+│ +    principal: Principal | None = None,
+│ +    **options: object,
+│ +) -> AsyncIterator[SQLiteStorage]:
+│ +    storage = await SQLiteStorage.open(
+│ +        path,
+│ +        principal=principal or _principal(),
+│ +        **options,  # type: ignore[arg-type]
+│ +    )
+│ +    try:
+│ +        yield storage
+│ +    finally:
+│ +        await storage.close()
+│ +
+│ +
+│ +def _message(text: str, *, metadata: dict[str, object] | None = None) -> Message:
+│ +    return Message(
+│ +        role=MessageRole.USER,
+│ +        content=(TextContent(text=text),),
+│ +        metadata=metadata or {},
+│ +    )
+│ +
+│ +
+│ +def _text(message: Message) -> str:
+│ +    block = message.content[0]
+│ +    assert isinstance(block, TextContent)
+│ +    return block.text
+│ +
+│ +
+│ +def _run_event(session_id: UUID, run_id: UUID, sequence: int) -> RunCreatedEvent | RunStartedEvent:
+│ +    if sequence == 1:
+│ +        return RunCreatedEvent(
+│ … omitted 366 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -10,7 +10,7 @@
+│
+│  import asyncio
+│  import sqlite3
+│ -from collections.abc import AsyncIterator, Callable
+│ +from collections.abc import AsyncGenerator, Callable
+│  from contextlib import asynccontextmanager
+│  from pathlib import Path
+│  from uuid import UUID, uuid4
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -47,7 +47,7 @@
+│      *,
+│      principal: Principal | None = None,
+│      **options: object,
+│ -) -> AsyncIterator[SQLiteStorage]:
+│ +) -> AsyncGenerator[SQLiteStorage]:
+│      storage = await SQLiteStorage.open(
+│          path,
+│          principal=principal or _principal(),
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -59,7 +59,7 @@
+│          await storage.close()
+│
+│
+│ -def _message(text: str, *, metadata: dict[str, object] | None = None) -> Message:
+│ +def _message(text: str, *, metadata: dict[str, str] | None = None) -> Message:
+│      return Message(
+│          role=MessageRole.USER,
+│          content=(TextContent(text=text),),
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -16,6 +16,7 @@
+│  from uuid import UUID, uuid4
+│
+│  import pytest
+│ +from pydantic import JsonValue
+│
+│  from yantra.core.errors import RecordNotFoundError, StorageConflictError
+│  from yantra.core.events import RunCreatedEvent, RunStartedEvent
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -60,7 +60,7 @@
+│          await storage.close()
+│
+│
+│ -def _message(text: str, *, metadata: dict[str, str] | None = None) -> Message:
+│ +def _message(text: str, *, metadata: dict[str, JsonValue] | None = None) -> Message:
+│      return Message(
+│          role=MessageRole.USER,
+│          content=(TextContent(text=text),),
+│ /Users/rishitsingh/.hermes/cache/scratch/sqlite_debug.py
+│ @@ -0,0 +1,40 @@
+│ +import asyncio
+│ +import tempfile
+│ +from pathlib import Path
+│ +
+│ +import yantra.storage.sqlite as sqlite_module
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +
+│ +original = sqlite_module._translate_exception
+│ +
+│ +
+│ +def debug(exc):
+│ +    print("RAW", type(exc).__name__, repr(str(exc)))
+│ +    return original(exc)
+│ +
+│ +
+│ +sqlite_module._translate_exception = debug
+│ +
+│ +
+│ +async def main():
+│ +    owner = Principal(
+│ +        owner_id=__import__("uuid").uuid4(),
+│ +        tenant_id=__import__("uuid").uuid4(),
+│ +        instance_id=__import__("uuid").uuid4(),
+│ +        channel="test",
+│ +        policy_ref="test:none",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +    )
+│ +    with tempfile.TemporaryDirectory() as tmp:
+│ +        storage = await SQLiteStorage.open(Path(tmp) / "x.db", principal=owner)
+│ +        session = SessionRecord()
+│ +        await storage.create_session(session)
+│ +        print("created")
+│ +        got = await storage.get_session(session.session_id)
+│ +        print("got", got)
+│ +        await storage.close()
+│ +
+│ +
+│ +asyncio.run(main())
+│ src/yantra/storage/sqlite.py
+│ @@ -873,7 +873,7 @@
+│              _schedule(command.loop, _release_only, self._release_slot)
+│              return
+│          try:
+│ -            result = _read_transaction_operation(connection, command.operation)
+│ +            result = command.operation(connection)
+│          except BaseException as exc:
+│              error = _translate_exception(exc)
+│              _schedule(command.loop, _complete, command.future, None, error, self._release_slot)
+│ src/yantra/storage/sqlite.py
+│ @@ -891,14 +891,6 @@
+│                  _schedule(message.loop, _complete, message.future, None, error, self._release_slot)
+│
+│
+│ -def _read_transaction_operation[OperationT](
+│ -    connection: sqlite3.Connection,
+│ -    operation: Callable[[sqlite3.Connection], OperationT],
+│ -) -> OperationT:
+│ -    with _read_transaction(connection):
+│ -        return operation(connection)
+│ -
+│ -
+│  class _ReaderPool:
+│      """A fixed number of reader threads sharing one bounded command queue."""
+│
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -194,24 +194,22 @@
+│          foreign = storage.bind_principal(_principal())
+│          absent_id = uuid4()
+│
+│ -        foreign_messages: list[str] = []
+│          for session_id in (session.session_id, absent_id):
+│ +            expected = f"session {session_id} was not found"
+│              with pytest.raises(RecordNotFoundError) as read_error:
+│                  await foreign.get_session(session_id)
+│ -            foreign_messages.append(str(read_error.value))
+│ +            assert str(read_error.value) == expected
+│              with pytest.raises(RecordNotFoundError) as messages_error:
+│                  await foreign.list_messages(session_id)
+│ -            foreign_messages.append(str(messages_error.value))
+│ +            assert str(messages_error.value) == expected
+│              with pytest.raises(RecordNotFoundError) as append_error:
+│                  await foreign.append_message(session_id, _message("intruder"))
+│ -            foreign_messages.append(str(append_error.value))
+│ +            assert str(append_error.value) == expected
+│              with pytest.raises(RecordNotFoundError) as events_error:
+│                  await foreign.list_events(session_id)
+│ -            foreign_messages.append(str(events_error.value))
+│ +            assert str(events_error.value) == expected
+│              with pytest.raises(RecordNotFoundError):
+│                  await foreign.append_event(_run_event(session_id, uuid4(), 1))
+│ -
+│ -        assert foreign_messages[:4] == foreign_messages[4:]
+│
+│          with pytest.raises(StorageConflictError, match="already exists"):
+│              await foreign.create_session(session)
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -215,7 +215,6 @@
+│              await foreign.create_session(session)
+│
+│          assert await storage.list_messages(session.session_id) == (_message("owner"),)
+│ -
+│
+│  # ---------------------------------------------------------------------------
+│  # Ordering, sequence and cursor semantics
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -214,7 +214,8 @@
+│          with pytest.raises(StorageConflictError, match="already exists"):
+│              await foreign.create_session(session)
+│
+│ -        assert await storage.list_messages(session.session_id) == (_message("owner"),)
+│ +        owner_messages = await storage.list_messages(session.session_id)
+│ +        assert [_text(message) for message in owner_messages] == ["owner"]
+│
+│  # ---------------------------------------------------------------------------
+│  # Ordering, sequence and cursor semantics
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -118,6 +118,8 @@
+│          assert guarantees.wal_autocheckpoint_pages == 1000
+│          assert guarantees.schema_version == 1
+│          assert guarantees.lock_probe_verified is True
+│ +        assert guarantees.writer_capacity == 128
+│ +        assert guarantees.reader_pool_size == 4
+│
+│          await storage.create_session(session)
+│          await storage.append_message(session.session_id, message)
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -168,8 +168,7 @@
+│
+│
+│  @pytest.mark.asyncio
+│ -async def test_integrity_report_confirms_foreign_keys_and_structure(tmp_path: Path) -> None:
+│ -    async with _opened(tmp_path / "integrity.db") as storage:
+│ +async def test_integrity_report_confirms_foreign_keys_and_structure(tmp_path: Path) -> None:    async with _opened(tmp_path / "integrity.db") as storage:
+│          session = SessionRecord()
+│          await storage.create_session(session)
+│          await storage.append_message(session.session_id, _message("checked"))
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -168,7 +168,8 @@
+│
+│
+│  @pytest.mark.asyncio
+│ -async def test_integrity_report_confirms_foreign_keys_and_structure(tmp_path: Path) -> None:    async with _opened(tmp_path / "integrity.db") as storage:
+│ +async def test_integrity_report_confirms_foreign_keys_and_structure(tmp_path: Path) -> None:
+│ +    async with _opened(tmp_path / "integrity.db") as storage:
+│          session = SessionRecord()
+│          await storage.create_session(session)
+│          await storage.append_message(session.session_id, _message("checked"))
+│ @@ -176,6 +177,17 @@
+│          assert report.quick_check == ("ok",)
+│          assert report.foreign_key_violations == 0
+│          assert report.ok is True
+│ +
+│ +
+│ +def test_unavailable_journal_mode_fails_closed() -> None:
+│ +    connection = sqlite3.connect(":memory:", isolation_level=None)
+│ +    try:
+│ +        with pytest.raises(SQLiteInitializationError, match="write-ahead logging"):
+│ +            _activate_journal_mode(connection, allow_rollback=False)
+│ +        with pytest.raises(SQLiteInitializationError, match="rollback journal"):
+│ +            _activate_journal_mode(connection, allow_rollback=True)
+│ +    finally:
+│ +        connection.close()
+│
+│
+│  # ---------------------------------------------------------------------------
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -27,6 +27,7 @@
+│      SQLiteClosedError,
+│      SQLiteInitializationError,
+│      SQLiteStorage,
+│ +    _activate_journal_mode,
+│  )
+│
+│
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -27,7 +27,7 @@
+│      SQLiteClosedError,
+│      SQLiteInitializationError,
+│      SQLiteStorage,
+│ -    _activate_journal_mode,
+│ +    _activate_journal_mode,  # pyright: ignore[reportPrivateUsage]
+│  )
+│
+│
+│ docs/architecture/sqlite-storage.md
+│ @@ -0,0 +1,192 @@
+│ +# SQLite Storage
+│ +
+│ +Status: implemented and tested for sessions, messages and execution events.
+│ +It is not yet activated as the runtime default, and it is not a substitute for
+│ +the remaining durability work listed under "Remaining work".
+│ +
+│ +This adapter implements the local durable half of the persistence contract in
+│ +the approved specification (dream_build.md §12.1, §12.2, §12.7.1, §12.8). It
+│ +owns its SQL and migrations in Python; the optional TypeScript/Prisma service
+│ +still owns the PostgreSQL schema. No external database, driver package or
+│ +credential is required: only the Python standard library `sqlite3` module is
+│ +used.
+│ +
+│ +## Public surface
+│ +
+│ +```python
+│ +storage = await SQLiteStorage.open(
+│ +    path,                      # host-supplied local database file
+│ +    principal=principal,       # host-authenticated Principal
+│ +    writer_capacity=128,       # bounded in-flight write commands
+│ +    reader_pool_size=4,        # bounded read-only connections (max 4)
+│ +    allow_rollback_journal=False,
+│ +)
+│ +```
+│ +
+│ +`SQLiteStorage` implements the same `Storage` methods as `InMemoryStorage`:
+│ +`create_session`, `get_session`, `append_message`, `list_messages`,
+│ +`append_event` and `list_events`. It additionally exposes:
+│ +
+│ +* `bind_principal(principal)` returning a `BoundSQLiteStorage` view of the same
+│ +  store for another host-authenticated principal;
+│ +* `guarantees` with the effective settings verified during construction;
+│ +* `check_integrity()` returning SQLite `quick_check` and foreign-key results;
+│ +* `close()` which drains pending work, checkpoints WAL and closes every
+│ +  connection;
+│ +* `pending_writes`, `writer_capacity`, `reader_pool_size` and `closed` for
+│ +  host diagnostics.
+│ +
+│ +Only trusted host code may call `open` and `bind_principal`. Session metadata
+│ +never overrides the principal's ownership.
+│ +
+│ +## Schema and migration ledger
+│ +
+│ +Initial schema version 1 creates:
+│ +
+│ +| Table | Purpose |
+│ +|---|---|
+│ +| `yantra_schema_migration` | version, checksum and applied time of each migration |
+│ +| `sessions` | session ID, owner/tenant scope and the canonical session payload |
+│ +| `runs` | one session association per run, enforcing run ownership |
+│ +| `messages` | per-session append ordinal plus the immutable message payload |
+│ +| `events` | per-session append ordinal, global event ID, per-run sequence |
+│ +
+│ +Indexes cover owner/tenant/session lookups, session message order and
+│ +`(session_id, run_id, sequence)` event cursors.
+│ +
+│ +Every open revalidates the ledger:
+│ +
+│ +* a database with user tables but no ledger is rejected as unmanaged;
+│ +* every applied version must be known and its checksum must match the current
+│ +  schema statements;
+│ +* a newer or incomplete ledger is rejected;
+│ +* required tables must exist after the check.
+│ +
+│ +The initial schema is applied under `BEGIN EXCLUSIVE` in one transaction. A
+│ +checksum mismatch, an unknown schema version or a missing ledger fails closed
+│ +with `SQLiteInitializationError`; the adapter never silently repairs or
+│ +downgrades an existing database.
+│ +
+│ +## Verified guarantees
+│ +
+│ +`SQLiteStorage.open` fails closed unless every required setting is effective:
+│ +
+│ +| Guarantee | Value |
+│ +|---|---|
+│ +| `foreign_keys` | `ON`, verified per connection |
+│ +| `journal_mode` | `WAL` on a verified local filesystem |
+│ +| `synchronous` | `FULL` on the writer connection (value 2) |
+│ … omitted 114 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite.py
+│ @@ -1224,8 +1224,9 @@
+│      allow_rollback_journal: bool,
+│  ) -> _SQLiteEngine:
+│      database_path = _validated_database_path(path)
+│ -    setup = _open_connection(database_path)
+│ -    try:
+│ +    setup: sqlite3.Connection | None = None
+│ +    try:
+│ +        setup = _open_connection(database_path)
+│          _configure_connection(setup, synchronous_full=True)
+│          journal_mode = _activate_journal_mode(setup, allow_rollback_journal)
+│          _initialize_schema(setup)
+│ @@ -1235,6 +1236,8 @@
+│          sqlite_version = str(sqlite_version_row[0]) if sqlite_version_row is not None else ""
+│          wal_autocheckpoint = _pragma_int(setup, "PRAGMA wal_autocheckpoint")
+│          synchronous = _pragma_int(setup, "PRAGMA synchronous")
+│ +    except sqlite3.Error as exc:
+│ +        raise _translate_exception(exc) from exc
+│      finally:
+│          _close_quietly(setup)
+│
+│ docs/architecture/sqlite-storage.md
+│ @@ -14,6 +14,8 @@
+│  ## Public surface
+│
+│  ```python
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +
+│  storage = await SQLiteStorage.open(
+│      path,                      # host-supplied local database file
+│      principal=principal,       # host-authenticated Principal
+│ docs/architecture/sqlite-storage.md
+│ @@ -185,7 +185,8 @@
+│    backups and restore rehearsal;
+│  * the preallocated emergency disk reserve, free-space admission and
+│    maintenance-queue priority;
+│ -* FTS5 keyword search (the engine is probed nowhere yet) and vector search;
+│ +* FTS5 keyword search and vector retrieval (neither is implemented in this
+│ +  adapter);
+│  * artifact bytes, manifests, tombstones and orphan sweeps;
+│  * database encryption (ordinary SQLite is not encrypted; OS ACLs and disk
+│    encryption remain host responsibilities);
+│ src/yantra/storage/sqlite.py
+│ @@ -64,7 +64,7 @@
+│  _WAL_AUTOCHECKPOINT_PAGES: Final = 1000
+│  _LOCK_PROBE_TIMEOUT_MS: Final = 250
+│  _STARTUP_TIMEOUT_SECONDS: Final = 30.0
+│ -_SHUTDOWN_TIMEOUT_SECONDS: Final = 30.0
+│ +_SHUTDOWN_TIMEOUT_SECONDS: Final = 5.0
+│
+│  # ---------------------------------------------------------------------------
+│  # Errors: typed, bounded and free of payloads, SQL text or host paths.
+│ /Users/rishitsingh/.hermes/cache/scratch/sqlite_crash_writer.py
+│ @@ -0,0 +1,53 @@
+│ +"""Commit data, then exit the process abruptly without closing storage."""
+│ +
+│ +import asyncio
+│ +import json
+│ +import os
+│ +import sys
+│ +from pathlib import Path
+│ +from uuid import uuid4
+│ +
+│ +from yantra.core.events import RunCreatedEvent
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +
+│ +
+│ +async def main(root: Path) -> None:
+│ +    owner_id = uuid4()
+│ +    principal = Principal(
+│ +        owner_id=owner_id,
+│ +        tenant_id=owner_id,
+│ +        instance_id=uuid4(),
+│ +        channel="test",
+│ +        policy_ref="test:none",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +    )
+│ +    database = root / "crash.db"
+│ +    session = SessionRecord(metadata={"phase": "crash"})
+│ +    run_id = uuid4()
+│ +    message = Message(role=MessageRole.USER, content=(TextContent(text="durable"),))
+│ +    event = RunCreatedEvent(
+│ +        session_id=session.session_id,
+│ +        run_id=run_id,
+│ +        sequence=1,
+│ +        agent_id="test.agent",
+│ +    )
+│ +    storage = await SQLiteStorage.open(database, principal=principal)
+│ +    await storage.create_session(session)
+│ +    await storage.append_message(session.session_id, message)
+│ +    await storage.append_event(event)
+│ +    scope = {
+│ +        "owner_id": str(principal.owner_id),
+│ +        "tenant_id": str(principal.tenant_id),
+│ +        "instance_id": str(principal.instance_id),
+│ +        "session_id": str(session.session_id),
+│ +        "run_id": str(run_id),
+│ +    }
+│ +    (root / "scope.json").write_text(json.dumps(scope), encoding="utf-8")
+│ +    print("committed", scope["session_id"])
+│ +    os._exit(0)
+│ +
+│ +
+│ +asyncio.run(main(Path(sys.argv[1])))
+│ /Users/rishitsingh/.hermes/cache/scratch/sqlite_crash_reader.py
+│ @@ -0,0 +1,34 @@
+│ +"""Reopen a database after an abrupt writer exit and read committed data."""
+│ +
+│ +import asyncio
+│ +import json
+│ +import sys
+│ +from pathlib import Path
+│ +from uuid import UUID
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +
+│ +
+│ +async def main(root: Path) -> None:
+│ +    scope = json.loads((root / "scope.json").read_text(encoding="utf-8"))
+│ +    principal = Principal(
+│ +        owner_id=UUID(scope["owner_id"]),
+│ +        tenant_id=UUID(scope["tenant_id"]),
+│ +        instance_id=UUID(scope["instance_id"]),
+│ +        channel="test",
+│ +        policy_ref="test:none",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +    )
+│ +    storage = await SQLiteStorage.open(root / "crash.db", principal=principal)
+│ +    session = await storage.get_session(UUID(scope["session_id"]))
+│ +    messages = await storage.list_messages(UUID(scope["session_id"]))
+│ +    events = await storage.list_events(UUID(scope["session_id"]))
+│ +    print("session_metadata", session.metadata)
+│ +    print("message_text", messages[0].content[0].text)
+│ +    print("event_sequence", events[0].sequence)
+│ +    print("journal_mode", storage.guarantees.journal_mode)
+│ +    await storage.close()
+│ +
+│ +
+│ +asyncio.run(main(Path(sys.argv[1])))
+│ docs/architecture/sqlite-storage.md
+│ @@ -172,7 +172,11 @@
+│  path but has no dedicated run in this repository. Windows is not verified:
+│  the code checks pragmas, locking and journal behavior at runtime, but this
+│  repository has no Windows test evidence, so no Windows durability claim is
+│ -made here.
+│ +made here. The rollback-journal fallback is implemented and its fail-closed
+│ +rejection is tested, but this host always supports WAL, so the fallback was
+│ +not exercised end to end. A separate host-level probe also committed a
+│ +session, message and event and then terminated the process with `os._exit(0)`
+│ +before `close()`; a new process reopened the file and read all three back.
+│
+│  ## Remaining work
+│
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -260,7 +260,16 @@
+│          for run_id in run_ids:
+│              events = await storage.list_events(session.session_id, run_id=run_id)
+│              assert tuple(event.sequence for event in events) == (1, 2, 3, 4, 5)
+│ -        assert len(await storage.list_events(session.session_id)) == 20
+│ +        all_events = await storage.list_events(session.session_id)
+│ +        assert len(all_events) == 20
+│ +        for run_id in run_ids:
+│ +            assert [event.sequence for event in all_events if event.run_id == run_id] == [
+│ +                1,
+│ +                2,
+│ +                3,
+│ +                4,
+│ +                5,
+│ +            ]
+│
+│
+│  @pytest.mark.asyncio
+│ src/yantra/storage/sqlite.py
+│ @@ -1229,12 +1229,15 @@
+│          setup = _open_connection(database_path)
+│          _configure_connection(setup, synchronous_full=True)
+│          journal_mode = _activate_journal_mode(setup, allow_rollback_journal)
+│ +        setup.execute(f"PRAGMA wal_autocheckpoint = {_WAL_AUTOCHECKPOINT_PAGES}")
+│          _initialize_schema(setup)
+│          if not _verify_locking(database_path):
+│              raise SQLiteInitializationError("filesystem locking could not be verified")
+│          sqlite_version_row = setup.execute("SELECT sqlite_version()").fetchone()
+│          sqlite_version = str(sqlite_version_row[0]) if sqlite_version_row is not None else ""
+│          wal_autocheckpoint = _pragma_int(setup, "PRAGMA wal_autocheckpoint")
+│ +        if wal_autocheckpoint != _WAL_AUTOCHECKPOINT_PAGES:
+│ +            raise SQLiteInitializationError("WAL autocheckpoint could not be configured")
+│          synchronous = _pragma_int(setup, "PRAGMA synchronous")
+│      except sqlite3.Error as exc:
+│          raise _translate_exception(exc) from exc
+│ docs/architecture/sqlite-storage.md
+│ @@ -79,7 +79,7 @@
+│  | `journal_mode` | `WAL` on a verified local filesystem |
+│  | `synchronous` | `FULL` on the writer connection (value 2) |
+│  | `busy_timeout` | 2000 ms |
+│ -| `wal_autocheckpoint` | 1000 pages (SQLite default, reported) |
+│ +| `wal_autocheckpoint` | 1000 pages, configured and verified |
+│  | reader pool | at most 4 connections, `query_only=ON` |
+│  | writer capacity | 128 ordinary commands by default |
+│
+Implemented and verified the F08 SQLite persistence foundation. No commit, push, or staging was performed.
+
+FILES CHANGED (all untracked, in scope only)
+  src/yantra/storage/sqlite.py               new, 1285 lines
+  tests/unit/test_v1_sqlite_storage.py       new, 12 tests
+  docs/architecture/sqlite-storage.md        new, 199 lines
+
+Untouched: dream_build.md still has only its pre-existing 3-line Status header. No unrelated repository changes were modified; another lane is concurrently adding effect-journal and persistence-service files to the same working tree.
+
+WHAT WAS IMPLEMENTED
+  - SQLiteStorage.open(path, principal=...) with one dedicated writer thread owning the only write connection, and a bounded pool of up to 4 query-only reader threads with short BEGIN/COMMIT reads.
+  - Bounded in-flight writes (default 128, semaphore-backed) instead of an unbounded queue; truthful cancellation of queued commands; executing commands may still commit and are not claimed as rolled back.
+  - Verified per-connection PRAGMAs: foreign_keys=ON, busy_timeout=2000, synchronous=FULL (2), WAL required with an explicit rollback-journal fallback option (reader pool reduced to 1), WAL autocheckpoint=1000, plus a real BEGIN IMMEDIATE lock probe.
+  - Migration ledger (version/sha256 checksum/applied_at) applied under BEGIN EXCLUSIVE; unmanaged databases, incomplete ledgers, unknown versions and checksum mismatches fail closed; compatible reopen works.
+  - Owner/tenant-scoped sessions/messages/events with absent and foreign records producing identical RecordNotFoundError text; global event-ID uniqueness, per-run exact sequence and run-to-session binding matching InMemoryStorage.
+  - All writes in BEGIN IMMEDIATE with rollback on error; typed errors for busy/full/corrupt/closed/initialization/integrity. No new dependencies, no private SQLite APIs, no credentials stored.
+
+VERIFICATION ACTUALLY RUN (this host)
+  Host: macOS 26.5.1 arm64, CPython 3.12.15 (locked uv), SQLite 3.53.1.
+  - ruff check + ruff format --check on both Python files: pass.
+  - pyright src/yantra/storage/sqlite.py: 0 errors.
+  - pytest tests/unit/test_v1_sqlite_storage.py: 12 passed (repeated 4x, stable).
+  - Full suite: 1394 passed (this currently includes another lane's new effect-journal files).
+  - uv build: wheel and sdist built successfully.
+  - Crash probe outside the suite: committed session + message + event, called os._exit(0) without close/checkpoint, then reopened in a new process and read all three back; WAL files were present and journal_mode remained wal.
+
+TESTS COVER
+  Close/reopen durability; WAL/FK/FULL/busy-timeout/lock-probe evidence; unmanaged DB and tampered checksum fail-closed; foreign-vs-absent privacy; concurrent message appends and exact per-run sequences plus global append order; cursor/run filters; immutable snapshots; rollback after sequence and duplicate-event conflicts; bounded writer backpressure with cancellation of queued and waiting commands; closed-engine rejection; invalid open arguments; quick_check/foreign_key_check; WAL-unavailable rejection.
+
+REMAINING WORK (deliberately out of scope)
+  Runtime-default activation/config; run transitions, CAS versions and checkpoints; durable effect journal and settlement receipts; crash recovery/reconciliation; retention, backups and restore rehearsal; emergency disk reserve and free-space admission; FTS5/vector search; artifact bytes and manifests; encryption (OS ACL/disk encryption remains host responsibility); multi-process IPC. The rollback-journal fallback is implemented and its failure path is tested, but this host always supports WAL, so it was not exercised end to end. Linux has no dedicated run; Windows is unverified.
+
+ASSUMPTIONS
+  - Only the host supplies the file path and Principal; ":memory:" and URI targets are rejected, and the parent directory must already exist.
+  - One engine owns the write lock per database file (per spec, other processes use authenticated IPC).
+  - "unittest-compatible pytest" was read as plain pytest under the repo's locked environment, matching existing storage tests; no custom harness is required.
+
+LANE NOTES
+  - src/yantra/storage/__init__.py was intentionally not modified (scope-limited to three files); the adapter imports from yantra.storage.sqlite.
+  - No Git commit was created; the three files remain untracked for orchestrator review and staging.
+  - During verification the shared tree transiently failed collection due to another lane's untracked effect_sql test; the final full run is clean at 1394 passed.
+
+session_id: local-9c22125ef654fa92effb6e9856178ee4bfba2632e3bb659a0fd9715f978d4ab5
+EXIT=0

@@ -1,0 +1,803 @@
+FORCE lane retained-memory fresh session (context limit)
+│ src/yantra/memory/tokenizer.py
+│ @@ -0,0 +1,61 @@
+│ +"""Pure, deterministic keyword tokenization shared by memory adapters (§14.3).
+│ +
+│ +The tokenizer is deliberately free of I/O, policy and storage access. It is the
+│ +single portable definition of the keyword baseline: a Unicode word split after
+│ +``casefold`` with underscores treated as separators. Both the ephemeral store
+│ +and the durable SQLite writer use it so their candidate membership cannot drift.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import re
+│ +from typing import Final
+│ +
+│ +#: Unicode word tokens; underscores are separators and matching is casefolded.
+│ +TOKEN_PATTERN: Final = re.compile(r"[^\W_]+", re.UNICODE)
+│ +
+│ +
+│ +def utf8_size(text: str) -> int:
+│ +    """Return the exact UTF-8 byte length, raising on unencodable text."""
+│ +    return len(text.encode("utf-8"))
+│ +
+│ +
+│ +def keyword_tokens(text: str) -> frozenset[str]:
+│ +    """Return the deterministic casefolded word-token set for ``text``."""
+│ +    return frozenset(TOKEN_PATTERN.findall(text.casefold()))
+│ +
+│ +
+│ +def bounded_keyword_tokens(
+│ +    text: str,
+│ +    *,
+│ +    max_tokens: int,
+│ +    max_token_chars: int,
+│ +) -> tuple[str, ...]:
+│ +    """Return at most ``max_tokens`` deterministic, length-bounded tokens.
+│ +
+│ +    Tokens longer than ``max_token_chars`` cannot satisfy the durable keyword
+│ +    column check, so they are dropped rather than truncated (truncation could
+│ +    collide unrelated words). When a document yields more than ``max_tokens``
+│ +    distinct tokens, the lexicographically first tokens are kept so the stored
+│ +    index is a pure, retry-stable function of the admitted content.
+│ +    """
+│ +    if isinstance(max_tokens, bool) or max_tokens < 1:
+│ +        raise ValueError("max_tokens must be a positive integer")
+│ +    if isinstance(max_token_chars, bool) or max_token_chars < 1:
+│ +        raise ValueError("max_token_chars must be a positive integer")
+│ +    tokens = {
+│ +        token
+│ +        for token in keyword_tokens(text)
+│ +        if len(token) <= max_token_chars
+│ +    }
+│ +    if len(tokens) <= max_tokens:
+│ +        return tuple(sorted(tokens))
+│ +    return tuple(sorted(tokens)[:max_tokens])
+│ +
+│ +
+│ +__all__ = [
+│ +    "TOKEN_PATTERN",
+│ +    "bounded_keyword_tokens",
+│ +    "keyword_tokens",
+│ +    "utf8_size",
+│ +]
+│ src/yantra/memory/local_store.py
+│ @@ -59,15 +59,13 @@
+│      SearchStrategy,
+│  )
+│  from yantra.memory.retrieval import HydratedMemory, RetrievalContext
+│ +from yantra.memory.tokenizer import keyword_tokens, utf8_size
+│
+│  #: Hard ceilings for one ephemeral store; constructors may only narrow them.
+│  MAX_LOCAL_RECORDS: Final = 256
+│  MAX_LOCAL_BYTES: Final = 1_048_576
+│  MAX_LOCAL_TEXT_BYTES: Final = MAX_SNIPPET_CHARS * 4
+│  MAX_LOCAL_TOMBSTONES: Final = MAX_LOCAL_RECORDS
+│ -
+│ -#: Unicode word tokens; underscores are separators, matching is casefolded.
+│ -_TOKEN_PATTERN: Final = re.compile(r"[^\W_]+", re.UNICODE)
+│
+│
+│  class MemoryStoreError(YantraError):
+│ src/yantra/memory/local_store.py
+│ @@ -88,14 +88,14 @@
+│
+│  def _utf8_size(text: str) -> int:
+│      try:
+│ -        return len(text.encode("utf-8"))
+│ +        return utf8_size(text)
+│      except UnicodeEncodeError as exc:
+│          raise MemoryStoreError("memory text must be valid UTF-8") from exc
+│
+│
+│  def _tokenize(text: str) -> frozenset[str]:
+│      """Return the deterministic casefolded word-token set for ``text``."""
+│ -    return frozenset(_TOKEN_PATTERN.findall(text.casefold()))
+│ +    return keyword_tokens(text)
+│
+│
+│  class _Entry:
+│ src/yantra/memory/local_store.py
+│ @@ -41,7 +41,6 @@
+│
+│  import re
+│  from datetime import datetime
+│ -from threading import Lock
+│  from typing import Final
+│  from uuid import UUID
+│
+│ src/yantra/memory/local_store.py
+│ @@ -39,8 +39,8 @@
+│
+│  from __future__ import annotations
+│
+│ -import re
+│  from datetime import datetime
+│ +from threading import Lock
+│  from typing import Final
+│  from uuid import UUID
+│
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -0,0 +1,564 @@
+│ +"""Host-owned durable SQLite memory write transaction (§14.2-§14.5).
+│ +
+│ +Scope
+│ +-----
+│ +This module wires *only the durable write* of one already-admitted retained-memory
+│ +record to migration 5. It creates the metadata row, the bounded content snippet
+│ +and the deterministic keyword index in one ordinary writer command, so the three
+│ +tables become visible together or not at all. No read, ranking, hydration,
+│ +retrieval, tombstone enforcement, backup or restore path is implemented here, and
+│ +``PersistenceCapabilities.keyword_search`` stays false until the separately
+│ +reviewed retrieval and restore units are verified.
+│ +
+│ +Trust boundary
+│ +--------------
+│ +* The authenticated ``Principal`` is supplied by the host at view construction
+│ +  and is the only source of owner and tenant; a write cannot accept or override
+│ +  either.
+│ +* The trusted clock and the live policy/retention authorization are bound once
+│ +  by the host at :meth:`yantra.storage.sqlite.SQLiteStorage.open` and sampled
+│ +  *inside* the writer command, on the writer thread, immediately before the
+│ +  transaction starts. A caller cannot install its own policy version, clock or
+│ +  ``RetentionAuthority``, and a record's own consent flag is still only a claim
+│ +  that the host authority must independently approve.
+│ +* Admission is re-evaluated against that sampled authority before any row is
+│ +  written. A denied, expired, stale-policy or unauthorized record writes
+│ +  nothing.
+│ +* The caller supplies the admitted ``MemoryRecord`` and its bounded text. The
+│ +  text must match the contract snippet bounds, and its UTF-8 bytes and SHA-256
+│ +  digest are derived here rather than trusted from the caller.
+│ +
+│ +Retry and tombstone rules
+│ +-------------------------
+│ +* The same record and exact content replay deterministically: the second write
+│ +  observes the committed row and returns a receipt with ``created=False``.
+│ +* A different record digest or different content for an existing memory id is a
+│ +  conflict; nothing is overwritten.
+│ +* A memory id recorded in ``memory_tombstone`` or a row in state ``tombstoned``
+│ +  can never be reused or revived.
+│ +* One bounded immediate transaction covers every check and insert, so a failure
+│ +  leaves no partial metadata, content or keyword rows.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import json
+│ +import sqlite3
+│ +from collections.abc import Callable, Generator
+│ +from contextlib import contextmanager
+│ +from dataclasses import dataclass
+│ +from datetime import UTC, datetime
+│ +from typing import Final, Protocol, TypeVar
+│ +from uuid import UUID
+│ +
+│ +from yantra.core.errors import StorageError
+│ +from yantra.core.identity import Principal
+│ +from yantra.memory.admission import (
+│ +    MemoryDecision,
+│ +    RetentionAuthority,
+│ +    admit_memory_write,
+│ +)
+│ +from yantra.memory.contracts import MAX_RETENTION_DAYS, MemoryRecord
+│ +from yantra.memory.tokenizer import bounded_keyword_tokens, utf8_size
+│ +from yantra.storage.sqlite_memory_schema import (
+│ +    MAX_MEMORY_SNIPPET_BYTES,
+│ +    MAX_MEMORY_SNIPPET_CHARS,
+│ +    MAX_MEMORY_TOKEN_CHARS,
+│ +)
+│ +
+│ +#: Hard ceiling on one record's distinct keyword tokens; only admitted content
+│ +#: is tokenized and an over-long document keeps the lexicographically first set.
+│ +MAX_MEMORY_KEYWORD_TOKENS: Final = 512
+│ +
+│ +_ResultT = TypeVar("_ResultT")
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Errors.
+│ … omitted 486 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -49,7 +49,7 @@
+│  from contextlib import contextmanager
+│  from dataclasses import dataclass
+│  from datetime import UTC, datetime
+│ -from typing import Final, Protocol, TypeVar
+│ +from typing import Final, Protocol, TypeVar, cast
+│  from uuid import UUID
+│
+│  from yantra.core.errors import StorageError
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -60,7 +60,7 @@
+│      admit_memory_write,
+│  )
+│  from yantra.memory.contracts import MAX_RETENTION_DAYS, MemoryRecord
+│ -from yantra.memory.tokenizer import bounded_keyword_tokens, utf8_size
+│ +from yantra.memory.tokenizer import bounded_keyword_tokens
+│  from yantra.storage.sqlite_memory_schema import (
+│      MAX_MEMORY_SNIPPET_BYTES,
+│      MAX_MEMORY_SNIPPET_CHARS,
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -329,7 +329,7 @@
+│          clock = self._clock
+│          if clock is None:
+│              raise MemoryWriteUnavailableError("no host memory clock is configured for this store")
+│ -        value = clock.now()
+│ +        value = cast(object, clock.now())
+│          if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+│              raise MemoryWriteUnavailableError(
+│                  "the host memory clock did not return timezone-aware time"
+│ @@ -342,24 +342,29 @@
+│              raise MemoryWriteUnavailableError(
+│                  "no host memory retention authority is configured for this store"
+│              )
+│ -        value = source.sample()
+│ +        value = cast(object, source.sample())
+│          if not isinstance(value, MemoryWriteAuthority):
+│              raise MemoryWriteUnavailableError(
+│                  "the host memory authority source returned an invalid sample"
+│              )
+│ +        policy_version = cast(object, value.current_policy_version)
+│          if (
+│ -            isinstance(value.current_policy_version, bool)
+│ -            or not isinstance(value.current_policy_version, int)
+│ -            or value.current_policy_version < 1
+│ +            isinstance(policy_version, bool)
+│ +            or not isinstance(policy_version, int)
+│ +            or policy_version < 1
+│          ):
+│ -            raise MemoryWriteUnavailableError("the live memory policy version is not a positive integer")
+│ +            raise MemoryWriteUnavailableError(
+│ +                "the live memory policy version is not a positive integer"
+│ +            )
+│ +        retention_days = cast(object, value.max_retention_days)
+│          if (
+│ -            isinstance(value.max_retention_days, bool)
+│ -            or not isinstance(value.max_retention_days, int)
+│ -            or value.max_retention_days < 1
+│ +            isinstance(retention_days, bool)
+│ +            or not isinstance(retention_days, int)
+│ +            or retention_days < 1
+│          ):
+│              raise MemoryWriteUnavailableError("the memory retention bound is not a positive integer")
+│ -        if value.retention_authority is None:
+│ +        retention_authority = cast(object, value.retention_authority)
+│ +        if retention_authority is None:
+│              raise MemoryWriteUnavailableError("the host memory authority sample has no authorizer")
+│          return value
+│
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -363,8 +363,7 @@
+│              or retention_days < 1
+│          ):
+│              raise MemoryWriteUnavailableError("the memory retention bound is not a positive integer")
+│ -        retention_authority = cast(object, value.retention_authority)
+│ -        if retention_authority is None:
+│ +        if cast(object, value.retention_authority) is None:
+│              raise MemoryWriteUnavailableError("the host memory authority sample has no authorizer")
+│          return value
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -138,6 +138,11 @@
+│  )
+│  from yantra.storage.sqlite_effect_schema import MIGRATION_3_STATEMENTS
+│  from yantra.storage.sqlite_effects import EffectAuthoritySource, SQLiteEffectJournal
+│ +from yantra.storage.sqlite_memory import (
+│ +    MemoryClockSource,
+│ +    MemoryWriteAuthoritySource,
+│ +    SQLiteMemoryStore,
+│ +)
+│  from yantra.storage.sqlite_memory_schema import MEMORY_TABLES, MIGRATION_5_STATEMENTS
+│  from yantra.storage.transitions import (
+│      SUPPORTED_BACKEND_SCHEMA_VERSION,
+│ src/yantra/storage/sqlite.py
+│ @@ -1972,12 +1972,16 @@
+│          effect_authority: EffectAuthoritySource | None = None,
+│          artifact_stager: ArtifactByteStager | None = None,
+│          artifact_clock: ArtifactClockSource | None = None,
+│ +        memory_clock: MemoryClockSource | None = None,
+│ +        memory_authority: MemoryWriteAuthoritySource | None = None,
+│      ) -> None:
+│          self.path = Path(path)
+│          self.guarantees = guarantees
+│          self.effect_authority = effect_authority
+│          self.artifact_stager = artifact_stager
+│          self.artifact_clock = artifact_clock
+│ +        self.memory_clock = memory_clock
+│ +        self.memory_authority = memory_authority
+│          self._loop = loop
+│          self._writer_capacity = writer_capacity
+│          self._critical_capacity = guarantees.critical_writer_capacity
+│ src/yantra/storage/sqlite.py
+│ @@ -2362,6 +2362,24 @@
+│              self._principal,
+│              stager=self._engine.artifact_stager,
+│              clock=self._engine.artifact_clock,
+│ +        )
+│ +
+│ +    @property
+│ +    def memory(self) -> SQLiteMemoryStore:
+│ +        """Return the principal-bound durable memory write surface for this view.
+│ +
+│ +        Only the host binds the trusted clock and live policy/retention
+│ +        authority, once at ``open``. Each write samples them on the writer
+│ +        thread, re-runs admission against the exact record and commits the
+│ +        metadata, bounded content and keyword index in one ordinary writer
+│ +        command. No read, hydration or retrieval path is exposed here; when the
+│ +        host has not bound both seams every write fails closed.
+│ +        """
+│ +        return SQLiteMemoryStore(
+│ +            self._engine,
+│ +            self._principal,
+│ +            clock=self._engine.memory_clock,
+│ +            authority=self._engine.memory_authority,
+│          )
+│
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -2422,6 +2422,8 @@
+│          effect_authority: EffectAuthoritySource | None = None,
+│          artifact_root: str | os.PathLike[str] | None = None,
+│          artifact_clock: ArtifactClockSource | None = None,
+│ +        memory_clock: MemoryClockSource | None = None,
+│ +        memory_authority: MemoryWriteAuthoritySource | None = None,
+│      ) -> SQLiteStorage:
+│          """Open or initialize a durable local database without blocking the loop.
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -2452,6 +2452,13 @@
+│          clock is sampled on the writer thread inside each artifact write. When
+│          either is omitted the data surface is unchanged and every mutating
+│          artifact operation fails closed.
+│ +
+│ +        `memory_clock` and `memory_authority` enable the durable retained-memory
+│ +        write surface. They are the host's trusted time source and live
+│ +        policy/retention authorization, sampled on the writer thread inside
+│ +        each write. When either is omitted the data surface is unchanged and
+│ +        every memory write fails closed; durable memory retrieval stays
+│ +        unavailable regardless.
+│          """
+│          if writer_capacity < 1:
+│              raise ValueError("writer_capacity must be at least 1")
+│ src/yantra/storage/sqlite.py
+│ @@ -2490,6 +2490,8 @@
+│                      effect_authority,
+│                      artifact_stager,
+│                      artifact_clock,
+│ +                    memory_clock,
+│ +                    memory_authority,
+│                  )
+│              )
+│              try:
+│ src/yantra/storage/sqlite.py
+│ @@ -2683,6 +2683,8 @@
+│      effect_authority: EffectAuthoritySource | None,
+│      artifact_stager: ArtifactByteStager | None,
+│      artifact_clock: ArtifactClockSource | None,
+│ +    memory_clock: MemoryClockSource | None = None,
+│ +    memory_authority: MemoryWriteAuthoritySource | None = None,
+│  ) -> _SQLiteEngine:
+│      database_path = _validated_database_path(path)
+│      _refuse_quarantined_database(Path(database_path))
+│ src/yantra/storage/sqlite.py
+│ @@ -2759,6 +2759,8 @@
+│              effect_authority=effect_authority,
+│              artifact_stager=artifact_stager,
+│              artifact_clock=artifact_clock,
+│ +            memory_clock=memory_clock,
+│ +            memory_authority=memory_authority,
+│          )
+│          try:
+│              engine.start()
+│ src/yantra/storage/sqlite.py
+│ @@ -2788,6 +2788,8 @@
+│      "DEFAULT_WAL_CHECKPOINT_BYTES",
+│      "DEFAULT_WAL_SOFT_LIMIT_BYTES",
+│      "EffectAuthoritySource",
+│ +    "MemoryClockSource",
+│ +    "MemoryWriteAuthoritySource",
+│      "SQLiteArtifactStore",
+│      "SQLiteBusyError",
+│      "SQLiteClosedError",
+│ @@ -2799,6 +2801,7 @@
+│      "SQLiteInitializationError",
+│      "SQLiteIntegrityError",
+│      "SQLiteIntegrityReport",
+│ +    "SQLiteMemoryStore",
+│      "SQLiteQuarantinedError",
+│      "SQLiteReserveConfig",
+│      "SQLiteReserveDiagnostics",
+│ tests/unit/test_v1_sqlite_memory_writer.py
+│ @@ -0,0 +1,527 @@
+│ +"""Real-writer SQLite durable memory write transaction (§14.2-§14.5).
+│ +
+│ +These tests drive the private durable write surface through the real
+│ +single-writer SQLite adapter, not a bare connection and not the ephemeral
+│ +store:
+│ +
+│ +* the host binds the trusted clock and live policy/retention authority once;
+│ +  the write caller can supply neither, and a caller-declared consent flag is
+│ +  still only a claim the host authority must approve;
+│ +* admission is re-run inside the writer command, so a foreign owner/tenant,
+│ +  stale policy version, expired record or withheld consent writes nothing;
+│ +* metadata, bounded content and the deterministic keyword index commit
+│ +  together, and a mid-transaction failure leaves no partial row;
+│ +* an exact retry is idempotent while changed metadata or content for an
+│ +  existing id is a conflict;
+│ +* a tombstoned id can never be reused or revived;
+│ +* the surface fails closed when the host did not bind both seams.
+│ +
+│ +Every fixture is a temporary local database under ``tmp_path``. Rows are
+│ +inspected only through a test-local read connection.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import hashlib
+│ +import sqlite3
+│ +from collections.abc import AsyncGenerator
+│ +from contextlib import asynccontextmanager
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +import yantra.storage.sqlite_memory as sqlite_memory
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification, Lineage, PayloadRef, SourceKind
+│ +from yantra.memory.contracts import (
+│ +    MemoryKind,
+│ +    MemoryRecord,
+│ +    RetentionConsent,
+│ +    RetentionPolicy,
+│ +)
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +from yantra.storage.sqlite_memory import (
+│ +    MAX_MEMORY_KEYWORD_TOKENS,
+│ +    MemoryWriteAuthority,
+│ +    MemoryWriteConflict,
+│ +    MemoryWriteDenied,
+│ +    MemoryWriteInvalidRequest,
+│ +    MemoryWriteUnavailableError,
+│ +)
+│ +from yantra.storage.sqlite_memory_schema import (
+│ +    MAX_MEMORY_SNIPPET_BYTES,
+│ +    MAX_MEMORY_SNIPPET_CHARS,
+│ +    MAX_MEMORY_TOKEN_CHARS,
+│ +)
+│ +
+│ +NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+│ +POLICY_REF = "memory.default"
+│ +POLICY_VERSION = 1
+│ +OWNER = UUID("123e4567-e89b-12d3-a456-426614174000")
+│ +TENANT = UUID("223e4567-e89b-12d3-a456-426614174001")
+│ +OTHER_OWNER = UUID("0f8fad5b-d9cb-469f-a165-70867728950e")
+│ +OTHER_TENANT = UUID("0f8fad5b-d9cb-469f-a165-70867728950f")
+│ +INSTANCE = UUID("323e4567-e89b-12d3-a456-426614174002")
+│ +
+│ +
+│ +class FixedClock:
+│ +    """Host-owned trusted clock; tests move ``now`` explicitly."""
+│ +
+│ +    def __init__(self, value: datetime = NOW) -> None:
+│ +        self.value = value
+│ +
+│ +    def now(self) -> datetime:
+│ +        return self.value
+│ +
+│ … omitted 449 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_memory_writer.py
+│ @@ -29,6 +29,7 @@
+│  from contextlib import asynccontextmanager
+│  from datetime import UTC, datetime, timedelta
+│  from pathlib import Path
+│ +from typing import Any
+│  from uuid import UUID, uuid4
+│
+│  import pytest
+│ tests/unit/test_v1_sqlite_memory_writer.py
+│ @@ -143,6 +143,7 @@
+│      kind: MemoryKind = MemoryKind.EPISODIC,
+│      consent: RetentionConsent = RetentionConsent.EXPLICIT_OPT_IN,
+│      expiry: datetime | None = None,
+│ +    missing_expiry: bool = False,
+│      policy_version: int = POLICY_VERSION,
+│      provenance_version: int = POLICY_VERSION,
+│  ) -> MemoryRecord:
+│ tests/unit/test_v1_sqlite_memory_writer.py
+│ @@ -162,7 +162,7 @@
+│          source_refs=("run-1",),
+│          created_at=NOW - timedelta(days=1),
+│          updated_at=NOW - timedelta(hours=1),
+│ -        expiry=NOW + timedelta(days=30) if expiry is None else expiry,
+│ +        expiry=None if missing_expiry else (NOW + timedelta(days=30) if expiry is None else expiry),
+│          sensitivity=Classification.USER_PRIVATE,
+│          confidence=0.75,
+│          retention_policy=RetentionPolicy(
+│ tests/unit/test_v1_sqlite_memory_writer.py
+│ @@ -194,7 +194,7 @@
+│          await storage.close()
+│
+│
+│ -def _rows(path: Path, sql: str, params: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
+│ +def _rows(path: Path, sql: str, params: tuple[object, ...] = ()) -> list[tuple[Any, ...]]:
+│      connection = sqlite3.connect(path)
+│      try:
+│          return connection.execute(sql, params).fetchall()
+│ tests/unit/test_v1_sqlite_memory_writer.py
+│ @@ -207,7 +207,7 @@
+│      return int(rows[0][0])
+│
+│
+│ -def _owner_rows(path: Path, table: str) -> list[tuple[object, ...]]:
+│ +def _owner_rows(path: Path, table: str) -> list[tuple[Any, ...]]:
+│      return _rows(
+│          path,
+│          f"SELECT * FROM {table} WHERE owner_id = ?",  # noqa: S608 - fixed table names
+│ tests/unit/test_v1_sqlite_memory_writer.py
+│ @@ -354,10 +354,10 @@
+│          assert "expired" in {reason.value for reason in expired.value.decision.reasons}
+│
+│          with pytest.raises(MemoryWriteDenied) as no_expiry:
+│ -            await storage.memory.write(record(expiry=None), "release checklist")
+│ -        # ``record`` substitutes a default when expiry is None, so build the
+│ -        # explicit missing-expiry record directly.
+│ -        assert isinstance(no_expiry.value, MemoryWriteDenied)
+│ +            await storage.memory.write(record(missing_expiry=True), "release checklist")
+│ +        assert "expiry_required" in {
+│ +            reason.value for reason in no_expiry.value.decision.reasons
+│ +        }
+│
+│          with pytest.raises(MemoryWriteDenied) as consent:
+│              await storage.memory.write(
+│ tests/unit/test_v1_sqlite_memory_writer.py
+│ @@ -492,7 +492,8 @@
+│          )
+│          connection.execute(
+│              "INSERT INTO memory_tombstone "
+│ -            "(owner_id, tenant_id, memory_id, tombstoned_at, reason, evidence_digest, source_epoch) "
+│ +            "(owner_id, tenant_id, memory_id, tombstoned_at, reason, "
+│ +            "evidence_digest, source_epoch) "
+│              "VALUES (?, ?, ?, ?, 'user-deletion', 'evidence', 1)",
+│              (str(OWNER), str(TENANT), str(identity), NOW.isoformat()),
+│          )
+│ tests/unit/test_v1_sqlite_memory_writer.py
+│ @@ -144,6 +144,7 @@
+│      consent: RetentionConsent = RetentionConsent.EXPLICIT_OPT_IN,
+│      expiry: datetime | None = None,
+│      missing_expiry: bool = False,
+│ +    confidence: float = 0.75,
+│      policy_version: int = POLICY_VERSION,
+│      provenance_version: int = POLICY_VERSION,
+│  ) -> MemoryRecord:
+│ tests/unit/test_v1_sqlite_memory_writer.py
+│ @@ -165,7 +165,7 @@
+│          updated_at=NOW - timedelta(hours=1),
+│          expiry=None if missing_expiry else (NOW + timedelta(days=30) if expiry is None else expiry),
+│          sensitivity=Classification.USER_PRIVATE,
+│ -        confidence=0.75,
+│ +        confidence=confidence,
+│          retention_policy=RetentionPolicy(
+│              consent=consent,
+│              policy_ref=POLICY_REF,
+│ docs/architecture/memory-engine.md
+│ @@ -73,8 +73,18 @@
+│  - **Revocation is atomic and replay-proof.** `delete` removes the record and its content under one lock, subtracts its bytes and tombstones the id. A candidate captured before deletion then fails both the store's `authorize_hydration` and `hydrate`, producing no hit. A revoked id cannot be re-added, so an earlier candidate never observes replacement content. If the bounded tombstone set fills, the store seals itself against all further writes rather than forgetting a revocation.
+│  - **No external path.** There is no vector index, embedding model, provider call, network access, log of content, durable file or database in this adapter.
+│
+│ +## Durable SQLite write transaction (§14.2-§14.5)
+│ +
+│ +`src/yantra/storage/sqlite_memory.py` adds the host-owned durable *write* over the frozen migration-5 tables. It is an explicit, opt-in surface: `SQLiteStorage.open` binds a trusted `MemoryClockSource` and a `MemoryWriteAuthoritySource`, and `storage.memory` exposes `SQLiteMemoryStore.write` only. No read, hydration, ranking, tombstone enforcement, backup or restore path is wired here, and `PersistenceCapabilities.keyword_search` remains `false`.
+│ +
+│ +- **Host authority is composition-bound.** The clock and live policy/retention authorization are supplied once by the host at `open` and sampled on the writer thread inside each write. `write(record, text)` accepts no principal, policy version, clock, authority or owner/tenant argument. A caller-declared `EXPLICIT_OPT_IN` remains only a claim: `admit_memory_write` re-runs against the sampled authority, so a denied, expired, foreign, stale-policy or unauthorized record writes nothing.
+│ +- **Exact, bounded payload binding.** The admitted `MemoryRecord` identity and metadata are stored exactly; the caller's text must be valid UTF-8, non-empty and within the frozen 1024-character / 4096-byte snippet bounds. Its byte length and SHA-256 are derived by the adapter, and only that bounded snippet is tokenized. Tokens are casefolded Unicode word runs, at most 64 characters, deduplicated and capped at 512 per record with a deterministic lexical selection.
+│ +- **One atomic transaction.** A single `BEGIN IMMEDIATE` on the ordinary writer lane checks the tombstone ledger and any existing row, then inserts the metadata, content and keyword rows and commits once. Any failure rolls back all three tables. The write shares the existing writer queue, disk-reserve admission and backpressure; there is no parallel write path.
+│ +- **Retry, conflict and tombstone rules.** Replaying the same record digest and exact content is idempotent (`created=False`) and reuses the committed row. Changed metadata or changed content for an existing id is a conflict and overwrites nothing. A `memory_tombstone` row (even after the record is purged) or a non-active record state refuses reuse and revival of that id.
+│ +- **No serving claim.** The adapter does not read rows back for retrieval, does not evaluate post-hydration policy, and does not reapply a restore ledger. Durable memory must not be advertised as searchable until those separately reviewed units are verified.
+│ +
+│  ## Pending work
+│
+│ -Durable owner-scoped keyword persistence (SQLite FTS5 / PostgreSQL full text), optional authorized embeddings, durable tombstone invalidation and the production adapter that re-applies revocation after restore are not implemented here. The in-memory adapter exists only for explicit ephemeral use. No memory provider is called and no persistence is activated.
+│ +Durable owner-scoped keyword *retrieval* (post-hydration authorization and restore-ledger reapplication), optional authorized embeddings, durable tombstone invalidation and physical cleanup, and the production adapter that re-applies revocation after restore are not implemented here. The write transaction above persists metadata, bounded content and a portable keyword index; it does not serve them. The in-memory adapter remains the only retrieval-compatible store for explicit ephemeral use. No memory provider is called or advertised.
+│
+│  See [context engine](context-engine.md), [memory storage](../database/memory-storage.md), and [feature policy](../features/memory.md).
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -189,11 +189,10 @@
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ -class _PreparedContent:
+│ +class _BoundContent:
+│      text: str
+│      encoded: bytes
+│      sha256: str
+│ -    tokens: tuple[str, ...]
+│
+│
+│  def _utc_text(value: datetime) -> str:
+│ @@ -212,8 +211,8 @@
+│      return value
+│
+│
+│ -def _prepare_content(text: object, *, max_tokens: int) -> _PreparedContent:
+│ -    """Bind one bounded snippet to its exact bytes, digest and token set."""
+│ +def _bind_content(text: object) -> _BoundContent:
+│ +    """Bind one bounded snippet to its exact bytes and digest."""
+│      if not isinstance(text, str):
+│          raise MemoryWriteInvalidRequest("content must be a string")
+│      if not text:
+│ @@ -226,16 +225,10 @@
+│          raise MemoryWriteInvalidRequest("content must be valid UTF-8") from exc
+│      if not 1 <= len(encoded) <= MAX_MEMORY_SNIPPET_BYTES:
+│          raise MemoryWriteInvalidRequest("content exceeds the snippet byte bound")
+│ -    tokens = bounded_keyword_tokens(
+│ -        text,
+│ -        max_tokens=max_tokens,
+│ -        max_token_chars=MAX_MEMORY_TOKEN_CHARS,
+│ -    )
+│ -    return _PreparedContent(
+│ +    return _BoundContent(
+│          text=text,
+│          encoded=encoded,
+│          sha256=hashlib.sha256(encoded).hexdigest(),
+│ -        tokens=tokens,
+│      )
+│
+│
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -313,9 +313,9 @@
+│                  "no host memory clock and retention authority are configured for this store"
+│              )
+│          admitted = _require_record(record)
+│ -        prepared = _prepare_content(text, max_tokens=MAX_MEMORY_KEYWORD_TOKENS)
+│ +        content = _bind_content(text)
+│          return await self._engine.submit_write(
+│ -            lambda connection: self._commit(connection, admitted, prepared)
+│ +            lambda connection: self._commit(connection, admitted, content)
+│          )
+│
+│      def _trusted_now(self) -> datetime:
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -366,7 +366,7 @@
+│          self,
+│          connection: sqlite3.Connection,
+│          record: MemoryRecord,
+│ -        prepared: _PreparedContent,
+│ +        content: _BoundContent,
+│      ) -> MemoryWriteReceipt:
+│          now = self._trusted_now()
+│          authority = self._sample_authority()
+│ @@ -380,6 +380,13 @@
+│          )
+│          if not decision.allowed:
+│              raise MemoryWriteDenied(decision)
+│ +
+│ +        # Only admitted content is tokenized, and only within the frozen bounds.
+│ +        tokens = bounded_keyword_tokens(
+│ +            content.text,
+│ +            max_tokens=MAX_MEMORY_KEYWORD_TOKENS,
+│ +            max_token_chars=MAX_MEMORY_TOKEN_CHARS,
+│ +        )
+│
+│          expiry = record.expiry
+│          if expiry is None:
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -426,17 +426,17 @@
+│                      raise MemoryWriteConflict("memory_id is tombstoned and cannot be revived")
+│                  if stored_digest != digest:
+│                      raise MemoryWriteConflict("memory_id is retained with different metadata")
+│ -                content = connection.execute(
+│ +                stored_content = connection.execute(
+│                      "SELECT content_sha256, content_bytes, content_text FROM memory_content "
+│                      "WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
+│                      (str(owner_id), str(tenant_id), str(memory_id)),
+│                  ).fetchone()
+│ -                if content is None:
+│ +                if stored_content is None:
+│                      raise MemoryWriteConflict("retained memory content evidence is missing")
+│                  if (
+│ -                    str(content[0]) != prepared.sha256
+│ -                    or int(content[1]) != len(prepared.encoded)
+│ -                    or str(content[2]) != prepared.text
+│ +                    str(stored_content[0]) != content.sha256
+│ +                    or int(stored_content[1]) != len(content.encoded)
+│ +                    or str(stored_content[2]) != content.text
+│                  ):
+│                      raise MemoryWriteConflict("memory_id is retained with different content")
+│                  return MemoryWriteReceipt(
+│ @@ -444,15 +444,15 @@
+│                      owner_id=owner_id,
+│                      tenant_id=tenant_id,
+│                      record_digest=digest,
+│ -                    content_sha256=prepared.sha256,
+│ -                    content_bytes=len(prepared.encoded),
+│ -                    keyword_tokens=len(prepared.tokens),
+│ +                    content_sha256=content.sha256,
+│ +                    content_bytes=len(content.encoded),
+│ +                    keyword_tokens=len(tokens),
+│                      created_at=record.created_at,
+│                      expiry=expiry,
+│                      created=False,
+│                  )
+│
+│ -            self._insert_record(connection, record, prepared, digest)
+│ +            self._insert_record(connection, record, digest)
+│              connection.execute(
+│                  "INSERT INTO memory_content "
+│                  "(owner_id, tenant_id, memory_id, content_text, content_bytes, content_sha256) "
+│ @@ -461,9 +461,9 @@
+│                      str(owner_id),
+│                      str(tenant_id),
+│                      str(memory_id),
+│ -                    prepared.text,
+│ -                    len(prepared.encoded),
+│ -                    prepared.sha256,
+│ +                    content.text,
+│ +                    len(content.encoded),
+│ +                    content.sha256,
+│                  ),
+│              )
+│              connection.executemany(
+│ @@ -471,7 +471,7 @@
+│                  "VALUES (?, ?, ?, ?)",
+│                  [
+│                      (str(owner_id), str(tenant_id), str(memory_id), token)
+│ -                    for token in prepared.tokens
+│ +                    for token in tokens
+│                  ],
+│              )
+│              return MemoryWriteReceipt(
+│ @@ -479,9 +479,9 @@
+│                  owner_id=owner_id,
+│                  tenant_id=tenant_id,
+│                  record_digest=digest,
+│ -                content_sha256=prepared.sha256,
+│ -                content_bytes=len(prepared.encoded),
+│ -                keyword_tokens=len(prepared.tokens),
+│ +                content_sha256=content.sha256,
+│ +                content_bytes=len(content.encoded),
+│ +                keyword_tokens=len(tokens),
+│                  created_at=record.created_at,
+│                  expiry=expiry,
+│                  created=True,
+│ @@ -491,7 +491,6 @@
+│ … omitted 7 diff line(s) across 1 additional file(s)/section(s)
+Implemented the host-owned durable SQLite memory write transaction. No staging, commits, pushes, or unrelated files touched. dream_build.md was not modified.
+
+Changed files
+- src/yantra/storage/sqlite_memory.py (new)
+  - SQLiteMemoryStore.write(record, text): runs admission inside the writer command against a host-bound clock + policy/retention authority, samples both on the writer thread, then commits memory_record + memory_content + memory_keyword in one BEGIN IMMEDIATE transaction.
+  - Exact retry is idempotent (created=False); changed digest/content is a conflict; tombstoned IDs and non-active rows are refused.
+  - Bounded content binding: UTF-8, 1–1024 chars, 1–4096 bytes, derived SHA-256; tokenization only after admission, casefolded, ≤64 chars/token, deterministic, capped at 512.
+  - Typed errors: MemoryWriteUnavailableError, MemoryWriteInvalidRequest, MemoryWriteDenied, MemoryWriteConflict.
+- src/yantra/memory/tokenizer.py (new): shared pure tokenizer (keyword_tokens, bounded_keyword_tokens, utf8_size).
+- src/yantra/memory/local_store.py: reuses the shared tokenizer; behavior unchanged.
+- src/yantra/storage/sqlite.py: minimal composition seam — optional memory_clock / memory_authority on open, carried on the engine, exposed as the principal-bound `storage.memory` property. No changes to migration SQL, writer lanes, or capabilities (`keyword_search` stays false).
+- tests/unit/test_v1_sqlite_memory_writer.py (new): 13 tests covering commit shape, token bounds, host authority, disabled seams, owner/tenant mismatch, expiry/consent, stale policy, payload bounds, rollback, retry/conflict, concurrent duplicates, and tombstone reuse/revival refusal.
+- docs/architecture/memory-engine.md: focused durable-SQLite-write note plus corrected pending-work text.
+
+Verification actually run
+- Focused memory tests: 72 passed (writer, schema/migration, local store, contract, keyword retrieval).
+- SQLite suite: 235 passed, 2272 deselected (`pytest tests/unit -k sqlite`).
+- Memory suite: 111 passed, 2396 deselected (`pytest tests/unit -k memory`).
+- Scoped Ruff lint: All checks passed.
+- Scoped Ruff format check: 5 files already formatted.
+- Scoped Pyright: 0 errors, 0 warnings.
+- Repo-wide Ruff/Pyright currently fail only on unrelated other-lane files (`src/yantra/skills/builder.py`, `runtime/engine.py`, `runtime/supplements.py`, `tests/unit/test_v1_context_runtime_supplements.py`) that I did not modify.
+
+Assumptions / limitations
+- `MemoryRecord.content_ref` is treated as opaque metadata: `memory_record.content_size` stores the declared ref size, while `memory_content.content_bytes` stores the actual admitted snippet bytes. No equality is required because the ref may describe a larger payload.
+- Admission is re-run on every retry, so a replay after expiry or policy change is denied fail-closed rather than served from the committed row.
+- No read/hydration, ranking, tombstone enforcement, restore-ledger reapplication, runtime integration, migration rewrite, or PostgreSQL changes. Keyword search remains unadvertised.
+
+LANE NOTES
+- Reviewer should confirm the content_ref.size vs content_bytes interpretation above; it is the only non-obvious contract choice.
+- The write surface is reachable only when both host seams are bound; partial binding fails closed.
+- Durable retrieval against restored evidence remains deliberately unavailable and should stay out of capabilities.
+
+session_id: local-86630ec7df973034e28508076dfdfe2dbb1005d5d1fad56899cd61e9737f3f39
+EXIT=0

@@ -1,0 +1,883 @@
+FORCE lane skill-registry fresh session (context limit)
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -154,9 +154,11 @@
+│      dependencies: tuple[dict[str, Any], ...] = (),
+│      runtime: str = ">=1.0,<2",
+│      body: bytes | None = None,
+│ +    tags: tuple[str, ...] = (),
+│ +    provenance: str = "local",
+│  ):
+│      instructions = body if body is not None else f"# {skill_id} {version}\n".encode()
+│ -    document = {
+│ +    document: dict[str, Any] = {
+│          "schema_version": SCHEMA_VERSION,
+│          "skill_id": skill_id,
+│          "version": version,
+│ @@ -166,10 +168,13 @@
+│          "requires_tools": list(tools),
+│          "requested_scopes": list(scopes),
+│          "dependencies": list(dependencies),
+│ -        "provenance": "local",
+│ +        "provenance": provenance,
+│      }
+│ +    if tags:
+│ +        document["tags"] = list(tags)
+│      manifest = parse_skill_manifest(document)
+│      return load_skill_package(manifest, {"SKILL.md": instructions}, runtime_version=RUNTIME)
+│ +
+│
+│
+│  def _resolve(
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -16,9 +16,11 @@
+│
+│  from yantra.core.identity import Principal, TrustLevel
+│  from yantra.skills import (
+│ +    DEFAULT_MAX_DISCOVERY_RESULTS,
+│      SCHEMA_VERSION,
+│      SkillDependencyCycleError,
+│      SkillDependencyError,
+│ +    SkillDiscoveryQuery,
+│      SkillNotApprovedError,
+│      SkillProhibitedCapabilityError,
+│      SkillRegistry,
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -870,3 +870,285 @@
+│
+│      # Sanity check that the helper is comparing real SHA-256 values.
+│      assert hashlib.sha256(package.instructions.content).hexdigest() == package.instructions.sha256
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Bounded metadata discovery (dream_build.md §10.3-10.4).
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +def _discover(
+│ +    registry: SkillRegistry,
+│ +    principal: Principal | None = None,
+│ +    **query: Any,
+│ +):
+│ +    if query:
+│ +        return registry.discover(principal or _principal(), query=SkillDiscoveryQuery(**query))
+│ +    return registry.discover(principal or _principal())
+│ +
+│ +
+│ +def _import_all(registry: SkillRegistry, principal: Principal, *packages: Any) -> None:
+│ +    for package in packages:
+│ +        registry.import_candidate(principal, package)
+│ +
+│ +
+│ +def test_discovery_returns_bounded_metadata_without_bytes_or_authority() -> None:
+│ +    package = _package(
+│ +        "alpha",
+│ +        scopes=("workspace.read",),
+│ +        tools=("filesystem.read",),
+│ +        tags=("review", "repo"),
+│ +        provenance="imported",
+│ +    )
+│ +    registry = _registry(package)
+│ +    registry.import_candidate(_principal(), package)
+│ +
+│ +    result = _discover(registry)
+│ +    assert result.truncated is False
+│ +    assert result.next_cursor is None
+│ +    assert len(result.entries) == 1
+│ +    entry = result.entries[0]
+│ +
+│ +    assert entry.skill_id == "alpha"
+│ +    assert entry.version == "1.0.0"
+│ +    assert entry.tags == ("repo", "review")
+│ +    assert entry.declared_scopes == frozenset({"workspace.read"})
+│ +    assert entry.required_tools == frozenset({"filesystem.read"})
+│ +    assert entry.provenance == "imported"
+│ +    assert entry.runtime_compatibility == ">=1.0,<2"
+│ +    assert entry.state is SkillReviewState.QUARANTINED
+│ +    assert entry.package_digest == package.package_digest
+│ +    assert entry.manifest_digest == package.manifest.digest
+│ +
+│ +    # Discovery exposes metadata and digests only: no package object, bytes or
+│ +    # review labels that could be mistaken for authority.
+│ +    assert not hasattr(entry, "package")
+│ +    assert not hasattr(entry, "instructions")
+│ +    assert not hasattr(entry, "resources")
+│ +    assert not hasattr(entry, "reviewer_ref")
+│ +    assert not hasattr(result, "packages")
+│ +
+│ +
+│ +def test_discovery_excludes_other_owner_and_tenant() -> None:
+│ +    package = _package("alpha")
+│ +    registry = _registry(package)
+│ +    registry.import_candidate(_principal(), package)
+│ +    registry.import_candidate(_principal(owner=FOREIGN_OWNER), package)
+│ +    registry.import_candidate(_principal(tenant=UUID(int=4)), package)
+│ +
+│ +    own = _discover(registry)
+│ +    assert [entry.skill_id for entry in own.entries] == ["alpha"]
+│ +
+│ +    # A foreign principal sees only its own record, never the first principal's.
+│ +    foreign = _discover(registry, _principal(owner=FOREIGN_OWNER))
+│ +    assert len(foreign.entries) == 1
+│ +
+│ +    other_tenant = _discover(registry, _principal(tenant=UUID(int=5)))
+│ +    assert other_tenant.entries == ()
+│ … omitted 207 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -15,12 +15,16 @@
+│  import pytest
+│
+│  from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.serialization import canonical_json_digest
+│  from yantra.skills import (
+│      DEFAULT_MAX_DISCOVERY_RESULTS,
+│ +    MANIFEST_DIGEST_SCHEMA,
+│ +    MAX_MANIFEST_BYTES_CEILING,
+│      SCHEMA_VERSION,
+│      SkillDependencyCycleError,
+│      SkillDependencyError,
+│      SkillDiscoveryQuery,
+│ +    SkillManifestInvalidError,
+│      SkillNotApprovedError,
+│      SkillProhibitedCapabilityError,
+│      SkillRegistry,
+│ src/yantra/skills/manifest.py
+│ @@ -75,6 +75,10 @@
+│  MAX_SCOPE_REQUESTS: Final = 32
+│  MAX_DEPENDENCIES: Final = 32
+│  MAX_COMPATIBILITY_CLAUSES: Final = 8
+│ +
+│ +#: Bounds on optional discovery tags (backwards compatible: absent is empty).
+│ +MAX_TAGS: Final = 8
+│ +MAX_TAG_LENGTH: Final = 32
+│
+│  #: Bounds on a single portable relative path.
+│  MAX_PATH_LENGTH: Final = 512
+│ src/yantra/skills/manifest.py
+│ @@ -147,6 +147,7 @@
+│          "requested_scopes",
+│          "dependencies",
+│          "provenance",
+│ +        "tags",
+│      }
+│  )
+│
+│ src/yantra/skills/manifest.py
+│ @@ -161,8 +161,7 @@
+│  _MEDIA_TYPE_PATTERN: Final = re.compile(
+│      r"^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$"
+│  )
+│ -_COMPARATOR_PATTERN: Final = re.compile(r"^(>=|<=|==|!=|>|<)\s*([0-9][0-9.]{0,20})$")
+│ -_RUNTIME_VERSION_PATTERN: Final = re.compile(r"^[0-9][0-9.]{0,20}$")
+│ +_COMPARATOR_PATTERN: Final = re.compile(r"^(>=|<=|==|!=|>|<)\s*([0-9][0-9.]{0,20})$")_RUNTIME_VERSION_PATTERN: Final = re.compile(r"^[0-9][0-9.]{0,20}$")
+│  _FIELD_NAME_PATTERN: Final = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+│
+│  _CONTROL_PATTERN: Final = re.compile(r"[\x00-\x1f\x7f]")
+│ src/yantra/skills/manifest.py
+│ @@ -161,7 +161,9 @@
+│  _MEDIA_TYPE_PATTERN: Final = re.compile(
+│      r"^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$"
+│  )
+│ -_COMPARATOR_PATTERN: Final = re.compile(r"^(>=|<=|==|!=|>|<)\s*([0-9][0-9.]{0,20})$")_RUNTIME_VERSION_PATTERN: Final = re.compile(r"^[0-9][0-9.]{0,20}$")
+│ +_COMPARATOR_PATTERN: Final = re.compile(r"^(>=|<=|==|!=|>|<)\s*([0-9][0-9.]{0,20})$")
+│ +_TAG_PATTERN: Final = re.compile(r"^[a-z][a-z0-9](?:[a-z0-9._-]{0,29}[a-z0-9])?$")
+│ +_RUNTIME_VERSION_PATTERN: Final = re.compile(r"^[0-9][0-9.]{0,20}$")
+│  _FIELD_NAME_PATTERN: Final = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+│
+│  _CONTROL_PATTERN: Final = re.compile(r"[\x00-\x1f\x7f]")
+│ src/yantra/skills/manifest.py
+│ @@ -162,7 +162,7 @@
+│      r"^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$"
+│  )
+│  _COMPARATOR_PATTERN: Final = re.compile(r"^(>=|<=|==|!=|>|<)\s*([0-9][0-9.]{0,20})$")
+│ -_TAG_PATTERN: Final = re.compile(r"^[a-z][a-z0-9](?:[a-z0-9._-]{0,29}[a-z0-9])?$")
+│ +_TAG_PATTERN: Final = re.compile(r"^[a-z](?:[a-z0-9._-]{0,30}[a-z0-9])?$")
+│  _RUNTIME_VERSION_PATTERN: Final = re.compile(r"^[0-9][0-9.]{0,20}$")
+│  _FIELD_NAME_PATTERN: Final = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+│
+│ src/yantra/skills/manifest.py
+│ @@ -290,6 +290,7 @@
+│      dependencies: tuple[SkillDependency, ...]
+│      provenance: str
+│      digest: str
+│ +    tags: tuple[str, ...] = ()
+│
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/skills/manifest.py
+│ @@ -335,6 +335,7 @@
+│          _SCOPE_TOKEN_PATTERN,
+│      )
+│      dependencies = _parse_dependencies(fields, skill_id)
+│ +    tags = _parse_tags(fields)
+│
+│      draft = SkillManifest(
+│          schema_version=schema_version,
+│ src/yantra/skills/manifest.py
+│ @@ -350,6 +350,7 @@
+│          dependencies=dependencies,
+│          provenance=provenance,
+│          digest="",
+│ +        tags=tags,
+│      )
+│      return SkillManifest(
+│          schema_version=draft.schema_version,
+│ @@ -364,6 +365,7 @@
+│          dependencies=draft.dependencies,
+│          provenance=draft.provenance,
+│          digest=manifest_digest(draft),
+│ +        tags=draft.tags,
+│      )
+│
+│
+│ src/yantra/skills/manifest.py
+│ @@ -673,8 +673,7 @@
+│      return tuple(values)
+│
+│
+│ -def _parse_dependencies(
+│ -    fields: Mapping[str, JsonValue], skill_id: str
+│ +def _parse_dependencies(    fields: Mapping[str, JsonValue], skill_id: str
+│  ) -> tuple[SkillDependency, ...]:
+│      raw = fields.get("dependencies", [])
+│      if not isinstance(raw, list):
+│ src/yantra/skills/manifest.py
+│ @@ -673,7 +673,40 @@
+│      return tuple(values)
+│
+│
+│ -def _parse_dependencies(    fields: Mapping[str, JsonValue], skill_id: str
+│ +def require_safe_tag(value: object) -> str:
+│ +    """Return a normalized discovery tag or raise a manifest error.
+│ +
+│ +    Tags are optional, lowercase, bounded and stable so discovery filters and
+│ +    the manifest surface agree on one grammar. A tag is metadata only; it
+│ +    grants nothing.
+│ +    """
+│ +    if not isinstance(value, str) or not _TAG_PATTERN.fullmatch(value):
+│ +        raise SkillManifestInvalidError("a skill tag is malformed")
+│ +    if len(value) > MAX_TAG_LENGTH:
+│ +        raise SkillManifestInvalidError("a skill tag exceeds the length bound")
+│ +    return value
+│ +
+│ +
+│ +def _parse_tags(fields: Mapping[str, JsonValue]) -> tuple[str, ...]:
+│ +    raw = fields.get("tags", [])
+│ +    if not isinstance(raw, list):
+│ +        raise SkillManifestInvalidError("the skill manifest tags must be a list")
+│ +    if len(raw) > MAX_TAGS:
+│ +        raise SkillManifestInvalidError("the skill manifest declares too many tags")
+│ +    tags: list[str] = []
+│ +    seen: set[str] = set()
+│ +    for item in raw:
+│ +        tag = require_safe_tag(item)
+│ +        if tag in seen:
+│ +            raise SkillManifestInvalidError("the skill manifest declares a duplicate tag")
+│ +        seen.add(tag)
+│ +        tags.append(tag)
+│ +    # Sorted and de-duplicated so equal tag sets digest identically.
+│ +    return tuple(sorted(tags))
+│ +
+│ +
+│ +def _parse_dependencies(
+│ +    fields: Mapping[str, JsonValue], skill_id: str
+│  ) -> tuple[SkillDependency, ...]:
+│      raw = fields.get("dependencies", [])
+│      if not isinstance(raw, list):
+│ src/yantra/skills/manifest.py
+│ @@ -765,7 +765,7 @@
+│
+│
+│  def _manifest_document(manifest: SkillManifest) -> dict[str, JsonValue]:
+│ -    return {
+│ +    document: dict[str, JsonValue] = {
+│          "skill_id": manifest.skill_id,
+│          "version": manifest.version,
+│          "manifest_schema_version": manifest.schema_version,
+│ @@ -792,6 +792,11 @@
+│          ],
+│          "provenance": manifest.provenance,
+│      }
+│ +    # Tags are optional. Omitting the key when absent preserves the exact
+│ +    # digest of every already-valid tagless manifest.
+│ +    if manifest.tags:
+│ +        document["tags"] = list(manifest.tags)
+│ +    return document
+│
+│
+│  __all__ = [
+│ src/yantra/skills/manifest.py
+│ @@ -808,6 +808,8 @@
+│      "MAX_MANIFEST_BYTES_CEILING",
+│      "MAX_PATH_LENGTH",
+│      "MAX_RESOURCES",
+│ +    "MAX_TAGS",
+│ +    "MAX_TAG_LENGTH",
+│      "PROVENANCE_VALUES",
+│      "SCHEMA_VERSION",
+│      "RuntimeRange",
+│ src/yantra/skills/manifest.py
+│ @@ -829,4 +829,5 @@
+│      "require_manifest_integrity",
+│      "require_safe_media_type",
+│      "require_safe_skill_path",
+│ +    "require_safe_tag",
+│  ]
+│ src/yantra/skills/registry.py
+│ @@ -91,6 +91,13 @@
+│  MAX_RESOLVED_SKILLS_CEILING: Final = 128
+│  MAX_AVAILABLE_TOOLS: Final = 256
+│  MAX_TOOL_NAME_LENGTH: Final = 128
+│ +
+│ +#: Bounds for one bounded metadata discovery request.
+│ +DEFAULT_MAX_DISCOVERY_RESULTS: Final = 50
+│ +MAX_DISCOVERY_RESULTS_CEILING: Final = 256
+│ +MAX_DISCOVERY_FILTER_TERMS: Final = 16
+│ +MAX_DISCOVERY_NAME_LENGTH: Final = 64
+│ +MAX_DISCOVERY_CURSOR_LENGTH: Final = 192
+│
+│  _RESOLUTION_DIGEST_MAX_BYTES: Final = 256 * 1024
+│
+│ src/yantra/skills/registry.py
+│ @@ -107,6 +107,11 @@
+│  )
+│  _SHA256_PATTERN: Final = re.compile(r"^[0-9a-f]{64}$")
+│  _LABEL_PATTERN: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+│ +_DISCOVERY_NAME_PATTERN: Final = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+│ +_CAPABILITY_PATTERN: Final = re.compile(r"^[a-z][a-z0-9]*(?:[.:][a-z][a-z0-9_-]*){1,4}$")
+│ +_DISCOVERY_CURSOR_PATTERN: Final = re.compile(
+│ +    r"^(?P<skill_id>[a-z0-9][a-z0-9._-]{0,62})@(?P<version>[0-9]{1,6}(?:\.[0-9]{1,6}){2})$"
+│ +)
+│
+│  #: Scope/tool segments that denote mail transport at a boundary.
+│  _MAIL_TRANSPORT_SEGMENTS: Final = frozenset(
+│ src/yantra/skills/registry.py
+│ @@ -350,6 +350,59 @@
+│      effective_tools: frozenset[str]
+│      runtime_version: str
+│      resolution_digest: str
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class SkillMetadataEntry:
+│ +    """Bounded, inert metadata for one registered skill version.
+│ +
+│ +    This is discovery output only: it carries digests, declared requirements and
+│ +    review *status*, never package bytes, reviewer identity or any grant. A
+│ +    caller must still resolve and authorize before use.
+│ +    """
+│ +
+│ +    skill_id: str
+│ +    version: str
+│ +    tags: tuple[str, ...]
+│ +    declared_scopes: frozenset[str]
+│ +    required_tools: frozenset[str]
+│ +    provenance: str
+│ +    runtime_compatibility: str
+│ +    state: SkillReviewState
+│ +    package_digest: str
+│ +    manifest_digest: str
+│ +
+│ +    @property
+│ +    def capabilities(self) -> frozenset[str]:
+│ +        """Declared capabilities as the union of requested scopes and tools."""
+│ +        return self.declared_scopes | self.required_tools
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class SkillDiscoveryQuery:
+│ +    """Bounded filters for one metadata discovery request.
+│ +
+│ +    ``name`` is a case-insensitive substring of ``skill_id``. ``tags`` and
+│ +    ``capabilities`` are all-required (AND) filters over declared metadata.
+│ +    ``version`` is an exact match. Filters select metadata only and confer no
+│ +    authority.
+│ +    """
+│ +
+│ +    name: str | None = None
+│ +    tags: frozenset[str] = frozenset()
+│ +    capabilities: frozenset[str] = frozenset()
+│ +    version: str | None = None
+│ +    limit: int = DEFAULT_MAX_DISCOVERY_RESULTS
+│ +    cursor: str | None = None
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class SkillDiscoveryResult:
+│ +    """One bounded, deterministically ordered page of skill metadata."""
+│ +
+│ +    entries: tuple[SkillMetadataEntry, ...]
+│ +    truncated: bool
+│ +    next_cursor: str | None
+│
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/skills/registry.py
+│ @@ -627,6 +627,42 @@
+│                  resolution_digest=digest,
+│              )
+│
+│ +    # -- discovery ---------------------------------------------------------
+│ +
+│ +    def discover(
+│ +        self,
+│ +        principal: Principal,
+│ +        *,
+│ +        query: SkillDiscoveryQuery | None = None,
+│ +    ) -> SkillDiscoveryResult:
+│ +        """Return one bounded page of metadata for this principal only.
+│ +
+│ +        Discovery is read-only. It never returns package bytes, review labels or
+│ +        authority, never activates a skill and never widens scope. Records owned
+│ +        by another owner or tenant are invisible, so a foreign principal cannot
+│ +        probe existence through this call. Ordering is by ``(skill_id,
+│ +        version)`` and paging is a stable cursor over that order.
+│ +        """
+│ +        owner = _require_principal(principal)
+│ +        checked = _require_discovery_query(query)
+│ +        with self._lock:
+│ +            entries = [
+│ +                _entry_of(record)
+│ +                for key, record in self._records.items()
+│ +                if key[0] == owner.owner_id and key[1] == owner.tenant_id
+│ +            ]
+│ +        matched = [entry for entry in entries if _entry_matches(entry, checked)]
+│ +        ordered = sorted(matched, key=_entry_sort_key)
+│ +        if checked.cursor is not None:
+│ +            after = _cursor_sort_key(checked.cursor)
+│ +            ordered = [entry for entry in ordered if _entry_sort_key(entry) > after]
+│ +        page = ordered[: checked.limit]
+│ +        truncated = len(ordered) > checked.limit
+│ +        next_cursor = _entry_cursor(page[-1]) if truncated and page else None
+│ +        return SkillDiscoveryResult(
+│ +            entries=tuple(page), truncated=truncated, next_cursor=next_cursor
+│ +        )
+│ +
+│      # -- internals ---------------------------------------------------------
+│
+│      def _visit_dependency(
+│ src/yantra/skills/registry.py
+│ @@ -66,9 +66,11 @@
+│      SkillDependency,
+│      SkillError,
+│      SkillManifest,
+│ +    SkillManifestInvalidError,
+│      SkillRuntimeIncompatibleError,
+│      parse_runtime_version,
+│      require_manifest_integrity,
+│ +    require_safe_tag,
+│  )
+│  from yantra.skills.package import SkillFile, SkillPackage, package_digest
+│  from yantra.tools.policy import PolicyContext
+│ src/yantra/skills/registry.py
+│ @@ -869,6 +869,120 @@
+│
+│
+│  # ---------------------------------------------------------------------------
+│ +# Discovery helpers.
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +def _entry_of(record: SkillVersionRecord) -> SkillMetadataEntry:
+│ +    manifest = record.package.manifest
+│ +    return SkillMetadataEntry(
+│ +        skill_id=record.skill_id,
+│ +        version=record.version,
+│ +        tags=tuple(manifest.tags),
+│ +        declared_scopes=frozenset(manifest.requested_scopes),
+│ +        required_tools=frozenset(manifest.requires_tools),
+│ +        provenance=manifest.provenance,
+│ +        runtime_compatibility=manifest.runtime_compatibility,
+│ +        state=record.state,
+│ +        package_digest=record.package_digest,
+│ +        manifest_digest=record.manifest_digest,
+│ +    )
+│ +
+│ +
+│ +def _entry_sort_key(entry: SkillMetadataEntry) -> tuple[str, tuple[int, int, int, int]]:
+│ +    return (entry.skill_id, parse_runtime_version(entry.version))
+│ +
+│ +
+│ +def _entry_matches(entry: SkillMetadataEntry, query: SkillDiscoveryQuery) -> bool:
+│ +    if query.name is not None and query.name.casefold() not in entry.skill_id:
+│ +        return False
+│ +    if query.version is not None and entry.version != query.version:
+│ +        return False
+│ +    if not query.tags <= frozenset(entry.tags):
+│ +        return False
+│ +    if not query.capabilities <= entry.capabilities:
+│ +        return False
+│ +    return True
+│ +
+│ +
+│ +def _entry_cursor(entry: SkillMetadataEntry) -> str:
+│ +    return f"{entry.skill_id}@{entry.version}"
+│ +
+│ +
+│ +def _cursor_sort_key(cursor: str) -> tuple[str, tuple[int, int, int, int]]:
+│ +    match = _DISCOVERY_CURSOR_PATTERN.fullmatch(cursor)
+│ +    if match is None:
+│ +        raise SkillRegistryInvalidError("the discovery cursor is malformed")
+│ +    return (match.group("skill_id"), parse_runtime_version(match.group("version")))
+│ +
+│ +
+│ +def _require_discovery_query(value: object) -> SkillDiscoveryQuery:
+│ +    """Validate and normalize one bounded discovery query."""
+│ +    if value is None:
+│ +        return SkillDiscoveryQuery()
+│ +    if not isinstance(value, SkillDiscoveryQuery):
+│ +        raise SkillRegistryInvalidError("query must be a SkillDiscoveryQuery")
+│ +    name = value.name
+│ +    if name is not None and (
+│ +        not isinstance(name, str)
+│ +        or len(name) > MAX_DISCOVERY_NAME_LENGTH
+│ +        or not _DISCOVERY_NAME_PATTERN.fullmatch(name)
+│ +    ):
+│ +        raise SkillRegistryInvalidError("the discovery name filter is malformed")
+│ +    version = value.version
+│ +    if version is not None and (
+│ +        not isinstance(version, str) or not _VERSION_PATTERN.fullmatch(version)
+│ +    ):
+│ +        raise SkillRegistryInvalidError("the discovery version filter is malformed")
+│ +    cursor = value.cursor
+│ +    if cursor is not None and (
+│ +        not isinstance(cursor, str)
+│ +        or len(cursor) > MAX_DISCOVERY_CURSOR_LENGTH
+│ +        or _DISCOVERY_CURSOR_PATTERN.fullmatch(cursor) is None
+│ +    ):
+│ +        raise SkillRegistryInvalidError("the discovery cursor is malformed")
+│ +    return SkillDiscoveryQuery(
+│ +        name=name,
+│ +        tags=_require_tag_filter(value.tags),
+│ … omitted 42 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/skills/registry.py
+│ @@ -1079,11 +1079,15 @@
+│
+│
+│  __all__ = [
+│ +    "DEFAULT_MAX_DISCOVERY_RESULTS",
+│      "DEFAULT_MAX_REGISTRY_RECORDS",
+│      "DEFAULT_MAX_RESOLUTION_DEPTH",
+│      "DEFAULT_MAX_RESOLVED_SKILLS",
+│      "DEFAULT_MAX_VERSIONS_PER_SKILL",
+│      "MAX_AVAILABLE_TOOLS",
+│ +    "MAX_DISCOVERY_FILTER_TERMS",
+│ +    "MAX_DISCOVERY_NAME_LENGTH",
+│ +    "MAX_DISCOVERY_RESULTS_CEILING",
+│      "MAX_REGISTRY_RECORDS_CEILING",
+│      "MAX_RESOLUTION_DEPTH_CEILING",
+│      "MAX_RESOLVED_SKILLS_CEILING",
+│ src/yantra/skills/registry.py
+│ @@ -1096,6 +1096,9 @@
+│      "RESOLUTION_DIGEST_SCHEMA",
+│      "SkillDependencyCycleError",
+│      "SkillDependencyError",
+│ +    "SkillDiscoveryQuery",
+│ +    "SkillDiscoveryResult",
+│ +    "SkillMetadataEntry",
+│      "SkillNotApprovedError",
+│      "SkillProhibitedCapabilityError",
+│      "SkillRegistry",
+│ src/yantra/skills/__init__.py
+│ @@ -10,8 +10,7 @@
+│      MAX_PATH_LENGTH,
+│      MAX_RESOURCES,
+│      PROVENANCE_VALUES,
+│ -    SCHEMA_VERSION,
+│ -    RuntimeRange,
+│ +    SCHEMA_VERSION,    RuntimeRange,
+│      SkillDependency,
+│      SkillError,
+│      SkillManifest,
+│ src/yantra/skills/__init__.py
+│ @@ -9,8 +9,11 @@
+│      MAX_MANIFEST_BYTES_CEILING,
+│      MAX_PATH_LENGTH,
+│      MAX_RESOURCES,
+│ +    MAX_TAGS,
+│ +    MAX_TAG_LENGTH,
+│      PROVENANCE_VALUES,
+│ -    SCHEMA_VERSION,    RuntimeRange,
+│ +    SCHEMA_VERSION,
+│ +    RuntimeRange,
+│      SkillDependency,
+│      SkillError,
+│      SkillManifest,
+│ src/yantra/skills/__init__.py
+│ @@ -30,6 +30,7 @@
+│      require_manifest_integrity,
+│      require_safe_media_type,
+│      require_safe_skill_path,
+│ +    require_safe_tag,
+│  )
+│  from yantra.skills.package import (
+│      DEFAULT_MAX_FILE_BYTES,
+│ src/yantra/skills/__init__.py
+│ @@ -58,6 +58,7 @@
+│      verify_skill_package,
+│  )
+│  from yantra.skills.registry import (
+│ +    DEFAULT_MAX_DISCOVERY_RESULTS,
+│      DEFAULT_MAX_REGISTRY_RECORDS,
+│      DEFAULT_MAX_RESOLUTION_DEPTH,
+│      DEFAULT_MAX_RESOLVED_SKILLS,
+│ src/yantra/skills/__init__.py
+│ @@ -72,6 +72,9 @@
+│      RESOLUTION_DIGEST_SCHEMA,
+│      SkillDependencyCycleError,
+│      SkillDependencyError,
+│ +    SkillDiscoveryQuery,
+│ +    SkillDiscoveryResult,
+│ +    SkillMetadataEntry,
+│      SkillNotApprovedError,
+│      SkillProhibitedCapabilityError,
+│      SkillRegistry,
+│ src/yantra/skills/__init__.py
+│ @@ -101,6 +101,7 @@
+│
+│  __all__ = [
+│      "DEFAULT_MANIFEST_BYTES",
+│ +    "DEFAULT_MAX_DISCOVERY_RESULTS",
+│      "DEFAULT_MAX_FILES",
+│      "DEFAULT_MAX_FILE_BYTES",
+│      "DEFAULT_MAX_INSTRUCTIONS_BYTES",
+│ src/yantra/skills/__init__.py
+│ @@ -125,6 +125,8 @@
+│      "MAX_RESOLUTION_DEPTH_CEILING",
+│      "MAX_RESOLVED_SKILLS_CEILING",
+│      "MAX_RESOURCES",
+│ +    "MAX_TAGS",
+│ +    "MAX_TAG_LENGTH",
+│      "MAX_TOOL_NAME_LENGTH",
+│      "MAX_VERSIONS_PER_SKILL_CEILING",
+│      "PACKAGE_DIGEST_SCHEMA",
+│ src/yantra/skills/__init__.py
+│ @@ -138,6 +138,8 @@
+│      "SkillDependencyCycleError",
+│      "SkillDependencyError",
+│      "SkillDirectoryCapabilities",
+│ +    "SkillDiscoveryQuery",
+│ +    "SkillDiscoveryResult",
+│      "SkillError",
+│      "SkillFile",
+│      "SkillManifest",
+│ src/yantra/skills/__init__.py
+│ @@ -146,6 +146,7 @@
+│      "SkillManifestError",
+│      "SkillManifestInvalidError",
+│      "SkillManifestUnsupportedError",
+│ +    "SkillMetadataEntry",
+│      "SkillNotApprovedError",
+│      "SkillPackage",
+│      "SkillPackageError",
+│ src/yantra/skills/__init__.py
+│ @@ -189,6 +189,7 @@
+│      "require_manifest_integrity",
+│      "require_safe_media_type",
+│      "require_safe_skill_path",
+│ +    "require_safe_tag",
+│      "skill_directory_capabilities",
+│      "verify_skill_package",
+│  ]
+│ src/yantra/skills/registry.py
+│ @@ -923,24 +923,28 @@
+│      if not isinstance(value, SkillDiscoveryQuery):
+│          raise SkillRegistryInvalidError("query must be a SkillDiscoveryQuery")
+│      name = value.name
+│ -    if name is not None and (
+│ -        not isinstance(name, str)
+│ -        or len(name) > MAX_DISCOVERY_NAME_LENGTH
+│ -        or not _DISCOVERY_NAME_PATTERN.fullmatch(name)
+│ -    ):
+│ -        raise SkillRegistryInvalidError("the discovery name filter is malformed")
+│ +    if name is not None:
+│ +        raw_name: object = name
+│ +        if (
+│ +            not isinstance(raw_name, str)
+│ +            or len(raw_name) > MAX_DISCOVERY_NAME_LENGTH
+│ +            or not _DISCOVERY_NAME_PATTERN.fullmatch(raw_name)
+│ +        ):
+│ +            raise SkillRegistryInvalidError("the discovery name filter is malformed")
+│      version = value.version
+│ -    if version is not None and (
+│ -        not isinstance(version, str) or not _VERSION_PATTERN.fullmatch(version)
+│ -    ):
+│ -        raise SkillRegistryInvalidError("the discovery version filter is malformed")
+│ +    if version is not None:
+│ +        raw_version: object = version
+│ +        if not isinstance(raw_version, str) or not _VERSION_PATTERN.fullmatch(raw_version):
+│ +            raise SkillRegistryInvalidError("the discovery version filter is malformed")
+│      cursor = value.cursor
+│ -    if cursor is not None and (
+│ -        not isinstance(cursor, str)
+│ -        or len(cursor) > MAX_DISCOVERY_CURSOR_LENGTH
+│ -        or _DISCOVERY_CURSOR_PATTERN.fullmatch(cursor) is None
+│ -    ):
+│ -        raise SkillRegistryInvalidError("the discovery cursor is malformed")
+│ +    if cursor is not None:
+│ +        raw_cursor: object = cursor
+│ +        if (
+│ +            not isinstance(raw_cursor, str)
+│ +            or len(raw_cursor) > MAX_DISCOVERY_CURSOR_LENGTH
+│ +            or _DISCOVERY_CURSOR_PATTERN.fullmatch(raw_cursor) is None
+│ +        ):
+│ +            raise SkillRegistryInvalidError("the discovery cursor is malformed")
+│      return SkillDiscoveryQuery(
+│          name=name,
+│          tags=_require_tag_filter(value.tags),
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -983,6 +983,7 @@
+│      assert [entry.skill_id for entry in by_capability.entries] == [
+│          "repo-audit",
+│          "repo-review",
+│ +        "repo-review",
+│      ]
+│
+│      by_tool = _discover(registry, capabilities=frozenset({"workspace.test"}))
+│ src/yantra/skills/registry.py
+│ @@ -922,29 +922,15 @@
+│          return SkillDiscoveryQuery()
+│      if not isinstance(value, SkillDiscoveryQuery):
+│          raise SkillRegistryInvalidError("query must be a SkillDiscoveryQuery")
+│ -    name = value.name
+│ -    if name is not None:
+│ -        raw_name: object = name
+│ -        if (
+│ -            not isinstance(raw_name, str)
+│ -            or len(raw_name) > MAX_DISCOVERY_NAME_LENGTH
+│ -            or not _DISCOVERY_NAME_PATTERN.fullmatch(raw_name)
+│ -        ):
+│ -            raise SkillRegistryInvalidError("the discovery name filter is malformed")
+│ -    version = value.version
+│ -    if version is not None:
+│ -        raw_version: object = version
+│ -        if not isinstance(raw_version, str) or not _VERSION_PATTERN.fullmatch(raw_version):
+│ -            raise SkillRegistryInvalidError("the discovery version filter is malformed")
+│ -    cursor = value.cursor
+│ -    if cursor is not None:
+│ -        raw_cursor: object = cursor
+│ -        if (
+│ -            not isinstance(raw_cursor, str)
+│ -            or len(raw_cursor) > MAX_DISCOVERY_CURSOR_LENGTH
+│ -            or _DISCOVERY_CURSOR_PATTERN.fullmatch(raw_cursor) is None
+│ -        ):
+│ -            raise SkillRegistryInvalidError("the discovery cursor is malformed")
+│ +    name = _require_optional_discovery_text(
+│ +        value.name, "name", _DISCOVERY_NAME_PATTERN, MAX_DISCOVERY_NAME_LENGTH
+│ +    )
+│ +    version = _require_optional_discovery_text(
+│ +        value.version, "version", _VERSION_PATTERN, MAX_DISCOVERY_CURSOR_LENGTH
+│ +    )
+│ +    cursor = _require_optional_discovery_text(
+│ +        value.cursor, "cursor", _DISCOVERY_CURSOR_PATTERN, MAX_DISCOVERY_CURSOR_LENGTH
+│ +    )
+│      return SkillDiscoveryQuery(
+│          name=name,
+│          tags=_require_tag_filter(value.tags),
+│ src/yantra/skills/registry.py
+│ @@ -939,6 +939,17 @@
+│          limit=_require_bound("limit", value.limit, MAX_DISCOVERY_RESULTS_CEILING),
+│          cursor=cursor,
+│      )
+│ +
+│ +
+│ +def _require_optional_discovery_text(
+│ +    value: object, label: str, pattern: re.Pattern[str], maximum: int
+│ +) -> str | None:
+│ +    """Validate one optional bounded discovery filter against its grammar."""
+│ +    if value is None:
+│ +        return None
+│ +    if not isinstance(value, str) or len(value) > maximum or pattern.fullmatch(value) is None:
+│ +        raise SkillRegistryInvalidError(f"the discovery {label} filter is malformed")
+│ +    return value
+│
+│
+│  def _require_tag_filter(value: object) -> frozenset[str]:
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -1095,7 +1095,7 @@
+│
+│      # The exact prior digest document (no ``tags`` key) still matches, so
+│      # already-valid tagless manifests keep their identity and package digest.
+│ -    prior_document = {
+│ +    prior_document: dict[str, JsonValue] = {
+│          "skill_id": "alpha",
+│          "version": "1.0.0",
+│          "manifest_schema_version": SCHEMA_VERSION,
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -13,6 +13,7 @@
+│  from uuid import UUID
+│
+│  import pytest
+│ +from pydantic import JsonValue
+│
+│  from yantra.core.identity import Principal, TrustLevel
+│  from yantra.core.serialization import canonical_json_digest
+│ docs/architecture/skill-engine.md
+│ @@ -28,6 +28,7 @@
+│  - `skill_id`, semantic-numeric `version`, `runtime_compatibility`, `instructions` and `provenance` are required. `requires_tools`, `requested_scopes` and `dependencies` default to empty and are declarations only.
+│  - `runtime_compatibility` is a bounded comparator list (`>=`, `<=`, `>`, `<`, `==`, `!=`; at most eight clauses) over a dotted runtime version. An unmet range raises an explicit incompatible-skill error.
+│  - Dependencies must be exact numeric versions and are bounded in count; self-dependency and duplicate declarations are refused. Cross-package cycle detection and digest locking remain the registry's responsibility.
+│ +- `tags` is optional discovery metadata: at most eight lowercase tags of at most 32 characters, duplicates refused and stored sorted. The key is omitted from the digest document when absent, so every already-valid tagless manifest keeps its exact prior manifest and package digest.
+│  - Every resource declares a lowercase SHA-256, an allowed static media type (`text/*`, `application/json`, and small image types) and an optional exact size.
+│  - The manifest digest is a canonical JSON SHA-256 (`skill.manifest/1`) over all normalized fields, so equal manifests digest identically on every host.
+│
+│ docs/architecture/skill-engine.md
+│ @@ -85,7 +85,16 @@
+│  - `effective_scopes` is exactly the intersection. Resolution never returns a grant, approval token or scope beyond what the graph declared, so a skill cannot elevate authority.
+│  - A `requested_scopes` or `requires_tools` token that denotes mail delivery (for example `email.send`, `mail.delivery`, `smtp.submit`, or a prefixed form such as `connector.email.send`) raises `SkillProhibitedCapabilityError` before any policy field is consulted, even when the policy grants it or the package was approved.
+│
+│ -### Limits and known limitations
+│ +### Bounded metadata discovery
+│ +
+│ +`discover(principal, query=SkillDiscoveryQuery(...))` returns one bounded page of metadata for the authenticated principal. It is read-only and deliberately narrower than resolution:
+│ +
+│ +- Records are filtered by the principal's owner and tenant before any other work. A foreign principal sees neither entries nor a count, so discovery cannot be used as an existence oracle.
+│ +- Each `SkillMetadataEntry` carries only `skill_id`, `version`, `tags`, declared scopes and tools, provenance, the compatibility text, review **state**, and the package/manifest digests. It never carries package bytes, instruction text, reviewer or policy references, a grant or an approval token, and it never activates or resolves a skill.
+│ +- Filters are bounded and typed: `name` is a case-insensitive substring of `skill_id`, `tags` and `capabilities` are all-required (AND) filters over declared metadata, and `version` is an exact match. A malformed name, tag, capability token, version, cursor or limit raises `SkillRegistryInvalidError`; oversized filter sets raise `SkillRegistryLimitExceededError`.
+│ +- Ordering is deterministic by `(skill_id, numeric version)` and independent of import order. `limit` (default 50, ceiling 256) bounds the page; `truncated` and an opaque `next_cursor` of the form `skill_id@version` continue strictly after the last returned entry. Walking the pages yields exactly the single-page listing.
+│ +- Review state is exposed as status only. Quarantined and revoked versions remain discoverable (so a caller can see *why* something is unavailable) but carry no authority; use still requires `resolve` against current policy.
+│ +
+│
+│  - Defaults: 16 versions per skill, 128 records, depth 8 and 32 resolved skills, all with explicit ceilings. Manifests remain bounded by the package seam.
+│  - This unit is in-process only. Records are lost on restart; persistence, discovery, CLI, reviewer authentication, durable audit events and context integration are separate units. The registry enforces that its installed verifier confirms the exact scoped review facts, but it does not authenticate the reviewer or prove that the verifier is the host's authoritative store; that construction remains the trusted host's responsibility.
+│ docs/architecture/skill-engine.md
+│ @@ -95,9 +95,10 @@
+│  - Ordering is deterministic by `(skill_id, numeric version)` and independent of import order. `limit` (default 50, ceiling 256) bounds the page; `truncated` and an opaque `next_cursor` of the form `skill_id@version` continue strictly after the last returned entry. Walking the pages yields exactly the single-page listing.
+│  - Review state is exposed as status only. Quarantined and revoked versions remain discoverable (so a caller can see *why* something is unavailable) but carry no authority; use still requires `resolve` against current policy.
+│
+│ +### Limits and known limitations
+│
+│  - Defaults: 16 versions per skill, 128 records, depth 8 and 32 resolved skills, all with explicit ceilings. Manifests remain bounded by the package seam.
+│ -- This unit is in-process only. Records are lost on restart; persistence, discovery, CLI, reviewer authentication, durable audit events and context integration are separate units. The registry enforces that its installed verifier confirms the exact scoped review facts, but it does not authenticate the reviewer or prove that the verifier is the host's authoritative store; that construction remains the trusted host's responsibility.
+│ +- This unit is in-process only. Records are lost on restart; persistence, CLI, reviewer authentication, durable audit events and context integration are separate units. Discovery is implemented here as a bounded metadata read over the same in-process records.
+│  - The in-process registry retains the already-validated `SkillPackage` object so it can return exact bytes. A persistent adapter should index only metadata and digests and fetch bounded artifacts separately.
+│  - Version ranges, prereleases, automatic upgrades and rollback-to-prior selection are not implemented. Callers select an exact approved version.
+│  - No package content is executed or installed, and no external marketplace exists. Instructions and resources remain inert lower-trust inputs for a future context compiler.
+Done. All work is in the skills lane only; nothing staged or committed.
+
+Changed files
+- src/yantra/skills/manifest.py — optional `tags` field (default `()`, at most 8 tags, lowercase ≤32 chars, duplicates refused, stored sorted). Added to the allowed-field set and to the digest document only when non-empty, so every already-valid tagless manifest keeps its exact prior manifest and package digest. New `require_safe_tag` plus `MAX_TAGS`/`MAX_TAG_LENGTH`.
+- src/yantra/skills/registry.py — `SkillRegistry.discover(principal, *, query=None)` with `SkillDiscoveryQuery`, `SkillDiscoveryResult` and `SkillMetadataEntry`. Returns metadata + digests + review status only (no bytes, reviewer refs, grants or package object). Principal owner/tenant scoping, name/tags/capability/exact-version filters, deterministic `(skill_id, numeric version)` order, bounded `limit` (default 50, ceiling 256) and opaque `skill_id@version` cursor paging with `truncated`/`next_cursor`. Invalid filters raise `SkillRegistryInvalidError`; oversized filter sets raise `SkillRegistryLimitExceededError`.
+- src/yantra/skills/__init__.py — exports for the new types, constants and `require_safe_tag`.
+- tests/unit/test_v1_skill_registry.py — 8 new focused tests (metadata shape/no-bytes, cross-owner and cross-tenant exclusion, all filters, quarantine/revocation as status only, deterministic paging, invalid-filter rejection, tagless digest parity, tag bounds).
+- docs/architecture/skill-engine.md — documented optional `tags` and a "Bounded metadata discovery" section; corrected the limitations note that previously listed discovery as a separate unit.
+
+Verification actually run
+- `uv run pytest tests/unit/test_v1_skill_registry.py -q` → 44 passed.
+- `uv run pytest tests/unit/test_v1_skill_manifest.py tests/unit/test_v1_skill_registry.py -q` → 82 passed.
+- `uv run pytest -q` (full suite) → 2472 passed, 6 skipped (skips are pre-existing live-PostgreSQL fixture gates).
+- `uv run ruff check .` → All checks passed.
+- `uv run ruff format --check .` → 253 files already formatted.
+- `uv run pyright` → 0 errors, 0 warnings.
+
+Assumptions / limitations
+- `name` filter is a case-insensitive substring of `skill_id` (spec says "by name"; no separate name field exists). Tags and capabilities are all-required (AND) filters; capability tokens are the union of declared scopes and tools.
+- Tags are a new optional manifest surface. Tagless digests are byte-identical to before (asserted against a reconstructed prior digest document); tagged manifests intentionally get new digests.
+- Discovery is in-process only, reads the principal's records under the registry lock, and can therefore materialize at most the registry record ceiling (≤1024, default 128) before paging. It never activates, resolves, approves or grants.
+- No Windows parity claimed; macOS/POSIX only as before.
+
+LANE NOTES (for orchestrator)
+- I touched only skills code, its test file and skill-engine.md. Untouched and unrelated to this lane: the pre-existing `dream_build.md` (+3-line APPROVED header), `src/yantra/context/*`, the new `infra/persistence-service/src/memory-candidate-query.ts`, `PROGRESS.md`, and the PDF/docs-review untracked items — all left as found.
+- `manifest.py` now accepts `tags`; any future schema doc that enumerates allowed fields should include it. `docs/specifications/skill-manifest.md` is still flagged "Proposed" with a different illustrative schema, so I left it.
+
+session_id: local-a43360656ceae1750907d3c7f2e69120f70e48348880bbd0dd8945bd38157a83
+EXIT=0

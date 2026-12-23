@@ -1,0 +1,400 @@
+FORCE lane context-compiler fresh session (context limit)
+│ src/yantra/storage/sqlite_history.py
+│ @@ -15,9 +15,11 @@
+│  * rows are ordered by the stored ``ordinal`` (append order), never by a
+│    reconstructed timestamp, and pagination uses a stable ``ordinal > cursor``
+│    predicate that the session/ordinal index can serve;
+│ -* each SQL page is bounded by a ``LIMIT``; payload sizes are computed in SQL and
+│ -  checked against the byte bound **before** any payload is decoded, so an
+│ -  oversized or irrelevant row is never parsed;
+│ +* each SQL page is bounded by a ``LIMIT`` and iterated lazily, never fetched as
+│ +  a whole page of payloads; the SQL projection replaces a payload larger than
+│ +  the window byte bound with ``NULL`` so an unreturnable value never crosses the
+│ +  driver boundary. Payload sizes are computed in SQL and checked against the
+│ +  byte bound **before** any payload is decoded;
+│  * a stored payload that fails validation raises the existing
+│    :class:`~yantra.storage.sqlite.SQLiteIntegrityError` instead of yielding a
+│    partial window;
+│ @@ -26,6 +28,11 @@
+│    contains the whole group or stops before it, and a group that cannot fit a
+│    fresh bounded window raises the typed
+│    :class:`HistoryWindowLimitError` rather than being truncated;
+│ +* a cursor that would begin inside a group (the first row after it is a tool
+│ +  result) is refused with :class:`HistoryCursorError` before any standalone tool
+│ +  observation is produced, and a stored tool result that answers no open group
+│ +  in the read raises :class:`HistoryWindowIntegrityError` instead of being
+│ +  rendered alone;
+│  * the response contains only immutable :class:`~yantra.core.messages.Message`
+│    values and the ordinal to continue from; it never returns SQL text, raw
+│    payloads or an access decision.
+│ src/yantra/storage/sqlite_history.py
+│ @@ -70,9 +70,17 @@
+│  _READ_CHUNK = 64
+│
+│  #: The exact indexed read used for one page. Kept public so tests can assert the
+│ -#: real query plan against the same SQL text the reader executes.
+│ +#: real query plan against the same SQL text the reader executes. The payload is
+│ +#: projected as ``NULL`` when its stored size exceeds the byte bound, so a value
+│ +#: that can never be returned is never materialised in Python. Parameters are,
+│ +#: in order: byte bound, session id, ordinal cursor, page limit.
+│  HISTORY_WINDOW_QUERY = """
+│ -SELECT ordinal, payload_json, length(CAST(payload_json AS BLOB)) AS payload_bytes
+│ +SELECT ordinal,
+│ +       CASE
+│ +           WHEN length(CAST(payload_json AS BLOB)) <= ? THEN payload_json
+│ +           ELSE NULL
+│ +       END AS payload_json,
+│ +       length(CAST(payload_json AS BLOB)) AS payload_bytes
+│  FROM messages
+│  WHERE session_id = ? AND ordinal > ?
+│  ORDER BY ordinal
+│ src/yantra/storage/sqlite_history.py
+│ @@ -110,6 +110,31 @@
+│      def __init__(self, message: str, *, reason: HistoryWindowLimitReason) -> None:
+│          super().__init__(message)
+│          self.reason = reason
+│ +
+│ +
+│ +class HistoryCursorError(ValueError):
+│ +    """``after_ordinal`` does not sit on an indivisible group boundary.
+│ +
+│ +    Raised before a window is formed when the first stored row after the cursor
+│ +    is a tool result, i.e. the cursor points into an assistant/tool group whose
+│ +    assistant was already emitted. Continuing would render a tool observation
+│ +    without its call, so the cursor is refused. The message carries no payload
+│ +    text or record ids.
+│ +    """
+│ +
+│ +    code = "history_cursor_invalid"
+│ +
+│ +
+│ +class HistoryWindowIntegrityError(StorageError):
+│ +    """The stored log holds a tool result that answers no open assistant call.
+│ +
+│ +    A tool message can only be read directly after the assistant group that
+│ +    issued its ``call_id``. Encountering one without an open group means the log
+│ +    cannot be represented as a protocol-valid chronological window, so the read
+│ +    fails closed instead of exposing a standalone tool observation.
+│ +    """
+│ +
+│ +    code = "history_window_integrity"
+│
+│
+│  class HistoryWindow(BaseModel):
+│ src/yantra/storage/sqlite_history.py
+│ @@ -185,6 +185,10 @@
+│      through the directly following tool messages that answer those call ids. Any
+│      other message closes the current group. A call whose results are not stored
+│      yet closes as an unresolved group; there is no stored partner to split.
+│ +
+│ +    A tool message is only valid inside an open group while its ``call_id`` is
+│ +    still pending. One that answers nothing is a disconnected observation and is
+│ +    refused rather than becoming a standalone group.
+│      """
+│
+│      def __init__(self, *, max_messages: int, max_bytes: int) -> None:
+│ @@ -202,6 +206,10 @@
+│                      completed.append(self._close())
+│                  return completed
+│              completed.append(self._close())
+│ +        if part.message.role is MessageRole.TOOL:
+│ +            raise HistoryWindowIntegrityError(
+│ +                "stored history contains a tool result without an open assistant call"
+│ +            )
+│          if part.message.tool_calls:
+│              self._open = _Group()
+│              self._pending = {call.call_id for call in part.message.tool_calls}
+│ src/yantra/storage/sqlite_history.py
+│ @@ -267,28 +267,44 @@
+│  ) -> Iterator[_Group]:
+│      """Yield indivisible groups in ordinal order, reading bounded SQL pages.
+│
+│ -    Rows are paged with ``LIMIT`` and each payload's stored byte length is
+│ -    checked before decoding, so the payload of an oversized row is never parsed.
+│ +    Rows are paged with ``LIMIT`` and consumed from the live cursor, so one page's
+│ +    payloads are never prefetched into a list. The projection already replaced
+│ +    any payload larger than ``max_bytes`` with ``NULL``; for such a row only the
+│ +    SQL-computed size is available and the read fails closed without decoding it.
+│ +
+│ +    If a non-zero cursor is followed immediately by a tool result, the cursor sits
+│ +    inside an assistant/tool group and :class:`HistoryCursorError` is raised
+│ +    before the result can be yielded alone.
+│      """
+│      builder = _GroupBuilder(max_messages=max_messages, max_bytes=max_bytes)
+│      cursor = after_ordinal
+│      chunk = min(_READ_CHUNK, max_messages)
+│ +    first_part = True
+│      while True:
+│ -        rows = connection.execute(HISTORY_WINDOW_QUERY, (str(session_id), cursor, chunk)).fetchall()
+│ -        if not rows:
+│ -            break
+│ -        for ordinal, payload, payload_bytes in rows:
+│ -            cursor = int(ordinal)
+│ -            size = int(payload_bytes)
+│ -            if size > max_bytes:
+│ -                # Bounded before decode: an individually oversized stored row can
+│ -                # never be part of any window under this byte bound.
+│ -                raise HistoryWindowLimitError(
+│ -                    "one stored message payload exceeds the window byte bound",
+│ -                    reason=HistoryWindowLimitReason.MESSAGE_EXCEEDS_BYTE_BOUND,
+│ -                )
+│ -            message = _decode_message(str(payload))
+│ -            yield from builder.consume(_Part(ordinal=cursor, message=message, size_bytes=size))
+│ +        page = connection.execute(
+│ +            HISTORY_WINDOW_QUERY,
+│ +            (max_bytes, str(session_id), cursor, chunk),
+│ +        )
+│ +        try:
+│ +            for ordinal, payload, payload_bytes in page:
+│ +                cursor = int(ordinal)
+│ +                size = int(payload_bytes)
+│ +                if payload is None:
+│ +                    # Omitted by SQL: this stored row alone exceeds the window
+│ +                    # byte bound and can never be part of any window.
+│ +                    raise HistoryWindowLimitError(
+│ +                        "one stored message payload exceeds the window byte bound",
+│ +                        reason=HistoryWindowLimitReason.MESSAGE_EXCEEDS_BYTE_BOUND,
+│ +                    )
+│ +                message = _decode_message(str(payload))
+│ +                if first_part and after_ordinal > 0 and message.role is MessageRole.TOOL:
+│ +                    raise HistoryCursorError(
+│ +                        "after_ordinal begins inside an assistant/tool group"
+│ +                    )
+│ +                first_part = False
+│ +                yield from builder.consume(_Part(ordinal=cursor, message=message, size_bytes=size))
+│ +        finally:
+│ +            page.close()
+│      yield from builder.flush()
+│
+│
+│ src/yantra/storage/sqlite_history.py
+│ @@ -334,10 +334,13 @@
+│      """Return one complete bounded window for the principal's own session.
+│
+│      The read runs inside the adapter's short read transaction and re-checks the
+│ -    owner/tenant scope before any row is read. Only complete tool-call groups are
+│ -    returned: the window stops before a group that does not fit the remaining
+│ -    budget, and a group that cannot fit a fresh window raises
+│ -    :class:`HistoryWindowLimitError` instead of being split.
+│ +    owner/tenant scope before any row is read. Every emitted message belongs to
+│ +    one whole group: a window stops before a group that does not fit the
+│ +    remaining budget, and a group that cannot fit a fresh window raises
+│ +    :class:`HistoryWindowLimitError` instead of being split. Payloads larger than
+│ +    the byte bound are omitted by SQL before they reach Python. A non-zero cursor
+│ +    that lands inside an assistant/tool group raises :class:`HistoryCursorError`
+│ +    before any standalone tool observation is returned.
+│      """
+│      _validate_bounds(after_ordinal, max_messages, max_bytes)
+│      with _read_transaction(connection):
+│ src/yantra/storage/sqlite_history.py
+│ @@ -391,6 +391,8 @@
+│      "MAX_HISTORY_WINDOW_BYTES",
+│      "MAX_HISTORY_WINDOW_MESSAGES",
+│      "HistoryWindow",
+│ +    "HistoryCursorError",
+│ +    "HistoryWindowIntegrityError",
+│      "HistoryWindowLimitError",
+│      "HistoryWindowLimitReason",
+│      "read_session_history_window",
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -34,7 +34,9 @@
+│  from yantra.storage.sqlite import SQLiteIntegrityError, SQLiteStorage
+│  from yantra.storage.sqlite_history import (
+│      HISTORY_WINDOW_QUERY,
+│ +    HistoryCursorError,
+│      HistoryWindow,
+│ +    HistoryWindowIntegrityError,
+│      HistoryWindowLimitError,
+│      HistoryWindowLimitReason,
+│      read_session_history_window,
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -190,7 +190,7 @@
+│          def plan(connection: sqlite3.Connection) -> list[str]:
+│              rows = connection.execute(
+│                  "EXPLAIN QUERY PLAN " + HISTORY_WINDOW_QUERY,
+│ -                (str(session.session_id), 0, 8),
+│ +                (64, str(session.session_id), 0, 8),
+│              ).fetchall()
+│              return [str(row[3]) for row in rows]
+│
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -130,6 +130,19 @@
+│      return len(message.to_json().encode("utf-8"))
+│
+│
+│ +def _insert_at(
+│ +    connection: sqlite3.Connection,
+│ +    session_id: UUID,
+│ +    ordinal: int,
+│ +    message: Message,
+│ +) -> None:
+│ +    connection.execute(
+│ +        "INSERT INTO messages (session_id, ordinal, message_id, payload_json) "
+│ +        "VALUES (?, ?, ?, ?)",
+│ +        (str(session_id), ordinal, str(message.message_id), message.to_json()),
+│ +    )
+│ +
+│ +
+│  # ---------------------------------------------------------------------------
+│  # Scope isolation
+│  # ---------------------------------------------------------------------------
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -459,3 +459,242 @@
+│          await _seed(storage, session, messages)
+│          listed = await storage.list_messages(session.session_id)
+│      assert [_texts_message(message) for message in listed] == [f"m{index}" for index in range(5)]
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Cursor boundaries and disconnected tool results
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_cursor_inside_a_tool_group_is_refused_before_a_tool_row(tmp_path: Path) -> None:
+│ +    principal = _principal()
+│ +    session = SessionRecord()
+│ +    call, result = _assistant_call("call-1"), _tool_result("call-1")
+│ +    async with _opened(tmp_path / "cursor-group.db", principal=principal) as storage:
+│ +        await storage.create_session(session)
+│ +
+│ +        def seed(connection: sqlite3.Connection) -> None:
+│ +            _insert_at(connection, session.session_id, 1, _user("before"))
+│ +            _insert_at(connection, session.session_id, 2, call)
+│ +            _insert_at(connection, session.session_id, 3, result)
+│ +
+│ +        await storage._engine.submit_write(seed)  # pyright: ignore[reportPrivateUsage]
+│ +
+│ +        # Ordinal 2 is the assistant call: starting after it would expose the
+│ +        # answering tool result alone. It is refused before any window forms.
+│ +        with pytest.raises(HistoryCursorError) as raised:
+│ +            await _window(
+│ +                storage,
+│ +                principal,
+│ +                session.session_id,
+│ +                after_ordinal=2,
+│ +                max_messages=8,
+│ +            )
+│ +        assert "call-1" not in str(raised.value)
+│ +        assert "before" not in str(raised.value)
+│ +
+│ +        # The same pages are linked when the cursor stops on a group boundary
+│ +        # (the preceding user message or the final tool result).
+│ +        linked = await _window(
+│ +            storage,
+│ +            principal,
+│ +            session.session_id,
+│ +            after_ordinal=1,
+│ +            max_messages=8,
+│ +        )
+│ +        assert [message.role for message in linked.messages] == [
+│ +            MessageRole.ASSISTANT,
+│ +            MessageRole.TOOL,
+│ +        ]
+│ +
+│ +        tail = await _window(
+│ +            storage,
+│ +            principal,
+│ +            session.session_id,
+│ +            after_ordinal=3,
+│ +            max_messages=8,
+│ +        )
+│ +        assert tail.messages == ()
+│ +        assert tail.next_ordinal is None
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_disconnected_tool_result_is_refused_not_rendered_alone(tmp_path: Path) -> None:
+│ +    principal = _principal()
+│ +    session = SessionRecord()
+│ +    async with _opened(tmp_path / "orphan.db", principal=principal) as storage:
+│ +        await storage.create_session(session)
+│ +
+│ +        def seed(connection: sqlite3.Connection) -> None:
+│ +            _insert_at(connection, session.session_id, 1, _user("before"))
+│ +            _insert_at(connection, session.session_id, 2, _tool_result("call-1"))
+│ +
+│ +        await storage._engine.submit_write(seed)  # pyright: ignore[reportPrivateUsage]
+│ +
+│ +        with pytest.raises(HistoryWindowIntegrityError) as raised:
+│ +            await _window(storage, principal, session.session_id, after_ordinal=0)
+│ … omitted 164 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -646,11 +646,8 @@
+│      def __init__(self, cursor: sqlite3.Cursor) -> None:
+│          self._cursor = cursor
+│
+│ -    def __iter__(self) -> "_LazyPageCursor":
+│ -        return self
+│ -
+│ -    def __next__(self) -> tuple[int, str | None, int]:
+│ -        return self._cursor.fetchone()  # type: ignore[return-value]
+│ +    def __iter__(self) -> Iterator[tuple[object, ...]]:
+│ +        return iter(self._cursor)
+│
+│      def fetchall(self) -> list[tuple[object, ...]]:
+│          raise AssertionError("history pages must be iterated, not prefetched")
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -12,7 +12,7 @@
+│
+│  import functools
+│  import sqlite3
+│ -from collections.abc import AsyncGenerator
+│ +from collections.abc import AsyncGenerator, Iterator
+│  from contextlib import asynccontextmanager
+│  from datetime import UTC, datetime, timedelta
+│  from pathlib import Path
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -374,6 +374,10 @@
+│                  after_ordinal=cursor,
+│                  max_messages=2,
+│              )
+│ +            if cursor:
+│ +                # A non-zero cursor always sits on a group boundary; no window
+│ +                # continuation may begin with a standalone tool observation.
+│ +                assert window.messages[0].role is not MessageRole.TOOL
+│              collected.extend(window.messages)
+│              if window.next_ordinal is None:
+│                  break
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -2,10 +2,11 @@
+│
+│  Every fixture is a disposable database under ``tmp_path``. The tests cover only
+│  the private read seam: owner/tenant isolation, an actual indexed plan and
+│ -bounded ordinal pagination, byte/count limits enforced before decoding,
+│ -fail-closed malformed payloads, chronological reconstruction and indivisible
+│ -tool-call groups. The whole-session ``list_messages`` behavior is asserted to
+│ -stay unchanged.
+│ +bounded ordinal pagination, byte/count limits enforced before decoding, SQL-side
+│ +omission of oversized payloads and lazy page iteration, cursor/orphan tool-pair
+│ +refusal, fail-closed malformed payloads, chronological reconstruction and
+│ +indivisible tool-call groups. The whole-session ``list_messages`` behavior is
+│ +asserted to stay unchanged.
+│  """
+│
+│  from __future__ import annotations
+│ src/yantra/storage/sqlite_history.py
+│ @@ -285,8 +285,10 @@
+│              HISTORY_WINDOW_QUERY,
+│              (max_bytes, str(session_id), cursor, chunk),
+│          )
+│ +        saw_row = False
+│          try:
+│              for ordinal, payload, payload_bytes in page:
+│ +                saw_row = True
+│                  cursor = int(ordinal)
+│                  size = int(payload_bytes)
+│                  if payload is None:
+│ @@ -305,6 +307,8 @@
+│                  yield from builder.consume(_Part(ordinal=cursor, message=message, size_bytes=size))
+│          finally:
+│              page.close()
+│ +        if not saw_row:
+│ +            break
+│      yield from builder.flush()
+│
+│
+Recoverable worker timeout after 20 minutes; review partial output before retry.
+
+session_id: local-f8aaaa2209b609ea5416e1f43d3f68dc379ef46e6dab261ed2214479df3380d0
+EXIT=130

@@ -1,0 +1,660 @@
+ds: lane 'yantra-p03-capabilities-v1' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/yantra-p03-capabilities-v1.md
+│ src/yantra/core/contracts.py
+│ @@ -11,6 +11,9 @@
+│
+│
+│  class ModelCapability(StrEnum):
+│ +    TEXT = "text"
+│ +    VISION = "vision"
+│ +    AUDIO = "audio"
+│      TOOL_CALLING = "tool_calling"
+│      STRUCTURED_OUTPUT = "structured_output"
+│      STREAMING = "streaming"
+│ src/yantra/core/contracts.py
+│ @@ -32,6 +32,9 @@
+│
+│      model_config = ConfigDict(extra="forbid", frozen=True)
+│
+│ +    text: bool | None = None
+│ +    vision: bool | None = None
+│ +    audio: bool | None = None
+│      tool_calling: bool | None = None
+│      structured_output: bool | None = None
+│      streaming: bool | None = None
+│ src/yantra/core/contracts.py
+│ @@ -61,6 +61,9 @@
+│      if specific is None:
+│          return baseline
+│      return ProviderCapabilities(
+│ +        text=baseline.text if specific.text is None else specific.text,
+│ +        vision=baseline.vision if specific.vision is None else specific.vision,
+│ +        audio=baseline.audio if specific.audio is None else specific.audio,
+│          tool_calling=(
+│              baseline.tool_calling if specific.tool_calling is None else specific.tool_calling
+│          ),
+│ src/yantra/providers/gateway.py
+│ @@ -8,13 +8,21 @@
+│  from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+│  from contextlib import AbstractContextManager
+│  from dataclasses import dataclass
+│ +from datetime import UTC, datetime
+│  from decimal import Decimal
+│ +from enum import StrEnum
+│  from typing import cast
+│  from uuid import UUID, uuid4
+│
+│  from pydantic import BaseModel, ConfigDict, JsonValue, SecretStr
+│
+│ -from yantra.core.contracts import ModelCapability, ProviderCapabilities, TokenUsage
+│ +from yantra.core.contracts import (
+│ +    CapabilityStatus,
+│ +    ModelCapability,
+│ +    ProviderCapabilities,
+│ +    TokenUsage,
+│ +    merge_capabilities,
+│ +)
+│  from yantra.core.errors import (
+│      ConfigurationError,
+│      CredentialUnavailableError,
+│ src/yantra/providers/gateway.py
+│ @@ -34,7 +34,7 @@
+│      RoutingPolicyError,
+│      UnsupportedCapabilityError,
+│  )
+│ -from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.core.messages import MediaRefContent, Message, MessageRole, TextContent
+│  from yantra.core.tools_schema import ProviderToolSchema
+│  from yantra.observability.gateway_events import GatewayEvent, GatewayEventType
+│  from yantra.providers.attempt_budget import (
+│ src/yantra/providers/gateway.py
+│ @@ -97,6 +97,95 @@
+│      fallback_models: tuple[str, ...] = ()
+│      estimated_cost_usd: Decimal | None = None
+│      provider_reported_cost_usd: Decimal | None = None
+│ +
+│ +
+│ +MAX_CATALOG_PAGE_SIZE = 100
+│ +DEFAULT_CATALOG_PAGE_SIZE = 50
+│ +
+│ +
+│ +class CapabilityDescriptionSource(StrEnum):
+│ +    """Which local metadata contributed to a capability description."""
+│ +
+│ +    ADAPTER = "adapter"
+│ +    ADAPTER_AND_CATALOG = "adapter+catalog"
+│ +
+│ +
+│ +class ModelCapabilityDescription(BaseModel):
+│ +    """Tri-state capabilities and known limits for one configured model.
+│ +
+│ +    The description is built from the registered adapter declaration and, when a
+│ +    still-fresh catalog entry exists, its cached metadata. It never triggers
+│ +    model discovery, network I/O or inference.
+│ +    """
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    provider_id: str = Field(min_length=1, max_length=128)
+│ +    model_id: str = Field(min_length=1, max_length=256)
+│ +    capabilities: ProviderCapabilities
+│ +    context_window_tokens: int | None = Field(default=None, ge=1)
+│ +    max_output_tokens: int | None = Field(default=None, ge=1)
+│ +    source: CapabilityDescriptionSource
+│ +    observed_at: datetime | None = None
+│ +    cached: bool = False
+│ +
+│ +    def status(self, capability: ModelCapability) -> CapabilityStatus:
+│ +        """Return supported/unsupported/unknown; unknown never satisfies a requirement."""
+│ +        return self.capabilities.status(capability)
+│ +
+│ +
+│ +class CatalogPage(BaseModel):
+│ +    """One bounded page of locally discovered catalog metadata."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    provider_id: str = Field(min_length=1, max_length=128)
+│ +    models: tuple[ModelCatalogEntry, ...]
+│ +    next_cursor: str | None = None
+│ +    total: int = Field(ge=0)
+│ +
+│ +
+│ +_MEDIA_CAPABILITY_BY_TOP_LEVEL: dict[str, ModelCapability] = {
+│ +    "image": ModelCapability.VISION,
+│ +    "audio": ModelCapability.AUDIO,
+│ +}
+│ +
+│ +
+│ +def _declared_capabilities(adapter: ModelProvider, model_id: str) -> ProviderCapabilities:
+│ +    """Prefer an explicit model-specific declaration over the adapter default."""
+│ +    capability_resolver = getattr(adapter, "capabilities_for", None)
+│ +    if callable(capability_resolver):
+│ +        candidate_capabilities = capability_resolver(model_id)
+│ +        if isinstance(candidate_capabilities, ProviderCapabilities):
+│ +            return candidate_capabilities
+│ +    return adapter.capabilities
+│ +
+│ +
+│ +def _required_media_capabilities(request: ModelRequest) -> frozenset[ModelCapability]:
+│ +    """Derive capability requirements from typed media blocks, not declarations."""
+│ +    required: set[ModelCapability] = set()
+│ +    for message in request.messages:
+│ +        for block in message.content:
+│ +            if not isinstance(block, MediaRefContent):
+│ +                continue
+│ +            top_level = block.media_type.split("/", 1)[0].lower()
+│ +            capability = _MEDIA_CAPABILITY_BY_TOP_LEVEL.get(top_level)
+│ +            if capability is None:
+│ +                raise UnsupportedCapabilityError(
+│ … omitted 17 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/providers/gateway.py
+│ @@ -14,7 +14,7 @@
+│  from typing import cast
+│  from uuid import UUID, uuid4
+│
+│ -from pydantic import BaseModel, ConfigDict, JsonValue, SecretStr
+│ +from pydantic import BaseModel, ConfigDict, Field, JsonValue, SecretStr
+│
+│  from yantra.core.contracts import (
+│      CapabilityStatus,
+│ src/yantra/providers/gateway.py
+│ @@ -467,6 +467,74 @@
+│                  provider_id=result.provider_id,
+│                  error_code=result.status.value,
+│              )
+│ +        )
+│ +
+│ +    async def describe(self, model: str) -> ModelCapabilityDescription:
+│ +        """Describe one model's declared capabilities without discovery or network I/O.
+│ +
+│ +        Registered adapter declarations are authoritative for what the adapter can
+│ +        encode. A still-fresh catalog entry may refine capabilities and add known
+│ +        context/output limits; an expired or absent entry is never refreshed here.
+│ +        """
+│ +        identifier = ModelIdentifier.parse(model)
+│ +        registration = self.registry.get(identifier.provider_id)
+│ +        adapter_capabilities = _declared_capabilities(
+│ +            registration.adapter, identifier.model_id
+│ +        )
+│ +        entry = await self.catalog.peek(identifier.reference)
+│ +        if entry is None:
+│ +            return ModelCapabilityDescription(
+│ +                provider_id=identifier.provider_id,
+│ +                model_id=identifier.model_id,
+│ +                capabilities=adapter_capabilities,
+│ +                context_window_tokens=adapter_capabilities.context_window_tokens,
+│ +                max_output_tokens=None,
+│ +                source=CapabilityDescriptionSource.ADAPTER,
+│ +                observed_at=None,
+│ +                cached=False,
+│ +            )
+│ +        capabilities = merge_capabilities(adapter_capabilities, entry.capabilities)
+│ +        context_window_tokens = entry.context_window_tokens
+│ +        if context_window_tokens is None:
+│ +            context_window_tokens = capabilities.context_window_tokens
+│ +        return ModelCapabilityDescription(
+│ +            provider_id=identifier.provider_id,
+│ +            model_id=identifier.model_id,
+│ +            capabilities=capabilities,
+│ +            context_window_tokens=context_window_tokens,
+│ +            max_output_tokens=entry.max_output_tokens,
+│ +            source=CapabilityDescriptionSource.ADAPTER_AND_CATALOG,
+│ +            observed_at=entry.last_refreshed_at,
+│ +            cached=True,
+│ +        )
+│ +
+│ +    async def list_models(
+│ +        self,
+│ +        provider_id: str,
+│ +        *,
+│ +        limit: int = DEFAULT_CATALOG_PAGE_SIZE,
+│ +        cursor: str | None = None,
+│ +        refresh: bool = False,
+│ +    ) -> CatalogPage:
+│ +        """List a provider catalog through the bounded, cached catalog.
+│ +
+│ +        Pages are at most ``MAX_CATALOG_PAGE_SIZE`` entries. The cursor is an
+│ +        opaque offset into the current cached listing; callers must not assume it
+│ +        survives an explicit refresh. No inference is requested here.
+│ +        """
+│ +        if isinstance(limit, bool) or not isinstance(limit, int):
+│ +            raise ValueError("limit must be an integer")
+│ +        if limit < 1 or limit > MAX_CATALOG_PAGE_SIZE:
+│ +            raise ValueError(f"limit must be between 1 and {MAX_CATALOG_PAGE_SIZE}")
+│ +        offset = 0 if cursor is None else _catalog_offset(cursor)
+│ +        models = await self.catalog.list_models(provider_id, refresh=refresh)
+│ +        page = models[offset : offset + limit]
+│ +        next_offset = offset + limit
+│ +        return CatalogPage(
+│ +            provider_id=provider_id,
+│ +            models=page,
+│ +            next_cursor=str(next_offset) if next_offset < len(models) else None,
+│ +            total=len(models),
+│          )
+│
+│      async def generate(
+│ src/yantra/providers/gateway.py
+│ @@ -186,6 +186,13 @@
+│      return request.model_copy(
+│          update={"required_capabilities": request.required_capabilities | media_required}
+│      )
+│ +
+│ +
+│ +def _catalog_offset(cursor: str) -> int:
+│ +    """Parse the opaque catalog cursor, rejecting anything but ASCII digits."""
+│ +    if not cursor.isascii() or not cursor.isdigit():
+│ +        raise ValueError("cursor must be a non-negative integer")
+│ +    return int(cursor, 10)
+│
+│
+│  @dataclass(slots=True)
+│ src/yantra/providers/gateway.py
+│ @@ -590,6 +590,7 @@
+│      async def _complete(
+│          self, request: ModelRequest, *, model: str | None, deadline: float
+│      ) -> GatewayResponse:
+│ +        request = _with_media_requirements(request)
+│          loop = asyncio.get_running_loop()
+│          requested_model = model or self.default_model or request.model_id
+│          if requested_model == "auto":
+│ src/yantra/providers/gateway.py
+│ @@ -763,6 +763,7 @@
+│          requested_model = model or self.default_model or request.model_id
+│          if not requested_model:
+│              raise RoutingPolicyError("manually select a model or configure a default_model")
+│ +        request = _with_media_requirements(request)
+│          stream_request = request.model_copy(
+│              update={
+│                  "required_capabilities": request.required_capabilities
+│ src/yantra/providers/gateway.py
+│ @@ -1161,53 +1161,16 @@
+│      async def _check_capabilities(
+│          self, adapter: ModelProvider, request: ModelRequest, identifier: ModelIdentifier
+│      ) -> None:
+│ -        capability_resolver = getattr(adapter, "capabilities_for", None)
+│ -        if callable(capability_resolver):
+│ -            candidate_capabilities = capability_resolver(identifier.model_id)
+│ -            adapter_capabilities = (
+│ -                candidate_capabilities
+│ -                if isinstance(candidate_capabilities, ProviderCapabilities)
+│ -                else adapter.capabilities
+│ -            )
+│ -        else:
+│ -            adapter_capabilities = adapter.capabilities
+│ +        adapter_capabilities = _declared_capabilities(adapter, identifier.model_id)
+│          catalog_entry = await self.catalog.peek(identifier.reference)
+│          if catalog_entry is None:
+│              capabilities = adapter_capabilities
+│          else:
+│ -            catalog_capabilities = catalog_entry.capabilities
+│ -            capabilities = ProviderCapabilities(
+│ -                tool_calling=(
+│ -                    catalog_capabilities.tool_calling
+│ -                    if catalog_capabilities.tool_calling is not None
+│ -                    else adapter_capabilities.tool_calling
+│ -                ),
+│ -                structured_output=(
+│ -                    catalog_capabilities.structured_output
+│ -                    if catalog_capabilities.structured_output is not None
+│ -                    else adapter_capabilities.structured_output
+│ -                ),
+│ -                streaming=(
+│ -                    catalog_capabilities.streaming
+│ -                    if catalog_capabilities.streaming is not None
+│ -                    else adapter_capabilities.streaming
+│ -                ),
+│ -                token_usage=(
+│ -                    catalog_capabilities.token_usage
+│ -                    if catalog_capabilities.token_usage is not None
+│ -                    else adapter_capabilities.token_usage
+│ -                ),
+│ -                cancellation=(
+│ -                    catalog_capabilities.cancellation
+│ -                    if catalog_capabilities.cancellation is not None
+│ -                    else adapter_capabilities.cancellation
+│ -                ),
+│ -                context_window_tokens=(
+│ -                    catalog_entry.context_window_tokens
+│ -                    if catalog_entry.context_window_tokens is not None
+│ -                    else adapter_capabilities.context_window_tokens
+│ -                ),
+│ -            )
+│ +            capabilities = merge_capabilities(adapter_capabilities, catalog_entry.capabilities)
+│ +            if catalog_entry.context_window_tokens is not None:
+│ +                capabilities = capabilities.model_copy(
+│ +                    update={"context_window_tokens": catalog_entry.context_window_tokens}
+│ +                )
+│          missing = missing_capabilities(capabilities, request.required_capabilities)
+│          if missing:
+│              names = ", ".join(sorted(capability.value for capability in missing))
+│ src/yantra/providers/adapters/openai.py
+│ @@ -76,7 +76,7 @@
+│
+│      @property
+│      def capabilities(self) -> ProviderCapabilities:
+│ -        return ProviderCapabilities(streaming=True, token_usage=True)
+│ +        return ProviderCapabilities(text=True, streaming=True, token_usage=True)
+│
+│      def capabilities_for(self, model_id: str) -> ProviderCapabilities:
+│          return merge_capabilities(self.capabilities, self._capability_overrides.get(model_id))
+│ src/yantra/providers/gateway.py
+│ @@ -8,7 +8,7 @@
+│  from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+│  from contextlib import AbstractContextManager
+│  from dataclasses import dataclass
+│ -from datetime import UTC, datetime
+│ +from datetime import datetime
+│  from decimal import Decimal
+│  from enum import StrEnum
+│  from typing import cast
+│ src/yantra/providers/gateway.py
+│ @@ -529,7 +529,7 @@
+│          opaque offset into the current cached listing; callers must not assume it
+│          survives an explicit refresh. No inference is requested here.
+│          """
+│ -        if isinstance(limit, bool) or not isinstance(limit, int):
+│ +        if type(limit) is not int:
+│              raise ValueError("limit must be an integer")
+│          if limit < 1 or limit > MAX_CATALOG_PAGE_SIZE:
+│              raise ValueError(f"limit must be between 1 and {MAX_CATALOG_PAGE_SIZE}")
+│ src/yantra/providers/adapters/anthropic.py
+│ @@ -68,7 +68,7 @@
+│
+│      @property
+│      def capabilities(self) -> ProviderCapabilities:
+│ -        return ProviderCapabilities(streaming=True, token_usage=True)
+│ +        return ProviderCapabilities(text=True, streaming=True, token_usage=True)
+│
+│      def capabilities_for(self, model_id: str) -> ProviderCapabilities:
+│          return merge_capabilities(self.capabilities, self._capability_overrides.get(model_id))
+│ src/yantra/providers/adapters/gemini.py
+│ @@ -69,7 +69,7 @@
+│
+│      @property
+│      def capabilities(self) -> ProviderCapabilities:
+│ -        return ProviderCapabilities(streaming=True, token_usage=True)
+│ +        return ProviderCapabilities(text=True, streaming=True, token_usage=True)
+│
+│      def capabilities_for(self, model_id: str) -> ProviderCapabilities:
+│          return merge_capabilities(self.capabilities, self._capability_overrides.get(model_id))
+│ src/yantra/providers/adapters/ollama.py
+│ @@ -74,7 +74,7 @@
+│
+│      @property
+│      def capabilities(self) -> ProviderCapabilities:
+│ -        return ProviderCapabilities(streaming=True, cancellation=True)
+│ +        return ProviderCapabilities(text=True, streaming=True, cancellation=True)
+│
+│      def capabilities_for(self, model_id: str) -> ProviderCapabilities:
+│          return self._capability_overrides.get(
+│ src/yantra/providers/adapters/openai_compatible.py
+│ @@ -90,6 +90,7 @@
+│              session_header_name=session_header_name,
+│          )
+│          self._default_capabilities = default_capabilities or ProviderCapabilities(
+│ +            text=True,
+│              streaming=True,
+│              token_usage=True,
+│          )
+│ src/yantra/providers/mock.py
+│ @@ -36,6 +36,7 @@
+│              raise ValueError("provider_id must be non-empty")
+│          self._provider_id = provider_id
+│          self._capabilities = capabilities or ProviderCapabilities(
+│ +            text=True,
+│              tool_calling=True,
+│              structured_output=True,
+│              token_usage=True,
+│ src/yantra/providers/adapters/ollama.py
+│ @@ -137,6 +137,7 @@
+│          if not isinstance(context_window, int) or isinstance(context_window, bool):
+│              context_window = None
+│          declared = ProviderCapabilities(
+│ +            text=True,
+│              tool_calling=True if "tools" in capabilities else False if raw is not None else None,
+│              streaming=True,
+│              cancellation=True,
+│ src/yantra/providers/adapters/ollama.py
+│ @@ -416,6 +416,9 @@
+│      override: ProviderCapabilities, discovered: ProviderCapabilities
+│  ) -> ProviderCapabilities:
+│      return ProviderCapabilities(
+│ +        text=discovered.text if override.text is None else override.text,
+│ +        vision=discovered.vision if override.vision is None else override.vision,
+│ +        audio=discovered.audio if override.audio is None else override.audio,
+│          tool_calling=(
+│              discovered.tool_calling if override.tool_calling is None else override.tool_calling
+│          ),
+│ src/yantra/providers/adapters/ollama.py
+│ @@ -126,7 +126,7 @@
+│                  "POST", "api/show", json_body={"model": model_id}, timeout_seconds=5.0
+│              )
+│          except ProviderError:
+│ -            return self._capability_overrides.get(model_id, ProviderCapabilities()), ()
+│ +            return self._capability_overrides.get(model_id, self.capabilities), ()
+│          raw = payload.get("capabilities")
+│          raw_capabilities = cast(list[Any], raw) if isinstance(raw, list) else []
+│          capabilities = tuple(item for item in raw_capabilities if isinstance(item, str))
+│ src/yantra/providers/adapters/common.py
+│ @@ -12,7 +12,7 @@
+│
+│  from yantra.core.contracts import TokenUsage
+│  from yantra.core.errors import ProviderError, ProviderProtocolError, UnsupportedCapabilityError
+│ -from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
+│ +from yantra.core.messages import MediaRefContent, Message, MessageRole, TextContent, ToolCall
+│  from yantra.providers.base import (
+│      FinishReason,
+│      ModelRequest,
+│ src/yantra/providers/adapters/common.py
+│ @@ -223,6 +223,11 @@
+│      """
+│      parts: list[TextContent] = []
+│      for part in message.content:
+│ +        if isinstance(part, MediaRefContent):
+│ +            raise UnsupportedCapabilityError(
+│ +                "provider text transport cannot accept media references",
+│ +                provider_id=provider_id,
+│ +            )
+│          if not isinstance(part, TextContent):
+│              raise UnsupportedCapabilityError(
+│                  f"provider transport supports only text blocks, not {part.kind}",
+│ tests/unit/test_v1_gateway_capabilities.py
+│ @@ -0,0 +1,426 @@
+│ +"""Gateway capability description, bounded catalog listing and media preflight.
+│ +
+│ +Every provider here is a local fixture: there is no network call, credential or
+│ +billable inference. The tests pin the public contract added for dream_build
+│ +sections 5.1-5.4 and 6.1: tri-state descriptions, media-derived hard
+│ +requirements and pagination over the existing cached catalog.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Callable, Sequence
+│ +from datetime import UTC, datetime
+│ +
+│ +import httpx
+│ +import pytest
+│ +
+│ +from yantra.core.contracts import (
+│ +    CapabilityStatus,
+│ +    ModelCapability,
+│ +    ProviderCapabilities,
+│ +    merge_capabilities,
+│ +)
+│ +from yantra.core.errors import (
+│ +    ProviderNotFoundError,
+│ +    ProviderUnavailableError,
+│ +    UnsupportedCapabilityError,
+│ +)
+│ +from yantra.core.messages import MediaRefContent, Message, MessageRole, TextContent
+│ +from yantra.providers.adapters.anthropic import AnthropicAdapter
+│ +from yantra.providers.adapters.gemini import GeminiAdapter
+│ +from yantra.providers.adapters.generic import GenericOpenAICompatibleAdapter
+│ +from yantra.providers.adapters.ollama import OllamaAdapter
+│ +from yantra.providers.adapters.openai import OpenAIAdapter
+│ +from yantra.providers.adapters.openrouter import OpenRouterAdapter
+│ +from yantra.providers.base import ModelProvider, ModelRequest, ModelResponse
+│ +from yantra.providers.catalog import ModelCatalogEntry
+│ +from yantra.providers.gateway import (
+│ +    MAX_CATALOG_PAGE_SIZE,
+│ +    CapabilityDescriptionSource,
+│ +    ModelGateway,
+│ +)
+│ +from yantra.providers.mock import MockProvider
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.routing.policy import ModelRoutingPolicy
+│ +from yantra.security.credentials import CredentialManager
+│ +
+│ +PROVIDER = "media-mock"
+│ +TEXT_ONLY = "text-only"
+│ +VISION_MODEL = "vision-model"
+│ +AUDIO_MODEL = "audio-model"
+│ +
+│ +
+│ +def media_message(
+│ +    media_type: str = "image/png", *, reference: str = "blob://fixture-media"
+│ +) -> Message:
+│ +    return Message(
+│ +        role=MessageRole.USER,
+│ +        content=(
+│ +            TextContent(text="describe this artifact"),
+│ +            MediaRefContent(reference=reference, media_type=media_type, size_bytes=32),
+│ +        ),
+│ +    )
+│ +
+│ +
+│ +def text_message() -> Message:
+│ +    return Message(role=MessageRole.USER, content=(TextContent(text="hello"),))
+│ +
+│ +
+│ +def request(model_id: str, message: Message | None = None) -> ModelRequest:
+│ +    return ModelRequest(model_id=model_id, messages=(message or text_message(),))
+│ +
+│ +
+│ +class CatalogProvider:
+│ +    """Offline adapter with private discovery and a request counter."""
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        provider_id: str,
+│ … omitted 348 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_gateway_capabilities.py
+│ @@ -116,10 +116,11 @@
+│      )
+│
+│
+│ -def gateway_for(provider: CatalogProvider, **policy: object) -> ModelGateway:
+│ +def gateway_for(
+│ +    provider: CatalogProvider, routing_policy: ModelRoutingPolicy | None = None
+│ +) -> ModelGateway:
+│      registry = ProviderRegistry()
+│      registry.register(provider)
+│ -    routing_policy = ModelRoutingPolicy(**policy) if policy else None
+│      return ModelGateway(registry, routing_policy=routing_policy)
+│
+│
+│ tests/unit/test_v1_gateway_capabilities.py
+│ @@ -275,7 +275,7 @@
+│          automatic_enabled=True,
+│          automatic_model_order=(f"{PROVIDER}/{TEXT_ONLY}", f"{PROVIDER}/{VISION_MODEL}"),
+│      ).approve()
+│ -    gateway = gateway_for(provider, **policy.model_dump())
+│ +    gateway = gateway_for(provider, policy)
+│
+│      response = await gateway.complete(
+│          request(VISION_MODEL, media_message()), model="auto"
+│ tests/unit/test_v1_gateway_capabilities.py
+│ @@ -247,18 +247,19 @@
+│
+│
+│  async def test_text_only_request_needs_no_new_capability_declaration() -> None:
+│ +    text_only_request = request(f"{PROVIDER}/{TEXT_ONLY}")
+│      provider = MockProvider(
+│ -        [MockProvider.text_response(request(f"{PROVIDER}/{TEXT_ONLY}"), "ok")],
+│ +        [MockProvider.text_response(text_only_request, "ok")],
+│          provider_id=PROVIDER,
+│      )
+│      registry = ProviderRegistry()
+│      registry.register(provider)
+│      gateway = ModelGateway(registry)
+│
+│ -    response = await gateway.complete(request(f"{PROVIDER}/{TEXT_ONLY}"))
+│ +    response = await gateway.complete(text_only_request)
+│
+│      assert response.selected_model == f"{PROVIDER}/{TEXT_ONLY}"
+│ -    assert len(provider.requests) == 1
+│ +    assert provider.capabilities.text is True
+│      assert provider.requests[0].required_capabilities == frozenset()
+│
+│
+│ tests/unit/test_v1_gateway_capabilities.py
+│ @@ -249,7 +249,7 @@
+│  async def test_text_only_request_needs_no_new_capability_declaration() -> None:
+│      text_only_request = request(f"{PROVIDER}/{TEXT_ONLY}")
+│      provider = MockProvider(
+│ -        [MockProvider.text_response(text_only_request, "ok")],
+│ +        [MockProvider.text_response(text_only_request, "ok", provider_id=PROVIDER)],
+│          provider_id=PROVIDER,
+│      )
+│      registry = ProviderRegistry()
+│ docs/specifications/model-provider-contract.md
+│ @@ -2,7 +2,15 @@
+│
+│  An adapter implements the async `ModelProvider` contract (`provider_id`, declared `ProviderCapabilities`, and `complete(ModelRequest)`); streaming is an optional `StreamingModelProvider` contract. Catalog discovery and credential validation are optional adapter methods. Request includes normalized messages/content blocks, model selection, capability requirements, generation settings, output schema if supported, request ID, and deadline. Response preserves provider/model/request identity, content blocks, tool proposals, finish reason, nullable token usage, and only allowlisted metadata.
+│
+│ -Capability set is explicit and deployment-specific: streaming, tool calls, structured output, cancellation, context limit, and usage may be unknown. Unknown does not mean supported; a required capability must be positively declared and otherwise fails before sending. An assistant response may contain no visible text when it has tool calls or non-empty provider-namespaced reasoning metadata; the adapter must not fabricate text. Refusal-only chat responses normalize the provider's visible refusal text. An otherwise empty response remains a protocol error with field/type diagnostics. Provider fallback is an explicitly approved gateway policy, never implicit adapter behavior. Credentials resolve at call time from a secret source and are excluded from persistence/logging. Provider errors map to stable typed categories: authentication, authorization, quota/rate-limit, timeout, unavailable/network, invalid request, model unavailable, unsupported capability, refusal, and unknown. YANTRA-002 provider HTTP tests use mocks; no live-compatibility claim is made.
+│ +Capability set is explicit and deployment-specific: text, vision, audio, streaming, tool calls, structured output, cancellation, context limit, and usage may be unknown. Unknown does not mean supported; a required capability must be positively declared and otherwise fails before sending. An assistant response may contain no visible text when it has tool calls or non-empty provider-namespaced reasoning metadata; the adapter must not fabricate text. Refusal-only chat responses normalize the provider's visible refusal text. An otherwise empty response remains a protocol error with field/type diagnostics. Provider fallback is an explicitly approved gateway policy, never implicit adapter behavior. Credentials resolve at call time from a secret source and are excluded from persistence/logging. Provider errors map to stable typed categories: authentication, authorization, quota/rate-limit, timeout, unavailable/network, invalid request, model unavailable, unsupported capability, refusal, and unknown. YANTRA-002 provider HTTP tests use mocks; no live-compatibility claim is made.
+│ +
+│ +## Capability description, bounded catalog listing and media preflight
+│ +
+│ +`ModelGateway.describe(model)` returns a `ModelCapabilityDescription` for one configured model without discovery, network I/O or inference. It exposes the registered adapter declaration (including `text`, `vision`, `audio`) as tri-state values, an optional still-fresh cached catalog refinement, known context-window and output limits, `source` (`adapter` or `adapter+catalog`), `observed_at`, and `cached`. `ModelCapabilityDescription.status(capability)` returns supported, unsupported or unknown; unknown never satisfies a hard requirement.
+│ +
+│ +`ModelGateway.list_models(provider_id, limit=50, cursor=None, refresh=False)` pages through the existing cached `ModelCatalog`. Pages are capped at 100 entries, `total` reports the current listing size, and `next_cursor` is an opaque offset that is only valid for the current cache generation; `refresh=True` is the explicit refresh path. Listing performs catalog discovery through the registered adapter, never model inference, and reuses the cache across pages.
+│ +
+│ +Requests containing a typed `MediaRefContent` block derive a hard capability requirement from the block itself, independently of the caller's declared `required_capabilities`: `image/*` requires `vision`, `audio/*` requires `audio`. Any other media kind is rejected as unsupported. The gateway applies this requirement before automatic selection, manual selection and every approved fallback candidate, so a text-only or unknown-capability route fails before admission or dispatch instead of dropping the block or forwarding an opaque reference. An adapter that positively declares `vision` or `audio` receives the typed media block unchanged. Built-in adapters declare `text=True` only and reject media references in the shared text serializer; they never claim image or audio encoding they do not implement.
+│
+│  Stream transports apply their byte ceiling to wire-decoded bytes as they arrive, before any line or SSE frame is retained or decoded, so an unterminated line or frame cannot exceed the limit by buffering until end of stream. Lines are split on LF, CRLF, or CR, fragmented UTF-8 and delimiters may span chunks, a final partial line is emitted at end of stream, and SSE comments/event fields are ignored while multiple `data:` lines join into one frame. Invalid UTF-8 and over-limit streams raise the typed provider protocol error without echoing stream contents. OpenAI-compatible, Gemini and Anthropic SSE adapters share this decoder, and the Ollama NDJSON stream uses the same bounded line reader. For HTTPX streams, response setup and body reads share a monotonic deadline. The timeout is active during those operations, so expiration does not cancel consumer code between events.
+│
+Implemented the F02 gateway capability/discovery contract and media preflight. No commit, push, or deploy.
+
+Changed files
+- src/yantra/core/contracts.py:13 — added `ModelCapability.TEXT/VISION/AUDIO`.
+- src/yantra/core/contracts.py:35 — `ProviderCapabilities` now exposes tri-state `text`, `vision`, `audio`.
+- src/yantra/core/contracts.py:56 — `merge_capabilities` carries the three new fields while preserving unknown-vs-supported semantics.
+- src/yantra/providers/gateway.py:113 — new `ModelCapabilityDescription` with `.status()`; `CapabilityDescriptionSource`.
+- src/yantra/providers/gateway.py:137 — new bounded `CatalogPage`.
+- src/yantra/providers/gateway.py:164 — media blocks (`MediaRefContent`) derive hard requirements: `image/*` → vision, `audio/*` → audio; other kinds raise `UnsupportedCapabilityError`.
+- src/yantra/providers/gateway.py:181 — request enrichment applied before routing (used at :591 complete, :764 stream).
+- src/yantra/providers/gateway.py:479 — `ModelGateway.describe()` reads adapter declaration + fresh cached catalog only (`peek`), no discovery/network/inference.
+- src/yantra/providers/gateway.py:516 — `ModelGateway.list_models()` bounded to 100/page (default 50), opaque offset cursor, explicit `refresh` only.
+- src/yantra/providers/gateway.py:1159 — capability check now reuses `merge_capabilities` and model-specific declarations.
+- src/yantra/providers/adapters/common.py:228 — shared text serializer explicitly denies media references.
+- Built-in text declarations: openai.py:79, anthropic.py:71, gemini.py:72, ollama.py:77/139, openai_compatible.py:92, mock.py:38. Ollama’s local merge at :418 preserves the new fields.
+- tests/unit/test_v1_gateway_capabilities.py:1 — 21 offline tests covering cached/uncached describe, tri-state, merge, unknown capability, image/audio/manual/auto/fallback, unknown media kinds, built-in adapter denial, bounded pagination.
+- docs/specifications/model-provider-contract.md:7 — documents describe, bounded listing, and media preflight.
+
+Checks (active uv interpreter)
+- `uv run pytest tests/unit/test_v1_gateway_capabilities.py -q` → 21 passed.
+- Gateway/provider/conformance selection (20 files, includes new suite) → 375 passed.
+- `uv run pytest -q --ignore=tests/unit/test_v1_gateway_fallback_lineage.py` → 756 passed.
+- Full `uv run pytest -q` → 6 failed, 756 passed. All 6 are in the untracked, concurrent `tests/unit/test_v1_gateway_fallback_lineage.py` and fail with `TypeError: ModelGateway.__init__() got an unexpected keyword argument 'fallback_authority'` — an external in-progress workstream, not this change.
+- `uv run ruff check .` → passed. `uv run ruff format --check .` → 131 files already formatted.
+- `uv run pyright` (strict, src) → 0 errors, 0 warnings.
+
+Assumptions
+- New capability fields default to `None` (unknown) so existing adapter declarations remain unchanged; built-ins declare only `text=True`, never `vision`/`audio`.
+- Any `MediaRefContent` whose top-level MIME type is not `image` or `audio` is rejected as unsupported media.
+- Listing cursor is an opaque decimal offset valid only for the current cache generation; `refresh=True` is the explicit refresh path.
+- Invalid `limit`/`cursor` raise `ValueError`; unknown providers raise `ProviderNotFoundError`.
+
+Skipped / remaining limits
+- No image or audio encoding was added; `vision`/`audio` are declarations a configured custom adapter can opt into.
+- Auto-routing with no media-capable eligible model surfaces `RoutingPolicyError` rather than `UnsupportedCapabilityError`.
+- No live provider checks, `uv build`, commit, push or deploy were performed. `dream_build.md` was left untouched.
+
+LANE NOTES: Capability semantics are centralized in `_declared_capabilities`/`merge_capabilities`; `describe` must stay on `catalog.peek` to remain offline. Media constraints are derived before selection, so routing and fallback automatically honor them. A concurrent workstream is adding `fallback_authority`/lineage support to the same gateway.
+
+session_id: local-d81ab1603f6d4a4f8585a5623a7cf1c814b707adcf15ec26990b965ae7706522
+EXIT=0

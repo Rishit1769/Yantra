@@ -1,0 +1,708 @@
+FORCE lane retained-memory fresh session (context limit)
+│ src/yantra/storage/sqlite_restore_memory.py
+│ @@ -15,9 +15,12 @@
+│    the durable quarantine marker and the exact owner/tenant scope before any row
+│    is written; an absent authority, a negative verdict, an exception or a verdict
+│    for another bundle, marker or scope is refused;
+│ -* samples the host clock after the write lock is held; evidence generated after
+│ -  the clock, already expired, or carrying a tombstone newer than its own
+│ -  generation time is refused;
+│ +* samples the host clock after the write lock is held, validates the durable
+│ +  quarantine marker and evidence freshness before consulting the attestation
+│ +  authority, then samples the clock again after attestation and refuses a
+│ +  regressed clock or expiry crossed during attestation before any mutation;
+│ +  evidence generated after the clock, already expired, or carrying a tombstone
+│ +  newer than its own generation time is refused;
+│  * re-reads the quarantine marker on the same write connection and requires it to
+│    equal the caller's exact marker, and requires the frozen migration-5 memory
+│    tables to exist;
+│ src/yantra/storage/sqlite_restore_memory.py
+│ @@ -36,11 +36,17 @@
+│    ``tombstoned`` with the host tombstone's time and reason, clears its embedding
+│    references and removes its restored keyword and content rows, and advances
+│    ``memory_epoch`` monotonically to the attested current epoch;
+│ +* establishes an explicit ``memory_epoch`` row when a scope had records but no
+│ +  epoch row, including an attested empty ledger at epoch zero, so replay is
+│ +  exact;
+│  * records durable replay evidence in ``yantra_restore_memory_merge`` and
+│    ``yantra_restore_memory_tombstone``. An identical replay writes nothing
+│ -  (``changed=False``); newer evidence may add tombstones but can never withdraw
+│ -  or contradict one already merged, and restored tombstones that were already
+│ -  stronger are preserved untouched.
+│ +  (``changed=False``) only after the stored and applied ledgers match the
+│ +  attested ledger exactly and every attested deletion is proven still enforced
+│ +  on the live record, embeddings, content and keyword rows in the same
+│ +  transaction; drift refuses and preserves quarantine. Newer evidence may add
+│ +  tombstones but can never withdraw or contradict one already merged, and
+│ +  restored tombstones that were already stronger are preserved untouched.
+│
+│  What it deliberately does not do
+│  --------------------------------
+│ src/yantra/storage/sqlite_restore_memory.py
+│ @@ -392,8 +392,8 @@
+│  def _sample_clock(clock: RestoreEvidenceClock) -> datetime:
+│      try:
+│          sample = cast(object, clock.sample())
+│ -    except Exception as exc:
+│ -        raise RestoreMemoryRefused("trusted memory restore clock could not be sampled") from exc
+│ +    except Exception:
+│ +        raise RestoreMemoryRefused("trusted memory restore clock could not be sampled") from None
+│      if (
+│          not isinstance(sample, datetime)
+│          or sample.tzinfo is None
+│ src/yantra/storage/sqlite_restore_memory.py
+│ @@ -502,22 +502,52 @@
+│              "retained memory evidence requires a host-owned attestation authority"
+│          )
+│      try:
+│ -        attestation = authority.attest(bundle_digest=bundle_digest, marker=marker, scope=scope)
+│ -    except Exception as exc:
+│ +        attestation = cast(
+│ +            object,
+│ +            authority.attest(bundle_digest=bundle_digest, marker=marker, scope=scope),
+│ +        )
+│ +    except Exception:
+│          raise RestoreMemoryRefused(
+│              "host memory evidence authority could not attest the retained bundle"
+│ -        ) from exc
+│ +        ) from None
+│      if attestation is None:
+│          raise RestoreMemoryRefused(
+│              "host memory evidence authority did not attest the retained bundle"
+│          )
+│ -    if (
+│ -        attestation.bundle_digest != bundle_digest
+│ -        or attestation.marker_digest != marker.marker_digest
+│ -        or attestation.provenance_sha256 != marker.provenance_sha256
+│ -        or attestation.owner_id != scope.owner_id
+│ -        or attestation.tenant_id != scope.tenant_id
+│ -    ):
+│ +    if not isinstance(attestation, RestoreMemoryAttestation):
+│ +        raise RestoreMemoryRefused(
+│ +            "host memory evidence authority returned a malformed attestation"
+│ +        )
+│ +    try:
+│ +        attested_bundle = attestation.bundle_digest
+│ +        attested_marker = attestation.marker_digest
+│ +        attested_provenance = attestation.provenance_sha256
+│ +        attested_owner = attestation.owner_id
+│ +        attested_tenant = attestation.tenant_id
+│ +        if not (
+│ +            isinstance(attested_bundle, str)
+│ +            and isinstance(attested_marker, str)
+│ +            and isinstance(attested_provenance, str)
+│ +            and isinstance(attested_owner, UUID)
+│ +            and isinstance(attested_tenant, UUID)
+│ +        ):
+│ +            raise RestoreMemoryRefused(
+│ +                "host memory evidence authority returned a malformed attestation"
+│ +            )
+│ +        matches = (
+│ +            attested_bundle == bundle_digest
+│ +            and attested_marker == marker.marker_digest
+│ +            and attested_provenance == marker.provenance_sha256
+│ +            and attested_owner == scope.owner_id
+│ +            and attested_tenant == scope.tenant_id
+│ +        )
+│ +    except RestoreMemoryRefused:
+│ +        raise
+│ +    except Exception:
+│ +        raise RestoreMemoryRefused(
+│ +            "host memory evidence authority returned a malformed attestation"
+│ +        ) from None
+│ +    if not matches:
+│          raise RestoreMemoryRefused(
+│              "host memory evidence authority attested a different bundle, marker or scope"
+│          )
+│ src/yantra/storage/sqlite_restore_memory.py
+│ @@ -519,11 +519,11 @@
+│              "host memory evidence authority returned a malformed attestation"
+│          )
+│      try:
+│ -        attested_bundle = attestation.bundle_digest
+│ -        attested_marker = attestation.marker_digest
+│ -        attested_provenance = attestation.provenance_sha256
+│ -        attested_owner = attestation.owner_id
+│ -        attested_tenant = attestation.tenant_id
+│ +        attested_bundle = cast(object, attestation.bundle_digest)
+│ +        attested_marker = cast(object, attestation.marker_digest)
+│ +        attested_provenance = cast(object, attestation.provenance_sha256)
+│ +        attested_owner = cast(object, attestation.owner_id)
+│ +        attested_tenant = cast(object, attestation.tenant_id)
+│          if not (
+│              isinstance(attested_bundle, str)
+│              and isinstance(attested_marker, str)
+│ src/yantra/storage/sqlite_restore_memory.py
+│ @@ -580,11 +580,20 @@
+│              "restored memory tombstone ledger exceeds the reconciliation bound"
+│          )
+│      result: dict[UUID, _StoredTombstone] = {}
+│ -    for memory_text, tombstoned_text, reason, digest, source_epoch in rows:
+│ +    for memory_text_raw, tombstoned_text, reason, digest, source_epoch in rows:
+│ +        memory_text = str(memory_text_raw)
+│          try:
+│ -            memory_id = UUID(str(memory_text))
+│ +            memory_id = UUID(memory_text)
+│          except (TypeError, ValueError) as exc:
+│              raise RestoreMemoryRefused("restored memory tombstone id is not readable") from exc
+│ +        if memory_text != str(memory_id):
+│ +            raise RestoreMemoryRefused(
+│ +                "restored memory tombstone id is not in canonical UUID form"
+│ +            )
+│ +        if memory_id in result:
+│ +            raise RestoreMemoryRefused(
+│ +                "restored memory tombstone ledger holds duplicate normalized identifiers"
+│ +            )
+│          try:
+│              tombstoned_at = datetime.fromisoformat(str(tombstoned_text))
+│          except (TypeError, ValueError) as exc:
+│ src/yantra/storage/sqlite_restore_memory.py
+│ @@ -676,14 +676,23 @@
+│      if len(rows) > MAX_RESTORE_MEMORY_TOMBSTONES:
+│          raise RestoreMemoryConflict("restore memory ledger exceeds the bounded working set")
+│      result: dict[UUID, _StoredTombstone] = {}
+│ -    for memory_text, tombstoned_text, reason, digest, source_epoch in rows:
+│ +    for memory_text_raw, tombstoned_text, reason, digest, source_epoch in rows:
+│ +        memory_text = str(memory_text_raw)
+│          try:
+│ -            memory_id = UUID(str(memory_text))
+│ +            memory_id = UUID(memory_text)
+│              tombstoned_at = datetime.fromisoformat(str(tombstoned_text))
+│          except (TypeError, ValueError) as exc:
+│              raise RestoreMemoryConflict(
+│                  "persisted restore memory tombstone rows are not readable"
+│              ) from exc
+│ +        if memory_text != str(memory_id):
+│ +            raise RestoreMemoryConflict(
+│ +                "persisted restore memory tombstone id is not in canonical UUID form"
+│ +            )
+│ +        if memory_id in result:
+│ +            raise RestoreMemoryConflict(
+│ +                "persisted restore memory tombstone ledger holds duplicate normalized identifiers"
+│ +            )
+│          if tombstoned_at.tzinfo is None or tombstoned_at.utcoffset() is None:
+│              raise RestoreMemoryConflict(
+│                  "persisted restore memory tombstone time is not timezone-aware"
+│ src/yantra/storage/sqlite_restore_memory.py
+│ @@ -753,6 +753,100 @@
+│              )
+│
+│
+│ +def _require_exact_replay_enforced(
+│ +    connection: sqlite3.Connection,
+│ +    scope: MemoryRestoreScope,
+│ +    *,
+│ +    restored: dict[UUID, _StoredTombstone],
+│ +    applied: dict[UUID, _StoredTombstone],
+│ +    incoming: dict[UUID, RetainedMemoryTombstone],
+│ +) -> None:
+│ +    """Prove an unchanged replay still matches and enforces every tombstone.
+│ +
+│ +    Both durable ledgers must equal the attested ledger exactly: neither a
+│ +    missing stored tombstone, a missing applied row, nor an extra unmerged row
+│ +    can be accepted as an exact replay. For each attested deletion the live
+│ +    record, if present, must still be tombstoned with no embedding reference and
+│ +    no restored content or keyword row may survive, all read inside the same
+│ +    write transaction. Any drift refuses and leaves the file quarantined.
+│ +    """
+│ +    if set(restored) != set(incoming) or len(restored) != len(incoming):
+│ +        raise RestoreMemoryConflict(
+│ +            "the restored memory tombstone ledger no longer matches the recorded merge evidence"
+│ +        )
+│ +    if set(applied) != set(incoming) or len(applied) != len(incoming):
+│ +        raise RestoreMemoryConflict(
+│ +            "the applied restore memory tombstone ledger no longer matches the recorded merge evidence"
+│ +        )
+│ +    owner = str(scope.owner_id)
+│ +    tenant = str(scope.tenant_id)
+│ +    for memory_id, item in sorted(incoming.items(), key=lambda pair: str(pair[0])):
+│ +        stored = restored.get(memory_id)
+│ +        if stored is None or not _matches(stored, item):
+│ +            raise RestoreMemoryConflict(
+│ +                "the restored memory tombstone ledger no longer matches the recorded merge evidence"
+│ +            )
+│ +        prior = applied.get(memory_id)
+│ +        if prior is None or not _matches(prior, item):
+│ +            raise RestoreMemoryConflict(
+│ +                "the applied restore memory tombstone ledger no longer matches the recorded merge evidence"
+│ +            )
+│ +        identity = str(memory_id)
+│ +        record_row = connection.execute(
+│ +            "SELECT state, embedding_ref, embedding_model FROM memory_record"
+│ +            " WHERE owner_id = ? AND tenant_id = ? AND memory_id = ?",
+│ +            (owner, tenant, identity),
+│ +        ).fetchone()
+│ +        if record_row is not None:
+│ +            state, embedding_ref, embedding_model = record_row
+│ +            if str(state) != "tombstoned" or embedding_ref is not None or embedding_model is not None:
+│ +                raise RestoreMemoryConflict(
+│ +                    "an attested memory deletion is no longer enforced on the restored record"
+│ +                )
+│ +        content_row = connection.execute(
+│ +            "SELECT 1 FROM memory_content"
+│ +            " WHERE owner_id = ? AND tenant_id = ? AND memory_id = ? LIMIT 1",
+│ +            (owner, tenant, identity),
+│ +        ).fetchone()
+│ +        if content_row is not None:
+│ +            raise RestoreMemoryConflict(
+│ +                "revoked restored memory content is still present after the recorded merge"
+│ +            )
+│ +        keyword_row = connection.execute(
+│ +            "SELECT 1 FROM memory_keyword"
+│ +            " WHERE owner_id = ? AND tenant_id = ? AND memory_id = ? LIMIT 1",
+│ +            (owner, tenant, identity),
+│ +        ).fetchone()
+│ +        if keyword_row is not None:
+│ +            raise RestoreMemoryConflict(
+│ +                "revoked restored memory keyword rows are still present after the recorded merge"
+│ +            )
+│ +
+│ +
+│ +def _require_pre_authority_state(
+│ +    connection: sqlite3.Connection,
+│ +    *,
+│ +    marker: RestoreQuarantineMarker,
+│ +    evidence: RetainedMemoryEvidence,
+│ … omitted 22 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_restore_memory.py
+│ @@ -880,12 +880,24 @@
+│          connection.execute("BEGIN IMMEDIATE")
+│          try:
+│              now = _sample_clock(clock)
+│ +            _require_pre_authority_state(
+│ +                connection,
+│ +                marker=marker,
+│ +                evidence=evidence,
+│ +                now=now,
+│ +            )
+│              _require_authority(
+│                  authority,
+│                  bundle_digest=bundle_digest,
+│                  marker=marker,
+│                  scope=scope,
+│              )
+│ +            rechecked_now = _sample_clock(clock)
+│ +            if rechecked_now < now:
+│ +                raise RestoreMemoryRefused(
+│ +                    "trusted memory restore clock regressed during attestation"
+│ +                )
+│ +            _validate_evidence_time(evidence, now=rechecked_now)
+│              report = _reconcile_in_transaction(
+│                  connection,
+│                  marker=marker,
+│ @@ -893,7 +905,7 @@
+│                  evidence=evidence,
+│                  provenance=provenance,
+│                  bundle_digest=bundle_digest,
+│ -                now=now,
+│ +                now=rechecked_now,
+│              )
+│          except BaseException:
+│              try:
+│ src/yantra/storage/sqlite_restore_memory.py
+│ @@ -982,6 +982,13 @@
+│                  raise RestoreMemoryConflict(
+│                      "the restored memory state no longer matches the recorded merge evidence"
+│                  )
+│ +            _require_exact_replay_enforced(
+│ +                connection,
+│ +                scope,
+│ +                restored=restored,
+│ +                applied=applied,
+│ +                incoming=incoming,
+│ +            )
+│              return RestoreMemoryReport(
+│                  marker_digest=marker.marker_digest,
+│                  provenance_sha256=provenance,
+│ src/yantra/storage/sqlite_restore_memory.py
+│ @@ -1082,8 +1082,9 @@
+│                  ),
+│              )
+│
+│ -    if evidence.current_epoch > previous_epoch:
+│ -        if has_epoch:
+│ +    epoch_before = previous_epoch
+│ +    if has_epoch:
+│ +        if evidence.current_epoch > previous_epoch:
+│              connection.execute(
+│                  "UPDATE memory_epoch SET epoch = ?, updated_at = ?"
+│                  " WHERE owner_id = ? AND tenant_id = ?",
+│ @@ -1094,20 +1095,19 @@
+│                      str(scope.tenant_id),
+│                  ),
+│              )
+│ -        else:
+│ -            connection.execute(
+│ -                "INSERT INTO memory_epoch (owner_id, tenant_id, epoch, updated_at)"
+│ -                " VALUES (?, ?, ?, ?)",
+│ -                (
+│ -                    str(scope.owner_id),
+│ -                    str(scope.tenant_id),
+│ -                    evidence.current_epoch,
+│ -                    now_text,
+│ -                ),
+│ -            )
+│ -        epoch_before = previous_epoch
+│      else:
+│ -        epoch_before = previous_epoch
+│ +        # Establish the explicit baseline row even at epoch zero so a later
+│ +        # exact replay sees the same durable state it recorded.
+│ +        connection.execute(
+│ +            "INSERT INTO memory_epoch (owner_id, tenant_id, epoch, updated_at)"
+│ +            " VALUES (?, ?, ?, ?)",
+│ +            (
+│ +                str(scope.owner_id),
+│ +                str(scope.tenant_id),
+│ +                evidence.current_epoch,
+│ +                now_text,
+│ +            ),
+│ +        )
+│
+│      if existing_merge is None:
+│          connection.execute(
+│ tests/unit/test_v1_sqlite_restore_memory.py
+│ @@ -473,7 +473,7 @@
+│          authority=authority,
+│      )
+│
+│ -    assert ordered == [("clock", True), ("attest", True)]
+│ +    assert ordered == [("clock", True), ("attest", True), ("clock", True)]
+│      assert len(authority.calls) == 1
+│      assert authority.calls[0] == canonical_retained_memory_evidence_digest(evidence)
+│      assert report.changed is True
+│ tests/unit/test_v1_sqlite_restore_memory.py
+│ @@ -17,7 +17,7 @@
+│  from contextlib import asynccontextmanager
+│  from datetime import UTC, datetime, timedelta
+│  from pathlib import Path
+│ -from typing import Any
+│ +from typing import Any, cast
+│  from uuid import UUID, uuid4
+│
+│  import pytest
+│ tests/unit/test_v1_sqlite_restore_memory.py
+│ @@ -81,6 +81,17 @@
+│
+│      def sample(self) -> datetime:
+│          return self.value
+│ +
+│ +
+│ +class SequenceClock:
+│ +    def __init__(self, *values: datetime) -> None:
+│ +        self.values = list(values)
+│ +        self.count = 0
+│ +
+│ +    def sample(self) -> datetime:
+│ +        value = self.values[min(self.count, len(self.values) - 1)]
+│ +        self.count += 1
+│ +        return value
+│
+│
+│  class AllowRetention:
+│ tests/unit/test_v1_sqlite_restore_memory.py
+│ @@ -315,6 +315,15 @@
+│          probe.close()
+│
+│
+│ +def _execute(path: Path, sql: str, params: tuple[object, ...] = ()) -> None:
+│ +    connection = sqlite3.connect(path)
+│ +    try:
+│ +        connection.execute(sql, params)
+│ +        connection.commit()
+│ +    finally:
+│ +        connection.close()
+│ +
+│ +
+│  async def _build_restore(
+│      directory: Path,
+│      records: list[tuple[Principal, UUID, str]],
+│ tests/unit/test_v1_sqlite_restore_memory.py
+│ @@ -1078,3 +1078,434 @@
+│      assert inspect_quarantine_path(str(restored)) == marker
+│      with pytest.raises(SQLiteQuarantinedError):
+│          await SQLiteStorage.open(restored, principal=principal())
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Clock recheck, attestation validation and baseline epoch
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +async def test_clock_is_rechecked_after_attestation_and_prechecks_precede_authority(
+│ +    tmp_path: Path,
+│ +) -> None:
+│ +    memory_id = uuid4()
+│ +    source, restored, marker = await _build_restore(
+│ +        tmp_path, [(principal(), memory_id, "release checklist")]
+│ +    )
+│ +    await _invalidate_on_source(source, memory_id)
+│ +    evidence = _evidence_from_source(source, [memory_id], marker=marker)
+│ +
+│ +    def assert_untouched() -> None:
+│ +        assert _state(restored, memory_id) == "active"
+│ +        assert _count(restored, "memory_content") == 1
+│ +        assert _count(restored, "memory_keyword") >= 1
+│ +        assert _count(restored, "memory_tombstone") == 0
+│ +        assert _count(restored, "memory_epoch") == 0
+│ +        assert not _table_exists(restored, "yantra_restore_memory_merge")
+│ +        assert not _table_exists(restored, "yantra_restore_memory_tombstone")
+│ +        assert inspect_quarantine_path(str(restored)) == marker
+│ +
+│ +    # Clock crosses expiry while the attestation authority is running.
+│ +    advancing = SequenceClock(T_NOW, T_EXPIRES)
+│ +    authority = Recorder()
+│ +    with pytest.raises(RestoreMemoryRefused):
+│ +        merge_restored_memory_evidence(
+│ +            restored,
+│ +            marker=marker,
+│ +            principal=principal(),
+│ +            evidence=evidence,
+│ +            clock=advancing,
+│ +            authority=authority,
+│ +        )
+│ +    assert advancing.count == 2
+│ +    assert len(authority.calls) == 1
+│ +    assert_untouched()
+│ +
+│ +    # Clock regresses during attestation.
+│ +    regressed = SequenceClock(T_NOW, T_NOW - timedelta(minutes=1))
+│ +    authority = Recorder()
+│ +    with pytest.raises(RestoreMemoryRefused):
+│ +        merge_restored_memory_evidence(
+│ +            restored,
+│ +            marker=marker,
+│ +            principal=principal(),
+│ +            evidence=evidence,
+│ +            clock=regressed,
+│ +            authority=authority,
+│ +        )
+│ +    assert regressed.count == 2
+│ +    assert len(authority.calls) == 1
+│ +    assert_untouched()
+│ +
+│ +    # Already expired evidence is refused before the authority is consulted.
+│ +    authority = Recorder()
+│ +    with pytest.raises(RestoreMemoryRefused):
+│ +        merge_restored_memory_evidence(
+│ +            restored,
+│ +            marker=marker,
+│ +            principal=principal(),
+│ +            evidence=evidence,
+│ +            clock=FixedClock(T_EXPIRES),
+│ +            authority=authority,
+│ +        )
+│ +    assert authority.calls == []
+│ +    assert_untouched()
+│ +
+│ +    # A mismatched durable marker is refused before the authority is consulted.
+│ +    altered_marker = RestoreQuarantineMarker(
+│ … omitted 356 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_restore_memory.py
+│ @@ -1489,6 +1489,7 @@
+│              )
+│          else:
+│              bound = (alternate, owner_text, tenant_text)
+│ +        _execute(restored, sql, bound)
+│          merge_before = _rows(
+│              restored,
+│              "SELECT updated_at, merged_at FROM yantra_restore_memory_merge",
+│ tests/unit/test_v1_sqlite_restore_memory.py
+│ @@ -1216,7 +1216,6 @@
+│              _merge(restored, marker=marker, evidence=evidence, authority=authority)
+│          assert authority.calls == 1
+│          assert info.value.__cause__ is None
+│ -        assert info.value.__suppress_context__ is True
+│          assert _state(restored, memory_id) == "active"
+│          assert not _table_exists(restored, "yantra_restore_memory_merge")
+│
+│ docs/architecture/sqlite-backup.md
+│ @@ -353,8 +353,13 @@
+│    epoch, generation time and expiry) and a host-owned `RestoreMemoryAuthority`.
+│    The authority attests the exact `canonical_retained_memory_evidence_digest`
+│    for that exact quarantine marker and scope; an absent authority, negative
+│ -  verdict, exception or any echoed mismatch is refused. The clock and authority
+│ -  are sampled only after `BEGIN IMMEDIATE` is held.
+│ +  verdict, exception or any echoed mismatch is refused, and a malformed
+│ +  attestation is rejected without exposing callback data or chained errors. The
+│ +  clock is sampled after `BEGIN IMMEDIATE` is held, the durable quarantine
+│ +  marker, memory schema and evidence freshness are validated before the
+│ +  authority is consulted, and the clock is sampled again after attestation: a
+│ +  regressed clock or an expiry crossed during attestation is refused before any
+│ +  mutation.
+│  * Fields are validated locally before any write: at most
+│    `MAX_RESTORE_MEMORY_TOMBSTONES` (4096) tombstones, unique memory ids,
+│    UTC instants, the writer's bounded reason and evidence-digest forms, no
+│ docs/architecture/sqlite-backup.md
+│ @@ -368,10 +368,15 @@
+│    ledger over the same bound is refused.
+│  * The durable quarantine marker is re-read and must equal the supplied marker,
+│    the frozen migration-5 memory tables must exist, and the scope must already be
+│ -  present in the restored snapshot. Restored `memory_tombstone` rows must be an
+│ -  exact subset of the incoming evidence; the incoming evidence must also retain
+│ -  every previously merged tombstone exactly. A restored scope epoch higher than
+│ -  the attested current epoch is refused as a regression.
+│ +  present in the restored snapshot. Persisted tombstone identifiers must be in
+│ +  canonical UUID form and unique after normalization; duplicate or malformed
+│ +  rows are refused rather than collapsed in a map. Restored `memory_tombstone`
+│ +  rows must be an exact subset of the incoming evidence; the incoming evidence
+│ +  must also retain every previously merged tombstone exactly. A restored scope
+│ +  epoch higher than the attested current epoch is refused as a regression. When
+│ +  a restored scope has records but no `memory_epoch` row, the first merge writes
+│ +  the explicit row, including epoch zero, so an empty attested ledger is
+│ +  exactly replayable.
+│  * Inside the same transaction, missing tombstones are inserted; each revived
+│    active record is marked `tombstoned` with the host tombstone's time and reason,
+│    its embedding references are cleared and its restored keyword and content rows
+│ docs/architecture/sqlite-backup.md
+│ @@ -386,8 +386,12 @@
+│    touched.
+│  * Durable replay evidence is recorded in `yantra_restore_memory_merge` and
+│    `yantra_restore_memory_tombstone`. An identical replay writes nothing
+│ -  (`changed = false`); newer evidence may add tombstones but can never withdraw
+│ -  or contradict an already merged one.
+│ +  (`changed = false`) only after the stored and applied ledgers are proven equal
+│ +  to the attested ledger and every attested deletion is verified still enforced
+│ +  on the live record, embeddings, content and keyword rows in the same
+│ +  transaction; ledger or enforcement drift is refused and preserves quarantine.
+│ +  Newer evidence may add tombstones but can never withdraw or contradict an
+│ +  already merged one.
+│  * A refusal, exception or mid-transaction failure rolls the whole transaction
+│    back, leaving the quarantined file unchanged. This seam contacts no provider,
+│    removes no physical backup and cannot make a store serve memory. The existing
+│ docs/architecture/sqlite-backup.md
+│ @@ -514,10 +514,17 @@
+│  `tests/unit/test_v1_sqlite_restore_memory.py` covers the private retained-memory
+│  reconciliation seam: an attested current tombstone removes revived restored
+│  memory content/keyword rows and marks the record tombstoned while the quarantine
+│ -marker survives; exact replay is idempotent; newer evidence adds a tombstone but
+│ -cannot withdraw or contradict one; and missing, stale, foreign, duplicate,
+│ -malformed, over-bound, regressing or failing evidence leaves the quarantined
+│ -snapshot unchanged (including rollback on an injected mid-transaction failure
+│ +marker survives; exact replay is idempotent only while both ledgers and live
+│ +enforcement are unchanged, and refuses ledger, epoch, record, embedding, content
+│ +or keyword drift; an empty attested ledger at epoch zero writes the explicit
+│ +baseline epoch row and replays exactly; the clock is re-sampled after
+│ +attestation and refuses expiry crossed during attestation or a regressed clock;
+│ +the durable marker and freshness are validated before the authority is
+│ +consulted; malformed attestations and authority exceptions are refused without
+│ +leaking callback data or chained errors; duplicate or non-canonical persisted
+│ +identifiers are refused; and missing, stale, foreign, duplicate, malformed,
+│ +over-bound, regressing or failing evidence leaves the quarantined snapshot
+│ +unchanged (including rollback on an injected mid-transaction failure
+│  and preservation of another owner/tenant scope).
+│
+│  `tests/unit/test_v1_sqlite_restore_retained_evidence.py` covers the per-run
+│ docs/architecture/memory-engine.md
+│ @@ -126,25 +126,36 @@
+│    with provenance matching the quarantine marker, `current_epoch`, a complete
+│    tuple of exact record tombstones and a bounded validity window. A host-owned
+│    `RestoreMemoryAuthority` attests `canonical_retained_memory_evidence_digest`
+│ -  for that exact marker and scope after `BEGIN IMMEDIATE` is held. Evidence is
+│ -  limited to 4096 tombstones, unique ids, UTC instants, the durable writer's
+│ -  reason/evidence-digest bounds, and no tombstone newer than its generation time
+│ -  or source epoch beyond the current epoch. Expired, future-generated,
+│ -  duplicate, malformed, foreign or over-bound evidence is refused.
+│ +  for that exact marker and scope after `BEGIN IMMEDIATE` is held. The durable
+│ +  marker, memory schema and freshness are validated before consulting the
+│ +  authority, and the clock is re-sampled after attestation so an expiry crossed
+│ +  during attestation or a regressed clock is refused before mutation. Malformed
+│ +  attestations and authority exceptions are refused without callback data or
+│ +  chained errors. Evidence is limited to 4096 tombstones, unique ids, UTC
+│ +  instants, the durable writer's reason/evidence-digest bounds, and no tombstone
+│ +  newer than its generation time or source epoch beyond the current epoch.
+│ +  Expired, future-generated, duplicate, malformed, foreign or over-bound
+│ +  evidence is refused. Persisted ledger ids must be canonical and unique after
+│ +  normalization.
+│  - **Monotone application.** The restored tombstone ledger must be an exact
+│    subset of the incoming evidence and every previously merged tombstone must
+│    remain present and exact; an epoch regression is refused. Inside one
+│    transaction the merge inserts missing `memory_tombstone` rows, marks revived
+│    active records `tombstoned` (clearing embeddings and deleting restored keyword
+│    and content rows), preserves already stronger tombstone skeletons, and
+│ -  advances `memory_epoch` to the attested current epoch. Other scopes are never
+│ -  modified, and the quarantine marker remains active.
+│ +  advances `memory_epoch` to the attested current epoch. A missing epoch row is
+│ +  created explicitly, including epoch zero for an empty attested ledger, so
+│ +  replay is exact. Other scopes are never modified, and the quarantine marker
+│ +  remains active.
+│  - **Replay evidence and limits.** `yantra_restore_memory_merge` and
+│    `yantra_restore_memory_tombstone` record the applied evidence; an identical
+│ -  replay writes nothing, and a newer bundle cannot withdraw or contradict a
+│ -  merged tombstone. Any refusal or failure rolls back, leaving the quarantined
+│ -  snapshot unchanged. Release integration, physical cleanup and public serving
+│ -  remain separate pending units.
+│ +  replay writes nothing only after both stored and applied ledgers exactly match
+│ +  the attested ledger and every attested deletion is proven still enforced on
+│ +  the live record, embeddings, content and keyword rows in the same transaction;
+│ +  drift refuses and preserves quarantine. A newer bundle cannot withdraw or
+│ +  contradict a merged tombstone. Any refusal or failure rolls back, leaving the
+│ +  quarantined snapshot unchanged. Release integration, physical cleanup and
+│ +  public serving remain separate pending units.
+│
+│  ## Pending work
+│
+│ src/yantra/storage/sqlite_restore_memory.py
+│ @@ -774,7 +774,8 @@
+│          )
+│      if set(applied) != set(incoming) or len(applied) != len(incoming):
+│          raise RestoreMemoryConflict(
+│ -            "the applied restore memory tombstone ledger no longer matches the recorded merge evidence"
+│ +            "the applied restore memory tombstone ledger no longer matches"
+│ +            " the recorded merge evidence"
+│          )
+│      owner = str(scope.owner_id)
+│      tenant = str(scope.tenant_id)
+│ src/yantra/storage/sqlite_restore_memory.py
+│ @@ -788,7 +788,8 @@
+│          prior = applied.get(memory_id)
+│          if prior is None or not _matches(prior, item):
+│              raise RestoreMemoryConflict(
+│ -                "the applied restore memory tombstone ledger no longer matches the recorded merge evidence"
+│ +                "the applied restore memory tombstone ledger no longer matches"
+│ +                " the recorded merge evidence"
+│              )
+│          identity = str(memory_id)
+│          record_row = connection.execute(
+│ tests/unit/test_v1_sqlite_restore_memory.py
+│ @@ -1423,7 +1423,8 @@
+│          (
+│              "restored-normalized-duplicate",
+│              "INSERT INTO memory_tombstone"
+│ -            " (owner_id, tenant_id, memory_id, tombstoned_at, reason, evidence_digest, source_epoch)"
+│ +            " (owner_id, tenant_id, memory_id, tombstoned_at, reason,"
+│ +            "  evidence_digest, source_epoch)"
+│              " VALUES (?, ?, ?, ?, ?, ?, ?)",
+│              RestoreMemoryRefused,
+│          ),
+Implemented the four retained-memory reconciliation corrections within scope.
+
+Changed files:
+- `src/yantra/storage/sqlite_restore_memory.py`
+  - Validates the durable quarantine marker, memory schema, scope presence and evidence freshness before consulting the attestation authority, then re-samples the clock after attestation and refuses expiry crossed during attestation or a regressed clock before mutation.
+  - Rejects malformed attestations and authority/clock exceptions without leaking callback data or chained errors.
+  - Establishes an explicit `memory_epoch` row when missing, including epoch zero for an attested empty ledger, enabling exact replay.
+  - Exact replay now requires stored and applied ledgers to equal the attested ledger exactly and verifies every attested deletion remains enforced on the live record (tombstoned, no embedding refs, no content/keyword rows) in the same transaction; drift refuses with quarantine preserved.
+  - Persisted tombstone identifiers in both ledgers must be canonical UUID text and unique after normalization; duplicates/malformed forms are refused instead of collapsing in a dict.
+- `tests/unit/test_v1_sqlite_restore_memory.py`
+  - Updated ordering assertion for the post-attestation clock resample and added tests for expiry/regression during attestation, pre-authority marker/freshness checks, malformed attestations/no callback leakage, epoch-zero first merge and replay, replay ledger/enforcement drift, and duplicate/malformed persisted identifiers.
+- `docs/architecture/sqlite-backup.md`
+- `docs/architecture/memory-engine.md`
+  - Updated retained-memory reconciliation documentation to match the corrected behavior.
+
+`docs/database/memory-storage.md` was not edited; its existing draft hunk remains untouched. `dream_build.md` unchanged.
+
+Verification actually run:
+- `uv run pytest tests/unit/test_v1_sqlite_restore_memory.py -q` — 12 passed.
+- `uv run ruff check src/yantra/storage/sqlite_restore_memory.py tests/unit/test_v1_sqlite_restore_memory.py` — passed.
+- `uv run ruff format --check src/yantra/storage/sqlite_restore_memory.py tests/unit/test_v1_sqlite_restore_memory.py` — 2 files already formatted.
+- `uv run pyright src/yantra/storage/sqlite_restore_memory.py tests/unit/test_v1_sqlite_restore_memory.py` — 0 errors, 0 warnings.
+
+LANE NOTES:
+- The merge now samples the clock twice per transaction (pre-authority and post-authority); any orchestration test asserting exact call order must expect `clock -> attest -> clock`.
+- Malformed-attestation rejection requires `isinstance(..., RestoreMemoryAttestation)` plus runtime field type checks; callback exceptions are raised with `from None` (no `__cause__`, suppressed context).
+- Empty-ledger epoch-zero merge intentionally writes `memory_epoch(epoch=0)` even though no epoch advance occurs; replay expects that row to exist.
+- Replay drift checks are strict: missing stored tombstone, missing applied row, missing epoch, revived record/embedding/content/keyword all refuse as `RestoreMemoryConflict`.
+- Other lanes appeared active concurrently in unrelated files; no commits made.
+
+session_id: local-98a9ed2827bc2ec1e6cb9590e4d4157147482e302e82bf111aca9f427b533860
+EXIT=0

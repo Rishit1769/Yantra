@@ -1,0 +1,590 @@
+{
+  "assertions": {
+    "active_iterations": 66631,
+    "dag_parallel_digests": [
+      "61e3a8321c7291fd3e78994d72309acfb36ef6342308b6d9438dc1ba8cdf44ac",
+      "61e3a8321c7291fd3e78994d72309acfb36ef6342308b6d9438dc1ba8cdf44ac",
+      "61e3a8321c7291fd3e78994d72309acfb36ef6342308b6d9438dc1ba8cdf44ac"
+    ],
+    "dag_same_outcome": true,
+    "dag_sequential_digests": [
+      "61e3a8321c7291fd3e78994d72309acfb36ef6342308b6d9438dc1ba8cdf44ac",
+      "61e3a8321c7291fd3e78994d72309acfb36ef6342308b6d9438dc1ba8cdf44ac",
+      "61e3a8321c7291fd3e78994d72309acfb36ef6342308b6d9438dc1ba8cdf44ac"
+    ]
+  },
+  "config_digest": "fd9ae945955e2d60ec5122402bb92cce89234d484126ae6016b54b13e1d0c913",
+  "environment": {
+    "architecture": "arm64",
+    "background_load_average": [
+      1.563,
+      1.6719,
+      1.9365
+    ],
+    "background_workload": "shared host; no background workload injected by the harness",
+    "collected_at": "2026-12-22T11:45:47.669467+00:00",
+    "config_digest": "fd9ae945955e2d60ec5122402bb92cce89234d484126ae6016b54b13e1d0c913",
+    "cpu_count_affinity": null,
+    "cpu_count_logical": 15,
+    "cpu_quota_cpus": null,
+    "disk_type": null,
+    "enabled_extras": [],
+    "fixture_digest": "8305c44e6b4dc8f8c25d29d32639ce17d3e7f01fb34da8b9bb59a131e7771786",
+    "git_branch": "main",
+    "git_commit": "d73056a847d7130267f933f0a696c520470a4c99",
+    "lockfile_path": "uv.lock",
+    "lockfile_sha256": "223040ea4179785c611e5b79683cb0eee5785826972f21d6fb9c8a6cc2dd00e7",
+    "memory_available_bytes": null,
+    "memory_pressure": null,
+    "memory_total_bytes": 25769803776,
+    "os": "Darwin",
+    "os_build": "Darwin Kernel Version 27.2.0: Wed Oct 14 23:47:58 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T6050 (macOS 27.2.1)",
+    "os_release": "27.2.0",
+    "platform": "macOS-27.2.1-arm64-arm-64bit",
+    "psutil_available": false,
+    "python_executable": "/Users/rishitsingh/Coding /Yantra/.venv/bin/python",
+    "python_implementation": "CPython",
+    "python_version": "3.12.15",
+    "schema_version": 1
+  },
+  "failures": [],
+  "finished_at": "2026-12-22T11:51:32.049988+00:00",
+  "fixture": {
+    "dag": {
+      "fanout": 4,
+      "join": true,
+      "task_seconds": 0.1,
+      "workflow_id": "benchmark-dag"
+    },
+    "single_agent": {
+      "expected_total": 20,
+      "external_services": 0,
+      "kind": "deterministic-offline-mock",
+      "max_steps": 3,
+      "max_tool_calls": 1,
+      "model": "benchmark-fixture/calculator",
+      "network_access": false,
+      "objective": "Calculate 12 + 8 and explain the result.",
+      "provider_id": "benchmark-fixture",
+      "tool": "calculator.add",
+      "tool_input": {
+        "left": 12,
+        "right": 8
+      }
+    }
+  },
+  "fixture_digest": "8305c44e6b4dc8f8c25d29d32639ce17d3e7f01fb34da8b9bb59a131e7771786",
+  "groups": {
+    "core": [
+      "active_core_private_mb",
+      "active_core_pss_mb",
+      "active_single_agent_iterations",
+      "active_single_agent_peak_rss_mb",
+      "active_single_agent_rss_mb",
+      "active_single_agent_steady_state_rss_mb",
+      "cold_core_startup_seconds",
+      "idle_core_private_mb",
+      "idle_core_pss_mb",
+      "idle_core_rss_mb",
+      "idle_cpu_percent",
+      "mandatory_external_services",
+      "warm_cli_startup_seconds"
+    ],
+    "external_workloads": [
+      "dag_parallel_seconds",
+      "dag_sequential_seconds"
+    ],
+    "process_tree": [
+      "active_process_tree_private_mb",
+      "active_process_tree_pss_mb",
+      "active_process_tree_rss_mb",
+      "idle_process_tree_private_mb",
+      "idle_process_tree_pss_mb",
+      "idle_process_tree_rss_mb"
+    ],
+    "storage": [
+      "sqlite_commit_latency_ms",
+      "sqlite_db_growth_bytes",
+      "sqlite_fresh_open_ms",
+      "sqlite_migrations_estimate_ms",
+      "sqlite_reopen_open_ms",
+      "sqlite_wal_final_bytes",
+      "sqlite_wal_peak_bytes",
+      "sqlite_wal_peak_mib"
+    ]
+  },
+  "harness": "yantra.devtools.benchmark",
+  "instrumentation_overhead": {
+    "description": "Time spent in the process-tree sampler per sample; included in raw sample details as sampling_ms.",
+    "median_ms": 39.942770499692415,
+    "p95_ms": 42.26324999763165,
+    "sample_count": 330,
+    "worst_ms": 51.45004099904327
+  },
+  "metrics": {
+    "active_core_private_mb": {
+      "category": "core",
+      "description": "Root process private bytes where supported",
+      "failures": 0,
+      "non_null_count": 0,
+      "sample_count": 30,
+      "statistics": {
+        "best": null,
+        "count": 0,
+        "median": null,
+        "p95": null,
+        "worst": null
+      },
+      "unit": "MiB"
+    },
+    "active_core_pss_mb": {
+      "category": "core",
+      "description": "Root process proportional set size where supported (Linux)",
+      "failures": 0,
+      "non_null_count": 0,
+      "sample_count": 30,
+      "statistics": {
+        "best": null,
+        "count": 0,
+        "median": null,
+        "p95": null,
+        "worst": null
+      },
+      "unit": "MiB"
+    },
+    "active_process_tree_private_mb": {
+      "category": "process_tree",
+      "description": "Process tree private bytes where supported",
+      "failures": 0,
+      "non_null_count": 0,
+      "sample_count": 30,
+      "statistics": {
+        "best": null,
+        "count": 0,
+        "median": null,
+        "p95": null,
+        "worst": null
+      },
+      "unit": "MiB"
+    },
+    "active_process_tree_pss_mb": {
+      "category": "process_tree",
+      "description": "Process tree proportional set size where supported (Linux)",
+      "failures": 0,
+      "non_null_count": 0,
+      "sample_count": 30,
+      "statistics": {
+        "best": null,
+        "count": 0,
+        "median": null,
+        "p95": null,
+        "worst": null
+      },
+      "unit": "MiB"
+    },
+    "active_process_tree_rss_mb": {
+      "category": "process_tree",
+      "description": "Complete process tree resident set size, root included",
+      "failures": 0,
+      "non_null_count": 30,
+      "sample_count": 30,
+      "statistics": {
+        "best": 58.125,
+        "count": 30,
+        "median": 64.4921875,
+        "p95": 67.765625,
+        "worst": 68.015625
+      },
+      "unit": "MiB"
+    },
+    "active_single_agent_iterations": {
+      "category": "core",
+      "description": "Completed fixture agent tasks in the active window",
+      "failures": 0,
+      "non_null_count": 1,
+      "sample_count": 1,
+      "statistics": {
+        "best": 66631.0,
+        "count": 1,
+        "median": 66631.0,
+        "p95": 66631.0,
+        "worst": 66631.0
+      },
+      "unit": "count"
+    },
+    "active_single_agent_peak_rss_mb": {
+      "category": "core",
+      "description": "Peak root RSS during active single-agent workload",
+      "failures": 0,
+      "non_null_count": 1,
+      "sample_count": 1,
+      "statistics": {
+        "best": 68.015625,
+        "count": 1,
+        "median": 68.015625,
+        "p95": 68.015625,
+        "worst": 68.015625
+      },
+      "unit": "MiB"
+    },
+    "active_single_agent_rss_mb": {
+      "category": "core",
+      "description": "Root process resident set size (working set on Windows)",
+      "failures": 0,
+      "non_null_count": 30,
+      "sample_count": 30,
+      "statistics": {
+        "best": 58.125,
+        "count": 30,
+        "median": 64.4921875,
+        "p95": 67.765625,
+        "worst": 68.015625
+      },
+      "unit": "MiB"
+    },
+    "active_single_agent_steady_state_rss_mb": {
+      "category": "core",
+      "description": "Second-half median root RSS during active single-agent workload (steady state)",
+      "failures": 0,
+      "non_null_count": 1,
+      "sample_count": 1,
+      "statistics": {
+        "best": 66.3125,
+        "count": 1,
+        "median": 66.3125,
+        "p95": 66.3125,
+        "worst": 66.3125
+      },
+      "unit": "MiB"
+    },
+    "cold_core_startup_seconds": {
+      "category": "core",
+      "description": "Fresh process launch to service readiness including config load and SQLite open",
+      "failures": 0,
+      "non_null_count": 5,
+      "sample_count": 5,
+      "statistics": {
+        "best": 0.4897432920006395,
+        "count": 5,
+        "median": 0.525892459001625,
+        "p95": 0.528749749999406,
+        "worst": 0.528749749999406
+      },
+      "unit": "seconds"
+    },
+    "dag_parallel_seconds": {
+      "category": "external_workloads",
+      "description": "parallel deterministic workflow DAG wall time (fanout=4)",
+      "failures": 0,
+      "non_null_count": 3,
+      "sample_count": 3,
+      "statistics": {
+        "best": 0.4431644159994903,
+        "count": 3,
+        "median": 0.44634558399775415,
+        "p95": 0.4513277090009069,
+        "worst": 0.4513277090009069
+      },
+      "unit": "seconds"
+    },
+    "dag_sequential_seconds": {
+      "category": "external_workloads",
+      "description": "sequential deterministic workflow DAG wall time (fanout=4)",
+      "failures": 0,
+      "non_null_count": 3,
+      "sample_count": 3,
+      "statistics": {
+        "best": 0.7451268749973678,
+        "count": 3,
+        "median": 0.7505620830015687,
+        "p95": 0.7847148330001801,
+        "worst": 0.7847148330001801
+      },
+      "unit": "seconds"
+    },
+    "idle_core_private_mb": {
+      "category": "core",
+      "description": "Root process private bytes where supported",
+      "failures": 0,
+      "non_null_count": 0,
+      "sample_count": 300,
+      "statistics": {
+        "best": null,
+        "count": 0,
+        "median": null,
+        "p95": null,
+        "worst": null
+      },
+      "unit": "MiB"
+    },
+    "idle_core_pss_mb": {
+      "category": "core",
+      "description": "Root process proportional set size where supported (Linux)",
+      "failures": 0,
+      "non_null_count": 0,
+      "sample_count": 300,
+      "statistics": {
+        "best": null,
+        "count": 0,
+        "median": null,
+        "p95": null,
+        "worst": null
+      },
+      "unit": "MiB"
+    },
+    "idle_core_rss_mb": {
+      "category": "core",
+      "description": "Root process resident set size (working set on Windows)",
+      "failures": 0,
+      "non_null_count": 300,
+      "sample_count": 300,
+      "statistics": {
+        "best": 62.53125,
+        "count": 300,
+        "median": 62.53125,
+        "p95": 62.53125,
+        "worst": 62.53125
+      },
+      "unit": "MiB"
+    },
+    "idle_cpu_percent": {
+      "category": "core",
+      "description": "Complete tree CPU-time delta divided by wall time over the idle window, multiplied by 100 (one logical CPU = 100)",
+      "failures": 0,
+      "non_null_count": 1,
+      "sample_count": 1,
+      "statistics": {
+        "best": 0.0,
+        "count": 1,
+        "median": 0.0,
+        "p95": 0.0,
+        "worst": 0.0
+      },
+      "unit": "percent"
+    },
+    "idle_process_tree_private_mb": {
+      "category": "process_tree",
+      "description": "Process tree private bytes where supported",
+      "failures": 0,
+      "non_null_count": 0,
+      "sample_count": 300,
+      "statistics": {
+        "best": null,
+        "count": 0,
+        "median": null,
+        "p95": null,
+        "worst": null
+      },
+      "unit": "MiB"
+    },
+    "idle_process_tree_pss_mb": {
+      "category": "process_tree",
+      "description": "Process tree proportional set size where supported (Linux)",
+      "failures": 0,
+      "non_null_count": 0,
+      "sample_count": 300,
+      "statistics": {
+        "best": null,
+        "count": 0,
+        "median": null,
+        "p95": null,
+        "worst": null
+      },
+      "unit": "MiB"
+    },
+    "idle_process_tree_rss_mb": {
+      "category": "process_tree",
+      "description": "Complete process tree resident set size, root included",
+      "failures": 0,
+      "non_null_count": 300,
+      "sample_count": 300,
+      "statistics": {
+        "best": 62.53125,
+        "count": 300,
+        "median": 62.53125,
+        "p95": 62.53125,
+        "worst": 62.53125
+      },
+      "unit": "MiB"
+    },
+    "mandatory_external_services": {
+      "category": "core",
+      "description": "Mandatory GPU, external DB and container dependencies used by the deterministic offline fixture (checked statically: none)",
+      "failures": 0,
+      "non_null_count": 1,
+      "sample_count": 1,
+      "statistics": {
+        "best": 0.0,
+        "count": 1,
+        "median": 0.0,
+        "p95": 0.0,
+        "worst": 0.0
+      },
+      "unit": "count"
+    },
+    "sqlite_commit_latency_ms": {
+      "category": "storage",
+      "description": "Ordinary append_event latency from call submission to commit acknowledgment, including writer queue wait",
+      "failures": 0,
+      "non_null_count": 100,
+      "sample_count": 100,
+      "statistics": {
+        "best": 2.128667001670692,
+        "count": 100,
+        "median": 5.5631254999752855,
+        "p95": 9.114415999647463,
+        "worst": 9.443166996788932
+      },
+      "unit": "milliseconds"
+    },
+    "sqlite_db_growth_bytes": {
+      "category": "storage",
+      "description": "Database file growth while appending the fixture event series",
+      "failures": 0,
+      "non_null_count": 1,
+      "sample_count": 1,
+      "statistics": {
+        "best": 741376.0,
+        "count": 1,
+        "median": 741376.0,
+        "p95": 741376.0,
+        "worst": 741376.0
+      },
+      "unit": "bytes"
+    },
+    "sqlite_fresh_open_ms": {
+      "category": "storage",
+      "description": "Fresh SQLite database open including migrations",
+      "failures": 0,
+      "non_null_count": 1,
+      "sample_count": 1,
+      "statistics": {
+        "best": 302.17541700039874,
+        "count": 1,
+        "median": 302.17541700039874,
+        "p95": 302.17541700039874,
+        "worst": 302.17541700039874
+      },
+      "unit": "milliseconds"
+    },
+    "sqlite_migrations_estimate_ms": {
+      "category": "storage",
+      "description": "Approximate migration cost: fresh open minus migrated reopen",
+      "failures": 0,
+      "non_null_count": 1,
+      "sample_count": 1,
+      "statistics": {
+        "best": 15.068292002979433,
+        "count": 1,
+        "median": 15.068292002979433,
+        "p95": 15.068292002979433,
+        "worst": 15.068292002979433
+      },
+      "unit": "milliseconds"
+    },
+    "sqlite_reopen_open_ms": {
+      "category": "storage",
+      "description": "Existing migrated SQLite database open",
+      "failures": 0,
+      "non_null_count": 1,
+      "sample_count": 1,
+      "statistics": {
+        "best": 287.1071249974193,
+        "count": 1,
+        "median": 287.1071249974193,
+        "p95": 287.1071249974193,
+        "worst": 287.1071249974193
+      },
+      "unit": "milliseconds"
+    },
+    "sqlite_wal_final_bytes": {
+      "category": "storage",
+      "description": "WAL file bytes after the fixture event series completes",
+      "failures": 0,
+      "non_null_count": 1,
+      "sample_count": 1,
+      "statistics": {
+        "best": 4148872.0,
+        "count": 1,
+        "median": 4148872.0,
+        "p95": 4148872.0,
+        "worst": 4148872.0
+      },
+      "unit": "bytes"
+    },
+    "sqlite_wal_peak_bytes": {
+      "category": "storage",
+      "description": "Peak WAL file bytes observed while appending the fixture event series",
+      "failures": 0,
+      "non_null_count": 1,
+      "sample_count": 1,
+      "statistics": {
+        "best": 4148872.0,
+        "count": 1,
+        "median": 4148872.0,
+        "p95": 4148872.0,
+        "worst": 4148872.0
+      },
+      "unit": "bytes"
+    },
+    "sqlite_wal_peak_mib": {
+      "category": "storage",
+      "description": "Peak WAL size in MiB for the bounded event-growth fixture",
+      "failures": 0,
+      "non_null_count": 1,
+      "sample_count": 1,
+      "statistics": {
+        "best": 3.9566726684570312,
+        "count": 1,
+        "median": 3.9566726684570312,
+        "p95": 3.9566726684570312,
+        "worst": 3.9566726684570312
+      },
+      "unit": "MiB"
+    },
+    "warm_cli_startup_seconds": {
+      "category": "core",
+      "description": "Fresh client process connect plus health call against an existing local IPC service",
+      "failures": 0,
+      "non_null_count": 5,
+      "sample_count": 5,
+      "statistics": {
+        "best": 0.1966446249971341,
+        "count": 5,
+        "median": 0.19884137500048382,
+        "p95": 0.2316587499990419,
+        "worst": 0.2316587499990419
+      },
+      "unit": "seconds"
+    }
+  },
+  "notes": [
+    "Values are raw measurements only; thresholds are evaluated by compare.",
+    "Process tree includes the root process and all observed descendants.",
+    "Unavailable platform metrics are null and compare as unknown.",
+    "No external model, GPU, external database or container is used."
+  ],
+  "profile": "initial",
+  "profile_description": "Initial protocol from dream_build.md \u00a729.3: warmed five-minute idle window, five cold/warm trials, active mock-agent workload and bounded DAG/storage checks.",
+  "protocol": {
+    "active_seconds": 30.0,
+    "cold_trials": 5,
+    "dag_fanout": 4,
+    "dag_repeats": 3,
+    "dag_task_seconds": 0.1,
+    "description": "Initial protocol from dream_build.md \u00a729.3: warmed five-minute idle window, five cold/warm trials, active mock-agent workload and bounded DAG/storage checks.",
+    "idle_seconds": 300.0,
+    "name": "initial",
+    "sample_interval_seconds": 1.0,
+    "soak_seconds": 0.0,
+    "storage_events": 1000,
+    "storage_latency_tasks": 100,
+    "warm_trials": 5,
+    "warmup_seconds": 5.0
+  },
+  "raw_samples_file": "raw_samples.jsonl",
+  "raw_samples_sha256": "12034c155eb421d13a15cdaac13223db1c7be562d984656b66701769fcb6fd58",
+  "schema_version": 1,
+  "started_at": "2026-12-22T11:45:47.668382+00:00",
+  "wall_seconds": 344.3775387079986
+}

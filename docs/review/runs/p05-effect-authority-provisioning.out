@@ -1,0 +1,537 @@
+FORCE lane effect-recovery fresh session (context limit)
+│ src/yantra/storage/effect_sql.py
+│ @@ -117,16 +117,33 @@
+│  Anything at or after redemption is unknown until a trusted executor proves no
+│  request left the host, and that classification belongs to the host lifecycle.
+│
+│ +Two narrow internal writers provision the authority those transactions consume:
+│ +
+│ +* ``persist_trusted_approval`` records one host-bound ``ApprovalRequest`` and
+│ +  its ``ApprovalDecision`` as a ``GRANTED`` row after proving the authenticated
+│ +  principal, the exact invocation, proposal, policy version and authority
+│ +  epoch, the approver's complete identity, the bound preview digest and a live
+│ +  deadline. It stores typed facts and digests only — never the preview, the
+│ +  arguments or any credential payload — and inserts the immutable approval id
+│ +  once, so a consumed grant is never reset or replayed.
+│ +* ``provision_lease_fence`` and its rotation request insert or advance one
+│ +  ``(owner, run)`` lease fence by exactly one token under an
+│ +  ``expected_fence`` CAS, with a bounded future expiry and the live policy
+│ +  version and authority epoch. A lease held live by another host cannot be
+│ +  taken over, and an expired fence is only advanced, never reactivated.
+│ +
+│ +Both writers sample the host authority after ``BEGIN IMMEDIATE`` and never
+│ +mint retry authority: a retry still requires the retry authority persisted with
+│ +the original authorization.
+│ +
+│  Scope
+│  -----
+│ -Transactions A, B, C and the pre-dispatch proof only. Provider reconciliation,
+│ -recovery runs, protected reconciliation evidence, restore fencing and the
+│ -database writer pool are not implemented here. The host supplies SQLite
+│ -connections and seeds the ``effect_journal_lease``,
+│ -``effect_journal_approval`` and ``effect_journal_retry_authority`` rows from its
+│ -own lease, approval and retry subsystems; this module neither mints leases,
+│ -approvals nor retry authority.
+│ -Writer integration follows once the SQLite foundation is committed.
+│ +Transactions A, B, C, the pre-dispatch proof and the two trusted authority
+│ +writers only. Provider reconciliation, recovery runs, protected reconciliation
+│ +evidence, restore fencing, journal migrations and the database writer pool are
+│ +not implemented here. The caller supplies SQLite connections and the trusted
+│ +approval/lease inputs; retry authority provisioning and full runtime writer
+│ +integration remain separate obligations.
+│  """
+│
+│  from __future__ import annotations
+│ src/yantra/storage/effect_sql.py
+│ @@ -190,12 +190,22 @@
+│      require_effect_transition,
+│      settlement_is_exact_replay,
+│  )
+│ -from yantra.tools.policy import CanonicalResource, ResourceKind, proposal_digest
+│ -
+│ -EFFECT_JOURNAL_SCHEMA_VERSION: Final = 5
+│ +from yantra.tools.approvals import (
+│ +    ApprovalDecision,
+│ +    ApprovalPreview,
+│ +    ApprovalRequest,
+│ +    ApprovalStatus,
+│ +    approval_preview_digest,
+│ +)
+│ +from yantra.tools.policy import CanonicalResource, GrantProposal, ResourceKind, proposal_digest
+│ +
+│ +EFFECT_JOURNAL_SCHEMA_VERSION: Final = 6
+│  # Short-lived claim bound; a later redemption must still revalidate fence and
+│  # policy, so this only limits how long an unredeemed claim stays attemptable.
+│  CLAIM_LIFETIME: Final = timedelta(seconds=30)
+│ +# Upper bound on a provisioned lease expiry relative to the trusted clock, so a
+│ +# caller cannot mint an effectively permanent fence.
+│ +MAX_LEASE_LIFETIME: Final = timedelta(minutes=15)
+│
+│  _AUTHORIZED_EVENT_KIND: Final = "effect.authorized"
+│  _REDEEMED_EVENT_KIND: Final = "effect.redeemed"
+│ src/yantra/storage/effect_sql.py
+│ @@ -405,6 +405,13 @@
+│      effect_id TEXT,
+│      invocation_id TEXT,
+│      consumed_at TEXT,
+│ +    arguments_sha256 TEXT,
+│ +    authorization_sha256 TEXT,
+│ +    preview_sha256 TEXT,
+│ +    approver_principal_id TEXT,
+│ +    approver_tenant_id TEXT,
+│ +    approver_instance_id TEXT,
+│ +    provisioned_at TEXT,
+│      PRIMARY KEY (owner_id, approval_id),
+│      FOREIGN KEY (owner_id, tenant_id, effect_id)
+│          REFERENCES effect_journal_effect (owner_id, tenant_id, effect_id)
+│ src/yantra/storage/effect_sql.py
+│ @@ -345,6 +345,35 @@
+│      effect_state: EffectState
+│      attempt_state: AttemptState
+│      claim_state: DispatchClaimState
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class TrustedApprovalGrant:
+│ +    """Committed, payload-free approval row written from a trusted decision."""
+│ +
+│ +    approval_id: UUID
+│ +    version: int
+│ +    state: ApprovalState
+│ +    proposal_digest: str
+│ +    preview_digest: str
+│ +    expires_at: datetime
+│ +    provisioned_at: datetime
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class LeaseProvisioningRequest:
+│ +    """One host-scoped lease fence insert or rotation with a CAS expectation."""
+│ +
+│ +    binding: EffectBinding
+│ +    holder_id: UUID
+│ +    expected_fence: int
+│ +    expires_at: datetime
+│ +
+│ +    def __post_init__(self) -> None:
+│ +        if self.expected_fence < 0:
+│ +            raise ValueError("lease fence expectation must be non-negative")
+│ +        if self.expires_at.tzinfo is None or self.expires_at.utcoffset() != timedelta(0):
+│ +            raise ValueError("lease expiry must be timezone-aware UTC")
+│
+│
+│  _EFFECT_DDL: Final = """
+│ src/yantra/storage/effect_sql.py
+│ @@ -965,7 +965,7 @@
+│      row = _fetch_one(
+│          connection,
+│          "SELECT tenant_id, version, state, expires_at, effect_id, run_id, task_id,"
+│ -        " proposal_digest, policy_version, authority_epoch"
+│ +        " proposal_digest, policy_version, authority_epoch, invocation_id"
+│          " FROM effect_journal_approval WHERE owner_id = ? AND approval_id = ?",
+│          (str(binding.owner_id), str(approval.approval_id)),
+│      )
+│ @@ -982,6 +982,7 @@
+│          stored_proposal_digest,
+│          stored_policy,
+│          stored_epoch,
+│ +        pinned_invocation,
+│      ) = row
+│      if str(tenant_id) != str(binding.tenant_id):
+│          raise EffectJournalDenied("approval is not available")
+│ src/yantra/storage/effect_sql.py
+│ @@ -1003,6 +1003,8 @@
+│              raise EffectJournalConflict("approval has already been consumed")
+│          if str(state) != ApprovalState.GRANTED.value:
+│              raise EffectJournalDenied("approval is not available")
+│ +        if pinned_invocation is not None and str(pinned_invocation) != str(invocation_id):
+│ +            raise EffectJournalDenied("approval is bound to a different invocation")
+│          if int(str(version)) != approval.version:
+│              raise EffectJournalConflict("approval version conflict")
+│          now_text = _utc_text(trusted.now)
+│ src/yantra/storage/effect_sql.py
+│ @@ -1040,7 +1040,299 @@
+│      return expires
+│
+│
+│ -def _build_claim(
+│ +def _require_exact_trusted_approval(
+│ +    *,
+│ +    principal: Principal,
+│ +    request: ApprovalRequest,
+│ +    decision: ApprovalDecision,
+│ +    binding: EffectBinding,
+│ +) -> tuple[GrantProposal, ApprovalPreview, str]:
+│ +    """Prove the trusted request/decision pair may become one GRANTED row.
+│ +
+│ +    The check is deliberately strict: an approval is a human/boundary grant, so
+│ +    an incomplete principal or approver identity, a legacy request without an
+│ +    exact dispatch binding, a decision that does not name the actual
+│ +    invocation, or a decision whose preview digest does not cover the exact
+│ +    proposal and account is refused rather than persisted. Only digests leave
+│ +    this function; the preview itself is never stored.
+│ +    """
+│ +    if (
+│ +        request.owner_id is None
+│ +        or request.tenant_id is None
+│ +        or request.instance_id is None
+│ +    ):
+│ +        raise EffectJournalDenied("approval request must bind a complete principal identity")
+│ +    if (
+│ +        request.owner_id != principal.owner_id
+│ +        or request.tenant_id != principal.tenant_id
+│ +        or request.instance_id != principal.instance_id
+│ +    ):
+│ +        raise EffectJournalDenied("approval request does not belong to the authenticated principal")
+│ +    if request.run_id != binding.run_id:
+│ +        raise EffectJournalDenied("approval request belongs to a different run")
+│ +
+│ +    exact = request.exact_binding
+│ +    if exact is None:
+│ +        raise EffectJournalDenied("approval requires an exact dispatch binding")
+│ +    if exact.principal_id != principal.owner_id:
+│ +        raise EffectJournalDenied("exact dispatch binding names a different principal")
+│ +    if exact.policy_version != binding.policy_version:
+│ +        raise EffectJournalDenied("exact dispatch binding policy version is stale")
+│ +    if exact.authority_epoch != binding.authority_epoch:
+│ +        raise EffectJournalDenied("exact dispatch binding authority epoch is stale")
+│ +    proposal = exact.proposal
+│ +    bound_digest = proposal_digest(proposal, binding.policy_version)
+│ +    if request.tool_name != proposal.tool_name:
+│ +        raise EffectJournalDenied("approval request does not name the exact approved tool")
+│ +    if request.arguments_sha256 != proposal.arguments_sha256:
+│ +        raise EffectJournalDenied("approval request does not bind the exact arguments")
+│ +    if proposal.account != binding.account:
+│ +        raise EffectJournalDenied("approval proposal account does not match the effect binding")
+│ +
+│ +    preview = request.preview
+│ +    if preview is None:
+│ +        raise EffectJournalDenied("approval requires the bound transient preview")
+│ +    if (
+│ +        preview.execution_id != request.invocation_id
+│ +        or preview.arguments_sha256 != request.arguments_sha256
+│ +        or preview.expires_at != request.expires_at
+│ +    ):
+│ +        raise EffectJournalDenied("approval preview does not bind this invocation")
+│ +    if preview.proposal_digest != bound_digest:
+│ +        raise EffectJournalDenied("approval preview does not bind the exact proposal")
+│ +    if preview.policy_version != binding.policy_version:
+│ +        raise EffectJournalDenied("approval preview policy version is stale")
+│ +    if preview.authority_epoch != binding.authority_epoch:
+│ +        raise EffectJournalDenied("approval preview authority epoch is stale")
+│ +    if preview.effect_class is not proposal.effect_class:
+│ +        raise EffectJournalDenied("approval preview does not bind the exact effect class")
+│ +    if preview.resource_kind is not proposal.resource.kind:
+│ +        raise EffectJournalDenied("approval preview does not bind the exact resource")
+│ +    if preview.resource != proposal.resource.identifier:
+│ +        raise EffectJournalDenied("approval preview does not bind the exact resource")
+│ +    if preview.account != proposal.account:
+│ +        raise EffectJournalDenied("approval preview does not bind the exact account")
+│ +
+│ +    if decision.request_id != request.request_id:
+│ … omitted 222 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/effect_sql.py
+│ @@ -1332,7 +1332,7 @@
+│          raise EffectJournalError("effect journal storage operation failed") from exc
+│
+│
+│ -
+│ +def _build_claim(
+│      request: AuthorizeAttemptRequest,
+│      invocation_id: UUID,
+│      claim_id: UUID,
+│ src/yantra/storage/effect_sql.py
+│ @@ -2605,11 +2605,16 @@
+│      "EffectJournalDenied",
+│      "EffectJournalError",
+│      "EffectJournalInitializationError",
+│ +    "MAX_LEASE_LIFETIME",
+│ +    "LeaseProvisioningRequest",
+│      "PreDispatchFailureReceipt",
+│      "PreDispatchFailureRequest",
+│ +    "TrustedApprovalGrant",
+│      "TrustedAuthority",
+│      "authorize_effect_attempt",
+│      "ensure_effect_journal_schema",
+│ +    "persist_trusted_approval",
+│ +    "provision_lease_fence",
+│      "record_pre_dispatch_failure",
+│      "redeem_effect_claim",
+│      "settle_effect_attempt",
+│ src/yantra/storage/effect_sql.py
+│ @@ -1180,7 +1180,7 @@
+│              )
+│              if existing is not None:
+│                  raise EffectJournalConflict("approval identifier is already provisioned")
+│ -            provencance = _utc_text(trusted.now)
+│ +            provenance = _utc_text(trusted.now)
+│              preview_digest = approval_preview_digest(preview)
+│              connection.execute(
+│                  "INSERT INTO effect_journal_approval ("
+│ src/yantra/storage/effect_sql.py
+│ @@ -1209,7 +1209,7 @@
+│                      str(request.owner_id),
+│                      str(request.tenant_id),
+│                      str(request.instance_id),
+│ -                    provencance,
+│ +                    provenance,
+│                  ),
+│              )
+│              grant = TrustedApprovalGrant(
+│ tests/unit/test_v1_effect_authority_provisioning.py
+│ @@ -0,0 +1,781 @@
+│ +"""Red-first trusted approval and lease provisioning for the SQLite effect journal."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import sqlite3
+│ +import threading
+│ +from collections.abc import Iterator
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.storage.effect_contract import (
+│ +    ApprovalConsumption,
+│ +    ApprovalState,
+│ +    AttemptState,
+│ +    AuthorizeAttemptRequest,
+│ +    EffectBinding,
+│ +    EffectState,
+│ +    LeaseFence,
+│ +    LogicalEffect,
+│ +    RetryAuthority,
+│ +)
+│ +from yantra.storage.effect_sql import (
+│ +    MAX_LEASE_LIFETIME,
+│ +    EffectJournalConflict,
+│ +    EffectJournalDenied,
+│ +    LeaseProvisioningRequest,
+│ +    TrustedAuthority,
+│ +    authorize_effect_attempt,
+│ +    ensure_effect_journal_schema,
+│ +    persist_trusted_approval,
+│ +    provision_lease_fence,
+│ +)
+│ +from yantra.tools.approvals import (
+│ +    ApprovalDecision,
+│ +    ApprovalPreview,
+│ +    ApprovalPreviewArgument,
+│ +    ApprovalRequest,
+│ +    ApprovalStatus,
+│ +    approval_preview_digest,
+│ +)
+│ +from yantra.tools.execution import ExactDispatchBinding
+│ +from yantra.tools.policy import (
+│ +    CanonicalResource,
+│ +    EffectClass,
+│ +    ExactPolicyDecision,
+│ +    GrantProposal,
+│ +    PolicyEffect,
+│ +    PolicyReason,
+│ +    ResourceKind,
+│ +    ToolRiskLevel,
+│ +    proposal_digest,
+│ +)
+│ +
+│ +OWNER = UUID("00000000-0000-4000-8000-0000000000a1")
+│ +TENANT = UUID("00000000-0000-4000-8000-0000000000a2")
+│ +OTHER_OWNER = UUID("00000000-0000-4000-8000-0000000000b1")
+│ +OTHER_TENANT = UUID("00000000-0000-4000-8000-0000000000b2")
+│ +RUN = UUID("00000000-0000-4000-8000-0000000000a3")
+│ +OTHER_RUN = UUID("00000000-0000-4000-8000-0000000000b3")
+│ +TASK = UUID("00000000-0000-4000-8000-0000000000a4")
+│ +EFFECT = UUID("00000000-0000-4000-8000-0000000000a5")
+│ +INVOCATION = UUID("00000000-0000-4000-8000-0000000000a6")
+│ +OTHER_INVOCATION = UUID("00000000-0000-4000-8000-0000000000b6")
+│ +CLAIM_ID = UUID("00000000-0000-4000-8000-0000000000a7")
+│ +HOLDER = UUID("00000000-0000-4000-8000-0000000000a8")
+│ +OTHER_HOLDER = UUID("00000000-0000-4000-8000-0000000000b8")
+│ +APPROVAL = UUID("00000000-0000-4000-8000-0000000000a9")
+│ +INSTANCE = UUID("00000000-0000-4000-8000-0000000000c1")
+│ +SESSION = UUID("00000000-0000-4000-8000-0000000000c2")
+│ +
+│ +POLICY = "v1"
+│ +ACCOUNT = "synthetic-account"
+│ +SCOPE = "mail.draft.create"
+│ +DIGEST_A = "a" * 64
+│ … omitted 703 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_effect_authority_provisioning.py
+│ @@ -437,7 +437,11 @@
+│              connection,
+│              principal=principal(),
+│              request=approval_request(),
+│ -            decision=approval_decision(approver_principal_id=None),
+│ +            decision=approval_decision(
+│ +                approver_principal_id=None,
+│ +                approver_tenant_id=None,
+│ +                approver_instance_id=None,
+│ +            ),
+│              binding=binding(),
+│              sample_authority=trusted,
+│          )
+│ src/yantra/storage/effect_sql.py
+│ @@ -434,7 +434,7 @@
+│      effect_id TEXT,
+│      invocation_id TEXT,
+│      consumed_at TEXT,
+│ -    arguments_sha256 TEXT,
+│ +    argument_sha256 TEXT,
+│      authorization_sha256 TEXT,
+│      preview_sha256 TEXT,
+│      approver_principal_id TEXT,
+│ src/yantra/storage/effect_sql.py
+│ @@ -1181,7 +1181,7 @@
+│                  "INSERT INTO effect_journal_approval ("
+│                  " owner_id, tenant_id, approval_id, version, state, expires_at,"
+│                  " run_id, task_id, proposal_digest, policy_version, authority_epoch,"
+│ -                " effect_id, invocation_id, consumed_at, arguments_sha256,"
+│ +                " effect_id, invocation_id, consumed_at, argument_sha256,"
+│                  " authorization_sha256, preview_sha256, approver_principal_id,"
+│                  " approver_tenant_id, approver_instance_id, provisioned_at"
+│                  ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?)",
+│ tests/unit/test_v1_effect_authority_provisioning.py
+│ @@ -407,7 +407,7 @@
+│      assert SECRET_PREVIEW_BODY.encode() not in persisted
+│      assert preview().consequences.encode() not in persisted
+│      row = rows(connection, "effect_journal_approval")[0]
+│ -    assert row["arguments_sha256"] == DIGEST_A
+│ +    assert row["argument_sha256"] == DIGEST_A
+│      assert row["authorization_sha256"] == DIGEST_B
+│      assert row["preview_sha256"] == approval_preview_digest(preview())
+│
+│ docs/architecture/sqlite-effect-authority.md
+│ @@ -0,0 +1,192 @@
+│ +# SQLite effect authority provisioning (trusted approval and lease writes)
+│ +
+│ +Status: implemented and tested on local SQLite fixture databases. Journal
+│ +migrations, retry-authority provisioning, the runtime approval/lease lifecycle
+│ +and the database writer pool are not implemented.
+│ +
+│ +This document describes the two trusted internal writers in
+│ +`yantra.storage.effect_sql` that persist the authority transactions A and B
+│ +consume:
+│ +
+│ +- `persist_trusted_approval` — one host-bound approval grant.
+│ +- `provision_lease_fence` — one host lease fence insert or monotone rotation.
+│ +
+│ +Both are host/boundary seams. They are not model tools, not CLI commands and
+│ +not transport endpoints, and neither mints retry authority. They complement
+│ +[transaction A](sqlite-effect-authorization.md) and the
+│ +[effect journal contracts](effect-journal-contract.md).
+│ +
+│ +## Why these writers exist
+│ +
+│ +The approved specification requires transaction A to revalidate the current
+│ +policy, scope, immutable proposal digest, deadline and live lease, and then
+│ +consume exactly one approval (`dream_build.md` 1199–1210, 2490–2509,
+│ +2710–2737). Prior to this unit the tests seeded `effect_journal_approval` and
+│ +`effect_journal_lease` with raw SQL, so nothing proved that a *real* trusted
+│ +approval or lease could be represented in the schema at all, or that a model
+│ +or transport could not fabricate one.
+│ +
+│ +These writers close that gap without adding a public surface: they accept the
+│ +existing `ApprovalRequest`/`ApprovalDecision` types from
+│ +`yantra.tools.approvals` plus the existing `EffectBinding`/`LeaseFence` shapes,
+│ +and they persist only typed facts and canonical digests.
+│ +
+│ +## Trusted approval grant
+│ +
+│ +```python
+│ +persist_trusted_approval(
+│ +    connection,
+│ +    *,
+│ +    principal: Principal,
+│ +    request: ApprovalRequest,
+│ +    decision: ApprovalDecision,
+│ +    binding: EffectBinding,
+│ +    sample_authority: Callable[[], TrustedAuthority],
+│ +) -> TrustedApprovalGrant
+│ +```
+│ +
+│ +The grant is refused unless every one of the following holds:
+│ +
+│ +1. The authenticated `Principal` owns the effect binding (owner and tenant)
+│ +   and the `ApprovalRequest` carries a **complete** principal identity
+│ +   (`owner_id`, `tenant_id`, `instance_id`) that matches it exactly. A legacy
+│ +   request that omits the identity is refused; a model cannot present one.
+│ +2. The request belongs to the binding's run and carries an
+│ +   `ExactDispatchBinding`, whose principal, policy version and authority epoch
+│ +   equal the binding's. The request's tool name and argument digest equal the
+│ +   exact proposal's, and the proposal account equals the binding account.
+│ +3. The transient preview binds the actual invocation, the argument digest, the
+│ +   exact proposal digest and the deadline, and its effect class, resource,
+│ +   account, policy version and authority epoch equal the trusted proposal and
+│ +   binding.
+│ +4. The `ApprovalDecision` references the same `request_id`, has status
+│ +   `APPROVED`, repeats the request's `authorization_sha256`, names the actual
+│ +   `execution_id` (the same value as the invocation), carries a complete
+│ +   approver identity matching the request, and carries a `preview_sha256`
+│ +   equal to `approval_preview_digest(preview)`.
+│ +5. `sample_authority()` is called **after** `BEGIN IMMEDIATE`; the binding's
+│ +   policy version and authority epoch must equal the live values, and
+│ +   `request.expires_at` must still be in the future relative to the sampled
+│ +   clock.
+│ +
+│ +Only then is one row inserted, with `state = GRANTED`, `version = 1`,
+│ +`effect_id = NULL`, `consumed_at = NULL` and the invocation pinned in
+│ +`invocation_id`. The row's primary key is the immutable `request_id`, so a
+│ +second call conflicts instead of re-granting. Transaction A advances the same
+│ +row to `CONSUMED` (`version = 2`) exactly once.
+│ +
+│ +Persisted approval columns are limited to the owner/tenant, approval id,
+│ … omitted 114 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_effect_authority_provisioning.py
+│ @@ -424,6 +424,15 @@
+│              binding=binding(),
+│              sample_authority=trusted,
+│          )
+│ +    with pytest.raises(EffectJournalDenied):
+│ +        persist_trusted_approval(
+│ +            connection,
+│ +            principal=principal(),
+│ +            request=approval_request(),
+│ +            decision=approval_decision(execution_id=OTHER_INVOCATION),
+│ +            binding=binding(),
+│ +            sample_authority=trusted,
+│ +        )
+│      assert rows(connection, "effect_journal_approval") == []
+│
+│
+Implemented and verified. No commit, no push.
+
+Changed files
+- src/yantra/storage/effect_sql.py
+  - New `persist_trusted_approval(...)`: accepts the existing `ApprovalRequest`/`ApprovalDecision` plus `EffectBinding`; requires a complete authenticated principal/approver identity, an `ExactDispatchBinding` matching policy/epoch/proposal/account, a decision naming the actual invocation with a matching preview digest, a live deadline sampled under `BEGIN IMMEDIATE`, and inserts the immutable `request_id` once. Stores only typed facts and digests (argument, authorization, preview digests; approver identity), never preview text or bodies.
+  - New `LeaseProvisioningRequest` + `provision_lease_fence(...)`: inserts fence 1 on `expected_fence == 0`, otherwise advances by exactly one under owner/run/tenant/fence CAS, requires live policy/epoch, future expiry bounded by new `MAX_LEASE_LIFETIME` (15 min), forbids stealing a live lease from another holder, and allows failover only after expiry. Old tokens are never reactivated.
+  - Transaction A now refuses a first attempt whose invocation differs from a provisioned approval's pinned `invocation_id` (NULL legacy fixture rows unchanged; retries skip the pin by design).
+  - Additive schema: `EFFECT_JOURNAL_SCHEMA_VERSION` 5 → 6; `effect_journal_approval` gains `argument_sha256`, `authorization_sha256`, `preview_sha256`, `approver_*` ids, `provisioned_at`. No existing column/constraint changed; raw-SQL fixtures still work.
+  - Module docstring/`__all__` updated.
+- tests/unit/test_v1_effect_authority_provisioning.py (new, 16 tests): trusted grant+lease flow through A with zero raw SQL for approval/lease; tampered preview/decision/execution/invocation denial; expired deadline, foreign principal, stale policy/epoch/run; consumed grant never reset; lease monotonicity, stale token, live-lease theft refusal, expired failover, bounded expiry; no retry authority minted and retry denied without persisted authority; digest-only persistence; two-connection races for grant and rotation.
+- docs/architecture/sqlite-effect-authority.md (new): purpose, exact checks, invocation pin, lease rules, schema/migration obligation, verified guarantees, assumptions, out of scope.
+
+Verification actually run
+- `uv run pytest tests/unit/test_v1_effect_sql_authorize.py tests/unit/test_v1_effect_sql_redeem.py tests/unit/test_v1_effect_sql_settle.py tests/unit/test_v1_effect_sql_predispatch.py tests/unit/test_v1_effect_contract.py tests/unit/test_v1_effect_authority_provisioning.py -q` → 159 passed.
+- `uv run pytest -q` (full suite) → 1732 passed.
+- `uv run ruff check .` → all checks passed; `uv run ruff check` + `ruff format --check` on both changed Python files → clean.
+- `uv run pyright` (strict, src) → 0 errors.
+- Note: repo-wide `ruff format --check .` fails only on pre-existing files in another lane (`src/yantra/storage/artifact_bytes.py`, `tests/unit/test_v1_artifact_bytes.py`, both untracked before this task); untouched.
+
+Assumptions (stated in the doc)
+- Approver identity equals the authenticated principal, matching `InMemoryApprovalStore.consume`.
+- `ApprovalRequest.request_id` is the immutable single-use approval id consumed by A.
+- `MAX_LEASE_LIFETIME = 15 minutes` is a local bound, not a spec value.
+- An expired lease may fail over to another holder with the next token.
+- The v5 → v6 migration is not implemented (CREATE TABLE IF NOT EXISTS only), deliberately left to the migration ledger unit.
+
+LANE NOTES
+- `docs/architecture/sqlite-effect-authorization.md` still states the schema extends to "version 5"; it is outside my allowed file scope and now needs a one-line update to 6.
+- Journal migration (additive ALTER or rebuild) must land before these writers run against an existing v5 database.
+- Runtime approval/lease lifecycle, retry-authority provisioning and single-writer integration remain separate obligations.
+- I did not touch `dream_build.md`, `sqlite.py`, `engine.py`, `ApprovalStore`, or any parallel-lane untracked files.
+
+session_id: local-009d0d6be1cd226749f9d1f5c794794fdf93d6bc0aa9d960c95ab7393959d661
+EXIT=0

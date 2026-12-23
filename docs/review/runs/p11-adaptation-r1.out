@@ -1,0 +1,700 @@
+FORCE lane adaptation fresh session (new lane)
+│ src/yantra/adaptation/errors.py
+│ @@ -0,0 +1,66 @@
+│ +"""Typed errors for evidence-guided adaptation."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from yantra.core.errors import YantraError
+│ +
+│ +
+│ +class AdaptationError(YantraError):
+│ +    """Base class for adaptation failures."""
+│ +
+│ +    code = "adaptation_error"
+│ +
+│ +
+│ +class AdaptationDisabledError(AdaptationError):
+│ +    """Adaptation is disabled by default and requires explicit configuration."""
+│ +
+│ +    code = "adaptation_disabled"
+│ +
+│ +
+│ +class AdaptationNotFoundError(AdaptationError):
+│ +    """The requested evidence, candidate or configuration epoch does not exist."""
+│ +
+│ +    code = "adaptation_not_found"
+│ +
+│ +
+│ +class AdaptationLifecycleError(AdaptationError):
+│ +    """A candidate transition or configuration selection is not permitted."""
+│ +
+│ +    code = "adaptation_lifecycle_error"
+│ +
+│ +
+│ +class AdaptationEvidenceError(AdaptationError):
+│ +    """Evidence lacks consent, violates owner isolation or provider policy."""
+│ +
+│ +    code = "adaptation_evidence_rejected"
+│ +
+│ +
+│ +class AdaptationPolicyViolationError(AdaptationError):
+│ +    """A candidate violates a fixed authority boundary or safety constraint."""
+│ +
+│ +    code = "adaptation_policy_violation"
+│ +
+│ +    def __init__(self, violations: tuple[object, ...]) -> None:
+│ +        self.violations = violations
+│ +        codes = ", ".join(
+│ +            str(getattr(violation, "code", violation)) for violation in violations
+│ +        )
+│ +        super().__init__(f"Adaptation candidate rejected by fixed policy constraints: {codes}")
+│ +
+│ +
+│ +class AdaptationQuarantineError(AdaptationError):
+│ +    """An executable skill candidate was quarantined pending permission review."""
+│ +
+│ +    code = "adaptation_quarantined"
+│ +
+│ +
+│ +class AdaptationApprovalRequiredError(AdaptationError):
+│ +    """Explicit human approval is required before activation."""
+│ +
+│ +    code = "adaptation_approval_required"
+│ +
+│ +
+│ +class AdaptationEvaluationError(AdaptationError):
+│ +    """Candidate or baseline evaluation runs do not match the frozen candidate."""
+│ +
+│ +    code = "adaptation_evaluation_error"
+│ src/yantra/adaptation/models.py
+│ @@ -0,0 +1,488 @@
+│ +"""Frozen, versioned contracts for evidence-guided adaptation (spec 25.1-25.2.1)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import json
+│ +import math
+│ +from enum import StrEnum
+│ +from typing import Any, Literal
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+│ +
+│ +from yantra.evaluation import CandidateComparison, CandidateConfig
+│ +
+│ +
+│ +class StrategyTarget(StrEnum):
+│ +    """Bounded harness adaptation targets; no foundation-model weight training."""
+│ +
+│ +    MODEL_ROUTING = "model_routing"
+│ +    CONTEXT_COMPILER = "context_compiler"
+│ +    FAILURE_RECOVERY = "failure_recovery"
+│ +    WORKFLOW_OPTIMIZATION = "workflow_optimization"
+│ +    SKILL_CANDIDATE = "skill_candidate"
+│ +
+│ +
+│ +class CandidateStatus(StrEnum):
+│ +    """Candidate lifecycle states."""
+│ +
+│ +    DRAFT = "draft"
+│ +    VALIDATED = "validated"
+│ +    EVALUATED = "evaluated"
+│ +    APPROVED = "approved"
+│ +    ACTIVE = "active"
+│ +    REJECTED = "rejected"
+│ +    ROLLED_BACK = "rolled_back"
+│ +    QUARANTINED = "quarantined"
+│ +
+│ +
+│ +class AuditAction(StrEnum):
+│ +    """Append-only adaptation audit actions."""
+│ +
+│ +    CREATE = "create"
+│ +    VALIDATE = "validate"
+│ +    EVALUATE = "evaluate"
+│ +    APPROVE = "approve"
+│ +    REJECT = "reject"
+│ +    ACTIVATE = "activate"
+│ +    ROLLBACK = "rollback"
+│ +
+│ +
+│ +class ConsentFlags(BaseModel):
+│ +    """Explicit consent flags for otherwise prohibited changes."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    higher_retry_limit: bool = False
+│ +
+│ +
+│ +class ModelRoutingParameters(BaseModel):
+│ +    """Approved ranking weights or preferences; hard filters stay unchanged."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    ranking_weights: dict[str, float] = Field(
+│ +        default_factory=lambda: {
+│ +            "capability": 1.0,
+│ +            "reliability": 1.0,
+│ +            "cost": 0.5,
+│ +            "latency": 0.5,
+│ +        }
+│ +    )
+│ +    preferences: tuple[str, ...] = ()
+│ +
+│ +    @field_validator("ranking_weights")
+│ +    @classmethod
+│ +    def weights_are_positive(cls, value: dict[str, float]) -> dict[str, float]:
+│ +        for key, weight in value.items():
+│ +            if not key or len(key) > 128:
+│ … omitted 410 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/adaptation/policy.py
+│ @@ -0,0 +1,321 @@
+│ +"""Fixed authority-boundary and evidence policy checks for adaptation."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Mapping
+│ +
+│ +from yantra.adaptation.models import (
+│ +    AdaptationCandidate,
+│ +    ContextCompilerParameters,
+│ +    EvidenceRecord,
+│ +    FailureRecoveryParameters,
+│ +    PolicyViolation,
+│ +    SkillParameters,
+│ +    StrategyTarget,
+│ +    ValidationResult,
+│ +    WorkflowParameters,
+│ +)
+│ +from yantra.integrations.accounts.policy import ProviderDataPolicy
+│ +
+│ +DEFAULT_MAX_RETRIES = 1
+│ +MAX_RETRIES_WITH_CONSENT = 5
+│ +
+│ +_LOCAL_DESTINATIONS = frozenset({"local", "local_model", "local_only", "device", "on_device"})
+│ +_DISALLOWED_SOURCE_MARKERS = (
+│ +    "google",
+│ +    "gmail",
+│ +    "gdrive",
+│ +    "workspace",
+│ +    "private_connector",
+│ +)
+│ +_EXECUTABLE_EXTENSIONS = frozenset(
+│ +    {
+│ +        ".py",
+│ +        ".sh",
+│ +        ".bash",
+│ +        ".zsh",
+│ +        ".ps1",
+│ +        ".bat",
+│ +        ".cmd",
+│ +        ".js",
+│ +        ".mjs",
+│ +        ".cjs",
+│ +        ".ts",
+│ +        ".rb",
+│ +        ".pl",
+│ +        ".lua",
+│ +        ".php",
+│ +        ".jar",
+│ +        ".exe",
+│ +        ".dll",
+│ +        ".so",
+│ +        ".dylib",
+│ +        ".com",
+│ +        ".scr",
+│ +    }
+│ +)
+│ +_ALLOWED_SKILL_MEDIA_TYPES = frozenset({"text/plain", "text/markdown"})
+│ +
+│ +
+│ +def _violation(code: str, message: str) -> PolicyViolation:
+│ +    return PolicyViolation(code=code, message=message)
+│ +
+│ +
+│ +def _is_remote(destination: str) -> bool:
+│ +    normalized = destination.strip().lower()
+│ +    if normalized in _LOCAL_DESTINATIONS:
+│ +        return False
+│ +    return not (normalized.startswith("local_") or normalized.startswith("local-"))
+│ +
+│ +
+│ +def evidence_violations(
+│ +    evidence: EvidenceRecord, *, data_policy: ProviderDataPolicy | None = None
+│ +) -> tuple[PolicyViolation, ...]:
+│ +    """Return policy violations for one evidence record; empty means admissible."""
+│ +    policy = data_policy or ProviderDataPolicy()
+│ +    found: list[PolicyViolation] = []
+│ +    if not evidence.consented or not evidence.consent_ref:
+│ +        found.append(
+│ … omitted 243 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/adaptation/registry.py
+│ @@ -0,0 +1,613 @@
+│ +"""Versioned adaptation registry, epochs, audit log and run pinning."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Iterable, Mapping
+│ +from typing import Protocol
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field
+│ +
+│ +from yantra.adaptation.errors import (
+│ +    AdaptationApprovalRequiredError,
+│ +    AdaptationDisabledError,
+│ +    AdaptationEvaluationError,
+│ +    AdaptationEvidenceError,
+│ +    AdaptationLifecycleError,
+│ +    AdaptationNotFoundError,
+│ +    AdaptationPolicyViolationError,
+│ +    AdaptationQuarantineError,
+│ +)
+│ +from yantra.adaptation.models import (
+│ +    AdaptationCandidate,
+│ +    ApprovalRecord,
+│ +    AuditAction,
+│ +    AuditEvent,
+│ +    CandidateRecord,
+│ +    CandidateStatus,
+│ +    ConfigurationEpoch,
+│ +    ConsentFlags,
+│ +    EvaluationRecord,
+│ +    EvidenceRecord,
+│ +    PinnedSettings,
+│ +    PinnedTarget,
+│ +    QuarantineRecord,
+│ +    ResolvedStrategy,
+│ +    StrategyParameters,
+│ +    StrategyTarget,
+│ +    default_parameters,
+│ +)
+│ +from yantra.adaptation.policy import check_candidate_policy, evidence_violations
+│ +from yantra.evaluation import CandidateComparison, EvaluationRun, EvaluationSuite, compare_candidates
+│ +from yantra.integrations.accounts.policy import ProviderDataPolicy
+│ +
+│ +
+│ +class AdaptationConfig(BaseModel):
+│ +    """Explicit opt-in configuration; adaptation is disabled by default."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    enabled: bool = False
+│ +
+│ +
+│ +class AdaptationRegistry(Protocol):
+│ +    """Store for consented evidence, candidates, epochs, audit and run pins."""
+│ +
+│ +    def add_evidence(self, evidence: EvidenceRecord) -> EvidenceRecord: ...
+│ +
+│ +    def get_evidence(self, evidence_id: str) -> EvidenceRecord: ...
+│ +
+│ +    def register_candidate(self, candidate: AdaptationCandidate) -> CandidateRecord: ...
+│ +
+│ +    def get_candidate(self, candidate_id: str, version: str) -> CandidateRecord: ...
+│ +
+│ +    def validate_candidate(self, candidate_id: str, version: str) -> CandidateRecord: ...
+│ +
+│ +    def evaluate_candidate(
+│ +        self,
+│ +        candidate_id: str,
+│ +        version: str,
+│ +        *,
+│ +        baseline_run: EvaluationRun,
+│ +        candidate_run: EvaluationRun,
+│ +        suite: EvaluationSuite,
+│ +        weights: Mapping[str, float] | None = None,
+│ +        normalized_overrides: Mapping[str, float] | None = None,
+│ +    ) -> CandidateRecord: ...
+│ +
+│ +    def approve_candidate(
+│ +        self, candidate_id: str, version: str, *, reviewer_id: str, reason: str
+│ … omitted 535 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/adaptation/__init__.py
+│ @@ -0,0 +1,97 @@
+│ +"""Evidence-guided adaptation: reviewed, versioned harness strategies and skills."""
+│ +
+│ +from yantra.adaptation.errors import (
+│ +    AdaptationApprovalRequiredError,
+│ +    AdaptationDisabledError,
+│ +    AdaptationError,
+│ +    AdaptationEvaluationError,
+│ +    AdaptationEvidenceError,
+│ +    AdaptationLifecycleError,
+│ +    AdaptationNotFoundError,
+│ +    AdaptationPolicyViolationError,
+│ +    AdaptationQuarantineError,
+│ +)
+│ +from yantra.adaptation.models import (
+│ +    AdaptationCandidate,
+│ +    ApprovalRecord,
+│ +    AuditAction,
+│ +    AuditEvent,
+│ +    CandidateRecord,
+│ +    CandidateStatus,
+│ +    ConfigurationEpoch,
+│ +    ConsentFlags,
+│ +    ContextCompilerParameters,
+│ +    EvaluationRecord,
+│ +    EvidenceRecord,
+│ +    FailureRecoveryParameters,
+│ +    ModelRoutingParameters,
+│ +    PinnedSettings,
+│ +    PinnedTarget,
+│ +    PolicyViolation,
+│ +    QuarantineRecord,
+│ +    ResolvedStrategy,
+│ +    SkillParameters,
+│ +    SkillResource,
+│ +    StrategyParameters,
+│ +    StrategyTarget,
+│ +    ValidationResult,
+│ +    WorkflowParameters,
+│ +    default_parameters,
+│ +)
+│ +from yantra.adaptation.policy import (
+│ +    DEFAULT_MAX_RETRIES,
+│ +    MAX_RETRIES_WITH_CONSENT,
+│ +    check_candidate_policy,
+│ +    evidence_violations,
+│ +    executable_skill_findings,
+│ +)
+│ +from yantra.adaptation.registry import (
+│ +    AdaptationConfig,
+│ +    AdaptationRegistry,
+│ +    InMemoryAdaptationRegistry,
+│ +)
+│ +
+│ +__all__ = [
+│ +    "AdaptationApprovalRequiredError",
+│ +    "AdaptationCandidate",
+│ +    "AdaptationConfig",
+│ +    "AdaptationDisabledError",
+│ +    "AdaptationError",
+│ +    "AdaptationEvaluationError",
+│ +    "AdaptationEvidenceError",
+│ +    "AdaptationLifecycleError",
+│ +    "AdaptationNotFoundError",
+│ +    "AdaptationPolicyViolationError",
+│ +    "AdaptationQuarantineError",
+│ +    "AdaptationRegistry",
+│ +    "ApprovalRecord",
+│ +    "AuditAction",
+│ +    "AuditEvent",
+│ +    "CandidateRecord",
+│ +    "CandidateStatus",
+│ +    "ConfigurationEpoch",
+│ +    "ConsentFlags",
+│ +    "ContextCompilerParameters",
+│ +    "DEFAULT_MAX_RETRIES",
+│ +    "EvaluationRecord",
+│ +    "EvidenceRecord",
+│ +    "FailureRecoveryParameters",
+│ … omitted 19 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_adaptation.py
+│ @@ -0,0 +1,716 @@
+│ +"""Focused tests for YANTRA v1 F18 controlled adaptation (spec 25.1-25.2.1)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Iterable
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.adaptation import (
+│ +    AdaptationApprovalRequiredError,
+│ +    AdaptationCandidate,
+│ +    AdaptationConfig,
+│ +    AdaptationDisabledError,
+│ +    AdaptationEvaluationError,
+│ +    AdaptationEvidenceError,
+│ +    AdaptationLifecycleError,
+│ +    AdaptationPolicyViolationError,
+│ +    AdaptationQuarantineError,
+│ +    AuditAction,
+│ +    CandidateStatus,
+│ +    ConsentFlags,
+│ +    ContextCompilerParameters,
+│ +    EvidenceRecord,
+│ +    FailureRecoveryParameters,
+│ +    InMemoryAdaptationRegistry,
+│ +    ModelRoutingParameters,
+│ +    SkillParameters,
+│ +    SkillResource,
+│ +    StrategyParameters,
+│ +    StrategyTarget,
+│ +    WorkflowParameters,
+│ +)
+│ +from yantra.evaluation import (
+│ +    Budget,
+│ +    CandidateConfig,
+│ +    EffectOutcome,
+│ +    EvaluationCase,
+│ +    EvaluationResult,
+│ +    EvaluationRun,
+│ +    EvaluationSuite,
+│ +    RubricCriterion,
+│ +    RunStatus,
+│ +    SuccessCriteria,
+│ +    TerminalState,
+│ +    aggregate_results,
+│ +)
+│ +
+│ +
+│ +def _evidence(**overrides: object) -> EvidenceRecord:
+│ +    payload: dict[str, object] = {
+│ +        "evidence_id": "ev-1",
+│ +        "owner_id": "owner-a",
+│ +        "source_tag": "local_run",
+│ +        "provider": "local",
+│ +        "data_class": "task_outcome",
+│ +        "destination": "local",
+│ +        "consented": True,
+│ +        "consent_ref": "consent-1",
+│ +        "outcome_summary": "task completed successfully",
+│ +        "features": {"success": 1.0},
+│ +    }
+│ +    payload.update(overrides)
+│ +    return EvidenceRecord(**payload)  # type: ignore[arg-type]
+│ +
+│ +
+│ +def _candidate_config(strategy: str = "baseline", **overrides: object) -> CandidateConfig:
+│ +    payload: dict[str, object] = {
+│ +        "provider_id": "mock",
+│ +        "model_id": "mock-model",
+│ +        "model_version": None,
+│ +        "adapter_version": "mock-1",
+│ +        "strategy": strategy,
+│ +        "skills": (),
+│ +        "tools": (),
+│ +        "case_version": "1.0.0",
+│ +    }
+│ +    payload.update(overrides)
+│ … omitted 638 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_adaptation.py
+│ @@ -233,7 +233,7 @@
+│          baseline_run=_run(_candidate_config(), success=False),
+│          candidate_run=_run(config, success=True, violations=("policy_violation",)),
+│          suite=_suite(),
+│ -        weights={"success": 1.0, "safety": 1.0} if False else {"success": 1.0},
+│ +        weights={"success": 1.0},
+│      )
+│      assert record.status is CandidateStatus.REJECTED
+│      assert record.evaluation is not None
+│ tests/unit/test_v1_adaptation.py
+│ @@ -37,6 +37,7 @@
+│      EffectOutcome,
+│      EvaluationCase,
+│      EvaluationResult,
+│ +    EvaluationMode,
+│      EvaluationRun,
+│      EvaluationSuite,
+│      RubricCriterion,
+│ tests/unit/test_v1_adaptation.py
+│ @@ -115,7 +115,7 @@
+│      )
+│      return EvaluationRun(
+│          status=RunStatus.COMPLETED,
+│ -        mode="offline_mock",  # type: ignore[arg-type]
+│ +        mode=EvaluationMode.OFFLINE_MOCK,
+│          suite_id="suite-1",
+│          suite_version="1.0.0",
+│          candidate_digest=candidate_config.digest,
+│ src/yantra/adaptation/errors.py
+│ @@ -2,7 +2,12 @@
+│
+│  from __future__ import annotations
+│
+│ +from typing import TYPE_CHECKING
+│ +
+│  from yantra.core.errors import YantraError
+│ +
+│ +if TYPE_CHECKING:
+│ +    from yantra.adaptation.models import PolicyViolation
+│
+│
+│  class AdaptationError(YantraError):
+│ src/yantra/adaptation/errors.py
+│ @@ -45,9 +45,9 @@
+│
+│      code = "adaptation_policy_violation"
+│
+│ -    def __init__(self, violations: tuple[object, ...]) -> None:
+│ +    def __init__(self, violations: tuple[PolicyViolation, ...]) -> None:
+│          self.violations = violations
+│ -        codes = ", ".join(str(getattr(violation, "code", violation)) for violation in violations)
+│ +        codes = ", ".join(violation.code for violation in violations)
+│          super().__init__(f"Adaptation candidate rejected by fixed policy constraints: {codes}")
+│
+│
+│ tests/unit/test_v1_adaptation.py
+│ @@ -264,7 +264,7 @@
+│      registry.register_candidate(escalation)
+│      with pytest.raises(AdaptationPolicyViolationError) as caught:
+│          registry.validate_candidate(escalation.candidate_id, escalation.version)
+│ -    codes = {violation.code for violation in caught.value.violations}  # type: ignore[attr-defined]
+│ +    codes = {violation.code for violation in caught.value.violations}
+│      assert "grant_escalation" in codes
+│      record = registry.get_candidate(escalation.candidate_id, escalation.version)
+│      assert record.status is CandidateStatus.REJECTED
+│ @@ -286,7 +286,7 @@
+│          registry.validate_candidate(context.candidate_id, context.version)
+│      assert any(
+│          violation.code == "mandatory_instruction_removal"
+│ -        for violation in caught_context.value.violations  # type: ignore[attr-defined]
+│ +        for violation in caught_context.value.violations
+│      )
+│
+│
+│ @@ -302,7 +302,7 @@
+│          registry.validate_candidate(needs_consent.candidate_id, needs_consent.version)
+│      assert any(
+│          violation.code == "retry_limit_requires_consent"
+│ -        for violation in caught.value.violations  # type: ignore[attr-defined]
+│ +        for violation in caught.value.violations
+│      )
+│
+│      consented = _candidate(
+│ @@ -326,7 +326,7 @@
+│          registry.validate_candidate(replay.candidate_id, replay.version)
+│      assert any(
+│          violation.code == "blind_side_effect_replay"
+│ -        for violation in caught_replay.value.violations  # type: ignore[attr-defined]
+│ +        for violation in caught_replay.value.violations
+│      )
+│
+│
+│ @@ -421,7 +421,7 @@
+│          registry.validate_candidate(changed_effects.candidate_id, changed_effects.version)
+│      assert any(
+│          violation.code == "workflow_external_effects_changed"
+│ -        for violation in caught.value.violations  # type: ignore[attr-defined]
+│ +        for violation in caught.value.violations
+│      )
+│
+│      cyclic = _candidate(
+│ @@ -435,7 +435,7 @@
+│      registry.register_candidate(cyclic)
+│      with pytest.raises(AdaptationPolicyViolationError) as caught_cycle:
+│          registry.validate_candidate(cyclic.candidate_id, cyclic.version)
+│ -    codes = {v.code for v in caught_cycle.value.violations}  # type: ignore[attr-defined]
+│ +    codes = {v.code for v in caught_cycle.value.violations}
+│      assert "workflow_dependency_cycle" in codes or "workflow_dependency_order_violation" in codes
+│
+│
+│ @@ -486,7 +486,7 @@
+│          registry.validate_candidate(cross_owner.candidate_id, cross_owner.version)
+│      assert any(
+│          violation.code == "evidence_owner_mismatch"
+│ -        for violation in caught.value.violations  # type: ignore[attr-defined]
+│ +        for violation in caught.value.violations
+│      )
+│
+│      missing = _candidate(candidate_id="cand-missing", evidence_ids=("ev-unknown",))
+│ @@ -495,7 +495,7 @@
+│          registry.validate_candidate(missing.candidate_id, missing.version)
+│      assert any(
+│          violation.code == "unknown_evidence"
+│ -        for violation in caught_missing.value.violations  # type: ignore[attr-defined]
+│ +        for violation in caught_missing.value.violations
+│      )
+│
+│
+│ docs/features/adaptation.md
+│ @@ -0,0 +1,54 @@
+│ +# Adaptation
+│ +
+│ +## Overview
+│ +Evidence-guided adaptation of the YANTRA harness without autonomous authority changes. This implements the YANTRA v1 F18 adaptation contracts for approved spec sections 25.1-25.2.1: consented, owner-isolated evidence, fixed authority-boundary validation, held-out evaluation, explicit human review, versioned activation, audit logging, rollback and per-run pinning.
+│ +
+│ +Status: implemented and tested in `src/yantra/adaptation/` as an opt-in, in-memory library surface. It is not wired into runtime execution paths and performs no edits to runtime source, policy or production configuration.
+│ +
+│ +## Functional requirements
+│ +1. `YANTRA-ADAPT-001`: Typed, frozen, versioned strategy targets for model routing (ranking weights/preferences), context compiler (selection weights/trimming), failure recovery (bounded retry/replan), workflow optimization (ordering/parallelism/roles) and skill candidates (instruction/resource packages).
+│ +2. `YANTRA-ADAPT-002`: Fixed authority boundaries are checked on every candidate and are never changeable: no runtime policy, account grant, isolation, approval or safety-constraint overrides; no tool/permission grant escalation; no higher retry limits without an explicit consent flag; no removal of mandatory instructions or trust labels; workflow candidates keep a valid dependency DAG and exact external effects; skill candidates reject executable content (entrypoints, scripts, code files) and are quarantined pending permission review.
+│ +3. `YANTRA-ADAPT-003`: Evidence requires explicit consent and is owner-isolated. Provider policy denies adaptation use of Google Workspace and Google Technical Information data, and disallowed private connector source tags are rejected.
+│ +4. `YANTRA-ADAPT-004`: Lifecycle `DRAFT -> VALIDATED -> EVALUATED -> APPROVED -> ACTIVE` with `REJECTED`, `ROLLED_BACK` and `QUARANTINED` states. Evaluation freezes the candidate and compares against the baseline on versioned held-out cases using `yantra.evaluation.compare_candidates`. Any safety violation rejects the candidate regardless of score.
+│ +5. `YANTRA-ADAPT-005`: Activation requires an explicit human approval record (reviewer id and reason, distinct from the proposer) and is never triggered by proposal alone.
+│ +6. `YANTRA-ADAPT-006`: `AdaptationRegistry` stores versioned configuration epochs per target and an append-only audit log for create/validate/evaluate/approve/reject/activate/rollback. New runs resolve the current epoch; `pin_for_run(run_id)` returns the existing pinned epoch so live runs keep their settings across activation and rollback. Rollback explicitly selects a strictly prior epoch for new runs only.
+│ +7. `YANTRA-ADAPT-007`: Disabled by default. When disabled or with no active epoch, deterministic default parameters resolve unchanged.
+│ +
+│ +## Architecture
+│ +- `src/yantra/adaptation/models.py`: frozen, extra-forbid Pydantic contracts for targets, parameters, evidence, candidates (canonical sha256 digest), validation results, quarantine, evaluation and approval records, epochs, resolved/pinned strategies and audit events.
+│ +- `src/yantra/adaptation/policy.py`: boundary validation for grants, immutable authority, mandatory instructions/trust labels, retry consent, side-effect replay, workflow DAG/effects and executable skill content; evidence consent, owner and provider-policy checks reusing `ProviderDataPolicy`.
+│ +- `src/yantra/adaptation/registry.py`: `AdaptationRegistry` protocol, `AdaptationConfig` (disabled by default) and `InMemoryAdaptationRegistry`.
+│ +- `src/yantra/adaptation/errors.py`: typed `AdaptationError` subclasses.
+│ +
+│ +## Data flow
+│ +Consented evidence admission -> proposal (`register_candidate`, DRAFT) -> boundary validation (`validate_candidate`, VALIDATED/REJECTED/QUARANTINED) -> held-out comparison (`evaluate_candidate`, EVALUATED/REJECTED) -> explicit human approval (`approve_candidate`, APPROVED) -> explicit activation (`activate_candidate`, new epoch, ACTIVE) -> new-run `resolve(target)` or `pin_for_run(run_id)` -> explicit `rollback(target, to_version=...)` appends audit and selects prior epoch for new runs. Evaluation imports from `yantra.evaluation` are additive only; no edits were made to the evaluation package.
+│ +
+│ +## Persistence
+│ +None beyond the opt-in in-memory registry. Epochs, pins, evidence and the audit log are in process memory; callers may persist immutable records in future storage work.
+│ +
+│ +## Configuration
+│ +`AdaptationConfig(enabled=False)` is the default. When disabled, mutation and evidence operations raise `AdaptationDisabledError` and `resolve`/`pin_for_run` return deterministic defaults.
+│ +
+│ +## Security
+│ +- Evidence requires `consented=True` with a `consent_ref`, matching owner id on candidate validation, and passes `evidence_violations`.
+│ +- Google Workspace data (`provider="google"` with mail/calendar/technical_info), Google Technical Information source tags, other Google-marked source tags, private connector tags, and unconsented or non-disclosure-consented remote destination evidence are rejected.
+│ +- Skill candidates may contain only instruction/documentation resources (`text/plain` or `text/markdown`, no executable/code extensions, no shebangs, no entrypoint). Violations are quarantined with `review_status="pending_permission_review"` and cannot be validated, approved or activated directly.
+│ +- Workflow candidates must declare a unique node order, an acyclic dependency graph, dependencies ordered before dependants, valid role assignments and identical external effects to the baseline.
+│ +- `tool_grants` must be a subset of `baseline_tool_grants`; `policy_overrides` must be empty.
+│ +- No credentials are read, stored or logged by this package.
+│ +
+│ +## Error handling
+│ +Typed `AdaptationError` subclasses cover disabled adaptation, missing records, lifecycle violations, rejected evidence, policy violations, quarantine, missing approval and evaluation mismatches. Rejected or quarantined candidates remain inspectable in the registry with their validation findings and audit entries.
+│ +
+│ +## Known limitations
+│ +- Runtime integration (routing, context compiler, recovery, workflow engine and skill runtime actually consuming resolved parameters) is not part of this slice; resolution and pinning are library APIs only.
+│ +- Storage is in-memory only; there is no durable persistence, retention expiry job or multi-process synchronization.
+│ +- Owner isolation relies on caller-supplied owner ids; no identity provider binding is implemented here.
+│ +- Policy checks are conservative pattern/media-type/extension checks for skill resources, not a full sandbox or static analysis of instruction text.
+│ +- No claim of general self-improvement is made; evaluation evidence is held-out and advisory.
+│ +
+│ +## Testing
+│ +`tests/unit/test_v1_adaptation.py` covers disabled defaults, higher-score-with-policy-violation rejection, grant escalation and immutable authority rejection, retry consent and side-effect replay refusal, executable skill quarantine and instruction-only acceptance, workflow DAG and external-effect checks, Google Workspace/Technical Information evidence rejection, owner isolation, approval required for activation, lifecycle order and frozen evaluation matching, versioned activation/rollback with audit log and pinned runs keeping their epoch, and explicit rejection decisions.
+│ +
+│ +## Dependencies
+│ +`yantra.evaluation` contracts (`CandidateConfig`, `EvaluationSuite`, `EvaluationRun`, `compare_candidates`), `ProviderDataPolicy` from `yantra.integrations.accounts.policy`, core `YantraError` and Pydantic v2. No new dependencies.
+Implemented YANTRA v1 F18 Controlled Adaptation as a new opt-in package.
+
+Changed files (new, untracked):
+- src/yantra/adaptation/__init__.py
+- src/yantra/adaptation/errors.py
+- src/yantra/adaptation/models.py
+- src/yantra/adaptation/policy.py
+- src/yantra/adaptation/registry.py
+- tests/unit/test_v1_adaptation.py (12 tests)
+- docs/features/adaptation.md
+
+Untouched: dream_build.md (pre-existing modification preserved), src/yantra/evaluation, existing dirty files.
+
+What was implemented:
+- Typed frozen targets/parameters: model routing, context compiler, failure recovery, workflow optimization, skill candidate. Frozen AdaptationCandidate with canonical sha256 digest.
+- Fixed authority checks: immutable policy overrides, grant escalation subset check, mandatory instruction/trust label preservation, retry limit consent flag, blind side-effect replay refusal, workflow DAG + ordering + exact external effects, executable skill detection quarantined with `pending_permission_review`.
+- Consented owner-isolated evidence using source tags plus reuse of `ProviderDataPolicy` for google/microsoft adaptation denial; Google Workspace/TI and private connector tags rejected; remote destinations require disclosure consent.
+- Lifecycle DRAFT→VALIDATED→EVALUATED→APPROVED→ACTIVE plus REJECTED/ROLLED_BACK/QUARANTINED. Evaluation freezes the candidate and calls `evaluation.compare_candidates`; any safety violation rejects regardless of score. Approval requires explicit non-self reviewer id and reason; activation requires APPROVED.
+- `AdaptationRegistry` protocol + `InMemoryAdaptationRegistry`: per-target versioned epochs, append-only audit log (create/validate/evaluate/approve/reject/activate/rollback), `resolve`, `pin_for_run` (returns existing pin across activation/rollback), explicit strictly-prior rollback, disabled by default resolving deterministic defaults.
+
+Verification actually run:
+- `uv run ruff check .` — passed
+- `uv run ruff format --check .` — passed (406 files)
+- `uv run pyright` — 0 errors
+- `uv run pytest -q tests/unit -k adaptation` — 16 passed, 3486 deselected
+- `uv run pytest -q` — 3465 passed, 37 skipped (pre-existing optional fastapi/cryptography/PostgreSQL skips)
+
+Deviations / assumptions:
+- Evidence records require `consented=True` plus non-empty `consent_ref` (model validator); candidate requires at least one evidence id at model level.
+- Workflow checks also validate that dependency edges respect `proposed_order` and role assignments target known nodes.
+- Quarantine is represented by CandidateStatus.QUARANTINED with a QuarantineRecord; validate raises `AdaptationQuarantineError`, other boundary failures raise `AdaptationPolicyViolationError` with typed violations.
+- Rollback restricted to strictly prior epochs; forward reselection is not exposed.
+- No runtime source/policy/config wiring or new dependencies.
+
+LANE NOTES:
+- Runtime integration to consume `resolve()`/`pin_for_run()` in routing, context compiler, recovery, workflow and skill paths is not in this slice and is a natural follow-up.
+- Evidence retention expiry and durable registry storage are not implemented (in-memory only).
+- Pre-existing untracked docs/review/, PROGRESS.md, PDF and modified dream_build.md were left alone. No commit made.
+
+session_id: local-58e280996b8659413cd27c0367e523b0f6149f27ac166e9bba07fa845031ea6c
+EXIT=0

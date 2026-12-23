@@ -1,0 +1,386 @@
+FORCE lane postgres-persistence resuming local-882f27227fd1818ef9c33de076c2b7ab95a6bf557f909248e12df919110d5dbd
+↻ Resumed session local-882f27227fd1818ef9c33de076c2b7ab95a6bf557f909248e12df919110d5dbd (1 user message, 98 total messages)
+│ infra/persistence-service/src/https-server.ts
+│ @@ -0,0 +1,429 @@
+│ +/**
+│ + * Bounded Node HTTPS listener for the persistence service handler.
+│ + *
+│ + * This is an optional transport wrapper around {@link createBearerHandler}. It
+│ + * adds exactly the deployment concerns the transport-neutral handler leaves
+│ + * out: TLS termination with a caller-owned key and certificate, a TLS 1.2
+│ + * floor, a loopback default, bounded streaming bytes, bounded headers and
+│ + * request time, a connection cap and stable JSON errors. It does not change
+│ + * routing, authentication, payload semantics or the existing body limit.
+│ + *
+│ + * Nothing is logged. Raw bodies, bearer tokens, credential values and thrown
+│ + * exception details are deliberately not written anywhere. Every failure the
+│ + * listener itself produces uses the same `{ error: { code, message } }`
+│ + * envelope as the handler.
+│ + *
+│ + * The listener is optional infrastructure: importing it neither opens a socket
+│ + * nor reads a certificate. `startHttpsServer` is only called by a deployment
+│ + * that has chosen to run the shared persistence service.
+│ + */
+│ +
+│ +import { createServer, type Server } from "node:https";
+│ +import type { IncomingMessage, ServerResponse } from "node:http";
+│ +import type { Socket } from "node:net";
+│ +
+│ +import type { TokenVerifier } from "./auth.js";
+│ +import { MAX_REQUEST_BYTES } from "./contracts.js";
+│ +import { createBearerHandler, type ServiceHandler, type ServiceResponse } from "./http.js";
+│ +import type { PersistenceStore } from "./store.js";
+│ +
+│ +/** TLS floor enforced by the listener. */
+│ +export const TLS_MIN_VERSION = "TLSv1.2" as const;
+│ +
+│ +const DEFAULT_HOST = "127.0.0.1";
+│ +const DEFAULT_PORT = 0;
+│ +const DEFAULT_MAX_HEADER_BYTES = 16_384;
+│ +const DEFAULT_HEADERS_TIMEOUT_MS = 10_000;
+│ +const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+│ +const DEFAULT_MAX_CONNECTIONS = 100;
+│ +const DEFAULT_SHUTDOWN_GRACE_MS = 5_000;
+│ +
+│ +const JSON_CONTENT_TYPE = "application/json; charset=utf-8";
+│ +const INTERNAL_ERROR_MESSAGE = "the persistence service failed to process the request";
+│ +
+│ +/** Caller-owned server TLS material. The listener never generates or stores it. */
+│ +export interface HttpsServerTlsOptions {
+│ +  readonly key: string | Buffer;
+│ +  readonly cert: string | Buffer;
+│ +  readonly ca?: string | Buffer | readonly (string | Buffer)[];
+│ +  readonly passphrase?: string;
+│ +}
+│ +
+│ +export interface HttpsServerOptions {
+│ +  /** Injected workload-identity verifier; the listener never mints identity. */
+│ +  readonly verifier: TokenVerifier;
+│ +  /** Injected store; all owner/tenant enforcement stays in the store. */
+│ +  readonly store: PersistenceStore;
+│ +  /** Caller-owned key and certificate. Required. */
+│ +  readonly tls: HttpsServerTlsOptions;
+│ +  /** Bind address; defaults to loopback. */
+│ +  readonly host?: string;
+│ +  /** Bind port; defaults to an ephemeral port. */
+│ +  readonly port?: number;
+│ +  /** Hard body cap; defaults to the handler's `MAX_REQUEST_BYTES`. */
+│ +  readonly maxRequestBytes?: number;
+│ +  /** Header size cap; defaults to 16 KiB. */
+│ +  readonly maxHeaderBytes?: number;
+│ +  /** Header/handshake deadline; defaults to 10 seconds. */
+│ +  readonly headersTimeoutMs?: number;
+│ +  /** Whole-request deadline including handler execution; defaults to 30 seconds. */
+│ +  readonly requestTimeoutMs?: number;
+│ +  /** Concurrent TCP connection cap; defaults to 100. */
+│ +  readonly maxConnections?: number;
+│ +}
+│ +
+│ +/** A listening HTTPS server plus its teardown handle. */
+│ +export interface RunningHttpsServer {
+│ +  readonly server: Server;
+│ +  readonly host: string;
+│ … omitted 351 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/https-server.ts
+│ @@ -45,7 +45,7 @@
+│  export interface HttpsServerTlsOptions {
+│    readonly key: string | Buffer;
+│    readonly cert: string | Buffer;
+│ -  readonly ca?: string | Buffer | readonly (string | Buffer)[];
+│ +  readonly ca?: string | Buffer | (string | Buffer)[];
+│    readonly passphrase?: string;
+│  }
+│
+│ infra/persistence-service/src/index.ts
+│ @@ -65,6 +65,14 @@
+│    type ServiceResponse,
+│  } from "./http.js";
+│
+│ +export {
+│ +  startHttpsServer,
+│ +  TLS_MIN_VERSION,
+│ +  type HttpsServerOptions,
+│ +  type HttpsServerTlsOptions,
+│ +  type RunningHttpsServer,
+│ +} from "./https-server.js";
+│ +
+│  export { PrismaPersistenceStore } from "./prisma-store.js";
+│
+│  export type { EventPage, MessagePage, PersistenceStore } from "./store.js";
+│ infra/persistence-service/tests/https-server.test.mjs
+│ @@ -0,0 +1,344 @@
+│ +// Live HTTPS tests for the bounded persistence listener.
+│ +//
+│ +// A disposable self-signed certificate is generated into a temporary directory
+│ +// at test time and removed afterwards. No key or certificate material is
+│ +// committed. Each test binds real TLS on a loopback ephemeral port and closes
+│ +// the listener in `finally`, so this exercises the actual wire path rather than
+│ +// a mock.
+│ +//
+│ +// If `openssl` is unavailable on the host, the wire tests are skipped with an
+│ +// explicit reason instead of silently passing.
+│ +
+│ +import assert from "node:assert/strict";
+│ +import { execFileSync } from "node:child_process";
+│ +import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+│ +import https from "node:https";
+│ +import { tmpdir } from "node:os";
+│ +import { join } from "node:path";
+│ +import { after, before, describe, it } from "node:test";
+│ +
+│ +import {
+│ +  NotFoundError,
+│ +  startHttpsServer,
+│ +} from "../dist/src/index.js";
+│ +
+│ +const OWNER = "11111111-1111-4111-8111-111111111111";
+│ +const TENANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+│ +const SESSION_ID = "33333333-3333-4333-8333-333333333333";
+│ +
+│ +const fixtures = new Map([
+│ +  [
+│ +    "fixture-token",
+│ +    {
+│ +      subjectId: "fixture-workload",
+│ +      ownerId: OWNER,
+│ +      tenantId: TENANT,
+│ +      scopes: ["sessions:read", "sessions:write", "events:read", "events:write"],
+│ +    },
+│ +  ],
+│ +]);
+│ +
+│ +const verifier = {
+│ +  async verify(token) {
+│ +    return fixtures.get(token) ?? null;
+│ +  },
+│ +};
+│ +
+│ +class FakeStore {
+│ +  constructor() {
+│ +    this.sessions = new Map();
+│ +    this.calls = 0;
+│ +  }
+│ +
+│ +  key(identity, sessionId) {
+│ +    return `${identity.ownerId}/${identity.tenantId}/${sessionId}`;
+│ +  }
+│ +
+│ +  async createSession(identity, input) {
+│ +    this.calls += 1;
+│ +    const key = this.key(identity, input.sessionId);
+│ +    const now = new Date().toISOString();
+│ +    const stored = {
+│ +      sessionId: input.sessionId,
+│ +      ownerId: identity.ownerId,
+│ +      tenantId: identity.tenantId,
+│ +      version: 1,
+│ +      retentionPolicy: input.retentionPolicy,
+│ +      createdAt: now,
+│ +      updatedAt: now,
+│ +    };
+│ +    this.sessions.set(key, stored);
+│ +    return stored;
+│ +  }
+│ +
+│ +  async getSession(identity, sessionId) {
+│ +    this.calls += 1;
+│ +    const stored = this.sessions.get(this.key(identity, sessionId));
+│ +    if (stored === undefined) {
+│ +      throw new NotFoundError();
+│ … omitted 266 diff line(s) across 1 additional file(s)/section(s)
+│ docs/database/persistence-service.md
+│ @@ -11,11 +11,12 @@
+│  | Scoped Node package, pinned Prisma 7 toolchain, schema, migration, generated client | Implemented (see [prisma.md](./prisma.md)) |
+│  | Fixed-route HTTP/JSON handler with bounded request/response | Implemented and unit-tested |
+│  | Workload-identity authentication and scope authorization | Implemented and unit-tested with fixture identities |
+│ -| Prisma-backed store for session/message/event overlap | Implemented and type-checked; **not executed against PostgreSQL** |
+│ +| Prisma-backed store for session/message/event overlap | Implemented and verified against a disposable PostgreSQL 16.16 instance |
+│ +| Bounded Node HTTPS listener (TLS 1.2 floor, loopback default) | Implemented and tested over real loopback TLS with a disposable certificate |
+│  | Shared CAS/effect-journal endpoints, memory search, leases | Planned, not implemented here |
+│  | Python client/adapter for this service | Not implemented |
+│ -| TLS/mTLS termination, token introspection, deployment job | Not implemented; deployment responsibility |
+│ -| Live PostgreSQL cross-owner/concurrency tests | Not executed; no disposable server was available |
+│ +| mTLS/token introspection, certificate lifecycle, deployment job | Not implemented; deployment responsibility |
+│ +| Live PostgreSQL cross-owner/concurrency tests | Executed on disposable PostgreSQL 16.16; 27 tests passed at that run (before the HTTPS listener tests) |
+│
+│  ## Transport comparison
+│
+│ docs/database/persistence-service.md
+│ @@ -46,6 +46,38 @@
+│  Run/session creation beyond the session record and run admission is handled by the later CAS/transition boundary (dream_build.md 12.4, 12.6); this service only implements the existing session/message/event overlap.
+│
+│  Responses carry `schemaVersion: "1"`. A request may declare `X-Yantra-Api-Version`; a value other than `1` is rejected with `unsupported_api_version`.
+│ +
+│ +## HTTPS listener
+│ +
+│ +`startHttpsServer` (`src/https-server.ts`) is an optional bounded Node HTTPS transport around the existing handler. It does not change routes, authentication or payload rules. A deployment supplies its own server key and certificate; the listener never generates, reads or stores TLS material.
+│ +
+│ +```ts
+│ +import { startHttpsServer } from "@yantra/persistence-service";
+│ +
+│ +const server = await startHttpsServer({
+│ +  verifier,                                  // injected TokenVerifier
+│ +  store,                                     // PersistenceStore
+│ +  tls: { key: serverKeyPem, cert: serverCertPem }, // caller-owned, from a secret store
+│ +  // host defaults to "127.0.0.1"; port defaults to 0 (ephemeral)
+│ +});
+│ +// ... serve ...
+│ +await server.close();                        // stop accepting, drain, then force-close
+│ +```
+│ +
+│ +Bounds and defaults:
+│ +
+│ +| Concern | Default | Behaviour |
+│ +|---|---|---|
+│ +| Bind address / port | `127.0.0.1` / `0` | Loopback unless the operator explicitly widens it |
+│ +| TLS version | `TLSv1.2` minimum | Older protocol versions are rejected at handshake |
+│ +| Body bytes | `MAX_REQUEST_BYTES` (1 MiB) | Streamed and counted; over-limit is `413 payload_too_large` |
+│ +| Headers | 16 KiB, 10 s | `maxHeaderSize` and `headersTimeout`; also bounds the TLS handshake |
+│ +| Request time | 30 s | Whole request including handler execution; over-limit is `408 request_timeout` |
+│ +| Connections | 100 | `server.maxConnections`; `activeConnections()` reports the live count |
+│ +
+│ +The listener itself uses the same `{ error: { code, message } }` envelope for transport failures: `payload_too_large` (413), `request_timeout` (408), `bad_request` (400, unparseable HTTP) and `internal_error` (500). Bound violations send `Connection: close`. Aborted or errored requests clear their deadline timer and destroy a response that can no longer be delivered.
+│ +
+│ +Nothing is logged: raw bodies, bearer tokens, credential values, peer details and exception messages are never written. `close(graceMs)` stops accepting, closes idle keep-alive sockets, and force-closes remaining connections after the grace period (default 5 s).
+│
+│  ## Authentication and identity
+│
+│ docs/database/persistence-service.md
+│ @@ -128,7 +128,7 @@
+│
+│  `PersistenceStore` is a narrow interface (`src/store.ts`). Every method takes the authenticated identity and must scope all access by owner and tenant; absent and foreign records raise the same not-found error. The HTTP handler depends only on this interface, which is why tests inject a fake store and never open a database.
+│
+│ -`PrismaPersistenceStore` (`src/prisma-store.ts`) is the only module that issues PostgreSQL SQL. It is type-checked and built, but its live behaviour is unverified; that is the main outstanding verification.
+│ +`PrismaPersistenceStore` (`src/prisma-store.ts`) is the only module that issues PostgreSQL SQL. A live test against a disposable PostgreSQL 16.16 instance covers cross-owner denial and concurrent ordinal/sequence allocation (`tests/prisma-live.test.mjs`, opt-in through `YANTRA_FIXTURE_POSTGRES_URL`).
+│
+│  ## Verification
+│
+│ docs/database/persistence-service.md
+│ @@ -145,9 +145,10 @@
+│
+│  - `npm ci` installed 157 packages from the committed lockfile; `npm audit` reported 0 vulnerabilities (all and `--omit=dev`).
+│  - `npm run check` passed: schema valid, client generated, `tsc --noEmit` clean, 25 models / 23 owner-scoped relations / 8 ordering tuples, migration reproducible at sha256 `baa2597c…38946c`, build succeeded.
+│ -- `npm run test` passed 26/26 tests covering health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts, and generic 500 mapping.
+│ +- `npm run test` (without a database) passed 31 tests and skipped the one opt-in PostgreSQL test across six suites. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts and generic 500 mapping.
+│ +- The HTTPS suite binds real TLS on a loopback ephemeral port with a disposable self-signed certificate generated at test time and removed afterwards. It covers a configured identity creating and reading a session, denial of a missing identity without touching the store, an over-limit chunked request returning `413`, TLS 1.2 as the reported floor, and clean listener close (subsequent connections refuse).
+│
+│ -No test asserted live PostgreSQL behaviour, TLS/mTLS, token introspection, deployment, or Python interop.
+│ +No test asserted mTLS/token introspection, deployment-managed certificate rotation, load/throttling, deployment, or Python interop. The live PostgreSQL and loopback TLS paths are covered.
+│
+│  ## Required follow-on verification
+│
+│ docs/database/persistence-service.md
+│ @@ -152,10 +152,10 @@
+│
+│  ## Required follow-on verification
+│
+│ -1. Run `PrismaPersistenceStore` against a disposable local PostgreSQL instance: apply the migration, seed an owner/session/run, and prove cross-owner reads/writes fail, ordinals and sequences stay strict under concurrency, and duplicate appends are conflicts.
+│ +1. Extend the live PostgreSQL test to more of the store surface (events across sessions, retention/deletion) as those routes are added.
+│  2. Implement and test the Python client/adapter against the shared storage contract, including owner/tenant propagation and typed error mapping.
+│  3. Add the CAS/transition, effect-journal, memory-search and lease routes through the same authenticated boundary, with idempotent replay and deadlines.
+│ -4. Add real token verification (mTLS or introspection), TLS termination, rate limits, request deadlines and correlation IDs at the deployment edge.
+│ +4. Add real token introspection or mTLS verification, certificate rotation, rate limits and correlation IDs at the deployment edge. The listener already provides TLS 1.2, loopback binding, byte/header/time/connection bounds and graceful close.
+│  5. Publish a versioned OpenAPI/JSON Schema artifact generated from or checked against the TypeScript contracts so cross-language clients share one request/response agreement.
+│  6. Rehearse migration/restore and retention/deletion before claiming any production readiness (dream_build.md 12.7).
+│
+│ docs/database/persistence-service.md
+│ @@ -163,9 +163,15 @@
+│  ## Disposable PostgreSQL verification
+│
+│  On macOS arm64 with Node 24.20.0, the initial migration applied to a disposable
+│ -PostgreSQL 16.16 instance. The suite passed 27 tests, including cross-owner
+│ -read and write denials, ordered concurrent message inserts and rejection of
+│ -a competing event at the same sequence. Set `YANTRA_FIXTURE_POSTGRES_URL` only
+│ -to a migrated disposable database to reproduce the opt-in test. The test
+│ -creates fixture records. The service handler still needs an authenticated
+│ -TLS listener and a Python client before it can serve the runtime.
+│ +PostgreSQL 16.16 instance. At that run the suite passed 27 tests (the 26 handler
+│ +tests plus the opt-in live store test), including cross-owner read and write
+│ +denials, ordered concurrent message inserts and rejection of a competing event
+│ +at the same sequence. Set `YANTRA_FIXTURE_POSTGRES_URL` only to a migrated
+│ +disposable database to reproduce the opt-in test; it creates fixture records.
+│ +
+│ +The HTTPS listener tests added afterwards do not require a database: without the
+│ +fixture URL the suite reports 31 passed and 1 skipped (32 tests total). With a
+│ +migrated disposable database the expected result is 32 passed; that combination
+│ +was not re-run in this change. The service still needs a Python client before it
+│ +can serve the runtime, and a deployment still owns certificate lifecycle,
+│ +verification policy and load balancing.
+Added the optional bounded HTTPS listener. No commit, push or deploy; dream_build.md untouched.
+
+CHANGED FILES
+
+  New
+    infra/persistence-service/src/https-server.ts
+    infra/persistence-service/tests/https-server.test.mjs
+
+  Modified
+    infra/persistence-service/src/index.ts            (export startHttpsServer + types)
+    docs/database/persistence-service.md              (listener usage, bounds, live-test status)
+
+  Unchanged
+    package.json (existing test glob already discovers the new suite)
+    No TLS key or certificate material added to the repo; the test generates a
+    self-signed pair in a mkdtemp directory and removes it in `after`.
+    No unrelated working-tree files touched.
+
+WHAT WAS BUILT
+
+  startHttpsServer({ verifier, store, tls: { key, cert }, ... }) wraps
+  createBearerHandler over node:https. Caller-owned key/cert, TLS 1.2 minimum,
+  loopback default (127.0.0.1, ephemeral port). Bounds: streamed body counted
+  against the existing MAX_REQUEST_BYTES (default 1 MiB), headers 16 KiB and
+  10 s, whole-request deadline 30 s, 100 connections with active-connection
+  tracking. Over-limit is 413, deadline 408, unparseable HTTP 400, last-resort
+  500 — all in the same { error: { code, message } } envelope. Aborted/errored
+  requests clear timers and destroy dead responses. close(graceMs) stops
+  accepting, drains idle sockets, then force-closes. No logging anywhere; raw
+  bodies, tokens, credential values and exception details are never emitted.
+  Handler routing/auth/body rules are unchanged.
+
+VERIFICATION ACTUALLY RUN (macOS arm64, Node 24.20.0, Prisma 7.10.1, TS 5.9.3)
+
+  npm run check   exit 0 — prisma validate/generate, tsc --noEmit clean,
+                  schema 25 models/23 owner-scoped relations/8 tuples,
+                  migration reproducible at sha256 baa2597c…38946c, build OK
+  npm run test    exit 0 — 32 tests, 31 pass, 0 fail, 1 skipped
+                  The skipped test is the opt-in live PostgreSQL test because
+                  YANTRA_FIXTURE_POSTGRES_URL is not set.
+                  The 5 HTTPS tests all ran (not skipped):
+                    - missing TLS material rejected before binding
+                    - loopback ephemeral bind, TLSv1.2 floor, clean close,
+                      subsequent connection refused
+                    - configured identity creates and reads a session over TLS
+                    - missing identity -> 401 unauthenticated, store untouched
+                    - over-limit chunked stream -> 413 payload_too_large,
+                      store untouched
+  git diff --check clean; no console/logging usage in the listener
+
+LIMITATIONS / NOT VERIFIED
+
+  - The combined run with a migrated PostgreSQL 16.16 fixture was not re-run.
+    Previous run: 27 tests passed. Expected combined total now 32; docs state
+    that explicitly rather than claiming it.
+  - Test certificate generation requires `openssl`; on a host without it the
+    wire tests skip with a stated reason. No in-process X.509 generator exists
+    in Node core and no dependency was added.
+  - mTLS/token introspection, certificate rotation, rate limiting, correlation
+    IDs and load balancing remain deployment responsibilities.
+  - TLS-version floor is asserted via the exposed `tlsMinVersion` constant plus
+    a successful default-handshake path, not by forcing a TLS 1.1 client
+    (modern OpenSSL/Node may refuse it regardless).
+  - No load, timeout-fire, or header-overflow test was added; those paths are
+    implemented but not exercised on the wire.
+
+LANE NOTES
+
+  - Listener exposes `tlsMinVersion`, `maxConnections`, `activeConnections()`
+    and `origin` so deployment tests can assert configuration without reading
+    internals.
+  - Bound-violation responses use `Connection: close`; the test client tolerates
+    post-response socket teardown deliberately, matching real clients.
+  - Next natural step after this lane: Python client/adapter, then a deployment
+    verifier (introspection or mTLS) feeding the same TokenVerifier port.
+
+session_id: local-882f27227fd1818ef9c33de076c2b7ab95a6bf557f909248e12df919110d5dbd
+EXIT=0

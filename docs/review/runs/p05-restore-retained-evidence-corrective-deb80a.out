@@ -1,0 +1,811 @@
+FORCE lane sqlite-persistence fresh session (previous task failed or was interrupted)
+│ src/yantra/storage/effect_sql.py
+│ @@ -1841,6 +1841,49 @@
+│              _utc_text(intent.created_at),
+│          ),
+│      )
+│ +
+│ +
+│ +_RESTORE_CLAIM_INVALIDATION_TABLE: Final = "yantra_restore_claim_invalidation"
+│ +
+│ +
+│ +def invalidated_restore_claim_digest(
+│ +    connection: sqlite3.Connection,
+│ +    *,
+│ +    owner_id: UUID,
+│ +    tenant_id: UUID,
+│ +    run_id: UUID,
+│ +    effect_id: UUID,
+│ +    attempt_sequence: int,
+│ +) -> str | None:
+│ +    """Return the exact claim digest a restore reconciliation invalidated.
+│ +
+│ +    A quarantined snapshot reconciles post-backup evidence by recording one
+│ +    durable invalidation per attempt it left unresolved. Those rows live in
+│ +    ``yantra_restore_claim_invalidation``, which exists only in a restored
+│ +    store; an ordinary store without that table returns ``None``. The lookup is
+│ +    read-only, owner/tenant/run scoped, and is repeated inside the redemption
+│ +    transaction so a worker that survived the restore cannot reuse a claim the
+│ +    reconciliation already invalidated.
+│ +    """
+│ +    present = connection.execute(
+│ +        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+│ +        (_RESTORE_CLAIM_INVALIDATION_TABLE,),
+│ +    ).fetchone()
+│ +    if present is None:
+│ +        return None
+│ +    row = connection.execute(
+│ +        "SELECT claim_digest FROM yantra_restore_claim_invalidation"
+│ +        " WHERE owner_id = ? AND tenant_id = ? AND run_id = ? AND effect_id = ?"
+│ +        "   AND attempt_sequence = ?",
+│ +        (
+│ +            str(owner_id),
+│ +            str(tenant_id),
+│ +            str(run_id),
+│ +            str(effect_id),
+│ +            attempt_sequence,
+│ +        ),
+│ +    ).fetchone()
+│ +    return None if row is None else str(row[0])
+│
+│
+│  def redeem_effect_claim(
+│ src/yantra/storage/effect_sql.py
+│ @@ -2000,6 +2000,25 @@
+│              )
+│              if claim != persisted:
+│                  raise EffectJournalConflict("claim does not match the persisted claim")
+│ +
+│ +            # A restore reconciliation invalidates every claim the snapshot left
+│ +            # unresolved. The durable row is re-read inside this write
+│ +            # transaction, so a worker that survived the restore and still holds
+│ +            # the old claim cannot redeem it even after a restart.
+│ +            if (
+│ +                invalidated_restore_claim_digest(
+│ +                    connection,
+│ +                    owner_id=binding.owner_id,
+│ +                    tenant_id=persisted_binding.tenant_id,
+│ +                    run_id=persisted_binding.run_id,
+│ +                    effect_id=request.effect_id,
+│ +                    attempt_sequence=request.attempt_sequence,
+│ +                )
+│ +                is not None
+│ +            ):
+│ +                raise EffectJournalDenied(
+│ +                    "claim was invalidated by restore reconciliation and cannot be redeemed"
+│ +                )
+│
+│              if request.expected_policy_version != trusted.policy_version:
+│                  raise EffectJournalDenied("claim policy version is stale")
+│ src/yantra/storage/effect_sql.py
+│ @@ -3872,6 +3872,7 @@
+│      "TrustedAuthority",
+│      "authorize_effect_attempt",
+│      "ensure_effect_journal_schema",
+│ +    "invalidated_restore_claim_digest",
+│      "persist_trusted_approval",
+│      "provision_lease_fence",
+│      "read_effect_recovery_evidence",
+│ src/yantra/storage/effect_sql.py
+│ @@ -37,6 +37,9 @@
+│  * loads the persisted effect and attempt, rebuilds the exact ``DispatchClaim``
+│    from persisted metadata and refuses unless its digest and every field match
+│    the request's claim, so a changed claim cannot redeem;
+│ +* refuses a claim that a restore reconciliation already invalidated, re-reading
+│ +  the durable invalidation row inside the same write transaction so a stale
+│ +  worker cannot reuse it after the restored snapshot is reconciled;
+│  * revalidates the persisted live lease fence and the claim expiry against the
+│    trusted clock;
+│  * conditionally flips the attempt ``CLAIMED -> REDEEMED`` exactly once and
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -61,7 +61,10 @@
+│
+│  from yantra.core.identity import Principal
+│  from yantra.storage.effect_contract import EvidenceKind
+│ -from yantra.storage.effect_sql import RecoveryEffectScope
+│ +from yantra.storage.effect_sql import (
+│ +    RecoveryEffectScope,
+│ +    invalidated_restore_claim_digest,
+│ +)
+│  from yantra.storage.sqlite_restore_quarantine import (
+│      RestoreQuarantineMarker,
+│      SQLiteQuarantineMarkerError,
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -9,6 +9,10 @@
+│
+│  What one successful merge does
+│  ------------------------------
+│ +* requires a host-owned attestation over the exact canonical bundle, the exact
+│ +  durable quarantine marker and the exact owner/tenant/run scope before any row
+│ +  is written; an absent authority, a negative verdict or a verdict for another
+│ +  bundle is a refusal, so a caller cannot manufacture a trusted outcome;
+│  * re-reads the quarantine marker on the same write connection and requires it to
+│    equal the caller's exact marker (format, backup SHA-256, source ledger version,
+│    integrity digest);
+│ @@ -18,8 +22,9 @@
+│    invocation and claim digest that were persisted before the backup;
+│  * merges only monotone revocation/deletion tombstones, refusing any incoming set
+│    that would withdraw evidence already merged for this restore;
+│ -* records a durable invalidation for every old claim so it can never be replayed,
+│ -  and classifies each one conservatively;
+│ +* records a durable invalidation for every old claim so it can never be replayed.
+│ +  Redemption re-reads that row inside its own write transaction and refuses the
+│ +  claim, so the guard holds for a stale worker and across a restart;
+│  * records one conservative disposition per affected effect. An effect with any
+│    attempt still awaiting reconciliation is never recorded as ``confirmed``.
+│
+│ @@ -28,11 +33,12 @@
+│  * It does not remove the quarantine marker. Release remains a separate,
+│    explicitly authorized unit; ordinary opens keep failing closed after a merge.
+│  * It does not dispatch, retry, contact a provider, or replay an effect. Missing,
+│ -  incomplete, contradictory, expired or foreign evidence leaves the file
+│ -  quarantined and writes nothing.
+│ +  incomplete, contradictory, expired, future-dated or foreign evidence leaves
+│ +  the file quarantined and writes nothing.
+│  * It accepts no unblock boolean and no caller-computed "safe to resume" flag.
+│ -  The only trust input is a host-owned clock source for evidence expiry; the
+│ -  evidence itself is typed and structurally validated against the restored rows.
+│ +  The trust inputs are a host-owned attestation authority over the exact
+│ +  canonical bundle and a host-owned clock; the evidence itself is typed and
+│ +  structurally validated against the restored rows.
+│
+│  Trust boundary
+│  --------------
+│ @@ -40,7 +46,8 @@
+│    connection is opened writable only by this module, with ``foreign_keys=ON`` and
+│    ``synchronous=FULL``; every read, validation and write happens inside one
+│    ``BEGIN IMMEDIATE`` transaction, so a refusal or crash rolls back to the
+│ -  unchanged quarantined snapshot.
+│ +  unchanged quarantined snapshot. Both host sources are sampled only after the
+│ +  write lock is held, and a sample ahead of them refuses the bundle.
+│  * Error messages carry no SQL text, payloads, credentials or host paths.
+│  * The marker proves provenance and quarantine state to cooperative readers, not
+│    tamper-proof authenticity against a hostile writer (see the marker module).
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -341,11 +341,52 @@
+│      changed: bool
+│
+│
+│ +@dataclass(frozen=True, slots=True)
+│ +class RetainedEvidenceAttestation:
+│ +    """A host verdict that one exact canonical evidence bundle is authoritative.
+│ +
+│ +    Every field is an echo of what the host actually retained. The merge
+│ +    refuses unless all of them match the bundle, marker and scope being
+│ +    admitted, so a caller cannot satisfy admission with a bare boolean or a
+│ +    digest-shaped string.
+│ +    """
+│ +
+│ +    bundle_digest: str
+│ +    marker_digest: str
+│ +    provenance_sha256: str
+│ +    owner_id: UUID
+│ +    tenant_id: UUID
+│ +    run_id: UUID
+│ +
+│ +
+│  class RestoreEvidenceClock(Protocol):
+│      """Host-owned source of the current trusted time for evidence expiry."""
+│
+│      def sample(self) -> datetime:
+│          """Return the current timezone-aware UTC instant."""
+│ +        ...
+│ +
+│ +
+│ +class RestoreEvidenceAuthority(Protocol):
+│ +    """Host-owned verifier over the exact canonical bundle, marker and scope.
+│ +
+│ +    ``attest`` must be local and bounded: the merge calls it after acquiring
+│ +    the writer lock. It receives the canonical digest of the bundle being
+│ +    admitted and returns an attestation only when this host actually retained
+│ +    that exact bundle for that exact quarantine marker and scope. An absent
+│ +    authority, a ``None`` verdict, an exception, or a verdict for another bundle
+│ +    is a refusal; a caller cannot manufacture a trusted outcome by setting
+│ +    ``trusted_executor`` or by supplying a well-formed SHA-256 string.
+│ +    """
+│ +
+│ +    def attest(
+│ +        self,
+│ +        *,
+│ +        bundle_digest: str,
+│ +        marker: RestoreQuarantineMarker,
+│ +        scope: RecoveryEffectScope,
+│ +    ) -> RetainedEvidenceAttestation | None:
+│ +        """Return the host attestation, or ``None`` when this host cannot vouch."""
+│          ...
+│
+│
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -263,11 +263,13 @@
+│  )
+│
+│  # Only these kind/trust combinations may produce each disposition. Anything else
+│ -# is contradictory evidence and is refused rather than downgraded silently.
+│ +# is contradictory evidence and is refused rather than downgraded silently. A
+│ +# resolved disposition always requires a trusted executor: an untrusted report
+│ +# of success, failure or non-dispatch is not proof recovery may act on.
+│  _DISPOSITION_RULES: Final[dict[RetainedEffectDisposition, tuple[EvidenceKind, bool | None]]] = {
+│      RetainedEffectDisposition.NO_EXTERNAL_REQUEST: (EvidenceKind.PRE_DISPATCH_FAILED, True),
+│      RetainedEffectDisposition.DISPATCH_CONFIRMED: (EvidenceKind.PROVIDER_CONFIRMED, True),
+│ -    RetainedEffectDisposition.FAILED: (EvidenceKind.PROVIDER_REJECTED, None),
+│ +    RetainedEffectDisposition.FAILED: (EvidenceKind.PROVIDER_REJECTED, True),
+│      RetainedEffectDisposition.PARTIAL: (EvidenceKind.PROVIDER_CONFIRMED, True),
+│      RetainedEffectDisposition.ACCEPTED: (EvidenceKind.PROVIDER_ACKNOWLEDGED, None),
+│      RetainedEffectDisposition.UNKNOWN: (EvidenceKind.DISPATCH_UNCERTAIN, None),
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -581,7 +581,15 @@
+│      return unresolved
+│
+│
+│ -def _canonical_evidence_digest(evidence: RetainedRestoreEvidence) -> str:
+│ +def canonical_retained_evidence_digest(evidence: RetainedRestoreEvidence) -> str:
+│ +    """Return the canonical digest of one exact retained-evidence bundle.
+│ +
+│ +    The digest covers the scope, provenance, every outcome field (including the
+│ +    executor-trust bit) and every tombstone field. A host authority computes it
+│ +    over the bundle it retained and attests that exact value; changing any field
+│ +    — for example flipping an unresolved attempt to a trusted confirmation —
+│ +    yields a different digest the host never attested.
+│ +    """
+│      digest = hashlib.sha256()
+│      scope = evidence.scope
+│      parts: list[str] = [
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -653,11 +653,15 @@
+│      if _require_digest(outcome.claim_digest, "claim digest") != attempt.claim_digest:
+│          raise RestoreEvidenceRefused("retained outcome claim does not match the snapshot")
+│      _require_digest(outcome.evidence_digest, "evidence digest")
+│ -    _require_utc(outcome.observed_at, "observation time")
+│ +    observed_at = _require_utc(outcome.observed_at, "observation time")
+│      expires_at = _require_utc(outcome.expires_at, "evidence expiry")
+│ +    if observed_at > now:
+│ +        raise RestoreEvidenceRefused(
+│ +            "retained outcome was observed after the trusted clock"
+│ +        )
+│      if now >= expires_at:
+│          raise RestoreEvidenceRefused("retained outcome evidence has expired")
+│ -    if outcome.observed_at > expires_at:
+│ +    if observed_at > expires_at:
+│          raise RestoreEvidenceRefused("retained outcome evidence expires before it was observed")
+│      expected_kind, expected_trust = _DISPOSITION_RULES[outcome.disposition]
+│      if outcome.evidence_kind is not expected_kind:
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -681,12 +681,16 @@
+│  def _validate_tombstone(tombstone: RetainedTombstone, *, now: datetime) -> None:
+│      _require_digest(tombstone.resource_digest, "tombstone resource digest")
+│      _require_digest(tombstone.tombstone_digest, "tombstone digest")
+│ -    _require_utc(tombstone.revoked_at, "tombstone time")
+│ +    revoked_at = _require_utc(tombstone.revoked_at, "tombstone time")
+│ +    if revoked_at > now:
+│ +        raise RestoreEvidenceRefused(
+│ +            "retained tombstone was recorded after the trusted clock"
+│ +        )
+│      if tombstone.expires_at is not None:
+│          expires_at = _require_utc(tombstone.expires_at, "tombstone expiry")
+│          if now >= expires_at:
+│              raise RestoreEvidenceRefused("retained tombstone evidence has expired")
+│ -        if tombstone.revoked_at > expires_at:
+│ +        if revoked_at > expires_at:
+│              raise RestoreEvidenceRefused("retained tombstone expires before it was recorded")
+│
+│
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -843,6 +843,57 @@
+│      del scope
+│
+│
+│ +def _sample_clock(clock: RestoreEvidenceClock) -> datetime:
+│ +    """Sample the host clock and require one timezone-aware UTC instant."""
+│ +    sample = clock.sample()
+│ +    if sample.tzinfo is None or sample.utcoffset() != timedelta(0):
+│ +        raise RestoreEvidenceRefused("trusted restore clock is not a UTC instant")
+│ +    return sample.astimezone(UTC)
+│ +
+│ +
+│ +def _require_authority(
+│ +    authority: RestoreEvidenceAuthority | None,
+│ +    *,
+│ +    bundle_digest: str,
+│ +    marker: RestoreQuarantineMarker,
+│ +    scope: RecoveryEffectScope,
+│ +) -> None:
+│ +    """Require a host attestation over the exact bundle, marker and scope.
+│ +
+│ +    No authority is a refusal, not an implicit trust. The returned attestation
+│ +    must echo the exact digest, marker and scope; a ``None`` verdict, an
+│ +    exception, or any mismatch is refused, which also rejects a
+│ +    digest-shaped string presented in place of an attestation.
+│ +    """
+│ +    if authority is None:
+│ +        raise RestoreEvidenceRefused(
+│ +            "retained evidence requires a host-owned attestation authority"
+│ +        )
+│ +    try:
+│ +        attestation = authority.attest(
+│ +            bundle_digest=bundle_digest, marker=marker, scope=scope
+│ +        )
+│ +    except Exception as exc:
+│ +        raise RestoreEvidenceRefused(
+│ +            "host evidence authority could not attest the retained bundle"
+│ +        ) from exc
+│ +    if attestation is None:
+│ +        raise RestoreEvidenceRefused(
+│ +            "host evidence authority did not attest the retained bundle"
+│ +        )
+│ +    if (
+│ +        attestation.bundle_digest != bundle_digest
+│ +        or attestation.marker_digest != marker.marker_digest
+│ +        or attestation.provenance_sha256 != marker.provenance_sha256
+│ +        or attestation.owner_id != scope.owner_id
+│ +        or attestation.tenant_id != scope.tenant_id
+│ +        or attestation.run_id != scope.run_id
+│ +    ):
+│ +        raise RestoreEvidenceRefused(
+│ +            "host evidence authority attested a different bundle, marker or scope"
+│ +        )
+│ +
+│ +
+│  def merge_restored_effect_evidence(
+│      database: str | os.PathLike[str],
+│      *,
+│ @@ -850,13 +901,16 @@
+│      principal: Principal,
+│      evidence: RetainedRestoreEvidence,
+│      clock: RestoreEvidenceClock,
+│ +    authority: RestoreEvidenceAuthority | None = None,
+│  ) -> RestoreEvidenceMergeReport:
+│      """Merge trusted retained evidence into one quarantined restored database.
+│
+│ -    Runs exactly one ``BEGIN IMMEDIATE`` transaction. Every validation happens
+│ -    before the first write, and any refusal or failure rolls the whole
+│ -    transaction back, leaving the file quarantined and unchanged. The quarantine
+│ -    marker is never removed here; release is a separate authorized unit.
+│ +    Runs exactly one ``BEGIN IMMEDIATE`` transaction. The host clock and
+│ +    attestation authority are sampled only after the write lock is held, and
+│ +    every validation happens before the first write, so any refusal or failure
+│ +    rolls the whole transaction back, leaving the file quarantined and
+│ +    unchanged. The quarantine marker is never removed here; release is a
+│ +    separate authorized unit.
+│      """
+│      path = _validate_path(database)
+│      scope = evidence.scope
+│ … omitted 40 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -993,6 +993,10 @@
+│
+│      _require_run_in_scope(connection, principal, scope)
+│      _require_effect_journal(connection)
+│ +    if evidence.generated_at > now:
+│ +        raise RestoreEvidenceRefused(
+│ +            "retained evidence was generated after the trusted clock"
+│ +        )
+│      attempts = _read_attempts(connection, scope)
+│      _require_resolved_evidence_rows(connection, scope, attempts)
+│      unresolved = _unresolved_attempts(attempts)
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -1060,7 +1060,7 @@
+│              incoming_dispositions=incoming_dispositions,
+│          )
+│
+│ -    evidence_digest = _canonical_evidence_digest(evidence)
+│ +    evidence_digest = bundle_digest
+│      if existing_merge is not None and existing_merge[3] == evidence_digest:
+│          return RestoreEvidenceMergeReport(
+│              provenance_sha256=provenance,
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -1232,28 +1232,25 @@
+│  ) -> None:
+│      """Deny replay of a claim invalidated by a retained-evidence merge.
+│
+│ -    The invalidation is durable, so the denial survives a restart. A row that
+│ -    exists for the attempt with a different claim digest is also denied: the
+│ -    caller is presenting evidence for a claim this restore never recorded.
+│ +    The invalidation is durable, so the denial survives a restart; ordinary
+│ +    redemption reads the same row through
+│ +    :func:`yantra.storage.effect_sql.invalidated_restore_claim_digest` inside its
+│ +    own write transaction. A row that exists for the attempt with a different
+│ +    claim digest is also denied: the caller is presenting evidence for a claim
+│ +    this restore never recorded.
+│      """
+│      _require_scope(principal, scope)
+│ -    if not _table_present(connection, _CLAIM_TABLE):
+│ +    invalidated = invalidated_restore_claim_digest(
+│ +        connection,
+│ +        owner_id=scope.owner_id,
+│ +        tenant_id=scope.tenant_id,
+│ +        run_id=scope.run_id,
+│ +        effect_id=effect_id,
+│ +        attempt_sequence=attempt_sequence,
+│ +    )
+│ +    if invalidated is None:
+│          return
+│ -    row = connection.execute(
+│ -        "SELECT claim_digest FROM yantra_restore_claim_invalidation"
+│ -        " WHERE owner_id = ? AND tenant_id = ? AND run_id = ? AND effect_id = ?"
+│ -        "   AND attempt_sequence = ?",
+│ -        (
+│ -            str(scope.owner_id),
+│ -            str(scope.tenant_id),
+│ -            str(scope.run_id),
+│ -            str(effect_id),
+│ -            attempt_sequence,
+│ -        ),
+│ -    ).fetchone()
+│ -    if row is None:
+│ -        return
+│ -    if str(row[0]) != _require_digest(claim_digest, "claim digest"):
+│ +    if invalidated != _require_digest(claim_digest, "claim digest"):
+│          raise RestoreEvidenceRefused(
+│              "restore claim invalidation does not match the presented claim"
+│          )
+│ @@ -1265,14 +1262,17 @@
+│  __all__ = [
+│      "RetainedEffectDisposition",
+│      "RetainedEffectOutcome",
+│ +    "RetainedEvidenceAttestation",
+│      "RetainedRestoreEvidence",
+│      "RetainedTombstone",
+│      "RetainedTombstoneKind",
+│ +    "RestoreEvidenceAuthority",
+│      "RestoreEvidenceClock",
+│      "RestoreEvidenceConflict",
+│      "RestoreEvidenceError",
+│      "RestoreEvidenceMergeReport",
+│      "RestoreEvidenceRefused",
+│ +    "canonical_retained_evidence_digest",
+│      "merge_restored_effect_evidence",
+│      "read_effect_disposition",
+│      "require_restore_claim_admissible",
+│ tests/unit/test_v1_sqlite_restore_retained_evidence.py
+│ @@ -5,8 +5,6 @@
+│  its public seam; no effect is dispatched and the quarantine marker is never
+│  removed by these tests.
+│  """
+│ -
+│ -# pyright: reportPrivateUsage=false
+│
+│  from __future__ import annotations
+│
+│ @@ -30,17 +28,21 @@
+│      ApprovalConsumption,
+│      ApprovalState,
+│      AuthorizeAttemptRequest,
+│ +    DispatchClaim,
+│      EffectBinding,
+│      EffectState,
+│      EvidenceKind,
+│      LeaseFence,
+│      LogicalEffect,
+│ +    RedeemClaimRequest,
+│      proposal_digest,
+│  )
+│  from yantra.storage.effect_sql import (
+│ +    EffectJournalDenied,
+│      LeaseProvisioningRequest,
+│      RecoveryEffectScope,
+│      TrustedAuthority,
+│ +    redeem_effect_claim,
+│  )
+│  from yantra.storage.sqlite import (
+│      SQLiteQuarantinedError,
+│ @@ -58,9 +60,11 @@
+│      RestoreEvidenceRefused,
+│      RetainedEffectDisposition,
+│      RetainedEffectOutcome,
+│ +    RetainedEvidenceAttestation,
+│      RetainedRestoreEvidence,
+│      RetainedTombstone,
+│      RetainedTombstoneKind,
+│ +    canonical_retained_evidence_digest,
+│      merge_restored_effect_evidence,
+│      read_effect_disposition,
+│      require_restore_claim_admissible,
+│ @@ -129,6 +133,7 @@
+│  class _Restored:
+│      path: Path
+│      marker: RestoreQuarantineMarker
+│ +    claim: DispatchClaim
+│      claim_digest: str
+│
+│
+│ @@ -198,6 +203,33 @@
+│          self.now = now
+│
+│      def sample(self) -> datetime:
+│ +        return self.now
+│ +
+│ +
+│ +class LockProbeClock:
+│ +    """Clock that proves the writer lock is already held when it is sampled.
+│ +
+│ +    A second connection attempts ``BEGIN IMMEDIATE`` with a zero timeout. While
+│ +    the merge holds its write transaction that attempt must fail with
+│ +    ``database is locked``; if it succeeds, the merge sampled trusted time before
+│ +    taking the lock and the test fails.
+│ +    """
+│ +
+│ +    def __init__(self, path: Path, *, now: datetime = T_NOW) -> None:
+│ +        self.path = path
+│ +        self.now = now
+│ +        self.lock_held = False
+│ +
+│ +    def sample(self) -> datetime:
+│ +        connection = sqlite3.connect(self.path, timeout=0, isolation_level=None)
+│ +        try:
+│ +            connection.execute("BEGIN IMMEDIATE")
+│ +        except sqlite3.OperationalError:
+│ +            self.lock_held = True
+│ +        else:
+│ … omitted 653 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_restore_retained_evidence.py
+│ @@ -34,6 +34,7 @@
+│      EvidenceKind,
+│      LeaseFence,
+│      LogicalEffect,
+│ +    RedeemClaimReceipt,
+│      RedeemClaimRequest,
+│      proposal_digest,
+│  )
+│ tests/unit/test_v1_sqlite_restore_retained_evidence.py
+│ @@ -58,6 +58,7 @@
+│  )
+│  from yantra.storage.sqlite_restore_retained_evidence import (
+│      RestoreEvidenceConflict,
+│ +    RestoreEvidenceMergeReport,
+│      RestoreEvidenceRefused,
+│      RetainedEffectDisposition,
+│      RetainedEffectOutcome,
+│ tests/unit/test_v1_sqlite_restore_retained_evidence.py
+│ @@ -117,6 +117,7 @@
+│  T_EXPIRES = datetime(2026, 1, 1, 12, 5, tzinfo=UTC)
+│  T_LATER = datetime(2026, 1, 1, 12, 10, tzinfo=UTC)
+│  T_NOW = datetime(2026, 1, 1, 13, 0, tzinfo=UTC)
+│ +T_FUTURE = datetime(2026, 1, 1, 14, 0, tzinfo=UTC)
+│  T_EVIDENCE_EXPIRY = datetime(2026, 2, 1, 12, 0, tzinfo=UTC)
+│
+│  MIB = 1024 * 1024
+│ tests/unit/test_v1_sqlite_restore_retained_evidence.py
+│ @@ -547,7 +547,7 @@
+│      *,
+│      authority: RetainedAuthority | DigestOnlyAuthority | None = None,
+│      clock: FixedClock | LockProbeClock | None = None,
+│ -) -> object:
+│ +) -> RestoreEvidenceMergeReport:
+│      return merge_restored_effect_evidence(
+│          restore.path,
+│          marker=restore.marker,
+│ tests/unit/test_v1_sqlite_restore_retained_evidence.py
+│ @@ -598,7 +598,7 @@
+│      )
+│
+│
+│ -def _redeem(path: Path, claim: DispatchClaim) -> object:
+│ +def _redeem(path: Path, claim: DispatchClaim) -> RedeemClaimReceipt:
+│      connection = sqlite3.connect(path, timeout=2, isolation_level=None)
+│      try:
+│          connection.execute("PRAGMA foreign_keys = ON")
+│ tests/unit/test_v1_sqlite_restore_retained_evidence.py
+│ @@ -732,7 +732,7 @@
+│  async def test_future_dated_evidence_is_refused(tmp_path: Path) -> None:
+│      restore = await _quarantined_restore(tmp_path)
+│      # Observed after the host clock sampled inside the write transaction.
+│ -    future = _outcome(restore.claim_digest, observed_at=T_LATER)
+│ +    future = _outcome(restore.claim_digest, observed_at=T_FUTURE)
+│
+│      with pytest.raises(RestoreEvidenceRefused):
+│          _merge(restore, _evidence(restore.marker, (future,)))
+│ tests/unit/test_v1_sqlite_restore_retained_evidence.py
+│ @@ -753,7 +753,7 @@
+│              _evidence(
+│                  restore.marker,
+│                  (_outcome(restore.claim_digest),),
+│ -                generated_at=T_LATER,
+│ +                generated_at=T_FUTURE,
+│              ),
+│          )
+│
+│ tests/unit/test_v1_sqlite_restore_retained_evidence.py
+│ @@ -861,7 +861,7 @@
+│      )
+│
+│      assert clock.lock_held is True
+│ -    assert getattr(report, "changed") is True
+│ +    assert report.changed is True
+│      await _assert_still_quarantined(restore.path, restore.marker)
+│
+│
+│ tests/unit/test_v1_sqlite_restore_retained_evidence.py
+│ @@ -997,7 +997,7 @@
+│      control_dir.mkdir()
+│      control = await _quarantined_restore(control_dir)
+│      redeemed = _redeem(control.path, control.claim)
+│ -    assert getattr(redeemed, "attempt_state").value == "redeemed"
+│ +    assert redeemed.attempt_state.value == "redeemed"
+│
+│      merged_dir = tmp_path / "merged"
+│      merged_dir.mkdir()
+│ tests/unit/test_v1_sqlite_restore_retained_evidence.py
+│ @@ -690,7 +690,7 @@
+│              clock=FixedClock(),
+│              authority=RetainedAuthority(
+│                  _evidence(restore.marker, (_outcome(restore.claim_digest),)),
+│ -                restore.marker,
+│ +                wrong,
+│              ),
+│          )
+│
+│ tests/unit/test_v1_sqlite_restore_retained_evidence.py
+│ @@ -554,7 +554,9 @@
+│          principal=_principal(),
+│          evidence=evidence,
+│          clock=clock if clock is not None else FixedClock(),
+│ -        authority=authority if authority is not None else RetainedAuthority(evidence, restore.marker),
+│ +        authority=(
+│ +            authority if authority is not None else RetainedAuthority(evidence, restore.marker)
+│ +        ),
+│      )
+│
+│
+│ tests/unit/test_v1_sqlite_restore_retained_evidence.py
+│ @@ -905,7 +905,8 @@
+│      assert (
+│          _scalar(
+│              restore.path,
+│ -            "SELECT COUNT(*) FROM yantra_restore_effect_disposition WHERE disposition = 'confirmed'",
+│ +            "SELECT COUNT(*) FROM yantra_restore_effect_disposition"
+│ +            " WHERE disposition = 'confirmed'",
+│          )
+│          == 0
+│      )
+│ docs/architecture/sqlite-backup.md
+│ @@ -179,6 +179,52 @@
+│    resumed until authorized reconciliation is implemented.
+│  * The marker is cooperative state, not tamper protection: anyone who can rewrite
+│    the database file can remove it.
+│ +
+│ +### Retained-evidence merge
+│ +
+│ +`src/yantra/storage/sqlite_restore_retained_evidence.py` implements the
+│ +reconciliation seam over a quarantined file. It is not a release operation: the
+│ +marker is never removed, and ordinary `SQLiteStorage.open` keeps refusing the
+│ +file before migration or writer admission.
+│ +
+│ +One merge runs a single `BEGIN IMMEDIATE` transaction on the restored file and:
+│ +
+│ +* requires a host-owned `RestoreEvidenceAuthority`. The authority receives the
+│ +  canonical digest of the exact evidence bundle (scope, provenance, every
+│ +  outcome field including executor trust, every tombstone), the exact quarantine
+│ +  marker and the exact owner/tenant/run scope, and returns a
+│ +  `RetainedEvidenceAttestation` only when the host actually retained that bundle
+│ +  for that marker and scope. An absent authority, a `None` verdict, an exception
+│ +  or an attestation for a different bundle is refused, so a caller cannot
+│ +  manufacture a trusted confirmation by setting a boolean or supplying a
+│ +  well-formed SHA-256 string. `canonical_retained_evidence_digest` is public so a
+│ +  host can compute the same digest over its own retained records.
+│ +* samples the host clock after the write lock is held and refuses evidence
+│ +  generated, observed or revoked after it; expired evidence is refused.
+│ +* re-reads the durable quarantine marker and requires the caller's exact marker;
+│ +  requires the run to exist in the authenticated owner/tenant scope.
+│ +* requires every attempt the snapshot left unresolved to be covered by exactly
+│ +  one retained outcome keyed by the exact effect, attempt, invocation and claim
+│ +  digest. Missing, duplicate, contradictory or unclassifiable evidence refuses
+│ +  the merge and writes nothing.
+│ +* classifies each outcome conservatively: only trusted provider confirmation,
+│ +  trusted rejection, trusted pre-dispatch failure or a proven partial outcome is
+│ +  final. A bare provider acknowledgment, a dispatch-uncertain report or an
+│ +  untrusted rejection leaves the effect `reconciling`; an effect with any
+│ +  unresolved attempt is never recorded as `confirmed`.
+│ +* records a durable per-claim invalidation and applies only monotone tombstones,
+│ +  refusing an incoming set that would withdraw evidence already merged.
+│ +
+│ +Ordinary claim redemption enforces the invalidation. `redeem_effect_claim`
+│ +re-reads `yantra_restore_claim_invalidation` inside its own write transaction
+│ +through `invalidated_restore_claim_digest` and denies the redemption with
+│ +`EffectJournalDenied`, so a worker that survived the restore cannot reuse an old
+│ +claim even after a restart. A store that was never restored has no such table
+│ +and is unaffected.
+│ +
+│ +The authority/source and clock are host wiring; this unit does not choose or
+│ +construct them. Authorized release from quarantine, verified backup rotation and
+│ +restore reconciliation itself remain separate units.
+│
+│  ## Error taxonomy
+│
+│ docs/architecture/sqlite-backup.md
+│ @@ -290,13 +290,14 @@
+│  ## Remaining work
+│
+│  * lifecycle wiring beyond the pre-migration snapshot: restore rehearsal and
+│ -  authorized release from quarantine;
+│ +  authorized release from quarantine, plus host construction of the retained
+│ +  evidence authority and clock used by the merge seam;
+│  * backup rotation, scheduling, retention and expiry, with an explicit
+│    limitation statement for expired backups;
+│  * snapshot encryption and key management;
+│  * artifact manifest and hash references alongside the database snapshot;
+│ -* tombstone and post-backup effect merging, claim invalidation and effect
+│ -  reconciliation before resumption;
+│ +* effect reconciliation and resumption after a merge (the merge records
+│ +  dispositions and invalidations but does not act on them);
+│  * dedicated Windows and Linux verification.
+│
+│  Backup copying has a 30-second watchdog between SQLite page batches. Publication rejects an existing database or journal sidecar at the destination. Restore requires a self-contained snapshot and checks that its source digest stays unchanged during copying.
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -598,6 +598,7 @@
+│          str(scope.tenant_id),
+│          str(scope.run_id),
+│          evidence.provenance_sha256,
+│ +        _utc_text(evidence.generated_at),
+│      ]
+│      for outcome in sorted(
+│          evidence.outcomes, key=lambda item: (str(item.effect_id), item.attempt_sequence)
+Done. Report below.
+
+Changed files
+  src/yantra/storage/sqlite_restore_retained_evidence.py (draft, rewritten in place)
+    - Added host-owned RestoreEvidenceAuthority protocol + RetainedEvidenceAttestation
+      (bundle_digest, marker_digest, provenance, owner/tenant/run). merge now takes
+      authority= and refuses: absent authority, None verdict, raised exception, or any
+      attestation that does not echo the exact canonical bundle/marker/scope. A caller
+      cannot pass a truthy blob or a 64-hex string as proof.
+    - Canonical bundle digest is now public (canonical_retained_evidence_digest) and
+      covers scope, provenance, generated_at, every outcome field (incl. trust bit) and
+      every tombstone field, so a forged trusted confirmation hashes differently.
+    - Clock sampled after BEGIN IMMEDIATE (was before the lock); generated_at, observed_at
+      and revoked_at ahead of that sample are refused.
+    - Resolved dispositions now require trusted execution, including FAILED
+      (PROVIDER_REJECTED was previously trust-unconstrained).
+    - require_restore_claim_admissible delegates to the shared redemption predicate.
+  src/yantra/storage/effect_sql.py
+    - Added invalidated_restore_claim_digest() (table-presence-aware, owner/tenant/run
+      scoped) and call it inside redeem_effect_claim's BEGIN IMMEDIATE after the claim is
+      rebuilt and before any state change; a hit raises EffectJournalDenied and rolls back.
+      This is the production redemption path that previously never read invalidations.
+  tests/unit/test_v1_sqlite_restore_retained_evidence.py (rewritten, 21 tests)
+  docs/architecture/sqlite-backup.md (Retained-evidence merge section; remaining-work
+    bullet corrected)
+
+Red-first coverage added
+  - forged confirmation bundle refused (host retained UNKNOWN; caller upgrades to trusted
+    CONFIRMED) and nothing written.
+  - invalidated claim fails through ordinary redemption: control restored copy redeems,
+    merged copy raises EffectJournalDenied and the attempt stays "claimed" with no
+    outbound intent.
+  - absent authority, negative verdict, digest-shaped attestation, future-dated evidence,
+    future generated_at, untrusted rejection, and clock-sampled-after-lock probe.
+  Existing rollback / idempotent remerge / quarantine-restart tests preserved and passing.
+
+Verification actually run
+  - pytest tests/unit/test_v1_sqlite_restore_retained_evidence.py: 21 passed
+  - focused effect/backup/writer batch (redeem, authorize, sqlite writer, backup,
+    migration-backup, recovery evidence, journal admission, predispatch, settle):
+    184 passed
+  - restore + redeem + backup + effect writer + transitions: 84 passed
+  - full suite: 2166 passed, 6 skipped (live PostgreSQL arm needs
+    YANTRA_FIXTURE_POSTGRES_URL)
+  - ruff check . clean; ruff format --check . 223 files formatted; pyright 0 errors
+
+Not changed / gaps
+  - No host wiring or construction of the authority/clock; the merge remains a library
+    seam (by scope). Authorized release from quarantine still absent; marker stays durable.
+  - The redemption guard only denies; effect reclassification/resumption after a merge
+    remains separate.
+  - Windows not verified.
+  - dream_build.md untouched by me (its 3-line "Status: APPROVED" header predates this
+    session). Note: infra/persistence-service files became modified in the working tree
+    during this session by something outside this task; I did not touch or stage them.
+  - Nothing staged, committed, pushed or deployed.
+
+LANE NOTES
+  - Assumption: attestation is bound to the whole bundle (not per outcome), which keeps
+    the seam small and makes any field change unattestable; a real host recomputes
+    canonical_retained_evidence_digest over its retained records.
+  - FAILED now requires a trusted executor — stricter than the draft; no existing test
+    relied on untrusted rejection.
+  - Redemption invalidation check is unconditional for the exact (effect, sequence); new
+    attempts use a new sequence and are unaffected, preserving bounded-retry semantics.
+  - Table name lives once in effect_sql (_RESTORE_CLAIM_INVALIDATION_TABLE) and is reused
+    through invalidated_restore_claim_digest; no cycle introduced.
+
+session_id: local-7c5ed6e799dc78459bfc4db68f9307afe9e07c7fa78771538f6877bb7efc7d18
+EXIT=0

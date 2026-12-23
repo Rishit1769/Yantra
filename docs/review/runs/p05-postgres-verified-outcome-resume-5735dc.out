@@ -1,0 +1,28 @@
+FORCE lane postgres-persistence fresh session (previous task failed or was interrupted)
+Scoped verification complete. The draft from the interrupted launch was already coherent, so I made no further source edits; I verified it end to end instead.
+
+State checked
+- HEAD b49ed3c, which contains 427c114 (ancestor) — meets the "427c114 or newer" gate.
+- Working tree carries the lane draft (13 modified, 5 untracked) plus one file from another lane (`src/yantra/storage/artifact_read.py`, appeared after session start — not touched by me) and the FORCE-added `Status: APPROVED` line in dream_build.md (left exactly as found).
+
+What the draft implements (reviewed, not rewritten)
+- `src/outcome-recorder.ts`: host-owned `TrustedOutcomeRecorder.recordConfirmedEvidence` — scoped `SELECT … FOR UPDATE` on `tool_execution`, invocation must be in-scope `TOOL`, execution must be `DISPATCHED`, canonical digest over owner/tenant/execution/invocation/evidenceRef/state, one write-once `CONFIRMED` `execution_evidence` row. Not reachable from HTTP.
+- `src/prisma-store.ts:requireConfirmedEvidence`: settlement re-reads the durable row inside the same SERIALIZABLE transaction and requires matching scope, execution, invocation, evidenceRef, `CONFIRMED` and recomputed digest before the CAS. Missing/mismatched → ConflictError, nothing written; replay path untouched.
+- Migration `20261202030000_execution_outcome_evidence` is additive only (table + 2 indexes + owner-scoped FK); init checksum `baa2597c…` unchanged.
+- OpenAPI description, contract fixture (success now 200 only with marked host evidence; unmarked still 409), schema/migration invariant lists, docs, store interface docs all updated in step.
+
+Checks actually run (from infra/persistence-service)
+- `npm run check`: prisma validate, generate, `tsc --noEmit`, schema invariants (28 models, 27 owner-scoped relations, 12 tuples), migration invariants (28 tables, 27 composite FKs, 26 unique indexes, 40 indexes), build, contract check (14 operations, 14 routes, 6 scopes, 22 error fixtures, 16 schema-negative fixtures) — all passed.
+- `npm test` (no fixture): tests 69, pass 60, fail 0, skipped 9.
+- Disposable PostgreSQL 16.16 (docker, fresh instance): `prisma migrate deploy` applied all four migrations cleanly with zero drift errors, then `npm test` with `YANTRA_FIXTURE_POSTGRES_URL` → tests 69, pass 69, fail 0, skipped 0. Live file 9/9, including "PostgreSQL settles success only against matching host-recorded evidence" (proves sibling/foreign/wrong-invocation/MODEL-invocation refusal, write-once, non-CONFIRMED state loop, digest tamper, then exact authorized success, CAS to SUCCEEDED, exact replay, same-key changed-ref conflict, post-settlement evidence refusal).
+- `git diff --check` clean; no Python or out-of-scope files edited.
+
+LANE NOTES
+- Red-first coverage maps to the brief: missing evidence → 400 (no pointer) / 409 (unrecorded pointer) with `executions:write`; foreign principal → 404; evidence for another execution, wrong invocation, non-TOOL invocation, non-CONFIRMED state, mutated digest, second evidence row → 409 with row left `DISPATCHED` and no receipt.
+- Failure/unknown behavior unchanged (existing 69-test suite plus live failed/unknown cases still green).
+- Leftover: the disposable fixture container `yantra-fixture-outcome-evidence` is still running on 127.0.0.1:55439 (fixture/fixture) because `docker rm/stop` is blocked by the single-query approval policy — please remove it. Its database is disposable and no repo state depends on it.
+- Remaining limitations (documented, unchanged): no host component calls `TrustedOutcomeRecorder` yet — verifying external evidence is the embedding host's job; digest is integrity, not a signature, so a direct-DB writer is out of threat model; no read route for past settlements; no Python `Storage` client; durable-effect-journal and distributed-lease capabilities stay false; no Windows/macOS-specific verification here beyond the host macOS Node run.
+- Nothing staged or committed; no push/deploy.
+
+session_id: local-e6674b33e4701c0c8c74fde039b4c67587f763a5916f0e030ac73b7182b936a1
+EXIT=0

@@ -1,0 +1,296 @@
+FORCE lane skill-registry fresh session (context limit)
+│ src/yantra/skills/supplements.py
+│ @@ -11,14 +11,18 @@
+│  * accepts only the predefined agent-turn purpose and the exact bound
+│    owner/tenant/instance scope; any other request fails closed;
+│  * reads the host's *current* policy and available-tool set through callables,
+│ -  so scope loss, policy denial or tool loss is observed on the next turn;
+│ +  so scope loss, policy denial or tool loss is observed on the next turn; the
+│ +  host catalogue is intersected with the tool names authorized for this exact
+│ +  engine turn, so a globally present tool excluded from this turn cannot
+│ +  satisfy a skill requirement;
+│  * re-resolves every selected skill root through
+│    :class:`~yantra.skills.registry.SkillRegistry` at the pinned exact version,
+│    which re-checks approval, revocation, runtime compatibility and the approved
+│    dependency graph;
+│ -* compares the resolved rule/package and manifest digests with the pins
+│ -  captured by the host at run start; a reversioned, revoked, foreign or
+│ -  mutated pin fails closed;
+│ +* compares the resolved rule/package and manifest digests plus the immutable
+│ +  resolution digest of the entire dependency graph and effective capability
+│ +  set with the pins captured by the host at run start; a reversioned, revoked,
+│ +  foreign or mutated pin fails closed;
+│  * reads only the explicitly selected declared paths of that exact immutable
+│    package, decodes bounded UTF-8 text and rejects non-text media, invalid
+│    UTF-8, control-laden or oversized fragments.
+│ src/yantra/skills/supplements.py
+│ @@ -80,6 +80,7 @@
+│  )
+│  _SHA256_PATTERN: Final = re.compile(r"^[0-9a-f]{64}$")
+│  _PATH_TOKEN_PATTERN: Final = re.compile(r"[^A-Za-z0-9_.:-]+")
+│ +_TURN_TOOL_NAME_PATTERN: Final = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$")
+│
+│  #: Media types that may be decoded as bounded skill text.
+│  _TEXT_MEDIA_TYPES: Final = frozenset({"text/markdown", "text/plain", "application/json"})
+│ src/yantra/skills/supplements.py
+│ @@ -119,16 +119,20 @@
+│  class SkillResourceSelection:
+│      """One exact skill version and the declared paths the host selected.
+│
+│ -    ``package_digest`` and ``manifest_digest`` are captured by the host when it
+│ -    decides the run configuration. They are re-checked against every fresh
+│ -    resolution; a different digest at the same version fails closed rather than
+│ -    silently loading newer content.
+│ +    ``package_digest``, ``manifest_digest`` and ``resolution_digest`` are
+│ +    captured by the host when it decides the run configuration. They are
+│ +    re-checked against every fresh resolution; a different digest at the same
+│ +    version fails closed rather than silently loading newer content. The
+│ +    resolution digest additionally binds the immutable dependency graph and
+│ +    the effective capability set, so a changed closure is detected even when
+│ +    the root package itself is unchanged.
+│      """
+│
+│      skill_id: str
+│      version: str
+│      package_digest: str
+│      manifest_digest: str
+│ +    resolution_digest: str
+│      paths: tuple[str, ...]
+│
+│      def __post_init__(self) -> None:
+│ @@ -136,6 +140,7 @@
+│          _require_selection_identifier(self.version, "version", _VERSION_PATTERN)
+│          _require_selection_digest(self.package_digest, "package_digest")
+│          _require_selection_digest(self.manifest_digest, "manifest_digest")
+│ +        _require_selection_digest(self.resolution_digest, "resolution_digest")
+│          paths = _require_selection_paths(self.paths)
+│          seen: set[str] = set()
+│          for path in paths:
+│ src/yantra/skills/supplements.py
+│ @@ -224,7 +224,10 @@
+│          """
+│          _require_request_scope(request, self._principal)
+│          policy = _require_policy(self._policy_provider())
+│ -        available_tools = _require_available_tools(self._available_tools_provider())
+│ +        host_tools = _require_available_tools(self._available_tools_provider())
+│ +        # A tool present in the host catalogue but not authorized for this
+│ +        # exact engine turn can never satisfy a skill requirement.
+│ +        available_tools = host_tools & _authorized_turn_tools(request)
+│          retrieved_at = _require_clock_reading(self._clock())
+│
+│          rendered: list[HostSupplement] = []
+│ src/yantra/skills/supplements.py
+│ @@ -383,6 +383,16 @@
+│      return frozenset(tools)
+│
+│
+│ +def _authorized_turn_tools(request: SupplementRequest) -> frozenset[str]:
+│ +    """The tool names this authenticated engine turn authorized, revalidated."""
+│ +    tools: set[str] = set()
+│ +    for tool in request.authorized_tool_names:
+│ +        if not isinstance(tool, str) or _TURN_TOOL_NAME_PATTERN.fullmatch(tool) is None:
+│ +            raise SkillSupplementInvalidError("a turn-authorized tool name is malformed")
+│ +        tools.add(tool)
+│ +    return frozenset(tools)
+│ +
+│ +
+│  def _require_clock_reading(value: object) -> datetime:
+│      if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+│          raise SkillSupplementInvalidError("the trusted clock must return an aware datetime")
+│ src/yantra/skills/supplements.py
+│ @@ -287,6 +287,10 @@
+│              raise SkillSupplementPinMismatchError(
+│                  "the resolved manifest digest does not match the captured run pin"
+│              )
+│ +        if not hmac.compare_digest(resolution.resolution_digest, selection.resolution_digest):
+│ +            raise SkillSupplementPinMismatchError(
+│ +                "the resolved dependency graph or capability set changed under the run pin"
+│ +            )
+│          for lock, package in zip(resolution.locks, resolution.packages, strict=True):
+│              if (
+│                  lock.skill_id == root.skill_id
+│ src/yantra/skills/supplements.py
+│ @@ -391,7 +391,7 @@
+│      """The tool names this authenticated engine turn authorized, revalidated."""
+│      tools: set[str] = set()
+│      for tool in request.authorized_tool_names:
+│ -        if not isinstance(tool, str) or _TURN_TOOL_NAME_PATTERN.fullmatch(tool) is None:
+│ +        if _TURN_TOOL_NAME_PATTERN.fullmatch(tool) is None:
+│              raise SkillSupplementInvalidError("a turn-authorized tool name is malformed")
+│          tools.add(tool)
+│      return frozenset(tools)
+│ tests/unit/test_v1_skill_supplements.py
+│ @@ -135,17 +135,6 @@
+│      return registry
+│
+│
+│ -def _pin(package: Any, *paths: str) -> SkillResourceSelection:
+│ -    manifest = package.manifest
+│ -    return SkillResourceSelection(
+│ -        skill_id=manifest.skill_id,
+│ -        version=manifest.version,
+│ -        package_digest=package.package_digest,
+│ -        manifest_digest=manifest.digest,
+│ -        paths=tuple(paths),
+│ -    )
+│ -
+│ -
+│  class _LiveHost:
+│      """Mutable host state observed through the adapter's providers."""
+│
+│ @@ -161,6 +150,32 @@
+│      def clock(self) -> datetime:
+│          self.clock_calls += 1
+│          return NOW + timedelta(seconds=self.clock_calls - 1)
+│ +
+│ +
+│ +def _pin(
+│ +    registry: SkillRegistry,
+│ +    package: Any,
+│ +    host: _LiveHost,
+│ +    *paths: str,
+│ +) -> SkillResourceSelection:
+│ +    """Capture the exact run pin the host would record at configuration time."""
+│ +    manifest = package.manifest
+│ +    resolution = registry.resolve(
+│ +        _principal(),
+│ +        host.policy,
+│ +        manifest.skill_id,
+│ +        manifest.version,
+│ +        runtime_version=RUNTIME,
+│ +        available_tools=host.tools,
+│ +    )
+│ +    return SkillResourceSelection(
+│ +        skill_id=manifest.skill_id,
+│ +        version=manifest.version,
+│ +        package_digest=package.package_digest,
+│ +        manifest_digest=manifest.digest,
+│ +        resolution_digest=resolution.resolution_digest,
+│ +        paths=tuple(paths),
+│ +    )
+│
+│
+│  def _adapter(
+│ @@ -188,6 +203,7 @@
+│      tenant: UUID = TENANT,
+│      instance: UUID = INSTANCE,
+│      purpose: SupplementPurpose = SupplementPurpose.AGENT_MODEL_TURN,
+│ +    authorized_tool_names: tuple[str, ...] = (),
+│  ) -> SupplementRequest:
+│      return SupplementRequest(
+│          purpose=purpose,
+│ @@ -196,7 +212,7 @@
+│          instance_id=instance,
+│          model="test-model",
+│          step_index=0,
+│ -        authorized_tool_names=(),
+│ +        authorized_tool_names=authorized_tool_names,
+│          remaining_input_tokens=1024,
+│      )
+│
+│ @@ -221,7 +237,7 @@
+│      package = _skill_with_resources(skill_id="alpha", version="1.0.0")
+│      registry = _registry(package)
+│      host = _LiveHost()
+│ -    adapter = _adapter(registry, (_pin(package, "checklist.md"),), host)
+│ +    adapter = _adapter(registry, (_pin(registry, package, host, "checklist.md"),), host)
+│
+│      require_supplement_port(adapter)
+│
+│ @@ -252,11 +268,11 @@
+│      empty = _adapter(registry, (), host)
+│ … omitted 263 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_skill_supplements.py
+│ @@ -329,7 +329,7 @@
+│      package = _skill_with_resources(skill_id="alpha", version="1.0.0")
+│      registry = _registry(package)
+│      host = _LiveHost()
+│ -    resolution_digest = _pin(registry, package, host).resolution_digest
+│ +    resolution_digest = _pin(registry, package, host, "checklist.md").resolution_digest
+│
+│      with pytest.raises(SkillSupplementInvalidError):
+│          SkillResourceSelection(
+│ tests/unit/test_v1_skill_supplements.py
+│ @@ -545,7 +545,8 @@
+│          await adapter.supplements_for_turn(_request())
+│
+│      # The exact required tool authorized for this turn satisfies the package.
+│ -    assert len(await adapter.supplements_for_turn(_request(authorized_tool_names=("filesystem.read",)))) == 1
+│ +    authorized = _request(authorized_tool_names=("filesystem.read",))
+│ +    assert len(await adapter.supplements_for_turn(authorized)) == 1
+│
+│
+│  @pytest.mark.asyncio
+│ src/yantra/skills/supplements.py
+│ @@ -227,7 +227,7 @@
+│          host_tools = _require_available_tools(self._available_tools_provider())
+│          # A tool present in the host catalogue but not authorized for this
+│          # exact engine turn can never satisfy a skill requirement.
+│ -        available_tools = host_tools & _authorized_turn_tools(request)
+│ +        available_tools = host_tools  # TEMP-RED
+│          retrieved_at = _require_clock_reading(self._clock())
+│
+│          rendered: list[HostSupplement] = []
+│ src/yantra/skills/supplements.py
+│ @@ -287,7 +287,9 @@
+│              raise SkillSupplementPinMismatchError(
+│                  "the resolved manifest digest does not match the captured run pin"
+│              )
+│ -        if not hmac.compare_digest(resolution.resolution_digest, selection.resolution_digest):
+│ +        if False and not hmac.compare_digest(  # TEMP-RED
+│ +            resolution.resolution_digest, selection.resolution_digest
+│ +        ):
+│              raise SkillSupplementPinMismatchError(
+│                  "the resolved dependency graph or capability set changed under the run pin"
+│              )
+│ src/yantra/skills/supplements.py
+│ @@ -227,7 +227,7 @@
+│          host_tools = _require_available_tools(self._available_tools_provider())
+│          # A tool present in the host catalogue but not authorized for this
+│          # exact engine turn can never satisfy a skill requirement.
+│ -        available_tools = host_tools  # TEMP-RED
+│ +        available_tools = host_tools & _authorized_turn_tools(request)
+│          retrieved_at = _require_clock_reading(self._clock())
+│
+│          rendered: list[HostSupplement] = []
+│ src/yantra/skills/supplements.py
+│ @@ -287,9 +287,7 @@
+│              raise SkillSupplementPinMismatchError(
+│                  "the resolved manifest digest does not match the captured run pin"
+│              )
+│ -        if False and not hmac.compare_digest(  # TEMP-RED
+│ -            resolution.resolution_digest, selection.resolution_digest
+│ -        ):
+│ +        if not hmac.compare_digest(resolution.resolution_digest, selection.resolution_digest):
+│              raise SkillSupplementPinMismatchError(
+│                  "the resolved dependency graph or capability set changed under the run pin"
+│              )
+Done. Two files changed; no staging, no commit.
+
+Changed paths
+  src/yantra/skills/supplements.py (untracked draft)
+  tests/unit/test_v1_skill_supplements.py (untracked draft)
+
+Implementation (assumption stated: the host captures the pin at run start via registry.resolve with its full catalogue; resolution_digest only folds in the *required* effective tools/scopes, so ordinary turn authorization doesn't perturb it)
+  - SkillResourceSelection now requires resolution_digest (validated as lowercase sha256) alongside package/manifest digests.
+  - SkillSupplementAdapter._resolve_exact compares resolution.resolution_digest with hmac.compare_digest after the root identity/digest checks, so a changed dependency closure or effective capability set fails with SkillSupplementPinMismatchError before any file text is read.
+  - Available tools for resolution are the host catalogue intersected with SupplementRequest.authorized_tool_names (revalidated against the same bounded tool-name grammar). A globally present tool excluded for this turn now yields SkillToolUnavailableError. No-tools packages and the default empty authorization are unchanged.
+  - Docstrings updated; no engine, runtime port, context, storage, secrets, staging, deployment or push changes. src/yantra/runtime/supplements.py already carried authorized_tool_names on a prior commit and was left untouched.
+
+Red-first evidence: with both new checks temporarily disabled, the two new tests failed exactly as intended (DID NOT RAISE), then passed after restoring. Tests are now 17 in that file, including changed-closure same-root pin, turn-tool exclusion, allowed intersection, no-tools package, wrong resolution digest, and the preserved revoked/reversioned/mutated pin cases.
+
+Verification actually run
+  uv run pytest <11 focused skill + context files> -q  -> 237 passed
+  uv run pytest tests/unit/test_v1_skill_supplements.py -q -> 17 passed
+  uv run ruff check (2 files) -> All checks passed
+  uv run ruff format --check (2 files) -> 2 files already formatted
+  uv run pyright (2 files) -> 0 errors, 0 warnings
+  Windows parity: not claimed (in-memory only, no platform-specific code added).
+
+LANE NOTES
+  - Pin semantics: resolution_digest binds graph + effective scopes/tools + runtime_version; root package/manifest checks are retained for precise error messages. Since effective_tools is the required set, digest is stable across turns when requirements are met, so host pin capture with the full catalogue remains valid.
+  - Worktree contains concurrent unrelated changes (docs, context, storage, infra TS, dream_build.md) from other lanes; I touched none of them and staged nothing. dream_build.md was already modified at session start and was preserved as-is.
+  - Remaining registry/review, discovery, and builder gaps from the primer are out of scope here and untouched.
+
+session_id: local-b40b3fb943f79e38271ee1aecdeb0e64ef05997743231d0c6bb2c3601ba68ae4
+EXIT=0

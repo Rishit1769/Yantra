@@ -1,0 +1,399 @@
+FORCE lane effect-recovery resuming local-d5f712815dfebe59ab280d3cf99b27e67f0eff73ec568641bf6d4bddf213581e
+↻ Resumed session local-d5f712815dfebe59ab280d3cf99b27e67f0eff73ec568641bf6d4bddf213581e (1 user message, 78 total messages)
+│ tests/unit/test_v1_effect_sql_authorize.py
+│ @@ -0,0 +1,614 @@
+│ +"""Red-first SQLite transaction A fixtures for the durable effect journal."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import sqlite3
+│ +import threading
+│ +from datetime import UTC, datetime
+│ +from pathlib import Path
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.storage.effect_contract import (
+│ +    ApprovalConsumption,
+│ +    ApprovalState,
+│ +    AttemptState,
+│ +    AuthorizeAttemptReceipt,
+│ +    AuthorizeAttemptRequest,
+│ +    EffectBinding,
+│ +    EffectState,
+│ +    LeaseFence,
+│ +    LogicalEffect,
+│ +    RetryAuthority,
+│ +)
+│ +from yantra.storage.effect_sql import (
+│ +    EffectJournalConflict,
+│ +    EffectJournalDenied,
+│ +    authorize_effect_attempt,
+│ +    ensure_effect_journal_schema,
+│ +)
+│ +from yantra.tools.policy import (
+│ +    CanonicalResource,
+│ +    EffectClass,
+│ +    ExactPolicyDecision,
+│ +    GrantProposal,
+│ +    PolicyEffect,
+│ +    PolicyReason,
+│ +    ResourceKind,
+│ +    proposal_digest,
+│ +)
+│ +
+│ +OWNER = UUID("00000000-0000-4000-8000-0000000000a1")
+│ +TENANT = UUID("00000000-0000-4000-8000-0000000000a2")
+│ +OTHER_OWNER = UUID("00000000-0000-4000-8000-0000000000b1")
+│ +OTHER_TENANT = UUID("00000000-0000-4000-8000-0000000000b2")
+│ +RUN = UUID("00000000-0000-4000-8000-0000000000a3")
+│ +TASK = UUID("00000000-0000-4000-8000-0000000000a4")
+│ +EFFECT = UUID("00000000-0000-4000-8000-0000000000a5")
+│ +SECOND_EFFECT = UUID("00000000-0000-4000-8000-0000000000b5")
+│ +INVOCATION = UUID("00000000-0000-4000-8000-0000000000a6")
+│ +SECOND_INVOCATION = UUID("00000000-0000-4000-8000-0000000000b6")
+│ +CLAIM_ID = UUID("00000000-0000-4000-8000-0000000000a7")
+│ +SECOND_CLAIM_ID = UUID("00000000-0000-4000-8000-0000000000b7")
+│ +HOLDER = UUID("00000000-0000-4000-8000-0000000000a8")
+│ +APPROVAL = UUID("00000000-0000-4000-8000-0000000000a9")
+│ +
+│ +POLICY = "v1"
+│ +ACCOUNT = "synthetic-account"
+│ +SCOPE = "mail.send"
+│ +DIGEST_A = "a" * 64
+│ +DIGEST_B = "b" * 64
+│ +T0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│ +T_EXPIRES = datetime(2026, 1, 1, 12, 5, tzinfo=UTC)
+│ +T_LATER = datetime(2026, 1, 1, 12, 10, tzinfo=UTC)
+│ +
+│ +RESOURCE = CanonicalResource(kind=ResourceKind.MAIL_DRAFT, identifier="draft-0001")
+│ +
+│ +
+│ +def connect(path: Path) -> sqlite3.Connection:
+│ +    connection = sqlite3.connect(path, timeout=5.0, isolation_level=None)
+│ +    connection.execute("PRAGMA foreign_keys = ON")
+│ +    connection.execute("PRAGMA busy_timeout = 5000")
+│ +    return connection
+│ +
+│ +
+│ +def principal(*, owner: UUID = OWNER, tenant: UUID = TENANT) -> Principal:
+│ +    return Principal(
+│ … omitted 536 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_effect_sql_authorize.py
+│ @@ -361,17 +361,7 @@
+│      seed_lease(connection)
+│      seed_approval(connection)
+│
+│ -    with pytest.raises(EffectJournalDenied, match="lease"):
+│ -        authorize_effect_attempt(
+│ -            connection,
+│ -            principal=principal(),
+│ -            request=request(),
+│ -            invocation_id=INVOCATION,
+│ -            claim_id=CLAIM_ID,
+│ -        ) if False else None
+│ -
+│ -    request_wrong_fence = request()
+│ -    wrong_fence = request_wrong_fence.model_copy(update={"lease_fence": fence(fence=8)})
+│ +    wrong_fence = request().model_copy(update={"lease_fence": fence(fence=8)})
+│      with pytest.raises(EffectJournalDenied, match="lease"):
+│          authorize_effect_attempt(
+│              connection,
+│ tests/unit/test_v1_effect_sql_authorize.py
+│ @@ -199,7 +199,7 @@
+│
+│
+│  @pytest.fixture()
+│ -def connection(db_path: Path) -> sqlite3.Connection:
+│ +def connection(db_path: Path) -> Iterator[sqlite3.Connection]:
+│      connection = connect(db_path)
+│      ensure_effect_journal_schema(connection)
+│      yield connection
+│ tests/unit/test_v1_effect_sql_authorize.py
+│ @@ -4,6 +4,7 @@
+│
+│  import sqlite3
+│  import threading
+│ +from collections.abc import Iterator
+│  from datetime import UTC, datetime
+│  from pathlib import Path
+│  from uuid import UUID
+│ src/yantra/storage/effect_sql.py
+│ @@ -0,0 +1,656 @@
+│ +"""Durable SQLite transaction A for the effect journal (specification 12.5 / 13.4).
+│ +
+│ +Transaction A is the only commit that happens before a consequential external
+│ +call. In one ``BEGIN IMMEDIATE`` transaction this module:
+│ +
+│ +* verifies the authenticated principal against the owner/tenant effect binding;
+│ +* verifies the supplied lease fence against the host-recorded live lease;
+│ +* compares the stored effect digest, policy version, authority epoch, attempt
+│ +  sequence and record version so a stale scope or replay is refused;
+│ +* consumes one fresh ``GRANTED`` approval exactly once (or, for a bounded
+│ +  retry, confirms the original approval was already consumed by this effect);
+│ +* inserts or advances the logical effect, records the attempt whose claim
+│ +  digest is derived from the supplied invocation and claim identifiers, and
+│ +  appends one ordered authorization event;
+│ +* verifies the persisted claim metadata re-derives the exact claim digest
+│ +  before the transaction commits.
+│ +
+│ +Only typed metadata and canonical digests are persisted. The raw claim, raw
+│ +arguments and credential payloads never reach the database. A failure at any
+│ +point rolls the whole transaction back, so an approval debit and the journal
+│ +rows commit together or not at all.
+│ +
+│ +Scope
+│ +-----
+│ +Transaction A only. Transaction B (claim redemption / outbound intent),
+│ +transaction C (receipt settlement), recovery and the database writer pool are
+│ +not implemented here. The host supplies SQLite connections and seeds the
+│ +``effect_journal_lease`` and ``effect_journal_approval`` rows from its own
+│ +lease and approval subsystems; this module neither mints leases nor approvals.
+│ +Writer integration follows once the SQLite foundation is committed.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import sqlite3
+│ +from collections.abc import Iterator
+│ +from contextlib import contextmanager
+│ +from datetime import UTC, datetime, timedelta
+│ +from typing import Final
+│ +from uuid import UUID
+│ +
+│ +from yantra.core.errors import StorageConflictError, StorageError
+│ +from yantra.core.identity import Principal
+│ +from yantra.storage.effect_contract import (
+│ +    MAX_EFFECT_ATTEMPTS,
+│ +    ApprovalState,
+│ +    AttemptState,
+│ +    AuthorizeAttemptReceipt,
+│ +    AuthorizeAttemptRequest,
+│ +    DispatchClaim,
+│ +    EffectAttempt,
+│ +    EffectState,
+│ +)
+│ +
+│ +EFFECT_JOURNAL_SCHEMA_VERSION: Final = 1
+│ +# Short-lived claim bound; a later redemption must still revalidate fence and
+│ +# policy, so this only limits how long an unredeemed claim stays attemptable.
+│ +CLAIM_LIFETIME: Final = timedelta(seconds=30)
+│ +
+│ +_AUTHORIZED_EVENT_KIND: Final = "effect.authorized"
+│ +
+│ +
+│ +class EffectJournalError(StorageError):
+│ +    """Base class for effect-journal SQL failures; messages carry no payloads."""
+│ +
+│ +    code = "effect_journal_error"
+│ +
+│ +
+│ +class EffectJournalInitializationError(EffectJournalError):
+│ +    """Effect-journal schema setup failed or the connection is unusable."""
+│ +
+│ +    code = "effect_journal_initialization_error"
+│ +
+│ +
+│ +class EffectJournalDenied(EffectJournalError):
+│ +    """The journal refuses the authorization; no state was changed."""
+│ +
+│ +    code = "effect_journal_denied"
+│ … omitted 578 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/effect_sql.py
+│ @@ -563,7 +563,9 @@
+│
+│
+│  def _append_authorization_event(
+│ -    connection: sqlite3.Connection, request: AuthorizeAttemptRequest
+│ +    connection: sqlite3.Connection,
+│ +    request: AuthorizeAttemptRequest,
+│ +    invocation_id: UUID,
+│  ) -> int:
+│      binding = request.effect.binding
+│      row = _fetch_one(
+│ @@ -584,7 +586,7 @@
+│              str(binding.run_id),
+│              next_sequence,
+│              str(request.effect.effect_id),
+│ -            str(request.principal_id),
+│ +            str(invocation_id),
+│              _AUTHORIZED_EVENT_KIND,
+│              request.digest(),
+│              _utc_text(request.authorized_at),
+│ src/yantra/storage/effect_sql.py
+│ @@ -621,7 +621,7 @@
+│              claim = _build_claim(request, invocation_id, claim_id, attempt_sequence)
+│              _insert_attempt(connection, request, claim)
+│              _verify_persisted_claim(connection, request, claim)
+│ -            event_sequence = _append_authorization_event(connection, request)
+│ +            event_sequence = _append_authorization_event(connection, request, invocation_id)
+│              receipt = AuthorizeAttemptReceipt(
+│                  committed_version=request.expected_version + 1,
+│                  effect_state=EffectState.AUTHORIZED,
+│ src/yantra/storage/effect_sql.py
+│ @@ -33,7 +33,7 @@
+│  from __future__ import annotations
+│
+│  import sqlite3
+│ -from collections.abc import Iterator
+│ +from collections.abc import Generator
+│  from contextlib import contextmanager
+│  from datetime import UTC, datetime, timedelta
+│  from typing import Final
+│ src/yantra/storage/effect_sql.py
+│ @@ -235,7 +235,7 @@
+│
+│
+│  @contextmanager
+│ -def _immediate_transaction(connection: sqlite3.Connection) -> Iterator[None]:
+│ +def _immediate_transaction(connection: sqlite3.Connection) -> Generator[None, None, None]:
+│      """One bounded write transaction; any failure rolls back every journal row."""
+│      if connection.in_transaction:
+│          raise EffectJournalError("authorize requires an idle connection")
+│ src/yantra/storage/effect_sql.py
+│ @@ -148,6 +148,7 @@
+│      state TEXT NOT NULL,
+│      claim_id TEXT NOT NULL,
+│      claim_digest TEXT NOT NULL,
+│ +    proposal_digest TEXT NOT NULL,
+│      claim_issued_at TEXT NOT NULL,
+│      claim_expires_at TEXT NOT NULL,
+│      fence_holder_id TEXT NOT NULL,
+│ src/yantra/storage/effect_sql.py
+│ @@ -490,10 +490,10 @@
+│      connection.execute(
+│          "INSERT INTO effect_journal_attempt ("
+│          " owner_id, tenant_id, effect_id, sequence, invocation_id, state, claim_id,"
+│ -        " claim_digest, claim_issued_at, claim_expires_at, fence_holder_id,"
+│ -        " fence_token, fence_expires_at, approval_id, approval_version,"
+│ -        " authorization_digest, recorded_at, updated_at"
+│ -        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+│ +        " claim_digest, proposal_digest, claim_issued_at, claim_expires_at,"
+│ +        " fence_holder_id, fence_token, fence_expires_at, approval_id,"
+│ +        " approval_version, authorization_digest, recorded_at, updated_at"
+│ +        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+│          (
+│              str(binding.owner_id),
+│              str(binding.tenant_id),
+│ @@ -503,6 +503,7 @@
+│              AttemptState.CLAIMED.value,
+│              str(claim.claim_id),
+│              claim.digest(),
+│ +            claim.proposal_digest,
+│              _utc_text(claim.issued_at),
+│              _utc_text(claim.expires_at),
+│              str(claim.lease_fence.holder_id),
+│ docs/architecture/sqlite-effect-authorization.md
+│ @@ -0,0 +1,120 @@
+│ +# SQLite effect authorization (transaction A)
+│ +
+│ +Status: implemented and tested on local SQLite fixture databases. Transaction B,
+│ +transaction C, recovery and writer-pool integration are not implemented.
+│ +
+│ +This document describes `yantra.storage.effect_sql`, the durable half of
+│ +transaction A from the approved specification (12.5, 13.4). It complements
+│ +[effect journal contracts](effect-journal-contract.md), which defines the
+│ +immutable request/receipt shapes this module persists.
+│ +
+│ +## Purpose
+│ +
+│ +Transaction A is the last commit before a consequential external call. It must
+│ +atomically consume one approval, record the logical effect and attempt, derive
+│ +and store the dispatch claim digest, and append the authorization event. The
+│ +network boundary is never inside this transaction, and a failure at any point
+│ +must leave no approval debit and no journal rows.
+│ +
+│ +`authorize_effect_attempt(connection, principal=..., request=..., invocation_id=...,
+│ +claim_id=...)` performs the whole commit on a caller-supplied `sqlite3.Connection`
+│ +and returns the committed `AuthorizeAttemptReceipt` only after `COMMIT`.
+│ +
+│ +## Transaction contents
+│ +
+│ +All statements run inside one `BEGIN IMMEDIATE` transaction:
+│ +
+│ +1. **Principal binding.** The authenticated `Principal.owner_id` and
+│ +   `tenant_id` must equal the owner/tenant of the request's `EffectBinding`.
+│ +   Foreign or mismatched principals are denied before any read.
+│ +2. **Live lease fence.** `effect_journal_lease` must hold a row for
+│ +   `(owner_id, run_id)` whose holder, fence token and expiry exactly match the
+│ +   request's `LeaseFence`, and the fence must not be expired at
+│ +   `authorized_at`.
+│ +3. **Effect scope and version.** The stored effect digest (which covers owner,
+│ +   tenant, run, task, account, policy version and authority epoch), state,
+│ +   attempt sequence and record version must match the request. A new effect
+│ +   requires `PROPOSED`, sequence 0 and `expected_version == 0`.
+│ +4. **Approval debit.** A first attempt consumes one `GRANTED` approval with the
+│ +   expected version, tenant and unexpired timestamp
+│ +   (`state -> CONSUMED`, `version + 1`, effect/invocation recorded). A bounded
+│ +   retry does not debit again: it requires that the same approval was already
+│ +   consumed by the same effect at the expected version, which keeps retry
+│ +   authority distinct from approval replay.
+│ +5. **Effect and attempt.** The logical effect becomes `AUTHORIZED` with the new
+│ +   attempt sequence and `version + 1`. The attempt row stores the claim id,
+│ +   claim digest, proposal digest, claim/fence timestamps, approval reference
+│ +   and the canonical authorization digest.
+│ +6. **Claim derivation check.** The claim is derived from the trusted
+│ +   `invocation_id`/`claim_id` plus request fields, then read back from the
+│ +   attempt row and compared field-by-field and by digest. Any mismatch aborts
+│ +   the transaction.
+│ +7. **Authorization event.** One `effect.authorized` event is appended with the
+│ +   next `(owner_id, run_id)` sequence and the authorization digest as evidence.
+│ +
+│ +`COMMIT` returns the receipt. Any exception rolls back the approval update,
+│ +effect insert/update, attempt row and event together.
+│ +
+│ +## Persisted metadata
+│ +
+│ +Five private tables are created by `ensure_effect_journal_schema` (idempotent,
+│ +requires an idle connection):
+│ +
+│ +| Table | Contents |
+│ +|---|---|
+│ +| `effect_journal_effect` | Stable effect identity, binding digests, target, operation, state, attempt sequence, record version |
+│ +| `effect_journal_attempt` | Invocation/claim IDs, claim digest, proposal digest, fence metadata, approval reference, authorization digest |
+│ +| `effect_journal_approval` | Host-provisioned approvals and their single consumption |
+│ +| `effect_journal_lease` | Host-provided live fence snapshot per `(owner, run)` |
+│ +| `effect_journal_event` | Ordered authorization evidence per `(owner, run)` |
+│ +
+│ +Only typed metadata and canonical digests are stored. The raw claim object,
+│ +raw arguments and credential payloads are never persisted. Tests scan the
+│ +database file bytes to confirm the serialized claim and argument text are
+│ +absent.
+│ +
+│ +## Guarantees verified by tests
+│ +
+│ +- Successful authorization leaves exactly one authorized effect, one claimed
+│ … omitted 42 diff line(s) across 1 additional file(s)/section(s)
+Transaction A is implemented, tested and documented. No commit or push.
+
+Files (only these three touched)
+  src/yantra/storage/effect_sql.py (new)
+  tests/unit/test_v1_effect_sql_authorize.py (new, 12 tests)
+  docs/architecture/sqlite-effect-authorization.md (new)
+
+Implementation
+  - `authorize_effect_attempt(connection, principal=, request=, invocation_id=, claim_id=)` runs one `BEGIN IMMEDIATE` transaction on a caller-supplied `sqlite3.Connection`.
+  - Private tables created by idempotent `ensure_effect_journal_schema`: effect, attempt, approval, host lease snapshot, ordered event. Composite owner/tenant scoping, unique `(owner, effect)`, `(owner, invocation)`, `(owner, claim)`, `(owner, run, event seq)`.
+  - Commit order: principal owner/tenant check -> live lease fence exact match/unexpired -> effect digest/state/sequence/version CAS -> consume one fresh GRANTED approval (or confirm original consumption for a bounded retry) -> effect/attempt insert/update -> claim derived from host IDs and read back for exact digest verification -> `effect.authorized` event with the canonical authorization digest -> COMMIT.
+  - Retry path never debits the approval again; it requires the same approval consumed by the same effect at the expected version, with `RetryAuthority` already validated by the contract.
+  - Only typed metadata and digests persisted; no raw claim, arguments or credentials. Errors are bounded and payload-free (`EffectJournalDenied`, `EffectJournalConflict`, `EffectJournalError`).
+
+Exact verification (uv, macOS)
+  - Red first: pytest failed with `ModuleNotFoundError: yantra.storage.effect_sql`.
+  - `uv run pytest tests/unit/test_v1_effect_sql_authorize.py -q` -> 12 passed in 0.12s.
+  - `uv run pytest -q` (full tree) -> 1394 passed in 12.29s.
+  - `uv run ruff check src/yantra/storage/effect_sql.py tests/unit/test_v1_effect_sql_authorize.py` -> All checks passed.
+  - `uv run ruff format --check ...` -> already formatted.
+  - `uv run pyright src/yantra/storage/effect_sql.py` (strict) -> 0 errors, 0 warnings.
+  - Tests prove: owner/tenant denial, stale authority epoch/binding denial, lease fence mismatch denial, expired approval denial without debit, consumed-approval replay conflict, stale attempt version conflict, injected event-trigger failure rolling back approval + effect + attempt + event (then success after fault removal), correct durable state and no serialized claim/argument text in the DB file bytes, bounded retry without a second debit, claim-ID reuse conflict, and two racing connections yielding exactly one authorization.
+
+Open integration / lane notes
+  - Approvals and live lease rows are host-seeded; this unit never mints them. If the host lane prefers a different lease representation (e.g., per-attempt fence rows), `_require_live_lease` is the single adapter point.
+  - Claim TTL is fixed at 30 s and additionally bounded by fence and approval expiry; B must still revalidate fence/policy/expiry and redeem once.
+  - B/C and recovery owe: atomic redemption + outbound intent, atomic receipt/event/cursor settlement with accepted-vs-confirmed-vs-unknown, claim-expiry/revocation handling, and conservative UNKNOWN classification for crash-after-redemption. No writer-pool or migration-ledger wiring yet; schema is private and fixture-only.
+  - I did not modify the other lanes' untracked `sqlite.py`, `transitions.py`, persistence-service files or their docs/tests, and did not touch `dream_build.md`.
+
+session_id: local-d5f712815dfebe59ab280d3cf99b27e67f0eff73ec568641bf6d4bddf213581e
+EXIT=0

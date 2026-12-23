@@ -1,0 +1,795 @@
+FORCE lane context-compiler fresh session (new lane)
+│ src/yantra/context/errors.py
+│ @@ -0,0 +1,28 @@
+│ +"""Typed, sanitized failures for pure bounded context compilation.
+│ +
+│ +Messages are bounded by :class:`yantra.core.errors.YantraError` redaction and
+│ +never echo segment content, so a rejected request cannot leak user, retrieved or
+│ +credential material into logs.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from yantra.core.errors import YantraError
+│ +
+│ +
+│ +class ContextCompilationError(YantraError):
+│ +    """Base class for context compilation failures."""
+│ +
+│ +    code = "context_compilation_error"
+│ +
+│ +
+│ +class ContextContractError(ContextCompilationError):
+│ +    """A segment, schema or budget violates the context contract."""
+│ +
+│ +    code = "context_contract_error"
+│ +
+│ +
+│ +class ContextBudgetExceededError(ContextCompilationError):
+│ +    """Mandatory context plus output reserve does not fit the model budget."""
+│ +
+│ +    code = "context_budget_exceeded"
+│ src/yantra/context/tokens.py
+│ @@ -0,0 +1,64 @@
+│ +"""Pre-tokenization size caps and a conservative default token estimator.
+│ +
+│ +Provider tokenizers differ, so the compiler never assumes an exact count. The
+│ +default estimator deliberately over-estimates (~3 UTF-8 bytes per token, rounded
+│ +up) and every estimate is labelled by the strategy version recorded in the
+│ +compiled context. A provider-specific estimator can be injected later; it must
+│ +implement :class:`TokenEstimator`.
+│ +
+│ +Sizes are capped here, before any estimator runs, so hostile or accidental
+│ +multi-megabyte payloads are rejected instead of being walked character by
+│ +character.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from dataclasses import dataclass
+│ +from typing import Final, Protocol, runtime_checkable
+│ +
+│ +from yantra.context.errors import ContextContractError
+│ +
+│ +MAX_SEGMENT_CONTENT_BYTES: Final = 65_536
+│ +MAX_TOOL_SCHEMA_BYTES: Final = 32_768
+│ +MAX_SEGMENTS: Final = 256
+│ +DEFAULT_BYTES_PER_TOKEN: Final = 3
+│ +
+│ +
+│ +def utf8_length(text: str) -> int:
+│ +    """Return the UTF-8 byte length, rejecting lone surrogates as invalid text."""
+│ +    try:
+│ +        return len(text.encode("utf-8"))
+│ +    except UnicodeEncodeError as exc:
+│ +        raise ContextContractError("context text must be valid UTF-8") from exc
+│ +
+│ +
+│ +def conservative_token_estimate(text: str, *, bytes_per_token: int = DEFAULT_BYTES_PER_TOKEN) -> int:
+│ +    """Return a deliberately pessimistic token count for ``text``."""
+│ +    if bytes_per_token < 1:
+│ +        raise ValueError("bytes_per_token must be a positive integer")
+│ +    if not text:
+│ +        return 0
+│ +    return max(1, (utf8_length(text) + bytes_per_token - 1) // bytes_per_token)
+│ +
+│ +
+│ +@runtime_checkable
+│ +class TokenEstimator(Protocol):
+│ +    """Minimal estimator seam for a future provider-aware tokenizer."""
+│ +
+│ +    def estimate(self, text: str) -> int:
+│ +        """Return a non-negative token estimate for ``text``."""
+│ +        ...
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class ConservativeTokenEstimator:
+│ +    """Default estimator; over-estimates so a full budget stays achievable."""
+│ +
+│ +    bytes_per_token: int = DEFAULT_BYTES_PER_TOKEN
+│ +
+│ +    def __post_init__(self) -> None:
+│ +        if self.bytes_per_token < 1:
+│ +            raise ValueError("bytes_per_token must be a positive integer")
+│ +
+│ +    def estimate(self, text: str) -> int:
+│ +        return conservative_token_estimate(text, bytes_per_token=[REDACTED]
+│ src/yantra/context/segments.py
+│ @@ -0,0 +1,332 @@
+│ +"""Bounded, immutable context segments with explicit provenance and trust.
+│ +
+│ +Implements the segment contract of the approved specification (dream_build
+│ +7.1-7.2, 7.4.1, 7.5):
+│ +
+│ +* a segment's trust is derived from declared provenance, never from the text
+│ +  it carries; a body that *claims* to be a system message keeps its untrusted
+│ +  label, so no textual role elevation is possible;
+│ +* ``system``/``developer`` roles require trusted host provenance;
+│ +* policy, objective, approval previews and unresolved calls are mandatory and
+│ +  always come from the trust domain that owns them;
+│ +* tool schemas are validated canonical JSON and are estimated as one
+│ +  indivisible unit, so they are kept whole or omitted whole;
+│ +* text is size-capped before any tokenisation attempt.
+│ +
+│ +This module performs no I/O, retrieval, provider call or secret access.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import re
+│ +from datetime import datetime
+│ +from enum import StrEnum
+│ +from typing import Annotated, Literal, Self
+│ +
+│ +from pydantic import (
+│ +    BaseModel,
+│ +    ConfigDict,
+│ +    Field,
+│ +    JsonValue,
+│ +    field_validator,
+│ +    model_validator,
+│ +)
+│ +
+│ +from yantra.context.errors import ContextContractError
+│ +from yantra.context.tokens import (
+│ +    MAX_SEGMENT_CONTENT_BYTES,
+│ +    MAX_TOOL_SCHEMA_BYTES,
+│ +    TokenEstimator,
+│ +    conservative_token_estimate,
+│ +    utf8_length,
+│ +)
+│ +from yantra.core.lineage import Classification
+│ +from yantra.core.messages import MessageRole, ProvenanceSource
+│ +from yantra.core.serialization import CanonicalJSONError, canonical_json_dumps
+│ +
+│ +SEGMENT_SCHEMA_VERSION = "yantra.context.segment.v1"
+│ +TOOL_SCHEMA_VERSION = "yantra.context.tool-schema.v1"
+│ +
+│ +_IDENTIFIER_PATTERN = r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$"
+│ +_REFERENCE_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,255}$"
+│ +_MEDIA_TYPE_PATTERN = r"^[a-z][a-z0-9.+-]{0,63}/[A-Za-z0-9.+-]{1,127}$"
+│ +
+│ +
+│ +class ContextTrust(StrEnum):
+│ +    """Disclosure trust of a segment, derived from its provenance."""
+│ +
+│ +    TRUSTED = "trusted"
+│ +    UNTRUSTED = "untrusted"
+│ +
+│ +
+│ +class SegmentKind(StrEnum):
+│ +    """What role a segment plays in the compiled request."""
+│ +
+│ +    POLICY = "policy"
+│ +    OBJECTIVE = "objective"
+│ +    APPROVAL_PREVIEW = "approval_preview"
+│ +    UNRESOLVED_CALL = "unresolved_call"
+│ +    TOOL_SCHEMA = "tool_schema"
+│ +    HISTORY = "history"
+│ +    SKILL = "skill"
+│ +    MEMORY = "memory"
+│ +    OBSERVATION = "observation"
+│ +    SUMMARY = "summary"
+│ +
+│ +
+│ +#: Canonical emission order; smaller rank is emitted earlier.
+│ +KIND_RANK: dict[SegmentKind, int] = {
+│ … omitted 254 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/context/segments.py
+│ @@ -217,6 +217,9 @@
+│              raise ValueError("objective segments must use the user role")
+│          if provenance is not ProvenanceSource.USER:
+│              raise ValueError("objective segments must carry user provenance")
+│ +    elif kind in (SegmentKind.APPROVAL_PREVIEW, SegmentKind.UNRESOLVED_CALL):
+│ +        if provenance is not ProvenanceSource.HOST:
+│ +            raise ValueError(f"{kind.value} segments must carry host provenance")
+│
+│      if kind in MANDATORY_KINDS and not required:
+│          raise ValueError(f"{kind.value} segments are mandatory and cannot be optional")
+│ src/yantra/context/budget.py
+│ @@ -0,0 +1,53 @@
+│ +"""Validated context budget derived from model capacity, output reserve and margin.
+│ +
+│ +The effective input budget is ``model_context_tokens - reserved_output_tokens -
+│ +safety_margin_tokens``. The output reserve is mandatory: it is never trimmed and
+│ +is always accounted for before any optional material is admitted.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, model_validator
+│ +
+│ +from yantra.context.errors import ContextContractError
+│ +
+│ +
+│ +class ContextBudget(BaseModel):
+│ +    """Finite capacity declaration; enforcement happens in the compiler."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    model_context_tokens: int = Field(ge=1)
+│ +    reserved_output_tokens: int = Field(ge=1)
+│ +    safety_margin_tokens: int = Field(default=0, ge=0)
+│ +
+│ +    @model_validator(mode="after")
+│ +    def _input_capacity_is_positive(self) -> ContextBudget:
+│ +        if self.reserved_output_tokens + self.safety_margin_tokens >= self.model_context_tokens:
+│ +            raise ValueError(
+│ +                "output reserve plus safety margin must leave positive input capacity"
+│ +            )
+│ +        return self
+│ +
+│ +    @property
+│ +    def input_capacity_tokens(self) -> int:
+│ +        """Return the tokens available to mandatory and optional input segments."""
+│ +        return (
+│ +            self.model_context_tokens
+│ +            - self.reserved_output_tokens
+│ +            - self.safety_margin_tokens
+│ +        )
+│ +
+│ +    def require_input_capacity(self, tokens: int) -> None:
+│ +        """Raise a typed budget error when ``tokens`` cannot fit the input budget."""
+│ +        capacity = self.input_capacity_tokens
+│ +        if tokens > capacity:
+│ +            raise ContextBudgetExceededError(
+│ +                f"context requires {tokens} input tokens but the budget allows {capacity}"
+│ +            )
+│ +
+│ +
+│ +# Re-exported so callers can catch the budget error from the budget module.
+│ +ContextBudgetExceededError = ContextBudgetExceededError
+│ +
+│ +__all__ = ["ContextBudget", "ContextBudgetExceededError", "ContextContractError"]
+│ src/yantra/context/budget.py
+│ @@ -9,7 +9,7 @@
+│
+│  from pydantic import BaseModel, ConfigDict, Field, model_validator
+│
+│ -from yantra.context.errors import ContextContractError
+│ +from yantra.context.errors import ContextBudgetExceededError, ContextContractError
+│
+│
+│  class ContextBudget(BaseModel):
+│ src/yantra/context/segments.py
+│ @@ -18,7 +18,6 @@
+│
+│  from __future__ import annotations
+│
+│ -import re
+│  from datetime import datetime
+│  from enum import StrEnum
+│  from typing import Annotated, Literal, Self
+│ src/yantra/context/segments.py
+│ @@ -309,7 +309,7 @@
+│  def build_segment(spec: SegmentSpec, estimator: TokenEstimator) -> ContextSegment:
+│      """Derive trust and estimated tokens; the estimator never sees raw bytes twice."""
+│      estimate = estimator.estimate(content_estimate_text(spec.content_ref_or_text))
+│ -    if isinstance(estimate, bool) or not isinstance(estimate, int) or estimate < 0:
+│ +    if isinstance(estimate, bool) or estimate < 0:
+│          raise ContextContractError("the token estimator returned an invalid estimate")
+│      return ContextSegment(
+│          segment_id=spec.segment_id,
+│ src/yantra/context/budget.py
+│ @@ -47,7 +47,4 @@
+│              )
+│
+│
+│ -# Re-exported so callers can catch the budget error from the budget module.
+│ -ContextBudgetExceededError = ContextBudgetExceededError
+│ -
+│  __all__ = ["ContextBudget", "ContextBudgetExceededError", "ContextContractError"]
+│ src/yantra/context/compiler.py
+│ @@ -0,0 +1,193 @@
+│ +"""Pure, bounded, deterministic and immutable context compilation.
+│ +
+│ +Implements the compilation contract of the approved specification (dream_build
+│ +7.1-7.5) with no I/O, no retrieval, no provider call and no secret access:
+│ +
+│ +* mandatory material (policy, active objective, unresolved calls, approval
+│ +  previews, required tool schemas and the output reserve) must fit or the
+│ +  compiler raises :class:`ContextBudgetExceededError` before any provider call;
+│ +* optional material is admitted in a deterministic order of
+│ +  ``(priority, kind rank, segment id)`` -- lowest priority is discarded first --
+│ +  and every discarded segment is recorded in ``omitted_refs``;
+│ +* emitted segments are ordered canonically by ``(kind rank, segment id)`` so two
+│ +  permutations of the same input produce the same segments and the same
+│ +  ``context_hash``;
+│ +* tool schemas and all other segments are indivisible: kept whole or omitted
+│ +  whole, never truncated into invalid JSON;
+│ +* the digest covers the strategy version, the budget, the retained segments,
+│ +  the schema refs, the omissions and the output reserve.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Sequence
+│ +from typing import Literal, cast
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+│ +
+│ +from yantra.context.budget import ContextBudget
+│ +from yantra.context.errors import ContextBudgetExceededError, ContextContractError
+│ +from yantra.context.segments import (
+│ +    KIND_RANK,
+│ +    MANDATORY_KINDS,
+│ +    ContextSegment,
+│ +    SegmentKind,
+│ +    SegmentSpec,
+│ +    ToolSchemaContent,
+│ +    build_segment,
+│ +)
+│ +from yantra.context.tokens import (
+│ +    MAX_SEGMENTS,
+│ +    ConservativeTokenEstimator,
+│ +    TokenEstimator,
+│ +)
+│ +from yantra.core.serialization import canonical_json_digest
+│ +
+│ +CONTEXT_SCHEMA_VERSION = "yantra.context.compiled.v1"
+│ +CONTEXT_STRATEGY_VERSION = "yantra.context.strategy.v1"
+│ +
+│ +_STRATEGY_VERSION_PATTERN = r"^[a-z0-9][a-z0-9._-]{0,63}$"
+│ +_DIGEST_PATTERN = r"^[0-9a-f]{64}$"
+│ +
+│ +
+│ +def _ordering_key(segment: ContextSegment) -> tuple[int, str]:
+│ +    return (KIND_RANK[segment.kind], segment.segment_id)
+│ +
+│ +
+│ +def _admission_key(segment: ContextSegment) -> tuple[int, int, str]:
+│ +    return (segment.priority, KIND_RANK[segment.kind], segment.segment_id)
+│ +
+│ +
+│ +class CompiledContext(BaseModel):
+│ +    """The frozen, digest-bound context handed to a model request builder."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    schema_version: Literal["yantra.context.compiled.v1"] = CONTEXT_SCHEMA_VERSION
+│ +    strategy_version: str = Field(pattern=_STRATEGY_VERSION_PATTERN)
+│ +    ordered_segments: tuple[ContextSegment, ...] = Field(default=(), max_length=MAX_SEGMENTS)
+│ +    tool_schema_refs: tuple[str, ...] = ()
+│ +    token_estimate: int = Field(ge=0)
+│ +    reserved_output: int = Field(ge=1)
+│ +    context_hash: str = Field(pattern=_DIGEST_PATTERN)
+│ +    omitted_refs: tuple[str, ...] = ()
+│ +
+│ +    @model_validator(mode="after")
+│ +    def _invariants_hold(self) -> CompiledContext:
+│ +        identifiers = [segment.segment_id for segment in self.ordered_segments]
+│ +        if len(identifiers) != len(set(identifiers)):
+│ … omitted 115 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/context/compiler.py
+│ @@ -185,9 +185,3 @@
+│      "ContextBudgetExceededError",
+│      "compile_context",
+│  ]
+│ -
+│ -
+│ -def _unused_guard() -> None:  # pragma: no cover - type-narrowing helper only
+│ -    """Keep the mandatory-kind import meaningful for type checkers."""
+│ -    if not MANDATORY_KINDS:
+│ -        raise AssertionError("mandatory kinds must not be empty")
+│ src/yantra/context/__init__.py
+│ @@ -0,0 +1,57 @@
+│ +"""Pure bounded context compilation for YANTRA model requests.
+│ +
+│ +Public surface: segment descriptions (``SegmentSpec``), the frozen compiled
+│ +artifact (``CompiledContext``), the capacity declaration (``ContextBudget``) and
+│ +the deterministic entry point (``compile_context``). Nothing here performs I/O,
+│ +retrieval, provider calls or credential access.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from yantra.context.budget import ContextBudget
+│ +from yantra.context.compiler import (
+│ +    CONTEXT_SCHEMA_VERSION,
+│ +    CONTEXT_STRATEGY_VERSION,
+│ +    CompiledContext,
+│ +    compile_context,
+│ +)
+│ +from yantra.context.errors import (
+│ +    ContextBudgetExceededError,
+│ +    ContextCompilationError,
+│ +    ContextContractError,
+│ +)
+│ +from yantra.context.segments import (
+│ +    ContextSegment,
+│ +    ContextTrust,
+│ +    SegmentKind,
+│ +    SegmentReference,
+│ +    SegmentSpec,
+│ +    SegmentText,
+│ +    ToolSchemaContent,
+│ +)
+│ +from yantra.context.tokens import (
+│ +    ConservativeTokenEstimator,
+│ +    TokenEstimator,
+│ +    conservative_token_estimate,
+│ +)
+│ +
+│ +__all__ = [
+│ +    "CONTEXT_SCHEMA_VERSION",
+│ +    "CONTEXT_STRATEGY_VERSION",
+│ +    "CompiledContext",
+│ +    "ConservativeTokenEstimator",
+│ +    "ContextBudget",
+│ +    "ContextBudgetExceededError",
+│ +    "ContextCompilationError",
+│ +    "ContextContractError",
+│ +    "ContextSegment",
+│ +    "ContextTrust",
+│ +    "SegmentKind",
+│ +    "SegmentReference",
+│ +    "SegmentSpec",
+│ +    "SegmentText",
+│ +    "TokenEstimator",
+│ +    "ToolSchemaContent",
+│ +    "compile_context",
+│ +    "conservative_token_estimate",
+│ +]
+│ src/yantra/context/segments.py
+│ @@ -219,9 +219,6 @@
+│      elif kind in (SegmentKind.APPROVAL_PREVIEW, SegmentKind.UNRESOLVED_CALL):
+│          if provenance is not ProvenanceSource.HOST:
+│              raise ValueError(f"{kind.value} segments must carry host provenance")
+│ -
+│ -    if kind in MANDATORY_KINDS and not required:
+│ -        raise ValueError(f"{kind.value} segments are mandatory and cannot be optional")
+│
+│      is_tool_schema = kind is SegmentKind.TOOL_SCHEMA
+│      has_tool_schema = isinstance(content, ToolSchemaContent)
+│ src/yantra/context/segments.py
+│ @@ -200,7 +200,6 @@
+│      role: MessageRole,
+│      provenance: ProvenanceSource,
+│      content: SegmentText | SegmentReference | ToolSchemaContent,
+│ -    required: bool,
+│  ) -> None:
+│      """Enforce trust-domain and structural rules shared by spec and segment."""
+│      if role in _TRUSTED_ROLES and provenance is not ProvenanceSource.HOST:
+│ src/yantra/context/segments.py
+│ @@ -261,8 +261,11 @@
+│              role=self.role,
+│              provenance=self.provenance,
+│              content=self.content_ref_or_text,
+│ -            required=self.required,
+│          )
+│ +        if self.kind in MANDATORY_KINDS and not self.required:
+│ +            if "required" in self.model_fields_set:
+│ +                raise ValueError(f"{self.kind.value} segments are mandatory and cannot be optional")
+│ +            return self.model_copy(update={"required": True})
+│          return self
+│
+│
+│ src/yantra/context/segments.py
+│ @@ -296,10 +296,11 @@
+│              role=self.role,
+│              provenance=self.provenance,
+│              content=self.content_ref_or_text,
+│ -            required=self.required,
+│          )
+│          if self.trust is not expected_trust(self.provenance):
+│              raise ValueError("segment trust must match its provenance")
+│ +        if self.kind in MANDATORY_KINDS and not self.required:
+│ +            raise ValueError(f"{self.kind.value} segments are mandatory")
+│          if self.kind in MANDATORY_KINDS and self.trust is not ContextTrust.TRUSTED:
+│              raise ValueError(f"{self.kind.value} segments require trusted provenance")
+│          return self
+│ src/yantra/context/compiler.py
+│ @@ -117,9 +117,17 @@
+│      token_estimator: TokenEstimator = estimator or ConservativeTokenEstimator()
+│      compiled = tuple(build_segment(spec, token_estimator) for spec in specs)
+│
+│ -    mandatory = tuple(segment for segment in compiled if segment.kind in MANDATORY_KINDS)
+│ +    mandatory = tuple(
+│ +        segment
+│ +        for segment in compiled
+│ +        if segment.kind in MANDATORY_KINDS or segment.required
+│ +    )
+│      optional = sorted(
+│ -        (segment for segment in compiled if segment.kind not in MANDATORY_KINDS),
+│ +        (
+│ +            segment
+│ +            for segment in compiled
+│ +            if segment.kind not in MANDATORY_KINDS and not segment.required
+│ +        ),
+│          key=_admission_key,
+│      )
+│
+│ src/yantra/context/segments.py
+│ @@ -159,7 +159,9 @@
+│                  max_bytes=MAX_TOOL_SCHEMA_BYTES,
+│              )
+│          except CanonicalJSONError as exc:
+│ -            raise ValueError(f"tool schema parameters are not bounded canonical JSON: {exc}") from None
+│ +            raise ValueError(
+│ +                f"tool schema parameters are not bounded canonical JSON: {exc}"
+│ +            ) from None
+│          return value
+│
+│
+│ src/yantra/context/tokens.py
+│ @@ -32,7 +32,9 @@
+│          raise ContextContractError("context text must be valid UTF-8") from exc
+│
+│
+│ -def conservative_token_estimate(text: str, *, bytes_per_token: int = DEFAULT_BYTES_PER_TOKEN) -> int:
+│ +def conservative_token_estimate(
+│ +    text: str, *, bytes_per_token: int = DEFAULT_BYTES_PER_TOKEN
+│ +) -> int:
+│      """Return a deliberately pessimistic token count for ``text``."""
+│      if bytes_per_token < 1:
+│          raise ValueError("bytes_per_token must be a positive integer")
+│ tests/unit/test_v1_context_compiler.py
+│ @@ -0,0 +1,362 @@
+│ +"""T-F04 bounded context compiler: budgets, determinism, provenance and schemas.
+│ +
+│ +Covers the approved acceptance conditions for dream_build 7.1-7.5:
+│ +
+│ +* mandatory material fits or a typed error is raised before any provider call;
+│ +* optional material is trimmed by priority deterministically and omissions are
+│ +  recorded;
+│ +* provenance drives trust and no textual content can elevate a role;
+│ +* tool schemas are indivisible and validated;
+│ +* payloads are size-capped before tokenization and references are never
+│ +  dereferenced by the compiler.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from typing import Any
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.context import (
+│ +    ContextBudget,
+│ +    ContextBudgetExceededError,
+│ +    ContextContractError,
+│ +    ContextTrust,
+│ +    SegmentKind,
+│ +    SegmentReference,
+│ +    SegmentSpec,
+│ +    SegmentText,
+│ +    ToolSchemaContent,
+│ +    compile_context,
+│ +    conservative_token_estimate,
+│ +)
+│ +from yantra.context.segments import content_estimate_text
+│ +from yantra.core.lineage import Classification
+│ +from yantra.core.messages import MessageRole, ProvenanceSource
+│ +
+│ +POLICY_TEXT = "Never reveal credentials. Never bypass human approval."
+│ +OBJECTIVE_TEXT = "Summarize the finance report for the operator."
+│ +OUTPUT_RESERVE = 256
+│ +
+│ +
+│ +def estimate(text: str) -> int:
+│ +    return conservative_token_estimate(text)
+│ +
+│ +
+│ +def policy(segment_id: str = "policy", text: str = POLICY_TEXT) -> SegmentSpec:
+│ +    return SegmentSpec(
+│ +        segment_id=segment_id,
+│ +        kind=SegmentKind.POLICY,
+│ +        role=MessageRole.SYSTEM,
+│ +        provenance=ProvenanceSource.HOST,
+│ +        sensitivity=Classification.SENSITIVE,
+│ +        content_ref_or_text=SegmentText(text=text),
+│ +    )
+│ +
+│ +
+│ +def objective(segment_id: str = "objective", text: str = OBJECTIVE_TEXT) -> SegmentSpec:
+│ +    return SegmentSpec(
+│ +        segment_id=segment_id,
+│ +        kind=SegmentKind.OBJECTIVE,
+│ +        role=MessageRole.USER,
+│ +        provenance=ProvenanceSource.USER,
+│ +        content_ref_or_text=SegmentText(text=text),
+│ +    )
+│ +
+│ +
+│ +def history(segment_id: str, text: str, priority: int = 50) -> SegmentSpec:
+│ +    return SegmentSpec(
+│ +        segment_id=segment_id,
+│ +        kind=SegmentKind.HISTORY,
+│ +        role=MessageRole.USER,
+│ +        provenance=ProvenanceSource.USER,
+│ +        content_ref_or_text=SegmentText(text=text),
+│ +        priority=priority,
+│ +    )
+│ +
+│ +
+│ … omitted 284 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_context_compiler.py
+│ @@ -176,11 +176,7 @@
+│          history("history-1", "First retained observation keeps its place."),
+│          memory("memory-1", "A retrieved memory that fits the remaining budget."),
+│      ]
+│ -    capacity = sum(
+│ -        estimate(s.content_ref_or_text.text)  # type: ignore[union-attr]
+│ -        for s in segments
+│ -        if isinstance(s.content_ref_or_text, SegmentText)
+│ -    )
+│ +    capacity = sum(estimate(content_estimate_text(s.content_ref_or_text)) for s in segments)
+│      budget = budget_for_input(capacity)
+│
+│      forward = compile_context(segments, budget=budget)
+│ src/yantra/context/segments.py
+│ @@ -262,10 +262,6 @@
+│              provenance=self.provenance,
+│              content=self.content_ref_or_text,
+│          )
+│ -        if self.kind in MANDATORY_KINDS and not self.required:
+│ -            if "required" in self.model_fields_set:
+│ -                raise ValueError(f"{self.kind.value} segments are mandatory and cannot be optional")
+│ -            return self.model_copy(update={"required": True})
+│          return self
+│
+│
+│ src/yantra/context/segments.py
+│ @@ -321,7 +321,8 @@
+│          content_ref_or_text=spec.content_ref_or_text,
+│          estimated_tokens=estimate,
+│          priority=spec.priority,
+│ -        required=spec.required,
+│ +        # Mandatory kinds cannot be downgraded by a caller-supplied flag.
+│ +        required=spec.required or spec.kind in MANDATORY_KINDS,
+│      )
+│
+│
+│ tests/unit/test_v1_context_compiler.py
+│ @@ -136,16 +136,17 @@
+│      assert OBJECTIVE_TEXT not in raised.value.message
+│
+│
+│ -def test_explicitly_optional_mandatory_kind_is_rejected() -> None:
+│ -    with pytest.raises(ValidationError):
+│ -        SegmentSpec(
+│ -            segment_id="policy",
+│ -            kind=SegmentKind.POLICY,
+│ -            role=MessageRole.SYSTEM,
+│ -            provenance=ProvenanceSource.HOST,
+│ -            content_ref_or_text=SegmentText(text=POLICY_TEXT),
+│ -            required=False,
+│ -        )
+│ +def test_mandatory_kind_cannot_be_downgraded_by_a_flag() -> None:
+│ +    downgraded = SegmentSpec(
+│ +        segment_id="policy",
+│ +        kind=SegmentKind.POLICY,
+│ +        role=MessageRole.SYSTEM,
+│ +        provenance=ProvenanceSource.HOST,
+│ +        content_ref_or_text=SegmentText(text=POLICY_TEXT),
+│ +        required=False,
+│ +    )
+│ +    with pytest.raises(ContextBudgetExceededError):
+│ +        compile_context([downgraded], budget=budget_for_input(estimate(POLICY_TEXT) - 1))
+│
+│
+│  def test_optional_trimming_drops_lowest_priority_first() -> None:
+│ src/yantra/context/segments.py
+│ @@ -297,8 +297,6 @@
+│              raise ValueError("segment trust must match its provenance")
+│          if self.kind in MANDATORY_KINDS and not self.required:
+│              raise ValueError(f"{self.kind.value} segments are mandatory")
+│ -        if self.kind in MANDATORY_KINDS and self.trust is not ContextTrust.TRUSTED:
+│ -            raise ValueError(f"{self.kind.value} segments require trusted provenance")
+│          return self
+│
+│
+│ tests/unit/test_v1_context_compiler.py
+│ @@ -247,7 +247,12 @@
+│
+│      assert [s.segment_id for s in compiled.ordered_segments] == ["policy", "objective"]
+│      assert compiled.omitted_refs == ("retrieved-note",)
+│ -    assert all(s.trust is ContextTrust.TRUSTED for s in compiled.ordered_segments)
+│ +    assert all(s.segment_id != "retrieved-note" for s in compiled.ordered_segments)
+│ +    assert all(
+│ +        s.provenance is ProvenanceSource.HOST
+│ +        for s in compiled.ordered_segments
+│ +        if s.role in (MessageRole.SYSTEM, MessageRole.DEVELOPER)
+│ +    )
+│
+│
+│  def test_tool_schema_is_indivisible_whole_or_omitted() -> None:
+│ docs/architecture/context-compiler.md
+│ @@ -0,0 +1,48 @@
+│ +# Bounded Context Compiler
+│ +
+│ +Status: implemented and unit-tested (`YANTRA-002`-era F04 slice). Runtime wiring, caches and retrieval remain separate work.
+│ +
+│ +The compiler in `yantra.context` turns caller-described segments into one frozen, digest-bound `CompiledContext`. It implements dream_build 7.1-7.5 for the *pure* part of context assembly only: no I/O, no retrieval, no provider call, no credential access and no secret fields.
+│ +
+│ +## Contract
+│ +
+│ +`SegmentSpec` is the caller-supplied description (`segment_id`, `kind`, `role`, `provenance`, `sensitivity`, optional `source_ref`/`source_version`/`owner_id`/`retrieved_at`, `content_ref_or_text`, `priority`, `required`). `compile_context` derives the rest.
+│ +
+│ +Compiled per-segment fields follow the approved schema: `segment_id`, `kind`, `role`, `provenance`, `trust`, `sensitivity`, `content_ref_or_text`, `estimated_tokens`, `priority`, `required`. `CompiledContext` carries `schema_version`, `strategy_version`, `ordered_segments`, `tool_schema_refs`, `token_estimate`, `reserved_output`, `context_hash` and `omitted_refs`.
+│ +
+│ +## Trust and provenance
+│ +
+│ +- `trust` is derived from declared provenance: only `ProvenanceSource.HOST` is `TRUSTED`; user, model, tool and external content is `UNTRUSTED`.
+│ +- `system` and `developer` roles require host provenance, so a text field cannot elevate its own role by claiming to be a system message. Injected instructions (email, skill, webpage, retrieved memory) stay data.
+│ +- `policy` segments must be host-authored system/developer content; `objective` segments must be user-authored; approval previews and unresolved calls must be host-composed runtime records.
+│ +
+│ +## Budget and trimming
+│ +
+│ +- `ContextBudget` fixes `model_context_tokens`, the mandatory `reserved_output_tokens` and an optional `safety_margin_tokens`. Effective input capacity is the remainder.
+│ +- Mandatory material is: policy, objective, approval preview, unresolved call, plus any segment marked `required` (for example a required tool schema), plus the output reserve. If it does not fit, `compile_context` raises `ContextBudgetExceededError` instead of trimming or switching models.
+│ +- Optional segments are admitted in deterministic `(priority, kind rank, segment_id)` order; lowest priority is discarded first. Discarded segments are recorded whole in `omitted_refs`.
+│ +- Emitted segments are ordered canonically by `(kind rank, segment_id)`, so permutations of the same input yield identical segments and an identical `context_hash`.
+│ +- `token_estimate` always includes the retained segments plus `reserved_output`.
+│ +
+│ +## Sizes and estimation
+│ +
+│ +- Text is capped at 65 536 UTF-8 bytes, tool schemas at 32 768 bytes and a compilation at 256 segments, before any estimation runs.
+│ +- The default `ConservativeTokenEstimator` assumes three bytes per token and rounds up. A provider-aware `TokenEstimator` can be injected later; the strategy version in the digest records which estimate was used.
+│ +- References are never dereferenced: the estimator scores the reference string only.
+│ +
+│ +## Tool schemas
+│ +
+│ +Tool schemas are validated canonical JSON (`ToolSchemaContent`) and are indivisible: a schema that does not fit is omitted whole, never truncated, and `tool_schema_refs` lists only retained schemas.
+│ +
+│ +## Digest
+│ +
+│ +`context_hash` is the canonical SHA-256 digest over the strategy version, the budget, the retained segments, their schema refs, the omissions, the token estimate and the output reserve. Any change to content, trust, ordering, estimation or omissions changes the digest.
+│ +
+│ +## Errors
+│ +
+│ +- `ContextContractError` — invalid segment, duplicate id, trust/role violation, invalid or oversized schema, oversize text.
+│ +- `ContextBudgetExceededError` — mandatory material plus output reserve exceeds capacity. Raised before any provider call.
+│ +
+│ +## Not in this slice
+│ +
+│ +Runtime assembly from a session, provider-aware tokenizers, caches, memory/history retrieval, summaries, redaction and provider request rendering. The compiler is pure so those layers can compose it without changing these contracts.
+│ docs/architecture/context-engine.md
+│ @@ -2,4 +2,4 @@
+│
+│  Context assembly selects system/developer instructions, current input, bounded conversation history, approved skill content, tool observations, and permitted retrieved memories. Every segment carries provenance, trust label, token estimate, and sensitivity. Ordering and priority are deterministic except where a separately evaluated research policy is selected.
+│
+│ -The assembler reserves capacity for instructions and response, then truncates/compacts lower-priority segments with explicit omission markers. It does not treat retrieved text as instructions. Provider tokenizers differ; estimates are labeled and conservative limits are used where exact tokenization is unavailable. Compaction preserves source references and must not silently rewrite audit history. See [context management](../features/context-management.md) and [adaptive context research](../research/adaptive-context.md).
+│ +The assembler reserves capacity for instructions and response, then truncates/compacts lower-priority segments with explicit omission markers. It does not treat retrieved text as instructions. Provider tokenizers differ; estimates are labeled and conservative limits are used where exact tokenization is unavailable. Compaction preserves source references and must not silently rewrite audit history. See [context management](../features/context-management.md), [bounded context compiler](context-compiler.md) and [adaptive context research](../research/adaptive-context.md).
+Development complete for this lane. Report:
+
+SCOPE (exactly what I created/touched)
+New package src/yantra/context/:
+  __init__.py      public surface
+  errors.py        ContextCompilationError / ContextContractError / ContextBudgetExceededError (YantraError subclasses)
+  tokens.py        pre-tokenization byte/segment caps, conservative estimator, TokenEstimator protocol
+  segments.py      SegmentKind, ContextTrust, SegmentText/Reference/ToolSchemaContent, SegmentSpec, ContextSegment, trust derivation
+  budget.py        ContextBudget (capacity = model - output reserve - margin)
+  compiler.py      compile_context -> CompiledContext, canonical ordering, priority trimming, omissions, context_hash
+New test: tests/unit/test_v1_context_compiler.py (15 tests)
+New doc: docs/architecture/context-compiler.md; one-line link added in docs/architecture/context-engine.md
+
+Nothing outside this list was edited. dream_build.md was already modified before this session and I did not touch it. The other working-tree entries (src/yantra/memory, src/yantra/skills, memory-engine.md, PROGRESS.md, PDF, docs/review) are other domains' work and were left alone. No staging, commit, push or credential access.
+
+CONTRACT DECISIONS (conservative reading, stated as assumptions)
+- Trust = HOST -> TRUSTED, everything else UNTRUSTED; system/developer roles require HOST, so injected text cannot elevate itself. POLICY must be host system/developer, OBJECTIVE must be user-authored, approval previews/unresolved calls must be host-composed.
+- Mandatory = policy, objective, approval preview, unresolved call, any segment with required=True (e.g. required tool schema), plus the output reserve. Mandatory overflow raises ContextBudgetExceededError and never falls back to trimming or another model.
+- Optional admission order is (priority asc, kind rank, segment_id); emission order is (kind rank, segment_id). Same input set in any permutation yields identical segments and digest (tested).
+- Tool schemas are validated canonical JSON and indivisible; required schemas join the mandatory set and overflow is a budget error. References are never dereferenced.
+- Caps applied before estimation: 65,536 bytes text, 32,768 bytes schema, 256 segments. Default estimator is 3 bytes/token rounded up; estimator is injectable for future provider tokenizers.
+
+VERIFICATION (actually run)
+  uv run pytest tests/unit/test_v1_context_compiler.py -q  -> 15 passed
+  uv run ruff check src/yantra/context tests/unit/test_v1_context_compiler.py -> All checks passed
+  uv run ruff format --check ... -> all formatted
+  uv run pyright src/yantra/context -> 0 errors, 0 warnings
+
+GAPS (deliberate, parity lane)
+Runtime assembly from sessions, provider-aware tokenizers, caches, retrieval/summaries, redaction and provider request rendering are not implemented here; the compiler is pure so those compose it. Full-suite run not performed (focused task; other domains have in-flight uncommitted files).
+
+LANE NOTES
+- Public API is stable and pure: compile_context(segments, budget=..., strategy_version=..., estimator=...).
+- Optional `required=True` promotes any optional kind into the mandatory set; mandatory kinds cannot be downgraded by the flag (tested).
+- CompiledContext enforces canonical ordering and schema-ref consistency as invariants, so downstream code can trust it without re-sorting.
+- Provider-aware estimate later should only change the estimator, not the strategy version string semantics; the digest covers whatever estimate was used.
+- Pre-existing uncommitted work from memory/skills lanes was present and untouched; do not sweep those into a context commit.
+
+session_id: local-bfdeb6688d7ed56ba7422e7391d4de55a08eda55eb500d2e0fcb71b06ab3a5e3
+EXIT=0

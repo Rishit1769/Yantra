@@ -1,0 +1,1100 @@
+FORCE lane workspace-execution resuming local-0b7b0f1c5d91e2cc99b46aa79e925cebb66deac086ef7a2e03967e08981bfa60
+↻ Resumed session local-0b7b0f1c5d91e2cc99b46aa79e925cebb66deac086ef7a2e03967e08981bfa60 (1 user message, 84 total messages)
+│ /Users/rishitsingh/.hermes/cache/scratch/httpcore_probe.py
+│ @@ -0,0 +1,62 @@
+│ +import httpcore
+│ +import ssl
+│ +
+│ +
+│ +class FakeStream(httpcore.NetworkStream):
+│ +    def __init__(self, payload: bytes):
+│ +        self.payload = payload
+│ +        self.sni = None
+│ +        self.written = b""
+│ +        self.closed = False
+│ +
+│ +    def read(self, max_bytes, timeout=None):
+│ +        chunk, self.payload = self.payload[:max_bytes], self.payload[max_bytes:]
+│ +        return chunk
+│ +
+│ +    def write(self, buffer, timeout=None):
+│ +        self.written += buffer
+│ +
+│ +    def close(self):
+│ +        self.closed = True
+│ +
+│ +    def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+│ +        self.sni = server_hostname
+│ +        return self
+│ +
+│ +    def get_extra_info(self, info):
+│ +        if info == "server_addr":
+│ +            return ("8.8.8.8", 443)
+│ +        return None
+│ +
+│ +
+│ +class FakeBackend(httpcore.NetworkBackend):
+│ +    def __init__(self, stream):
+│ +        self.stream = stream
+│ +        self.connect_host = None
+│ +
+│ +    def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+│ +        self.connect_host = (host, port)
+│ +        return self.stream
+│ +
+│ +    def connect_unix_socket(self, *a, **k):
+│ +        raise NotImplementedError
+│ +
+│ +
+│ +payload = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello"
+│ +stream = FakeStream(payload)
+│ +backend = FakeBackend(stream)
+│ +ctx = ssl.create_default_context()
+│ +with httpcore.ConnectionPool(network_backend=backend, ssl_context=ctx, http2=False) as pool:
+│ +    url = httpcore.URL(scheme=b"https", host=b"public.example", port=443, target=b"/doc")
+│ +    resp = pool.request(
+│ +        "GET",
+│ +        url,
+│ +        headers=[(b"accept-encoding", b"identity")],
+│ +        extensions={"timeout": {"connect": 2.0, "read": 2.0, "write": 2.0, "pool": 2.0}},
+│ +    )
+│ +    print("status", resp.status, "headers", resp.headers)
+│ +    body = b"".join(resp.stream)
+│ +    resp.stream.close()
+│ +    print("body", body)
+│ +print("connect_host", backend.connect_host, "sni", stream.sni, "closed", stream.closed)
+│ +print("req bytes", stream.written[:160])
+│ /Users/rishitsingh/.hermes/cache/scratch/httpcore_probe2.py
+│ @@ -0,0 +1,62 @@
+│ +import httpcore
+│ +import ssl
+│ +
+│ +
+│ +class FakeStream(httpcore.NetworkStream):
+│ +    def __init__(self, chunks):
+│ +        self.chunks = list(chunks)
+│ +        self.sni = None
+│ +        self.written = b""
+│ +        self.closed = False
+│ +
+│ +    def read(self, max_bytes, timeout=None):
+│ +        if self.chunks:
+│ +            return self.chunks.pop(0)
+│ +        return b""
+│ +
+│ +    def write(self, buffer, timeout=None):
+│ +        self.written += buffer
+│ +
+│ +    def close(self):
+│ +        self.closed = True
+│ +
+│ +    def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+│ +        self.sni = server_hostname
+│ +        return self
+│ +
+│ +    def get_extra_info(self, info):
+│ +        if info == "server_addr":
+│ +            return ("8.8.8.8", 443)
+│ +        return None
+│ +
+│ +
+│ +class FakeBackend(httpcore.NetworkBackend):
+│ +    def __init__(self, stream):
+│ +        self.stream = stream
+│ +        self.connect_host = None
+│ +
+│ +    def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+│ +        self.connect_host = (host, port)
+│ +        return self.stream
+│ +
+│ +    def connect_unix_socket(self, *a, **k):
+│ +        raise NotImplementedError
+│ +
+│ +
+│ +header = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\n"
+│ +stream = FakeStream([header, b"hello"])
+│ +backend = FakeBackend(stream)
+│ +ctx = ssl.create_default_context()
+│ +with httpcore.ConnectionPool(network_backend=backend, ssl_context=ctx, http2=False) as pool:
+│ +    url = httpcore.URL(scheme=b"https", host=b"public.example", port=443, target=b"/doc")
+│ +    resp = pool.request(
+│ +        "GET",
+│ +        url,
+│ +        headers=[(b"accept-encoding", b"identity")],
+│ +        extensions={"timeout": {"connect": 2.0, "read": 2.0, "write": 2.0, "pool": 2.0}},
+│ +    )
+│ +    print("status", resp.status)
+│ +    body = b"".join(resp.stream)
+│ +    resp.stream.close()
+│ +    print("body", body)
+│ +print("connect_host", backend.connect_host, "sni", stream.sni, "closed", stream.closed)
+│ /Users/rishitsingh/.hermes/cache/scratch/httpcore_probe3.py
+│ @@ -0,0 +1,73 @@
+│ +import httpcore
+│ +import ssl
+│ +import sys
+│ +import threading
+│ +import time
+│ +import traceback
+│ +
+│ +
+│ +def watchdog():
+│ +    time.sleep(3)
+│ +    print("=== WATCHDOG ===", flush=True)
+│ +    for tid, frame in sys._current_frames().items():
+│ +        print("thread", tid, flush=True)
+│ +        traceback.print_stack(frame)
+│ +    import os
+│ +
+│ +    os._exit(1)
+│ +
+│ +
+│ +threading.Thread(target=watchdog, daemon=True).start()
+│ +
+│ +class FakeStream(httpcore.NetworkStream):
+│ +    def __init__(self, chunks):
+│ +        self.chunks = list(chunks)
+│ +
+│ +    def read(self, max_bytes, timeout=None):
+│ +        if self.chunks:
+│ +            d = self.chunks.pop(0)
+│ +            print("read", len(d), flush=True)
+│ +            return d
+│ +        print("read EOF", flush=True)
+│ +        return b""
+│ +
+│ +    def write(self, buffer, timeout=None):
+│ +        pass
+│ +
+│ +    def close(self):
+│ +        pass
+│ +
+│ +    def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+│ +        return self
+│ +
+│ +    def get_extra_info(self, info):
+│ +        return None
+│ +
+│ +class FakeBackend(httpcore.NetworkBackend):
+│ +    def __init__(self, stream):
+│ +        self.stream = stream
+│ +    def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+│ +        return self.stream
+│ +    def connect_unix_socket(self, *a, **k):
+│ +        raise NotImplementedError
+│ +
+│ +header = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\n"
+│ +stream = FakeStream([header, b"hello"])
+│ +backend = FakeBackend(stream)
+│ +pool = httpcore.ConnectionPool(network_backend=backend, ssl_context=ssl.create_default_context(), http2=False)
+│ +url = httpcore.URL(scheme=b"https", host=b"public.example", port=443, target=b"/doc")
+│ +print("request", flush=True)
+│ +resp = pool.request("GET", url, extensions={"timeout": {"read": 2.0, "connect": 2.0}})
+│ +print("status", resp.status, flush=True)
+│ +it = iter(resp.stream)
+│ +print("got iterator", flush=True)
+│ +print("chunk1", next(it), flush=True)
+│ +try:
+│ +    print("chunk2", next(it), flush=True)
+│ +except StopIteration:
+│ +    print("stop", flush=True)
+│ +print("closing", flush=True)
+│ +resp.stream.close()
+│ +print("pool close", flush=True)
+│ +pool.close()
+│ +print("done", flush=True)
+│ src/yantra/tools/http_read.py
+│ @@ -0,0 +1,884 @@
+│ +"""Bounded, pinned HTTPS read primitive for untrusted web observations.
+│ +
+│ +Scope
+│ +-----
+│ +This module implements the read-only HTTP extraction primitives from the
+│ +approved specification (§9.4 HTTP extraction and browser tools; §9.7 workspace
+│ +concurrency and verified host isolation), restricted to the parts that can be
+│ +proven without a browser or a live egress firewall:
+│ +
+│ +* an exact, host-supplied set of HTTPS endpoints (scheme + host + port);
+│ +* explicit URL validation that rejects userinfo, fragments, ambiguous
+│ +  host/path authority, non-HTTPS schemes, and paths outside the origin;
+│ +* DNS resolution where every returned address is validated as publicly
+│ +  routable before any socket is opened;
+│ +* socket pinning: the actual TCP connect targets one validated numeric
+│ +  address, and the TLS handshake keeps the original hostname for SNI and
+│ +  certificate verification;
+│ +* explicitly revalidated redirects that stay on the original origin, with a
+│ +  bounded redirect count;
+│ +* a hard total deadline enforced at the socket layer, plus bounded body,
+│ +  header, and result sizes;
+│ +* no ambient credentials, cookies, proxy environment, or decompression.
+│ +
+│ +Security posture
+│ +----------------
+│ +The guarantees here are those of an in-process trusted handler. They reduce
+│ +the URL-validation, DNS-rebinding, and redirect classes of attack for the
+│ +approved endpoints. They are not an OS sandbox, do not enforce egress at the
+│ +network layer, and cannot stop a hostile process on the same host. Ambients
+│ +such as ``HTTP_PROXY``/``HTTPS_PROXY`` are never read because the transport is
+│ +constructed directly on ``httpcore`` rather than through ``httpx``'s
+│ +environment-aware client. Only HTTP/1.1 is used; HTTP/2 is disabled so a
+│ +single response maps to a single pinned connection.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import ipaddress
+│ +import re
+│ +import socket
+│ +import ssl
+│ +import time
+│ +from collections.abc import Callable, Iterable, Iterator
+│ +from dataclasses import dataclass, field
+│ +from typing import Final, Protocol, cast
+│ +from urllib.parse import unquote, urljoin, urlsplit
+│ +
+│ +import httpcore
+│ +
+│ +from yantra.core.errors import YantraError
+│ +
+│ +DEFAULT_MAX_URL_LENGTH: Final = 2048
+│ +DEFAULT_MAX_BODY_BYTES: Final = 2 * 1024 * 1024
+│ +DEFAULT_MAX_HEADER_COUNT: Final = 100
+│ +DEFAULT_MAX_HEADER_BYTES: Final = 32 * 1024
+│ +DEFAULT_MAX_REDIRECTS: Final = 5
+│ +DEFAULT_MAX_TOTAL_SECONDS: Final = 30.0
+│ +DEFAULT_MAX_ADDRESSES: Final = 16
+│ +
+│ +https_scheme: Final = "https"
+│ +_default_port: Final = 443
+│ +_https_port_bytes: Final = b"https"
+│ +_redirect_statuses: Final = frozenset({301, 302, 303, 307, 308})
+│ +_label_pattern: Final = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
+│ +_ascii_printable: Final = frozenset(chr(code) for code in range(0x21, 0x7F))
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Errors: bounded, payload-free, and never echoing a full URL or query.
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +class HttpReadError(YantraError):
+│ +    """Base class for bounded HTTP read failures."""
+│ +
+│ +    code = "http_read_error"
+│ +
+│ … omitted 806 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/tools/http_read.py
+│ @@ -42,7 +42,7 @@
+│  import ssl
+│  import time
+│  from collections.abc import Callable, Iterable, Iterator
+│ -from dataclasses import dataclass, field
+│ +from dataclasses import dataclass
+│  from typing import Final, Protocol, cast
+│  from urllib.parse import unquote, urljoin, urlsplit
+│
+│ src/yantra/tools/http_read.py
+│ @@ -165,13 +165,9 @@
+│      port: int = _default_port
+│
+│      def __post_init__(self) -> None:
+│ -        if not isinstance(self.host, str):
+│ -            raise HttpReadInvalidRequestError("endpoint host must be a string")
+│          host = self.host.strip().lower()
+│          if not _is_valid_host(host):
+│              raise HttpReadInvalidRequestError("endpoint host is not a valid DNS name or IP")
+│ -        if not isinstance(self.port, int) or isinstance(self.port, bool):
+│ -            raise HttpReadInvalidRequestError("endpoint port must be an integer")
+│          if self.port < 1 or self.port > 65535:
+│              raise HttpReadInvalidRequestError("endpoint port is out of range")
+│          object.__setattr__(self, "host", host)
+│ src/yantra/tools/http_read.py
+│ @@ -199,7 +199,7 @@
+│              "max_addresses",
+│          ):
+│              value = getattr(self, name)
+│ -            if not isinstance(value, int) or value < 0:
+│ +            if value < 0:
+│                  raise HttpReadInvalidRequestError(f"{name} must be a non-negative integer")
+│          if self.max_body_bytes < 1 or self.max_url_length < 1:
+│              raise HttpReadInvalidRequestError("byte limits must be positive")
+│ src/yantra/tools/http_read.py
+│ @@ -303,8 +303,6 @@
+│      validated: list[ResolvedAddress] = []
+│      seen: set[str] = set()
+│      for answer in answers:
+│ -        if not isinstance(answer, ResolvedAddress):
+│ -            raise HttpReadAddressRejectedError(f"malformed DNS answer for {host!r}")
+│          if answer.port != port:
+│              raise HttpReadAddressRejectedError(f"DNS answer port mismatch for {host!r}")
+│          if not _is_public_ip(answer.ip):
+│ src/yantra/tools/http_read.py
+│ @@ -527,8 +527,6 @@
+│              raise HttpReadInvalidRequestError("at least one approved endpoint is required")
+│          authorities: dict[tuple[str, int], HttpEndpoint] = {}
+│          for endpoint in approved:
+│ -            if not isinstance(endpoint, HttpEndpoint):
+│ -                raise HttpReadInvalidRequestError("endpoints must be HttpEndpoint values")
+│              if endpoint.authority in authorities:
+│                  raise HttpReadInvalidRequestError("duplicate approved endpoint")
+│              authorities[endpoint.authority] = endpoint
+│ src/yantra/tools/http_read.py
+│ @@ -203,10 +203,6 @@
+│                  raise HttpReadInvalidRequestError(f"{name} must be a non-negative integer")
+│          if self.max_body_bytes < 1 or self.max_url_length < 1:
+│              raise HttpReadInvalidRequestError("byte limits must be positive")
+│ -        if not isinstance(self.max_total_seconds, float) and not isinstance(
+│ -            self.max_total_seconds, int
+│ -        ):
+│ -            raise HttpReadInvalidRequestError("max_total_seconds must be numeric")
+│          if not self.max_total_seconds > 0:
+│              raise HttpReadInvalidRequestError("max_total_seconds must be positive")
+│
+│ src/yantra/tools/http_read.py
+│ @@ -644,7 +644,10 @@
+│          if "\\" in candidate or any(char not in _ascii_printable for char in candidate):
+│              raise HttpReadRedirectError("redirect location is ambiguous")
+│          joined = urljoin(current.absolute_url, candidate)
+│ -        target = self._validate_url(joined)
+│ +        try:
+│ +            target = self._validate_url(joined)
+│ +        except HttpReadError:
+│ +            raise HttpReadRedirectError("redirect target is not permitted") from None
+│          if target.endpoint.authority != original.endpoint.authority:
+│              raise HttpReadRedirectError("redirect changed scheme or origin")
+│          return target
+│ tests/unit/test_v1_http_read.py
+│ @@ -0,0 +1,568 @@
+│ +"""Offline tests for the bounded, pinned HTTPS read primitive.
+│ +
+│ +No external traffic is generated. DNS is synthetic and the network transport is
+│ +a scripted in-memory ``httpcore`` backend, so these tests exercise URL policy,
+│ +address validation, pinning/SNI wiring, redirects, bounds, and cleanup without
+│ +any socket or TLS handshake.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import socket
+│ +from dataclasses import dataclass, field
+│ +from typing import Callable
+│ +
+│ +import httpcore
+│ +import pytest
+│ +
+│ +from yantra.tools.http_read import (
+│ +    HttpEndpoint,
+│ +    HttpReadAddressRejectedError,
+│ +    HttpReadClient,
+│ +    HttpReadInvalidRequestError,
+│ +    HttpReadLimitExceededError,
+│ +    HttpReadLimits,
+│ +    HttpReadRedirectError,
+│ +    HttpReadResponseRejectedError,
+│ +    HttpReadTargetRejectedError,
+│ +    HttpReadTimeoutError,
+│ +    HttpReadUnsupportedError,
+│ +    ResolvedAddress,
+│ +    resolve_public_addresses,
+│ +)
+│ +
+│ +HOST = "public.example"
+│ +PUBLIC_IP = "8.8.8.8"
+│ +ALT_PUBLIC_IP = "1.1.1.1"
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Fakes
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +class FakeClock:
+│ +    def __init__(self, now: float = 1_000.0) -> None:
+│ +        self.now = now
+│ +
+│ +    def __call__(self) -> float:
+│ +        return self.now
+│ +
+│ +    def advance(self, seconds: float) -> None:
+│ +        self.now += seconds
+│ +
+│ +
+│ +class FakeStream(httpcore.NetworkStream):
+│ +    """Serves scripted response chunks; raises if the client reads past them."""
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        chunks: list[bytes],
+│ +        *,
+│ +        fail_after_reads: int | None = None,
+│ +        on_read: Callable[[], None] | None = None,
+│ +    ) -> None:
+│ +        self._chunks = list(chunks)
+│ +        self._fail_after_reads = fail_after_reads
+│ +        self._on_read = on_read
+│ +        self._reads = 0
+│ +        self.sni: str | None = None
+│ +        self.request_bytes = b""
+│ +        self.closed = False
+│ +
+│ +    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+│ +        if self._fail_after_reads is not None and self._reads >= self._fail_after_reads:
+│ +            raise RuntimeError("simulated cancellation")
+│ +        if self._on_read is not None:
+│ +            self._on_read()
+│ +        if self._chunks:
+│ … omitted 490 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_http_read.py
+│ @@ -134,6 +134,7 @@
+│      responses: list[list[bytes]]
+│      clock: FakeClock | None = None
+│      advance_on_call: float = 0.0
+│ +    fail_first_stream_after: int | None = None
+│      calls: list[_Call] = field(default_factory=list)
+│      streams: list[FakeStream] = field(default_factory=list)
+│      backends: list[FakeBackend] = field(default_factory=list)
+│ @@ -148,7 +149,8 @@
+│              chunks = self.responses.pop(0)
+│          else:
+│              raise AssertionError("unexpected additional request")
+│ -        stream = FakeStream(chunks)
+│ +        fail_after = self.fail_first_stream_after if not self.streams else None
+│ +        stream = FakeStream(chunks, fail_after_reads=fail_after)
+│          backend = FakeBackend(stream, address)
+│          self.streams.append(stream)
+│          self.backends.append(backend)
+│ tests/unit/test_v1_http_read.py
+│ @@ -541,19 +541,10 @@
+│
+│
+│  def test_cancellation_closes_stream_and_propagates() -> None:
+│ -    transport = ScriptedTransport([_response(200, body=b"0123456789")])
+│ -    client = _client(transport, RecordingResolver({HOST: _resolved(PUBLIC_IP)}))
+│ -    # Fail on the first body read, after the header read.
+│ -    transport.responses[0] = _response(200, body=b"payload", chunk_size=1)
+│ -    original_factory = transport.__call__
+│ -
+│ -    def patched(address: ResolvedAddress, host: str, deadline: float) -> httpcore.NetworkBackend:
+│ -        backend = original_factory(address, host, deadline)
+│ -        stream = transport.streams[-1]
+│ -        stream._fail_after_reads = 1  # noqa: SLF001 - controlled test double
+│ -        return backend
+│ -
+│ -    client._backend_factory = patched  # noqa: SLF001 - controlled test wiring
+│ +    transport = ScriptedTransport(
+│ +        [_response(200, body=b"payload", chunk_size=1)], fail_first_stream_after=1
+│ +    )
+│ +    client = _client(transport, RecordingResolver({HOST: _resolved(PUBLIC_IP)}))
+│      with pytest.raises(RuntimeError):
+│          client.read(f"https://{HOST}/doc")
+│      assert transport.streams[0].closed is True
+│ src/yantra/tools/http_read.py
+│ @@ -681,9 +681,11 @@
+│              },
+│          }
+│
+│ -    def _request_headers(self) -> list[tuple[bytes, bytes]]:
+│ +    def _request_headers(self, host: str, port: int) -> list[tuple[bytes, bytes]]:
+│          # Deliberately fixed: no Authorization, Cookie, Proxy-*, or netrc content.
+│ +        authority = self._format_authority(host, port).encode("ascii")
+│          return [
+│ +            (b"host", authority),
+│              (b"accept", b"*/*"),
+│              (b"accept-encoding", b"identity"),
+│              (b"connection", b"close"),
+│ src/yantra/tools/http_read.py
+│ @@ -716,7 +716,7 @@
+│          request = httpcore.Request(
+│              method=b"GET",
+│              url=url,
+│ -            headers=self._request_headers(),
+│ +            headers=self._request_headers(host, target.endpoint.port),
+│              content=None,
+│              extensions=self._extensions(host, deadline),
+│          )
+│ src/yantra/tools/http_read.py
+│ @@ -342,11 +342,13 @@
+│          deadline: float,
+│          clock: Clock,
+│          pinned_address: tuple[str, int],
+│ +        expected_server_name: str,
+│      ) -> None:
+│          self._sock = sock
+│          self._deadline = deadline
+│          self._clock = clock
+│          self._pinned_address = pinned_address
+│ +        self._expected_server_name = expected_server_name
+│
+│      def _socket_timeout(self, timeout: float | None) -> float:
+│          return _remaining(self._deadline, self._clock, timeout)
+│ src/yantra/tools/http_read.py
+│ @@ -386,6 +386,9 @@
+│          server_hostname: str | None = None,
+│          timeout: float | None = None,
+│      ) -> httpcore.NetworkStream:
+│ +        if server_hostname != self._expected_server_name:
+│ +            self.close()
+│ +            raise httpcore.ConnectError("SNI does not match the approved host")
+│          try:
+│              self._sock.settimeout(self._socket_timeout(timeout))
+│              wrapped = ssl_context.wrap_socket(self._sock, server_hostname=server_hostname)
+│ @@ -401,11 +404,20 @@
+│          except OSError:
+│              self.close()
+│              raise httpcore.ConnectError("TLS handshake failed") from None
+│ +        try:
+│ +            peer = wrapped.getpeername()
+│ +        except OSError:
+│ +            wrapped.close()
+│ +            raise httpcore.ConnectError("TLS peer cannot be inspected") from None
+│ +        if _parse_ip(str(peer[0])) != _parse_ip(self._pinned_address[0]):
+│ +            wrapped.close()
+│ +            raise httpcore.ConnectError("TLS peer does not match the pinned address")
+│          return _PinnedStream(
+│              wrapped,
+│              deadline=self._deadline,
+│              clock=self._clock,
+│              pinned_address=self._pinned_address,
+│ +            expected_server_name=self._expected_server_name,
+│          )
+│
+│      def get_extra_info(self, info: str) -> object:
+│ src/yantra/tools/http_read.py
+│ @@ -485,6 +485,7 @@
+│              deadline=self._deadline,
+│              clock=self._clock,
+│              pinned_address=(self._address.ip, self._address.port),
+│ +            expected_server_name=self._expected_host,
+│          )
+│
+│      def connect_unix_socket(
+│ src/yantra/tools/http_read.py
+│ @@ -752,8 +752,8 @@
+│              )
+│          except httpcore.TimeoutException:
+│              raise HttpReadTimeoutError("transport deadline exceeded") from None
+│ -        except httpcore.RemoteProtocolError:
+│ -            raise HttpReadTransportError("invalid response framing") from None
+│ +        except httpcore.ProtocolError:
+│ +            raise HttpReadTransportError("invalid or incomplete response framing") from None
+│          except (httpcore.ConnectError, httpcore.ReadError, httpcore.WriteError):
+│              raise HttpReadTransportError("network transport failed") from None
+│          except httpcore.UnsupportedProtocol:
+│ tests/unit/test_v1_http_read.py
+│ @@ -9,8 +9,8 @@
+│  from __future__ import annotations
+│
+│  import socket
+│ +from collections.abc import Callable
+│  from dataclasses import dataclass, field
+│ -from typing import Callable
+│
+│  import httpcore
+│  import pytest
+│ tests/unit/test_v1_http_read.py
+│ @@ -183,7 +183,13 @@
+│      body: bytes = b"",
+│      chunk_size: int | None = None,
+│  ) -> list[bytes]:
+│ -    reasons = {200: "OK", 301: "Moved Permanently", 302: "Found", 304: "Not Modified", 500: "Internal Server Error"}
+│ +    reasons = {
+│ +        200: "OK",
+│ +        301: "Moved Permanently",
+│ +        302: "Found",
+│ +        304: "Not Modified",
+│ +        500: "Internal Server Error",
+│ +    }
+│      lines = [f"HTTP/1.1 {status} {reasons.get(status, 'OK')}"]
+│      for name, value in headers or []:
+│          lines.append(f"{name}: {value}")
+│ tests/unit/test_v1_http_read.py
+│ @@ -549,3 +549,43 @@
+│      names = {name for name, _ in result.headers}
+│      assert "content-type" in names
+│      assert result.content_type == "text/html"
+│ +
+│ +
+│ +def test_query_string_is_preserved_and_bounded() -> None:
+│ +    transport = _ok_transport()
+│ +    client = _client(transport, RecordingResolver({HOST: _resolved(PUBLIC_IP)}))
+│ +    result = client.read(f"https://{HOST}/search?q=1&lang=en")
+│ +    assert result.final_url == f"https://{HOST}/search?q=1&lang=en"
+│ +    assert b"get /search?q=1&lang=en http/1.1" in transport.streams[0].request_bytes.lower()
+│ +
+│ +
+│ +def test_redirect_to_another_approved_endpoint_is_still_rejected() -> None:
+│ +    other = "docs.example"
+│ +    transport = ScriptedTransport(
+│ +        [_response(302, headers=[("Location", f"https://{other}/x")])]
+│ +    )
+│ +    resolver = RecordingResolver({HOST: _resolved(PUBLIC_IP), other: _resolved(ALT_PUBLIC_IP)})
+│ +    client = HttpReadClient(
+│ +        [HttpEndpoint(HOST), HttpEndpoint(other)],
+│ +        resolver=resolver,
+│ +        backend_factory=transport,
+│ +        clock=FakeClock(),
+│ +    )
+│ +    with pytest.raises(HttpReadRedirectError):
+│ +        client.read(f"https://{HOST}/start")
+│ +    assert len(transport.calls) == 1
+│ +
+│ +
+│ +def test_pinned_backend_refuses_foreign_authority_before_connecting() -> None:
+│ +    from yantra.tools.http_read import _PinnedBackend
+│ +
+│ +    backend = _PinnedBackend(
+│ +        ResolvedAddress(socket.AF_INET, PUBLIC_IP, 443),
+│ +        expected_host=HOST,
+│ +        deadline=2_000.0,
+│ +        clock=FakeClock(),
+│ +    )
+│ +    with pytest.raises(httpcore.ConnectError):
+│ +        backend.connect_tcp("evil.example", 443)
+│ +    with pytest.raises(httpcore.ConnectError):
+│ +        backend.connect_tcp(HOST, 8443)
+│ tests/unit/test_v1_http_read.py
+│ @@ -579,7 +579,7 @@
+│  def test_pinned_backend_refuses_foreign_authority_before_connecting() -> None:
+│      from yantra.tools.http_read import _PinnedBackend
+│
+│ -    backend = _PinnedBackend(
+│ +    backend = _PinnedBackend(  # pyright: ignore[reportPrivateUsage]
+│          ResolvedAddress(socket.AF_INET, PUBLIC_IP, 443),
+│          expected_host=HOST,
+│          deadline=2_000.0,
+│ docs/architecture/scoped-http-read.md
+│ @@ -0,0 +1,119 @@
+│ +# Scoped Pinned HTTP Read
+│ +
+│ +`yantra.tools.http_read` implements the read-only HTTP extraction primitive from
+│ +the approved specification (§9.4 HTTP extraction and browser tools; §9.7
+│ +verified workspace/host isolation), restricted to what can be enforced in a
+│ +trusted in-process handler without a browser or a live egress firewall.
+│ +
+│ +It answers one question: *can this exact, host-approved HTTPS authority be read
+│ +once, with the request provably pinned to a validated address, under hard
+│ +resource bounds?* It is not a browser, not a fetcher for arbitrary URLs, and not
+│ +an OS sandbox.
+│ +
+│ +```mermaid
+│ +flowchart TD
+│ +  URL["Candidate URL"] --> Policy["Exact endpoint + URL policy"]
+│ +  Policy -->|reject| Deny1["No socket opened"]
+│ +  Policy --> Resolution["Resolve host"]
+│ +  Resolution --> Validate["Validate every address is public"]
+│ +  Validate -->|mixed/private/mapped| Deny2["Reject before connect"]
+│ +  Validate --> Pin["Pick one validated numeric address"]
+│ +  Pin --> Connect["Connect to that literal address, verify peer"]
+│ +  Connect --> TLS["TLS with original hostname for SNI + cert check"]
+│ +  TLS --> Read["Bounded read by deadline and bytes"]
+│ +  Read --> Redirect{"3xx + Location?"}
+│ +  Redirect -->|yes| Policy2["Revalidate same origin, bounded count"]
+│ +  Policy2 --> Resolution
+│ +  Redirect -->|no| Result["Bounded HttpReadResult"]
+│ +```
+│ +
+│ +## Public surface
+│ +
+│ +Data-only and synchronous: callers pass `HttpEndpoint` values and a URL string,
+│ +and receive an immutable `HttpReadResult`. No sockets, hooks, or callbacks cross
+│ +the boundary.
+│ +
+│ +* `HttpEndpoint(host, port=443)` — one exact approved authority. Host is
+│ +  normalized and must be a canonical IP or an LDH DNS name.
+│ +* `HttpReadLimits(...)` — URL length, body bytes, header count/bytes, redirect
+│ +  count, total seconds, and DNS answer count.
+│ +* `HttpReadClient(endpoints, *, limits, resolver, backend_factory, clock, ssl_context)` —
+│ +  builds the pinned transport; tests inject a synthetic resolver and a scripted
+│ +  backend.
+│ +* `HttpReadClient.read(url) -> HttpReadResult` — performs exactly one bounded
+│ +  GET (plus explicit same-origin redirects).
+│ +* `resolve_public_addresses(host, port, *, resolver, limits)` — the reusable
+│ +  policy check: every answer must be publicly routable or the request is denied.
+│ +
+│ +`HttpReadResult` carries `requested_url`, `final_url`, `status_code`, bounded
+│ +response headers, `content_type`, body, `sha256`, `byte_count`,
+│ +`redirect_count`, the `pinned_address` actually connected to, and the
+│ +`tls_server_name` used for SNI.
+│ +
+│ +## Enforcement points
+│ +
+│ +| Control | Where | Behavior |
+│ +|---|---|---|
+│ +| Exact allowed authority | `_validate_url` lookup | Only `https` + an exact `(host, port)` in the approved set. |
+│ +| Userinfo / fragment / backslash / non-ASCII / whitespace / control | `_validate_url` | Rejected before any resolution or socket. |
+│ +| Ambiguous path | `_validate_path` | Rejects leading `//`, raw and percent-decoded dot segments, control characters. |
+│ +| Port | `_validate_url` | Parsed port must equal the endpoint port; invalid ports raise. |
+│ +| Public addresses only | `resolve_public_addresses` / `_is_public_ip` | Rejects loopback, private, link-local, multicast, reserved, unspecified, IPv4-mapped private, 6to4/Teredo, deprecated IPv4-compatible, and any mixed DNS answer. |
+│ +| Pin one address | `_PinnedBackend.connect_tcp` | Ignores the resolved-by-name path; connects to one literal validated address and rejects a foreign authority or port. |
+│ +| Peer verification | `_PinnedStream` | Compares `getpeername()` to the pinned address before and after TLS. |
+│ +| SNI + certificate | `_PinnedStream.start_tls` | Requires `server_hostname` to equal the approved host; uses a `CERT_REQUIRED`, `check_hostname=True` context. |
+│ +| Redirects | `_validate_redirect` | Rejects scheme, origin, userinfo, backslash, and fragment changes; re-resolves and re-validates each hop; bounded count. |
+│ +| Total deadline | `_PinnedStream` + body loop | Absolute deadline caps every socket read/write and the body loop, so a slow-drip server cannot extend total time per chunk. |
+│ +| Body / headers / results | `_read_body`, `_bound_headers` | Fail closed on limit overflow; no truncation. |
+│ +| Decompression | `_reject_encoding` | Sends `Accept-Encoding: identity` and rejects any non-identity `Content-Encoding`; the client never decompresses. |
+│ +| Ambient credentials / proxy | `_request_headers`, direct `httpcore` use | Fixed headers only; no `Authorization`, `Cookie`, `Proxy-*`, netrc, or environment proxy handling. |
+│ +
+│ +## Transport
+│ +
+│ +The primitive constructs `httpcore.HTTPConnection` directly with a custom
+│ +`NetworkBackend`, one connection per hop, HTTP/1.1 only, and no connection
+│ +reuse. Using `httpcore` rather than `httpx.Client` is deliberate: `httpx` reads
+│ +`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` and `.netrc`; the pinned path never does.
+│ +`httpcore` is already installed as an `httpx` dependency, so no dependency was
+│ +added or changed.
+│ … omitted 41 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/tools/http_read.py
+│ @@ -57,6 +57,7 @@
+│  DEFAULT_MAX_REDIRECTS: Final = 5
+│  DEFAULT_MAX_TOTAL_SECONDS: Final = 30.0
+│  DEFAULT_MAX_ADDRESSES: Final = 16
+│ +_WIRE_OVERHEAD_BYTES: Final = 65_536
+│
+│  https_scheme: Final = "https"
+│  _default_port: Final = 443
+│ src/yantra/tools/http_read.py
+│ @@ -290,18 +290,29 @@
+│  ) -> tuple[ResolvedAddress, ...]:
+│      """Resolve a host and reject the request if any answer is not public."""
+│      try:
+│ -        answers = tuple(resolver(host, port))
+│ +        answers: list[ResolvedAddress] = []
+│ +        for answer in resolver(host, port):
+│ +            answers.append(answer)
+│ +            if len(answers) > limits.max_addresses:
+│ +                raise HttpReadLimitExceededError(f"DNS returned too many addresses for {host!r}")
+│      except OSError:
+│          raise HttpReadAddressRejectedError(f"DNS resolution failed for {host!r}") from None
+│      if not answers:
+│          raise HttpReadAddressRejectedError(f"DNS returned no addresses for {host!r}")
+│ -    if len(answers) > limits.max_addresses:
+│ -        raise HttpReadLimitExceededError(f"DNS returned too many addresses for {host!r}")
+│      validated: list[ResolvedAddress] = []
+│      seen: set[str] = set()
+│      for answer in answers:
+│          if answer.port != port:
+│              raise HttpReadAddressRejectedError(f"DNS answer port mismatch for {host!r}")
+│ +        parsed = _parse_ip(answer.ip)
+│ +        if parsed is None:
+│ +            raise HttpReadAddressRejectedError(f"DNS returned a non-numeric address for {host!r}")
+│ +        if answer.family not in (socket.AF_INET, socket.AF_INET6):
+│ +            raise HttpReadAddressRejectedError(f"DNS returned an unsupported family for {host!r}")
+│ +        if answer.family == socket.AF_INET and not isinstance(parsed, ipaddress.IPv4Address):
+│ +            raise HttpReadAddressRejectedError(f"DNS family/address mismatch for {host!r}")
+│ +        if answer.family == socket.AF_INET6 and not isinstance(parsed, ipaddress.IPv6Address):
+│ +            raise HttpReadAddressRejectedError(f"DNS family/address mismatch for {host!r}")
+│          if not _is_public_ip(answer.ip):
+│              raise HttpReadAddressRejectedError(
+│                  f"{host!r} resolved to a non-public address; refusing mixed results"
+│ src/yantra/tools/http_read.py
+│ @@ -355,12 +355,15 @@
+│          clock: Clock,
+│          pinned_address: tuple[str, int],
+│          expected_server_name: str,
+│ +        max_wire_bytes: int,
+│      ) -> None:
+│          self._sock = sock
+│          self._deadline = deadline
+│          self._clock = clock
+│          self._pinned_address = pinned_address
+│          self._expected_server_name = expected_server_name
+│ +        self._max_wire_bytes = max_wire_bytes
+│ +        self._received = 0
+│
+│      def _socket_timeout(self, timeout: float | None) -> float:
+│          return _remaining(self._deadline, self._clock, timeout)
+│ src/yantra/tools/http_read.py
+│ @@ -371,13 +371,17 @@
+│      def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+│          try:
+│              self._sock.settimeout(self._socket_timeout(timeout))
+│ -            return self._sock.recv(max_bytes)
+│ +            data = self._sock.recv(max_bytes)
+│          except _DeadlineExceeded:
+│              raise httpcore.ReadTimeout("total deadline exceeded") from None
+│          except TimeoutError:
+│              raise httpcore.ReadTimeout("read timed out") from None
+│          except OSError:
+│              raise httpcore.ReadError("read failed") from None
+│ +        self._received += len(data)
+│ +        if self._received > self._max_wire_bytes:
+│ +            raise httpcore.ReadError("wire byte budget exceeded")
+│ +        return data
+│
+│      def write(self, buffer: bytes, timeout: float | None = None) -> None:
+│          if not buffer:
+│ src/yantra/tools/http_read.py
+│ @@ -437,6 +437,7 @@
+│              clock=self._clock,
+│              pinned_address=self._pinned_address,
+│              expected_server_name=self._expected_server_name,
+│ +            max_wire_bytes=self._max_wire_bytes,
+│          )
+│
+│      def get_extra_info(self, info: str) -> object:
+│ src/yantra/tools/http_read.py
+│ @@ -461,11 +461,13 @@
+│          expected_host: str,
+│          deadline: float,
+│          clock: Clock,
+│ +        max_wire_bytes: int = DEFAULT_MAX_BODY_BYTES + DEFAULT_MAX_HEADER_BYTES + _WIRE_OVERHEAD_BYTES,
+│      ) -> None:
+│          self._address = address
+│          self._expected_host = expected_host
+│          self._deadline = deadline
+│          self._clock = clock
+│ +        self._max_wire_bytes = max_wire_bytes
+│
+│      def connect_tcp(
+│          self,
+│ src/yantra/tools/http_read.py
+│ @@ -508,6 +508,7 @@
+│              clock=self._clock,
+│              pinned_address=(self._address.ip, self._address.port),
+│              expected_server_name=self._expected_host,
+│ +            max_wire_bytes=self._max_wire_bytes,
+│          )
+│
+│      def connect_unix_socket(
+│ src/yantra/tools/http_read.py
+│ @@ -824,11 +824,17 @@
+│      def _default_backend_factory(
+│          self, address: ResolvedAddress, host: str, deadline: float
+│      ) -> httpcore.NetworkBackend:
+│ +        wire_budget = (
+│ +            self._limits.max_header_bytes
+│ +            + self._limits.max_body_bytes
+│ +            + _WIRE_OVERHEAD_BYTES
+│ +        )
+│          return _PinnedBackend(
+│              address,
+│              expected_host=host,
+│              deadline=deadline,
+│              clock=self._clock,
+│ +            max_wire_bytes=wire_budget,
+│          )
+│
+│
+│ src/yantra/tools/http_read.py
+│ @@ -667,6 +667,8 @@
+│          if any(segment in (".", "..") for segment in decoded_segments[1:]):
+│              raise HttpReadTargetRejectedError("URL path contains dot segments")
+│          for segment in decoded_segments:
+│ +            if "\\" in segment:
+│ +                raise HttpReadTargetRejectedError("URL path contains a backslash")
+│              if any(ord(char) < 0x20 or char == "\x7f" for char in segment):
+│                  raise HttpReadTargetRejectedError("URL path contains control characters")
+│          if query:
+│ src/yantra/tools/http_read.py
+│ @@ -461,7 +461,9 @@
+│          expected_host: str,
+│          deadline: float,
+│          clock: Clock,
+│ -        max_wire_bytes: int = DEFAULT_MAX_BODY_BYTES + DEFAULT_MAX_HEADER_BYTES + _WIRE_OVERHEAD_BYTES,
+│ +        max_wire_bytes: int = (
+│ +            DEFAULT_MAX_BODY_BYTES + DEFAULT_MAX_HEADER_BYTES + _WIRE_OVERHEAD_BYTES
+│ +        ),
+│      ) -> None:
+│          self._address = address
+│          self._expected_host = expected_host
+│ src/yantra/tools/http_read.py
+│ @@ -58,6 +58,9 @@
+│  DEFAULT_MAX_TOTAL_SECONDS: Final = 30.0
+│  DEFAULT_MAX_ADDRESSES: Final = 16
+│  _WIRE_OVERHEAD_BYTES: Final = 65_536
+│ +_DEFAULT_MAX_WIRE_BYTES: Final = (
+│ +    DEFAULT_MAX_BODY_BYTES + DEFAULT_MAX_HEADER_BYTES + _WIRE_OVERHEAD_BYTES
+│ +)
+│
+│  https_scheme: Final = "https"
+│  _default_port: Final = 443
+│ src/yantra/tools/http_read.py
+│ @@ -464,9 +464,7 @@
+│          expected_host: str,
+│          deadline: float,
+│          clock: Clock,
+│ -        max_wire_bytes: int = (
+│ -            DEFAULT_MAX_BODY_BYTES + DEFAULT_MAX_HEADER_BYTES + _WIRE_OVERHEAD_BYTES
+│ -        ),
+│ +        max_wire_bytes: int = _DEFAULT_MAX_WIRE_BYTES,
+│      ) -> None:
+│          self._address = address
+│          self._expected_host = expected_host
+│ tests/unit/test_v1_http_read.py
+│ @@ -587,3 +587,86 @@
+│          backend.connect_tcp("evil.example", 443)
+│      with pytest.raises(httpcore.ConnectError):
+│          backend.connect_tcp(HOST, 8443)
+│ +
+│ +
+│ +class FakeSocket:
+│ +    def __init__(self, data: bytes = b"") -> None:
+│ +        self.data = data
+│ +        self.timeout: float | None = None
+│ +        self.closed = False
+│ +
+│ +    def settimeout(self, value: float | None) -> None:
+│ +        self.timeout = value
+│ +
+│ +    def recv(self, max_bytes: int) -> bytes:
+│ +        chunk, self.data = self.data[:max_bytes], self.data[max_bytes:]
+│ +        return chunk
+│ +
+│ +    def sendall(self, buffer: bytes) -> None:
+│ +        pass
+│ +
+│ +    def close(self) -> None:
+│ +        self.closed = True
+│ +
+│ +    def getpeername(self) -> tuple[str, int]:
+│ +        return (PUBLIC_IP, 443)
+│ +
+│ +    def getsockname(self) -> tuple[str, int]:
+│ +        return ("192.0.2.10", 40_000)
+│ +
+│ +
+│ +def test_pinned_stream_enforces_wire_budget() -> None:
+│ +    from yantra.tools.http_read import _PinnedStream
+│ +
+│ +    clock = FakeClock()
+│ +    stream = _PinnedStream(  # pyright: ignore[reportPrivateUsage]
+│ +        FakeSocket(b"x" * 100),  # type: ignore[arg-type]
+│ +        deadline=clock() + 10.0,
+│ +        clock=clock,
+│ +        pinned_address=(PUBLIC_IP, 443),
+│ +        expected_server_name=HOST,
+│ +        max_wire_bytes=8,
+│ +    )
+│ +    with pytest.raises(httpcore.ReadError):
+│ +        stream.read(100)
+│ +
+│ +
+│ +def test_pinned_stream_enforces_deadline() -> None:
+│ +    from yantra.tools.http_read import _PinnedStream
+│ +
+│ +    clock = FakeClock()
+│ +    stream = _PinnedStream(  # pyright: ignore[reportPrivateUsage]
+│ +        FakeSocket(b"data"),  # type: ignore[arg-type]
+│ +        deadline=clock() + 1.0,
+│ +        clock=clock,
+│ +        pinned_address=(PUBLIC_IP, 443),
+│ +        expected_server_name=HOST,
+│ +        max_wire_bytes=64,
+│ +    )
+│ +    clock.advance(2.0)
+│ +    with pytest.raises(httpcore.ReadTimeout):
+│ +        stream.read(10)
+│ +
+│ +
+│ +def test_pinned_stream_rejects_wrong_sni_before_tls() -> None:
+│ +    from yantra.tools.http_read import _PinnedStream
+│ +
+│ +    clock = FakeClock()
+│ +    stream = _PinnedStream(  # pyright: ignore[reportPrivateUsage]
+│ +        FakeSocket(),  # type: ignore[arg-type]
+│ +        deadline=clock() + 10.0,
+│ +        clock=clock,
+│ +        pinned_address=(PUBLIC_IP, 443),
+│ +        expected_server_name=HOST,
+│ +        max_wire_bytes=64,
+│ +    )
+│ +    with pytest.raises(httpcore.ConnectError):
+│ +        stream.start_tls(object(), server_hostname="evil.example")  # type: ignore[arg-type]
+│ … omitted 8 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_http_read.py
+│ @@ -616,7 +616,7 @@
+│
+│
+│  def test_pinned_stream_enforces_wire_budget() -> None:
+│ -    from yantra.tools.http_read import _PinnedStream
+│ +    from yantra.tools.http_read import _PinnedStream  # pyright: ignore[reportPrivateUsage]
+│
+│      clock = FakeClock()
+│      stream = _PinnedStream(  # pyright: ignore[reportPrivateUsage]
+│ @@ -632,7 +632,7 @@
+│
+│
+│  def test_pinned_stream_enforces_deadline() -> None:
+│ -    from yantra.tools.http_read import _PinnedStream
+│ +    from yantra.tools.http_read import _PinnedStream  # pyright: ignore[reportPrivateUsage]
+│
+│      clock = FakeClock()
+│      stream = _PinnedStream(  # pyright: ignore[reportPrivateUsage]
+│ @@ -649,7 +649,7 @@
+│
+│
+│  def test_pinned_stream_rejects_wrong_sni_before_tls() -> None:
+│ -    from yantra.tools.http_read import _PinnedStream
+│ +    from yantra.tools.http_read import _PinnedStream  # pyright: ignore[reportPrivateUsage]
+│
+│      clock = FakeClock()
+│      stream = _PinnedStream(  # pyright: ignore[reportPrivateUsage]
+│ docs/architecture/scoped-http-read.md
+│ @@ -81,7 +81,10 @@
+│
+│  Defaults: 2048-byte URL, 2 MiB body, 100 headers / 32 KiB header bytes, 5
+│  redirects, 30-second total deadline, 16 DNS answers. All are configurable via
+│ -`HttpReadLimits` and validated as non-negative/positive at construction.
+│ +`HttpReadLimits` and validated as non-negative/positive at construction. A
+│ +per-connection wire budget (header bytes + body bytes + 64 KiB framing slack) is
+│ +enforced in the pinned stream, so a response cannot make `httpcore` buffer more
+│ +than that before the post-parse header and body checks apply.
+│
+│  ## Proof status and limits
+│
+│ src/yantra/tools/http_read.py
+│ @@ -766,10 +766,10 @@
+│          stream: _CloseableIterable | None = None
+│          try:
+│              response = connection.handle_request(request)
+│ +            raw_stream = cast(_CloseableIterable, response.stream)
+│ +            stream = raw_stream
+│              headers = self._bound_headers(response.headers)
+│              self._reject_encoding(headers)
+│ -            raw_stream = cast(_CloseableIterable, response.stream)
+│ -            stream = raw_stream
+│              body = self._read_body(raw_stream, deadline)
+│              return _RawResponse(
+│                  status_code=response.status,
+│ src/yantra/tools/http_read.py
+│ @@ -572,6 +572,13 @@
+│          self._resolver = resolver or _default_resolver
+│          self._backend_factory = backend_factory or self._default_backend_factory
+│          self._clock = clock
+│ +        if ssl_context is not None and (
+│ +            not ssl_context.check_hostname
+│ +            or ssl_context.verify_mode != ssl.CERT_REQUIRED
+│ +        ):
+│ +            raise HttpReadInvalidRequestError(
+│ +                "a supplied TLS context must verify the hostname and certificate"
+│ +            )
+│          self._ssl_context = ssl_context or _build_ssl_context()
+│
+│      @property
+│ tests/unit/test_v1_http_read.py
+│ @@ -9,6 +9,7 @@
+│  from __future__ import annotations
+│
+│  import socket
+│ +import ssl
+│  from collections.abc import Callable
+│  from dataclasses import dataclass, field
+│
+│ tests/unit/test_v1_http_read.py
+│ @@ -669,3 +669,11 @@
+│      resolver = RecordingResolver({HOST: (ResolvedAddress(socket.AF_INET, "::1", 443),)})
+│      with pytest.raises(HttpReadAddressRejectedError):
+│          resolve_public_addresses(HOST, 443, resolver=resolver, limits=HttpReadLimits())
+│ +
+│ +
+│ +def test_insecure_injected_tls_context_is_rejected() -> None:
+│ +    insecure = ssl.create_default_context()
+│ +    insecure.check_hostname = False
+│ +    insecure.verify_mode = ssl.CERT_NONE
+│ +    with pytest.raises(HttpReadInvalidRequestError):
+│ +        HttpReadClient([HttpEndpoint(HOST)], ssl_context=insecure)
+Recoverable worker timeout after 20 minutes; review partial output before retry.
+
+session_id: local-0b7b0f1c5d91e2cc99b46aa79e925cebb66deac086ef7a2e03967e08981bfa60
+EXIT=130

@@ -1,0 +1,611 @@
+FORCE lane tool-authorization fresh session (idle limit)
+│ src/yantra/tools/approvals.py
+│ @@ -2,16 +2,52 @@
+│
+│  from __future__ import annotations
+│
+│ +import json
+│  from datetime import UTC, datetime
+│  from enum import StrEnum
+│  from threading import Lock
+│ -from typing import Protocol
+│ +from typing import Protocol, cast
+│  from uuid import UUID
+│
+│ -from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+│ -
+│ +from pydantic import (
+│ +    BaseModel,
+│ +    ConfigDict,
+│ +    Field,
+│ +    JsonValue,
+│ +    field_validator,
+│ +    model_validator,
+│ +)
+│ +
+│ +from yantra.core.serialization import canonical_json_digest
+│ +from yantra.tools.base import ToolDefinition
+│  from yantra.tools.execution import ExactDispatchBinding
+│ -from yantra.tools.policy import PermissionScope, PolicyEffect, PolicyReason, ToolRiskLevel
+│ +from yantra.tools.policy import (
+│ +    EffectClass,
+│ +    PermissionScope,
+│ +    PolicyEffect,
+│ +    PolicyReason,
+│ +    PolicyVersion,
+│ +    ResourceKind,
+│ +    ToolRiskLevel,
+│ +)
+│ +
+│ +MAX_APPROVAL_PREVIEW_ARGUMENTS = 8
+│ +MAX_APPROVAL_PREVIEW_TEXT = 200
+│ +MAX_APPROVAL_PREVIEW_CONSEQUENCES = 512
+│ +
+│ +_CONSEQUENCES: dict[EffectClass, str] = {
+│ +    EffectClass.READ: "Reads the exact resource without modifying it.",
+│ +    EffectClass.LOCAL_WRITE: "Writes inside the approved local scope.",
+│ +    EffectClass.LOCAL_OVERWRITE: (
+│ +        "Replaces existing local content; the previous value may be lost."
+│ +    ),
+│ +    EffectClass.EXTERNAL_WRITE: (
+│ +        "Creates or changes state outside this machine on the selected account."
+│ +    ),
+│ +    EffectClass.DESTRUCTIVE: "Removes or cancels state; reversal may not be possible.",
+│ +    EffectClass.PRIVILEGED: "Runs code or actions inside a restricted isolation boundary.",
+│ +}
+│ +_LEGACY_CONSEQUENCES = "The run policy requires trusted approval for this tool call."
+│
+│
+│  class ApprovalStatus(StrEnum):
+│ @@ -19,8 +55,203 @@
+│      DENIED = "denied"
+│
+│
+│ +class ApprovalPreviewArgument(BaseModel):
+│ +    """One bounded, printable argument rendering shown only to the approver."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    name: str = Field(min_length=1, max_length=64)
+│ +    value: str = Field(max_length=MAX_APPROVAL_PREVIEW_TEXT)
+│ +
+│ +    @field_validator("name", "value")
+│ +    @classmethod
+│ +    def text_is_printable(cls, value: str) -> str:
+│ +        if not value.isprintable():
+│ +            raise ValueError("approval preview text must be printable")
+│ +        return value
+│ +
+│ +
+│ +class ApprovalPreview(BaseModel):
+│ +    """Bounded, host-composed description of exactly one sensitive invocation.
+│ … omitted 290 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/tools/approvals.py
+│ @@ -6,7 +6,7 @@
+│  from datetime import UTC, datetime
+│  from enum import StrEnum
+│  from threading import Lock
+│ -from typing import Protocol, cast
+│ +from typing import Protocol
+│  from uuid import UUID
+│
+│  from pydantic import (
+│ src/yantra/tools/approvals.py
+│ @@ -145,7 +145,7 @@
+│          "expires_at": preview.expires_at.astimezone(UTC).isoformat(),
+│          "policy_version": preview.policy_version,
+│          "proposal_digest": preview.proposal_digest,
+│ -        "required_scopes": sorted(preview.required_scopes),
+│ +        "required_scopes": [str(scope) for scope in sorted(preview.required_scopes)],
+│          "resource": preview.resource,
+│          "resource_kind": (
+│              None if preview.resource_kind is None else preview.resource_kind.value
+│ src/yantra/tools/execution.py
+│ @@ -214,7 +214,14 @@
+│          decision: PolicyDecision,
+│          approval_granted: bool,
+│          exact_binding: ExactDispatchBinding | None = None,
+│ +        execution_id: UUID | None = None,
+│      ) -> ExecutionAuthorization:
+│ +        """Mint one signed claim.
+│ +
+│ +        ``execution_id`` pins the claim to the identifier already used by a
+│ +        trusted approval; when omitted a fresh identifier is generated for
+│ +        unaffected legacy flows.
+│ +        """
+│          if decision.effect == PolicyEffect.DENY or (
+│              decision.effect == PolicyEffect.APPROVAL_REQUIRED and not approval_granted
+│          ):
+│ src/yantra/tools/execution.py
+│ @@ -232,7 +232,7 @@
+│              or exact_binding.proposal.arguments_sha256 != arguments_sha256
+│          ):
+│              raise ValueError("exact dispatch binding does not match the invocation")
+│ -        invocation_id = uuid4()
+│ +        invocation_id = uuid4() if execution_id is None else execution_id
+│          claims = {
+│              "invocation_id": str(invocation_id),
+│              "run_id": str(run_id),
+│ src/yantra/runtime/engine.py
+│ @@ -42,6 +42,8 @@
+│      ApprovalStatus,
+│      ApprovalStore,
+│      InMemoryApprovalStore,
+│ +    approval_preview_digest,
+│ +    compose_approval_preview,
+│  )
+│  from yantra.tools.base import ToolDefinition
+│  from yantra.tools.execution import (
+│ src/yantra/runtime/engine.py
+│ @@ -964,6 +964,7 @@
+│                                          "trusted approval is unavailable",
+│                                          current_decision,
+│                                      )
+│ +                                execution_id = uuid4()
+│                                  try:
+│                                      args_digest = _canonical_digest(current_call.arguments)
+│                                      authorization_digest = _authorization_digest(
+│ @@ -972,7 +973,27 @@
+│                                          current_decision,
+│                                          current_binding,
+│                                      )
+│ -                                except (TypeError, ValueError):
+│ +                                    # The preview is composed here, in trusted
+│ +                                    # host code, from the same validated
+│ +                                    # snapshot the executor will run.
+│ +                                    validated_arguments = current_definition.validate_input(
+│ +                                        current_call.model_copy(deep=True).arguments
+│ +                                    )
+│ +                                    current_definition.check_input_bounds(
+│ +                                        validated_arguments.model_dump(mode="json")
+│ +                                    )
+│ +                                    expires_at = datetime.now(UTC) + timedelta(
+│ +                                        seconds=self.approval_ttl_seconds
+│ +                                    )
+│ +                                    preview = compose_approval_preview(
+│ +                                        definition=current_definition,
+│ +                                        validated_arguments=validated_arguments,
+│ +                                        invocation_id=execution_id,
+│ +                                        arguments_sha256=args_digest,
+│ +                                        expires_at=expires_at,
+│ +                                        exact_binding=current_binding,
+│ +                                    )
+│ +                                except (TypeError, ValueError, YantraError):
+│                                      add_trace("approval_mismatched", outcome="invalid_binding")
+│                                      return self.tool_executor.failure(
+│                                          current_call,
+│ @@ -983,7 +1004,7 @@
+│                                      request_id=uuid4(),
+│                                      run_id=config.run_id,
+│                                      session_id=config.session_id,
+│ -                                    invocation_id=uuid4(),
+│ +                                    invocation_id=execution_id,
+│                                      tool_name=current_definition.name,
+│                                      definition_identity=id(current_definition),
+│                                      required_scopes=current_definition.permission_scopes,
+│ @@ -993,8 +1014,11 @@
+│                                      arguments_sha256=args_digest,
+│                                      authorization_sha256=authorization_digest,
+│                                      exact_binding=current_binding,
+│ -                                    expires_at=datetime.now(UTC)
+│ -                                    + timedelta(seconds=self.approval_ttl_seconds),
+│ +                                    expires_at=expires_at,
+│ +                                    owner_id=active_principal.owner_id,
+│ +                                    tenant_id=active_principal.tenant_id,
+│ +                                    instance_id=active_principal.instance_id,
+│ +                                    preview=preview,
+│                                  )
+│                                  self.approval_store.register(request, current_definition)
+│                                  add_trace("approval_requested", outcome="pending")
+│ src/yantra/runtime/engine.py
+│ @@ -1047,6 +1047,34 @@
+│                                              "tool_approval_mismatched",
+│                                              "approval response does not match this invocation",
+│                                          )
+│ +                                    if (
+│ +                                        (
+│ +                                            decision.approver_principal_id is not None
+│ +                                            and (
+│ +                                                decision.approver_principal_id
+│ +                                                != active_principal.owner_id
+│ +                                                or decision.approver_tenant_id
+│ +                                                != active_principal.tenant_id
+│ +                                                or decision.approver_instance_id
+│ +                                                != active_principal.instance_id
+│ +                                            )
+│ +                                        )
+│ +                                        or (
+│ +                                            decision.execution_id is not None
+│ +                                            and decision.execution_id != request.invocation_id
+│ +                                        )
+│ +                                        or (
+│ +                                            decision.preview_sha256 is not None
+│ +                                            and decision.preview_sha256
+│ +                                            != approval_preview_digest(preview)
+│ +                                        )
+│ +                                    ):
+│ +                                        add_trace("approval_mismatched", outcome="approver_binding")
+│ +                                        return self.tool_executor.failure(
+│ +                                            current_call,
+│ +                                            "tool_approval_mismatched",
+│ +                                            "approval decision does not bind this invocation",
+│ +                                        )
+│                                      add_trace("approval_granted", outcome="approved")
+│                                      if datetime.now(UTC) >= request.expires_at:
+│                                          add_trace("approval_expired", outcome="expired")
+│ src/yantra/runtime/engine.py
+│ @@ -1256,6 +1256,11 @@
+│                                      decision=current_decision,
+│                                      approval_granted=approved,
+│                                      exact_binding=current_binding,
+│ +                                    execution_id=(
+│ +                                        None
+│ +                                        if approved_request is None
+│ +                                        else approved_request.execution_id
+│ +                                    ),
+│                                  )
+│                                  add_trace(
+│                                      "tool_dispatched",
+│ src/yantra/runtime/engine.py
+│ @@ -1199,9 +1199,14 @@
+│                                  def dispatch_is_stale() -> bool:
+│                                      """Re-check every bound fact immediately before the claim."""
+│                                      # Exact bindings are re-resolved after approval
+│ -                                    # and any scheduler or worker wait; legacy
+│ -                                    # tools keep their historical recheck points.
+│ -                                    if current_binding is None and worker_lease is None:
+│ +                                    # and any scheduler or worker wait; approved
+│ +                                    # invocations also recheck their expiry here,
+│ +                                    # immediately before the claim is minted.
+│ +                                    if (
+│ +                                        current_binding is None
+│ +                                        and worker_lease is None
+│ +                                        and approved_request is None
+│ +                                    ):
+│                                          return False
+│                                      try:
+│                                          registered = self.tool_executor.registry.get(
+│ tests/unit/test_v1_approval_preview.py
+│ @@ -0,0 +1,789 @@
+│ +"""Red-first regressions for the process-local trusted approval preview contract."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from collections.abc import Callable, Sequence
+│ +from datetime import UTC, datetime, timedelta
+│ +from typing import Any
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +from pydantic import BaseModel, ValidationError
+│ +
+│ +from yantra.core.contracts import ProviderCapabilities
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
+│ +from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.runtime import AgentExecutionEngine, AgentRunConfig, format_run_result
+│ +from yantra.runtime.admission import AdmissionScheduler, ResourceVector
+│ +from yantra.runtime.engine import ExactGrantResolution
+│ +from yantra.tools import (
+│ +    ApprovalDecision,
+│ +    ApprovalStatus,
+│ +    DeterministicApprovalProvider,
+│ +    ExecutionMode,
+│ +    InMemoryApprovalStore,
+│ +    PolicyContext,
+│ +    SideEffect,
+│ +    ToolDefinition,
+│ +    ToolExecutor,
+│ +    ToolExecutionBoundaryMode,
+│ +    ToolRegistry,
+│ +    ToolRiskLevel,
+│ +)
+│ +from yantra.tools.approvals import (
+│ +    MAX_APPROVAL_PREVIEW_ARGUMENTS,
+│ +    MAX_APPROVAL_PREVIEW_TEXT,
+│ +    ApprovalPreview,
+│ +    ApprovalRequest,
+│ +    approval_preview_digest,
+│ +    compose_approval_preview,
+│ +)
+│ +from yantra.tools.execution import (
+│ +    ExecutionResult,
+│ +    ExactDispatchBinding,
+│ +    InProcessExecutionBoundary,
+│ +)
+│ +from yantra.tools.policy import (
+│ +    CanonicalResource,
+│ +    EffectClass,
+│ +    ExactGrant,
+│ +    ExactGrantEvaluator,
+│ +    GrantProposal,
+│ +    GrantRequest,
+│ +    GrantSource,
+│ +    PolicyEffect,
+│ +    PolicyReason,
+│ +    ResourceKind,
+│ +    TrustedAuthority,
+│ +    default_effect_policy,
+│ +)
+│ +
+│ +EPOCH = 7
+│ +PRINCIPAL = UUID("00000000-0000-4000-8000-000000000001")
+│ +OTHER_PRINCIPAL = UUID("00000000-0000-4000-8000-000000000002")
+│ +POLICY = default_effect_policy()
+│ +FILE_RESOURCE = CanonicalResource(kind=ResourceKind.FILE, identifier="/workspace/notes.txt")
+│ +WRITE_SCOPES = frozenset({"filesystem.write"})
+│ +DRAFT_SCOPES = frozenset({"demo.concat"})
+│ +MARKER = "SYNTHETIC-PRIVATE-APPROVAL-MARKER"
+│ +
+│ +
+│ +class Input(BaseModel):
+│ +    value: int
+│ +    note: str = ""
+│ +
+│ … omitted 711 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_approval_preview.py
+│ @@ -46,6 +46,7 @@
+│      ExecutionResult,
+│      ExactDispatchBinding,
+│      InProcessExecutionBoundary,
+│ +    canonical_json_digest,
+│  )
+│  from yantra.tools.policy import (
+│      CanonicalResource,
+│ tests/unit/test_v1_approval_preview.py
+│ @@ -239,9 +239,7 @@
+│          required_scopes=scopes,
+│          resource=resource,
+│          account=account,
+│ -        arguments_sha256=GrantProposal.model_fields["arguments_sha256"].annotation
+│ -        and __import__("yantra.tools.execution", fromlist=["canonical_json_digest"])
+│ -        .canonical_json_digest(arguments),
+│ +        arguments_sha256=canonical_json_digest(arguments),
+│      )
+│      sources = [GrantSource.OWNER, GrantSource.AGENT, GrantSource.TOOL]
+│      if account is not None:
+│ tests/unit/test_v1_approval_preview.py
+│ @@ -356,8 +356,9 @@
+│          account="acct-a",
+│      )
+│
+│ +    provider = SequenceProvider((call(arguments={"value": "007", "note": MARKER}),))
+│      result = await make_engine(
+│ -        SequenceProvider((call(arguments={"value": "007", "note": MARKER}),)),
+│ +        provider,
+│          executor,
+│          active=active,
+│          approval_provider=approvals,
+│ tests/unit/test_v1_approval_preview.py
+│ @@ -406,15 +406,18 @@
+│      trace_text = "\n".join(repr(entry) for entry in result.trace)
+│      assert MARKER not in trace_text
+│      assert digest not in trace_text
+│ -    tool_messages = [
+│ -        message
+│ -        for message in SequenceProvider  # deterministic offline model history
+│ -        for message in ()
+│ +
+│ +    # The advertised schema carries no preview or authority metadata, and the
+│ +    # model-facing tool observation never receives the preview or its digest.
+│ +    assert [schema.name for schema in provider.requests[0].tools] == [tool.name]
+│ +    tool_payloads = [
+│ +        message.tool_result
+│ +        for message in provider.requests[-1].messages
+│ +        if message.role == MessageRole.TOOL
+│      ]
+│ -    del tool_messages
+│ -    for request_seen in approvals.requests:
+│ -        assert request_seen.preview is not None
+│ -    assert [schema.name for schema inSequenceProvider] if False else True
+│ +    assert tool_payloads
+│ +    assert MARKER not in repr(tool_payloads)
+│ +    assert digest not in repr(tool_payloads)
+│
+│
+│  def test_preview_is_bounded_and_printable() -> None:
+│ tests/unit/test_v1_approval_preview.py
+│ @@ -762,7 +762,10 @@
+│          arguments_sha256="a" * 64,
+│      )
+│      decision = ExactGrantEvaluator().evaluate(
+│ -        GrantRequest(proposal=unbound), resolution(tool, arguments).authority
+│ +        GrantRequest(proposal=unbound),
+│ +        resolution(
+│ +            tool, arguments, effect=EffectClass.READ, scopes=frozenset()
+│ +        ).authority,
+│      )
+│      return ExactDispatchBinding(
+│          principal_id=PRINCIPAL,
+│ @@ -779,8 +782,7 @@
+│      preview = compose_approval_preview(
+│          definition=tool,
+│          validated_arguments=Input(value=7),
+│ -        invocation_id=binding.decision.proposal_digest
+│ -        and uuid4(),
+│ +        invocation_id=uuid4(),
+│          arguments_sha256=binding.proposal.arguments_sha256,
+│          expires_at=datetime.now(UTC) + timedelta(minutes=1),
+│          exact_binding=binding,
+│ docs/architecture/exact-tool-dispatch.md
+│ @@ -1,7 +1,8 @@
+│  # Exact tool dispatch binding
+│
+│  Status: implemented and tested for the engine's in-process dispatch path.
+│ -Durable dispatch claims and effect-journal settlement remain future work (P05).
+│ +Durable dispatch claims, durable approval settlement and effect-journal
+│ +settlement remain future work (P05).
+│
+│  This document describes how the agent engine connects the opt-in exact-grant
+│  policy in `yantra.tools.policy` to a real tool invocation. It complements
+│ docs/architecture/exact-tool-dispatch.md
+│ @@ -72,6 +72,43 @@
+│  Approvals stay single-use and time-limited; the existing replay protection is
+│  unchanged.
+│
+│ +## Approval preview, approver identity and the pinned execution ID
+│ +
+│ +For every approval-suspended invocation the engine composes an
+│ +`ApprovalPreview` in trusted host code from the schema-validated argument
+│ +snapshot and, in exact mode, the immutable dispatch binding. The preview
+│ +carries:
+│ +
+│ +- the exact tool name and registered version;
+│ +- the exact effect class, resource kind, canonical resource, selected account,
+│ +  policy version and authority epoch in exact mode;
+│ +- the declared scopes and up to eight bounded, printable argument renderings;
+│ +- a host-authored consequence statement;
+│ +- the pinned execution identifier, the argument digest, the proposal digest in
+│ +  exact mode, and the expiry.
+│ +
+│ +`ApprovalRequest` additionally records the authenticated owner, tenant and
+│ +instance for the run. The preview is transient and private to the
+│ +`ApprovalProvider` callback: it is never placed in a model prompt, tool
+│ +observation, trace entry, telemetry event or debug output, so
+│ +`format_run_result` contains no preview text, approval identifier or digest.
+│ +
+│ +An `ApprovalDecision` may assert the authenticated approver identity (owner,
+│ +tenant and instance together), the pinned execution identifier and the
+│ +`preview_sha256` the approver was shown. When a decision supplies any of these,
+│ +the engine and the atomic in-memory store both require them to match the stored
+│ +request; a mismatch fails with `tool_approval_mismatched` (trace outcome
+│ +`approver_binding`). A decision that omits them keeps the previous behavior:
+│ +the callback itself is the trusted in-process boundary. Hosts that need
+│ +approver attribution should always supply the full identity and preview
+│ +digest.
+│ +
+│ +The execution identifier generated for the approval request is the same value
+│ +embedded in the signed dispatch claim, so a claim cannot be minted for a
+│ +different execution than the one that was approved. Approval expiry is checked
+│ +when the callback returns and again immediately before the claim is minted,
+│ +after any scheduler or worker wait.
+│ +
+│  ## Failure behavior
+│
+│  Configured exact mode fails closed and never falls back to legacy allow:
+│ docs/architecture/exact-tool-dispatch.md
+│ @@ -140,6 +140,15 @@
+│    requirements surviving an exact allow;
+│  - sensitive overwrite requiring trusted approval and binding the exact decision
+│    into the approval request;
+│ +- an exact approval preview bound to the validated arguments, exact
+│ +  effect/resource/account/version, policy version and epoch, execution
+│ +  identifier, argument digest and expiry;
+│ +- matching approver identity and preview digest being accepted, and mismatched
+│ +  owner, tenant, execution identifier or digest failing closed;
+│ +- approval expiry being rechecked immediately before the claim, after a worker
+│ +  wait, and the claim reusing the approved execution identifier;
+│ +- preview text, approval identifiers and digests being absent from model-facing
+│ +  tool observations, provider schemas, trace entries and the rendered result;
+│  - a live epoch change during approval failing closed;
+│  - a rebinding between the last recheck and claim issuance failing closed;
+│  - external writes denied without durable dispatch even when the host asserts
+│ docs/architecture/exact-tool-dispatch.md
+│ @@ -167,6 +167,14 @@
+│    argument-dependent. A tool may be advertised and then denied before dispatch.
+│  - Grants, revocation epochs and durable storage are host state; the engine
+│    evaluates the snapshot the resolver returns at each revalidation.
+│ +- The approval store is process-local and in memory. Approvals are invalid on
+│ +  restart, and there is no durable approval settlement or bridge to another
+│ +  process. External write and destructive effects remain denied until P05.
+│ +- Approver identity and `preview_sha256` are optional on `ApprovalDecision` so
+│ +  established trusted in-process callbacks keep working. A host that omits them
+│ +  gets no authenticated approver attribution or preview acknowledgement.
+│ +- The preview inherits the trusted resolver's choice of effect class, resource
+│ +  and account; a misclassifying host resolver is a trusted-host defect.
+│  - No durable claim, effect journal or outcome reconciliation exists yet (P05).
+│  - Only the in-process engine path is covered; worker and subprocess dispatch
+│    inherit the same claim verification but were not exercised here.
+│ tests/unit/test_v1_approval_preview.py
+│ @@ -488,15 +488,10 @@
+│
+│  @pytest.mark.asyncio
+│  @pytest.mark.parametrize(
+│ -    ("variant", "expected_outcome"),
+│ -    [
+│ -        ("other_principal", "approver_binding"),
+│ -        ("other_tenant", "approver_binding"),
+│ -        ("other_execution", "approver_binding"),
+│ -        ("wrong_digest", "approver_binding"),
+│ -    ],
+│ +    "variant",
+│ +    ["other_principal", "other_tenant", "other_execution", "wrong_digest"],
+│  )
+│ -async def test_mismatched_approver_binding_is_denied(variant: str, expected_outcome: str) -> None:
+│ +async def test_mismatched_approver_binding_is_denied(variant: str) -> None:
+│      invoked: list[int] = []
+│
+│      def handler(arguments: Input) -> Output:
+│ tests/unit/test_v1_approval_preview.py
+│ @@ -535,7 +535,7 @@
+│      assert invoked == []
+│      assert result.tool_results[0].result["error_code"] == "tool_approval_mismatched"
+│      outcomes = [entry.outcome for entry in result.trace if entry.event == "approval_mismatched"]
+│ -    assert expected_outcome in outcomes
+│ +    assert outcomes == ["approver_binding"]
+│
+│
+│  @pytest.mark.asyncio
+Implemented the P04 process-local approval contract. No commit, push or deploy; `dream_build.md` and other lanes' files untouched.
+
+Changed files (all in scope)
+
+1. src/yantra/tools/approvals.py
+   - New immutable, bounded `ApprovalPreview` + `ApprovalPreviewArgument` (max 8 fields, 200 chars each, printable only, host-authored consequence text, exact effect/resource/account/version/policy-version/epoch/proposal digest when exact mode is active).
+   - `compose_approval_preview(...)` builds the preview in trusted host code from the schema-validated argument snapshot; `approval_preview_digest(...)` returns a versioned canonical digest over it.
+   - `ApprovalRequest` gained optional `owner_id`/`tenant_id`/`instance_id`/`preview`, an `execution_id` alias for the pinned `invocation_id`, and a validator that the preview binds this invocation (execution ID, argument digest, expiry) and the identity is all-or-nothing.
+   - `ApprovalDecision` gained optional full approver identity, `execution_id` and `preview_sha256` echoes (all-or-nothing identity validation).
+   - `InMemoryApprovalStore.consume` now also requires any asserted approver identity, execution ID and preview digest to match the stored request, still atomically single-use. Legacy requests/decisions without the new fields behave exactly as before.
+
+2. src/yantra/tools/execution.py
+   - `ExecutionAuthorizationAuthority.issue(..., execution_id=...)` mints the claim with the identifier already used by the approval; omitted for legacy flows it keeps generating a fresh UUID.
+
+3. src/yantra/runtime/engine.py
+   - Approval requests are composed with a fresh single execution ID, the authenticated owner/tenant/instance and the bounded preview built from the same validated snapshot the executor runs.
+   - Decisions that assert an approver identity, execution ID or preview digest are checked against the authenticated principal and stored request; mismatches return `tool_approval_mismatched` with trace outcome `approver_binding`.
+   - The signed claim reuses the approved execution ID, and approval expiry is rechecked in `dispatch_is_stale` immediately before the claim (now also for approved legacy tool calls without an exact binding).
+   - External-write/destructive effects remain denied before approval (no P05 journal).
+
+4. tests/unit/test_v1_approval_preview.py (new, 14 tests)
+   - Exact preview bound to validated values (raw "007" renders as validated 7), exact effect/resource/account/version/policy/epoch/digest/expiry, execution ID shared by preview, request and claim; preview/digest/request ID/authorization digest absent from rendered result, trace and model-facing tool payload/schema.
+   - Bounded/printable preview; request rejects a preview bound to another invocation or digest.
+   - Mismatched approver principal, tenant, execution ID and preview digest each denied; matching identity accepted; legacy identity-less callback still works.
+   - Approval expiry rechecked after a worker-permit wait before the claim -> `tool_authorization_stale`, permit released.
+   - Store redeems extended bindings once and rejects mismatches; partial approver identity rejected.
+
+5. docs/architecture/exact-tool-dispatch.md
+   - New section on preview composition/privacy, approver identity and digest validation, the pinned execution ID and expiry recheck; updated status, test coverage list and known limitations (process-local store, optional identity echo, resolver trust).
+
+Checks actually run (macOS, uv)
+
+- `uv run ruff check src tests/unit/test_v1_approval_preview.py` — pass.
+- `uv run ruff format --check src tests/unit/test_v1_approval_preview.py` — pass.
+- `uv run pyright` (strict, `include = ["src"]`) — 0 errors/warnings.
+- Focused: `test_v1_approval_preview.py`, `test_v1_exact_dispatch.py`, `test_tool_policy.py`, `test_v1_engine_reservations.py`, `test_execution_boundary.py`, `test_agent_engine.py` — 138 passed.
+- Full suite: `uv run pytest -q` — 1169 passed at the time of the run.
+- Note: repo-wide `ruff check .` currently flags I001 in `tests/unit/test_v1_workspace_tools.py`, an untracked file from another active lane. I did not modify it; my files pass individually.
+
+Assumptions (conservative reading)
+
+- Approver identity and `preview_sha256` are optional on `ApprovalDecision`; requiring them would break the existing trusted in-process exact-dispatch tests, so they are validated whenever asserted and documented as a limitation.
+- The brief's "exact source/account" is implemented as exact effect class, resource, account, tool version, policy version and authority epoch; the evaluator does not expose per-source grant lists, so no source enumeration is fabricated.
+- Preview argument values are rendered from the validated model (not raw model text); raw text is still what the argument digest covers.
+- Invalid arguments on an approval-required legacy call now fail earlier as `tool_approval_invalid` instead of reaching the executor, since the preview must be composed from a validated invocation.
+
+Remaining durable approval work
+
+- Durable approval settlement / restart-safe store; approvals remain process-local and invalid on restart.
+- Durable dispatch claim and effect journal (P05) before external-write/destructive dispatch.
+- Required (not optional) authenticated approver identity/preview acknowledgement once legacy callbacks are migrated; device/channel policy beyond owner/tenant/instance.
+
+LANE NOTES (for orchestrator review)
+
+- `ApprovalPreview`, `compose_approval_preview`, `approval_preview_digest` are importable from `yantra.tools.approvals` but not re-exported from `yantra.tools.__init__` (out of scope).
+- Another lane is concurrently modifying `docs/architecture/scoped-workspace.md`, `src/yantra/tools/workspace_tools.py`, `docs/review/`, and `PROGRESS.md`; I touched none of them.
+- The untracked `tests/unit/test_v1_workspace_tools.py` ruff failure belongs to that lane.
+
+session_id: local-1d52ee16d5a8f59db3d6b8e0d757473a937785c21ae11e342c74004c5f30baeb
+EXIT=0

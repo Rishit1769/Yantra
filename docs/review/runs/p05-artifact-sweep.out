@@ -1,0 +1,960 @@
+FORCE lane artifact-persistence resuming local-a23e963491262249455f2ec22ca9f7597959af12bdc72e9a9ba77a65697319cb
+↻ Resumed session local-a23e963491262249455f2ec22ca9f7597959af12bdc72e9a9ba77a65697319cb (1 user message, 103 total messages)
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -78,9 +78,11 @@
+│  import errno as errno_module
+│  import hashlib
+│  import os
+│ +import re
+│  import stat as stat_module
+│  import threading
+│  from dataclasses import dataclass
+│ +from datetime import UTC, datetime
+│  from pathlib import Path
+│  from typing import Final, NoReturn
+│  from uuid import uuid4
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -108,6 +108,9 @@
+│  _HEX_DIGITS: Final = frozenset("0123456789abcdef")
+│  _DIGEST_LENGTH: Final = 64
+│  _PRIVATE_WRITE_BITS: Final = 0o022
+│ +_PRIVATE_ENTRY_BITS: Final = 0o077
+│ +_STAGE_NAME: Final = re.compile(r"\.stage-[0-9a-f]{32}\.partial")
+│ +_DIGEST_NAME: Final = re.compile(r"[0-9a-f]{2}/[0-9a-f]{64}|[0-9a-f]{64}")
+│
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -110,7 +110,8 @@
+│  _PRIVATE_WRITE_BITS: Final = 0o022
+│  _PRIVATE_ENTRY_BITS: Final = 0o077
+│  _STAGE_NAME: Final = re.compile(r"\.stage-[0-9a-f]{32}\.partial")
+│ -_DIGEST_NAME: Final = re.compile(r"[0-9a-f]{2}/[0-9a-f]{64}|[0-9a-f]{64}")
+│ +_DIGEST_ENTRY: Final = re.compile(r"[0-9a-f]{64}")
+│ +_PARTITION_ENTRY: Final = re.compile(r"[0-9a-f]{2}")
+│
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -892,6 +892,227 @@
+│                  os.close(root_fd)
+│
+│
+│ +# ---------------------------------------------------------------------------
+│ +# Sweeper: read/remove-only companion for bounded physical cleanup.
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class StagedFileEntry:
+│ +    """One validated staging file an unfinished publication left behind."""
+│ +
+│ +    name: str
+│ +    size_bytes: int
+│ +    modified_at: datetime
+│ +    device: int
+│ +    inode: int
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class ContentFileEntry:
+│ +    """One validated content-addressed blob file, identified by exact digest."""
+│ +
+│ +    digest: str
+│ +    size_bytes: int
+│ +    modified_at: datetime
+│ +    device: int
+│ +    inode: int
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class StagedListing:
+│ +    """Bounded staging-directory observation; ``deferred`` names were skipped."""
+│ +
+│ +    entries: tuple[StagedFileEntry, ...]
+│ +    deferred: int
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class ContentListing:
+│ +    """Bounded content-store observation; ``deferred`` entries were skipped."""
+│ +
+│ +    entries: tuple[ContentFileEntry, ...]
+│ +    deferred: int
+│ +
+│ +
+│ +class ArtifactByteSweeper:
+│ +    """Bounded enumeration and unlink companion for one protected artifact root.
+│ +
+│ +    This is a trusted-host cleanup primitive, not an authority decision. It
+│ +    never enumerates recursively by path, never follows a symlink, never
+│ +    removes an unknown name, side file, non-regular entry or directory, and
+│ +    never creates, writes or replaces bytes. Every removal revalidates the
+│ +    recorded root, store and partition identities plus the exact node identity
+│ +    (device, inode, type, privacy, link count) immediately before the unlink.
+│ +
+│ +    It exposes only exact staging names (``.stage-<hex>.partial``) and exact
+│ +    content-address names (64 lowercase hex characters inside a two-character
+│ +    partition). Anything else is counted as deferred and left untouched.
+│ +    """
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        root: Path,
+│ +        *,
+│ +        identity: DirectoryIdentity,
+│ +        blob_identity: DirectoryIdentity,
+│ +        staging_identity: DirectoryIdentity,
+│ +    ) -> None:
+│ +        self._root = root
+│ +        self._identity = identity
+│ +        self._blob_identity = blob_identity
+│ +        self._staging_identity = staging_identity
+│ +
+│ +    @classmethod
+│ +    def open(cls, root: str | os.PathLike[str]) -> ArtifactByteSweeper:
+│ +        """Validate an existing protected store without creating anything."""
+│ +        capabilities = artifact_byte_capabilities()
+│ … omitted 149 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1474,6 +1474,154 @@
+│      return limit
+│
+│
+│ +def _require_sweep_limit(limit: int) -> int:
+│ +    if isinstance(limit, bool) or not isinstance(limit, int) or not 0 < limit <= 4096:
+│ +        raise ArtifactByteInvalidRequestError("sweep limit must be between 1 and 4096")
+│ +    return limit
+│ +
+│ +
+│ +def _sweep_mtime(observed: os.stat_result) -> datetime:
+│ +    return datetime.fromtimestamp(observed.st_mtime_ns / 1_000_000_000, tz=UTC)
+│ +
+│ +
+│ +def _validate_sweep_file(observed: os.stat_result, device: int, context: str) -> None:
+│ +    """Require one exact private single-link regular file on the store device."""
+│ +    if stat_module.S_ISLNK(observed.st_mode):
+│ +        raise ArtifactBytePathRejectedError(f"{context} refused a symlink")
+│ +    if not stat_module.S_ISREG(observed.st_mode):
+│ +        raise ArtifactByteChangedError(f"{context} found a non-regular file")
+│ +    if int(observed.st_dev) != device:
+│ +        raise ArtifactByteChangedError(f"{context} found a cross-device entry")
+│ +    if observed.st_mode & _PRIVATE_ENTRY_BITS:
+│ +        raise ArtifactBytePathRejectedError(f"{context} found a non-private file")
+│ +    if int(observed.st_nlink) != 1:
+│ +        raise ArtifactByteChangedError(f"{context} found a shared or linked file")
+│ +
+│ +
+│ +def _list_staged_entries(staging_fd: int, device: int, limit: int) -> StagedListing:
+│ +    entries: list[StagedFileEntry] = []
+│ +    deferred = 0
+│ +    scanned = 0
+│ +    for name in sorted(os.listdir(staging_fd)):
+│ +        if len(entries) >= limit or scanned >= limit * 8:
+│ +            break
+│ +        scanned += 1
+│ +        if _STAGE_NAME.fullmatch(name) is None:
+│ +            deferred += 1
+│ +            continue
+│ +        try:
+│ +            observed = _stat(name, dir_fd=staging_fd, follow_symlinks=False)
+│ +        except FileNotFoundError:
+│ +            continue
+│ +        except OSError as exc:
+│ +            _raise_os_error(exc, "inspecting a staged orphan")
+│ +        try:
+│ +            _validate_sweep_file(observed, device, "staged orphan cleanup")
+│ +        except ArtifactByteError:
+│ +            deferred += 1
+│ +            continue
+│ +        entries.append(
+│ +            StagedFileEntry(
+│ +                name=name,
+│ +                size_bytes=int(observed.st_size),
+│ +                modified_at=_sweep_mtime(observed),
+│ +                device=int(observed.st_dev),
+│ +                inode=int(observed.st_ino),
+│ +            )
+│ +        )
+│ +    return StagedListing(entries=tuple(entries), deferred=deferred)
+│ +
+│ +
+│ +def _list_content_entries(blob_fd: int, device: int, limit: int) -> ContentListing:
+│ +    entries: list[ContentFileEntry] = []
+│ +    deferred = 0
+│ +    scanned = 0
+│ +    for prefix in sorted(os.listdir(blob_fd)):
+│ +        if len(entries) >= limit or scanned >= limit * 8:
+│ +            break
+│ +        scanned += 1
+│ +        if _PARTITION_ENTRY.fullmatch(prefix) is None:
+│ +            deferred += 1
+│ +            continue
+│ +        partition_fd = _open_existing_partition(blob_fd, prefix, device)
+│ +        if partition_fd is None:
+│ +            continue
+│ +        try:
+│ +            for name in sorted(os.listdir(partition_fd)):
+│ +                if len(entries) >= limit or scanned >= limit * 8:
+│ … omitted 76 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1657,9 +1657,14 @@
+│      "ArtifactByteSizeMismatchError",
+│      "ArtifactByteStager",
+│      "ArtifactByteStateError",
+│ +    "ArtifactByteSweeper",
+│ +    "ArtifactByteUnsupportedError",
+│      "ArtifactByteUnavailableError",
+│ -    "ArtifactByteUnsupportedError",
+│ +    "ContentFileEntry",
+│ +    "ContentListing",
+│      "DirectoryIdentity",
+│ +    "StagedFileEntry",
+│ +    "StagedListing",
+│      "artifact_byte_capabilities",
+│      "stage_artifact_bytes_async",
+│  ]
+│ src/yantra/storage/artifact_leases.py
+│ @@ -510,32 +510,89 @@
+│      no reference declares an unproven deletion dependency. Returns a bounded
+│      verdict plus an evidence digest; never removes bytes and never discloses
+│      another principal's references or counts.
+│ +
+│ +    A sweep that already holds a stronger writer transaction should call
+│ +    :func:`evaluate_artifact_cleanup_eligibility_in_transaction` instead, so
+│ +    the same evidence is rechecked inside that exclusive boundary.
+│      """
+│      canonical = _require_digest(digest)
+│      grace = _require_grace(orphan_grace)
+│      observed_at = _require_utc("now", now)
+│      try:
+│          with _immediate_transaction(connection, "evaluating artifact cleanup eligibility"):
+│ -            references = _fetch_reference_rows(connection, canonical)
+│ -            leases = _fetch_lease_rows(connection, canonical)
+│ -            blockers = _blockers(references, leases, now=observed_at, grace=grace)
+│ -            return ArtifactCleanupEligibility(
+│ +            return evaluate_artifact_cleanup_eligibility_in_transaction(
+│ +                connection,
+│                  digest=canonical,
+│ -                observed_at=observed_at,
+│ -                blockers=blockers,
+│ -                evidence_digest=_evidence_digest(
+│ -                    digest=canonical,
+│ -                    observed_at=observed_at,
+│ -                    grace=grace,
+│ -                    references=references,
+│ -                    leases=leases,
+│ -                    blockers=blockers,
+│ -                ),
+│ +                orphan_grace=grace,
+│ +                now=observed_at,
+│              )
+│      except sqlite3.OperationalError:
+│          raise ArtifactLeaseError("artifact cleanup eligibility is unavailable") from None
+│      except sqlite3.Error:
+│          raise ArtifactLeaseError("artifact cleanup eligibility failed") from None
+│ +
+│ +
+│ +def evaluate_artifact_cleanup_eligibility_in_transaction(
+│ +    connection: sqlite3.Connection,
+│ +    *,
+│ +    digest: str,
+│ +    orphan_grace: timedelta,
+│ +    now: datetime,
+│ +) -> ArtifactCleanupEligibility:
+│ +    """Recompute the cleanup verdict inside a caller-held writer transaction.
+│ +
+│ +    The caller must already hold an exclusive write boundary that prevents a
+│ +    compliant publication, tombstone or lease write from committing. This
+│ +    function performs no writes and starts no transaction of its own; it is the
+│ +    exact same evidence calculation as
+│ +    :func:`evaluate_artifact_cleanup_eligibility`. Undecodable stored evidence
+│ +    raises :class:`ArtifactLeaseIntegrityError` so cleanup defers rather than
+│ +    treating a corrupt row as absent.
+│ +    """
+│ +    canonical = _require_digest(digest)
+│ +    grace = _require_grace(orphan_grace)
+│ +    observed_at = _require_utc("now", now)
+│ +    try:
+│ +        references = _fetch_reference_rows(connection, canonical)
+│ +        leases = _fetch_lease_rows(connection, canonical)
+│ +        blockers = _blockers(references, leases, now=observed_at, grace=grace)
+│ +        return ArtifactCleanupEligibility(
+│ +            digest=canonical,
+│ +            observed_at=observed_at,
+│ +            blockers=blockers,
+│ +            evidence_digest=_evidence_digest(
+│ +                digest=canonical,
+│ +                observed_at=observed_at,
+│ +                grace=grace,
+│ +                references=references,
+│ +                leases=leases,
+│ +                blockers=blockers,
+│ +            ),
+│ +        )
+│ +    except sqlite3.Error:
+│ +        raise ArtifactLeaseError("artifact cleanup eligibility failed") from None
+│ … omitted 25 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1475,7 +1475,7 @@
+│
+│
+│  def _require_sweep_limit(limit: int) -> int:
+│ -    if isinstance(limit, bool) or not isinstance(limit, int) or not 0 < limit <= 4096:
+│ +    if isinstance(limit, bool) or limit < 1 or limit > 4096:
+│          raise ArtifactByteInvalidRequestError("sweep limit must be between 1 and 4096")
+│      return limit
+│
+│ src/yantra/storage/artifact_leases.py
+│ @@ -873,7 +873,9 @@
+│      "MAX_ORPHAN_GRACE",
+│      "acquire_artifact_lease",
+│      "ensure_artifact_lease_schema",
+│ +    "artifact_digest_has_live_lease",
+│      "evaluate_artifact_cleanup_eligibility",
+│ +    "evaluate_artifact_cleanup_eligibility_in_transaction",
+│      "get_artifact_lease",
+│      "release_artifact_lease",
+│  ]
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1074,7 +1074,20 @@
+│          removed. Partition, store and root directories are flushed before the
+│          call returns; a missing entry is reported, not recreated.
+│          """
+│ -        digest = _require_digest(entry.digest)
+│ +        return self._remove_digest(entry.digest, expected=(entry.device, entry.inode))
+│ +
+│ +    def remove_content_digest(self, digest: str) -> bool:
+│ +        """Remove one blob by exact digest after revalidating its node.
+│ +
+│ +        Used when cleanup selected a digest from committed metadata rather
+│ +        than from a prior directory listing. The entry is still revalidated
+│ +        (type, privacy, device, link count) immediately before the unlink; no
+│ +        caller-supplied path or name is accepted.
+│ +        """
+│ +        return self._remove_digest(digest, expected=None)
+│ +
+│ +    def _remove_digest(self, digest: str, *, expected: tuple[int, int] | None) -> bool:
+│ +        canonical = _require_digest(digest)
+│          root_fd = _open_root_verified(self._root, self._identity)
+│          try:
+│              blob_fd = _open_verified_directory(
+│ @@ -1085,16 +1098,16 @@
+│              )
+│              try:
+│                  partition_fd = _open_existing_partition(
+│ -                    blob_fd, digest[:2], self._identity.device
+│ +                    blob_fd, canonical[:2], self._identity.device
+│                  )
+│                  if partition_fd is None:
+│                      return False
+│                  try:
+│                      removed = _remove_verified_entry(
+│                          partition_fd,
+│ -                        digest,
+│ -                        device=entry.device,
+│ -                        inode=entry.inode,
+│ +                        canonical,
+│ +                        device=self._identity.device,
+│ +                        inode=None if expected is None else expected[1],
+│                          context="removing an artifact blob",
+│                      )
+│                      if removed:
+│ @@ -1103,6 +1116,9 @@
+│                          )
+│                          _fsync_directory(
+│                              blob_fd, "flushing the artifact store directory after cleanup"
+│ +                        )
+│ +                        _fsync_directory(
+│ +                            root_fd, "flushing the artifact root after cleanup"
+│                          )
+│                      return removed
+│                  finally:
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1595,12 +1595,19 @@
+│      return ContentListing(entries=tuple(entries), deferred=deferred)
+│
+│
+│ +def _flush_directory(fd: int, context: str) -> None:
+│ +    try:
+│ +        _fsync(fd)
+│ +    except OSError:
+│ +        raise ArtifactByteIOError(f"{context} failed") from None
+│ +
+│ +
+│  def _remove_verified_entry(
+│      dir_fd: int,
+│      name: str,
+│      *,
+│      device: int,
+│ -    inode: int,
+│ +    inode: int | None,
+│      context: str,
+│  ) -> bool:
+│      """Unlink one exact, revalidated node; false when it is already absent."""
+│ @@ -1611,7 +1618,7 @@
+│      except OSError as exc:
+│          _raise_os_error(exc, context)
+│      _validate_sweep_file(observed, device, context)
+│ -    if (int(observed.st_dev), int(observed.st_ino)) != (device, inode):
+│ +    if inode is not None and int(observed.st_ino) != inode:
+│          raise ArtifactByteChangedError(f"{context} refused a replaced entry")
+│      flags = os.O_RDONLY | os.O_NOFOLLOW
+│      if hasattr(os, "O_CLOEXEC"):
+│ @@ -1625,7 +1632,7 @@
+│      try:
+│          opened = _fstat(opened_fd)
+│          _validate_sweep_file(opened, device, context)
+│ -        if (int(opened.st_dev), int(opened.st_ino)) != (device, inode):
+│ +        if inode is not None and int(opened.st_ino) != inode:
+│              raise ArtifactByteChangedError(f"{context} refused a replaced entry")
+│      finally:
+│          os.close(opened_fd)
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1060,7 +1060,7 @@
+│                      inode=entry.inode,
+│                      context="removing a staged orphan",
+│                  )
+│ -                _fsync_directory(staging_fd, "flushing the staging directory after cleanup")
+│ +                _flush_directory(staging_fd, "flushing the staging directory after cleanup")
+│                  return removed
+│              finally:
+│                  os.close(staging_fd)
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1111,13 +1111,13 @@
+│                          context="removing an artifact blob",
+│                      )
+│                      if removed:
+│ -                        _fsync_directory(
+│ +                        _flush_directory(
+│                              partition_fd, "flushing the content-address partition after cleanup"
+│                          )
+│ -                        _fsync_directory(
+│ +                        _flush_directory(
+│                              blob_fd, "flushing the artifact store directory after cleanup"
+│                          )
+│ -                        _fsync_directory(
+│ +                        _flush_directory(
+│                              root_fd, "flushing the artifact root after cleanup"
+│                          )
+│                      return removed
+│ src/yantra/storage/artifact_cleanup.py
+│ @@ -0,0 +1,422 @@
+│ +"""Bounded local artifact sweep for orphan bytes and eligible tombstones.
+│ +
+│ +Scope
+│ +-----
+│ +This module is the cleanup half of the approved artifact transaction protocol
+│ +(dream_build.md §12.1, §12.8). One call:
+│ +
+│ +* takes an exclusive writer transaction on the shared single-writer SQLite
+│ +  connection, so no compliant publication, tombstone or lease acquisition can
+│ +  commit while deletion decisions are made and applied;
+│ +* reclaims completed-but-uncommitted staging files (``.stage-*
+│ +  .partial``) only when their protected entry is older than the caller's
+│ +  grace, no metadata row references the digest they could have published, and
+│ +  no live lease protects any related content;
+│ +* reclaims content-addressed blobs only when the store-wide cleanup verdict for
+│ +  that exact digest is eligible: at least one tombstone, no active reference
+│ +  from any owner or tenant, no live lease, every tombstone older than the
+│ +  grace, and no declared deletion dependency (those stay unproven);
+│ +* treats a blob with no metadata row as an orphan and removes it only when its
+│ +  exact protected entry is older than the grace and no live lease exists for
+│ +  that digest;
+│ +* removes nothing when the layout, a directory identity, a partition, a node
+│ +  identity or the privacy/type/link-count checks fail. Unknown names, side
+│ +  files, directories and symlinks are deferred, never removed;
+│ +* keeps tombstone metadata rows forever: the database is the durable record of
+│ +  what was deleted, so a crash between unlink and the next sweep is retried
+│ +  against the same tombstone.
+│ +
+│ +Trust boundary
+│ +--------------
+│ +* The protected artifact root and the shared writer are host-bound once at
+│ +  composition. The sweep accepts no path, root, principal, digest list,
+│ +  callback or authority; only a bounded grace and batch limit.
+│ +* The trusted clock is sampled on the writer thread inside the command. The
+│ +  caller cannot supply, age or backdate ``now``.
+│ +* Report values are counts, the observation time, the applied bounds and one
+│ +  evidence digest. No path, digest, owner, tenant, lease id or artifact id is
+│ +  disclosed.
+│ +* Eligibility reuses the same store-wide evidence calculation the lease module
+│ +  exposes; undecodable metadata or lease evidence is treated as a blocker and
+│ +  defers cleanup instead of being read as absent.
+│ +
+│ +What this module deliberately does not claim
+│ +--------------------------------------------
+│ +* It does not schedule itself, run periodically, contact another process or
+│ +  service, or change backup/restore. It is blocking and runs on the writer
+│ +  lane; callers invoke it explicitly with a bounded batch.
+│ +* It does not decrement a space accounting ledger, rewrite metadata or revive
+│ +  tombstones. Physical deletion is final; the tombstone is retained.
+│ +* It cannot make a filesystem unlink atomic with a database commit. A crash
+│ +  after unlink but before the transaction ends leaves committed tombstones
+│ +  referencing absent bytes: reads are unavailable and the next sweep reports
+│ +  the entry as already absent. That is the conservative pending state.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import sqlite3
+│ +from collections.abc import Generator
+│ +from contextlib import contextmanager
+│ +from dataclasses import dataclass
+│ +from datetime import UTC, datetime, timedelta
+│ +from typing import Final
+│ +
+│ +from yantra.core.errors import StorageError
+│ +from yantra.core.serialization import canonical_json_digest
+│ +from yantra.storage.artifact_bytes import ArtifactByteSweeper
+│ +from yantra.storage.artifact_leases import (
+│ +    MAX_ORPHAN_GRACE,
+│ +    ArtifactLeaseError,
+│ +    ArtifactLeaseIntegrityError,
+│ +    artifact_digest_has_live_lease,
+│ +    evaluate_artifact_cleanup_eligibility_in_transaction,
+│ +)
+│ +
+│ +MAX_SWEEP_BATCH: Final = 4096
+│ +SWEEP_EVIDENCE_SCHEMA_VERSION: Final = "artifact.sweep/1"
+│ +
+│ … omitted 344 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/artifact_cleanup.py
+│ @@ -62,6 +62,8 @@
+│  from datetime import UTC, datetime, timedelta
+│  from typing import Final
+│
+│ +from pydantic import JsonValue
+│ +
+│  from yantra.core.errors import StorageError
+│  from yantra.core.serialization import canonical_json_digest
+│  from yantra.storage.artifact_bytes import ArtifactByteSweeper
+│ src/yantra/storage/artifact_cleanup.py
+│ @@ -200,7 +200,7 @@
+│      counters = _Counters()
+│      try:
+│          with _exclusive_transaction(connection):
+│ -            _sweep_staged(connection, sweeper, observed_at=observed_at, grace=grace,
+│ +            _sweep_staged(sweeper, observed_at=observed_at, grace=grace,
+│                            limit=bound, counters=counters)
+│              _sweep_tombstones(connection, sweeper, observed_at=observed_at, grace=grace,
+│                                limit=bound, counters=counters)
+│ src/yantra/storage/artifact_cleanup.py
+│ @@ -250,7 +250,6 @@
+│
+│
+│  def _sweep_staged(
+│ -    connection: sqlite3.Connection,
+│      sweeper: ArtifactByteSweeper,
+│      *,
+│      observed_at: datetime,
+│ @@ -258,7 +257,6 @@
+│      limit: int,
+│      counters: _Counters,
+│  ) -> None:
+│ -    del connection  # staging files have no metadata reference by construction
+│      listing = sweeper.list_staged(limit=limit)
+│      counters.deferred += listing.deferred
+│      cutoff = observed_at - grace
+│ @@ -267,11 +265,7 @@
+│          if entry.modified_at > cutoff or counters.removals >= limit:
+│              counters.retained += 1
+│              continue
+│ -        try:
+│ -            removed = sweeper.remove_staged(entry)
+│ -        except ArtifactLeaseError:  # pragma: no cover - lease errors are DB-side
+│ -            counters.retained += 1
+│ -            continue
+│ +        removed = sweeper.remove_staged(entry)
+│          if removed:
+│              counters.removed_orphans += 1
+│          else:
+│ src/yantra/storage/artifact_cleanup.py
+│ @@ -393,7 +393,7 @@
+│      limit: int,
+│      counters: _Counters,
+│  ) -> str:
+│ -    document: dict[str, object] = {
+│ +    document: dict[str, JsonValue] = {
+│          "observed_at": observed_at.astimezone(UTC).isoformat(),
+│          "orphan_grace_microseconds": grace // timedelta(microseconds=1),
+│          "limit": limit,
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -83,6 +83,11 @@
+│      ArtifactByteReader,
+│      ArtifactByteReceipt,
+│      ArtifactByteStager,
+│ +    ArtifactByteSweeper,
+│ +)
+│ +from yantra.storage.artifact_cleanup import (
+│ +    ArtifactSweepReport,
+│ +    sweep_artifact_bytes,
+│  )
+│  from yantra.storage.artifact_leases import (
+│      ArtifactLease,
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -500,6 +500,7 @@
+│          clock: ArtifactClockSource | None,
+│          reader: ArtifactByteReader | None = None,
+│          authority_sampler: ArtifactAuthoritySampler | None = None,
+│ +        sweeper: ArtifactByteSweeper | None = None,
+│      ) -> None:
+│          self._engine = engine
+│          self._principal = principal
+│ @@ -507,6 +508,7 @@
+│          self._clock = clock
+│          self._reader = reader
+│          self._authority_sampler = authority_sampler
+│ +        self._sweeper = sweeper
+│
+│      def bind_verified_read(
+│          self,
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -534,6 +534,25 @@
+│              authority_sampler=(
+│                  self._authority_sampler if authority_sampler is None else authority_sampler
+│              ),
+│ +            sweeper=self._sweeper,
+│ +        )
+│ +
+│ +    def bind_sweep(self, *, sweeper: ArtifactByteSweeper) -> SQLiteArtifactStore:
+│ +        """Return a copy with the host-trusted cleanup primitive bound.
+│ +
+│ +        This is a trusted host-composition entry point. The sweeper must be
+│ +        opened over the same protected artifact root the host bound with the
+│ +        stager; ``sweep`` refuses a mismatched root. No sweep input accepts a
+│ +        path, principal, digest, callback or database handle.
+│ +        """
+│ +        return SQLiteArtifactStore(
+│ +            self._engine,
+│ +            self._principal,
+│ +            stager=self._stager,
+│ +            clock=self._clock,
+│ +            reader=self._reader,
+│ +            authority_sampler=self._authority_sampler,
+│ +            sweeper=sweeper,
+│          )
+│
+│      @property
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -757,6 +757,45 @@
+│
+│          return await self._engine.submit_read(operation)
+│
+│ +    async def sweep(
+│ +        self,
+│ +        *,
+│ +        orphan_grace: timedelta,
+│ +        limit: int,
+│ +    ) -> ArtifactSweepReport:
+│ +        """Run one bounded physical cleanup pass on the shared writer lane.
+│ +
+│ +        The trusted clock is sampled inside the writer command. Bytes are
+│ +        removed only after a store-wide eligibility recheck under an exclusive
+│ +        transaction that also excludes every compliant publication, tombstone
+│ +        and lease write; tombstones themselves stay durable. The result carries
+│ +        aggregate counts only, never paths, digests or another owner's data.
+│ +        """
+│ +        sweeper = self._sweeper
+│ +        if sweeper is None:
+│ +            raise ArtifactStoreUnavailableError(
+│ +                "no host artifact sweeper is configured for this store"
+│ +            )
+│ +        if self._clock is None:
+│ +            raise ArtifactStoreUnavailableError(
+│ +                "no host artifact clock is configured for this store"
+│ +            )
+│ +        if self._stager is not None and sweeper.directory != self._stager.directory:
+│ +            raise ArtifactStoreUnavailableError(
+│ +                "the artifact sweeper root differs from the configured artifact root"
+│ +            )
+│ +
+│ +        def operation(connection: sqlite3.Connection) -> ArtifactSweepReport:
+│ +            return sweep_artifact_bytes(
+│ +                connection,
+│ +                sweeper=sweeper,
+│ +                orphan_grace=orphan_grace,
+│ +                now=_trusted_now(self._clock),
+│ +                limit=limit,
+│ +            )
+│ +
+│ +        return await self._engine.submit_write(operation)
+│ +
+│      async def get_artifact(self, artifact_id: UUID) -> ArtifactMetadataRecord:
+│          """Return one active, scoped metadata record from the reader pool."""
+│          target = _require_artifact_id(artifact_id)
+│ tests/unit/test_v1_artifact_sweep.py
+│ @@ -0,0 +1,458 @@
+│ +"""Bounded artifact sweep over a real temporary SQLite writer and artifact root.
+│ +
+│ +Every fixture is a disposable local database and a private root under
+│ +``tmp_path`` with real staged bytes. The tests prove:
+│ +
+│ +* eligible old tombstones and old metadata-free orphans are physically
+│ +  removed while the durable tombstone rows stay;
+│ +* a newer orphan, an active duplicate, a live cross-owner lease and an
+│ +  unresolved deletion dependency all block physical deletion;
+│ +* non-conforming entries (symlink, side file, unknown partition name) are
+│ +  deferred and never removed;
+│ +* a replaced root or a non-regular node refuses the sweep;
+│ +* a missing blob is reported as already absent, and repeated sweeps are
+│ +  idempotent;
+│ +* the batch limit bounds each call; failure paths leave the conservative
+│ +  pending state intact.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import os
+│ +import sqlite3
+│ +from collections.abc import AsyncGenerator
+│ +from contextlib import asynccontextmanager
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification, Lineage, SourceKind
+│ +from yantra.storage.artifact_bytes import (
+│ +    ArtifactByteChangedError,
+│ +    ArtifactByteStager,
+│ +    ArtifactByteSweeper,
+│ +)
+│ +from yantra.storage.artifact_cleanup import ArtifactSweepReport
+│ +from yantra.storage.artifact_metadata import (
+│ +    ArtifactMetadataNotFound,
+│ +    ArtifactTombstoneReason,
+│ +)
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +from yantra.storage.sqlite_artifacts import ArtifactStoreUnavailableError
+│ +
+│ +SAMPLE = b"yantra artifact sweep fixture bytes"
+│ +ORPHAN = b"yantra artifact sweep orphan payload"
+│ +ORPHAN_TWO = b"yantra artifact sweep orphan payload two"
+│ +ORPHAN_THREE = b"yantra artifact sweep orphan payload three"
+│ +SAMPLE_DIGEST = hashlib.sha256(SAMPLE).hexdigest()
+│ +
+│ +OWNER = UUID("00000000-0000-4000-8000-0000000000a1")
+│ +TENANT = UUID("00000000-0000-4000-8000-0000000000a2")
+│ +OTHER_OWNER = UUID("00000000-0000-4000-8000-0000000000b1")
+│ +OTHER_TENANT = UUID("00000000-0000-4000-8000-0000000000b2")
+│ +ARTIFACT = UUID("00000000-0000-4000-8000-0000000000c1")
+│ +INSTANCE = UUID("00000000-0000-4000-8000-0000000000d1")
+│ +
+│ +REGISTERED_AT = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│ +GRACE = timedelta(hours=1)
+│ +
+│ +
+│ +def principal(*, owner: UUID = OWNER, tenant: UUID = TENANT) -> Principal:
+│ +    return Principal(
+│ +        owner_id=owner,
+│ +        tenant_id=tenant,
+│ +        instance_id=INSTANCE,
+│ +        channel="local",
+│ +        policy_ref="local:none",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +    )
+│ +
+│ +
+│ +def lineage(
+│ +    *,
+│ +    owner: UUID = OWNER,
+│ +    dependencies: tuple[str, ...] = (),
+│ … omitted 380 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_artifact_sweep.py
+│ @@ -354,12 +354,12 @@
+│      async with _opened(tmp_path) as (storage, root, clock):
+│          blob = _stage_orphan(root, ORPHAN)
+│          _age(blob, REGISTERED_AT - timedelta(hours=2))
+│ +        store = storage.artifacts.bind_sweep(sweeper=ArtifactByteSweeper.open(root))
+│          moved = tmp_path / "moved-root"
+│          os.rename(root, moved)
+│          _private_root(root)
+│
+│          clock.value = REGISTERED_AT
+│ -        store = storage.artifacts.bind_sweep(sweeper=ArtifactByteSweeper.open(root))
+│          with pytest.raises(ArtifactByteChangedError):
+│              await store.sweep(orphan_grace=GRACE, limit=8)
+│
+│ tests/unit/test_v1_artifact_sweep.py
+│ @@ -224,7 +224,7 @@
+│          assert report.removed_tombstoned == 1
+│          assert report.removed_orphans == 0
+│          assert not blob.exists()
+│ -        assert _metadata_rows(tmp_path / "artifacts.db") == [("tombstoned", 1)]
+│ +        assert _metadata_rows(tmp_path / "artifacts.db") == [("tombstoned", 2)]
+│          with pytest.raises(ArtifactMetadataNotFound):
+│              await storage.artifacts.get_artifact(ARTIFACT)
+│
+│ tests/unit/test_v1_artifact_sweep.py
+│ @@ -250,7 +250,7 @@
+│          assert _blob(root).exists()
+│          assert sorted(_metadata_rows(tmp_path / "artifacts.db")) == [
+│              ("active", 1),
+│ -            ("tombstoned", 1),
+│ +            ("tombstoned", 2),
+│          ]
+│
+│
+│ tests/unit/test_v1_artifact_sweep.py
+│ @@ -377,7 +377,7 @@
+│              await store.sweep(orphan_grace=GRACE, limit=8)
+│
+│          assert blob.is_dir()
+│ -        assert _metadata_rows(tmp_path / "artifacts.db") == [("tombstoned", 1)]
+│ +        assert _metadata_rows(tmp_path / "artifacts.db") == [("tombstoned", 2)]
+│
+│
+│  # ---------------------------------------------------------------------------
+│ tests/unit/test_v1_artifact_sweep.py
+│ @@ -405,7 +405,7 @@
+│          assert first.removed_tombstoned == 0
+│          assert second.removed_orphans == 0
+│          assert second.removed_tombstoned == 0
+│ -        assert _metadata_rows(tmp_path / "artifacts.db") == [("tombstoned", 1)]
+│ +        assert _metadata_rows(tmp_path / "artifacts.db") == [("tombstoned", 2)]
+│
+│
+│  @pytest.mark.asyncio
+│ docs/architecture/artifact-sweep.md
+│ @@ -0,0 +1,109 @@
+│ +# Bounded Artifact Sweep
+│ +
+│ +Status: implemented and tested for explicit, host-invoked cleanup over one
+│ +SQLite artifact store. No periodic scheduler, no transport, no restore or
+│ +backup change and no automatic runtime wiring exists.
+│ +
+│ +`yantra.storage.artifact_cleanup` implements the physical cleanup half of the
+│ +approved artifact transaction protocol (dream_build.md §12.1, §12.8):
+│ +tombstone metadata revokes access immediately, while bytes are removed only by
+│ +a later, explicit sweep that re-proves store-wide eligibility.
+│ +
+│ +## Two separate cases
+│ +
+│ +An **orphan** has bytes at a content address (or a staging file) but no
+│ +committed metadata row. It is removable only when the protected entry is older
+│ +than the caller's grace and no live lease exists for that digest anywhere in
+│ +the store. A completed publication whose metadata commit never happened is the
+│ +main source.
+│ +
+│ +A **tombstone** has a committed metadata row in state `tombstoned`. Its blob is
+│ +removable only when the store-wide cleanup verdict is eligible:
+│ +
+│ +* at least one reference exists;
+│ +* no `active` reference exists for that digest for **any** owner or tenant
+│ +  (deduplicated content may be shared);
+│ +* no live lease protects the digest;
+│ +* every tombstone is at least `orphan_grace` old;
+│ +* no reference declares a deletion dependency (dependencies remain unproven
+│ +  until a dedicated proof unit resolves them).
+│ +
+│ +An active duplicate anywhere therefore blocks removal even when the caller's
+│ +own reference is tombstoned. A live cross-owner lease blocks removal the same
+│ +way.
+│ +
+│ +## Exclusive boundary
+│ +
+│ +`SQLiteArtifactStore.sweep` runs `sweep_artifact_bytes` as one ordinary
+│ +`submit_write` command and opens `BEGIN EXCLUSIVE` around the whole pass. Every
+│ +compliant publication, tombstone, lease acquisition and lease release is
+│ +another writer command on the same bounded FIFO lane, so none can interleave
+│ +between the eligibility recheck and the unlink. The same evidence calculation
+│ +used by `evaluate_artifact_cleanup_eligibility` is re-run inside that boundary
+│ +via `evaluate_artifact_cleanup_eligibility_in_transaction`; no cached verdict
+│ +is trusted.
+│ +
+│ +## Filesystem rules
+│ +
+│ +`ArtifactByteSweeper` is a trusted-host, read/remove-only companion over the
+│ +same protected root the writer already opened:
+│ +
+│ +* only `.stage-<32 hex>.partial` names in `.staging` and 64-lowercase-hex names
+│ +  inside two-hex partitions under `artifacts` are candidates;
+│ +* each candidate must be a private (no group/world bits), single-link, regular
+│ +  file on the store device; the root, store, staging and partition directory
+│ +  identities are revalidated before every operation;
+│ +* symlinks, directories, side files, unknown partition names and non-private
+│ +  entries are deferred and never removed;
+│ +* the exact node identity is rechecked immediately before `unlink`; a replaced
+│ +  node refuses the removal; partition, store and root directories are flushed
+│ +  after each successful unlink;
+│ +* nothing is ever created, written, renamed or truncated.
+│ +
+│ +## Crash and retry behavior
+│ +
+│ +Tombstone rows are durable and never deleted. If a process stops after an
+│ +unlink but before the transaction ends, the row remains and the next sweep
+│ +finds the entry already absent and reports it as such; reads return the
+│ +unavailable-not-success outcome. If evidence is undecodable, the digest is
+│ +retained/deferred rather than treated as absent. If the layout or a node
+│ +identity changed, the sweep aborts with a typed error after rolling back the
+│ +(empty) database transaction; bytes not yet unlinked and all tombstones remain
+│ +for a later identical retry.
+│ +
+│ +## Report and trust boundary
+│ +
+│ +`ArtifactSweepReport` carries only:
+│ +
+│ +| Field | Meaning |
+│ … omitted 31 diff line(s) across 1 additional file(s)/section(s)
+Implemented the bounded local sweep within the allowed files. No commits/push, no edits to `sqlite.py`, backup, manifest, migrations or the concurrent engine work.
+
+Changed files
+
+  src/yantra/storage/artifact_bytes.py
+    - New `ArtifactByteSweeper` (trusted-host, read/remove-only) over the already-protected root: bounded `list_staged`, `list_content`, `remove_staged`, `remove_content`, `remove_content_digest`.
+    - Only `.stage-<32hex>.partial` names and exact 64-hex content names inside two-hex partitions are candidates. Every removal revalidates root/store/staging/partition identities plus node type, device, privacy bits and link count, reopens with `O_NOFOLLOW`, rechecks inode before `unlink`, and flushes partition/store/root. Unknown names, side files, symlinks and directories are deferred and never removed.
+    - New value types and exports; existing stager/reader APIs unchanged.
+
+  src/yantra/storage/artifact_leases.py
+    - Refactored the existing eligibility calculation into `evaluate_artifact_cleanup_eligibility_in_transaction` (same evidence, caller-held transaction); the public `evaluate_artifact_cleanup_eligibility` keeps its signature and now delegates.
+    - Added `artifact_digest_has_live_lease` as a store-wide yes/no probe for orphan cleanup. Existing behavior/API preserved.
+
+  src/yantra/storage/artifact_cleanup.py (new)
+    - `sweep_artifact_bytes`: one `BEGIN EXCLUSIVE` writer transaction; staged orphans, tombstoned blobs and metadata-free content orphans in three bounded phases; combined removal budget; aggregate sanitized `ArtifactSweepReport` with evidence digest; typed errors; undecodable evidence defers; no DB state changes, so failure rolls back to conservative pending state.
+
+  src/yantra/storage/sqlite_artifacts.py
+    - Constructor/binder `bind_sweep(sweeper=...)` host seam and `async sweep(orphan_grace=..., limit=...)` on the shared writer lane. Refuses an unbound sweeper, missing clock, or a sweeper root that differs from the configured artifact root. `bind_verified_read` now preserves the sweeper binding.
+
+  tests/unit/test_v1_artifact_sweep.py (new)
+    13 tests over real temporary SQLite + real artifact roots: old orphan removed; newer orphan survives; eligible tombstone removed with durable row retained and read becoming not-found; active cross-owner duplicate blocks; live cross-owner lease blocks; unresolved dependency blocks; symlink/side-file/unknown-name deferral; replaced-root refusal; directory-at-address refusal; missing blob reported and retry idempotent; batch limit enforced; unbound sweeper and mismatched root fail closed.
+
+  docs/architecture/artifact-sweep.md (new)
+    Status, orphan vs tombstone rules, exclusive boundary, filesystem rules, crash/retry pending state, sanitized report schema, deliberate limits (no scheduler, no sqlite.py wiring yet, no restore/backup change).
+
+Verification actually run
+
+  uv run pytest tests/unit/test_v1_artifact_sweep.py -q
+      -> 13 passed
+  uv run pytest test_v1_artifact_{sweep,bytes,metadata,read_leases,verified_read,
+       backup_manifest} + sqlite_artifact_{writer,reads} -q
+      -> 183 passed
+  uv run pytest test_storage, test_release_artifacts, test_v1_sqlite_{storage,
+       transitions,backup,migration_backup,critical_queue,reserve_writer,
+       wal_pressure}, test_v1_storage_transition_contract -q
+      -> 147 passed
+  uv run ruff check .                        -> All checks passed
+  uv run ruff format --check (scoped files)  -> 5 files already formatted
+  uv run pyright src/yantra/storage tests/unit/test_v1_artifact_sweep.py
+      -> 0 errors, 0 warnings
+
+  Full-repo `uv run pyright` currently reports 115 errors in
+  src/yantra/runtime/engine.py, which is dirty from a concurrent unrelated lane
+  (also adds runtime/checkpoint_runtime.py). I did not touch it; scoped storage
+  and sweep typing is clean.
+
+LANE NOTES
+
+  - Runtime host wiring remains open: `SQLiteStorage.artifacts` still binds only stager+clock. A host calls `storage.artifacts.bind_sweep(ArtifactByteSweeper.open(root))` before `sweep(...)`. Threading this through `SQLiteStorage.open`/the artifacts property belongs to the sqlite.py composition unit.
+  - Sweep is explicit, blocking and idempotent: one ordinary writer command with `BEGIN EXCLUSIVE`. A compliant publication/tombstone/lease write cannot interleave; WAL readers continue. Keep the batch small; the writer lane is held across unlink+fsync.
+  - `limit` bounds total physical deletions per call; already-absent tombstone candidates consume scan work but not the removal budget, so retries do not starve other tombstones.
+  - `ArtifactByteSweeper.open` requires the existing `.staging` and `artifacts` directories (created by the stager at open). It never creates them.
+  - Conservative refusals: non-private or non-regular 2-hex partitions abort the pass with a typed byte error; individual non-conforming filenames are merely deferred. Missing blobs are counted `already_absent`, not errors.
+  - Crash window: unlink is not atomic with the DB commit; tombstones are never deleted, so the next sweep converges. No metadata or migration change was made and no migration checksums changed.
+  - POSIX dir-relative/no-follow primitives are required; unsupported hosts fail closed at sweeper open. No Windows parity evidence recorded.
+
+session_id: local-a23e963491262249455f2ec22ca9f7597959af12bdc72e9a9ba77a65697319cb
+EXIT=0

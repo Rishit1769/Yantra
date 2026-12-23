@@ -1,0 +1,729 @@
+FORCE lane postgres-persistence resuming local-af09414ad372227527360902bede8634758d48e2ac172b468794cc229c64f171
+↻ Resumed session local-af09414ad372227527360902bede8634758d48e2ac172b468794cc229c64f171 (1 user message, 86 total messages)
+│ infra/persistence-service/src/contracts.ts
+│ @@ -1340,6 +1340,175 @@
+│    };
+│  }
+│
+│ +/**
+│ + * Durable effect-journal transaction B (dream_build.md 12.5, 13.4).
+│ + *
+│ + * Transaction A proves that one attempt was authorized; it never proves that
+│ + * anything was dispatched. Transaction B binds the exact persisted A claim by
+│ + * recomputing its canonical digest, revalidates the live policy, latest worker
+│ + * fence, approval consumption and run/claim deadlines against the database clock
+│ + * after every row lock, then redeems the single-use claim once and commits the
+│ + * durable outbound intent with one ordered event. The external network call is
+│ + * a separate step after this method returns; no executor, receipt or HTTP route
+│ + * lives here.
+│ + */
+│ +export const EFFECT_OUTBOUND_INTENT_SCHEMA_VERSION = "yantra.effect-outbound-intent.v1" as const;
+│ +export const EFFECT_REDEEMED_EVENT_TYPE = "effect.redeemed" as const;
+│ +/** Mirrors the Python effect contract's bounded attempt count. */
+│ +export const MAX_EFFECT_ATTEMPTS = 8;
+│ +
+│ +/**
+│ + * Trusted host input for one claim redemption. Every field is checked against
+│ + * the persisted A rows; the claim material is bound by the stored digest, so a
+│ + * changed claim UUID or lifetime cannot redeem.
+│ + */
+│ +export interface RedeemEffectClaimInput {
+│ +  readonly effectId: string;
+│ +  readonly runId: string;
+│ +  readonly taskId: string;
+│ +  /** Pre-provisioned tool execution whose PROPOSED state is the A intent. */
+│ +  readonly executionId: string;
+│ +  readonly invocationId: string;
+│ +  readonly approvalId: string;
+│ +  /** This unit redeems only attempt 1; later attempts need separate authority. */
+│ +  readonly attemptNumber: number;
+│ +  readonly proposalDigest: string;
+│ +  readonly policyVersion: string;
+│ +  readonly target: string;
+│ +  readonly operation: string;
+│ +  readonly accountRef?: string;
+│ +  readonly idempotencyRef: string;
+│ +  readonly leaseId: string;
+│ +  readonly fencingVersion: number;
+│ +  readonly workerId: string;
+│ +  readonly claim: EffectClaimMaterial;
+│ +  readonly eventId: string;
+│ +}
+│ +
+│ +/** Durable outbound intent committed before the external boundary is crossed. */
+│ +export interface StoredEffectOutboundIntent {
+│ +  readonly effectId: string;
+│ +  readonly invocationId: string;
+│ +  readonly attemptNumber: number;
+│ +  readonly claimDigest: string;
+│ +  readonly target: string;
+│ +  readonly operation: string;
+│ +  readonly idempotencyRef: string | null;
+│ +  readonly digest: string;
+│ +  readonly createdAt: string;
+│ +}
+│ +
+│ +/** Committed transaction-B result. No external call has started. */
+│ +export interface StoredRedeemedEffectClaim {
+│ +  readonly effectId: string;
+│ +  readonly effectState: "IN_PROGRESS";
+│ +  readonly attemptNumber: number;
+│ +  readonly invocationId: string;
+│ +  readonly executionId: string;
+│ +  readonly approvalId: string;
+│ +  readonly claimId: string;
+│ +  readonly dispatchClaimHash: string;
+│ +  readonly claimIssuedAt: string;
+│ +  readonly claimExpiresAt: string;
+│ +  readonly policyVersion: string;
+│ +  readonly proposalDigest: string;
+│ +  readonly target: string;
+│ +  readonly operation: string;
+│ +  readonly accountRef: string | null;
+│ … omitted 97 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -696,6 +696,7 @@
+│
+│    run      Run             @relation(fields: [runId, ownerId, tenantId], references: [runId, ownerId, tenantId], onDelete: Restrict)
+│    attempts EffectAttempt[]
+│ +  outboundIntents EffectOutboundIntent[]
+│
+│    @@unique([effectId, ownerId, tenantId])
+│    @@unique([ownerId, idempotencyRef])
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -728,6 +728,32 @@
+│    @@map("effect_attempt")
+│  }
+│
+│ +/// Durable outbound intent committed by transaction B before the external
+│ +/// boundary is crossed. One row per attempt: the unique attempt tuple makes a
+│ +/// second redemption impossible even if two callers race, and `intent_digest`
+│ +/// pins the canonical tuple so the intent cannot be re-pointed after commit.
+│ +model EffectOutboundIntent {
+│ +  outboundIntentId String   @id @map("outbound_intent_id") @db.Uuid
+│ +  effectId         String   @map("effect_id") @db.Uuid
+│ +  ownerId          String   @map("owner_id") @db.Uuid
+│ +  tenantId         String   @map("tenant_id") @db.Uuid
+│ +  attemptNumber    Int      @map("attempt_number")
+│ +  invocationId     String   @map("invocation_id") @db.Uuid
+│ +  claimDigest      String   @map("claim_digest")
+│ +  target           String   @map("target")
+│ +  operation        String   @map("operation")
+│ +  idempotencyRef   String?  @map("idempotency_ref")
+│ +  intentDigest     String   @map("intent_digest")
+│ +  createdAt        DateTime @map("created_at") @db.Timestamptz(6)
+│ +
+│ +  effect Effect @relation(fields: [effectId, ownerId, tenantId], references: [effectId, ownerId, tenantId], onDelete: Cascade)
+│ +
+│ +  @@unique([effectId, attemptNumber])
+│ +  @@unique([ownerId, invocationId])
+│ +  @@index([ownerId, createdAt])
+│ +  @@map("effect_outbound_intent")
+│ +}
+│ +
+│  /// Continuation state for a batched external response: which proposal position
+│  /// is next and whether a pending approval still blocks progress.
+│  model BatchContinuation {
+│ /Users/rishitsingh/.hermes/cache/scratch/pgprobe/createdb.mjs
+│ @@ -0,0 +1,15 @@
+│ +import { createRequire } from "node:module";
+│ +import path from "node:path";
+│ +
+│ +const [serviceDir, socketDir, database] = process.argv.slice(2);
+│ +const require = createRequire(path.join(serviceDir, "package.json"));
+│ +const { Client } = require("pg");
+│ +const admin = new Client({
+│ +  connectionString: `postgresql://fixture@localhost:55433/postgres?host=${encodeURIComponent(socketDir)}`,
+│ +});
+│ +await admin.connect();
+│ +try {
+│ +  await admin.query(`CREATE DATABASE "${database.replaceAll('"', '""')}"`);
+│ +} finally {
+│ +  await admin.end();
+│ +}
+│ /Users/rishitsingh/.hermes/cache/scratch/pgprobe/encode.mjs
+│ @@ -0,0 +1 @@
+│ +process.stdout.write(encodeURIComponent(process.argv[2]));
+│ infra/persistence-service/prisma/migrations/20261202040000_effect_outbound_intent/migration.sql
+│ @@ -0,0 +1,29 @@
+│ +-- CreateTable
+│ +CREATE TABLE "effect_outbound_intent" (
+│ +    "outbound_intent_id" UUID NOT NULL,
+│ +    "effect_id" UUID NOT NULL,
+│ +    "owner_id" UUID NOT NULL,
+│ +    "tenant_id" UUID NOT NULL,
+│ +    "attempt_number" INTEGER NOT NULL,
+│ +    "invocation_id" UUID NOT NULL,
+│ +    "claim_digest" TEXT NOT NULL,
+│ +    "target" TEXT NOT NULL,
+│ +    "operation" TEXT NOT NULL,
+│ +    "idempotency_ref" TEXT,
+│ +    "intent_digest" TEXT NOT NULL,
+│ +    "created_at" TIMESTAMPTZ(6) NOT NULL,
+│ +
+│ +    CONSTRAINT "effect_outbound_intent_pkey" PRIMARY KEY ("outbound_intent_id")
+│ +);
+│ +
+│ +-- CreateIndex
+│ +CREATE INDEX "effect_outbound_intent_owner_id_created_at_idx" ON "effect_outbound_intent"("owner_id", "created_at");
+│ +
+│ +-- CreateIndex
+│ +CREATE UNIQUE INDEX "effect_outbound_intent_effect_id_attempt_number_key" ON "effect_outbound_intent"("effect_id", "attempt_number");
+│ +
+│ +-- CreateIndex
+│ +CREATE UNIQUE INDEX "effect_outbound_intent_owner_id_invocation_id_key" ON "effect_outbound_intent"("owner_id", "invocation_id");
+│ +
+│ +-- AddForeignKey
+│ +ALTER TABLE "effect_outbound_intent" ADD CONSTRAINT "effect_outbound_intent_effect_id_owner_id_tenant_id_fkey" FOREIGN KEY ("effect_id", "owner_id", "tenant_id") REFERENCES "effect"("effect_id", "owner_id", "tenant_id") ON DELETE CASCADE ON UPDATE CASCADE;
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -40,6 +40,7 @@
+│    MessageRole,
+│    ProvenanceSource,
+│    RecordExecutionOutcomeInput,
+│ +  RedeemEffectClaimInput,
+│    RunState,
+│    RunTransitionInput,
+│    RunTransitionResult,
+│ @@ -48,6 +49,7 @@
+│    StoredEvent,
+│    StoredExecutionOutcome,
+│    StoredMessage,
+│ +  StoredRedeemedEffectClaim,
+│    StoredRun,
+│    StoredSession,
+│    StoredWorkerLease,
+│ @@ -57,13 +59,16 @@
+│  } from "./contracts.js";
+│  import {
+│    EFFECT_AUTHORIZED_EVENT_TYPE,
+│ +  EFFECT_REDEEMED_EVENT_TYPE,
+│    MAX_EFFECT_CLAIM_SECONDS,
+│    RUN_STATES,
+│    effectClaimDigest,
+│ +  effectOutboundIntentDigest,
+│    executionEvidenceDigest,
+│    executionOutcomeDigest,
+│    isTerminalRunState,
+│    parseAuthorizeEffectAttempt,
+│ +  parseRedeemEffectClaim,
+│    runTransitionDigest,
+│  } from "./contracts.js";
+│  import {
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -1275,6 +1275,520 @@
+│      });
+│    }
+│
+│ +  /**
+│ +   * Commit transaction B: redeem one persisted A claim and record outbound
+│ +   * intent.
+│ +   *
+│ +   * Transaction A proves authorization; it never proves execution. This method
+│ +   * reloads the persisted A claim, recomputes its canonical digest from the
+│ +   * stored rows and the presented claim material, re-samples the live policy
+│ +   * and the database clock *after* every row lock, requires the latest live
+│ +   * exact worker fence and an approval already consumed by A, then performs one
+│ +   * scoped `dispatched_at IS NULL` CAS, advances the effect to IN_PROGRESS,
+│ +   * inserts the durable outbound intent and appends one ordered event. A second
+│ +   * call, a concurrent duplicate or any late failure cannot produce a second
+│ +   * dispatch permit. It performs no external call and does not settle anything.
+│ +   */
+│ +  async redeemEffectClaim(
+│ +    identity: WorkloadIdentity,
+│ +    input: RedeemEffectClaimInput,
+│ +  ): Promise<StoredRedeemedEffectClaim> {
+│ +    const parsed = parseRedeemEffectClaim(input);
+│ +    if (parsed.attemptNumber !== 1) {
+│ +      // Later attempts need the verified pre-dispatch-failure retry authority
+│ +      // from a separate unit; this one redeems only the first attempt.
+│ +      throw new ConflictError("transaction B redeems only the first effect attempt");
+│ +    }
+│ +    if (parsed.workerId !== identity.subjectId) {
+│ +      throw new ForbiddenError(
+│ +        "effect_denied",
+│ +        "the claim worker is not the authenticated worker",
+│ +      );
+│ +    }
+│ +    const authority = this.#effectAuthority;
+│ +    if (authority === null) {
+│ +      throw new PersistenceUnavailableError(
+│ +        "no trusted effect authority is configured for this store",
+│ +      );
+│ +    }
+│ +
+│ +    return this.write("effect claim redemption", async (tx) => {
+│ +      // Same stable order as transaction A so an admission and a redemption
+│ +      // for one run serialize on the run row first.
+│ +      const runs = await tx.$queryRaw<
+│ +        Array<{ session_id: string; state: string; deadline: Date | null }>
+│ +      >`
+│ +        SELECT "session_id"::text AS "session_id", "state"::text AS "state", "deadline"
+│ +        FROM "run"
+│ +        WHERE "run_id" = ${parsed.runId}::uuid
+│ +          AND "owner_id" = ${identity.ownerId}::uuid
+│ +          AND "tenant_id" = ${identity.tenantId}::uuid
+│ +        FOR UPDATE
+│ +      `;
+│ +      const run = runs[0];
+│ +      if (run === undefined) {
+│ +        throw new NotFoundError();
+│ +      }
+│ +      if (!Object.hasOwn(RUN_STATE_TO_DB, run.state)) {
+│ +        throw new PersistenceUnavailableError();
+│ +      }
+│ +      if (isTerminalRunState(run.state as RunState)) {
+│ +        throw new ForbiddenError(
+│ +          "effect_denied",
+│ +          "a terminal run cannot redeem an effect claim",
+│ +        );
+│ +      }
+│ +
+│ +      const tasks = await tx.$queryRaw<Array<{ run_id: string; status: string }>>`
+│ +        SELECT "run_id"::text AS "run_id", "status"::text AS "status"
+│ +        FROM "task"
+│ +        WHERE "task_id" = ${parsed.taskId}::uuid
+│ +          AND "owner_id" = ${identity.ownerId}::uuid
+│ +          AND "tenant_id" = ${identity.tenantId}::uuid
+│ +        FOR UPDATE
+│ +      `;
+│ +      const task = tasks[0];
+│ +      if (task === undefined) {
+│ +        throw new NotFoundError();
+│ … omitted 442 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/index.ts
+│ @@ -24,10 +24,13 @@
+│    EFFECT_AUTHORIZATION_SCHEMA_VERSION,
+│    EFFECT_AUTHORIZED_EVENT_TYPE,
+│    EFFECT_CLAIM_SCHEMA_VERSION,
+│ +  EFFECT_OUTBOUND_INTENT_SCHEMA_VERSION,
+│ +  EFFECT_REDEEMED_EVENT_TYPE,
+│    EVIDENCE_STATES,
+│    EXECUTION_EVIDENCE_SCHEMA_VERSION,
+│    EXECUTION_OUTCOMES,
+│    EXECUTION_OUTCOME_SCHEMA_VERSION,
+│ +  MAX_EFFECT_ATTEMPTS,
+│    MAX_EFFECT_CLAIM_SECONDS,
+│    MAX_PAGE_LIMIT,
+│    MAX_REQUEST_BYTES,
+│ @@ -42,6 +45,7 @@
+│    WORKER_LEASE_SCHEMA_VERSION,
+│    asObject,
+│    effectClaimDigest,
+│ +  effectOutboundIntentDigest,
+│    executionEvidenceDigest,
+│    executionOutcomeDigest,
+│    isEvidenceRef,
+│ @@ -54,6 +58,7 @@
+│    parseCreateRun,
+│    parseCreateSession,
+│    parseRecordExecutionOutcome,
+│ +  parseRedeemEffectClaim,
+│    parseRunState,
+│    parseRunTransition,
+│    requireRecorderRef,
+│ infra/persistence-service/src/index.ts
+│ @@ -79,6 +79,7 @@
+│    type ProvenanceSource,
+│    type RecordConfirmedExecutionEvidenceInput,
+│    type RecordExecutionOutcomeInput,
+│ +  type RedeemEffectClaimInput,
+│    type RunState,
+│    type RunTransitionCheckpointInput,
+│    type RunTransitionInput,
+│ infra/persistence-service/src/index.ts
+│ @@ -87,10 +87,12 @@
+│    type Scope,
+│    type StoredAuthorizedEffectAttempt,
+│    type StoredCheckpoint,
+│ +  type StoredEffectOutboundIntent,
+│    type StoredEvent,
+│    type StoredExecutionEvidence,
+│    type StoredExecutionOutcome,
+│    type StoredMessage,
+│ +  type StoredRedeemedEffectClaim,
+│    type StoredRun,
+│    type StoredSession,
+│    type StoredWorkerLease,
+│ infra/persistence-service/tests/effect-transaction-b.test.mjs
+│ @@ -0,0 +1,791 @@
+│ +/**
+│ + * Durable effect-journal transaction B over the optional PostgreSQL backend.
+│ + *
+│ + * Transaction A is committed first; transaction B binds that persisted claim by
+│ + * its canonical digest and redeems it exactly once, committing outbound intent
+│ + * and one ordered event. Every row assertion is skipped unless
+│ + * YANTRA_FIXTURE_POSTGRES_URL points at a disposable, migrated database (the
+│ + * same opt-in fixture as prisma-live.test.mjs). Payload, capability and
+│ + * "no trusted authority" checks always run.
+│ + *
+│ + * These tests never call the store through HTTP and never exercise an executor:
+│ + * transaction B ends at the durable outbound intent.
+│ + */
+│ +
+│ +import assert from "node:assert/strict";
+│ +import { randomUUID } from "node:crypto";
+│ +import test from "node:test";
+│ +import {
+│ +  EFFECT_AUTHORIZED_EVENT_TYPE,
+│ +  EFFECT_REDEEMED_EVENT_TYPE,
+│ +  MAX_EFFECT_ATTEMPTS,
+│ +  MAX_EFFECT_CLAIM_SECONDS,
+│ +  PERSISTENCE_CAPABILITIES,
+│ +  PrismaPersistenceStore,
+│ +  closePersistenceClient,
+│ +  createPersistenceClient,
+│ +  effectClaimDigest,
+│ +  effectOutboundIntentDigest,
+│ +  parseRedeemEffectClaim,
+│ +} from "../dist/src/index.js";
+│ +
+│ +const fixtureUrl = process.env["YANTRA_FIXTURE_POSTGRES_URL"];
+│ +const POLICY = "policy.v1";
+│ +
+│ +function identityFor(subject = "fixture-worker-b") {
+│ +  return { subjectId: subject, ownerId: randomUUID(), tenantId: randomUUID(), scopes: [] };
+│ +}
+│ +
+│ +function authority(policyVersion = POLICY) {
+│ +  return { sample: () => ({ policyVersion }) };
+│ +}
+│ +
+│ +async function readDbNow(client) {
+│ +  const rows = await client.$queryRaw`SELECT clock_timestamp() AS "now"`;
+│ +  return rows[0].now;
+│ +}
+│ +
+│ +/** Build the exact transaction-A admission input used to mint a real claim. */
+│ +function admissionInput(source, identity, overrides = {}) {
+│ +  const { claim: claimOverride, claimHash, ...rest } = overrides;
+│ +  const base = source.dbNow ?? Date.now();
+│ +  const issuedAt = new Date(base - 2_000).toISOString();
+│ +  const expiresAt = new Date(base + 20_000).toISOString();
+│ +  const input = {
+│ +    effectId: source.effectId,
+│ +    runId: source.runId,
+│ +    taskId: source.taskId,
+│ +    executionId: source.executionId,
+│ +    approvalId: source.approvalId,
+│ +    proposalDigest: source.proposalDigest,
+│ +    target: source.target,
+│ +    operation: source.operation,
+│ +    policyVersion: POLICY,
+│ +    idempotencyRef: source.idempotencyRef,
+│ +    expectedVersion: 0,
+│ +    leaseId: source.leaseId,
+│ +    fencingVersion: 1,
+│ +    eventId: randomUUID(),
+│ +    ...rest,
+│ +    claim: {
+│ +      claimId: randomUUID(),
+│ +      dispatchClaimHash: "",
+│ +      issuedAt,
+│ +      expiresAt,
+│ +      ...claimOverride,
+│ +    },
+│ +  };
+│ +  input.claim.dispatchClaimHash =
+│ … omitted 713 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/effect-transaction-b.test.mjs
+│ @@ -19,7 +19,6 @@
+│    EFFECT_AUTHORIZED_EVENT_TYPE,
+│    EFFECT_REDEEMED_EVENT_TYPE,
+│    MAX_EFFECT_ATTEMPTS,
+│ -  MAX_EFFECT_CLAIM_SECONDS,
+│    PERSISTENCE_CAPABILITIES,
+│    PrismaPersistenceStore,
+│    closePersistenceClient,
+│ infra/persistence-service/tests/effect-transaction-b.test.mjs
+│ @@ -634,11 +634,12 @@
+│
+│      // A claim that expires while the redemption waits on the run row lock is
+│      // measured from the post-wait database clock, not from request arrival.
+│ +    const claimBase = (await readDbNow(client)).getTime();
+│      admitted = await authorize(client, store, identity, {
+│        admission: {
+│          claim: {
+│ -          issuedAt: new Date(Date.now() - 2_000).toISOString(),
+│ -          expiresAt: new Date(Date.now() + 600).toISOString(),
+│ +          issuedAt: new Date(claimBase - 2_000).toISOString(),
+│ +          expiresAt: new Date(claimBase + 2_500).toISOString(),
+│          },
+│        },
+│      });
+│ @@ -654,9 +655,9 @@
+│            FOR UPDATE
+│          `;
+│          releaseLock();
+│ -        await tx.$queryRaw`SELECT pg_sleep(1.5)`;
+│ +        await tx.$queryRaw`SELECT pg_sleep(3)`;
+│        },
+│ -      { timeout: 5_000 },
+│ +      { timeout: 8_000 },
+│      );
+│      await lockReady;
+│      await assert.rejects(store.redeemEffectClaim(identity, admitted.input), { status: 403 });
+│ infra/persistence-service/tests/effect-transaction-b.test.mjs
+│ @@ -677,8 +677,32 @@
+│        data: { ownerId: identity.ownerId, tenantId: identity.tenantId, display: "fixture" },
+│      });
+│
+│ -    for (const options of [{ runState: "FAILED" }, { taskStatus: "COMPLETED" }]) {
+│ -      const admitted = await authorize(client, store, identity, options);
+│ +    // A terminal state reached after authorization still stops redemption.
+│ +    for (const kind of ["run", "task"]) {
+│ +      const admitted = await authorize(client, store, identity);
+│ +      if (kind === "run") {
+│ +        await client.run.update({
+│ +          where: {
+│ +            runId_ownerId_tenantId: {
+│ +              runId: admitted.source.runId,
+│ +              ownerId: identity.ownerId,
+│ +              tenantId: identity.tenantId,
+│ +            },
+│ +          },
+│ +          data: { state: "FAILED" },
+│ +        });
+│ +      } else {
+│ +        await client.task.update({
+│ +          where: {
+│ +            taskId_ownerId_tenantId: {
+│ +              taskId: admitted.source.taskId,
+│ +              ownerId: identity.ownerId,
+│ +              tenantId: identity.tenantId,
+│ +            },
+│ +          },
+│ +          data: { status: "COMPLETED" },
+│ +        });
+│ +      }
+│        await assert.rejects(store.redeemEffectClaim(identity, admitted.input), { status: 403 });
+│        await assertNothingRedeemed(client, admitted.source, admitted.input);
+│      }
+│ infra/persistence-service/tests/effect-transaction-b.test.mjs
+│ @@ -655,7 +655,7 @@
+│            FOR UPDATE
+│          `;
+│          releaseLock();
+│ -        await tx.$queryRaw`SELECT pg_sleep(3)`;
+│ +        await tx.$queryRaw`SELECT pg_sleep(3)::text AS "slept"`;
+│        },
+│        { timeout: 8_000 },
+│      );
+│ infra/persistence-service/tests/effect-transaction-b.test.mjs
+│ @@ -655,7 +655,7 @@
+│            FOR UPDATE
+│          `;
+│          releaseLock();
+│ -        await tx.$queryRaw`SELECT pg_sleep(3)::text AS "slept"`;
+│ +        await tx.$queryRaw`SELECT 1 AS "slept" FROM pg_sleep(3)`;
+│        },
+│        { timeout: 8_000 },
+│      );
+│ docs/database/postgres-effect-transaction-b.md
+│ @@ -0,0 +1,139 @@
+│ +# PostgreSQL effect claim redemption (transaction B)
+│ +
+│ +Status: implemented for the one **first** effect attempt authorized by the
+│ +optional TypeScript/Prisma service's transaction A. Not exposed over HTTP, not
+│ +wired to an executor and not a complete effect journal.
+│ +`durableEffectJournal` and `distributedLeases` remain `false` in
+│ +`PERSISTENCE_CAPABILITIES`.
+│ +
+│ +## Purpose
+│ +
+│ +Transaction A commits the authority for one consequential external action. It
+│ +proves that an attempt was authorized; it never proves that anything was
+│ +dispatched. Transaction B (dream_build.md 12.5, 13.4) is the durable boundary
+│ +immediately before the external call:
+│ +
+│ +1. Reload the persisted A claim and bind it by its canonical digest.
+│ +2. Revalidate the live policy, latest worker fence, approval consumption and
+│ +   run/claim deadlines against the database clock read **after** every lock.
+│ +3. Redeem the single-use claim exactly once, advance the effect to
+│ +   `IN_PROGRESS`, persist outbound intent and append one ordered
+│ +   `effect.redeemed` event.
+│ +
+│ +The external network call happens after this method returns. No executor,
+│ +receipt, settlement, retry or route lives in this unit.
+│ +
+│ +## Seam
+│ +
+│ +`PrismaPersistenceStore.redeemEffectClaim(identity, input)` is a host-owned
+│ +method, intentionally absent from the `PersistenceStore` interface, the HTTP
+│ +handler and the route table. It uses the same optional `TrustedEffectAuthority`
+│ +as transaction A and fails with `persistence_unavailable` (503) without it,
+│ +before any query runs. There is no caller-supplied clock, policy fallback or
+│ +capability that can mint a claim.
+│ +
+│ +The trusted input carries the exact effect/run/task/execution/invocation/
+│ +approval identifiers, attempt number, proposal digest, policy version,
+│ +destination, operation, account, idempotency reference, lease ID and fencing
+│ +version, worker identity, the A-minted claim material (claim UUID, dispatch
+│ +claim hash, issued/expiry instants) and the event ID. It is validated before
+│ +any database access.
+│ +
+│ +## Redemption rules (one SERIALIZABLE transaction)
+│ +
+│ +Rows are locked in the same stable order as transaction A: run, task, tool
+│ +execution/linked TOOL invocation, effect, attempt, latest worker lease,
+│ +approval. Only after every lock is held does the store read the database
+│ +`clock_timestamp()` and synchronously resample the host live policy version.
+│ +
+│ +Rejected fail-closed:
+│ +
+│ +- run/task/execution/effect/attempt/approval absent or outside the
+│ +  authenticated owner/tenant (`404`, indistinguishable from absent);
+│ +- terminal run or task (`effect_denied`, 403);
+│ +- execution not `PROPOSED`, effect not `AUTHORIZED`, attempt already
+│ +  `dispatched_at`-marked, or a non-first attempt (`409`);
+│ +- any immutable binding mismatch — run, task, target, operation, account,
+│ +  proposal digest, policy version, idempotency reference, invocation, approval
+│ +  — (`effect_denied`, 403; some identity mismatches are `409`);
+│ +- the approval was not consumed by transaction A, or its principal/proposal no
+│ +  longer matches (`effect_denied`, 403);
+│ +- the presented claim UUID/lifetime does not recompute to the stored
+│ +  `dispatch_claim_hash` (`effect_denied`, 403), or the presented hash is not the
+│ +  persisted A hash (`409`);
+│ +- stored or asserted policy is not the live sampled policy (`effect_denied`,
+│ +  403);
+│ +- the lease is not the latest fencing generation, is the wrong worker, or has
+│ +  expired (`effect_denied`, 403);
+│ +- the claim was issued after the post-lock database clock, has expired, has an
+│ +  expiry not after issuance, exceeds `MAX_EFFECT_CLAIM_SECONDS` (30 s), or
+│ +  outlives the lease, approval or run deadline (`effect_denied`, 403);
+│ +- the run deadline passed (`effect_denied`, 403).
+│ +
+│ +The canonical claim digest covers the claim UUID, owner/tenant, effect,
+│ +attempt, run/task, execution/invocation, approval, proposal digest, policy
+│ +version, target, operation, account, immutable idempotency reference, lease ID,
+│ +fencing version, worker and claim lifetime. Transaction B recomputes it from
+│ +the persisted rows plus the presented claim material and compares it to
+│ +`effect_attempt.dispatch_claim_hash`; a changed field cannot redeem.
+│ … omitted 61 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/scripts/check-migration-invariants.mjs
+│ @@ -168,6 +168,8 @@
+│    ["execution_receipt", ["execution_id", "owner_id", "tenant_id"], "one settlement per tool execution"],
+│    ["execution_receipt", ["owner_id", "tenant_id", "idempotency_key"], "exact execution-outcome replay key"],
+│    ["execution_evidence", ["execution_id", "owner_id", "tenant_id"], "write-once trusted evidence per execution"],
+│ +  ["effect_outbound_intent", ["effect_id", "attempt_number"], "one outbound intent per attempt"],
+│ +  ["effect_outbound_intent", ["owner_id", "invocation_id"], "one outbound intent per invocation"],
+│  ];
+│  for (const [table, tuple, why] of REQUIRED_UNIQUE) {
+│    if (!hasUnique(table, tuple)) fail(`${table} is missing unique(${tuple.join(", ")}) for ${why}`);
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -2330,6 +2330,13 @@
+│      case "P2034":
+│        return new ConflictError("the write conflicted with a concurrent commit");
+│      default:
+│ +      if (process.env["YANTRA_DEBUG_WRITE_ERRORS"]) {
+│ +        console.error(
+│ +          "mapWriteError",
+│ +          prismaCode(error),
+│ +          error instanceof Error ? error.message : String(error),
+│ +        );
+│ +      }
+│        return new PersistenceUnavailableError();
+│    }
+│  }
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -1980,7 +1980,8 @@
+│          }
+│          attempt += 1;
+│          const code = prismaCode(error);
+│ -        const retryable = code === "P2034" || code === "P2002" || code === "P2003";
+│ +        const retryable =
+│ +          code === "P2034" || code === "P2002" || code === "P2003" || isTransactionWriteConflict(error);
+│          if (!retryable || attempt >= MAX_WRITE_ATTEMPTS) {
+│            throw mapWriteError(error, subject);
+│          }
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -2323,6 +2323,9 @@
+│    if (error instanceof PersistenceServiceError) {
+│      return error;
+│    }
+│ +  if (isTransactionWriteConflict(error)) {
+│ +    return new ConflictError("the write conflicted with a concurrent commit");
+│ +  }
+│    switch (prismaCode(error)) {
+│      case "P2002":
+│        return new ConflictError(`the ${subject} already exists`);
+│ @@ -2331,13 +2334,16 @@
+│      case "P2034":
+│        return new ConflictError("the write conflicted with a concurrent commit");
+│      default:
+│ -      if (process.env["YANTRA_DEBUG_WRITE_ERRORS"]) {
+│ -        console.error(
+│ -          "mapWriteError",
+│ -          prismaCode(error),
+│ -          error instanceof Error ? error.message : String(error),
+│ -        );
+│ -      }
+│        return new PersistenceUnavailableError();
+│    }
+│  }
+│ +
+│ +/**
+│ + * Prisma 7's driver-adapter path reports a serializable transaction conflict as
+│ + * an uncoded `TransactionWriteConflict` rather than the historical P2034 code.
+│ + * Treat both shapes as a retryable conflict so concurrent writers never surface
+│ + * a spurious 503 during normal serialization contention.
+│ + */
+│ +function isTransactionWriteConflict(error: unknown): boolean {
+│ +  return error instanceof Error && error.message.includes("TransactionWriteConflict");
+│ +}
+│ docs/database/postgres-effect-transaction-b.md
+│ @@ -99,7 +99,9 @@
+│  written and no redemption event is appended. A duplicate event ID or intent
+│  key surfaces as a conflict after the bounded retry with the same rollback. A
+│  repeated or concurrent call cannot return a second permit and cannot consume a
+│ -second approval.
+│ +second approval. Serializable write conflicts retry a bounded number of times
+│ +(including Prisma 7's uncoded `TransactionWriteConflict` shape) and then
+│ +surface as `409`, never as a spurious `503`.
+│
+│  ## Schema and migration
+│
+Implemented PostgreSQL transaction B only. No commits, staging, push or deployment.
+
+Files changed
+  infra/persistence-service/src/contracts.ts       transaction-B input/result types, digest, parser
+  infra/persistence-service/src/prisma-store.ts    redeemEffectClaim + serialization-conflict retry fix
+  infra/persistence-service/src/index.ts           exports
+  infra/persistence-service/prisma/schema.prisma   EffectOutboundIntent model/relation
+  infra/persistence-service/prisma/migrations/20261202040000_effect_outbound_intent/migration.sql
+  infra/persistence-service/scripts/check-migration-invariants.mjs
+  infra/persistence-service/tests/effect-transaction-b.test.mjs
+  docs/database/postgres-effect-transaction-b.md
+
+Behavior
+  - Host-only redeemEffectClaim(identity, input), absent from the HTTP route table and PersistenceStore.
+  - Locks run -> task -> execution -> effect -> attempt -> latest lease -> approval, then reads clock_timestamp() and resamples live policy.
+  - Recomputes the canonical A claim digest over claim UUID/lifetime, scope, effect/attempt, run/task, execution/invocation, approval, proposal, policy, destination, operation, account, idempotency reference, lease/fence and worker; compares to effect_attempt.dispatch_claim_hash.
+  - Requires latest exact live worker fence, approval already consumed by A, live run/claim deadlines, and exact binding.
+  - One scoped dispatched_at IS NULL CAS + effect AUTHORIZED->IN_PROGRESS CAS, one effect_outbound_intent row, one effect.redeemed event. No executor, receipt, C or route. Capabilities remain false.
+
+Checks actually run
+  - npm run check: exit 0. Schema/generate, tsc, migration invariants (29 tables, 28 composite FKs, 28 unique indexes), build, contract (14 routes).
+  - npm test with disposable migrated PostgreSQL 16.16: 91 passed, 0 failed, 0 skipped.
+  - npm test without a fixture: 69 passed, 22 skipped (9 pre-existing live, 7 A, 6 B).
+  - effect-transaction-b.test.mjs alone with fixture: 10 passed, 0 skipped.
+  - scripts/verify-postgres-fixture.sh, run twice end-to-end on fresh embedded 16.16 fixtures: both exit 0; 5 migrations applied; 91 Node tests pass; 18 Python parity tests pass; clean stop/cleanup.
+  - Found and fixed a real pre-existing flake: Prisma 7 driver adapters report serializable conflicts as uncoded TransactionWriteConflict, which was mapped to 503. write() now retries it and maps exhaustion to 409. Five consecutive fresh-database parallel suite runs then passed.
+
+Skipped / not claimed
+  - Windows and Linux not exercised; only macOS arm64 + PostgreSQL 16.16.
+  - No HTTP route, external call, executor, receipt/settlement (C), effect creation or retry-authority behavior.
+  - First attempt only; later attempts deliberately rejected.
+  - Full durableEffectJournal and distributedLeases remain false.
+
+Uncertainties
+  - The outbound-intent digest uses the TypeScript service canonical-JSON convention; it covers the same semantic fields as the Python OutboundIntent digest but is not claimed byte-identical across languages.
+  - “Approval consumed by A” is proven by consumed_at plus the claim digest binding approval ID/effect/execution/proposal; there is no separate A-consumption receipt to compare timestamps against.
+
+LANE NOTES
+  - Additive migration 20261202040000_effect_outbound_intent; initial migration checksum unchanged.
+  - Shared write-path fix is in prisma-store.ts and affects all serializable writes, not only B; it is required for reliable concurrent B tests.
+  - dream_build.md was already modified at session start; I did not touch it.
+  - An unrelated pre-existing PostgreSQL fixture process under /tmp/yantra-live-5735dc remains; it was not started or stopped by this task.
+
+session_id: local-af09414ad372227527360902bede8634758d48e2ac172b468794cc229c64f171
+EXIT=0

@@ -1,0 +1,766 @@
+FORCE lane sqlite-persistence fresh session (context limit)
+│ /Users/rishitsingh/.hermes/cache/scratch/versions_probe.py
+│ @@ -0,0 +1,7 @@
+│ +import platform
+│ +import sqlite3
+│ +import sys
+│ +
+│ +print("python", platform.python_version())
+│ +print("sqlite", sqlite3.sqlite_version)
+│ +print("platform", platform.platform())
+│ src/yantra/storage/sqlite.py
+│ @@ -3,8 +3,8 @@
+│  Scope
+│  -----
+│  This module implements the F08 SQLite persistence foundation from the approved
+│ -specification (dream_build.md §12.1, §12.2, §12.7.1 and §12.8) for sessions,
+│ -messages and execution events:
+│ +specification (dream_build.md §12.1, §12.2, §12.4, §12.7.1, §12.8 and §13.1)
+│ +for sessions, messages, execution events and atomic run-state transitions:
+│
+│  * one dedicated writer thread that owns the only write connection;
+│  * a bounded number of in-flight write commands with backpressure applied to the
+│ @@ -13,14 +13,25 @@
+│  * foreign-key enforcement, WAL (or an explicit tested rollback-journal
+│    fallback), ``synchronous=FULL`` and a busy timeout verified on every
+│    connection;
+│ -* a versioned migration ledger whose checksum is revalidated on every open;
+│ +* a versioned, checksummed migration ledger revalidated on every open; new
+│ +  versions are additive and never rewrite an applied version's statements;
+│  * owner/tenant scoping where a foreign record is indistinguishable from an
+│ -  absent one.
+│ +  absent one;
+│ +* ``transition`` on the shared
+│ +  :class:`~yantra.storage.transitions.PersistenceTransitionPort`: one writer
+│ +  transaction compares the expected run-state version, appends the next
+│ +  ordered event, stores the optional safe checkpoint and an exact replay
+│ +  receipt, so two requests from the same version can never both commit.
+│ +
+│ +Two versions are tracked separately: :data:`SCHEMA_VERSION` is the on-disk
+│ +migration-ledger version reported by :attr:`SQLiteGuarantees.schema_version`,
+│ +while ``PersistenceCapabilities.schema_version`` reports the shared
+│ +persistence protocol version this adapter speaks.
+│
+│  What this module deliberately does not claim
+│  --------------------------------------------
+│  * It is not the runtime default yet; activation is a separate unit.
+│ -* It does not implement run state transitions, the durable effect journal,
+│ +* It does not implement the durable effect journal, external-effect
+│    request/receipt settlement, detailed crash recovery, the emergency disk
+│    reserve, FTS5 search, retention, or artifact storage.
+│  * It cannot encrypt the database file; OS ACLs and disk encryption remain host
+│ src/yantra/storage/sqlite.py
+│ @@ -65,9 +65,21 @@
+│  from yantra.core.events import ExecutionEvent, deserialize_event, serialize_event
+│  from yantra.core.identity import Principal
+│  from yantra.core.messages import Message
+│ +from yantra.core.states import RunState
+│  from yantra.storage.base import SessionRecord
+│ -
+│ -SCHEMA_VERSION: Final = 1
+│ +from yantra.storage.transitions import (
+│ +    SUPPORTED_BACKEND_SCHEMA_VERSION,
+│ +    PersistenceCapabilities,
+│ +    TransitionCheckpoint,
+│ +    TransitionRequest,
+│ +    TransitionResult,
+│ +    resolve_idempotent_replay,
+│ +)
+│ +
+│ +# Version of the additive migration ledger stored in the database file. It is
+│ +# independent of the shared persistence protocol version reported by
+│ +# PersistenceCapabilities.schema_version.
+│ +SCHEMA_VERSION: Final = 2
+│  DEFAULT_WRITER_CAPACITY: Final = 128
+│  DEFAULT_READER_POOL_SIZE: Final = 4
+│  MAX_READER_POOL_SIZE: Final = 4
+│ src/yantra/storage/sqlite.py
+│ @@ -194,15 +194,81 @@
+│      ),
+│  )
+│
+│ -_SCHEMA_CHECKSUM: Final = hashlib.sha256(
+│ -    "\n".join(statement.strip() for statement in _SCHEMA_STATEMENTS).encode("utf-8")
+│ -).hexdigest()
+│ +# Migration 2 is additive: it adds transition state, checkpoints and replay
+│ +# receipts without rewriting the migration-1 statements or their checksum.
+│ +_MIGRATION_2_STATEMENTS: Final[tuple[str, ...]] = (
+│ +    """
+│ +    CREATE TABLE IF NOT EXISTS run_state (
+│ +        run_id TEXT NOT NULL PRIMARY KEY,
+│ +        session_id TEXT NOT NULL,
+│ +        state TEXT NOT NULL,
+│ +        state_version INTEGER NOT NULL,
+│ +        FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE,
+│ +        FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+│ +    )
+│ +    """,
+│ +    """
+│ +    CREATE TABLE IF NOT EXISTS checkpoints (
+│ +        checkpoint_id TEXT NOT NULL PRIMARY KEY,
+│ +        run_id TEXT NOT NULL,
+│ +        session_id TEXT NOT NULL,
+│ +        state_version INTEGER NOT NULL,
+│ +        event_cursor INTEGER NOT NULL,
+│ +        digest TEXT NOT NULL,
+│ +        state_ref TEXT,
+│ +        payload_json TEXT NOT NULL,
+│ +        UNIQUE (run_id, state_version),
+│ +        FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE,
+│ +        FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+│ +    )
+│ +    """,
+│ +    """
+│ +    CREATE TABLE IF NOT EXISTS transition_receipts (
+│ +        owner_id TEXT NOT NULL,
+│ +        tenant_id TEXT NOT NULL,
+│ +        idempotency_key TEXT NOT NULL,
+│ +        request_digest TEXT NOT NULL,
+│ +        result_json TEXT NOT NULL,
+│ +        committed_at TEXT NOT NULL,
+│ +        PRIMARY KEY (owner_id, tenant_id, idempotency_key)
+│ +    )
+│ +    """,
+│ +    "CREATE INDEX IF NOT EXISTS run_state_session ON run_state(session_id, run_id)",
+│ +    "CREATE INDEX IF NOT EXISTS checkpoints_run ON checkpoints(run_id, state_version)",
+│ +)
+│ +
+│ +
+│ +def _statements_checksum(statements: tuple[str, ...]) -> str:
+│ +    """Return the checksum recorded for one immutable migration body."""
+│ +    return hashlib.sha256(
+│ +        "\n".join(statement.strip() for statement in statements).encode("utf-8")
+│ +    ).hexdigest()
+│ +
+│ +
+│ +_SCHEMA_CHECKSUM: Final = _statements_checksum(_SCHEMA_STATEMENTS)
+│ +_MIGRATION_2_CHECKSUM: Final = _statements_checksum(_MIGRATION_2_STATEMENTS)
+│ +
+│ +# version -> (statements, checksum). Applied versions are never rewritten.
+│ +_MIGRATIONS: Final[Mapping[int, tuple[tuple[str, ...], str]]] = {
+│ +    1: (_SCHEMA_STATEMENTS, _SCHEMA_CHECKSUM),
+│ +    2: (_MIGRATION_2_STATEMENTS, _MIGRATION_2_CHECKSUM),
+│ +}
+│ +_MIGRATION_CHECKSUMS: Final[Mapping[int, str]] = {
+│ +    version: checksum for version, (_statements, checksum) in _MIGRATIONS.items()
+│ +}
+│
+│  _REQUIRED_TABLES: Final[frozenset[str]] = frozenset(
+│ -    {"yantra_schema_migration", "sessions", "runs", "messages", "events"}
+│ +    {
+│ +        "yantra_schema_migration",
+│ +        "sessions",
+│ +        "runs",
+│ +        "messages",
+│ +        "events",
+│ +        "run_state",
+│ … omitted 9 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite.py
+│ @@ -491,25 +491,46 @@
+│      return frozenset(str(row[0]) for row in rows)
+│
+│
+│ -def _verify_ledger(connection: sqlite3.Connection) -> None:
+│ +def _verify_ledger(connection: sqlite3.Connection) -> tuple[int, ...]:
+│ +    """Validate the applied migration ledger and return its contiguous versions."""
+│      rows = connection.execute(
+│          "SELECT version, checksum FROM yantra_schema_migration ORDER BY version"
+│      ).fetchall()
+│      applied = [(int(row[0]), str(row[1])) for row in rows]
+│      if not applied:
+│          raise SQLiteInitializationError("schema migration ledger is empty")
+│ -    if any(version > SCHEMA_VERSION for version, _checksum in applied):
+│ -        raise SQLiteInitializationError("database schema version is not supported")
+│ -    expected_versions = sorted(_MIGRATION_CHECKSUMS)
+│ -    if [version for version, _checksum in applied] != expected_versions:
+│ +    versions: list[int] = []
+│ +    for version, checksum in applied:
+│ +        expected = _MIGRATION_CHECKSUMS.get(version)
+│ +        if expected is None:
+│ +            raise SQLiteInitializationError("database schema version is not supported")
+│ +        if expected != checksum:
+│ +            raise SQLiteInitializationError("schema migration checksum mismatch")
+│ +        versions.append(version)
+│ +    # Versions are read in ascending order, so a gap means an unknown or
+│ +    # tampered history; the adapter never fabricates a missing migration.
+│ +    if versions != list(range(1, len(versions) + 1)):
+│          raise SQLiteInitializationError("schema migration ledger is incomplete")
+│ -    for version, checksum in applied:
+│ -        if _MIGRATION_CHECKSUMS[version] != checksum:
+│ -            raise SQLiteInitializationError("schema migration checksum mismatch")
+│ +    return tuple(versions)
+│ +
+│ +
+│ +def _apply_pending_migrations(connection: sqlite3.Connection, applied: tuple[int, ...]) -> None:
+│ +    """Apply each missing migration body and record it in the ledger."""
+│ +    for version in sorted(_MIGRATIONS):
+│ +        if version in applied:
+│ +            continue
+│ +        statements, checksum = _MIGRATIONS[version]
+│ +        for statement in statements:
+│ +            connection.execute(statement)
+│ +        connection.execute(
+│ +            "INSERT INTO yantra_schema_migration (version, checksum, applied_at) "
+│ +            "VALUES (?, ?, ?)",
+│ +            (version, checksum, datetime.now(UTC).isoformat()),
+│ +        )
+│
+│
+│  def _initialize_schema(connection: sqlite3.Connection) -> None:
+│ -    """Create the initial schema or fail closed on an unknown database."""
+│ +    """Create the schema, apply additive migrations or fail closed on unknown data."""
+│      try:
+│          connection.execute("BEGIN EXCLUSIVE")
+│      except sqlite3.Error as exc:
+│ @@ -517,17 +538,12 @@
+│      try:
+│          tables = _user_table_names(connection)
+│          if not tables:
+│ -            for statement in _SCHEMA_STATEMENTS:
+│ -                connection.execute(statement)
+│ -            connection.execute(
+│ -                "INSERT INTO yantra_schema_migration (version, checksum, applied_at) "
+│ -                "VALUES (?, ?, ?)",
+│ -                (SCHEMA_VERSION, _SCHEMA_CHECKSUM, datetime.now(UTC).isoformat()),
+│ -            )
+│ +            applied: tuple[int, ...] = ()
+│          elif "yantra_schema_migration" not in tables:
+│              raise SQLiteInitializationError("database is not initialized by this adapter")
+│          else:
+│ -            _verify_ledger(connection)
+│ +            applied = _verify_ledger(connection)
+│ +        _apply_pending_migrations(connection, applied)
+│          missing = _REQUIRED_TABLES - _user_table_names(connection)
+│          if missing:
+│              raise SQLiteInitializationError("database schema is incomplete")
+│ src/yantra/storage/sqlite.py
+│ @@ -697,51 +697,60 @@
+│      return tuple(_decode_message(str(row[0])) for row in rows)
+│
+│
+│ +def _append_event_locked(connection: sqlite3.Connection, event: ExecutionEvent) -> None:
+│ +    """Append one ordered event; the caller already holds the write transaction.
+│ +
+│ +    Every validation runs before the first insert, so a rejected append leaves
+│ +    no run row, no partial sequence and no inserted event.
+│ +    """
+│ +    payload = serialize_event(event)
+│ +    duplicate = connection.execute(
+│ +        "SELECT 1 FROM events WHERE event_id = ?", (str(event.event_id),)
+│ +    ).fetchone()
+│ +    if duplicate is not None:
+│ +        raise StorageConflictError(f"event {event.event_id} already exists")
+│ +    run = connection.execute(
+│ +        "SELECT session_id FROM runs WHERE run_id = ?", (str(event.run_id),)
+│ +    ).fetchone()
+│ +    if run is not None and str(run[0]) != str(event.session_id):
+│ +        raise StorageConflictError("a run cannot be associated with multiple sessions")
+│ +    row = connection.execute(
+│ +        "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE run_id = ?",
+│ +        (str(event.run_id),),
+│ +    ).fetchone()
+│ +    expected_sequence = int(row[0]) if row is not None else 1
+│ +    if event.sequence != expected_sequence:
+│ +        raise StorageConflictError(
+│ +            f"run {event.run_id} expected event sequence {expected_sequence}, "
+│ +            f"received {event.sequence}"
+│ +        )
+│ +    if run is None:
+│ +        connection.execute(
+│ +            "INSERT INTO runs (run_id, session_id) VALUES (?, ?)",
+│ +            (str(event.run_id), str(event.session_id)),
+│ +        )
+│ +    connection.execute(
+│ +        "INSERT INTO events (event_id, session_id, run_id, sequence, event_type, payload_json) "
+│ +        "VALUES (?, ?, ?, ?, ?, ?)",
+│ +        (
+│ +            str(event.event_id),
+│ +            str(event.session_id),
+│ +            str(event.run_id),
+│ +            event.sequence,
+│ +            event.event_type,
+│ +            payload,
+│ +        ),
+│ +    )
+│ +
+│ +
+│  def _append_event(
+│      principal: Principal,
+│      event: ExecutionEvent,
+│      connection: sqlite3.Connection,
+│  ) -> None:
+│ -    payload = serialize_event(event)
+│      with _write_transaction(connection):
+│          _require_scope(connection, event.session_id, principal.owner_id, principal.tenant_id)
+│ -        duplicate = connection.execute(
+│ -            "SELECT 1 FROM events WHERE event_id = ?", (str(event.event_id),)
+│ -        ).fetchone()
+│ -        if duplicate is not None:
+│ -            raise StorageConflictError(f"event {event.event_id} already exists")
+│ -        run = connection.execute(
+│ -            "SELECT session_id FROM runs WHERE run_id = ?", (str(event.run_id),)
+│ -        ).fetchone()
+│ -        if run is not None and str(run[0]) != str(event.session_id):
+│ -            raise StorageConflictError("a run cannot be associated with multiple sessions")
+│ -        row = connection.execute(
+│ -            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE run_id = ?",
+│ -            (str(event.run_id),),
+│ -        ).fetchone()
+│ -        expected_sequence = int(row[0]) if row is not None else 1
+│ -        if event.sequence != expected_sequence:
+│ -            raise StorageConflictError(
+│ -                f"run {event.run_id} expected event sequence {expected_sequence}, "
+│ -                f"received {event.sequence}"
+│ -            )
+│ -        if run is None:
+│ … omitted 20 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite.py
+│ @@ -753,6 +753,165 @@
+│          _append_event_locked(connection, event)
+│
+│
+│ +# ---------------------------------------------------------------------------
+│ +# Atomic transitions (executed on the writer thread)
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +def _decode_transition_result(payload: str) -> TransitionResult:
+│ +    try:
+│ +        return TransitionResult.model_validate_json(payload)
+│ +    except ValueError as exc:
+│ +        raise SQLiteIntegrityError("stored transition receipt is invalid") from exc
+│ +
+│ +
+│ +def _decode_checkpoint(payload: str) -> TransitionCheckpoint:
+│ +    try:
+│ +        return TransitionCheckpoint.model_validate_json(payload)
+│ +    except ValueError as exc:
+│ +        raise SQLiteIntegrityError("stored checkpoint payload is invalid") from exc
+│ +
+│ +
+│ +def _load_receipt(
+│ +    connection: sqlite3.Connection,
+│ +    owner_id: UUID,
+│ +    tenant_id: UUID,
+│ +    idempotency_key: str,
+│ +) -> TransitionResult | None:
+│ +    row = connection.execute(
+│ +        "SELECT result_json FROM transition_receipts "
+│ +        "WHERE owner_id = ? AND tenant_id = ? AND idempotency_key = ?",
+│ +        (str(owner_id), str(tenant_id), idempotency_key),
+│ +    ).fetchone()
+│ +    return None if row is None else _decode_transition_result(str(row[0]))
+│ +
+│ +
+│ +def _read_run_state(connection: sqlite3.Connection, run_id: UUID) -> tuple[RunState, int]:
+│ +    row = connection.execute(
+│ +        "SELECT state, state_version FROM run_state WHERE run_id = ?", (str(run_id),)
+│ +    ).fetchone()
+│ +    if row is None:
+│ +        return (RunState.CREATED, 0)
+│ +    try:
+│ +        state = RunState(str(row[0]))
+│ +    except ValueError as exc:
+│ +        raise SQLiteIntegrityError("stored run state is not recognized") from exc
+│ +    return (state, int(row[1]))
+│ +
+│ +
+│ +def _transition(
+│ +    principal: Principal,
+│ +    request: TransitionRequest,
+│ +    connection: sqlite3.Connection,
+│ +) -> TransitionResult:
+│ +    """Commit one atomic transition or raise a typed conflict.
+│ +
+│ +    One ``BEGIN IMMEDIATE`` transaction covers the principal/owner check, the
+│ +    idempotency receipt lookup, the run/session binding, the compare-and-set on
+│ +    ``expected_version`` and ``current_state``, the ordered event append, the
+│ +    optional checkpoint and the receipt itself. Any failure rolls the whole
+│ +    transaction back, so a losing or invalid request never leaves state, event,
+│ +    checkpoint and receipt disagreeing.
+│ +    """
+│ +    request.require_principal(principal)
+│ +    with _write_transaction(connection):
+│ +        _require_scope(connection, request.session_id, principal.owner_id, principal.tenant_id)
+│ +
+│ +        stored = _load_receipt(
+│ +            connection, request.owner_id, request.tenant_id, request.idempotency_key
+│ +        )
+│ +        if stored is not None:
+│ +            return resolve_idempotent_replay(request, stored)
+│ +
+│ +        run = connection.execute(
+│ +            "SELECT session_id FROM runs WHERE run_id = ?", (str(request.run_id),)
+│ +        ).fetchone()
+│ +        if run is not None and str(run[0]) != str(request.session_id):
+│ +            raise StorageConflictError("a run cannot be associated with multiple sessions")
+│ … omitted 87 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite.py
+│ @@ -1384,6 +1384,44 @@
+│              functools.partial(_list_events, self._principal, session_id, run_id, after_sequence)
+│          )
+│
+│ +    async def capabilities(self) -> PersistenceCapabilities:
+│ +        """Report durable atomic transitions with no effect journal.
+│ +
+│ +        ``schema_version`` is the shared persistence protocol version this
+│ +        adapter implements, not the on-disk migration-ledger version reported
+│ +        by :attr:`SQLiteGuarantees.schema_version`.
+│ +        """
+│ +        return PersistenceCapabilities(
+│ +            durable=True,
+│ +            atomic_transitions=True,
+│ +            durable_effect_journal=False,
+│ +            keyword_search=False,
+│ +            vector_search=False,
+│ +            distributed_leases=False,
+│ +            schema_version=SUPPORTED_BACKEND_SCHEMA_VERSION,
+│ +        )
+│ +
+│ +    async def transition(self, request: TransitionRequest) -> TransitionResult:
+│ +        """Commit one atomic run-state transition for the bound principal.
+│ +
+│ +        The request must bind this view's owner and tenant. A repeated request
+│ +        with the same idempotency key and canonical digest returns the original
+│ +        committed result; a changed digest raises ``IdempotencyConflictError``.
+│ +        """
+│ +        snapshot = request.model_copy(deep=True)
+│ +        snapshot.require_principal(self._principal)
+│ +        return await self._engine.submit_write(
+│ +            functools.partial(_transition, self._principal, snapshot)
+│ +        )
+│ +
+│ +    async def get_checkpoint(
+│ +        self, session_id: UUID, checkpoint_id: UUID
+│ +    ) -> TransitionCheckpoint:
+│ +        """Return a committed checkpoint for a session owned by the principal."""
+│ +        return await self._engine.submit_read(
+│ +            functools.partial(_get_checkpoint, self._principal, session_id, checkpoint_id)
+│ +        )
+│ +
+│
+│  async def _wait_after_cancellation[T](task: asyncio.Task[T]) -> None:
+│      while not task.done():
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -119,7 +119,9 @@
+│          assert guarantees.foreign_keys is True
+│          assert guarantees.busy_timeout_ms == 2000
+│          assert guarantees.wal_autocheckpoint_pages == 1000
+│ -        assert guarantees.schema_version == 1
+│ +        # On-disk migration ledger: baseline v1 plus the additive transition
+│ +        # migration (v2). The shared persistence protocol version is separate.
+│ +        assert guarantees.schema_version == 2
+│          assert guarantees.lock_probe_verified is True
+│          assert guarantees.writer_capacity == 128
+│          assert guarantees.reader_pool_size == 4
+│ tests/unit/test_v1_sqlite_transitions.py
+│ @@ -0,0 +1,868 @@
+│ +"""Atomic transition, migration and replay tests for the SQLite adapter.
+│ +
+│ +Every fixture is a temporary local SQLite database. The tests pin dream_build.md
+│ +12.4, 12.7.1 and 13.1 for the durable adapter: one writer transaction commits
+│ +the run-state compare-and-set, the ordered event, the optional safe checkpoint
+│ +and the exact replay receipt together, or none of them. A v1-only database is
+│ +built directly from the immutable migration-1 statements (with a consistent
+│ +pre-migration backup) to prove the additive migration preserves identity and
+│ +event ordering. No workspace database, external effect or credential is used.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import shutil
+│ +import sqlite3
+│ +from collections.abc import AsyncGenerator, Callable
+│ +from contextlib import asynccontextmanager
+│ +from datetime import UTC, datetime
+│ +from pathlib import Path
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.errors import RecordNotFoundError, StorageConflictError
+│ +from yantra.core.events import ExecutionEvent, RunCreatedEvent, RunStartedEvent, serialize_event
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.states import RunState
+│ +from yantra.storage import sqlite
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.sqlite import SQLiteInitializationError, SQLiteStorage
+│ +from yantra.storage.transitions import (
+│ +    SUPPORTED_BACKEND_SCHEMA_VERSION,
+│ +    IdempotencyConflictError,
+│ +    PersistenceTransitionError,
+│ +    PersistenceTransitionPort,
+│ +    TransitionCheckpoint,
+│ +    TransitionRequest,
+│ +    TransitionResult,
+│ +)
+│ +
+│ +OCCURRED_AT = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│ +CHECKPOINT_DIGEST = "c" * 64
+│ +PRIVATE_USAGE = "# pyright: ignore[reportPrivateUsage]"
+│ +
+│ +
+│ +def _principal(*, owner_id: UUID | None = None) -> Principal:
+│ +    owner = owner_id or uuid4()
+│ +    return Principal(
+│ +        owner_id=owner,
+│ +        tenant_id=owner,
+│ +        instance_id=uuid4(),
+│ +        channel="test",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +        policy_ref="test:none",
+│ +    )
+│ +
+│ +
+│ +@asynccontextmanager
+│ +async def _opened(
+│ +    path: Path,
+│ +    *,
+│ +    principal: Principal | None = None,
+│ +    **options: object,
+│ +) -> AsyncGenerator[SQLiteStorage]:
+│ +    storage = await SQLiteStorage.open(
+│ +        path,
+│ +        principal=principal or _principal(),
+│ +        **options,  # type: ignore[arg-type]
+│ +    )
+│ +    try:
+│ +        yield storage
+│ +    finally:
+│ +        await storage.close()
+│ +
+│ +
+│ +def _checkpoint_for(
+│ +    *, run_id: UUID, state_version: int = 1, event_cursor: int = 1
+│ … omitted 790 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_transitions.py
+│ @@ -28,7 +28,11 @@
+│  from yantra.core.states import RunState
+│  from yantra.storage import sqlite
+│  from yantra.storage.base import SessionRecord
+│ -from yantra.storage.sqlite import SQLiteInitializationError, SQLiteStorage
+│ +from yantra.storage.sqlite import (
+│ +    BoundSQLiteStorage,
+│ +    SQLiteInitializationError,
+│ +    SQLiteStorage,
+│ +)
+│  from yantra.storage.transitions import (
+│      SUPPORTED_BACKEND_SCHEMA_VERSION,
+│      IdempotencyConflictError,
+│ tests/unit/test_v1_sqlite_transitions.py
+│ @@ -92,7 +92,7 @@
+│
+│
+│  def _transition(
+│ -    view: SQLiteStorage,
+│ +    view: SQLiteStorage | BoundSQLiteStorage,
+│      *,
+│      session_id: UUID,
+│      run_id: UUID,
+│ tests/unit/test_v1_sqlite_transitions.py
+│ @@ -45,7 +45,6 @@
+│
+│  OCCURRED_AT = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│  CHECKPOINT_DIGEST = "c" * 64
+│ -PRIVATE_USAGE = "# pyright: ignore[reportPrivateUsage]"
+│
+│
+│  def _principal(*, owner_id: UUID | None = None) -> Principal:
+│ tests/unit/test_v1_sqlite_transitions.py
+│ @@ -574,15 +574,24 @@
+│      session = SessionRecord()
+│      run_id = uuid4()
+│      safe_point = _checkpoint_for(run_id=run_id, state_version=1, event_cursor=1)
+│ -    request = (
+│ -        await _first_transition(path, principal, session, run_id, safe_point)
+│ -    )
+│ +
+│ +    async with _opened(path, principal=principal) as storage:
+│ +        await storage.create_session(session)
+│ +        request = _transition(
+│ +            storage,
+│ +            session_id=session.session_id,
+│ +            run_id=run_id,
+│ +            idempotency_key="transition:create:1",
+│ +            checkpoint=safe_point,
+│ +        )
+│ +        committed = await storage.transition(request)
+│
+│      async with _opened(path, principal=principal) as reopened:
+│          replayed = await reopened.transition(request)
+│          assert replayed.replayed
+│ -        assert replayed.version == 1
+│ -        assert replayed.committed_at == request.request_digest and False or replayed.replayed
+│ +        assert replayed.version == committed.version
+│ +        assert replayed.request_digest == committed.request_digest
+│ +        assert replayed.committed_at == committed.committed_at
+│          assert await reopened.get_checkpoint(session.session_id, safe_point.checkpoint_id) == (
+│              safe_point
+│          )
+│ @@ -601,28 +610,6 @@
+│          )
+│          assert advanced.version == 2
+│          assert len(await reopened.list_events(session.session_id, run_id=run_id)) == 2
+│ -
+│ -
+│ -async def _first_transition(
+│ -    path: Path,
+│ -    principal: Principal,
+│ -    session: SessionRecord,
+│ -    run_id: UUID,
+│ -    safe_point: TransitionCheckpoint,
+│ -) -> TransitionRequest:
+│ -    async with _opened(path, principal=principal) as storage:
+│ -        await storage.create_session(session)
+│ -        request = _transition(
+│ -            storage,
+│ -            session_id=session.session_id,
+│ -            run_id=run_id,
+│ -            idempotency_key="transition:create:1",
+│ -            checkpoint=safe_point,
+│ -        )
+│ -        committed = await storage.transition(request)
+│ -        committed_at = committed.committed_at
+│ -        assert committed_at.tzinfo is not None
+│ -    return request
+│
+│
+│  # ---------------------------------------------------------------------------
+│ docs/architecture/sqlite-storage.md
+│ @@ -1,15 +1,16 @@
+│  # SQLite Storage
+│
+│ -Status: implemented and tested for sessions, messages and execution events.
+│ -It is not yet activated as the runtime default, and it is not a substitute for
+│ -the remaining durability work listed under "Remaining work".
+│ +Status: implemented and tested for sessions, messages, execution events and
+│ +atomic run-state transitions with checkpoints and idempotent replay. It is not
+│ +yet activated as the runtime default, and it is not a substitute for the
+│ +remaining durability work listed under "Remaining work".
+│
+│  This adapter implements the local durable half of the persistence contract in
+│ -the approved specification (dream_build.md §12.1, §12.2, §12.7.1, §12.8). It
+│ -owns its SQL and migrations in Python; the optional TypeScript/Prisma service
+│ -still owns the PostgreSQL schema. No external database, driver package or
+│ -credential is required: only the Python standard library `sqlite3` module is
+│ -used.
+│ +the approved specification (dream_build.md §12.1, §12.2, §12.4, §12.7.1,
+│ +§12.8 and §13.1). It owns its SQL and migrations in Python; the optional
+│ +TypeScript/Prisma service still owns the PostgreSQL schema. No external
+│ +database, driver package or credential is required: only the Python standard
+│ +library `sqlite3` module is used.
+│
+│  ## Public surface
+│
+│ @@ -27,8 +28,12 @@
+│
+│  `SQLiteStorage` implements the same `Storage` methods as `InMemoryStorage`:
+│  `create_session`, `get_session`, `append_message`, `list_messages`,
+│ -`append_event` and `list_events`. It additionally exposes:
+│ -
+│ +`append_event` and `list_events`. It additionally implements
+│ +`PersistenceTransitionPort` and exposes:
+│ +
+│ +* `transition(request)` to commit one atomic run-state transition;
+│ +* `capabilities()` reporting the negotiated persistence guarantees;
+│ +* `get_checkpoint(session_id, checkpoint_id)` for a committed safe boundary;
+│  * `bind_principal(principal)` returning a `BoundSQLiteStorage` view of the same
+│    store for another host-authenticated principal;
+│  * `guarantees` with the effective settings verified during construction;
+│ @@ -41,6 +46,19 @@
+│  Only trusted host code may call `open` and `bind_principal`. Session metadata
+│  never overrides the principal's ownership.
+│
+│ +## Two version numbers
+│ +
+│ +Two independent versions are reported and must not be confused:
+│ +
+│ +| Report | Meaning |
+│ +|---|---|
+│ +| `storage.guarantees.schema_version` | on-disk migration-ledger version (`2` today) |
+│ +| `(await storage.capabilities()).schema_version` | shared persistence protocol version (`1`), checked against `MIN_SUPPORTED_BACKEND_SCHEMA_VERSION`/`SUPPORTED_BACKEND_SCHEMA_VERSION` |
+│ +
+│ +Migration 2 is a local storage detail. It adds transition tables without
+│ +changing the canonical request, result or capability contract, so the shared
+│ +protocol version stays at 1.
+│ +
+│  ## Schema and migration ledger
+│
+│  Initial schema version 1 creates:
+│ @@ -53,21 +71,38 @@
+│  | `messages` | per-session append ordinal plus the immutable message payload |
+│  | `events` | per-session append ordinal, global event ID, per-run sequence |
+│
+│ -Indexes cover owner/tenant/session lookups, session message order and
+│ -`(session_id, run_id, sequence)` event cursors.
+│ +Additive migration version 2 creates:
+│ +
+│ +| Table | Purpose |
+│ +|---|---|
+│ +| `run_state` | the last committed run state and `state_version` (CAS value) |
+│ +| `checkpoints` | committed safe-boundary checkpoints, one per run state version |
+│ +| `transition_receipts` | original committed result per `(owner, tenant, idempotency key)` |
+│ +
+│ +Indexes cover owner/tenant/session lookups, session message order,
+│ +`(session_id, run_id, sequence)` event cursors, run-state lookup by session and
+│ +checkpoint boundaries by run.
+│
+│  Every open revalidates the ledger:
+│ … omitted 185 diff line(s) across 1 additional file(s)/section(s)
+│ /Users/rishitsingh/.hermes/cache/scratch/checksum_probe.py
+│ @@ -0,0 +1,20 @@
+│ +import hashlib
+│ +import re
+│ +import subprocess
+│ +
+│ +head = subprocess.run(
+│ +    ["git", "show", "HEAD:src/yantra/storage/sqlite.py"],
+│ +    capture_output=True,
+│ +    text=True,
+│ +    check=True,
+│ +).stdout
+│ +start = head.index("_SCHEMA_STATEMENTS")
+│ +end = head.index("_SCHEMA_CHECKSUM")
+│ +block = head[start:end]
+│ +# The tuple literal spans until ")\n\n" before the checksum definition.
+│ +tuple_text = block[block.index("(") : block.rindex(")") + 1]
+│ +import ast
+│ +
+│ +statements = ast.literal_eval(tuple_text)
+│ +digest = hashlib.sha256("\n".join(s.strip() for s in statements).encode()).hexdigest()
+│ +print("historic v1 checksum", digest)
+Implemented SQLite state/event/checkpoint CAS on top of the committed baseline.
+
+Changed files
+- src/yantra/storage/sqlite.py
+  - Added additive migration v2 (immutable v1 statements + checksum untouched): run_state, checkpoints, transition_receipts, both indexes. Ledger now validates checksums and contiguity, applies only missing versions inside the existing BEGIN EXCLUSIVE transaction, and fails closed on unknown/gapped/tampered ledgers.
+  - Added `capabilities()`, `transition(request)` and `get_checkpoint(session_id, checkpoint_id)` to the principal-bound operations (both SQLiteStorage and BoundSQLiteStorage).
+  - `transition` runs one BEGIN IMMEDIATE transaction: principal binding, owner/tenant session scope, receipt lookup by (owner, tenant, key), run/session binding, CAS on state + state_version, duplicate checkpoint check, ordered event append, optional checkpoint, run_state upsert, receipt insert. Any failure rolls back everything; event append reuses the shared ordering logic split into `_append_event_locked` so baseline `append_event` behavior is unchanged.
+  - Same key + same digest replays the stored TransitionResult (original committed_at, replayed=True); changed digest raises IdempotencyConflictError. Receipts are owner/tenant scoped.
+  - Two versions separated: `SCHEMA_VERSION` (on-disk ledger, now 2) via `guarantees.schema_version`; `PersistenceCapabilities.schema_version` stays the shared protocol version (1).
+- tests/unit/test_v1_sqlite_transitions.py (new, 14 tests): capabilities/version split, committed state+event+checkpoint, 8-way CAS with one winner/seven conflicts, concurrent identical replay, reopen replay, changed-digest conflict, stale version, cross-owner not-found/borrowed-request denial, rollback of state/checkpoint/receipt on event-sequence failure (with direct SQL row counts), committed checkpoint+state+receipt surviving reopen, v1 DB upgraded in place with a consistent pre-migration backup that remains valid v1, unknown/gapped/checksum-mismatched ledgers rejected, queued-transition cancellation committing nothing and retrying fresh, legacy append_event interop.
+- docs/architecture/sqlite-storage.md: updated status, public surface, v1/v2 schema, additive migration and backup guidance, the two version numbers, transition transaction semantics, error taxonomy, verification evidence and remaining work.
+- tests/unit/test_v1_sqlite_storage.py: only the one ledger assertion changed from `schema_version == 1` to `== 2` with a comment; all other checks preserved.
+
+Verification actually run (macOS 26.5.1 arm64, CPython 3.12.15, SQLite 3.53.1)
+- `uv run pytest tests/unit/test_v1_sqlite_transitions.py -q` -> 14 passed.
+- `uv run pytest tests/unit/test_v1_sqlite_storage.py tests/unit/test_v1_memory_transitions.py tests/unit/test_v1_storage_transition_contract.py tests/unit/test_storage.py -q` -> 83 passed.
+- `uv run pytest -q` -> 1441 passed.
+- `uv run ruff check .` -> All checks passed; `uv run ruff format --check .` -> 167 files already formatted.
+- `uv run pyright` (strict, src) -> 0 errors.
+- Confirmed v1 checksum is byte-identical to HEAD (2debc76c…); new v2 checksum a986b583…; fresh and upgraded databases both end with ledger [(1, v1), (2, v2)].
+- No commit, push or deploy performed. `dream_build.md` remains at its pre-existing +3-line modification, untouched by this task.
+
+Remaining obligations / limitations
+- Runtime activation, durable effect journal and A/B/C settlement transactions, external-effect reserve integration, crash reconciliation beyond loading a committed checkpoint, retention/backup rotation, FTS5, artifact storage, and multi-process access remain out of scope.
+- No Windows or Linux evidence; no platform claims beyond the runtime pragma/lock checks.
+- Cancellation is truthful only for queued commands; an already-executing transition may still commit, as documented.
+
+LANE NOTES (for orchestrator)
+- On-disk ledger version bumped to 2 while the shared protocol capability version stays 1; `SQLiteGuarantees.schema_version` is now 2 by design, and the legacy storage test assertion was updated only for that fact.
+- Checkpoint uniqueness is per `(run_id, state_version)` in addition to checkpoint_id, matching "unique safe boundary"; replay is checked before that duplicate test so a true retry cannot be misclassified.
+- `_SCHEMA_STATEMENTS` and its checksum are unchanged from HEAD; migration 2 is purely additive with its own verified checksum.
+
+session_id: local-fb84ca97e7a7921f9509d35768db397aa15a8ac29c1fe0b4d0c48bf29f309a85
+EXIT=0

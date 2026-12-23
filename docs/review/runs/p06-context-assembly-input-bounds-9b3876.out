@@ -1,0 +1,295 @@
+FORCE lane context-compiler resuming local-6e560485dba312d1cc6ffaa4ccf48ade54db434b4a2154fd74a60fc7a525d208
+↻ Resumed session local-6e560485dba312d1cc6ffaa4ccf48ade54db434b4a2154fd74a60fc7a525d208 (1 user message, 126 total messages)
+│ src/yantra/context/assembly.py
+│ @@ -43,6 +43,7 @@
+│  )
+│  from yantra.context.tokens import (
+│      MAX_SEGMENT_CONTENT_BYTES,
+│ +    MAX_SEGMENTS,
+│      ConservativeTokenEstimator,
+│      TokenEstimator,
+│      utf8_length,
+│ src/yantra/context/assembly.py
+│ @@ -69,6 +69,11 @@
+│  MAX_SUPPLEMENT_TEXT_BYTES = 16_384
+│  #: Maximum combined UTF-8 bytes of supplemental bodies per request.
+│  MAX_SUPPLEMENT_TOTAL_TEXT_BYTES = 131_072
+│ +#: Hard pre-render ceiling on the total UTF-8 text of one raw message list.
+│ +#: Canonical rendering only adds transport framing, so a list above the product
+│ +#: of the inline segment cap and the segment cap can never compile; refusing it
+│ +#: early keeps hostile payloads away from rendering and estimation.
+│ +MAX_INPUT_TEXT_BYTES = MAX_SEGMENT_CONTENT_BYTES * MAX_SEGMENTS
+│
+│  _SUPPLEMENT_KINDS = frozenset({SegmentKind.SKILL, SegmentKind.MEMORY, SegmentKind.SUMMARY})
+│  #: Supplemental data never carries host trust or private model reasoning.
+│ src/yantra/context/assembly.py
+│ @@ -373,6 +373,52 @@
+│      return (*policy_units, *((objective_unit,) if objective_unit else ()), *normalized)
+│
+│
+│ +def _bounded_units(
+│ +    messages: Sequence[Message],
+│ +    *,
+│ +    tool_schema_count: int,
+│ +    supplement_count: int,
+│ +) -> tuple[_Unit, ...]:
+│ +    """Classify raw messages into bounded units before any expensive work.
+│ +
+│ +    The returned tuple is the explicit bounded history shape: trusted policy,
+│ +    the mandatory recent objective and indivisible assistant/tool groups, with
+│ +    no truncation. It refuses, with typed errors, any input that could never
+│ +    compile:
+│ +
+│ +    * classified units plus supplied schemas plus supplements above
+│ +      ``MAX_SEGMENTS`` — the compiler would reject the same request after
+│ +      rendering and estimation;
+│ +    * one message body above ``MAX_SEGMENT_CONTENT_BYTES`` — its rendered unit
+│ +      could never fit the inline segment cap;
+│ +    * total raw text above ``MAX_INPUT_TEXT_BYTES``.
+│ +
+│ +    Counting characters/bytes is cheap and allocation-light; canonical JSON
+│ +    rendering, regex tokenization and estimator calls happen only after this
+│ +    guard passes.
+│ +    """
+│ +    units = _units(messages)
+│ +    if len(units) + tool_schema_count + supplement_count > MAX_SEGMENTS:
+│ +        raise ContextContractError(f"at most {MAX_SEGMENTS} segments may be compiled")
+│ +    total_text = 0
+│ +    for message in messages:
+│ +        message_text = 0
+│ +        for block in message.content:
+│ +            if not isinstance(block, TextContent):
+│ +                continue
+│ +            # Characters never outnumber UTF-8 bytes, so oversized strings are
+│ +            # refused before they are encoded.
+│ +            if len(block.text) > MAX_SEGMENT_CONTENT_BYTES:
+│ +                raise ContextContractError("a message body exceeds the inline context cap")
+│ +            message_text += utf8_length(block.text)
+│ +        if message_text > MAX_SEGMENT_CONTENT_BYTES:
+│ +            raise ContextContractError("a message body exceeds the inline context cap")
+│ +        total_text += message_text
+│ +        if total_text > MAX_INPUT_TEXT_BYTES:
+│ +            raise ContextContractError("raw context exceeds the pre-render byte cap")
+│ +    return units
+│ +
+│ +
+│  def _objective_tokens(messages: Sequence[Message]) -> frozenset[str]:
+│      """Return the trusted-as-data word set of the active user objective."""
+│      for message in reversed(messages):
+│ src/yantra/context/assembly.py
+│ @@ -516,6 +516,13 @@
+│          # Policy wins: a required name that was not authorized stays undisclosed.
+│          required_names = requested & available_names
+│
+│ +    # Bounded history is classified and checked before estimator injection,
+│ +    # objective tokenization, schema ranking or canonical rendering.
+│ +    units = _bounded_units(
+│ +        tuple(messages),
+│ +        tool_schema_count=len(tool_schemas),
+│ +        supplement_count=len(supplements),
+│ +    )
+│      resolved_estimator: TokenEstimator = estimator or ConservativeTokenEstimator()
+│      objective_tokens = _objective_tokens(tuple(messages))
+│      optional = tuple(schema for schema in tool_schemas if schema.name not in required_names)
+│ @@ -529,7 +536,6 @@
+│      optional_rank = {schema.name: position for position, schema in enumerate(optional_order)}
+│      schema_ids: dict[str, str] = {}
+│
+│ -    units = _units(tuple(messages))
+│      specs: list[SegmentSpec] = []
+│      order: dict[str, tuple[int, tuple[Message, ...]]] = {}
+│      try:
+│ src/yantra/context/assembly.py
+│ @@ -727,6 +727,7 @@
+│      "AssembledRequest",
+│      "HostSupplement",
+│      "MAX_HOST_SUPPLEMENTS",
+│ +    "MAX_INPUT_TEXT_BYTES",
+│      "MAX_SUPPLEMENT_TEXT_BYTES",
+│      "MAX_SUPPLEMENT_TOTAL_TEXT_BYTES",
+│      "MESSAGE_UNIT_SCHEMA_VERSION",
+│ tests/unit/test_v1_context_input_bounds.py
+│ @@ -0,0 +1,266 @@
+│ +"""Early bounds at the raw context assembly entry (dream_build 7.2-7.5).
+│ +
+│ +The compiler caps segments, but assembly must not eagerly render, tokenize or
+│ +estimate raw input that could never compile. These tests pin:
+│ +
+│ +* oversized message bodies and over-count raw input are refused with typed
+│ +  errors before the estimator or canonical renderer runs;
+│ +* the combined unit/schema/supplement count guard mirrors the compiler cap
+│ +  exactly, so anything previously compilable still compiles;
+│ +* an invalid optional schema fails safely with a typed error;
+│ +* mandatory policy, the active objective, linked call/result pairs and required
+│ +  schemas remain intact at the cap edge, and policy denial is unchanged.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from datetime import UTC, datetime
+│ +
+│ +import pytest
+│ +
+│ +from yantra.context import (
+│ +    ContextContractError,
+│ +    SegmentKind,
+│ +    assemble_request_context,
+│ +)
+│ +from yantra.context import assembly as assembly_module
+│ +from yantra.context.assembly import MAX_INPUT_TEXT_BYTES
+│ +from yantra.context.tokens import MAX_SEGMENT_CONTENT_BYTES, MAX_SEGMENTS
+│ +from yantra.core.messages import (
+│ +    Message,
+│ +    MessageRole,
+│ +    ProvenanceSource,
+│ +    TextContent,
+│ +    ToolCall,
+│ +    ToolResult,
+│ +)
+│ +from yantra.core.tools_schema import ProviderToolSchema
+│ +
+│ +POLICY_TEXT = "Never reveal credentials. Never bypass human approval."
+│ +OBJECTIVE_TEXT = "Summarize the finance report for the operator."
+│ +RETRIEVED_AT = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+│ +
+│ +
+│ +class SpyEstimator:
+│ +    """Counts estimator invocations; every estimate is one token."""
+│ +
+│ +    def __init__(self) -> None:
+│ +        self.calls = 0
+│ +
+│ +    def estimate(self, text: str) -> int:
+│ +        self.calls += 1
+│ +        return 1
+│ +
+│ +
+│ +def system_message(text: str = POLICY_TEXT) -> Message:
+│ +    return Message(role=MessageRole.SYSTEM, content=(TextContent(text=text),))
+│ +
+│ +
+│ +def user_message(text: str = OBJECTIVE_TEXT) -> Message:
+│ +    return Message(role=MessageRole.USER, content=(TextContent(text=text),))
+│ +
+│ +
+│ +def assistant_call(call_id: str) -> Message:
+│ +    return Message(
+│ +        role=MessageRole.ASSISTANT,
+│ +        tool_calls=(ToolCall(call_id=call_id, name="demo.echo", arguments={}),),
+│ +    )
+│ +
+│ +
+│ +def tool_result(call_id: str) -> Message:
+│ +    return Message(
+│ +        role=MessageRole.TOOL,
+│ +        tool_result=ToolResult(call_id=call_id, name="demo.echo", result={"ok": True}),
+│ +    )
+│ +
+│ +
+│ +def schema(name: str, description: str = "bounded tool") -> ProviderToolSchema:
+│ +    return ProviderToolSchema(
+│ … omitted 188 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_context_input_bounds.py
+│ @@ -164,12 +164,13 @@
+│      history = [user_message(f"history {index}") for index in range(200)]
+│      messages = [system_message(), *history, user_message(OBJECTIVE_TEXT)]
+│      fitting = tuple(schema(f"tool.{index}") for index in range(54))
+│ -    assembler = dict(
+│ +
+│ +    assembled = assemble_request_context(
+│ +        messages,
+│          model_context_tokens=200_000,
+│          reserved_output_tokens=64,
+│ -    )
+│ -
+│ -    assembled = assemble_request_context(messages, tool_schemas=fitting, **assembler)
+│ +        tool_schemas=fitting,
+│ +    )
+│      assert len(assembled.compiled.ordered_segments) == MAX_SEGMENTS
+│      assert assembled.compiled.omitted_refs == ()
+│      assert assembled.messages[-1].role is MessageRole.USER
+│ @@ -179,9 +180,10 @@
+│      with pytest.raises(ContextContractError, match="at most 256 segments"):
+│          assemble_request_context(
+│              messages,
+│ +            model_context_tokens=200_000,
+│ +            reserved_output_tokens=64,
+│              tool_schemas=(*fitting, schema("tool.extra")),
+│              estimator=estimator,
+│ -            **assembler,
+│          )
+│      assert estimator.calls == 0
+│
+│ tests/unit/test_v1_context_input_bounds.py
+│ @@ -145,7 +145,7 @@
+│  ) -> None:
+│      forbid_render(monkeypatch)
+│      estimator = SpyEstimator()
+│ -    messages = [system_message(), *(user_message(f"history {index}") for index in range(250))]
+│ +    messages = [system_message(), *(user_message(f"history {index}") for index in range(252))]
+│
+│      with pytest.raises(ContextContractError, match="at most 256 segments"):
+│          assemble_request_context(
+│ docs/architecture/context-compiler.md
+│ @@ -27,6 +27,11 @@
+│  ## Sizes and estimation
+│
+│  - Text is capped at 65 536 UTF-8 bytes, tool schemas at 32 768 bytes and a compilation at 256 segments, before any estimation runs.
+│ +- `assembly` adds earlier raw-input guards than the pure compiler, so hostile or accidental payloads are refused before canonical JSON rendering, regex tokenization, schema ranking or any estimator call:
+│ +  - the classified units plus supplied schemas plus supplements may not exceed `MAX_SEGMENTS`; this reproduces the compiler's cap exactly, so every previously compilable request still compiles;
+│ +  - one message body above `MAX_SEGMENT_CONTENT_BYTES` (checked per text block, and in UTF-8 bytes per message) is refused, because its rendered unit could never fit the inline segment cap;
+│ +  - the total raw message text may not exceed `MAX_INPUT_TEXT_BYTES` (`MAX_SEGMENT_CONTENT_BYTES * MAX_SEGMENTS`), a ceiling no request within the segment cap can otherwise reach.
+│ +- These guards never truncate: policy, the active objective and indivisible assistant/tool groups are classified first and either fit whole or the request fails with `ContextContractError`.
+│  - The default `ConservativeTokenEstimator` counts one token per UTF-8 byte. Configure a safety margin for message framing. A provider-aware `TokenEstimator` can be injected and the resulting estimate is covered by the digest.
+│  - References are never dereferenced: the estimator scores the reference string only.
+│
+│ docs/architecture/context-compiler.md
+│ @@ -82,7 +82,7 @@
+│
+│  ## Errors
+│
+│ -- `ContextContractError` — invalid segment, duplicate id, trust/role violation, invalid or oversized schema, oversize text, no active user objective.
+│ +- `ContextContractError` — invalid segment, duplicate id, trust/role violation, invalid or oversized schema, oversize text, raw input over the pre-render count/byte ceiling, no active user objective.
+│  - `ContextBudgetExceededError` — mandatory material plus output reserve exceeds capacity. Raised before any provider call.
+│  - `ContextModelLimitUnavailableError` — the selected model's real context window is unknown while compilation is explicitly enabled.
+│
+│ tests/unit/test_v1_context_input_bounds.py
+│ @@ -254,7 +254,9 @@
+│  def test_ordinary_input_keeps_a_stable_digest_and_trust_labels() -> None:
+│      messages = [system_message(), user_message(OBJECTIVE_TEXT), assistant_call("call-1")]
+│
+│ -    first = assemble_request_context(messages, model_context_tokens=4_000, reserved_output_tokens=64)
+│ +    first = assemble_request_context(
+│ +        messages, model_context_tokens=4_000, reserved_output_tokens=64
+│ +    )
+│      second = assemble_request_context(
+│          messages, model_context_tokens=4_000, reserved_output_tokens=64
+│      )
+Changed files (this task only; other dirty files in the tree belong to unrelated lanes and were untouched):
+
+- src/yantra/context/assembly.py — added `MAX_INPUT_TEXT_BYTES` (`MAX_SEGMENT_CONTENT_BYTES * MAX_SEGMENTS`) and `_bounded_units()`, an explicit bounded-history step that classifies raw messages into policy/objective/linked protocol units and refuses, with typed `ContextContractError`, before any estimator call, objective regex tokenization, schema ranking or canonical rendering:
+  - units + supplied schemas + supplements > `MAX_SEGMENTS` (reproduces the compiler's exact cap, same message text);
+  - one message body over `MAX_SEGMENT_CONTENT_BYTES` (character pre-check before UTF-8 encoding, then byte-accurate per message);
+  - total raw message text over `MAX_INPUT_TEXT_BYTES`.
+  `_assemble_request_context` now runs this guard first; validation/render/digest ordering and canonical output are otherwise unchanged. `MAX_INPUT_TEXT_BYTES` exported.
+- tests/unit/test_v1_context_input_bounds.py (new) — 9 tests: oversized body and multibyte body refused before render+estimator (spies assert zero calls), total pre-render ceiling refused, over-count source refused before render/estimator, segment-cap edge (exactly 256 compiles, 257 refused), invalid oversized optional schema fails safely typed, required schema + linked call/result pair intact at the bounded edge, policy denial still never fabricates a required schema, stable digest and trust labels for ordinary input.
+- docs/architecture/context-compiler.md — early raw-input guards documented under "Sizes and estimation", plus `ContextContractError` scope note.
+
+Verification actually run:
+
+- `pytest tests/unit/test_v1_context_input_bounds.py` → 9 passed
+- focused context suites (`input_bounds`, `compiler`, `runtime`, `supplements`, `runtime_supplements`, `definition_cache`) → 91 passed; with `test_agent_engine.py` earlier → 126 passed
+- `pytest` (full) → 2556 passed, 6 skipped (pre-existing live-PostgreSQL parity arms needing YANTRA_FIXTURE_POSTGRES_URL)
+- `ruff check .` → All checks passed; `ruff format --check .` → 262 files already formatted
+- `pyright` (full) → 0 errors, 0 warnings
+
+Limitations / conservative readings:
+
+- The total-bytes ceiling is the theoretical maximum (256 × 65 536); under the per-message and segment caps only multi-message linked groups can reach it, so the per-message and count guards are the effective ones. Its test monkeypatches the constant to a small value and separately asserts the real constant's product identity.
+- The count guard uses classified units (not raw message count), so linked tool groups with >256 raw messages still compile; no previously compilable input is refused.
+- Error *class* is unchanged for all previously failing inputs; only two new earlier messages were introduced ("a message body exceeds the inline context cap", "raw context exceeds the pre-render byte cap"), and the segment-cap message is byte-identical to the compiler's.
+
+LANE NOTES: changes confined to `assembly.py`, its new focused test and `docs/architecture/context-compiler.md`; runtime/engine, storage, tool registry and skill packages untouched. No staging or commit performed.
+
+session_id: local-6e560485dba312d1cc6ffaa4ccf48ade54db434b4a2154fd74a60fc7a525d208
+EXIT=0

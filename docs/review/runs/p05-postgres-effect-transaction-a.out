@@ -1,0 +1,550 @@
+FORCE lane postgres-persistence--2 fresh session (new lane)
+│ infra/persistence-service/src/contracts.ts
+│ @@ -1118,6 +1118,222 @@
+│    return createHash("sha256").update(canonicalJson(document)).digest("hex");
+│  }
+│
+│ +/**
+│ + * Durable effect-journal transaction A (dream_build.md 12.4-12.5).
+│ + *
+│ + * The trusted runtime authorizes exactly one first effect attempt before any
+│ + * consequential network call. Identity, scope, immutable proposal digest,
+│ + * approval, live lease fence and a bounded single-use claim are revalidated and
+│ + * committed together with the approval debit and the authorization event. Only
+│ + * the host process supplies {@link TrustedEffectAuthority} and
+│ + * {@link AuthorizeEffectAttemptInput}; nothing here is reachable from the HTTP
+│ + * handler, the model or a provider callback.
+│ + */
+│ +export const EFFECT_AUTHORIZATION_SCHEMA_VERSION = "yantra.effect-authorization.v1" as const;
+│ +export const EFFECT_CLAIM_SCHEMA_VERSION = "yantra.effect-claim.v1" as const;
+│ +export const EFFECT_AUTHORIZED_EVENT_TYPE = "effect.authorized" as const;
+│ +
+│ +/** A dispatch claim is single-use and may never outlive these bounds. */
+│ +export const MAX_EFFECT_CLAIM_SECONDS = 30;
+│ +
+│ +/**
+│ + * Host-owned sample of the authoritative clock and live policy version. It is
+│ + * sampled by the store *inside* the admission transaction after every row lock,
+│ + * so a value read before lock contention cannot be aged past an approval, claim
+│ + * or lease expiry.
+│ + */
+│ +export interface TrustedEffectAuthoritySample {
+│ +  readonly now: Date;
+│ +  readonly policyVersion: string;
+│ +}
+│ +
+│ +export interface TrustedEffectAuthority {
+│ +  sample(): TrustedEffectAuthoritySample;
+│ +}
+│ +
+│ +/** Claim material minted by the trusted runtime before it is bound. */
+│ +export interface EffectClaimMaterial {
+│ +  readonly claimId: string;
+│ +  /** Canonical digest of the exact binding; the store recomputes and compares. */
+│ +  readonly dispatchClaimHash: string;
+│ +  readonly issuedAt: string;
+│ +  readonly expiresAt: string;
+│ +}
+│ +
+│ +/**
+│ + * Exact values a dispatch claim is bound to. The stored `dispatch_claim_hash`
+│ + * is the canonical digest of this document, so a claim can only name one
+│ + * owner/tenant scope, effect, execution, invocation, approval, attempt, policy
+│ + * version, lease fence, worker and lifetime.
+│ + */
+│ +export interface EffectClaimBinding {
+│ +  readonly ownerId: string;
+│ +  readonly tenantId: string;
+│ +  readonly effectId: string;
+│ +  readonly runId: string;
+│ +  readonly taskId: string;
+│ +  readonly executionId: string;
+│ +  readonly invocationId: string;
+│ +  readonly approvalId: string;
+│ +  readonly attemptNumber: number;
+│ +  readonly proposalDigest: string;
+│ +  readonly policyVersion: string;
+│ +  readonly target: string;
+│ +  readonly operation: string;
+│ +  readonly accountRef: string | null;
+│ +  readonly leaseId: string;
+│ +  readonly fencingVersion: number;
+│ +  readonly workerId: string;
+│ +  readonly issuedAt: string;
+│ +  readonly expiresAt: string;
+│ +}
+│ +
+│ +export interface AuthorizeEffectAttemptInput {
+│ +  readonly effectId: string;
+│ +  readonly runId: string;
+│ +  readonly taskId: string;
+│ +  /** Pre-provisioned tool execution whose PROPOSED state is the admission intent. */
+│ … omitted 144 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -27,12 +27,15 @@
+│    RunState as DbRunState,
+│    ToolExecutionStatus as DbToolExecutionStatus,
+│  } from "../prisma/generated/enums.js";
+│ +import { EffectState as DbEffectState } from "../prisma/generated/enums.js";
+│  import type {
+│    AcquireWorkerLeaseInput,
+│    AppendEventInput,
+│    AppendMessageInput,
+│ +  AuthorizeEffectAttemptInput,
+│    CreateRunInput,
+│    CreateSessionInput,
+│ +  EffectClaimBinding,
+│    ExecutionOutcome,
+│    MessageRole,
+│    ProvenanceSource,
+│ @@ -40,6 +43,7 @@
+│    RunState,
+│    RunTransitionInput,
+│    RunTransitionResult,
+│ +  StoredAuthorizedEffectAttempt,
+│    StoredCheckpoint,
+│    StoredEvent,
+│    StoredExecutionOutcome,
+│ @@ -47,13 +51,19 @@
+│    StoredRun,
+│    StoredSession,
+│    StoredWorkerLease,
+│ +  TrustedEffectAuthority,
+│    WorkerLeaseOutcome,
+│    WorkloadIdentity,
+│  } from "./contracts.js";
+│  import {
+│ +  EFFECT_AUTHORIZED_EVENT_TYPE,
+│ +  MAX_EFFECT_CLAIM_SECONDS,
+│    RUN_STATES,
+│ +  effectClaimDigest,
+│    executionEvidenceDigest,
+│    executionOutcomeDigest,
+│ +  isTerminalRunState,
+│ +  parseAuthorizeEffectAttempt,
+│    runTransitionDigest,
+│  } from "./contracts.js";
+│  import {
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -188,9 +188,16 @@
+│
+│  export class PrismaPersistenceStore implements PersistenceStore {
+│    readonly #client: PrismaClient;
+│ -
+│ -  constructor(client: PrismaClient) {
+│ +  readonly #effectAuthority: TrustedEffectAuthority | null;
+│ +
+│ +  /**
+│ +   * `effectAuthority` is the host-owned trusted clock/policy source for the
+│ +   * durable effect journal. Without it, transaction A is explicitly
+│ +   * unavailable and nothing is written; there is no caller-supplied fallback.
+│ +   */
+│ +  constructor(client: PrismaClient, effectAuthority?: TrustedEffectAuthority) {
+│      this.#client = client;
+│ +    this.#effectAuthority = effectAuthority ?? null;
+│    }
+│
+│    async createSession(
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -796,6 +796,486 @@
+│      });
+│    }
+│
+│ +  /**
+│ +   * Commit transaction A for one pre-provisioned first effect attempt.
+│ +   *
+│ +   * This is a host-owned seam, deliberately absent from {@link PersistenceStore}
+│ +   * and the HTTP route table: only the trusted runtime can present the minted
+│ +   * single-use claim. Inside one SERIALIZABLE transaction it locks the exact
+│ +   * scoped run, task, tool execution/linked invocation, effect (if
+│ +   * pre-provisioned), latest lease and approval; samples the authoritative
+│ +   * clock/policy *after* the locks; revalidates scope, immutable proposal
+│ +   * digest, target/operation/account, expected version, live latest worker
+│ +   * fence, unconsumed and unexpired approval and a bounded claim hash; then
+│ +   * consumes the approval, records the attempt and appends the authorization
+│ +   * event together. Any failure (including a forced unique violation on the
+│ +   * event or attempt) rolls the whole transaction back, so no approval is
+│ +   * consumed and no claim becomes usable. Nothing external is called.
+│ +   */
+│ +  async authorizeEffectAttempt(
+│ +    identity: WorkloadIdentity,
+│ +    input: AuthorizeEffectAttemptInput,
+│ +  ): Promise<StoredAuthorizedEffectAttempt> {
+│ +    const parsed = parseAuthorizeEffectAttempt(input);
+│ +    if (parsed.expectedVersion !== 0) {
+│ +      // This unit admits the first attempt only; later attempts need the
+│ +      // verified pre-dispatch-failure retry authority from a separate unit.
+│ +      throw new ConflictError("transaction A admits only the first effect attempt");
+│ +    }
+│ +    const authority = this.#effectAuthority;
+│ +    if (authority === null) {
+│ +      throw new PersistenceUnavailableError(
+│ +        "no trusted effect authority is configured for this store",
+│ +      );
+│ +    }
+│ +
+│ +    return this.write("effect authorization", async (tx) => {
+│ +      // Lock order is run -> task -> execution -> effect -> lease -> approval so
+│ +      // two admissions for one run serialize on the run row first.
+│ +      const runs = await tx.$queryRaw<
+│ +        Array<{ session_id: string; state: string; deadline: Date | null }>
+│ +      >`
+│ +        SELECT "session_id"::text AS "session_id", "state"::text AS "state", "deadline"
+│ +        FROM "run"
+│ +        WHERE "run_id" = ${parsed.runId}::uuid
+│ +          AND "owner_id" = ${identity.ownerId}::uuid
+│ +          AND "tenant_id" = ${identity.tenantId}::uuid
+│ +        FOR UPDATE
+│ +      `;
+│ +      const run = runs[0];
+│ +      if (run === undefined) {
+│ +        throw new NotFoundError();
+│ +      }
+│ +      const runState = DB_RUN_STATE_TO_WIRE[run.state as DbRunState];
+│ +      if (runState === undefined) {
+│ +        throw new PersistenceUnavailableError();
+│ +      }
+│ +      if (isTerminalRunState(runState)) {
+│ +        throw new ForbiddenError(
+│ +          "effect_denied",
+│ +          "a terminal run cannot authorize a new effect attempt",
+│ +        );
+│ +      }
+│ +
+│ +      const tasks = await tx.$queryRaw<Array<{ run_id: string; status: string }>>`
+│ +        SELECT "run_id"::text AS "run_id", "status"::text AS "status"
+│ +        FROM "task"
+│ +        WHERE "task_id" = ${parsed.taskId}::uuid
+│ +          AND "owner_id" = ${identity.ownerId}::uuid
+│ +          AND "tenant_id" = ${identity.tenantId}::uuid
+│ +        FOR UPDATE
+│ +      `;
+│ +      const task = tasks[0];
+│ +      if (task === undefined) {
+│ +        throw new NotFoundError();
+│ +      }
+│ +      if (task.run_id !== parsed.runId) {
+│ +        throw new ConflictError("the task belongs to a different run");
+│ … omitted 408 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -68,6 +68,7 @@
+│  } from "./contracts.js";
+│  import {
+│    ConflictError,
+│ +  ForbiddenError,
+│    NotFoundError,
+│    PersistenceServiceError,
+│    PersistenceUnavailableError,
+│ infra/persistence-service/src/index.ts
+│ @@ -21,10 +21,14 @@
+│  export {
+│    API_VERSION,
+│    DEFAULT_PAGE_LIMIT,
+│ +  EFFECT_AUTHORIZATION_SCHEMA_VERSION,
+│ +  EFFECT_AUTHORIZED_EVENT_TYPE,
+│ +  EFFECT_CLAIM_SCHEMA_VERSION,
+│    EVIDENCE_STATES,
+│    EXECUTION_EVIDENCE_SCHEMA_VERSION,
+│    EXECUTION_OUTCOMES,
+│    EXECUTION_OUTCOME_SCHEMA_VERSION,
+│ +  MAX_EFFECT_CLAIM_SECONDS,
+│    MAX_PAGE_LIMIT,
+│    MAX_REQUEST_BYTES,
+│    MESSAGE_ROLES,
+│ @@ -37,6 +41,7 @@
+│    SERVICE_NAME,
+│    WORKER_LEASE_SCHEMA_VERSION,
+│    asObject,
+│ +  effectClaimDigest,
+│    executionEvidenceDigest,
+│    executionOutcomeDigest,
+│    isEvidenceRef,
+│ @@ -45,6 +50,7 @@
+│    parseAcquireWorkerLease,
+│    parseAppendEvent,
+│    parseAppendMessage,
+│ +  parseAuthorizeEffectAttempt,
+│    parseCreateRun,
+│    parseCreateSession,
+│    parseRecordExecutionOutcome,
+│ @@ -56,8 +62,11 @@
+│    type AppendEventInput,
+│    type AppendMessageInput,
+│    type AcquireWorkerLeaseInput,
+│ +  type AuthorizeEffectAttemptInput,
+│    type CreateRunInput,
+│    type CreateSessionInput,
+│ +  type EffectClaimBinding,
+│ +  type EffectClaimMaterial,
+│    type EvidenceState,
+│    type ExecutionOutcome,
+│    type MessageRole,
+│ @@ -70,6 +79,7 @@
+│    type RunTransitionInput,
+│    type RunTransitionResult,
+│    type Scope,
+│ +  type StoredAuthorizedEffectAttempt,
+│    type StoredCheckpoint,
+│    type StoredEvent,
+│    type StoredExecutionEvidence,
+│ @@ -78,6 +88,8 @@
+│    type StoredRun,
+│    type StoredSession,
+│    type StoredWorkerLease,
+│ +  type TrustedEffectAuthority,
+│ +  type TrustedEffectAuthoritySample,
+│    type WorkerLeaseAction,
+│    type WorkerLeaseOutcome,
+│    type WorkloadIdentity,
+│ infra/persistence-service/tests/effect-transaction-a.test.mjs
+│ @@ -0,0 +1,727 @@
+│ +/**
+│ + * Durable effect-journal transaction A over the optional PostgreSQL backend.
+│ + *
+│ + * Every assertion against committed rows is skipped unless
+│ + * YANTRA_FIXTURE_POSTGRES_URL points at a disposable, migrated database (the
+│ + * same opt-in fixture as prisma-live.test.mjs). The payload, capability and
+│ + * "no trusted authority" checks always run.
+│ + *
+│ + * The store's effect-authority seam is host-owned: these tests construct it
+│ + * explicitly, exactly as a trusted runtime would, and never through HTTP.
+│ + */
+│ +
+│ +import assert from "node:assert/strict";
+│ +import { randomUUID } from "node:crypto";
+│ +import test from "node:test";
+│ +import {
+│ +  EFFECT_AUTHORIZED_EVENT_TYPE,
+│ +  MAX_EFFECT_CLAIM_SECONDS,
+│ +  PERSISTENCE_CAPABILITIES,
+│ +  PrismaPersistenceStore,
+│ +  closePersistenceClient,
+│ +  createPersistenceClient,
+│ +  effectClaimDigest,
+│ +  parseAuthorizeEffectAttempt,
+│ +} from "../dist/src/index.js";
+│ +
+│ +const fixtureUrl = process.env["YANTRA_FIXTURE_POSTGRES_URL"];
+│ +const POLICY = "policy.v1";
+│ +
+│ +function identityFor(subject = "fixture-worker-a") {
+│ +  return { subjectId: subject, ownerId: randomUUID(), tenantId: randomUUID(), scopes: [] };
+│ +}
+│ +
+│ +/** Host-owned trusted clock/policy sample used by every live test. */
+│ +function authority(policyVersion = POLICY) {
+│ +  return { sample: () => ({ now: new Date(), policyVersion }) };
+│ +}
+│ +
+│ +function admissionInput(source, identity, overrides = {}) {
+│ +  const { claim: claimOverride, claimHash, ...rest } = overrides;
+│ +  const issuedAt = new Date(Date.now() - 2_000).toISOString();
+│ +  const expiresAt = new Date(Date.now() + 20_000).toISOString();
+│ +  const input = {
+│ +    effectId: source.effectId ?? randomUUID(),
+│ +    runId: source.runId,
+│ +    taskId: source.taskId,
+│ +    executionId: source.executionId,
+│ +    approvalId: source.approvalId,
+│ +    proposalDigest: source.proposalDigest,
+│ +    target: source.target,
+│ +    operation: source.operation,
+│ +    policyVersion: POLICY,
+│ +    idempotencyRef: source.idempotencyRef ?? `fixture:effect:${randomUUID()}`,
+│ +    expectedVersion: 0,
+│ +    leaseId: source.leaseId,
+│ +    fencingVersion: 1,
+│ +    eventId: randomUUID(),
+│ +    ...rest,
+│ +    claim: {
+│ +      claimId: randomUUID(),
+│ +      dispatchClaimHash: "",
+│ +      issuedAt,
+│ +      expiresAt,
+│ +      ...claimOverride,
+│ +    },
+│ +  };
+│ +  input.claim.dispatchClaimHash =
+│ +    claimHash ??
+│ +    effectClaimDigest({
+│ +      ownerId: identity.ownerId,
+│ +      tenantId: identity.tenantId,
+│ +      effectId: input.effectId,
+│ +      runId: input.runId,
+│ +      taskId: input.taskId,
+│ +      executionId: input.executionId,
+│ +      invocationId: source.invocationId,
+│ +      approvalId: input.approvalId,
+│ +      attemptNumber: 1,
+│ … omitted 649 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/effect-transaction-a.test.mjs
+│ @@ -245,11 +245,11 @@
+│  async function assertNothingCommitted(client, identity, source, input) {
+│    const approval = await client.approval.findUnique({ where: { approvalId: source.approvalId } });
+│    assert.equal(approval.consumedAt, null, "a failed admission must not consume the approval");
+│ -  assert.equal(
+│ -    await client.effect.count({ where: { effectId: input.effectId, ownerId: identity.ownerId } }),
+│ -    0,
+│ -    "a failed admission must not create or advance the effect",
+│ -  );
+│ +  // A new effect must not exist; a pre-provisioned effect must not advance.
+│ +  const effect = await client.effect.findUnique({ where: { effectId: input.effectId } });
+│ +  if (effect !== null) {
+│ +    assert.equal(effect.state, "PROPOSED", "a failed admission must not advance the effect");
+│ +  }
+│    assert.equal(
+│      await client.effectAttempt.count({ where: { effectId: input.effectId } }),
+│      0,
+│ infra/persistence-service/tests/effect-transaction-a.test.mjs
+│ @@ -280,7 +280,7 @@
+│      leaseId: randomUUID(),
+│    };
+│    const valid = admissionInput(source, identity);
+│ -  assert.deepEqual(parseAuthorizeEffectAttempt(valid), valid);
+│ +  assert.deepEqual(parseAuthorizeEffectAttempt(valid), { ...valid, accountRef: undefined });
+│    assert.throws(() => parseAuthorizeEffectAttempt({ ...valid, runId: "not-a-uuid" }), { status: 400 });
+│    assert.throws(
+│      () => parseAuthorizeEffectAttempt({ ...valid, proposalDigest: "B".repeat(64) }),
+│ docs/database/postgres-effect-transaction-a.md
+│ @@ -0,0 +1,115 @@
+│ +# PostgreSQL effect authorization (transaction A)
+│ +
+│ +Status: implemented for one pre-provisioned **first** effect attempt in the
+│ +optional TypeScript/Prisma service. It is not exposed over HTTP and is not a
+│ +complete effect journal. `durableEffectJournal` and `distributedLeases` remain
+│ +`false` in `PERSISTENCE_CAPABILITIES`.
+│ +
+│ +## Purpose
+│ +
+│ +Transaction A commits the authority for one consequential external action
+│ +before any network call (dream_build.md 12.4-12.5, 13.4):
+│ +
+│ +1. Revalidate scope, exact proposal, current policy and freshness.
+│ +2. Consume exactly one approval, record the first attempt and a bounded
+│ +   single-use dispatch-claim hash, and append the authorization event.
+│ +
+│ +It deliberately does **not** redeem the claim, dispatch, retry, settle a
+│ +receipt or serve a route. Those are separate units.
+│ +
+│ +## Seam
+│ +
+│ +`PrismaPersistenceStore.authorizeEffectAttempt(identity, input)` is a
+│ +host-owned method, intentionally absent from the `PersistenceStore` interface,
+│ +the HTTP handler and the route table. The store is constructed with an optional
+│ +`TrustedEffectAuthority`:
+│ +
+│ +```ts
+│ +new PrismaPersistenceStore(client, {
+│ +  sample: () => ({ now: hostClock(), policyVersion: livePolicyVersion() }),
+│ +});
+│ +```
+│ +
+│ +Without it, every call fails with `persistence_unavailable` (503) before any
+│ +query runs. There is no caller-supplied clock or policy fallback, and the claim
+│ +is never accepted from a model, HTTP body, external callback or provider.
+│ +
+│ +## Admission rules (one SERIALIZABLE transaction)
+│ +
+│ +Rows are locked in a stable order: run, task, tool execution/linked TOOL
+│ +invocation, pre-provisioned effect (if any), latest worker lease, approval.
+│ +
+│ +Rejected fail-closed:
+│ +
+│ +- run/task/execution/effect/approval absent or outside the authenticated
+│ +  owner/tenant (`404`, indistinguishable from absent);
+│ +- terminal run or task; run deadline passed (`effect_denied`, 403);
+│ +- execution not `PROPOSED`; task/invocation run or task mismatch; non-`TOOL`
+│ +  invocation (`409`);
+│ +- stored effect not `PROPOSED`, or `current_attempt` not the expected version
+│ +  (`0`); a second attempt is not admitted by this unit (`409`);
+│ +- stored or asserted policy version not the live sampled policy; stale stored
+│ +  effect policy; wrong target, operation, account or principal binding; any
+│ +  other effect/proposal/account mismatch (`effect_denied`, 403);
+│ +- lease not the latest fencing generation, wrong worker, or expired
+│ +  (`effect_denied`, 403);
+│ +- approval hash/principal mismatch or expired (`effect_denied`, 403), or
+│ +  already consumed (`409`);
+│ +- claim issued after the trusted clock, expired, longer than
+│ +  `MAX_EFFECT_CLAIM_SECONDS` (30 s), or outliving the lease/approval
+│ +  (`effect_denied`, 403);
+│ +- recomputed `effectClaimDigest(binding)` not equal to the supplied
+│ +  `dispatchClaimHash` (`effect_denied`, 403).
+│ +
+│ +The authority is sampled **after** every lock is held, so lock waiting cannot
+│ +age a policy, approval, lease or claim past its expiry before commit.
+│ +
+│ +## Committed by transaction A
+│ +
+│ +- approval `consumed_at` set with an exact predicate (one consumption only);
+│ +- first `effect_attempt` row with `attempt_number = 1`, the execution's linked
+│ +  invocation ID and `dispatch_claim_hash`, `dispatched_at` left null;
+│ +- the effect inserted as `AUTHORIZED`/`current_attempt = 1` when new, or
+│ +  compare-and-set from `PROPOSED` with an exact version/digest/policy predicate;
+│ +- one `effect.authorized` run event at the next sequence, actor = verified
+│ +  subject.
+│ +
+│ +The single-use claim itself is returned to the trusted caller; only its
+│ +canonical hash is persisted. The digest covers owner/tenant, effect, run, task,
+│ … omitted 37 diff line(s) across 1 additional file(s)/section(s)
+Implemented transaction A for one pre-provisioned first effect attempt in the Node/Prisma persistence service.
+
+Changed files (no commits, no other lanes touched)
+
+  infra/persistence-service/src/contracts.ts
+    + Versioned admission contract (EFFECT_AUTHORIZATION_SCHEMA_VERSION, claim schema,
+      EFFECT_AUTHORIZED_EVENT_TYPE, MAX_EFFECT_CLAIM_SECONDS=30), TrustedEffectAuthority
+      sample seam, EffectClaimBinding/Material, AuthorizeEffectAttemptInput,
+      StoredAuthorizedEffectAttempt, exported parser and canonical effectClaimDigest.
+  infra/persistence-service/src/prisma-store.ts
+    + Constructor takes an optional host-owned TrustedEffectAuthority (no authority => 503
+      before any query). New host-only authorizeEffectAttempt() runs one SERIALIZABLE
+      transaction locking run -> task -> tool execution/linked TOOL invocation -> effect
+      (if pre-provisioned) -> latest lease -> approval, samples policy/clock only after the
+      locks, revalidates scope, exact proposal/approval/principal, target/operation/account,
+      expected version (0 only), terminal run/task, deadline, latest worker fence, approval
+      expiry/consumption, and the recomputed bounded claim hash; then consumes the approval,
+      inserts attempt 1, CASes/inserts the effect AUTHORIZED, and appends one
+      effect.authorized run event. No redeem/dispatch/provider call/retry/settlement.
+  infra/persistence-service/src/index.ts
+    + Exports the new contract surface (method itself stays off the PersistenceStore port
+      and HTTP route table).
+  infra/persistence-service/tests/effect-transaction-a.test.mjs (new)
+    + 5 always-run contract tests plus 7 opt-in PostgreSQL tests: exactly-once approval and
+      one event, pre-provisioned CAS, denial matrix (foreign scope, proposal/principal,
+      policy, account, execution state, non-TOOL, terminal run/task, version), expired/
+      superseded fence, expired/consumed approval, claim bounds/hash, concurrent claims, and
+      forced-failure rollback.
+  docs/database/postgres-effect-transaction-a.md (new)
+    + Seam, admission rules, committed effects, failure semantics, verification status,
+      limitations.
+
+Verification actually run (infra/persistence-service)
+
+  npm run check  PASS (prisma validate/generate, tsc --noEmit, schema + migration invariants,
+                       build, contract check: 14 operations)
+  npm test       81 tests: 65 passed, 0 failed, 16 skipped
+  node --test tests/effect-transaction-a.test.mjs  5 passed, 7 skipped
+
+Assumptions / limitations
+
+  - No PostgreSQL or YANTRA_FIXTURE_POSTGRES_URL exists on this host (ports 5432/55432 closed,
+    no local server, Docker not started per the brief), so the 7 committed-row tests did not
+    execute. Exactly-once consumption, CAS, concurrent claims and rollback are implemented and
+    asserted but remain unverified against a live database.
+  - First attempt only; retry authority, transaction B redemption, dispatch, settlement and
+    recovery are out of scope. Capabilities durableEffectJournal/distributedLeases stay false.
+  - Approval schema has no policy column, so live policy is proven via the host sample against
+    the asserted and stored effect policy plus the exact approval proposal hash.
+  - No migration was needed; existing migrations untouched.
+
+LANE NOTES
+
+  - Scope respected: only src/, tests/effect-transaction-a.test.mjs and the new docs file.
+  - dream_build.md was not edited, but its index state changed during the session (now unstaged
+    " M") and other lanes' files (engine.py, artifact_*, sqlite_artifacts.py) also changed in the
+    shared tree; left untouched.
+  - Next unit needs: claim redemption/fence revalidation (transaction B) and a live fixture run
+    of this suite before any durable-effect capability can be advertised.
+
+session_id: local-4fa41a082ca185e22ef46fb188db5c206202b427994673f3026827f2677e5069
+EXIT=0

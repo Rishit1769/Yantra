@@ -1,0 +1,1153 @@
+FORCE lane postgres-persistence fresh session (context limit)
+│ infra/persistence-service/src/contracts.ts
+│ @@ -21,8 +21,10 @@
+│   * The persistence guarantees this service actually implements, advertised to
+│   * an authenticated caller so a runtime can negotiate before admission
+│   * (dream_build.md 12.1, 12.6). Effect-journal, keyword/vector search and
+│ - * distributed leases are not implemented here and stay false; change a value
+│ - * only together with the code and tests that prove it.
+│ + * distributed leases stay false; change a value only together with the code and
+│ + * tests that prove it. A fenced claim/renew port exists for a single task, but
+│ + * `distributedLeases` also implies that every protected write is fenced, which
+│ + * is not yet true, so it stays false.
+│   */
+│  export const PERSISTENCE_CAPABILITIES = Object.freeze({
+│    durable: true,
+│ infra/persistence-service/src/contracts.ts
+│ @@ -44,7 +44,12 @@
+│  export const MAX_PAGE_LIMIT = 200;
+│
+│  /** Scopes a verified workload identity may carry. */
+│ -export type Scope = "sessions:read" | "sessions:write" | "events:read" | "events:write";
+│ +export type Scope =
+│ +  | "sessions:read"
+│ +  | "sessions:write"
+│ +  | "events:read"
+│ +  | "events:write"
+│ +  | "leases:write";
+│
+│  /**
+│   * Wire run states. The values are the exact lowercase strings serialized by
+│ infra/persistence-service/src/contracts.ts
+│ @@ -255,6 +255,40 @@
+│    readonly createdAt: string;
+│  }
+│
+│ +/** Versioned worker-lease payload label, accepted beside the plain `"1"`. */
+│ +export const WORKER_LEASE_SCHEMA_VERSION = "yantra.worker-lease.v1" as const;
+│ +
+│ +/** Lease durations are finite and measured by the storage authority. */
+│ +export const MIN_WORKER_LEASE_SECONDS = 1;
+│ +export const MAX_WORKER_LEASE_SECONDS = 3_600;
+│ +
+│ +/** Requested operation on a task lease. */
+│ +export type WorkerLeaseAction = "claim" | "renew";
+│ +
+│ +/**
+│ + * Committed outcome. `claimed` is a fresh or post-expiry acquisition with a new
+│ + * fencing version; `renewed` extends the exact active worker/fence pair.
+│ + */
+│ +export type WorkerLeaseOutcome = "claimed" | "renewed";
+│ +
+│ +export interface AcquireWorkerLeaseInput {
+│ +  readonly action: WorkerLeaseAction;
+│ +  readonly taskId: string;
+│ +  readonly durationSeconds: number;
+│ +  /** Required for `renew`; forbidden for `claim`. */
+│ +  readonly fencingVersion?: number;
+│ +}
+│ +
+│ +/** Committed lease. Identity is the authenticated worker, never a body field. */
+│ +export interface StoredWorkerLease {
+│ +  readonly leaseId: string;
+│ +  readonly taskId: string;
+│ +  readonly workerId: string;
+│ +  readonly fencingVersion: number;
+│ +  readonly expiresAt: string;
+│ +  readonly action: WorkerLeaseOutcome;
+│ +}
+│ +
+│  export interface CreateRunInput {
+│    readonly runId: string;
+│    readonly sessionId: string;
+│ infra/persistence-service/src/contracts.ts
+│ @@ -712,6 +712,64 @@
+│    };
+│  }
+│
+│ +/**
+│ + * Parse one lease claim/renewal request.
+│ + *
+│ + * `workerId` is deliberately not an allowed field: the worker is the
+│ + * authenticated `subjectId`. Claiming takes ownership only from the verified
+│ + * owner/tenant scope; a body assertion is cross-checked by the handler and
+│ + * never grants access. A renewal must present the exact fencing version it
+│ + * holds; a claim must not present one.
+│ + */
+│ +export function parseAcquireWorkerLease(
+│ +  body: Record<string, unknown>,
+│ +): AcquireWorkerLeaseInput {
+│ +  assertKnownKeys(body, [
+│ +    "schemaVersion",
+│ +    "action",
+│ +    "taskId",
+│ +    "durationSeconds",
+│ +    "fencingVersion",
+│ +  ]);
+│ +
+│ +  if (body["schemaVersion"] !== undefined) {
+│ +    const version = body["schemaVersion"];
+│ +    if (version !== "1" && version !== WORKER_LEASE_SCHEMA_VERSION) {
+│ +      throw new ValidationError(
+│ +        `schemaVersion must be "1" or ${WORKER_LEASE_SCHEMA_VERSION}`,
+│ +        "unsupported_api_version",
+│ +      );
+│ +    }
+│ +  }
+│ +
+│ +  const action = body["action"];
+│ +  if (action !== "claim" && action !== "renew") {
+│ +    throw new ValidationError("action must be claim or renew");
+│ +  }
+│ +  const taskId = requireUuid(body["taskId"], "taskId");
+│ +  const durationSeconds = requireSafeInteger(body["durationSeconds"], "durationSeconds", {
+│ +    min: MIN_WORKER_LEASE_SECONDS,
+│ +    max: MAX_WORKER_LEASE_SECONDS,
+│ +  });
+│ +
+│ +  const fencingVersion = optionalSafeInteger(
+│ +    body["fencingVersion"],
+│ +    "fencingVersion",
+│ +    0,
+│ +    { min: 1, max: 2_147_483_647 },
+│ +  );
+│ +  if (action === "renew") {
+│ +    if (fencingVersion === 0) {
+│ +      throw new ValidationError("fencingVersion is required to renew a lease");
+│ +    }
+│ +    return { action, taskId, durationSeconds, fencingVersion };
+│ +  }
+│ +  if (body["fencingVersion"] !== undefined && body["fencingVersion"] !== null) {
+│ +    throw new ValidationError("fencingVersion must not be supplied when claiming");
+│ +  }
+│ +  return { action, taskId, durationSeconds };
+│ +}
+│ +
+│  function parseBudget(value: unknown): Record<string, unknown> | undefined {
+│    if (value === undefined || value === null) {
+│      return undefined;
+│ infra/persistence-service/src/store.ts
+│ @@ -15,6 +15,7 @@
+│   */
+│
+│  import type {
+│ +  AcquireWorkerLeaseInput,
+│    AppendEventInput,
+│    AppendMessageInput,
+│    CreateRunInput,
+│ @@ -26,6 +27,7 @@
+│    StoredMessage,
+│    StoredRun,
+│    StoredSession,
+│ +  StoredWorkerLease,
+│    WorkloadIdentity,
+│  } from "./contracts.js";
+│
+│ infra/persistence-service/src/store.ts
+│ @@ -78,6 +78,21 @@
+│      checkpointId: string,
+│    ): Promise<StoredCheckpoint>;
+│
+│ +  /**
+│ +   * Claim or renew one fenced task lease.
+│ +   *
+│ +   * The worker is the authenticated `identity.subjectId`; the task and every
+│ +   * lease lookup are scoped by the authenticated owner/tenant, and an absent or
+│ +   * foreign task is the same not-found error. A claim on an unexpired lease, a
+│ +   * renewal of a stale/expired/wrong-worker/wrong-fence lease, and a renewal of
+│ +   * a lease the caller does not hold all conflict. Expiry and the new expiry
+│ +   * instant are decided by the database, not by the caller.
+│ +   */
+│ +  acquireWorkerLease(
+│ +    identity: WorkloadIdentity,
+│ +    input: AcquireWorkerLeaseInput,
+│ +  ): Promise<StoredWorkerLease>;
+│ +
+│    /** Allocate the next `(sessionId, ordinal)` and insert in one transaction. */
+│    appendMessage(
+│      identity: WorkloadIdentity,
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -24,6 +24,7 @@
+│    RunState as DbRunState,
+│  } from "../prisma/generated/enums.js";
+│  import type {
+│ +  AcquireWorkerLeaseInput,
+│    AppendEventInput,
+│    AppendMessageInput,
+│    CreateRunInput,
+│ @@ -38,6 +39,8 @@
+│    StoredMessage,
+│    StoredRun,
+│    StoredSession,
+│ +  StoredWorkerLease,
+│ +  WorkerLeaseOutcome,
+│    WorkloadIdentity,
+│  } from "./contracts.js";
+│  import { RUN_STATES, runTransitionDigest } from "./contracts.js";
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -132,6 +132,16 @@
+│
+│  const MAX_WRITE_ATTEMPTS = 3;
+│
+│ +/**
+│ + * Task states a worker may claim. A terminal task is never claimable; a
+│ + * RUNNING task must stay claimable so an expired worker's task can be taken
+│ + * over with a higher fencing version.
+│ + */
+│ +const CLAIMABLE_TASK_STATUSES: ReadonlySet<string> = new Set(["PENDING", "RUNNING"]);
+│ +
+│ +/** PostgreSQL `integer` upper bound for `worker_lease.fencing_version`. */
+│ +const MAX_FENCING_VERSION = 2_147_483_647;
+│ +
+│  type Transaction = Prisma.TransactionClient;
+│
+│  export class PrismaPersistenceStore implements PersistenceStore {
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -454,6 +454,119 @@
+│      return toStoredCheckpoint(row);
+│    }
+│
+│ +  async acquireWorkerLease(
+│ +    identity: WorkloadIdentity,
+│ +    input: AcquireWorkerLeaseInput,
+│ +  ): Promise<StoredWorkerLease> {
+│ +    // One serializable transaction per claim/renewal. The task row is locked
+│ +    // FOR UPDATE so two independent connections cannot compute the same next
+│ +    // fencing version; the unique (task_id, fencing_version) index is the
+│ +    // backstop and its P2002 retry re-reads the winner's committed lease.
+│ +    // `now()` is PostgreSQL transaction time, so expiry and the new
+│ +    // `expires_at` never depend on the client clock.
+│ +    return this.write("worker lease", async (tx) => {
+│ +      const databaseNow = await readDatabaseNow(tx);
+│ +      const tasks = await tx.$queryRaw<Array<{ status: string }>>`
+│ +        SELECT "status"::text AS "status"
+│ +        FROM "task"
+│ +        WHERE "task_id" = ${input.taskId}::uuid
+│ +          AND "owner_id" = ${identity.ownerId}::uuid
+│ +          AND "tenant_id" = ${identity.tenantId}::uuid
+│ +        FOR UPDATE
+│ +      `;
+│ +      const task = tasks[0];
+│ +      if (task === undefined) {
+│ +        // Absent and foreign are indistinguishable.
+│ +        throw new NotFoundError();
+│ +      }
+│ +
+│ +      const expiresAt = new Date(
+│ +        databaseNow.getTime() + input.durationSeconds * 1_000,
+│ +      );
+│ +
+│ +      if (input.action === "renew") {
+│ +        if (input.fencingVersion === undefined) {
+│ +          throw new ConflictError("fencingVersion is required to renew a lease");
+│ +        }
+│ +        const lease = await tx.workerLease.findFirst({
+│ +          where: {
+│ +            taskId: input.taskId,
+│ +            ownerId: identity.ownerId,
+│ +            tenantId: identity.tenantId,
+│ +            workerId: identity.subjectId,
+│ +            fencingVersion: input.fencingVersion,
+│ +          },
+│ +        });
+│ +        if (lease === null) {
+│ +          throw new ConflictError(
+│ +            "the lease is not held by this worker at the presented fencing version",
+│ +          );
+│ +        }
+│ +        if (lease.expiresAt.getTime() <= databaseNow.getTime()) {
+│ +          // An expired lease is never resurrected; the task must be reclaimed
+│ +          // with a higher fencing version.
+│ +          throw new ConflictError("the lease has expired");
+│ +        }
+│ +        const renewed = await tx.workerLease.updateMany({
+│ +          where: {
+│ +            leaseId: lease.leaseId,
+│ +            taskId: input.taskId,
+│ +            ownerId: identity.ownerId,
+│ +            tenantId: identity.tenantId,
+│ +            workerId: identity.subjectId,
+│ +            fencingVersion: input.fencingVersion,
+│ +            expiresAt: { gt: databaseNow },
+│ +          },
+│ +          data: { expiresAt },
+│ +        });
+│ +        if (renewed.count !== 1) {
+│ +          // A competing renewal or takeover committed between the read and the
+│ +          // CAS write; the presented fence is no longer the active writer.
+│ +          throw new ConflictError("the lease changed while it was being renewed");
+│ +        }
+│ +        return toStoredWorkerLease(
+│ +          { ...lease, expiresAt },
+│ +          "renewed",
+│ +        );
+│ +      }
+│ … omitted 41 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -870,6 +870,36 @@
+│    };
+│  }
+│
+│ +/** Read the committing transaction's clock; never trust the client. */
+│ +async function readDatabaseNow(tx: Transaction): Promise<Date> {
+│ +  const rows = await tx.$queryRaw<Array<{ now: Date }>>`SELECT now() AS "now"`;
+│ +  const value = rows[0]?.now;
+│ +  if (!(value instanceof Date) || Number.isNaN(value.getTime())) {
+│ +    throw new PersistenceUnavailableError("the database clock is unavailable");
+│ +  }
+│ +  return value;
+│ +}
+│ +
+│ +function toStoredWorkerLease(
+│ +  row: {
+│ +    leaseId: string;
+│ +    taskId: string;
+│ +    workerId: string;
+│ +    fencingVersion: number;
+│ +    expiresAt: Date;
+│ +  },
+│ +  action: WorkerLeaseOutcome,
+│ +): StoredWorkerLease {
+│ +  return {
+│ +    leaseId: row.leaseId,
+│ +    taskId: row.taskId,
+│ +    workerId: row.workerId,
+│ +    fencingVersion: row.fencingVersion,
+│ +    expiresAt: row.expiresAt.toISOString(),
+│ +    action,
+│ +  };
+│ +}
+│ +
+│  function toStoredCheckpoint(row: {
+│    checkpointId: string;
+│    runId: string;
+│ infra/persistence-service/src/http.ts
+│ @@ -20,6 +20,7 @@
+│   *   POST /v1/runs/{id}/events           append the next per-run event
+│   *   GET  /v1/runs/{id}/events           list events by sequence cursor
+│   *   GET  /v1/runs/{id}/checkpoints/{id} read one committed safe-boundary checkpoint
+│ + *   POST /v1/workers/leases            claim or renew one fenced task lease
+│   *
+│   * TLS is terminated by the deployment proxy in front of this handler; the
+│   * bearer token is only meaningful over an authenticated transport. JSON bodies
+│ infra/persistence-service/src/http.ts
+│ @@ -45,6 +45,7 @@
+│    isUuid,
+│    parseAppendEvent,
+│    parseAppendMessage,
+│ +  parseAcquireWorkerLease,
+│    parseCreateRun,
+│    parseCreateSession,
+│    parseCursor,
+│ infra/persistence-service/src/http.ts
+│ @@ -280,6 +280,13 @@
+│          return await getCheckpoint(context);
+│        }
+│
+│ +      if (segments.length === 3 && segments[1] === "workers" && segments[2] === "leases") {
+│ +        if (method !== "POST") {
+│ +          throw new MethodNotAllowedError();
+│ +        }
+│ +        return await acquireWorkerLease(context);
+│ +      }
+│ +
+│        throw new NotFoundError("the requested route does not exist");
+│      } catch (error) {
+│        return errorResponse(error);
+│ infra/persistence-service/src/http.ts
+│ @@ -410,6 +410,20 @@
+│    return json(200, versionEnvelope({ checkpoint }));
+│  }
+│
+│ +async function acquireWorkerLease(context: RouteContext): Promise<ServiceResponse> {
+│ +  // Lease authority is a dedicated grant: session/event scopes do not imply the
+│ +  // right to hold a task. The worker identity is the authenticated subjectId;
+│ +  // the body may assert owner/tenant only for cross-checking.
+│ +  authorize(context.identity, "leases:write");
+│ +  const body = requireBody(context.request);
+│ +  crossCheckIdentity(body, context.identity);
+│ +  const lease = await context.store.acquireWorkerLease(
+│ +    context.identity,
+│ +    parseAcquireWorkerLease(body),
+│ +  );
+│ +  return json(200, versionEnvelope({ lease }));
+│ +}
+│ +
+│  function requirePathUuid(value: string | undefined, field: string): string {
+│    if (!isUuid(value)) {
+│      throw new ValidationError(`${field} path segment must be a UUID`);
+│ infra/persistence-service/src/index.ts
+│ @@ -24,14 +24,18 @@
+│    MAX_PAGE_LIMIT,
+│    MAX_REQUEST_BYTES,
+│    MESSAGE_ROLES,
+│ +  MIN_WORKER_LEASE_SECONDS,
+│ +  MAX_WORKER_LEASE_SECONDS,
+│    PERSISTENCE_CAPABILITIES,
+│    PROVENANCE_SOURCES,
+│    RUN_STATES,
+│    RUN_TRANSITION_SCHEMA_VERSION,
+│    SERVICE_NAME,
+│ +  WORKER_LEASE_SCHEMA_VERSION,
+│    asObject,
+│    isTerminalRunState,
+│    isUuid,
+│ +  parseAcquireWorkerLease,
+│    parseAppendEvent,
+│    parseAppendMessage,
+│    parseCreateRun,
+│ infra/persistence-service/src/index.ts
+│ @@ -46,6 +46,7 @@
+│    validateRunStateTransition,
+│    type AppendEventInput,
+│    type AppendMessageInput,
+│ +  type AcquireWorkerLeaseInput,
+│    type CreateRunInput,
+│    type CreateSessionInput,
+│    type MessageRole,
+│ infra/persistence-service/src/index.ts
+│ @@ -62,6 +62,9 @@
+│    type StoredMessage,
+│    type StoredRun,
+│    type StoredSession,
+│ +  type StoredWorkerLease,
+│ +  type WorkerLeaseAction,
+│ +  type WorkerLeaseOutcome,
+│    type WorkloadIdentity,
+│  } from "./contracts.js";
+│
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -385,6 +385,39 @@
+│            "503": { "$ref": "#/components/responses/Unavailable" }
+│          }
+│        }
+│ +    },
+│ +    "/v1/workers/leases": {
+│ +      "post": {
+│ +        "operationId": "acquireWorkerLease",
+│ +        "tags": ["workers"],
+│ +        "summary": "Claim or renew one fenced task lease.",
+│ +        "x-yantra-scope": "leases:write",
+│ +        "description": "Transport-neutral fenced lease port for one existing task in the authenticated owner/tenant scope (dream_build.md 12.3, 12.6). action=claim acquires an eligible task that is unleased or whose current lease has expired, inserting a new lease with a strictly higher fencingVersion; a live lease is never stolen and the current holder must use action=renew. action=renew extends the exact task/worker/fence tuple and conflicts when the presented worker or fencing version is not the active writer or the lease has already expired. The worker identity is the authenticated subjectId and workerId is not accepted from the body; owner/tenant come from authentication (a matching assertion is cross-checked only). durationSeconds is finite 1-3600, and both expiry comparison and the new expiresAt are computed from PostgreSQL transaction time, never the caller clock. An absent or foreign task is the same 404. This route does not start workers and does not advertise the distributedLeases capability.",
+│ +        "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
+│ +        "requestBody": {
+│ +          "required": true,
+│ +          "content": {
+│ +            "application/json": { "schema": { "$ref": "#/components/schemas/WorkerLeaseRequest" } }
+│ +          }
+│ +        },
+│ +        "responses": {
+│ +          "200": {
+│ +            "description": "The committed lease.",
+│ +            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+│ +            "content": {
+│ +              "application/json": { "schema": { "$ref": "#/components/schemas/WorkerLeaseEnvelope" } }
+│ +            }
+│ +          },
+│ +          "400": { "$ref": "#/components/responses/BadRequest" },
+│ +          "401": { "$ref": "#/components/responses/Unauthorized" },
+│ +          "403": { "$ref": "#/components/responses/Forbidden" },
+│ +          "404": { "$ref": "#/components/responses/NotFound" },
+│ +          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+│ +          "409": { "$ref": "#/components/responses/Conflict" },
+│ +          "500": { "$ref": "#/components/responses/InternalError" },
+│ +          "503": { "$ref": "#/components/responses/Unavailable" }
+│ +        }
+│ +      }
+│      }
+│    },
+│    "components": {
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -14,7 +14,8 @@
+│      { "name": "health", "description": "Unauthenticated readiness." },
+│      { "name": "capabilities", "description": "Authenticated advertisement of implemented persistence guarantees." },
+│      { "name": "sessions", "description": "Owner-scoped session and message records." },
+│ -    { "name": "runs", "description": "Owner-scoped run state, transitions, ordered events and checkpoints." }
+│ +    { "name": "runs", "description": "Owner-scoped run state, transitions, ordered events and checkpoints." },
+│ +    { "name": "workers", "description": "Authenticated fenced task lease claim and renewal." }
+│    ],
+│    "paths": {
+│      "/v1/health": {
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -1076,6 +1076,53 @@
+│            "schemaVersion": { "type": "string", "const": "1" },
+│            "checkpoint": { "$ref": "#/components/schemas/Checkpoint" }
+│          }
+│ +      },
+│ +      "WorkerLeaseRequest": {
+│ +        "type": "object",
+│ +        "additionalProperties": false,
+│ +        "required": ["action", "taskId", "durationSeconds"],
+│ +        "properties": {
+│ +          "schemaVersion": { "type": "string", "enum": ["1", "yantra.worker-lease.v1"] },
+│ +          "action": { "type": "string", "enum": ["claim", "renew"] },
+│ +          "taskId": { "type": "string", "format": "uuid" },
+│ +          "durationSeconds": { "type": "integer", "minimum": 1, "maximum": 3600 },
+│ +          "fencingVersion": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+│ +          "ownerId": { "type": "string", "format": "uuid" },
+│ +          "tenantId": { "type": "string", "format": "uuid" }
+│ +        },
+│ +        "oneOf": [
+│ +          {
+│ +            "properties": { "action": { "const": "renew" } },
+│ +            "required": ["fencingVersion"]
+│ +          },
+│ +          {
+│ +            "properties": { "action": { "const": "claim" } },
+│ +            "not": { "required": ["fencingVersion"] }
+│ +          }
+│ +        ],
+│ +        "description": "Claim or renew one task lease. workerId is never accepted: the worker is the authenticated subjectId. renew requires the exact fencingVersion held by the caller; claim must omit it."
+│ +      },
+│ +      "WorkerLease": {
+│ +        "type": "object",
+│ +        "additionalProperties": false,
+│ +        "required": ["leaseId", "taskId", "workerId", "fencingVersion", "expiresAt", "action"],
+│ +        "properties": {
+│ +          "leaseId": { "type": "string", "format": "uuid" },
+│ +          "taskId": { "type": "string", "format": "uuid" },
+│ +          "workerId": { "type": "string", "minLength": 1, "maxLength": 256 },
+│ +          "fencingVersion": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+│ +          "expiresAt": { "type": "string", "format": "date-time" },
+│ +          "action": { "type": "string", "enum": ["claimed", "renewed"] }
+│ +        }
+│ +      },
+│ +      "WorkerLeaseEnvelope": {
+│ +        "type": "object",
+│ +        "additionalProperties": false,
+│ +        "required": ["schemaVersion", "lease"],
+│ +        "properties": {
+│ +          "schemaVersion": { "type": "string", "const": "1" },
+│ +          "lease": { "$ref": "#/components/schemas/WorkerLease" }
+│ +        }
+│        }
+│      }
+│    }
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -44,7 +44,7 @@
+│          "tags": ["capabilities"],
+│          "summary": "Read the implemented persistence guarantees.",
+│          "x-yantra-scope": "events:read",
+│ -        "description": "Authenticated capability advertisement for a runtime negotiating the durable persistence surface before admission (dream_build.md 12.1). The payload is a static description of implemented behaviour, not a liveness probe: use /v1/health for readiness. durable and atomicTransitions are true because state, ordered event, optional checkpoint and replay receipt commit in one database transaction. durableEffectJournal, keywordSearch, vectorSearch and distributedLeases are false because those routes are not implemented.",
+│ +        "description": "Authenticated capability advertisement for a runtime negotiating the durable persistence surface before admission (dream_build.md 12.1). The payload is a static description of implemented behaviour, not a liveness probe: use /v1/health for readiness. durable and atomicTransitions are true because state, ordered event, optional checkpoint and replay receipt commit in one database transaction. distributedLeases stays false because it implies every protected write is fenced, which is not yet implemented; a single fenced claim/renew port exists at POST /v1/workers/leases. durableEffectJournal, keywordSearch and vectorSearch are false because those routes are not implemented.",
+│          "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
+│          "responses": {
+│            "200": {
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -4,7 +4,7 @@
+│      "title": "YANTRA Persistence Service",
+│      "version": "1.0.0",
+│      "summary": "Versioned, authenticated HTTP/JSON contract for implemented v1 persistence routes.",
+│ -    "description": "Machine-readable agreement for the optional TypeScript/Prisma persistence service (dream_build.md 12.6-12.7). It publishes only behaviour implemented in infra/persistence-service: health, authenticated capability negotiation, session create/read, message append/list, run create/read, run transition with checkpoint and exact replay, event append/list, and exact owner-scoped checkpoint read. Identity is never read from a body; the bearer credential is verified by the deployment and its owner/tenant scope the request. An optional ownerId/tenantId body assertion is only cross-checked and never grants access. Requests are bounded by 1 MiB of UTF-8 body; list responses are bounded by limit=200. The transport origin, TLS termination and token verification policy are deployment responsibilities; see docs/database/persistence-service.md.",
+│ +    "description": "Machine-readable agreement for the optional TypeScript/Prisma persistence service (dream_build.md 12.6-12.7). It publishes only behaviour implemented in infra/persistence-service: health, authenticated capability negotiation, session create/read, message append/list, run create/read, run transition with checkpoint and exact replay, event append/list, exact owner-scoped checkpoint read, and authenticated fenced task lease claim/renewal. Identity is never read from a body; the bearer credential is verified by the deployment and its owner/tenant scope the request. An optional ownerId/tenantId body assertion is only cross-checked and never grants access. Requests are bounded by 1 MiB of UTF-8 body; list responses are bounded by limit=200. The transport origin, TLS termination and token verification policy are deployment responsibilities; see docs/database/persistence-service.md.",
+│      "contact": { "name": "YANTRA maintainers" },
+│      "license": { "name": "Apache License 2.0", "identifier": "Apache-2.0" }
+│    },
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -53,6 +53,8 @@
+│  const TRANSITION_EVENT = "99999999-9999-4999-8999-999999999991";
+│  const CHECKPOINT = "99999999-9999-4999-8999-999999999992";
+│  const ABSENT_CHECKPOINT = "88888888-8888-4888-8888-888888888889";
+│ +const TASK = "aaaaaaa1-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
+│ +const LEASE = "bbbbbbb1-bbbb-4bbb-8bbb-bbbbbbbbbbb1";
+│  const ISO = "2026-12-02T00:00:00.000Z";
+│  const DIGEST = "a".repeat(64);
+│
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -58,7 +58,7 @@
+│  const ISO = "2026-12-02T00:00:00.000Z";
+│  const DIGEST = "a".repeat(64);
+│
+│ -const ALL_SCOPES = ["sessions:read", "sessions:write", "events:read", "events:write"];
+│ +const ALL_SCOPES = ["sessions:read", "sessions:write", "events:read", "events:write", "leases:write"];
+│  const TOKENS = {
+│    all: "fixture-token",
+│    // A token whose single scope is encoded so the check can drive each
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -137,6 +137,20 @@
+│    sequence: 3,
+│    type: "run.progress",
+│    occurredAt: ISO,
+│ +};
+│ +
+│ +const leaseBody = {
+│ +  schemaVersion: "yantra.worker-lease.v1",
+│ +  action: "claim",
+│ +  taskId: TASK,
+│ +  durationSeconds: 300,
+│ +};
+│ +
+│ +const leaseRenewBody = {
+│ +  action: "renew",
+│ +  taskId: TASK,
+│ +  durationSeconds: 300,
+│ +  fencingVersion: 1,
+│  };
+│
+│  // ---------------------------------------------------------------------------
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -647,6 +647,18 @@
+│      this.#gate();
+│      if (runId !== RUN || checkpointId === ABSENT_CHECKPOINT) throw new NotFoundError();
+│      return this.#checkpoint(checkpointId);
+│ +  }
+│ +
+│ +  async acquireWorkerLease(identity, input) {
+│ +    this.#gate();
+│ +    return {
+│ +      leaseId: LEASE,
+│ +      taskId: input.taskId,
+│ +      workerId: identity.subjectId,
+│ +      fencingVersion: input.fencingVersion ?? 1,
+│ +      expiresAt: "2026-12-02T00:05:00.000Z",
+│ +      action: input.action === "renew" ? "renewed" : "claimed",
+│ +    };
+│    }
+│  }
+│
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -708,6 +708,8 @@
+│        return { method: "GET", path: `/v1/runs/${RUN}/events?afterSequence=0&limit=50` };
+│      case "getCheckpoint":
+│        return { method: "GET", path: `/v1/runs/${RUN}/checkpoints/${CHECKPOINT}` };
+│ +    case "acquireWorkerLease":
+│ +      return { method: "POST", path: "/v1/workers/leases", body: leaseBody };
+│      default:
+│        throw new Error(`no fixture for ${operationId}`);
+│    }
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -924,6 +924,57 @@
+│      schema: () => document.components.schemas.ErrorEnvelope,
+│    },
+│    {
+│ +    label: "absent or foreign task lease",
+│ +    expected: 404,
+│ +    response: async () => {
+│ +      const store = new FixtureStore();
+│ +      store.scenario = "notFound";
+│ +      const scoped = createServiceHandler({ authenticator: new BearerTokenAuthenticator(verifier), store });
+│ +      return scoped({
+│ +        method: "POST",
+│ +        path: "/v1/workers/leases",
+│ +        headers: { authorization: *** ${TOKENS.all}` },
+│ +        body: JSON.stringify(leaseBody),
+│ +      });
+│ +    },
+│ +    check: (response) => {
+│ +      if (JSON.parse(response.body).error?.code !== "not_found") fail("absent lease task code");
+│ +    },
+│ +    schema: () => document.components.schemas.ErrorEnvelope,
+│ +  },
+│ +  {
+│ +    label: "stale, expired or wrong-worker lease renewal",
+│ +    expected: 409,
+│ +    response: async () => {
+│ +      const store = new FixtureStore();
+│ +      store.scenario = "conflict";
+│ +      const scoped = createServiceHandler({ authenticator: new BearerTokenAuthenticator(verifier), store });
+│ +      return scoped({
+│ +        method: "POST",
+│ +        path: "/v1/workers/leases",
+│ +        headers: { authorization: *** ${TOKENS.all}` },
+│ +        body: JSON.stringify(leaseRenewBody),
+│ +      });
+│ +    },
+│ +    check: (response) => {
+│ +      if (JSON.parse(response.body).error?.code !== "conflict") fail("lease conflict code");
+│ +    },
+│ +    schema: () => document.components.schemas.ErrorEnvelope,
+│ +  },
+│ +  {
+│ +    label: "body-supplied worker identity",
+│ +    expected: 400,
+│ +    response: () =>
+│ +      invoke("POST", "/v1/workers/leases", {
+│ +        token: [REDACTED],
+│ +        body: { ...leaseBody, workerId: "attacker" },
+│ +      }),
+│ +    check: (response) => {
+│ +      if (JSON.parse(response.body).error?.code !== "invalid_request") fail("lease workerId code");
+│ +    },
+│ +    schema: () => document.components.schemas.ErrorEnvelope,
+│ +  },
+│ +  {
+│      label: "unknown route",
+│      expected: 404,
+│      response: () => invoke("GET", "/v1/does-not-exist", { token: [REDACTED] }),
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -933,7 +933,7 @@
+│        return scoped({
+│          method: "POST",
+│          path: "/v1/workers/leases",
+│ -        headers: { authorization: *** ${TOKENS.all}` },
+│ +        headers: { authorization: [REDACTED] ${TOKENS.all}` },
+│          body: JSON.stringify(leaseBody),
+│        });
+│      },
+│ @@ -952,7 +952,7 @@
+│        return scoped({
+│          method: "POST",
+│          path: "/v1/workers/leases",
+│ -        headers: { authorization: *** ${TOKENS.all}` },
+│ +        headers: { authorization: [REDACTED] ${TOKENS.all}` },
+│          body: JSON.stringify(leaseRenewBody),
+│        });
+│      },
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -1109,6 +1109,40 @@
+│    schemas.CapabilitiesEnvelope,
+│    document,
+│  );
+│ +expectInvalid(
+│ +  "lease renewal without a fencing version",
+│ +  { action: "renew", taskId: TASK, durationSeconds: 300 },
+│ +  schemas.WorkerLeaseRequest,
+│ +  document,
+│ +);
+│ +expectInvalid(
+│ +  "lease claim with a fencing version",
+│ +  { ...leaseBody, fencingVersion: 1 },
+│ +  schemas.WorkerLeaseRequest,
+│ +  document,
+│ +);
+│ +expectInvalid(
+│ +  "lease with a zero duration",
+│ +  { ...leaseBody, durationSeconds: 0 },
+│ +  schemas.WorkerLeaseRequest,
+│ +  document,
+│ +);
+│ +expectInvalid(
+│ +  "lease envelope with a negative fencing version",
+│ +  {
+│ +    schemaVersion: "1",
+│ +    lease: {
+│ +      leaseId: LEASE,
+│ +      taskId: TASK,
+│ +      workerId: "fixture-workload",
+│ +      fencingVersion: 0,
+│ +      expiresAt: ISO,
+│ +      action: "claimed",
+│ +    },
+│ +  },
+│ +  schemas.WorkerLeaseEnvelope,
+│ +  document,
+│ +);
+│
+│  // Validator self-tests: prove the local validator is not vacuous.
+│  expectInvalid(
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -6,6 +6,7 @@
+│  // deliberately not asserted here; see docs/database/persistence-service.md.
+│
+│  import assert from "node:assert/strict";
+│ +import { randomUUID } from "node:crypto";
+│  import { describe, it } from "node:test";
+│
+│  import {
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -35,6 +35,7 @@
+│    "sessions:write",
+│    "events:read",
+│    "events:write",
+│ +  "leases:write",
+│  ];
+│
+│  function identity(overrides = {}) {
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -56,6 +56,8 @@
+│      this.events = [];
+│      this.receipts = new Map();
+│      this.checkpoints = [];
+│ +    this.tasks = new Map();
+│ +    this.leases = [];
+│      this.calls = 0;
+│    }
+│
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -274,9 +274,6 @@
+│    async appendMessage(identity, sessionId, input) {
+│      this.calls += 1;
+│      const key = FakeStore.key(identity.ownerId, identity.tenantId, sessionId);
+│ -    if (!this.sessions.has(key)) {
+│ -      throw new NotFoundError();
+│ -    }
+│      if (this.messages.some((row) => row.messageId === input.messageId)) {
+│        throw new ConflictError("message already exists");
+│      }
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -274,6 +274,9 @@
+│    async appendMessage(identity, sessionId, input) {
+│      this.calls += 1;
+│      const key = FakeStore.key(identity.ownerId, identity.tenantId, sessionId);
+│ +    if (!this.sessions.has(key)) {
+│ +      throw new NotFoundError();
+│ +    }
+│      if (this.messages.some((row) => row.messageId === input.messageId)) {
+│        throw new ConflictError("message already exists");
+│      }
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -271,6 +271,80 @@
+│      };
+│    }
+│
+│ +  seedTask(taskId, { ownerId = OWNER_A, tenantId = TENANT_A, status = "PENDING" } = {}) {
+│ +    this.tasks.set(FakeStore.key(ownerId, tenantId, taskId), {
+│ +      taskId,
+│ +      ownerId,
+│ +      tenantId,
+│ +      status,
+│ +    });
+│ +  }
+│ +
+│ +  /** Expire a seeded lease without waiting, for renewal-conflict tests. */
+│ +  expireLease(leaseId) {
+│ +    const lease = this.leases.find((row) => row.leaseId === leaseId);
+│ +    if (lease !== undefined) {
+│ +      lease.expiresAt = new Date(Date.now() - 1_000).toISOString();
+│ +    }
+│ +  }
+│ +
+│ +  async acquireWorkerLease(identity, input) {
+│ +    this.calls += 1;
+│ +    const key = FakeStore.key(identity.ownerId, identity.tenantId, input.taskId);
+│ +    const task = this.tasks.get(key);
+│ +    if (task === undefined) {
+│ +      throw new NotFoundError();
+│ +    }
+│ +    const now = Date.now();
+│ +    const rows = this.leases
+│ +      .filter((row) => row.scope === key)
+│ +      .sort((left, right) => right.fencingVersion - left.fencingVersion);
+│ +
+│ +    if (input.action === "renew") {
+│ +      const lease = rows.find(
+│ +        (row) =>
+│ +          row.workerId === identity.subjectId &&
+│ +          row.fencingVersion === input.fencingVersion,
+│ +      );
+│ +      if (lease === undefined) {
+│ +        throw new ConflictError("the lease is not held by this worker at this fence");
+│ +      }
+│ +      if (Date.parse(lease.expiresAt) <= now) {
+│ +        throw new ConflictError("the lease has expired");
+│ +      }
+│ +      lease.expiresAt = new Date(now + input.durationSeconds * 1_000).toISOString();
+│ +      return {
+│ +        leaseId: lease.leaseId,
+│ +        taskId: input.taskId,
+│ +        workerId: lease.workerId,
+│ +        fencingVersion: lease.fencingVersion,
+│ +        expiresAt: lease.expiresAt,
+│ +        action: "renewed",
+│ +      };
+│ +    }
+│ +
+│ +    const latest = rows[0];
+│ +    if (latest !== undefined && Date.parse(latest.expiresAt) > now) {
+│ +      throw new ConflictError("the task already has an active lease");
+│ +    }
+│ +    const lease = {
+│ +      scope: key,
+│ +      leaseId: randomUUID(),
+│ +      workerId: identity.subjectId,
+│ +      fencingVersion: latest === undefined ? 1 : latest.fencingVersion + 1,
+│ +      expiresAt: new Date(now + input.durationSeconds * 1_000).toISOString(),
+│ +    };
+│ +    this.leases.push(lease);
+│ +    return {
+│ +      leaseId: lease.leaseId,
+│ +      taskId: input.taskId,
+│ +      workerId: lease.workerId,
+│ +      fencingVersion: lease.fencingVersion,
+│ +      expiresAt: lease.expiresAt,
+│ +      action: "claimed",
+│ +    };
+│ +  }
+│ +
+│    async appendMessage(identity, sessionId, input) {
+│ … omitted 2 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -430,6 +430,7 @@
+│    ["fixture-token-full-a", identity()],
+│    ["fixture-token-read-a", identity({ scopes: ["sessions:read", "events:read"] })],
+│    ["fixture-token-none-a", identity({ scopes: [] })],
+│ +  ["fixture-token-alt-worker-a", identity({ subjectId: "fixture-workload-c" })],
+│    ["fixture-token-b", identity({ subjectId: "fixture-workload-b", ownerId: OWNER_B, tenantId: TENANT_B })],
+│  ]);
+│
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -1350,3 +1350,172 @@
+│      assert.deepEqual(foreign.payload, absent.payload);
+│    });
+│  });
+│ +
+│ +describe("fenced worker leases", () => {
+│ +  const TASK_A = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+│ +  const ABSENT_TASK = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+│ +
+│ +  function leaseBody(overrides = {}) {
+│ +    return { action: "claim", taskId: TASK_A, durationSeconds: 300, ...overrides };
+│ +  }
+│ +
+│ +  async function claim(service, token = "[REDACTED]", overrides = {}) {
+│ +    return invoke(service, "POST", "/v1/workers/leases", {
+│ +      headers: auth(token),
+│ +      body: leaseBody(overrides),
+│ +    });
+│ +  }
+│ +
+│ +  it("requires the dedicated lease scope and takes no worker identity from the body", async () => {
+│ +    const store = new FakeStore();
+│ +    store.seedTask(TASK_A);
+│ +    const service = freshHandler(store);
+│ +
+│ +    const denied = await claim(service, "fixture-token-read-a");
+│ +    assert.equal(denied.status, 403);
+│ +    assert.equal(denied.payload.error.code, "insufficient_scope");
+│ +
+│ +    const smuggled = await claim(service, "fixture-token-full-a", { workerId: "somebody-else" });
+│ +    assert.equal(smuggled.status, 400);
+│ +    assert.equal(smuggled.payload.error.code, "invalid_request");
+│ +
+│ +    const foreignOwner = await claim(service, "fixture-token-full-a", { ownerId: OWNER_B });
+│ +    assert.equal(foreignOwner.status, 403);
+│ +    assert.equal(foreignOwner.payload.error.code, "identity_mismatch");
+│ +
+│ +    const claimed = await claim(service, "fixture-token-full-a", {
+│ +      schemaVersion: "yantra.worker-lease.v1",
+│ +    });
+│ +    assert.equal(claimed.status, 200);
+│ +    assert.equal(claimed.payload.schemaVersion, "1");
+│ +    assert.deepEqual(Object.keys(claimed.payload.lease).sort(), [
+│ +      "action",
+│ +      "expiresAt",
+│ +      "fencingVersion",
+│ +      "leaseId",
+│ +      "taskId",
+│ +      "workerId",
+│ +    ]);
+│ +    assert.equal(claimed.payload.lease.taskId, TASK_A);
+│ +    assert.equal(claimed.payload.lease.workerId, "fixture-workload-a");
+│ +    assert.equal(claimed.payload.lease.fencingVersion, 1);
+│ +    assert.equal(claimed.payload.lease.action, "claimed");
+│ +    assert.equal(typeof claimed.payload.lease.expiresAt, "string");
+│ +    assert.equal(claimed.payload.lease.ownerId, undefined);
+│ +    assert.equal(claimed.payload.lease.tenantId, undefined);
+│ +  });
+│ +
+│ +  it("renews only the active exact worker and fence, then advances fencing after expiry", async () => {
+│ +    const store = new FakeStore();
+│ +    store.seedTask(TASK_A);
+│ +    const service = freshHandler(store);
+│ +
+│ +    const claimed = await claim(service);
+│ +    assert.equal(claimed.status, 200);
+│ +    const { leaseId, fencingVersion } = claimed.payload.lease;
+│ +
+│ +    const renewed = await claim(service, "fixture-token-full-a", {
+│ +      action: "renew",
+│ +      fencingVersion,
+│ +    });
+│ +    assert.equal(renewed.status, 200);
+│ +    assert.equal(renewed.payload.lease.action, "renewed");
+│ +    assert.equal(renewed.payload.lease.leaseId, leaseId);
+│ +    assert.equal(renewed.payload.lease.fencingVersion, fencingVersion);
+│ +
+│ +    const futureFence = await claim(service, "fixture-token-full-a", {
+│ +      action: "renew",
+│ … omitted 94 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/prisma-live.test.mjs
+│ @@ -152,7 +152,253 @@
+│    }
+│  });
+│
+│ -test("PostgreSQL commits run transitions with exact replay, CAS and rollback", {
+│ +test("PostgreSQL fences concurrent claims, renewal and cross-scope denial", {
+│ +  skip: !fixtureUrl,
+│ +}, async () => {
+│ +  const client = createPersistenceClient({ connectionString: fixtureUrl });
+│ +  const secondClient = createPersistenceClient({ connectionString: fixtureUrl });
+│ +  const identity = { subjectId: "fixture-worker-a", ownerId: randomUUID(), tenantId: randomUUID(), scopes: [] };
+│ +  const otherWorker = { ...identity, subjectId: "fixture-worker-b" };
+│ +  const foreign = { ...identity, ownerId: randomUUID(), tenantId: randomUUID() };
+│ +  const store = new PrismaPersistenceStore(client);
+│ +  const secondStore = new PrismaPersistenceStore(secondClient);
+│ +
+│ +  try {
+│ +    await client.owner.create({
+│ +      data: { ownerId: identity.ownerId, tenantId: identity.tenantId, display: "fixture" },
+│ +    });
+│ +    const taskId = await provisionTask(client, store, identity);
+│ +
+│ +    const claimed = await store.acquireWorkerLease(identity, {
+│ +      action: "claim",
+│ +      taskId,
+│ +      durationSeconds: 300,
+│ +    });
+│ +    assert.equal(claimed.action, "claimed");
+│ +    assert.equal(claimed.taskId, taskId);
+│ +    assert.equal(claimed.workerId, "fixture-worker-a");
+│ +    assert.equal(claimed.fencingVersion, 1);
+│ +    assert.equal(typeof claimed.expiresAt, "string");
+│ +
+│ +    // Expiry is measured by the database: both `expires_at` and the row's
+│ +    // `created_at` default come from the same transaction timestamp.
+│ +    const stored = await client.workerLease.findUnique({ where: { leaseId: claimed.leaseId } });
+│ +    assert.ok(stored !== null, "the claimed lease must be committed");
+│ +    const delta = stored.expiresAt.getTime() - stored.createdAt.getTime();
+│ +    assert.ok(
+│ +      Math.abs(delta - 300_000) <= 1,
+│ +      `lease expiry was not measured from database time (delta ${delta})`,
+│ +    );
+│ +
+│ +    const renewed = await store.acquireWorkerLease(identity, {
+│ +      action: "renew",
+│ +      taskId,
+│ +      durationSeconds: 600,
+│ +      fencingVersion: 1,
+│ +    });
+│ +    assert.equal(renewed.action, "renewed");
+│ +    assert.equal(renewed.leaseId, claimed.leaseId);
+│ +    assert.equal(renewed.fencingVersion, 1);
+│ +    assert.ok(new Date(renewed.expiresAt) > new Date(claimed.expiresAt));
+│ +
+│ +    await assert.rejects(
+│ +      store.acquireWorkerLease(otherWorker, {
+│ +        action: "renew",
+│ +        taskId,
+│ +        durationSeconds: 60,
+│ +        fencingVersion: 1,
+│ +      }),
+│ +      { status: 409 },
+│ +    );
+│ +    await assert.rejects(
+│ +      store.acquireWorkerLease(identity, {
+│ +        action: "renew",
+│ +        taskId,
+│ +        durationSeconds: 60,
+│ +        fencingVersion: 2,
+│ +      }),
+│ +      { status: 409 },
+│ +    );
+│ +    await assert.rejects(
+│ +      store.acquireWorkerLease(otherWorker, { action: "claim", taskId, durationSeconds: 60 }),
+│ +      { status: 409 },
+│ +    );
+│ +    await assert.rejects(
+│ +      store.acquireWorkerLease(foreign, { action: "claim", taskId, durationSeconds: 60 }),
+│ +      { status: 404 },
+│ … omitted 176 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/prisma-live.test.mjs
+│ @@ -399,6 +399,8 @@
+│    });
+│    return taskId;
+│  }
+│ +
+│ +test("PostgreSQL commits run transitions with exact replay, CAS and rollback", {
+│    skip: !fixtureUrl,
+│  }, async () => {
+│    const client = createPersistenceClient({ connectionString: fixtureUrl });
+│ docs/database/postgres-worker-leases.md
+│ @@ -0,0 +1,182 @@
+│ +# PostgreSQL worker leases
+│ +
+│ +Status: implemented in `infra/persistence-service` and tested against a disposable
+│ +PostgreSQL 16.16 instance. This is a fenced claim/renewal port for one existing
+│ +task. It is not a worker runner, does not execute effects and does not advertise
+│ +the `distributedLeases` capability.
+│ +
+│ +## Scope
+│ +
+│ +The optional Prisma/PostgreSQL service owns one authenticated route:
+│ +
+│ +```
+│ +POST /v1/workers/leases
+│ +```
+│ +
+│ +It claims or renews a `WorkerLease` row (`worker_lease`) for an existing `Task`
+│ +in the authenticated owner/tenant scope (dream_build.md 12.3, 12.6, 12.7.1).
+│ +The route is transport-neutral: the deployment terminates TLS and supplies a
+│ +verified workload identity from the bearer credential. No body field grants
+│ +ownership.
+│ +
+│ +Prerequisites:
+│ +
+│ +- The owner, session, run and task rows already exist. The service exposes no
+│ +  task-creation route, so a worker gateway must provision the task through an
+│ +  authorized path before asking for a lease.
+│ +- The caller holds the dedicated scope `leases:write`. Session and event scopes
+│ +  do not imply lease authority.
+│ +
+│ +## Wire contract
+│ +
+│ +The versioned artifact is `infra/persistence-service/contracts/openapi.v1.json`.
+│ +`npm run check:contract` dispatches the real handler against the published
+│ +request/response schemas.
+│ +
+│ +Request:
+│ +
+│ +```json
+│ +{
+│ +  "schemaVersion": "yantra.worker-lease.v1",
+│ +  "action": "claim",
+│ +  "taskId": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+│ +  "durationSeconds": 300
+│ +}
+│ +```
+│ +
+│ +- `schemaVersion` is optional; `"1"` and `"yantra.worker-lease.v1"` are
+│ +  accepted.
+│ +- `action` is `claim` or `renew`.
+│ +- `taskId` is a UUID. There is no run or owner path.
+│ +- `durationSeconds` is a finite integer from 1 to 3600.
+│ +- `fencingVersion` is required for `renew` and must be absent for `claim`.
+│ +- `workerId` is not an accepted field. The worker is the authenticated
+│ +  `subjectId`; supplying a body `workerId` is a 400.
+│ +- An optional `ownerId`/`tenantId` assertion is cross-checked against the
+│ +  verified identity and never grants access.
+│ +
+│ +Response (200):
+│ +
+│ +```json
+│ +{
+│ +  "schemaVersion": "1",
+│ +  "lease": {
+│ +    "leaseId": "bbbbbbb1-bbbb-4bbb-8bbb-bbbbbbbbbbb1",
+│ +    "taskId": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+│ +    "workerId": "workload-subject",
+│ +    "fencingVersion": 1,
+│ +    "expiresAt": "2026-12-02T00:05:00.000Z",
+│ +    "action": "claimed"
+│ +  }
+│ +}
+│ +```
+│ +
+│ +`action` is `claimed` for a fresh or post-expiry acquisition and `renewed` for
+│ +an extension of the exact active worker/fence pair. The response does not echo
+│ +owner or tenant.
+│ +
+│ +## Semantics
+│ … omitted 104 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/contracts.ts
+│ @@ -764,7 +764,7 @@
+│      }
+│      return { action, taskId, durationSeconds, fencingVersion };
+│    }
+│ -  if (body["fencingVersion"] !== undefined && body["fencingVersion"] !== null) {
+│ +  if (body["fencingVersion"] !== undefined) {
+│      throw new ValidationError("fencingVersion must not be supplied when claiming");
+│    }
+│    return { action, taskId, durationSeconds };
+
+session_id: local-d340f41c9b41636a0b7bf422b2a0a22c38e82088fd2aafbed73f00e48e0c85fd
+EXIT=130

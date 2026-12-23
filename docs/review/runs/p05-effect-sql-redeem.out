@@ -1,0 +1,579 @@
+FORCE lane effect-recovery resuming local-e34e2e7892f69ae54fbb819fe37f6384fe9b5e3b00cb0647e5ec2cd7ef1e0106
+↻ Resumed session local-e34e2e7892f69ae54fbb819fe37f6384fe9b5e3b00cb0647e5ec2cd7ef1e0106 (1 user message, 53 total messages)
+│ src/yantra/storage/effect_sql.py
+│ @@ -1,7 +1,7 @@
+│ -"""Durable SQLite transaction A for the effect journal (specification 12.5 / 13.4).
+│ +"""Durable SQLite transactions A and B for the effect journal (spec 12.5 / 13.4).
+│
+│  Transaction A is the only commit that happens before a consequential external
+│ -call. In one ``BEGIN IMMEDIATE`` transaction this module:
+│ +call. In one ``BEGIN IMMEDIATE`` transaction it:
+│
+│  * verifies the authenticated principal against the owner/tenant effect binding;
+│  * rejects caller-authored clock drift and a stale policy version or authority
+│ @@ -22,6 +22,32 @@
+│  * verifies the persisted claim metadata re-derives the exact claim digest
+│    before the transaction commits.
+│
+│ +Transaction B (``redeem_effect_claim``) is the last commit before the network
+│ +boundary is crossed. In one ``BEGIN IMMEDIATE`` transaction it:
+│ +
+│ +* re-checks the authenticated principal against the claim's owner/tenant scope;
+│ +* refuses a ``redeemed_at`` that is ahead of the host-trusted clock and
+│ +  revalidates the live policy version and authority epoch;
+│ +* loads the persisted effect and attempt, rebuilds the exact ``DispatchClaim``
+│ +  from persisted metadata and refuses unless its digest and every field match
+│ +  the request's claim, so a changed claim cannot redeem;
+│ +* revalidates the persisted live lease fence and the claim expiry against the
+│ +  trusted clock;
+│ +* conditionally flips the attempt ``CLAIMED -> REDEEMED`` exactly once and
+│ +  advances the effect ``AUTHORIZED -> IN_PROGRESS`` with ``version + 1``;
+│ +* persists one ``OutboundIntent`` row and appends one ordered
+│ +  ``effect.redeemed`` event.
+│ +
+│ +The external network call stays outside the transaction. A repeated redemption
+│ +never mints a second dispatch permit: the attempt CAS loses and the caller gets
+│ +a typed conflict, while the already-persisted outbound intent remains readable
+│ +for recovery. Every authoritative read (lease, effect, attempt) is sampled
+│ +inside the one write transaction; transaction A samples its lease the same way,
+│ +so a lease or state change committed between an out-of-band read and the
+│ +transaction cannot be smuggled in. The trusted clock is injected for tests and
+│ +is the authority for every expiry decision; ``redeemed_at`` may not be in the
+│ +future relative to it.
+│ +
+│  Only typed metadata and canonical digests are persisted. The raw claim, raw
+│  arguments and credential payloads never reach the database. A failure at any
+│  point rolls the whole transaction back, so an approval debit and the journal
+│ @@ -29,13 +55,13 @@
+│
+│  Scope
+│  -----
+│ -Transaction A only. Transaction B (claim redemption / outbound intent),
+│ -transaction C (receipt settlement), recovery and the database writer pool are
+│ -not implemented here. The host supplies SQLite connections and seeds the
+│ -``effect_journal_lease``, ``effect_journal_approval`` and
+│ -``effect_journal_retry_authority`` rows from its own lease, approval and retry
+│ -subsystems; this module neither mints leases, approvals nor retry authority.
+│ -Writer integration follows once the SQLite foundation is committed.
+│ +Transactions A and B only. Transaction C (receipt settlement), reconciliation,
+│ +recovery and the database writer pool are not implemented here. The host
+│ +supplies SQLite connections and seeds the ``effect_journal_lease``,
+│ +``effect_journal_approval`` and ``effect_journal_retry_authority`` rows from its
+│ +own lease, approval and retry subsystems; this module neither mints leases,
+│ +approvals nor retry authority. Writer integration follows once the SQLite
+│ +foundation is committed.
+│  """
+│
+│  from __future__ import annotations
+│ src/yantra/storage/effect_sql.py
+│ @@ -83,11 +83,17 @@
+│      AuthorizeAttemptReceipt,
+│      AuthorizeAttemptRequest,
+│      DispatchClaim,
+│ +    DispatchClaimState,
+│      EffectAttempt,
+│ +    EffectBinding,
+│      EffectState,
+│      EvidenceKind,
+│ +    LeaseFence,
+│ +    OutboundIntent,
+│ +    RedeemClaimReceipt,
+│ +    RedeemClaimRequest,
+│  )
+│ -from yantra.tools.policy import proposal_digest
+│ +from yantra.tools.policy import CanonicalResource, ResourceKind, proposal_digest
+│
+│  EFFECT_JOURNAL_SCHEMA_VERSION: Final = 2
+│  # Short-lived claim bound; a later redemption must still revalidate fence and
+│ src/yantra/storage/effect_sql.py
+│ @@ -95,12 +95,13 @@
+│  )
+│  from yantra.tools.policy import CanonicalResource, ResourceKind, proposal_digest
+│
+│ -EFFECT_JOURNAL_SCHEMA_VERSION: Final = 2
+│ +EFFECT_JOURNAL_SCHEMA_VERSION: Final = 3
+│  # Short-lived claim bound; a later redemption must still revalidate fence and
+│  # policy, so this only limits how long an unredeemed claim stays attemptable.
+│  CLAIM_LIFETIME: Final = timedelta(seconds=30)
+│
+│  _AUTHORIZED_EVENT_KIND: Final = "effect.authorized"
+│ +_REDEEMED_EVENT_KIND: Final = "effect.redeemed"
+│
+│
+│  class EffectJournalError(StorageError):
+│ src/yantra/storage/effect_sql.py
+│ @@ -255,6 +255,27 @@
+│      PRIMARY KEY (owner_id, effect_id, sequence),
+│      UNIQUE (owner_id, invocation_id),
+│      UNIQUE (owner_id, claim_id),
+│ +    FOREIGN KEY (owner_id, tenant_id, effect_id)
+│ +        REFERENCES effect_journal_effect (owner_id, tenant_id, effect_id)
+│ +)
+│ +"""
+│ +
+│ +_OUTBOUND_INTENT_DDL: Final = """
+│ +CREATE TABLE IF NOT EXISTS effect_journal_outbound_intent (
+│ +    owner_id TEXT NOT NULL,
+│ +    tenant_id TEXT NOT NULL,
+│ +    effect_id TEXT NOT NULL,
+│ +    invocation_id TEXT NOT NULL,
+│ +    attempt_sequence INTEGER NOT NULL CHECK (attempt_sequence >= 1),
+│ +    claim_digest TEXT NOT NULL,
+│ +    target_kind TEXT NOT NULL,
+│ +    target_identifier TEXT NOT NULL,
+│ +    operation TEXT NOT NULL,
+│ +    idempotency_reference TEXT,
+│ +    intent_digest TEXT NOT NULL,
+│ +    created_at TEXT NOT NULL,
+│ +    PRIMARY KEY (owner_id, effect_id, attempt_sequence),
+│ +    UNIQUE (owner_id, invocation_id),
+│      FOREIGN KEY (owner_id, tenant_id, effect_id)
+│          REFERENCES effect_journal_effect (owner_id, tenant_id, effect_id)
+│  )
+│ src/yantra/storage/effect_sql.py
+│ @@ -304,6 +304,7 @@
+│      _APPROVAL_DDL,
+│      _RETRY_AUTHORITY_DDL,
+│      _ATTEMPT_DDL,
+│ +    _OUTBOUND_INTENT_DDL,
+│      _EVENT_DDL,
+│  )
+│
+│ src/yantra/storage/effect_sql.py
+│ @@ -384,12 +384,13 @@
+│          raise EffectJournalDenied("effect authority epoch is stale")
+│
+│
+│ -def _require_live_lease(
+│ +def _require_live_lease_for(
+│      connection: sqlite3.Connection,
+│ -    request: AuthorizeAttemptRequest,
+│ +    binding: EffectBinding,
+│ +    lease_fence: LeaseFence,
+│      trusted: TrustedAuthority,
+│  ) -> None:
+│ -    binding = request.effect.binding
+│ +    """Verify a persisted live lease against a binding and fence snapshot."""
+│      row = _fetch_one(
+│          connection,
+│          "SELECT tenant_id, holder_id, fence, expires_at, policy_version, authority_epoch"
+│ @@ -401,7 +402,7 @@
+│      tenant_id, holder_id, fence_token, expires_at, policy_version, authority_epoch = row
+│      if str(tenant_id) != str(binding.tenant_id):
+│          raise EffectJournalDenied("lease fence is not live for this run")
+│ -    stored_fence = request.lease_fence
+│ +    stored_fence = lease_fence
+│      if str(holder_id) != str(stored_fence.holder_id) or int(str(fence_token)) != stored_fence.fence:
+│          raise EffectJournalDenied("lease fence does not match the live lease")
+│      if str(policy_version) != trusted.policy_version:
+│ @@ -413,6 +414,14 @@
+│          raise EffectJournalDenied("lease fence does not match the live lease")
+│      if stored_expiry <= trusted.now:
+│          raise EffectJournalDenied("lease fence has expired")
+│ +
+│ +
+│ +def _require_live_lease(
+│ +    connection: sqlite3.Connection,
+│ +    request: AuthorizeAttemptRequest,
+│ +    trusted: TrustedAuthority,
+│ +) -> None:
+│ +    _require_live_lease_for(connection, request.effect.binding, request.lease_fence, trusted)
+│
+│
+│  def _assert_identifiers_unused(
+│ src/yantra/storage/effect_sql.py
+│ @@ -807,12 +807,17 @@
+│          raise EffectJournalError("persisted dispatch claim does not match the authorized input")
+│
+│
+│ -def _append_authorization_event(
+│ -    connection: sqlite3.Connection,
+│ -    request: AuthorizeAttemptRequest,
+│ +def _append_event(
+│ +    connection: sqlite3.Connection,
+│ +    *,
+│ +    binding: EffectBinding,
+│ +    effect_id: UUID,
+│      invocation_id: UUID,
+│ +    kind: str,
+│ +    evidence_digest: str,
+│ +    created_at: datetime,
+│  ) -> int:
+│ -    binding = request.effect.binding
+│ +    """Append one ordered ``(owner, run)`` event and return its sequence."""
+│      row = _fetch_one(
+│          connection,
+│          "SELECT COALESCE(MAX(sequence), 0) FROM effect_journal_event"
+│ @@ -830,14 +835,30 @@
+│              str(binding.tenant_id),
+│              str(binding.run_id),
+│              next_sequence,
+│ -            str(request.effect.effect_id),
+│ +            str(effect_id),
+│              str(invocation_id),
+│ -            _AUTHORIZED_EVENT_KIND,
+│ -            request.digest(),
+│ -            _utc_text(request.authorized_at),
+│ +            kind,
+│ +            evidence_digest,
+│ +            _utc_text(created_at),
+│          ),
+│      )
+│      return next_sequence
+│ +
+│ +
+│ +def _append_authorization_event(
+│ +    connection: sqlite3.Connection,
+│ +    request: AuthorizeAttemptRequest,
+│ +    invocation_id: UUID,
+│ +) -> int:
+│ +    return _append_event(
+│ +        connection,
+│ +        binding=request.effect.binding,
+│ +        effect_id=request.effect.effect_id,
+│ +        invocation_id=invocation_id,
+│ +        kind=_AUTHORIZED_EVENT_KIND,
+│ +        evidence_digest=request.digest(),
+│ +        created_at=request.authorized_at,
+│ +    )
+│
+│
+│  def authorize_effect_attempt(
+│ src/yantra/storage/effect_sql.py
+│ @@ -932,6 +932,285 @@
+│          raise EffectJournalError("effect journal storage operation failed") from exc
+│
+│
+│ +def _rebuild_persisted_claim(
+│ +    *,
+│ +    binding: EffectBinding,
+│ +    effect_id: UUID,
+│ +    attempt_sequence: int,
+│ +    claim_id: object,
+│ +    invocation_id: object,
+│ +    claim_digest: object,
+│ +    proposal_digest_value: object,
+│ +    issued_at: object,
+│ +    expires_at: object,
+│ +    fence_holder: object,
+│ +    fence_token: [REDACTED],
+│ +    fence_expiry: object,
+│ +) -> DispatchClaim:
+│ +    """Rebuild the exact issued claim from persisted metadata; verify its digest."""
+│ +    try:
+│ +        claim = DispatchClaim(
+│ +            claim_id=UUID(str(claim_id)),
+│ +            effect_id=effect_id,
+│ +            invocation_id=UUID(str(invocation_id)),
+│ +            attempt_sequence=attempt_sequence,
+│ +            binding=binding,
+│ +            proposal_digest=str(proposal_digest_value),
+│ +            lease_fence=LeaseFence(
+│ +                holder_id=UUID(str(fence_holder)),
+│ +                fence=int(str(fence_token)),
+│ +                expires_at=_parse_utc(str(fence_expiry)),
+│ +            ),
+│ +            issued_at=_parse_utc(str(issued_at)),
+│ +            expires_at=_parse_utc(str(expires_at)),
+│ +        )
+│ +    except (ValueError, TypeError) as exc:
+│ +        raise EffectJournalError("persisted claim metadata is invalid") from exc
+│ +    if claim.digest() != str(claim_digest):
+│ +        raise EffectJournalError("persisted claim digest does not match its metadata")
+│ +    return claim
+│ +
+│ +
+│ +def _insert_outbound_intent(
+│ +    connection: sqlite3.Connection,
+│ +    binding: EffectBinding,
+│ +    intent: OutboundIntent,
+│ +) -> None:
+│ +    connection.execute(
+│ +        "INSERT INTO effect_journal_outbound_intent ("
+│ +        " owner_id, tenant_id, effect_id, invocation_id, attempt_sequence,"
+│ +        " claim_digest, target_kind, target_identifier, operation,"
+│ +        " idempotency_reference, intent_digest, created_at"
+│ +        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+│ +        (
+│ +            str(binding.owner_id),
+│ +            str(binding.tenant_id),
+│ +            str(intent.effect_id),
+│ +            str(intent.invocation_id),
+│ +            intent.attempt_sequence,
+│ +            intent.claim_digest,
+│ +            intent.target.kind.value,
+│ +            intent.target.identifier,
+│ +            intent.operation,
+│ +            intent.idempotency_reference,
+│ +            intent.digest(),
+│ +            _utc_text(intent.created_at),
+│ +        ),
+│ +    )
+│ +
+│ +
+│ +def redeem_effect_claim(
+│ +    connection: sqlite3.Connection,
+│ +    *,
+│ +    principal: Principal,
+│ +    request: RedeemClaimRequest,
+│ +    trusted: TrustedAuthority,
+│ +) -> RedeemClaimReceipt:
+│ +    """Commit transaction B: redeem one claim and persist outbound intent.
+│ … omitted 213 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/effect_sql.py
+│ @@ -1125,6 +1125,8 @@
+│                  raise EffectJournalConflict("claim is not redeemable in its current state")
+│              if int(str(stored_current_sequence)) != request.attempt_sequence:
+│                  raise EffectJournalConflict("claim is not the current effect attempt")
+│ +            if str(stored_effect_state) != EffectState.AUTHORIZED.value:
+│ +                raise EffectJournalConflict("effect state conflict")
+│
+│              _require_live_lease_for(connection, persisted_binding, request.lease_fence, trusted)
+│
+│ tests/unit/test_v1_effect_sql_redeem.py
+│ @@ -0,0 +1,559 @@
+│ +"""Red-first SQLite transaction B (claim redemption) fixtures for the effect journal."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import sqlite3
+│ +import threading
+│ +from collections.abc import Iterator
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.storage.effect_contract import (
+│ +    ApprovalConsumption,
+│ +    ApprovalState,
+│ +    AttemptState,
+│ +    AuthorizeAttemptRequest,
+│ +    EffectBinding,
+│ +    EffectState,
+│ +    LeaseFence,
+│ +    LogicalEffect,
+│ +    RedeemClaimReceipt,
+│ +    RedeemClaimRequest,
+│ +)
+│ +from yantra.storage.effect_sql import (
+│ +    EffectJournalConflict,
+│ +    EffectJournalDenied,
+│ +    TrustedAuthority,
+│ +    authorize_effect_attempt,
+│ +    ensure_effect_journal_schema,
+│ +    redeem_effect_claim,
+│ +)
+│ +from yantra.tools.policy import (
+│ +    CanonicalResource,
+│ +    EffectClass,
+│ +    ExactPolicyDecision,
+│ +    GrantProposal,
+│ +    PolicyEffect,
+│ +    PolicyReason,
+│ +    ResourceKind,
+│ +    proposal_digest,
+│ +)
+│ +
+│ +OWNER = UUID("00000000-0000-4000-8000-0000000000a1")
+│ +TENANT = UUID("00000000-0000-4000-8000-0000000000a2")
+│ +OTHER_OWNER = UUID("00000000-0000-4000-8000-0000000000b1")
+│ +OTHER_TENANT = UUID("00000000-0000-4000-8000-0000000000b2")
+│ +RUN = UUID("00000000-0000-4000-8000-0000000000a3")
+│ +TASK = UUID("00000000-0000-4000-8000-0000000000a4")
+│ +EFFECT = UUID("00000000-0000-4000-8000-0000000000a5")
+│ +INVOCATION = UUID("00000000-0000-4000-8000-0000000000a6")
+│ +CLAIM_ID = UUID("00000000-0000-4000-8000-0000000000a7")
+│ +SECOND_CLAIM_ID = UUID("00000000-0000-4000-8000-0000000000b7")
+│ +HOLDER = UUID("00000000-0000-4000-8000-0000000000a8")
+│ +OTHER_HOLDER = UUID("00000000-0000-4000-8000-0000000000b8")
+│ +APPROVAL = UUID("00000000-0000-4000-8000-0000000000a9")
+│ +
+│ +POLICY = "v1"
+│ +ACCOUNT = "synthetic-account"
+│ +SCOPE = "mail.send"
+│ +DIGEST_A = "a" * 64
+│ +DIGEST_B = "b" * 64
+│ +T0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│ +T_EXPIRES = datetime(2026, 1, 1, 12, 5, tzinfo=UTC)
+│ +T_LATER = datetime(2026, 1, 1, 12, 10, tzinfo=UTC)
+│ +
+│ +RESOURCE = CanonicalResource(kind=ResourceKind.MAIL_DRAFT, identifier="draft-0001")
+│ +
+│ +
+│ +def connect(path: Path) -> sqlite3.Connection:
+│ +    connection = sqlite3.connect(path, timeout=5.0, isolation_level=None)
+│ +    connection.execute("PRAGMA foreign_keys = ON")
+│ +    connection.execute("PRAGMA busy_timeout = 5000")
+│ +    return connection
+│ +
+│ +
+│ … omitted 481 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_effect_sql_redeem.py
+│ @@ -16,7 +16,9 @@
+│      ApprovalConsumption,
+│      ApprovalState,
+│      AttemptState,
+│ +    AuthorizeAttemptReceipt,
+│      AuthorizeAttemptRequest,
+│ +    DispatchClaim,
+│      EffectBinding,
+│      EffectState,
+│      LeaseFence,
+│ tests/unit/test_v1_effect_sql_redeem.py
+│ @@ -180,17 +180,17 @@
+│
+│
+│  def redeem_request(
+│ -    claim: object,
+│ +    claim: DispatchClaim,
+│      *,
+│      redeemed_at: datetime = T0,
+│      policy: str = POLICY,
+│  ) -> RedeemClaimRequest:
+│      return RedeemClaimRequest(
+│ -        effect_id=claim.effect_id,  # type: ignore[attr-defined]
+│ -        invocation_id=claim.invocation_id,  # type: ignore[attr-defined]
+│ -        attempt_sequence=claim.attempt_sequence,  # type: ignore[attr-defined]
+│ -        claim=claim,  # type: ignore[arg-type]
+│ -        lease_fence=claim.lease_fence,  # type: ignore[attr-defined]
+│ +        effect_id=claim.effect_id,
+│ +        invocation_id=claim.invocation_id,
+│ +        attempt_sequence=claim.attempt_sequence,
+│ +        claim=claim,
+│ +        lease_fence=claim.lease_fence,
+│          expected_policy_version=policy,
+│          redeemed_at=redeemed_at,
+│      )
+│ tests/unit/test_v1_effect_sql_redeem.py
+│ @@ -253,7 +253,7 @@
+│      lease_expires: datetime = T_LATER,
+│      approval_expires: datetime = T_EXPIRES,
+│      authorized_at: datetime = T0,
+│ -) -> object:
+│ +) -> AuthorizeAttemptReceipt:
+│      seed_lease(connection, expires_at=lease_expires)
+│      seed_approval(connection, expires_at=approval_expires)
+│      return authorize_effect_attempt(
+│ docs/architecture/sqlite-effect-redemption.md
+│ @@ -0,0 +1,153 @@
+│ +# SQLite effect redemption (transaction B)
+│ +
+│ +Status: implemented and tested on local SQLite fixture databases. Transaction C
+│ +(receipt settlement), reconciliation, recovery and writer-pool integration are
+│ +not implemented.
+│ +
+│ +This document describes the transaction-B half of `yantra.storage.effect_sql`
+│ +from the approved specification (12.5, 13.4). Transaction A is documented in
+│ +[sqlite effect authorization](sqlite-effect-authorization.md); the immutable
+│ +request/receipt shapes live in [effect journal contracts](effect-journal-contract.md).
+│ +
+│ +## Purpose
+│ +
+│ +Transaction B is the last durable commit before the network boundary is crossed.
+│ +It redeems exactly one issued dispatch claim and persists the outbound intent in
+│ +the same atomic commit, so a crash after `COMMIT` and before (or during) the
+│ +external call leaves durable evidence that the intent may have been sent. The
+│ +external call itself is never performed inside the transaction.
+│ +
+│ +`redeem_effect_claim(connection, principal=..., request=..., trusted=...)`
+│ +performs the commit on a caller-supplied `sqlite3.Connection` and returns the
+│ +`RedeemClaimReceipt` only after `COMMIT`.
+│ +
+│ +## Transaction contents
+│ +
+│ +All statements run inside one `BEGIN IMMEDIATE` transaction:
+│ +
+│ +1. **Principal binding.** The authenticated `Principal.owner_id` and
+│ +   `tenant_id` must equal the claim binding's owner/tenant. A foreign
+│ +   principal is denied before any read.
+│ +2. **Trusted clock.** `request.redeemed_at` may not be later than the
+│ +   host-supplied `TrustedAuthority.now`. The trusted clock, not `redeemed_at`,
+│ +   is the authority for every expiry decision below.
+│ +3. **Persisted effect and attempt.** The effect row is loaded for
+│ +   `(owner_id, effect_id)` and must belong to the claim's tenant. The attempt
+│ +   row is loaded for `(owner_id, effect_id, attempt_sequence)` and must belong
+│ +   to the same tenant; the attempt's proposal digest must equal the effect's.
+│ +4. **Exact claim reconstruction.** A `DispatchClaim` is rebuilt from the
+│ +   persisted binding (owner, tenant, run, task, account, policy, epoch), the
+│ +   attempt's claim/invocation/sequence identifiers, proposal digest, fence
+│ +   snapshot and timestamps, and compared field-for-field with the request's
+│ +   claim. The rebuilt claim's digest must re-derive the stored `claim_digest`.
+│ +   A changed or forged claim is refused.
+│ +5. **Live policy and epoch.** `expected_policy_version`, the persisted claim
+│ +   policy and the persisted claim authority epoch must all equal the
+│ +   host-trusted live values. Stale authority is refused.
+│ +6. **Single redemption.** The attempt must still be `CLAIMED`. A `REDEEMED`
+│ +   attempt is a typed conflict (`claim has already been redeemed`); any other
+│ +   non-`CLAIMED` state is a typed conflict. The attempt must be the effect's
+│ +   current attempt and the effect must still be `AUTHORIZED`.
+│ +7. **Persisted live lease.** `effect_journal_lease` must hold a row for
+│ +   `(owner_id, run_id)` whose tenant, holder, fence token and expiry match the
+│ +   claim's fence snapshot, whose policy/epoch equal the trusted values, and
+│ +   whose expiry is after the trusted clock. A replaced or expired lease is
+│ +   refused.
+│ +8. **Claim expiry.** The rebuilt claim's `expires_at` must be after the trusted
+│ +   clock.
+│ +9. **Redemption CAS.** One conditional update flips the attempt
+│ +   `CLAIMED -> REDEEMED` and one conditional update advances the effect
+│ +   `AUTHORIZED -> IN_PROGRESS` with `version + 1`, both guarded by the values
+│ +   read inside this transaction.
+│ +10. **Outbound intent.** One `OutboundIntent` row is inserted with the effect,
+│ +    invocation, attempt sequence, claim digest, target, operation, idempotency
+│ +    reference, canonical intent digest and trusted creation time. This row is
+│ +    the durable record that the runtime may cross the external boundary.
+│ +11. **Ordered event.** One `effect.redeemed` event is appended with the next
+│ +    `(owner_id, run_id)` sequence and the canonical redemption-request digest as
+│ +    evidence.
+│ +
+│ +`COMMIT` returns the receipt. Any exception rolls back the attempt update,
+│ +effect update, outbound-intent insert and event together.
+│ +
+│ +## Persisted metadata
+│ +
+│ +Transaction B adds one private table, created idempotently by
+│ +`ensure_effect_journal_schema` (schema version 3):
+│ +
+│ +| Table | Contents |
+│ … omitted 75 diff line(s) across 1 additional file(s)/section(s)
+Transaction B is implemented and verified. No commit, push, or deploy performed.
+
+Changed files
+- src/yantra/storage/effect_sql.py (modified): added `redeem_effect_claim` plus `_OUTBOUND_INTENT_DDL`, shared lease/event helpers, schema version 3.
+- tests/unit/test_v1_effect_sql_redeem.py (new): 14 redemption tests.
+- docs/architecture/sqlite-effect-redemption.md (new).
+- tests/unit/test_v1_effect_sql_authorize.py: unchanged (no regression edits were needed).
+
+What transaction B does (one `BEGIN IMMEDIATE` commit)
+- Principal owner/tenant must match the claim binding; a `redeemed_at` ahead of the trusted clock is refused.
+- Loads the persisted effect and attempt (tenant-checked; attempt proposal == effect proposal), rebuilds the exact `DispatchClaim` from persisted binding/claim metadata, re-derives its digest against the stored `claim_digest`, and requires field-for-field equality with `request.claim`. A changed/forged claim cannot redeem.
+- Revalidates live policy version and authority epoch against the injected `TrustedAuthority`.
+- Requires the attempt still `CLAIMED`, the attempt to be the effect's current attempt, and the effect still `AUTHORIZED`.
+- Revalidates the persisted live lease (tenant, holder, fence, policy/epoch, expiry) against the claim's fence snapshot and trusted clock.
+- Refuses an expired claim against the trusted clock.
+- CAS `CLAIMED -> REDEEMED` exactly once and CAS `AUTHORIZED -> IN_PROGRESS` with `version + 1`.
+- Inserts one `OutboundIntent` row and one ordered `effect.redeemed` event with the canonical request digest. The external call stays outside the transaction.
+- A repeated or concurrent redemption raises a typed conflict and never returns a second dispatch permit; the committed intent remains readable for recovery.
+- Reuses `RedeemClaimRequest`, `RedeemClaimReceipt`, `OutboundIntent`; existing attempt/effect columns are only updated in place, so prior evidence is preserved.
+
+Trusted time / sampling note
+- All authoritative reads (lease, effect, attempt) are sampled inside the write transaction. A samples its lease inside its own transaction too; A’s behavior is unchanged apart from factoring the shared lease/event helpers out. `redeemed_at` is audited but never trusted for expiry (future values are refused; expiry/policy/epoch/lease all use `trusted.now`).
+
+Exact commands and results
+- `uv run pytest tests/unit/test_v1_effect_sql_authorize.py tests/unit/test_v1_effect_sql_redeem.py -q` -> 35 passed
+- `uv run pytest -q` -> 1491 passed
+- `uv run ruff check .` -> All checks passed
+- `uv run ruff format --check .` -> 172 files already formatted
+- `uv run pyright src/yantra/storage/effect_sql.py` -> 0 errors, 0 warnings
+
+LANE NOTES
+- Schema version bumped 2 -> 3 for the new `effect_journal_outbound_intent` table. `ensure_effect_journal_schema` is idempotent (CREATE TABLE IF NOT EXISTS), so it adds the table to existing fixture DBs without mutating existing columns.
+- Conservative reading: a repeated redemption is an `EffectJournalConflict`, not an idempotent read-back of the committed intent, to guarantee no second dispatch permit. If idempotent read-back is desired later, that is a policy decision for the recovery unit.
+- `redeemed_at <= trusted.now` is allowed (future is refused); this differs slightly from A’s exact-equality clock rule and is documented and tested. If A/B should share the exact-equality rule, tell me and I’ll tighten B.
+- The A doc `docs/architecture/sqlite-effect-authorization.md` still states B is not implemented; it was outside this task’s file scope, so a follow-up docs status update is recommended.
+- Other lanes’ in-progress changes are present in the working tree (persistence service, runtime host, sqlite backup); I did not touch them. `dream_build.md` unchanged by me.
+
+session_id: local-e34e2e7892f69ae54fbb819fe37f6384fe9b5e3b00cb0647e5ec2cd7ef1e0106
+EXIT=0

@@ -1,0 +1,558 @@
+FORCE lane effect-recovery fresh session (context limit)
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -0,0 +1,331 @@
+│ +"""Bind a verified effect-journal snapshot to pure recovery admission (§13.1-13.4).
+│ +
+│ +:func:`propose_journal_recovery` is the narrow seam between the read-only
+│ +``read_effect_recovery_evidence`` snapshot and the existing pure
+│ +``yantra.runtime.recovery.propose_recovery`` admission contract. It accepts a
+│ +snapshot that the caller has already read through the authenticated storage
+│ +port, derives one :class:`~yantra.runtime.recovery.EffectAttemptEvidence` per
+│ +persisted attempt, and delegates every remaining decision (scope, checkpoint
+│ +binding, state, authority, budget, approvals and required evidence) to
+│ +``propose_recovery``.
+│ +
+│ +The journal snapshot is the only source of attempt outcomes. The request model
+│ +has no field through which a caller could supply or reclassify an attempt, so a
+│ +provider acceptance can never be upgraded to completion and an unknown
+│ +outbound attempt can never be declared dispatched or not dispatched by a
+│ +caller. Only explicitly conservative classes become terminal dispositions:
+│ +
+│ +======================  ===================================  =================
+│ +Journal class           Recovery disposition                 Admission
+│ +======================  ===================================  =================
+│ +``NO_EXTERNAL_REQUEST`` ``no_external_request``               resolved
+│ +``CONFIRMED``           ``confirmed``                        resolved
+│ +``PARTIAL``             ``partial``                          resolved
+│ +``FAILED``              ``failed``                           resolved
+│ +``CLAIM_UNRESOLVED``    ``unreconciled``                     refused
+│ +``ACCEPTED``            ``unreconciled``                     refused
+│ +``DISPATCH_UNSETTLED``  ``unknown``                          refused
+│ +``UNKNOWN``             ``unknown``                          refused
+│ +======================  ===================================  =================
+│ +
+│ +Resolved attempt references are opaque SHA-256 references to the exact receipt
+│ +or pre-dispatch proof that the verified snapshot joined, never raw provider
+│ +payloads. A snapshot grant is evidence of what happened in the old run, not a
+│ +permit for the new one: approvals reach the proposal only through the caller's
+│ +explicitly supplied current decisions.
+│ +
+│ +Nothing here writes, reconciles, retries, dispatches, samples a clock, opens a
+│ +connection or changes schema. A returned proposal is still only a linked plan:
+│ +the caller must obtain a fresh scoped lifecycle read, current authority and an
+│ +admission CAS before any new run is created.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Mapping
+│ +from datetime import UTC, datetime
+│ +from typing import Final
+│ +from uuid import UUID
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+│ +
+│ +from yantra.core.identity import Principal
+│ +from yantra.core.states import RunState
+│ +from yantra.runtime.recovery import (
+│ +    MAX_APPROVALS,
+│ +    MAX_EFFECT_ATTEMPTS,
+│ +    MAX_EVIDENCE_REFS,
+│ +    ApprovalEvidence,
+│ +    BudgetEnvelope,
+│ +    EffectAttemptEvidence,
+│ +    EffectDisposition,
+│ +    OpaqueReference,
+│ +    RecoveryAuthority,
+│ +    RecoveryError,
+│ +    RecoveryPolicyDriftError,
+│ +    RecoveryProposal,
+│ +    RecoveryRequest,
+│ +    RecoveryScopeDeniedError,
+│ +    RetainedCheckpoint,
+│ +    propose_recovery,
+│ +)
+│ +from yantra.storage.effect_contract import (
+│ +    MAX_EFFECT_ATTEMPTS as MAX_JOURNAL_ATTEMPTS,
+│ +    AttemptState,
+│ +    DispatchClaimState,
+│ +    EffectEvidence,
+│ +    EffectState,
+│ +    EvidenceKind,
+│ … omitted 253 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -326,6 +326,136 @@
+│      return tuple(evidence), tuple(references)
+│
+│
+│ -def _require_effect_series(effect: object) -> None:
+│ -    """Type-narrowing alias kept separate so the checks stay readable."""
+│ -    raise AssertionError  # pragma: no cover - replaced below
+│ +def _require_effect_series(effect: RecoveryEffectEvidence) -> None:
+│ +    """Require a complete, bounded attempt series for one effect."""
+│ +    count = effect.current_attempt_sequence
+│ +    if count == 0:
+│ +        if effect.attempts:
+│ +            raise RecoveryJournalEvidenceError("an effect records attempts without a current one")
+│ +        if effect.effect_state not in _UNDISPATCHED_EFFECT_STATES:
+│ +            raise RecoveryJournalEvidenceError("an effect state contradicts its missing attempt")
+│ +        return
+│ +    if count > MAX_JOURNAL_ATTEMPTS:
+│ +        raise RecoveryJournalEvidenceError("an effect attempt sequence exceeds the journal bound")
+│ +    if len(effect.attempts) != count:
+│ +        raise RecoveryJournalEvidenceError("an effect attempt series is incomplete")
+│ +    sequences = tuple(attempt.attempt_sequence for attempt in effect.attempts)
+│ +    if sequences != tuple(range(1, count + 1)):
+│ +        raise RecoveryJournalEvidenceError("an effect attempt series is not contiguous")
+│ +    if any(attempt.effect_id != effect.effect_id for attempt in effect.attempts):
+│ +        raise RecoveryJournalEvidenceError("an attempt names a different effect")
+│ +    if any(
+│ +        attempt.proposal_digest != effect.proposal_digest for attempt in effect.attempts
+│ +    ):
+│ +        raise RecoveryJournalEvidenceError("an attempt proposal does not match its effect")
+│ +
+│ +
+│ +def _require_attempt_links(
+│ +    effect: RecoveryEffectEvidence, attempt: RecoveryAttemptEvidence
+│ +) -> None:
+│ +    """Require every joined intent and receipt to name this exact attempt."""
+│ +    intent = attempt.outbound_intent
+│ +    if intent is not None and (
+│ +        intent.effect_id != effect.effect_id
+│ +        or intent.invocation_id != attempt.invocation_id
+│ +        or intent.attempt_sequence != attempt.attempt_sequence
+│ +        or intent.claim_digest != attempt.claim_digest
+│ +    ):
+│ +        raise RecoveryJournalEvidenceError("a persisted outbound intent does not match its claim")
+│ +    receipt = attempt.settlement
+│ +    if receipt is not None and (
+│ +        receipt.effect_id != effect.effect_id
+│ +        or receipt.invocation_id != attempt.invocation_id
+│ +        or receipt.attempt_sequence != attempt.attempt_sequence
+│ +        or receipt.claim_digest != attempt.claim_digest
+│ +    ):
+│ +        raise RecoveryJournalEvidenceError("a persisted receipt does not match its claim")
+│ +
+│ +
+│ +def _derive_attempt(
+│ +    attempt: RecoveryAttemptEvidence,
+│ +) -> tuple[RecoveryAttemptEvidenceClass, DispatchClaimState]:
+│ +    """Re-derive the conservative class and claim state from recorded evidence.
+│ +
+│ +    This mirrors the journal's own classification so a hand-built or corrupted
+│ +    snapshot cannot claim a resolution the committed rows do not support.
+│ +    """
+│ +    state = attempt.attempt_state
+│ +    intent = attempt.outbound_intent
+│ +    receipt = attempt.settlement
+│ +    proof = attempt.predispatch_evidence
+│ +    if state is AttemptState.PRE_DISPATCH_FAILED:
+│ +        if proof is None or intent is not None or receipt is not None:
+│ +            raise RecoveryJournalEvidenceError(
+│ +                "a pre-dispatch attempt carries contradictory dispatch evidence"
+│ +            )
+│ +        _require_predispatch_proof(proof)
+│ +        return RecoveryAttemptEvidenceClass.NO_EXTERNAL_REQUEST, DispatchClaimState.REVOKED
+│ +    if state is AttemptState.CLAIMED:
+│ +        if proof is not None or intent is not None or receipt is not None:
+│ +            raise RecoveryJournalEvidenceError("a claimed attempt carries later dispatch evidence")
+│ +        return RecoveryAttemptEvidenceClass.CLAIM_UNRESOLVED, DispatchClaimState.ISSUED
+│ +    if state is AttemptState.RECORDED:
+│ +        if proof is not None or intent is not None or receipt is not None:
+│ +            raise RecoveryJournalEvidenceError("a recorded attempt carries claim evidence")
+│ … omitted 61 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -76,15 +76,14 @@
+│      EffectEvidence,
+│      EffectState,
+│      EvidenceKind,
+│ -    OutboundIntent,
+│      ReceiptOutcome,
+│ -    SettlementReceipt,
+│  )
+│  from yantra.storage.effect_sql import (
+│      RECOVERY_EVIDENCE_MAX_APPROVALS,
+│      RECOVERY_EVIDENCE_MAX_EFFECTS,
+│      RecoveryAttemptEvidence,
+│      RecoveryAttemptEvidenceClass,
+│ +    RecoveryEffectEvidence,
+│      RecoveryJournalSnapshot,
+│  )
+│  from yantra.storage.transitions import TransitionCheckpoint
+│ tests/unit/test_v1_recovery_journal_admission.py
+│ @@ -0,0 +1,811 @@
+│ +"""Trusted binding of a verified journal snapshot to recovery admission.
+│ +
+│ +Each test supplies a complete snapshot, the persisted checkpoint that carries
+│ +its metadata digest and the trusted current authority. Pure tests exercise the
+│ +refusal paths; two integration tests build a real SQLite effect journal, read it
+│ +through ``read_effect_recovery_evidence`` and feed that snapshot to the binder.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import sqlite3
+│ +from collections.abc import Iterator
+│ +from dataclasses import replace
+│ +from datetime import UTC, datetime, timedelta
+│ +from decimal import Decimal
+│ +from pathlib import Path
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.states import RunState
+│ +from yantra.runtime.admission import ResourceVector
+│ +from yantra.runtime.recovery import (
+│ +    ApprovalEvidence,
+│ +    ApprovalStatus,
+│ +    BudgetEnvelope,
+│ +    ObservationKind,
+│ +    ObservationRef,
+│ +    RecoveryApprovalError,
+│ +    RecoveryAuthority,
+│ +    RecoveryPolicyDriftError,
+│ +    RecoveryScopeDeniedError,
+│ +    RecoveryUnresolvedEffectError,
+│ +    RecoveryUserInputRequired,
+│ +    RetainedCheckpoint,
+│ +)
+│ +from yantra.runtime.recovery_journal import (
+│ +    JournalRecoveryRequest,
+│ +    RecoveryJournalEvidenceError,
+│ +    propose_journal_recovery,
+│ +)
+│ +from yantra.storage.effect_contract import (
+│ +    ApprovalConsumption,
+│ +    ApprovalState,
+│ +    AttemptState,
+│ +    AuthorizeAttemptReceipt,
+│ +    AuthorizeAttemptRequest,
+│ +    DispatchClaimState,
+│ +    EffectBinding,
+│ +    EffectEvidence,
+│ +    EffectState,
+│ +    EvidenceKind,
+│ +    LeaseFence,
+│ +    LogicalEffect,
+│ +    OutboundIntent,
+│ +    ReceiptOutcome,
+│ +    RedeemClaimRequest,
+│ +    SettleAttemptRequest,
+│ +    SettlementReceipt,
+│ +    UncertaintyReason,
+│ +)
+│ +from yantra.storage.effect_sql import (
+│ +    PreDispatchFailureRequest,
+│ +    RecoveryAttemptEvidence,
+│ +    RecoveryAttemptEvidenceClass,
+│ +    RecoveryEffectEvidence,
+│ +    RecoveryEffectScope,
+│ +    RecoveryGrantEvidence,
+│ +    RecoveryJournalSnapshot,
+│ +    RecoveryLeaseEvidence,
+│ +    TrustedAuthority,
+│ +    authorize_effect_attempt,
+│ +    ensure_effect_journal_schema,
+│ +    read_effect_recovery_evidence,
+│ +    record_pre_dispatch_failure,
+│ +    redeem_effect_claim,
+│ … omitted 733 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_recovery_journal_admission.py
+│ @@ -651,7 +651,16 @@
+│          "INSERT INTO effect_journal_lease"
+│          " (owner_id, tenant_id, run_id, holder_id, fence, expires_at,"
+│          " policy_version, authority_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+│ -        (str(OWNER), str(TENANT), str(RUN), str(HOLDER), 7, _fence().expires_at.isoformat(), POLICY, 3),
+│ +        (
+│ +            str(OWNER),
+│ +            str(TENANT),
+│ +            str(RUN),
+│ +            str(HOLDER),
+│ +            7,
+│ +            _fence().expires_at.isoformat(),
+│ +            POLICY,
+│ +            3,
+│ +        ),
+│      )
+│      connection.execute(
+│          "INSERT INTO effect_journal_approval"
+│ tests/unit/test_v1_recovery_journal_admission.py
+│ @@ -374,23 +374,30 @@
+│      )
+│
+│
+│ -def _request(**updates: object) -> JournalRecoveryRequest:
+│ -    retained = updates.get("retained", _retained())
+│ -    assert isinstance(retained, RetainedCheckpoint)
+│ -    base = JournalRecoveryRequest(
+│ +def _request(
+│ +    *,
+│ +    retained: RetainedCheckpoint | None = None,
+│ +    checkpoint: TransitionCheckpoint | None = None,
+│ +    authority: RecoveryAuthority | None = None,
+│ +    snapshot: RecoveryJournalSnapshot | None = None,
+│ +    approvals: tuple[ApprovalEvidence, ...] = (),
+│ +    retained_evidence: tuple[str, ...] = (),
+│ +    allocation: BudgetEnvelope | None = None,
+│ +) -> JournalRecoveryRequest:
+│ +    retained = retained or _retained()
+│ +    return JournalRecoveryRequest(
+│          principal=_principal(),
+│ -        checkpoint=updates.get("checkpoint", _checkpoint(retained)),
+│ +        checkpoint=checkpoint or _checkpoint(retained),
+│          retained=retained,
+│ -        authority=updates.get("authority", _authority()),
+│ +        authority=authority or _authority(),
+│          original_state=RunState.FAILED,
+│ -        snapshot=updates.get("snapshot", _snapshot()),
+│ -        approvals=updates.get("approvals", ()),
+│ -        retained_evidence=updates.get("retained_evidence", ()),
+│ +        snapshot=snapshot or _snapshot(),
+│ +        approvals=approvals,
+│ +        retained_evidence=retained_evidence,
+│          new_run_id=NEW_RUN,
+│ -        allocation=updates.get("allocation", _allocation()),
+│ +        allocation=allocation or _allocation(),
+│          now=NOW,
+│      )
+│ -    return base
+│
+│
+│  def test_confirmed_snapshot_builds_a_linked_new_run() -> None:
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -223,12 +223,13 @@
+│
+│
+│  def _require_snapshot_authority(request: JournalRecoveryRequest) -> None:
+│ -    """Require every persisted binding to name this checkpoint's exact scope.
+│ -
+│ -    The authority epoch stored on effects, leases and grants must equal the
+│ -    retained epoch. A snapshot from an invalidated authority is refused rather
+│ -    than salvaged: the caller must re-read under the current authority and
+│ -    decide whether reconciliation is still safe.
+│ +    """Require persisted dispatch evidence to name this checkpoint's authority.
+│ +
+│ +    Effects and the lease describe what the old run actually committed, so their
+│ +    authority epoch must equal the retained epoch: a snapshot from an
+│ +    invalidated authority is refused rather than salvaged. Approval grants are
+│ +    only checked for run/task scope. Their epoch may legitimately be historical,
+│ +    and they are never used as a permit for the new run.
+│      """
+│      retained = request.retained
+│      for effect in request.snapshot.effects:
+│ @@ -258,10 +259,6 @@
+│          if (grant.run_id, grant.task_id) != (retained.run_id, retained.task_id):
+│              raise RecoveryScopeDeniedError(
+│                  "a persisted approval grant is outside the checkpoint scope"
+│ -            )
+│ -        if grant.authority_epoch != retained.authority_epoch:
+│ -            raise RecoveryPolicyDriftError(
+│ -                "a persisted approval grant was issued under a different authority epoch"
+│              )
+│
+│
+│ tests/unit/test_v1_recovery_journal_admission.py
+│ @@ -527,7 +527,7 @@
+│      retained = _retained(approvals=(_required_approval(),))
+│      snapshot = _snapshot(
+│          effects=(_effect((_attempt(RecoveryAttemptEvidenceClass.CONFIRMED),)),),
+│ -        grants=(_grant(),),
+│ +        grants=(_grant(authority_epoch=2),),
+│      )
+│      request = _request(retained=retained, checkpoint=_checkpoint(retained), snapshot=snapshot)
+│
+│ docs/architecture/recovery-journal-admission.md
+│ @@ -0,0 +1,114 @@
+│ +# Journal Snapshot to Recovery Admission
+│ +
+│ +dream_build.md 13.1 requires recovery to inspect unresolved external attempts
+│ +and reconcile or classify each one before allocating a linked recovery run.
+│ +`yantra.runtime.recovery` already implements the pure admission decision, and
+│ +`read_effect_recovery_evidence` already returns a complete, bounded,
+│ +digest-verified journal snapshot. This module is the narrow trusted seam between
+│ +them.
+│ +
+│ +`yantra.runtime.recovery_journal.propose_journal_recovery` accepts one
+│ +`JournalRecoveryRequest` and returns a `RecoveryProposal` or raises a typed
+│ +refusal. It is pure: it opens no connection, samples no clock, writes no schema,
+│ +performs no network query, never retries and never dispatches. A returned
+│ +proposal is still only a plan; the caller must perform a fresh scoped lifecycle
+│ +read and admission CAS before creating the new run.
+│ +
+│ +Status: implemented and unit-tested
+│ +(`tests/unit/test_v1_recovery_journal_admission.py`), including a real SQLite
+│ +journal read. Engine wiring, provider reconciliation, restore fencing and
+│ +recovery-run dispatch are not part of this module.
+│ +
+│ +## Trust boundary
+│ +
+│ +| Input | Required source |
+│ +| --- | --- |
+│ +| `snapshot` | `read_effect_recovery_evidence` over the authenticated principal and exact owner/tenant/run scope. It has already verified every stored digest and the completeness of each attempt series. |
+│ +| `checkpoint` | The row returned by the authenticated checkpoint read. |
+│ +| `retained` | Canonical metadata written with the checkpoint digest. |
+│ +| `authority` | The host's current verified definition, policy and authority epoch. |
+│ +| `approvals` | The current explicit decision for each retained approval. The snapshot's grants are **not** used. |
+│ +| `retained_evidence` | The current set of references the trusted store still holds. |
+│ +| `original_state` | The committed terminal state of the old run. |
+│ +| `new_run_id`, `allocation`, `now` | Caller-supplied new allocation, foreign clock is never read here. |
+│ +
+│ +The request model has no `effects` field. Caller-supplied attempt
+│ +classifications cannot exist, so no input can upgrade acceptance to completion
+│ +or turn an unsettled outbound attempt into a proven non-dispatch.
+│ +
+│ +## Snapshot binding checks
+│ +
+│ +1. `RecoveryScopeDeniedError` — the snapshot owner/tenant differs from the
+│ +   retained principal, the run differs from the checkpoint, an effect binding
+│ +   names another owner/tenant/run/task, a grant names another run/task, or the
+│ +   checkpoint identifier differs.
+│ +2. `RecoveryPolicyDriftError` — a persisted effect or the lease carries an
+│ +   authority epoch different from the retained checkpoint. Historical approval
+│ +   grants may carry older epochs; they are ignored rather than copied into the
+│ +   new run.
+│ +3. `RecoveryJournalEvidenceError` — the snapshot exceeds the bounded effect,
+│ +   approval, per-effect attempt or total attempt limits; repeats an effect,
+│ +   approval or invocation identifier; records an incomplete, non-contiguous or
+│ +   mismatched attempt series; joins an intent or receipt to the wrong claim; or
+│ +   labels an attempt with a class its committed evidence does not support.
+│ +
+│ +The binder re-derives each attempt's class and claim state from the recorded
+│ +attempt state, outbound intent, receipt and pre-dispatch proof. A forged
+│ +snapshot cannot pass an `ACCEPTED` receipt as `CONFIRMED`, or a redeemed attempt
+│ +as a proven non-dispatch.
+│ +
+│ +## Status mapping
+│ +
+│ +Every journal class has one explicit recovery disposition:
+│ +
+│ +| Journal class | Recovery disposition | Result |
+│ +| --- | --- | --- |
+│ +| `NO_EXTERNAL_REQUEST` | `no_external_request` | resolved |
+│ +| `CONFIRMED` | `confirmed` | resolved |
+│ +| `PARTIAL` | `partial` | resolved |
+│ +| `FAILED` | `failed` | resolved |
+│ +| `CLAIM_UNRESOLVED` | `unreconciled` | `RecoveryUnresolvedEffectError` |
+│ +| `ACCEPTED` | `unreconciled` | `RecoveryUnresolvedEffectError` |
+│ +| `DISPATCH_UNSETTLED` | `unknown` | `RecoveryUnresolvedEffectError` |
+│ +| `UNKNOWN` | `unknown` | `RecoveryUnresolvedEffectError` |
+│ +
+│ +`ACCEPTED` is a provider acknowledgment, not completion. A redeemed or outbound
+│ +attempt without a receipt stays `unknown`. The mapping is checked at import
+│ +time, so a new journal class cannot silently default to recoverable.
+│ +
+│ … omitted 36 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_recovery_journal_admission.py
+│ @@ -465,6 +465,34 @@
+│          propose_journal_recovery(_request(snapshot=_snapshot(lease=lease)))
+│
+│
+│ +def test_effect_authority_epoch_must_match_the_checkpoint() -> None:
+│ +    effect = _effect(
+│ +        (_attempt(RecoveryAttemptEvidenceClass.CONFIRMED),),
+│ +        binding=_binding(authority_epoch=4),
+│ +    )
+│ +
+│ +    with pytest.raises(RecoveryPolicyDriftError):
+│ +        propose_journal_recovery(_request(snapshot=_snapshot(effects=(effect,))))
+│ +
+│ +
+│ +def test_grant_outside_the_checkpoint_task_is_denied() -> None:
+│ +    snapshot = _snapshot(grants=(_grant(task_id=OTHER_TASK),))
+│ +
+│ +    with pytest.raises(RecoveryScopeDeniedError):
+│ +        propose_journal_recovery(_request(snapshot=snapshot))
+│ +
+│ +
+│ +def test_snapshot_class_cannot_upgrade_a_receipt() -> None:
+│ +    attempt = replace(
+│ +        _attempt(RecoveryAttemptEvidenceClass.ACCEPTED),
+│ +        classification=RecoveryAttemptEvidenceClass.CONFIRMED,
+│ +    )
+│ +    effect = _effect((attempt,), state=EffectState.ACCEPTED)
+│ +
+│ +    with pytest.raises(RecoveryJournalEvidenceError):
+│ +        propose_journal_recovery(_request(snapshot=_snapshot(effects=(effect,))))
+│ +
+│ +
+│  def test_incomplete_attempt_series_is_refused() -> None:
+│      effect = _effect(
+│          (_attempt(RecoveryAttemptEvidenceClass.DISPATCH_UNSETTLED),),
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -13,7 +13,7 @@
+│  has no field through which a caller could supply or reclassify an attempt, so a
+│  provider acceptance can never be upgraded to completion and an unknown
+│  outbound attempt can never be declared dispatched or not dispatched by a
+│ -caller. Only explicitly conservative classes become terminal dispositions:
+│ +caller. The complete mapping is:
+│
+│  ======================  ===================================  =================
+│  Journal class           Recovery disposition                 Admission
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -141,7 +141,8 @@
+│      ``snapshot`` is the complete, bounded snapshot returned by
+│      ``read_effect_recovery_evidence`` for the authenticated principal and the
+│      exact run. ``approvals`` and ``retained_evidence`` remain explicit current
+│ -    inputs: the snapshot never lends its grants or digests to the new run.
+│ +    inputs: snapshot grants never become permits and no amount of snapshot
+│ +    metadata can stand in for a current approval decision.
+│      """
+│
+│      model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
+Changed files (new only):
+
+  /Users/rishitsingh/Coding /Yantra/src/yantra/runtime/recovery_journal.py
+  /Users/rishitsingh/Coding /Yantra/tests/unit/test_v1_recovery_journal_admission.py
+  /Users/rishitsingh/Coding /Yantra/docs/architecture/recovery-journal-admission.md
+
+What was implemented:
+
+  - JournalRecoveryRequest accepts one verified RecoveryJournalSnapshot plus the current checkpoint, retained metadata, authority, explicit approvals/evidence, new run id, allocation and clock. It has no effects field, so callers cannot supply attempt classifications.
+  - propose_journal_recovery validates snapshot owner/tenant/run against the checkpoint, effect/lease authority epochs against the retained epoch, and grant run/task scope; then delegates all admission decisions to the existing propose_recovery.
+  - Complete status mapping (import-time exhaustive): NO_EXTERNAL_REQUEST/CONFIRMED/PARTIAL/FAILED resolve; CLAIM_UNRESOLVED and ACCEPTED map to unreconciled; DISPATCH_UNSETTLED and UNKNOWN map to unknown. Unresolved outcomes raise RecoveryUnresolvedEffectError.
+  - Per-attempt class and claim state are re-derived from stored attempt state, intent, receipt and pre-dispatch proof, so a forged snapshot cannot upgrade ACCEPTED to CONFIRMED or invent a proven non-dispatch.
+  - Resolved attempts produce digest-only evidence refs (effect-receipt:sha256:… / effect-predispatch:sha256:…), merged with the caller's current retained evidence.
+  - Snapshot grants are never converted to approvals; current explicit ApprovalEvidence remains the only permission source. Historical grant epochs are ignored rather than copied.
+  - Typed RecoveryJournalEvidenceError for incomplete/over-bounded/contradictory snapshots. No writer, schema change, network call, retry or dispatch.
+
+Verification actually run:
+
+  uv run pytest -q
+    1901 passed in 135.18s
+
+  uv run pytest tests/unit/test_v1_recovery_journal_admission.py -q
+    22 passed
+
+  uv run ruff check src/yantra/runtime/recovery_journal.py tests/unit/test_v1_recovery_journal_admission.py
+    All checks passed
+
+  uv run ruff format --check ... (same two files)
+    2 files already formatted
+
+  uv run pyright
+    0 errors, 0 warnings, 0 informations
+
+  uv run pytest tests/unit/test_v1_recovery_journal_admission.py tests/unit/test_v1_safe_recovery.py tests/unit/test_v1_effect_recovery_evidence.py -q
+    86 passed (earlier targeted run)
+
+The new test suite includes two real SQLite journal fixtures: a confirmed receipt admits linked recovery, and an accepted receipt still denies it. Pure tests cover wrong owner/tenant/run, effect/task scope, effect and lease epoch drift, grant task scope, incomplete/over-bound/duplicate attempt series, forged classification upgrade, accepted/unknown/outbound denial, proven non-dispatch recovery, grants-not-permits, and missing required evidence.
+
+Assumptions:
+
+  - Snapshot authority epoch must match the retained checkpoint for persisted effects and the lease. Historical grant epochs do not block recovery because grants are never used as permits.
+  - The attempt invocation id is used as the recovery attempt id; the journal schema enforces it as unique per owner.
+  - Derived effect evidence refs are automatically added to retained evidence because they are backed by the verified snapshot; required checkpoint evidence still needs explicit caller input.
+
+No commit, push or deploy was performed. dream_build.md was not touched; the working tree already contained unrelated changes from other work.
+
+LANE NOTES:
+
+  - Integration seam is intentionally one function plus one request model; engine wiring, fresh lifecycle read, admission CAS, provider reconciliation and restore fencing remain outside this unit.
+  - Consider a follow-up to decide whether recovery should proceed when an old run has effects authorized under multiple epochs and all are already resolved; current conservative behavior refuses epoch drift.
+  - The request model can be reused by the SQLite writer integration once a fresh checkpoint read and new-run admission CAS exist.
+
+session_id: local-cc96c287cf3f51679aea5e8075d9ed48378c1fbb161cdecba72fcd4c58cde577
+EXIT=0

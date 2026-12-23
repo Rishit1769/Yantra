@@ -1,0 +1,630 @@
+FORCE lane skill-registry fresh session (context limit)
+│ src/yantra/skills/registry.py
+│ @@ -0,0 +1,747 @@
+│ +"""Bounded in-process skill registry, review state and exact-version resolution.
+│ +
+│ +Scope
+│ +-----
+│ +This module is the registry half of the skill engine described by
+│ +``dream_build.md`` §10.1-10.4.1. It deliberately reuses the validated
+│ +:class:`~yantra.skills.manifest.SkillManifest` and
+│ +:class:`~yantra.skills.package.SkillPackage` seams instead of re-parsing bytes:
+│ +
+│ +* an imported package is immutable. Re-importing the same ``skill_id`` and
+│ +  ``version`` with a different package digest is refused; the identical digest
+│ +  is idempotent. A version therefore pins exactly one reviewed digest;
+│ +* review state is host metadata. The package cannot self-assert approval, and
+│ +  importing always starts quarantined. Approval requires a separate
+│ +  :class:`SkillReviewAuthority` supplied by the trusted host plus the exact
+│ +  package digest the reviewer inspected;
+│ +* every record is scoped to the authenticated :class:`~yantra.core.identity.Principal`
+│ +  owner and tenant. A foreign principal sees the same answer as a missing
+│ +  record, so ownership cannot be used as an existence oracle;
+│ +* resolution accepts an exact root version and walks exact dependency versions
+│ +  only. Cycles, depth, node count, missing/unapproved/revoked dependencies and
+│ +  digest-pin mismatches fail closed; a successful graph is ordered
+│ +  deterministically and digested canonically;
+│ +* declared scopes and tool requirements are requirements only. Resolution
+│ +  intersects them with an existing :class:`~yantra.tools.policy.PolicyContext`
+│ +  and never returns a grant, approval or elevated scope. A prohibited
+│ +  mail-delivery requirement is denied before any policy field is consulted,
+│ +  even when the policy grants it.
+│ +
+│ +What this module deliberately does not claim
+│ +--------------------------------------------
+│ +* It does not persist records, expose a CLI, execute skill instructions, load
+│ +  resources into model context or register tools. Persistence, discovery,
+│ +  context compilation and executable plugins are separate units.
+│ +* It does not authenticate reviewers or principals. A trusted application host
+│ +  constructs both; this in-process seam records the decision it is given.
+│ +* It does not support version ranges, prereleases or automatic upgrades.
+│ +  Versions are exact numeric ``MAJOR.MINOR.PATCH`` values from the manifest.
+│ +* It does not treat package metadata or instructions as authority. Resolution
+│ +  returns inert immutable packages; a malicious instruction remains unable to
+│ +  change runtime policy.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import hmac
+│ +import re
+│ +import threading
+│ +from dataclasses import dataclass, replace
+│ +from enum import StrEnum
+│ +from typing import Final
+│ +from uuid import UUID
+│ +
+│ +from pydantic import JsonValue
+│ +
+│ +from yantra.core.identity import Principal
+│ +from yantra.core.serialization import CanonicalJSONError, canonical_json_digest
+│ +from yantra.skills.manifest import (
+│ +    SkillDependency,
+│ +    SkillError,
+│ +    SkillManifest,
+│ +    SkillRuntimeIncompatibleError,
+│ +    manifest_digest,
+│ +    parse_runtime_version,
+│ +    require_manifest_integrity,
+│ +)
+│ +from yantra.skills.package import SkillFile, SkillPackage, package_digest
+│ +from yantra.tools.policy import PolicyContext
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Public constants.
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +#: Domain separator for the deterministic resolution digest.
+│ +RESOLUTION_DIGEST_SCHEMA: Final = "skill.resolution/1"
+│ +
+│ +#: Bounds for one in-process registry and one resolution request.
+│ … omitted 669 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/skills/registry.py
+│ @@ -61,7 +61,6 @@
+│      SkillError,
+│      SkillManifest,
+│      SkillRuntimeIncompatibleError,
+│ -    manifest_digest,
+│      parse_runtime_version,
+│      require_manifest_integrity,
+│  )
+│ src/yantra/skills/registry.py
+│ @@ -742,5 +742,4 @@
+│      "SkillVersionLock",
+│      "SkillVersionRecord",
+│      "SkillVersionRevokedError",
+│ -    "manifest_digest",
+│  ]
+│ src/yantra/skills/__init__.py
+│ @@ -54,6 +54,36 @@
+│      skill_directory_capabilities,
+│      verify_skill_package,
+│  )
+│ +from yantra.skills.registry import (
+│ +    DEFAULT_MAX_REGISTRY_RECORDS,
+│ +    DEFAULT_MAX_RESOLUTION_DEPTH,
+│ +    DEFAULT_MAX_RESOLVED_SKILLS,
+│ +    DEFAULT_MAX_VERSIONS_PER_SKILL,
+│ +    MAX_REGISTRY_RECORDS_CEILING,
+│ +    MAX_RESOLUTION_DEPTH_CEILING,
+│ +    MAX_RESOLVED_SKILLS_CEILING,
+│ +    MAX_VERSIONS_PER_SKILL_CEILING,
+│ +    RESOLUTION_DIGEST_SCHEMA,
+│ +    SkillDependencyCycleError,
+│ +    SkillDependencyError,
+│ +    SkillNotApprovedError,
+│ +    SkillProhibitedCapabilityError,
+│ +    SkillRegistry,
+│ +    SkillRegistryError,
+│ +    SkillRegistryIntegrityError,
+│ +    SkillRegistryInvalidError,
+│ +    SkillRegistryLimitExceededError,
+│ +    SkillResolution,
+│ +    SkillReviewAuthority,
+│ +    SkillReviewMismatchError,
+│ +    SkillReviewState,
+│ +    SkillScopeDeniedError,
+│ +    SkillScopeUnmetError,
+│ +    SkillVersionConflictError,
+│ +    SkillVersionLock,
+│ +    SkillVersionRecord,
+│ +    SkillVersionRevokedError,
+│ +)
+│
+│  __all__ = [
+│      "DEFAULT_MANIFEST_BYTES",
+│ src/yantra/skills/registry.py
+│ @@ -214,12 +214,8 @@
+│      policy_ref: str
+│
+│      def __post_init__(self) -> None:
+│ -        for name, value in (
+│ -            ("reviewer_ref", self.reviewer_ref),
+│ -            ("policy_ref", self.policy_ref),
+│ -        ):
+│ -            if not isinstance(value, str) or not _LABEL_PATTERN.fullmatch(value):
+│ -                raise SkillRegistryInvalidError(f"{name} must be a bounded host label")
+│ +        _require_host_label("reviewer_ref", self.reviewer_ref)
+│ +        _require_host_label("policy_ref", self.policy_ref)
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ src/yantra/skills/registry.py
+│ @@ -531,8 +531,7 @@
+│  # ---------------------------------------------------------------------------
+│
+│
+│ -def _require_principal(value: object) -> Principal:
+│ -    if not isinstance(value, Principal):
+│ +def _require_principal(value: object) -> Principal:    if not isinstance(value, Principal):
+│          raise SkillRegistryInvalidError("a Principal is required")
+│      return value
+│
+│ src/yantra/skills/registry.py
+│ @@ -531,7 +531,8 @@
+│  # ---------------------------------------------------------------------------
+│
+│
+│ -def _require_principal(value: object) -> Principal:    if not isinstance(value, Principal):
+│ +def _require_principal(value: object) -> Principal:
+│ +    if not isinstance(value, Principal):
+│          raise SkillRegistryInvalidError("a Principal is required")
+│      return value
+│
+│ src/yantra/skills/registry.py
+│ @@ -569,6 +569,12 @@
+│      return value
+│
+│
+│ +def _require_host_label(name: str, value: object) -> str:
+│ +    if not isinstance(value, str) or not _LABEL_PATTERN.fullmatch(value):
+│ +        raise SkillRegistryInvalidError(f"{name} must be a bounded host label")
+│ +    return value
+│ +
+│ +
+│  def _key(
+│      principal: Principal, skill_id: str, version: str
+│  ) -> tuple[UUID, UUID, str, str]:
+│ src/yantra/skills/registry.py
+│ @@ -49,7 +49,7 @@
+│  import threading
+│  from dataclasses import dataclass, replace
+│  from enum import StrEnum
+│ -from typing import Final
+│ +from typing import Final, cast
+│  from uuid import UUID
+│
+│  from pydantic import JsonValue
+│ src/yantra/skills/registry.py
+│ @@ -691,7 +691,7 @@
+│      document: dict[str, JsonValue] = {
+│          "root": _lock_document(root),
+│          "locks": [_lock_document(lock) for lock in locks],
+│ -        "effective_scopes": sorted(scopes),
+│ +        "effective_scopes": cast("list[JsonValue]", sorted(scopes)),
+│          "runtime_version": runtime_version,
+│      }
+│      try:
+│ src/yantra/skills/__init__.py
+│ @@ -91,8 +91,12 @@
+│      "DEFAULT_MAX_FILE_BYTES",
+│      "DEFAULT_MAX_INSTRUCTIONS_BYTES",
+│      "DEFAULT_MAX_MANIFEST_BYTES",
+│ +    "DEFAULT_MAX_REGISTRY_RECORDS",
+│ +    "DEFAULT_MAX_RESOLUTION_DEPTH",
+│ +    "DEFAULT_MAX_RESOLVED_SKILLS",
+│      "DEFAULT_MAX_RESOURCES",
+│      "DEFAULT_MAX_TOTAL_BYTES",
+│ +    "DEFAULT_MAX_VERSIONS_PER_SKILL",
+│      "EXECUTABLE_SUFFIXES",
+│      "INSTRUCTION_MEDIA_TYPE",
+│      "MANIFEST_DIGEST_SCHEMA",
+│ @@ -101,12 +105,19 @@
+│      "MAX_DIRECTORY_DEPTH",
+│      "MAX_MANIFEST_BYTES_CEILING",
+│      "MAX_PATH_LENGTH",
+│ +    "MAX_REGISTRY_RECORDS_CEILING",
+│ +    "MAX_RESOLUTION_DEPTH_CEILING",
+│ +    "MAX_RESOLVED_SKILLS_CEILING",
+│      "MAX_RESOURCES",
+│ +    "MAX_VERSIONS_PER_SKILL_CEILING",
+│      "PACKAGE_DIGEST_SCHEMA",
+│      "PROVENANCE_VALUES",
+│ +    "RESOLUTION_DIGEST_SCHEMA",
+│      "SCHEMA_VERSION",
+│      "RuntimeRange",
+│      "SkillDependency",
+│ +    "SkillDependencyCycleError",
+│ +    "SkillDependencyError",
+│      "SkillDirectoryCapabilities",
+│      "SkillError",
+│      "SkillFile",
+│ @@ -114,6 +125,7 @@
+│      "SkillManifestError",
+│      "SkillManifestInvalidError",
+│      "SkillManifestUnsupportedError",
+│ +    "SkillNotApprovedError",
+│      "SkillPackage",
+│      "SkillPackageError",
+│      "SkillPackageIntegrityError",
+│ @@ -121,8 +133,24 @@
+│      "SkillPackageLimitExceededError",
+│      "SkillPackageLimits",
+│      "SkillPackageUnsupportedHostError",
+│ +    "SkillProhibitedCapabilityError",
+│ +    "SkillRegistry",
+│ +    "SkillRegistryError",
+│ +    "SkillRegistryIntegrityError",
+│ +    "SkillRegistryInvalidError",
+│ +    "SkillRegistryLimitExceededError",
+│ +    "SkillResolution",
+│      "SkillResource",
+│ +    "SkillReviewAuthority",
+│ +    "SkillReviewMismatchError",
+│ +    "SkillReviewState",
+│      "SkillRuntimeIncompatibleError",
+│ +    "SkillScopeDeniedError",
+│ +    "SkillScopeUnmetError",
+│ +    "SkillVersionConflictError",
+│ +    "SkillVersionLock",
+│ +    "SkillVersionRecord",
+│ +    "SkillVersionRevokedError",
+│      "is_executable_suffix",
+│      "load_skill_package",
+│      "looks_like_executable_payload",
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -0,0 +1,519 @@
+│ +"""Focused tests for the bounded skill registry (dream_build.md §10.1-10.4.1).
+│ +
+│ +Every package is built in memory. No network, credentials, filesystem
+│ +substitution, persistence, model context or execution path is exercised, and no
+│ +Windows parity evidence is claimed.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +from dataclasses import replace
+│ +from typing import Any
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.skills import (
+│ +    SCHEMA_VERSION,
+│ +    SkillDependencyCycleError,
+│ +    SkillDependencyError,
+│ +    SkillNotApprovedError,
+│ +    SkillProhibitedCapabilityError,
+│ +    SkillRegistry,
+│ +    SkillRegistryIntegrityError,
+│ +    SkillRegistryInvalidError,
+│ +    SkillRegistryLimitExceededError,
+│ +    SkillResolution,
+│ +    SkillReviewAuthority,
+│ +    SkillReviewMismatchError,
+│ +    SkillReviewState,
+│ +    SkillScopeDeniedError,
+│ +    SkillScopeUnmetError,
+│ +    SkillVersionConflictError,
+│ +    SkillVersionRevokedError,
+│ +    load_skill_package,
+│ +    parse_skill_manifest,
+│ +)
+│ +from yantra.tools.policy import PolicyContext
+│ +
+│ +OWNER = UUID(int=1)
+│ +TENANT = UUID(int=2)
+│ +FOREIGN_OWNER = UUID(int=3)
+│ +REVIEWER = SkillReviewAuthority(reviewer_ref="reviewer-1", policy_ref="policy:skills")
+│ +RUNTIME = "1.5.0"
+│ +
+│ +
+│ +def _principal(owner: UUID = OWNER, tenant: UUID = TENANT) -> Principal:
+│ +    return Principal(
+│ +        owner_id=owner,
+│ +        tenant_id=tenant,
+│ +        instance_id=UUID(int=9),
+│ +        channel="local",
+│ +        policy_ref="local:skills",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +    )
+│ +
+│ +
+│ +def _policy(
+│ +    *,
+│ +    granted: tuple[str, ...] = ("workspace.read",),
+│ +    denied: tuple[str, ...] = (),
+│ +    approval_required: tuple[str, ...] = (),
+│ +) -> PolicyContext:
+│ +    return PolicyContext(
+│ +        granted_scopes=frozenset(granted),
+│ +        denied_scopes=frozenset(denied),
+│ +        approval_required_scopes=frozenset(approval_required),
+│ +    )
+│ +
+│ +
+│ +def _dependency(skill_id: str, version: str = "1.0.0", sha256: str | None = None) -> dict[str, Any]:
+│ +    entry: dict[str, Any] = {"skill_id": skill_id, "version": version}
+│ +    if sha256 is not None:
+│ +        entry["sha256"] = sha256
+│ +    return entry
+│ +
+│ +
+│ … omitted 441 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -29,6 +29,7 @@
+│      SkillReviewAuthority,
+│      SkillReviewMismatchError,
+│      SkillReviewState,
+│ +    SkillRuntimeIncompatibleError,
+│      SkillScopeDeniedError,
+│      SkillScopeUnmetError,
+│      SkillVersionConflictError,
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -104,16 +104,6 @@
+│      return load_skill_package(manifest, {"SKILL.md": instructions}, runtime_version=RUNTIME)
+│
+│
+│ -def _approve(registry: SkillRegistry, principal: Principal, package: Any) -> None:
+│ -    registry.approve(
+│ -        principal,
+│ -        REVIEWER,
+│ -        package.manifest.skill_id,
+│ -        package.manifest.version,
+│ -        expected_package_digest=package.package_digest,
+│ -    )
+│ -
+│ -
+│  def _resolve(
+│      registry: SkillRegistry,
+│      principal: Principal | None = None,
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -462,9 +462,8 @@
+│      package = _package()
+│      registry.import_candidate(_principal(), package)
+│      _approve_and_return(registry, _principal(), package)
+│ -    with pytest.raises(Exception) as caught:
+│ +    with pytest.raises(SkillRuntimeIncompatibleError):
+│          _resolve(registry, runtime_version="2.1.0")
+│ -    assert caught.type.__name__ == "SkillRuntimeIncompatibleError"
+│
+│
+│  def test_registry_bounds_and_labels_are_validated() -> None:
+│ src/yantra/skills/registry.py
+│ @@ -654,11 +654,12 @@
+│
+│  def _is_prohibited_mail_delivery(token: str) -> bool:
+│      segments = [segment for segment in _SCOPE_SEPARATOR.split(token.lower()) if segment]
+│ -    if len(segments) < 2:
+│ -        return False
+│ -    if segments[0] not in _MAIL_TRANSPORT_SEGMENTS:
+│ -        return False
+│ -    return any(segment in _MAIL_DELIVERY_SEGMENTS for segment in segments[1:])
+│ +    for index, segment in enumerate(segments[:-1]):
+│ +        if segment not in _MAIL_TRANSPORT_SEGMENTS:
+│ +            continue
+│ +        if any(later in _MAIL_DELIVERY_SEGMENTS for later in segments[index + 1 :]):
+│ +            return True
+│ +    return False
+│
+│
+│  def _require_scope_authority(
+│ src/yantra/skills/registry.py
+│ @@ -427,6 +427,7 @@
+│          with self._lock:
+│              root_record = self._require_approved(owner, identifier, exact_version)
+│              resolved: dict[tuple[str, str], SkillVersionRecord] = {}
+│ +            discovered: set[tuple[str, str]] = set()
+│              on_path: set[tuple[str, str]] = set()
+│
+│              def visit(current: str, current_version: str, depth: int) -> None:
+│ @@ -441,15 +442,16 @@
+│                      raise SkillRegistryLimitExceededError(
+│                          "the skill dependency graph exceeds the depth bound"
+│                      )
+│ +                if len(discovered) >= self._max_resolved_skills:
+│ +                    raise SkillRegistryLimitExceededError(
+│ +                        "the skill dependency graph exceeds the node bound"
+│ +                    )
+│                  record = self._require_approved(owner, current, current_version)
+│                  if not record.package.manifest.compatibility.contains(runtime):
+│                      raise SkillRuntimeIncompatibleError(
+│                          "a resolved skill is not compatible with this runtime"
+│                      )
+│ -                if len(resolved) >= self._max_resolved_skills:
+│ -                    raise SkillRegistryLimitExceededError(
+│ -                        "the skill dependency graph exceeds the node bound"
+│ -                    )
+│ +                discovered.add(key)
+│                  on_path.add(key)
+│                  for dependency in _sorted_dependencies(record.package.manifest):
+│                      self._visit_dependency(owner, dependency, runtime)
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -363,7 +363,10 @@
+│          "delta",
+│      ]
+│      assert resolution.root == resolution.locks[0]
+│ -    assert all(lock.package_digest == packages[lock.skill_id].package_digest for lock in resolution.locks)
+│ +    assert all(
+│ +        lock.package_digest == packages[lock.skill_id].package_digest
+│ +        for lock in resolution.locks
+│ +    )
+│
+│      # Imported and resolved in a different order, the digest and order are identical.
+│      second = SkillRegistry()
+│ docs/architecture/skill-engine.md
+│ @@ -17,7 +17,7 @@
+│
+│  ## Package input seam (implemented)
+│
+│ -`yantra.skills` implements the package-input stage only: validated manifest parsing plus immutable binding of the declared instruction document and resources. Registry approval, dependency resolution, revocation and context compilation are not implemented here.
+│ +`yantra.skills.manifest` and `yantra.skills.package` implement the package-input stage: validated manifest parsing plus immutable binding of the declared instruction document and resources. Registry approval and dependency resolution live in `yantra.skills.registry` (below); context compilation, persistence and execution remain separate.
+│
+│  ### Manifest
+│
+│ docs/architecture/skill-engine.md
+│ @@ -54,3 +54,37 @@
+│  - No archive is opened or expanded. A ZIP/TAR member is an ordinary file and is refused as undeclared or by media type; there is no expansion rule to bound because expansion is out of scope.
+│  - No executable extension, plugin registration, dependency installation, network access, tool grant or scope escalation is possible through this seam.
+│  - Windows parity is written for but not claimed: only POSIX hosts are exercised by the current tests. The directory loader refuses hosts that do not expose the pinned-traversal primitives rather than approximating them.
+│ +
+│ +## Registry, review and resolution (implemented)
+│ +
+│ +`yantra.skills.registry.SkillRegistry` is a bounded, thread-safe in-process host registry for exact skill versions. It reuses the validated `SkillPackage`/`SkillManifest` seam; it does not re-parse bytes or execute anything.
+│ +
+│ +### Immutable versions and independent review
+│ +
+│ +- `import_candidate(principal, package)` rechecks manifest integrity, every file digest/size, module totals and the canonical package digest, then indexes the version as `QUARANTINED`. Importing never approves.
+│ +- A `(owner_id, tenant_id, skill_id, version)` key pins exactly one package digest. Re-importing the identical package is idempotent; a different digest for the same version raises `SkillVersionConflictError`.
+│ +- `approve` and `revoke` require a separate `SkillReviewAuthority` supplied by the trusted host and the exact package digest the reviewer inspected. A mismatch raises `SkillReviewMismatchError`; a revoked version cannot be re-approved in this unit.
+│ +- Review state is registry metadata, never a package field. The manifest still has no representable approval, trust or grant field.
+│ +- Records are scoped to the authenticated `Principal` owner and tenant. A foreign principal receives the same answer as a missing record, so ownership cannot be probed.
+│ +
+│ +### Exact dependency resolution
+│ +
+│ +`resolve(principal, policy, skill_id, version, runtime_version=...)` accepts an exact root version and walks exact dependency versions only:
+│ +
+│ +- Every node and dependency must be present, approved and not revoked. A dependency that declares a `sha256` must match the registered package digest exactly.
+│ +- Cycles raise `SkillDependencyCycleError`; exceeding the configured depth, node count or registry record/version bounds raises `SkillRegistryLimitExceededError`.
+│ +- Each package is rechecked against the requested runtime. Results are sorted by `(skill_id, version)` and carry a canonical `skill.resolution/1` digest over the root, all version locks, the effective scopes and the runtime version. Import order and filesystem metadata cannot change the result.
+│ +
+│ +### Scope intersection and prohibited capabilities
+│ +
+│ +- Declared `requested_scopes` across the resolved graph are intersected with an existing `PolicyContext`. A denied scope raises `SkillScopeDeniedError`; a missing or approval-required scope raises `SkillScopeUnmetError`.
+│ +- `effective_scopes` is exactly the intersection. Resolution never returns a grant, approval token or scope beyond what the graph declared, so a skill cannot elevate authority.
+│ +- A `requested_scopes` or `requires_tools` token that denotes mail delivery (for example `email.send`, `mail.delivery`, `smtp.submit`, or a prefixed form such as `connector.email.send`) raises `SkillProhibitedCapabilityError` before any policy field is consulted, even when the policy grants it or the package was approved.
+│ +
+│ +### Limits and known limitations
+│ +
+│ +- Defaults: 16 versions per skill, 128 records, depth 8 and 32 resolved skills, all with explicit ceilings. Manifests remain bounded by the package seam.
+│ +- This unit is in-process only. Records are lost on restart; persistence, discovery, CLI, reviewer authentication, durable audit events and context integration are separate units.
+│ +- Version ranges, prereleases, automatic upgrades and rollback-to-prior selection are not implemented. Callers select an exact approved version.
+│ +- No package content is executed or installed, and no external marketplace exists. Instructions and resources remain inert lower-trust inputs for a future context compiler.
+│ +- Focused evidence lives in `tests/unit/test_v1_skill_registry.py`; macOS/POSIX behaviour is exercised, and Windows parity is not claimed.
+│ src/yantra/skills/registry.py
+│ @@ -584,11 +584,14 @@
+│      if len(package.resources) != len(manifest.resources):
+│          raise SkillRegistryIntegrityError("the package resources do not match the manifest")
+│      for file, declared in zip(package.resources, manifest.resources, strict=True):
+│ +        size_mismatch = (
+│ +            declared.size_bytes is not None and file.size_bytes != declared.size_bytes
+│ +        )
+│          if (
+│              file.path != declared.path
+│              or file.media_type != declared.media_type
+│              or not hmac.compare_digest(file.sha256, declared.sha256)
+│ -            or file.size_bytes != declared.size_bytes
+│ +            or size_mismatch
+│          ):
+│              raise SkillRegistryIntegrityError(
+│                  "a package resource descriptor does not match the manifest"
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -230,8 +230,7 @@
+│          registry.import_candidate(_principal(), tampered)
+│
+│
+│ -def test_revoked_version_refuses_resolution_and_reapproval() -> None:
+│ -    registry = SkillRegistry()
+│ +def test_revoked_version_refuses_resolution_and_reapproval() -> None:    registry = SkillRegistry()
+│      package = _package()
+│      registry.import_candidate(_principal(), package)
+│      _approve_and_return(registry, _principal(), package)
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -230,7 +230,8 @@
+│          registry.import_candidate(_principal(), tampered)
+│
+│
+│ -def test_revoked_version_refuses_resolution_and_reapproval() -> None:    registry = SkillRegistry()
+│ +def test_revoked_version_refuses_resolution_and_reapproval() -> None:
+│ +    registry = SkillRegistry()
+│      package = _package()
+│      registry.import_candidate(_principal(), package)
+│      _approve_and_return(registry, _principal(), package)
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -230,6 +230,33 @@
+│          registry.import_candidate(_principal(), tampered)
+│
+│
+│ +def test_import_accepts_a_resource_without_a_declared_size() -> None:
+│ +    note = b"# note\n"
+│ +    document = {
+│ +        "schema_version": SCHEMA_VERSION,
+│ +        "skill_id": "alpha",
+│ +        "version": "1.0.0",
+│ +        "runtime_compatibility": ">=1.0,<2",
+│ +        "instructions": "SKILL.md",
+│ +        "resources": [
+│ +            {
+│ +                "path": "note.md",
+│ +                "media_type": "text/markdown",
+│ +                "sha256": hashlib.sha256(note).hexdigest(),
+│ +            }
+│ +        ],
+│ +        "provenance": "local",
+│ +    }
+│ +    manifest = parse_skill_manifest(document)
+│ +    package = load_skill_package(
+│ +        manifest,
+│ +        {"SKILL.md": b"# alpha\n", "note.md": note},
+│ +        runtime_version=RUNTIME,
+│ +    )
+│ +    record = SkillRegistry().import_candidate(_principal(), package)
+│ +    assert record.package_digest == package.package_digest
+│ +
+│ +
+│  def test_revoked_version_refuses_resolution_and_reapproval() -> None:
+│      registry = SkillRegistry()
+│      package = _package()
+│ docs/architecture/skill-engine.md
+│ @@ -85,6 +85,7 @@
+│
+│  - Defaults: 16 versions per skill, 128 records, depth 8 and 32 resolved skills, all with explicit ceilings. Manifests remain bounded by the package seam.
+│  - This unit is in-process only. Records are lost on restart; persistence, discovery, CLI, reviewer authentication, durable audit events and context integration are separate units.
+│ +- The in-process registry retains the already-validated `SkillPackage` object so it can return exact bytes. A persistent adapter should index only metadata and digests and fetch bounded artifacts separately.
+│  - Version ranges, prereleases, automatic upgrades and rollback-to-prior selection are not implemented. Callers select an exact approved version.
+│  - No package content is executed or installed, and no external marketplace exists. Instructions and resources remain inert lower-trust inputs for a future context compiler.
+│  - Focused evidence lives in `tests/unit/test_v1_skill_registry.py`; macOS/POSIX behaviour is exercised, and Windows parity is not claimed.
+Implemented the bounded in-process skill registry and exact dependency resolution.
+
+Changed files
+- src/yantra/skills/registry.py (new)
+- src/yantra/skills/__init__.py
+- tests/unit/test_v1_skill_registry.py (new)
+- docs/architecture/skill-engine.md
+
+What it does
+- Imports only validated SkillPackage objects, rechecking manifest integrity, file digests/sizes, totals and canonical package digest. Candidates always start QUARANTINED.
+- Pins one immutable package digest per owner/tenant/skill_id/version; identical re-import is idempotent, changed bytes are refused.
+- Requires a separate host-supplied SkillReviewAuthority plus the exact reviewed package digest for approve/revoke. Revoked versions refuse resolution and re-approval.
+- Resolves exact root and exact dependency versions with cycle, depth, node-count and digest-pin checks. Results are sorted and carry a canonical skill.resolution/1 digest independent of import order.
+- Intersects declared scopes with the existing PolicyContext, never returns a grant, and denies missing, denied or approval-required scopes.
+- Denies mail-delivery scopes/tools before policy is consulted, including prefixed forms such as connector.email.send.
+- Foreign principals receive the same result as missing records.
+
+Verification actually run
+- `uv run pytest tests/unit/test_v1_skill_registry.py tests/unit/test_v1_skill_manifest.py -q` — 63 passed (25 registry, 38 manifest).
+- `uv run pytest -q` — 2402 passed, 6 skipped (PostgreSQL live-only fixtures).
+- `uv run ruff check src/yantra/skills tests/unit/test_v1_skill_registry.py` — pass.
+- `uv run ruff format --check src/yantra/skills tests/unit/test_v1_skill_registry.py` — pass.
+- `uv run pyright src/yantra/skills` — 0 errors.
+- `uv run ruff check .` — pass.
+- `uv run ruff format --check .` — one unrelated file would be reformatted: src/yantra/context/definitions.py (another domain; not touched).
+
+Limitations / assumptions
+- In-process only; records are lost on restart. Persistence, CLI, discovery, reviewer authentication and context integration remain separate.
+- Reviewer authentication is the trusted host’s duty; SkillReviewAuthority is a separate contract, not a credential.
+- Dependency `sha256` is interpreted as the dependency’s package digest (the strongest content+manifest pin).
+- Exact versions only; no ranges, prereleases, automatic upgrades or rollback selection.
+- No Windows parity claimed.
+- The registry retains the validated SkillPackage object to return exact bytes; a persistent adapter should store metadata/digests only and fetch artifacts separately.
+
+LANE NOTES
+- Git was checked first: HEAD ec99e0f. Pre-existing dirty worktree included dream_build.md, context/memory files, PROGRESS.md, PDF and docs/review. I did not touch or commit any of them.
+- No staging, commit, push, deploy, network or credential access performed.
+- Red-first expectations are covered: foreign, unapproved, changed digest, revoked, cyclic, unmet scope and mail-delivery requests all refuse; an exact approved bounded graph resolves deterministically.
+
+session_id: local-e2af6fa3c220d3f3ba1966b6e3aec1fb97a067b6c2e7e04b3ef464980fd4bba4
+EXIT=0

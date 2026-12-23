@@ -1,0 +1,809 @@
+FORCE lane cli fresh session (previous task failed or was interrupted)
+│ src/yantra/runtime/service/server.py
+│ @@ -25,6 +25,7 @@
+│  from pathlib import Path
+│  from types import TracebackType
+│  from typing import TYPE_CHECKING, Literal, cast
+│ +from urllib.parse import parse_qs, urlsplit
+│  from uuid import UUID, uuid4
+│
+│  from pydantic import ValidationError
+│ src/yantra/runtime/service/server.py
+│ @@ -72,11 +72,15 @@
+│  )
+│
+│  if TYPE_CHECKING:
+│ +    import httpx
+│ +
+│      from yantra.integrations.accounts import (
+│          AccountBinding,
+│          AccountRegistry,
+│ +        IdTokenVerifier,
+│          PendingAuthorization,
+│          ProviderOAuthConfig,
+│ +        TokenVault,
+│      )
+│      from yantra.remote.contracts import RelayBinding
+│      from yantra.remote.pairing import PairingService
+│ src/yantra/runtime/service/server.py
+│ @@ -199,6 +199,9 @@
+│          shutdown_timeout_seconds: float = 5.0,
+│          account_registry: AccountRegistry | None = None,
+│          account_providers: Mapping[str, ProviderOAuthConfig] | None = None,
+│ +        account_vault: TokenVault | None = None,
+│ +        id_token_verifier: IdTokenVerifier | None = None,
+│ +        http_client: httpx.AsyncClient | None = None,
+│          pairing_service: PairingService | None = None,
+│      ) -> None:
+│          if not isinstance(principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
+│ src/yantra/runtime/service/server.py
+│ @@ -234,6 +234,9 @@
+│          self._account_providers: dict[str, ProviderOAuthConfig] = (
+│              dict(account_providers) if account_providers is not None else {}
+│          )
+│ +        self._account_vault = account_vault
+│ +        self._id_token_verifier = id_token_verifier
+│ +        self._http_client = http_client
+│          self._pairing_service = pairing_service
+│          self._pending_authorizations: dict[str, tuple[PendingAuthorization, str, str | None]] = {}
+│
+│ src/yantra/runtime/service/server.py
+│ @@ -558,6 +558,8 @@
+│              return self._accounts_begin_connect(params)
+│          if method == "accounts.reauthorize":
+│              return self._accounts_reauthorize(params)
+│ +        if method == "accounts.complete_connect":
+│ +            return await self._accounts_complete_connect(params)
+│          if method == "remote.list":
+│              return self._remote_list(params)
+│          if method == "remote.revoke":
+│ src/yantra/runtime/service/server.py
+│ @@ -780,13 +780,19 @@
+│          config: ProviderOAuthConfig,
+│          requested_scopes: tuple[str, ...],
+│          account_id: str | None = None,
+│ +        redirect_uri: str | None = None,
+│      ) -> tuple[str, dict[str, object]]:
+│          from yantra.integrations.accounts import start_authorization
+│
+│          self._prune_pending_authorizations()
+│          owner_id = str(self._principal.owner_id)
+│          try:
+│ -            pending = start_authorization(owner_id, config, requested_scopes)
+│ +            if redirect_uri is None:
+│ +                pending = start_authorization(owner_id, config, requested_scopes)
+│ +            else:
+│ +                pending = start_authorization(
+│ +                    owner_id, config, requested_scopes, redirect_uri=redirect_uri
+│ +                )
+│          except RuntimeServiceError:
+│              raise
+│          except (ValueError, YantraError) as exc:
+│ src/yantra/runtime/service/server.py
+│ @@ -862,10 +862,12 @@
+│          self._require_account_registry()
+│          provider = _require_str(params, "provider", max_length=64)
+│          config = self._provider_config(provider)
+│ +        redirect_uri = self._optional_redirect_uri(params)
+│          _attempt_id, response = self._begin_account_authorization(
+│              provider_label=provider,
+│              config=config,
+│              requested_scopes=tuple(config.scopes),
+│ +            redirect_uri=redirect_uri,
+│          )
+│          return response
+│
+│ @@ -879,14 +881,97 @@
+│              raise RequestValidationError(str(exc)[:512]) from exc
+│          config = self._provider_config(binding.provider)
+│          scopes = binding.granted_scopes or tuple(config.scopes)
+│ +        redirect_uri = self._optional_redirect_uri(params)
+│          _attempt_id, response = self._begin_account_authorization(
+│              provider_label=binding.provider,
+│              config=config,
+│              requested_scopes=scopes,
+│              account_id=account_id,
+│ +            redirect_uri=redirect_uri,
+│          )
+│          response["account_id"] = account_id
+│          return response
+│ +
+│ +    @staticmethod
+│ +    def _optional_redirect_uri(params: Mapping[str, object]) -> str | None:
+│ +        if params.get("redirect_uri") is None:
+│ +            return None
+│ +        redirect_uri = _require_str(params, "redirect_uri", max_length=2048)
+│ +        parsed = urlsplit(redirect_uri)
+│ +        if (
+│ +            parsed.scheme != "http"
+│ +            or parsed.hostname != "127.0.0.1"
+│ +            or parsed.port is None
+│ +            or parsed.username is not None
+│ +            or parsed.password is not None
+│ +            or parsed.fragment
+│ +        ):
+│ +            raise RequestValidationError(
+│ +                "redirect_uri must be http://127.0.0.1:<port>/<path>"
+│ +            )
+│ +        return redirect_uri
+│ +
+│ +    def _require_authorization_completion(self) -> tuple[AccountRegistry, TokenVault, IdTokenVerifier, httpx.AsyncClient]:
+│ +        registry = self._require_account_registry()
+│ +        vault = self._account_vault
+│ +        verifier = self._id_token_verifier
+│ +        http_client = self._http_client
+│ +        if vault is None or verifier is None or http_client is None:
+│ +            raise UnknownMethodError(
+│ +                "accounts capability is not configured for this runtime service"
+│ +            )
+│ +        return registry, vault, verifier, http_client
+│ +
+│ +    async def _accounts_complete_connect(
+│ +        self, params: Mapping[str, object]
+│ +    ) -> dict[str, object]:
+│ +        from yantra.integrations.accounts import complete_authorization
+│ +
+│ +        registry, vault, verifier, http_client = self._require_authorization_completion()
+│ +        attempt_id = _require_str(params, "attempt_id", max_length=128)
+│ +        callback_url = _require_str(params, "callback_url", max_length=2048)
+│ +        parsed = urlsplit(callback_url)
+│ +        if (
+│ +            parsed.scheme != "http"
+│ +            or parsed.hostname != "127.0.0.1"
+│ +            or parsed.port is None
+│ +            or parsed.username is not None
+│ +            or parsed.password is not None
+│ +            or parsed.fragment
+│ +            or not parsed.path
+│ +        ):
+│ +            raise RequestValidationError(
+│ +                "callback_url must be a loopback http URL with a query"
+│ +            )
+│ … omitted 32 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/service/client.py
+│ @@ -496,18 +496,36 @@
+│              {"account_id": _plain_text(account_id, "account_id")},
+│          )
+│
+│ -    async def accounts_begin_connect(self, provider: str) -> dict[str, object]:
+│ +    async def accounts_begin_connect(
+│ +        self, provider: str, *, redirect_uri: str | None = None
+│ +    ) -> dict[str, object]:
+│          """Start a provider authorization attempt and return its public URL."""
+│ -        return await self.call(
+│ -            "accounts.begin_connect",
+│ -            {"provider": _plain_text(provider, "provider", max_length=64)},
+│ -        )
+│ -
+│ -    async def accounts_reauthorize(self, account_id: str) -> dict[str, object]:
+│ +        params: dict[str, object] = {"provider": _plain_text(provider, "provider", max_length=64)}
+│ +        if redirect_uri is not None:
+│ +            params["redirect_uri"] = _plain_text(redirect_uri, "redirect_uri", max_length=2048)
+│ +        return await self.call("accounts.begin_connect", params)
+│ +
+│ +    async def accounts_reauthorize(
+│ +        self, account_id: str, *, redirect_uri: str | None = None
+│ +    ) -> dict[str, object]:
+│          """Start a fresh authorization attempt for an existing binding."""
+│ -        return await self.call(
+│ -            "accounts.reauthorize",
+│ -            {"account_id": _plain_text(account_id, "account_id")},
+│ +        params: dict[str, object] = {
+│ +            "account_id": _plain_text(account_id, "account_id"),
+│ +        }
+│ +        if redirect_uri is not None:
+│ +            params["redirect_uri"] = _plain_text(redirect_uri, "redirect_uri", max_length=2048)
+│ +        return await self.call("accounts.reauthorize", params)
+│ +
+│ +    async def accounts_complete_connect(
+│ +        self, attempt_id: str, callback_url: str
+│ +    ) -> dict[str, object]:
+│ +        """Complete a pending authorization attempt with its loopback callback URL."""
+│ +        return await self.call(
+│ +            "accounts.complete_connect",
+│ +            {
+│ +                "attempt_id": _plain_text(attempt_id, "attempt_id"),
+│ +                "callback_url": _plain_text(callback_url, "callback_url", max_length=2048),
+│ +            },
+│          )
+│
+│      # --------------------------------------------- optional remote capability
+│ src/yantra/cli_runtime.py
+│ @@ -9,10 +9,12 @@
+│  from __future__ import annotations
+│
+│  import asyncio
+│ +import getpass
+│  import re
+│  from collections.abc import Awaitable, Callable, Mapping
+│  from pathlib import Path
+│  from typing import Protocol, cast
+│ +from urllib.parse import urlencode
+│  from uuid import UUID
+│
+│  from yantra.cli_events import render_approval, render_event, render_status
+│ src/yantra/cli_runtime.py
+│ @@ -25,6 +25,7 @@
+│  from yantra.runtime.service.ipc import RuntimeServiceError
+│
+│  _DIGEST_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+│ +_CALLBACK_TIMEOUT_SECONDS = 300.0
+│
+│
+│  class CliServiceError(RuntimeError):
+│ src/yantra/cli_runtime.py
+│ @@ -74,9 +74,17 @@
+│
+│      async def accounts_disconnect(self, account_id: str) -> dict[str, object]: ...
+│
+│ -    async def accounts_begin_connect(self, provider: str) -> dict[str, object]: ...
+│ -
+│ -    async def accounts_reauthorize(self, account_id: str) -> dict[str, object]: ...
+│ +    async def accounts_begin_connect(
+│ +        self, provider: str, *, redirect_uri: str | None = None
+│ +    ) -> dict[str, object]: ...
+│ +
+│ +    async def accounts_reauthorize(
+│ +        self, account_id: str, *, redirect_uri: str | None = None
+│ +    ) -> dict[str, object]: ...
+│ +
+│ +    async def accounts_complete_connect(
+│ +        self, attempt_id: str, callback_url: str
+│ +    ) -> dict[str, object]: ...
+│
+│      async def remote_list(self) -> dict[str, object]: ...
+│
+│ src/yantra/cli_runtime.py
+│ @@ -328,10 +328,23 @@
+│      return 0
+│
+│
+│ -async def connect_begin_command(client: ServiceClient, *, provider: str) -> int:
+│ -    """Start account authorization and print only the public URL and attempt id."""
+│ -    result = await client.accounts_begin_connect(provider)
+│ -    return _print_authorization_started(result, subject=f"Account {provider}")
+│ +async def connect_begin_command(
+│ +    client: ServiceClient,
+│ +    *,
+│ +    provider: str,
+│ +    manual: bool = False,
+│ +    callback_timeout_seconds: float | None = None,
+│ +) -> int:
+│ +    """Start account authorization, complete it via loopback or manual paste."""
+│ +    return await _run_authorization_flow(
+│ +        client,
+│ +        subject=f"Account {provider}",
+│ +        begin=lambda redirect_uri: client.accounts_begin_connect(
+│ +            provider, redirect_uri=redirect_uri
+│ +        ),
+│ +        manual=manual,
+│ +        callback_timeout_seconds=callback_timeout_seconds,
+│ +    )
+│
+│
+│  async def connect_list_command(client: ServiceClient) -> int:
+│ src/yantra/cli_runtime.py
+│ @@ -392,12 +392,26 @@
+│      return 0
+│
+│
+│ -async def connect_reauthorize_command(client: ServiceClient, *, account_id: str) -> int:
+│ +async def connect_reauthorize_command(
+│ +    client: ServiceClient,
+│ +    *,
+│ +    account_id: str,
+│ +    manual: bool = False,
+│ +    callback_timeout_seconds: float | None = None,
+│ +) -> int:
+│      """Start a fresh authorization attempt for an existing account binding."""
+│ -    result = await client.accounts_reauthorize(account_id)
+│ -    returned = _field_text(result.get("account_id")) or _field_text(account_id)
+│ -    return _print_authorization_started(
+│ -        result, subject=f"Account {returned or '?'} reauthorization"
+│ +
+│ +    async def begin(redirect_uri: str) -> dict[str, object]:
+│ +        result = await client.accounts_reauthorize(account_id, redirect_uri=redirect_uri)
+│ +        return result
+│ +
+│ +    return await _run_authorization_flow(
+│ +        client,
+│ +        subject=f"Account {account_id} reauthorization",
+│ +        begin=begin,
+│ +        manual=manual,
+│ +        callback_timeout_seconds=callback_timeout_seconds,
+│ +        include_account_id=True,
+│      )
+│
+│
+│ src/yantra/cli_runtime.py
+│ @@ -328,6 +328,72 @@
+│      return 0
+│
+│
+│ +def _print_connected_account(summary: Mapping[str, object]) -> None:
+│ +    account_id = _field_text(summary.get("account_id")) or "?"
+│ +    provider = _field_text(summary.get("provider")) or "unknown"
+│ +    status = _field_text(summary.get("status")) or "unknown"
+│ +    alias = _field_text(summary.get("alias")) or "-"
+│ +    email = _field_text(summary.get("display_email")) or "-"
+│ +    print(f"Account connected: {account_id}")
+│ +    print(f"Provider: {provider}  Status: {status}  Alias: {alias}  Email: {email}")
+│ +
+│ +
+│ +async def _run_authorization_flow(
+│ +    client: ServiceClient,
+│ +    *,
+│ +    subject: str,
+│ +    begin: Callable[[str], Awaitable[dict[str, object]]],
+│ +    manual: bool,
+│ +    callback_timeout_seconds: float | None,
+│ +) -> int:
+│ +    from yantra.integrations.accounts.oauth import LoopbackCallbackServer, OAuthError
+│ +
+│ +    timeout = (
+│ +        callback_timeout_seconds
+│ +        if callback_timeout_seconds is not None
+│ +        else _CALLBACK_TIMEOUT_SECONDS
+│ +    )
+│ +    loopback = LoopbackCallbackServer(timeout_seconds=timeout)
+│ +    redirect_uri = await loopback.start()
+│ +    if manual:
+│ +        # No listener is needed when the user pastes the redirected URL.
+│ +        await loopback.close()
+│ +    try:
+│ +        result = await begin(redirect_uri)
+│ +    except BaseException:
+│ +        await loopback.close()
+│ +        raise
+│ +    status = _print_authorization_started(result, subject=subject)
+│ +    if status != 0:
+│ +        await loopback.close()
+│ +        return status
+│ +    attempt_id = _field_text(result.get("attempt_id"))
+│ +    if attempt_id is None:
+│ +        await loopback.close()
+│ +        print("Runtime service error: account authorization response is malformed")
+│ +        return 1
+│ +    if manual:
+│ +        raw = await asyncio.to_thread(
+│ +            getpass.getpass, "Paste the full redirected URL (input is not echoed): "
+│ +        )
+│ +        callback_url = raw.strip()
+│ +        if not callback_url:
+│ +            print("Error: no callback URL was provided")
+│ +            return 2
+│ +    else:
+│ +        print("Waiting for the browser authorization callback...")
+│ +        try:
+│ +            params = await loopback.wait_for_callback(timeout_seconds=timeout)
+│ +        except OAuthError as exc:
+│ +            print(f"Error: {exc}")
+│ +            return 1
+│ +        callback_url = f"{redirect_uri}?{urlencode(params)}"
+│ +        print("Authorization callback received.")
+│ +    account = await client.accounts_complete_connect(attempt_id, callback_url)
+│ +    _print_connected_account(account)
+│ +    return 0
+│ +
+│ +
+│  async def connect_begin_command(
+│      client: ServiceClient,
+│      *,
+│ src/yantra/cli_runtime.py
+│ @@ -477,7 +477,6 @@
+│          begin=begin,
+│          manual=manual,
+│          callback_timeout_seconds=callback_timeout_seconds,
+│ -        include_account_id=True,
+│      )
+│
+│
+│ src/yantra/cli.py
+│ @@ -179,12 +179,24 @@
+│      connect = commands.add_parser("connect", help="manage mail/calendar connector accounts")
+│      connect_commands = connect.add_subparsers(dest="connect_command", required=True)
+│      for provider in _CONNECT_PROVIDERS:
+│ -        connect_commands.add_parser(provider, help=f"connect a {provider} account")
+│ +        provider_connect = connect_commands.add_parser(
+│ +            provider, help=f"connect a {provider} account"
+│ +        )
+│ +        provider_connect.add_argument(
+│ +            "--manual",
+│ +            action="store_true",
+│ +            help="paste the redirected URL instead of using the loopback callback",
+│ +        )
+│      connect_commands.add_parser("list", help="list connected accounts")
+│      connect_disconnect = connect_commands.add_parser("disconnect", help="disconnect an account")
+│      connect_disconnect.add_argument("account")
+│      connect_reauth = connect_commands.add_parser("reauthorize", help="reauthorize an account")
+│      connect_reauth.add_argument("account")
+│ +    connect_reauth.add_argument(
+│ +        "--manual",
+│ +        action="store_true",
+│ +        help="paste the redirected URL instead of using the loopback callback",
+│ +    )
+│
+│      remote = commands.add_parser("remote", help="manage remote channel pairing (Telegram/Discord)")
+│      remote_commands = remote.add_subparsers(dest="remote_command", required=True)
+│ src/yantra/cli.py
+│ @@ -417,9 +417,12 @@
+│      if args.command == "connect":
+│          if args.connect_command in _CONNECT_PROVIDERS:
+│              provider = args.connect_command
+│ +            manual = bool(args.manual)
+│              return run_async_operation(
+│                  connect_service,
+│ -                lambda client: connect_begin_command(client, provider=provider),
+│ +                lambda client: connect_begin_command(
+│ +                    client, provider=provider, manual=manual
+│ +                ),
+│              )
+│          if args.connect_command == "list":
+│              return run_async_operation(connect_service, connect_list_command)
+│ @@ -430,9 +433,12 @@
+│                  lambda client: connect_disconnect_command(client, account_id=account),
+│              )
+│          account = args.account
+│ -        return run_async_operation(
+│ -            connect_service,
+│ -            lambda client: connect_reauthorize_command(client, account_id=account),
+│ +        manual = bool(args.manual)
+│ +        return run_async_operation(
+│ +            connect_service,
+│ +            lambda client: connect_reauthorize_command(
+│ +                client, account_id=account, manual=manual
+│ +            ),
+│          )
+│      if args.command == "remote":
+│          if args.remote_command == "pair":
+│ tests/unit/test_v1_cli_commands.py
+│ @@ -265,6 +265,21 @@
+│              "expires_at": "2026-12-22T12:10:00+00:00",
+│              "client_secret": [REDACTED],
+│          }
+│ +        self.complete_result: dict[str, object] = {
+│ +            "account_id": "acct-1",
+│ +            "provider": "google",
+│ +            "status": "CONNECTED",
+│ +            "alias": "Work",
+│ +            "display_email": "owner@example.com",
+│ +            "granted_scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+│ +            "local_tool_grants": [],
+│ +            "last_verified_at": None,
+│ +            "grant_version": 1,
+│ +            "refresh_token": [REDACTED],
+│ +            "code_verifier": self.secret,
+│ +        }
+│ +        self.last_redirect_uri: str | None = None
+│ +        self.last_callback_url: str | None = None
+│          self.accounts: list[dict[str, object]] = [
+│              {
+│                  "account_id": "acct-1",
+│ tests/unit/test_v1_cli_commands.py
+│ @@ -339,13 +339,26 @@
+│          self.calls.append(("accounts_disconnect", account_id))
+│          return self.disconnect_result
+│
+│ -    async def accounts_begin_connect(self, provider: str) -> dict[str, object]:
+│ +    async def accounts_begin_connect(
+│ +        self, provider: str, *, redirect_uri: str | None = None
+│ +    ) -> dict[str, object]:
+│          self.calls.append(("accounts_begin_connect", provider))
+│ +        self.last_redirect_uri = redirect_uri
+│          return self.connect_result
+│
+│ -    async def accounts_reauthorize(self, account_id: str) -> dict[str, object]:
+│ +    async def accounts_reauthorize(
+│ +        self, account_id: str, *, redirect_uri: str | None = None
+│ +    ) -> dict[str, object]:
+│          self.calls.append(("accounts_reauthorize", account_id))
+│ +        self.last_redirect_uri = redirect_uri
+│          return self.reauth_result
+│ +
+│ +    async def accounts_complete_connect(
+│ +        self, attempt_id: str, callback_url: str
+│ +    ) -> dict[str, object]:
+│ +        self.calls.append(("accounts_complete_connect", attempt_id))
+│ +        self.last_callback_url = callback_url
+│ +        return self.complete_result
+│
+│      async def remote_list(self) -> dict[str, object]:
+│          self.calls.append(("remote_list", None))
+│ tests/unit/test_v1_cli_commands.py
+│ @@ -390,14 +390,29 @@
+│      return client
+│
+│
+│ -def test_connect_commands_use_service_and_hide_secret_fields(capability_client, capsys) -> None:
+│ +def test_connect_commands_use_service_and_hide_secret_fields(
+│ +    capability_client, monkeypatch, capsys
+│ +) -> None:
+│      secret = [REDACTED]
+│ -    assert cli.run_cli(["connect", "gmail"]) == 0
+│ +    callback_url = (
+│ +        "http://127.0.0.1:43210/callback?code=CALLBACK-CODE-CANARY&state=CALLBACK-STATE-CANARY"
+│ +    )
+│ +    monkeypatch.setattr(
+│ +        cli.cli_runtime, "getpass", type("G", (), {"getpass": staticmethod(lambda prompt="": callback_url)})
+│ +    )
+│ +    assert cli.run_cli(["connect", "gmail", "--manual"]) == 0
+│      captured = capsys.readouterr()
+│      assert ("accounts_begin_connect", "gmail") in capability_client.calls
+│ +    assert capability_client.last_redirect_uri is not None
+│ +    assert capability_client.last_redirect_uri.startswith("http://127.0.0.1:")
+│ +    assert ("accounts_complete_connect", "attempt-1") in capability_client.calls
+│ +    assert capability_client.last_callback_url == callback_url
+│      assert "Authorization URL:" in captured.out
+│      assert "https://accounts.google.com/o/oauth2/v2/auth" in captured.out
+│      assert "attempt-1" in captured.out
+│ +    assert "Account connected: acct-1" in captured.out
+│ +    assert "CALLBACK-CODE-CANARY" not in captured.out
+│ +    assert "CALLBACK-STATE-CANARY" not in captured.out
+│      assert secret not in captured.out and secret not in captured.err
+│
+│      assert cli.run_cli(["connect", "list"]) == 0
+│ tests/unit/test_v1_cli_commands.py
+│ @@ -430,9 +430,10 @@
+│      assert "disconnected" in captured.out.lower()
+│      assert secret not in captured.out and secret not in captured.err
+│
+│ -    assert cli.run_cli(["connect", "reauthorize", "acct-1"]) == 0
+│ +    assert cli.run_cli(["connect", "reauthorize", "acct-1", "--manual"]) == 0
+│      captured = capsys.readouterr()
+│      assert ("accounts_reauthorize", "acct-1") in capability_client.calls
+│ +    assert ("accounts_complete_connect", "attempt-2") in capability_client.calls
+│      assert "Authorization URL:" in captured.out
+│      assert "attempt-2" in captured.out
+│      assert secret not in captured.out and secret not in captured.err
+│ tests/unit/test_v1_cli_commands.py
+│ @@ -480,7 +480,9 @@
+│      from yantra.runtime.service.ipc import UnknownMethodError
+│
+│      class UnconfiguredClient(FakeClient):
+│ -        async def accounts_begin_connect(self, provider: str) -> dict[str, object]:
+│ +        async def accounts_begin_connect(
+│ +            self, provider: str, *, redirect_uri: str | None = None
+│ +        ) -> dict[str, object]:
+│              raise UnknownMethodError("accounts capability is not configured for this service")
+│
+│          async def remote_begin_pair(self, channel: str) -> dict[str, object]:
+│ tests/unit/test_v1_cli_commands.py
+│ @@ -7,6 +7,7 @@
+│  import pytest
+│
+│  import yantra.cli as cli
+│ +import yantra.cli_runtime as cli_runtime
+│
+│
+│  class FakeClient:
+│ tests/unit/test_v1_cli_commands.py
+│ @@ -398,9 +398,11 @@
+│      callback_url = (
+│          "http://127.0.0.1:43210/callback?code=CALLBACK-CODE-CANARY&state=CALLBACK-STATE-CANARY"
+│      )
+│ -    monkeypatch.setattr(
+│ -        cli.cli_runtime, "getpass", type("G", (), {"getpass": staticmethod(lambda prompt="": callback_url)})
+│ -    )
+│ +    def fake_getpass(prompt: str = "") -> str:
+│ +        del prompt
+│ +        return callback_url
+│ +
+│ +    monkeypatch.setattr(cli_runtime.getpass, "getpass", fake_getpass)
+│      assert cli.run_cli(["connect", "gmail", "--manual"]) == 0
+│      captured = capsys.readouterr()
+│      assert ("accounts_begin_connect", "gmail") in capability_client.calls
+│ tests/unit/test_v1_cli_commands.py
+│ @@ -507,6 +507,74 @@
+│      assert client.closed is True
+│
+│
+│ +async def test_connect_loopback_listener_completes_without_printing_code_or_state() -> None:
+│ +    import asyncio
+│ +    import io
+│ +    from contextlib import redirect_stdout
+│ +    from urllib.parse import urlsplit
+│ +
+│ +    client = FakeCapabilityClient()
+│ +    code_canary = "AUTH-CODE-CANARY-918273"
+│ +    state_canary = "AUTH-STATE-CANARY-918273"
+│ +    buffer = io.StringIO()
+│ +
+│ +    async def driver() -> str:
+│ +        for _ in range(500):
+│ +            if "Authorization URL:" in buffer.getvalue() and client.last_redirect_uri:
+│ +                break
+│ +            await asyncio.sleep(0.01)
+│ +        else:
+│ +            raise AssertionError("authorization URL was not printed")
+│ +        assert client.last_redirect_uri is not None
+│ +        parsed = urlsplit(client.last_redirect_uri)
+│ +        assert parsed.hostname == "127.0.0.1"
+│ +        assert parsed.port is not None
+│ +        reader, writer = await asyncio.open_connection(parsed.hostname, parsed.port)
+│ +        request = (
+│ +            f"GET {parsed.path}?code={code_canary}&state={state_canary} HTTP/1.1\r\n"
+│ +            "Host: 127.0.0.1\r\nConnection: close\r\n\r\n"
+│ +        )
+│ +        writer.write(request.encode("ascii"))
+│ +        await writer.drain()
+│ +        response = await reader.read()
+│ +        writer.close()
+│ +        await writer.wait_closed()
+│ +        return response.decode("utf-8", errors="replace")
+│ +
+│ +    with redirect_stdout(buffer):
+│ +        task = asyncio.create_task(
+│ +            cli_runtime.connect_begin_command(
+│ +                client, provider="gmail", callback_timeout_seconds=5.0
+│ +            )
+│ +        )
+│ +        response = await driver()
+│ +        result = await task
+│ +    output = buffer.getvalue()
+│ +    assert result == 0
+│ +    assert "close this window" in response
+│ +    assert code_canary not in output
+│ +    assert state_canary not in output
+│ +    assert ("accounts_complete_connect", "attempt-1") in client.calls
+│ +    assert client.last_callback_url is not None
+│ +    assert f"code={code_canary}" in client.last_callback_url
+│ +    assert "Account connected: acct-1" in output
+│ +
+│ +
+│ +def test_connect_loopback_timeout_exits_nonzero(monkeypatch, capsys) -> None:
+│ +    client = FakeCapabilityClient()
+│ +
+│ +    async def connect() -> FakeCapabilityClient:
+│ +        return client
+│ +
+│ +    monkeypatch.setattr(cli, "connect_service", connect)
+│ +    monkeypatch.setattr(cli_runtime, "_CALLBACK_TIMEOUT_SECONDS", 0.2)
+│ +    assert cli.run_cli(["connect", "gmail"]) == 1
+│ +    output = capsys.readouterr().out
+│ +    assert "timed out" in output.lower()
+│ +    assert not any(name == "accounts_complete_connect" for name, _ in client.calls)
+│ +    assert client.closed is True
+│ +
+│ +
+│  def test_connect_and_remote_subcommands_have_no_secret_flags() -> None:
+│      import argparse
+│
+│ tests/unit/test_v1_runtime_service.py
+│ @@ -41,6 +41,7 @@
+│  from yantra.runtime.service.ipc import (
+│      AuthenticationError,
+│      ProtocolVersionError,
+│ +    RequestValidationError,
+│      ServiceAuthorizationError,
+│      ServiceConnectionError,
+│      ServiceUnavailableError,
+│ tests/unit/test_v1_runtime_service.py
+│ @@ -702,6 +702,167 @@
+│          lock.release()
+│
+│
+│ +def _jwt_segment(data: dict[str, object]) -> str:
+│ +    import base64
+│ +    import json
+│ +
+│ +    raw = json.dumps(data, separators=(",", ":"), sort_keys=True).encode("utf-8")
+│ +    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+│ +
+│ +
+│ +class _FakeIdTokenVerifier:
+│ +    def __init__(self) -> None:
+│ +        self.calls = 0
+│ +
+│ +    def verify_signature(self, *, token: [REDACTED], header: object, claims: object) -> None:
+│ +        del token, header, claims
+│ +        self.calls += 1
+│ +
+│ +
+│ +async def test_accounts_complete_connect_binds_once_and_rejects_reuse_and_expiry(
+│ +    tmp_path: Path,
+│ +) -> None:
+│ +    from datetime import UTC, datetime, timedelta
+│ +    from urllib.parse import parse_qs, urlencode, urlsplit
+│ +
+│ +    import httpx
+│ +
+│ +    from yantra.integrations.accounts import (
+│ +        GOOGLE_ISSUER,
+│ +        AccountRegistry,
+│ +    )
+│ +
+│ +    auth_code = "AUTH-CODE-SECRET-CANARY-77777"
+│ +    refresh_secret = "[REDACTED]"
+│ +    access_secret = "[REDACTED]"
+│ +    redirect_uri = "http://127.0.0.1:43210/callback"
+│ +    principal = _principal()
+│ +    engine, _provider = _offline_engine(principal)
+│ +    storage = InMemoryStorage().bind_principal(principal)
+│ +    state_dir = tmp_path / "state"
+│ +    lock = InstanceLock(state_dir / "runtime.lock")
+│ +    lock.acquire()
+│ +    captured_requests: list[httpx.Request] = []
+│ +
+│ +    def handler(request: httpx.Request) -> httpx.Response:
+│ +        captured_requests.append(request)
+│ +        form = parse_qs(request.content.decode("utf-8"))
+│ +        assert form["code"] == [auth_code]
+│ +        nonce = nonce_holder["value"]
+│ +        claims: dict[str, object] = {
+│ +            "iss": GOOGLE_ISSUER,
+│ +            "aud": "client-123.apps.googleusercontent.com",
+│ +            "nonce": nonce,
+│ +            "exp": int((datetime.now(UTC) + timedelta(hours=1)).timestamp()),
+│ +            "sub": "subj-complete-1",
+│ +            "email": "new-owner@example.com",
+│ +        }
+│ +        id_token = (
+│ +            f"{_jwt_segment({'alg': 'RS256', 'typ': 'JWT'})}."
+│ +            f"{_jwt_segment(claims)}."
+│ +            "SIGNATURE-CANARY"
+│ +        )
+│ +        return httpx.Response(
+│ +            200,
+│ +            json={
+│ +                "access_token": [REDACTED],
+│ +                "refresh_token": [REDACTED],
+│ +                "id_token": [REDACTED],
+│ +                "token_type": "Bearer",
+│ +                "scope": "https://www.googleapis.com/auth/gmail.readonly",
+│ +            },
+│ +        )
+│ +
+│ +    nonce_holder: dict[str, str] = {"value": ""}
+│ +    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+│ +    verifier = _FakeIdTokenVerifier()
+│ +    try:
+│ … omitted 89 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_runtime_service.py
+│ @@ -887,6 +887,10 @@
+│                      with pytest.raises(UnknownMethodError):
+│                          await client.accounts_reauthorize("acct-1")
+│                      with pytest.raises(UnknownMethodError):
+│ +                        await client.accounts_complete_connect(
+│ +                            "attempt-1", "http://127.0.0.1:43210/callback?code=x"
+│ +                        )
+│ +                    with pytest.raises(UnknownMethodError):
+│                          await client.remote_list()
+│                      with pytest.raises(UnknownMethodError):
+│                          await client.remote_begin_pair("telegram")
+│ docs/features/cli.md
+│ @@ -92,10 +92,10 @@
+│
+│  | Command | Runtime service method | Behavior |
+│  |---|---|---|
+│ -| `yantra connect PROVIDER` | `accounts.begin_connect` | Starts the existing PKCE loopback authorization for a configured provider and prints only the public authorization URL and opaque attempt id. |
+│ +| `yantra connect PROVIDER [--manual]` | `accounts.begin_connect`, `accounts.complete_connect` | Opens a one-shot loopback HTTP listener on `127.0.0.1` (ephemeral port), starts the existing PKCE loopback authorization with that concrete redirect URI, prints only the public authorization URL and opaque attempt id, waits up to a bounded timeout for one browser callback, and completes the binding through the service. `--manual` skips the listener and prompts for the redirected URL via a non-echoing `getpass` prompt instead. |
+│  | `yantra connect list` | `accounts.list` | Lists owner-scoped accounts with an allowlisted scalar projection. |
+│  | `yantra connect disconnect ACCOUNT` | `accounts.disconnect` | Disconnects through the account binding registry, revoking local access, cancelling pending approvals and deleting the stored token record. |
+│ -| `yantra connect reauthorize ACCOUNT` | `accounts.reauthorize` | Starts a fresh authorization URL for an existing account binding. |
+│ +| `yantra connect reauthorize ACCOUNT [--manual]` | `accounts.reauthorize`, `accounts.complete_connect` | Starts a fresh authorization URL for an existing account binding and completes it the same way as `connect PROVIDER`. |
+│  | `yantra remote pair CHANNEL` | `remote.begin_pair` | Creates a short single-use pairing code from the host pairing authority. |
+│  | `yantra remote list` | `remote.list` | Lists owner-scoped remote bindings. |
+│  | `yantra remote revoke BINDING` | `remote.revoke` | Revokes through the pairing authority so host revocation callbacks run. |
+│ docs/features/cli.md
+│ @@ -104,9 +104,14 @@
+│  The runtime service reports an unknown/unconfigured capability as a typed error
+│  and the CLI exits non-zero with a clear message. Account authorization results
+│  never include verifier or token material, remote pairing results print only the
+│ -short code, and credentials are never accepted on argv or printed. `connect` and
+│ -`remote` do not implement an in-CLI browser callback listener yet: the CLI
+│ -prints the authorization URL for the user to open.
+│ +short code, and credentials are never accepted on argv or printed. The
+│ +`accounts.complete_connect` method requires the runtime service to be
+│ +configured with an account registry, token vault, ID-token verifier and HTTP
+│ +client; when any of these is absent it returns the same "not configured" error.
+│ +Pending attempts are single-use and expired attempts are rejected. The
+│ +authorization code and callback state are forwarded only over the authenticated
+│ +local IPC channel and are never printed or logged by the CLI. `--manual` reads
+│ +the redirected URL with `getpass` so it is not echoed to the terminal.
+│
+│  `doctor` also prints redacted capability readiness: optional extras, storage
+│  mode and service discovery. It makes no network calls and runs no paid
+Recoverable worker timeout after 20 minutes; review partial output before retry.
+
+session_id: local-d299e85a0323e5da5017a232c0a4c8a0f96281627f6dc58c83f3b1d0fe798a92
+EXIT=130

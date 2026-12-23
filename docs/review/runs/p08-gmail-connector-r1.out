@@ -1,0 +1,727 @@
+FORCE lane mail-connectors resuming local-a91622dddbdf81573e76d23cf9d45dbd98b0928a66262d2521799d9a0592d896
+↻ Resumed session local-a91622dddbdf81573e76d23cf9d45dbd98b0928a66262d2521799d9a0592d896 (1 user message, 63 total messages)
+│ src/yantra/integrations/mail/html_text.py
+│ @@ -0,0 +1,69 @@
+│ +"""Conservative stdlib HTML-to-text extractor shared by mail connectors.
+│ +
+│ +Untrusted message HTML is reduced to bounded plain text. No remote images,
+│ +iframes or links are fetched or followed and scripts/styles/head content are
+│ +dropped before yielding text.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from html.parser import HTMLParser
+│ +from typing import Final
+│ +
+│ +MAX_EXTRACTED_TEXT_LENGTH: Final = 200_000
+│ +
+│ +
+│ +class _TextExtractor(HTMLParser):
+│ +    """Conservative stdlib HTML-to-text extractor; never follows links or loads media."""
+│ +
+│ +    _SKIP_TAGS = frozenset({"script", "style", "head", "title", "noscript"})
+│ +    _BLOCK_TAGS = frozenset({"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "blockquote"})
+│ +
+│ +    def __init__(self) -> None:
+│ +        super().__init__(convert_charrefs=True)
+│ +        self._parts: list[str] = []
+│ +        self._skip_depth = 0
+│ +
+│ +    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+│ +        del attrs
+│ +        lowered = tag.lower()
+│ +        if lowered in self._SKIP_TAGS:
+│ +            self._skip_depth += 1
+│ +            return
+│ +        if self._skip_depth == 0 and lowered in self._BLOCK_TAGS:
+│ +            self._parts.append("\n")
+│ +
+│ +    def handle_endtag(self, tag: str) -> None:
+│ +        lowered = tag.lower()
+│ +        if lowered in self._SKIP_TAGS:
+│ +            if self._skip_depth > 0:
+│ +                self._skip_depth -= 1
+│ +            return
+│ +        if self._skip_depth == 0 and lowered in self._BLOCK_TAGS:
+│ +            self._parts.append("\n")
+│ +
+│ +    def handle_data(self, data: str) -> None:
+│ +        if self._skip_depth == 0:
+│ +            self._parts.append(data)
+│ +
+│ +    def text(self) -> str:
+│ +        return "".join(self._parts)
+│ +
+│ +
+│ +def html_to_text(html: str) -> str:
+│ +    """Reduce untrusted HTML to bounded plain text without fetching anything."""
+│ +
+│ +    extractor = _TextExtractor()
+│ +    try:
+│ +        extractor.feed(html)
+│ +        extractor.close()
+│ +    except Exception:
+│ +        # A malformed document still yields whatever bounded text was collected.
+│ +        pass
+│ +    raw = extractor.text()
+│ +    lines = [" ".join(line.split()) for line in raw.splitlines()]
+│ +    joined = "\n".join(line for line in lines if line)
+│ +    return joined[:MAX_EXTRACTED_TEXT_LENGTH]
+│ +
+│ +
+│ +__all__ = ["MAX_EXTRACTED_TEXT_LENGTH", "html_to_text"]
+│ src/yantra/integrations/mail/outlook.py
+│ @@ -172,59 +172,6 @@
+│      if isinstance(value, Mapping):
+│          return cast(Mapping[str, Any], value)
+│      return None
+│ -
+│ -
+│ -class _TextExtractor(HTMLParser):
+│ -    """Conservative stdlib HTML-to-text extractor; never follows links or loads media."""
+│ -
+│ -    _SKIP_TAGS = frozenset({"script", "style", "head", "title", "noscript"})
+│ -    _BLOCK_TAGS = frozenset({"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "blockquote"})
+│ -
+│ -    def __init__(self) -> None:
+│ -        super().__init__(convert_charrefs=True)
+│ -        self._parts: list[str] = []
+│ -        self._skip_depth = 0
+│ -
+│ -    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+│ -        del attrs
+│ -        lowered = tag.lower()
+│ -        if lowered in self._SKIP_TAGS:
+│ -            self._skip_depth += 1
+│ -            return
+│ -        if self._skip_depth == 0 and lowered in self._BLOCK_TAGS:
+│ -            self._parts.append("\n")
+│ -
+│ -    def handle_endtag(self, tag: str) -> None:
+│ -        lowered = tag.lower()
+│ -        if lowered in self._SKIP_TAGS:
+│ -            if self._skip_depth > 0:
+│ -                self._skip_depth -= 1
+│ -            return
+│ -        if self._skip_depth == 0 and lowered in self._BLOCK_TAGS:
+│ -            self._parts.append("\n")
+│ -
+│ -    def handle_data(self, data: str) -> None:
+│ -        if self._skip_depth == 0:
+│ -            self._parts.append(data)
+│ -
+│ -    def text(self) -> str:
+│ -        return "".join(self._parts)
+│ -
+│ -
+│ -def html_to_text(html: str) -> str:
+│ -    """Reduce untrusted HTML to bounded plain text without fetching anything."""
+│ -
+│ -    extractor = _TextExtractor()
+│ -    try:
+│ -        extractor.feed(html)
+│ -        extractor.close()
+│ -    except Exception:
+│ -        # A malformed document still yields whatever bounded text was collected.
+│ -        pass
+│ -    raw = extractor.text()
+│ -    lines = [" ".join(line.split()) for line in raw.splitlines()]
+│ -    joined = "\n".join(line for line in lines if line)
+│ -    return joined[:MAX_EXTRACTED_TEXT_LENGTH]
+│
+│
+│  def _scope_token(scope: str) -> str:
+│ src/yantra/integrations/mail/outlook.py
+│ @@ -50,6 +50,7 @@
+│      normalized_recipients,
+│      validate_resource_id,
+│  )
+│ +from .html_text import html_to_text
+│
+│  GRAPH_BASE_URL: Final = "https://graph.microsoft.com/v1.0"
+│  GRAPH_HOST: Final = "graph.microsoft.com"
+│ src/yantra/integrations/mail/outlook.py
+│ @@ -21,7 +21,6 @@
+│  import re
+│  from collections.abc import Awaitable, Callable, Mapping
+│  from datetime import UTC, datetime
+│ -from html.parser import HTMLParser
+│  from typing import Any, Final, cast
+│  from urllib.parse import quote, urlsplit
+│  from uuid import UUID
+│ src/yantra/integrations/mail/gmail.py
+│ @@ -0,0 +1,1193 @@
+│ +"""Gmail connector over the official Google Workspace MCP server contract.
+│ +
+│ +Implements dream_build.md §17.2, §18.1–18.3 and the normalized draft contract of
+│ +§18.2. Transport is the verified MCP client/catalog (``integrations.mcp``): only
+│ +operator-pinned read and draft operations are configured; delivery, label,
+│ +move, trash and other mailbox mutations are never configured and therefore can
+│ +never be resolved or invoked, even if a server advertises them.
+│ +
+│ +Status: implemented and unit-tested against a fake ``ExternalToolAdapter``.
+│ +Live Google Workspace MCP availability, schema verification, account support
+│ +and quota behavior require live verification (see docs/features/gmail.md).
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import json
+│ +import base64
+│ +import binascii
+│ +import re
+│ +from collections.abc import Awaitable, Callable, Mapping, Sequence
+│ +from datetime import UTC, datetime, timedelta
+│ +from typing import Any, Final, cast
+│ +from urllib.parse import urlsplit
+│ +from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator
+│ +
+│ +from yantra.core.errors import YantraError
+│ +from yantra.integrations.accounts.bindings import AccountBinding
+│ +from yantra.integrations.accounts.policy import ProviderDataPolicy, ScopePolicyError
+│ +from yantra.integrations.accounts.quota import ConnectorQuota, QuotaExhaustedError
+│ +from yantra.integrations.mcp.adapter import ExternalToolResult, ExternalToolStatus
+│ +from yantra.integrations.mcp.catalog import ExternalToolCatalog, ToolSemantics
+│ +from yantra.integrations.mcp.client import (
+│ +    ElicitationDecision,
+│ +    ElicitationRequest,
+│ +    TrustedElicitation,
+│ +)
+│ +from yantra.integrations.mcp.errors import (
+│ +    ExternalServiceUnavailableError,
+│ +    ExternalTransportError,
+│ +    McpAdapterError,
+│ +    ToolChangePendingReviewError,
+│ +    UnknownExternalToolError,
+│ +)
+│ +from yantra.runtime.durable_effects import ExecutorReceipt, SealedDispatch
+│ +from yantra.storage.effect_contract import (
+│ +    EffectEvidence,
+│ +    EvidenceKind,
+│ +    ReceiptOutcome,
+│ +    UncertaintyReason,
+│ +)
+│ +from yantra.tools.base import SideEffect
+│ +from yantra.tools.draft_policy import MailOperationKind
+│ +
+│ +from .drafts import (
+│ +    DraftKind,
+│ +    DraftState,
+│ +    MailDraftInput,
+│ +    MailDraftResult,
+│ +    local_content_ref,
+│ +    normalized_recipients,
+│ +    validate_resource_id,
+│ +)
+│ +from .html_text import html_to_text
+│ +
+│ +MAX_PAGE_SIZE: Final = 25
+│ +DEFAULT_PAGE_SIZE: Final = 12
+│ +MAX_RESULT_MESSAGES: Final = 100
+│ +MAX_ATTACHMENT_TOTAL_BYTES: Final = 25 * 1024 * 1024
+│ +MAX_CURSOR_LENGTH: Final = 2048
+│ +DEFAULT_TIMEOUT_SECONDS: Final = 30.0
+│ +MAX_EVENTS_SCAN: Final = 50
+│ +_MAX_EXTRACTED_TEXT_LENGTH: Final = 200_000
+│ +_PROVIDER_CONFIRMATION_REASON: Final = "provider_confirmation_required"
+│ +_DIGEST_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+│ +_PROVIDER_REFERENCE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$")
+│ … omitted 1115 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/mail/gmail.py
+│ @@ -13,12 +13,13 @@
+│
+│  from __future__ import annotations
+│
+│ +import asyncio
+│ +import base64
+│ +import binascii
+│  import hashlib
+│  import json
+│ -import base64
+│ -import binascii
+│  import re
+│ -from collections.abc import Awaitable, Callable, Mapping, Sequence
+│ +from collections.abc import Callable, Mapping, Sequence
+│  from datetime import UTC, datetime, timedelta
+│  from typing import Any, Final, cast
+│  from urllib.parse import urlsplit
+│ src/yantra/integrations/mail/gmail.py
+│ @@ -78,7 +78,6 @@
+│  _DIGEST_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+│  _PROVIDER_REFERENCE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$")
+│  _GMAIL_VIEW_HOST: Final = "mail.google.com"
+│ -_MAIL_SEND_SCOPE_TOKENS: Final = frozenset({"gmail.send", "gmail.modify", "mail.google.com"})
+│
+│  #: Operator-declared semantics for exactly the approved Gmail MCP operations.
+│  #: No send, delivery, label, move, trash or deletion tool is configured.
+│ src/yantra/integrations/mail/gmail.py
+│ @@ -110,9 +110,6 @@
+│
+│  _CREATE_SCHEMA_REQUIRED: Final = frozenset(
+│      {"to", "cc", "bcc", "subject", "replyToMessageId", "attachments"}
+│ -)
+│ -_CREATE_MCP_FIELDS: Final = frozenset(
+│ -    {"to", "cc", "bcc", "subject", "replyToMessageId", "attachments", "body", "plain", "html"}
+│  )
+│
+│
+│ src/yantra/integrations/mail/gmail.py
+│ @@ -281,22 +281,6 @@
+│      if isinstance(value, str) and value and len(value) <= max_length:
+│          if not any(character in value for character in ("\r", "\n", "\x00")):
+│              return value
+│ -    return None
+│ -
+│ -
+│ -def _extract_address_item(value: object) -> str | None:
+│ -    if isinstance(value, str):
+│ -        address = value.strip()
+│ -        if address and len(address) <= 254 and "@" in address:
+│ -            if not any(character in address for character in ("\r", "\n", "\x00")):
+│ -                return address
+│ -        return _scan_mapping_for_address(value)
+│ -    return _scan_mapping_for_address(value)
+│ -
+│ -
+│ -def _scan_mapping_for_address(value: object) -> str | None:
+│ -    if isinstance(value, str):
+│ -        return None
+│      return None
+│
+│
+│ src/yantra/integrations/mail/gmail.py
+│ @@ -363,6 +363,7 @@
+│          self._elicitation = elicitation
+│          self._timeout_seconds = timeout_seconds
+│          self._create_schema_supported = False
+│ +        self._create_schema_fields: frozenset[str] = frozenset()
+│          self._quota_blocked = False
+│          self._owner_uuid = uuid5(NAMESPACE_URL, f"yantra-owner:{binding.owner_id}")
+│          tenant_seed = binding.tenant_hint or binding.account_key
+│ src/yantra/integrations/mail/gmail.py
+│ @@ -388,20 +388,20 @@
+│      def _tool_name(self, tool: str) -> str:
+│          return self._catalog.namespaced_name(tool)
+│
+│ -    def _check_create_schema(self) -> bool:
+│ +    def _inspect_create_schema(self) -> frozenset[str]:
+│          try:
+│              descriptor = self._catalog.resolve(self._tool_name("create_draft"))
+│          except McpAdapterError:
+│ -            return False
+│ +            return frozenset()
+│          properties = descriptor.input_schema.get("properties")
+│          if not isinstance(properties, dict):
+│ -            return False
+│ -        keys = {str(key) for key in cast(dict[object, object], properties)}
+│ +            return frozenset()
+│ +        keys = frozenset(str(key) for key in cast(dict[object, object], properties))
+│          if not _CREATE_SCHEMA_REQUIRED <= keys:
+│ -            return False
+│ -        if "body" in keys:
+│ -            return True
+│ -        return {"plain", "html"} <= keys
+│ +            return frozenset()
+│ +        if "body" in keys or {"plain", "html"} <= keys:
+│ +            return keys
+│ +        return frozenset()
+│
+│      async def ensure_ready(self) -> None:
+│          """Refresh the pinned catalog and record create_draft schema support."""
+│ @@ -410,11 +410,14 @@
+│              await self._catalog.refresh()
+│          except (ExternalServiceUnavailableError, ExternalTransportError) as exc:
+│              self._create_schema_supported = False
+│ +            self._create_schema_fields = frozenset()
+│              raise GmailUnavailableError("official Workspace MCP service is unavailable") from exc
+│          except McpAdapterError as exc:
+│              self._create_schema_supported = False
+│ +            self._create_schema_fields = frozenset()
+│              raise GmailUnavailableError("Workspace MCP discovery failed") from exc
+│ -        self._create_schema_supported = self._check_create_schema()
+│ +        self._create_schema_fields = self._inspect_create_schema()
+│ +        self._create_schema_supported = bool(self._create_schema_fields)
+│
+│      def _check_policy(self, purpose: str, destination: str, disclosure_consent: bool) -> None:
+│          decision = self._data_policy.check(
+│ src/yantra/integrations/mail/gmail.py
+│ @@ -821,24 +821,23 @@
+│          draft: MailDraftInput,
+│          attachment_payload: list[dict[str, Any]],
+│      ) -> dict[str, Any]:
+│ +        fields = self._create_schema_fields
+│          arguments: dict[str, Any] = {
+│              "to": list(draft.to),
+│              "cc": list(draft.cc),
+│              "bcc": list(draft.bcc),
+│              "subject": draft.subject,
+│          }
+│ -        if draft.html is not None:
+│ +        if "body" in fields:
+│ +            arguments["body"] = draft.html if draft.html is not None else (draft.text or "")
+│ +        if "plain" in fields and draft.text is not None:
+│ +            arguments["plain"] = draft.text
+│ +        if "html" in fields and draft.html is not None:
+│              arguments["html"] = draft.html
+│ -            arguments["body"] = draft.html
+│ -            if draft.text is not None:
+│ -                arguments["plain"] = draft.text
+│ -        else:
+│ -            arguments["body"] = draft.text or ""
+│ -            arguments["plain"] = draft.text or ""
+│          if draft.kind is DraftKind.REPLY and draft.source_message_id is not None:
+│              arguments["replyToMessageId"] = draft.source_message_id
+│          arguments["attachments"] = attachment_payload
+│ -        return arguments
+│ +        return {key: value for key, value in arguments.items() if key in fields}
+│
+│      def _invalid_attachment_result(
+│          self, draft: MailDraftInput, attachments: Sequence[GmailDraftAttachment]
+│ src/yantra/integrations/mail/gmail.py
+│ @@ -1104,8 +1104,6 @@
+│          self._utcnow = utcnow or (lambda: datetime.now(UTC))
+│
+│      async def execute(self, dispatch: SealedDispatch, *, deadline: float) -> ExecutorReceipt:
+│ -        import asyncio
+│ -
+│          if asyncio.get_running_loop().time() >= deadline:
+│              raise TimeoutError("draft dispatch started after its deadline")
+│          draft = self._inputs.get(dispatch.effect_id)
+│ src/yantra/integrations/mail/gmail.py
+│ @@ -893,7 +893,8 @@
+│              or mapping.get("status") == _PROVIDER_CONFIRMATION_REASON
+│          )
+│
+│ -    async def _confirmation_denied(self) -> MailDraftResult:
+│ +    @staticmethod
+│ +    def _confirmation_denied() -> MailDraftResult:
+│          return MailDraftResult(
+│              state=DraftState.DENIED,
+│              receipt=_PROVIDER_CONFIRMATION_REASON,
+│ src/yantra/integrations/mail/gmail.py
+│ @@ -980,8 +980,7 @@
+│
+│          if self._requires_confirmation(result):
+│              if not await self._consult_elicitation(draft):
+│ -                denied = await self._confirmation_denied()
+│ -                return denied.model_copy(update={"content_ref": content_ref})
+│ +                return self._confirmation_denied().model_copy(update={"content_ref": content_ref})
+│              try:
+│                  result = await self._invoke(
+│                      "create_draft", arguments, operation="create_draft"
+│ @@ -991,8 +990,7 @@
+│              except (McpAdapterError, GmailInvocationError):
+│                  return MailDraftResult(state=DraftState.UNKNOWN, content_ref=content_ref)
+│              if self._requires_confirmation(result):
+│ -                denied = await self._confirmation_denied()
+│ -                return denied.model_copy(update={"content_ref": content_ref})
+│ +                return self._confirmation_denied().model_copy(update={"content_ref": content_ref})
+│
+│          return self._interpret_create_result(draft, result)
+│
+│ src/yantra/integrations/mail/gmail.py
+│ @@ -489,7 +489,7 @@
+│              deadline = datetime.now(UTC) + timedelta(seconds=self._timeout_seconds)
+│              return await self._catalog.invoke(
+│                  namespaced,
+│ -                cast(dict[str, Any], arguments),
+│ +                arguments,
+│                  execution_id=f"exec-{uuid4().hex}",
+│                  pinned_digest=pinned_digest,
+│                  owner_id=self._owner_uuid,
+│ src/yantra/integrations/mail/__init__.py
+│ @@ -10,6 +10,25 @@
+│      validate_address,
+│      validate_resource_id,
+│  )
+│ +from .gmail import (
+│ +    GMAIL_TOOL_SEMANTICS,
+│ +    GmailConnectorError,
+│ +    GmailDraftAttachment,
+│ +    GmailDraftExecutor,
+│ +    GmailDraftInfo,
+│ +    GmailDraftList,
+│ +    GmailInvocationError,
+│ +    GmailMcpConnector,
+│ +    GmailMessage,
+│ +    GmailMessageSummary,
+│ +    GmailPaginationError,
+│ +    GmailPolicyError,
+│ +    GmailScopeError,
+│ +    GmailSearchPage,
+│ +    GmailThread,
+│ +    GmailUnavailableError,
+│ +)
+│ +from .html_text import html_to_text
+│  from .outlook import (
+│      GRAPH_BASE_URL,
+│      OutlookConnectorError,
+│ @@ -24,7 +43,6 @@
+│      OutlookScopeError,
+│      OutlookSearchPage,
+│      OutlookUnavailableError,
+│ -    html_to_text,
+│  )
+│
+│  __all__ = [
+│ src/yantra/integrations/mail/__init__.py
+│ @@ -46,10 +46,26 @@
+│  )
+│
+│  __all__ = [
+│ +    "GMAIL_TOOL_SEMANTICS",
+│      "GRAPH_BASE_URL",
+│      "DraftContractError",
+│      "DraftKind",
+│      "DraftState",
+│ +    "GmailConnectorError",
+│ +    "GmailDraftAttachment",
+│ +    "GmailDraftExecutor",
+│ +    "GmailDraftInfo",
+│ +    "GmailDraftList",
+│ +    "GmailInvocationError",
+│ +    "GmailMcpConnector",
+│ +    "GmailMessage",
+│ +    "GmailMessageSummary",
+│ +    "GmailPaginationError",
+│ +    "GmailPolicyError",
+│ +    "GmailScopeError",
+│ +    "GmailSearchPage",
+│ +    "GmailThread",
+│ +    "GmailUnavailableError",
+│      "MailDraftInput",
+│      "MailDraftResult",
+│      "OutlookConnectorError",
+│ tests/unit/test_v1_gmail_connector.py
+│ @@ -0,0 +1,700 @@
+│ +"""Red-first tests for the Gmail connector over the official Workspace MCP."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from collections.abc import Callable
+│ +from datetime import UTC, datetime
+│ +from typing import Any, cast
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +from pydantic import SecretStr
+│ +
+│ +from yantra.integrations.accounts.bindings import AccountBinding
+│ +from yantra.integrations.accounts.policy import ProviderDataPolicy
+│ +from yantra.integrations.accounts.quota import (
+│ +    ConnectorQuota,
+│ +    QuotaConfig,
+│ +    QuotaExhaustedError,
+│ +)
+│ +from yantra.integrations.mail.drafts import DraftKind, DraftState, MailDraftInput
+│ +from yantra.integrations.mail.gmail import (
+│ +    GMAIL_TOOL_SEMANTICS,
+│ +    GmailDraftAttachment,
+│ +    GmailDraftExecutor,
+│ +    GmailMcpConnector,
+│ +    GmailPaginationError,
+│ +    GmailPolicyError,
+│ +    GmailScopeError,
+│ +)
+│ +from yantra.integrations.mcp.adapter import (
+│ +    AdapterState,
+│ +    AdapterStatus,
+│ +    AuthorizedExternalCall,
+│ +    CancellationReceipt,
+│ +    ExternalToolDescriptor,
+│ +    ExternalToolResult,
+│ +    ExternalToolStatus,
+│ +    ToolDefinitionPage,
+│ +)
+│ +from yantra.integrations.mcp.catalog import ExternalToolCatalog, TrustedServerConfig
+│ +from yantra.integrations.mcp.client import ElicitationDecision, ElicitationRequest
+│ +from yantra.integrations.mcp.errors import ExternalTransportError, UnknownExternalToolError
+│ +from yantra.runtime.durable_effects import ExecutorReceipt, SealedDispatch
+│ +from yantra.storage.effect_contract import EvidenceKind, ReceiptOutcome
+│ +from yantra.tools.policy import CanonicalResource, ResourceKind
+│ +
+│ +ACCOUNT_ID = "acct-gmail-1"
+│ +CREATE_PROPS = {
+│ +    "to": {"type": "array"},
+│ +    "cc": {"type": "array"},
+│ +    "bcc": {"type": "array"},
+│ +    "subject": {"type": "string"},
+│ +    "body": {"type": "string"},
+│ +    "plain": {"type": "string"},
+│ +    "html": {"type": "string"},
+│ +    "replyToMessageId": {"type": "string"},
+│ +    "attachments": {"type": "array"},
+│ +}
+│ +TOOL_PROPS = {
+│ +    "search_threads": {"query": {"type": "string"}},
+│ +    "get_thread": {"threadId": {"type": "string"}},
+│ +    "get_message": {"messageId": {"type": "string"}},
+│ +    "list_drafts": {"maxResults": {"type": "integer"}},
+│ +    "get_draft": {"draftId": {"type": "string"}},
+│ +    "create_draft": CREATE_PROPS,
+│ +}
+│ +
+│ +
+│ +def make_binding(
+│ +    *,
+│ +    account_id: str = ACCOUNT_ID,
+│ +    scopes: tuple[str, ...] = (
+│ +        "https://www.googleapis.com/auth/gmail.readonly",
+│ +        "https://www.googleapis.com/auth/gmail.drafts.create",
+│ +    ),
+│ +    provider: str = "google",
+│ +) -> AccountBinding:
+│ … omitted 622 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_gmail_connector.py
+│ @@ -9,7 +9,7 @@
+│  from uuid import UUID
+│
+│  import pytest
+│ -from pydantic import SecretStr
+│ +from pydantic import ValidationError
+│
+│  from yantra.integrations.accounts.bindings import AccountBinding
+│  from yantra.integrations.accounts.policy import ProviderDataPolicy
+│ tests/unit/test_v1_gmail_connector.py
+│ @@ -677,8 +677,7 @@
+│
+│
+│  def test_attachment_model_rejects_control_characters_and_bad_digest() -> None:
+│ -    with pytest.raises(Exception):
+│ +    with pytest.raises(ValidationError):
+│          GmailDraftAttachment(ref="bad\nref", content_sha256="a" * 64, byte_size=1)
+│ -    with pytest.raises(Exception):
+│ +    with pytest.raises(ValidationError):
+│          GmailDraftAttachment(ref="ok", content_sha256="not-a-digest", byte_size=1)
+│ -    assert isinstance(SecretStr("x"), SecretStr)
+│ tests/unit/test_v1_gmail_connector.py
+│ @@ -81,7 +81,7 @@
+│          owner_id="owner-1",
+│          provider=cast(Any, provider),
+│          issuer="https://accounts.google.com",
+│ -        subject="sub-1",
+│ +        subject=f"sub-{account_id}",
+│          tenant_hint=None,
+│          display_email="user@example.com",
+│          alias="Personal",
+│ tests/unit/test_v1_gmail_connector.py
+│ @@ -423,12 +423,14 @@
+│          {"ref": "att-1", "contentSha256": "a" * 64, "byteSize": 1024}
+│      ]
+│
+│ -    oversized = GmailDraftAttachment(
+│ -        ref="att-1",
+│ -        content_sha256="a" * 64,
+│ -        byte_size=25 * 1024 * 1024 + 1,
+│ -    )
+│ -    too_big = await connector.create_draft(draft, attachments=[oversized])
+│ +    two_refs = make_draft(attachment_refs=("att-1", "att-2"))
+│ +    too_big = await connector.create_draft(
+│ +        two_refs,
+│ +        attachments=[
+│ +            GmailDraftAttachment(ref="att-1", content_sha256="a" * 64, byte_size=14_000_000),
+│ +            GmailDraftAttachment(ref="att-2", content_sha256="b" * 64, byte_size=14_000_000),
+│ +        ],
+│ +    )
+│      assert too_big.state is DraftState.UNSUPPORTED
+│      assert len(adapter.calls) == 1
+│
+│ tests/unit/test_v1_gmail_connector.py
+│ @@ -670,7 +670,7 @@
+│
+│
+│  async def test_unavailable_service_returns_local_only_on_create() -> None:
+│ -    adapter = FakeAdapter(behaviors={"gmail.create_draft": ExternalTransportError("down")})
+│ +    adapter = FakeAdapter(healthy=False)
+│      connector = make_connector(adapter)
+│      result = await connector.create_draft(make_draft())
+│      assert result.state is DraftState.LOCAL_ONLY
+│ tests/unit/test_v1_gmail_connector.py
+│ @@ -40,7 +40,7 @@
+│  )
+│  from yantra.integrations.mcp.catalog import ExternalToolCatalog, TrustedServerConfig
+│  from yantra.integrations.mcp.client import ElicitationDecision, ElicitationRequest
+│ -from yantra.integrations.mcp.errors import ExternalTransportError, UnknownExternalToolError
+│ +from yantra.integrations.mcp.errors import UnknownExternalToolError
+│  from yantra.runtime.durable_effects import ExecutorReceipt, SealedDispatch
+│  from yantra.storage.effect_contract import EvidenceKind, ReceiptOutcome
+│  from yantra.tools.policy import CanonicalResource, ResourceKind
+│ docs/features/gmail.md
+│ @@ -0,0 +1,64 @@
+│ +# Gmail Connector (Official Google Workspace MCP)
+│ +
+│ +## Overview
+│ +Bounded Gmail read/search and draft persistence over the official Google
+│ +Workspace MCP server contract (dream_build.md §17.2, §18.1–18.3). Transport is
+│ +the verified MCP client/catalog (`src/yantra/integrations/mcp/`); there is no
+│ +custom REST fallback, browser automation or IMAP/SMTP path. Delivery is
+│ +permanently prohibited: no send, reply-send, forward-send, label, move, trash or
+│ +deletion tool is configured.
+│ +
+│ +## Status
+│ +- Implemented and unit-tested against a fake `ExternalToolAdapter`:
+│ +  `src/yantra/integrations/mail/gmail.py`.
+│ +  - `GMAIL_TOOL_SEMANTICS` configures exactly `search_threads`, `get_thread`,
+│ +    `get_message`, `list_drafts`, `get_draft` (read-only) and `create_draft`
+│ +    (reversible draft write). `update_draft` is partner-access-only and is not
+│ +    configured; FORWARD and edit attempts return `LOCAL_ONLY` / `UNSUPPORTED`
+│ +    with a manual path.
+│ +  - `ensure_ready()` refreshes the pinned catalog and requires the documented
+│ +    `create_draft` schema fields (`to`, `cc`, `bcc`, `subject`, body or
+│ +    plain/html, `replyToMessageId`, `attachments`); missing fields make create
+│ +    return `UNSUPPORTED` without any REST fallback.
+│ +  - Reads map untrusted MCP results into bounded records with HTML stripped via
+│ +    the shared stdlib extractor (`mail/html_text.py`, also used by Outlook) and
+│ +    account-bound opaque cursors. Every read checks
+│ +    `ProviderDataPolicy.check("google", "mail", purpose, destination)`;
+│ +    persistent memory purposes and unconsented remote destinations are denied.
+│ +  - `create_draft` supports NEW and REPLY (`replyToMessageId`); attachments are
+│ +    only sent when the pinned schema supports them and the caller supplies exact
+│ +    artifact digests with total bytes <= 25 MB, else `UNSUPPORTED`.
+│ +  - Response must contain a draft id; `viewUrl` is accepted only for
+│ +    `https://mail.google.com` and otherwise dropped. Ambiguous/timed-out results
+│ +    are `UNKNOWN`. `reconcile(input, created_after)` uses `list_drafts` /
+│ +    `get_draft` with exact recipients+subject+body digest matching and never
+│ +    creates a second draft.
+│ +  - Provider elicitation requirements return `DENIED` with receipt
+│ +    `provider_confirmation_required` unless a host `TrustedElicitation` callback
+│ +    approves the exact account/operation binding; consent is never fabricated.
+│ +  - Quota weights: `search_threads=10`, `list_drafts=10`; every call acquires a
+│ +    permit, `QuotaExhaustedError` is surfaced, and exhaustion disables only the
+│ +    affected account's connector (cleared on a later successful acquire).
+│ +  - `GmailDraftExecutor` implements `SealedEffectExecutor` for
+│ +    `DurableEffectCoordinator` journal A/B/C execution.
+│ +  - Delivery-negative checks: no public send/forward/reply-send method exists,
+│ +    and a malicious server advertising `send_message` stays unroutable because
+│ +    it is not in the operator allowlist and is never invoked.
+│ +- Requires live verification (not yet performed):
+│ +  - Actual official Google Workspace MCP server availability, agent-classified
+│ +    OAuth client registration/verification and live `tools/list` schemas.
+│ +  - Live narrow-scope consent (`gmail.readonly` / `gmail.drafts.create`) and
+│ +    confirmation that no send or broad `mail.google.com`/`gmail.modify` scope is
+│ +    requested.
+│ +  - Live create_draft response shapes, attachment support/limits per account,
+│ +    provider elicitation UX through the host trusted UI, real quota/backoff and
+│ +    revocation behavior.
+│ +  - Windows/macOS verification of the connector paths.
+│ +
+│ +## Known Limitations
+│ +- `update_draft` is not configured (partner-access-only per provider quota
+│ +  reference); edits and forwards are local/manual only.
+│ +- Attachment upload is passed as exact digest/byte descriptors in `create_draft`
+│ +  arguments; no separate upload session handling is implemented.
+│ +- Reconciliation requires exact body content/digest match; provider-normalized
+│ +  drafts conservatively return `UNKNOWN` for user review.
+Files: created src/yantra/integrations/mail/gmail.py, src/yantra/integrations/mail/html_text.py, tests/unit/test_v1_gmail_connector.py, docs/features/gmail.md; edited mail/__init__.py and mail/outlook.py (html_to_text import only; shared extractor moved).
+
+Verification actually run: `uv run pytest -q tests/unit/test_v1_gmail_connector.py tests/unit/test_v1_outlook_connector.py tests/unit/test_v1_mail_drafts.py` -> 81 passed (23 Gmail + 58 existing); targeted `ruff check` and `ruff format --check` on mail package/tests -> clean; `uv run pyright` -> mail package clean (12 pre-existing errors are in another worker's new src/yantra/integrations/accounts/broker_core.py); repo-wide `ruff check .` fails only on that same out-of-scope file (2 E501 lines).
+
+LANE NOTES: Gmail verified against a fake ExternalToolAdapter only; live official Workspace MCP availability, agent-classified OAuth scopes, create_draft schema/response shapes, attachment limits, elicitation UX, quota/backoff and revocation still need live verification. `update_draft` is intentionally unconfigured (partner-only), FORWARD/edit return LOCAL_ONLY/UNSUPPORTED; malicious `send_message` advertised by a server stays hidden and uncallable. Other agents added accounts/broker_core.py and calendar/ during the session; I did not touch, stage or commit any out-of-scope files, and dream_build.md was left untouched.
+
+session_id: local-a91622dddbdf81573e76d23cf9d45dbd98b0928a66262d2521799d9a0592d896
+EXIT=0

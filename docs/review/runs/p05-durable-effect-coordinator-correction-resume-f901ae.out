@@ -1,0 +1,277 @@
+FORCE lane effect-recovery fresh session (previous task failed or was interrupted)
+│ src/yantra/runtime/durable_effects.py
+│ @@ -591,7 +591,14 @@
+│              return None
+│          if task.cancelled():
+│              return None
+│ -        raw: object = cast(object, task.result())
+│ +        try:
+│ +            raw: object = cast(object, task.result())
+│ +        except asyncio.CancelledError:
+│ +            return None
+│ +        except Exception:
+│ +            # The trusted executor failed. No trustworthy evidence exists, so
+│ +            # the caller must record a conservative unknown rather than guess.
+│ +            return None
+│          if not isinstance(raw, ExecutorReceipt):
+│              return None
+│          return raw
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -475,6 +475,19 @@
+│      )
+│
+│
+│ +class SequenceClock:
+│ +    """Deterministic monotone source that yields scripted values, then holds."""
+│ +
+│ +    def __init__(self, values: list[float]) -> None:
+│ +        self._values = values
+│ +        self._index = 0
+│ +
+│ +    def __call__(self) -> float:
+│ +        value = self._values[min(self._index, len(self._values) - 1)]
+│ +        self._index += 1
+│ +        return value
+│ +
+│ +
+│  # ---------------------------------------------------------------------------
+│  # Commit order, exact dispatch and fail-closed paths
+│  # ---------------------------------------------------------------------------
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -725,6 +725,158 @@
+│
+│
+│  # ---------------------------------------------------------------------------
+│ +# Async executor bounding, cancellation and evidence validation
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_hanging_async_executor_is_bounded_and_records_unknown() -> None:
+│ +    journal = ScriptedJournal()
+│ +    gate = asyncio.Event()
+│ +    started = asyncio.Event()
+│ +    executor = RecordingExecutor(gate=gate, started=started)
+│ +
+│ +    deadline = asyncio.get_running_loop().time() + 0.05
+│ +    result = await DurableEffectCoordinator(journal, executor, utcnow=lambda: T0).execute(
+│ +        authorize_request(),
+│ +        invocation_id=INVOCATION,
+│ +        claim_id=CLAIM_ID,
+│ +        deadline=deadline,
+│ +    )
+│ +
+│ +    # The executor ran exactly once with the same absolute deadline, then was
+│ +    # cancelled rather than allowed to hold the run past the deadline.
+│ +    assert len(executor.calls) == 1
+│ +    assert executor.deadlines[0] == deadline
+│ +    assert executor.cancelled is True
+│ +    assert result.status is DurableEffectStatus.UNKNOWN
+│ +    assert result.uncertainty_recorded is True
+│ +    assert journal.settle_requests[-1].receipt.outcome is ReceiptOutcome.UNKNOWN
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_caller_cancellation_during_dispatch_records_unknown_then_propagates() -> None:
+│ +    journal = ScriptedJournal()
+│ +    gate = asyncio.Event()
+│ +    started = asyncio.Event()
+│ +    executor = RecordingExecutor(gate=gate, started=started)
+│ +    coordinator_instance = DurableEffectCoordinator(journal, executor, utcnow=lambda: T0)
+│ +
+│ +    task = asyncio.create_task(
+│ +        coordinator_instance.execute(
+│ +            authorize_request(),
+│ +            invocation_id=INVOCATION,
+│ +            claim_id=CLAIM_ID,
+│ +            deadline=asyncio.get_running_loop().time() + 10.0,
+│ +        )
+│ +    )
+│ +    await started.wait()
+│ +    task.cancel()
+│ +
+│ +    with pytest.raises(asyncio.CancelledError):
+│ +        await task
+│ +
+│ +    # The conservative unknown is committed before the cancellation propagates.
+│ +    assert journal.calls == ["authorize", "redeem", "settle"]
+│ +    assert journal.settle_requests[-1].receipt.outcome is ReceiptOutcome.UNKNOWN
+│ +    assert executor.cancelled is True
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_authorization_with_wrong_invocation_id_is_refused() -> None:
+│ +    other = claim(invocation_id=UUID("00000000-0000-4000-8000-0000000000b1"))
+│ +    journal = ScriptedJournal(dispatch_claim=other, redeemed=redemption(other))
+│ +    executor = RecordingExecutor()
+│ +
+│ +    with pytest.raises(DurableEffectIntegrityError, match="invocation id"):
+│ +        await run(coordinator(journal, executor))
+│ +
+│ +    assert executor.calls == []
+│ +    assert journal.settle_requests == []
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_authorization_with_wrong_claim_id_is_refused() -> None:
+│ +    other = claim(claim_id=UUID("00000000-0000-4000-8000-0000000000b2"))
+│ +    journal = ScriptedJournal(dispatch_claim=other, redeemed=redemption(other))
+│ +    executor = RecordingExecutor()
+│ … omitted 80 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/durable-effect-coordinator.md
+│ @@ -26,7 +26,7 @@
+│  ```python
+│  coordinator = DurableEffectCoordinator(
+│      journal,                      # SQLiteEffectJournal (structural protocol)
+│ -    executor,                     # trusted SealedEffectExecutor (synchronous)
+│ +    executor,                     # trusted SealedEffectExecutor (natively async)
+│      settlement_allowance_seconds=5.0,
+│      cancellation=lambda: token.is_cancelled,
+│      monotone=None,                # loop.time by default
+│ docs/architecture/durable-effect-coordinator.md
+│ @@ -78,11 +78,15 @@
+│     exception can no longer prove absence of an external request, so the
+│     coordinator records a minimal `DISPATCH_UNCERTAIN` / `unknown` settlement on
+│     the reserved lane (or returns the typed unknown if that commit fails).
+│ -6. **Sealed executor.** `SealedEffectExecutor.execute(SealedDispatch)` runs
+│ -   synchronously, outside every SQL transaction, only after A and B confirmed.
+│ -   `SealedDispatch` repeats the redeemed claim digest, effect version, intent
+│ -   digest, approved target, exact operation, proposal digest, argument digest
+│ -   and idempotency reference.
+│ +6. **Sealed executor.** `SealedEffectExecutor.execute(SealedDispatch, deadline=...)`
+│ +   is a natively asynchronous host component invoked **outside every SQL
+│ +   transaction**, only after A and B confirmed, and only while the deadline and
+│ +   cancellation signal still permit it. `SealedDispatch` repeats the redeemed
+│ +   claim digest, effect version, intent digest, approved target, exact
+│ +   operation, proposal digest, argument digest and idempotency reference. Its
+│ +   await is bounded by the same absolute monotone `deadline`; a late task is
+│ +   cancelled and drained (or observed and detached after a short drain bound),
+│ +   and a caller cancellation cancels the executor task before propagating.
+│  7. **Transaction C.** The executor receipt is turned into a `SettlementReceipt`
+│     and committed by `settle_effect_attempt` (reserved lane) with
+│     `expected_attempt_state = REDEEMED` and the B-committed effect version. Only
+│ docs/architecture/durable-effect-coordinator.md
+│ @@ -95,14 +95,18 @@
+│  ## Deadline and settlement allowance
+│
+│  `deadline` is an absolute monotone value (`loop.time()` based), supplied once per
+│ -call. Authorization, redemption and dispatch admission must start inside it, and
+│ -a journal command that does not confirm inside it is abandoned with
+│ -`DurableEffectDeadlineExceeded` — which deliberately does not claim what was or
+│ -was not committed. Terminal settlement (and the pre-dispatch proof) may use one
+│ -finite grace of `settlement_allowance_seconds` beyond the deadline, because a
+│ -timeout or cancellation must still record its outcome; the default is 5 seconds
+│ -and the maximum is 60. The grace is a persistence allowance, never extra
+│ -dispatch time.
+│ +call, finite, and forwarded unchanged to the trusted executor. Authorization,
+│ +redemption, dispatch admission and the executor await must all start inside it,
+│ +and a journal command or executor that does not confirm inside it is abandoned
+│ +with `DurableEffectDeadlineExceeded` / a conservative `UNKNOWN` — a non-cooperative
+│ +task is cancelled and drained rather than allowed to hold the run past the
+│ +deadline. A coroutine is only created once its bound is known to be live, so an
+│ +already-expired call never leaks an unawaited coroutine; a non-finite deadline
+│ +fails closed before any write. Terminal settlement (and the pre-dispatch proof)
+│ +may use one finite grace of `settlement_allowance_seconds` beyond the deadline,
+│ +because a timeout or cancellation must still record its outcome; the default is
+│ +5 seconds and the maximum is 60. The grace is a persistence allowance, never
+│ +extra dispatch time.
+│
+│  ## Conservative readings
+│
+│ docs/architecture/durable-effect-coordinator.md
+│ @@ -119,13 +119,18 @@
+│    conservatively" rule rather than the coordinator's private knowledge.
+│  - An executor receipt claiming `PRE_DISPATCH_FAILED` after B is refused and
+│    downgraded to `UNKNOWN`; only the dedicated before-B proof may claim
+│ -  non-dispatch.
+│ +  non-dispatch. A malformed or wrong-typed return value is likewise never
+│ +  attributed as a result.
+│ +- A valid executor `UNKNOWN` receipt is recorded as unknown evidence and reported
+│ +  as `UNKNOWN`; it is never converted into `SETTLED`.
+│  - A failed C after a real dispatch returns `UNKNOWN` with
+│    `RECEIPT_NOT_RECORDED` and `uncertainty_recorded = False`; it never raises a
+│    success and never retries.
+│ -- The executor is synchronous. A host that needs an async runner must bound and
+│ -  seal it itself; this seam does not await arbitrary callables while a journal
+│ -  transaction is open (none is).
+│ +- The executor is natively asynchronous and is awaited, outside any transaction,
+│ +  under the same absolute deadline. The coordinator cancels and drains (or
+│ +  observes) a late task rather than awaiting arbitrary callables without a
+│ +  bound, and it re-raises a caller cancellation only after the conservative
+│ +  unknown is recorded.
+│
+│  ## Verified by tests
+│
+│ docs/architecture/durable-effect-coordinator.md
+│ @@ -151,6 +151,15 @@
+│    unknown), plus an uncommitted proof and an uncommitted unknown;
+│  - executor failure/timeout after B, an executor claiming pre-dispatch failure,
+│    and a settlement failure: all return typed unknown, never success;
+│ +- a hanging async executor bounded by the deadline (cancelled, one dispatch),
+│ +  and a real caller cancellation during dispatch that records the unknown and
+│ +  then propagates `CancelledError`;
+│ +- wrong invocation and claim identifiers in transaction A refused before
+│ +  dispatch;
+│ +- a malformed executor return and a valid executor `UNKNOWN` receipt both
+│ +  reported as typed `UNKNOWN`, never `SETTLED`;
+│ +- an expired deadline after redemption that never builds the executor coroutine,
+│ +  so no unawaited-coroutine warning is emitted;
+│  - the original retry grant is forwarded through the real writer and persisted;
+│  - settlement allowance validation (finite and bounded).
+│
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -12,7 +12,6 @@
+│  import gc
+│  import os
+│  import sqlite3
+│ -import time
+│  import warnings
+│  from collections.abc import AsyncGenerator, Callable
+│  from contextlib import asynccontextmanager
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -29,7 +29,6 @@
+│      DurableEffectCancelled,
+│      DurableEffectCoordinator,
+│      DurableEffectDeadlineExceeded,
+│ -    DurableEffectError,
+│      DurableEffectIntegrityError,
+│      DurableEffectResult,
+│      DurableEffectStatus,
+│ tests/unit/test_v1_durable_effect_coordinator.py
+│ @@ -59,7 +59,6 @@
+│      RetryAuthority,
+│      SettleAttemptReceipt,
+│      SettleAttemptRequest,
+│ -    SettlementReceipt,
+│      UncertaintyReason,
+│  )
+│  from yantra.storage.effect_sql import (
+Done. Followed the recovery delta: kept the existing dirty scaffolding, fixed the one concrete regression, added the required-delta tests, and updated the doc.
+
+What changed (only the three scoped files)
+- src/yantra/runtime/durable_effects.py
+  - Fixed `_dispatch` so a trusted executor that raises (e.g. `TimeoutError`) returns `None` and the caller records a conservative typed `UNKNOWN` instead of the exception escaping uncaught. This was the one real defect: `test_executor_failure_after_redemption_records_unknown` failed before the edit because `task.result()` was not guarded.
+  - Confirmed the async contract is already in place: natively-async executor, await bounded by the same absolute deadline, deadline forwarded to `execute`, late task cancelled/drained/observed, expired call builds no coroutine, non-finite deadline fails closed, A validates passed invocation/claim ids, B binds the exact returned claim, C validated before `SETTLED`, valid `UNKNOWN` receipt reported as typed `UNKNOWN` (never `SETTLED`).
+- tests/unit/test_v1_durable_effect_coordinator.py
+  - Removed three pre-existing unused imports flagged by Ruff (`time`, `DurableEffectError`, `SettlementReceipt`).
+  - Added `SequenceClock` and 7 focused tests: hanging async executor bounded by deadline (one dispatch, cancelled, `UNKNOWN`); real caller cancellation during dispatch (unknown committed, `CancelledError` propagated); wrong invocation id in A; wrong claim id in A; malformed executor return not attributed; valid `UNKNOWN` receipt reported unknown; expired-after-redemption path that never builds the coroutine, with a `warnings` assertion that no "never awaited" warning fired.
+- docs/architecture/durable-effect-coordinator.md
+  - Replaced stale "synchronous" descriptions with the natively-async, deadline-bounded behavior; documented coroutine-leak avoidance, valid-`UNKNOWN` handling, and the new test coverage.
+
+Verification actually run
+- `uv run pytest tests/unit/test_v1_durable_effect_coordinator.py -q` -> 23 passed (1.62s).
+- `uv run ruff check` on both .py files -> All checks passed.
+- `uv run ruff format --check` on both .py files -> 2 files already formatted.
+- `uv run pyright src/.../durable_effects.py tests/.../coordinator.py` -> 0 errors, 0 warnings, 0 informations.
+- Full suite intentionally skipped per recovery delta.
+
+Git
+- No commits, no staging, no push. Only the three scoped files touched; the many pre-existing dirty/untracked files were left untouched and `dream_build.md` was not modified by me.
+
+LANE NOTES (for orchestrator)
+- The prior EXIT=130 run had left a genuine bug, not just missing tests: an executor exception escaped `_dispatch` and bypassed the conservative-unknown path. The fix is a 3-line guarded `task.result()`; behavior for normal/slow/failing executors is otherwise unchanged.
+- The `SequenceClock` test depends on the exact monotone call order in `execute` (liveness, A bound, after-A, B bound, after-B, dispatch remaining). If the coordinator's call sequence changes, re-check `test_expired_deadline_after_redemption_never_builds_executor_coroutine` first.
+- Everything else in the A/B/C scaffolding was already correct against the required delta; no storage or effect-contract files were touched.
+
+session_id: local-1fb84797b401ed19e6b1bddaa12736793f0c9f5ef8812a3e05beb2fe59602c3e
+EXIT=0

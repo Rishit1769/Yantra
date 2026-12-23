@@ -1,0 +1,297 @@
+FORCE lane context-compiler fresh session (context limit)
+│ src/yantra/context/definitions.py
+│ @@ -383,8 +383,11 @@
+│        expiry), and re-verifies the canonical payload digest;
+│      * the host :class:`DefinitionAccessAuthority` is asked on every hit, even a
+│        repeat hit; a refusal discards the entry immediately;
+│ -    * expiry is evaluated against an injectable clock before any authority call,
+│ -      and expired entries are discarded;
+│ +    * listing (:meth:`keys`) applies the same expiry, digest lineage and live
+│ +      authority checks as a fetch, so a revoked or tampered definition is
+│ +      invisible to enumeration even before any fetch observes it;
+│ +    * expiry is evaluated against the injected host clock alone; the guarded API
+│ +      never accepts a caller-supplied ``now`` that could defeat expiry;
+│      * TTL is bounded by ``max_ttl_seconds`` at insertion time;
+│      * explicit invalidation by exact key or by grant/source/model/purpose
+│        dimensions removes matching entries, so revoked items also disappear from
+│ @@ -392,7 +395,15 @@
+│
+│      The accessor never stores an authorization decision, credential material or
+│      protected retrieved payload: only host-authored immutable definitions can be
+│ -    admitted, exactly as the underlying cache already requires.
+│ +    admitted, exactly as the underlying cache already requires. The underlying
+│ +    :class:`DefinitionCache` is an implementation detail, not a public handle:
+│ +    callers cannot reach around expiry or authorization through it.
+│ +
+│ +    The committed primitive keys entries by exact definition identity (owner,
+│ +    tenant, version, digest) only, so at most one live admission is retained per
+│ +    identity. ``put`` under a different admission replaces the previous admission
+│ +    for that identity (deterministic replacement rather than a second store);
+│ +    fetching with the replaced admission then looks like a miss.
+│      """
+│
+│      def __init__(
+│ src/yantra/context/definitions.py
+│ @@ -426,10 +426,6 @@
+│          self._authority = authority
+│          self._clock = clock or _utc_now
+│          self._max_ttl_seconds = max_ttl_seconds
+│ -
+│ -    @property
+│ -    def cache(self) -> DefinitionCache:
+│ -        return self._cache
+│
+│      @property
+│      def principal(self) -> Principal:
+│ src/yantra/context/definitions.py
+│ @@ -441,10 +441,9 @@
+│          payload: DefinitionPayload,
+│          *,
+│          admission: DefinitionAdmission,
+│ -        now: datetime | None = None,
+│      ) -> DefinitionEntry:
+│          """Admit a verified definition for reuse under one bounded admission."""
+│ -        current = self._now(now)
+│ +        current = self._current_time()
+│          if admission.expires_at <= current:
+│              raise ContextContractError("definition admission is already expired")
+│          if admission.expires_at - current > timedelta(seconds=self._max_ttl_seconds):
+│ @@ -456,14 +455,14 @@
+│          key: DefinitionKey,
+│          *,
+│          admission: DefinitionAdmission,
+│ -        now: datetime | None = None,
+│      ) -> DefinitionEntry | None:
+│          """Serve one admitted definition or return ``None`` exactly like a miss.
+│
+│          A wrong scope, a stale revision/grant/model/purpose binding, an expired
+│ -        admission, a digest mismatch or a refused authority all look identical to
+│ -        a missing entry. Refused or expired entries are removed, so they cannot be
+│ -        served or listed later.
+│ +        admission, a digest mismatch, an authority refusal or an authority error
+│ +        all look identical to a missing entry. Refused, expired, tampered or
+│ +        undeclinable entries are removed, so they cannot be served or listed
+│ +        later. No authority message or exception text reaches the caller.
+│          """
+│          if not key.belongs_to(self._cache.principal):
+│              return None
+│ @@ -473,27 +472,40 @@
+│          stored = entry.admission
+│          if stored is None or stored != admission:
+│              return None
+│ -        if stored.expires_at <= self._now(now):
+│ +        if stored.expires_at <= self._current_time():
+│              self._cache.discard(key)
+│              return None
+│          if definition_digest(entry.payload) != key.digest:
+│              self._cache.discard(key)
+│              return None
+│ -        if not self._authority.is_authorized(
+│ -            principal=self._cache.principal, key=key, admission=stored
+│ -        ):
+│ +        if not self._is_live(key, stored):
+│              self._cache.discard(key)
+│              return None
+│          return entry
+│
+│ -    def keys(self, *, now: datetime | None = None) -> tuple[DefinitionKey, ...]:
+│ +    def keys(self) -> tuple[DefinitionKey, ...]:
+│          """Return live admitted identities from least to most recently used.
+│
+│ -        Expired entries are pruned first. Entries inserted through the plain
+│ -        primitive API (no admission) are not exposed here.
+│ -        """
+│ -        self._prune(now)
+│ -        return tuple(entry.key for entry in self._cache.entries() if entry.admission is not None)
+│ +        Every listed entry passes the same expiry, canonical digest and live
+│ +        authority checks as a fetch, in that order, so an independently revoked
+│ +        grant is absent from listing before any fetch observes it. Expired,
+│ +        tampered, refused or undeclinable entries are pruned. Entries inserted
+│ +        through the plain primitive API (no admission) are not exposed here.
+│ +        """
+│ +        self._prune()
+│ +        retained: list[DefinitionKey] = []
+│ +        for entry in self._cache.entries():
+│ +            stored = entry.admission
+│ +            if stored is None:
+│ +                continue
+│ +            if definition_digest(entry.payload) != entry.key.digest:
+│ +                self._cache.discard(entry.key)
+│ +                continue
+│ +            if not self._is_live(entry.key, stored):
+│ +                self._cache.discard(entry.key)
+│ +                continue
+│ +            retained.append(entry.key)
+│ +        return tuple(retained)
+│ … omitted 3 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/context/definitions.py
+│ @@ -546,12 +546,12 @@
+│                  removed += 1
+│          return removed
+│
+│ -    def prune(self, *, now: datetime | None = None) -> int:
+│ +    def prune(self) -> int:
+│          """Discard every expired admitted entry; return how many were removed."""
+│ -        return self._prune(now)
+│ -
+│ -    def _prune(self, now: datetime | None) -> int:
+│ -        current = self._now(now)
+│ +        return self._prune()
+│ +
+│ +    def _prune(self) -> int:
+│ +        current = self._current_time()
+│          removed = 0
+│          for entry in self._cache.entries():
+│              stored = entry.admission
+│ @@ -561,8 +561,22 @@
+│                  removed += 1
+│          return removed
+│
+│ -    def _now(self, now: datetime | None) -> datetime:
+│ -        value = self._clock() if now is None else now
+│ +    def _is_live(self, key: DefinitionKey, admission: DefinitionAdmission) -> bool:
+│ +        """Ask the host authority once; any denial or error means no content.
+│ +
+│ +        A raising authority is treated as a refusal rather than propagated, so a
+│ +        host message, stack detail or authorization reason never reaches the
+│ +        caller. The caller then behaves exactly as for a missing entry.
+│ +        """
+│ +        try:
+│ +            return self._authority.is_authorized(
+│ +                principal=self._cache.principal, key=key, admission=admission
+│ +            )
+│ +        except Exception:  # noqa: BLE001 - failures must fail closed, not leak
+│ +            return False
+│ +
+│ +    def _current_time(self) -> datetime:
+│ +        value = self._clock()
+│          if value.tzinfo is None or value.utcoffset() is None:
+│              raise ContextContractError("the definition cache clock must be timezone-aware")
+│          return value
+│ tests/unit/test_v1_context_scoped_definition_cache.py
+│ @@ -4,18 +4,24 @@
+│
+│  * a served hit re-verifies the exact admission binding (grant ref/digest, source
+│    revision, model version, purpose) and consults the host authority every time;
+│ +* the guarded accessor exposes no underlying cache handle and accepts no
+│ +  per-call clock, so expiry cannot be defeated and authorization cannot be
+│ +  bypassed;
+│ +* listing applies the same expiry, lineage and live authorization checks as a
+│ +  fetch, so an independently revoked definition is absent from ``keys()`` before
+│ +  any fetch observes it;
+│  * wrong scope/tenant, stale revision/grant/model/purpose bindings, a tampered
+│ -  digest and an expired admission all behave exactly like a miss and remove the
+│ -  entry when discovered;
+│ -* revocation and expiry remove entries from hits and from listing, including the
+│ -  underlying cache;
+│ +  digest, an expired admission and an authority error all behave exactly like a
+│ +  miss and remove the entry when discovered, without leaking host messages;
+│  * entry/byte caps, digest verification and plain primitive behaviour are
+│ -  unchanged, and mutable caller copies cannot alter retained state.
+│ +  unchanged, one live admission is retained per definition identity, and mutable
+│ +  caller copies cannot alter retained state.
+│  """
+│
+│  from __future__ import annotations
+│
+│  from datetime import UTC, datetime, timedelta
+│ +from typing import Any, cast
+│  from uuid import UUID, uuid4
+│
+│  import pytest
+│ @@ -160,6 +166,8 @@
+│      assert first.admission == bound
+│      assert spy.calls == [key, key]
+│      assert scoped.keys() == (key,)
+│ +    # Listing repeats the live check rather than serving a cached decision.
+│ +    assert spy.calls == [key, key, key]
+│
+│
+│  def test_wrong_scope_and_tenant_never_hydrate() -> None:
+│ @@ -205,14 +213,35 @@
+│      assert spy.calls == [key]
+│
+│
+│ +def test_independent_revocation_is_invisible_to_listing_before_any_fetch() -> None:
+│ +    cache = DefinitionCache(principal())
+│ +    spy = AuthoritySpy()
+│ +    scoped = accessor(cache=cache, authority=spy)
+│ +    value = payload()
+│ +    key = key_for(value)
+│ +    bound = admission()
+│ +    scoped.put(key, value, admission=bound)
+│ +    assert scoped.keys() == (key,)
+│ +
+│ +    spy.allow = False
+│ +
+│ +    # Listing alone must observe the revocation and prune the entry first.
+│ +    assert scoped.keys() == ()
+│ +    assert cache.keys() == ()
+│ +    assert spy.calls == [key, key]
+│ +    # A later fetch cannot reach authority because the entry is already gone.
+│ +    assert scoped.fetch(key, admission=bound) is None
+│ +    assert spy.calls == [key, key]
+│ +
+│ +
+│  def test_revoked_entry_cannot_be_served_or_listed() -> None:
+│ +    cache = DefinitionCache(principal())
+│      spy = AuthoritySpy(allow=False)
+│ -    scoped = accessor(authority=spy)
+│ -    value = payload()
+│ -    key = key_for(value)
+│ -    bound = admission()
+│ -    scoped.put(key, value, admission=bound)
+│ -    assert scoped.keys() == (key,)
+│ +    scoped = accessor(cache=cache, authority=spy)
+│ +    value = payload()
+│ +    key = key_for(value)
+│ +    bound = admission()
+│ +    scoped.put(key, value, admission=bound)
+│
+│ … omitted 154 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_context_scoped_definition_cache.py
+│ @@ -316,7 +316,6 @@
+│
+│      # Without any override the injected clock alone governs expiry.
+│      assert scoped.fetch(key, admission=bound) is None
+│ -    assert untyped.__dict__ is not None
+│
+│
+│  def test_expired_or_overlong_admissions_are_refused_at_insertion() -> None:
+│ docs/architecture/context-compiler.md
+│ @@ -61,8 +61,10 @@
+│  `ScopedDefinitionCache` is the host accessor layered over that same bounded cache; it adds no second store. It binds one `DefinitionCache` and one host `DefinitionAccessAuthority`.
+│
+│  - Insertion requires a `DefinitionAdmission` naming the exact grant ref/digest, source revision, model/tokenizer version, purpose/destination and an absolute `expires_at`. It is metadata, never authority: the accessor stores it with the entry and nothing is inferred from it.
+│ -- Every served hit must present an admission identical to the stored one and is checked in this order: owner/tenant scope, exact binding match, expiry against an injectable clock, canonical digest recomputation, then the host authority. A wrong scope, stale grant/revision/model/purpose, expiry, digest mismatch or authority refusal all look exactly like a miss.
+│ -- The authority is consulted on every hit, including repeats; it is never cached. A refusal discards the entry, so a revoked definition can be served by neither a later hit nor the accessor listing, and it also disappears from the underlying cache keys.
+│ +- Every served hit must present an admission identical to the stored one and is checked in this order: owner/tenant scope, exact binding match, expiry against the injected host clock, canonical digest recomputation, then the host authority. A wrong scope, stale grant/revision/model/purpose, expiry, digest mismatch, authority refusal or authority error all look exactly like a miss. The guarded API accepts no per-call `now`, so a caller cannot defeat expiry; only the clock injected at construction is consulted.
+│ +- The authority is consulted on every hit, including repeats; it is never cached. A refusal or an exception discards the entry, so a revoked definition can be served by neither a later hit nor the accessor listing, and it also disappears from the underlying cache keys. Authority messages and exception text are never surfaced; the caller sees only absence.
+│ +- `keys()` applies the same expiry, canonical digest and live authority checks as `fetch()`, so an independently revoked or tampered definition is absent from listing even before any fetch observes it. The accessor exposes no handle to the underlying `DefinitionCache`; there is no way to enumerate or read around expiry, lineage or authorization.
+│ +- Because the committed primitive keys entries by exact definition identity `(owner_id, tenant_id, version, digest)`, at most one live admission is retained per identity. Inserting the same identity under a different admission deterministically replaces the prior admission rather than introducing a second store; a fetch with the replaced admission is a miss.
+│  - TTL is bounded at insertion: an already-expired admission is refused, and an expiry further than `max_ttl_seconds` (default `DEFAULT_DEFINITION_TTL_SECONDS`, ceiling `MAX_DEFINITION_TTL_SECONDS`) is refused.
+│  - Explicit invalidation by exact key or by grant/source-revision/model-version/purpose filter removes matching admitted entries; an empty invalidation call is refused. `prune()` drops expired entries. Plain entries inserted through `DefinitionCache.put` are untouched and are never served by the accessor.
+│  - Entry/byte caps, LRU eviction and digest verification are inherited unchanged; only host-authored immutable definitions are admitted, so no authorization decision, credential or protected retrieved payload enters the cache.
+Done. Summary below.
+
+Changed files (no staging, no commit):
+- src/yantra/context/definitions.py — ScopedDefinitionCache now uses only the injected host clock (`_current_time()`, caller `now` parameters removed from `put`/`fetch`/`keys`/`prune`); the raw `cache` property is gone; `keys()` runs the same expiry → digest-lineage → live-authority checks as `fetch()` and prunes denied/tampered entries; authority denials and exceptions (via `_is_live`) fail closed to a silent miss with no message surfaced; documented that the committed primitive retains one live admission per `(owner, tenant, version, digest)` identity, so a differently-admissioned `put` deterministically replaces the prior admission (no second store).
+- tests/unit/test_v1_context_scoped_definition_cache.py — new/updated red tests: listing observes independent revocation before any fetch; no public call accepts `now=` (TypeError via untyped call) and the host clock alone governs expiry; authority exception is a silent miss and never raises/leaks; listing re-verifies lineage and hides tampered entries; single-live-admission replacement semantics; existing scope/isolation/byte/entry tests adjusted to hold the primitive cache directly.
+- docs/architecture/context-compiler.md — §7.5 bullets updated: injected clock only, no per-call override, no primitive handle, `keys()` does full live recheck, denial/exception is absence, single-admission identity limitation.
+
+Verification actually run:
+- `ruff check` + `ruff format --check` on the two Python files: All checks passed / 2 files already formatted.
+- `pyright` (full include=src): 0 errors, 0 warnings, 0 informations.
+- `pytest` scoped/cache/compiler files: 54 passed.
+- `pytest tests/unit/test_v1_context_scoped_definition_cache.py`: 17 passed.
+- `pytest tests/unit -k "context or definition or compiler"`: 138 passed.
+- Full `pytest -q`: 2604 passed, 3 failed, 6 skipped (failures are in untracked tests/unit/test_v1_skill_supplements.py — another lane's draft, untouched here). Repo-wide `ruff check .` also flags one pre-existing E501 in that same untracked file; the two files changed here pass.
+
+LANE NOTES:
+- `DefinitionCache` primitive unchanged; scoped accessor adds no store and no cached decisions.
+- Known limitation documented, not silently changed: admission dimensions (grant/revision/model/purpose/expiry) are not part of the committed primitive key, so concurrent admissions for one definition identity collapse to the latest put. Implementing exact composite identity would require changing the committed primitive or adding a second store, so the conservative reading is documented replacement semantics.
+- Authority errors now fail closed (previous draft propagated); this is a deliberate behavioral change per brief and covered by test.
+- Full-suite failures are out of scope and belong to the skill-supplements lane.
+
+session_id: local-972a3583d1acfd16edcaab9a2d95ad61980842503ef4abbb0c8c5c0e688367ac
+EXIT=0

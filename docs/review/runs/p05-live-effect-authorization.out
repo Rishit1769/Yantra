@@ -1,0 +1,952 @@
+FORCE lane effect-recovery fresh session (context limit)
+│ src/yantra/storage/effect_contract.py
+│ @@ -169,6 +169,19 @@
+│      str,
+│      Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$"),
+│  ]
+│ +
+│ +
+│ +def canonical_operation(proposal: GrantProposal) -> OperationName:
+│ +    """Return the exact operation an approved proposal authorizes.
+│ +
+│ +    The binding is the trusted proposal's ``tool_name`` verbatim. YANTRA never
+│ +    translates, aliases or maps an operation from caller input or from an enum,
+│ +    so the logical effect's ``operation`` must equal this string byte-for-byte
+│ +    before transaction A may persist it. A proposal naming ``mail.create_draft``
+│ +    authorizes exactly that operation and nothing adjacent such as
+│ +    ``mail.send``.
+│ +    """
+│ +    return proposal.tool_name
+│
+│
+│  _EFFECT_TRANSITIONS: Final[Mapping[EffectState, frozenset[EffectState]]] = {
+│ src/yantra/storage/effect_contract.py
+│ @@ -753,6 +753,10 @@
+│              raise ValueError("proposal account does not match the effect binding")
+│          if self.proposal.effect_class is not self.effect.effect_class:
+│              raise ValueError("proposal effect class does not match the logical effect")
+│ +        if self.effect.target != self.proposal.resource:
+│ +            raise ValueError("logical effect target does not match the approved proposal resource")
+│ +        if self.effect.operation != canonical_operation(self.proposal):
+│ +            raise ValueError("logical effect operation does not match the approved proposal tool")
+│          if self.authorized_at >= self.lease_fence.expires_at:
+│              raise ValueError("lease fence is expired at authorization")
+│          if self.authorized_at >= self.approval.expires_at:
+│ src/yantra/storage/effect_sql.py
+│ @@ -4,8 +4,11 @@
+│  call. In one ``BEGIN IMMEDIATE`` transaction it:
+│
+│  * verifies the authenticated principal against the owner/tenant effect binding;
+│ -* rejects caller-authored clock drift and a stale policy version or authority
+│ -  epoch by comparing the request with a host-trusted ``TrustedAuthority``;
+│ +* samples the host clock and live policy/version inside the write transaction and
+│ +  rejects a caller clock ahead of it, so a pre-lock snapshot cannot be aged and a
+│ +  caller cannot back-date an expiry;
+│ +* rejects a logical effect whose target or operation is not the exact approved
+│ +  proposal resource and tool name before any approval is consumed;
+│  * verifies the supplied lease fence against the host-recorded live lease,
+│    including its policy/epoch stamp and expiry relative to the trusted clock;
+│  * compares the stored effect digest, policy version, authority epoch, attempt
+│ src/yantra/storage/effect_sql.py
+│ @@ -45,11 +45,14 @@
+│  never mints a second dispatch permit: the attempt CAS loses and the caller gets
+│  a typed conflict, while the already-persisted outbound intent remains readable
+│  for recovery. Every authoritative read (lease, effect, attempt) is sampled
+│ -inside the one write transaction; transaction A samples its lease the same way,
+│ -so a lease or state change committed between an out-of-band read and the
+│ -transaction cannot be smuggled in. The trusted clock is injected for tests and
+│ -is the authority for every expiry decision; ``redeemed_at`` may not be in the
+│ -future relative to it.
+│ +inside the one write transaction; transaction A also samples its clock,
+│ +policy and epoch under the same ``BEGIN IMMEDIATE`` lock, so a snapshot taken
+│ +before the lock cannot be aged by lock contention and a state change committed
+│ +between an out-of-band read and the transaction cannot be smuggled in. Both
+│ +samplers are host-local and bounded: they read process state only and never
+│ +perform I/O. The trusted clock is injected for tests and is the authority for
+│ +every expiry decision; the caller-supplied ``authorized_at`` / ``redeemed_at``
+│ +may not be in the future relative to it and never extends an expiry.
+│
+│  Only typed metadata and canonical digests are persisted. The raw claim, raw
+│  arguments and credential payloads never reach the database. A failure at any
+│ src/yantra/storage/effect_sql.py
+│ @@ -137,6 +137,7 @@
+│      SettlementConflict,
+│      SettlementReceipt,
+│      UncertaintyReason,
+│ +    canonical_operation,
+│      require_attempt_transition,
+│      require_effect_transition,
+│      settlement_is_exact_replay,
+│ src/yantra/storage/effect_sql.py
+│ @@ -487,10 +487,31 @@
+│              raise
+│
+│
+│ +def _require_exact_effect_binding(request: AuthorizeAttemptRequest) -> None:
+│ +    """Refuse an effect whose target or operation is not the approved proposal.
+│ +
+│ +    The trusted ``GrantProposal`` is the authority for what may be dispatched:
+│ +    its ``resource`` is the exact target and its ``tool_name`` (through
+│ +    ``canonical_operation``) is the exact operation. Any other target, or an
+│ +    operation reached by translating caller input, is denied before the
+│ +    transaction starts, so no approval is consumed and no intent is ever built.
+│ +    """
+│ +    effect = request.effect
+│ +    if effect.target != request.proposal.resource:
+│ +        raise EffectJournalDenied("effect target does not match the approved proposal resource")
+│ +    if effect.operation != canonical_operation(request.proposal):
+│ +        raise EffectJournalDenied("effect operation does not match the approved proposal tool")
+│ +
+│ +
+│  def _require_trusted_authority(request: AuthorizeAttemptRequest, trusted: TrustedAuthority) -> None:
+│ -    """Reject caller-authored time drift and a stale policy version or epoch."""
+│ -    if request.authorized_at != trusted.now:
+│ -        raise EffectJournalDenied("authorization time does not match the trusted clock")
+│ +    """Reject a caller clock ahead of the host clock and a stale policy or epoch.
+│ +
+│ +    ``authorized_at`` is preserved in the request digest for audit, but it is
+│ +    never trusted for expiry: a back-dated caller time cannot satisfy the
+│ +    approval, fence or live-policy checks below, which all use ``trusted.now``.
+│ +    """
+│ +    if request.authorized_at > trusted.now:
+│ +        raise EffectJournalDenied("authorization time is ahead of the trusted clock")
+│      binding = request.effect.binding
+│      if binding.policy_version != trusted.policy_version:
+│          raise EffectJournalDenied("effect policy version is stale")
+│ src/yantra/storage/effect_sql.py
+│ @@ -584,6 +584,7 @@
+│      request: AuthorizeAttemptRequest,
+│      invocation_id: UUID,
+│      claim_id: UUID,
+│ +    now: datetime,
+│  ) -> int:
+│      """Insert a new effect or advance an existing one; return the attempt sequence."""
+│      expected = request.effect
+│ @@ -594,7 +595,7 @@
+│          " FROM effect_journal_effect WHERE owner_id = ? AND effect_id = ?",
+│          (str(binding.owner_id), str(expected.effect_id)),
+│      )
+│ -    now_text = _utc_text(request.authorized_at)
+│ +    now_text = _utc_text(now)
+│
+│      if row is None:
+│          if request.expected_version != 0 or expected.state is not EffectState.PROPOSED:
+│ src/yantra/storage/effect_sql.py
+│ @@ -864,6 +864,7 @@
+│      connection: sqlite3.Connection,
+│      request: AuthorizeAttemptRequest,
+│      claim: DispatchClaim,
+│ +    now: datetime,
+│  ) -> None:
+│      binding = request.effect.binding
+│      connection.execute(
+│ src/yantra/storage/effect_sql.py
+│ @@ -892,8 +892,8 @@
+│              str(request.approval.approval_id),
+│              request.approval.version,
+│              request.digest(),
+│ -            _utc_text(request.authorized_at),
+│ -            _utc_text(request.authorized_at),
+│ +            _utc_text(now),
+│ +            _utc_text(now),
+│          ),
+│      )
+│
+│ src/yantra/storage/effect_sql.py
+│ @@ -986,6 +986,7 @@
+│      connection: sqlite3.Connection,
+│      request: AuthorizeAttemptRequest,
+│      invocation_id: UUID,
+│ +    now: datetime,
+│  ) -> int:
+│      return _append_event(
+│          connection,
+│ @@ -994,7 +995,7 @@
+│          invocation_id=invocation_id,
+│          kind=_AUTHORIZED_EVENT_KIND,
+│          evidence_digest=request.digest(),
+│ -        created_at=request.authorized_at,
+│ +        created_at=now,
+│      )
+│
+│
+│ src/yantra/storage/effect_sql.py
+│ @@ -1006,23 +1006,32 @@
+│      request: AuthorizeAttemptRequest,
+│      invocation_id: UUID,
+│      claim_id: UUID,
+│ -    trusted: TrustedAuthority,
+│ +    sample_authority: Callable[[], TrustedAuthority],
+│  ) -> AuthorizeAttemptReceipt:
+│      """Commit transaction A and return the authorized attempt and claim shape.
+│
+│ -    ``trusted`` supplies the host clock and live policy/epoch so caller-authored
+│ -    timestamps or authority values cannot weaken expiry or staleness checks.
+│ -    ``invocation_id`` and ``claim_id`` are trusted host-generated identifiers;
+│ -    the persisted claim digest is re-derived from them and must match before
+│ -    commit. On any failure nothing is consumed and no journal row is written.
+│ +    ``sample_authority`` is a host-local, bounded sampler returning the current
+│ +    ``TrustedAuthority`` (clock, live policy version and authority epoch). It is
+│ +    called after ``BEGIN IMMEDIATE`` acquires the write lock, so a sample taken
+│ +    before lock contention cannot be aged past an approval or lease expiry. The
+│ +    caller's ``authorized_at`` is kept in the request digest for audit but is
+│ +    only checked against the sampled clock (never in its future); every persisted
+│ +    timestamp and the claim expiry derive from the sampled clock and the
+│ +    persisted approval/lease bounds. ``invocation_id`` and ``claim_id`` are
+│ +    trusted host-generated identifiers; the persisted claim digest is re-derived
+│ +    from them and must match before commit. On any failure nothing is consumed
+│ +    and no journal row is written.
+│      """
+│      binding = request.effect.binding
+│      if principal.owner_id != binding.owner_id or principal.tenant_id != binding.tenant_id:
+│          raise EffectJournalDenied("authenticated principal does not own the effect journal scope")
+│ -    _require_trusted_authority(request, trusted)
+│ +    _require_exact_effect_binding(request)
+│
+│      try:
+│          with _immediate_transaction(connection):
+│ +            trusted = sample_authority()
+│ +            _require_trusted_authority(request, trusted)
+│ +            now = trusted.now
+│              _require_live_lease(connection, request, trusted)
+│              if request.effect.current_attempt_sequence >= 1:
+│                  _require_retry_basis(
+│ @@ -1031,7 +1040,9 @@
+│                      trusted,
+│                      request.effect.current_attempt_sequence + 1,
+│                  )
+│ -            attempt_sequence = _prepare_effect(connection, request, invocation_id, claim_id)
+│ +            attempt_sequence = _prepare_effect(
+│ +                connection, request, invocation_id, claim_id, now
+│ +            )
+│              approval_expires_at = _consume_or_confirm_approval(
+│                  connection, request, attempt_sequence, invocation_id, trusted
+│              )
+│ @@ -1040,12 +1051,14 @@
+│                  invocation_id,
+│                  claim_id,
+│                  attempt_sequence,
+│ -                trusted.now,
+│ +                now,
+│                  approval_expires_at,
+│              )
+│ -            _insert_attempt(connection, request, claim)
+│ +            _insert_attempt(connection, request, claim, now)
+│              _verify_persisted_claim(connection, request, claim)
+│ -            event_sequence = _append_authorization_event(connection, request, invocation_id)
+│ +            event_sequence = _append_authorization_event(
+│ +                connection, request, invocation_id, now
+│ +            )
+│              receipt = AuthorizeAttemptReceipt(
+│                  committed_version=request.expected_version + 1,
+│                  effect_state=EffectState.AUTHORIZED,
+│ @@ -1055,8 +1068,8 @@
+│                      sequence=claim.attempt_sequence,
+│                      state=AttemptState.CLAIMED,
+│                      claim_digest=claim.digest(),
+│ -                    recorded_at=request.authorized_at,
+│ -                    updated_at=request.authorized_at,
+│ +                    recorded_at=now,
+│ +                    updated_at=now,
+│                  ),
+│                  claim=claim,
+│ … omitted 1 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_effect_sql_authorize.py
+│ @@ -343,7 +343,7 @@
+│          request=request(),
+│          invocation_id=INVOCATION,
+│          claim_id=CLAIM_ID,
+│ -        trusted=trusted(),
+│ +        sample_authority=trusted,
+│      )
+│
+│      assert isinstance(receipt, AuthorizeAttemptReceipt)
+│ @@ -395,7 +395,7 @@
+│          request=request(),
+│          invocation_id=INVOCATION,
+│          claim_id=CLAIM_ID,
+│ -        trusted=trusted(),
+│ +        sample_authority=trusted,
+│      )
+│
+│      approval_row = rows(connection, "effect_journal_approval")[0]
+│ @@ -414,7 +414,7 @@
+│              request=request(),
+│              invocation_id=INVOCATION,
+│              claim_id=CLAIM_ID,
+│ -            trusted=trusted(),
+│ +            sample_authority=trusted,
+│          )
+│      assert rows(connection, "effect_journal_effect") == []
+│      assert rows(connection, "effect_journal_approval")[0]["state"] == "granted"
+│ @@ -431,7 +431,7 @@
+│              request=request(),
+│              invocation_id=INVOCATION,
+│              claim_id=CLAIM_ID,
+│ -            trusted=trusted(),
+│ +            sample_authority=trusted,
+│          )
+│      assert rows(connection, "effect_journal_attempt") == []
+│      assert rows(connection, "effect_journal_approval")[0]["state"] == "granted"
+│ @@ -463,7 +463,7 @@
+│          request=request(),
+│          invocation_id=INVOCATION,
+│          claim_id=CLAIM_ID,
+│ -        trusted=trusted(),
+│ +        sample_authority=trusted,
+│      )
+│      settle_pre_dispatch_failure(connection)
+│      seed_retry_authority(connection)
+│ @@ -480,7 +480,7 @@
+│              request=request(effect_model=stale, expected_version=1, retry=retry_authority()),
+│              invocation_id=SECOND_INVOCATION,
+│              claim_id=SECOND_CLAIM_ID,
+│ -            trusted=trusted(),
+│ +            sample_authority=trusted,
+│          )
+│      assert len(rows(connection, "effect_journal_attempt")) == 1
+│
+│ @@ -513,7 +513,7 @@
+│              request=wrong_fence,
+│              invocation_id=INVOCATION,
+│              claim_id=CLAIM_ID,
+│ -            trusted=trusted(),
+│ +            sample_authority=trusted,
+│          )
+│      assert rows(connection, "effect_journal_effect") == []
+│
+│ @@ -529,7 +529,7 @@
+│              request=request(),
+│              invocation_id=INVOCATION,
+│              claim_id=CLAIM_ID,
+│ -            trusted=trusted(),
+│ +            sample_authority=trusted,
+│          )
+│      assert rows(connection, "effect_journal_effect") == []
+│
+│ @@ -547,7 +547,7 @@
+│              request=request(),
+│              invocation_id=INVOCATION,
+│              claim_id=CLAIM_ID,
+│ -            trusted=trusted(),
+│ +            sample_authority=trusted,
+│          )
+│ … omitted 164 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_effect_sql_authorize.py
+│ @@ -448,7 +448,7 @@
+│              request=request(),
+│              invocation_id=INVOCATION,
+│              claim_id=CLAIM_ID,
+│ -            trusted=trusted(epoch=4),
+│ +            sample_authority=lambda: trusted(epoch=4),
+│          )
+│      assert rows(connection, "effect_journal_effect") == []
+│      assert rows(connection, "effect_journal_approval")[0]["state"] == "granted"
+│ tests/unit/test_v1_effect_sql_authorize.py
+│ @@ -496,7 +496,7 @@
+│              request=request(authorized_at=T0),
+│              invocation_id=INVOCATION,
+│              claim_id=CLAIM_ID,
+│ -            trusted=trusted(now=T_LATER),
+│ +            sample_authority=lambda: trusted(now=T_LATER),
+│          )
+│      assert rows(connection, "effect_journal_effect") == []
+│
+│ tests/unit/test_v1_effect_sql_authorize.py
+│ @@ -109,7 +109,7 @@
+│
+│  def proposal(**overrides: object) -> GrantProposal:
+│      values: dict[str, object] = {
+│ -        "tool_name": "mail.send",
+│ +        "tool_name": "mail.create_draft",
+│          "tool_version": 1,
+│          "effect_class": EffectClass.EXTERNAL_WRITE,
+│          "required_scopes": frozenset({SCOPE}),
+│ tests/unit/test_v1_effect_sql_authorize.py
+│ @@ -60,7 +60,7 @@
+│
+│  POLICY = "v1"
+│  ACCOUNT = "synthetic-account"
+│ -SCOPE = "mail.send"
+│ +SCOPE = "mail.draft.create"
+│  DIGEST_A = "a" * 64
+│  DIGEST_B = "b" * 64
+│  DIGEST_C = "c" * 64
+│ tests/unit/test_v1_effect_sql_authorize.py
+│ @@ -155,7 +155,7 @@
+│          binding=binding(**(binding_overrides or {})),
+│          effect_class=EffectClass.EXTERNAL_WRITE,
+│          target=RESOURCE,
+│ -        operation="send_draft",
+│ +        operation="mail.create_draft",
+│          proposal_digest=proposal_digest(candidate, POLICY),
+│          idempotency_reference=DIGEST_B,
+│          state=state,
+│ tests/unit/test_v1_effect_sql_redeem.py
+│ @@ -264,7 +264,7 @@
+│          ),
+│          invocation_id=INVOCATION,
+│          claim_id=CLAIM_ID,
+│ -        trusted=trusted(now=authorized_at),
+│ +        sample_authority=lambda: trusted(now=authorized_at),
+│      )
+│
+│
+│ tests/unit/test_v1_effect_sql_redeem.py
+│ @@ -109,7 +109,7 @@
+│
+│  def proposal(**overrides: object) -> GrantProposal:
+│      values: dict[str, object] = {
+│ -        "tool_name": "mail.send",
+│ +        "tool_name": "mail.create_draft",
+│          "tool_version": 1,
+│          "effect_class": EffectClass.EXTERNAL_WRITE,
+│          "required_scopes": frozenset({SCOPE}),
+│ tests/unit/test_v1_effect_sql_redeem.py
+│ @@ -61,7 +61,7 @@
+│
+│  POLICY = "v1"
+│  ACCOUNT = "synthetic-account"
+│ -SCOPE = "mail.send"
+│ +SCOPE = "mail.draft.create"
+│  DIGEST_A = "a" * 64
+│  DIGEST_B = "b" * 64
+│  T0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│ tests/unit/test_v1_effect_sql_redeem.py
+│ @@ -149,7 +149,7 @@
+│          binding=binding(),
+│          effect_class=EffectClass.EXTERNAL_WRITE,
+│          target=RESOURCE,
+│ -        operation="send_draft",
+│ +        operation="mail.create_draft",
+│          proposal_digest=proposal_digest(candidate, POLICY),
+│          idempotency_reference=DIGEST_B,
+│          state=EffectState.PROPOSED,
+│ tests/unit/test_v1_effect_sql_settle.py
+│ @@ -226,7 +226,7 @@
+│          request=authorize_request(),
+│          invocation_id=INVOCATION,
+│          claim_id=CLAIM_ID,
+│ -        trusted=trusted(now=T0),
+│ +        sample_authority=lambda: trusted(now=T0),
+│      )
+│
+│
+│ tests/unit/test_v1_effect_sql_settle.py
+│ @@ -117,7 +117,7 @@
+│
+│  def proposal(**overrides: object) -> GrantProposal:
+│      values: dict[str, object] = {
+│ -        "tool_name": "mail.send",
+│ +        "tool_name": "mail.create_draft",
+│          "tool_version": 1,
+│          "effect_class": EffectClass.EXTERNAL_WRITE,
+│          "required_scopes": frozenset({SCOPE}),
+│ tests/unit/test_v1_effect_sql_settle.py
+│ @@ -68,7 +68,7 @@
+│
+│  POLICY = "v1"
+│  ACCOUNT = "synthetic-account"
+│ -SCOPE = "mail.send"
+│ +SCOPE = "mail.draft.create"
+│  DIGEST_A = "a" * 64
+│  DIGEST_B = "b" * 64
+│  DIGEST_C = "c" * 64
+│ tests/unit/test_v1_effect_sql_settle.py
+│ @@ -157,7 +157,7 @@
+│          binding=binding(),
+│          effect_class=EffectClass.EXTERNAL_WRITE,
+│          target=RESOURCE,
+│ -        operation="send_draft",
+│ +        operation="mail.create_draft",
+│          proposal_digest=proposal_digest(candidate, POLICY),
+│          idempotency_reference=DIGEST_B,
+│          state=EffectState.PROPOSED,
+│ tests/unit/test_v1_effect_contract.py
+│ @@ -69,7 +69,7 @@
+│
+│  POLICY = "v1"
+│  ACCOUNT = "synthetic-account"
+│ -SCOPE = "mail.send"
+│ +SCOPE = "mail.draft.create"
+│  DIGEST_A = "a" * 64
+│  DIGEST_B = "b" * 64
+│  EVIDENCE = "c" * 64
+│ tests/unit/test_v1_effect_contract.py
+│ @@ -96,7 +96,7 @@
+│
+│  def proposal(**overrides: object) -> GrantProposal:
+│      values: dict[str, object] = {
+│ -        "tool_name": "mail.send",
+│ +        "tool_name": "mail.create_draft",
+│          "tool_version": 1,
+│          "effect_class": EffectClass.EXTERNAL_WRITE,
+│          "required_scopes": frozenset({SCOPE}),
+│ tests/unit/test_v1_effect_contract.py
+│ @@ -139,7 +139,7 @@
+│          "binding": binding(),
+│          "effect_class": EffectClass.EXTERNAL_WRITE,
+│          "target": RESOURCE,
+│ -        "operation": "send_draft",
+│ +        "operation": "mail.create_draft",
+│          "proposal_digest": proposal_digest(candidate, POLICY),
+│          "idempotency_reference": None,
+│          "state": EffectState.PROPOSED,
+│ tests/unit/test_v1_effect_contract.py
+│ @@ -618,7 +618,7 @@
+│              attempt_sequence=1,
+│              claim_digest=issued.digest(),
+│              target=RESOURCE,
+│ -            operation="send_draft",
+│ +            operation="mail.create_draft",
+│              idempotency_reference=DIGEST_B,
+│              created_at=T0,
+│          ),
+│ tests/unit/test_v1_effect_sql_authorize.py
+│ @@ -67,8 +67,10 @@
+│  T0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│  T_EXPIRES = datetime(2026, 1, 1, 12, 5, tzinfo=UTC)
+│  T_LATER = datetime(2026, 1, 1, 12, 10, tzinfo=UTC)
+│ +T_END = datetime(2026, 1, 1, 12, 30, tzinfo=UTC)
+│
+│  RESOURCE = CanonicalResource(kind=ResourceKind.MAIL_DRAFT, identifier="draft-0001")
+│ +OTHER_RESOURCE = CanonicalResource(kind=ResourceKind.MAIL_DRAFT, identifier="draft-0002")
+│
+│
+│  def connect(path: Path) -> sqlite3.Connection:
+│ tests/unit/test_v1_effect_sql_authorize.py
+│ @@ -149,6 +149,8 @@
+│      effect_id: UUID = EFFECT,
+│      state: EffectState = EffectState.PROPOSED,
+│      sequence: int = 0,
+│ +    target: CanonicalResource = RESOURCE,
+│ +    operation: str = "mail.create_draft",
+│      binding_overrides: dict[str, object] | None = None,
+│  ) -> LogicalEffect:
+│      candidate = proposal()
+│ @@ -156,8 +158,8 @@
+│          effect_id=effect_id,
+│          binding=binding(**(binding_overrides or {})),
+│          effect_class=EffectClass.EXTERNAL_WRITE,
+│ -        target=RESOURCE,
+│ -        operation="mail.create_draft",
+│ +        target=target,
+│ +        operation=operation,
+│          proposal_digest=proposal_digest(candidate, POLICY),
+│          idempotency_reference=DIGEST_B,
+│          state=state,
+│ tests/unit/test_v1_effect_sql_authorize.py
+│ @@ -5,7 +5,7 @@
+│  import sqlite3
+│  import threading
+│  from collections.abc import Iterator
+│ -from datetime import UTC, datetime
+│ +from datetime import UTC, datetime, timedelta
+│  from pathlib import Path
+│  from uuid import UUID
+│
+│ tests/unit/test_v1_effect_sql_authorize.py
+│ @@ -335,6 +335,10 @@
+│      return list(connection.execute(f"SELECT * FROM {table}").fetchall())
+│
+│
+│ +def timestamp(value: str) -> datetime:
+│ +    return datetime.fromisoformat(value)
+│ +
+│ +
+│  def test_successful_authorization_persists_typed_metadata_only(
+│      connection: sqlite3.Connection, db_path: Path
+│  ) -> None:
+│ tests/unit/test_v1_effect_sql_authorize.py
+│ @@ -493,20 +493,167 @@
+│      assert len(rows(connection, "effect_journal_attempt")) == 1
+│
+│
+│ -def test_caller_authored_time_drift_is_denied(connection: sqlite3.Connection) -> None:
+│ -    seed_lease(connection)
+│ -    seed_approval(connection)
+│ -
+│ -    with pytest.raises(EffectJournalDenied, match="trusted clock"):
+│ -        authorize_effect_attempt(
+│ -            connection,
+│ -            principal=principal(),
+│ -            request=request(authorized_at=T0),
+│ +def test_authority_is_sampled_inside_the_write_transaction(
+│ +    connection: sqlite3.Connection,
+│ +) -> None:
+│ +    seed_lease(connection, expires_at=T_END)
+│ +    seed_approval(connection)
+│ +    sampled_at = T0 + timedelta(seconds=1)
+│ +
+│ +    def sample() -> TrustedAuthority:
+│ +        assert connection.in_transaction
+│ +        return trusted(now=sampled_at)
+│ +
+│ +    candidate = request().model_copy(update={"lease_fence": fence(expires_at=T_END)})
+│ +    receipt = authorize_effect_attempt(
+│ +        connection,
+│ +        principal=principal(),
+│ +        request=candidate,
+│ +        invocation_id=INVOCATION,
+│ +        claim_id=CLAIM_ID,
+│ +        sample_authority=sample,
+│ +    )
+│ +
+│ +    assert receipt.claim.issued_at == sampled_at
+│ +    assert receipt.attempt.recorded_at == sampled_at
+│ +    effect_row = rows(connection, "effect_journal_effect")[0]
+│ +    assert timestamp(effect_row["created_at"]) == sampled_at
+│ +    assert timestamp(effect_row["updated_at"]) == sampled_at
+│ +    attempt_row = rows(connection, "effect_journal_attempt")[0]
+│ +    assert timestamp(attempt_row["recorded_at"]) == sampled_at
+│ +    assert timestamp(attempt_row["claim_issued_at"]) == sampled_at
+│ +    event_row = rows(connection, "effect_journal_event")[0]
+│ +    assert timestamp(event_row["created_at"]) == sampled_at
+│ +
+│ +    # The caller-authored request time stays inside the request digest for
+│ +    # audit, even though persisted timing comes from the sampled clock.
+│ +    assert candidate.authorized_at == T0
+│ +    assert attempt_row["authorization_digest"] == candidate.digest()
+│ +    assert event_row["evidence_digest"] == candidate.digest()
+│ +
+│ +
+│ +def test_caller_time_ahead_of_the_trusted_clock_is_denied(
+│ +    connection: sqlite3.Connection,
+│ +) -> None:
+│ +    seed_lease(connection)
+│ +    seed_approval(connection)
+│ +    future = request().model_copy(update={"authorized_at": T_LATER})
+│ +
+│ +    with pytest.raises(EffectJournalDenied, match="ahead of the trusted clock"):
+│ +        authorize_effect_attempt(
+│ +            connection,
+│ +            principal=principal(),
+│ +            request=future,
+│ +            invocation_id=INVOCATION,
+│ +            claim_id=CLAIM_ID,
+│ +            sample_authority=trusted,
+│ +        )
+│ +    assert rows(connection, "effect_journal_effect") == []
+│ +    assert rows(connection, "effect_journal_approval")[0]["state"] == "granted"
+│ +
+│ +
+│ +def test_backdated_request_cannot_revive_an_expired_approval(
+│ +    connection: sqlite3.Connection,
+│ +) -> None:
+│ +    seed_lease(connection, expires_at=T_END)
+│ +    seed_approval(connection, expires_at=T_EXPIRES)
+│ +    backdated = request().model_copy(update={"lease_fence": fence(expires_at=T_END)})
+│ +
+│ … omitted 98 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_effect_contract.py
+│ @@ -39,6 +39,7 @@
+│      UncertaintyReason,
+│      approval_transition_allowed,
+│      attempt_transition_allowed,
+│ +    canonical_operation,
+│      claim_transition_allowed,
+│      effect_contract_digest,
+│      effect_transition_allowed,
+│ tests/unit/test_v1_effect_contract.py
+│ @@ -662,6 +662,24 @@
+│          authorize_request(effect=retrying, retry_authority=authority)
+│
+│
+│ +def test_canonical_operation_is_the_exact_proposal_tool_name() -> None:
+│ +    assert canonical_operation(proposal()) == "mail.create_draft"
+│ +    # No alias table or enum translation: a send-like tool stays send-like and
+│ +    # never maps onto the draft-creation operation.
+│ +    assert canonical_operation(proposal(tool_name="mail.send")) == "mail.send"
+│ +
+│ +
+│ +def test_authorize_request_rejects_a_target_outside_the_proposal() -> None:
+│ +    other = CanonicalResource(kind=ResourceKind.MAIL_DRAFT, identifier="draft-0002")
+│ +    with pytest.raises(ValidationError, match="target does not match"):
+│ +        authorize_request(effect=logical_effect(target=other))
+│ +
+│ +
+│ +def test_authorize_request_rejects_a_translated_operation() -> None:
+│ +    with pytest.raises(ValidationError, match="operation does not match"):
+│ +        authorize_request(effect=logical_effect(operation="send_draft"))
+│ +
+│ +
+│  def test_batch_continuation_is_bounded_to_known_positions() -> None:
+│      continuation = BatchContinuation(
+│          run_id=RUN,
+│ src/yantra/storage/effect_sql.py
+│ @@ -187,10 +187,13 @@
+│      """Host-trusted clock plus live policy version and authority epoch.
+│
+│      ``now`` must come from the host clock and ``policy_version`` /
+│ -    ``authority_epoch`` from the host's live policy state. Transaction A never
+│ -    trusts the timestamps or authority values carried inside a caller-built
+│ -    ``AuthorizeAttemptRequest``, so a caller cannot back-date an expiry or claim
+│ -    an obsolete epoch.
+│ +    ``authority_epoch`` from the host's live policy state. Transactions A and B
+│ +    call a host-local, bounded sampler for this value *after* acquiring the
+│ +    write lock, so a sample taken before lock contention cannot be aged past an
+│ +    approval, lease or claim expiry. The caller-authored ``authorized_at`` /
+│ +    ``redeemed_at`` values are never trusted for expiry: a back-dated request
+│ +    time cannot extend an expiry, and a time ahead of the sampled clock is
+│ +    refused outright.
+│      """
+│
+│      now: datetime
+│ src/yantra/storage/effect_sql.py
+│ @@ -1043,9 +1043,7 @@
+│                      trusted,
+│                      request.effect.current_attempt_sequence + 1,
+│                  )
+│ -            attempt_sequence = _prepare_effect(
+│ -                connection, request, invocation_id, claim_id, now
+│ -            )
+│ +            attempt_sequence = _prepare_effect(connection, request, invocation_id, claim_id, now)
+│              approval_expires_at = _consume_or_confirm_approval(
+│                  connection, request, attempt_sequence, invocation_id, trusted
+│              )
+│ src/yantra/storage/effect_sql.py
+│ @@ -1057,9 +1057,7 @@
+│              )
+│              _insert_attempt(connection, request, claim, now)
+│              _verify_persisted_claim(connection, request, claim)
+│ -            event_sequence = _append_authorization_event(
+│ -                connection, request, invocation_id, now
+│ -            )
+│ +            event_sequence = _append_authorization_event(connection, request, invocation_id, now)
+│              receipt = AuthorizeAttemptReceipt(
+│                  committed_version=request.expected_version + 1,
+│                  effect_state=EffectState.AUTHORIZED,
+│ docs/architecture/sqlite-effect-authorization.md
+│ @@ -16,16 +16,26 @@
+│  network boundary is never inside this transaction, and a failure at any point
+│  must leave no approval debit and no journal rows.
+│
+│ -`authorize_effect_attempt(connection, principal=..., request=...,
+│ -invocation_id=..., claim_id=..., trusted=...)` performs the whole commit on a
+│ +`authorize_effect_attempt(connection, principal=..., request=..., invocation_id=...,
+│ +claim_id=..., sample_authority=...)` performs the whole commit on a
+│  caller-supplied `sqlite3.Connection` and returns the committed
+│  `AuthorizeAttemptReceipt` only after `COMMIT`.
+│
+│ -`trusted` is a `TrustedAuthority(now, policy_version, authority_epoch)` supplied
+│ -by the host from its own clock and live policy state. The request's
+│ -`authorized_at`, `policy_version` and `authority_epoch` are compared against
+│ -these trusted values, so a caller cannot back-date an expiry or claim an
+│ -obsolete epoch.
+│ +`sample_authority` is a host-local, bounded callable that returns
+│ +`TrustedAuthority(now, policy_version, authority_epoch)` from the host's own
+│ +clock and live policy state. Transaction A calls it after `BEGIN IMMEDIATE`
+│ +acquires the write lock, so a snapshot taken before lock contention cannot be
+│ +aged past an approval or lease expiry. The request's `authorized_at` is kept in
+│ +the canonical request digest for audit, but it is never trusted for expiry: a
+│ +value ahead of the sampled clock is refused, and a back-dated value cannot
+│ +revive an expired approval or lease or a stale policy version.
+│ +
+│ +The trusted `GrantProposal` is also the authority for *what* may be dispatched:
+│ +`LogicalEffect.target` must equal `GrantProposal.resource`, and
+│ +`LogicalEffect.operation` must equal `canonical_operation(proposal)`, which is
+│ +the proposal's `tool_name` verbatim. There is no enum, alias or caller-input
+│ +translation, so an effect can never name a different resource or a neighbouring
+│ +operation (for example a send-like name when the approved tool creates a draft).
+│
+│  ## Transaction contents
+│
+│ docs/architecture/sqlite-effect-authorization.md
+│ @@ -44,42 +44,54 @@
+│  1. **Principal binding.** The authenticated `Principal.owner_id` and
+│     `tenant_id` must equal the owner/tenant of the request's `EffectBinding`.
+│     Foreign or mismatched principals are denied before any read.
+│ -2. **Trusted authority.** `request.authorized_at` must equal the trusted host
+│ -   clock, and the binding's `policy_version` / `authority_epoch` must equal the
+│ -   live trusted values. Any drift or stale authority is denied.
+│ -3. **Live lease fence.** `effect_journal_lease` must hold a row for
+│ +2. **Exact proposal binding.** `LogicalEffect.target` must equal
+│ +   `GrantProposal.resource` and `LogicalEffect.operation` must equal
+│ +   `canonical_operation(proposal)` (the proposal's `tool_name` verbatim). A
+│ +   mismatched or translated target/operation is denied before the write
+│ +   transaction starts, so no approval is consumed and no outbound intent can
+│ +   ever be built from it.
+│ +3. **Trusted authority.** `sample_authority()` is called under the write lock
+│ +   and returns the host clock plus live policy version and authority epoch. A
+│ +   request `authorized_at` ahead of the sampled clock is denied; the binding's
+│ +   `policy_version` / `authority_epoch` must equal the sampled values. Any
+│ +   stale authority is denied.
+│ +4. **Live lease fence.** `effect_journal_lease` must hold a row for
+│     `(owner_id, run_id)` whose tenant, holder, fence token and expiry exactly
+│     match the request's `LeaseFence`, whose policy version and authority epoch
+│ -   equal the trusted values, and whose fence is not expired as of the trusted
+│ -   clock. A stale persisted lease is refused.
+│ -4. **Effect scope and version.** The stored effect digest (which covers owner,
+│ +   equal the sampled values, and whose fence is not expired as of the sampled
+│ +   clock. A stale persisted lease is refused, even when the caller back-dates
+│ +   `authorized_at`.
+│ +5. **Effect scope and version.** The stored effect digest (which covers owner,
+│     tenant, run, task, account, policy version and authority epoch), state,
+│     attempt sequence and record version must match the request. A new effect
+│     requires `PROPOSED`, sequence 0 and `expected_version == 0`.
+│ -5. **Approval binding and debit.** The persisted approval must bind the same
+│ +6. **Approval binding and debit.** The persisted approval must bind the same
+│     owner/tenant, `run_id`/`task_id`, immutable proposal digest (which includes
+│     the account), policy version, authority epoch and an unexpired `expires_at`
+│ -   (against the trusted clock). A first attempt consumes one `GRANTED` approval
+│ -   with the expected version (`state -> CONSUMED`, `version + 1`) and records
+│ -   the effect, the **actual `invocation_id`** that consumed it and the trusted
+│ -   consume time. A consumed approval is never returned to `GRANTED` and is never
+│ -   replayed.
+│ -6. **Retry basis.** A retry does not debit again: it requires the same approval
+│ +   (against the sampled clock, never `authorized_at`). A first attempt consumes
+│ +   one `GRANTED` approval with the expected version (`state -> CONSUMED`,
+│ +   `version + 1`) and records the effect, the **actual `invocation_id`** that
+│ +   consumed it and the sampled consume time. A consumed approval is never
+│ +   returned to `GRANTED` and is never replayed.
+│ +7. **Retry basis.** A retry does not debit again: it requires the same approval
+│     to have been consumed by this effect, the immediately preceding attempt to
+│     carry durable `PRE_DISPATCH_FAILED` settlement evidence, and the request's
+│     retry authority to match the original authority persisted in
+│     `effect_journal_retry_authority`. A caller-inflated budget, a still-issued
+│     claim or an unsettled attempt is refused.
+│ -7. **Effect and attempt.** The logical effect becomes `AUTHORIZED` with the new
+│ +8. **Effect and attempt.** The logical effect becomes `AUTHORIZED` with the new
+│     attempt sequence and `version + 1`. The attempt row stores the claim id,
+│     claim digest, proposal digest, claim/fence timestamps, approval reference and
+│ -   the canonical authorization digest.
+│ -8. **Claim derivation check.** The claim is derived from the trusted
+│ +   the canonical authorization digest. Every persisted timestamp
+│ +   (`created_at`, `updated_at`, `recorded_at`, claim `issued_at`) comes from the
+│ +   sampled clock, while the caller-authored `authorized_at` remains inside the
+│ +   request digest used as authorization evidence.
+│ +9. **Claim derivation check.** The claim is derived from the trusted
+│     `invocation_id`/`claim_id` plus request fields and bounded by the persisted
+│     approval expiry, then read back from the attempt row and compared
+│     field-by-field and by digest. Any mismatch aborts the transaction.
+│ -9. **Authorization event.** One `effect.authorized` event is appended with the
+│ -   next `(owner_id, run_id)` sequence and the authorization digest as evidence.
+│ +10. **Authorization event.** One `effect.authorized` event is appended with the
+│ +    next `(owner_id, run_id)` sequence and the authorization digest as evidence.
+│
+│  `COMMIT` returns the receipt. Any exception rolls back the approval update,
+│  effect insert/update, attempt row and event together.
+│ docs/architecture/sqlite-effect-authorization.md
+│ @@ -126,10 +126,19 @@
+│    attempt, one consumed approval and one ordered event, and the returned claim
+│    digest equals the persisted digest. The consumed approval records the actual
+│    invocation identifier, not the approval identifier.
+│ -- Owner or tenant mismatch, caller-authored clock drift, stale live authority
+│ -  epoch or policy, stale lease epoch, lease fence mismatch, expired approval,
+│ -  approval bound to another run/task/proposal/account, stale attempt version,
+│ -  and consumed-approval replay are refused without changing committed state.
+│ +- The authority sample is taken inside the write transaction; persisted
+│ +  timestamps and the claim issuance time equal the sampled clock, while the
+│ +  caller-authored `authorized_at` stays in the request digest used as evidence.
+│ +- A caller time ahead of the sampled clock is refused. A back-dated
+│ +  `authorized_at` cannot revive an expired approval, an expired lease fence or a
+│ +  stale live policy.
+│ +- A logical effect whose target differs from the proposal resource, or whose
+│ +  operation is any translated/aliased name instead of the proposal's exact
+│ +  `tool_name`, is refused before any approval is consumed.
+│ +- Owner or tenant mismatch, stale live authority epoch or policy, stale lease
+│ +  epoch, lease fence mismatch, expired approval, approval bound to another
+│ +  run/task/proposal/account, stale attempt version, and consumed-approval replay
+│ +  are refused without changing committed state.
+│  - An injected failure on the event insert rolls back the approval debit and all
+│    journal rows; retrying after removing the fault succeeds with the same
+│    approval.
+│ docs/architecture/sqlite-effect-authorization.md
+│ @@ -99,7 +99,8 @@
+│  ## Persisted metadata
+│
+│  Six private tables are created by `ensure_effect_journal_schema` (idempotent,
+│ -requires an idle connection, schema version 2):
+│ +requires an idle connection; transaction A introduced them at schema version 2,
+│ +and transactions B and C extend the same schema to version 4):
+│
+│  | Table | Contents |
+│  |---|---|
+│ docs/architecture/sqlite-effect-redemption.md
+│ @@ -102,11 +102,12 @@
+│  epoch are all judged against the trusted clock. A `redeemed_at` in the future of
+│  the trusted clock is refused outright.
+│
+│ -Transaction A already samples its lease inside its own write transaction, so the
+│ -two halves share the same discipline: an out-of-band lease or state change that
+│ -commits between a read and the transaction cannot be smuggled into either
+│ -commit. Transaction A is otherwise unchanged by transaction B; only the shared
+│ -lease helper and event helper were factored out.
+│ +Transaction A already samples its clock, policy, epoch and lease inside its own
+│ +write transaction, so the two halves share the same discipline: an out-of-band
+│ +lease or state change that commits between a read and the transaction cannot be
+│ +smuggled into either commit, and lock contention cannot age a pre-lock clock or
+│ +policy sample. Transaction A is otherwise unchanged by transaction B; only the
+│ +shared lease helper and event helper were factored out.
+│
+│  ## Guarantees verified by tests
+│
+│ docs/architecture/effect-journal-contract.md
+│ @@ -47,6 +47,11 @@
+│    denied decision, an account mismatch, an expired fence or approval, a
+│    non-`GRANTED` approval (including `CONSUMED`), and retries without explicit
+│    bounded `RetryAuthority`.
+│ +- `LogicalEffect.target` must equal `GrantProposal.resource` and
+│ +  `LogicalEffect.operation` must equal `canonical_operation(proposal)` — the
+│ +  proposal's `tool_name` verbatim. Operations are never translated from caller
+│ +  input, an enum, or an alias table, so the approved tool and the persisted
+│ +  operation are byte-identical.
+│
+│  ## Receipt evidence
+│
+│ src/yantra/storage/effect_sql.py
+│ @@ -49,10 +49,11 @@
+│  policy and epoch under the same ``BEGIN IMMEDIATE`` lock, so a snapshot taken
+│  before the lock cannot be aged by lock contention and a state change committed
+│  between an out-of-band read and the transaction cannot be smuggled in. Both
+│ -samplers are host-local and bounded: they read process state only and never
+│ -perform I/O. The trusted clock is injected for tests and is the authority for
+│ -every expiry decision; the caller-supplied ``authorized_at`` / ``redeemed_at``
+│ -may not be in the future relative to it and never extends an expiry.
+│ +samplers must be host-local and bounded: they read process state only and never
+│ +perform I/O, so sampling cannot stall the write lock. The trusted clock is
+│ +injected for tests and is the authority for every expiry decision; the
+│ +caller-supplied ``authorized_at`` / ``redeemed_at`` may not be in the future
+│ +relative to it and never extends an expiry.
+│
+│  Only typed metadata and canonical digests are persisted. The raw claim, raw
+│  arguments and credential payloads never reach the database. A failure at any
+Done. Transaction A now samples live authority under the write lock, derives persisted timing from trusted state, and binds the effect's target/operation to the exact approved proposal before any approval is consumed.
+
+Changed files
+  src/yantra/storage/effect_sql.py
+    - authorize_effect_attempt now takes sample_authority: Callable[[], TrustedAuthority] and calls it inside BEGIN IMMEDIATE (mirrors transaction B), instead of a pre-lock TrustedAuthority value.
+    - _require_trusted_authority rejects only caller time ahead of the sampled clock and stale policy/epoch; exact-equality drift check removed.
+    - Persisted effect created_at/updated_at, attempt recorded_at/updated_at, event created_at and claim issued_at now derive from trusted.now. request.digest() is unchanged and still used as authorization evidence, so caller authorized_at stays auditable but never controls expiry.
+    - New _require_exact_effect_binding denies effect.target != proposal.resource and effect.operation != canonical_operation(proposal) before the write transaction.
+  src/yantra/storage/effect_contract.py
+    - Added canonical_operation(proposal) -> proposal.tool_name verbatim (documented exact binding; no enum/alias/caller-input translation).
+    - AuthorizeAttemptRequest validator rejects mismatched target/operation.
+  tests/unit/test_v1_effect_sql_authorize.py
+    - Replaced the obsolete exact-clock-drift test with: authority sampled inside the transaction (asserts in_transaction, persisted timestamps/claim issuance equal sample, request digest preserved), future caller time denied, backdated time cannot revive expired approval, expired lease, or bypass stale live policy, plus target-mismatch and translated-operation regressions proving no approval is consumed.
+  tests/unit/test_v1_effect_sql_redeem.py, test_v1_effect_sql_settle.py, test_v1_effect_contract.py
+    - Fixtures moved to draft-creation names (tool mail.create_draft, operation mail.create_draft, scope mail.draft.create); authorize calls updated to the sampler. Contract tests added for canonical_operation and target/operation rejection.
+  docs/architecture/sqlite-effect-authorization.md, sqlite-effect-redemption.md, effect-journal-contract.md
+    - Documented lock-time sampling, effective timing vs request digest, exact target/operation binding, and updated guarantees.
+
+Verification actually run
+  uv run pytest (four effect suites): 120 passed
+  uv run pytest (full suite): 1567 passed
+  uv run ruff check on 6 touched Python files: passed
+  uv run ruff format --check on 6 touched files: 6 already formatted
+  uv run pyright (project config, strict, include=src): 0 errors
+
+Caveats
+  - uv run ruff check . fails on an unrelated, unmodified file: tests/unit/test_v1_sqlite_migration_backup.py:179 E501 (102>100). It is not in my scope and I left it untouched.
+  - Pyright's project config only includes src; running it explicitly over tests surfaces pre-existing fixture typing errors that exist in HEAD (not introduced here).
+  - Assumption: "canonical operation binding" is identity with the trusted proposal's tool_name, because that is the only exact, translation-free binding the proposal exposes.
+
+LANE NOTES
+  - The Chinese-wall concern is closed for A: the sampler runs after BEGIN IMMEDIATE, so lock contention cannot age an approval/lease/policy check. B already did this; A now matches.
+  - Decision to preserve: authorized_at remains in AuthorizeAttemptRequest.digest() and in the authorization/event evidence digests; only expiry/authority decisions moved to trusted.now. Downstream replay/audit code should treat persisted timestamps, not authorized_at, as the event time.
+  - Effect.operation is now required to be byte-identical to proposal.tool_name. Any caller that previously used an internal verb (e.g. send_draft) must pass the tool name; this is enforced at both the contract validator and the SQL seam (model_copy tamper path).
+  - Working tree changed during the session outside my lane (sqlite.py, sqlite_backup.py, docs/sqlite-backup.md, docs/sqlite-storage.md, new tests/unit/test_v1_sqlite_migration_backup.py) — likely a concurrent worker; I did not touch or stage them.
+  - dream_build.md still shows its pre-existing 3-line diff; I did not modify it. Nothing committed or pushed.
+
+session_id: local-472d9e1cfc39814c6fa6b208417139d9d9577baf78796b6d83c9bf73d8d6a5c3
+EXIT=0

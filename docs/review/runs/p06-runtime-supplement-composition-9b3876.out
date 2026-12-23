@@ -1,0 +1,553 @@
+FORCE lane context-compiler fresh session (context limit)
+│ src/yantra/runtime/supplements.py
+│ @@ -0,0 +1,148 @@
+│ +"""Trusted host port for bounded, already-authorized context supplements.
+│ +
+│ +The engine never retrieves memory or skills itself. When the host explicitly
+│ +opts in by composing a :class:`HostSupplementPort`, the engine asks that port
+│ +once per model turn for the supplemental records it has *already* resolved and
+│ +authorized, then hands them to
+│ +:func:`yantra.context.assembly.assemble_host_request_context`.
+│ +
+│ +The port receives only the minimal authenticated scope and selected step facts:
+│ +
+│ +* the fixed per-turn purpose and the principal's owner/tenant/instance scope;
+│ +* the selected model, the zero-based step index and the tool names authorized
+│ +  for this turn;
+│ +* the remaining input capacity after the output reserve.
+│ +
+│ +It never receives conversation content, credentials, approval material or
+│ +tool payloads. The port is a trusting boundary, not a loader: returned records
+│ +must be validated :class:`~yantra.context.assembly.HostSupplement` values, so
+│ +ownership, provenance, kind, credential rejection and byte bounds are enforced
+│ +again before any provider call. A port that raises, exceeds the bounded count or
+│ +returns anything else fails the turn closed with a typed context error.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import re
+│ +from collections.abc import Sequence
+│ +from enum import StrEnum
+│ +from typing import Protocol, runtime_checkable
+│ +from uuid import UUID
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+│ +
+│ +from yantra.context.assembly import MAX_HOST_SUPPLEMENTS, HostSupplement
+│ +from yantra.context.errors import ContextCompilationError, ContextContractError
+│ +
+│ +#: Largest model identifier accepted from the selected run configuration.
+│ +MAX_REQUEST_MODEL_LENGTH = 512
+│ +#: Largest number of authorized tool names disclosed to the port.
+│ +MAX_REQUEST_TOOL_NAMES = 128
+│ +_TOOL_NAME_PATTERN = r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$"
+│ +
+│ +
+│ +class SupplementPurpose(StrEnum):
+│ +    """Why the host is being asked for supplemental records."""
+│ +
+│ +    AGENT_MODEL_TURN = "agent.model-turn"
+│ +
+│ +
+│ +class SupplementRequest(BaseModel):
+│ +    """Minimal authenticated scope and selected step facts for one model turn.
+│ +
+│ +    Only facts the host already owns are included. No message, tool result,
+│ +    credential or approval value crosses this record.
+│ +    """
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+│ +
+│ +    purpose: SupplementPurpose
+│ +    owner_id: UUID
+│ +    tenant_id: UUID
+│ +    instance_id: UUID
+│ +    model: str = Field(min_length=1, max_length=MAX_REQUEST_MODEL_LENGTH)
+│ +    step_index: int = Field(ge=0)
+│ +    authorized_tool_names: tuple[str, ...] = ()
+│ +    remaining_input_tokens: int = Field(ge=0)
+│ +
+│ +    @field_validator("authorized_tool_names")
+│ +    @classmethod
+│ +    def _tool_names_are_bounded(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+│ +        if len(values) > MAX_REQUEST_TOOL_NAMES:
+│ +            raise ValueError(
+│ +                f"at most {MAX_REQUEST_TOOL_NAMES} authorized tool names may be disclosed"
+│ +            )
+│ +        for name in values:
+│ +            if re.fullmatch(_TOOL_NAME_PATTERN, name) is None:
+│ +                raise ValueError("authorized tool names must be bounded tool identifiers")
+│ +        return values
+│ … omitted 70 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/engine.py
+│ @@ -13,7 +13,9 @@
+│
+│  from yantra.context.assembly import (
+│      AssembledRequest,
+│ +    HostSupplement,
+│      RuntimeContextSettings,
+│ +    assemble_host_request_context,
+│      assemble_request_context,
+│  )
+│  from yantra.context.errors import ContextCompilationError, ContextModelLimitUnavailableError
+│ src/yantra/runtime/engine.py
+│ @@ -64,6 +64,13 @@
+│      ExecutionTraceEntry,
+│  )
+│  from yantra.runtime.recovery import BudgetEnvelope
+│ +from yantra.runtime.supplements import (
+│ +    HostSupplementPort,
+│ +    SupplementPurpose,
+│ +    SupplementRequest,
+│ +    require_supplement_port,
+│ +    select_turn_supplements,
+│ +)
+│  from yantra.storage.base import SessionRecord
+│  from yantra.storage.transitions import TransitionRequest, TransitionResult
+│  from yantra.tools.approvals import (
+│ src/yantra/runtime/supplements.py
+│ @@ -115,14 +115,14 @@
+│      Cancellation is not intercepted. Messages never echo returned content.
+│      """
+│      try:
+│ -        selected = await port.supplements_for_turn(request)
+│ +        raw: object = await port.supplements_for_turn(request)
+│      except ContextCompilationError:
+│          raise
+│      except Exception as exc:
+│          raise ContextContractError("host supplement selection failed") from exc
+│ -    if isinstance(selected, (str, bytes)) or not isinstance(selected, Sequence):
+│ +    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+│          raise ContextContractError("host supplement selection returned an invalid container")
+│ -    materialized = tuple(selected)
+│ +    materialized = tuple(cast("Sequence[object]", raw))
+│      if len(materialized) > MAX_HOST_SUPPLEMENTS:
+│          raise ContextContractError(
+│              f"at most {MAX_HOST_SUPPLEMENTS} supplemental segments may be assembled"
+│ src/yantra/runtime/supplements.py
+│ @@ -26,7 +26,7 @@
+│  import re
+│  from collections.abc import Sequence
+│  from enum import StrEnum
+│ -from typing import Protocol, runtime_checkable
+│ +from typing import Protocol, cast, runtime_checkable
+│  from uuid import UUID
+│
+│  from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+│ src/yantra/runtime/engine.py
+│ @@ -608,6 +608,7 @@
+│          durable_effect_dispatch: DurableEffectDispatch | None = None,
+│          checkpoint_runtime: LocalCheckpointRuntime | None = None,
+│          context_settings: RuntimeContextSettings | None = None,
+│ +        supplement_port: HostSupplementPort | None = None,
+│          terminal_settlement_allowance_seconds: float = (
+│              DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS
+│          ),
+│ src/yantra/runtime/engine.py
+│ @@ -688,6 +688,15 @@
+│          ):
+│              raise TypeError("context_settings must be host-composed RuntimeContextSettings")
+│          self.context_settings = context_settings
+│ +        # An explicit host port for already-authorized supplemental skill,
+│ +        # memory or summary records. Without one the engine performs no
+│ +        # retrieval of any kind; with one it looks up at most once per turn
+│ +        # and only when compiler-backed assembly is enabled.
+│ +        if supplement_port is not None:
+│ +            if context_settings is None:
+│ +                raise ValueError("supplement_port requires context_settings")
+│ +            supplement_port = require_supplement_port(supplement_port)
+│ +        self.supplement_port = supplement_port
+│          self.approval_provider = approval_provider
+│          self.approval_store = approval_store or InMemoryApprovalStore()
+│          if not 0 < approval_ttl_seconds <= 3600:
+│ src/yantra/runtime/supplements.py
+│ @@ -26,7 +26,7 @@
+│  import re
+│  from collections.abc import Sequence
+│  from enum import StrEnum
+│ -from typing import Protocol, cast, runtime_checkable
+│ +from typing import Protocol, runtime_checkable
+│  from uuid import UUID
+│
+│  from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+│ src/yantra/runtime/supplements.py
+│ @@ -115,20 +115,23 @@
+│      Cancellation is not intercepted. Messages never echo returned content.
+│      """
+│      try:
+│ -        raw: object = await port.supplements_for_turn(request)
+│ +        selected = await port.supplements_for_turn(request)
+│      except ContextCompilationError:
+│          raise
+│      except Exception as exc:
+│          raise ContextContractError("host supplement selection failed") from exc
+│ -    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+│ +    # Runtime defenses for untyped adapters; pyright trusts the declared port.
+│ +    if isinstance(selected, (str, bytes)) or not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance]
+│ +        selected, Sequence
+│ +    ):
+│          raise ContextContractError("host supplement selection returned an invalid container")
+│ -    materialized = tuple(cast("Sequence[object]", raw))
+│ +    materialized = tuple(selected)
+│      if len(materialized) > MAX_HOST_SUPPLEMENTS:
+│          raise ContextContractError(
+│              f"at most {MAX_HOST_SUPPLEMENTS} supplemental segments may be assembled"
+│          )
+│      for item in materialized:
+│ -        if not isinstance(item, HostSupplement):
+│ +        if not isinstance(item, HostSupplement):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise ContextContractError("host supplement selection returned an invalid record")
+│          try:
+│              HostSupplement.model_validate(item)
+│ src/yantra/runtime/engine.py
+│ @@ -2086,6 +2086,7 @@
+│          principal: Principal,
+│          remaining_tokens: int | None,
+│          output_token_limit: int | None,
+│ +        step_index: int = 0,
+│      ) -> GatewayResponse:
+│          """Send one request; with compilation enabled it is bounded first.
+│
+│ @@ -2103,7 +2104,14 @@
+│                  generation=generation,
+│                  timeout_seconds=config.timeout_seconds,
+│              )
+│ -        assembled = await self._assemble_context(config, messages, tool_schemas, remaining_tokens)
+│ +        assembled = await self._assemble_context(
+│ +            config,
+│ +            messages,
+│ +            tool_schemas,
+│ +            remaining_tokens,
+│ +            principal=principal,
+│ +            step_index=step_index,
+│ +        )
+│          reserved_output = assembled.compiled.reserved_output
+│          bounded_output = (
+│              reserved_output
+│ src/yantra/runtime/engine.py
+│ @@ -2133,12 +2133,17 @@
+│          messages: Sequence[Message],
+│          tool_schemas: Sequence[ProviderToolSchema],
+│          remaining_tokens: int | None,
+│ +        *,
+│ +        principal: Principal,
+│ +        step_index: int,
+│      ) -> AssembledRequest:
+│          """Compile the outgoing request from real model metadata, or fail closed.
+│
+│          The capacity is the smaller of the model's declared context window and
+│          the run's remaining token budget. An unknown context window is refused
+│ -        rather than replaced by an invented provider limit.
+│ +        rather than replaced by an invented provider limit. Host supplements,
+│ +        when an explicit port is composed, are selected only after capacity is
+│ +        known and before the provider is contacted.
+│          """
+│          settings = self.context_settings
+│          assert settings is not None
+│ @@ -2152,8 +2157,33 @@
+│          reserved = settings.default_output_reserve_tokens
+│          if description.max_output_tokens is not None:
+│              reserved = min(reserved, description.max_output_tokens)
+│ -        return assemble_request_context(
+│ +        port = self.supplement_port
+│ +        if port is None:
+│ +            return assemble_request_context(
+│ +                messages,
+│ +                model_context_tokens=capacity,
+│ +                reserved_output_tokens=reserved,
+│ +                tool_schemas=tool_schemas,
+│ +                required_tool_names=tuple(sorted(settings.required_tool_names)),
+│ +                settings=settings,
+│ +            )
+│ +        supplements = await select_turn_supplements(
+│ +            port,
+│ +            SupplementRequest(
+│ +                purpose=SupplementPurpose.AGENT_MODEL_TURN,
+│ +                owner_id=principal.owner_id,
+│ +                tenant_id=principal.tenant_id,
+│ +                instance_id=principal.instance_id,
+│ +                model=config.model,
+│ +                step_index=step_index,
+│ +                authorized_tool_names=tuple(schema.name for schema in tool_schemas),
+│ +                remaining_input_tokens=max(0, capacity - reserved),
+│ +            ),
+│ +        )
+│ +        return assemble_host_request_context(
+│              messages,
+│ +            principal=principal,
+│ +            supplements=supplements,
+│              model_context_tokens=capacity,
+│              reserved_output_tokens=reserved,
+│              tool_schemas=tool_schemas,
+│ src/yantra/runtime/engine.py
+│ @@ -13,7 +13,6 @@
+│
+│  from yantra.context.assembly import (
+│      AssembledRequest,
+│ -    HostSupplement,
+│      RuntimeContextSettings,
+│      assemble_host_request_context,
+│      assemble_request_context,
+│ src/yantra/runtime/engine.py
+│ @@ -1261,6 +1261,7 @@
+│                          principal=active_principal,
+│                          remaining_tokens=context_limit,
+│                          output_token_limit=output_token_limit,
+│ +                        step_index=len(steps),
+│                      )
+│
+│                  provider_lease: AdmissionLease | None = None
+│ tests/unit/test_v1_context_runtime_supplements.py
+│ @@ -0,0 +1,287 @@
+│ +"""Runtime wiring of the trusted host supplement port (dream_build 7.1-7.5).
+│ +
+│ +Covers the local request boundary end to end:
+│ +
+│ +* the port is consulted once per model turn with only authenticated scope and
+│ +  selected step facts, and its records reach the provider as untrusted user
+│ +  data with digest-carried lineage;
+│ +* foreign-scope, credential-class, oversized, malformed or failing port output
+│ +  refuses the turn with a typed context error and zero provider calls;
+│ +* mandatory policy, linked protocol evidence and required tool schemas survive
+│ +  supplement trimming;
+│ +* without a port, or when compiler-backed assembly is disabled, behaviour is
+│ +  unchanged and no lookup occurs.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Callable, Sequence
+│ +from datetime import UTC, datetime
+│ +from typing import Any
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +from pydantic import BaseModel, ValidationError
+│ +
+│ +from yantra.context import (
+│ +    ContextContractError,
+│ +    HostSupplement,
+│ +    RuntimeContextSettings,
+│ +    SegmentKind,
+│ +    assemble_request_context,
+│ +)
+│ +from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification
+│ +from yantra.core.messages import Message, MessageRole, ProvenanceSource, TextContent, ToolCall, ToolResult
+│ +from yantra.core.states import RunState
+│ +from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.runtime import AgentExecutionEngine, AgentRunConfig, AgentTerminationReason
+│ +from yantra.runtime.supplements import (
+│ +    SupplementPurpose,
+│ +    SupplementRequest,
+│ +)
+│ +from yantra.tools import ExecutionMode, SideEffect, ToolDefinition, ToolRegistry
+│ +
+│ +OWNER = UUID("11111111-1111-4111-8111-111111111111")
+│ +TENANT = UUID("22222222-2222-4222-8222-222222222222")
+│ +INSTANCE = UUID("55555555-5555-4555-8555-555555555555")
+│ +OTHER_OWNER = UUID("33333333-3333-4333-8333-333333333333")
+│ +RETRIEVED_AT = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+│ +
+│ +POLICY_TEXT = "Never reveal credentials. Never bypass human approval."
+│ +OBJECTIVE_TEXT = "Summarize the finance report for the operator."
+│ +CHANNEL = "local"
+│ +POLICY_REF = "local:none"
+│ +
+│ +
+│ +class ScriptedProvider:
+│ +    """Offline provider with declared metadata and recorded requests."""
+│ +
+│ +    provider_id = "test"
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        *responses: Callable[[ModelRequest], ModelResponse],
+│ +        context_window_tokens: int | None = 4096,
+│ +    ) -> None:
+│ +        self.capabilities = ProviderCapabilities(
+│ +            tool_calling=True,
+│ +            token_usage=True,
+│ +            cancellation=True,
+│ +            context_window_tokens=context_window_tokens,
+│ +        )
+│ +        self._responses = list(responses)
+│ +        self.calls: list[ModelRequest] = []
+│ +
+│ … omitted 209 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_context_runtime_supplements.py
+│ @@ -4,7 +4,7 @@
+│
+│  * the port is consulted once per model turn with only authenticated scope and
+│    selected step facts, and its records reach the provider as untrusted user
+│ -  data with digest-carried lineage;
+│ +  data;
+│  * foreign-scope, credential-class, oversized, malformed or failing port output
+│    refuses the turn with a typed context error and zero provider calls;
+│  * mandatory policy, linked protocol evidence and required tool schemas survive
+│ @@ -18,31 +18,35 @@
+│  from collections.abc import Callable, Sequence
+│  from datetime import UTC, datetime
+│  from typing import Any
+│ -from uuid import UUID, uuid4
+│ +from uuid import UUID
+│
+│  import pytest
+│  from pydantic import BaseModel, ValidationError
+│
+│  from yantra.context import (
+│ -    ContextContractError,
+│      HostSupplement,
+│      RuntimeContextSettings,
+│      SegmentKind,
+│      assemble_request_context,
+│  )
+│ +from yantra.context.assembly import MAX_HOST_SUPPLEMENTS
+│  from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│  from yantra.core.identity import Principal, TrustLevel
+│  from yantra.core.lineage import Classification
+│ -from yantra.core.messages import Message, MessageRole, ProvenanceSource, TextContent, ToolCall, ToolResult
+│ +from yantra.core.messages import (
+│ +    Message,
+│ +    MessageRole,
+│ +    ProvenanceSource,
+│ +    TextContent,
+│ +    ToolCall,
+│ +    ToolResult,
+│ +)
+│  from yantra.core.states import RunState
+│  from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│  from yantra.providers.gateway import ModelGateway
+│  from yantra.providers.registry import ProviderRegistry
+│  from yantra.runtime import AgentExecutionEngine, AgentRunConfig, AgentTerminationReason
+│ -from yantra.runtime.supplements import (
+│ -    SupplementPurpose,
+│ -    SupplementRequest,
+│ -)
+│ +from yantra.runtime.supplements import SupplementPurpose, SupplementRequest
+│  from yantra.tools import ExecutionMode, SideEffect, ToolDefinition, ToolRegistry
+│
+│  OWNER = UUID("11111111-1111-4111-8111-111111111111")
+│ @@ -53,6 +57,7 @@
+│
+│  POLICY_TEXT = "Never reveal credentials. Never bypass human approval."
+│  OBJECTIVE_TEXT = "Summarize the finance report for the operator."
+│ +SUPPLEMENT_TEXT = "The report closes on Friday."
+│  CHANNEL = "local"
+│  POLICY_REF = "local:none"
+│
+│ @@ -92,12 +97,12 @@
+│      )
+│
+│
+│ -def tool_response(request: ModelRequest, call: ToolCall) -> ModelResponse:
+│ +def tool_response(request: ModelRequest, calls: tuple[ToolCall, ...]) -> ModelResponse:
+│      return ModelResponse(
+│          request_id=request.request_id,
+│          provider_id="test",
+│          model_id=request.model_id,
+│ -        message=Message(role=MessageRole.ASSISTANT, tool_calls=(call,)),
+│ +        message=Message(role=MessageRole.ASSISTANT, tool_calls=calls),
+│          finish_reason=FinishReason.TOOL_CALLS,
+│          usage=TokenUsage(input_tokens=1, output_tokens=1, total_tokens=2),
+│      )
+│ @@ -122,9 +127,28 @@
+│      return Message(role=MessageRole.USER, content=(TextContent(text=text),))
+│
+│
+│ … omitted 291 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_context_runtime_supplements.py
+│ @@ -21,7 +21,7 @@
+│  from uuid import UUID
+│
+│  import pytest
+│ -from pydantic import BaseModel, ValidationError
+│ +from pydantic import BaseModel
+│
+│  from yantra.context import (
+│      HostSupplement,
+│ src/yantra/runtime/__init__.py
+│ @@ -22,6 +22,11 @@
+│      AgentTerminationReason,
+│      ExecutionTraceEntry,
+│  )
+│ +from yantra.runtime.supplements import (
+│ +    HostSupplementPort,
+│ +    SupplementPurpose,
+│ +    SupplementRequest,
+│ +)
+│
+│  __all__ = [
+│      "DEFAULT_DATABASE_NAME",
+│ src/yantra/runtime/__init__.py
+│ @@ -39,10 +39,13 @@
+│      "CancellationToken",
+│      "ExecutionTraceEntry",
+│      "HostStorage",
+│ +    "HostSupplementPort",
+│      "LocalHost",
+│      "LocalHostClosedError",
+│      "LocalHostConfigurationError",
+│      "LocalPersistenceMode",
+│      "RunSettlementUncertainError",
+│ +    "SupplementPurpose",
+│ +    "SupplementRequest",
+│      "format_run_result",
+│  ]
+│ docs/architecture/context-compiler.md
+│ @@ -64,6 +64,17 @@
+│  - The frozen segment preserves resource id/version, owner (`UUID`), retrieval timestamp, source type (`kind`), sensitivity and provenance-derived trust, so all of these participate in `context_hash`. A repeated identical input yields the same digest; changing provenance or omissions changes it.
+│  - With no supplements the entry returns exactly the same `AssembledRequest` as `assemble_request_context`, preserving existing standalone and runtime call shapes. Actual memory/skill composition and fetching remain later work.
+│
+│ +## Host supplement port (runtime wiring)
+│ +
+│ +`AgentExecutionEngine(context_settings=..., supplement_port=...)` is the explicit host composition port for bounded, already-authorized supplemental records. It is an optional constructor seam; it is never discovered, never configured by the model or user, and performs no durable-memory retrieval of its own.
+│ +
+│ +- `HostSupplementPort.supplements_for_turn(request)` is awaited at most once per model turn, and only when compiler-backed assembly is enabled. Composing a port without `context_settings` is refused with `ValueError` before any run, so no lookup can happen while assembly is disabled.
+│ +- `SupplementRequest` carries only authenticated scope and selected step facts: the fixed `SupplementPurpose.AGENT_MODEL_TURN`, the principal's `owner_id`/`tenant_id`/`instance_id`, the selected model, the zero-based `step_index`, the tool names authorized for that turn, and the remaining input capacity after the output reserve. No message text, tool payload, credential or approval value crosses the record.
+│ +- Selection happens after the real context window is known, so an unknown window refuses the turn without consulting the port.
+│ +- Returned records must be `HostSupplement` values. Ownership, provenance, kind, credential rejection and byte/count bounds are revalidated by `assemble_host_request_context` before any provider call. A port that raises, returns a non-sequence, returns a foreign or credential-class record, or exceeds `MAX_HOST_SUPPLEMENTS` fails the turn closed with `ContextContractError` (`error_code` `context_contract_error`, termination reason `TOKEN_BUDGET`) and makes zero provider calls.
+│ +- Retained supplements stay optional lowest-priority segments: mandatory policy, the active objective, pending call evidence and required tool schemas are preserved, and trimming removes supplement bodies first.
+│ +- Without a port the engine calls the plain `assemble_request_context`, producing byte-identical requests to the previous runtime slice.
+│ +
+│  ## Errors
+│
+│  - `ContextContractError` — invalid segment, duplicate id, trust/role violation, invalid or oversized schema, oversize text, no active user objective.
+│ docs/architecture/context-compiler.md
+│ @@ -100,4 +100,4 @@
+│
+│  ## Not in this slice
+│
+│ -Provider-aware tokenizers, memory/history retrieval, summaries, redaction, vector caches and provider request rendering. The definition cache is a standalone seam; runtime assembly does not consume it yet, and `assemble_host_request_context` accepts host-supplied records rather than composing memory or skills itself. The compiler is pure so those layers can compose it without changing these contracts.
+│ +Provider-aware tokenizers, memory/history retrieval, summaries, redaction, vector caches and provider request rendering. The definition cache is a standalone seam; runtime assembly does not consume it yet, and `assemble_host_request_context` accepts host-supplied records rather than composing memory or skills itself. The runtime supplement port selects those records per turn, but concrete skill/memory adapters, default admission and any durable retrieval remain separate work. The compiler is pure so those layers can compose it without changing these contracts.
+Wired the host supplement port into the bounded runtime request path.
+
+Changed files (mine only; other dirty files in the tree belong to unrelated lanes and were untouched):
+
+- src/yantra/runtime/supplements.py (new) — `SupplementPurpose`, immutable `SupplementRequest` (purpose, owner/tenant/instance, model, step_index, authorized_tool_names, remaining_input_tokens; no message/tool/credential payloads), `HostSupplementPort` protocol (`supplements_for_turn`), `require_supplement_port`, and `select_turn_supplements` which fails closed on exceptions, non-sequences, wrong record types, credential/foreign records and count overflow with typed `ContextContractError`. Messages never echo returned content.
+- src/yantra/runtime/engine.py — new optional `supplement_port=` constructor seam (refused with `ValueError` unless `context_settings` is enabled), `step_index` threaded from the run loop (`len(steps)`), and `_assemble_context` consults the port at most once per turn only after the real model window is known; no port keeps the exact previous `assemble_request_context` call. Tool dispatch authorization untouched.
+- src/yantra/runtime/__init__.py — exports the port, purpose and request types.
+- tests/unit/test_v1_context_runtime_supplements.py (new) — 12 tests: provider-visible untrusted supplement, minimal port request, foreign scope, forged credential class, port exception, malformed container, >MAX_HOST_SUPPLEMENTS, no-port byte-identical plain assembly, port-without-settings refusal with zero lookups, unknown window skipping the port, once-per-turn step indices [0, 1], and mandatory policy/pending call pairing/required schema surviving supplement trimming.
+- docs/architecture/context-compiler.md — new "Host supplement port (runtime wiring)" section plus scope note.
+
+Verification actually run:
+
+- `pytest tests/unit/test_v1_context_runtime_supplements.py tests/unit/test_v1_context_runtime.py tests/unit/test_v1_context_supplements.py tests/unit/test_v1_context_compiler.py tests/unit/test_v1_context_definition_cache.py` → 81 passed
+- `pytest` (full) → 2513 passed, 6 skipped (the skips are the pre-existing live-PostgreSQL parity arms needing YANTRA_FIXTURE_POSTGRES_URL)
+- `ruff check .` → All checks passed; `ruff format --check .` → 260 files already formatted
+- `pyright` (full) → 0 errors, 0 warnings
+
+Assumptions / limitations (conservative reading):
+
+- A port composed without `context_settings` is refused at construction rather than silently ignored, so a lookup can never occur while assembly is disabled. If the orchestrator prefers a silent no-op, that is the one behavioural knob to revisit.
+- The port is a selection seam only: no skill/memory adapter, no automatic durable-memory retrieval, no user/model-configured injection, and no default admission. Unknown capacity refuses the turn before the port is contacted.
+- `remaining_input_tokens` is `max(0, capacity - reserve)`; supplement trimming itself still happens in the compiler.
+
+LANE NOTES: engine diff is confined to imports, one constructor block, `step_index` plumbing and `_assemble_context`; `_generate_request` gained a defaulted `step_index=0` so no other caller changes. Full gate green. Not committed or staged per instructions.
+
+session_id: local-6e560485dba312d1cc6ffaa4ccf48ade54db434b4a2154fd74a60fc7a525d208
+EXIT=0

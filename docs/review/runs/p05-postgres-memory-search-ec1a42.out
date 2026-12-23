@@ -1,0 +1,1142 @@
+FORCE lane postgres-persistence fresh session (context limit)
+│ infra/persistence-service/src/contracts.ts
+│ @@ -43,6 +43,23 @@
+│  export const DEFAULT_PAGE_LIMIT = 50;
+│  export const MAX_PAGE_LIMIT = 200;
+│
+│ +/**
+│ + * Bounds for the bounded keyword memory search seam (dream_build.md 12.6,
+│ + * 14.2-14.4). These are wire limits, not storage limits: a host-owned retrieval
+│ + * port may impose tighter ones, never looser.
+│ + */
+│ +export const MEMORY_SEARCH_SCHEMA_VERSION = "yantra.memory-search.v1" as const;
+│ +export const MAX_MEMORY_QUERY_CHARS = 512;
+│ +export const MAX_MEMORY_RESULTS = 50;
+│ +export const MIN_MEMORY_TOKEN_BUDGET = 8;
+│ +export const MAX_MEMORY_TOKEN_BUDGET = 4_096;
+│ +/** Approximate characters per token used to bound the returned snippet budget. */
+│ +export const MEMORY_SNIPPET_CHARS_PER_TOKEN = 4;
+│ +export const MAX_MEMORY_SNIPPET_CHARS = 512;
+│ +export const MAX_MEMORY_KINDS = 32;
+│ +export const MAX_MEMORY_SCOPE_REFS = 32;
+│ +export const MAX_MEMORY_PURPOSE_CHARS = 128;
+│ +
+│  /** Scopes a verified workload identity may carry. */
+│  export type Scope =
+│    | "sessions:read"
+│ @@ -51,7 +68,8 @@
+│    | "events:write"
+│    | "leases:write"
+│    | "executions:write"
+│ -  | "effects:write";
+│ +  | "effects:write"
+│ +  | "memory:read";
+│
+│  /**
+│   * Wire run states. The values are the exact lowercase strings serialized by
+│ infra/persistence-service/src/contracts.ts
+│ @@ -1967,3 +1967,194 @@
+│    }
+│    return parsed;
+│  }
+│ +
+│ +/**
+│ + * Bounded keyword memory search (dream_build.md 12.6, 14.2-14.4).
+│ + *
+│ + * The metadata schema stores only a protected `contentRef`; it is never a
+│ + * searchable corpus. This wire contract therefore carries a query and bounded
+│ + * filters but no content, locator or authority. A host-owned retrieval port
+│ + * (see `MemorySearchStore`) is the only thing that can resolve *current*
+│ + * protected content, and the handler fails closed when that port is absent.
+│ + * Only the portable keyword strategy is accepted; optional vectors and any
+│ + * external embedding call are deliberately out of scope.
+│ + */
+│ +export interface MemorySearchTimeFilter {
+│ +  readonly after?: string;
+│ +  readonly before?: string;
+│ +}
+│ +
+│ +export interface MemorySearchInput {
+│ +  readonly query: string;
+│ +  readonly allowedKinds?: readonly string[];
+│ +  readonly scopeRefs?: readonly string[];
+│ +  readonly maxResults: number;
+│ +  readonly tokenBudget: number;
+│ +  readonly timeFilter?: MemorySearchTimeFilter;
+│ +  readonly searchStrategy: "keyword";
+│ +}
+│ +
+│ +/** Wire hit shape. It never carries a locator, owner/tenant or raw metadata. */
+│ +export interface MemorySearchHit {
+│ +  readonly recordId: string;
+│ +  readonly score: number;
+│ +  readonly scoreType: "keyword";
+│ +  readonly sourceRefs: readonly string[];
+│ +  readonly snippet: string;
+│ +  readonly confidence: number | null;
+│ +}
+│ +
+│ +/**
+│ + * One host-verified candidate from the protected retrieval port.
+│ + *
+│ + * `ownerId`, `tenantId`, `retentionActive` and `expiresAt` are internal scope
+│ + * and policy evidence the handler re-checks against the authenticated identity;
+│ + * they are never echoed on the wire. A port that cannot prove current scope,
+│ + * provenance, retention and expiry for a hit must omit it or fail.
+│ + */
+│ +export interface StoredMemorySearchHit {
+│ +  readonly recordId: string;
+│ +  readonly ownerId: string;
+│ +  readonly tenantId: string;
+│ +  readonly score: number;
+│ +  readonly scoreType: "keyword";
+│ +  readonly sourceRefs: readonly string[];
+│ +  readonly snippet: string;
+│ +  readonly confidence: number | null;
+│ +  readonly retentionActive: boolean;
+│ +  readonly expiresAt: string | null;
+│ +}
+│ +
+│ +/** Result of one protected keyword retrieval. `purpose` is informational only. */
+│ +export interface StoredMemorySearchResult {
+│ +  readonly hits: readonly StoredMemorySearchHit[];
+│ +  readonly purpose: string;
+│ +}
+│ +
+│ +const MEMORY_KIND_PATTERN = /^[a-z][a-z0-9_.-]{0,63}$/;
+│ +const MEMORY_QUERY_CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
+│ +
+│ +function parseMemoryQuery(value: unknown): string {
+│ +  const query = requireString(value, "query", { max: MAX_MEMORY_QUERY_CHARS });
+│ +  if (query.trim().length === 0) {
+│ +    throw new ValidationError("query must contain at least one non-whitespace character");
+│ +  }
+│ +  if (MEMORY_QUERY_CONTROL_PATTERN.test(query)) {
+│ +    throw new ValidationError("query must not contain control characters");
+│ +  }
+│ … omitted 116 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/contracts.ts
+│ @@ -20,11 +20,17 @@
+│  /**
+│   * The persistence guarantees this service actually implements, advertised to
+│   * an authenticated caller so a runtime can negotiate before admission
+│ - * (dream_build.md 12.1, 12.6). Effect-journal, keyword/vector search and
+│ - * distributed leases stay false; change a value only together with the code and
+│ - * tests that prove it. A fenced claim/renew port exists for a single task, but
+│ - * `distributedLeases` also implies that every protected write is fenced, which
+│ - * is not yet true, so it stays false.
+│ + * (dream_build.md 12.1, 12.6). Effect-journal and search stay false; change a
+│ + * value only together with the code and tests that prove it. A fenced
+│ + * claim/renew port exists for a single task, but `distributedLeases` also
+│ + * implies that every protected write is fenced, which is not yet true, so it
+│ + * stays false.
+│ + *
+│ + * `keywordSearch` stays false even though `POST /v1/memory/search` is routed:
+│ + * the metadata schema stores only a protected `contentRef`, and the route is a
+│ + * fail-closed seam that requires a host-injected protected retrieval port. The
+│ + * capability may only turn true once protected indexing, scoped retrieval and
+│ + * derived-deletion are implemented and verified for the deployed store.
+│   */
+│  export const PERSISTENCE_CAPABILITIES = Object.freeze({
+│    durable: true,
+│ infra/persistence-service/src/store.ts
+│ @@ -173,3 +173,33 @@
+│      input: AuthorizeEffectAttemptInput,
+│    ): Promise<StoredAuthorizedEffectAttempt>;
+│  }
+│ +
+│ +/**
+│ + * Optional host-owned protected memory retrieval capability.
+│ + *
+│ + * The relational metadata row stores only a protected `contentRef`, never
+│ + * searchable content. This port is therefore the *only* seam that may resolve
+│ + * current protected content for a bounded keyword query, and a deployment that
+│ + * cannot satisfy it must not inject it: the HTTP route fails closed with 503
+│ + * and `keywordSearch` stays false.
+│ + *
+│ + * Implementations must:
+│ + *  - enforce owner/tenant from the verified identity on the candidate query and
+│ + *    on every hydrated hit (a foreign candidate is a scope bug, never a result);
+│ + *  - return provenance (`sourceRefs`), a bounded snippet, a deterministic
+│ + *    keyword score and the record confidence;
+│ + *  - set `retentionActive` from the live retention/deletion policy and
+│ + *    `expiresAt` from the record deadline, so the handler can fail closed on a
+│ + *    record that is no longer retrievable;
+│ + *  - never return a `contentRef`, raw metadata blob or embedding locator as
+│ + *    content, and never perform an external request.
+│ + *
+│ + * It is optional, exactly like {@link EffectAuthorizationStore}, so the base
+│ + * service keeps working without it.
+│ + */
+│ +export interface MemorySearchStore {
+│ +  searchMemory(
+│ +    identity: WorkloadIdentity,
+│ +    input: MemorySearchInput,
+│ +  ): Promise<StoredMemorySearchResult>;
+│ +}
+│ infra/persistence-service/src/store.ts
+│ @@ -21,6 +21,7 @@
+│    AuthorizeEffectAttemptInput,
+│    CreateRunInput,
+│    CreateSessionInput,
+│ +  MemorySearchInput,
+│    RecordExecutionOutcomeInput,
+│    RunTransitionInput,
+│    RunTransitionResult,
+│ @@ -28,6 +29,7 @@
+│    StoredCheckpoint,
+│    StoredEvent,
+│    StoredExecutionOutcome,
+│ +  StoredMemorySearchResult,
+│    StoredMessage,
+│    StoredRun,
+│    StoredSession,
+│ infra/persistence-service/src/http.ts
+│ @@ -23,6 +23,7 @@
+│   *   POST /v1/workers/leases            claim or renew one fenced task lease
+│   *   POST /v1/executions/{id}/outcome    settle one dispatched tool execution
+│   *   POST /v1/effects/authorize-attempt  admit one pre-provisioned first effect attempt
+│ + *   POST /v1/memory/search              bounded owner-scoped keyword memory search
+│   *
+│   * TLS is terminated by the deployment proxy in front of this handler; the
+│   * bearer token is only meaningful over an authenticated transport. JSON bodies
+│ infra/persistence-service/src/http.ts
+│ @@ -40,7 +40,10 @@
+│  } from "./auth.js";
+│  import {
+│    API_VERSION,
+│ +  MAX_MEMORY_PURPOSE_CHARS,
+│ +  MAX_MEMORY_SNIPPET_CHARS,
+│    MAX_REQUEST_BYTES,
+│ +  MEMORY_SNIPPET_CHARS_PER_TOKEN,
+│    PERSISTENCE_CAPABILITIES,
+│    SERVICE_NAME,
+│    asObject,
+│ @@ -53,11 +56,15 @@
+│    parseCreateRun,
+│    parseCreateSession,
+│    parseCursor,
+│ +  parseMemorySearch,
+│    parsePageLimit,
+│    parseRecordExecutionOutcome,
+│    parseRunTransition,
+│ +  type MemorySearchHit,
+│ +  type MemorySearchInput,
+│    type Scope,
+│    type StoredAuthorizedEffectAttempt,
+│ +  type StoredMemorySearchResult,
+│    type WorkloadIdentity,
+│  } from "./contracts.js";
+│  import {
+│ infra/persistence-service/src/http.ts
+│ @@ -77,7 +77,11 @@
+│    UnsupportedVersionError,
+│    ValidationError,
+│  } from "./errors.js";
+│ -import type { EffectAuthorizationStore, PersistenceStore } from "./store.js";
+│ +import type {
+│ +  EffectAuthorizationStore,
+│ +  MemorySearchStore,
+│ +  PersistenceStore,
+│ +} from "./store.js";
+│
+│  export interface ServiceRequest {
+│    readonly method: string;
+│ infra/persistence-service/src/http.ts
+│ @@ -327,6 +327,13 @@
+│          return await authorizeEffectAttempt(context);
+│        }
+│
+│ +      if (segments.length === 3 && segments[1] === "memory" && segments[2] === "search") {
+│ +        if (method !== "POST") {
+│ +          throw new MethodNotAllowedError();
+│ +        }
+│ +        return await searchMemory(context);
+│ +      }
+│ +
+│        throw new NotFoundError("the requested route does not exist");
+│      } catch (error) {
+│        return errorResponse(error);
+│ infra/persistence-service/src/http.ts
+│ @@ -41,6 +41,7 @@
+│  import {
+│    API_VERSION,
+│    MAX_MEMORY_PURPOSE_CHARS,
+│ +  MAX_MEMORY_SCOPE_REFS,
+│    MAX_MEMORY_SNIPPET_CHARS,
+│    MAX_REQUEST_BYTES,
+│    MEMORY_SNIPPET_CHARS_PER_TOKEN,
+│ @@ -48,6 +49,7 @@
+│    SERVICE_NAME,
+│    asObject,
+│    crossCheckIdentity,
+│ +  isEvidenceRef,
+│    isUuid,
+│    parseAppendEvent,
+│    parseAppendMessage,
+│ infra/persistence-service/src/http.ts
+│ @@ -556,6 +556,167 @@
+│    return candidate as EffectAuthorizationStore;
+│  }
+│
+│ +/**
+│ + * Bounded, owner-scoped keyword memory search (dream_build.md 12.6, 14.2-14.4).
+│ + *
+│ + * The metadata row stores only a protected `contentRef`, so this route does not
+│ + * search that locator and does not persist a cleartext corpus. It delegates to
+│ + * an optional host-owned protected retrieval port that must resolve *current*
+│ + * content under the authenticated owner/tenant, purpose, provenance and
+│ + * retention policy. When that port is absent the route fails closed with 503
+│ + * and `keywordSearch` remains false: there is no fallback that searches
+│ + * metadata, reads a locator as text or invents retrieval authority.
+│ + *
+│ + * The handler re-verifies every returned candidate against the verified
+│ + * identity (owner/tenant), live retention, expiry, score/type and the request's
+│ + * result and snippet budgets. Any unverifiable, foreign, expired or
+│ + * retention-disabled candidate fails the whole request with a generic 503 that
+│ + * echoes neither the query nor any content, rather than returning a partial or
+│ + * leaked result. Only the portable keyword strategy is accepted.
+│ + */
+│ +async function searchMemory(context: RouteContext): Promise<ServiceResponse> {
+│ +  authorize(context.identity, "memory:read");
+│ +  const body = requireBody(context.request);
+│ +  crossCheckIdentity(body, context.identity);
+│ +  const input = parseMemorySearch(body);
+│ +  const result = await requireMemorySearch(context.store).searchMemory(context.identity, input);
+│ +  const search = verifyMemorySearchResult(context.identity, input, result);
+│ +  return json(200, versionEnvelope({ search }));
+│ +}
+│ +
+│ +/**
+│ + * Resolve the optional protected-retrieval capability on the injected store.
+│ + * A store without it cannot search memory safely, so it fails closed instead of
+│ + * treating the protected `contentRef` as content.
+│ + */
+│ +function requireMemorySearch(store: PersistenceStore): MemorySearchStore {
+│ +  const candidate = store as Partial<MemorySearchStore>;
+│ +  if (typeof candidate.searchMemory !== "function") {
+│ +    throw new PersistenceUnavailableError(
+│ +      "protected memory retrieval is not available for this deployment",
+│ +    );
+│ +  }
+│ +  return candidate as MemorySearchStore;
+│ +}
+│ +
+│ +/**
+│ + * Re-check every candidate the protected port returned before any of it can
+│ + * reach the wire. A violation is treated as an integrity failure (503) so the
+│ + * caller learns nothing about which scope, record or policy check failed.
+│ + */
+│ +function verifyMemorySearchResult(
+│ +  identity: WorkloadIdentity,
+│ +  input: MemorySearchInput,
+│ +  result: StoredMemorySearchResult,
+│ +): {
+│ +  readonly strategy: "keyword";
+│ +  readonly purpose: string;
+│ +  readonly count: number;
+│ +  readonly hits: readonly MemorySearchHit[];
+│ +} {
+│ +  const failed = (): never => {
+│ +    throw new PersistenceUnavailableError(
+│ +      "protected memory retrieval returned an unverifiable result",
+│ +    );
+│ +  };
+│ +
+│ +  if (typeof result !== "object" || result === null) {
+│ +    return failed();
+│ +  }
+│ +  if (
+│ +    typeof result.purpose !== "string" ||
+│ +    result.purpose.length === 0 ||
+│ +    result.purpose.length > MAX_MEMORY_PURPOSE_CHARS
+│ +  ) {
+│ +    return failed();
+│ +  }
+│ +  if (!Array.isArray(result.hits) || result.hits.length > input.maxResults) {
+│ … omitted 89 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/index.ts
+│ @@ -40,9 +40,19 @@
+│    EXECUTION_OUTCOME_SCHEMA_VERSION,
+│    MAX_EFFECT_ATTEMPTS,
+│    MAX_EFFECT_CLAIM_SECONDS,
+│ +  MAX_MEMORY_KINDS,
+│ +  MAX_MEMORY_PURPOSE_CHARS,
+│ +  MAX_MEMORY_QUERY_CHARS,
+│ +  MAX_MEMORY_RESULTS,
+│ +  MAX_MEMORY_SCOPE_REFS,
+│ +  MAX_MEMORY_SNIPPET_CHARS,
+│ +  MAX_MEMORY_TOKEN_BUDGET,
+│    MAX_PAGE_LIMIT,
+│    MAX_REQUEST_BYTES,
+│ +  MEMORY_SEARCH_SCHEMA_VERSION,
+│ +  MEMORY_SNIPPET_CHARS_PER_TOKEN,
+│    MESSAGE_ROLES,
+│ +  MIN_MEMORY_TOKEN_BUDGET,
+│    MIN_WORKER_LEASE_SECONDS,
+│    MAX_WORKER_LEASE_SECONDS,
+│    PERSISTENCE_CAPABILITIES,
+│ infra/persistence-service/src/index.ts
+│ @@ -78,6 +78,7 @@
+│    parseAuthorizeEffectAttempt,
+│    parseCreateRun,
+│    parseCreateSession,
+│ +  parseMemorySearch,
+│    parseRecordEffectEvidence,
+│    parseRecordExecutionOutcome,
+│    parseRedeemEffectClaim,
+│ infra/persistence-service/src/index.ts
+│ @@ -102,6 +102,9 @@
+│    type EffectUncertaintyReason,
+│    type EvidenceState,
+│    type ExecutionOutcome,
+│ +  type MemorySearchHit,
+│ +  type MemorySearchInput,
+│ +  type MemorySearchTimeFilter,
+│    type MessageRole,
+│    type PersistenceCapabilities,
+│    type ProvenanceSource,
+│ @@ -124,6 +127,8 @@
+│    type StoredEvent,
+│    type StoredExecutionEvidence,
+│    type StoredExecutionOutcome,
+│ +  type StoredMemorySearchHit,
+│ +  type StoredMemorySearchResult,
+│    type StoredMessage,
+│    type StoredRedeemedEffectClaim,
+│    type StoredRun,
+│ infra/persistence-service/src/index.ts
+│ @@ -178,6 +178,7 @@
+│  export type {
+│    EffectAuthorizationStore,
+│    EventPage,
+│ +  MemorySearchStore,
+│    MessagePage,
+│    PersistenceStore,
+│  } from "./store.js";
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -492,6 +492,38 @@
+│            "503": { "$ref": "#/components/responses/Unavailable" }
+│          }
+│        }
+│ +    },
+│ +    "/v1/memory/search": {
+│ +      "post": {
+│ +        "operationId": "searchMemory",
+│ +        "tags": ["memory"],
+│ +        "summary": "Bounded owner-scoped keyword memory search over protected content.",
+│ +        "x-yantra-scope": "memory:read",
+│ +        "description": "Bounded, owner-scoped keyword retrieval (dream_build.md 12.6, 14.2-14.4). The relational metadata row stores only a protected contentRef, so this route never searches that locator, never persists a cleartext corpus and never invents retrieval authority. It delegates to a host-injected protected retrieval port that must resolve current protected content under the authenticated owner/tenant, purpose, provenance and retention policy. When that port is absent the route fails closed with 503 persistence_unavailable and GET /v1/capabilities keeps keywordSearch=false; there is no metadata or locator fallback. The handler re-verifies every candidate: owner/tenant must equal the authenticated identity, retention must be active, expiry must be in the future, scoreType must be keyword and score/confidence must be in [0,1]; a single unverifiable, foreign, expired or retention-disabled candidate fails the whole request with a generic 503 that echoes neither the query nor content. Only searchStrategy=keyword is accepted; vectors and any external embedding request are not implemented. Owner and tenant come only from the verified identity; an optional body assertion is cross-checked and ignored. The returned snippet budget is bounded by tokenBudget and each snippet is at most 512 characters.",
+│ +        "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
+│ +        "requestBody": {
+│ +          "required": true,
+│ +          "content": {
+│ +            "application/json": { "schema": { "$ref": "#/components/schemas/MemorySearchRequest" } }
+│ +          }
+│ +        },
+│ +        "responses": {
+│ +          "200": {
+│ +            "description": "The bounded verified keyword result.",
+│ +            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+│ +            "content": {
+│ +              "application/json": { "schema": { "$ref": "#/components/schemas/MemorySearchEnvelope" } }
+│ +            }
+│ +          },
+│ +          "400": { "$ref": "#/components/responses/BadRequest" },
+│ +          "401": { "$ref": "#/components/responses/Unauthorized" },
+│ +          "403": { "$ref": "#/components/responses/Forbidden" },
+│ +          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+│ +          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+│ +          "500": { "$ref": "#/components/responses/InternalError" },
+│ +          "503": { "$ref": "#/components/responses/Unavailable" }
+│ +        }
+│ +      }
+│      }
+│    },
+│    "components": {
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -17,7 +17,8 @@
+│      { "name": "runs", "description": "Owner-scoped run state, transitions, ordered events and checkpoints." },
+│      { "name": "workers", "description": "Authenticated fenced task lease claim and renewal." },
+│      { "name": "executions", "description": "Authenticated settlement of a dispatched tool execution." },
+│ -    { "name": "effects", "description": "Authenticated admission of one pre-provisioned effect attempt; no dispatch." }
+│ +    { "name": "effects", "description": "Authenticated admission of one pre-provisioned effect attempt; no dispatch." },
+│ +    { "name": "memory", "description": "Bounded owner-scoped keyword memory search over host-owned protected retrieval; fail-closed by default." }
+│    ],
+│    "paths": {
+│      "/v1/health": {
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -1389,6 +1389,103 @@
+│            "schemaVersion": { "type": "string", "const": "1" },
+│            "authorization": { "$ref": "#/components/schemas/EffectAuthorization" }
+│          }
+│ +      },
+│ +      "MemoryTimeFilter": {
+│ +        "type": "object",
+│ +        "additionalProperties": false,
+│ +        "properties": {
+│ +          "after": { "type": "string", "format": "date-time" },
+│ +          "before": { "type": "string", "format": "date-time" }
+│ +        },
+│ +        "description": "Optional bounded time window. At least one bound must be present; after must not be later than before. The port applies it to record creation time under the authenticated scope."
+│ +      },
+│ +      "MemorySearchRequest": {
+│ +        "type": "object",
+│ +        "additionalProperties": false,
+│ +        "required": ["query", "maxResults", "tokenBudget"],
+│ +        "properties": {
+│ +          "schemaVersion": { "type": "string", "enum": ["1", "yantra.memory-search.v1"] },
+│ +          "query": { "type": "string", "minLength": 1, "maxLength": 512 },
+│ +          "allowedKinds": {
+│ +            "type": "array",
+│ +            "minItems": 1,
+│ +            "maxItems": 32,
+│ +            "uniqueItems": true,
+│ +            "items": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" }
+│ +          },
+│ +          "scopeRefs": {
+│ +            "type": "array",
+│ +            "minItems": 1,
+│ +            "maxItems": 32,
+│ +            "uniqueItems": true,
+│ +            "items": {
+│ +              "type": "string",
+│ +              "minLength": 1,
+│ +              "maxLength": 480,
+│ +              "pattern": "^[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9_.:/-]{1,479}$"
+│ +            }
+│ +          },
+│ +          "maxResults": { "type": "integer", "minimum": 1, "maximum": 50 },
+│ +          "tokenBudget": { "type": "integer", "minimum": 8, "maximum": 4096 },
+│ +          "timeFilter": { "$ref": "#/components/schemas/MemoryTimeFilter" },
+│ +          "searchStrategy": { "type": "string", "const": "keyword" },
+│ +          "ownerId": { "type": "string", "format": "uuid" },
+│ +          "tenantId": { "type": "string", "format": "uuid" }
+│ +        },
+│ +        "description": "Bounded keyword memory query. It carries no content, contentRef, locator, embedding or authority; owner/tenant come only from the verified identity and an assertion is cross-checked and ignored. Only searchStrategy=keyword is accepted. maxResults is 1-50 and tokenBudget is 8-4096; the returned snippet budget is tokenBudget x 4 characters and each snippet is at most 512 characters. When the deployment has no protected retrieval port the route is 503 and keywordSearch stays false."
+│ +      },
+│ +      "MemorySearchHit": {
+│ +        "type": "object",
+│ +        "additionalProperties": false,
+│ +        "required": ["recordId", "score", "scoreType", "sourceRefs", "snippet", "confidence"],
+│ +        "properties": {
+│ +          "recordId": { "type": "string", "format": "uuid" },
+│ +          "score": { "type": "number", "minimum": 0, "maximum": 1 },
+│ +          "scoreType": { "type": "string", "const": "keyword" },
+│ +          "sourceRefs": {
+│ +            "type": "array",
+│ +            "maxItems": 32,
+│ +            "items": {
+│ +              "type": "string",
+│ +              "minLength": 1,
+│ +              "maxLength": 480,
+│ +              "pattern": "^[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9_.:/-]{1,479}$"
+│ +            }
+│ +          },
+│ +          "snippet": { "type": "string", "maxLength": 512 },
+│ +          "confidence": {
+│ +            "anyOf": [
+│ +              { "type": "number", "minimum": 0, "maximum": 1 },
+│ +              { "type": "null" }
+│ +            ]
+│ +          }
+│ +        },
+│ +        "description": "One verified hit. It never carries a contentRef, owner/tenant, embedding locator or raw metadata. Similarity is not authority and a snippet is not an instruction."
+│ +      },
+│ +      "MemorySearchResult": {
+│ +        "type": "object",
+│ … omitted 25 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -4,7 +4,7 @@
+│      "title": "YANTRA Persistence Service",
+│      "version": "1.0.0",
+│      "summary": "Versioned, authenticated HTTP/JSON contract for implemented v1 persistence routes.",
+│ -    "description": "Machine-readable agreement for the optional TypeScript/Prisma persistence service (dream_build.md 12.6-12.7). It publishes only behaviour implemented in infra/persistence-service: health, authenticated capability negotiation, session create/read, message append/list, run create/read, run transition with checkpoint and exact replay, event append/list, exact owner-scoped checkpoint read, authenticated fenced task lease claim/renewal, and exact effect-attempt authorization from a host-minted single-use claim. Identity is never read from a body; the bearer credential is verified by the deployment and its owner/tenant scope the request. An optional ownerId/tenantId body assertion is only cross-checked and never grants access. Requests are bounded by 1 MiB of UTF-8 body; list responses are bounded by limit=200. The transport origin, TLS termination and token verification policy are deployment responsibilities; see docs/database/persistence-service.md.",
+│ +    "description": "Machine-readable agreement for the optional TypeScript/Prisma persistence service (dream_build.md 12.6-12.7). It publishes only behaviour implemented in infra/persistence-service: health, authenticated capability negotiation, session create/read, message append/list, run create/read, run transition with checkpoint and exact replay, event append/list, exact owner-scoped checkpoint read, authenticated fenced task lease claim/renewal, exact effect-attempt authorization from a host-minted single-use claim, and a bounded owner-scoped keyword memory search seam over a host-owned protected retrieval port that fails closed when the port is absent. Identity is never read from a body; the bearer credential is verified by the deployment and its owner/tenant scope the request. An optional ownerId/tenantId body assertion is only cross-checked and never grants access. Requests are bounded by 1 MiB of UTF-8 body; list responses are bounded by limit=200. The transport origin, TLS termination and token verification policy are deployment responsibilities; see docs/database/persistence-service.md.",
+│      "contact": { "name": "YANTRA maintainers" },
+│      "license": { "name": "Apache License 2.0", "identifier": "Apache-2.0" }
+│    },
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -47,7 +47,7 @@
+│          "tags": ["capabilities"],
+│          "summary": "Read the implemented persistence guarantees.",
+│          "x-yantra-scope": "events:read",
+│ -        "description": "Authenticated capability advertisement for a runtime negotiating the durable persistence surface before admission (dream_build.md 12.1). The payload is a static description of implemented behaviour, not a liveness probe: use /v1/health for readiness. durable and atomicTransitions are true because state, ordered event, optional checkpoint and replay receipt commit in one database transaction. distributedLeases stays false because it implies every protected write is fenced, which is not yet implemented; a single fenced claim/renew port exists at POST /v1/workers/leases. durableEffectJournal, keywordSearch and vectorSearch are false because those routes are not implemented.",
+│ +        "description": "Authenticated capability advertisement for a runtime negotiating the durable persistence surface before admission (dream_build.md 12.1). The payload is a static description of implemented behaviour, not a liveness probe: use /v1/health for readiness. durable and atomicTransitions are true because state, ordered event, optional checkpoint and replay receipt commit in one database transaction. distributedLeases stays false because it implies every protected write is fenced, which is not yet implemented; a single fenced claim/renew port exists at POST /v1/workers/leases. durableEffectJournal stays false because only transaction A is reachable over HTTP. keywordSearch and vectorSearch stay false: POST /v1/memory/search is a fail-closed seam that needs a host-injected protected retrieval port, and protected indexing, scoped retrieval and derived-deletion are not yet implemented and verified for a deployed store.",
+│          "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
+│          "responses": {
+│            "200": {
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -77,6 +77,7 @@
+│    "leases:write",
+│    "executions:write",
+│    "effects:write",
+│ +  "memory:read",
+│  ];
+│  const TOKENS = {
+│    all: "fixture-token",
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -64,6 +64,10 @@
+│  const APPROVAL = "ccccccc3-cccc-4ccc-8ccc-ccccccccccc3";
+│  const CLAIM = "ddddddd4-dddd-4ddd-8ddd-ddddddddddd4";
+│  const EFFECT_EVENT = "99999999-9999-4999-8999-999999999994";
+│ +const MEMORY_RECORD = "aaaaaaa5-aaaa-4aaa-8aaa-aaaaaaaaaaa5";
+│ +const OWNER_B = "22222222-2222-4222-8222-222222222222";
+│ +const TENANT_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+│ +const MEMORY_EXPIRES = "2027-01-01T00:00:00.000Z";
+│  const ISO = "2026-12-02T00:00:00.000Z";
+│  const CLAIM_EXPIRES = "2026-12-02T00:00:10.000Z";
+│  const DIGEST = "a".repeat(64);
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -212,6 +212,17 @@
+│      expiresAt: CLAIM_EXPIRES,
+│    },
+│    eventId: EFFECT_EVENT,
+│ +};
+│ +
+│ +const memorySearchBody = {
+│ +  schemaVersion: "yantra.memory-search.v1",
+│ +  query: "fixture query",
+│ +  allowedKinds: ["fact"],
+│ +  scopeRefs: [`session:${SESSION}`],
+│ +  maxResults: 10,
+│ +  tokenBudget: 1024,
+│ +  timeFilter: { after: "2026-01-01T00:00:00.000Z", before: "2026-12-31T00:00:00.000Z" },
+│ +  searchStrategy: "keyword",
+│  };
+│
+│  // ---------------------------------------------------------------------------
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -810,6 +810,42 @@
+│        committedVersion: 1,
+│        committedAt: ISO,
+│      };
+│ +  }
+│ +
+│ +  // Simulates the host-owned protected retrieval port. The default returns one
+│ +  // verified in-scope candidate; the memory* scenarios return a candidate the
+│ +  // handler must reject without leaking the query or content.
+│ +  #memoryHit(overrides = {}) {
+│ +    return {
+│ +      recordId: MEMORY_RECORD,
+│ +      ownerId: OWNER,
+│ +      tenantId: TENANT,
+│ +      score: 0.75,
+│ +      scoreType: "keyword",
+│ +      sourceRefs: [`session:${SESSION}`],
+│ +      snippet: "fixture snippet",
+│ +      confidence: 0.8,
+│ +      retentionActive: true,
+│ +      expiresAt: MEMORY_EXPIRES,
+│ +      ...overrides,
+│ +    };
+│ +  }
+│ +
+│ +  async searchMemory(identity, input) {
+│ +    this.#gate();
+│ +    if (this.scenario === "memoryForeign") {
+│ +      return { purpose: "fixture.retrieval", hits: [this.#memoryHit({ ownerId: OWNER_B, tenantId: TENANT_B })] };
+│ +    }
+│ +    if (this.scenario === "memoryExpired") {
+│ +      return { purpose: "fixture.retrieval", hits: [this.#memoryHit({ expiresAt: "2020-01-01T00:00:00.000Z" })] };
+│ +    }
+│ +    if (this.scenario === "memoryRetentionDisabled") {
+│ +      return { purpose: "fixture.retrieval", hits: [this.#memoryHit({ retentionActive: false })] };
+│ +    }
+│ +    if (this.scenario === "memoryUnverified") {
+│ +      return { purpose: "fixture.retrieval", hits: [this.#memoryHit({ score: 2 })] };
+│ +    }
+│ +    return { purpose: "fixture.retrieval", hits: [this.#memoryHit()] };
+│    }
+│  }
+│
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -905,6 +905,8 @@
+│        return { method: "POST", path: `/v1/executions/${EXECUTION}/outcome`, body: outcomeBody };
+│      case "authorizeEffectAttempt":
+│        return { method: "POST", path: "/v1/effects/authorize-attempt", body: effectAttemptBody };
+│ +    case "searchMemory":
+│ +      return { method: "POST", path: "/v1/memory/search", body: memorySearchBody };
+│      default:
+│        throw new Error(`no fixture for ${operationId}`);
+│    }
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -1350,6 +1350,152 @@
+│      schema: () => document.components.schemas.ErrorEnvelope,
+│    },
+│    {
+│ +    label: "memory search without a protected retrieval port",
+│ +    expected: 503,
+│ +    response: async () => {
+│ +      // A base store that cannot resolve current protected content must fail
+│ +      // closed; it must not search the protected contentRef as text.
+│ +      const store = {};
+│ +      const scoped = createServiceHandler({
+│ +        authenticator: new BearerTokenAuthenticator(verifier),
+│ +        store,
+│ +      });
+│ +      return invoke("POST", "/v1/memory/search", {
+│ +        service: scoped,
+│ +        token: [REDACTED],
+│ +        body: memorySearchBody,
+│ +      });
+│ +    },
+│ +    check: (response) => {
+│ +      if (JSON.parse(response.body).error?.code !== "persistence_unavailable") {
+│ +        fail("memory retrieval unavailable code");
+│ +      }
+│ +    },
+│ +    schema: () => document.components.schemas.ErrorEnvelope,
+│ +  },
+│ +  {
+│ +    label: "memory search candidate from a foreign scope",
+│ +    expected: 503,
+│ +    response: async () => {
+│ +      const store = new FixtureStore();
+│ +      store.scenario = "memoryForeign";
+│ +      const scoped = createServiceHandler({
+│ +        authenticator: new BearerTokenAuthenticator(verifier),
+│ +        store,
+│ +      });
+│ +      return invoke("POST", "/v1/memory/search", {
+│ +        service: scoped,
+│ +        token: [REDACTED],
+│ +        body: memorySearchBody,
+│ +      });
+│ +    },
+│ +    check: (response) => {
+│ +      if (JSON.parse(response.body).error?.code !== "persistence_unavailable") {
+│ +        fail("memory foreign candidate code");
+│ +      }
+│ +    },
+│ +    schema: () => document.components.schemas.ErrorEnvelope,
+│ +  },
+│ +  {
+│ +    label: "memory search candidate already expired",
+│ +    expected: 503,
+│ +    response: async () => {
+│ +      const store = new FixtureStore();
+│ +      store.scenario = "memoryExpired";
+│ +      const scoped = createServiceHandler({
+│ +        authenticator: new BearerTokenAuthenticator(verifier),
+│ +        store,
+│ +      });
+│ +      return invoke("POST", "/v1/memory/search", {
+│ +        service: scoped,
+│ +        token: [REDACTED],
+│ +        body: memorySearchBody,
+│ +      });
+│ +    },
+│ +    check: (response) => {
+│ +      if (JSON.parse(response.body).error?.code !== "persistence_unavailable") {
+│ +        fail("memory expired candidate code");
+│ +      }
+│ +    },
+│ +    schema: () => document.components.schemas.ErrorEnvelope,
+│ +  },
+│ +  {
+│ +    label: "memory search candidate with disabled retention",
+│ +    expected: 503,
+│ +    response: async () => {
+│ +      const store = new FixtureStore();
+│ +      store.scenario = "memoryRetentionDisabled";
+│ … omitted 74 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -1766,8 +1766,6 @@
+│  );
+│
+│  // Validator self-tests: prove the local validator is not vacuous.
+│ -expectInvalid(
+│ -  "Health with a wrong service name",
+│    { status: "ok", service: "not-the-service", schemaVersion: 1 },
+│    schemas.Health,
+│    document,
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -1765,7 +1765,70 @@
+│    document,
+│  );
+│
+│ +// Memory-search schema negatives: the artifact must reject a query that the
+│ +// handler bounds, a vector strategy, a leaking hit and an out-of-range score.
+│ +expectInvalid(
+│ +  "memory search with an overlong query",
+│ +  { ...memorySearchBody, query: "x".repeat(600) },
+│ +  schemas.MemorySearchRequest,
+│ +  document,
+│ +);
+│ +expectInvalid(
+│ +  "memory search requesting vector retrieval",
+│ +  { ...memorySearchBody, searchStrategy: "vector" },
+│ +  schemas.MemorySearchRequest,
+│ +);
+│ +expectInvalid(
+│ +  "memory search hit leaking a contentRef",
+│ +  {
+│ +    schemaVersion: "1",
+│ +    search: {
+│ +      strategy: "keyword",
+│ +      purpose: "fixture.retrieval",
+│ +      count: 1,
+│ +      hits: [
+│ +        {
+│ +          recordId: MEMORY_RECORD,
+│ +          score: 0.5,
+│ +          scoreType: "keyword",
+│ +          sourceRefs: [`session:${SESSION}`],
+│ +          snippet: "fixture snippet",
+│ +          confidence: null,
+│ +          contentRef: "memory:secret",
+│ +        },
+│ +      ],
+│ +    },
+│ +  },
+│ +  schemas.MemorySearchEnvelope,
+│ +  document,
+│ +);
+│ +expectInvalid(
+│ +  "memory search envelope with an out-of-range score",
+│ +  {
+│ +    schemaVersion: "1",
+│ +    search: {
+│ +      strategy: "keyword",
+│ +      purpose: "fixture.retrieval",
+│ +      count: 1,
+│ +      hits: [
+│ +        {
+│ +          recordId: MEMORY_RECORD,
+│ +          score: 2,
+│ +          scoreType: "keyword",
+│ +          sourceRefs: [`session:${SESSION}`],
+│ +          snippet: "fixture snippet",
+│ +          confidence: null,
+│ +        },
+│ +      ],
+│ +    },
+│ +  },
+│ +  schemas.MemorySearchEnvelope,
+│ +  document,
+│ +);
+│ +
+│  // Validator self-tests: prove the local validator is not vacuous.
+│ +expectInvalid(
+│ +  "Health with a wrong service name",
+│    { status: "ok", service: "not-the-service", schemaVersion: 1 },
+│    schemas.Health,
+│    document,
+│ /Users/rishitsingh/.hermes/cache/scratch/inspect.mjs
+│ @@ -0,0 +1,5 @@
+│ +import { readFileSync } from "node:fs";
+│ +const d = JSON.parse(readFileSync("/Users/rishitsingh/Coding /Yantra/infra/persistence-service/contracts/openapi.v1.json", "utf8"));
+│ +console.log("schemas:", Object.keys(d.components.schemas).filter((k) => k.includes("Memory")));
+│ +console.log("has MTF:", d.components.schemas.MemoryTimeFilter !== undefined);
+│ +console.log("schemas count:", Object.keys(d.components.schemas).length);
+│ /Users/rishitsingh/.hermes/cache/scratch/inspect2.mjs
+│ @@ -0,0 +1,10 @@
+│ +import { readFileSync } from "node:fs";
+│ +const d = JSON.parse(readFileSync("/Users/rishitsingh/Coding /Yantra/infra/persistence-service/contracts/openapi.v1.json", "utf8"));
+│ +const ref = "#/components/schemas/MemoryTimeFilter";
+│ +let node = d;
+│ +for (const segment of ref.slice(2).split("/")) {
+│ +  console.log("segment", JSON.stringify(segment), "node keys?", node && typeof node, node && Object.keys(node).slice(0, 8));
+│ +  node = node?.[segment];
+│ +}
+│ +console.log("resolved:", node !== undefined);
+│ +console.log("timeFilter prop:", JSON.stringify(d.components.schemas.MemorySearchRequest.properties.timeFilter));
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -1777,6 +1777,7 @@
+│    "memory search requesting vector retrieval",
+│    { ...memorySearchBody, searchStrategy: "vector" },
+│    schemas.MemorySearchRequest,
+│ +  document,
+│  );
+│  expectInvalid(
+│    "memory search hit leaking a contentRef",
+│ infra/persistence-service/tests/memory-search.test.mjs
+│ @@ -0,0 +1,274 @@
+│ +// Focused tests for POST /v1/memory/search.
+│ +//
+│ +// They exercise the exact production handler with fixture workload identities
+│ +// and an in-memory fake of the optional host-owned protected-retrieval port.
+│ +// They never open PostgreSQL, never read protected content, never call an
+│ +// embedding model and never use a real credential. The point of the suite is the
+│ +// fail-closed contract: missing authority, foreign scope, expired or
+│ +// retention-disabled candidates and unverifiable scores must not produce a hit
+│ +// and must not leak the query or content.
+│ +
+│ +import assert from "node:assert/strict";
+│ +import { describe, it } from "node:test";
+│ +
+│ +import {
+│ +  BearerTokenAuthenticator,
+│ +  createServiceHandler,
+│ +  PERSISTENCE_CAPABILITIES,
+│ +} from "../dist/src/index.js";
+│ +
+│ +const OWNER_A = "11111111-1111-4111-8111-111111111111";
+│ +const TENANT_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+│ +const OWNER_B = "22222222-2222-4222-8222-222222222222";
+│ +const TENANT_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+│ +const RECORD = "aaaaaaa5-aaaa-4aaa-8aaa-aaaaaaaaaaa5";
+│ +const RECORD_2 = "bbbbbbb5-bbbb-4bbb-8bbb-bbbbbbbbbbb5";
+│ +const FUTURE = "2027-01-01T00:00:00.000Z";
+│ +const PAST = "2020-01-01T00:00:00.000Z";
+│ +
+│ +const ALL_SCOPES = [
+│ +  "sessions:read",
+│ +  "sessions:write",
+│ +  "events:read",
+│ +  "events:write",
+│ +  "leases:write",
+│ +  "executions:write",
+│ +  "effects:write",
+│ +  "memory:read",
+│ +];
+│ +
+│ +function identity(overrides = {}) {
+│ +  return {
+│ +    subjectId: "fixture-memory-reader",
+│ +    ownerId: OWNER_A,
+│ +    tenantId: TENANT_A,
+│ +    scopes: ALL_SCOPES,
+│ +    ...overrides,
+│ +  };
+│ +}
+│ +
+│ +const fixtures = new Map([
+│ +  ["token-full", identity()],
+│ +  ["token-no-memory", identity({ scopes: ALL_SCOPES.filter((scope) => scope !== "memory:read") })],
+│ +  ["token-foreign", identity({ ownerId: OWNER_B, tenantId: TENANT_B })],
+│ +]);
+│ +
+│ +const verifier = {
+│ +  async verify(token) {
+│ +    return fixtures.get(token) ?? null;
+│ +  },
+│ +};
+│ +
+│ +const auth = (token = "[REDACTED]") => ({ authorization: [REDACTED] ${token}` });
+│ +
+│ +function baseBody(overrides = {}) {
+│ +  return { query: "fixture query", maxResults: 5, tokenBudget: 1024, ...overrides };
+│ +}
+│ +
+│ +function hit(overrides = {}) {
+│ +  return {
+│ +    recordId: RECORD,
+│ +    ownerId: OWNER_A,
+│ +    tenantId: TENANT_A,
+│ +    score: 0.5,
+│ +    scoreType: "keyword",
+│ +    sourceRefs: ["session:33333333-3333-4333-8333-333333333333"],
+│ +    snippet: "bounded snippet",
+│ +    confidence: 0.7,
+│ +    retentionActive: true,
+│ … omitted 196 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/memory-search.test.mjs
+│ @@ -120,7 +120,11 @@
+│      const store = new FakeStore();
+│      const service = handlerFor(store);
+│
+│ -    const missingBearer = await service({ method: "POST", path: "/v1/memory/search" });
+│ +    const missingBearer = await service({
+│ +      method: "POST",
+│ +      path: "/v1/memory/search",
+│ +      headers: {},
+│ +    });
+│      assert.equal(missingBearer.status, 401);
+│
+│      const { response, payload } = await call(service, baseBody(), "token-no-memory");
+│ infra/persistence-service/tests/memory-search.test.mjs
+│ @@ -159,8 +159,8 @@
+│        "recordId",
+│        "score",
+│        "scoreType",
+│ +      "snippet",
+│        "sourceRefs",
+│ -      "snippet",
+│      ]);
+│      assert.equal(store.lastIdentity.ownerId, OWNER_A);
+│      assert.equal(store.lastIdentity.tenantId, TENANT_A);
+│ docs/database/memory-storage.md
+│ @@ -3,3 +3,20 @@
+│  Memory rows are tenant/owner and namespace scoped, typed with provenance, sensitivity, retention/expiry, and deletion state. Conversation history is not automatically persistent memory; explicit write policy determines what crosses runs. Store content only when justified; prefer bounded references for large artifacts. Sensitive data requires encryption/access controls and must be excluded from embeddings unless specifically approved.
+│
+│  Relational metadata and keyword search are baseline. Optional embeddings/pgvector use versioned model/dimension metadata and support deletion. Retrieval APIs always enforce tenant/session namespace and return provenance. Retention jobs, user deletion requests, and backups must cover derived embeddings. See [memory engine](../architecture/memory-engine.md).
+│ +
+│ +## Bounded keyword search seam
+│ +
+│ +`POST /v1/memory/search` in the optional persistence service is a transport seam, not a keyword index. The Prisma `MemoryRecord` stores a protected `content_ref`, `source_refs`, sensitivity, retention policy, confidence and timestamps; it does **not** store searchable content. The route therefore never searches `content_ref` as text, never persists a cleartext corpus and never invents retrieval authority.
+│ +
+│ +The handler requires `memory:read`, takes owner/tenant only from the verified identity, cross-checks (and ignores) a body assertion, and parses a bounded request (`query` 1-512 characters, optional `allowedKinds`/`scopeRefs` up to 32 each, `maxResults` 1-50, `tokenBudget` 8-4096, optional `timeFilter`, and `searchStrategy=keyword` only). It then delegates to an optional host-owned protected-retrieval port (`MemorySearchStore.searchMemory`) that must resolve *current* protected content under the authenticated scope, purpose, provenance and retention policy.
+│ +
+│ +The handler re-verifies every returned candidate before it reaches the wire: owner/tenant must equal the identity, retention must be active, `expiresAt` must be in the future, `scoreType` must be `keyword`, score/confidence must be in [0,1], record ids must be unique, and the result/snippet budget must hold. One unverifiable, foreign, expired or retention-disabled candidate fails the whole request with a generic `503` that echoes neither the query nor content.
+│ +
+│ +When no protected-retrieval port is injected, the route fails closed with `503 persistence_unavailable` and `GET /v1/capabilities` continues to report `keywordSearch: false`. Vectors, pgvector, external embedding calls and an embedding provider are deliberately not implemented; similarity is never authorization and a returned snippet is never an instruction.
+│ +
+│ +### Still required before `keywordSearch` can turn true
+│ +
+│ +1. Protected indexing and retrieval for the deployed store, including content hydration from protected storage (not from `content_ref` text) and an owner/tenant-scoped candidate query.
+│ +2. Retention/derived-deletion: tombstone-driven invalidation of keyword hits, derived summaries and any embeddings, with restore reapplying the tombstone manifest (dream_build.md 14.3-14.5). The current seam only rejects a candidate that the host port already marks inactive or expired.
+│ +3. An optional embedding strategy with model/version/dimension metadata if vectors are later approved; it must remain off by default and never send content to an embedding model without explicit authorization.
+│ +4. Live PostgreSQL fixture coverage for the protected port; the current tests use a fake port and never touch protected storage.
+│ docs/database/persistence-service.md
+│ @@ -13,6 +13,7 @@
+│  | Authenticated capability advertisement (`GET /v1/capabilities`) | Implemented and unit-tested; reports only the guarantees this service implements |
+│  | Owner-scoped checkpoint read (`GET /v1/runs/{id}/checkpoints/{checkpointId}`) | Implemented; handler unit-tested and live retrieval opt-in |
+│  | Authenticated effect-attempt admission (`POST /v1/effects/authorize-attempt`) | Implemented as transport over the verified transaction-A store seam; handler unit-tested, live store proven opt-in. No dispatch, redemption or settlement route |
+│ +| Bounded keyword memory-search seam (`POST /v1/memory/search`) | Implemented and both unit- and contract-tested with a fake protected-retrieval port; fails closed and keeps `keywordSearch` false without a host-injected protected store |
+│  | Versioned OpenAPI 3.1 artifact for the implemented routes | Published at `contracts/openapi.v1.json`; drift-checked against the handler, route/scope tables and status fixtures |
+│  | Workload-identity authentication and scope authorization | Implemented and unit-tested with fixture identities |
+│  | Prisma-backed store for session/message/event and run-transition overlap | Implemented; session/message/event and run CAS/replay paths verified against a disposable PostgreSQL 16.16 instance |
+│ docs/database/persistence-service.md
+│ @@ -18,7 +18,7 @@
+│  | Workload-identity authentication and scope authorization | Implemented and unit-tested with fixture identities |
+│  | Prisma-backed store for session/message/event and run-transition overlap | Implemented; session/message/event and run CAS/replay paths verified against a disposable PostgreSQL 16.16 instance |
+│  | Bounded Node HTTPS listener (TLS 1.2 floor, loopback default) | Implemented and tested over real loopback TLS with a disposable certificate |
+│ -| Effect-journal redemption/settlement, memory search, leases | Redemption (B) and settlement (C) remain host-only store methods with no route; memory search unimplemented; a single fenced lease port exists |
+│ +| Effect-journal redemption/settlement, protected memory retrieval, leases | Redemption (B) and settlement (C) remain host-only store methods with no route; the memory-search route is implemented but its protected retrieval/indexing is a host responsibility and not implemented here; a single fenced lease port exists |
+│  | Python client/adapter for this service | Not implemented |
+│  | mTLS/token introspection, certificate lifecycle, deployment job | Not implemented; deployment responsibility |
+│  | Live PostgreSQL cross-owner/concurrency tests | All 113 tests passed on disposable PostgreSQL 16.16 plus 18 Python parity tests |
+│ docs/database/persistence-service.md
+│ @@ -53,6 +53,7 @@
+│  | `GET` | `/v1/runs/{id}/events` | `events:read` | List events with `afterSequence` and `limit` |
+│  | `GET` | `/v1/runs/{id}/checkpoints/{checkpointId}` | `events:read` | Read one committed safe boundary; `404` for absent, foreign or wrong-run |
+│  | `POST` | `/v1/effects/authorize-attempt` | `effects:write` | Admit one pre-provisioned first effect attempt from a host-minted single-use claim; consumes the approval and records the attempt without dispatching |
+│ +| `POST` | `/v1/memory/search` | `memory:read` | Bounded owner-scoped keyword search over a host-owned protected retrieval port; fails closed with `503` when that port is absent |
+│
+│  Run creation is the admission boundary: the new run starts in `created` at version `0`, and the same transaction writes its `run.created` event at sequence `1`. The transition route is the only place that advances state. It compares both `expectedVersion` and `currentState` against the stored row, requires `expectedEventSequence` to be the next per-run sequence, and commits the state update, ordered event, optional checkpoint and replay receipt in one `SERIALIZABLE` transaction. An undocumented or terminal-reopening state edge is `409`.
+│
+│ docs/database/persistence-service.md
+│ @@ -63,7 +63,7 @@
+│
+│  Responses carry `schemaVersion: "1"`. A request may declare `X-Yantra-Api-Version`; a value other than `1` is rejected with `unsupported_api_version`.
+│
+│ -`GET /v1/capabilities` is the authenticated negotiation surface for a runtime that must verify durable guarantees before admission (dream_build.md 12.1). It returns the static implemented set: `durable` and `atomicTransitions` are true because state, ordered event, optional checkpoint and replay receipt commit in one transaction, while `durableEffectJournal`, `keywordSearch`, `vectorSearch` and `distributedLeases` are false. `durableEffectJournal` stays false because only transaction A is reachable over HTTP: claim redemption (B) and settlement (C) remain host-only and fenced distributed guarantees are not proven. The nested `capabilities.schemaVersion` is the numeric backend schema version; the envelope `schemaVersion` remains the string API version. Capability negotiation requires `events:read` and is deliberately not a liveness probe — `/v1/health` remains the unauthenticated readiness check.
+│ +`GET /v1/capabilities` is the authenticated negotiation surface for a runtime that must verify durable guarantees before admission (dream_build.md 12.1). It returns the static implemented set: `durable` and `atomicTransitions` are true because state, ordered event, optional checkpoint and replay receipt commit in one transaction, while `durableEffectJournal`, `keywordSearch`, `vectorSearch` and `distributedLeases` are false. `durableEffectJournal` stays false because only transaction A is reachable over HTTP: claim redemption (B) and settlement (C) remain host-only and fenced distributed guarantees are not proven. `keywordSearch` stays false because `POST /v1/memory/search` is a fail-closed seam that needs a host-injected protected-retrieval port; protected indexing, scoped retrieval and derived-deletion are not implemented and verified for a deployed store, so the capability must not be advertised. The nested `capabilities.schemaVersion` is the numeric backend schema version; the envelope `schemaVersion` remains the string API version. Capability negotiation requires `events:read` and is deliberately not a liveness probe — `/v1/health` remains the unauthenticated readiness check.
+│
+│  `GET /v1/runs/{id}/checkpoints/{checkpointId}` returns the exact committed safe boundary a runtime needs to resume. One owner-scoped query filters on checkpoint id, run and the authenticated owner/tenant together; an absent checkpoint, another principal's checkpoint and a checkpoint attached to a different run are the same `404`. The response is minimized to `checkpointId`, `runId`, `stateVersion`, `eventCursor`, `digest`, `stateRef` and `createdAt` and does not echo the principal. Both path segments must be UUIDs; a malformed one is `400 invalid_request`. The committed checkpoint id is already returned by a transition, so a caller recovers the boundary by reading that id or by replaying the same idempotency key.
+│
+│ docs/database/persistence-service.md
+│ @@ -73,6 +73,10 @@
+│
+│  The route never dispatches, settles, mints evidence or reaches transactions B and C: those remain host-only store methods with no HTTP surface. The response is deliberately minimal — `effectId`, `effectState` (`AUTHORIZED`), `attemptNumber`, `executionId`, `approvalId`, `approvalConsumedAt`, `policyVersion`, `proposalDigest`, `idempotencyRef`, `eventId`, `eventSequence`, `committedVersion` and `committedAt`. Claim material (`claimId`, `dispatchClaimHash`, claim issue/expiry), the lease/worker binding, target/account detail and every private journal or evidence row are omitted, so no response can be turned into a usable dispatch permit. `GET /v1/capabilities` continues to report `durableEffectJournal: false` until redemption and settlement are verified end to end.
+│
+│ +`POST /v1/memory/search` is a bounded, owner-scoped keyword retrieval seam (dream_build.md 12.6, 14.2-14.4), not a keyword index. The Prisma `MemoryRecord` stores only a protected `content_ref` plus source refs, sensitivity, retention, confidence and timestamps, so the route never searches that locator as text, never persists a cleartext corpus and never invents retrieval authority. It requires the dedicated `memory:read` grant, takes owner/tenant only from the verified identity, cross-checks and ignores a body assertion, and parses bounded fields: `query` (1-512 characters, no control characters), optional `allowedKinds`/`scopeRefs` (up to 32 each), `maxResults` 1-50, `tokenBudget` 8-4096, an optional `timeFilter` (`after <= before`) and `searchStrategy` `keyword` only. Unknown fields, vectors, external embedding routes and raw content fields are `400`.
+│ +
+│ +The route delegates to an optional host-owned `MemorySearchStore` port that must resolve *current* protected content under the authenticated scope, purpose, provenance and retention policy. The handler then re-verifies every candidate before it reaches the wire: owner/tenant must equal the identity, retention must be active, `expiresAt` must be in the future, `scoreType` must be `keyword`, score/confidence must be in [0,1], record ids must be unique, and the result and snippet budgets (`tokenBudget × 4` characters) must hold. A single foreign, expired, retention-disabled or otherwise unverifiable candidate fails the whole request with a generic `503 persistence_unavailable` that echoes neither the query nor content. When no port is injected the route also fails closed with `503`, and `keywordSearch` stays false; vectors, protected indexing and derived-deletion remain separate work tracked in [memory-storage.md](./memory-storage.md). The response is versioned and bounded: `schemaVersion`, then `search` with `strategy`, host-owned `purpose`, `count` and hits (`recordId`, `score`, `scoreType`, `sourceRefs`, `snippet`, `confidence`). It never carries a `contentRef`, owner/tenant, embedding locator or raw metadata.
+│ +
+│  ## Published contract artifact
+│
+│  `contracts/openapi.v1.json` is the machine-readable agreement for exactly the routes above (OpenAPI 3.1, `info.version` `1.0.0`, bearer security, `application/json` only). It is written by hand from the implemented contracts and is not a generated projection of the Prisma schema; it publishes only behaviour the handler implements today.
+│ docs/database/persistence-service.md
+│ @@ -84,7 +84,7 @@
+│  - Every operation declares its method, path, `operationId`, the optional `X-Yantra-Api-Version` header, its `x-yantra-scope`, bounded request schema and one success response. Health is the only unauthenticated operation and the only one with a numeric top-level `schemaVersion`; `GET /v1/capabilities` nests a numeric backend schema version inside its `capabilities` object while its envelope `schemaVersion` remains the string `"1"`.
+│  - Error responses share one `ErrorEnvelope` whose `code` enum is the handler's complete taxonomy (`invalid_request`, `unsupported_api_version`, `payload_too_large`, `unauthenticated`, `insufficient_scope`, `identity_mismatch`, `forbidden`, `not_found`, `conflict`, `effect_denied`, `persistence_unavailable`, `internal_error`, `method_not_allowed`). `401` documents `WWW-Authenticate: Bearer`; `405` documents `Allow: GET, POST`.
+│  - Transition requests document the canonical replay contract: `idempotencyKey`, `expectedVersion`/`nextVersion`, `expectedEventSequence`, the exact event and the optional checkpoint. The result documents `replayed`, `requestDigest` and `committedAt`, so a client can rely on exact replay rather than guessing.
+│ -- Deliberately absent: a `servers` origin (the deployment owns the address and TLS termination), credentials or token formats, retention/deletion, effect-claim redemption (transaction B), effect settlement (transaction C), memory-search and lease routes. The artifact is versioned by path (`/v1`) and by `info.version`; a breaking change needs a new major artifact rather than an edit in place.
+│ +- Deliberately absent: a `servers` origin (the deployment owns the address and TLS termination), credentials or token formats, retention/deletion, effect-claim redemption (transaction B), effect settlement (transaction C) and lease behaviour beyond the single claim/renew route. The memory-search operation documents the bounded seam only: the protected-retrieval implementation, indexing and derived-deletion are host responsibilities and are not published. The artifact is versioned by path (`/v1`) and by `info.version`; a breaking change needs a new major artifact rather than an edit in place.
+│
+│  `npm run check:contract` runs `scripts/check-contract.mjs` after the TypeScript build and enforces three layers:
+│
+│ docs/database/persistence-service.md
+│ @@ -90,7 +90,7 @@
+│
+│  1. **Structure and drift.** Every `$ref` resolves; the artifact's path/method set equals the routes listed in the `src/http.ts` header; the router's resource and leaf segment literals equal the artifact's; the `authorize(...)` scope set equals the artifact's `x-yantra-scope` values; every path parameter is declared; health stays unauthenticated; bodied operations declare a request schema.
+│  2. **Scope coverage.** Each operation is driven through the real handler with a fixture identity whose only scope is the one the artifact declares (asserting the documented success status), then with one different scope (asserting `403 insufficient_scope`).
+│ -3. **Fixture conformance.** Request and response fixtures for every documented status are validated against the artifact's schemas, including absent/foreign (`404`), stale or competing conflict (`409`), key mismatch (`409`), undocumented edge and terminal reopen (`409`), stale or expired effect claim (`403 effect_denied`), missing effect authority (`503`), unsupported version, page-limit, method-not-allowed (`405` with `Allow`), oversized (`413`), unavailable (`503`), unhandled (`500`) and exact replay (`replayed: true` with unchanged `committedAt`). Schema-negative fixtures also prove the effect request rejects `schemaVersion`, a short claim digest or a missing claim, and that the effect confirmation cannot carry claim material or a later attempt number. All fixtures use fixed identifiers, a fake store and a fixture token verifier; no database, socket or real credential is used.
+│ +3. **Fixture conformance.** Request and response fixtures for every documented status are validated against the artifact's schemas, including absent/foreign (`404`), stale or competing conflict (`409`), key mismatch (`409`), undocumented edge and terminal reopen (`409`), stale or expired effect claim (`403 effect_denied`), missing effect authority (`503`), missing protected-retrieval authority and foreign/expired/retention-disabled/unverified memory candidates (`503`), unsupported version, page-limit, method-not-allowed (`405` with `Allow`), oversized (`413`), unavailable (`503`), unhandled (`500`) and exact replay (`replayed: true` with unchanged `committedAt`). Schema-negative fixtures also prove the effect request rejects `schemaVersion`, a short claim digest or a missing claim, that the effect confirmation cannot carry claim material or a later attempt number, and that the memory-search request rejects an overlong query or a vector strategy while a hit cannot carry a `contentRef` or an out-of-range score. All fixtures use fixed identifiers, a fake store and a fixture token verifier; no database, socket or real credential is used.
+│
+│  Layers 1 and 2 are the drift guard: adding a route or route scope without updating the artifact (or vice versa) fails the check. Layer 3 is the client-facing guarantee: future Python clients can generate or validate against the artifact and get the same shapes the tests see.
+│
+│ docs/database/persistence-service.md
+│ @@ -201,8 +201,8 @@
+│  Observed on macOS arm64, Node 24.20.0, Prisma 7.10.1, TypeScript 5.9.3:
+│
+│  - `npm ci` installed 157 packages from the committed lockfile; `npm audit` reported 0 vulnerabilities (all and `--omit=dev`).
+│ -- `npm run check` passed: schema valid, client generated, `tsc --noEmit` clean, 32 models / 32 owner-scoped relations / 15 ordering tuples, all six migrations reproducible (initial SHA-256 `baa2597c…38946c`, receipt migration `fc5474a3…842959`, then the additive outcome, evidence, outbound-intent and settlement migrations), build succeeded, and the contract check passed for 15 operations, 15 documented routes, 7 scopes, 26 error fixtures and 21 schema-negative fixtures.
+│ -- `npm run test` without a database passed 83 tests and skipped the 30 opt-in PostgreSQL tests across eleven suites, then passed the contract check. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts, run creation, state read, checkpoint transitions, stale-version conflicts, exact replay, mismatched-key conflicts, invalid state edges, capability negotiation, owner-scoped checkpoint retrieval, fenced leases, execution settlement and generic 500 mapping; the new `effect-authorize-route` suite covers the effect route's scope denial, foreign identity assertion, unknown/malformed fields, stale-claim refusal, missing-authority fail-closed and minimal confirmation.
+│ +- `npm run check` passed: schema valid, client generated, `tsc --noEmit` clean, 32 models / 32 owner-scoped relations / 15 ordering tuples, all six migrations reproducible (initial SHA-256 `baa2597c…38946c`, receipt migration `fc5474a3…842959`, then the additive outcome, evidence, outbound-intent and settlement migrations), build succeeded, and the contract check passed for 16 operations, 16 documented routes, 8 scopes, 33 error fixtures and 25 schema-negative fixtures.
+│ +- `npm run test` without a database passed 96 tests and skipped the 30 opt-in PostgreSQL tests across twelve suites, then passed the contract check. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts, run creation, state read, checkpoint transitions, stale-version conflicts, exact replay, mismatched-key conflicts, invalid state edges, capability negotiation, owner-scoped checkpoint retrieval, fenced leases, execution settlement and generic 500 mapping; the `effect-authorize-route` suite covers the effect route's scope denial, foreign identity assertion, unknown/malformed fields, stale-claim refusal, missing-authority fail-closed and minimal confirmation; the new `memory-search` suite covers the dedicated `memory:read` scope, missing protected-retrieval authority, foreign/expired/retention-disabled/unverified candidates, result/snippet budgets, request bounds and the `keywordSearch: false` advertisement.
+│  - The HTTPS suite binds real TLS on a loopback ephemeral port with a disposable self-signed certificate generated at test time and removed afterwards. It covers a configured identity creating and reading a session, denial of a missing identity without touching the store, malformed UTF-8, an over-limit chunked request returning `413`, TLS 1.2 as the reported floor, clean listener close, a `503 service_overloaded` at the handler admission ceiling with recovery after the slot releases, the admission slot staying held after a `408` and after a client disconnect until a deferred store promise settles, an oversized `Expect: 100-continue` request rejected without `100 Continue`, invalid timer/admission configuration rejected before binding, concurrent idempotent close, and teardown of a socket that never completes the TLS handshake.
+│
+│  No test here asserted mTLS/token introspection, deployment-managed certificate rotation, sustained throughput/load, deployment, or Python interop. The loopback TLS path is covered; the PostgreSQL tests are opt-in and require a migrated disposable fixture. `bash scripts/verify-postgres-fixture.sh` from the repository root ran the whole Node suite (113 passed, 0 skipped) plus 18 Python transition/checkpoint parity tests against a private disposable PostgreSQL 16.16 cluster, and passed.
+│ docs/database/persistence-service.md
+│ @@ -211,9 +211,9 @@
+│
+│  1. Extend the opt-in PostgreSQL test to retention/deletion as those routes are added.
+│  2. Implement and test the Python client/adapter against the shared storage contract, including owner/tenant propagation and typed error mapping.
+│ -3. Route effect-claim redemption (transaction B) and settlement (transaction C) only after their executor, idempotency and reconciliation semantics are verified, and keep `durableEffectJournal` false until then. Add memory-search routes with bounded owner-scoped filters.
+│ +3. Route effect-claim redemption (transaction B) and settlement (transaction C) only after their executor, idempotency and reconciliation semantics are verified, and keep `durableEffectJournal` false until then. Implement and verify host-owned protected memory retrieval/indexing and tombstone-driven derived deletion before advertising `keywordSearch`; the bounded `POST /v1/memory/search` seam already fails closed without them.
+│  4. Add real token introspection or mTLS verification, certificate rotation, rate limits and correlation IDs at the deployment edge. The listener already provides TLS 1.2, loopback binding, byte/header/time/connection/handler bounds, overload shedding and idempotent graceful close.
+│ -5. Keep `contracts/openapi.v1.json` in step as the effect-journal, memory-search and lease routes land, and generate the Python client from it rather than from hand-written models. The artifact currently covers only the implemented v1 routes.
+│ +5. Keep `contracts/openapi.v1.json` in step as the remaining effect-journal, protected-memory and lease routes land, and generate the Python client from it rather than from hand-written models. The artifact currently covers only the implemented v1 routes.
+│  6. Rehearse migration/restore and retention/deletion before claiming any production readiness (dream_build.md 12.7).
+│
+│
+│ docs/database/persistence-service.md
+│ @@ -21,7 +21,7 @@
+│  | Effect-journal redemption/settlement, protected memory retrieval, leases | Redemption (B) and settlement (C) remain host-only store methods with no route; the memory-search route is implemented but its protected retrieval/indexing is a host responsibility and not implemented here; a single fenced lease port exists |
+│  | Python client/adapter for this service | Not implemented |
+│  | mTLS/token introspection, certificate lifecycle, deployment job | Not implemented; deployment responsibility |
+│ -| Live PostgreSQL cross-owner/concurrency tests | All 113 tests passed on disposable PostgreSQL 16.16 plus 18 Python parity tests |
+│ +| Live PostgreSQL cross-owner/concurrency tests | All 126 tests passed on disposable PostgreSQL 16.16 plus 18 Python parity tests |
+│
+│  ## Transport comparison
+│
+│ docs/database/persistence-service.md
+│ @@ -205,7 +205,7 @@
+│  - `npm run test` without a database passed 96 tests and skipped the 30 opt-in PostgreSQL tests across twelve suites, then passed the contract check. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts, run creation, state read, checkpoint transitions, stale-version conflicts, exact replay, mismatched-key conflicts, invalid state edges, capability negotiation, owner-scoped checkpoint retrieval, fenced leases, execution settlement and generic 500 mapping; the `effect-authorize-route` suite covers the effect route's scope denial, foreign identity assertion, unknown/malformed fields, stale-claim refusal, missing-authority fail-closed and minimal confirmation; the new `memory-search` suite covers the dedicated `memory:read` scope, missing protected-retrieval authority, foreign/expired/retention-disabled/unverified candidates, result/snippet budgets, request bounds and the `keywordSearch: false` advertisement.
+│  - The HTTPS suite binds real TLS on a loopback ephemeral port with a disposable self-signed certificate generated at test time and removed afterwards. It covers a configured identity creating and reading a session, denial of a missing identity without touching the store, malformed UTF-8, an over-limit chunked request returning `413`, TLS 1.2 as the reported floor, clean listener close, a `503 service_overloaded` at the handler admission ceiling with recovery after the slot releases, the admission slot staying held after a `408` and after a client disconnect until a deferred store promise settles, an oversized `Expect: 100-continue` request rejected without `100 Continue`, invalid timer/admission configuration rejected before binding, concurrent idempotent close, and teardown of a socket that never completes the TLS handshake.
+│
+│ -No test here asserted mTLS/token introspection, deployment-managed certificate rotation, sustained throughput/load, deployment, or Python interop. The loopback TLS path is covered; the PostgreSQL tests are opt-in and require a migrated disposable fixture. `bash scripts/verify-postgres-fixture.sh` from the repository root ran the whole Node suite (113 passed, 0 skipped) plus 18 Python transition/checkpoint parity tests against a private disposable PostgreSQL 16.16 cluster, and passed.
+│ +No test here asserted mTLS/token introspection, deployment-managed certificate rotation, sustained throughput/load, deployment, or Python interop. The loopback TLS path is covered; the PostgreSQL tests are opt-in and require a migrated disposable fixture. `bash scripts/verify-postgres-fixture.sh` from the repository root ran the whole Node suite (126 passed, 0 skipped) plus 18 Python transition/checkpoint parity tests against a private disposable PostgreSQL 16.16 cluster, and passed.
+│
+│  ## Required follow-on verification
+│
+Implemented the fail-closed memory-search seam. No commit/staging performed.
+
+Changed files
+- infra/persistence-service/src/contracts.ts
+  - Added `memory:read` scope, `MEMORY_SEARCH_SCHEMA_VERSION`, and bounds (query 512, results 1–50, tokenBudget 8–4096, snippets 512, 4 chars/token, 32 kinds/refs).
+  - Added `MemorySearchInput`, `StoredMemorySearchHit` (internal owner/tenant/retention/expiry evidence), `StoredMemorySearchResult`, and `parseMemorySearch`. Only `searchStrategy=keyword` is accepted; vectors/external retrieval and unknown/content fields are rejected.
+  - Updated the capabilities comment to explain why `keywordSearch` stays false.
+- infra/persistence-service/src/store.ts
+  - Added the optional `MemorySearchStore` port with the host-owned protected-retrieval contract.
+- infra/persistence-service/src/http.ts
+  - Added `POST /v1/memory/search` routing and handler: `memory:read`, auth-derived owner/tenant, body assertion cross-checked/ignored, bounded parse.
+  - Re-verifies every candidate (scope, retention active, future expiry, `scoreType=keyword`, score/confidence ∈ [0,1], unique ids, result/snippet budget). Any foreign/expired/retention-disabled/unverifiable candidate fails the whole request with a generic `503` that echoes neither query nor content.
+  - Missing port → `503 persistence_unavailable`.
+- infra/persistence-service/src/index.ts
+  - Exported the new constants, parser, types and `MemorySearchStore`.
+- infra/persistence-service/contracts/openapi.v1.json
+  - Added the 16th operation with `MemorySearchRequest/TimeFilter/Hit/Result/Envelope` schemas; updated descriptions; `keywordSearch` remains false.
+- infra/persistence-service/scripts/check-contract.mjs
+  - Added `memory:read` to fixture scopes, a `searchMemory` fixture, and negative fixtures for missing authority, foreign/expired/retention-disabled/unverified candidates, overlong query and vector strategy; plus schema-negative cases (overlong query, vector, leaked `contentRef`, out-of-range score).
+- infra/persistence-service/tests/memory-search.test.mjs (new)
+  - 13 focused tests: dedicated scope, missing port, identity assertion, foreign/expired/retention-disabled/unverified candidates, result/snippet caps, duplicate ids, request bounds, and `keywordSearch:false`.
+- docs/database/memory-storage.md
+  - Documented the seam, fail-closed behavior, and the separate work still required before enabling keyword search.
+- docs/database/persistence-service.md
+  - Status, route table, capabilities paragraph, artifact absences, contract-check description, observed counts, and follow-on items updated.
+
+Verification actually run
+- `npm run check` (prisma validate/generate, tsc, schema/migration invariants, build, contract): passed; contract 16 operations, 16 routes, 8 scopes, 33 error fixtures, 25 schema-negative fixtures.
+- `npm test` offline: 126 tests, 96 passed, 30 opt-in skipped, 0 failed; contract passed.
+- `bash scripts/verify-postgres-fixture.sh`: passed on private disposable PostgreSQL 16.16 — Node 126 passed / 0 skipped, Python parity 18 passed.
+- `git diff --check` on the touched paths: clean.
+
+Retained-search gaps (deliberately not implemented)
+- Protected indexing and content hydration for the deployed store; `PrismaPersistenceStore` does not implement `MemorySearchStore`, so the route stays fail-closed and `keywordSearch` stays false.
+- Tombstone-driven invalidation of keyword hits/derived summaries and physical cleanup; restore must reapply the tombstone manifest (dream_build.md 14.3–14.5).
+- Optional embeddings/pgvector with model/version/dimension metadata, off by default and never sending content externally.
+- Live-protected-port fixture coverage (current tests use a fake port).
+
+LANE NOTES
+- Assumption: integrity failures (foreign, expired, retention-disabled, unverifiable) map to `503 persistence_unavailable` rather than a distinguishable `4xx`, so the caller learns nothing about which scope/record/policy check failed. This is documented in the artifact and docs.
+- The wire response includes a bounded host-owned `purpose` string; it is informational, never authority.
+- `docs/specifications/persistence-contract.md` is outside the assigned `docs/database` scope and still says search is absent/"routes not implemented"; it needs a separate update.
+- No schema, migration, capability promotion, staging, commit, push, deploy, or credential access. `dream_build.md` and unrelated pre-existing working-tree changes were left untouched.
+
+session_id: local-c35eec825084da5ad34a130783ebeb3eea812b32e605c53efc004423dd31384f
+EXIT=0

@@ -1,0 +1,1131 @@
+FORCE lane artifact-persistence fresh session (context limit)
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -22,11 +22,15 @@
+│    published entry.
+│
+│  The result is an internal ``ArtifactByteReceipt`` (digest, size, portable
+│ -content reference and durability facts). There is deliberately no read, list,
+│ -or enumeration API here: a caller can only address bytes through an exact,
+│ -validated digest it already holds, so orphan bytes published before a metadata
+│ -commit cannot be discovered through this module. Metadata commit, lineage,
+│ -leases and orphan sweeping are separate units.
+│ +content reference and durability facts).
+│ +
+│ +:class:`ArtifactByteReader` is the matching read-only half. It never writes,
+│ +creates, flushes or deletes anything, and it is not an enumeration API: a
+│ +caller must already hold the exact validated digest and recorded size and must
+│ +state a bounded read limit. Bytes are re-verified in full (entry type, device,
+│ +permissions, size and SHA-256) before they are returned. Metadata, lineage,
+│ +leases, orphan sweeping and physical cleanup remain separate units, and a read
+│ +through this module is never by itself authorization to disclose anything.
+│
+│  Blocking
+│  --------
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -159,6 +159,17 @@
+│      """Different bytes already occupy the same content address."""
+│
+│      code = "artifact_byte_conflict"
+│ +
+│ +
+│ +class ArtifactByteUnavailableError(ArtifactByteError):
+│ +    """The content-addressed bytes are absent, truncated or no longer match.
+│ +
+│ +    This is the read-side "unavailable, not success" outcome: a missing entry,
+│ +    a size that disagrees with the recorded metadata, or content that does not
+│ +    hash to its address all raise it. A caller must never serve such a result.
+│ +    """
+│ +
+│ +    code = "artifact_byte_unavailable"
+│
+│
+│  class ArtifactByteInsufficientSpaceError(ArtifactByteError):
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -535,27 +535,7 @@
+│              raise ArtifactByteStateError("the artifact byte stager is closed")
+│
+│      def _open_root(self) -> int:
+│ -        try:
+│ -            observed = _lstat(os.fspath(self._root))
+│ -        except OSError as exc:
+│ -            _raise_os_error(exc, "revalidating the artifact root")
+│ -        if stat_module.S_ISLNK(observed.st_mode):
+│ -            raise ArtifactBytePathRejectedError("the artifact root was replaced by a symlink")
+│ -        if not stat_module.S_ISDIR(observed.st_mode):
+│ -            raise ArtifactByteChangedError("the artifact root is no longer a directory")
+│ -        if os.name == "posix" and observed.st_mode & _PRIVATE_WRITE_BITS:
+│ -            raise ArtifactBytePathRejectedError("the artifact root became group or world writable")
+│ -        if (int(observed.st_dev), int(observed.st_ino)) != (
+│ -            self._identity.device,
+│ -            self._identity.inode,
+│ -        ):
+│ -            raise ArtifactByteChangedError("the artifact root identity changed")
+│ -        return _open_verified_directory(
+│ -            self._root,
+│ -            dir_fd=None,
+│ -            expected=self._identity,
+│ -            context="opening the artifact root",
+│ -        )
+│ +        return _open_root_verified(self._root, self._identity)
+│
+│      def _create_staging(self, staging_fd: int) -> tuple[str, int]:
+│          flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -613,13 +613,6 @@
+│                  "the content-address partition is group or world writable"
+│              )
+│          identity = DirectoryIdentity(int(observed.st_dev), int(observed.st_ino))
+│ -        fd = _open_verified_directory(
+│ -            prefix,
+│ -            dir_fd=blob_fd,
+│ -            expected=identity,
+│ -            context="opening the content-address partition",
+│ -        )
+│ -        return fd, created
+│
+│      def _create_partition(self, blob_fd: int, prefix: str) -> int:
+│          fd, _ = self._open_partition(blob_fd, prefix, create=True)
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -600,19 +600,15 @@
+│                  _raise_os_error(exc, "inspecting the content-address partition")
+│          except OSError as exc:
+│              _raise_os_error(exc, "inspecting the content-address partition")
+│ -        if stat_module.S_ISLNK(observed.st_mode):
+│ -            raise ArtifactBytePathRejectedError("the content-address partition path is a symlink")
+│ -        if not stat_module.S_ISDIR(observed.st_mode):
+│ -            raise ArtifactBytePathRejectedError(
+│ -                "the content-address partition path is not a directory"
+│ -            )
+│ -        if int(observed.st_dev) != self._identity.device:
+│ -            raise ArtifactByteChangedError("the content-address partition is on a different volume")
+│ -        if observed.st_mode & _PRIVATE_WRITE_BITS:
+│ -            raise ArtifactBytePathRejectedError(
+│ -                "the content-address partition is group or world writable"
+│ -            )
+│ +        _validate_partition_entry(observed, self._identity.device)
+│          identity = DirectoryIdentity(int(observed.st_dev), int(observed.st_ino))
+│ +        fd = _open_verified_directory(
+│ +            prefix,
+│ +            dir_fd=blob_fd,
+│ +            expected=identity,
+│ +            context="opening the content-address partition",
+│ +        )
+│ +        return fd, created
+│
+│      def _create_partition(self, blob_fd: int, prefix: str) -> int:
+│          fd, _ = self._open_partition(blob_fd, prefix, create=True)
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -802,16 +802,7 @@
+│              _raise_os_error(exc, f"inspecting the {name} directory")
+│      except OSError as exc:
+│          _raise_os_error(exc, f"inspecting the {name} directory")
+│ -    if stat_module.S_ISLNK(observed.st_mode):
+│ -        raise ArtifactBytePathRejectedError(f"the {name} directory must not be a symlink")
+│ -    if not stat_module.S_ISDIR(observed.st_mode):
+│ -        raise ArtifactBytePathRejectedError(f"the {name} entry must be a directory")
+│ -    if int(observed.st_dev) != device:
+│ -        raise ArtifactByteChangedError(f"the {name} directory is on a different volume")
+│ -    if observed.st_mode & _PRIVATE_WRITE_BITS:
+│ -        raise ArtifactBytePathRejectedError(
+│ -            f"the {name} directory must not be group or world writable"
+│ -        )
+│ +    _validate_named_directory(observed, name, device)
+│      identity = DirectoryIdentity(int(observed.st_dev), int(observed.st_ino))
+│      fd = _open_verified_directory(
+│          name, dir_fd=root_fd, expected=identity, context=f"opening the {name} directory"
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -746,19 +746,6 @@
+│
+│
+│  async def stage_artifact_bytes_async(
+│ -    stager: ArtifactByteStager,
+│ -    payload: bytes | bytearray | memoryview,
+│ -    *,
+│ -    expected_digest: str,
+│ -    expected_size: int,
+│ -) -> ArtifactByteReceipt:
+│ -    """Run the blocking staging call on the default bounded thread pool."""
+│ -    return await asyncio.to_thread(
+│ -        stager.stage,
+│ -        payload,
+│ -        expected_digest=expected_digest,
+│ -        expected_size=expected_size,
+│ -    )
+│
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -745,7 +745,159 @@
+│              pass
+│
+│
+│ +class ArtifactByteReader:
+│ +    """Reads published artifact bytes at one exact content address.
+│ +
+│ +    The reader is the read-only counterpart of :class:`ArtifactByteStager`. It
+│ +    records one trusted root and its ``artifacts`` child, revalidates both before
+│ +    every call, and never creates a directory, writes a byte, flushes or unlinks
+│ +    anything. It exposes no list, scan or prefix API: the caller must already
+│ +    hold the exact digest and recorded size, and every call states its own
+│ +    bounded read limit.
+│ +
+│ +    One instance is safe to share across threads; calls are serialised by an
+│ +    internal lock. ``close`` is terminal and idempotent.
+│ +    """
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        root: Path,
+│ +        *,
+│ +        identity: DirectoryIdentity,
+│ +        blob_identity: DirectoryIdentity,
+│ +    ) -> None:
+│ +        self._root = root
+│ +        self._identity = identity
+│ +        self._blob_identity = blob_identity
+│ +        self._closed = False
+│ +        self._lock = threading.Lock()
+│ +
+│ +    # -- construction -------------------------------------------------------
+│ +
+│ +    @classmethod
+│ +    def open(cls, root: str | os.PathLike[str]) -> ArtifactByteReader:
+│ +        """Validate an existing trusted store without creating anything.
+│ +
+│ +        Unlike :meth:`ArtifactByteStager.open`, a missing store layout is an
+│ +        availability failure rather than something this call would create.
+│ +        """
+│ +        capabilities = artifact_byte_capabilities()
+│ +        if not (capabilities.dir_relative and capabilities.no_follow):
+│ +            raise ArtifactByteUnsupportedError(
+│ +                "the host lacks directory-relative no-follow operations"
+│ +            )
+│ +        path = Path(root)
+│ +        if not path.is_absolute():
+│ +            raise ArtifactBytePathRejectedError("the artifact root must be an absolute path")
+│ +        identity = _inspect_root(path)
+│ +        root_fd = _open_verified_directory(
+│ +            path,
+│ +            dir_fd=None,
+│ +            expected=identity,
+│ +            context="opening the artifact root",
+│ +        )
+│ +        try:
+│ +            blob_identity = _existing_directory_identity(root_fd, BLOB_DIRNAME, identity.device)
+│ +        finally:
+│ +            os.close(root_fd)
+│ +        return cls(path, identity=identity, blob_identity=blob_identity)
+│ +
+│ +    # -- public properties --------------------------------------------------
+│ +
+│ +    @property
+│ +    def identity(self) -> DirectoryIdentity:
+│ +        return self._identity
+│ +
+│ +    @property
+│ +    def directory(self) -> str:
+│ +        """Operator-facing root path; never embedded in error messages."""
+│ +        return str(self._root)
+│ +
+│ +    def close(self) -> None:
+│ +        """Close the reader. Idempotent; later operations are refused."""
+│ +        with self._lock:
+│ +            self._closed = True
+│ +
+│ +    def __enter__(self) -> ArtifactByteReader:
+│ +        return self
+│ … omitted 81 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -921,6 +921,178 @@
+│      return DirectoryIdentity(int(observed.st_dev), int(observed.st_ino))
+│
+│
+│ +def _open_root_verified(root: Path, identity: DirectoryIdentity) -> int:
+│ +    """Revalidate a recorded root identity and open it without following links."""
+│ +    try:
+│ +        observed = _lstat(os.fspath(root))
+│ +    except OSError as exc:
+│ +        _raise_os_error(exc, "revalidating the artifact root")
+│ +    if stat_module.S_ISLNK(observed.st_mode):
+│ +        raise ArtifactBytePathRejectedError("the artifact root was replaced by a symlink")
+│ +    if not stat_module.S_ISDIR(observed.st_mode):
+│ +        raise ArtifactByteChangedError("the artifact root is no longer a directory")
+│ +    if os.name == "posix" and observed.st_mode & _PRIVATE_WRITE_BITS:
+│ +        raise ArtifactBytePathRejectedError("the artifact root became group or world writable")
+│ +    if (int(observed.st_dev), int(observed.st_ino)) != (identity.device, identity.inode):
+│ +        raise ArtifactByteChangedError("the artifact root identity changed")
+│ +    return _open_verified_directory(
+│ +        root,
+│ +        dir_fd=None,
+│ +        expected=identity,
+│ +        context="opening the artifact root",
+│ +    )
+│ +
+│ +
+│ +def _validate_named_directory(observed: os.stat_result, name: str, device: int) -> None:
+│ +    """Require one existing child of the root to be a private directory."""
+│ +    if stat_module.S_ISLNK(observed.st_mode):
+│ +        raise ArtifactBytePathRejectedError(f"the {name} directory must not be a symlink")
+│ +    if not stat_module.S_ISDIR(observed.st_mode):
+│ +        raise ArtifactBytePathRejectedError(f"the {name} entry must be a directory")
+│ +    if int(observed.st_dev) != device:
+│ +        raise ArtifactByteChangedError(f"the {name} directory is on a different volume")
+│ +    if observed.st_mode & _PRIVATE_WRITE_BITS:
+│ +        raise ArtifactBytePathRejectedError(
+│ +            f"the {name} directory must not be group or world writable"
+│ +        )
+│ +
+│ +
+│ +def _existing_directory_identity(
+│ +    root_fd: int, name: str, device: int
+│ +) -> DirectoryIdentity:
+│ +    """Validate an existing private store directory without creating it."""
+│ +    try:
+│ +        observed = _stat(name, dir_fd=root_fd, follow_symlinks=False)
+│ +    except FileNotFoundError:
+│ +        raise ArtifactByteUnavailableError(f"the {name} directory is not available") from None
+│ +    except OSError as exc:
+│ +        _raise_read_os_error(exc, f"inspecting the {name} directory")
+│ +    _validate_named_directory(observed, name, device)
+│ +    return DirectoryIdentity(int(observed.st_dev), int(observed.st_ino))
+│ +
+│ +
+│ +def _validate_partition_entry(observed: os.stat_result, device: int) -> None:
+│ +    """Require one content-address partition to be a private directory."""
+│ +    if stat_module.S_ISLNK(observed.st_mode):
+│ +        raise ArtifactBytePathRejectedError("the content-address partition path is a symlink")
+│ +    if not stat_module.S_ISDIR(observed.st_mode):
+│ +        raise ArtifactBytePathRejectedError(
+│ +            "the content-address partition path is not a directory"
+│ +        )
+│ +    if int(observed.st_dev) != device:
+│ +        raise ArtifactByteChangedError("the content-address partition is on a different volume")
+│ +    if observed.st_mode & _PRIVATE_WRITE_BITS:
+│ +        raise ArtifactBytePathRejectedError(
+│ +            "the content-address partition is group or world writable"
+│ +        )
+│ +
+│ +
+│ +def _open_existing_partition(blob_fd: int, prefix: str, device: int) -> int | None:
+│ +    """Open an existing partition, or return ``None`` when it is absent."""
+│ +    try:
+│ +        observed = _stat(prefix, dir_fd=blob_fd, follow_symlinks=False)
+│ +    except FileNotFoundError:
+│ +        return None
+│ +    except OSError as exc:
+│ +        _raise_read_os_error(exc, "inspecting the content-address partition")
+│ +    _validate_partition_entry(observed, device)
+│ … omitted 100 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -864,11 +864,12 @@
+│                      expected=self._blob_identity,
+│                      context="opening the artifact store directory",
+│                  )
+│ -                partition_fd = _open_existing_partition(
+│ +                partition = _open_existing_partition(
+│                      blob_fd, content_digest[:2], self._identity.device
+│                  )
+│ -                if partition_fd is None:
+│ +                if partition is None:
+│                      raise ArtifactByteUnavailableError("the artifact bytes are not available")
+│ +                partition_fd = partition
+│                  return _read_blob_verified(
+│                      partition_fd,
+│                      content_digest,
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1238,6 +1238,24 @@
+│      return size
+│
+│
+│ +def _require_content_size(size: int) -> int:
+│ +    """Bound a recorded artifact size for a read, independent of any policy."""
+│ +    if isinstance(size, bool) or not 0 <= size <= MAX_ARTIFACT_BYTES:
+│ +        raise ArtifactByteInvalidRequestError(
+│ +            f"expected_size must be between 0 and {MAX_ARTIFACT_BYTES}"
+│ +        )
+│ +    return size
+│ +
+│ +
+│ +def _require_read_limit(limit: int) -> int:
+│ +    """Require a positive, explicitly bounded read limit."""
+│ +    if isinstance(limit, bool) or not 0 < limit <= MAX_ARTIFACT_BYTES:
+│ +        raise ArtifactByteInvalidRequestError(
+│ +            f"max_bytes must be between 1 and {MAX_ARTIFACT_BYTES}"
+│ +        )
+│ +    return limit
+│ +
+│ +
+│  def _content_ref(digest: str) -> str:
+│      return f"{BLOB_DIRNAME}/{digest[:2]}/{digest}"
+│
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1286,10 +1286,12 @@
+│      "ArtifactByteInvalidRequestError",
+│      "ArtifactBytePathRejectedError",
+│      "ArtifactBytePolicy",
+│ +    "ArtifactByteReader",
+│      "ArtifactByteReceipt",
+│      "ArtifactByteSizeMismatchError",
+│      "ArtifactByteStager",
+│      "ArtifactByteStateError",
+│ +    "ArtifactByteUnavailableError",
+│      "ArtifactByteUnsupportedError",
+│      "DirectoryIdentity",
+│      "artifact_byte_capabilities",
+│ src/yantra/storage/artifact_read.py
+│ @@ -0,0 +1,389 @@
+│ +"""Authorized, verified reads of protected artifact bytes (§3.4, §12.1, §12.8).
+│ +
+│ +Scope
+│ +-----
+│ +This module is the read seam between committed artifact metadata and the
+│ +private byte store. One call:
+│ +
+│ +* resolves the artifact through the authenticated principal and requires an
+│ +  active, owner- and tenant-scoped metadata row (``get_artifact_metadata``), so
+│ +  a missing row, a foreign row, another tenant and a tombstone all stay in the
+│ +  shared ``record_not_found`` category;
+│ +* evaluates the stored lineage with the existing
+│ +  :func:`yantra.core.lineage.authorize_lineage_access` helper against the
+│ +  caller's trusted purpose, destination, disclosure surface, pinned and current
+│ +  configuration epochs, current provider policy version and ``now``; a denial
+│ +  returns no bytes;
+│ +* asks :class:`yantra.storage.artifact_bytes.ArtifactByteReader` for the exact
+│ +  content address, which revalidates the trusted root and store directory,
+│ +  opens the partition and entry with directory-relative no-follow operations,
+│ +  bounds the read by the caller's explicit ``max_bytes`` limit and the recorded
+│ +  size, and returns bytes only after the full SHA-256 matches;
+│ +* re-reads the metadata row and re-evaluates access after the bytes have been
+│ +  read, so a tombstone or tampering committed by another connection during the
+│ +  read cannot return a newly unauthorized result.
+│ +
+│ +Trust boundary
+│ +--------------
+│ +* ``Principal`` is supplied by the host and is the only source of owner and
+│ +  tenant. The request carries an artifact id, a bounded read limit and the
+│ +  authorization context; it cannot carry an owner, tenant, path or scope
+│ +  override.
+│ +* A content reference or digest is never a capability. The caller cannot choose
+│ +  a content reference: the address comes from the committed metadata row, is
+│ +  re-derived and re-validated by the metadata module, and is resolved only
+│ +  relative to the verified store descriptor.
+│ +* ``max_bytes`` is required and bounded by the byte store's absolute ceiling;
+│ +  there is no unbounded or default-unbounded read.
+│ +* Errors are typed and bounded. Messages contain no host path, payload, digest
+│ +  or credential; byte-layer failure detail is deliberately collapsed into one
+│ +  "not available" outcome.
+│ +
+│ +What this module deliberately does not claim
+│ +--------------------------------------------
+│ +* It does not take a lease. Revocation is enforced at the end of this call; a
+│ +  tombstone committed after the final check but before the caller uses the
+│ +  returned bytes is a residual in-flight window that a later read/lease
+│ +  lifecycle unit must close. Bytes that were already returned cannot be
+│ +  recalled.
+│ +* It does not write, move, unlink, sweep, encrypt or back up artifact bytes, and
+│ +  it does not integrate the main SQLite writer, migration ledger or connection
+│ +  pool. The connection is caller-owned.
+│ +* It does not decide retention. Deletion dependencies are retention-ordering
+│ +  evidence for the cleanup unit; they neither grant nor deny a read, and no
+│ +  dependency registry is invented here.
+│ +* It is blocking. Call it from a worker thread.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import sqlite3
+│ +from dataclasses import dataclass
+│ +from datetime import datetime, timedelta
+│ +from typing import Final
+│ +from uuid import UUID
+│ +
+│ +from yantra.core.errors import RecordNotFoundError, StorageError
+│ +from yantra.core.identity import Principal
+│ +from yantra.core.lineage import (
+│ +    AccessDecision,
+│ +    ConfigEpoch,
+│ +    DenialReason,
+│ +    DisclosureSurface,
+│ +    Lineage,
+│ +    authorize_lineage_access,
+│ +)
+│ +from yantra.storage.artifact_bytes import (
+│ +    MAX_ARTIFACT_BYTES,
+│ +    ArtifactByteError,
+│ … omitted 311 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_artifact_verified_read.py
+│ @@ -0,0 +1,766 @@
+│ +"""Focused tests for authorized, verified artifact reads.
+│ +
+│ +Every fixture works in pytest's temporary directory with a real staging
+│ +primitive, a real temporary SQLite database and an injected revocation race.
+│ +No production store, database or host path outside the test directory is used.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import os
+│ +import sqlite3
+│ +from collections.abc import Callable, Iterator
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification, ConfigEpoch, DisclosureSurface, Lineage, SourceKind
+│ +from yantra.storage.artifact_bytes import (
+│ +    ArtifactByteInvalidRequestError,
+│ +    ArtifactBytePathRejectedError,
+│ +    ArtifactByteReader,
+│ +    ArtifactByteStager,
+│ +    ArtifactByteStateError,
+│ +    ArtifactByteUnavailableError,
+│ +)
+│ +from yantra.storage.artifact_metadata import (
+│ +    ArtifactMetadataIntegrityError,
+│ +    ArtifactMetadataNotFound,
+│ +    ArtifactRegistrationRequest,
+│ +    ArtifactTombstoneRequest,
+│ +    ensure_artifact_metadata_schema,
+│ +    get_artifact_metadata,
+│ +    register_artifact_metadata,
+│ +    tombstone_artifact_metadata,
+│ +)
+│ +from yantra.storage.artifact_read import (
+│ +    ArtifactAccessContext,
+│ +    ArtifactReadDenied,
+│ +    ArtifactReadLimitExceeded,
+│ +    ArtifactReadRequest,
+│ +    ArtifactReadRevoked,
+│ +    ArtifactReadUnavailable,
+│ +    read_artifact_bytes,
+│ +)
+│ +
+│ +SAMPLE = b"yantra verified artifact read fixture bytes"
+│ +SAMPLE_DIGEST = hashlib.sha256(SAMPLE).hexdigest()
+│ +
+│ +OWNER = UUID("00000000-0000-4000-8000-0000000000a1")
+│ +TENANT = UUID("00000000-0000-4000-8000-0000000000a2")
+│ +OTHER_OWNER = UUID("00000000-0000-4000-8000-0000000000b1")
+│ +OTHER_TENANT = UUID("00000000-0000-4000-8000-0000000000b2")
+│ +ARTIFACT = UUID("00000000-0000-4000-8000-0000000000c1")
+│ +OTHER_ARTIFACT = UUID("00000000-0000-4000-8000-0000000000c2")
+│ +INSTANCE = UUID("00000000-0000-4000-8000-0000000000d1")
+│ +
+│ +REGISTERED_AT = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│ +READ_AT = datetime(2026, 1, 1, 12, 10, tzinfo=UTC)
+│ +
+│ +EPOCH = ConfigEpoch(
+│ +    version=1,
+│ +    schema_version=1,
+│ +    preference_digest="a" * 32,
+│ +    policy_version=1,
+│ +    grant_version=1,
+│ +    resource_ceiling_version=1,
+│ +)
+│ +
+│ +
+│ +def principal(*, owner: UUID = OWNER, tenant: UUID = TENANT) -> Principal:
+│ +    return Principal(
+│ +        owner_id=owner,
+│ +        tenant_id=tenant,
+│ +        instance_id=INSTANCE,
+│ … omitted 688 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_artifact_verified_read.py
+│ @@ -10,7 +10,7 @@
+│  import hashlib
+│  import os
+│  import sqlite3
+│ -from collections.abc import Callable, Iterator
+│ +from collections.abc import Iterator
+│  from datetime import UTC, datetime, timedelta
+│  from pathlib import Path
+│  from uuid import UUID, uuid4
+│ @@ -20,9 +20,11 @@
+│  from yantra.core.identity import Principal, TrustLevel
+│  from yantra.core.lineage import Classification, ConfigEpoch, DisclosureSurface, Lineage, SourceKind
+│  from yantra.storage.artifact_bytes import (
+│ +    ArtifactByteChangedError,
+│      ArtifactByteInvalidRequestError,
+│      ArtifactBytePathRejectedError,
+│      ArtifactByteReader,
+│ +    ArtifactByteReceipt,
+│      ArtifactByteStager,
+│      ArtifactByteStateError,
+│      ArtifactByteUnavailableError,
+│ @@ -31,9 +33,11 @@
+│      ArtifactMetadataIntegrityError,
+│      ArtifactMetadataNotFound,
+│      ArtifactRegistrationRequest,
+│ +    ArtifactTombstoneReason,
+│      ArtifactTombstoneRequest,
+│      ensure_artifact_metadata_schema,
+│      get_artifact_metadata,
+│ +    normalize_content_ref,
+│      register_artifact_metadata,
+│      tombstone_artifact_metadata,
+│  )
+│ @@ -55,7 +59,6 @@
+│  OTHER_OWNER = UUID("00000000-0000-4000-8000-0000000000b1")
+│  OTHER_TENANT = UUID("00000000-0000-4000-8000-0000000000b2")
+│  ARTIFACT = UUID("00000000-0000-4000-8000-0000000000c1")
+│ -OTHER_ARTIFACT = UUID("00000000-0000-4000-8000-0000000000c2")
+│  INSTANCE = UUID("00000000-0000-4000-8000-0000000000d1")
+│
+│  REGISTERED_AT = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│ @@ -110,21 +113,28 @@
+│          "now": READ_AT,
+│      }
+│      values.update(overrides)
+│ -    return ArtifactAccessContext.model_validate(values) if False else ArtifactAccessContext(
+│ -        **values  # type: ignore[arg-type]
+│ -    )
+│ +    return ArtifactAccessContext(**values)  # type: ignore[arg-type]
+│
+│
+│  def read_request(
+│      *,
+│      artifact_id: UUID = ARTIFACT,
+│ -    max_bytes: int | None = None,
+│ +    max_bytes: object = None,
+│      access_context: ArtifactAccessContext | None = None,
+│  ) -> ArtifactReadRequest:
+│      return ArtifactReadRequest(
+│          artifact_id=artifact_id,
+│ -        max_bytes=len(SAMPLE) if max_bytes is None else max_bytes,
+│ +        max_bytes=len(SAMPLE) if max_bytes is None else max_bytes,  # type: ignore[arg-type]
+│          access=access_context or access(),
+│ +    )
+│ +
+│ +
+│ +def tombstone_request(*, expected_version: int = 1) -> ArtifactTombstoneRequest:
+│ +    return ArtifactTombstoneRequest(
+│ +        artifact_id=ARTIFACT,
+│ +        expected_version=expected_version,
+│ +        reason=ArtifactTombstoneReason.USER_DELETED,
+│ +        tombstoned_at=READ_AT,
+│      )
+│
+│
+│ @@ -155,9 +165,6 @@
+│      payload: bytes = SAMPLE,
+│  ) -> None:
+│      digest = hashlib.sha256(payload).hexdigest()
+│ … omitted 381 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/artifact_read.py
+│ @@ -161,25 +161,13 @@
+│      now: datetime
+│
+│      def __post_init__(self) -> None:
+│ -        for name, value in (("purpose", self.purpose), ("destination", self.destination)):
+│ -            if not isinstance(value, str) or not 0 < len(value) <= MAX_READ_TERM_LENGTH:
+│ -                raise ValueError(f"{name} must be a bounded non-empty term")
+│ -        if not isinstance(self.surface, DisclosureSurface):
+│ -            raise ValueError("surface must be a DisclosureSurface")
+│ -        if not isinstance(self.snapshot, ConfigEpoch) or not isinstance(self.current, ConfigEpoch):
+│ -            raise ValueError("snapshot and current must be ConfigEpoch values")
+│ -        if (
+│ -            isinstance(self.current_provider_policy_version, bool)
+│ -            or not isinstance(self.current_provider_policy_version, int)
+│ -            or self.current_provider_policy_version < 1
+│ -        ):
+│ -            raise ValueError("current_provider_policy_version must be a positive integer")
+│ -        if (
+│ -            not isinstance(self.now, datetime)
+│ -            or self.now.tzinfo is None
+│ -            or self.now.utcoffset() != timedelta(0)
+│ -        ):
+│ -            raise ValueError("now must be timezone-aware UTC")
+│ +        _require_term("purpose", self.purpose)
+│ +        _require_term("destination", self.destination)
+│ +        _require_surface(self.surface)
+│ +        _require_epoch("snapshot", self.snapshot)
+│ +        _require_epoch("current", self.current)
+│ +        _require_policy_version(self.current_provider_policy_version)
+│ +        _require_utc("now", self.now)
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ src/yantra/storage/artifact_read.py
+│ @@ -185,16 +185,9 @@
+│      access: ArtifactAccessContext
+│
+│      def __post_init__(self) -> None:
+│ -        if not isinstance(self.artifact_id, UUID):
+│ -            raise ValueError("artifact_id must be a UUID")
+│ -        if (
+│ -            isinstance(self.max_bytes, bool)
+│ -            or not isinstance(self.max_bytes, int)
+│ -            or not 0 < self.max_bytes <= MAX_ARTIFACT_BYTES
+│ -        ):
+│ -            raise ValueError(f"max_bytes must be between 1 and {MAX_ARTIFACT_BYTES}")
+│ -        if not isinstance(self.access, ArtifactAccessContext):
+│ -            raise ValueError("access must be an ArtifactAccessContext")
+│ +        _require_artifact_id(self.artifact_id)
+│ +        _require_limit(self.max_bytes)
+│ +        _require_access_context(self.access)
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ src/yantra/storage/artifact_read.py
+│ @@ -209,6 +209,82 @@
+│      evidence_digest: str
+│      lineage: Lineage
+│      data: bytes
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Request validation.
+│ +#
+│ +# Value-type fields are annotated with their intended types, but a caller can
+│ +# still bypass annotations (``dataclasses.replace``, a dict payload, an
+│ +# untyped adapter). These helpers take ``object`` so the runtime checks below
+│ +# stay meaningful rather than being optimized away as unreachable.
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +def _require_term(name: str, value: object) -> None:
+│ +    if not isinstance(value, str) or not 0 < len(value) <= MAX_READ_TERM_LENGTH:
+│ +        raise ValueError(f"{name} must be a bounded non-empty term")
+│ +
+│ +
+│ +def _require_surface(value: object) -> None:
+│ +    if not isinstance(value, DisclosureSurface):
+│ +        raise ValueError("surface must be a DisclosureSurface")
+│ +
+│ +
+│ +def _require_epoch(name: str, value: object) -> None:
+│ +    if not isinstance(value, ConfigEpoch):
+│ +        raise ValueError(f"{name} must be a ConfigEpoch")
+│ +
+│ +
+│ +def _require_policy_version(value: object) -> None:
+│ +    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+│ +        raise ValueError("current_provider_policy_version must be a positive integer")
+│ +
+│ +
+│ +def _require_utc(name: str, value: object) -> None:
+│ +    if (
+│ +        not isinstance(value, datetime)
+│ +        or value.tzinfo is None
+│ +        or value.utcoffset() != timedelta(0)
+│ +    ):
+│ +        raise ValueError(f"{name} must be timezone-aware UTC")
+│ +
+│ +
+│ +def _require_artifact_id(value: object) -> None:
+│ +    if not isinstance(value, UUID):
+│ +        raise ValueError("artifact_id must be a UUID")
+│ +
+│ +
+│ +def _require_limit(value: object) -> None:
+│ +    if (
+│ +        isinstance(value, bool)
+│ +        or not isinstance(value, int)
+│ +        or not 0 < value <= MAX_ARTIFACT_BYTES
+│ +    ):
+│ +        raise ValueError(f"max_bytes must be between 1 and {MAX_ARTIFACT_BYTES}")
+│ +
+│ +
+│ +def _require_access_context(value: object) -> None:
+│ +    if not isinstance(value, ArtifactAccessContext):
+│ +        raise ValueError("access must be an ArtifactAccessContext")
+│ +
+│ +
+│ +def _require_principal(value: object) -> Principal:
+│ +    if not isinstance(value, Principal):
+│ +        raise TypeError("principal must be the authenticated Principal")
+│ +    return value
+│ +
+│ +
+│ +def _require_reader(value: object) -> ArtifactByteReader:
+│ +    if not isinstance(value, ArtifactByteReader):
+│ +        raise TypeError("reader must be an open ArtifactByteReader")
+│ +    return value
+│ +
+│ +
+│ +def _require_request(value: object) -> ArtifactReadRequest:
+│ +    if not isinstance(value, ArtifactReadRequest):
+│ +        raise TypeError("request must be an ArtifactReadRequest")
+│ … omitted 4 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/artifact_read.py
+│ @@ -321,6 +321,20 @@
+│          connection,
+│          principal=principal,
+│          artifact_id=request.artifact_id,
+│ +    )
+│ +    if record.size_bytes > request.max_bytes:
+│ +        raise ArtifactReadLimitExceeded(
+│ +            f"the artifact exceeds the {request.max_bytes} byte read limit"
+│ +        )
+│ +    _require_allowed(record.lineage, principal=principal, access=request.access)
+│ +
+│ +    data = _read_verified_bytes(reader, record, request.max_bytes)
+│ +
+│ +    _confirm_unchanged_authorization(
+│ +        connection,
+│ +        principal=principal,
+│ +        request=request,
+│ +        record=record,
+│      )
+│      if record.size_bytes > request.max_bytes:
+│          raise ArtifactReadLimitExceeded(
+│ src/yantra/storage/artifact_read.py
+│ @@ -321,20 +321,6 @@
+│          connection,
+│          principal=principal,
+│          artifact_id=request.artifact_id,
+│ -    )
+│ -    if record.size_bytes > request.max_bytes:
+│ -        raise ArtifactReadLimitExceeded(
+│ -            f"the artifact exceeds the {request.max_bytes} byte read limit"
+│ -        )
+│ -    _require_allowed(record.lineage, principal=principal, access=request.access)
+│ -
+│ -    data = _read_verified_bytes(reader, record, request.max_bytes)
+│ -
+│ -    _confirm_unchanged_authorization(
+│ -        connection,
+│ -        principal=principal,
+│ -        request=request,
+│ -        record=record,
+│      )
+│      if record.size_bytes > request.max_bytes:
+│          raise ArtifactReadLimitExceeded(
+│ src/yantra/storage/artifact_read.py
+│ @@ -317,22 +317,23 @@
+│      if not isinstance(request, ArtifactReadRequest):
+│          raise TypeError("request must be an ArtifactReadRequest")
+│
+│ +    authenticated = principal
+│      record = get_artifact_metadata(
+│          connection,
+│ -        principal=principal,
+│ +        principal=authenticated,
+│          artifact_id=request.artifact_id,
+│      )
+│      if record.size_bytes > request.max_bytes:
+│          raise ArtifactReadLimitExceeded(
+│              f"the artifact exceeds the {request.max_bytes} byte read limit"
+│          )
+│ -    _require_allowed(record.lineage, principal=principal, access=request.access)
+│ +    _require_allowed(record.lineage, principal=authenticated, access=request.access)
+│
+│      data = _read_verified_bytes(reader, record, request.max_bytes)
+│
+│      _confirm_unchanged_authorization(
+│          connection,
+│ -        principal=principal,
+│ +        principal=authenticated,
+│          request=request,
+│          record=record,
+│      )
+│ src/yantra/storage/artifact_read.py
+│ @@ -310,31 +310,27 @@
+│
+│      Blocking: run it on a worker thread with a caller-owned idle connection.
+│      """
+│ -    if not isinstance(principal, Principal):
+│ -        raise TypeError("principal must be the authenticated Principal")
+│ -    if not isinstance(reader, ArtifactByteReader):
+│ -        raise TypeError("reader must be an open ArtifactByteReader")
+│ -    if not isinstance(request, ArtifactReadRequest):
+│ -        raise TypeError("request must be an ArtifactReadRequest")
+│ -
+│ -    authenticated = principal
+│ +    authenticated = _require_principal(principal)
+│ +    byte_reader = _require_reader(reader)
+│ +    resolved = _require_request(request)
+│ +
+│      record = get_artifact_metadata(
+│          connection,
+│          principal=authenticated,
+│ -        artifact_id=request.artifact_id,
+│ +        artifact_id=resolved.artifact_id,
+│      )
+│ -    if record.size_bytes > request.max_bytes:
+│ +    if record.size_bytes > resolved.max_bytes:
+│          raise ArtifactReadLimitExceeded(
+│ -            f"the artifact exceeds the {request.max_bytes} byte read limit"
+│ +            f"the artifact exceeds the {resolved.max_bytes} byte read limit"
+│          )
+│ -    _require_allowed(record.lineage, principal=authenticated, access=request.access)
+│ -
+│ -    data = _read_verified_bytes(reader, record, request.max_bytes)
+│ +    _require_allowed(record.lineage, principal=authenticated, access=resolved.access)
+│ +
+│ +    data = _read_verified_bytes(byte_reader, record, resolved.max_bytes)
+│
+│      _confirm_unchanged_authorization(
+│          connection,
+│          principal=authenticated,
+│ -        request=request,
+│ +        request=resolved,
+│          record=record,
+│      )
+│      return ArtifactReadResult(
+│ docs/architecture/artifact-byte-staging.md
+│ @@ -76,11 +76,40 @@
+│  | `file_fsynced` | the artifact file was flushed before the receipt |
+│  | `directory_fsynced` | the entry and its parent store directories were flushed |
+│
+│ -There is deliberately no `read`, `open`, `list`, `iter` or `sweep` API. A caller
+│ -can address bytes only through an exact digest it already holds, so bytes
+│ +There is deliberately no `list`, `iter`, `scan` or `sweep` API. A caller can
+│ +address bytes only through an exact digest and size it already holds, so bytes
+│  published before a metadata commit (orphans) cannot be discovered through this
+│  module. `content_ref` is a reference, not a capability: resolving it is the job
+│ -of the later read path, which must check metadata, ownership and leases.
+│ +of `yantra.storage.artifact_read`, which checks metadata, ownership and lineage
+│ +before asking for bytes.
+│ +
+│ +## Verified reads
+│ +
+│ +`ArtifactByteReader` is the read-only counterpart. `ArtifactByteReader.open`
+│ +validates the existing root and `artifacts` directory identity but **creates
+│ +nothing**: a missing store layout is `ArtifactByteUnavailableError`, not a
+│ +directory to be made. `read_verified(digest, expected_size, max_bytes)`:
+│ +
+│ +* requires the exact 64-character lowercase digest, a declared size and a
+│ +  positive `max_bytes` limit no larger than the 1 GiB ceiling, and refuses a
+│ +  declared size above the limit before touching the filesystem;
+│ +* revalidates the root identity, the store directory and the partition
+│ +  relative to verified descriptors with `O_DIRECTORY | O_NOFOLLOW`, and
+│ +  requires the entry to be a regular file on the trusted device without
+│ +  group/world access;
+│ +* opens the entry with `O_NOFOLLOW`, compares `(st_dev, st_ino)` before and
+│ +  after the read, reads at most `min(expected_size, max_bytes)` bytes, and
+│ +  returns nothing unless the byte count equals the declared size and the
+│ +  SHA-256 equals the address;
+│ +* writes, flushes and unlinks nothing. A failed read leaves the store exactly
+│ +  as it was.
+│ +
+│ +Read-side failures map to `ArtifactByteUnavailableError` (absent partition or
+│ +entry, size disagreement, digest disagreement, entry vanished mid-read), a
+│ +path rejection (symlink, non-regular entry, group/world access, cross-device
+│ +partition) or `ArtifactByteChangedError` (root or inode identity changed).
+│ +`yantra.storage.artifact_read` collapses all of them into one "not available"
+│ +result for callers.
+│
+│  ## Publication protocol
+│
+│ docs/architecture/artifact-byte-staging.md
+│ @@ -286,7 +286,8 @@
+│  ## Remaining work
+│
+│  * metadata transaction, lineage and state commit that references the receipt;
+│ -* read path with ownership, metadata, lease and digest verification;
+│ +* lease-aware access: verified reads exist in `yantra.storage.artifact_read`,
+│ +  but in-flight lease tracking that defers physical cleanup is not wired;
+│  * staging lease, crash detection and orphan sweep with a grace period;
+│  * tombstone, revocation and deferred physical deletion;
+│  * artifact manifest and hash verification in backup/restore;
+│ docs/architecture/artifact-metadata.md
+│ @@ -161,6 +161,13 @@
+│  read the bytes and verify the digest, and treat a missing, truncated or
+│  mismatched file as unavailable even when metadata is valid. Metadata remains
+│  necessary: without an active scoped row the bytes must not be served.
+│ +
+│ +`yantra.storage.artifact_read.read_artifact_bytes` is that access path: it
+│ +requires this module's active scoped row, evaluates the stored lineage with the
+│ +existing access-decision helper, reads through
+│ +`yantra.storage.artifact_bytes.ArtifactByteReader` (full size and digest
+│ +verification, no path exposure) and re-reads the row before returning bytes.
+│ +See `artifact-verified-read.md`.
+│
+│  ## Tombstones
+│
+│ docs/architecture/artifact-metadata.md
+│ @@ -293,9 +293,10 @@
+│
+│  * wire `ensure_artifact_metadata_schema` into the main adapter's migration
+│    ledger and writer queue, including schema-version reporting;
+│ -* build the read path that resolves `content_ref`, verifies bytes against the
+│ -  digest and treats absence or corruption as unavailable;
+│ -* leases and in-flight read/write tracking that defer tombstone cleanup;
+│ +* leases and in-flight read/write tracking that defer tombstone cleanup; the
+│ +  verified read path (`yantra.storage.artifact_read`) closes revocation at the
+│ +  end of its own call but takes no lease, so a tombstone landing after that
+│ +  check cannot recall bytes already returned;
+│  * orphan sweep consuming `.staging` leftovers and tombstoned rows after a
+│    grace period, with physical deletion as a separate authorized step;
+│  * retention policy and backup manifests that record referenced content
+│ docs/architecture/artifact-verified-read.md
+│ @@ -0,0 +1,227 @@
+│ +# Verified Artifact Reads
+│ +
+│ +Status: implemented and tested as a standalone trusted seam. No runtime
+│ +wiring, no lease, no main SQLite writer/migration integration and no physical
+│ +cleanup is included.
+│ +
+│ +`yantra.storage.artifact_read` implements the access half of the approved
+│ +artifact transaction protocol (dream_build.md §3.4, §12.1 and §12.8):
+│ +
+│ +> artifact access ... checks current policy on every hydrate, inference,
+│ +> artifact access, replay, export or remote transfer. Unknown provenance
+│ +> defaults to restricted use. ... Reference IDs and digests never convey
+│ +> authority.
+│ +
+│ +> DB references missing/corrupt bytes are unavailable, not success. Deletion
+│ +> marks tombstone in DB, revokes access immediately ...
+│ +
+│ +Bytes are staged by `yantra.storage.artifact_bytes` and made visible by
+│ +`yantra.storage.artifact_metadata`. This module is the only path that turns an
+│ +artifact id into bytes: it requires an active, owner- and tenant-scoped
+│ +metadata row, evaluates the stored lineage with the existing
+│ +`authorize_lineage_access` helper, reads the content address through
+│ +`ArtifactByteReader` with full size and digest verification, and re-reads
+│ +metadata plus access after the read before returning anything.
+│ +
+│ +## Sequence
+│ +
+│ +```mermaid
+│ +sequenceDiagram
+│ +  participant H as Host worker
+│ +  participant R as artifact_read
+│ +  participant M as artifact_metadata
+│ +  participant B as ArtifactByteReader
+│ +  participant DB as SQLite
+│ +
+│ +  H->>R: read(principal, reader, request)
+│ +  R->>M: get_artifact_metadata(principal, artifact_id)
+│ +  M->>DB: SELECT scoped row
+│ +  M-->>R: active record, or NotFound
+│ +  R->>R: size <= max_bytes?
+│ +  R->>R: authorize_lineage_access(lineage, trusted inputs)
+│ +  R-->>H: Denied (no bytes) on any reason
+│ +  R->>B: read_verified(digest, size, max_bytes)
+│ +  B->>B: root/partition no-follow, size + SHA-256 verify
+│ +  B-->>R: bytes, or unavailable
+│ +  R->>M: get_artifact_metadata again
+│ +  M-->>R: unchanged record, or NotFound/Integrity
+│ +  R-->>H: Revoked (no bytes) if anything changed
+│ +  R-->>H: ArtifactReadResult(data, verified facts)
+│ +```
+│ +
+│ +## Public surface
+│ +
+│ +```python
+│ +from yantra.storage.artifact_bytes import ArtifactByteReader
+│ +from yantra.storage.artifact_read import (
+│ +    ArtifactAccessContext,
+│ +    ArtifactReadRequest,
+│ +    read_artifact_bytes,
+│ +)
+│ +
+│ +with ArtifactByteReader.open("/var/lib/yantra/artifacts") as reader:
+│ +    result = read_artifact_bytes(
+│ +        connection,                                  # caller-owned, idle
+│ +        principal=principal,                         # host-authenticated
+│ +        reader=reader,
+│ +        request=ArtifactReadRequest(
+│ +            artifact_id=artifact_id,
+│ +            max_bytes=4 * 1024 * 1024,               # mandatory bound
+│ +            access=ArtifactAccessContext(
+│ +                purpose="artifact.inspect",
+│ +                destination="local",
+│ +                surface=DisclosureSurface.LOCAL,
+│ +                snapshot=pinned_epoch,
+│ +                current=live_epoch,
+│ +                current_provider_policy_version=policy_version,
+│ +                now=trusted_now,
+│ +            ),
+│ … omitted 149 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -836,12 +836,13 @@
+│          """Return the bytes at ``digest`` only after full re-verification.
+│
+│          The caller declares the digest, the size it recorded and the largest
+│ -        result it will accept. A missing partition or entry, a non-regular or
+│ -        symlinked entry, group/world-accessible bytes, a size disagreement and a
+│ -        digest disagreement all raise :class:`ArtifactByteUnavailableError` (or
+│ -        the matching path rejection), never partial or unverified bytes. The
+│ -        read is bounded by ``max_bytes`` and by the declared size. Blocking; call
+│ -        from a worker thread.
+│ +        result it will accept. Absence, a size disagreement and a digest
+│ +        disagreement raise :class:`ArtifactByteUnavailableError`; a symlink,
+│ +        non-regular entry, cross-device entry or group/world access raises the
+│ +        matching path rejection; a changed root or inode raises
+│ +        :class:`ArtifactByteChangedError`. No partial or unverified bytes are
+│ +        ever returned. The read is bounded by ``max_bytes`` and by the declared
+│ +        size. Blocking; call from a worker thread.
+│          """
+│          content_digest = _require_digest(digest)
+│          size = _require_content_size(expected_size)
+Done. No commit or push was made.
+
+CHANGED FILES
+  src/yantra/storage/artifact_bytes.py (modified)
+    - New ArtifactByteUnavailableError (read-side "unavailable, not success").
+    - New ArtifactByteReader: open() validates the existing root and artifacts
+      directory identity without creating anything; read_verified(digest,
+      expected_size, max_bytes) revalidates root/store/partition with
+      dir-relative O_NOFOLLOW opens, requires a regular private same-device
+      entry, reads at most min(size, max_bytes) bytes, and returns bytes only
+      when length and full SHA-256 match. Never writes, flushes or unlinks.
+    - Shared validators extracted (_open_root_verified, _validate_named_directory,
+      _validate_partition_entry, _existing_directory_identity) and reused by the
+      stager, whose behaviour and error messages are unchanged.
+  src/yantra/storage/artifact_read.py (new)
+    - read_artifact_bytes(connection, *, principal, reader, request): active
+      scoped metadata -> size<=max_bytes -> authorize_lineage_access -> bounded
+      verified byte read -> metadata + access re-read, all before returning.
+    - ArtifactAccessContext / ArtifactReadRequest / ArtifactReadResult value
+      types; errors ArtifactReadDenied (bounded DenialReason tuple),
+      ArtifactReadUnavailable (also RecordNotFoundError), ArtifactReadLimitExceeded,
+      ArtifactReadRevoked. Principal/owner/tenant only from the host; digest,
+      content_ref and artifact id are never treated as capabilities.
+  tests/unit/test_v1_artifact_verified_read.py (new, 33 cases)
+  docs/architecture/artifact-verified-read.md (new)
+  docs/architecture/artifact-byte-staging.md (reader section, remaining work)
+  docs/architecture/artifact-metadata.md (access-path pointer, lease residual)
+
+  Not touched: dream_build.md (its pre-existing "Status: APPROVED" header diff
+  was already present), PROGRESS.md, docs/review/, and every other lane's files.
+
+VERIFICATION ACTUALLY RUN
+  uv run pytest tests/unit/test_v1_artifact_verified_read.py -q        -> 33 passed
+  uv run pytest ...artifact_verified_read ...artifact_bytes ...artifact_metadata -q
+                                                                       -> 89 passed
+  uv run pytest ...artifact_* + tests/unit/test_v1_lineage.py -q       -> 102 passed
+  uv run pytest -q (full suite)                                        -> 1882 passed in 134.58s
+  uv run ruff check <3 files>                                          -> pass
+  uv run ruff format --check <3 files>                                 -> pass
+  uv run pyright <both storage modules> (and whole src earlier)        -> 0 errors
+
+  Caveat: repo-wide `ruff check .` currently fails only on E501 x5 in the
+  untracked tests/unit/test_v1_sqlite_effect_writer.py, which belongs to another
+  lane and was left untouched. The tree is shared: another worker committed
+  c29e992 while this ran, so the full-suite figure includes other in-progress
+  lanes' tests.
+
+ASSUMPTIONS (conservative reading, also documented)
+  - Deletion dependencies are retention-ordering evidence, not access gates; no
+    dependency registry exists here, so reads are not derived from them. A test
+    pins this so the lifecycle unit can change it deliberately.
+  - Unknown provenance, expiry, purpose/destination, epoch/policy mismatch and
+    credential-on-non-local-surface denials come from the existing
+    authorize_lineage_access helper; no new policy logic was invented.
+  - No lease: revocation is enforced through the post-read metadata/access
+    recheck, but a tombstone landing after that check cannot recall bytes already
+    returned. Documented as the later in-flight/lifecycle unit's work.
+
+LANE NOTES
+  - Read seam is artifact_read.ArtifactByteReader + artifact_read.read_artifact_bytes;
+    metadata module intentionally unchanged so its record still has no availability
+    field.
+  - Byte-layer detail is collapsed into one ArtifactReadUnavailable message/code to
+    avoid absent-vs-corrupt oracles; denial messages carry only DenialReason values.
+  - Stager internals were lightly refactored onto shared validators; its 33
+    existing tests still pass unchanged.
+  - Platform: verified on macOS arm64 only; reader fails closed with
+    ArtifactByteUnsupportedError where dir-relative no-follow ops are missing. No
+    Windows/Linux parity claimed.
+  - Next dependency for follow-up: lease integration and physical cleanup, then
+    main SQLite writer/migration wiring.
+
+session_id: local-f3f244ec787f006423bfeb50489a03cdad23871fb30969c0e3ee89faa28e379d
+EXIT=0

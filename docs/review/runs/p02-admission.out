@@ -1,0 +1,336 @@
+ds: lane 'p02-admission-r20261130' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p02-admission-r20261130.md
+│ tests/unit/test_v1_admission.py
+│ @@ -0,0 +1,382 @@
+│ +"""Focused tests for the P02 atomic resource admission scheduler."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from dataclasses import replace
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.runtime.admission import (
+│ +    DIMENSIONS,
+│ +    AdmissionDeadlineExceededError,
+│ +    AdmissionLease,
+│ +    AdmissionQueueSaturatedError,
+│ +    AdmissionRequest,
+│ +    AdmissionScheduler,
+│ +    DemandNotSatisfiableError,
+│ +    DuplicateAdmissionError,
+│ +    InvalidLeaseError,
+│ +    ResourceVector,
+│ +    StaleLeaseError,
+│ +)
+│ +
+│ +OWNER = UUID("123e4567-e89b-12d3-a456-426614174000")
+│ +OTHER_OWNER = UUID("0f8fad5b-d9cb-469f-a165-70867728950e")
+│ +ROOT_A = UUID("aaaaaaaa-1111-4111-8111-111111111111")
+│ +ROOT_B = UUID("bbbbbbbb-2222-4222-8222-222222222222")
+│ +
+│ +
+│ +class FakeClock:
+│ +    """Injectable monotonic clock so deadline tests never sleep."""
+│ +
+│ +    def __init__(self, now: float = 100.0) -> None:
+│ +        self.now = now
+│ +
+│ +    def __call__(self) -> float:
+│ +        return self.now
+│ +
+│ +    def advance(self, seconds: float) -> None:
+│ +        self.now += seconds
+│ +
+│ +
+│ +def _vector(**values: int) -> ResourceVector:
+│ +    return ResourceVector(**values)
+│ +
+│ +
+│ +def _request(
+│ +    *,
+│ +    task_id: UUID | None = None,
+│ +    root_id: UUID = ROOT_A,
+│ +    owner_id: UUID = OWNER,
+│ +    demand: ResourceVector | None = None,
+│ +    deadline: float | None = None,
+│ +) -> AdmissionRequest:
+│ +    return AdmissionRequest(
+│ +        task_id=task_id if task_id is not None else uuid4(),
+│ +        root_id=root_id,
+│ +        owner_id=owner_id,
+│ +        demand=demand if demand is not None else ResourceVector(execution=1),
+│ +        deadline=deadline,
+│ +    )
+│ +
+│ +
+│ +async def _wait_queued(scheduler: AdmissionScheduler, expected: int) -> None:
+│ +    for _ in range(200):
+│ +        if (await scheduler.snapshot()).queued == expected:
+│ +            return
+│ +        await asyncio.sleep(0)
+│ +    raise AssertionError(f"queue never reached {expected} waiting task(s)")
+│ +
+│ +
+│ +def test_vector_accepts_only_named_nonnegative_integers() -> None:
+│ +    assert ResourceVector().is_zero()
+│ +    assert tuple(ResourceVector().to_mapping()) == DIMENSIONS
+│ +    with pytest.raises(ValidationError):
+│ +        ResourceVector(execution=-1)
+│ … omitted 304 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/admission.py
+│ @@ -0,0 +1,624 @@
+│ +"""Atomic, fair resource admission for the YANTRA runtime (P02).
+│ +
+│ +This module is a pure, in-process scheduler. It owns one reservation ledger,
+│ +one bounded fair queue and one generation counter, all guarded by a single
+│ +:class:`asyncio.Lock`. Nothing inside the critical section awaits I/O, runs a
+│ +user callback or touches persistence: granting a waiter only resolves an
+│ +:class:`asyncio.Future`, whose callbacks are scheduled by the event loop after
+│ +the lock is released.
+│ +
+│ +Capacity is supplied by the caller (the future host adapter samples the
+│ +platform, subtracts OS headroom and passes the effective vector). Deadlines are
+│ +absolute values on an injectable monotonic clock, so queue expiry can be driven
+│ +deterministically by the adapter's bounded timer instead of a per-waiter timer.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import math
+│ +import time
+│ +from collections import deque
+│ +from collections.abc import Callable
+│ +from dataclasses import dataclass, field
+│ +from typing import Final, Literal
+│ +from uuid import UUID, uuid4
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator
+│ +
+│ +from yantra.core.errors import YantraError
+│ +
+│ +#: Canonical dimension order used by every comparison, error and diagnostic.
+│ +DIMENSIONS: Final[tuple[str, ...]] = (
+│ +    "execution",
+│ +    "memory_bytes",
+│ +    "cpu_millicores",
+│ +    "disk_bytes",
+│ +    "provider_requests",
+│ +    "worker_slots",
+│ +)
+│ +
+│ +#: Prototype queue bounds from the approved specification (§4.7); callers may
+│ +#: override them with explicit numeric configuration.
+│ +DEFAULT_GLOBAL_QUEUE_LIMIT: Final = 256
+│ +DEFAULT_PER_ROOT_QUEUE_LIMIT: Final = 32
+│ +
+│ +#: Bounded idempotency window: a release repeated after this many newer leases
+│ +#: have been retired is reported as an unknown lease instead of a no-op.
+│ +MAX_RETIRED_LEASES: Final = 1024
+│ +
+│ +QueueScope = Literal["global", "root"]
+│ +
+│ +
+│ +class AdmissionError(YantraError):
+│ +    """Base class for scheduler admission and lease errors."""
+│ +
+│ +    code = "admission_error"
+│ +
+│ +
+│ +class DemandNotSatisfiableError(AdmissionError):
+│ +    """Demand exceeds effective capacity in at least one dimension.
+│ +
+│ +    The request is rejected immediately and never queued, because no release
+│ +    of an existing lease could ever make it feasible.
+│ +    """
+│ +
+│ +    code = "demand_not_satisfiable"
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        message: str,
+│ +        *,
+│ +        demand: ResourceVector,
+│ +        capacity: ResourceVector,
+│ +        blocking_dimensions: tuple[str, ...],
+│ +    ) -> None:
+│ +        self.demand = demand
+│ +        self.capacity = capacity
+│ +        self.blocking_dimensions = blocking_dimensions
+│ … omitted 546 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_admission.py
+│ @@ -146,8 +146,10 @@
+│
+│  async def test_queue_bounds_are_explicit_global_and_per_root() -> None:
+│      scheduler = AdmissionScheduler(
+│ -        _vector(execution=0), global_queue_limit=2, per_root_queue_limit=1
+│ -    )
+│ +        _vector(execution=1), global_queue_limit=2, per_root_queue_limit=1
+│ +    )
+│ +    holder = await scheduler.acquire(_request(root_id=ROOT_B, owner_id=OTHER_OWNER))
+│ +
+│      first = asyncio.create_task(scheduler.acquire(_request(root_id=ROOT_A)))
+│      await _wait_queued(scheduler, 1)
+│
+│ @@ -156,10 +158,12 @@
+│      assert root_error.value.scope == "root"
+│      assert root_error.value.limit == 1
+│
+│ -    second = asyncio.create_task(scheduler.acquire(_request(root_id=ROOT_B, owner_id=OWNER)))
+│ +    second = asyncio.create_task(
+│ +        scheduler.acquire(_request(root_id=ROOT_B, owner_id=OWNER))
+│ +    )
+│      await _wait_queued(scheduler, 2)
+│      with pytest.raises(AdmissionQueueSaturatedError) as global_error:
+│ -        await scheduler.acquire(_request(root_id=ROOT_B, owner_id=OTHER_OWNER))
+│ +        await scheduler.acquire(_request(root_id=uuid4()))
+│      assert global_error.value.scope == "global"
+│      assert global_error.value.limit == 2
+│
+│ @@ -167,6 +171,8 @@
+│          task.cancel()
+│          with pytest.raises(asyncio.CancelledError):
+│              await task
+│ +    await holder.release()
+│ +    assert (await scheduler.snapshot()).reserved.is_zero()
+│
+│
+│  async def test_fifo_within_root_and_rotation_across_roots() -> None:
+│ tests/unit/test_v1_admission.py
+│ @@ -236,11 +236,12 @@
+│      child_lease = await child
+│      assert (await scheduler.snapshot()).queued == 0
+│
+│ -    with pytest.raises(DuplicateAdmissionError):
+│ -        await scheduler.acquire(_request(task_id=parent_id))
+│ +    parent_again = asyncio.create_task(scheduler.acquire(_request(task_id=parent_id)))
+│ +    await _wait_queued(scheduler, 1)
+│ +    assert not parent_again.done()
+│
+│      await child_lease.release()
+│ -    re_admitted = await scheduler.acquire(_request(task_id=parent_id))
+│ +    re_admitted = await parent_again
+│      assert re_admitted.task_id == parent_id
+│      await re_admitted.release()
+│      snapshot = await scheduler.snapshot()
+│ src/yantra/runtime/admission.py
+│ @@ -517,7 +517,7 @@
+│          key = (request.owner_id, request.root_id)
+│          queue = self._queues.get(key)
+│          if queue is None:
+│ -            queue = deque()
+│ +            queue = deque[_Waiter]()
+│              self._queues[key] = queue
+│              self._rotation.append(key)
+│          queue.append(waiter)
+│ tests/unit/test_v1_admission.py
+│ @@ -204,7 +204,9 @@
+│      scheduler = AdmissionScheduler(_vector(execution=1, memory_bytes=10))
+│      holder = await scheduler.acquire(_request(demand=_vector(memory_bytes=9)))
+│
+│ -    blocked = asyncio.create_task(scheduler.acquire(_request(demand=_vector(execution=1, memory_bytes=10))))
+│ +    blocked = asyncio.create_task(
+│ +        scheduler.acquire(_request(demand=_vector(execution=1, memory_bytes=10)))
+│ +    )
+│      await _wait_queued(scheduler, 1)
+│      assert not blocked.done()
+│
+│ docs/architecture/resource-admission.md
+│ @@ -0,0 +1,133 @@
+│ +# Resource Admission (P02)
+│ +
+│ +**Status: Implemented and unit-tested in process; not yet wired into the execution engine.**
+│ +`yantra.runtime.admission` provides the atomic reservation ledger, bounded fair
+│ +queue and generation-bound execution lease required by the approved
+│ +specification (§4.5–4.7). Platform sampling, state persistence, retained-memory
+│ +accounting and per-service leases are explicitly out of scope for this unit.
+│ +
+│ +## Purpose
+│ +
+│ +Every admission attempt acquires one complete resource vector or waits in a
+│ +bounded queue. Nested permits are never used, so a task cannot hold an
+│ +execution slot while waiting for another resource class, and a released vector
+│ +wakes only the waiters that can actually use it.
+│ +
+│ +## Public interfaces
+│ +
+│ +```python
+│ +from yantra.runtime.admission import AdmissionRequest, AdmissionScheduler, ResourceVector
+│ +
+│ +scheduler = AdmissionScheduler(
+│ +    ResourceVector(execution=1, memory_bytes=512 * 1024**2),
+│ +    global_queue_limit=256,
+│ +    per_root_queue_limit=32,
+│ +)
+│ +
+│ +request = AdmissionRequest(
+│ +    task_id=task_id,          # UUID, unique among queued and held tasks
+│ +    root_id=root_id,          # UUID of the root task
+│ +    owner_id=owner_id,        # host UUID that owns the root
+│ +    demand=ResourceVector(execution=1, memory_bytes=256 * 1024**2),
+│ +    deadline=asyncio.get_running_loop().time() + 30.0,  # absolute monotonic instant
+│ +)
+│ +
+│ +async with await scheduler.acquire(request) as lease:
+│ +    ...  # run one bounded slice, then release
+│ +```
+│ +
+│ +- `ResourceVector` is an immutable, validated vector over six integer
+│ +  dimensions: `execution`, `memory_bytes`, `cpu_millicores`, `disk_bytes`,
+│ +  `provider_requests`, `worker_slots`. Negative, fractional-free values outside
+│ +  the dimension set are rejected by Pydantic. Arithmetic helpers (`plus`,
+│ +  `minus`, `minus_clamped`, `fits_within`, `exceeds`, `is_zero`) never mutate.
+│ +- `AdmissionScheduler.acquire` returns an `AdmissionLease` or raises a typed
+│ +  error. It never blocks the event loop, never performs I/O and never invokes a
+│ +  user callback while holding its lock.
+│ +- `AdmissionLease.release()` is idempotent by `(lease_id, generation)`; the
+│ +  lease is also an async context manager.
+│ +- `set_capacity` replaces effective capacity. Existing leases are never
+│ +  reclaimed, so a shrink only limits future grants.
+│ +- `expire_deadlines(now=None)` reaps queued requests whose monotonic deadline
+│ +  passed, resolves their `acquire` with `AdmissionDeadlineExceededError` and
+│ +  drains eligible waiters afterwards. The host adapter drives it from its
+│ +  bounded timer and on admission/completion events; there is no per-waiter
+│ +  timer here.
+│ +- `snapshot()` returns capacity, reserved and available vectors, queue depth,
+│ +  active lease count, queued task identifiers and grant/release/expiry
+│ +  counters. `limiting_dimension` on `DemandNotSatisfiableError` is the first
+│ +  canonical dimension that cannot ever fit.
+│ +
+│ +## Atomicity and ordering
+│ +
+│ +One `asyncio.Lock` guards the reservation ledger, queue membership, generation
+│ +counter and permit transitions. Granting a queued waiter removes it from the
+│ +queue, reserves the whole vector and resolves its future; the resulting task
+│ +wake-up is scheduled by the event loop after the lock is released.
+│ +
+│ +`acquire` follows one deterministic order: duplicate check, permanent
+│ +feasibility check against capacity, deadline check, immediate grant when the
+│ +queue is empty, otherwise one bounded enqueue followed by a drain. Release and
+│ +expiry then re-drain until no further waiter fits.
+│ +
+│ +## Fairness
+│ +
+│ +Waiters are grouped by `(owner_id, root_id)`; within one group selection is
+│ +FIFO. A group whose head vector cannot fit today is skipped rather than
+│ +blocking the queue, so permanently oversized or memory-blocked work cannot
+│ +stall smaller work from the same or another root. After each grant the rotation
+│ … omitted 55 diff line(s) across 1 additional file(s)/section(s)
+Files: `src/yantra/runtime/admission.py` (new; vector 143, request 209, lease 258, scheduler 292, acquire 341, release 389, expiry 419, fair drain 573), `tests/unit/test_v1_admission.py` (16 tests), `docs/architecture/resource-admission.md`.
+Red: import/collection failed on missing module, then two tests failed (queue-bound fixture used unsatisfiable capacity; a post-release parent re-admit was wrongly expected to be a duplicate).
+Green: `uv run pytest tests/unit/test_v1_admission.py` 16 passed; full suite 324 passed; `ruff check` clean; `ruff format --check` clean; `pyright` (uv interpreter) 0 errors.
+Covered: atomic multi-dimension grant, impossible/duplicate rejection, global+per-root bounds, FIFO within root with rotation, blocked root skipped, capacity-one parent→child→parent re-admission, cancel-while-queued, cancel-racing-grant release, injected-clock expiry with wake, stale/double/unknown release, context-manager release, capacity shrink without reclaim.
+Assumptions: deadlines are absolute `time.monotonic` instants and expiry is pulled via `expire_deadlines()` by the future host adapter (no per-waiter timer); owners are not re-authorized here, IDs are correlation only; ineligible heads are skipped within a root (earliest-feasible, not strict FIFO).
+Skipped: engine wiring, platform sampling/headroom, retained-state and per-service leases, durable state transitions (later planned tasks). Untracked `resources.py`/`PROGRESS.md`/review files and the modified `dream_build.md` are not mine and were left untouched.
+
+LANE NOTES:
+- `yantra.runtime.admission` is a pure in-process ledger: capacity is caller-supplied and expiry is caller-pulled, so engine wiring must refresh capacity and call `expire_deadlines` on its timer plus admission/completion events.
+- Errors live in `admission.py` (subclassing `YantraError` with `code` class attrs); `core/errors.py` was intentionally not extended in this lane.
+- A second lane appears to be adding `runtime/resources.py`; admission deliberately owns only execution/memory/CPU/disk/provider/worker reservations, not service-specific or retained-state leases.
+
+session_id: local-553ef0e805bbd9dfac446b5c19323f33b2d353d666d27e503f77c94e99806712
+EXIT=0

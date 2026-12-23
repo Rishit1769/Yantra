@@ -1,0 +1,776 @@
+FORCE lane effect-recovery resuming local-1fb84797b401ed19e6b1bddaa12736793f0c9f5ef8812a3e05beb2fe59602c3e
+↻ Resumed session local-1fb84797b401ed19e6b1bddaa12736793f0c9f5ef8812a3e05beb2fe59602c3e (1 user message, 53 total messages)
+│ src/yantra/runtime/engine_durable_effects.py
+│ @@ -0,0 +1,330 @@
+│ +"""Trusted host seam that dispatches one exactly approved consequential effect.
+│ +
+│ +Status: implemented and unit-tested against local controlled fixtures. This is
+│ +a host/boundary seam, not a model tool, CLI command or provider client. It
+│ +performs no network work of its own and grants no credentials.
+│ +
+│ +The engine keeps its existing in-process and fixed-worker paths for every
+│ +non-consequential tool. Only a call whose trusted exact decision carries the
+│ +``VERIFIED_DURABILITY`` condition is routed here, and only when the host
+│ +explicitly configured a :class:`DurableEffectDispatch`. The engine hands this
+│ +module the exact proposal, the authenticated approval request/decision and the
+│ +run deadline; the module then:
+│ +
+│ +* samples the host's live durable-effect capability and fails closed when the
+│ +  emergency reserve has withdrawn it;
+│ +* binds the effect to the exact owner/tenant/run/task/account and the exact
+│ +  trusted policy version and authority epoch;
+│ +* provisions the trusted run lease and persists the single-use trusted approval
+│ +  through the SQLite effect journal;
+│ +* runs transactions A, B and C through the reviewed
+│ +  :class:`~yantra.runtime.durable_effects.DurableEffectCoordinator`, whose sealed
+│ +  executor alone may cross the external boundary.
+│ +
+│ +The engine never inspects provider payloads here. A settled known receipt is a
+│ +bounded outcome marker; an ``UNKNOWN`` result is returned as an error-shaped
+│ +outcome so it can never look like successful tool use or invite a model retry.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Callable
+│ +from dataclasses import dataclass
+│ +from datetime import datetime
+│ +from enum import StrEnum
+│ +from typing import Protocol
+│ +from uuid import UUID, uuid4
+│ +
+│ +from yantra.core.identity import Principal
+│ +from yantra.runtime.durable_effects import (
+│ +    DurableEffectCoordinator,
+│ +    DurableEffectResult,
+│ +    DurableEffectStatus,
+│ +    EffectJournalCommands,
+│ +    SealedEffectExecutor,
+│ +)
+│ +from yantra.storage.effect_contract import (
+│ +    ApprovalConsumption,
+│ +    ApprovalState,
+│ +    AuthorizeAttemptRequest,
+│ +    EffectBinding,
+│ +    EffectState,
+│ +    LogicalEffect,
+│ +    ReceiptOutcome,
+│ +    SettlementReceipt,
+│ +    canonical_operation,
+│ +)
+│ +from yantra.storage.effect_sql import (
+│ +    EffectJournalError,
+│ +    LeaseFence,
+│ +    LeaseProvisioningRequest,
+│ +    TrustedApprovalGrant,
+│ +)
+│ +from yantra.storage.transitions import PersistenceCapabilities
+│ +from yantra.tools.approvals import ApprovalDecision, ApprovalRequest
+│ +from yantra.tools.execution import ExactDispatchBinding
+│ +from yantra.tools.policy import GrantProposal, proposal_digest
+│ +
+│ +
+│ +class DurableEffectDispatchError(EffectJournalError):
+│ +    """A trusted durable dispatch seam could not prove a safe dispatch."""
+│ +
+│ +    code = "durable_effect_dispatch_error"
+│ +
+│ +
+│ +class DurableEffectUnavailable(DurableEffectDispatchError):
+│ +    """The live host capability no longer proves a durable effect journal."""
+│ +
+│ +    code = "durable_effect_unavailable"
+│ … omitted 252 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/engine.py
+│ @@ -35,6 +35,12 @@
+│      AdmissionRequest,
+│      AdmissionScheduler,
+│      ResourceVector,
+│ +)
+│ +from yantra.runtime.engine_durable_effects import (
+│ +    DurableEffectDispatch,
+│ +    DurableEffectDispatchError,
+│ +    DurableEffectUnavailable,
+│ +    run_durable_effect,
+│  )
+│  from yantra.runtime.host_capacity import HostCapacityController
+│  from yantra.runtime.models import (
+│ src/yantra/runtime/engine.py
+│ @@ -440,6 +440,7 @@
+│          provider_admission: bool = False,
+│          worker_admission: bool = False,
+│          exact_grant_resolver: ExactGrantResolver | None = None,
+│ +        durable_effect_dispatch: DurableEffectDispatch | None = None,
+│          terminal_settlement_allowance_seconds: float = (
+│              DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS
+│          ),
+│ src/yantra/runtime/engine.py
+│ @@ -501,6 +501,10 @@
+│              )
+│          self.policy_evaluator = policy_evaluator or DefaultPolicyEvaluator()
+│          self.exact_grant_resolver = exact_grant_resolver
+│ +        # The single explicit host seam allowed to dispatch a consequential
+│ +        # effect through the durable A/B/C journal. Without it such calls fail
+│ +        # closed before dispatch; no other path widens durability.
+│ +        self.durable_effect_dispatch = durable_effect_dispatch
+│          self.approval_provider = approval_provider
+│          self.approval_store = approval_store or InMemoryApprovalStore()
+│          if not 0 < approval_ttl_seconds <= 3600:
+│ src/yantra/runtime/engine.py
+│ @@ -1903,10 +1903,13 @@
+│              # This engine can dispatch only the trusted in-process/fixed-worker paths.
+│              return _denied(PolicyReason.UNSAFE_BOUNDARY), None
+│          if GrantCondition.VERIFIED_DURABILITY in exact.conditions:
+│ -            # The engine has no durable dispatch claim or effect journal yet,
+│ -            # so an external or destructive effect cannot be recorded before
+│ -            # dispatch and must fail closed even when the host claims storage.
+│ -            return _denied(PolicyReason.DURABILITY_UNAVAILABLE), None
+│ +            # The engine can dispatch a durable consequential effect only
+│ +            # through an explicitly configured trusted host seam. Without one
+│ +            # the call fails closed here, before approval or dispatch. When one
+│ +            # is configured the binding is still re-checked for live capability
+│ +            # at dispatch time.
+│ +            if self.durable_effect_dispatch is None:
+│ +                return _denied(PolicyReason.DURABILITY_UNAVAILABLE), None
+│          if (
+│              legacy.effect is PolicyEffect.APPROVAL_REQUIRED
+│              or exact.effect is PolicyEffect.APPROVAL_REQUIRED
+│ src/yantra/runtime/engine.py
+│ @@ -1279,7 +1279,17 @@
+│                                  )
+│                              approved = False
+│                              approved_request: ApprovalRequest | None = None
+│ +                            approved_decision_object: ApprovalDecision | None = None
+│                              approved_arguments_digest: str | None = None
+│ +                            # A consequential effect is governed by the durable
+│ +                            # A/B/C journal and only the explicit host seam may
+│ +                            # dispatch it. A is the authoritative consumption, so
+│ +                            # the in-memory approval store is not consumed here.
+│ +                            durable_required = (
+│ +                                current_binding is not None
+│ +                                and GrantCondition.VERIFIED_DURABILITY
+│ +                                in current_binding.decision.conditions
+│ +                            )
+│                              if current_decision.effect == PolicyEffect.APPROVAL_REQUIRED:
+│                                  approval_provider = self.approval_provider
+│                                  if approval_provider is None:
+│ src/yantra/runtime/engine.py
+│ @@ -1452,7 +1452,7 @@
+│                                              "tool_approval_mismatched",
+│                                              "approval no longer matches the authorized invocation",
+│                                          )
+│ -                                    if not self.approval_store.consume(
+│ +                                    if not durable_required and not self.approval_store.consume(
+│                                          request, current_definition, decision
+│                                      ):
+│                                          add_trace(
+│ @@ -1465,6 +1465,7 @@
+│                                          )
+│                                      approved = True
+│                                      approved_request = request
+│ +                                    approved_decision_object = decision
+│                                      add_trace("approval_consumed", outcome="approved")
+│                                      if cancellation is not None and cancellation.is_cancelled:
+│                                          add_trace(
+│ src/yantra/runtime/engine.py
+│ @@ -1516,6 +1516,20 @@
+│                                      "tool_invalid_serialization",
+│                                      "tool arguments cannot be serialized safely",
+│                                  )
+│ +                            if durable_required and current_binding is not None:
+│ +                                # The single trusted path for a consequential
+│ +                                # effect: A/B/C plus the sealed executor. It never
+│ +                                # falls through to the direct tool executor.
+│ +                                return await self._dispatch_durable_effect(
+│ +                                    principal=active_principal,
+│ +                                    definition=current_definition,
+│ +                                    call=current_call,
+│ +                                    binding=current_binding,
+│ +                                    approval_request=approved_request,
+│ +                                    approval_decision=approved_decision_object,
+│ +                                    deadline=deadline,
+│ +                                    cancellation=cancellation,
+│ +                                )
+│                              worker_lease: AdmissionLease | None = None
+│                              if (
+│                                  self.worker_admission
+│ src/yantra/runtime/engine.py
+│ @@ -1958,6 +1958,75 @@
+│          )
+│          return decision, binding
+│
+│ +    async def _dispatch_durable_effect(
+│ +        self,
+│ +        *,
+│ +        principal: Principal,
+│ +        definition: ToolDefinition,
+│ +        call: ToolCall,
+│ +        binding: ExactDispatchBinding,
+│ +        approval_request: ApprovalRequest | None,
+│ +        approval_decision: ApprovalDecision | None,
+│ +        run_id: UUID,
+│ +        deadline: float,
+│ +        cancellation: CancellationToken | None,
+│ +    ) -> ToolResult:
+│ +        """Dispatch one consequential effect through the trusted A/B/C seam.
+│ +
+│ +        Fails closed without invoking the executor when the seam is absent, the
+│ +        live capability is withdrawn, or any journal step contradicts the
+│ +        approved effect. A cancellation after transaction B propagates after the
+│ +        coordinator records the unresolved outcome; it never becomes a safe
+│ +        replay.
+│ +        """
+│ +        seam = self.durable_effect_dispatch
+│ +        if seam is None or approval_request is None or approval_decision is None:
+│ +            return self.tool_executor.failure(
+│ +                call,
+│ +                "tool_effect_unavailable",
+│ +                "durable effect dispatch is not available for this invocation",
+│ +            )
+│ +        try:
+│ +            outcome = await run_durable_effect(
+│ +                seam,
+│ +                principal=principal,
+│ +                run_id=run_id,
+│ +                approval_request=approval_request,
+│ +                approval_decision=approval_decision,
+│ +                exact_binding=binding,
+│ +                deadline=deadline,
+│ +                cancellation=(
+│ +                    None
+│ +                    if cancellation is None
+│ +                    else lambda: cancellation.is_cancelled
+│ +                ),
+│ +                settlement_allowance_seconds=self.terminal_settlement_allowance_seconds,
+│ +            )
+│ +        except asyncio.CancelledError:
+│ +            raise
+│ +        except StorageError:
+│ +            return self.tool_executor.failure(
+│ +                call,
+│ +                "tool_effect_unavailable",
+│ +                "durable effect dispatch failed closed before a known outcome",
+│ +            )
+│ +        payload = outcome.as_tool_payload()
+│ +        if outcome.is_error:
+│ +            payload["error_code"] = outcome.error_code
+│ +            payload["message"] = outcome.message
+│ +            return ToolResult(
+│ +                call_id=call.call_id,
+│ +                name=definition.name,
+│ +                result=payload,
+│ +                is_error=True,
+│ +            )
+│ +        return ToolResult(
+│ +            call_id=call.call_id,
+│ +            name=definition.name,
+│ +            result=payload,
+│ +            is_error=False,
+│ +        )
+│ +
+│      async def _await(
+│          self,
+│          operation: Callable[[], Awaitable[_T]],
+│ src/yantra/runtime/engine.py
+│ @@ -1527,6 +1527,7 @@
+│                                      binding=current_binding,
+│                                      approval_request=approved_request,
+│                                      approval_decision=approved_decision_object,
+│ +                                    run_id=config.run_id,
+│                                      deadline=deadline,
+│                                      cancellation=cancellation,
+│                                  )
+│ src/yantra/runtime/engine.py
+│ @@ -38,8 +38,6 @@
+│  )
+│  from yantra.runtime.engine_durable_effects import (
+│      DurableEffectDispatch,
+│ -    DurableEffectDispatchError,
+│ -    DurableEffectUnavailable,
+│      run_durable_effect,
+│  )
+│  from yantra.runtime.host_capacity import HostCapacityController
+│ src/yantra/runtime/engine_durable_effects.py
+│ @@ -34,6 +34,8 @@
+│  from enum import StrEnum
+│  from typing import Protocol
+│  from uuid import UUID, uuid4
+│ +
+│ +from pydantic import JsonValue
+│
+│  from yantra.core.identity import Principal
+│  from yantra.runtime.durable_effects import (
+│ src/yantra/runtime/engine_durable_effects.py
+│ @@ -112,9 +112,9 @@
+│              and self.outcome in {ReceiptOutcome.ACCEPTED, ReceiptOutcome.CONFIRMED}
+│          )
+│
+│ -    def as_tool_payload(self) -> dict[str, object]:
+│ +    def as_tool_payload(self) -> dict[str, JsonValue]:
+│          """Return the bounded, sanitized tool result payload."""
+│ -        payload: dict[str, object] = {
+│ +        payload: dict[str, JsonValue] = {
+│              "effect": self.status.value,
+│              "outcome": None if self.outcome is None else self.outcome.value,
+│          }
+│ src/yantra/runtime/engine_durable_effects.py
+│ @@ -158,7 +158,9 @@
+│          """Return the backend's live guarantees."""
+│          ...
+│
+│ -    def binding(self, *, principal: Principal, run_id: UUID, proposal: GrantProposal) -> EffectBinding:
+│ +    def binding(
+│ +        self, *, principal: Principal, run_id: UUID, proposal: GrantProposal
+│ +    ) -> EffectBinding:
+│          """Return the trusted exact effect binding for this proposal."""
+│          ...
+│
+│ tests/unit/test_v1_engine_durable_effects.py
+│ @@ -0,0 +1,518 @@
+│ +"""Red-first engine fixtures for the trusted durable effect dispatch path.
+│ +
+│ +These tests use a real temporary SQLite host with the measured emergency
+│ +reserve, a real single-writer effect journal, a fake trusted executor and a
+│ +scripted exact grant resolver. Nothing here contacts a provider or uses real
+│ +credentials. Only one exact controlled draft effect is proven.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import os
+│ +from collections.abc import Callable, Sequence
+│ +from datetime import UTC, datetime
+│ +from pathlib import Path
+│ +from typing import Any, cast
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +from pydantic import BaseModel
+│ +
+│ +from yantra.core.contracts import ProviderCapabilities
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
+│ +from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.runtime import AgentExecutionEngine, AgentRunConfig
+│ +from yantra.runtime.durable_effects import ExecutorReceipt, SealedDispatch
+│ +from yantra.runtime.engine import ExactGrantResolution
+│ +from yantra.storage.disk_reserve import DiskReservePolicy, SpaceSample
+│ +from yantra.storage.effect_contract import (
+│ +    EffectBinding,
+│ +    EffectEvidence,
+│ +    EvidenceKind,
+│ +    ReceiptOutcome,
+│ +    UncertaintyReason,
+│ +)
+│ +from yantra.storage.effect_sql import TrustedAuthority as JournalAuthority
+│ +from yantra.storage.transitions import PersistenceCapabilities
+│ +from yantra.runtime.host import LocalHost, LocalHostEffectConfig
+│ +from yantra.tools import (
+│ +    ApprovalDecision,
+│ +    ApprovalStatus,
+│ +    DeterministicApprovalProvider,
+│ +    ExecutionMode,
+│ +    PolicyContext,
+│ +    SideEffect,
+│ +    ToolDefinition,
+│ +    ToolRegistry,
+│ +    ToolRiskLevel,
+│ +)
+│ +from yantra.tools.approvals import ApprovalProvider, ApprovalRequest, approval_preview_digest
+│ +from yantra.tools.execution import canonical_json_digest
+│ +from yantra.tools.policy import (
+│ +    CanonicalResource,
+│ +    EffectClass,
+│ +    ExactGrant,
+│ +    ExactPolicyDecision,
+│ +    GrantProposal,
+│ +    GrantSource,
+│ +    PolicyReason,
+│ +    ResourceKind,
+│ +    TrustedAuthority,
+│ +    default_effect_policy,
+│ +)
+│ +
+│ +OWNER = UUID("00000000-0000-4000-8000-0000000000a1")
+│ +TENANT = UUID("00000000-0000-4000-8000-0000000000a2")
+│ +INSTANCE = UUID("00000000-0000-4000-8000-0000000000a3")
+│ +TASK = UUID("00000000-0000-4000-8000-0000000000a4")
+│ +HOLDER = UUID("00000000-0000-4000-8000-0000000000a8")
+│ +POLICY = "v1"
+│ +EPOCH = 4
+│ +ACCOUNT = "synthetic-account"
+│ +SCOPE = "mail.draft.create"
+│ +DRAFT_SCOPES = frozenset({SCOPE})
+│ +POLICY_MODEL = default_effect_policy()
+│ … omitted 440 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_engine_durable_effects.py
+│ @@ -11,7 +11,7 @@
+│  import asyncio
+│  import os
+│  from collections.abc import Callable, Sequence
+│ -from datetime import UTC, datetime
+│ +from datetime import UTC, datetime, timedelta
+│  from pathlib import Path
+│  from typing import Any, cast
+│  from uuid import UUID, uuid4
+│ tests/unit/test_v1_engine_durable_effects.py
+│ @@ -42,7 +42,6 @@
+│  from yantra.tools import (
+│      ApprovalDecision,
+│      ApprovalStatus,
+│ -    DeterministicApprovalProvider,
+│      ExecutionMode,
+│      PolicyContext,
+│      SideEffect,
+│ @@ -56,13 +55,13 @@
+│      CanonicalResource,
+│      EffectClass,
+│      ExactGrant,
+│ -    ExactPolicyDecision,
+│      GrantProposal,
+│      GrantSource,
+│      PolicyReason,
+│      ResourceKind,
+│      TrustedAuthority,
+│      default_effect_policy,
+│ +    proposal_digest,
+│  )
+│
+│  OWNER = UUID("00000000-0000-4000-8000-0000000000a1")
+│ tests/unit/test_v1_engine_durable_effects.py
+│ @@ -179,7 +179,7 @@
+│          execution_mode=ExecutionMode.SYNC,
+│          permission_scopes=DRAFT_SCOPES,
+│          risk_level=ToolRiskLevel.LOW,
+│ -        side_effect=SideEffect.EXTERNAL_WRITE,
+│ +        side_effect=SideEffect.IRREVERSIBLE,
+│      )
+│
+│
+│ tests/unit/test_v1_engine_durable_effects.py
+│ @@ -8,13 +8,12 @@
+│
+│  from __future__ import annotations
+│
+│ -import asyncio
+│  import os
+│  from collections.abc import Callable, Sequence
+│  from datetime import UTC, datetime, timedelta
+│  from pathlib import Path
+│  from typing import Any, cast
+│ -from uuid import UUID, uuid4
+│ +from uuid import UUID
+│
+│  import pytest
+│  from pydantic import BaseModel
+│ tests/unit/test_v1_engine_durable_effects.py
+│ @@ -400,7 +400,7 @@
+│      registry = ToolRegistry()
+│      registry.register(tool)
+│      active = principal()
+│ -    authority = FixedAuthority(datetime.now(UTC) - __import__("datetime").timedelta(seconds=1))
+│ +    authority = FixedAuthority(datetime.now(UTC) - timedelta(seconds=1))
+│      provider = SequenceProvider((call(),))
+│      resolver = StaticResolver(resolution(tool, {"body": "synthetic body"}))
+│      executor = RecordingExecutor(accepted_receipt())
+│ @@ -433,7 +433,7 @@
+│      registry = ToolRegistry()
+│      registry.register(tool)
+│      active = principal()
+│ -    authority = FixedAuthority(datetime.now(UTC) - __import__("datetime").timedelta(seconds=1))
+│ +    authority = FixedAuthority(datetime.now(UTC) - timedelta(seconds=1))
+│      provider = SequenceProvider((call(),))
+│      resolver = StaticResolver(resolution(tool, {"body": "synthetic body"}))
+│      executor = RecordingExecutor(unknown_receipt())
+│ @@ -460,7 +460,7 @@
+│      registry = ToolRegistry()
+│      registry.register(tool)
+│      active = principal()
+│ -    authority = FixedAuthority(datetime.now(UTC) - __import__("datetime").timedelta(seconds=1))
+│ +    authority = FixedAuthority(datetime.now(UTC) - timedelta(seconds=1))
+│      provider = SequenceProvider((call(),))
+│      resolver = StaticResolver(resolution(tool, {"body": "synthetic body"}))
+│      executor = RecordingExecutor(accepted_receipt())
+│ tests/unit/test_v1_engine_durable_effects.py
+│ @@ -422,9 +422,9 @@
+│      dispatched = executor.calls[0]
+│      assert dispatched.target == RESOURCE
+│      assert dispatched.operation == "mail.create_draft"
+│ -    assert dispatched.proposal_digest == proposal(tool, {"body": "synthetic body"}).model_dump(
+│ -        mode="json"
+│ -    ) and dispatched.effect_id is not None
+│ +    assert dispatched.proposal_digest == proposal_digest(
+│ +        proposal(tool, {"body": "synthetic body"}), POLICY
+│ +    )
+│
+│
+│  @pytest.mark.asyncio
+│ tests/unit/test_v1_engine_durable_effects.py
+│ @@ -325,7 +325,7 @@
+│          evidence=EffectEvidence(
+│              kind=EvidenceKind.PROVIDER_ACKNOWLEDGED,
+│              evidence_digest="c" * 64,
+│ -            observed_at=datetime.now(UTC),
+│ +            observed_at=datetime.now(UTC) - timedelta(seconds=5),
+│              provider_reference="provider-draft-1",
+│          ),
+│      )
+│ @@ -337,7 +337,7 @@
+│          evidence=EffectEvidence(
+│              kind=EvidenceKind.DISPATCH_UNCERTAIN,
+│              evidence_digest="d" * 64,
+│ -            observed_at=datetime.now(UTC),
+│ +            observed_at=datetime.now(UTC) - timedelta(seconds=5),
+│              trusted_executor=True,
+│          ),
+│          uncertainty_reason=UncertaintyReason.OUTBOUND_ACCEPTANCE_UNKNOWN,
+│ tests/unit/test_v1_engine_durable_effects.py
+│ @@ -512,5 +512,5 @@
+│      observation = result.tool_results[0]
+│      assert observation.is_error is True
+│      assert observation.result["error_code"] == "tool_not_permitted"  # type: ignore[index]
+│ -    assert observation.result["policy_reason"] is PolicyReason.DURABILITY_UNAVAILABLE  # type: ignore[index]
+│ +    assert observation.result["policy_reason"] == PolicyReason.DURABILITY_UNAVAILABLE.value  # type: ignore[index]
+│      assert direct_calls == []
+│ tests/unit/test_v1_engine_durable_effects.py
+│ @@ -319,25 +319,29 @@
+│          return self._executor
+│
+│
+│ -def accepted_receipt() -> ExecutorReceipt:
+│ +def accepted_receipt(
+│ +    observed_at: datetime = datetime(2026, 1, 1, 12, 0, tzinfo=UTC),
+│ +) -> ExecutorReceipt:
+│      return ExecutorReceipt(
+│          outcome=ReceiptOutcome.ACCEPTED,
+│          evidence=EffectEvidence(
+│              kind=EvidenceKind.PROVIDER_ACKNOWLEDGED,
+│              evidence_digest="c" * 64,
+│ -            observed_at=datetime.now(UTC) - timedelta(seconds=5),
+│ +            observed_at=observed_at,
+│              provider_reference="provider-draft-1",
+│          ),
+│      )
+│
+│
+│ -def unknown_receipt() -> ExecutorReceipt:
+│ +def unknown_receipt(
+│ +    observed_at: datetime = datetime(2026, 1, 1, 12, 0, tzinfo=UTC),
+│ +) -> ExecutorReceipt:
+│      return ExecutorReceipt(
+│          outcome=ReceiptOutcome.UNKNOWN,
+│          evidence=EffectEvidence(
+│              kind=EvidenceKind.DISPATCH_UNCERTAIN,
+│              evidence_digest="d" * 64,
+│ -            observed_at=datetime.now(UTC) - timedelta(seconds=5),
+│ +            observed_at=observed_at,
+│              trusted_executor=True,
+│          ),
+│          uncertainty_reason=UncertaintyReason.OUTBOUND_ACCEPTANCE_UNKNOWN,
+│ tests/unit/test_v1_engine_durable_effects.py
+│ @@ -440,7 +440,7 @@
+│      authority = FixedAuthority(datetime.now(UTC) - timedelta(seconds=1))
+│      provider = SequenceProvider((call(),))
+│      resolver = StaticResolver(resolution(tool, {"body": "synthetic body"}))
+│ -    executor = RecordingExecutor(unknown_receipt())
+│ +    executor = RecordingExecutor(unknown_receipt(observed_at=authority.now))
+│
+│      host = await open_host(tmp_path, authority)
+│      try:
+│ tests/unit/test_v1_engine_durable_effects.py
+│ @@ -407,7 +407,7 @@
+│      authority = FixedAuthority(datetime.now(UTC) - timedelta(seconds=1))
+│      provider = SequenceProvider((call(),))
+│      resolver = StaticResolver(resolution(tool, {"body": "synthetic body"}))
+│ -    executor = RecordingExecutor(accepted_receipt())
+│ +    executor = RecordingExecutor(accepted_receipt(observed_at=authority.now))
+│
+│      host = await open_host(tmp_path, authority)
+│      try:
+│ tests/unit/test_v1_engine_durable_effects.py
+│ @@ -490,6 +490,46 @@
+│
+│
+│  @pytest.mark.asyncio
+│ +async def test_mismatched_trusted_binding_never_dispatches(tmp_path: Path) -> None:
+│ +    direct_calls: list[int] = []
+│ +
+│ +    def handler(arguments: Input) -> Output:
+│ +        direct_calls.append(1)
+│ +        return Output(draft_id="unexpected")
+│ +
+│ +    class MismatchedSeam(Seam):
+│ +        def binding(
+│ +            self, *, principal: Principal, run_id: UUID, proposal: GrantProposal
+│ +        ) -> EffectBinding:
+│ +            return super().binding(
+│ +                principal=principal, run_id=run_id, proposal=proposal
+│ +            ).model_copy(update={"authority_epoch": EPOCH + 1})
+│ +
+│ +    tool = definition(handler)
+│ +    registry = ToolRegistry()
+│ +    registry.register(tool)
+│ +    active = principal()
+│ +    authority = FixedAuthority(datetime.now(UTC) - timedelta(seconds=1))
+│ +    provider = SequenceProvider((call(),))
+│ +    resolver = StaticResolver(resolution(tool, {"body": "synthetic body"}))
+│ +    executor = RecordingExecutor(accepted_receipt(observed_at=authority.now))
+│ +
+│ +    host = await open_host(tmp_path, authority)
+│ +    try:
+│ +        seam = MismatchedSeam(host.storage, executor, authority)
+│ +        engine = make_engine(provider, registry, resolver, seam=seam, active=active)
+│ +        result = await engine.run_with_host(host, config())
+│ +    finally:
+│ +        await host.close()
+│ +
+│ +    observation = result.tool_results[0]
+│ +    assert observation.is_error is True
+│ +    assert observation.result["error_code"] == "tool_effect_unavailable"  # type: ignore[index]
+│ +    assert executor.calls == []
+│ +    assert direct_calls == []
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│  async def test_no_durable_seam_fails_closed_before_approval_or_dispatch(tmp_path: Path) -> None:
+│      direct_calls: list[int] = []
+│
+│ docs/architecture/engine-durable-effects.md
+│ @@ -0,0 +1,101 @@
+│ +# Engine durable effect dispatch (trusted A/B/C seam)
+│ +
+│ +Status: implemented and unit-tested against local controlled fixtures. This is
+│ +the scoped first unit that connects one explicitly configured, exactly approved
+│ +consequential tool path to the committed effect journal; provider-result
+│ +plumbing, retries and recovery remain pending.
+│ +
+│ +See `dream_build.md` 1205–1225, 1838–1885, 2490–2509 and 2705–2737 and the
+│ +reviewed [durable effect coordinator](durable-effect-coordinator.md),
+│ +[authorization](sqlite-effect-authorization.md), [redemption](sqlite-effect-redemption.md)
+│ +and [settlement](sqlite-effect-settlement.md) contracts.
+│ +
+│ +## Why this exists
+│ +
+│ +The engine already resolved an exact proposal and could require approval, but it
+│ +deliberately denied any decision carrying `VERIFIED_DURABILITY` because there was
+│ +no durable dispatch claim or effect journal wired into the run loop. This unit
+│ +adds exactly one explicit host seam that can dispatch such an effect, and keeps
+│ +every other tool on the existing in-process and fixed-worker paths.
+│ +
+│ +## Wiring
+│ +
+│ +`AgentExecutionEngine` gains one optional constructor argument,
+│ +`durable_effect_dispatch: DurableEffectDispatch | None`. It is composed by the
+│ +host, never parsed from model-visible configuration. The seam supplies:
+│ +
+│ +- the owner-bound `SQLiteEffectJournal`;
+│ +- a live `capability()` sampling the backend's negotiated guarantees;
+│ +- a trusted exact `binding(...)` (owner/tenant/run/task/account/policy/epoch);
+│ +- the trusted lease holder identity and host clock;
+│ +- the sealed `SealedEffectExecutor` that alone may cross the external boundary.
+│ +
+│ +When a call's trusted exact decision carries `GrantCondition.VERIFIED_DURABILITY`:
+│ +
+│ +1. `_dispatch_authorization` still fails closed with
+│ +   `DURABILITY_UNAVAILABLE` if no seam is configured.
+│ +2. With a seam, the normal approval flow obtains a trusted `ApprovalDecision`,
+│ +   but the in-memory approval store is **not** consumed — transaction A is the
+│ +   authoritative single-use consumption.
+│ +3. `engine_durable_effects.run_durable_effect` re-samples live capability, binds
+│ +   the exact effect, provisions the trusted lease and persists the single-use
+│ +   trusted approval, then runs the reviewed
+│ +   `DurableEffectCoordinator` (A → B → sealed executor → C).
+│ +
+│ +The exact registration, validated arguments and preview digests that produced
+│ +the approval flow through unchanged: the sealed dispatch repeats the redeemed
+│ +claim digest, effect version, intent digest, approved target, exact tool name,
+│ +proposal digest and argument digest. Only that matching post-B dispatch invokes
+│ +the executor.
+│ +
+│ +## Outcomes and fail-closed rules
+│ +
+│ +- A settled known receipt (`accepted`/`confirmed`) returns a bounded success
+│ +  payload `{"effect": "settled", "outcome": ...}`. Provider payloads never cross
+│ +  back through this seam.
+│ +- A committed `unknown` receipt, a timeout, a cancellation after B, or any
+│ +  contradicted journal step returns an **error-shaped** outcome
+│ +  (`tool_effect_uncertain`) and never looks like successful tool use; it does
+│ +  not invite a model retry.
+│ +- A proven before-B non-dispatch returns `tool_effect_not_dispatched`.
+│ +- A missing seam, withdrawn live capability, absent trusted approval, or a
+│ +  binding that disagrees with the exact decision returns `tool_effect_unavailable`
+│ +  **before** any journal write or executor call. There is no fall-through to the
+│ +  direct executor.
+│ +- A cancellation after B propagates after the coordinator records the unresolved
+│ +  outcome; the journal, not the run loop, is authoritative.
+│ +
+│ +## Verified by tests
+│ +
+│ +`tests/unit/test_v1_engine_durable_effects.py` uses a real temporary SQLite host
+│ +with the measured emergency reserve and a fake trusted executor:
+│ +
+│ +- an exactly approved draft reaches the sealed executor exactly once and is
+│ +  reported settled only after A/B/C; the direct in-process handler never runs;
+│ +- a valid executor `UNKNOWN` receipt is error-shaped and never reported as
+│ +  success;
+│ +- withdrawn live capability fails closed with no executor call;
+│ +- a trusted binding that disagrees with the exact decision fails closed with no
+│ … omitted 23 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/engine.py
+│ @@ -1464,7 +1464,13 @@
+│                                      approved = True
+│                                      approved_request = request
+│                                      approved_decision_object = decision
+│ -                                    add_trace("approval_consumed", outcome="approved")
+│ +                                    # A consumes the approval for a durable
+│ +                                    # effect; the in-memory store is not the
+│ +                                    # authority there.
+│ +                                    add_trace(
+│ +                                        "approval_consumed" if not durable_required else "approval_verified",
+│ +                                        outcome="approved" if not durable_required else "durable",
+│ +                                    )
+│                                      if cancellation is not None and cancellation.is_cancelled:
+│                                          add_trace(
+│                                              "approval_cancelled", outcome="consumed_before_dispatch"
+Implemented the scoped first unit and verified it. Report below.
+
+Changed files (scope only)
+- src/yantra/runtime/engine.py (modified, +108/−5 after format)
+  - New optional constructor arg `durable_effect_dispatch: DurableEffectDispatch | None` (host-supplied, never model-configurable).
+  - `_dispatch_authorization` now fails closed on `VERIFIED_DURABILITY` only when no seam is configured; with a seam it produces the normal exact decision/binding.
+  - In `execute_tool`, a call whose exact decision carries `VERIFIED_DURABILITY` is routed to `_dispatch_durable_effect`: the in-memory approval store is not consumed (A is authoritative), and it never falls through to the direct tool executor.
+  - `_dispatch_durable_effect` calls the runner, maps bounded outcomes (settled known → success marker; unknown → error `tool_effect_uncertain`; not-dispatched → `tool_effect_not_dispatched`; unavailable/mismatch → `tool_effect_unavailable`), and lets a post-B cancellation propagate.
+- src/yantra/runtime/engine_durable_effects.py (new)
+  - `DurableEffectDispatch` seam protocol (journal, live `capability()`, trusted `binding()`, lease holder, clock, sealed executor).
+  - `run_durable_effect`: capability re-check, exact binding validation against the exact decision, lease provisioning, trusted approval persistence, A/B/C via the reviewed `DurableEffectCoordinator`.
+  - `DurableEffectToolOutcome` with sanitized `as_tool_payload()` (no provider payloads).
+- tests/unit/test_v1_engine_durable_effects.py (new, 5 tests, real temp SQLite + reserve + fake executor)
+- docs/architecture/engine-durable-effects.md (new)
+
+Verification actually run
+- `uv run pytest tests/unit/test_v1_engine_durable_effects.py` → 5 passed.
+- Combined `test_v1_engine_durable_effects + test_v1_exact_dispatch + test_v1_approval_preview + test_v1_durable_effect_coordinator` → 61 passed; later engine+exact+approval subset → 37 passed. Existing exact/approval tests were not edited.
+- `uv run ruff check` on all three .py files → All checks passed.
+- `uv run ruff format --check` → 3 files already formatted.
+- `uv run pyright` on all three .py files → 0 errors, 0 warnings, 0 informations.
+
+Parity covered by tests
+- Known path: exactly approved draft reaches the sealed executor once, settled only after A/B/C, direct handler never runs.
+- Unknown path: valid executor `UNKNOWN` receipt is error-shaped (`tool_effect_uncertain`), never success.
+- Unsupported reserve-off: live capability false → `tool_effect_unavailable`, zero executor calls.
+- Mismatched trusted binding (epoch) → `tool_effect_unavailable`, zero executor calls.
+- No seam → pre-approval/pre-dispatch fail closed (`tool_not_permitted` / `durability_unavailable`), direct handler never runs.
+
+Git: no commit/push. Only the four scoped paths touched; `dream_build.md`, host composition, common SQLite and checkpoint modules untouched.
+
+LANE NOTES
+- Design boundary: the engine does not construct the seam (host composition is out of scope). The host must pass a `DurableEffectDispatch`; without it, consequential effects remain fail-closed exactly as before. This keeps existing non-consequential paths unchanged.
+- Narrowed scope: the executor result is bounded outcome evidence only (`{"effect","outcome"}`), not provider payload. Real per-tool result content/plumbing is a follow-up.
+- Clock coupling: the seam's `utcnow()` must equal the journal authority source's `now`, otherwise A rejects authorization as back-dated. Tests pin both to one `FixedAuthority`; documented as a conservative reading.
+- Not yet covered at engine level (deferred): `PRIVILEGED` isolation, retry authority grant provisioning, recovery/reconciliation, and an explicit post-B engine cancellation test (the coordinator suite already covers the unresolved-settlement-then-propagate behavior). Recommend the orchestrator's full suite as the gate.
+
+session_id: local-1fb84797b401ed19e6b1bddaa12736793f0c9f5ef8812a3e05beb2fe59602c3e
+EXIT=0

@@ -1,0 +1,618 @@
+ds: lane 'p03-provider-budget-r20261201' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p03-provider-budget-r20261201.md
+│ tests/unit/test_v1_provider_attempt_budget.py
+│ @@ -0,0 +1,365 @@
+│ +"""Focused tests for the bounded provider attempt token/cost reservation ledger.
+│ +
+│ +Every test is deterministic: reservations race only through ``asyncio.gather``
+│ +on one event loop, money is compared as ``Decimal`` and no test sleeps.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import dataclasses
+│ +import asyncio
+│ +from decimal import Decimal
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.providers.attempt_budget import (
+│ +    AttemptBudgetConfig,
+│ +    AttemptBudgetExceededError,
+│ +    AttemptBudgetSaturationError,
+│ +    AttemptBudgetUnconfiguredAccountError,
+│ +    AttemptBudgetUnestimableError,
+│ +    InvalidAttemptReservationError,
+│ +    ProviderAttemptBudget,
+│ +    UnknownSettlementReason,
+│ +)
+│ +from yantra.providers.attempt_gate import ProviderEndpointKey
+│ +
+│ +KEY_A = ProviderEndpointKey("openai", "api-v1", "acct-alpha")
+│ +KEY_B = ProviderEndpointKey("openai", "api-v1", "acct-beta")
+│ +KEY_C = ProviderEndpointKey("openai", "api-v1", "acct-gamma")
+│ +
+│ +
+│ +def _budget(**overrides: object) -> ProviderAttemptBudget:
+│ +    settings: dict[str, object] = {
+│ +        "max_in_flight_total": 64,
+│ +        "max_in_flight_per_account": 16,
+│ +    }
+│ +    settings.update(overrides)
+│ +    return ProviderAttemptBudget(AttemptBudgetConfig(**settings))  # type: ignore[arg-type]
+│ +
+│ +
+│ +async def _accounts(budget: ProviderAttemptBudget) -> dict[str, object]:
+│ +    snapshot = await budget.snapshot()
+│ +    return {account.account_id: account for account in snapshot.accounts}
+│ +
+│ +
+│ +async def test_concurrent_reservations_never_oversubscribe_the_global_token_ceiling() -> None:
+│ +    budget = _budget(global_token_limit=1_000)
+│ +    keys = [
+│ +        ProviderEndpointKey("openai", "api-v1", f"acct-{index:02d}") for index in range(16)
+│ +    ]
+│ +
+│ +    results = await asyncio.gather(
+│ +        *(budget.reserve(key, tokens=400) for key in keys),
+│ +        return_exceptions=True,
+│ +    )
+│ +
+│ +    granted = [result for result in results if not isinstance(result, BaseException)]
+│ +    denied = [result for result in results if isinstance(result, AttemptBudgetExceededError)]
+│ +    assert len(granted) == 2
+│ +    assert len(denied) == 14
+│ +    snapshot = await budget.snapshot()
+│ +    assert snapshot.reserved_tokens == 800
+│ +    assert snapshot.reserved_tokens <= snapshot.global_token_limit  # type: ignore[operator]
+│ +    assert snapshot.in_flight == 2
+│ +
+│ +
+│ +async def test_per_account_cost_ceiling_is_atomic_and_another_account_is_untouched() -> None:
+│ +    budget = _budget(account_cost_limit_usd=Decimal("1.00"))
+│ +
+│ +    racing = await asyncio.gather(
+│ +        *(budget.reserve(KEY_A, cost_usd=Decimal("0.40")) for _ in range(10)),
+│ +        return_exceptions=True,
+│ +    )
+│ +    granted = [result for result in racing if not isinstance(result, BaseException)]
+│ +    assert len(granted) == 2
+│ +
+│ +    await budget.reserve(KEY_B, cost_usd=Decimal("0.40"))
+│ … omitted 287 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/providers/attempt_budget.py
+│ @@ -0,0 +1,813 @@
+│ +"""Bounded process-local provider token/cost reservation ledger.
+│ +
+│ +This module is the accounting half of §5.6: before a provider attempt is
+│ +dispatched the gateway reserves a *known* finite token estimate and a
+│ +``Decimal`` USD estimate against global and per-account ceilings, in one
+│ +critical section. A reservation is evidence of possible spend, never a claim
+│ +that spend happened; only a settlement records consumption.
+│ +
+│ +Design rules enforced here:
+│ +
+│ +* Known estimates are reserved atomically against every applicable ceiling.
+│ +  Nothing is mutated before all checks pass, so a rejected reservation carries
+│ +  no partial state.
+│ +* Global and per-account ceilings are token and cost ceilings over
+│ +  ``reserved + spent``. Actual usage above an estimate is still recorded, which
+│ +  can leave a negative remaining balance and deny future admission.
+│ +* A settlement happens exactly once per reservation. Duplicate, stale and
+│ +  foreign handles are rejected rather than double-counted.
+│ +* Unknown usage or cost stays unknown. When the attempt was dispatched and the
+│ +  actual value is unknown, the reserved estimate is retained as an explicitly
+│ +  labelled conservative estimate and the unknown is counted separately; the
+│ +  ledger never reports it as observed.
+│ +* Proven pre-dispatch rejection releases the estimate without spending.
+│ +* An estimate that cannot be derived is rejected while a strict applicable
+│ +  limit exists. ``strict_estimates=False`` admits such reservations explicitly
+│ +  without counting them toward a ceiling; the snapshot exposes both counts.
+│ +
+│ +Reservations, the account table and every counter are bounded. State is
+│ +process-local and is not persisted across restarts; there is no reset, no
+│ +external billing call and no model or pricing policy change here.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from collections import OrderedDict
+│ +from dataclasses import dataclass, field
+│ +from decimal import Decimal
+│ +from enum import StrEnum
+│ +from typing import Final, Literal, Self
+│ +from uuid import UUID, uuid4
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, model_validator
+│ +
+│ +from yantra.core.errors import ExecutionBudgetError
+│ +from yantra.providers.attempt_gate import ProviderEndpointKey
+│ +
+│ +DEFAULT_MAX_IN_FLIGHT_TOTAL: Final = 256
+│ +DEFAULT_MAX_IN_FLIGHT_PER_ACCOUNT: Final = 16
+│ +DEFAULT_MAX_KNOWN_ACCOUNTS: Final = 1024
+│ +
+│ +BudgetDimension = Literal["tokens", "cost"]
+│ +BudgetScope = Literal["global", "account"]
+│ +SaturationScope = Literal["global", "account", "accounts"]
+│ +
+│ +
+│ +class AttemptBudgetError(ExecutionBudgetError):
+│ +    """Base class for provider attempt token/cost budget errors."""
+│ +
+│ +    code = "attempt_budget_error"
+│ +
+│ +
+│ +class AttemptBudgetExceededError(AttemptBudgetError):
+│ +    """A known estimate would push ``reserved + spent`` past an applicable ceiling."""
+│ +
+│ +    code = "attempt_budget_exceeded"
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        message: str,
+│ +        *,
+│ +        key: ProviderEndpointKey,
+│ +        dimension: BudgetDimension,
+│ +        scope: BudgetScope,
+│ +        limit: int | Decimal,
+│ +        consumed: int | Decimal,
+│ +    ) -> None:
+│ +        self.key = key
+│ … omitted 735 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/providers/attempt_budget.py
+│ @@ -377,6 +377,7 @@
+│          async with self._lock:
+│              allowed = self._config.configured_accounts
+│              if allowed is not None and key not in allowed:
+│ +                self._admission_rejections += 1
+│                  self._unconfigured_account_rejections += 1
+│                  raise AttemptBudgetUnconfiguredAccountError(
+│                      f"account {key.key_id} is not configured for this budget",
+│ src/yantra/providers/attempt_budget.py
+│ @@ -388,6 +388,7 @@
+│              in_flight = state.in_flight if state is not None else 0
+│
+│              if state is not None and in_flight >= self._config.max_in_flight_per_account:
+│ +                self._admission_rejections += 1
+│                  self._saturation_rejections += 1
+│                  raise AttemptBudgetSaturationError(
+│                      f"account {key.key_id} is at its in-flight reservation limit",
+│ src/yantra/providers/attempt_budget.py
+│ @@ -397,6 +397,7 @@
+│                      limit=self._config.max_in_flight_per_account,
+│                  )
+│              if self._in_flight >= self._config.max_in_flight_total:
+│ +                self._admission_rejections += 1
+│                  self._saturation_rejections += 1
+│                  raise AttemptBudgetSaturationError(
+│                      "attempt budget is at its global in-flight reservation limit",
+│ src/yantra/providers/attempt_budget.py
+│ @@ -418,8 +418,7 @@
+│              )
+│
+│              target = self._state_for_key_locked(key)
+│ -
+│ -        return self._mint_locked(target, key, tokens, cost_usd)
+│ +            return self._mint_locked(target, key, tokens, cost_usd)
+│
+│      async def settle_observed(
+│          self,
+│ src/yantra/providers/attempt_budget.py
+│ @@ -646,6 +646,7 @@
+│                  None,
+│              )
+│              if victim is None:
+│ +                self._admission_rejections += 1
+│                  self._saturation_rejections += 1
+│                  raise AttemptBudgetSaturationError(
+│                      "attempt budget account table is full and every account is retained",
+│ src/yantra/providers/attempt_budget.py
+│ @@ -437,11 +437,15 @@
+│              state = self._require_active_locked(reservation)
+│              tokens_observed = tokens is not None
+│              cost_observed = cost_usd is not None
+│ -            tokens_spent = tokens if tokens is not None else (reservation.reserved_tokens or 0)
+│ +            tokens_spent = (
+│ +                tokens
+│ +                if tokens is not None
+│ +                else _int_or_zero(reservation.reserved_tokens)
+│ +            )
+│              cost_spent = (
+│                  cost_usd
+│                  if cost_usd is not None
+│ -                else (reservation.reserved_cost_usd or Decimal("0"))
+│ +                else _decimal_or_zero(reservation.reserved_cost_usd)
+│              )
+│              retained = (
+│                  not tokens_observed and reservation.reserved_tokens is not None
+│ src/yantra/providers/attempt_budget.py
+│ @@ -473,12 +473,12 @@
+│          settlement is counted as unknown. Nothing is reported as observed.
+│          """
+│          if not isinstance(reason, UnknownSettlementReason):
+│ -            raise ValueError("reason must be an UnknownSettlementReason")
+│ +            reason = UnknownSettlementReason(reason)
+│
+│          async with self._lock:
+│              state = self._require_active_locked(reservation)
+│ -            tokens_spent = reservation.reserved_tokens or 0
+│ -            cost_spent = reservation.reserved_cost_usd or Decimal("0")
+│ +            tokens_spent = _int_or_zero(reservation.reserved_tokens)
+│ +            cost_spent = _decimal_or_zero(reservation.reserved_cost_usd)
+│              retained = (
+│                  reservation.reserved_tokens is not None
+│                  or reservation.reserved_cost_usd is not None
+│ src/yantra/providers/attempt_budget.py
+│ @@ -693,18 +693,18 @@
+│          state.in_flight += 1
+│          self._in_flight += 1
+│          if tokens is None:
+│ -            state.unknown_in_flight += 1
+│ -            self._unknown_in_flight += 1
+│ +            state.reserved_tokens += 0
+│          else:
+│              state.reserved_tokens += tokens
+│              self._reserved_tokens += tokens
+│          if cost_usd is None:
+│ -            if tokens is not None:
+│ -                state.unknown_in_flight += 1
+│ -                self._unknown_in_flight += 1
+│ +            state.reserved_cost_usd += Decimal("0")
+│          else:
+│              state.reserved_cost_usd += cost_usd
+│              self._reserved_cost += cost_usd
+│ +        if tokens is None or cost_usd is None:
+│ +            state.unknown_in_flight += 1
+│ +            self._unknown_in_flight += 1
+│          return reservation
+│
+│      def _retire_locked(
+│ src/yantra/providers/attempt_budget.py
+│ @@ -716,18 +716,18 @@
+│          state.in_flight -= 1
+│          self._in_flight -= 1
+│          if reservation.reserved_tokens is None:
+│ -            state.unknown_in_flight -= 1
+│ -            self._unknown_in_flight -= 1
+│ +            state.reserved_tokens -= 0
+│          else:
+│              state.reserved_tokens -= reservation.reserved_tokens
+│              self._reserved_tokens -= reservation.reserved_tokens
+│          if reservation.reserved_cost_usd is None:
+│ -            if reservation.reserved_tokens is not None:
+│ -                state.unknown_in_flight -= 1
+│ -                self._unknown_in_flight -= 1
+│ +            state.reserved_cost_usd -= Decimal("0")
+│          else:
+│              state.reserved_cost_usd -= reservation.reserved_cost_usd
+│              self._reserved_cost -= reservation.reserved_cost_usd
+│ +        if reservation.estimate_is_unknown:
+│ +            state.unknown_in_flight -= 1
+│ +            self._unknown_in_flight -= 1
+│
+│      def _require_active_locked(
+│          self,
+│ src/yantra/providers/attempt_budget.py
+│ @@ -812,7 +812,15 @@
+│      return None if limit is None else limit - consumed
+│
+│
+│ -def _require_nonnegative_decimal(value: Decimal, *, name: str) -> None:
+│ +def _int_or_zero(value: int | None) -> int:
+│ +    return 0 if value is None else value
+│ +
+│ +
+│ +def _decimal_or_zero(value: Decimal | None) -> Decimal:
+│ +    return Decimal("0") if value is None else value
+│ +
+│ +
+│ +def _require_nonnegative_decimal(value: object, *, name: str) -> None:
+│      """Reject binary floats, NaN and negative money before any accounting."""
+│      if not isinstance(value, Decimal):
+│          raise TypeError(f"{name} must be a Decimal, not {type(value).__name__}")
+│ src/yantra/providers/attempt_budget.py
+│ @@ -472,8 +472,7 @@
+│          The reserved estimate is retained as conservative possible spend and the
+│          settlement is counted as unknown. Nothing is reported as observed.
+│          """
+│ -        if not isinstance(reason, UnknownSettlementReason):
+│ -            reason = UnknownSettlementReason(reason)
+│ +        reason = UnknownSettlementReason(reason)
+│
+│          async with self._lock:
+│              state = self._require_active_locked(reservation)
+│ src/yantra/providers/attempt_budget.py
+│ @@ -691,14 +691,10 @@
+│          self._active[reservation.reservation_id] = reservation
+│          state.in_flight += 1
+│          self._in_flight += 1
+│ -        if tokens is None:
+│ -            state.reserved_tokens += 0
+│ -        else:
+│ +        if tokens is not None:
+│              state.reserved_tokens += tokens
+│              self._reserved_tokens += tokens
+│ -        if cost_usd is None:
+│ -            state.reserved_cost_usd += Decimal("0")
+│ -        else:
+│ +        if cost_usd is not None:
+│              state.reserved_cost_usd += cost_usd
+│              self._reserved_cost += cost_usd
+│          if tokens is None or cost_usd is None:
+│ src/yantra/providers/attempt_budget.py
+│ @@ -710,14 +710,10 @@
+│          del self._active[reservation.reservation_id]
+│          state.in_flight -= 1
+│          self._in_flight -= 1
+│ -        if reservation.reserved_tokens is None:
+│ -            state.reserved_tokens -= 0
+│ -        else:
+│ +        if reservation.reserved_tokens is not None:
+│              state.reserved_tokens -= reservation.reserved_tokens
+│              self._reserved_tokens -= reservation.reserved_tokens
+│ -        if reservation.reserved_cost_usd is None:
+│ -            state.reserved_cost_usd -= Decimal("0")
+│ -        else:
+│ +        if reservation.reserved_cost_usd is not None:
+│              state.reserved_cost_usd -= reservation.reserved_cost_usd
+│              self._reserved_cost -= reservation.reserved_cost_usd
+│          if reservation.estimate_is_unknown:
+│ tests/unit/test_v1_provider_attempt_budget.py
+│ @@ -6,8 +6,8 @@
+│
+│  from __future__ import annotations
+│
+│ +import asyncio
+│  import dataclasses
+│ -import asyncio
+│  from decimal import Decimal
+│
+│  import pytest
+│ tests/unit/test_v1_provider_attempt_budget.py
+│ @@ -187,7 +187,7 @@
+│  async def test_overrun_evidence_is_visible_as_negative_remaining() -> None:
+│      budget = _budget(global_token_limit=1_000)
+│      reservation = await budget.reserve(KEY_A, tokens=100)
+│ -    await reservation.settle_observed(tokens=1_200)
+│ +    await reservation.settle_observed(tokens=1_200, cost_usd=None)
+│
+│      snapshot = await budget.snapshot()
+│      assert snapshot.spent_tokens == 1_200
+│ tests/unit/test_v1_provider_attempt_budget.py
+│ @@ -203,7 +203,7 @@
+│
+│      foreign = dataclasses.replace(reservation, _ledger=second)
+│      with pytest.raises(InvalidAttemptReservationError):
+│ -        await foreign.settle_observed(tokens=1)
+│ +        await foreign.settle_observed(tokens=1, cost_usd=None)
+│
+│      await reservation.settle_observed(tokens=50)
+│      with pytest.raises(InvalidAttemptReservationError):
+│ tests/unit/test_v1_provider_attempt_budget.py
+│ @@ -205,9 +205,9 @@
+│      with pytest.raises(InvalidAttemptReservationError):
+│          await foreign.settle_observed(tokens=1, cost_usd=None)
+│
+│ -    await reservation.settle_observed(tokens=50)
+│ +    await reservation.settle_observed(tokens=50, cost_usd=None)
+│      with pytest.raises(InvalidAttemptReservationError):
+│ -        await reservation.settle_observed(tokens=60)
+│ +        await reservation.settle_observed(tokens=60, cost_usd=None)
+│      with pytest.raises(InvalidAttemptReservationError):
+│          await reservation.settle_unknown(UnknownSettlementReason.TIMEOUT_AFTER_SUBMISSION)
+│
+│ tests/unit/test_v1_provider_attempt_budget.py
+│ @@ -221,7 +221,7 @@
+│      released = await first.reserve(KEY_A, tokens=10)
+│      assert await released.release_unspent() is True
+│      with pytest.raises(InvalidAttemptReservationError):
+│ -        await released.settle_observed(tokens=1)
+│ +        await released.settle_observed(tokens=1, cost_usd=None)
+│
+│
+│  async def test_unknown_estimate_under_a_strict_limit_is_rejected_before_reservation() -> None:
+│ tests/unit/test_v1_provider_attempt_budget.py
+│ @@ -308,7 +308,7 @@
+│      assert set(accounts) == {"acct-beta", "acct-gamma"}
+│
+│      settled = await budget.reserve(KEY_B, tokens=10)
+│ -    await settled.settle_observed(tokens=10)
+│ +    await settled.settle_observed(tokens=10, cost_usd=None)
+│      with pytest.raises(AttemptBudgetSaturationError) as excinfo:
+│          await budget.reserve(
+│              ProviderEndpointKey("openai", "api-v1", "acct-delta"), tokens=10
+│ tests/unit/test_v1_provider_attempt_budget.py
+│ @@ -330,7 +330,7 @@
+│      alpha = await budget.reserve(KEY_A, tokens=300)
+│      beta = await budget.reserve(KEY_B, tokens=200)
+│
+│ -    await alpha.settle_observed(tokens=900)
+│ +    await alpha.settle_observed(tokens=900, cost_usd=None)
+│
+│      accounts = await _accounts(budget)
+│      assert accounts["acct-alpha"].spent_tokens == 900  # type: ignore[attr-defined]
+│ tests/unit/test_v1_provider_attempt_budget.py
+│ @@ -348,7 +348,7 @@
+│      reservation = await budget.reserve(KEY_A, tokens=100)
+│
+│      with pytest.raises(ValueError):
+│ -        await reservation.settle_observed(tokens=-1)
+│ +        await reservation.settle_observed(tokens=-1, cost_usd=None)
+│
+│      snapshot = await budget.snapshot()
+│      assert snapshot.in_flight == 1
+│ tests/unit/test_v1_provider_attempt_budget.py
+│ @@ -179,7 +179,8 @@
+│      with pytest.raises(AttemptBudgetExceededError) as excinfo:
+│          await budget.reserve(KEY_B, tokens=200, cost_usd=Decimal("1"))
+│
+│ -    assert excinfo.value.scope == "global_tokens"
+│ +    assert excinfo.value.scope == "global"
+│ +    assert excinfo.value.dimension == "tokens"
+│      allowed = await budget.reserve(KEY_B, tokens=100, cost_usd=Decimal("1"))
+│      assert allowed.reserved_tokens == 100
+│
+│ tests/unit/test_v1_provider_attempt_budget.py
+│ @@ -89,7 +89,8 @@
+│      with pytest.raises(AttemptBudgetExceededError) as excinfo:
+│          await budget.reserve(KEY_A, tokens=40, cost_usd=Decimal("0.10"))
+│
+│ -    assert excinfo.value.scope == "global_tokens"
+│ +    assert excinfo.value.scope == "global"
+│ +    assert excinfo.value.dimension == "tokens"
+│      snapshot = await budget.snapshot()
+│      accounts = await _accounts(budget)
+│      assert snapshot.in_flight == 1
+│ docs/architecture/provider-attempt-budget.md
+│ @@ -0,0 +1,203 @@
+│ +# Provider Attempt Token/Cost Reservation Ledger (P02)
+│ +
+│ +**Status: Implemented and unit-tested in process; not yet wired into gateway dispatch.**
+│ +`yantra.providers.attempt_budget` implements the global and per-account
+│ +token/cost reservation accounting required by the approved specification
+│ +(§5.6). Gateway integration — supplying estimates before dispatch and one
+│ +settlement per attempt — is a separate downstream unit.
+│ +
+│ +## Purpose
+│ +
+│ +A provider attempt can be billed even when its response never arrives. Before
+│ +dispatch the gateway therefore reserves a *known* finite token estimate and a
+│ +`Decimal` USD estimate against every applicable ceiling:
+│ +
+│ +- a **global** token and/or USD ceiling shared by every run, provider and
+│ +  account;
+│ +- a **per-account** token and/or USD ceiling for one opaque
+│ +  `ProviderEndpointKey`;
+│ +- bounded global and per-account **in-flight** reservations.
+│ +
+│ +Reserving is not spending. Only a settlement records consumption, and a
+│ +settlement only reports observed usage when the caller actually supplied it.
+│ +The ledger never invents a token count, a price or a provider result.
+│ +
+│ +## Key model
+│ +
+│ +Accounts reuse `yantra.providers.attempt_gate.ProviderEndpointKey`, the same
+│ +trusted opaque key as attempt admission:
+│ +
+│ +```python
+│ +from yantra.providers.attempt_gate import ProviderEndpointKey
+│ +
+│ +key = ProviderEndpointKey(
+│ +    provider_id="openai",        # provider catalog identifier
+│ +    endpoint_policy="api-v1",    # transport/endpoint policy identifier
+│ +    account_id="acct-alpha",     # opaque credential-store account identity
+│ +)
+│ +```
+│ +
+│ +`account_id` is an identifier issued by the credential store, never a
+│ +credential. No URL, header, key or payload can be represented in a key, an
+│ +error or a snapshot.
+│ +
+│ +## Public interfaces
+│ +
+│ +```python
+│ +from decimal import Decimal
+│ +
+│ +from yantra.providers.attempt_budget import (
+│ +    AttemptBudgetConfig,
+│ +    ProviderAttemptBudget,
+│ +    UnknownSettlementReason,
+│ +)
+│ +
+│ +budget = ProviderAttemptBudget(
+│ +    AttemptBudgetConfig(
+│ +        max_in_flight_total=256,
+│ +        max_in_flight_per_account=16,
+│ +        global_token_limit=2_000_000,
+│ +        global_cost_limit_usd=Decimal("25.00"),
+│ +        account_token_limit=500_000,
+│ +        account_cost_limit_usd=Decimal("10.00"),
+│ +        strict_estimates=True,
+│ +    )
+│ +)
+│ +
+│ +reservation = await budget.reserve(
+│ +    key,
+│ +    tokens=estimate.total_tokens,
+│ +    cost_usd=pricing.estimate_maximum(
+│ +        input_tokens=estimate.input_tokens,
+│ +        output_tokens=estimate.output_tokens,
+│ +    ),
+│ +)
+│ +try:
+│ +    response = await transport.send(request)
+│ +except ProviderTransientError:
+│ +    # The request may have been accepted; actual usage is unknown.
+│ … omitted 125 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/providers/attempt_budget.py
+│ @@ -369,8 +369,8 @@
+│          or :class:`AttemptBudgetSaturationError`. No state is mutated on either
+│          path.
+│          """
+│ -        if tokens is not None and tokens < 0:
+│ -            raise ValueError("tokens must be a nonnegative integer estimate")
+│ +        if tokens is not None:
+│ +            _require_nonnegative_int(tokens, name="tokens")
+│          if cost_usd is not None:
+│              _require_nonnegative_decimal(cost_usd, name="cost_usd")
+│
+│ src/yantra/providers/attempt_budget.py
+│ @@ -428,8 +428,8 @@
+│          cost_usd: Decimal | None,
+│      ) -> AttemptSettlement:
+│          """Record supplied actuals once; unknown dimensions retain their estimate."""
+│ -        if tokens is not None and tokens < 0:
+│ -            raise ValueError("tokens must be a nonnegative observed total")
+│ +        if tokens is not None:
+│ +            _require_nonnegative_int(tokens, name="tokens")
+│          if cost_usd is not None:
+│              _require_nonnegative_decimal(cost_usd, name="cost_usd")
+│
+│ src/yantra/providers/attempt_budget.py
+│ @@ -802,6 +802,14 @@
+│      return Decimal("0") if value is None else value
+│
+│
+│ +def _require_nonnegative_int(value: object, *, name: str) -> None:
+│ +    """Reject booleans, fractional token counts and negative values."""
+│ +    if isinstance(value, bool) or not isinstance(value, int):
+│ +        raise TypeError(f"{name} must be an int, not {type(value).__name__}")
+│ +    if value < 0:
+│ +        raise ValueError(f"{name} must be a nonnegative integer")
+│ +
+│ +
+│  def _require_nonnegative_decimal(value: object, *, name: str) -> None:
+│      """Reject binary floats, NaN and negative money before any accounting."""
+│      if not isinstance(value, Decimal):
+│ tests/unit/test_v1_provider_attempt_budget.py
+│ @@ -345,6 +345,10 @@
+│
+│      with pytest.raises(ValueError):
+│          await reservation.settle_observed(tokens=-1, cost_usd=None)
+│ +    with pytest.raises(TypeError):
+│ +        await reservation.settle_observed(tokens=1.5, cost_usd=None)  # type: ignore[arg-type]
+│ +    with pytest.raises(TypeError):
+│ +        await budget.reserve(KEY_A, tokens=10, cost_usd=0.5)  # type: ignore[arg-type]
+│
+│      snapshot = await budget.snapshot()
+│      assert snapshot.in_flight == 1
+Implemented the bounded process-local token/cost reservation ledger per §5.6.
+
+- `src/yantra/providers/attempt_budget.py:323` — `ProviderAttemptBudget` reserve/settle/release/snapshot, all under one `asyncio.Lock`; config at `:158`, immutable handle at `:286`, atomic reserve `:358`, observed/unknown settlement `:423`/`:463`, pre-dispatch release `:494`.
+- Unknown dimensions retain a labelled estimate and increment separate unknown counters; actuals over estimate are recorded and produce negative `remaining_*` that denies later admission; duplicate/stale/foreign handles raise.
+- `tests/unit/test_v1_provider_attempt_budget.py:1` — 19 tests: concurrent token and per-account cost ceilings never oversubscribed, no partial mutation on rejection, pre-dispatch release, known/partial/unknown settlements, over-estimate deny, strict-unknown denial (both dimensions), non-strict opt-out, in-flight/account-table bounds, configured accounts, cross-account isolation, input validation.
+- `docs/architecture/provider-attempt-budget.md:1` — status (implemented, not gateway-wired), API, accounting table, atomicity, bounds, errors, limitations.
+- Checks: focused 19/19 and full suite 608 passed; `ruff check` + `ruff format --check` clean; strict `pyright --pythonpath .venv/bin/python` 0 errors.
+- Assumptions: unknown-estimate denial applies only to dimensions with an applicable limit; `strict_estimates=False` admits such reservations without counting them; accounts with any spend history are never evicted, so a full table saturates rather than resetting a per-account ceiling; estimates/costs are caller-supplied, no pricing or billing call.
+- Gaps: gateway integration deferred by brief; state is process-local and lost on restart; no reset/rollover; `dream_build.md` and concurrent sibling changes untouched.
+
+LANE NOTES:
+- `ProviderEndpointKey` in `providers/attempt_gate.py` is the shared trusted account key; reuse it rather than inventing a second key type.
+- Money across providers uses `decimal.Decimal` (`ModelPricing.estimate_maximum`, `TokenUsage.provider_reported_cost_usd`); token counts are ints.
+- Provider admission units are separate: `attempt_gate` counts attempts, `attempt_budget` counts tokens/cost, and neither is wired into `gateway.py` yet.
+
+session_id: local-50dbb9bc9d2f3dee9462039bbeb58b55b7dbbb80e18b8a2d586becc22568a814
+EXIT=0

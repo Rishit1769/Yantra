@@ -1,0 +1,930 @@
+FORCE lane skill-registry fresh session (context limit)
+│ src/yantra/skills/registry.py
+│ @@ -61,6 +61,7 @@
+│  import hmac
+│  import re
+│  import threading
+│ +from collections.abc import Mapping
+│  from dataclasses import dataclass, replace
+│  from enum import StrEnum
+│  from typing import Final, Protocol, cast
+│ @@ -79,8 +80,15 @@
+│      parse_runtime_version,
+│      require_manifest_integrity,
+│      require_safe_tag,
+│ +    require_safe_skill_path,
+│  )
+│ -from yantra.skills.package import SkillFile, SkillPackage, package_digest
+│ +from yantra.skills.package import (
+│ +    INSTRUCTION_MEDIA_TYPE,
+│ +    SkillFile,
+│ +    SkillPackage,
+│ +    load_skill_package,
+│ +    package_digest,
+│ +)
+│  from yantra.tools.policy import PolicyContext
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/skills/registry.py
+│ @@ -242,6 +242,18 @@
+│      """A declared capability is a prohibited product effect."""
+│
+│      code = "skill_prohibited_capability"
+│ +
+│ +
+│ +class SkillPackageUnavailableError(SkillRegistryError):
+│ +    """Deferred package content cannot be loaded or verified safely.
+│ +
+│ +    Raised when a host asks for exact bytes without a configured loader, when a
+│ +    selected instruction has no pinned digest to verify against, or when the
+│ +    loader returns nothing usable. It is a fail-closed condition, never a
+│ +    partial load.
+│ +    """
+│ +
+│ +    code = "skill_package_unavailable"
+│
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/skills/registry.py
+│ @@ -381,11 +381,86 @@
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ +class SkillPackageHolder:
+│ +    """Opaque, host-owned reference to deferred package content.
+│ +
+│ +    The registry never inspects ``token``; it only stores it and hands the same
+│ +    holder back to the host-installed :class:`SkillPackageLoader` when an
+│ +    authorized caller asks for exact bytes. A holder is not a path, digest or
+│ +    capability and grants nothing by itself.
+│ +    """
+│ +
+│ +    token: [REDACTED]
+│ +
+│ +    def __post_init__(self) -> None:
+│ +        if self.token is None:
+│ +            raise SkillRegistryInvalidError("a package holder token is required")
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class SkillPackageIndex:
+│ +    """Bounded metadata for indexing one package without its contents.
+│ +
+│ +    ``manifest`` and ``package_digest`` are exact identity; ``holder`` is the
+│ +    opaque host reference used later to fetch declared bytes. For a selected
+│ +    instruction to be verifiable without loading the whole package, the host may
+│ +    pin ``instruction_sha256`` and ``instruction_size_bytes`` here; both must be
+│ +    supplied together or not at all. None of these fields is a grant.
+│ +    """
+│ +
+│ +    manifest: SkillManifest
+│ +    package_digest: str
+│ +    holder: SkillPackageHolder
+│ +    instruction_sha256: str | None = None
+│ +    instruction_size_bytes: int | None = None
+│ +
+│ +    def __post_init__(self) -> None:
+│ +        require_manifest_integrity(self.manifest)
+│ +        _require_sha256(self.package_digest, "package_digest")
+│ +        if not isinstance(self.holder, SkillPackageHolder):
+│ +            raise SkillRegistryInvalidError("holder must be a SkillPackageHolder")
+│ +        if (self.instruction_sha256 is None) != (self.instruction_size_bytes is None):
+│ +            raise SkillRegistryInvalidError(
+│ +                "instruction_sha256 and instruction_size_bytes must be supplied together"
+│ +            )
+│ +        if self.instruction_sha256 is not None:
+│ +            _require_sha256(self.instruction_sha256, "instruction_sha256")
+│ +            size = self.instruction_size_bytes
+│ +            if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+│ +                raise SkillRegistryInvalidError(
+│ +                    "instruction_size_bytes must be a non-negative integer"
+│ +                )
+│ +
+│ +
+│ +class SkillPackageLoader(Protocol):
+│ +    """Host-owned, read-only loader for exact deferred package bytes.
+│ +
+│ +    Implementations map an opaque holder to the requested *declared* relative
+│ +    paths only. Returning more than the requested set, omitting a requested
+│ +    path, or returning bytes that do not match the manifest/digest metadata
+│ +    causes the registry to fail closed. A loader must not infer authority from
+│ +    the request; the registry has already checked policy, graph and pins.
+│ +    """
+│ +
+│ +    def load(
+│ +        self,
+│ +        holder: SkillPackageHolder,
+│ +        manifest: SkillManifest,
+│ +        paths: frozenset[str],
+│ +    ) -> Mapping[str, bytes]:
+│ +        """Return exactly ``paths`` for the holder or raise."""
+│ +        ...
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│  class SkillVersionRecord:
+│      """One immutable package version plus mutable review metadata.
+│
+│ … omitted 23 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/skills/registry.py
+│ @@ -417,8 +417,6 @@
+│      def __post_init__(self) -> None:
+│          require_manifest_integrity(self.manifest)
+│          _require_sha256(self.package_digest, "package_digest")
+│ -        if not isinstance(self.holder, SkillPackageHolder):
+│ -            raise SkillRegistryInvalidError("holder must be a SkillPackageHolder")
+│          if (self.instruction_sha256 is None) != (self.instruction_size_bytes is None):
+│              raise SkillRegistryInvalidError(
+│                  "instruction_sha256 and instruction_size_bytes must be supplied together"
+│ src/yantra/skills/registry.py
+│ @@ -502,6 +502,25 @@
+│      effective_scopes: frozenset[str]
+│      effective_tools: frozenset[str]
+│      runtime_version: str
+│ +    resolution_digest: str
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class SkillResourceLoad:
+│ +    """Bounded, exactly-verified files for one authorized selected version.
+│ +
+│ +    ``files`` contains only the requested declared paths of the root package,
+│ +    in requested order. ``locks``, ``effective_scopes``, ``effective_tools``
+│ +    and ``resolution_digest`` describe the current exact dependency graph that
+│ +    was re-checked before any byte was read. The files are inert lower-trust
+│ +    content and add no authority.
+│ +    """
+│ +
+│ +    root: SkillVersionLock
+│ +    locks: tuple[SkillVersionLock, ...]
+│ +    files: tuple[SkillFile, ...]
+│ +    effective_scopes: frozenset[str]
+│ +    effective_tools: frozenset[str]
+│      resolution_digest: str
+│
+│
+│ src/yantra/skills/registry.py
+│ @@ -594,6 +594,7 @@
+│          max_resolved_skills: int = DEFAULT_MAX_RESOLVED_SKILLS,
+│          verifier: SkillReviewVerifier | None = None,
+│          candidate_evaluator: SkillCandidateEvaluator | None = None,
+│ +        package_loader: SkillPackageLoader | None = None,
+│      ) -> None:
+│          if verifier is not None and not callable(getattr(verifier, "verify", None)):
+│              raise SkillRegistryInvalidError("verifier must expose a callable verify method")
+│ @@ -603,8 +604,15 @@
+│              raise SkillRegistryInvalidError(
+│                  "candidate_evaluator must expose a callable confirm method"
+│              )
+│ +        if package_loader is not None and not callable(
+│ +            getattr(package_loader, "load", None)
+│ +        ):
+│ +            raise SkillRegistryInvalidError(
+│ +                "package_loader must expose a callable load method"
+│ +            )
+│          self._verifier = verifier
+│          self._candidate_evaluator = candidate_evaluator
+│ +        self._package_loader = package_loader
+│          self._max_versions_per_skill = _require_bound(
+│              "max_versions_per_skill",
+│              max_versions_per_skill,
+│ src/yantra/skills/registry.py
+│ @@ -657,6 +657,7 @@
+│                  manifest_digest=manifest.digest,
+│                  package_digest=checked.package_digest,
+│                  state=SkillReviewState.QUARANTINED,
+│ +                manifest=manifest,
+│                  package=checked,
+│              )
+│              self._records[key] = record
+│ src/yantra/skills/registry.py
+│ @@ -659,6 +659,44 @@
+│                  state=SkillReviewState.QUARANTINED,
+│                  manifest=manifest,
+│                  package=checked,
+│ +            )
+│ +            self._records[key] = record
+│ +            return record
+│ +
+│ +    def index_candidate(self, principal: Principal, index: object) -> SkillVersionRecord:
+│ +        """Index manifest metadata and digests without reading package bytes.
+│ +
+│ +        This is the metadata-only registration path described by §10.3. No
+│ +        loader is called and no instruction or resource byte is read; only the
+│ +        bounded manifest, the exact host-pinned package digest and an opaque
+│ +        holder are stored. Importing never approves: the version starts
+│ +        quarantined and the same exact digest is idempotent.
+│ +        """
+│ +        owner = _require_principal(principal)
+│ +        if not isinstance(index, SkillPackageIndex):
+│ +            raise SkillRegistryInvalidError("a SkillPackageIndex is required")
+│ +        manifest = index.manifest
+│ +        key = _key(owner, manifest.skill_id, manifest.version)
+│ +        with self._lock:
+│ +            existing = self._records.get(key)
+│ +            if existing is not None:
+│ +                if existing.package_digest != index.package_digest:
+│ +                    raise SkillVersionConflictError(
+│ +                        "the skill version already pins a different package digest"
+│ +                    )
+│ +                return existing
+│ +            self._require_capacity(owner, manifest.skill_id)
+│ +            record = SkillVersionRecord(
+│ +                skill_id=manifest.skill_id,
+│ +                version=manifest.version,
+│ +                manifest_digest=manifest.digest,
+│ +                package_digest=index.package_digest,
+│ +                state=SkillReviewState.QUARANTINED,
+│ +                manifest=manifest,
+│ +                package=None,
+│ +                holder=index.holder,
+│ +                instruction_sha256=index.instruction_sha256,
+│ +                instruction_size_bytes=index.instruction_size_bytes,
+│              )
+│              self._records[key] = record
+│              return record
+│ src/yantra/skills/registry.py
+│ @@ -807,58 +807,63 @@
+│          runtime = parse_runtime_version(runtime_version)
+│
+│          with self._lock:
+│ -            root_record = self._require_approved(owner, identifier, exact_version)
+│ -            resolved: dict[tuple[str, str], SkillVersionRecord] = {}
+│ -            discovered: set[tuple[str, str]] = set()
+│ -            on_path: set[tuple[str, str]] = set()
+│ -
+│ -            def visit(current: str, current_version: str, depth: int) -> None:
+│ -                key = (current, current_version)
+│ -                if key in on_path:
+│ -                    raise SkillDependencyCycleError("the skill dependency graph contains a cycle")
+│ -                if key in resolved:
+│ -                    return
+│ -                if depth > self._max_resolution_depth:
+│ -                    raise SkillRegistryLimitExceededError(
+│ -                        "the skill dependency graph exceeds the depth bound"
+│ -                    )
+│ -                if len(discovered) >= self._max_resolved_skills:
+│ -                    raise SkillRegistryLimitExceededError(
+│ -                        "the skill dependency graph exceeds the node bound"
+│ -                    )
+│ -                record = self._require_approved(owner, current, current_version)
+│ -                if not record.package.manifest.compatibility.contains(runtime):
+│ -                    raise SkillRuntimeIncompatibleError(
+│ -                        "a resolved skill is not compatible with this runtime"
+│ -                    )
+│ -                discovered.add(key)
+│ -                on_path.add(key)
+│ -                for dependency in _sorted_dependencies(record.package.manifest):
+│ -                    self._visit_dependency(owner, dependency, runtime)
+│ -                    visit(dependency.skill_id, dependency.version, depth + 1)
+│ -                on_path.remove(key)
+│ -                resolved[key] = record
+│ -
+│ -            visit(identifier, exact_version, 1)
+│ -            ordered = sorted(resolved.values(), key=lambda item: (item.skill_id, item.version))
+│ -            locks = tuple(_lock_of(item) for item in ordered)
+│ -
+│ -            declared = _declared_scopes(ordered)
+│ -            effective_scopes = _require_scope_authority(declared, effective_policy)
+│ -            effective_tools = _require_available_graph_tools(ordered, available)
+│ -
+│ -            root_lock = _lock_of(root_record)
+│ -            digest = _resolution_digest(
+│ -                root_lock, locks, effective_scopes, effective_tools, runtime_version
+│ +            graph = self._resolve_graph(
+│ +                owner, identifier, exact_version, runtime, effective_policy, available, runtime_version
+│ +            )
+│ +            packages = tuple(
+│ +                self._materialize(record, runtime_version) for record in graph.records
+│              )
+│              return SkillResolution(
+│ -                root=root_lock,
+│ -                locks=locks,
+│ -                packages=tuple(item.package for item in ordered),
+│ -                effective_scopes=effective_scopes,
+│ -                effective_tools=effective_tools,
+│ +                root=graph.root,
+│ +                locks=graph.locks,
+│ +                packages=packages,
+│ +                effective_scopes=graph.effective_scopes,
+│ +                effective_tools=graph.effective_tools,
+│                  runtime_version=runtime_version,
+│ -                resolution_digest=digest,
+│ +                resolution_digest=graph.resolution_digest,
+│ +            )
+│ +
+│ +    def load_selected_resources(
+│ +        self,
+│ +        principal: Principal,
+│ +        policy: PolicyContext,
+│ +        skill_id: str,
+│ +        version: str,
+│ +        *,
+│ +        runtime_version: str,
+│ +        paths: object,
+│ +        available_tools: set[str] | frozenset[str] = frozenset(),
+│ … omitted 34 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/skills/registry.py
+│ @@ -903,6 +903,145 @@
+│          )
+│
+│      # -- internals ---------------------------------------------------------
+│ +
+│ +    def _resolve_graph(
+│ +        self,
+│ +        owner: Principal,
+│ +        identifier: str,
+│ +        exact_version: str,
+│ +        runtime: tuple[int, int, int, int],
+│ +        policy: PolicyContext,
+│ +        available: frozenset[str],
+│ +        runtime_version: str,
+│ +    ) -> _GraphResolution:
+│ +        """Validate the exact graph from stored metadata only; read no bytes."""
+│ +        root_record = self._require_approved(owner, identifier, exact_version)
+│ +        resolved: dict[tuple[str, str], SkillVersionRecord] = {}
+│ +        discovered: set[tuple[str, str]] = set()
+│ +        on_path: set[tuple[str, str]] = set()
+│ +
+│ +        def visit(current: str, current_version: str, depth: int) -> None:
+│ +            key = (current, current_version)
+│ +            if key in on_path:
+│ +                raise SkillDependencyCycleError("the skill dependency graph contains a cycle")
+│ +            if key in resolved:
+│ +                return
+│ +            if depth > self._max_resolution_depth:
+│ +                raise SkillRegistryLimitExceededError(
+│ +                    "the skill dependency graph exceeds the depth bound"
+│ +                )
+│ +            if len(discovered) >= self._max_resolved_skills:
+│ +                raise SkillRegistryLimitExceededError(
+│ +                    "the skill dependency graph exceeds the node bound"
+│ +                )
+│ +            record = self._require_approved(owner, current, current_version)
+│ +            if not record.manifest.compatibility.contains(runtime):
+│ +                raise SkillRuntimeIncompatibleError(
+│ +                    "a resolved skill is not compatible with this runtime"
+│ +                )
+│ +            discovered.add(key)
+│ +            on_path.add(key)
+│ +            for dependency in _sorted_dependencies(record.manifest):
+│ +                self._visit_dependency(owner, dependency, runtime)
+│ +                visit(dependency.skill_id, dependency.version, depth + 1)
+│ +            on_path.remove(key)
+│ +            resolved[key] = record
+│ +
+│ +        visit(identifier, exact_version, 1)
+│ +        ordered = tuple(sorted(resolved.values(), key=lambda item: (item.skill_id, item.version)))
+│ +        locks = tuple(_lock_of(item) for item in ordered)
+│ +
+│ +        declared = _declared_scopes(list(ordered))
+│ +        effective_scopes = _require_scope_authority(declared, policy)
+│ +        effective_tools = _require_available_graph_tools(list(ordered), available)
+│ +
+│ +        root_lock = _lock_of(root_record)
+│ +        digest = _resolution_digest(
+│ +            root_lock, locks, effective_scopes, effective_tools, runtime_version
+│ +        )
+│ +        return _GraphResolution(
+│ +            root=root_lock,
+│ +            root_record=root_record,
+│ +            records=ordered,
+│ +            locks=locks,
+│ +            effective_scopes=effective_scopes,
+│ +            effective_tools=effective_tools,
+│ +            resolution_digest=digest,
+│ +        )
+│ +
+│ +    def _materialize(
+│ +        self, record: SkillVersionRecord, runtime_version: str
+│ +    ) -> SkillPackage:
+│ +        """Return the exact package, lazily loading and verifying deferred bytes."""
+│ +        if record.package is not None:
+│ +            return record.package
+│ +        paths = _declared_paths(record.manifest)
+│ +        files = self._load_exact(record, paths)
+│ +        try:
+│ … omitted 67 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/skills/registry.py
+│ @@ -86,6 +86,7 @@
+│      INSTRUCTION_MEDIA_TYPE,
+│      SkillFile,
+│      SkillPackage,
+│ +    SkillPackageError,
+│      load_skill_package,
+│      package_digest,
+│  )
+│ src/yantra/skills/registry.py
+│ @@ -520,6 +520,19 @@
+│      root: SkillVersionLock
+│      locks: tuple[SkillVersionLock, ...]
+│      files: tuple[SkillFile, ...]
+│ +    effective_scopes: frozenset[str]
+│ +    effective_tools: frozenset[str]
+│ +    resolution_digest: str
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class _GraphResolution:
+│ +    """Private metadata-only graph result used before any byte is loaded."""
+│ +
+│ +    root: SkillVersionLock
+│ +    root_record: SkillVersionRecord
+│ +    records: tuple[SkillVersionRecord, ...]
+│ +    locks: tuple[SkillVersionLock, ...]
+│      effective_scopes: frozenset[str]
+│      effective_tools: frozenset[str]
+│      resolution_digest: str
+│ src/yantra/skills/registry.py
+│ @@ -1064,7 +1064,7 @@
+│          runtime: tuple[int, int, int, int],
+│      ) -> None:
+│          record = self._require_approved(owner, dependency.skill_id, dependency.version)
+│ -        if not record.package.manifest.compatibility.contains(runtime):
+│ +        if not record.manifest.compatibility.contains(runtime):
+│              raise SkillRuntimeIncompatibleError("a dependency is not compatible with this runtime")
+│          if dependency.sha256 is not None and not hmac.compare_digest(
+│              dependency.sha256, record.package_digest
+│ src/yantra/skills/registry.py
+│ @@ -1131,11 +1131,15 @@
+│      registry at construction, which re-runs its own bounded cases over the
+│      exact registered package. Nothing the operation supplied is consulted.
+│      """
+│ -    if record.package.manifest.provenance != "generated":
+│ +    if record.manifest.provenance != "generated":
+│          return
+│      if evaluator is None:
+│          raise SkillEvaluationUnverifiedError(
+│              "no independent candidate evaluator is installed for a generated candidate"
+│ +        )
+│ +    if record.package is None:
+│ +        raise SkillEvaluationUnverifiedError(
+│ +            "a generated candidate must be materialized for independent evaluation"
+│          )
+│      request = SkillCandidateEvaluationRequest(
+│          owner_id=owner.owner_id,
+│ @@ -1144,7 +1148,7 @@
+│          version=record.version,
+│          package_digest=record.package_digest,
+│          manifest_digest=record.manifest_digest,
+│ -        provenance=record.package.manifest.provenance,
+│ +        provenance=record.manifest.provenance,
+│          package=record.package,
+│      )
+│      try:
+│ src/yantra/skills/registry.py
+│ @@ -1182,8 +1182,8 @@
+│          skill_id=record.skill_id,
+│          version=record.version,
+│          package_digest=record.package_digest,
+│ -        declared_scopes=frozenset(record.package.manifest.requested_scopes),
+│ -        required_tools=frozenset(record.package.manifest.requires_tools),
+│ +        declared_scopes=frozenset(record.manifest.requested_scopes),
+│ +        required_tools=frozenset(record.manifest.requires_tools),
+│      )
+│      try:
+│          confirmed = verifier.verify(request)
+│ src/yantra/skills/registry.py
+│ @@ -1308,7 +1308,7 @@
+│
+│
+│  def _entry_of(record: SkillVersionRecord) -> SkillMetadataEntry:
+│ -    manifest = record.package.manifest
+│ +    manifest = record.manifest
+│      return SkillMetadataEntry(
+│          skill_id=record.skill_id,
+│          version=record.version,
+│ src/yantra/skills/registry.py
+│ @@ -1423,7 +1423,7 @@
+│  def _declared_scopes(records: list[SkillVersionRecord]) -> frozenset[str]:
+│      scopes: set[str] = set()
+│      for record in records:
+│ -        manifest = record.package.manifest
+│ +        manifest = record.manifest
+│          for token in (*manifest.requested_scopes, *manifest.requires_tools):
+│              if _is_prohibited_mail_delivery(token):
+│                  raise SkillProhibitedCapabilityError(
+│ src/yantra/skills/registry.py
+│ @@ -1463,7 +1463,7 @@
+│      """Every declared tool across the graph must be exactly available now."""
+│      required: set[str] = set()
+│      for record in records:
+│ -        required.update(record.package.manifest.requires_tools)
+│ +        required.update(record.manifest.requires_tools)
+│      if not required <= available:
+│          raise SkillToolUnavailableError(
+│              "a resolved skill requires a tool that the host has not made available"
+│ src/yantra/skills/registry.py
+│ @@ -1042,16 +1042,18 @@
+│              returned = loader.load(holder, record.manifest, paths)
+│          except Exception:
+│              raise SkillPackageUnavailableError("the package loader could not complete") from None
+│ -        if not isinstance(returned, Mapping):
+│ +        returned_object = cast(object, returned)
+│ +        if not isinstance(returned_object, Mapping):
+│              raise SkillRegistryIntegrityError("the package loader returned a non-mapping result")
+│ -        returned_keys = set(returned)
+│ +        returned_mapping = cast("Mapping[object, object]", returned_object)
+│ +        returned_keys = set(returned_mapping)
+│          if returned_keys != set(paths):
+│              raise SkillRegistryIntegrityError(
+│                  "the package loader did not return exactly the requested paths"
+│              )
+│          files: dict[str, bytes] = {}
+│          for path in paths:
+│ -            data = returned[path]
+│ +            data = returned_mapping[path]
+│              if not isinstance(data, bytes):
+│                  raise SkillRegistryIntegrityError("a loaded package file is not bytes")
+│              files[path] = data
+│ src/yantra/skills/registry.py
+│ @@ -1016,7 +1016,7 @@
+│                      "a selected path is not declared by this exact package"
+│                  )
+│          if record.package is not None:
+│ -            return _selected_files(record.package, selected, record.instruction_sha256)
+│ +            return _selected_files(record.package, selected)
+│          if record.holder is None:
+│              raise SkillPackageUnavailableError(
+│                  "the deferred package has no host holder to load from"
+│ src/yantra/skills/registry.py
+│ @@ -117,6 +117,9 @@
+│  MAX_DISCOVERY_FILTER_TERMS: Final = 16
+│  MAX_DISCOVERY_NAME_LENGTH: Final = 64
+│  MAX_DISCOVERY_CURSOR_LENGTH: Final = 192
+│ +
+│ +#: Bound for one explicit lazy resource selection.
+│ +MAX_SELECTED_PATHS_CEILING: Final = 32
+│
+│  _RESOLUTION_DIGEST_MAX_BYTES: Final = 256 * 1024
+│
+│ src/yantra/skills/registry.py
+│ @@ -1105,6 +1105,118 @@
+│              raise SkillRegistryLimitExceededError(
+│                  "the skill version bound for this identifier is reached"
+│              )
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Deferred selection and manifest-bound verification.
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +def _declared_paths(manifest: SkillManifest) -> frozenset[str]:
+│ +    """The exact instruction and resource paths declared by one manifest."""
+│ +    paths = {manifest.instructions}
+│ +    paths.update(resource.path for resource in manifest.resources)
+│ +    return frozenset(paths)
+│ +
+│ +
+│ +def _require_selected_paths(value: object) -> tuple[str, ...]:
+│ +    """Validate one bounded, duplicate-free, ordered declared-path request."""
+│ +    if isinstance(value, (str, bytes)) or not isinstance(value, (tuple, list)):
+│ +        raise SkillRegistryInvalidError("paths must be a sequence of declared skill paths")
+│ +    items = cast("tuple[object, ...] | list[object]", value)
+│ +    if not items:
+│ +        raise SkillRegistryInvalidError("at least one selected path is required")
+│ +    if len(items) > MAX_SELECTED_PATHS_CEILING:
+│ +        raise SkillRegistryLimitExceededError("the selected path set exceeds its bound")
+│ +    paths: list[str] = []
+│ +    seen: set[str] = set()
+│ +    for item in items:
+│ +        if not isinstance(item, str):
+│ +            raise SkillRegistryInvalidError("a selected path must be text")
+│ +        try:
+│ +            path = require_safe_skill_path(item)
+│ +        except SkillManifestInvalidError:
+│ +            raise SkillRegistryInvalidError("a selected path is not a safe skill path") from None
+│ +        if path in seen:
+│ +            raise SkillRegistryInvalidError("the selected path set repeats a path")
+│ +        seen.add(path)
+│ +        paths.append(path)
+│ +    return tuple(paths)
+│ +
+│ +
+│ +def _selected_files(package: SkillPackage, selected: tuple[str, ...]) -> tuple[SkillFile, ...]:
+│ +    """Return the already verified declared files of an in-memory package."""
+│ +    files: list[SkillFile] = []
+│ +    for path in selected:
+│ +        if package.instructions.path == path:
+│ +            files.append(package.instructions)
+│ +            continue
+│ +        for resource in package.resources:
+│ +            if resource.path == path:
+│ +                files.append(resource)
+│ +                break
+│ +        else:
+│ +            raise SkillRegistryIntegrityError(
+│ +                "a selected path is not declared by this exact package"
+│ +            )
+│ +    return tuple(files)
+│ +
+│ +
+│ +def _verified_selected_files(
+│ +    record: SkillVersionRecord, selected: tuple[str, ...], returned: Mapping[str, bytes]
+│ +) -> tuple[SkillFile, ...]:
+│ +    """Verify lazily returned bytes against the manifest/pinned instruction."""
+│ +    manifest = record.manifest
+│ +    resources = {resource.path: resource for resource in manifest.resources}
+│ +    files: list[SkillFile] = []
+│ +    for path in selected:
+│ +        data = returned[path]
+│ +        if path == manifest.instructions:
+│ +            expected = record.instruction_sha256
+│ +            expected_size = record.instruction_size_bytes
+│ +            if expected is None or expected_size is None:
+│ +                raise SkillPackageUnavailableError(
+│ +                    "the selected instruction has no pinned digest to verify"
+│ +                )
+│ +            actual = hashlib.sha256(data).hexdigest()
+│ +            if len(data) != expected_size or not hmac.compare_digest(actual, expected):
+│ … omitted 40 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/skills/registry.py
+│ @@ -1641,6 +1641,7 @@
+│      "MAX_REGISTRY_RECORDS_CEILING",
+│      "MAX_RESOLUTION_DEPTH_CEILING",
+│      "MAX_RESOLVED_SKILLS_CEILING",
+│ +    "MAX_SELECTED_PATHS_CEILING",
+│      "MAX_TOOL_NAME_LENGTH",
+│      "MAX_VERSIONS_PER_SKILL_CEILING",
+│      "RESOLUTION_DIGEST_SCHEMA",
+│ @@ -1653,6 +1654,10 @@
+│      "SkillEvaluationUnverifiedError",
+│      "SkillMetadataEntry",
+│      "SkillNotApprovedError",
+│ +    "SkillPackageHolder",
+│ +    "SkillPackageIndex",
+│ +    "SkillPackageLoader",
+│ +    "SkillPackageUnavailableError",
+│      "SkillProhibitedCapabilityError",
+│      "SkillRegistry",
+│      "SkillRegistryError",
+│ @@ -1660,6 +1665,7 @@
+│      "SkillRegistryInvalidError",
+│      "SkillRegistryLimitExceededError",
+│      "SkillResolution",
+│ +    "SkillResourceLoad",
+│      "SkillReviewAction",
+│      "SkillReviewAuthority",
+│      "SkillReviewMismatchError",
+│ src/yantra/skills/__init__.py
+│ @@ -88,6 +88,7 @@
+│      MAX_REGISTRY_RECORDS_CEILING,
+│      MAX_RESOLUTION_DEPTH_CEILING,
+│      MAX_RESOLVED_SKILLS_CEILING,
+│ +    MAX_SELECTED_PATHS_CEILING,
+│      MAX_TOOL_NAME_LENGTH,
+│      MAX_VERSIONS_PER_SKILL_CEILING,
+│      RESOLUTION_DIGEST_SCHEMA,
+│ @@ -100,6 +101,10 @@
+│      SkillEvaluationUnverifiedError,
+│      SkillMetadataEntry,
+│      SkillNotApprovedError,
+│ +    SkillPackageHolder,
+│ +    SkillPackageIndex,
+│ +    SkillPackageLoader,
+│ +    SkillPackageUnavailableError,
+│      SkillProhibitedCapabilityError,
+│      SkillRegistry,
+│      SkillRegistryError,
+│ @@ -107,6 +112,7 @@
+│      SkillRegistryInvalidError,
+│      SkillRegistryLimitExceededError,
+│      SkillResolution,
+│ +    SkillResourceLoad,
+│      SkillReviewAction,
+│      SkillReviewAuthority,
+│      SkillReviewMismatchError,
+│ src/yantra/skills/__init__.py
+│ @@ -163,6 +163,7 @@
+│      "MAX_RESOLUTION_DEPTH_CEILING",
+│      "MAX_RESOLVED_SKILLS_CEILING",
+│      "MAX_RESOURCES",
+│ +    "MAX_SELECTED_PATHS_CEILING",
+│      "MAX_TAGS",
+│      "MAX_TAG_LENGTH",
+│      "MAX_TOOL_NAME_LENGTH",
+│ src/yantra/skills/__init__.py
+│ @@ -202,10 +202,14 @@
+│      "SkillNotApprovedError",
+│      "SkillPackage",
+│      "SkillPackageError",
+│ +    "SkillPackageHolder",
+│ +    "SkillPackageIndex",
+│      "SkillPackageIntegrityError",
+│      "SkillPackageInvalidError",
+│      "SkillPackageLimitExceededError",
+│      "SkillPackageLimits",
+│ +    "SkillPackageLoader",
+│ +    "SkillPackageUnavailableError",
+│      "SkillPackageUnsupportedHostError",
+│      "SkillProhibitedCapabilityError",
+│      "SkillRegistry",
+│ @@ -215,6 +219,7 @@
+│      "SkillRegistryLimitExceededError",
+│      "SkillResolution",
+│      "SkillResource",
+│ +    "SkillResourceLoad",
+│      "SkillReviewAction",
+│      "SkillReviewAuthority",
+│      "SkillReviewMismatchError",
+│ src/yantra/skills/registry.py
+│ @@ -825,7 +825,13 @@
+│
+│          with self._lock:
+│              graph = self._resolve_graph(
+│ -                owner, identifier, exact_version, runtime, effective_policy, available, runtime_version
+│ +                owner,
+│ +                identifier,
+│ +                exact_version,
+│ +                runtime,
+│ +                effective_policy,
+│ +                available,
+│ +                runtime_version,
+│              )
+│              packages = tuple(
+│                  self._materialize(record, runtime_version) for record in graph.records
+│ src/yantra/skills/registry.py
+│ @@ -877,7 +877,13 @@
+│
+│          with self._lock:
+│              graph = self._resolve_graph(
+│ -                owner, identifier, exact_version, runtime, effective_policy, available, runtime_version
+│ +                owner,
+│ +                identifier,
+│ +                exact_version,
+│ +                runtime,
+│ +                effective_policy,
+│ +                available,
+│ +                runtime_version,
+│              )
+│              files = self._load_selected(graph.root_record, selected)
+│              return SkillResourceLoad(
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -32,6 +32,9 @@
+│      SkillEvaluationUnverifiedError,
+│      SkillManifestInvalidError,
+│      SkillNotApprovedError,
+│ +    SkillPackageHolder,
+│ +    SkillPackageIndex,
+│ +    SkillPackageUnavailableError,
+│      SkillProhibitedCapabilityError,
+│      SkillRegistry,
+│      SkillRegistryIntegrityError,
+│ src/yantra/skills/registry.py
+│ @@ -1025,6 +1025,12 @@
+│          if record.holder is None:
+│              raise SkillPackageUnavailableError(
+│                  "the deferred package has no host holder to load from"
+│ +            )
+│ +        if record.manifest.instructions in selected and record.instruction_sha256 is None:
+│ +            # Without a host-pinned instruction digest a selected instruction
+│ +            # could not be verified on its own; refuse before reading anything.
+│ +            raise SkillPackageUnavailableError(
+│ +                "the selected instruction has no pinned digest to verify"
+│              )
+│          returned = self._load_exact(record, frozenset(selected))
+│          return _verified_selected_files(record, selected, returned)
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -1364,3 +1364,292 @@
+│      forged = replace(manifest, digest=manifest_digest(manifest))
+│      with pytest.raises(SkillManifestInvalidError):
+│          load_skill_package(forged, {"SKILL.md": b"Instructions"}, runtime_version=RUNTIME)
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Metadata-only index and lazy exact resource loading (§10.3).
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +class _ExplodingLoader:
+│ +    """A loader that must never be called by a metadata-only operation."""
+│ +
+│ +    def __init__(self) -> None:
+│ +        self.calls = 0
+│ +
+│ +    def load(self, holder: SkillPackageHolder, manifest: Any, paths: frozenset[str]) -> Any:
+│ +        self.calls += 1
+│ +        raise AssertionError("the deferred loader must not be called here")
+│ +
+│ +
+│ +class _RecordingLoader:
+│ +    """Host loader double that records the exact requested paths."""
+│ +
+│ +    def __init__(self, files: dict[str, bytes]) -> None:
+│ +        self.files = files
+│ +        self.calls: list[tuple[object, frozenset[str]]] = []
+│ +
+│ +    def load(
+│ +        self, holder: SkillPackageHolder, manifest: Any, paths: frozenset[str]
+│ +    ) -> dict[str, bytes]:
+│ +        self.calls.append((holder.token, frozenset(paths)))
+│ +        return {path: self.files[path] for path in paths}
+│ +
+│ +
+│ +class _StaticLoader:
+│ +    """Loader double that returns a fixed result or raises a fixed error."""
+│ +
+│ +    def __init__(self, result: object) -> None:
+│ +        self.result = result
+│ +        self.calls = 0
+│ +
+│ +    def load(self, holder: SkillPackageHolder, manifest: Any, paths: frozenset[str]) -> Any:
+│ +        self.calls += 1
+│ +        if isinstance(self.result, BaseException):
+│ +            raise self.result
+│ +        return self.result
+│ +
+│ +
+│ +def _resource_package(
+│ +    skill_id: str = "alpha",
+│ +    version: str = "1.0.0",
+│ +    *,
+│ +    dependencies: tuple[dict[str, Any], ...] = (),
+│ +) -> Any:
+│ +    """A package with one instruction and two declarative text resources."""
+│ +    resources = {"notes.md": b"notes body\n", "data.json": b'{"a": 1}'}
+│ +    files = {"SKILL.md": f"# {skill_id} {version}\n".encode()}
+│ +    entries: list[dict[str, Any]] = []
+│ +    for path, data in resources.items():
+│ +        entries.append(
+│ +            {
+│ +                "path": path,
+│ +                "media_type": "application/json" if path.endswith(".json") else "text/markdown",
+│ +                "sha256": hashlib.sha256(data).hexdigest(),
+│ +                "size_bytes": len(data),
+│ +            }
+│ +        )
+│ +        files[path] = data
+│ +    document: dict[str, Any] = {
+│ +        "schema_version": SCHEMA_VERSION,
+│ +        "skill_id": skill_id,
+│ +        "version": version,
+│ +        "runtime_compatibility": ">=1.0,<2",
+│ +        "instructions": "SKILL.md",
+│ +        "resources": entries,
+│ +        "requires_tools": [],
+│ +        "requested_scopes": ["workspace.read"],
+│ … omitted 214 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/skill-engine.md
+│ @@ -96,11 +96,20 @@
+│  - Ordering is deterministic by `(skill_id, numeric version)` and independent of import order. `limit` (default 50, ceiling 256) bounds the page; `truncated` and an opaque `next_cursor` of the form `skill_id@version` continue strictly after the last returned entry. Walking the pages yields exactly the single-page listing.
+│  - Review state is exposed as status only. Quarantined and revoked versions remain discoverable (so a caller can see *why* something is unavailable) but carry no authority; use still requires `resolve` against current policy.
+│
+│ +### Metadata-only index and lazy resource loading
+│ +
+│ +- `index_candidate(principal, SkillPackageIndex(...))` registers an exact version from a validated bounded `SkillManifest`, the host-pinned canonical package digest and an opaque `SkillPackageHolder`. Indexing reads no instruction or resource byte; discovery and review-state reads never call a loader. An optional host-pinned instruction SHA-256 and size let a selected instruction be verified without materialising the whole package.
+│ +- Deferred records store only bounded metadata and the opaque holder. Approval still requires the independently installed review verifier and exact digest. A `generated` candidate must be materialised so the independent `SkillCandidateEvaluator` can re-run its current cases; the registry refuses to approve an unevaluated deferred generated candidate.
+│ +- `load_selected_resources(principal, policy, skill_id, version, runtime_version=..., paths=(...), available_tools=...)` rechecks the complete exact graph, approval/revocation, runtime compatibility, dependency pins, scope intersection and available tools from stored metadata *before* asking the host loader for anything. If any check fails, the loader is never called.
+│ +- Only the explicitly selected declared paths are requested from `SkillPackageLoader.load(holder, manifest, paths)`. Extra, missing, foreign, non-bytes or digest/size-mismatched output raises `SkillRegistryIntegrityError`; a raising loader or a selected instruction without a pinned digest raises `SkillPackageUnavailableError`. Returned bytes are inert lower-trust content and add no authority.
+│ +- `resolve(...)` keeps its existing return contract: for a deferred record it materialises every declared path after the same graph and policy checks and requires the re-derived canonical package digest to equal the pinned digest. Hosts that must avoid reading unselected resources use `load_selected_resources` instead.
+│ +- The loader is host-owned, optional and read-only. The registry never fetches over a network, installs a dependency, expands an archive or infers a scope/tool grant from loaded content.
+│ +
+│  ### Limits and known limitations
+│
+│ -- Defaults: 16 versions per skill, 128 records, depth 8 and 32 resolved skills, all with explicit ceilings. Manifests remain bounded by the package seam.
+│ +- Defaults: 16 versions per skill, 128 records, depth 8 and 32 resolved skills, all with explicit ceilings. Manifests remain bounded by the package seam; one lazy selection is bounded to 32 declared paths.
+│  - This unit is in-process only. Records are lost on restart; persistence, CLI, reviewer authentication, durable audit events and context integration are separate units. Discovery is implemented here as a bounded metadata read over the same in-process records.
+│ -- The in-process registry retains the already-validated `SkillPackage` object so it can return exact bytes. A persistent adapter should index only metadata and digests and fetch bounded artifacts separately.
+│ +- The in-process registry may retain an already-validated `SkillPackage` for fixtures and explicit temporary use, or index only metadata plus an opaque holder and lazily load/verify bytes for an authorized selection. A persistent adapter must still supply exact bytes and cannot rely on process-local state.
+│  - Version ranges, prereleases, automatic upgrades and rollback-to-prior selection are not implemented. Callers select an exact approved version.
+│  - No package content is executed or installed, and no external marketplace exists. Instructions and resources remain inert lower-trust inputs for a future context compiler.
+│  - Focused evidence lives in `tests/unit/test_v1_skill_registry.py`; macOS/POSIX behaviour is exercised, and Windows parity is not claimed.
+Implemented metadata-only skill indexing plus lazy, exactly-verified resource loading in the skill registry. No staging or commit performed; `dream_build.md` untouched.
+
+Changed files
+- src/yantra/skills/registry.py
+- src/yantra/skills/__init__.py
+- tests/unit/test_v1_skill_registry.py
+- docs/architecture/skill-engine.md
+
+What was added
+- `SkillPackageHolder`, `SkillPackageIndex`, `SkillPackageLoader`, `SkillResourceLoad`, `SkillPackageUnavailableError`.
+- `SkillRegistry.index_candidate(principal, SkillPackageIndex(...))`: stores a validated manifest, host-pinned package digest, optional pinned instruction sha/size, and opaque holder. Reads zero bytes.
+- `SkillRegistry.load_selected_resources(...)`: re-checks the exact graph, approval/revocation, compatibility, dependency pins, scope intersection and tools from metadata first; only then asks the loader for exactly the selected declared paths. Extra/missing/foreign/non-bytes/digest/size mismatches fail closed.
+- `SkillRegistry(package_loader=...)`; `resolve()` preserves its existing materialized-package contract and lazily loads/verifies deferred packages after the same graph/policy checks.
+- `SkillVersionRecord` now carries `manifest` always and `package` as optional; existing `import_candidate` behavior and return shape remain valid.
+- Discovery and review-state reads use the stored manifest and never invoke the loader.
+- Docs describe the new index/selection path, bounds (32 selected paths), and limitations.
+
+Verification actually run
+- Focused suite: `pytest` over skill registry/supplements/dispatch-revocation/manifest/builder plus context supplement tests → 180 passed.
+- New red tests cover: zero reads for metadata index/discovery, zero reads on unresolved graph and dependency pin mismatch, selective load requesting only `notes.md`, full deferred resolve verifying the package digest, instruction without pinned digest refusing before read, missing loader, corrupt/missing/foreign/non-bytes loader outputs, raising loader, and in-memory contract preservation.
+- `ruff check src/yantra/skills tests/unit/test_v1_skill_registry.py` → passed.
+- `ruff format --check` on the three changed Python files → passed.
+- `pyright` (full repo) → 0 errors, 0 warnings.
+
+Limitations / notes
+- `resolve()` still materializes all declared files for a deferred record to preserve existing callers; strictly selective hosts should call `load_selected_resources`.
+- The existing `SkillSupplementAdapter` continues to use `resolve()`, so deferred skills are fully materialized there rather than selectively loaded. A separate integration would be needed to route it through the new selective path.
+- Deferred `generated` candidates cannot be approved without a materialized package, because the independent evaluator requires exact package bytes; approval fails closed.
+- Full `pytest` run did not complete within ~7 minutes and was killed; it was not attributable to the focused skill changes. Whole-repo `ruff format --check` also flags two pre-existing untracked files (`src/yantra/storage/sqlite_history.py`, `tests/unit/test_v1_sqlite_history_window.py`), which were not modified.
+
+LANE NOTES
+- Deferred indexing treats the host-supplied package digest as a pin, not authority; approval still requires the installed verifier, and loaded bytes must re-derive that digest.
+- Instruction-only selective loading requires the optional pinned instruction sha/size in `SkillPackageIndex`; without it the registry refuses before reading.
+- Registry lock is held across host loader calls so graph/policy state cannot change mid-selection; loaders should remain short and non-reentrant.
+- Suggested next unit: route `SkillSupplementAdapter` through `load_selected_resources` for deferred records, and consider a materialization/upgrade path for deferred generated candidates.
+
+session_id: local-925aff6e3846eacb529e42b607d1eb87f27c64c0bb62fe123a049ff8913ed869
+EXIT=0

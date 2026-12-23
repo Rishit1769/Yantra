@@ -1,0 +1,424 @@
+FORCE lane postgres-persistence fresh session (previous task failed or was interrupted)
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -138,6 +138,13 @@
+│   * over with a higher fencing version.
+│   */
+│  const CLAIMABLE_TASK_STATUSES: ReadonlySet<string> = new Set(["PENDING", "RUNNING"]);
+│ +
+│ +/** A terminal task never changes hands again, for a claim or a renewal. */
+│ +const TERMINAL_TASK_STATUSES: ReadonlySet<string> = new Set([
+│ +  "COMPLETED",
+│ +  "FAILED",
+│ +  "CANCELLED",
+│ +]);
+│
+│  /** PostgreSQL `integer` upper bound for `worker_lease.fencing_version`. */
+│  const MAX_FENCING_VERSION = 2_147_483_647;
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -465,14 +465,14 @@
+│      identity: WorkloadIdentity,
+│      input: AcquireWorkerLeaseInput,
+│    ): Promise<StoredWorkerLease> {
+│ -    // One serializable transaction per claim/renewal. The task row is locked
+│ -    // FOR UPDATE so two independent connections cannot compute the same next
+│ -    // fencing version; the unique (task_id, fencing_version) index is the
+│ -    // backstop and its P2002 retry re-reads the winner's committed lease.
+│ -    // `now()` is PostgreSQL transaction time, so expiry and the new
+│ -    // `expires_at` never depend on the client clock.
+│ +    // One serializable transaction per claim/renewal. The exact owner/tenant
+│ +    // task row is locked FOR UPDATE before the clock is read, so a request that
+│ +    // waited behind another transaction measures expiry from the instant it can
+│ +    // actually commit, not from transaction start. `clock_timestamp()` also
+│ +    // advances across the wait, unlike `now()`. The unique
+│ +    // (task_id, fencing_version) index is the backstop for two independent
+│ +    // connections and its P2002 retry re-reads the winner's committed lease.
+│      return this.write("worker lease", async (tx) => {
+│ -      const databaseNow = await readDatabaseNow(tx);
+│        const tasks = await tx.$queryRaw<Array<{ status: string }>>`
+│          SELECT "status"::text AS "status"
+│          FROM "task"
+│ @@ -487,36 +487,51 @@
+│          throw new NotFoundError();
+│        }
+│
+│ +      const databaseNow = await readDatabaseNow(tx);
+│        const expiresAt = new Date(
+│          databaseNow.getTime() + input.durationSeconds * 1_000,
+│        );
+│ +      // The newest generation is the only writable lease. A lower generation
+│ +      // that is still unexpired is superseded and can never renew.
+│ +      const latest = await tx.workerLease.findFirst({
+│ +        where: {
+│ +          taskId: input.taskId,
+│ +          ownerId: identity.ownerId,
+│ +          tenantId: identity.tenantId,
+│ +        },
+│ +        orderBy: { fencingVersion: "desc" },
+│ +        select: {
+│ +          leaseId: true,
+│ +          workerId: true,
+│ +          fencingVersion: true,
+│ +          expiresAt: true,
+│ +        },
+│ +      });
+│
+│        if (input.action === "renew") {
+│ +        if (TERMINAL_TASK_STATUSES.has(task.status)) {
+│ +          throw new ConflictError(`a task in state ${task.status} is not renewable`);
+│ +        }
+│          if (input.fencingVersion === undefined) {
+│            throw new ConflictError("fencingVersion is required to renew a lease");
+│          }
+│ -        const lease = await tx.workerLease.findFirst({
+│ -          where: {
+│ -            taskId: input.taskId,
+│ -            ownerId: identity.ownerId,
+│ -            tenantId: identity.tenantId,
+│ -            workerId: identity.subjectId,
+│ -            fencingVersion: input.fencingVersion,
+│ -          },
+│ -        });
+│ -        if (lease === null) {
+│ +        if (
+│ +          latest === null ||
+│ +          latest.fencingVersion !== input.fencingVersion ||
+│ +          latest.workerId !== identity.subjectId
+│ +        ) {
+│            throw new ConflictError(
+│ -            "the lease is not held by this worker at the presented fencing version",
+│ +            "the lease is not held by this worker at the latest fencing version",
+│            );
+│          }
+│ -        if (lease.expiresAt.getTime() <= databaseNow.getTime()) {
+│ +        if (latest.expiresAt.getTime() <= databaseNow.getTime()) {
+│            // An expired lease is never resurrected; the task must be reclaimed
+│            // with a higher fencing version.
+│            throw new ConflictError("the lease has expired");
+│ … omitted 41 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -502,6 +502,7 @@
+│          orderBy: { fencingVersion: "desc" },
+│          select: {
+│            leaseId: true,
+│ +          taskId: true,
+│            workerId: true,
+│            fencingVersion: true,
+│            expiresAt: true,
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -885,9 +885,14 @@
+│    };
+│  }
+│
+│ -/** Read the committing transaction's clock; never trust the client. */
+│ +/** Read the committing transaction's wall clock; never trust the client.
+│ + *
+│ + * `clock_timestamp()` is evaluated when the statement runs, so a claim that
+│ + * blocked on the task row lock measures its window from the post-wait instant.
+│ + * `now()` would return transaction start and could hand out an already-expired
+│ + * lease. */
+│  async function readDatabaseNow(tx: Transaction): Promise<Date> {
+│ -  const rows = await tx.$queryRaw<Array<{ now: Date }>>`SELECT now() AS "now"`;
+│ +  const rows = await tx.$queryRaw<Array<{ now: Date }>>`SELECT clock_timestamp() AS "now"`;
+│    const value = rows[0]?.now;
+│    if (!(value instanceof Date) || Number.isNaN(value.getTime())) {
+│      throw new PersistenceUnavailableError("the database clock is unavailable");
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -301,13 +301,16 @@
+│        .sort((left, right) => right.fencingVersion - left.fencingVersion);
+│
+│      if (input.action === "renew") {
+│ -      const lease = rows.find(
+│ -        (row) =>
+│ -          row.workerId === identity.subjectId &&
+│ -          row.fencingVersion === input.fencingVersion,
+│ -      );
+│ -      if (lease === undefined) {
+│ -        throw new ConflictError("the lease is not held by this worker at this fence");
+│ +      if (["COMPLETED", "FAILED", "CANCELLED"].includes(task.status)) {
+│ +        throw new ConflictError("a terminal task is not renewable");
+│ +      }
+│ +      const lease = rows[0];
+│ +      if (
+│ +        lease === undefined ||
+│ +        lease.workerId !== identity.subjectId ||
+│ +        lease.fencingVersion !== input.fencingVersion
+│ +      ) {
+│ +        throw new ConflictError("the lease is not held by this worker at the latest fence");
+│        }
+│        if (Date.parse(lease.expiresAt) <= now) {
+│          throw new ConflictError("the lease has expired");
+│ infra/persistence-service/tests/prisma-live.test.mjs
+│ @@ -340,6 +340,33 @@
+│        { status: 409 },
+│      );
+│
+│ +    // A leased task that becomes terminal cannot be renewed.
+│ +    const terminalTask = await provisionTask(client, store, identity, { status: "RUNNING" });
+│ +    const terminalLease = await store.acquireWorkerLease(identity, {
+│ +      action: "claim",
+│ +      taskId: terminalTask,
+│ +      durationSeconds: 300,
+│ +    });
+│ +    await client.task.update({
+│ +      where: {
+│ +        taskId_ownerId_tenantId: {
+│ +          taskId: terminalTask,
+│ +          ownerId: identity.ownerId,
+│ +          tenantId: identity.tenantId,
+│ +        },
+│ +      },
+│ +      data: { status: "COMPLETED" },
+│ +    });
+│ +    await assert.rejects(
+│ +      store.acquireWorkerLease(identity, {
+│ +        action: "renew",
+│ +        taskId: terminalTask,
+│ +        durationSeconds: 60,
+│ +        fencingVersion: terminalLease.fencingVersion,
+│ +      }),
+│ +      { status: 409 },
+│ +    );
+│ +
+│      // A delayed renewal after the storage-authority deadline conflicts.
+│      const delayedTask = await provisionTask(client, store, identity, { status: "RUNNING" });
+│      const shortLease = await store.acquireWorkerLease(identity, {
+│ infra/persistence-service/tests/prisma-live.test.mjs
+│ @@ -395,6 +395,73 @@
+│    }
+│  });
+│
+│ +test("PostgreSQL measures lease expiry after the task lock, not at transaction start", {
+│ +  skip: !fixtureUrl,
+│ +}, async () => {
+│ +  const client = createPersistenceClient({ connectionString: fixtureUrl });
+│ +  const holder = createPersistenceClient({ connectionString: fixtureUrl });
+│ +  const identity = { subjectId: "fixture-worker-a", ownerId: randomUUID(), tenantId: randomUUID(), scopes: [] };
+│ +  const store = new PrismaPersistenceStore(client);
+│ +
+│ +  try {
+│ +    await client.owner.create({
+│ +      data: { ownerId: identity.ownerId, tenantId: identity.tenantId, display: "fixture" },
+│ +    });
+│ +    const taskId = await provisionTask(client, store, identity);
+│ +
+│ +    // Another connection holds the task row lock past the requested lease
+│ +    // duration. The claim's transaction has already started, so a clock read at
+│ +    // transaction start would hand back an already-expired lease.
+│ +    let signalLocked;
+│ +    const locked = new Promise((resolve) => {
+│ +      signalLocked = resolve;
+│ +    });
+│ +    let releaseLock;
+│ +    const release = new Promise((resolve) => {
+│ +      releaseLock = resolve;
+│ +    });
+│ +    const heldRow = holder.$transaction(async (tx) => {
+│ +      await tx.$queryRaw`
+│ +        SELECT "task_id"
+│ +        FROM "task"
+│ +        WHERE "task_id" = ${taskId}::uuid
+│ +          AND "owner_id" = ${identity.ownerId}::uuid
+│ +          AND "tenant_id" = ${identity.tenantId}::uuid
+│ +        FOR UPDATE
+│ +      `;
+│ +      signalLocked();
+│ +      await release;
+│ +    });
+│ +    await locked;
+│ +
+│ +    const pendingClaim = store.acquireWorkerLease(identity, {
+│ +      action: "claim",
+│ +      taskId,
+│ +      durationSeconds: 1,
+│ +    });
+│ +    await new Promise((resolve) => setTimeout(resolve, 1_500));
+│ +    releaseLock();
+│ +    await heldRow;
+│ +    const lease = await pendingClaim;
+│ +
+│ +    const remaining = Date.parse(lease.expiresAt) - Date.now();
+│ +    assert.ok(
+│ +      remaining > 500,
+│ +      `lease expiry must be measured after the row lock (remaining ${remaining}ms)`,
+│ +    );
+│ +    const stored = await client.workerLease.findUnique({ where: { leaseId: lease.leaseId } });
+│ +    assert.ok(stored !== null, "the delayed claim must be committed");
+│ +    assert.equal(
+│ +      stored.createdAt.getTime(),
+│ +      Date.parse(lease.expiresAt) - 1_000,
+│ +      "created_at and expires_at must come from the same post-lock clock read",
+│ +    );
+│ +  } finally {
+│ +    await closePersistenceClient(client);
+│ +    await closePersistenceClient(holder);
+│ +  }
+│ +});
+│ +
+│  /**
+│   * Provision an owner-scoped task under a fresh session and run. The task row is
+│   * created directly because the service exposes no task-creation route yet.
+│ docs/database/postgres-worker-leases.md
+│ @@ -85,22 +85,25 @@
+│    `RUNNING` task stays claimable so an expired worker's task can be taken over.
+│  - If the newest lease is still unexpired, the claim conflicts. A live lease is
+│    never stolen; the holder must renew.
+│ -- Otherwise a new lease row is inserted with `fencingVersion = latest + 1`
+│ -  (1 when the task has never been leased). The previous lease row is retained,
+│ -  so the fencing history stays monotonic on the single task row.
+│ -- Expiry is compared using PostgreSQL `now()`; the caller's clock is never
+│ -  consulted.
+│ +- The previous lease row is retained, so the fencing history stays monotonic on
+│ +  the single task row.
+│ +- Expiry is compared against PostgreSQL `clock_timestamp()` read after the task
+│ +  row lock is held; the caller's clock is never consulted.
+│
+│  Renew:
+│
+│ -- The exact `(taskId, ownerId, tenantId, workerId, fencingVersion)` tuple must
+│ -  match an existing lease row.
+│ +- The task must be non-terminal (`PENDING`, `RUNNING`, `WAITING_FOR_CHILDREN`, …).
+│ +  Renewing a `COMPLETED`, `FAILED` or `CANCELLED` task conflicts.
+│ +- The presented lease must be the newest generation for the task: the exact
+│ +  `(taskId, ownerId, tenantId, workerId, fencingVersion)` tuple must match the
+│ +  highest `fencingVersion` row. A superseded lower generation cannot renew even
+│ +  if its `expires_at` has not passed.
+│  - A stale, expired or wrong-worker/wrong-fence renewal is 409. An expired lease
+│    is never resurrected; the task must be reclaimed with a higher fence.
+│  - A successful renewal updates `expires_at` on the same lease row and keeps the
+│    same `leaseId` and `fencingVersion`.
+│ -- The new `expires_at` is `database now() + durationSeconds`, measured by the
+│ -  storage authority.
+│ +- The new `expires_at` is `clock_timestamp() + durationSeconds`, measured after
+│ +  the task row lock by the storage authority.
+│
+│  ## Transaction and fencing design
+│
+│ docs/database/postgres-worker-leases.md
+│ @@ -109,12 +109,17 @@
+│
+│  Each claim/renewal runs in one `SERIALIZABLE` Prisma interactive transaction:
+│
+│ -1. Read the transaction clock with `SELECT now()`.
+│ -2. Lock the exact owner/tenant task row with `SELECT ... FOR UPDATE`, which also
+│ -   makes an absent/foreign task a single not-found result.
+│ +1. Lock the exact owner/tenant task row with `SELECT ... FOR UPDATE`, which also
+│ +   makes an absent/foreign task a single not-found result. Locking first means a
+│ +   request that waited behind another transaction measures its window from the
+│ +   instant it can proceed.
+│ +2. Read the wall clock with `SELECT clock_timestamp()`. Unlike `now()` this
+│ +   advances across the wait, so a blocked claim cannot publish an
+│ +   already-expired lease.
+│  3. Read the newest lease for that task and decide claim or renewal against
+│ -   database time.
+│ -4. Insert or compare-and-set `expires_at`.
+│ +   database time and the newest fencing generation.
+│ +4. Insert or compare-and-set `expires_at`; `created_at` uses the same post-lock
+│ +   clock value.
+│
+│  `worker_lease (task_id, fencing_version)` is unique, so two independent
+│  connections cannot commit the same fence. A losing insert surfaces as a unique
+│ docs/database/postgres-worker-leases.md
+│ @@ -85,6 +85,8 @@
+│    `RUNNING` task stays claimable so an expired worker's task can be taken over.
+│  - If the newest lease is still unexpired, the claim conflicts. A live lease is
+│    never stolen; the holder must renew.
+│ +- Otherwise a new lease row is inserted with `fencingVersion = latest + 1`
+│ +  (1 when the task has never been leased).
+│  - The previous lease row is retained, so the fencing history stays monotonic on
+│    the single task row.
+│  - Expiry is compared against PostgreSQL `clock_timestamp()` read after the task
+│ docs/database/postgres-worker-leases.md
+│ @@ -170,10 +170,14 @@
+│
+│  - concurrent claims from two independent clients produce exactly one lease;
+│  - expiry is derived from database time, not the Node clock;
+│ +- a claim that waits on the task row lock past its duration still publishes an
+│ +  unexpired lease (post-lock `clock_timestamp()`, not transaction-start `now()`);
+│  - delayed renewal after the authority deadline conflicts;
+│  - expired-lease renewal conflicts, takeover advances the fence and stale fences
+│    cannot renew;
+│ -- wrong worker, third-worker takeover and terminal-task claim conflict;
+│ +- a superseded lower fencing generation cannot renew even before it expires;
+│ +- wrong worker, third-worker takeover, terminal-task claim and terminal-task
+│ +  renewal conflict;
+│  - foreign owner/tenant claim and renewal are 404.
+│
+│  The live suite creates disposable owner/session/run/task rows and does not start
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -1467,7 +1467,6 @@
+│      });
+│      assert.equal(staleRenew.status, 409);
+│    });
+│ -
+│    it("bounds the action, duration and fence combination", async () => {
+│      const store = new FakeStore();
+│      store.seedTask(TASK_A);
+│ infra/persistence-service/tests/prisma-live.test.mjs
+│ @@ -310,7 +310,13 @@
+│      assert.notEqual(takeover.leaseId, claimed.leaseId);
+│
+│      // The displaced worker's exact fence is stale even though the lease row
+│ -    // exists; a third worker cannot steal the now-active lease.
+│ +    // exists; a third worker cannot steal the now-active lease. Push the old
+│ +    // generation's expiry into the future to prove that being unexpired is not
+│ +    // enough — only the newest generation may renew.
+│ +    await client.workerLease.update({
+│ +      where: { leaseId: claimed.leaseId },
+│ +      data: { expiresAt: new Date(Date.now() + 300_000) },
+│ +    });
+│      await assert.rejects(
+│        store.acquireWorkerLease(identity, {
+│          action: "renew",
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -1467,6 +1467,7 @@
+│      });
+│      assert.equal(staleRenew.status, 409);
+│    });
+│ +
+│    it("bounds the action, duration and fence combination", async () => {
+│      const store = new FakeStore();
+│      store.seedTask(TASK_A);
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -393,7 +393,7 @@
+│          "tags": ["workers"],
+│          "summary": "Claim or renew one fenced task lease.",
+│          "x-yantra-scope": "leases:write",
+│ -        "description": "Transport-neutral fenced lease port for one existing task in the authenticated owner/tenant scope (dream_build.md 12.3, 12.6). action=claim acquires an eligible task that is unleased or whose current lease has expired, inserting a new lease with a strictly higher fencingVersion; a live lease is never stolen and the current holder must use action=renew. action=renew extends the exact task/worker/fence tuple and conflicts when the presented worker or fencing version is not the active writer or the lease has already expired. The worker identity is the authenticated subjectId and workerId is not accepted from the body; owner/tenant come from authentication (a matching assertion is cross-checked only). durationSeconds is finite 1-3600, and both expiry comparison and the new expiresAt are computed from PostgreSQL transaction time, never the caller clock. An absent or foreign task is the same 404. This route does not start workers and does not advertise the distributedLeases capability.",
+│ +        "description": "Transport-neutral fenced lease port for one existing task in the authenticated owner/tenant scope (dream_build.md 12.3, 12.6). action=claim acquires an eligible task that is unleased or whose current lease has expired, inserting a new lease with a strictly higher fencingVersion; a live lease is never stolen and the current holder must use action=renew. action=renew extends the newest generation for the exact task/worker/fence tuple and conflicts when the presented worker or fencing version is not the newest active writer, the lease has already expired, or the task is terminal. The worker identity is the authenticated subjectId and workerId is not accepted from the body; owner/tenant come from authentication (a matching assertion is cross-checked only). durationSeconds is finite 1-3600; the expiry comparison and the new expiresAt use PostgreSQL clock_timestamp() read after the task row lock, never the caller clock and never transaction-start time. An absent or foreign task is the same 404. This route does not start workers and does not advertise the distributedLeases capability.",
+│          "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
+│          "requestBody": {
+│            "required": true,
+Implemented the review fixes. No commit or push performed.
+
+Changed files (my edits this session)
+  infra/persistence-service/src/prisma-store.ts
+    - acquireWorkerLease now locks the exact owner/tenant task row FOR UPDATE first, then reads the clock with `clock_timestamp()` (was `now()` before the lock).
+    - Expiry/new `expires_at` are measured from that post-lock instant; `created_at` is set explicitly to the same clock value.
+    - Renewal now rejects terminal tasks (COMPLETED/FAILED/CANCELLED) and requires the presented fence to be the newest generation for the task, not merely a matching older row.
+    - Claim/renew share one newest-lease read; terminal claim rejection unchanged.
+  infra/persistence-service/tests/prisma-live.test.mjs
+    - Added delayed-lock regression: a second client holds the task row lock for 1.5 s while a 1 s claim is blocked, then asserts the committed lease is still unexpired and `created_at == expires_at - 1 s`.
+    - Added terminal-task renewal rejection, and an unexpired-but-superseded old generation cannot renew.
+  infra/persistence-service/tests/service.test.mjs
+    - Fake store now matches the published semantics: renewal only on the newest generation and never on a terminal task.
+  infra/persistence-service/contracts/openapi.v1.json
+    - Worker lease description now states newest-generation renewal, terminal-task conflict, and post-lock `clock_timestamp()`.
+  docs/database/postgres-worker-leases.md
+    - Documented lock-then-clock ordering, `clock_timestamp()`, terminal renewal, newest-generation requirement, and the new live coverage.
+  Unchanged: `PERSISTENCE_CAPABILITIES.distributedLeases` remains false; no migration added; run transitions/effects untouched. dream_build.md was not modified by me (its pre-existing Status line diff remains).
+
+Verification actually run (from /Users/rishitsingh/Coding /Yantra/infra/persistence-service)
+  npm run check → pass: prisma validate/generate, tsc --noEmit, schema invariants (26 models), migration invariants + init/receipt checksums unchanged, build, contract check (13 operations/routes, 5 scopes).
+  npm test → pass 55, fail 0, skipped 6 (all live PostgreSQL tests), contract check passed again.
+
+Fixture limitation: YANTRA_FIXTURE_POSTGRES_URL is unset and no local PostgreSQL/psql is available here, so the new live regressions (concurrent claim, delayed-lock expiry, terminal/stale renewal, takeover) were compiled/loaded but not executed locally. Orchestrator's disposable PostgreSQL run is required.
+
+LANE NOTES
+  - Delayed-lock test uses two Prisma clients: one holds `SELECT ... FOR UPDATE` on the task row inside an interactive transaction, signals lock acquisition, sleeps 1.5 s, commits; the pending claim must then publish `expires_at ≈ now+1 s`. With the old transaction-start `now()` this assertion fails (~0.5 s in the past).
+  - `created_at` is now written explicitly from the post-lock clock; this keeps the existing database-time delta assertion exact and avoids mixing `now()` default with `clock_timestamp()`.
+  - Renewal now compares against the max `fencing_version` row; an unexpired superseded generation is rejected (409) without deleting history.
+  - Terminal set is COMPLETED/FAILED/CANCELLED; claim remains restricted to PENDING/RUNNING, renewal allows other non-terminal states (e.g. WAITING_FOR_CHILDREN).
+  - Capability flag intentionally untouched (false). No new migration; init checksum `baa2597c…` and receipt checksum `fc5474a3…` verified unchanged.
+
+session_id: local-aec1b5c1aa55a4d2e092cb9d56ef6276101d707ff93e15d5f03cc29a038df10c
+EXIT=0

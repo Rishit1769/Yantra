@@ -1,0 +1,270 @@
+ds: lane 'p03-transport-acceptance-r20261201' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p03-transport-acceptance-r20261201.md
+│ tests/unit/test_v1_provider_transport_acceptance.py
+│ @@ -0,0 +1,182 @@
+│ +"""Transport failure acceptance classification for the bounded HTTPX provider.
+│ +
+│ +Pre-acceptance failures may be retried by the default strict policy; failures
+│ +where the request may already have reached the provider stay ambiguous and are
+│ +not retried or failed over unless that duplicate-charge risk is explicitly
+│ +accepted.
+│ +"""
+│ +
+│ +import asyncio
+│ +import math
+│ +from collections.abc import AsyncIterator, Callable
+│ +from contextlib import asynccontextmanager
+│ +
+│ +import httpx
+│ +import pytest
+│ +
+│ +from yantra.core.errors import (
+│ +    ProviderError,
+│ +    ProviderNetworkError,
+│ +    ProviderProtocolError,
+│ +    ProviderTimeoutError,
+│ +)
+│ +from yantra.providers.http import HttpxProvider, parse_retry_after
+│ +from yantra.providers.retries import RetryPolicy
+│ +
+│ +Handler = Callable[[httpx.Request], httpx.Response]
+│ +
+│ +
+│ +def _provider(client: httpx.AsyncClient) -> HttpxProvider:
+│ +    return HttpxProvider(
+│ +        "acceptance-test",
+│ +        "http://127.0.0.1:8000",
+│ +        credential_reference=None,
+│ +        client=client,
+│ +    )
+│ +
+│ +
+│ +@asynccontextmanager
+│ +async def _client(handler: object) -> AsyncIterator[httpx.AsyncClient]:
+│ +    transport = httpx.MockTransport(handler)  # type: ignore[arg-type]
+│ +    client = httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000/")
+│ +    try:
+│ +        yield client
+│ +    finally:
+│ +        await client.aclose()
+│ +
+│ +
+│ +def _raising(exc: Exception) -> Handler:
+│ +    def handler(_: httpx.Request) -> httpx.Response:
+│ +        raise exc
+│ +
+│ +    return handler
+│ +
+│ +
+│ +async def _request_error(handler: object) -> ProviderError:
+│ +    async with _client(handler) as client:
+│ +        provider = _provider(client)
+│ +        with pytest.raises(ProviderError) as excinfo:
+│ +            await provider.request_json("POST", "/v1/complete", json_body={"prompt": "hi"})
+│ +        return excinfo.value
+│ +
+│ +
+│ +async def _stream_error(handler: object) -> ProviderError:
+│ +    async with _client(handler) as client:
+│ +        provider = _provider(client)
+│ +        with pytest.raises(ProviderError) as excinfo:
+│ +            async with provider.stream_response(
+│ +                "POST", "/v1/stream", timeout_seconds=1.0, json_body={"prompt": "hi"}
+│ +            ):
+│ +                pass
+│ +        return excinfo.value
+│ +
+│ +
+│ +PRE_ACCEPTANCE_CASES = [
+│ +    (httpx.ConnectError, ProviderNetworkError),
+│ +    (httpx.ConnectTimeout, ProviderTimeoutError),
+│ +    (httpx.PoolTimeout, ProviderTimeoutError),
+│ +]
+│ … omitted 104 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_provider_transport_acceptance.py
+│ @@ -8,7 +8,7 @@
+│
+│  import asyncio
+│  import math
+│ -from collections.abc import AsyncIterator, Callable
+│ +from collections.abc import AsyncGenerator, Callable
+│  from contextlib import asynccontextmanager
+│
+│  import httpx
+│ tests/unit/test_v1_provider_transport_acceptance.py
+│ @@ -36,7 +36,7 @@
+│
+│
+│  @asynccontextmanager
+│ -async def _client(handler: object) -> AsyncIterator[httpx.AsyncClient]:
+│ +async def _client(handler: object) -> AsyncGenerator[httpx.AsyncClient, None]:
+│      transport = httpx.MockTransport(handler)  # type: ignore[arg-type]
+│      client = httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000/")
+│      try:
+│ src/yantra/providers/http.py
+│ @@ -5,6 +5,7 @@
+│  import asyncio
+│  import ipaddress
+│  import json
+│ +import math
+│  from collections.abc import AsyncGenerator, Generator, Mapping
+│  from contextlib import asynccontextmanager, contextmanager
+│  from contextvars import ContextVar, Token
+│ src/yantra/providers/http.py
+│ @@ -231,18 +231,57 @@
+│                      parsed = cast(dict[str, Any], parsed_raw)
+│                      return parsed, response.headers
+│          except TimeoutError as exc:
+│ +            # The outer asyncio deadline can expire at any point, including after
+│ +            # submission, so its outcome stays conservatively ambiguous.
+│              raise ProviderTimeoutError(
+│                  "provider request exceeded its deadline",
+│                  provider_id=self.provider_id,
+│                  retryable=True,
+│ +                accepted=True,
+│ +            ) from exc
+│ +        except (httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+│ +            raise ProviderTimeoutError(
+│ +                "provider connection timed out",
+│ +                provider_id=self.provider_id,
+│ +                retryable=True,
+│ +                accepted=False,
+│ +            ) from exc
+│ +        except httpx.ConnectError as exc:
+│ +            raise ProviderNetworkError(
+│ +                "provider connection failed",
+│ +                provider_id=self.provider_id,
+│ +                retryable=True,
+│ +                accepted=False,
+│              ) from exc
+│          except httpx.TimeoutException as exc:
+│ +            # Read/write timeouts occur after the request may have been submitted.
+│              raise ProviderTimeoutError(
+│ -                "provider request timed out", provider_id=self.provider_id, retryable=True
+│ +                "provider request timed out",
+│ +                provider_id=self.provider_id,
+│ +                retryable=True,
+│ +                accepted=True,
+│ +            ) from exc
+│ +        except httpx.RemoteProtocolError as exc:
+│ +            raise ProviderProtocolError(
+│ +                "provider interrupted the response protocol",
+│ +                provider_id=self.provider_id,
+│ +                retryable=True,
+│ +                accepted=True,
+│ +            ) from exc
+│ +        except httpx.ProtocolError as exc:
+│ +            # Local protocol errors are rejected before transmission.
+│ +            raise ProviderProtocolError(
+│ +                "provider request violated the HTTP protocol",
+│ +                provider_id=self.provider_id,
+│ +                accepted=False,
+│              ) from exc
+│          except httpx.NetworkError as exc:
+│ +            # Non-connect network failures may occur after submission.
+│              raise ProviderNetworkError(
+│ -                "provider network request failed", provider_id=self.provider_id, retryable=True
+│ +                "provider network request failed",
+│ +                provider_id=self.provider_id,
+│ +                retryable=True,
+│ +                accepted=True,
+│              ) from exc
+│          except httpx.InvalidURL as exc:
+│              raise ProviderInvalidRequestError(
+│ src/yantra/providers/http.py
+│ @@ -319,20 +319,54 @@
+│                          )
+│                      yield response
+│          except TimeoutError as exc:
+│ +            # The outer asyncio deadline can expire at any point, including after
+│ +            # submission, so its outcome stays conservatively ambiguous.
+│              raise ProviderTimeoutError(
+│                  "provider stream exceeded its deadline",
+│                  provider_id=self.provider_id,
+│                  retryable=True,
+│ +                accepted=True,
+│ +            ) from exc
+│ +        except (httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+│ +            raise ProviderTimeoutError(
+│ +                "provider stream connection timed out",
+│ +                provider_id=self.provider_id,
+│ +                retryable=True,
+│ +                accepted=False,
+│ +            ) from exc
+│ +        except httpx.ConnectError as exc:
+│ +            raise ProviderNetworkError(
+│ +                "provider stream connection failed",
+│ +                provider_id=self.provider_id,
+│ +                retryable=True,
+│ +                accepted=False,
+│              ) from exc
+│          except httpx.TimeoutException as exc:
+│              raise ProviderTimeoutError(
+│ -                "provider stream timed out", provider_id=self.provider_id, retryable=True
+│ +                "provider stream timed out",
+│ +                provider_id=self.provider_id,
+│ +                retryable=True,
+│ +                accepted=True,
+│ +            ) from exc
+│ +        except httpx.RemoteProtocolError as exc:
+│ +            raise ProviderProtocolError(
+│ +                "provider stream response protocol was interrupted",
+│ +                provider_id=self.provider_id,
+│ +                retryable=True,
+│ +                accepted=True,
+│ +            ) from exc
+│ +        except httpx.ProtocolError as exc:
+│ +            raise ProviderProtocolError(
+│ +                "provider stream request violated the HTTP protocol",
+│ +                provider_id=self.provider_id,
+│ +                accepted=False,
+│              ) from exc
+│          except httpx.NetworkError as exc:
+│              raise ProviderNetworkError(
+│                  "provider stream failed at the network layer",
+│                  provider_id=self.provider_id,
+│                  retryable=True,
+│ +                accepted=True,
+│              ) from exc
+│
+│      async def _read_limited(self, response: httpx.Response, limit: int) -> bytes:
+│ src/yantra/providers/http.py
+│ @@ -455,7 +455,7 @@
+│      if value is None:
+│          return None
+│      try:
+│ -        return min(max(float(value), 0.0), 300.0)
+│ +        seconds = float(value)
+│      except ValueError:
+│          try:
+│              retry_at = parsedate_to_datetime(value)
+│ @@ -464,6 +464,10 @@
+│              return min(max((retry_at - datetime.now(UTC)).total_seconds(), 0.0), 300.0)
+│          except (TypeError, ValueError, OverflowError):
+│              return None
+│ +    # A NaN/inf Retry-After is malformed; do not invent an infinite wait.
+│ +    if not math.isfinite(seconds):
+│ +        return None
+│ +    return min(max(seconds, 0.0), 300.0)
+│
+│
+│  def _provider_error_code(body: bytes) -> str | None:
+│ docs/architecture/model-gateway.md
+│ @@ -18,4 +18,4 @@
+│
+│  YANTRA-002 provides a Python `ModelGateway`, explicit provider registry, bounded model catalog, provider adapters (OpenAI, Anthropic, Gemini, DeepSeek, Ollama, OpenRouter, OpenCode Zen/Go, and a configurable OpenAI Chat Completions-compatible subset), and normalized streaming events. RR-004's provider tests use mocked transports; narrow user-reported OpenCode Go evidence and capability limitations are recorded in the [provider verification matrix](../features/provider-verification.md). The configured hosted CI matrix passed on Ubuntu/macOS/Windows and Python 3.12–3.14 in RR-003. Live provider/model/account compatibility remains distinct and mostly unknown; mocked tests and CI do not establish it.
+│
+│ -Retries apply only when failure classification and request semantics permit. A request that may have been accepted by the provider is ambiguous; duplicate inference can incur cost and differs from side-effect duplication. `ProviderTimeoutError` is ambiguous by default and is not retried unless `RetryPolicy(retry_accepted=True)` explicitly accepts that duplicate-charge risk. Retries and fallbacks share one monotonic deadline derived from `ModelRequest.timeout_seconds`: each attempt is bounded by the remaining budget, a retry delay that cannot fit is not taken, and fallback is skipped once the deadline is exhausted. A provider `Retry-After` is a minimum wait and is never shortened to the local backoff cap; a Retry-After that exceeds the remaining deadline ends the request with the provider error. Each real attempt records a fresh invocation ID in gateway events while `request_id` remains the stable correlation key. Fallback is explicit, records route decision, and must preserve required capabilities and data residency constraints. API keys are never logged or persisted. Cost is an estimate from versioned pricing metadata and reported usage, never a fabricated fact. See [provider contract](../specifications/model-provider-contract.md) and [routing](../features/model-routing.md).
+│ +Retries apply only when failure classification and request semantics permit. A request that may have been accepted by the provider is ambiguous; duplicate inference can incur cost and differs from side-effect duplication. `ProviderTimeoutError` is ambiguous by default and is not retried unless `RetryPolicy(retry_accepted=True)` explicitly accepts that duplicate-charge risk. Bounded HTTPX transport classifies connect, connect-timeout and pool failures as pre-acceptance (`accepted=False`); read/write timeouts, remote protocol interruptions and other non-connect network failures are recorded as ambiguous (`accepted=True`), and the outer `asyncio` request deadline stays ambiguous. Malformed or non-finite `Retry-After` values yield no server-directed wait. Retries and fallbacks share one monotonic deadline derived from `ModelRequest.timeout_seconds`: each attempt is bounded by the remaining budget, a retry delay that cannot fit is not taken, and fallback is skipped once the deadline is exhausted. A provider `Retry-After` is a minimum wait and is never shortened to the local backoff cap; a Retry-After that exceeds the remaining deadline ends the request with the provider error. Each real attempt records a fresh invocation ID in gateway events while `request_id` remains the stable correlation key. Fallback is explicit, records route decision, and must preserve required capabilities and data residency constraints. API keys are never logged or persisted. Cost is an estimate from versioned pricing metadata and reported usage, never a fabricated fact. See [provider contract](../specifications/model-provider-contract.md) and [routing](../features/model-routing.md).
+Files: src/yantra/providers/http.py:232-287 (request_json), :320-371 (stream_response) classifies connect/connect-timeout/pool as accepted=False, read/write timeouts, remote protocol interruptions and other non-connect network failures as accepted=True; :453-470 rejects malformed/non-finite Retry-After. New tests in tests/unit/test_v1_provider_transport_acceptance.py (21 cases). Transport note at docs/architecture/model-gateway.md:21.
+Red: 13 failed, 8 passed before the fix. Green: focused file 21 passed; legacy transport/adapter/retry/stream bundle 131 passed; full tests/unit 608 passed.
+Checks: `uv run ruff check` and `ruff format --check` pass on both changed Python files; `uv run pyright --pythonpath .venv/bin/python src/yantra/providers/http.py` reports 0 errors.
+Assumptions: PoolTimeout is pre-acceptance (no request sent); LocalProtocolError is pre-send accepted=False; RemoteProtocolError maps to ProviderProtocolError with accepted=True, retryable=True. All tests use deterministic HTTPX MockTransport, no network.
+Gaps: adapter-level reaction to the newly typed RemoteProtocolError was not re-reviewed (out of scope); no live-provider parity claimed. Only the three in-scope files touched; nothing committed.
+LANE NOTES:
+- Pre-acceptance vs ambiguous transport classification lives entirely in HttpxProvider exception ordering; ConnectTimeout/PoolTimeout must precede TimeoutException and ConnectError must precede NetworkError.
+- RetryPolicy.can_retry blocks any accepted=True error unless retry_accepted=True; gateway fallback separately requires `not exc.accepted`.
+- parse_retry_after returns None for malformed and non-finite values and clamps valid values to 0..300 seconds.
+
+session_id: local-d3656e49ba95a571a845cbdf7ab27b39940bd972691c75bed3c16ac5b6e538a6
+EXIT=0

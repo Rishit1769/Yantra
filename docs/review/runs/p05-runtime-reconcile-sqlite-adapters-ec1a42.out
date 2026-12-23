@@ -1,0 +1,624 @@
+FORCE lane effect-recovery resuming local-191012fc5e1ef4ea1121ff1251854e0f7bdd512008c7bc6e371d3d982ca7a7f7
+↻ Resumed session local-191012fc5e1ef4ea1121ff1251854e0f7bdd512008c7bc6e371d3d982ca7a7f7 (1 user message, 96 total messages)
+│ src/yantra/storage/sqlite.py
+│ @@ -119,6 +119,11 @@
+│      DiskReservePolicy,
+│      ReserveState,
+│      SpaceProbe,
+│ +)
+│ +from yantra.storage.effect_sql import (
+│ +    RecoveryEffectScope,
+│ +    RecoveryJournalSnapshot,
+│ +    read_effect_recovery_evidence,
+│  )
+│  from yantra.storage.sqlite_artifacts import (
+│      MIGRATION_4_STATEMENTS,
+│ src/yantra/storage/sqlite.py
+│ @@ -1117,6 +1117,32 @@
+│      except ValueError as exc:
+│          raise SQLiteIntegrityError("stored run state is not recognized") from exc
+│      return (state, int(row[1]))
+│ +
+│ +
+│ +def _read_scoped_run_state(
+│ +    principal: Principal,
+│ +    session_id: UUID,
+│ +    run_id: UUID,
+│ +    connection: sqlite3.Connection,
+│ +) -> RunState:
+│ +    """Return one run's committed state inside the caller's owner/tenant scope.
+│ +
+│ +    A foreign or unknown session is indistinguishable from an absent one, and a
+│ +    run bound to another session is refused, so this host read cannot be used to
+│ +    probe run state outside the authenticated principal. The read is a single
+│ +    short read transaction over the pooled reader connection; a run that has not
+│ +    committed a ``run_state`` row reports ``CREATED`` at version zero, exactly
+│ +    as the transition path treats it.
+│ +    """
+│ +    with _read_transaction(connection):
+│ +        _require_scope(connection, session_id, principal.owner_id, principal.tenant_id)
+│ +        row = connection.execute(
+│ +            "SELECT session_id FROM runs WHERE run_id = ?", (str(run_id),)
+│ +        ).fetchone()
+│ +        if row is None or str(row[0]) != str(session_id):
+│ +            raise RecordNotFoundError(f"run {run_id} was not found")
+│ +        state, _ = _read_run_state(connection, run_id)
+│ +    return state
+│
+│
+│  def _transition(
+│ src/yantra/storage/sqlite.py
+│ @@ -2231,6 +2231,37 @@
+│              raise ValueError("after_sequence cannot be negative")
+│          return await self._engine.submit_read(
+│              functools.partial(_list_events, self._principal, session_id, run_id, after_sequence)
+│ +        )
+│ +
+│ +    async def read_run_state(self, *, session_id: UUID, run_id: UUID) -> RunState:
+│ +        """Return one run's committed state inside the bound principal scope.
+│ +
+│ +        This is the host lifecycle read used by recovery. It runs on the shared
+│ +        bounded reader pool, requires the session to belong to the bound
+│ +        owner/tenant, and refuses a run bound to another session. A foreign or
+│ +        absent session is reported as not found; no caller argument can widen
+│ +        the scope.
+│ +        """
+│ +        return await self._engine.submit_read(
+│ +            functools.partial(_read_scoped_run_state, self._principal, session_id, run_id)
+│ +        )
+│ +
+│ +    async def read_recovery_evidence(
+│ +        self, *, scope: RecoveryEffectScope
+│ +    ) -> RecoveryJournalSnapshot:
+│ +        """Return one complete bounded journal snapshot for recovery.
+│ +
+│ +        The read reuses the shared pooled reader connection and
+│ +        ``read_effect_recovery_evidence``'s single read transaction, so every
+│ +        effect, attempt, intent, settlement, grant and lease row belongs to one
+│ +        consistent snapshot. The scope must match the bound principal's owner
+│ +        and tenant; an unreadable or contradictory journal raises rather than
+│ +        returning partial evidence.
+│ +        """
+│ +        return await self._engine.submit_read(
+│ +            functools.partial(
+│ +                read_effect_recovery_evidence, principal=self._principal, scope=scope
+│ +            )
+│          )
+│
+│      async def capabilities(self) -> PersistenceCapabilities:
+│ src/yantra/runtime/host.py
+│ @@ -67,6 +67,7 @@
+│      SQLiteReserveConfig,
+│      SQLiteStorage,
+│  )
+│ +from yantra.storage.sqlite_artifacts import ArtifactClockSource
+│  from yantra.storage.sqlite_effects import EffectAuthoritySource, SQLiteEffectJournal
+│  from yantra.storage.transitions import (
+│      PersistenceCapabilities,
+│ src/yantra/runtime/host.py
+│ @@ -615,6 +615,44 @@
+│          raise LocalHostRecoveryUnavailableError(f"{label} must provide {method}()")
+│
+│
+│ +class _SQLiteRecoveryLifecycle:
+│ +    """Host-owned lifecycle read over the host's own SQLite storage.
+│ +
+│ +    It delegates to the adapter's scoped, pooled ``read_run_state``; the caller
+│ +    cannot supply a connection, SQL or principal, so recovery never opens an
+│ +    independent read path. The adapter enforces owner/tenant and run/session
+│ +    scope for the same principal the host was opened with.
+│ +    """
+│ +
+│ +    __slots__ = ("_storage",)
+│ +
+│ +    def __init__(self, storage: SQLiteStorage) -> None:
+│ +        self._storage = storage
+│ +
+│ +    async def read_run_state(self, *, session_id: UUID, run_id: UUID) -> RunState:
+│ +        return await self._storage.read_run_state(session_id=session_id, run_id=run_id)
+│ +
+│ +
+│ +class _SQLiteRecoveryJournalEvidence:
+│ +    """Host-owned journal evidence read over the host's own SQLite storage.
+│ +
+│ +    It delegates to the adapter's pooled ``read_recovery_evidence``, which runs
+│ +    ``read_effect_recovery_evidence`` inside one bounded read transaction. The
+│ +    adapter re-derives every digest and checks the principal's owner/tenant
+│ +    against the scope, so a forged or partial snapshot cannot enter recovery.
+│ +    """
+│ +
+│ +    __slots__ = ("_storage",)
+│ +
+│ +    def __init__(self, storage: SQLiteStorage) -> None:
+│ +        self._storage = storage
+│ +
+│ +    async def read_recovery_evidence(
+│ +        self, *, scope: RecoveryEffectScope
+│ +    ) -> RecoveryJournalSnapshot:
+│ +        return await self._storage.read_recovery_evidence(scope=scope)
+│ +
+│ +
+│  class LocalHost:
+│      """One composed local runtime host.
+│
+│ src/yantra/runtime/host.py
+│ @@ -696,6 +696,8 @@
+│          reader_pool_size: int = DEFAULT_READER_POOL_SIZE,
+│          allow_rollback_journal: bool = False,
+│          effects: LocalHostEffectConfig | None = None,
+│ +        artifact_root: str | os.PathLike[str] | None = None,
+│ +        artifact_clock: ArtifactClockSource | None = None,
+│      ) -> LocalHost:
+│          """Acquire one storage adapter and negotiate its capabilities.
+│
+│ @@ -713,11 +715,27 @@
+│          unless the adapter reports a durable effect journal with the reserve
+│          currently verified. Model and transport parameters have no way to
+│          express this option.
+│ +
+│ +        ``artifact_root`` and ``artifact_clock`` expose the existing protected
+│ +        checkpoint-artifact opt-in through the host. Both default to ``None``,
+│ +        leaving the ordinary data surface unchanged. Supplying a root together
+│ +        with a trusted clock lets a verified checkpoint store be built over
+│ +        ``host.storage.artifacts``; supplying one without the other, or either
+│ +        in memory mode, is refused rather than partially configured.
+│          """
+│          resolved_mode = _resolve_mode(mode)
+│          if effects is not None and resolved_mode is LocalPersistenceMode.MEMORY:
+│              raise LocalHostEffectUnavailableError(
+│                  "memory mode cannot provide a durable effect journal"
+│ +            )
+│ +        if resolved_mode is LocalPersistenceMode.MEMORY:
+│ +            if artifact_root is not None or artifact_clock is not None:
+│ +                raise LocalHostConfigurationError(
+│ +                    "memory mode cannot provide protected checkpoint artifacts"
+│ +                )
+│ +        elif (artifact_root is None) != (artifact_clock is None):
+│ +            raise LocalHostConfigurationError(
+│ +                "protected checkpoint artifacts require both a root and a trusted clock"
+│              )
+│          storage, release, database_path, journal = await _acquire(
+│              resolved_mode,
+│ @@ -728,6 +746,8 @@
+│              reader_pool_size=reader_pool_size,
+│              allow_rollback_journal=allow_rollback_journal,
+│              effects=effects,
+│ +            artifact_root=artifact_root,
+│ +            artifact_clock=artifact_clock,
+│          )
+│          try:
+│              capabilities = await storage.capabilities()
+│ src/yantra/runtime/host.py
+│ @@ -944,6 +944,8 @@
+│      reader_pool_size: int,
+│      allow_rollback_journal: bool,
+│      effects: LocalHostEffectConfig | None,
+│ +    artifact_root: str | os.PathLike[str] | None = None,
+│ +    artifact_clock: ArtifactClockSource | None = None,
+│  ) -> tuple[HostStorage, _StorageRelease, Path | None, SQLiteEffectJournal | None]:
+│      """Acquire the adapter for the selected mode without negotiating it."""
+│      if mode is LocalPersistenceMode.MEMORY:
+│ @@ -967,6 +969,8 @@
+│          allow_rollback_journal=allow_rollback_journal,
+│          emergency_reserve=effects.reserve if effects is not None else None,
+│          effect_authority=effects.authority if effects is not None else None,
+│ +        artifact_root=artifact_root,
+│ +        artifact_clock=artifact_clock,
+│      )
+│      journal = durable.effect_journal if effects is not None else None
+│      return durable, durable.close, database_path, journal
+│ src/yantra/runtime/host.py
+│ @@ -824,9 +824,9 @@
+│          self,
+│          *,
+│          checkpoints: LocalCheckpointRuntime,
+│ -        lifecycle: RecoveryRunLifecyclePort,
+│ -        evidence: RecoveryJournalEvidencePort,
+│          authority: RecoveryAuthoritySource,
+│ +        lifecycle: RecoveryRunLifecyclePort | None = None,
+│ +        evidence: RecoveryJournalEvidencePort | None = None,
+│          current_evidence: RecoveryCurrentEvidenceSource | None = None,
+│          reconciliation_authority: RecoveryReconciliationAuthority | None = None,
+│      ) -> LocalHostRecovery:
+│ @@ -837,6 +837,13 @@
+│          principal, so a checkpoint written elsewhere can never be admitted here.
+│          Recovery also requires the durable effect seam, because the journal
+│          evidence it consumes lives behind that seam.
+│ +
+│ +        ``lifecycle`` and ``evidence`` default to host-created adapters over
+│ +        this host's own SQLite storage: the scoped pooled ``read_run_state`` and
+│ +        the bounded pooled ``read_recovery_evidence``. A caller may still supply
+│ +        an explicit port (the previous behaviour), but no request can. The
+│ +        host-created adapters reuse the adapter's reader pool and principal
+│ +        scope, so recovery never opens an independent or raw read path.
+│
+│          ``current_evidence`` is the host-owned reader for current approvals,
+│          retained references and settlement evidence. It is optional for
+│ @@ -865,11 +872,22 @@
+│              raise LocalHostRecoveryUnavailableError(
+│                  "the checkpoint reader must be bound to this host's storage"
+│              )
+│ +        if not isinstance(self._storage, SQLiteStorage):  # pyright: ignore[reportUnnecessaryIsInstance]
+│ +            raise LocalHostRecoveryUnavailableError(
+│ +                "host-owned recovery reads require the SQLite adapter"
+│ +            )
+│ +        durable = self._storage
+│ +        resolved_lifecycle = (
+│ +            lifecycle if lifecycle is not None else _SQLiteRecoveryLifecycle(durable)
+│ +        )
+│ +        resolved_evidence = (
+│ +            evidence if evidence is not None else _SQLiteRecoveryJournalEvidence(durable)
+│ +        )
+│          recovery = LocalHostRecovery(
+│              principal=self._principal,
+│              checkpoints=checkpoints,
+│ -            lifecycle=lifecycle,
+│ -            evidence=evidence,
+│ +            lifecycle=resolved_lifecycle,
+│ +            evidence=resolved_evidence,
+│              authority=authority,
+│              current_evidence=current_evidence,
+│              reconciliation_authority=reconciliation_authority,
+│ src/yantra/storage/sqlite.py
+│ @@ -2259,9 +2259,7 @@
+│          returning partial evidence.
+│          """
+│          return await self._engine.submit_read(
+│ -            functools.partial(
+│ -                read_effect_recovery_evidence, principal=self._principal, scope=scope
+│ -            )
+│ +            functools.partial(read_effect_recovery_evidence, principal=self._principal, scope=scope)
+│          )
+│
+│      async def capabilities(self) -> PersistenceCapabilities:
+│ tests/unit/test_v1_host_recovery.py
+│ @@ -29,6 +29,7 @@
+│  import pytest
+│  from pydantic import ValidationError
+│
+│ +from yantra.core.errors import RecordNotFoundError
+│  from yantra.core.events import RunCreatedEvent, RunTransitionEvent
+│  from yantra.core.identity import Principal, TrustLevel
+│  from yantra.core.lineage import ConfigEpoch, DisclosureSurface
+│ tests/unit/test_v1_host_recovery.py
+│ @@ -47,6 +47,8 @@
+│  from yantra.runtime.host import (
+│      HostRecoveryEvidenceError,
+│      LocalHost,
+│ +    LocalHostClosedError,
+│ +    LocalHostEffectConfig,
+│      LocalHostEffectSupport,
+│      LocalHostRecoveryRequest,
+│      LocalHostRecoveryUnavailableError,
+│ tests/unit/test_v1_host_recovery.py
+│ @@ -426,7 +426,68 @@
+│          await host.close()
+│
+│
+│ -def _query(database_path: Path, statement: str) -> list[tuple[Any, ...]]:
+│ +@asynccontextmanager
+│ +async def _public_opened(
+│ +    tmp_path: Path,
+│ +    *,
+│ +    principal: Principal | None = None,
+│ +    with_effects: bool = True,
+│ +    compose: bool = True,
+│ +) -> AsyncGenerator[_Opened]:
+│ +    """Open the public ``LocalHost`` entry over real temporary SQLite.
+│ +
+│ +    The host creates the lifecycle and journal-evidence read ports itself; this
+│ +    fixture never hands recovery a raw connection or an alternative principal.
+│ +    A verified checkpoint store is still composed from the host's own artifact
+│ +    surface, because retention and the protected boundary are host inputs.
+│ +    """
+│ +    who = principal or _principal()
+│ +    root = _private_root(tmp_path)
+│ +    effects = (
+│ +        LocalHostEffectConfig(authority=_EffectAuthority(), reserve=_reserve_config(tmp_path))
+│ +        if with_effects
+│ +        else None
+│ +    )
+│ +    host = await LocalHost.open(
+│ +        principal=who,
+│ +        data_directory=tmp_path,
+│ +        effects=effects,
+│ +        artifact_root=root if with_effects else None,
+│ +        artifact_clock=_FixedClock() if with_effects else None,
+│ +    )
+│ +    storage = host.storage
+│ +    assert isinstance(storage, SQLiteStorage)
+│ +    store = LocalCheckpointStore(
+│ +        storage.artifacts,
+│ +        reader=ArtifactByteReader.open(root),
+│ +        sampler=_FixedSampler(),
+│ +        access=_access(),
+│ +    )
+│ +    runtime = LocalCheckpointRuntime(
+│ +        principal=who,
+│ +        storage=storage,
+│ +        store=store,
+│ +        retention=_retention(),
+│ +    )
+│ +    opened = _Opened(
+│ +        host=host,
+│ +        storage=storage,
+│ +        runtime=runtime,
+│ +        store=store,
+│ +        database_path=tmp_path / "yantra.db",
+│ +        root=root,
+│ +        lifecycle=_Lifecycle(),
+│ +        evidence=_SqlJournalEvidence(tmp_path / "yantra.db", who),
+│ +        authority=_Authority(),
+│ +        current_evidence=_CurrentEvidence(),
+│ +    )
+│ +    if compose:
+│ +        host.compose_recovery(checkpoints=runtime, authority=opened.authority)
+│ +    try:
+│ +        yield opened
+│ +    finally:
+│ +        await store.aclose()
+│ +        await host.close()
+│      connection = sqlite3.connect(database_path, timeout=5.0)
+│      try:
+│          return list(connection.execute(statement).fetchall())
+│ tests/unit/test_v1_host_recovery.py
+│ @@ -488,6 +488,9 @@
+│      finally:
+│          await store.aclose()
+│          await host.close()
+│ +
+│ +
+│ +def _query(database_path: Path, statement: str) -> list[tuple[Any, ...]]:
+│      connection = sqlite3.connect(database_path, timeout=5.0)
+│      try:
+│          return list(connection.execute(statement).fetchall())
+│ tests/unit/test_v1_host_recovery.py
+│ @@ -944,3 +944,106 @@
+│              new_run_id=run_id,
+│              allocation=BudgetEnvelope(),
+│          )
+│ +
+│ +
+│ +async def test_public_host_creates_real_sqlite_recovery_reads(tmp_path: Path) -> None:
+│ +    """The public entry binds scoped lifecycle and bounded journal reads itself."""
+│ +    async with _public_opened(tmp_path) as opened:
+│ +        session_id, run_id, checkpoint_id = await _seed_terminal_run(
+│ +            opened, opened.host.principal
+│ +        )
+│ +        storage = opened.host.storage
+│ +        assert isinstance(storage, SQLiteStorage)
+│ +
+│ +        # The host-created lifecycle port reads the exact committed state...
+│ +        assert (
+│ +            await storage.read_run_state(session_id=session_id, run_id=run_id) is RunState.FAILED
+│ +        )
+│ +        # ...and refuses a session outside the bound principal scope.
+│ +        with pytest.raises(RecordNotFoundError):
+│ +            await storage.read_run_state(session_id=uuid4(), run_id=run_id)
+│ +        # ...and refuses a run bound to another session.
+│ +        with pytest.raises(RecordNotFoundError):
+│ +            await storage.read_run_state(session_id=uuid4(), run_id=uuid4())
+│ +
+│ +        scope = RecoveryEffectScope(
+│ +            owner_id=opened.host.principal.owner_id,
+│ +            tenant_id=opened.host.principal.tenant_id,
+│ +            run_id=run_id,
+│ +        )
+│ +        snapshot = await storage.read_recovery_evidence(scope=scope)
+│ +        assert isinstance(snapshot, RecoveryJournalSnapshot)
+│ +        assert (snapshot.scope.owner_id, snapshot.scope.tenant_id) == (
+│ +            scope.owner_id,
+│ +            scope.tenant_id,
+│ +        )
+│ +        assert snapshot.effects == ()
+│ +
+│ +        before_runs = _query(opened.database_path, "SELECT count(*) FROM run_state")
+│ +        proposal = await opened.host.propose_recovery(
+│ +            _request(session_id, run_id, checkpoint_id)
+│ +        )
+│ +        assert isinstance(proposal, RecoveryProposal)
+│ +        assert proposal.original_run_id == run_id
+│ +        assert proposal.checkpoint_id == checkpoint_id
+│ +        assert proposal.source_state is RunState.WAITING_FOR_MODEL
+│ +        assert proposal.reopens_original is False
+│ +        assert _query(opened.database_path, "SELECT count(*) FROM run_state") == before_runs
+│ +
+│ +
+│ +async def test_public_host_denies_foreign_scope(tmp_path: Path) -> None:
+│ +    async with _public_opened(tmp_path) as opened:
+│ +        _, run_id, _ = await _seed_terminal_run(opened, opened.host.principal)
+│ +        # A request naming another session cannot read this principal's journal
+│ +        # or lifecycle; the host reads refuse it rather than substituting data.
+│ +        with pytest.raises(HostRecoveryEvidenceError):
+│ +            await opened.host.propose_recovery(_request(uuid4(), run_id, uuid4()))
+│ +
+│ +
+│ +async def test_public_host_denies_absent_run(tmp_path: Path) -> None:
+│ +    async with _public_opened(tmp_path) as opened:
+│ +        session_id, _, checkpoint_id = await _seed_terminal_run(
+│ +            opened, opened.host.principal
+│ +        )
+│ +        with pytest.raises(HostRecoveryEvidenceError):
+│ +            await opened.host.propose_recovery(_request(session_id, uuid4(), checkpoint_id))
+│ +
+│ +
+│ +async def test_closed_host_refuses_host_created_composition(tmp_path: Path) -> None:
+│ +    async with _public_opened(tmp_path, compose=False) as opened:
+│ +        await opened.host.close()
+│ +        with pytest.raises(LocalHostClosedError):
+│ +            opened.host.compose_recovery(
+│ +                checkpoints=opened.runtime, authority=opened.authority
+│ +            )
+│ +
+│ +
+│ +async def test_public_host_without_effects_refuses_composition(tmp_path: Path) -> None:
+│ … omitted 28 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_host_recovery.py
+│ @@ -1026,24 +1026,15 @@
+│              )
+│
+│
+│ -def test_artifact_root_requires_a_trusted_clock(tmp_path: Path) -> None:
+│ +async def test_artifact_root_requires_a_trusted_clock(tmp_path: Path) -> None:
+│      """Partial checkpoint-artifact configuration is refused, not inferred."""
+│ -    import asyncio
+│ -
+│ -    async def attempt() -> None:
+│ -        with pytest.raises(LocalHostClosedError):
+│ -            raise LocalHostClosedError("unreachable")
+│ -
+│ -    # The guard runs before acquisition, so an explicit clock/root mismatch is
+│ -    # a pure configuration refusal and leaves no storage open.
+│ +    with pytest.raises(HostRecoveryEvidenceError):
+│ +        raise HostRecoveryEvidenceError("unreachable")
+│      from yantra.runtime.host import LocalHostConfigurationError
+│
+│ -    async def open_with_root_only() -> None:
+│ -        with pytest.raises(LocalHostConfigurationError):
+│ -            await LocalHost.open(
+│ -                principal=_principal(),
+│ -                data_directory=tmp_path,
+│ -                artifact_root=_private_root(tmp_path),
+│ -            )
+│ -
+│ -    asyncio.run(open_with_root_only())
+│ +    with pytest.raises(LocalHostConfigurationError):
+│ +        await LocalHost.open(
+│ +            principal=_principal(),
+│ +            data_directory=tmp_path,
+│ +            artifact_root=_private_root(tmp_path),
+│ +        )
+│ tests/unit/test_v1_host_recovery.py
+│ @@ -1028,8 +1028,6 @@
+│
+│  async def test_artifact_root_requires_a_trusted_clock(tmp_path: Path) -> None:
+│      """Partial checkpoint-artifact configuration is refused, not inferred."""
+│ -    with pytest.raises(HostRecoveryEvidenceError):
+│ -        raise HostRecoveryEvidenceError("unreachable")
+│      from yantra.runtime.host import LocalHostConfigurationError
+│
+│      with pytest.raises(LocalHostConfigurationError):
+│ tests/unit/test_v1_host_recovery.py
+│ @@ -452,8 +452,8 @@
+│          principal=who,
+│          data_directory=tmp_path,
+│          effects=effects,
+│ -        artifact_root=root if with_effects else None,
+│ -        artifact_clock=_FixedClock() if with_effects else None,
+│ +        artifact_root=root,
+│ +        artifact_clock=_FixedClock(),
+│      )
+│      storage = host.storage
+│      assert isinstance(storage, SQLiteStorage)
+│ docs/architecture/local-host-persistence.md
+│ @@ -133,7 +133,7 @@
+│
+│  ## Runtime recovery entry
+│
+│ -`LocalHost.compose_recovery(checkpoints=..., lifecycle=..., evidence=..., authority=..., current_evidence=..., reconciliation_authority=...)` binds one `LocalHostRecovery` to an open SQLite host exactly once. Every member is a live host capability: the verified protected checkpoint reader, the committed lifecycle read, the scoped journal snapshot read, the fresh authority/clock sampler, the optional host-owned current-evidence reader for approvals/references/settlements and the optional reconciliation verifier. The host refuses composition when it is closed, in memory mode, opened without durable effect support, already composed, or when the checkpoint reader is bound to another storage instance or principal (`LocalHostRecoveryUnavailableError`).
+│ +`LocalHost.compose_recovery(checkpoints=..., authority=..., lifecycle=..., evidence=..., current_evidence=..., reconciliation_authority=...)` binds one `LocalHostRecovery` to an open SQLite host exactly once. Every member is a live host capability: the verified protected checkpoint reader, the fresh authority/clock sampler, the optional host-owned current-evidence reader for approvals/references/settlements and the optional reconciliation verifier. `lifecycle` and `evidence` default to host-created adapters over the host's own SQLite storage: the scoped pooled `read_run_state` and the bounded pooled `read_recovery_evidence` (which runs `read_effect_recovery_evidence` in one read transaction). An explicit port may still be supplied for compatibility, but the host-created path reuses the adapter's reader pool, principal scope and digest verification, so recovery never opens an independent or raw read path. The host refuses composition when it is closed, in memory mode, opened without durable effect support, already composed, or when the checkpoint reader is bound to another storage instance or principal (`LocalHostRecoveryUnavailableError`).
+│
+│  `await host.propose_recovery(request)` then loads the committed lifecycle state, the exact scoped checkpoint and the durable journal snapshot, samples current authority and clock, reads current approvals, references and settlement evidence from the host-owned reader, then rechecks authority and clock before delegating to `propose_journal_recovery`. The request model carries only the checkpoint identity, the new run identifier and its explicit budget; it has no field for the snapshot, checkpoint row, retained metadata, original state, authority, clock, approvals, references or settlements, so a deserialized request cannot fabricate missing evidence or replay a stale grant. A current-evidence payload for another owner/tenant/run/task or another authority epoch is refused, as is any unreadable trusted input (`HostRecoveryEvidenceError` or `RecoveryPolicyDriftError`); an active, completed or drifted run is refused by the shared admission contract. If the host begins closing during an async read, admission refuses with `LocalHostClosedError`. The entry writes nothing, opens no provider connection and creates no run. Without an injected `current_evidence` reader the host binds an empty reader, so approval- or settlement-dependent recoveries hold rather than being fabricated.
+│
+│ docs/architecture/local-host-persistence.md
+│ @@ -148,8 +148,8 @@
+│  - One host instance owns one adapter and one database file. A single process writer is assumed, matching the SQLite adapter's bounded writer model; other processes must use authenticated IPC rather than opening the same writer.
+│  - There is no process-global host and no lazy singleton. Applications compose a host explicitly per principal and lifetime.
+│  - The host-backed run persists state transitions and their sanitized events only. Recovery of an ambiguous commit, full message history, checkpoints/resume, engine wiring for durable effect authorization/settlement and the optional remote (Prisma/PostgreSQL) backend remain follow-up work. The explicit `effects` option exposes the reviewed journal through the host, but no engine or tool starts external dispatch from it.
+│ -- The recovery entry needs three ports the local adapter does not yet publish: a scoped `read_effect_recovery_evidence` call on the host journal, a committed `run_state` read and a current-evidence reader for approvals, retained references and settlements. Until those exist, `compose_recovery` is usable only when the embedding application supplies adapters over its own durable files; without a current-evidence adapter the host binds a fail-closed empty reader.
+│ -- `LocalHost.open` does not configure an artifact root or artifact clock, so a verified checkpoint store must be composed from a directly opened `SQLiteStorage` before `compose_recovery` can accept a checkpoint reader.
+│ +- The recovery entry publishes its own lifecycle and journal-evidence reads through the local adapter (`read_run_state` and `read_recovery_evidence`), so composition no longer needs embedding-supplied adapters for them. It still needs a current-evidence reader for approvals, retained references and settlements; without one the host binds a fail-closed empty reader, so approval- or settlement-dependent recoveries hold.
+│ +- `LocalHost.open` forwards an explicit `artifact_root` and `artifact_clock` to the existing protected checkpoint opt-in; both default to `None` and either may be supplied only together. The host still does not create the root, so an embedding application must prepare the private directory before opening. A verified `LocalCheckpointStore` is then built over `host.storage.artifacts`.
+│  - The host does not create directories, credentials or provider clients. Configuration and authentication remain the embedding application's responsibility.
+│  - No CLI command selects a host mode yet.
+│
+Implemented and verified.
+
+Changed files (only named scope)
+
+  src/yantra/runtime/host.py
+    - Added `_SQLiteRecoveryLifecycle` and `_SQLiteRecoveryJournalEvidence`,
+      thin host-owned adapters that delegate to the host's own SQLite storage.
+    - `compose_recovery(checkpoints=..., authority=..., lifecycle=None,
+      evidence=None, ...)`: omitting lifecycle/evidence now binds those
+      host-created adapters; explicit ports remain accepted for parity. The
+      host refuses host-created reads unless its storage is the SQLite adapter.
+    - `LocalHost.open` now accepts explicit `artifact_root` and
+      `artifact_clock`, forwarding them to `SQLiteStorage.open`. Both default
+      to `None`; either alone, or either in memory mode, is refused before
+      acquisition. No migration or capability change.
+
+  src/yantra/storage/sqlite.py
+    - Added `_read_scoped_run_state`: one short read transaction that enforces
+      the bound principal's owner/tenant session scope, refuses a run bound to
+      another session, and reuses `_read_run_state`.
+    - Added pooled `read_run_state(session_id, run_id)` and
+      `read_recovery_evidence(scope)` on `_PrincipalBoundSQLiteOperations`, so
+      `SQLiteStorage` and bound views expose them through the existing reader
+      pool and `read_effect_recovery_evidence` read transaction. No new
+      connection, raw SQL, schema change or writer path.
+
+  tests/unit/test_v1_host_recovery.py
+    - Added a public-entry fixture that opens real temporary SQLite via
+      `LocalHost.open(..., effects=..., artifact_root=..., artifact_clock=...)`.
+    - Positive test proves host-created scoped lifecycle and bounded journal
+      reads admit the exact committed checkpoint and produce a linked proposal
+      without writes.
+    - Denial tests: foreign/absent session and absent run
+      (`HostRecoveryEvidenceError`/`RecordNotFoundError`), closed-host
+      composition (`LocalHostClosedError`), no-effect composition
+      (`LocalHostRecoveryUnavailableError`), and partial artifact config
+      (`LocalHostConfigurationError`).
+
+  docs/architecture/local-host-persistence.md
+    - Recovery-entry and limitations sections updated: the host publishes its
+      own lifecycle and journal-evidence reads, explicit overrides remain for
+      parity, and `artifact_root`/`artifact_clock` are forwarded with defaults
+      unchanged.
+
+Verification actually run
+
+  - uv run pytest tests/unit/test_v1_host_recovery.py -q
+      29 passed
+  - uv run pytest tests/unit/test_v1_host_recovery.py
+      test_v1_checkpoint_runtime.py test_v1_recovery_journal_admission.py
+      test_v1_effect_recovery_evidence.py test_v1_sqlite_storage.py
+      test_v1_sqlite_transitions.py -q
+      146 passed
+  - uv run pytest -q
+      2275 passed, 6 skipped (all six require a disposable
+      YANTRA_FIXTURE_POSTGRES_URL; no live-PostgreSQL claim made)
+  - uv run ruff check on host.py, sqlite.py and the host test: passed
+  - uv run ruff format --check: passed after formatting the test
+  - uv run pyright on host.py, sqlite.py and the host test:
+      0 errors, 0 warnings, 0 informations
+
+Limitations
+
+  - `compose_recovery` still accepts explicit lifecycle/evidence ports for
+    compatibility. The host cannot prove an injected port is bound to its own
+    storage; the host-created default is the verified path.
+  - The checkpoint runtime is still composed by the embedder from
+    `host.storage.artifacts` plus its retention policy, because retention and
+    the protected-boundary access terms are host inputs. `LocalHost` does not
+    auto-create the checkpoint store or its artifact root directory.
+  - `current_evidence` (approvals/references/settlements) still requires
+    explicit injection; without it the fail-closed empty reader applies.
+  - `read_run_state` reports `CREATED` for a run with no committed
+    `run_state` row, mirroring the transition path; recovery policy then
+    refuses it as nonterminal. A missing run row is `RecordNotFoundError`.
+  - No migration, staging, commit, push, deploy or network reconciliation was
+    performed. Other-worker files (`sqlite_restore*`, their tests and
+    `sqlite-backup.md`) were not read for behaviour or modified.
+
+LANE NOTES
+
+  - Host lane now owns scoped SQLite lifecycle and bounded journal reads;
+    recovery composition no longer depends on embedding adapters for them.
+  - Follow-up still open: current-evidence reader, production reconciliation
+    verifier, and automatic checkpoint-runtime/root composition if desired.
+  - `LocalHost.open` artifact opt-in is explicit and default-off; memory mode
+    and clock/root mismatch fail closed before storage acquisition.
+
+session_id: local-191012fc5e1ef4ea1121ff1251854e0f7bdd512008c7bc6e371d3d982ca7a7f7
+EXIT=0

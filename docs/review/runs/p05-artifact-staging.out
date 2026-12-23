@@ -1,0 +1,577 @@
+FORCE lane artifact-persistence fresh session (new lane)
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -0,0 +1,995 @@
+│ +"""Content-addressed artifact byte staging and atomic publication (dream_build.md §12.1, §12.8).
+│ +
+│ +Scope
+│ +-----
+│ +This module implements the private filesystem half of the approved artifact
+│ +transaction protocol:
+│ +
+│ +* bytes are written to a uniquely named staging file inside a private
+│ +  directory that is a child of the trusted artifact root, so staging and
+│ +  publication share one volume;
+│ +* the written size and SHA-256 digest are validated against the declared
+│ +  values, the file is flushed with ``fsync``, and only then is it published by
+│ +  one atomic hard link into a content-addressed path
+│ +  (``artifacts/<prefix>/<digest>``);
+│ +* an existing entry at the content address is never overwritten. Before it is
+│ +  treated as a duplicate, its bytes are read back and hashed, and its type,
+│ +  size, device and permissions are checked. Different bytes at the same
+│ +  address are a conflict, not a replace;
+│ +* a concurrent publication of identical bytes is proven the same way, so the
+│ +  losing writer returns a duplicate receipt instead of corrupting the winner;
+│ +* every failure removes the staging file this call created and leaves no
+│ +  published entry.
+│ +
+│ +The result is an internal ``ArtifactByteReceipt`` (digest, size, portable
+│ +content reference and durability facts). There is deliberately no read, list,
+│ +or enumeration API here: a caller can only address bytes through an exact,
+│ +validated digest it already holds, so orphan bytes published before a metadata
+│ +commit cannot be discovered through this module. Metadata commit, lineage,
+│ +leases and orphan sweeping are separate units.
+│ +
+│ +Blocking
+│ +--------
+│ +``ArtifactByteStager.stage`` performs blocking filesystem calls. Call it from a
+│ +worker thread; :func:`stage_artifact_bytes_async` offloads it to the default
+│ +bounded executor for event-loop callers.
+│ +
+│ +Trust boundary
+│ +--------------
+│ +* The artifact root is an operator-chosen absolute path. Its ``(st_dev,
+│ +  st_ino)`` identity is recorded once and revalidated before every operation,
+│ +  so a replaced or remounted root is detected rather than followed.
+│ +* The staging and publication directories are the only children this module
+│ +  creates or opens, both relative to the verified root descriptor with
+│ +  ``O_DIRECTORY | O_NOFOLLOW``. A host that cannot provide dir-relative,
+│ +  no-follow opens and descriptor ``fsync`` fails closed.
+│ +* Staging and publication directories must be on the root's device and must
+│ +  not be group- or world-writable; the root must not be world-writable on
+│ +  POSIX. Files are created ``0600`` with ``O_CREAT | O_EXCL | O_NOFOLLOW``.
+│ +* A digest is accepted only as exactly 64 lowercase hexadecimal characters.
+│ +  The content-address partition is derived from that validated value, so no
+│ +  caller-supplied path, prefix or relative path is ever opened.
+│ +* Publication uses a hard link, which is create-only: it fails if the target
+│ +  already exists and never replaces different bytes. Symlinks and non-regular
+│ +  files at any inspected path are refused, not followed.
+│ +* Error messages are bounded and contain no absolute host path, payload or
+│ +  credential.
+│ +
+│ +What this module deliberately does not claim
+│ +--------------------------------------------
+│ +* No metadata transaction, lineage record, lease, tombstone, retention or
+│ +  orphan sweep is implemented here. Publication happens before the metadata
+│ +  commit by design; a crash between them leaves an orphan that a later sweep
+│ +  must collect after its grace period.
+│ +* It does not encrypt bytes; the specification relies on OS ACLs and volume
+│ +  encryption for the threat models where that is required.
+│ +* Windows and other hosts without verified directory-relative no-follow
+│ +  primitives and descriptor ``fsync`` are rejected, not emulated. macOS is the
+│ +  verified platform; Linux is expected to work but is not claimed here.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import errno as errno_module
+│ +import hashlib
+│ +import os
+│ +import stat as stat_module
+│ +import threading
+│ … omitted 917 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -484,13 +484,12 @@
+│                      os.close(staging_file)
+│
+│                  if partition_fd is None:
+│ -                    created_partition = True
+│                      partition_fd = self._create_partition(blob_fd, digest[:2])
+│ -                    if created_partition:
+│ -                        self._fsync_directory(
+│ -                            blob_fd, "flushing the content-address partition"
+│ -                        )
+│ -                assert partition_fd is not None
+│ +                    self._fsync_directory(blob_fd, "flushing the content-address partition")
+│ +                if partition_fd is None:
+│ +                    raise ArtifactByteIOError(
+│ +                        "the content-address partition could not be opened"
+│ +                    )
+│                  created = self._publish(staging_fd, staging_name, partition_fd, digest, size)
+│                  self._remove_staging(staging_fd, staging_name)
+│                  staging_removed = True
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -486,10 +486,6 @@
+│                  if partition_fd is None:
+│                      partition_fd = self._create_partition(blob_fd, digest[:2])
+│                      self._fsync_directory(blob_fd, "flushing the content-address partition")
+│ -                if partition_fd is None:
+│ -                    raise ArtifactByteIOError(
+│ -                        "the content-address partition could not be opened"
+│ -                    )
+│                  created = self._publish(staging_fd, staging_name, partition_fd, digest, size)
+│                  self._remove_staging(staging_fd, staging_name)
+│                  staging_removed = True
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -928,7 +928,7 @@
+│
+│
+│  def _require_digest(digest: str) -> str:
+│ -    if not isinstance(digest, str) or len(digest) != _DIGEST_LENGTH:
+│ +    if len(digest) != _DIGEST_LENGTH:
+│          raise ArtifactByteInvalidRequestError(
+│              "the artifact digest must be 64 lowercase hexadecimal characters"
+│          )
+│ @@ -940,7 +940,7 @@
+│
+│
+│  def _require_size(size: int, policy: ArtifactBytePolicy) -> int:
+│ -    if not isinstance(size, int) or isinstance(size, bool):
+│ +    if isinstance(size, bool):
+│          raise ArtifactByteInvalidRequestError("expected_size must be an integer")
+│      if not 0 <= size <= policy.max_artifact_bytes:
+│          raise ArtifactByteInvalidRequestError(
+│ tests/unit/test_v1_artifact_bytes.py
+│ @@ -0,0 +1,464 @@
+│ +"""Focused tests for the P05 artifact byte staging and publication primitive.
+│ +
+│ +Every fixture works inside pytest's temporary directory. Filesystem failures
+│ +and publication races are injected through the module's private seams, so no
+│ +host-wide stress, real artifact store or arbitrary path is touched.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import errno
+│ +import hashlib
+│ +import os
+│ +import stat as stat_module
+│ +from pathlib import Path
+│ +
+│ +import pytest
+│ +
+│ +import yantra.storage.artifact_bytes as artifact_bytes_module
+│ +from yantra.storage.artifact_bytes import (
+│ +    ARTIFACT_DIGEST_LENGTH,
+│ +    ArtifactByteConflictError,
+│ +    ArtifactByteDigestMismatchError,
+│ +    ArtifactByteInsufficientSpaceError,
+│ +    ArtifactByteInvalidRequestError,
+│ +    ArtifactByteIOError,
+│ +    ArtifactBytePathRejectedError,
+│ +    ArtifactBytePolicy,
+│ +    ArtifactByteSizeMismatchError,
+│ +    ArtifactByteStager,
+│ +    ArtifactByteStateError,
+│ +    artifact_byte_capabilities,
+│ +    stage_artifact_bytes_async,
+│ +)
+│ +
+│ +SAMPLE = b"yantra artifact bytes: immutable, content addressed, flushed"
+│ +SAMPLE_DIGEST = hashlib.sha256(SAMPLE).hexdigest()
+│ +
+│ +
+│ +def _digest(data: bytes) -> str:
+│ +    return hashlib.sha256(data).hexdigest()
+│ +
+│ +
+│ +def _store(tmp_path: Path) -> Path:
+│ +    root = tmp_path / "store"
+│ +    root.mkdir(mode=0o700)
+│ +    return root
+│ +
+│ +
+│ +def _entries(directory: Path) -> set[str]:
+│ +    return {entry.name for entry in directory.iterdir()}
+│ +
+│ +
+│ +def _blob_path(root: Path, digest: str) -> Path:
+│ +    return root / "artifacts" / digest[:2] / digest
+│ +
+│ +
+│ +def _mode(path: Path) -> int:
+│ +    return stat_module.S_IMODE(os.stat(path).st_mode)
+│ +
+│ +
+│ +def _precreate_partition(root: Path, digest: str) -> Path:
+│ +    partition = root / "artifacts" / digest[:2]
+│ +    partition.mkdir(mode=0o700, parents=True)
+│ +    return partition
+│ +
+│ +
+│ +def test_stages_private_bytes_and_publishes_at_the_content_address(tmp_path: Path) -> None:
+│ +    root = _store(tmp_path)
+│ +    stager = ArtifactByteStager.open(root)
+│ +    receipt = stager.stage(SAMPLE, expected_digest=SAMPLE_DIGEST, expected_size=len(SAMPLE))
+│ +
+│ +    assert receipt.digest == SAMPLE_DIGEST
+│ +    assert receipt.size_bytes == len(SAMPLE)
+│ +    assert receipt.content_ref == f"artifacts/{SAMPLE_DIGEST[:2]}/{SAMPLE_DIGEST}"
+│ +    assert receipt.deduplicated is False
+│ +    assert receipt.file_fsynced is True
+│ +    assert receipt.directory_fsynced is True
+│ +
+│ … omitted 386 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_artifact_bytes.py
+│ @@ -17,7 +17,6 @@
+│
+│  import yantra.storage.artifact_bytes as artifact_bytes_module
+│  from yantra.storage.artifact_bytes import (
+│ -    ARTIFACT_DIGEST_LENGTH,
+│      ArtifactByteConflictError,
+│      ArtifactByteDigestMismatchError,
+│      ArtifactByteInsufficientSpaceError,
+│ tests/unit/test_v1_artifact_bytes.py
+│ @@ -149,7 +149,7 @@
+│          SAMPLE_DIGEST.upper(),
+│          SAMPLE_DIGEST[:-2] + "..",
+│          SAMPLE_DIGEST[:-1] + "/",
+│ -        "g" * ARTIFACT_DIGEST_LENGTH,
+│ +        "g" * 64,
+│      ],
+│  )
+│  def test_invalid_digest_forms_are_refused_before_any_filesystem_work(
+│ tests/unit/test_v1_artifact_bytes.py
+│ @@ -441,17 +441,18 @@
+│      assert any(stat_module.S_ISDIR(mode) for mode in flushed_modes)
+│
+│
+│ -def test_async_wrapper_offloads_the_blocking_stage(tmp_path: Path) -> None:
+│ -    root = _store(tmp_path)
+│ -    with ArtifactByteStager.open(root) as stager:
+│ -        receipt = await_stage = stage_artifact_bytes_async(
+│ +async def test_async_wrapper_offloads_the_blocking_stage(tmp_path: Path) -> None:
+│ +    root = _store(tmp_path)
+│ +    with ArtifactByteStager.open(root) as stager:
+│ +        receipt = await stage_artifact_bytes_async(
+│              stager,
+│              SAMPLE,
+│              expected_digest=SAMPLE_DIGEST,
+│              expected_size=len(SAMPLE),
+│          )
+│ -        assert receipt is not None
+│ -        assert await_stage is not None
+│ +    assert receipt.digest == SAMPLE_DIGEST
+│ +    assert receipt.deduplicated is False
+│ +    assert _blob_path(root, SAMPLE_DIGEST).read_bytes() == SAMPLE
+│
+│
+│  def test_host_capabilities_are_probed_not_assumed() -> None:
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -273,8 +273,10 @@
+│  def artifact_byte_capabilities() -> ArtifactByteCapabilities:
+│      """Report the host primitives this module requires.
+│
+│ -    Every flag is a direct capability probe; nothing is assumed from the
+│ -    platform name.
+│ +    Directory-relative, no-follow and hard-link support are probed through
+│ +    ``os.supports_dir_fd``. ``os.fsync`` is a descriptor-only function, so it is
+│ +    never listed in ``supports_fd``; availability is probed directly and an
+│ +    actual flush failure still raises instead of being ignored.
+│      """
+│      return ArtifactByteCapabilities(
+│          dir_relative=(
+│ @@ -285,7 +287,7 @@
+│          ),
+│          no_follow=hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"),
+│          hard_link=os.link in os.supports_dir_fd,
+│ -        descriptor_fsync=os.fsync in os.supports_fd,
+│ +        descriptor_fsync=hasattr(os, "fsync"),
+│      )
+│
+│
+│ docs/architecture/artifact-byte-staging.md
+│ @@ -0,0 +1,263 @@
+│ +# Artifact Byte Staging and Publication
+│ +
+│ +Status: implemented and tested as a standalone primitive. No runtime path
+│ +stages artifacts yet; metadata commit, lineage, leases, orphan sweeping,
+│ +tombstones and backup manifests remain separate units.
+│ +
+│ +This module implements the filesystem half of the approved artifact
+│ +transaction protocol (dream_build.md §12.1 and §12.8):
+│ +
+│ +> write temp file under protected same-volume directory, validate digest and
+│ +> size, flush/fsync, atomic rename to content-addressed location, then commit
+│ +> metadata/reference with lineage and state. Never expose before metadata
+│ +> commit.
+│ +
+│ +and the durability requirement that artifact bytes "live in protected
+│ +workspace storage with metadata in DB, atomic rename and orphan cleanup".
+│ +
+│ +`yantra.storage.artifact_bytes` provides that primitive and nothing else: it
+│ +does not write metadata, expose a read or list API, lease, sweep, delete,
+│ +encrypt or back up.
+│ +
+│ +## Content layout
+│ +
+│ +The caller supplies one operator-chosen absolute root. The stager records its
+│ +`(st_dev, st_ino)` identity and creates two private children:
+│ +
+│ +```
+│ +<root>/
+│ +  .staging/                           # private staging, mode 0700
+│ +    .stage-<uuid>.partial             # one write, mode 0600, never exposed
+│ +  artifacts/                          # published content, mode 0700
+│ +    <first two hex digits>/           # partition, mode 0700
+│ +      <64-character lowercase hex>    # immutable artifact bytes, mode 0600
+│ +```
+│ +
+│ +Both directories are children of the root, so staging and publication are
+│ +always on the same device. The content-address partition and file name are
+│ +derived entirely from the validated digest; no caller-supplied path or prefix
+│ +is ever opened.
+│ +
+│ +## Public surface
+│ +
+│ +```python
+│ +from yantra.storage.artifact_bytes import (
+│ +    ArtifactBytePolicy,
+│ +    ArtifactByteStager,
+│ +    stage_artifact_bytes_async,
+│ +)
+│ +
+│ +policy = ArtifactBytePolicy(max_artifact_bytes=8 * 1024 * 1024)
+│ +with ArtifactByteStager.open("/var/lib/yantra/artifacts", policy=policy) as stager:
+│ +    receipt = stager.stage(
+│ +        payload,
+│ +        expected_digest="<64 lowercase hex characters>",
+│ +        expected_size=len(payload),
+│ +    )
+│ +```
+│ +
+│ +The call is blocking. Event-loop callers use the async wrapper, which runs it
+│ +on the default bounded thread pool:
+│ +
+│ +```python
+│ +receipt = await stage_artifact_bytes_async(
+│ +    stager, payload, expected_digest=digest, expected_size=len(payload)
+│ +)
+│ +```
+│ +
+│ +`ArtifactByteReceipt` is internal evidence for the later metadata commit:
+│ +
+│ +| Field | Meaning |
+│ +|---|---|
+│ +| `digest` | the validated SHA-256 content address |
+│ +| `size_bytes` | the validated byte count |
+│ +| `content_ref` | portable `/`-separated reference (`artifacts/<prefix>/<digest>`) |
+│ +| `deduplicated` | true when proven identical bytes already existed |
+│ +| `file_fsynced` | the artifact file was flushed before the receipt |
+│ +| `directory_fsynced` | the publication directory entry was flushed |
+│ +
+│ … omitted 185 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/artifact-byte-staging.md
+│ @@ -93,7 +93,7 @@
+│    Prove -->|"different bytes"| Conflict["Reject; never overwrite"]
+│    Present -->|"no"| Stage["Create O_EXCL staging file (0600)"]
+│    Stage --> Write["Write bounded chunks, hash while writing"]
+│ -  Write --> Validate{"Writen size and digest match?"}
+│ +  Write --> Validate{"Written size and digest match?"}
+│    Validate -->|"no"| Cleanup["Unlink staging; raise"]
+│    Validate -->|"yes"| Fsync["fsync staged file"]
+│    Fsync --> Link["Atomic hard link into content address"]
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -525,7 +525,7 @@
+│              raise ArtifactBytePathRejectedError("the artifact root was replaced by a symlink")
+│          if not stat_module.S_ISDIR(observed.st_mode):
+│              raise ArtifactByteChangedError("the artifact root is no longer a directory")
+│ -        if os.name == "posix" and observed.st_mode & _PRIVATE_WRITE_BITS == _PRIVATE_WRITE_BITS:
+│ +        if os.name == "posix" and observed.st_mode & _PRIVATE_WRITE_BITS:
+│              raise ArtifactBytePathRejectedError("the artifact root became group or world writable")
+│          if (int(observed.st_dev), int(observed.st_ino)) != (
+│              self._identity.device,
+│ @@ -610,7 +610,7 @@
+│              )
+│          if int(observed.st_dev) != self._identity.device:
+│              raise ArtifactByteChangedError("the content-address partition is on a different volume")
+│ -        if observed.st_mode & _PRIVATE_WRITE_BITS == _PRIVATE_WRITE_BITS:
+│ +        if observed.st_mode & _PRIVATE_WRITE_BITS:
+│              raise ArtifactBytePathRejectedError(
+│                  "the content-address partition is group or world writable"
+│              )
+│ @@ -660,7 +660,7 @@
+│              raise ArtifactBytePathRejectedError("the content-addressed path is not a regular file")
+│          if int(observed.st_dev) != self._identity.device:
+│              raise ArtifactByteChangedError("the content-addressed path is on a different volume")
+│ -        if observed.st_mode & _PRIVATE_WRITE_BITS == _PRIVATE_WRITE_BITS:
+│ +        if observed.st_mode & _PRIVATE_WRITE_BITS:
+│              raise ArtifactBytePathRejectedError(
+│                  "existing artifact bytes are group or world writable"
+│              )
+│ @@ -785,7 +785,7 @@
+│          raise ArtifactBytePathRejectedError("the artifact root must not be a symlink")
+│      if not stat_module.S_ISDIR(observed.st_mode):
+│          raise ArtifactBytePathRejectedError("the artifact root must be a directory")
+│ -    if os.name == "posix" and observed.st_mode & _PRIVATE_WRITE_BITS == _PRIVATE_WRITE_BITS:
+│ +    if os.name == "posix" and observed.st_mode & _PRIVATE_WRITE_BITS:
+│          raise ArtifactBytePathRejectedError("the artifact root must not be world-writable")
+│      return DirectoryIdentity(int(observed.st_dev), int(observed.st_ino))
+│
+│ @@ -816,7 +816,7 @@
+│          raise ArtifactBytePathRejectedError(f"the {name} entry must be a directory")
+│      if int(observed.st_dev) != device:
+│          raise ArtifactByteChangedError(f"the {name} directory is on a different volume")
+│ -    if observed.st_mode & _PRIVATE_WRITE_BITS == _PRIVATE_WRITE_BITS:
+│ +    if observed.st_mode & _PRIVATE_WRITE_BITS:
+│          raise ArtifactBytePathRejectedError(
+│              f"the {name} directory must not be group or world writable"
+│          )
+│ @@ -846,7 +846,7 @@
+│          observed = _fstat(fd)
+│          if not stat_module.S_ISDIR(observed.st_mode):
+│              raise ArtifactByteChangedError(f"{context} failed: the path is not a directory")
+│ -        if observed.st_mode & _PRIVATE_WRITE_BITS == _PRIVATE_WRITE_BITS:
+│ +        if observed.st_mode & _PRIVATE_WRITE_BITS:
+│              raise ArtifactBytePathRejectedError(
+│                  f"{context} failed: the directory is group or world writable"
+│              )
+│ tests/unit/test_v1_artifact_bytes.py
+│ @@ -379,14 +379,28 @@
+│
+│
+│  @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+│ -def test_world_writable_root_is_rejected(tmp_path: Path) -> None:
+│ -    root = _store(tmp_path)
+│ -    os.chmod(root, 0o777)
+│ +@pytest.mark.parametrize("mode", [0o777, 0o770, 0o772])
+│ +def test_group_or_world_writable_root_is_rejected(tmp_path: Path, mode: int) -> None:
+│ +    root = _store(tmp_path)
+│ +    os.chmod(root, mode)
+│      try:
+│          with pytest.raises(ArtifactBytePathRejectedError):
+│              ArtifactByteStager.open(root)
+│      finally:
+│          os.chmod(root, 0o700)
+│ +
+│ +
+│ +@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+│ +def test_group_writable_private_directory_is_rejected(tmp_path: Path) -> None:
+│ +    root = _store(tmp_path)
+│ +    staging = root / ".staging"
+│ +    staging.mkdir()
+│ +    os.chmod(staging, 0o770)
+│ +    try:
+│ +        with pytest.raises(ArtifactBytePathRejectedError):
+│ +            ArtifactByteStager.open(root)
+│ +    finally:
+│ +        os.chmod(staging, 0o700)
+│
+│
+│  def test_closed_stager_refuses_further_staging(tmp_path: Path) -> None:
+│ docs/architecture/artifact-byte-staging.md
+│ @@ -238,7 +238,9 @@
+│  * pre-existing different bytes and wrong-size bytes refused without overwrite;
+│  * symlinked content address, symlinked root and symlinked private directories
+│    rejected without following, and a directory at the content address rejected;
+│ -* relative and world-writable roots rejected;
+│ +* relative and group- or world-writable roots (including group-write-only and
+│ +  other-write-only modes) rejected, and a group-writable private directory
+│ +  rejected;
+│  * closed-stager refusal;
+│  * recorded `fsync` calls covering both the artifact file and a directory;
+│  * the async wrapper offloading a successful stage.
+│ docs/architecture/artifact-byte-staging.md
+│ @@ -245,7 +245,7 @@
+│  * recorded `fsync` calls covering both the artifact file and a directory;
+│  * the async wrapper offloading a successful stage.
+│
+│ -The suite is 29 focused cases. Run with:
+│ +The suite is 32 focused cases. Run with:
+│
+│  ```bash
+│  uv run pytest tests/unit/test_v1_artifact_bytes.py
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -44,8 +44,8 @@
+│    ``O_DIRECTORY | O_NOFOLLOW``. A host that cannot provide dir-relative,
+│    no-follow opens and descriptor ``fsync`` fails closed.
+│  * Staging and publication directories must be on the root's device and must
+│ -  not be group- or world-writable; the root must not be world-writable on
+│ -  POSIX. Files are created ``0600`` with ``O_CREAT | O_EXCL | O_NOFOLLOW``.
+│ +  not be group- or world-writable; the root must also be private on POSIX.
+│ +  Files are created ``0600`` with ``O_CREAT | O_EXCL | O_NOFOLLOW``.
+│  * A digest is accepted only as exactly 64 lowercase hexadecimal characters.
+│    The content-address partition is derived from that validated value, so no
+│    caller-supplied path, prefix or relative path is ever opened.
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -786,7 +786,9 @@
+│      if not stat_module.S_ISDIR(observed.st_mode):
+│          raise ArtifactBytePathRejectedError("the artifact root must be a directory")
+│      if os.name == "posix" and observed.st_mode & _PRIVATE_WRITE_BITS:
+│ -        raise ArtifactBytePathRejectedError("the artifact root must not be world-writable")
+│ +        raise ArtifactBytePathRejectedError(
+│ +            "the artifact root must not be group or world writable"
+│ +        )
+│      return DirectoryIdentity(int(observed.st_dev), int(observed.st_ino))
+│
+│
+│ docs/architecture/artifact-byte-staging.md
+│ @@ -147,8 +147,8 @@
+│    at any component is rejected rather than followed.
+│  * **Private permissions.** The staging and store directories, and every
+│    partition, are created `0700` and must not be group- or world-writable; the
+│ -  root must not be world-writable on POSIX. Artifact and staging files are
+│ -  created `0600` with `O_CREAT | O_EXCL | O_NOFOLLOW`.
+│ +  root must also be private on POSIX. Artifact and staging files are created
+│ +  `0600` with `O_CREAT | O_EXCL | O_NOFOLLOW`.
+│  * **Digest-only addressing.** The digest must be exactly 64 lowercase
+│    hexadecimal characters. The partition and file name are derived from it, so
+│    absolute paths, `..`, prefixes and separators cannot enter filesystem calls.
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -900,7 +900,15 @@
+│
+│
+│  def _as_payload(payload: bytes | bytearray | memoryview) -> memoryview:
+│ -    view = payload if isinstance(payload, memoryview) else memoryview(payload)
+│ +    if isinstance(payload, memoryview):
+│ +        view = payload
+│ +    else:
+│ +        try:
+│ +            view = memoryview(payload)
+│ +        except TypeError:
+│ +            raise ArtifactByteInvalidRequestError(
+│ +                "the payload must be a contiguous byte buffer"
+│ +            ) from None
+│      if not view.contiguous:
+│          raise ArtifactByteInvalidRequestError("the payload must be a contiguous byte buffer")
+│      if view.ndim != 1 or view.itemsize != 1:
+Task complete on the staging half only. No commit made.
+
+Changed files (all new; nothing else touched — `dream_build.md` and the concurrent lanes' working-tree changes left exactly as found):
+
+  src/yantra/storage/artifact_bytes.py
+  tests/unit/test_v1_artifact_bytes.py
+  docs/architecture/artifact-byte-staging.md
+
+What was implemented
+- Private same-volume staging under `<root>/.staging` (`0700` dirs, `0600` files, hidden `.stage-<uuid>.partial` names), with root/staging/store/partition identities recorded and revalidated via `O_DIRECTORY|O_NOFOLLOW` dir-fd opens.
+- Chunked write with streaming SHA-256 and byte count, declared size/digest validation, required file `fsync`, then one create-only `os.link` into `artifacts/<digest[:2]>/<digest>`; partition entry and staging-dir entries flushed before the receipt. Blocking API plus `stage_artifact_bytes_async` (`asyncio.to_thread`).
+- Dedupe only after proof: existing bytes are type/size/device/permission checked, opened `O_NOFOLLOW`, fully re-hashed, and flushed. Same-digest concurrent publication is proven the same way; different bytes raise conflict and are never overwritten. Any failure unlinks only the staging file from that call.
+- `ArtifactByteReceipt` (digest, size, portable `content_ref`, `deduplicated`, `file_fsynced`, `directory_fsynced`). No read/list/sweep API.
+- Policies: per-artifact byte cap (64 MiB default, 1 GiB ceiling), bounded write/read chunks, digest must be exactly 64 lowercase hex characters so the partition path is derived, never supplied.
+
+Verification actually run (macOS arm64 26.5.1, CPython 3.12.15)
+- `uv run pytest tests/unit/test_v1_artifact_bytes.py -q` → 32 passed
+- `uv run pytest -q` (full suite, final state) → 1736 passed
+- `uv run ruff check src/yantra/storage/artifact_bytes.py tests/unit/test_v1_artifact_bytes.py` → All checks passed
+- `uv run ruff format --check ...` → 2 files already formatted
+- `uv run pyright src/yantra/storage/artifact_bytes.py` → 0 errors, 0 warnings
+
+Tests cover: private staging and publication, empty artifact, size/digest mismatch (including pre-write rejection), invalid digest forms (empty/short/uppercase/`..`/separator/non-hex), scripted short write + ENOSPC cleanup, scripted file-fsync failure cleanup, deterministic concurrent identical publication (dedupe) and different publication (conflict, winner intact), pre-existing wrong-bytes/wrong-size refusal, symlinked blob/root/private dirs and non-regular blob refusal, relative and group-/world-writable roots, closed stager, recorded file+directory fsyncs, and the async wrapper.
+
+Assumptions taken conservatively
+- Root is operator-supplied and trusted; callers supply only digest and size, so no arbitrary host path enters a filesystem call.
+- Hard link is used for publication because it is create-only; a filesystem without dir-relative link support fails closed rather than falling back to a replacing rename.
+- Group- or world-writable root/private directories are refused (stricter reading of "protected directory").
+- Dedupe flushes the existing file and directory so a duplicate receipt carries the same durability evidence as a fresh publication.
+- Windows/other hosts lacking the primitives are rejected (`ArtifactByteUnsupportedError`); no parity claim. Linux untested. Bytes unencrypted.
+- Artifacts are held in memory for hashing and bounded by policy; zero-byte artifacts are valid.
+
+LANE NOTES for orchestrator
+- Layout contract for the metadata lane: `content_ref = artifacts/<first two digest hex>/<digest>`, digest = 64 lowercase hex SHA-256. Receipt is the only handle; orphan sweep can identify `.staging/.stage-*.partial` and content-addressed entries with no metadata row, but must not use this module to enumerate (by design it has no list/read API).
+- A directory-fsync failure after a successful link intentionally does not delete the entry (it may be shared with a concurrent winner); the call raises and the entry is left for the orphan sweep.
+- Pre-existing observation outside this scope: `src/yantra/tools/workspace.py:198-199` computes `fsync_file`/`fsync_directory` as `os.fsync in os.supports_fd`, which is always False because `fsync` is descriptor-only and not listed in `supports_fd`. That module still calls `os.fsync` and reports the real per-call result, so it is a capability-report inaccuracy, not a write-path bug. Worth a separate review task.
+- No PROGRESS.md or plan edits were made; only the three scoped files were created.
+
+session_id: local-8afea5247585fb93ccfc57c4bee9b7f17a40f3df113bb188fd8ce0c4ecc41956
+EXIT=0

@@ -1,0 +1,254 @@
+│ src/yantra/core/lineage.py
+│ @@ -7,6 +7,7 @@
+│
+│  from __future__ import annotations
+│
+│ +import re
+│  from collections.abc import Sequence
+│  from dataclasses import dataclass
+│  from datetime import datetime
+│ src/yantra/core/lineage.py
+│ @@ -20,6 +20,9 @@
+│  _TERM_PATTERN = r"^[a-z][a-z0-9_.:-]{0,63}$"
+│  _DIGEST_PATTERN = r"^[0-9a-f]{32,128}$"
+│  _MEDIA_TYPE_PATTERN = r"^[a-z][a-z0-9.+-]{0,63}/[A-Za-z0-9.+-]{1,127}$"
+│ +
+│ +_IDENTIFIER_PATTERN_RE = re.compile(_IDENTIFIER_PATTERN)
+│ +_TERM_PATTERN_RE = re.compile(_TERM_PATTERN)
+│
+│  MAX_SOURCES = 32
+│  MAX_PURPOSES = 16
+│ tests/unit/test_v1_lineage.py
+│ @@ -143,7 +143,7 @@
+│          Classification.CREDENTIAL,
+│      ]
+│      observed = []
+│ -    for left, right in zip(order, order[1:], strict=True):
+│ +    for left, right in zip(order, order[1:]):
+│          observed.append(derive_lineage([_source(classification=left), _source(classification=right)]).classification)
+│          observed.append(derive_lineage([_source(classification=right), _source(classification=left)]).classification)
+│      assert observed == [Classification.USER_PRIVATE, Classification.USER_PRIVATE,
+│ tests/unit/test_v1_lineage.py
+│ @@ -161,9 +161,14 @@
+│      with pytest.raises(LineageDerivationError):
+│          derive_lineage(crowded)
+│
+│ -    too_many_dependencies = tuple(f"dep-{index}" for index in range(MAX_DEPENDENCIES + 1))
+│ -    with pytest.raises(LineageDerivationError):
+│ -        derive_lineage([_source(deletion_dependency_ids=too_many_dependencies)])
+│ +    too_many_dependencies = tuple(f"dep-{index}" for index in range(MAX_DEPENDENCIES))
+│ +    with pytest.raises(LineageDerivationError):
+│ +        derive_lineage(
+│ +            [
+│ +                _source(deletion_dependency_ids=too_many_dependencies),
+│ +                _source(source_ref="document-2", deletion_dependency_ids=too_many_dependencies),
+│ +            ]
+│ +        )
+│
+│      with pytest.raises(LineageDerivationError):
+│          derive_lineage([_source(), _source(provider_policy_version=8)])
+│ tests/unit/test_v1_lineage.py
+│ @@ -270,9 +270,19 @@
+│      assert denied.allowed is False
+│      assert DenialReason.STALE_AUTHORIZATION in denied.reasons
+│
+│ -    # Replaying the old snapshot after revocation cannot resurrect authority.
+│ +    # Replaying the pinned epoch against the revoked live epoch stays denied.
+│      assert _decide(revoked) is False
+│ -    assert _decide(pinned) is False
+│ +    replay = authorize_lineage_access(
+│ +        lineage,
+│ +        purpose="retrieval",
+│ +        destination="model",
+│ +        surface=DisclosureSurface.MODEL,
+│ +        snapshot=_epoch(grant_version=2),
+│ +        current=revoked,
+│ +        now=NOW,
+│ +    )
+│ +    assert replay.allowed is False
+│ +    assert replay.reasons == (DenialReason.STALE_AUTHORIZATION,)
+│
+│      # Policy and resource-ceiling changes invalidate the pinned epoch too.
+│      assert _decide(_epoch(policy_version=8)) is False
+│ tests/unit/test_v1_lineage.py
+│ @@ -162,11 +162,12 @@
+│          derive_lineage(crowded)
+│
+│      too_many_dependencies = tuple(f"dep-{index}" for index in range(MAX_DEPENDENCIES))
+│ +    extra_dependencies = tuple(f"extra-{index}" for index in range(MAX_DEPENDENCIES))
+│      with pytest.raises(LineageDerivationError):
+│          derive_lineage(
+│              [
+│                  _source(deletion_dependency_ids=too_many_dependencies),
+│ -                _source(source_ref="document-2", deletion_dependency_ids=too_many_dependencies),
+│ +                _source(source_ref="document-2", deletion_dependency_ids=extra_dependencies),
+│              ]
+│          )
+│
+│ tests/unit/test_v1_lineage.py
+│ @@ -206,16 +206,7 @@
+│  def test_expiry_is_aware_and_exact_deadline_denies() -> None:
+│      with pytest.raises(ValidationError):
+│          _source(expires_at=datetime(2026, 1, 1, 12, 0))
+│ -    with pytest.raises(ValidationError):
+│ -        authorize_lineage_access(
+│ -            _source(),
+│ -            purpose="chat",
+│ -            destination="local",
+│ -            surface=DisclosureSurface.LOCAL,
+│ -            snapshot=_epoch(),
+│ -            current=_epoch(),
+│ -            now=datetime(2026, 1, 1, 12, 0),
+│ -        )
+│ +    with pytest.raises(ValueError, match="timezone-aware"):
+│
+│      derived = derive_lineage([_source(expires_at=EARLY)])
+│      at_deadline = authorize_lineage_access(
+│ tests/unit/test_v1_lineage.py
+│ @@ -207,8 +207,15 @@
+│      with pytest.raises(ValidationError):
+│          _source(expires_at=datetime(2026, 1, 1, 12, 0))
+│      with pytest.raises(ValueError, match="timezone-aware"):
+│ -
+│ -    derived = derive_lineage([_source(expires_at=EARLY)])
+│ +        authorize_lineage_access(
+│ +            _source(),
+│ +            purpose="chat",
+│ +            destination="local",
+│ +            surface=DisclosureSurface.LOCAL,
+│ +            snapshot=_epoch(),
+│ +            current=_epoch(),
+│ +            now=datetime(2026, 1, 1, 12, 0),
+│ +        )
+│      at_deadline = authorize_lineage_access(
+│          derived,
+│          purpose="chat",
+│ tests/unit/test_v1_lineage.py
+│ @@ -216,6 +216,8 @@
+│              current=_epoch(),
+│              now=datetime(2026, 1, 1, 12, 0),
+│          )
+│ +
+│ +    derived = derive_lineage([_source(expires_at=EARLY)])
+│      at_deadline = authorize_lineage_access(
+│          derived,
+│          purpose="chat",
+│ tests/unit/test_v1_lineage.py
+│ @@ -3,6 +3,7 @@
+│  from __future__ import annotations
+│
+│  from datetime import UTC, datetime, timedelta
+│ +from itertools import pairwise
+│
+│  import pytest
+│  from pydantic import ValidationError
+│ tests/unit/test_v1_lineage.py
+│ @@ -143,7 +143,7 @@
+│          Classification.CREDENTIAL,
+│      ]
+│      observed = []
+│ -    for left, right in zip(order, order[1:]):
+│ +    for left, right in pairwise(order):
+│          observed.append(
+│              derive_lineage(
+│                  [_source(classification=left), _source(classification=right)]
+│ tests/unit/test_v1_lineage.py
+│ @@ -3,6 +3,7 @@
+│  from __future__ import annotations
+│
+│  from datetime import UTC, datetime, timedelta
+│ +from itertools import pairwise
+│
+│  import pytest
+│  from pydantic import ValidationError
+│ src/yantra/core/lineage.py
+│ @@ -174,10 +174,10 @@
+│      deletion_dependency_ids: tuple[str, ...]
+│
+│
+│ -def _intersect(sources: Sequence[Lineage], attribute: str) -> tuple[str, ...]:
+│ -    common = set(getattr(sources[0], attribute))
+│ -    for source in sources[1:]:
+│ -        common &= set(getattr(source, attribute))
+│ +def _intersect(declarations: Sequence[tuple[str, ...]]) -> tuple[str, ...]:
+│ +    common = set(declarations[0])
+│ +    for declared in declarations[1:]:
+│ +        common &= set(declared)
+│      return tuple(sorted(common))
+│
+│
+│ src/yantra/core/lineage.py
+│ @@ -230,8 +230,8 @@
+│              (record.classification for record in records),
+│              key=classification_rank,
+│          ),
+│ -        purposes=_intersect(records, "purposes"),
+│ -        destinations=_intersect(records, "destinations"),
+│ +        purposes=_intersect([record.purposes for record in records]),
+│ +        destinations=_intersect([record.destinations for record in records]),
+│          provider_policy_version=records[0].provider_policy_version,
+│          expires_at=min(expiries) if expiries else None,
+│          deletion_dependency_ids=dependencies,
+│ src/yantra/core/lineage.py
+│ @@ -187,7 +187,7 @@
+│          raise LineageDerivationError("derivation requires at least one source")
+│      if len(records) > MAX_SOURCES:
+│          raise LineageDerivationError(f"at most {MAX_SOURCES} sources may be derived")
+│ -    if any(not isinstance(record, Lineage) for record in records):
+│ +    if any(not isinstance(record, Lineage) for record in records):  # pyright: ignore[reportUnnecessaryIsInstance]
+│          raise TypeError("lineage sources must be Lineage records")
+│
+│      owners = {record.owner_id for record in records}
+│ src/yantra/core/lineage.py
+│ @@ -348,7 +348,7 @@
+│      now: datetime,
+│  ) -> AccessDecision:
+│      """Decide disclosure against asserted live policy and the pinned epoch."""
+│ -    if not isinstance(lineage, (Lineage, DerivedLineage)):
+│ +    if not isinstance(lineage, (Lineage, DerivedLineage)):  # pyright: ignore[reportUnnecessaryIsInstance]
+│          raise TypeError("lineage authority requires a Lineage or DerivedLineage")
+│      if now.tzinfo is None:
+│          raise ValueError("now must be timezone-aware")
+│ src/yantra/core/lineage.py
+│ @@ -187,8 +187,6 @@
+│          raise LineageDerivationError("derivation requires at least one source")
+│      if len(records) > MAX_SOURCES:
+│          raise LineageDerivationError(f"at most {MAX_SOURCES} sources may be derived")
+│ -    if any(not isinstance(record, Lineage) for record in records):  # pyright: ignore[reportUnnecessaryIsInstance]
+│ -        raise TypeError("lineage sources must be Lineage records")
+│
+│      owners = {record.owner_id for record in records}
+│      if len(owners) != 1:
+│ src/yantra/core/lineage.py
+│ @@ -335,6 +335,12 @@
+│          return self
+│
+│
+│ +def _require_lineage(lineage: object) -> Lineage | DerivedLineage:
+│ +    if isinstance(lineage, Lineage) or isinstance(lineage, DerivedLineage):
+│ +        return lineage
+│ +    raise TypeError("lineage authority requires a Lineage or DerivedLineage")
+│ +
+│ +
+│  def authorize_lineage_access(
+│      lineage: Lineage | DerivedLineage,
+│      *,
+│ @@ -346,8 +352,7 @@
+│      now: datetime,
+│  ) -> AccessDecision:
+│      """Decide disclosure against asserted live policy and the pinned epoch."""
+│ -    if not isinstance(lineage, (Lineage, DerivedLineage)):  # pyright: ignore[reportUnnecessaryIsInstance]
+│ -        raise TypeError("lineage authority requires a Lineage or DerivedLineage")
+│ +    _require_lineage(lineage)
+│      if now.tzinfo is None:
+│          raise ValueError("now must be timezone-aware")
+│
+Implemented §3.4 in src/yantra/core/lineage.py: Lineage:135, derived aggregate/intersections:184-293, PayloadRef:296, ConfigEpoch:308, fail-closed decision:321-380; contract docs/specifications/lineage-contract.md; tests/unit/test_v1_lineage.py:65 and :259 (conflicts, exact expiry, unknown, cross-owner, over-limit, credential order, replay).
+Red: 1 collection error (ModuleNotFoundError) in /tmp/verif_red against the final test file; green: 8 passed, 0 failed.
+Checks: ruff check + format --check clean on both changed Python files; pyright strict on lineage.py 0 errors (run against pydantic 2.14.4); pytest run under a 3.11 shim package because the repo requires 3.12.
+Skipped: `uv sync --locked` and `uv run pytest tests/unit/test_v1_lineage.py` — uv absent from PATH and managed CPython 3.12 download fails DNS (github blocked); repo `.venv` is a broken macOS venv. Full-suite pytest not run for the same 3.12 blocker.
+Assumptions: repo mounted at /workspace (host path is `/Users/rishitsingh/Coding /Yantra`); mixed local/account and conflicting provider_policy_version derive to `unknown`/reject; credential LOCAL use remains purpose+destination gated.
+Worker session evidence: Docker sandbox, uv 0.13.10/pip 26.3 via force-proxy, pydantic 2.14.4, pyright 1.x node, pytest 9.2.0; temp tooling moved out of the tree, `git status` shows only our 3 new files plus pre-existing/identity-worker changes untouched.
+
+session_id: local-6b9a6540c462af2364f5c9e3419894b7615fdff66e693fb6ceea68400ffa45df
+EXIT=0

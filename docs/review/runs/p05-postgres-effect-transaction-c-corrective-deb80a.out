@@ -1,0 +1,547 @@
+FORCE lane postgres-persistence fresh session (context limit)
+│ /Users/rishitsingh/.hermes/cache/scratch/pgfix/create-db.mjs
+│ @@ -0,0 +1,16 @@
+│ +import { createRequire } from "node:module";
+│ +import path from "node:path";
+│ +
+│ +const [serviceDir, socketDir, user, database, port] = process.argv.slice(2);
+│ +const require = createRequire(path.join(serviceDir, "package.json"));
+│ +const { Client } = require("pg");
+│ +const admin = new Client({
+│ +  connectionString: `postgresql://${user}@localhost:${port}/postgres?host=${encodeURIComponent(socketDir)}`,
+│ +});
+│ +await admin.connect();
+│ +try {
+│ +  await admin.query(`CREATE DATABASE "${database.replaceAll('"', '""')}"`);
+│ +  console.log("created", database);
+│ +} finally {
+│ +  await admin.end();
+│ +}
+│ /Users/rishitsingh/.hermes/cache/scratch/pgfix/url.mjs
+│ @@ -0,0 +1,5 @@
+│ +import fs from "node:fs";
+│ +const socket = "/Users/rishitsingh/.hermes/cache/scratch/pgfix/socket";
+│ +const url = `postgresql://fixture@localhost:55432/yantra_fixture?host=${encodeURIComponent(socket)}`;
+│ +fs.writeFileSync("/Users/rishitsingh/.hermes/cache/scratch/pgfix/url.txt", url + "\n");
+│ +console.log(url);
+│ /Users/rishitsingh/.hermes/cache/scratch/pgfix/loop.sh
+│ @@ -0,0 +1,10 @@
+│ +#!/usr/bin/env bash
+│ +set -u
+│ +cd "/Users/rishitsingh/Coding /Yantra/infra/persistence-service"
+│ +export YANTRA_FIXTURE_POSTGRES_URL="$(cat /Users/rishitsingh/.hermes/cache/scratch/pgfix/url.txt)"
+│ +for i in $(seq 1 10); do
+│ +  node --test tests/*.test.mjs > "/tmp/c-loop-$i.log" 2>&1
+│ +  code=$?
+│ +  echo "run $i exit $code"
+│ +  grep -E "^ℹ (pass|fail)|not ok" "/tmp/c-loop-$i.log" | head -12
+│ +done
+│ /Users/rishitsingh/.hermes/cache/scratch/pgfix/par.sh
+│ @@ -0,0 +1,12 @@
+│ +#!/usr/bin/env bash
+│ +set -u
+│ +cd "/Users/rishitsingh/Coding /Yantra/infra/persistence-service"
+│ +export YANTRA_FIXTURE_POSTGRES_URL="$(cat /Users/rishitsingh/.hermes/cache/scratch/pgfix/url.txt)"
+│ +for i in 1 2 3 4; do
+│ +  ( node --test tests/*.test.mjs > "/tmp/c-par-$i.log" 2>&1; echo "proc $i exit $?" ) &
+│ +done
+│ +wait
+│ +for i in 1 2 3 4; do
+│ +  echo "== proc $i =="
+│ +  grep -E "^ℹ (pass|fail)|^not ok|conflicted with a concurrent" "/tmp/c-par-$i.log" | head -12
+│ +done
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -709,6 +709,7 @@
+│    outboundIntents EffectOutboundIntent[]
+│    evidence EffectEvidence[]
+│    settlements EffectSettlement[]
+│ +  observations EffectObservation[]
+│
+│    @@unique([effectId, ownerId, tenantId])
+│    @@unique([ownerId, idempotencyRef])
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -824,6 +824,32 @@
+│    @@map("effect_settlement")
+│  }
+│
+│ +/// The minimal, normalized observation transaction C commits with the receipt:
+│ +/// what the trusted recorder saw for one attempt, without copying provider
+│ +/// payloads. It is written exactly once in the settlement transaction, so a
+│ +/// failed commit leaves none and an exact replay never duplicates it. Mirrors
+│ +/// the SQLite `effect_journal_observation` row.
+│ +model EffectObservation {
+│ +  observationId     String             @id @map("observation_id") @db.Uuid
+│ +  effectId          String             @map("effect_id") @db.Uuid
+│ +  ownerId           String             @map("owner_id") @db.Uuid
+│ +  tenantId          String             @map("tenant_id") @db.Uuid
+│ +  attemptNumber     Int                @map("attempt_number")
+│ +  kind              EffectEvidenceKind @map("kind")
+│ +  evidenceDigest    String             @map("evidence_digest")
+│ +  observedAt        DateTime           @map("observed_at") @db.Timestamptz(6)
+│ +  providerReference String?            @map("provider_reference")
+│ +  trustedExecutor   Boolean            @map("trusted_executor")
+│ +  uncertaintyReason String?            @map("uncertainty_reason")
+│ +  createdAt         DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+│ +
+│ +  effect Effect @relation(fields: [effectId, ownerId, tenantId], references: [effectId, ownerId, tenantId], onDelete: Cascade)
+│ +
+│ +  @@unique([effectId, attemptNumber])
+│ +  @@index([ownerId, tenantId, kind])
+│ +  @@map("effect_observation")
+│ +}
+│ +
+│  /// Continuation state for a batched external response: which proposal position
+│  /// is next and whether a pending approval still blocks progress.
+│  model BatchContinuation {
+│ infra/persistence-service/prisma/migrations/20261202050000_effect_settlement/migration.sql
+│ @@ -2,9 +2,13 @@
+│  --
+│  -- `effect_evidence` is written once by the host-owned recorder after the
+│  -- external boundary; `effect_settlement` records the committed receipt, event
+│ +-- sequence and batch cursor; `effect_observation` records the minimal
+│ +-- normalized observation the trusted recorder saw. Transaction C writes the
+│ +-- settlement and observation together, so a rollback leaves neither and an
+│ +-- exact replay duplicates neither. The unique (effect_id, attempt_number)
+│ +-- tuples make evidence, settlement and observation write-once. No existing
+│ +-- table, column or enum is altered; the frozen `20261202000000_init` migration
+│ +-- is untouched.
+│
+│  -- CreateEnum
+│  CREATE TYPE "EffectEvidenceKind" AS ENUM ('PROVIDER_ACKNOWLEDGED', 'PROVIDER_CONFIRMED', 'PROVIDER_REJECTED', 'PRE_DISPATCH_FAILED', 'DISPATCH_UNCERTAIN');
+│ infra/persistence-service/prisma/migrations/20261202050000_effect_settlement/migration.sql
+│ @@ -76,3 +76,30 @@
+│
+│  -- AddForeignKey
+│  ALTER TABLE "effect_settlement" ADD CONSTRAINT "effect_settlement_evidence_id_owner_id_tenant_id_fkey" FOREIGN KEY ("evidence_id", "owner_id", "tenant_id") REFERENCES "effect_evidence"("evidence_id", "owner_id", "tenant_id") ON DELETE RESTRICT ON UPDATE CASCADE;
+│ +
+│ +-- CreateTable
+│ +CREATE TABLE "effect_observation" (
+│ +    "observation_id" UUID NOT NULL,
+│ +    "effect_id" UUID NOT NULL,
+│ +    "owner_id" UUID NOT NULL,
+│ +    "tenant_id" UUID NOT NULL,
+│ +    "attempt_number" INTEGER NOT NULL,
+│ +    "kind" "EffectEvidenceKind" NOT NULL,
+│ +    "evidence_digest" TEXT NOT NULL,
+│ +    "observed_at" TIMESTAMPTZ(6) NOT NULL,
+│ +    "provider_reference" TEXT,
+│ +    "trusted_executor" BOOLEAN NOT NULL,
+│ +    "uncertainty_reason" TEXT,
+│ +    "created_at" TIMESTAMPTZ(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+│ +
+│ +    CONSTRAINT "effect_observation_pkey" PRIMARY KEY ("observation_id")
+│ +);
+│ +
+│ +-- CreateIndex
+│ +CREATE INDEX "effect_observation_owner_id_tenant_id_kind_idx" ON "effect_observation"("owner_id", "tenant_id", "kind");
+│ +
+│ +-- CreateIndex
+│ +CREATE UNIQUE INDEX "effect_observation_effect_id_attempt_number_key" ON "effect_observation"("effect_id", "attempt_number");
+│ +
+│ +-- AddForeignKey
+│ +ALTER TABLE "effect_observation" ADD CONSTRAINT "effect_observation_effect_id_owner_id_tenant_id_fkey" FOREIGN KEY ("effect_id", "owner_id", "tenant_id") REFERENCES "effect"("effect_id", "owner_id", "tenant_id") ON DELETE CASCADE ON UPDATE CASCADE;
+│ infra/persistence-service/scripts/check-migration-invariants.mjs
+│ @@ -172,6 +172,7 @@
+│    ["effect_outbound_intent", ["owner_id", "invocation_id"], "one outbound intent per invocation"],
+│    ["effect_evidence", ["effect_id", "attempt_number"], "write-once host-owned evidence per attempt"],
+│    ["effect_settlement", ["effect_id", "attempt_number"], "exactly-once settlement per attempt"],
+│ +  ["effect_observation", ["effect_id", "attempt_number"], "one committed observation per attempt"],
+│  ];
+│  for (const [table, tuple, why] of REQUIRED_UNIQUE) {
+│    if (!hasUnique(table, tuple)) fail(`${table} is missing unique(${tuple.join(", ")}) for ${why}`);
+│ infra/persistence-service/scripts/check-schema-invariants.mjs
+│ @@ -98,6 +98,7 @@
+│    ["ExecutionEvidence", ["executionId", "ownerId", "tenantId"], "write-once trusted evidence per execution"],
+│    ["EffectEvidence", ["effectId", "attemptNumber"], "write-once host-owned evidence per effect attempt"],
+│    ["EffectSettlement", ["effectId", "attemptNumber"], "exactly-once settlement per effect attempt"],
+│ +  ["EffectObservation", ["effectId", "attemptNumber"], "one committed observation per effect attempt"],
+│  ];
+│  for (const [model, tuple, why] of REQUIRED_UNIQUE_TUPLES) {
+│    const body = models.get(model);
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -2280,6 +2280,46 @@
+│          ) {
+│            throw new ConflictError("a different settlement is already recorded for this attempt");
+│          }
+│ +        // A committed settlement is only valid with its exact observation; a
+│ +        // missing or re-pointed observation means the journal is inconsistent.
+│ +        const observations = await tx.$queryRaw<
+│ +          Array<{
+│ +            kind: string;
+│ +            evidence_digest: string;
+│ +            observed_at: Date;
+│ +            provider_reference: string | null;
+│ +            trusted_executor: boolean;
+│ +            uncertainty_reason: string | null;
+│ +          }>
+│ +        >`
+│ +          SELECT "kind"::text AS "kind", "evidence_digest", "observed_at",
+│ +                 "provider_reference", "trusted_executor", "uncertainty_reason"
+│ +          FROM "effect_observation"
+│ +          WHERE "effect_id" = ${parsed.effectId}::uuid
+│ +            AND "attempt_number" = ${parsed.attemptNumber}
+│ +            AND "owner_id" = ${identity.ownerId}::uuid
+│ +            AND "tenant_id" = ${identity.tenantId}::uuid
+│ +          FOR UPDATE
+│ +        `;
+│ +        const observation = observations[0];
+│ +        if (observation === undefined) {
+│ +          throw new PersistenceUnavailableError(
+│ +            "the committed settlement is missing its observation",
+│ +          );
+│ +        }
+│ +        const observationKind = String(observation.kind).toUpperCase();
+│ +        if (
+│ +          observationKind !== storedKind ||
+│ +          observation.evidence_digest !== evidenceRow.evidence_digest ||
+│ +          observation.observed_at.getTime() !== evidenceRow.observed_at.getTime() ||
+│ +          observation.provider_reference !== evidenceRow.provider_reference ||
+│ +          observation.trusted_executor !== true ||
+│ +          observation.uncertainty_reason !== (parsed.uncertaintyReason ?? null)
+│ +        ) {
+│ +          throw new PersistenceUnavailableError(
+│ +            "the committed observation does not match the settlement",
+│ +          );
+│ +        }
+│          return {
+│            effectId: parsed.effectId,
+│            effectState: EFFECT_OUTCOME_EFFECT_STATE[storedOutcome],
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -2447,6 +2447,26 @@
+│          throw new ConflictError("effect state conflict");
+│        }
+│
+│ +      // Persist the minimal scoped observation in the same transaction. A
+│ +      // rollback after this point (a forced event conflict, for example)
+│ +      // leaves no observation behind; an exact replay returns above without
+│ +      // writing a second one.
+│ +      await tx.effectObservation.create({
+│ +        data: {
+│ +          observationId: randomUUID(),
+│ +          effectId: parsed.effectId,
+│ +          ownerId: identity.ownerId,
+│ +          tenantId: identity.tenantId,
+│ +          attemptNumber: parsed.attemptNumber,
+│ +          kind: EFFECT_EVIDENCE_TO_DB[evidenceKind],
+│ +          evidenceDigest: evidenceRow.evidence_digest,
+│ +          observedAt: evidenceRow.observed_at,
+│ +          providerReference: evidenceRow.provider_reference,
+│ +          trustedExecutor: true,
+│ +          uncertaintyReason: parsed.uncertaintyReason ?? null,
+│ +        },
+│ +      });
+│ +
+│        const aggregate = await tx.event.aggregate({
+│          _max: { sequence: true },
+│          where: { runId: parsed.runId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+│ infra/persistence-service/package.json
+│ @@ -16,7 +16,7 @@
+│      "check:contract": "node scripts/check-contract.mjs",
+│      "typecheck": "tsc --noEmit",
+│      "build": "tsc -p tsconfig.build.json",
+│ -    "test": "npm run build && node --test tests/*.test.mjs && npm run check:contract",
+│ +    "test": "npm run build && node --test --test-concurrency=1 tests/*.test.mjs && npm run check:contract",
+│      "check": "npm run prisma:validate && npm run prisma:generate && npm run typecheck && npm run check:schema && npm run check:migration && npm run build && npm run check:contract"
+│    },
+│    "dependencies": {
+│ infra/persistence-service/tests/effect-transaction-c.test.mjs
+│ @@ -308,6 +308,7 @@
+│    return {
+│      settlements: await client.effectSettlement.count({ where: { effectId: source.effectId } }),
+│      evidence: await client.effectEvidence.count({ where: { effectId: source.effectId } }),
+│ +    observations: await client.effectObservation.count({ where: { effectId: source.effectId } }),
+│      settledEvents: await client.event.count({
+│        where: { runId: source.runId, type: EFFECT_SETTLED_EVENT_TYPE },
+│      }),
+│ infra/persistence-service/tests/effect-transaction-c.test.mjs
+│ @@ -583,6 +583,18 @@
+│      assert.equal(continuation[0].nextPosition, 1);
+│      assert.deepEqual(continuation[0].proposalList, continuationFor(source).proposalDigests);
+│
+│ +    const observations = await client.effectObservation.findMany({
+│ +      where: { effectId: source.effectId },
+│ +    });
+│ +    assert.equal(observations.length, 1);
+│ +    assert.equal(observations[0].attemptNumber, 1);
+│ +    assert.equal(observations[0].kind, "PROVIDER_CONFIRMED");
+│ +    assert.equal(observations[0].evidenceDigest, settled.evidence.evidenceDigest);
+│ +    assert.equal(observations[0].observedAt.toISOString(), settled.evidence.observedAt);
+│ +    assert.equal(observations[0].providerReference, settled.evidence.providerReference);
+│ +    assert.equal(observations[0].trustedExecutor, true);
+│ +    assert.equal(observations[0].uncertaintyReason, null);
+│ +
+│      // A byte-identical retry returns the original result and commits nothing.
+│      const replay = await store.settleEffectAttempt(identity, input);
+│      assert.equal(replay.replayed, true);
+│ @@ -590,7 +602,7 @@
+│      assert.equal(replay.eventSequence, settled.eventSequence);
+│      assert.equal(replay.cursor, settled.cursor);
+│      const counts = await settlementCounts(client, source);
+│ -    assert.deepEqual(counts, { settlements: 1, evidence: 1, settledEvents: 1 });
+│ +    assert.deepEqual(counts, { settlements: 1, evidence: 1, observations: 1, settledEvents: 1 });
+│
+│      // A different disposition for the same attempt is a conflict, not an update.
+│      await assert.rejects(
+│ @@ -604,6 +616,7 @@
+│      assert.deepEqual(await settlementCounts(client, source), {
+│        settlements: 1,
+│        evidence: 1,
+│ +      observations: 1,
+│        settledEvents: 1,
+│      });
+│    });
+│ infra/persistence-service/tests/effect-transaction-c.test.mjs
+│ @@ -688,7 +688,7 @@
+│        { status: 409 },
+│      );
+│      const counts = await settlementCounts(client, source);
+│ -    assert.deepEqual(counts, { settlements: 0, evidence: 1, settledEvents: 0 });
+│ +    assert.deepEqual(counts, { settlements: 0, evidence: 1, observations: 0, settledEvents: 0 });
+│      const effect = await client.effect.findUnique({ where: { effectId: source.effectId } });
+│      assert.equal(effect.state, "IN_PROGRESS");
+│    });
+│ @@ -737,7 +737,7 @@
+│      const effect = await client.effect.findUnique({ where: { effectId: source.effectId } });
+│      assert.equal(effect.state, "IN_PROGRESS");
+│      const counts = await settlementCounts(client, source);
+│ -    assert.deepEqual(counts, { settlements: 0, evidence: 1, settledEvents: 0 });
+│ +    assert.deepEqual(counts, { settlements: 0, evidence: 1, observations: 0, settledEvents: 0 });
+│      assert.equal(await client.batchContinuation.count({ where: { runId: source.runId } }), 0);
+│    });
+│  });
+│ @@ -777,7 +777,7 @@
+│      });
+│      await assert.rejects(store.settleEffectAttempt(identity, input), { status: 403 });
+│      const counts = await settlementCounts(client, source);
+│ -    assert.deepEqual(counts, { settlements: 0, evidence: 1, settledEvents: 0 });
+│ +    assert.deepEqual(counts, { settlements: 0, evidence: 1, observations: 0, settledEvents: 0 });
+│      const effect = await client.effect.findUnique({ where: { effectId: source.effectId } });
+│      assert.equal(effect.state, "IN_PROGRESS");
+│      const attempt = await client.effectAttempt.findFirst({ where: { effectId: source.effectId } });
+│ infra/persistence-service/tests/effect-transaction-c.test.mjs
+│ @@ -803,7 +803,7 @@
+│      assert.equal(fulfilled.length, 2, JSON.stringify(results));
+│      assert.equal(fulfilled.filter((result) => result.value.replayed).length, 1);
+│      const counts = await settlementCounts(client, source);
+│ -    assert.deepEqual(counts, { settlements: 1, evidence: 1, settledEvents: 1 });
+│ +    assert.deepEqual(counts, { settlements: 1, evidence: 1, observations: 1, settledEvents: 1 });
+│      const events = await client.event.findMany({ where: { runId: source.runId } });
+│      assert.equal(events.filter(({ type }) => type === EFFECT_SETTLED_EVENT_TYPE).length, 1);
+│    });
+│ infra/persistence-service/tests/effect-transaction-c.test.mjs
+│ @@ -713,6 +713,12 @@
+│      assert.equal(settled.effectState, "UNKNOWN");
+│      assert.equal(settled.cursor, 0);
+│      assert.equal(settled.uncertaintyReason, "receipt_not_recorded");
+│ +    const observation = await client.effectObservation.findFirst({
+│ +      where: { effectId: source.effectId },
+│ +    });
+│ +    assert.equal(observation.kind, "DISPATCH_UNCERTAIN");
+│ +    assert.equal(observation.uncertaintyReason, "receipt_not_recorded");
+│ +    assert.equal(observation.trustedExecutor, true);
+│      assert.equal(
+│        await client.batchContinuation.count({ where: { runId: source.runId } }),
+│        0,
+│ infra/persistence-service/tests/effect-transaction-c.test.mjs
+│ @@ -765,6 +765,7 @@
+│      assert.equal(settled.effectState, "CONFIRMED");
+│      assert.equal(settled.cursor, 0);
+│      assert.equal(await client.batchContinuation.count({ where: { runId: source.runId } }), 0);
+│ +    assert.equal(await client.effectObservation.count({ where: { effectId: source.effectId } }), 1);
+│      const effect = await client.effect.findUnique({ where: { effectId: source.effectId } });
+│      assert.equal(effect.state, "CONFIRMED", "evidence commits even under a stale policy");
+│    });
+│ infra/persistence-service/tests/effect-transaction-c.test.mjs
+│ @@ -792,6 +792,48 @@
+│    });
+│  });
+│
+│ +test("a forced event conflict after the observation write leaves no observation", { skip: !fixtureUrl }, async () => {
+│ +  await withFixture(async (client) => {
+│ +    const identity = identityFor();
+│ +    const store = new PrismaPersistenceStore(client, authority());
+│ +    await client.owner.create({
+│ +      data: { ownerId: identity.ownerId, tenantId: identity.tenantId, display: "fixture" },
+│ +    });
+│ +    const { source } = await redeem(client, store, identity);
+│ +    const { input } = await evidenceAndSettlement(client, store, identity, source, {
+│ +      continuation: continuationFor(source),
+│ +    });
+│ +    // The settlement transaction writes the observation before appending its
+│ +    // event. Reusing the requested event id forces that append to fail, so the
+│ +    // observation and the batch cursor must roll back with it.
+│ +    await client.event.create({
+│ +      data: {
+│ +        eventId: input.eventId,
+│ +        runId: source.runId,
+│ +        sessionId: source.sessionId,
+│ +        ownerId: identity.ownerId,
+│ +        tenantId: identity.tenantId,
+│ +        sequence: 5n,
+│ +        type: "fixture.pre-existing",
+│ +        schemaVersion: "1",
+│ +        occurredAt: new Date(),
+│ +        actor: null,
+│ +        payloadRef: null,
+│ +      },
+│ +    });
+│ +
+│ +    await assert.rejects(store.settleEffectAttempt(identity, input), { status: 409 });
+│ +
+│ +    const counts = await settlementCounts(client, source);
+│ +    assert.deepEqual(counts, { settlements: 0, evidence: 1, observations: 0, settledEvents: 0 });
+│ +    assert.equal(await client.batchContinuation.count({ where: { runId: source.runId } }), 0);
+│ +    const effect = await client.effect.findUnique({ where: { effectId: source.effectId } });
+│ +    assert.equal(effect.state, "IN_PROGRESS");
+│ +    const attempt = await client.effectAttempt.findFirst({ where: { effectId: source.effectId } });
+│ +    assert.equal(attempt.outcome, null);
+│ +  });
+│ +});
+│ +
+│  test("competing settlements commit one result and one event", { skip: !fixtureUrl }, async () => {
+│    await withFixture(async (client) => {
+│      const identity = identityFor();
+│ docs/database/postgres-effect-transaction-c.md
+│ @@ -14,8 +14,9 @@
+│
+│  1. Re-read the persisted B outbound intent and the durable host-owned evidence.
+│  2. Recompute the canonical intent, evidence and receipt digests.
+│ -3. Store the minimal receipt, attempt/effect settlement, one ordered
+│ -   `effect.settled` event and the batch cursor/CAS in one transaction.
+│ +3. Store the minimal receipt, attempt/effect settlement, normalized observation,
+│ +   one ordered `effect.settled` event and the batch cursor/CAS in one
+│ +   transaction.
+│
+│  `accepted`, `confirmed`, `partial`, `failed` and `unknown` stay distinct.
+│  Acceptance is provider acknowledgment, not completion. A crash after provider
+│ docs/database/postgres-effect-transaction-c.md
+│ @@ -44,6 +44,8 @@
+│  Rows are locked in the same stable order as A and B: run, effect, attempt,
+│  outbound intent, evidence, existing settlement. Only after the locks is the
+│  database `clock_timestamp()` read and the host live policy version resampled.
+│ +The observation row is inserted only after every validation has passed, inside
+│ +the same transaction as the settlement and event.
+│
+│  Rejected fail-closed:
+│
+│ docs/database/postgres-effect-transaction-c.md
+│ @@ -66,10 +66,13 @@
+│
+│  Exact replay: when a settlement row already exists for the attempt, C rebuilds
+│  the stored receipt digest from the row plus the immutable evidence row and
+│ -compares it with the incoming request and receipt digests. A byte-identical retry
+│ -returns the committed result with `replayed: true` and writes nothing. A
+│ -different outcome, claim, receipt, continuation or evidence digest for the same
+│ -attempt is `409`.
+│ +compares it with the incoming request and receipt digests. It then requires the
+│ +one committed observation row to match that same evidence, trusted-executor and
+│ +uncertainty tuple; a missing or re-pointed observation is a fail-closed
+│ +`persistence_unavailable`. A byte-identical retry returns the committed result
+│ +with `replayed: true` and writes nothing, so the observation is never
+│ +duplicated. A different outcome, claim, receipt, continuation or evidence
+│ +digest for the same attempt is `409`.
+│
+│  ## Cursor and continuation CAS
+│
+│ docs/database/postgres-effect-transaction-c.md
+│ @@ -101,6 +101,10 @@
+│    scoped, with the derived digest and bounded references;
+│  - `effect_settlement` — one row per `(effect_id, attempt_number)` with the
+│    receipt and request digests, event sequence, cursor and settled instant;
+│ +- `effect_observation` — one row per `(effect_id, attempt_number)` carrying the
+│ +  minimal normalized observation (evidence kind/digest, observed instant,
+│ +  provider reference, trusted-executor flag and uncertainty reason), matching
+│ +  the SQLite `effect_journal_observation` shape;
+│  - `EffectEvidenceKind` enum.
+│
+│  ## Verification
+│ docs/database/postgres-effect-transaction-c.md
+│ @@ -115,7 +115,16 @@
+│  PostgreSQL cluster, applies the committed migrations and runs the Node suite.
+│  Coverage includes exact replay, distinct dispositions, missing intent, forged
+│  evidence, foreign scope, stale cursor rollback, stale policy, late clock error
+│ -rollback, competing settlements and write-once evidence.
+│ +rollback, a forced post-observation event conflict (proving no observation or
+│ +cursor survives), competing settlements and write-once evidence.
+│ +
+│ +`npm test` runs the Node test files serially (`--test-concurrency=1`). Each file
+│ +creates its own transaction-heavy fixture rows, and running several files at
+│ +once against one SERIALIZABLE database exhausts the bounded retry budget under
+│ +SSI conflicts, producing spurious `the write conflicted with a concurrent
+│ +commit` failures in otherwise single-flight scenarios. Contention is confined to
+│ +the explicit in-test concurrency cases (`Promise.allSettled`), which still
+│ +exercise real CAS races.
+│
+│  ## Known limitations
+│
+│ /Users/rishitsingh/.hermes/cache/scratch/pgfix/url_c2.mjs
+│ @@ -0,0 +1,5 @@
+│ +import fs from "node:fs";
+│ +const socket = "/Users/rishitsingh/.hermes/cache/scratch/pgfix/socket";
+│ +const url = `postgresql://fixture@localhost:55432/yantra_fixture_c2?host=${encodeURIComponent(socket)}`;
+│ +fs.writeFileSync("/Users/rishitsingh/.hermes/cache/scratch/pgfix/url_c2.txt", url + "\n");
+│ +console.log(url);
+│ /Users/rishitsingh/.hermes/cache/scratch/pgfix/par-serial.sh
+│ @@ -0,0 +1,12 @@
+│ +#!/usr/bin/env bash
+│ +set -u
+│ +cd "/Users/rishitsingh/Coding /Yantra/infra/persistence-service"
+│ +export YANTRA_FIXTURE_POSTGRES_URL="$(cat /Users/rishitsingh/.hermes/cache/scratch/pgfix/url_c2.txt)"
+│ +for i in 1 2 3 4; do
+│ +  ( node --test --test-concurrency=1 tests/*.test.mjs > "/tmp/c-par-serial-$i.log" 2>&1; echo "proc $i exit $?" ) &
+│ +done
+│ +wait
+│ +for i in 1 2 3 4; do
+│ +  echo "== proc $i =="
+│ +  grep -E "^ℹ (pass|fail)|^not ok|conflicted with a concurrent" "/tmp/c-par-serial-$i.log" | head -8
+│ +done
+│ infra/persistence-service/tests/effect-transaction-c.test.mjs
+│ @@ -2,8 +2,9 @@
+│   * Durable effect-journal transaction C over the optional PostgreSQL backend.
+│   *
+│   * Transactions A and B are committed first, then one host-owned evidence row is
+│ - * recorded, then transaction C settles the receipt, attempt/effect state, one
+│ - * ordered event and the batch cursor in one atomic commit. Row assertions are
+│ + * recorded, then transaction C settles the receipt, attempt/effect state,
+│ + * normalized observation, one ordered event and the batch cursor in one atomic
+│ + * commit. Row assertions are
+│   * skipped unless YANTRA_FIXTURE_POSTGRES_URL points at a disposable, migrated
+│   * database (the same opt-in fixture as prisma-live.test.mjs).
+│   *
+Done. The C draft now persists the observation atomically, and the spurious concurrent-commit failure is diagnosed and confined.
+
+Diagnosis (reproduced, not guessed)
+- Started a private migrated PG 16.16 cluster and ran the suite with default Node file parallelism under a 4-process stress run. PostgreSQL logged 205 `40001 could not serialize` errors; the bounded retry budget (3 attempts) was exhausted and single-flight settlement/redemption tests failed with `ConflictError: the write conflicted with a concurrent commit` (observed in `tests/effect-transaction-c.test.mjs:683`, same class as the staged B-redemption failure).
+- Root cause: `node --test tests/*.test.mjs` runs test files concurrently by default; several transaction-heavy suites hitting one SERIALIZABLE database generate SSI conflicts unrelated to any scenario. This is not a CAS weakness.
+- Fix: `npm test` now runs `node --test --test-concurrency=1 ...`. Contention is confined to the explicit in-test race suites, which still use `Promise.allSettled` (A concurrent claims, B concurrent redemptions, C competing settlements), so real CAS behaviour remains exercised.
+
+Observation persistence
+- `PrismaPersistenceStore.settleEffectAttempt` now inserts one minimal scoped `effect_observation` row inside the same SERIALIZABLE transaction, before the event append. A forced event conflict therefore rolls the observation, settlement, attempt/effect updates and cursor back together.
+- Exact replay now requires the committed observation to match the immutable evidence row, trusted-executor flag and uncertainty tuple; missing/re-pointed observation is a fail-closed 503. Replay returns before any write, so it never duplicates the observation.
+- Observation shape mirrors SQLite `effect_journal_observation`: effect/attempt/owner/tenant, evidence kind + digest, observed_at, provider reference, trusted_executor, uncertainty_reason, created_at; unique `(effect_id, attempt_number)`.
+
+Files changed
+- infra/persistence-service/src/prisma-store.ts
+- infra/persistence-service/prisma/schema.prisma
+- infra/persistence-service/prisma/migrations/20261202050000_effect_settlement/migration.sql (still the uncommitted draft; earlier migrations untouched)
+- infra/persistence-service/scripts/check-migration-invariants.mjs
+- infra/persistence-service/scripts/check-schema-invariants.mjs
+- infra/persistence-service/tests/effect-transaction-c.test.mjs (observation counts/assertions, unknown observation binding, forced post-observation event-conflict rollback)
+- infra/persistence-service/package.json (serial test files)
+- docs/database/postgres-effect-transaction-c.md
+
+Verification actually run
+- `npm run check`: passed. Typecheck/build clean; schema invariants 32 models / 32 owner-scoped relations / 15 tuples; migration invariants 32 tables / 32 FKs / 32 unique indexes; init checksum unchanged; contract check 14 operations, 14 routes.
+- `bash scripts/verify-postgres-fixture.sh`: passed end to end. Node 105 tests, 105 pass, 0 fail, 0 skipped; Python parity 18 passed; fresh 6-migration deploy.
+- Direct `npm test` on a fresh manually migrated database: 105/105.
+- `git diff --check`: clean. Nothing staged or committed.
+
+LANE NOTES
+- Assumption: editing `package.json` (test runner concurrency) is within the C draft’s test harness; it changes no public contract, capability, route, or store behaviour.
+- Observation is internal and not added to `StoredEffectSettlement` or HTTP, so capability negotiation is unchanged (`durableEffectJournal`/`distributedLeases` remain false).
+- New rollback test forces failure after the observation insert via a duplicate event id; it asserts settlements 0, observations 0, settled events 0, cursor 0, effect still IN_PROGRESS.
+- Residual, out-of-scope: multiple simultaneous full-suite processes can still exceed the bounded retry budget; the supported fixture path runs one suite and is deterministic. Earlier migrations untouched.
+- Repo note: HEAD advanced to `b8ae83d` (another agent’s SQLite commit) during this task; the C working-tree changes remain uncommitted and intact. `dream_build.md`’s pre-existing Status header was not touched.
+
+session_id: local-ed92da2725bc888377d97b9f9f9c0e6c73e8d81c55198648d66384e78313ead8
+EXIT=0

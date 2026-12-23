@@ -1,0 +1,908 @@
+FORCE lane remote-relay--2 fresh session (new lane)
+│ src/yantra/remote/relay_core.py
+│ @@ -0,0 +1,660 @@
+│ +"""Relay service core: instance routing, bounded queues and minimal metadata.
+│ +
+│ +Implements the optional relay side of spec 21.6, 21.6.1, 21.7 and 22.3 without
+│ +importing FastAPI or provider cryptography so the core can be used without the
+│ +optional ``relay`` extra. Bot tokens and signing secrets are ``SecretStr``
+│ +values and are never logged, serialized into results or stored in routing
+│ +metadata.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import json
+│ +import secrets
+│ +from collections import OrderedDict, deque
+│ +from collections.abc import Callable, Mapping
+│ +from dataclasses import dataclass, field
+│ +from datetime import datetime, timedelta
+│ +from enum import StrEnum
+│ +from typing import Protocol
+│ +from urllib.parse import urlparse
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+│ +
+│ +from yantra.remote.contracts import (
+│ +    MAX_CONTENT_REFS,
+│ +    BindingState,
+│ +    BoundedRemoteId,
+│ +    DeliveryState,
+│ +    RelayBinding,
+│ +    RemoteChannel,
+│ +    RemoteCommand,
+│ +    RemoteEnvelope,
+│ +    RemoteResult,
+│ +    ResultStatus,
+│ +    make_safe_result,
+│ +)
+│ +
+│ +MAX_ENVELOPE_TTL = timedelta(minutes=15)
+│ +DEFAULT_DEDUPE_TTL = timedelta(minutes=15)
+│ +MAX_DEDUPE_ENTRIES = 10_000
+│ +MAX_QUEUE_ITEMS = 64
+│ +MAX_QUEUE_TTL_SECONDS = 86_400.0
+│ +MAX_PAIRING_TTL = timedelta(minutes=10)
+│ +MAX_CHALLENGE_REFS = 10_000
+│ +MAX_RELAY_BODY_BYTES = 64 * 1024
+│ +_HINT_COMMANDS = frozenset({RemoteCommand.APPROVAL_REQUEST_HINT, RemoteCommand.DENY_HINT})
+│ +
+│ +
+│ +class TelegramRelayConfig(BaseModel):
+│ +    """Server-side Telegram bot configuration (tokens are secret values)."""
+│ +
+│ +    model_config = ConfigDict(frozen=True, extra="forbid")
+│ +
+│ +    bot_token: [REDACTED] = Field(min_length=1)
+│ +    webhook_secret: [REDACTED] = Field(min_length=1)
+│ +    max_file_bytes: int = Field(default=20 * 1024 * 1024, ge=1, le=100 * 1024 * 1024)
+│ +
+│ +
+│ +class DiscordRelayConfig(BaseModel):
+│ +    """Server-side Discord application configuration."""
+│ +
+│ +    model_config = ConfigDict(frozen=True, extra="forbid")
+│ +
+│ +    application_id: BoundedRemoteId
+│ +    public_key: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+│ +    bot_token: [REDACTED] = Field(min_length=1)
+│ +    allowed_guild_ids: frozenset[BoundedRemoteId] = frozenset()
+│ +
+│ +
+│ +def _validate_public_base_url(value: str) -> str:
+│ +    parsed = urlparse(value)
+│ +    if parsed.scheme != "https" or not parsed.hostname:
+│ +        raise ValueError("public_base_url must be an https URL with a host")
+│ +    if parsed.username is not None or parsed.password is not None:
+│ +        raise ValueError("public_base_url must not contain credentials")
+│ +    if parsed.query or parsed.fragment:
+│ +        raise ValueError("public_base_url must not contain query or fragment")
+│ … omitted 582 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/remote/relay_telegram.py
+│ @@ -0,0 +1,420 @@
+│ +"""Telegram Bot API adapter for the optional relay service.
+│ +
+│ +Implements spec 22.1 and 21.6.1 without FastAPI or network I/O: the caller
+│ +injects a ``TelegramSender`` and a pre-fetched raw update body. Webhooks are
+│ +authenticated with the constant-time ``X-Telegram-Bot-Api-Secret-Token`` check,
+│ +deduplicated by ``update_id``, restricted to private chats with immutable
+│ +sender IDs, and never download attachments.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import hmac
+│ +import json
+│ +import re
+│ +from collections import OrderedDict
+│ +from collections.abc import Callable
+│ +from datetime import datetime, timedelta
+│ +from typing import Protocol
+│ +
+│ +from pydantic import BaseModel, ConfigDict
+│ +
+│ +from yantra.remote.contracts import (
+│ +    BoundedRemoteId,
+│ +    DeliveryState,
+│ +    RemoteChannel,
+│ +    RemoteCommand,
+│ +    RemoteResult,
+│ +    ResultStatus,
+│ +    make_safe_result,
+│ +)
+│ +from yantra.remote.relay_core import (
+│ +    MAX_RELAY_BODY_BYTES,
+│ +    RelayDispatch,
+│ +    RelayEvent,
+│ +    RelayOutcome,
+│ +    RelayRouter,
+│ +    TelegramRelayConfig,
+│ +)
+│ +
+│ +TELEGRAM_MESSAGE_LIMIT = 4096
+│ +UPDATE_DEDUPE_TTL = timedelta(minutes=15)
+│ +MAX_UPDATE_IDS = 10_000
+│ +_CHALLENGE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$")
+│ +_COMMAND_ALIASES: dict[str, RemoteCommand] = {
+│ +    "start": RemoteCommand.START,
+│ +    "pair": RemoteCommand.START,
+│ +    "run": RemoteCommand.START,
+│ +    "status": RemoteCommand.STATUS,
+│ +    "cancel": RemoteCommand.CANCEL,
+│ +}
+│ +
+│ +
+│ +class TelegramSender(Protocol):
+│ +    """Outbound Telegram sendMessage boundary."""
+│ +
+│ +    def send_message(self, chat_id: str, text: str) -> None: ...
+│ +
+│ +
+│ +class TelegramResponse(BaseModel):
+│ +    """Bounded webhook response; never carries the bot token or webhook secret."""
+│ +
+│ +    model_config = ConfigDict(frozen=True, extra="forbid")
+│ +
+│ +    status_code: int
+│ +    accepted: bool
+│ +    ignored_reason: str | None = None
+│ +    update_id: str | None = None
+│ +    outcome: RelayOutcome | None = None
+│ +    result: RemoteResult | None = None
+│ +    sent_chunks: int = 0
+│ +
+│ +
+│ +def chunk_text(text: str, limit: int = TELEGRAM_MESSAGE_LIMIT) -> tuple[str, ...]:
+│ +    """Split text into bounds-respecting chunks without breaking code points."""
+│ +
+│ +    if limit < 1:
+│ +        raise ValueError("limit must be positive")
+│ … omitted 342 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/remote/relay_discord.py
+│ @@ -0,0 +1,440 @@
+│ +"""Discord interactions adapter for the optional relay service.
+│ +
+│ +Implements spec 22.2 and 22.4 edges: Ed25519 verification over
+│ +``timestamp + raw_body``, 5-minute timestamp freshness, PING/PONG, private DM
+│ +application commands, explicitly configured guild scope only, button
+│ +interactions as approval requests hints only, and deferred ephemeral acks with
+│ +a correlation ID for long-running tasks.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import json
+│ +from collections import OrderedDict
+│ +from collections.abc import Callable, Mapping
+│ +from datetime import datetime, timedelta
+│ +from typing import Protocol
+│ +
+│ +from cryptography.exceptions import InvalidSignature
+│ +from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+│ +from pydantic import BaseModel, ConfigDict
+│ +
+│ +from yantra.remote.contracts import (
+│ +    RemoteChannel,
+│ +    RemoteCommand,
+│ +    RemoteResult,
+│ +    make_safe_result,
+│ +)
+│ +from yantra.remote.relay_core import (
+│ +    MAX_RELAY_BODY_BYTES,
+│ +    DiscordRelayConfig,
+│ +    RelayDispatch,
+│ +    RelayEvent,
+│ +    RelayOutcome,
+│ +    RelayRouter,
+│ +)
+│ +
+│ +MAX_TIMESTAMP_SKEW_SECONDS = 300
+│ +INTERACTION_DEDUPE_TTL = timedelta(minutes=15)
+│ +MAX_INTERACTION_IDS = 10_000
+│ +EPHEMERAL_FLAG = 64
+│ +_PING = 1
+│ +_APPLICATION_COMMAND = 2
+│ +_MESSAGE_COMPONENT = 3
+│ +_EPHEMERAL_RESPONSE = 4
+│ +_DEFERRED_EPHEMERAL_RESPONSE = 5
+│ +_COMMAND_ALIASES: dict[str, RemoteCommand] = {
+│ +    "pair": RemoteCommand.START,
+│ +    "run": RemoteCommand.START,
+│ +    "status": RemoteCommand.STATUS,
+│ +    "cancel": RemoteCommand.CANCEL,
+│ +}
+│ +
+│ +
+│ +class InteractionDedupeStore(Protocol):
+│ +    """Optional shared interaction deduplication ledger."""
+│ +
+│ +    def seen(self, key: str, now: datetime) -> bool: ...
+│ +
+│ +
+│ +class DiscordResponse(BaseModel):
+│ +    """Bounded interaction response; never carries application secrets."""
+│ +
+│ +    model_config = ConfigDict(frozen=True, extra="forbid")
+│ +
+│ +    status_code: int
+│ +    accepted: bool
+│ +    reason: str | None = None
+│ +    body: dict[str, object]
+│ +    outcome: RelayOutcome | None = None
+│ +    result: RemoteResult | None = None
+│ +
+│ +
+│ +def _identifier(value: object) -> str | None:
+│ +    if isinstance(value, bool):
+│ +        return None
+│ +    if isinstance(value, int):
+│ +        text = str(value)
+│ … omitted 362 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/remote/relay_telegram.py
+│ @@ -16,7 +16,7 @@
+│  from collections import OrderedDict
+│  from collections.abc import Callable
+│  from datetime import datetime, timedelta
+│ -from typing import Protocol
+│ +from typing import Protocol, cast
+│
+│  from pydantic import BaseModel, ConfigDict
+│
+│ src/yantra/remote/relay_telegram.py
+│ @@ -81,12 +81,19 @@
+│      return tuple(text[index : index + limit] for index in range(0, len(text), limit))
+│
+│
+│ +def _as_dict(value: object) -> dict[str, object] | None:
+│ +    if isinstance(value, dict):
+│ +        return cast("dict[str, object]", value)
+│ +    return None
+│ +
+│ +
+│  def _is_private_chat(message: object) -> tuple[str, str] | None:
+│ -    if not isinstance(message, dict):
+│ -        return None
+│ -    chat = message.get("chat")
+│ -    sender = message.get("from")
+│ -    if not isinstance(chat, dict) or not isinstance(sender, dict):
+│ +    message_dict = _as_dict(message)
+│ +    if message_dict is None:
+│ +        return None
+│ +    chat = _as_dict(message_dict.get("chat"))
+│ +    sender = _as_dict(message_dict.get("from"))
+│ +    if chat is None or sender is None:
+│          return None
+│      if chat.get("type") != "private":
+│          return None
+│ src/yantra/remote/relay_telegram.py
+│ @@ -190,14 +190,15 @@
+│                  ignored_reason="body_too_large",
+│              )
+│          try:
+│ -            payload = json.loads(raw_body.decode("utf-8"))
+│ +            parsed: object = json.loads(raw_body.decode("utf-8"))
+│          except (UnicodeDecodeError, json.JSONDecodeError):
+│              return TelegramResponse(
+│                  status_code=400,
+│                  accepted=False,
+│                  ignored_reason="invalid_json",
+│              )
+│ -        if not isinstance(payload, dict):
+│ +        payload = _as_dict(parsed)
+│ +        if payload is None:
+│              return TelegramResponse(
+│                  status_code=400,
+│                  accepted=False,
+│ src/yantra/remote/relay_telegram.py
+│ @@ -212,11 +212,11 @@
+│                  ignored_reason="invalid_update_id",
+│              )
+│
+│ -        callback = payload.get("callback_query")
+│ -        message = payload.get("message")
+│ -        if isinstance(callback, dict):
+│ +        callback = _as_dict(payload.get("callback_query"))
+│ +        message = _as_dict(payload.get("message"))
+│ +        if callback is not None:
+│              return self._handle_callback(callback, update_id)
+│ -        if isinstance(message, dict):
+│ +        if message is not None:
+│              return self._handle_message(message, update_id)
+│          return TelegramResponse(
+│              status_code=200,
+│ src/yantra/remote/relay_telegram.py
+│ @@ -263,10 +263,10 @@
+│          payload_text = ""
+│          command = RemoteCommand.START
+│
+│ -        document = message.get("document")
+│ -        voice = message.get("voice")
+│ -        attachment = document if isinstance(document, dict) else voice
+│ -        if isinstance(attachment, dict):
+│ +        document = _as_dict(message.get("document"))
+│ +        voice = _as_dict(message.get("voice"))
+│ +        attachment = document if document is not None else voice
+│ +        if attachment is not None:
+│              command = RemoteCommand.FILE_EXCHANGE
+│              attachment_info = self._attachment_reference(attachment, is_voice=voice is not None)
+│              if isinstance(attachment_info, str):
+│ src/yantra/remote/relay_telegram.py
+│ @@ -345,8 +345,8 @@
+│                  ignored_reason="non_private_chat",
+│                  update_id=update_id,
+│              )
+│ -        sender = callback.get("from")
+│ -        if not isinstance(sender, dict):
+│ +        sender = _as_dict(callback.get("from"))
+│ +        if sender is None:
+│              return TelegramResponse(
+│                  status_code=200,
+│                  accepted=False,
+│ src/yantra/remote/relay_core.py
+│ @@ -20,7 +20,7 @@
+│  from typing import Protocol
+│  from urllib.parse import urlparse
+│
+│ -from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+│ +from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+│
+│  from yantra.remote.contracts import (
+│      MAX_CONTENT_REFS,
+│ src/yantra/remote/relay_discord.py
+│ @@ -14,7 +14,7 @@
+│  from collections import OrderedDict
+│  from collections.abc import Callable, Mapping
+│  from datetime import datetime, timedelta
+│ -from typing import Protocol
+│ +from typing import Protocol, cast
+│
+│  from cryptography.exceptions import InvalidSignature
+│  from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+│ src/yantra/remote/relay_discord.py
+│ @@ -85,6 +85,12 @@
+│      if not all(character.isalnum() or character in "_.:@-" for character in text):
+│          return None
+│      return text
+│ +
+│ +
+│ +def _as_dict(value: object) -> dict[str, object] | None:
+│ +    if isinstance(value, dict):
+│ +        return cast("dict[str, object]", value)
+│ +    return None
+│
+│
+│  def _header(headers: Mapping[str, str], name: str) -> str | None:
+│ src/yantra/remote/relay_discord.py
+│ @@ -206,7 +206,7 @@
+│                  body={"error": failure},
+│              )
+│          try:
+│ -            payload = json.loads(raw_body.decode("utf-8"))
+│ +            parsed: object = json.loads(raw_body.decode("utf-8"))
+│          except (UnicodeDecodeError, json.JSONDecodeError):
+│              return DiscordResponse(
+│                  status_code=400,
+│ @@ -214,7 +214,8 @@
+│                  reason="invalid_json",
+│                  body={"error": "invalid_json"},
+│              )
+│ -        if not isinstance(payload, dict):
+│ +        payload = _as_dict(parsed)
+│ +        if payload is None:
+│              return DiscordResponse(
+│                  status_code=400,
+│                  accepted=False,
+│ src/yantra/remote/relay_discord.py
+│ @@ -275,15 +275,15 @@
+│
+│      @staticmethod
+│      def _interaction_user_id(payload: dict[str, object]) -> str | None:
+│ -        user = payload.get("user")
+│ -        if isinstance(user, dict):
+│ +        user = _as_dict(payload.get("user"))
+│ +        if user is not None:
+│              user_id = _identifier(user.get("id"))
+│              if user_id is not None:
+│                  return user_id
+│ -        member = payload.get("member")
+│ -        if isinstance(member, dict):
+│ -            member_user = member.get("user")
+│ -            if isinstance(member_user, dict):
+│ +        member = _as_dict(payload.get("member"))
+│ +        if member is not None:
+│ +            member_user = _as_dict(member.get("user"))
+│ +            if member_user is not None:
+│                  return _identifier(member_user.get("id"))
+│          return None
+│
+│ src/yantra/remote/relay_discord.py
+│ @@ -308,8 +308,8 @@
+│          if isinstance(context, DiscordResponse):
+│              return context
+│          user_id, channel_id = context
+│ -        data = payload.get("data")
+│ -        if not isinstance(data, dict):
+│ +        data = _as_dict(payload.get("data"))
+│ +        if data is None:
+│              return DiscordResponse(
+│                  status_code=200,
+│                  accepted=False,
+│ @@ -333,11 +333,13 @@
+│                  body=_ephemeral_body("Remote request refused: unsupported command."),
+│              )
+│          payload_text = name.strip().lower()
+│ -        options = data.get("options")
+│ -        if isinstance(options, list):
+│ +        options_obj = data.get("options")
+│ +        if isinstance(options_obj, list):
+│ +            options = cast("list[object]", options_obj)
+│              for option in options:
+│ -                if isinstance(option, dict):
+│ -                    value = option.get("value")
+│ +                option_dict = _as_dict(option)
+│ +                if option_dict is not None:
+│ +                    value = option_dict.get("value")
+│                      if isinstance(value, str) and value.strip():
+│                          payload_text = value.strip()[:4096]
+│                          break
+│ src/yantra/remote/relay_discord.py
+│ @@ -406,8 +406,8 @@
+│          if isinstance(context, DiscordResponse):
+│              return context
+│          user_id, channel_id = context
+│ -        data = payload.get("data")
+│ -        custom_id = data.get("custom_id") if isinstance(data, dict) else None
+│ +        data = _as_dict(payload.get("data"))
+│ +        custom_id = data.get("custom_id") if data is not None else None
+│          action = custom_id[:4096] if isinstance(custom_id, str) else ""
+│          # Button interactions are untrusted approval-request hints bound to the
+│          # immutable user, channel, action and short expiry; never an approval.
+│ src/yantra/remote/relay_telegram.py
+│ @@ -22,11 +22,9 @@
+│
+│  from yantra.remote.contracts import (
+│      BoundedRemoteId,
+│ -    DeliveryState,
+│      RemoteChannel,
+│      RemoteCommand,
+│      RemoteResult,
+│ -    ResultStatus,
+│      make_safe_result,
+│  )
+│  from yantra.remote.relay_core import (
+│ src/yantra/remote/relay_app.py
+│ @@ -0,0 +1,89 @@
+│ +"""Thin FastAPI application for the optional relay service.
+│ +
+│ +Implements spec 21.6, 21.6.1 and 22.3: hosts the Telegram webhook and Discord
+│ +interactions endpoints plus a health check. FastAPI is imported lazily inside
+│ +``create_relay_app`` so importing this module (or the relay core) does not
+│ +require the optional ``relay`` extra. Raw request bodies are used for provider
+│ +signature/secret verification and responses never contain secrets.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from typing import TYPE_CHECKING
+│ +from urllib.parse import urlparse
+│ +
+│ +from yantra.remote.relay_core import RelayRouter, RelayServiceConfig
+│ +
+│ +if TYPE_CHECKING:
+│ +    from fastapi import FastAPI
+│ +
+│ +    from yantra.remote.relay_discord import DiscordRelay
+│ +    from yantra.remote.relay_telegram import TelegramRelay
+│ +
+│ +
+│ +def _require_https_base_url(value: str) -> None:
+│ +    parsed = urlparse(value)
+│ +    if (
+│ +        parsed.scheme != "https"
+│ +        or not parsed.hostname
+│ +        or parsed.username is not None
+│ +        or parsed.password is not None
+│ +    ):
+│ +        raise ValueError("relay requires an https public_base_url")
+│ +
+│ +
+│ +def create_relay_app(
+│ +    config: RelayServiceConfig,
+│ +    router: RelayRouter,
+│ +    telegram: TelegramRelay | None = None,
+│ +    discord: DiscordRelay | None = None,
+│ +) -> FastAPI:
+│ +    """Create the relay FastAPI app; refuses non-https public base URLs."""
+│ +
+│ +    _require_https_base_url(config.public_base_url)
+│ +    from fastapi import FastAPI, Request
+│ +    from fastapi.responses import JSONResponse
+│ +
+│ +    app = FastAPI(
+│ +        title="YANTRA Relay",
+│ +        docs_url=None,
+│ +        redoc_url=None,
+│ +        openapi_url=None,
+│ +    )
+│ +
+│ +    @app.get("/health")
+│ +    async def health() -> dict[str, object]:
+│ +        channels: list[str] = []
+│ +        if telegram is not None:
+│ +            channels.append("telegram")
+│ +        if discord is not None:
+│ +            channels.append("discord")
+│ +        return {
+│ +            "status": "ok",
+│ +            "channels": channels,
+│ +            "metadata": router.metadata_summary(),
+│ +        }
+│ +
+│ +    @app.post("/telegram/webhook")
+│ +    async def telegram_webhook(request: Request) -> JSONResponse:
+│ +        if telegram is None:
+│ +            return JSONResponse(status_code=404, content={"error": "telegram_not_configured"})
+│ +        raw_body = await request.body()
+│ +        secret_header = request.headers.get("X-Telegram-Bot-Api-Secret-Token")
+│ +        response = telegram.handle_update(raw_body, secret_header)
+│ +        content = response.model_dump(mode="json", exclude_none=True)
+│ +        return JSONResponse(status_code=response.status_code, content=content)
+│ +
+│ +    @app.post("/discord/interactions")
+│ +    async def discord_interactions(request: Request) -> JSONResponse:
+│ … omitted 11 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_remote_relay.py
+│ @@ -0,0 +1,1007 @@
+│ +"""Red-first tests for the optional relay core, adapters and FastAPI app.
+│ +
+│ +Covers dream_build.md 21.6, 21.6.1, 21.7 and 22.1-22.3. Core tests run without
+│ +the optional ``relay`` extra; adapter/app tests use ``importorskip`` for
+│ +cryptography and FastAPI where required.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +from datetime import UTC, datetime, timedelta
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.remote.contracts import (
+│ +    BindingState,
+│ +    DeliveryState,
+│ +    RelayBinding,
+│ +    RemoteChannel,
+│ +    RemoteCommand,
+│ +    RemoteEnvelope,
+│ +    RemoteResult,
+│ +    RemoteScope,
+│ +    ResultStatus,
+│ +    make_safe_result,
+│ +)
+│ +from yantra.remote.relay_core import (
+│ +    DiscordRelayConfig,
+│ +    MAX_ENVELOPE_TTL,
+│ +    MAX_QUEUE_ITEMS,
+│ +    PairingClaimNotice,
+│ +    RelayDispatch,
+│ +    RelayEvent,
+│ +    RelayOutcome,
+│ +    RelayOwnerSettings,
+│ +    RelayRouter,
+│ +    RelayServiceConfig,
+│ +    TelegramRelayConfig,
+│ +)
+│ +from yantra.remote.relay_telegram import (
+│ +    TelegramRelay,
+│ +    TelegramResponse,
+│ +    chunk_text,
+│ +)
+│ +
+│ +NOW = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+│ +CHANNEL = RemoteChannel.TELEGRAM
+│ +ALL_SCOPES = frozenset(RemoteScope)
+│ +SECRET_TOKEN = "[REDACTED]"
+│ +WEBHOOK_SECRET = "[REDACTED]"
+│ +
+│ +
+│ +class FakeClock:
+│ +    def __init__(self, now: datetime = NOW) -> None:
+│ +        self.now = now
+│ +
+│ +    def __call__(self) -> datetime:
+│ +        return self.now
+│ +
+│ +    def advance(self, delta: timedelta) -> None:
+│ +        self.now += delta
+│ +
+│ +
+│ +class FakeConnections:
+│ +    def __init__(self) -> None:
+│ +        self.online: set[str] = set()
+│ +        self.envelopes: list[tuple[str, RemoteEnvelope]] = []
+│ +        self.pairing: list[tuple[str, PairingClaimNotice]] = []
+│ +
+│ +    def is_online(self, instance_id: str) -> bool:
+│ +        return instance_id in self.online
+│ +
+│ +    def deliver(self, instance_id: str, envelope: RemoteEnvelope) -> RemoteResult:
+│ +        self.envelopes.append((instance_id, envelope))
+│ +        return RemoteResult(
+│ +            correlation_id=envelope.correlation_id,
+│ +            status=ResultStatus.ACCEPTED,
+│ … omitted 929 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/remote/relay_telegram.py
+│ @@ -83,6 +83,16 @@
+│      if isinstance(value, dict):
+│          return cast("dict[str, object]", value)
+│      return None
+│ +
+│ +
+│ +def _private_chat_id(message: object) -> str | None:
+│ +    message_dict = _as_dict(message)
+│ +    if message_dict is None:
+│ +        return None
+│ +    chat = _as_dict(message_dict.get("chat"))
+│ +    if chat is None or chat.get("type") != "private":
+│ +        return None
+│ +    return _identifier(chat.get("id"))
+│
+│
+│  def _is_private_chat(message: object) -> tuple[str, str] | None:
+│ src/yantra/remote/relay_telegram.py
+│ @@ -345,8 +345,8 @@
+│                  ignored_reason="duplicate_update",
+│                  update_id=update_id,
+│              )
+│ -        identity = _is_private_chat(callback.get("message"))
+│ -        if identity is None:
+│ +        chat_id = _private_chat_id(callback.get("message"))
+│ +        if chat_id is None:
+│              return TelegramResponse(
+│                  status_code=200,
+│                  accepted=False,
+│ @@ -369,7 +369,6 @@
+│                  ignored_reason="invalid_identity",
+│                  update_id=update_id,
+│              )
+│ -        _, chat_id = identity
+│          data = callback.get("data")
+│          payload_text = data[:4096] if isinstance(data, str) else ""
+│          # Callback buttons are untrusted request hints only, never approvals.
+│ tests/unit/test_v1_remote_relay.py
+│ @@ -346,8 +346,10 @@
+│      assert conn.envelopes == []
+│
+│      # A fresh queued item delivered after reconnect within the TTL.
+│ +    conn.online.discard("instance-1")
+│      router.dispatch(make_event(event_id="queued-2"))
+│      assert router.queue_size("instance-1") == 1
+│ +    conn.online.add("instance-1")
+│      assert router.flush_queue("instance-1") == 1
+│      assert len(conn.envelopes) == 1
+│      assert conn.envelopes[0][1].platform_event_id == "queued-2"
+│ tests/unit/test_v1_remote_relay.py
+│ @@ -442,7 +442,7 @@
+│
+│  def test_telegram_wrong_secret_rejected_before_processing() -> None:
+│      router, conn, _ = make_router()
+│ -    router.register_binding(make_binding())
+│ +    router.register_binding(make_binding(user_id="101", chat_id="101"))
+│      conn.online.add("instance-1")
+│      relay, sender = make_telegram_relay(router)
+│
+│ tests/unit/test_v1_remote_relay.py
+│ @@ -457,7 +457,7 @@
+│
+│  def test_telegram_duplicate_update_id_yields_one_envelope() -> None:
+│      router, conn, _ = make_router()
+│ -    router.register_binding(make_binding())
+│ +    router.register_binding(make_binding(user_id="101", chat_id="101"))
+│      conn.online.add("instance-1")
+│      relay, sender = make_telegram_relay(router)
+│      raw = telegram_payload(update_id=55)
+│ tests/unit/test_v1_remote_relay.py
+│ @@ -473,7 +473,7 @@
+│
+│  def test_telegram_group_chat_is_ignored() -> None:
+│      router, conn, _ = make_router()
+│ -    router.register_binding(make_binding())
+│ +    router.register_binding(make_binding(user_id="101", chat_id="101"))
+│      conn.online.add("instance-1")
+│      relay, sender = make_telegram_relay(router)
+│      raw = telegram_payload(
+│ tests/unit/test_v1_remote_relay.py
+│ @@ -491,7 +491,7 @@
+│
+│  def test_telegram_command_mapping_and_plain_text_objective() -> None:
+│      router, conn, _ = make_router()
+│ -    router.register_binding(make_binding())
+│ +    router.register_binding(make_binding(user_id="101", chat_id="101"))
+│      conn.online.add("instance-1")
+│      relay, _ = make_telegram_relay(router)
+│      cases = [
+│ tests/unit/test_v1_remote_relay.py
+│ @@ -534,7 +534,7 @@
+│
+│  def test_telegram_callback_query_is_only_approval_hint() -> None:
+│      router, conn, _ = make_router()
+│ -    router.register_binding(make_binding())
+│ +    router.register_binding(make_binding(user_id="101", chat_id="101"))
+│      conn.online.add("instance-1")
+│      relay, sender = make_telegram_relay(router)
+│      raw = json.dumps(
+│ tests/unit/test_v1_remote_relay.py
+│ @@ -565,7 +565,7 @@
+│
+│  def test_telegram_attachment_reference_enforces_size_and_no_download() -> None:
+│      router, conn, _ = make_router()
+│ -    router.register_binding(make_binding())
+│ +    router.register_binding(make_binding(user_id="101", chat_id="101"))
+│      conn.online.add("instance-1")
+│      relay, sender = make_telegram_relay(router, max_file_bytes=100)
+│
+│ tests/unit/test_v1_remote_relay.py
+│ @@ -626,7 +626,7 @@
+│
+│  def test_telegram_responses_never_contain_secrets() -> None:
+│      router, conn, _ = make_router()
+│ -    router.register_binding(make_binding())
+│ +    router.register_binding(make_binding(user_id="101", chat_id="101"))
+│      conn.online.add("instance-1")
+│      relay, _ = make_telegram_relay(router)
+│
+│ tests/unit/test_v1_remote_relay.py
+│ @@ -898,7 +898,7 @@
+│      from fastapi.testclient import TestClient
+│
+│      router, conn, _ = make_router()
+│ -    router.register_binding(make_binding())
+│ +    router.register_binding(make_binding(user_id="101", chat_id="101"))
+│      conn.online.add("instance-1")
+│      telegram, sender = make_telegram_relay(router)
+│      config = RelayServiceConfig(
+│ tests/unit/test_v1_remote_relay.py
+│ @@ -989,7 +989,7 @@
+│      from fastapi.testclient import TestClient
+│
+│      router, conn, _ = make_router()
+│ -    router.register_binding(make_binding())
+│ +    router.register_binding(make_binding(user_id="101", chat_id="101"))
+│      conn.online.add("instance-1")
+│      telegram, _ = make_telegram_relay(router)
+│      config = RelayServiceConfig(
+│ src/yantra/remote/relay_app.py
+│ @@ -6,8 +6,6 @@
+│  require the optional ``relay`` extra. Raw request bodies are used for provider
+│  signature/secret verification and responses never contain secrets.
+│  """
+│ -
+│ -from __future__ import annotations
+│
+│  from typing import TYPE_CHECKING
+│  from urllib.parse import urlparse
+│ src/yantra/remote/relay_app.py
+│ @@ -33,9 +33,9 @@
+│  def create_relay_app(
+│      config: RelayServiceConfig,
+│      router: RelayRouter,
+│ -    telegram: TelegramRelay | None = None,
+│ -    discord: DiscordRelay | None = None,
+│ -) -> FastAPI:
+│ +    telegram: "TelegramRelay | None" = None,
+│ +    discord: "DiscordRelay | None" = None,
+│ +) -> "FastAPI":
+│      """Create the relay FastAPI app; refuses non-https public base URLs."""
+│
+│      _require_https_base_url(config.public_base_url)
+│ docs/architecture/remote-relay.md
+│ @@ -0,0 +1,185 @@
+│ +# Optional Relay Service (Telegram and Discord)
+│ +
+│ +Status: optional relay core, official-provider webhook adapters and thin
+│ +FastAPI app implemented for the approved v1.0.0 remote slice (spec 21.6,
+│ +21.6.1, 21.7 and 22.1-22.3). Durable multi-instance metadata storage and live
+│ +provider network clients are planned, not implemented in this slice.
+│ +
+│ +## Scope
+│ +
+│ +Files:
+│ +
+│ +- `yantra.remote.relay_core`: provider-agnostic routing, minimal metadata,
+│ +  bounded offline queue and server configuration. Imports without the optional
+│ +  `relay` extra (no FastAPI or cryptography dependency).
+│ +- `yantra.remote.relay_telegram`: Telegram Bot API webhook adapter. Requires no
+│ +  optional dependency; outbound delivery uses an injected `TelegramSender`.
+│ +- `yantra.remote.relay_discord`: Discord interactions adapter using Ed25519
+│ +  verification (`cryptography` from the `relay` extra).
+│ +- `yantra.remote.relay_app`: thin FastAPI app created by
+│ +  `create_relay_app(config, router, telegram, discord)`. FastAPI is imported
+│ +  lazily inside the factory.
+│ +
+│ +The optional packages are declared by the `relay` extra in `pyproject.toml`
+│ +(`fastapi`, `cryptography`). This slice does not change packaging.
+│ +
+│ +## Configuration and secrets
+│ +
+│ +`RelayServiceConfig` requires an `https://` `public_base_url` with no embedded
+│ +credentials, query or fragment. Construction fails otherwise and
+│ +`create_relay_app` re-validates the value before starting.
+│ +
+│ +- `TelegramRelayConfig`: `bot_token` (`SecretStr`), `webhook_secret`
+│ +  (`SecretStr`), `max_file_bytes` (default 20 MiB, capped at 100 MiB).
+│ +- `DiscordRelayConfig`: `application_id`, `public_key` (64 hex characters),
+│ +  `bot_token` (`SecretStr`), optional `allowed_guild_ids` (empty by default, so
+│ +  guild interactions are refused).
+│ +- `RelayOwnerSettings`: per-owner `queue_ttl_seconds` (default `0.0`, which
+│ +  disables offline queueing).
+│ +
+│ +Secret values are only read at the verification/sending boundary. They are not
+│ +stored in router metadata, included in results, rendered in responses or
+│ +returned by the health endpoint. Configuration serialization masks `SecretStr`
+│ +values.
+│ +
+│ +## Routing (`RelayRouter`)
+│ +
+│ +`RelayRouter(connections, clock, *, owner_settings=None, dedupe_ttl=15m,
+│ +max_dedupe_entries=10000, max_queue_items=64)` receives live instance state and
+│ +delivery through the `InstanceConnections` protocol:
+│ +
+│ +- `is_online(instance_id)`
+│ +- `deliver(instance_id, envelope)` returning `RemoteResult`
+│ +- `deliver_pairing_claim(instance_id, notice)` returning `RemoteResult`
+│ +
+│ +Metadata stored in memory is intentionally minimal: active/revoked
+│ +`RelayBinding` records, one explicitly selected instance per owner, pairing
+│ +challenge-owner references, bounded event deduplication records (default
+│ +10,000 entries, 15-minute TTL) and bounded queues. No provider credentials,
+│ +raw task payloads or task history are retained; event bodies are hashed into
+│ +`body_digest` only.
+│ +
+│ +Routing rules:
+│ +
+│ +- Provider identity `(channel, user_id, chat_id)` must map to an active binding
+│ +  and the owner must have an explicitly selected instance. Unknown identities
+│ +  and revoked bindings are rejected.
+│ +- Only the selected instance receives the envelope; if it is offline the result
+│ +  has status `unavailable`. The router never falls back to another instance.
+│ +- Duplicate `(channel, platform_event_id)` deliveries return the prior bounded
+│ +  result with outcome `duplicate` and never create a second envelope.
+│ +- Approval/deny hints return `local_approval_required` and are never routed as
+│ +  approvals or queued. Only local host approval can authorize consequential
+│ +  actions.
+│ +- Envelopes contain a random `envelope_id`/`nonce`/`correlation_id`, a
+│ +  monotonically increasing per-binding `sequence`, SHA-256 `body_digest` and
+│ +  `issued_at`/`expires_at` with a TTL of 15 minutes.
+│ +- Pairing claims are routed only to the instance registered as owning the
+│ +  challenge reference; expired or unknown references are rejected. Claim
+│ … omitted 107 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/remote/relay_telegram.py
+│ @@ -395,7 +395,9 @@
+│          if file_size > self._config.max_file_bytes:
+│              return "file_too_large"
+│          mime = attachment.get("mime_type")
+│ -        mime_type = mime if isinstance(mime, str) and len(mime) <= 128 else "application/octet-stream"
+│ +        mime_type = (
+│ +            mime if isinstance(mime, str) and len(mime) <= 128 else "application/octet-stream"
+│ +        )
+│          digest = hashlib.sha256(file_id.encode("utf-8")).hexdigest()[:32]
+│          prefix = "voice" if is_voice else "file"
+│          content_ref = f"{prefix}-{digest}"
+Implemented optional relay core/adapters/app + tests + docs.
+Files: src/yantra/remote/relay_core.py, relay_telegram.py, relay_discord.py, relay_app.py, tests/unit/test_v1_remote_relay.py, docs/architecture/remote-relay.md (did not touch __init__.py, connection.py, pyproject/uv.lock, dream_build.md).
+Tests: 34/34 new relay tests passed (98/98 including existing remote ingress/pairing tests).
+Checks: ruff check passed; ruff format --check passed; pyright 0 errors; core/telegram/app import verified with fastapi/cryptography blocked; uv sync --locked --all-groups --extra relay and final default sync both succeeded.
+LANE NOTES:
+- relay_core uses RelayRouter with InstanceConnections Protocol; dispatch/routing envelope/dedupe/queue/pairing claim implemented; queue disabled unless RelayOwnerSettings(queue_ttl_seconds>0), max 64, TTL expiry enforced.
+- Telegram adapter: constant-time secret header, update_id dedupe, private-only, command mapping, /start challenge-ref route, callback hint-only, attachment size check/file ref no download, chunked redacted send.
+- Discord adapter: Ed25519 timestamp+raw body verification, 5-min skew, PING/PONG, guild refusal unless allowed_guild_ids, commands, button hint-only, deferred ephemeral ack + correlation_id.
+- relay_app exposes /health, /telegram/webhook, /discord/interactions; refuses non-https public_base_url; FastAPI lazily imported inside factory.
+- No commits/staging made; pre-existing/other-worker changes left untouched.
+
+session_id: local-7292aa5a71c97d12d63b9e286e4501195d648a9bf72918b2561c7fdaabffbcd3
+EXIT=0

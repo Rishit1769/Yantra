@@ -1,0 +1,590 @@
+FORCE lane effect-recovery fresh session (context limit)
+│ src/yantra/storage/effect_sql.py
+│ @@ -105,6 +105,7 @@
+│  from __future__ import annotations
+│
+│  import json
+│ +import re
+│  import sqlite3
+│  from collections.abc import Callable, Generator
+│  from contextlib import contextmanager
+│ src/yantra/storage/effect_sql.py
+│ @@ -91,14 +91,41 @@
+│  never advances the batch cursor: the uncertainty is preserved for reconciliation
+│  instead of letting a batch skip past an effect whose outcome is unproven.
+│
+│ +A verified pre-dispatch failure at the after-A/before-B crash boundary is the
+│ +fourth commit (``record_pre_dispatch_failure``). In one ``BEGIN IMMEDIATE``
+│ +transaction it:
+│ +
+│ +* re-checks the authenticated principal against the persisted owner/tenant and
+│ +  rebuilds the exact ``EffectBinding`` from persisted metadata;
+│ +* samples the host-trusted clock, live policy version and authority epoch under
+│ +  the write lock and revalidates the persisted live lease fence;
+│ +* loads the exact attempt, rebuilds its ``DispatchClaim`` from persisted
+│ +  metadata and refuses unless the supplied claim digest, invocation and attempt
+│ +  sequence are the persisted ones;
+│ +* refuses unless the attempt is still ``CLAIMED``, the effect is the current
+│ +  ``AUTHORIZED`` effect at the expected version, and no outbound intent row
+│ +  exists for that attempt — so only the provable after-A/before-B case can be
+│ +  revoked and a redeemed claim can never be relabelled as a non-dispatch;
+│ +* bounds the executor's evidence to the claim's issuance and the trusted clock,
+│ +  flips ``CLAIMED -> PRE_DISPATCH_FAILED`` once by CAS, persists the bounded
+│ +  evidence, advances the effect version without leaving ``AUTHORIZED`` and
+│ +  appends one ordered ``effect.pre_dispatch_failed`` event.
+│ +
+│ +The logical effect stays ``AUTHORIZED`` so a bounded retry can be admitted, but
+│ +this commit mints nothing: the retry still needs the retry authority that was
+│ +persisted with the original authorization, which transaction A revalidates.
+│ +Anything at or after redemption is unknown until a trusted executor proves no
+│ +request left the host, and that classification belongs to the host lifecycle.
+│ +
+│  Scope
+│  -----
+│ -Transactions A, B and C only. Provider reconciliation, recovery runs, protected
+│ -reconciliation evidence, restore fencing and the database writer pool are not
+│ -implemented here. The host supplies SQLite connections and seeds the
+│ -``effect_journal_lease``, ``effect_journal_approval`` and
+│ -``effect_journal_retry_authority`` rows from its own lease, approval and retry
+│ -subsystems; this module neither mints leases, approvals nor retry authority.
+│ +Transactions A, B, C and the pre-dispatch proof only. Provider reconciliation,
+│ +recovery runs, protected reconciliation evidence, restore fencing and the
+│ +database writer pool are not implemented here. The host supplies SQLite
+│ +connections and seeds the ``effect_journal_lease``,
+│ +``effect_journal_approval`` and ``effect_journal_retry_authority`` rows from its
+│ +own lease, approval and retry subsystems; this module neither mints leases,
+│ +approvals nor retry authority.
+│  Writer integration follows once the SQLite foundation is committed.
+│  """
+│
+│ src/yantra/storage/effect_sql.py
+│ @@ -167,13 +167,15 @@
+│      SettlementReceipt,
+│      UncertaintyReason,
+│      canonical_operation,
+│ +    effect_contract_digest,
+│      require_attempt_transition,
+│ +    require_claim_transition,
+│      require_effect_transition,
+│      settlement_is_exact_replay,
+│  )
+│  from yantra.tools.policy import CanonicalResource, ResourceKind, proposal_digest
+│
+│ -EFFECT_JOURNAL_SCHEMA_VERSION: Final = 4
+│ +EFFECT_JOURNAL_SCHEMA_VERSION: Final = 5
+│  # Short-lived claim bound; a later redemption must still revalidate fence and
+│  # policy, so this only limits how long an unredeemed claim stays attemptable.
+│  CLAIM_LIFETIME: Final = timedelta(seconds=30)
+│ @@ -181,6 +183,13 @@
+│  _AUTHORIZED_EVENT_KIND: Final = "effect.authorized"
+│  _REDEEMED_EVENT_KIND: Final = "effect.redeemed"
+│  _SETTLED_EVENT_KIND: Final = "effect.settled"
+│ +_PRE_DISPATCH_EVENT_KIND: Final = "effect.pre_dispatch_failed"
+│ +
+│ +# Domain separator for the pre-dispatch proof digest. The immutable contract
+│ +# enum only discriminates transactions A, B and C, so this record carries its
+│ +# own stable tag instead of widening the shared contract.
+│ +_PRE_DISPATCH_TRANSACTION: Final = "pre_dispatch_failure"
+│ +_SHA256_DIGEST_PATTERN: Final = re.compile(r"[0-9a-f]{64}")
+│
+│  # Only a fully accepted or confirmed outcome may advance a batch cursor; a
+│  # partial, failed or unknown result is preserved for reconciliation instead.
+│ src/yantra/storage/effect_sql.py
+│ @@ -243,6 +243,81 @@
+│              raise ValueError("trusted authority time must be timezone-aware UTC")
+│          if self.authority_epoch < 0:
+│              raise ValueError("trusted authority epoch must be non-negative")
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class PreDispatchFailureRequest:
+│ +    """Proof that one claimed effect attempt never crossed the dispatch boundary.
+│ +
+│ +    The request carries the exact persisted authorization identity — binding,
+│ +    effect, invocation, attempt sequence and issued claim digest — plus the
+│ +    effect version the caller observed, the live lease fence and the trusted
+│ +    executor's bounded evidence that no external request left the host. It
+│ +    deliberately carries no retry authority: a bounded retry needs the authority
+│ +    persisted with the original authorization, never a value supplied here.
+│ +    """
+│ +
+│ +    binding: EffectBinding
+│ +    effect_id: UUID
+│ +    invocation_id: UUID
+│ +    attempt_sequence: int
+│ +    claim_digest: str
+│ +    expected_version: int
+│ +    lease_fence: LeaseFence
+│ +    evidence: EffectEvidence
+│ +
+│ +    def __post_init__(self) -> None:
+│ +        if not 1 <= self.attempt_sequence <= MAX_EFFECT_ATTEMPTS:
+│ +            raise ValueError("pre-dispatch attempt sequence is outside the bounded range")
+│ +        if self.expected_version < 1:
+│ +            raise ValueError("pre-dispatch failure requires a committed authorization version")
+│ +        if _SHA256_DIGEST_PATTERN.fullmatch(self.claim_digest) is None:
+│ +            raise ValueError("pre-dispatch claim digest must be a canonical sha256 digest")
+│ +        if self.evidence.kind is not EvidenceKind.PRE_DISPATCH_FAILED:
+│ +            raise ValueError("pre-dispatch failure requires pre-dispatch evidence")
+│ +        if not self.evidence.trusted_executor:
+│ +            raise ValueError("pre-dispatch failure requires a trusted executor proof")
+│ +        if self.evidence.provider_reference is not None:
+│ +            raise ValueError("pre-dispatch failure cannot reference a provider message")
+│ +
+│ +    def digest(self) -> str:
+│ +        """Return the canonical digest of this non-dispatch proof."""
+│ +        return effect_contract_digest(
+│ +            {
+│ +                "attempt_sequence": self.attempt_sequence,
+│ +                "binding_digest": self.binding.digest(),
+│ +                "claim_digest": self.claim_digest,
+│ +                "effect_id": str(self.effect_id),
+│ +                "evidence": {
+│ +                    "evidence_digest": self.evidence.evidence_digest,
+│ +                    "kind": self.evidence.kind.value,
+│ +                    "observed_at": _utc_text(self.evidence.observed_at),
+│ +                    "provider_reference": self.evidence.provider_reference,
+│ +                    "trusted_executor": self.evidence.trusted_executor,
+│ +                },
+│ +                "expected_version": self.expected_version,
+│ +                "invocation_id": str(self.invocation_id),
+│ +                "lease_fence": {
+│ +                    "expires_at": _utc_text(self.lease_fence.expires_at),
+│ +                    "fence": self.lease_fence.fence,
+│ +                    "holder_id": str(self.lease_fence.holder_id),
+│ +                },
+│ +                "transaction": _PRE_DISPATCH_TRANSACTION,
+│ +            }
+│ +        )
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class PreDispatchFailureReceipt:
+│ +    """Committed proof that one claim was revoked before any dispatch."""
+│ +
+│ +    committed_version: int
+│ +    claim_digest: str
+│ +    event_sequence: int
+│ +    evidence: EffectEvidence
+│ +    effect_state: EffectState
+│ +    attempt_state: AttemptState
+│ +    claim_state: DispatchClaimState
+│ … omitted 3 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/effect_sql.py
+│ @@ -504,6 +504,25 @@
+│      trusted_executor INTEGER NOT NULL CHECK (trusted_executor IN (0, 1)),
+│      uncertainty_reason TEXT,
+│      created_at TEXT NOT NULL,
+│ +    PRIMARY KEY (owner_id, effect_id, attempt_sequence),
+│ +    FOREIGN KEY (owner_id, tenant_id, effect_id)
+│ +        REFERENCES effect_journal_effect (owner_id, tenant_id, effect_id)
+│ +)
+│ +"""
+│ +
+│ +_PREDISPATCH_EVIDENCE_DDL: Final = """
+│ +CREATE TABLE IF NOT EXISTS effect_journal_predispatch_evidence (
+│ +    owner_id TEXT NOT NULL,
+│ +    tenant_id TEXT NOT NULL,
+│ +    effect_id TEXT NOT NULL,
+│ +    attempt_sequence INTEGER NOT NULL CHECK (attempt_sequence >= 1),
+│ +    claim_digest TEXT NOT NULL,
+│ +    evidence_kind TEXT NOT NULL CHECK (evidence_kind = 'pre_dispatch_failed'),
+│ +    evidence_digest TEXT NOT NULL,
+│ +    observed_at TEXT NOT NULL,
+│ +    trusted_executor INTEGER NOT NULL CHECK (trusted_executor = 1),
+│ +    request_digest TEXT NOT NULL,
+│ +    recorded_at TEXT NOT NULL,
+│      PRIMARY KEY (owner_id, effect_id, attempt_sequence),
+│      FOREIGN KEY (owner_id, tenant_id, effect_id)
+│          REFERENCES effect_journal_effect (owner_id, tenant_id, effect_id)
+│ src/yantra/storage/effect_sql.py
+│ @@ -554,6 +554,7 @@
+│      _EVENT_DDL,
+│      _SETTLEMENT_DDL,
+│      _OBSERVATION_DDL,
+│ +    _PREDISPATCH_EVIDENCE_DDL,
+│      _BATCH_CONTINUATION_DDL,
+│  )
+│
+│ src/yantra/storage/effect_sql.py
+│ @@ -1986,6 +1986,255 @@
+│          raise EffectJournalError("effect journal storage operation failed") from exc
+│
+│
+│ +def record_pre_dispatch_failure(
+│ +    connection: sqlite3.Connection,
+│ +    *,
+│ +    principal: Principal,
+│ +    request: PreDispatchFailureRequest,
+│ +    sample_authority: Callable[[], TrustedAuthority],
+│ +) -> PreDispatchFailureReceipt:
+│ +    """Commit proven non-dispatch for one claimed attempt (after A, before B).
+│ +
+│ +    This is the only path that may revoke a dispatch claim. It proves the exact
+│ +    persisted effect/attempt/claim at the expected effect version, under the
+│ +    live lease fence, live policy and authority epoch sampled after
+│ +    ``BEGIN IMMEDIATE``, and refuses unless the attempt is still ``CLAIMED`` with
+│ +    no committed outbound intent. It then flips ``CLAIMED ->
+│ +    PRE_DISPATCH_FAILED`` by CAS, persists the trusted executor's bounded
+│ +    evidence, advances the effect version while leaving the effect
+│ +    ``AUTHORIZED`` and appends one ordered event.
+│ +
+│ +    The effect stays authorized because ``FAILED`` and ``CANCELLED`` are
+│ +    terminal: a bounded retry must remain admissible, and transaction A grants
+│ +    it only against the retry authority persisted with the original
+│ +    authorization. Nothing here mints retry authority, and a redeemed attempt is
+│ +    never relabelled — a claim that reached transaction B is unknown until a
+│ +    trusted executor classifies it. Any failure rolls the whole commit back.
+│ +    """
+│ +    binding = request.binding
+│ +    if principal.owner_id != binding.owner_id or principal.tenant_id != binding.tenant_id:
+│ +        raise EffectJournalDenied("authenticated principal does not own the effect journal scope")
+│ +    try:
+│ +        with _immediate_transaction(connection):
+│ +            trusted = sample_authority()
+│ +
+│ +            effect_row = _fetch_one(
+│ +                connection,
+│ +                "SELECT tenant_id, run_id, task_id, account, policy_version,"
+│ +                " authority_epoch, proposal_digest, state, current_attempt_sequence, version"
+│ +                " FROM effect_journal_effect WHERE owner_id = ? AND effect_id = ?",
+│ +                (str(binding.owner_id), str(request.effect_id)),
+│ +            )
+│ +            if effect_row is None:
+│ +                raise EffectJournalDenied("effect is not recorded")
+│ +            (
+│ +                stored_tenant,
+│ +                stored_run,
+│ +                stored_task,
+│ +                stored_account,
+│ +                stored_policy,
+│ +                stored_epoch,
+│ +                stored_effect_proposal,
+│ +                stored_effect_state,
+│ +                stored_current_sequence,
+│ +                stored_effect_version,
+│ +            ) = effect_row
+│ +            if str(stored_tenant) != str(binding.tenant_id):
+│ +                raise EffectJournalDenied("effect belongs to a different tenant scope")
+│ +            try:
+│ +                persisted_binding = EffectBinding(
+│ +                    owner_id=binding.owner_id,
+│ +                    tenant_id=UUID(str(stored_tenant)),
+│ +                    run_id=UUID(str(stored_run)),
+│ +                    task_id=UUID(str(stored_task)),
+│ +                    account=str(stored_account) if stored_account is not None else None,
+│ +                    policy_version=str(stored_policy),
+│ +                    authority_epoch=int(str(stored_epoch)),
+│ +                )
+│ +            except (ValueError, TypeError) as exc:
+│ +                raise EffectJournalError("persisted effect binding is invalid") from exc
+│ +            if persisted_binding != binding:
+│ +                raise EffectJournalDenied("pre-dispatch binding does not match the recorded effect")
+│ +
+│ +            if persisted_binding.policy_version != trusted.policy_version:
+│ +                raise EffectJournalDenied("policy version is stale")
+│ +            if persisted_binding.authority_epoch != trusted.authority_epoch:
+│ +                raise EffectJournalDenied("authority epoch is stale")
+│ +            _require_live_lease_for(connection, persisted_binding, request.lease_fence, trusted)
+│ … omitted 190 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/effect_sql.py
+│ @@ -2062,13 +2062,6 @@
+│                  raise EffectJournalDenied("authority epoch is stale")
+│              _require_live_lease_for(connection, persisted_binding, request.lease_fence, trusted)
+│
+│ -            if str(stored_effect_state) != EffectState.AUTHORIZED.value:
+│ -                raise EffectJournalConflict("effect state conflict")
+│ -            if int(str(stored_current_sequence)) != request.attempt_sequence:
+│ -                raise EffectJournalConflict("attempt is not the current effect attempt")
+│ -            if int(str(stored_effect_version)) != request.expected_version:
+│ -                raise EffectJournalConflict("effect version conflict")
+│ -
+│              attempt_row = _fetch_one(
+│                  connection,
+│                  "SELECT tenant_id, sequence, invocation_id, state, claim_digest,"
+│ src/yantra/storage/effect_sql.py
+│ @@ -2129,6 +2129,13 @@
+│              if intent_row is not None:
+│                  raise EffectJournalConflict("outbound intent is already recorded for this attempt")
+│
+│ +            if str(stored_effect_state) != EffectState.AUTHORIZED.value:
+│ +                raise EffectJournalConflict("effect state conflict")
+│ +            if int(str(stored_current_sequence)) != request.attempt_sequence:
+│ +                raise EffectJournalConflict("attempt is not the current effect attempt")
+│ +            if int(str(stored_effect_version)) != request.expected_version:
+│ +                raise EffectJournalConflict("effect version conflict")
+│ +
+│              if request.evidence.observed_at > trusted.now:
+│                  raise EffectJournalDenied("evidence was observed ahead of the trusted clock")
+│              if request.evidence.observed_at < persisted_claim.issued_at:
+│ tests/unit/test_v1_effect_sql_predispatch.py
+│ @@ -0,0 +1,914 @@
+│ +"""Red-first SQLite pre-dispatch failure proof (after A, before B) fixtures.
+│ +
+│ +These tests cover the only path that may revoke a dispatch claim: the provable
+│ +after-A/before-B boundary where the attempt is still ``CLAIMED`` and no
+│ +outbound intent exists. Everything at or after redemption must stay unknown.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import sqlite3
+│ +import threading
+│ +from collections.abc import Iterator
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.storage.effect_contract import (
+│ +    ApprovalConsumption,
+│ +    ApprovalState,
+│ +    AttemptState,
+│ +    AuthorizeAttemptReceipt,
+│ +    AuthorizeAttemptRequest,
+│ +    DispatchClaim,
+│ +    DispatchClaimState,
+│ +    EffectBinding,
+│ +    EffectEvidence,
+│ +    EffectState,
+│ +    EvidenceKind,
+│ +    LeaseFence,
+│ +    LogicalEffect,
+│ +    RedeemClaimReceipt,
+│ +    RedeemClaimRequest,
+│ +    RetryAuthority,
+│ +)
+│ +from yantra.storage.effect_sql import (
+│ +    EffectJournalConflict,
+│ +    EffectJournalDenied,
+│ +    PreDispatchFailureReceipt,
+│ +    PreDispatchFailureRequest,
+│ +    TrustedAuthority,
+│ +    authorize_effect_attempt,
+│ +    ensure_effect_journal_schema,
+│ +    record_pre_dispatch_failure,
+│ +    redeem_effect_claim,
+│ +)
+│ +from yantra.tools.policy import (
+│ +    CanonicalResource,
+│ +    EffectClass,
+│ +    ExactPolicyDecision,
+│ +    GrantProposal,
+│ +    PolicyEffect,
+│ +    PolicyReason,
+│ +    ResourceKind,
+│ +    proposal_digest,
+│ +)
+│ +
+│ +OWNER = UUID("00000000-0000-4000-8000-0000000000a1")
+│ +TENANT = UUID("00000000-0000-4000-8000-0000000000a2")
+│ +OTHER_OWNER = UUID("00000000-0000-4000-8000-0000000000b1")
+│ +OTHER_TENANT = UUID("00000000-0000-4000-8000-0000000000b2")
+│ +RUN = UUID("00000000-0000-4000-8000-0000000000a3")
+│ +TASK = UUID("00000000-0000-4000-8000-0000000000a4")
+│ +EFFECT = UUID("00000000-0000-4000-8000-0000000000a5")
+│ +INVOCATION = UUID("00000000-0000-4000-8000-0000000000a6")
+│ +CLAIM_ID = UUID("00000000-0000-4000-8000-0000000000a7")
+│ +SECOND_INVOCATION = UUID("00000000-0000-4000-8000-0000000000b6")
+│ +SECOND_CLAIM_ID = UUID("00000000-0000-4000-8000-0000000000b7")
+│ +HOLDER = UUID("00000000-0000-4000-8000-0000000000a8")
+│ +OTHER_HOLDER = UUID("00000000-0000-4000-8000-0000000000b8")
+│ +APPROVAL = UUID("00000000-0000-4000-8000-0000000000a9")
+│ +
+│ +POLICY = "v1"
+│ +ACCOUNT = "synthetic-account"
+│ +SCOPE = "mail.draft.create"
+│ +DIGEST_A = "a" * 64
+│ … omitted 836 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_effect_sql_predispatch.py
+│ @@ -860,7 +860,7 @@
+│              ),
+│          )
+│      with pytest.raises(ValueError, match="sha256"):
+│ -        PredispatchInvalidClaimDigest = PreDispatchFailureRequest(
+│ +        PreDispatchFailureRequest(
+│              binding=binding(),
+│              effect_id=EFFECT,
+│              invocation_id=INVOCATION,
+│ @@ -870,7 +870,6 @@
+│              lease_fence=fence(),
+│              evidence=evidence(),
+│          )
+│ -        assert PredispatchInvalidClaimDigest is not None
+│      with pytest.raises(ValueError, match="committed authorization version"):
+│          PreDispatchFailureRequest(
+│              binding=binding(),
+│ docs/architecture/sqlite-effect-predispatch.md
+│ @@ -0,0 +1,190 @@
+│ +# SQLite proven pre-dispatch failure (after A, before B)
+│ +
+│ +Status: implemented and tested on local SQLite fixture databases. Recovery
+│ +runs, executor classification after redemption, provider reconciliation and
+│ +writer-pool integration are not implemented.
+│ +
+│ +This document describes the non-dispatch proof of `yantra.storage.effect_sql`
+│ +from the approved specification (13.2, 13.3, 13.4). Transaction A is documented
+│ +in [sqlite effect authorization](sqlite-effect-authorization.md), transaction B
+│ +in [sqlite effect redemption](sqlite-effect-redemption.md), transaction C in
+│ +[sqlite effect settlement](sqlite-effect-settlement.md), and the immutable
+│ +request/receipt shapes live in
+│ +[effect journal contracts](effect-journal-contract.md).
+│ +
+│ +## Purpose
+│ +
+│ +The specification's crash-boundary table requires two distinct results for the
+│ +hood between authorization and dispatch:
+│ +
+│ +| Injected crash boundary | Required result |
+│ +|---|---|
+│ +| After A before B | Claim may be revoked; only proven non-dispatch permits a bounded new attempt. |
+│ +| During B / after redemption | Unknown unless a trusted executor proves no request; never reuse the claim. |
+│ +
+│ +`record_pre_dispatch_failure(connection, principal=..., request=...,
+│ +sample_authority=...)` implements only the first row. It is the single path
+│ +that may revoke a dispatch claim, and it refuses everything that could have
+│ +crossed the external boundary, so a redeemed claim can never be relabelled as a
+│ +non-dispatch. The second row stays an open host-lifecycle obligation.
+│ +
+│ +## Request shape
+│ +
+│ +`PreDispatchFailureRequest` (defined in `effect_sql`, not in the shared
+│ +contract module) carries:
+│ +
+│ +- the exact persisted `EffectBinding` (owner, tenant, run, task, account,
+│ +  policy version, authority epoch);
+│ +- the logical `effect_id`, the `invocation_id` and the `attempt_sequence`;
+│ +- the issued `claim_digest`;
+│ +- the `expected_version` the caller observed for the logical effect;
+│ +- the live `LeaseFence`;
+│ +- one `EffectEvidence` with kind `PRE_DISPATCH_FAILED`, a canonical evidence
+│ +  digest and `trusted_executor=True` (the contract already refuses a
+│ +  pre-dispatch proof without a trusted executor or with a provider reference).
+│ +
+│ +It deliberately carries **no** retry authority. A bounded retry must be
+│ +authorized by the retry authority persisted with the original authorization,
+│ +which transaction A revalidates; a caller-supplied budget can never mint one.
+│ +`PreDispatchFailureRequest.digest()` is a canonical digest under the shared
+│ +effect-journal schema namespace and a stable `pre_dispatch_failure` domain
+│ +separator.
+│ +
+│ +## Transaction contents
+│ +
+│ +All statements run inside one `BEGIN IMMEDIATE` transaction:
+│ +
+│ +1. **Principal binding.** The authenticated `Principal.owner_id` and
+│ +   `tenant_id` must equal the request binding's owner/tenant.
+│ +2. **Trusted authority under the write lock.** `sample_authority` runs after
+│ +   `BEGIN IMMEDIATE`, so lock contention cannot age a pre-lock sample. The host
+│ +   sampler must be local and bounded.
+│ +3. **Persisted effect binding.** The effect row is rebuilt into an
+│ +   `EffectBinding` and must equal the request binding; a different tenant is
+│ +   denied. The persisted policy version and authority epoch must equal the
+│ +   trusted live values.
+│ +4. **Persisted live lease.** `effect_journal_lease` must hold the request's
+│ +   holder, fence token and expiry, at the live policy/epoch, unexpired against
+│ +   the trusted clock.
+│ +5. **Exact attempt and claim.** The attempt row for
+│ +   `(owner, effect, attempt_sequence)` must belong to the same tenant, carry the
+│ +   request's invocation, and its `DispatchClaim` must be rebuilt from persisted
+│ +   metadata. The rebuilt claim's digest must re-derive the stored claim digest
+│ +   and equal the request's `claim_digest`; the attempt sequence must equal the
+│ +   request's.
+│ +6. **Provable non-dispatch.** The attempt must still be `CLAIMED`. A
+│ +   `REDEEMED` attempt is a typed conflict with an explicit message that
+│ +   non-dispatch cannot be proven; any other state is a typed conflict. No
+│ +   `effect_journal_outbound_intent` row may exist for the attempt.
+│ … omitted 112 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/sqlite-effect-predispatch.md
+│ @@ -15,7 +15,7 @@
+│  ## Purpose
+│
+│  The specification's crash-boundary table requires two distinct results for the
+│ -hood between authorization and dispatch:
+│ +window between authorization and dispatch:
+│
+│  | Injected crash boundary | Required result |
+│  |---|---|
+│ docs/architecture/sqlite-effect-predispatch.md
+│ @@ -156,7 +156,7 @@
+│  - One connection redeeming and one connection proving non-dispatch for the same
+│    claim yield exactly one winner and one typed failure, with consistent final
+│    rows.
+│ -- An injected failure on the evidence insert rolls the attempt CAs and effect
+│ +- An injected failure on the evidence insert rolls the attempt CAS and effect
+│    CAS back to `CLAIMED`/`AUTHORIZED` at the original version, with no evidence
+│    row and no event; removing the fault lets the same request commit.
+│  - Foreign principals, a changed claim digest, a changed binding, a replaced
+│ docs/architecture/sqlite-effect-authorization.md
+│ @@ -100,7 +100,8 @@
+│
+│  Six private tables are created by `ensure_effect_journal_schema` (idempotent,
+│  requires an idle connection; transaction A introduced them at schema version 2,
+│ -and transactions B and C extend the same schema to version 4):
+│ +and transactions B, C and the pre-dispatch proof extend the same schema to
+│ +version 5):
+│
+│  | Table | Contents |
+│  |---|---|
+Done. Here is the report.
+
+Development summary
+  Unit: proven pre-dispatch non-dispatch (after A, before B) for the SQLite effect journal.
+  Added `record_pre_dispatch_failure` plus `PreDispatchFailureRequest` / `PreDispatchFailureReceipt` in
+  src/yantra/storage/effect_sql.py. One `BEGIN IMMEDIATE` commit: principal/tenant check, rebuilt persisted
+  binding, trusted sampler under the lock, live lease fence, exact persisted attempt + rebuilt claim digest,
+  `CLAIMED`-only and no-outbound-intent proof, effect `AUTHORIZED`/sequence/version CAS, bounded evidence
+  (`observed_at` within [claim issuance, trusted now]), `CLAIMED -> PRE_DISPATCH_FAILED` CAS, effect
+  `version + 1` while staying `AUTHORIZED`, one `effect_journal_predispatch_evidence` row, one ordered
+  `effect.pre_dispatch_failed` event. No retry authority is minted; a redeemed attempt is refused with an
+  explicit "non-dispatch cannot be proven" conflict. `EFFECT_JOURNAL_SCHEMA_VERSION` 4 -> 5 (one additive table).
+
+Changed files
+  M src/yantra/storage/effect_sql.py                     (+393/-8)
+  A tests/unit/test_v1_effect_sql_predispatch.py         (909 lines, 22 tests)
+  A docs/architecture/sqlite-effect-predispatch.md       (190 lines)
+  M docs/architecture/sqlite-effect-authorization.md     (1 sentence: schema version now 5)
+  No changes to effect_contract.py, sqlite.py, dream_build.md, or any other lane's files. Nothing staged or committed.
+
+Verification actually run
+  uv run pytest tests/unit/test_v1_effect_sql_predispatch.py -q                    22 passed
+  uv run pytest (authorize + redeem + settle + contract + new) -q                  142 passed
+  uv run pytest -q (full suite)                                                    1628 passed, 0 failed
+  uv run ruff check .                                                              All checks passed
+  uv run ruff format --check .                                                     180 files already formatted
+  uv run pyright (strict, repo-wide)                                               0 errors, 0 warnings
+
+  Transient note: a first full-suite run reported 60 failures entirely inside tests/unit/test_v1_sqlite_transitions.py
+  while a parallel lane's src/yantra/storage/sqlite.py was mid-write (repo-wide pyright briefly showed 2 errors in
+  that same untouched file). The clean re-run above is the reported result.
+
+LANE NOTES for orchestrator review
+  - Conservative reading taken: only the provable after-A/before-B case can revoke. The attempt must still be
+    `CLAIMED` with no outbound intent; a `REDEEMED` attempt is a typed conflict and is never relabelled, so this
+    path cannot launder a post-B claim.
+  - The logical effect deliberately stays `AUTHORIZED` with `version + 1` (FAILED/CANCELLED are terminal and would
+    make a bounded retry impossible). A retry therefore must present the bumped expected version; transaction A was
+    not modified and already gates on the persisted `PRE_DISPATCH_FAILED` evidence plus the host-persisted
+    `effect_journal_retry_authority`. Verified: without that row A denies, with it attempt 2 commits and the
+    approval is not replayed.
+  - Evidence is persisted twice on purpose: attempt `evidence_kind`/`evidence_digest` (the exact columns A's retry
+    gate reads) and a dedicated `effect_journal_predispatch_evidence` row (kind, digest, `observed_at`,
+    `trusted_executor = 1`, canonical request digest). That additive table is what bumped the schema to 5, which
+    required the one-line version correction in sqlite-effect-authorization.md — outside the three listed files, but
+    leaving it stale would have misstated the schema.
+  - `PreDispatchFailureRequest` lives in effect_sql.py (dataclass with fail-closed `__post_init__`) rather than the
+    shared contract; no contract change was required since `EffectEvidence`, `LeaseFence` and `EffectBinding` already
+    encode the proof semantics and `draft_build`. A caller-supplied digest cannot pass: the claim digest must equal
+    the rebuilt persisted claim.
+  - Tests cover: durable proof/event ordering, lock-time sampler, repeat conflict, after-B rejection, B-vs-proof race
+    with one winner, rollback via injected evidence-trigger abort, foreign principal, changed claim/binding/invocation,
+    replaced lease, stale version, unrecorded attempt, stale policy/epoch, future and pre-claim evidence, bounded
+    retry needing the persisted original grant, request validation, and reopen durability.
+  - Remaining separate obligations unchanged: executor classification after B, host provisioning of original retry
+    authority, linked recovery runs/restore fencing, writer-queue integration, and adding the version-5 table to the
+    migration ledger for pre-existing database files. macOS-only verification, as before.
+
+session_id: local-33ff5b69d6b2d24f8dc06db901d432f5fa4f167906e20728d8fcf9228f784fc1
+EXIT=0

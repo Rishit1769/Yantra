@@ -1,0 +1,747 @@
+FORCE lane effect-recovery fresh session (context limit)
+│ src/yantra/runtime/host.py
+│ @@ -265,14 +265,16 @@
+│
+│
+│  class LocalHostRecoveryRequest(BaseModel):
+│ -    """Caller-supplied inputs to one host-composed recovery admission.
+│ +    """Caller-supplied choices for one host-composed recovery admission.
+│
+│      Only choices remain here: which committed checkpoint is being recovered,
+│ -    the identifier and explicit budget of the new linked run, and the current
+│ -    trusted decisions and settlement evidence the caller already holds. The
+│ -    snapshot, checkpoint row, retained metadata, original run state, authority
+│ -    and clock are read from the host and have no field here, so an instance
+│ -    cannot substitute a request-sourced lifecycle view or time.
+│ +    the identifier and explicit budget of the new linked run. Current approvals,
+│ +    retained references, settlement evidence, the snapshot, checkpoint row,
+│ +    retained metadata, original run state, authority and clock are all read
+│ +    from host-owned capabilities and have no field here, so an instance can
+│ +    neither fabricate missing evidence nor replay a stale grant by parsing a
+│ +    request. A deserializable request cannot assert that an approval is
+│ +    available or that an effect is settled.
+│      """
+│
+│      model_config = ConfigDict(extra="forbid", frozen=True)
+│ @@ -282,20 +284,115 @@
+│      checkpoint_id: UUID
+│      new_run_id: UUID
+│      allocation: BudgetEnvelope
+│ -    approvals: tuple[ApprovalEvidence, ...] = Field(default=(), max_length=MAX_APPROVALS)
+│ -    retained_evidence: tuple[OpaqueReference, ...] = Field(default=(), max_length=MAX_EVIDENCE_REFS)
+│ -    reconciliations: tuple[EffectReconciliation, ...] = Field(
+│ -        default=(), max_length=MAX_EFFECT_ATTEMPTS
+│ -    )
+│
+│      @model_validator(mode="after")
+│      def coherent(self) -> LocalHostRecoveryRequest:
+│          if self.new_run_id == self.run_id:
+│              raise ValueError("a recovery run identifier must be new, never the original run")
+│ -        reconciled = [item.attempt_id for item in self.reconciliations]
+│ -        if len(set(reconciled)) != len(reconciled):
+│ -            raise ValueError("reconciliation evidence must name each attempt at most once")
+│          return self
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class RecoveryEvidenceScope:
+│ +    """Exact owner/tenant/run/task scope one current-evidence read must cover."""
+│ +
+│ +    owner_id: UUID
+│ +    tenant_id: UUID
+│ +    run_id: UUID
+│ +    task_id: UUID
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class TrustedRecoveryEvidence:
+│ +    """One bounded, exact-scope snapshot of current recovery evidence.
+│ +
+│ +    ``approvals`` are current explicit decisions, ``retained_evidence`` are the
+│ +    references the trusted store still holds and ``reconciliations`` are exact
+│ +    settlement evidence for attempts the journal cannot resolve. Every member
+│ +    is read by the host for one exact scope at the authority epoch that was
+│ +    sampled for this admission; a payload from another scope or epoch is
+│ +    refused rather than applied. This object carries evidence only: it grants
+│ +    no retry right, and journal grants never become current approvals.
+│ +    """
+│ +
+│ +    scope: RecoveryEvidenceScope
+│ +    authority_epoch: int
+│ +    approvals: tuple[ApprovalEvidence, ...] = ()
+│ +    retained_evidence: tuple[OpaqueReference, ...] = ()
+│ +    reconciliations: tuple[EffectReconciliation, ...] = ()
+│ +
+│ +    def __post_init__(self) -> None:
+│ +        if not isinstance(self.scope, RecoveryEvidenceScope):  # pyright: ignore[reportUnnecessaryIsInstance]
+│ +            raise LocalHostRecoveryUnavailableError(
+│ +                "current recovery evidence must name one exact scope"
+│ +            )
+│ +        if self.authority_epoch < 0:
+│ +            raise LocalHostRecoveryUnavailableError(
+│ … omitted 68 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/host.py
+│ @@ -410,7 +410,9 @@
+│      __slots__ = (
+│          "_authority",
+│          "_checkpoints",
+│ +        "_current_evidence",
+│          "_evidence",
+│ +        "_is_open",
+│          "_lifecycle",
+│          "_principal",
+│          "_verifier",
+│ @@ -424,7 +426,9 @@
+│          lifecycle: RecoveryRunLifecyclePort,
+│          evidence: RecoveryJournalEvidencePort,
+│          authority: RecoveryAuthoritySource,
+│ +        current_evidence: RecoveryCurrentEvidenceSource | None = None,
+│          reconciliation_authority: RecoveryReconciliationAuthority | None = None,
+│ +        is_open: Callable[[], bool] | None = None,
+│      ) -> None:
+│          if not isinstance(principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise LocalHostRecoveryUnavailableError(
+│ @@ -441,16 +445,24 @@
+│          _require_sample(lifecycle, "read_run_state", "recovery lifecycle port")
+│          _require_sample(evidence, "read_recovery_evidence", "journal evidence port")
+│          _require_sample(authority, "sample", "recovery authority source")
+│ +        if current_evidence is not None:
+│ +            _require_sample(
+│ +                current_evidence, "read_current_evidence", "current recovery evidence source"
+│ +            )
+│          if reconciliation_authority is not None:
+│              _require_sample(
+│                  reconciliation_authority, "attest", "reconciliation attestation authority"
+│              )
+│ +        if is_open is not None and not callable(is_open):
+│ +            raise LocalHostRecoveryUnavailableError("the host liveness probe must be callable")
+│          self._principal = principal
+│          self._checkpoints = checkpoints
+│          self._lifecycle = lifecycle
+│          self._evidence = evidence
+│          self._authority = authority
+│ +        self._current_evidence = current_evidence or _ABSENT_RECOVERY_EVIDENCE
+│          self._verifier = reconciliation_authority
+│ +        self._is_open = is_open
+│
+│      @property
+│      def checkpoints(self) -> LocalCheckpointRuntime:
+│ @@ -462,11 +474,15 @@
+│
+│          Order is deliberate: the committed lifecycle state is read first, the
+│          exact scoped checkpoint is loaded through the protected reader, the
+│ -        bounded journal snapshot is read for the same run, and only then is the
+│ -        host clock and current authority sampled. Recovery policy is applied by
+│ -        the shared admission contract afterwards, so an active, completed or
+│ -        drifted run is refused there rather than by a second local rule. Any
+│ -        unreadable trusted input raises a typed refusal and no proposal exists.
+│ +        bounded journal snapshot is read for the same run, the host clock and
+│ +        current authority are sampled, and only then is the current-evidence
+│ +        reader asked for approvals, references and settlements at that sampled
+│ +        epoch. Recovery policy is applied by the shared admission contract
+│ +        afterwards, so an active, completed or drifted run is refused there
+│ +        rather than by a second local rule. Any unreadable trusted input raises
+│ +        a typed refusal and no proposal exists. If the host closed while an
+│ +        async read was in flight, or the evidence names another scope or epoch,
+│ +        the admission refuses instead of returning a proposal.
+│          """
+│          state = await self._read_run_state(request)
+│          checkpoint, retained = await self._checkpoints.read_committed(
+│ @@ -476,6 +492,8 @@
+│          )
+│          snapshot = await self._read_snapshot(request)
+│          sampled = self._sample_authority()
+│ +        current = await self._read_current_evidence(request, retained.task_id, sampled)
+│ +        self._require_open()
+│          return propose_journal_recovery(
+│              JournalRecoveryRequest(
+│                  principal=self._principal,
+│ @@ -484,15 +502,22 @@
+│                  authority=sampled.to_authority(),
+│                  original_state=state,
+│                  snapshot=snapshot,
+│ … omitted 22 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/host.py
+│ @@ -558,6 +558,48 @@
+│              )
+│          return sampled
+│
+│ +    async def _read_current_evidence(
+│ +        self,
+│ +        request: LocalHostRecoveryRequest,
+│ +        task_id: UUID,
+│ +        sampled: TrustedRecoveryAuthority,
+│ +    ) -> TrustedRecoveryEvidence:
+│ +        """Read bounded current evidence for exactly this scope and epoch.
+│ +
+│ +        The scope is derived from the trusted principal and the verified
+│ +        retained checkpoint, never from the request, and the sampled epoch is
+│ +        passed so a reader cannot silently answer for an authority that has
+│ +        already changed. A payload naming another scope or epoch, a partial
+│ +        snapshot, a wrong type or any read failure is a typed refusal.
+│ +        """
+│ +        scope = RecoveryEvidenceScope(
+│ +            owner_id=self._principal.owner_id,
+│ +            tenant_id=self._principal.tenant_id,
+│ +            run_id=request.run_id,
+│ +            task_id=task_id,
+│ +        )
+│ +        try:
+│ +            current = await self._current_evidence.read_current_evidence(
+│ +                scope=scope, authority_epoch=sampled.authority_epoch
+│ +            )
+│ +        except Exception as exc:
+│ +            raise HostRecoveryEvidenceError(
+│ +                "current recovery approvals and settlement evidence are unavailable"
+│ +            ) from exc
+│ +        if not isinstance(current, TrustedRecoveryEvidence):  # pyright: ignore[reportUnnecessaryIsInstance]
+│ +            raise HostRecoveryEvidenceError(
+│ +                "the current-evidence source returned something other than trusted evidence"
+│ +            )
+│ +        if current.scope != scope:
+│ +            raise HostRecoveryEvidenceError(
+│ +                "current recovery evidence belongs to another owner, tenant, run or task"
+│ +            )
+│ +        if current.authority_epoch != sampled.authority_epoch:
+│ +            raise RecoveryPolicyDriftError(
+│ +                "current recovery evidence was read under a different authority epoch"
+│ +            )
+│ +        return current
+│ +
+│
+│  def _require_sample(target: object, method: str, label: str) -> None:
+│      """Refuse a composed member that cannot perform its one bound operation."""
+│ src/yantra/runtime/host.py
+│ @@ -50,6 +50,7 @@
+│      EffectReconciliation,
+│      OpaqueReference,
+│      RecoveryAuthority,
+│ +    RecoveryPolicyDriftError,
+│      RecoveryProposal,
+│  )
+│  from yantra.runtime.recovery_journal import (
+│ src/yantra/runtime/host.py
+│ @@ -762,6 +762,7 @@
+│          lifecycle: RecoveryRunLifecyclePort,
+│          evidence: RecoveryJournalEvidencePort,
+│          authority: RecoveryAuthoritySource,
+│ +        current_evidence: RecoveryCurrentEvidenceSource | None = None,
+│          reconciliation_authority: RecoveryReconciliationAuthority | None = None,
+│      ) -> LocalHostRecovery:
+│          """Bind one runtime recovery entry to this open host, exactly once.
+│ @@ -770,8 +771,16 @@
+│          checkpoint reader must be bound to this host's own storage instance and
+│          principal, so a checkpoint written elsewhere can never be admitted here.
+│          Recovery also requires the durable effect seam, because the journal
+│ -        evidence it consumes lives behind that seam. A closed, memory-mode,
+│ -        effect-less or already-composed host refuses instead of degrading.
+│ +        evidence it consumes lives behind that seam.
+│ +
+│ +        ``current_evidence`` is the host-owned reader for current approvals,
+│ +        retained references and settlement evidence. It is optional for
+│ +        compatibility: without it the entry uses a host-owned empty reader, so a
+│ +        checkpoint that needs a current approval or settlement still holds.
+│ +        It is never supplied through a request.
+│ +
+│ +        A closed, memory-mode, effect-less or already-composed host refuses
+│ +        instead of degrading.
+│          """
+│          if self._closed:
+│              raise LocalHostClosedError("local host storage is closed")
+│ @@ -797,7 +806,9 @@
+│              lifecycle=lifecycle,
+│              evidence=evidence,
+│              authority=authority,
+│ +            current_evidence=current_evidence,
+│              reconciliation_authority=reconciliation_authority,
+│ +            is_open=lambda: not self._closed,
+│          )
+│          self._recovery = recovery
+│          return recovery
+│ src/yantra/runtime/host.py
+│ @@ -1012,7 +1012,10 @@
+│      "LocalHostRecoveryUnavailableError",
+│      "LocalPersistenceMode",
+│      "RecoveryAuthoritySource",
+│ +    "RecoveryCurrentEvidenceSource",
+│ +    "RecoveryEvidenceScope",
+│      "RecoveryJournalEvidencePort",
+│      "RecoveryRunLifecyclePort",
+│      "TrustedRecoveryAuthority",
+│ +    "TrustedRecoveryEvidence",
+│  ]
+│ src/yantra/runtime/host.py
+│ @@ -35,7 +35,7 @@
+│  from typing import Any, Final, Protocol, runtime_checkable
+│  from uuid import UUID
+│
+│ -from pydantic import BaseModel, ConfigDict, Field, model_validator
+│ +from pydantic import BaseModel, ConfigDict, model_validator
+│
+│  from yantra.core.errors import ConfigurationError, StorageError
+│  from yantra.core.identity import Principal
+│ tests/unit/test_v1_host_recovery.py
+│ @@ -50,7 +50,9 @@
+│      LocalHostRecoveryRequest,
+│      LocalHostRecoveryUnavailableError,
+│      LocalPersistenceMode,
+│ +    RecoveryEvidenceScope,
+│      TrustedRecoveryAuthority,
+│ +    TrustedRecoveryEvidence,
+│  )
+│  from yantra.runtime.recovery import (
+│      BudgetEnvelope,
+│ tests/unit/test_v1_host_recovery.py
+│ @@ -270,6 +270,50 @@
+│          )
+│
+│
+│ +class _CurrentEvidence:
+│ +    """Host-owned reader of current approvals, references and settlements.
+│ +
+│ +    It records the exact scope and epoch the host asked about and can be told
+│ +    to answer for a different scope or epoch, which the host must refuse.
+│ +    """
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        *,
+│ +        approvals: tuple[Any, ...] = (),
+│ +        retained_evidence: tuple[str, ...] = (),
+│ +        reconciliations: tuple[EffectReconciliation, ...] = (),
+│ +        epoch: int | None = None,
+│ +        scope: RecoveryEvidenceScope | None = None,
+│ +    ) -> None:
+│ +        self.approvals = approvals
+│ +        self.retained_evidence = retained_evidence
+│ +        self.reconciliations = reconciliations
+│ +        self.epoch = epoch
+│ +        self.scope = scope
+│ +        self.calls: list[tuple[RecoveryEvidenceScope, int]] = []
+│ +
+│ +    async def read_current_evidence(
+│ +        self, *, scope: RecoveryEvidenceScope, authority_epoch: int
+│ +    ) -> TrustedRecoveryEvidence:
+│ +        self.calls.append((scope, authority_epoch))
+│ +        return TrustedRecoveryEvidence(
+│ +            scope=self.scope or scope,
+│ +            authority_epoch=authority_epoch if self.epoch is None else self.epoch,
+│ +            approvals=self.approvals,
+│ +            retained_evidence=self.retained_evidence,
+│ +            reconciliations=self.reconciliations,
+│ +        )
+│ +
+│ +
+│ +class _BrokenCurrentEvidence:
+│ +    async def read_current_evidence(
+│ +        self, *, scope: RecoveryEvidenceScope, authority_epoch: int
+│ +    ) -> Any:
+│ +        del scope, authority_epoch
+│ +        raise RuntimeError("current evidence unavailable")
+│ +
+│ +
+│  class _Opened:
+│      """One composed host with a real protected checkpoint and journal read."""
+│
+│ tests/unit/test_v1_host_recovery.py
+│ @@ -329,6 +329,7 @@
+│          lifecycle: _Lifecycle,
+│          evidence: _SqlJournalEvidence,
+│          authority: _Authority,
+│ +        current_evidence: _CurrentEvidence | _BrokenCurrentEvidence,
+│      ) -> None:
+│          self.host = host
+│          self.storage = storage
+│ @@ -339,6 +340,7 @@
+│          self.lifecycle = lifecycle
+│          self.evidence = evidence
+│          self.authority = authority
+│ +        self.current_evidence = current_evidence
+│
+│
+│  @asynccontextmanager
+│ tests/unit/test_v1_host_recovery.py
+│ @@ -352,6 +352,7 @@
+│      lifecycle: Any | None = None,
+│      evidence: Any | None = None,
+│      authority: Any | None = None,
+│ +    current_evidence: Any | None = None,
+│      verifier: Any | None = None,
+│      compose: bool = True,
+│  ) -> AsyncGenerator[_Opened]:
+│ tests/unit/test_v1_host_recovery.py
+│ @@ -394,6 +394,7 @@
+│      scripted_lifecycle = lifecycle or _Lifecycle()
+│      scripted_evidence = evidence or _SqlJournalEvidence(database_path, who)
+│      scripted_authority = authority or _Authority()
+│ +    scripted_current = current_evidence or _CurrentEvidence()
+│      opened = _Opened(
+│          host=host,
+│          storage=storage,
+│ @@ -404,6 +405,7 @@
+│          lifecycle=scripted_lifecycle,
+│          evidence=scripted_evidence,
+│          authority=scripted_authority,
+│ +        current_evidence=scripted_current,
+│      )
+│      if compose:
+│          host.compose_recovery(
+│ @@ -411,6 +413,7 @@
+│              lifecycle=scripted_lifecycle,
+│              evidence=scripted_evidence,
+│              authority=scripted_authority,
+│ +            current_evidence=scripted_current,
+│              reconciliation_authority=verifier,
+│          )
+│      try:
+│ tests/unit/test_v1_host_recovery.py
+│ @@ -704,6 +704,17 @@
+│          assert opened.authority.calls == 1
+│          assert opened.lifecycle.calls == [(session_id, run_id)]
+│          assert [scope.run_id for scope in opened.evidence.calls] == [run_id]
+│ +        assert opened.current_evidence.calls == [
+│ +            (
+│ +                RecoveryEvidenceScope(
+│ +                    owner_id=opened.host.principal.owner_id,
+│ +                    tenant_id=opened.host.principal.tenant_id,
+│ +                    run_id=run_id,
+│ +                    task_id=opened.runtime.retention.task_id,
+│ +                ),
+│ +                AUTHORITY_EPOCH,
+│ +            )
+│ +        ]
+│
+│
+│  async def test_repeated_admission_is_identical_and_writes_nothing(tmp_path: Path) -> None:
+│ tests/unit/test_v1_host_recovery.py
+│ @@ -744,27 +744,53 @@
+│
+│
+│  async def test_reconciliation_without_host_verifier_is_refused(tmp_path: Path) -> None:
+│ -    async with _opened(tmp_path) as opened:
+│ -        session_id, run_id, checkpoint_id = await _seed_terminal_run(opened, opened.host.principal)
+│ -        reconciliation = EffectReconciliation(
+│ -            owner_id=opened.host.principal.owner_id,
+│ -            tenant_id=opened.host.principal.tenant_id,
+│ -            run_id=run_id,
+│ -            task_id=opened.runtime.retention.task_id,
+│ -            effect_id=uuid4(),
+│ -            attempt_id=uuid4(),
+│ -            attempt_sequence=1,
+│ -            claim_digest="d" * 64,
+│ -            disposition=EffectDisposition.CONFIRMED,
+│ -            source=ReconciliationSource.PROVIDER_RECEIPT,
+│ -            evidence_digest="e" * 64,
+│ -            observed_at=NOW,
+│ -            expires_at=datetime(2026, 4, 1, 10, 0, tzinfo=UTC),
+│ -        )
+│ +    reconciliation = EffectReconciliation(
+│ +        owner_id=uuid4(),
+│ +        tenant_id=uuid4(),
+│ +        run_id=uuid4(),
+│ +        task_id=uuid4(),
+│ +        effect_id=uuid4(),
+│ +        attempt_id=uuid4(),
+│ +        attempt_sequence=1,
+│ +        claim_digest="d" * 64,
+│ +        disposition=EffectDisposition.CONFIRMED,
+│ +        source=ReconciliationSource.PROVIDER_RECEIPT,
+│ +        evidence_digest="e" * 64,
+│ +        observed_at=NOW,
+│ +        expires_at=datetime(2026, 4, 1, 10, 0, tzinfo=UTC),
+│ +    )
+│ +    current = _CurrentEvidence(reconciliations=(reconciliation,))
+│ +    async with _opened(tmp_path, current_evidence=current) as opened:
+│ +        session_id, run_id, checkpoint_id = await _seed_terminal_run(opened, opened.host.principal)
+│          with pytest.raises(RecoveryAttestationError):
+│ -            await opened.host.propose_recovery(
+│ -                _request(session_id, run_id, checkpoint_id, reconciliations=(reconciliation,))
+│ -            )
+│ +            await opened.host.propose_recovery(_request(session_id, run_id, checkpoint_id))
+│ +        # The settlement reached admission through the host reader only.
+│ +        assert len(current.calls) == 1
+│ +
+│ +
+│ +async def test_unavailable_current_evidence_refuses(tmp_path: Path) -> None:
+│ +    async with _opened(tmp_path, current_evidence=_BrokenCurrentEvidence()) as opened:
+│ +        session_id, run_id, checkpoint_id = await _seed_terminal_run(opened, opened.host.principal)
+│ +        with pytest.raises(HostRecoveryEvidenceError):
+│ +            await opened.host.propose_recovery(_request(session_id, run_id, checkpoint_id))
+│ +
+│ +
+│ +async def test_stale_current_evidence_epoch_refuses(tmp_path: Path) -> None:
+│ +    current = _CurrentEvidence(epoch=AUTHORITY_EPOCH - 1)
+│ +    async with _opened(tmp_path, current_evidence=current) as opened:
+│ +        session_id, run_id, checkpoint_id = await _seed_terminal_run(opened, opened.host.principal)
+│ +        with pytest.raises(RecoveryPolicyDriftError):
+│ +            await opened.host.propose_recovery(_request(session_id, run_id, checkpoint_id))
+│ +
+│ +
+│ +async def test_current_evidence_from_another_scope_refuses(tmp_path: Path) -> None:
+│ +    scope = RecoveryEvidenceScope(
+│ +        owner_id=uuid4(), tenant_id=uuid4(), run_id=uuid4(), task_id=uuid4()
+│ +    )
+│ +    async with _opened(tmp_path, current_evidence=_CurrentEvidence(scope=scope)) as opened:
+│ +        session_id, run_id, checkpoint_id = await _seed_terminal_run(opened, opened.host.principal)
+│ +        with pytest.raises(HostRecoveryEvidenceError):
+│ +            await opened.host.propose_recovery(_request(session_id, run_id, checkpoint_id))
+│
+│
+│  def test_request_cannot_supply_trusted_recovery_inputs() -> None:
+│ @@ -776,6 +802,9 @@
+│          "original_state",
+│          "now",
+│          "principal",
+│ +        "approvals",
+│ … omitted 38 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_host_recovery.py
+│ @@ -329,7 +329,7 @@
+│          lifecycle: _Lifecycle,
+│          evidence: _SqlJournalEvidence,
+│          authority: _Authority,
+│ -        current_evidence: _CurrentEvidence | _BrokenCurrentEvidence,
+│ +        current_evidence: _CurrentEvidence,
+│      ) -> None:
+│          self.host = host
+│          self.storage = storage
+│ src/yantra/runtime/host.py
+│ @@ -516,9 +516,7 @@
+│      def _require_open(self) -> None:
+│          """Refuse after an async read if the host has begun closing."""
+│          if self._is_open is not None and not self._is_open():
+│ -            raise LocalHostClosedError(
+│ -                "local host storage was closed during recovery admission"
+│ -            )
+│ +            raise LocalHostClosedError("local host storage was closed during recovery admission")
+│
+│      async def _read_run_state(self, request: LocalHostRecoveryRequest) -> RunState:
+│          try:
+│ docs/architecture/recovery-journal-admission.md
+│ @@ -28,9 +28,9 @@
+│  | `checkpoint` | The row returned by the authenticated checkpoint read. |
+│  | `retained` | Canonical metadata written with the checkpoint digest. |
+│  | `authority` | The host's current verified definition, policy and authority epoch. |
+│ -| `approvals` | The current explicit decision for each retained approval. The snapshot's grants are **not** used. |
+│ -| `retained_evidence` | The current set of references the trusted store still holds. |
+│ -| `reconciliations` | Exact settlement evidence for attempts the snapshot cannot resolve. The model carries no trust flag: source enums and digests are caller-writable, so this evidence is inert unless the separate verifier below attests it. |
+│ +| `approvals` | Current explicit decisions read by the host-owned current-evidence reader for exactly this owner/tenant/run/task scope. The snapshot's grants are **not** used, and a request has no field to assert one. |
+│ +| `retained_evidence` | The current set of references the host-owned reader confirms the trusted store still holds for the same scope. |
+│ +| `reconciliations` | Exact settlement evidence read by the host-owned reader at the sampled authority epoch. The model carries no trust flag: source enums and digests are caller-writable, so this evidence is inert unless the separate verifier below attests it. |
+│  | `reconciliation_authority` (keyword argument, never a request field) | A host-owned verifier that attests the exact canonical reconciliation digests, the exact journal snapshot digest, the owner/tenant/run/task scope and the current authority epoch. Absent, negative, raising or mismatched verdicts are refused. |
+│  | `original_state` | The committed terminal state of the old run. |
+│  | `new_run_id`, `allocation`, `now` | Caller-supplied new allocation, foreign clock is never read here. |
+│ docs/architecture/recovery-journal-admission.md
+│ @@ -175,15 +175,27 @@
+│  | `lifecycle` | `RecoveryRunLifecyclePort.read_run_state`, a committed, principal-scoped read of the old run's state. |
+│  | `evidence` | `RecoveryJournalEvidencePort.read_recovery_evidence`, a local, bounded adapter over `read_effect_recovery_evidence` for one exact owner/tenant/run scope. |
+│  | `authority` | `RecoveryAuthoritySource.sample`, returning one fresh `TrustedRecoveryAuthority` (current definition id/digest, current policy ref/digest, epoch and clock). |
+│ +| `current_evidence` | Optional `RecoveryCurrentEvidenceSource.read_current_evidence`, a local, bounded host reader that returns `TrustedRecoveryEvidence` for exactly one owner/tenant/run/task scope at the epoch sampled for this admission. Without it the entry binds a host-owned empty reader, so approvals and settlements fail closed. |
+│  | `reconciliation_authority` | Optional host verifier, forwarded unchanged to `propose_journal_recovery`. |
+│
+│  `LocalHostRecoveryRequest` carries only caller choices: the exact committed
+│ -checkpoint being recovered, the identifier and explicit budget of the new run,
+│ -and the current approvals, retained references and settlement evidence. It has
+│ -no `snapshot`, `checkpoint`, `retained`, `authority`, `original_state`, `now` or
+│ -`principal` field, so a deserialized request cannot substitute a lifecycle view,
+│ -a clock or a journal snapshot. A request that reuses the original run
+│ -identifier is rejected by the model itself.
+│ +checkpoint being recovered, the identifier and explicit budget of the new run.
+│ +It has no `snapshot`, `checkpoint`, `retained`, `authority`, `original_state`,
+│ +`now`, `principal`, `approvals`, `retained_evidence` or `reconciliations` field,
+│ +so a deserialized request can neither substitute a lifecycle view, a clock or a
+│ +journal snapshot nor fabricate an approval or settlement. A request that reuses
+│ +the original run identifier is rejected by the model itself.
+│ +
+│ +The entry reads the committed lifecycle state, the exact scoped checkpoint and
+│ +the journal snapshot, samples the clock and authority once, then asks the
+│ +current-evidence reader for approvals, references and settlements at that
+│ +sampled epoch. Current evidence naming another scope is refused with
+│ +`HostRecoveryEvidenceError`, and evidence naming another authority epoch is
+│ +refused with `RecoveryPolicyDriftError`. The host liveness probe is checked
+│ +after those async reads, so a host that began closing mid-admission refuses
+│ +with `LocalHostClosedError` instead of returning a proposal. An unreadable
+│ +lifecycle, checkpoint, journal or current-evidence input raises
+│ +`HostRecoveryEvidenceError`.
+│
+│  The entry refuses, without producing a proposal and without writing anything,
+│  when the host is closed, in memory mode, opened without durable effect support,
+│ docs/architecture/recovery-journal-admission.md
+│ @@ -227,6 +227,14 @@
+│  - query a provider, obtain a human decision, retry, compensate or otherwise
+│    reconcile an effect itself — it only applies exact evidence the host already
+│    holds;
+│ +- provide a production `RecoveryCurrentEvidenceSource`. The protocol fixes only
+│ +  the contract; no concrete store in this repository reads current approvals,
+│ +  retained references and settlement evidence for one exact scope today. Until
+│ +  an embedding application injects one through `compose_recovery`, the entry
+│ +  binds a host-owned empty reader, so every checkpoint that needs a current
+│ +  approval or a reconciliation holds rather than being fabricated. Injecting a
+│ +  reader is therefore the only supported composition; there is no
+│ +  request-supplied or process-global fallback;
+│  - provide a production `RecoveryReconciliationAuthority`. The protocol fixes
+│    only the contract; the host must implement provider/human verification, live
+│    epoch sampling and mapping of trusted retained evidence into
+│ docs/architecture/recovery-journal-admission.md
+│ @@ -147,10 +147,10 @@
+│  - `effect-predispatch:sha256:<proof digest>` for a trusted pre-dispatch
+│    non-dispatch.
+│
+│ -Those references are merged with the caller's current `retained_evidence`; raw
+│ -provider payloads, arguments and credentials are never present. Required
+│ -checkpoint evidence that the caller does not name still produces
+│ -`RecoveryUserInputRequired`, as does a pending approval.
+│ +Those references are merged with the host reader's current
+│ +`retained_evidence`; raw provider payloads, arguments and credentials are never
+│ +present. Required checkpoint evidence that the host reader does not name still
+│ +produces `RecoveryUserInputRequired`, as does a pending approval.
+│
+│  ## Grants are not permits
+│
+│ docs/architecture/recovery-journal-admission.md
+│ @@ -156,11 +156,12 @@
+│
+│  Snapshot grant rows describe what the old run recorded. They are scope-checked
+│  but never turned into approvals for the proposal. `proposal.approvals` is
+│ -populated only from current explicit `ApprovalEvidence` that
+│ -`propose_recovery` validates against the retained approval's exact scope digest
+│ -and expiry. A `GRANTED` unconsumed row in the snapshot therefore produces a hold
+│ -when no current decision is supplied, and a current `DENIED` decision denies
+│ -recovery regardless of the snapshot row.
+│ +populated only from the current explicit `ApprovalEvidence` read by the
+│ +host-owned current-evidence source, which `propose_recovery` then validates
+│ +against the retained approval's exact scope digest and expiry. A `GRANTED`
+│ +unconsumed row in the snapshot therefore produces a hold when the host reads no
+│ +current decision, and a current `DENIED` decision denies recovery regardless of
+│ +the snapshot row.
+│
+│  ## Host-composed entry
+│
+│ docs/architecture/local-host-persistence.md
+│ @@ -133,9 +133,9 @@
+│
+│  ## Runtime recovery entry
+│
+│ -`LocalHost.compose_recovery(checkpoints=..., lifecycle=..., evidence=..., authority=..., reconciliation_authority=...)` binds one `LocalHostRecovery` to an open SQLite host exactly once. Every member is a live host capability: the verified protected checkpoint reader, the committed lifecycle read, the scoped journal snapshot read, the fresh authority/clock sampler and the optional reconciliation verifier. The host refuses composition when it is closed, in memory mode, opened without durable effect support, already composed, or when the checkpoint reader is bound to another storage instance or principal (`LocalHostRecoveryUnavailableError`).
+│ +`LocalHost.compose_recovery(checkpoints=..., lifecycle=..., evidence=..., authority=..., current_evidence=..., reconciliation_authority=...)` binds one `LocalHostRecovery` to an open SQLite host exactly once. Every member is a live host capability: the verified protected checkpoint reader, the committed lifecycle read, the scoped journal snapshot read, the fresh authority/clock sampler, the optional host-owned current-evidence reader for approvals/references/settlements and the optional reconciliation verifier. The host refuses composition when it is closed, in memory mode, opened without durable effect support, already composed, or when the checkpoint reader is bound to another storage instance or principal (`LocalHostRecoveryUnavailableError`).
+│
+│ -`await host.propose_recovery(request)` then loads the committed lifecycle state, the exact scoped checkpoint and the durable journal snapshot, samples current authority and clock once, and delegates to `propose_journal_recovery`. The request model carries only the checkpoint identity, the new run identifier and its explicit budget, and current approvals, references and settlement evidence; it has no field for the snapshot, checkpoint row, retained metadata, original state, authority or clock. An unreadable trusted input raises `HostRecoveryEvidenceError`; an active, completed or drifted run is refused by the shared admission contract. The entry writes nothing, opens no provider connection and creates no run.
+│ +`await host.propose_recovery(request)` then loads the committed lifecycle state, the exact scoped checkpoint and the durable journal snapshot, samples current authority and clock once, reads current approvals, references and settlement evidence from the host-owned reader at that sampled epoch, and delegates to `propose_journal_recovery`. The request model carries only the checkpoint identity, the new run identifier and its explicit budget; it has no field for the snapshot, checkpoint row, retained metadata, original state, authority, clock, approvals, references or settlements, so a deserialized request cannot fabricate missing evidence or replay a stale grant. A current-evidence payload for another owner/tenant/run/task or another authority epoch is refused, as is any unreadable trusted input (`HostRecoveryEvidenceError` or `RecoveryPolicyDriftError`); an active, completed or drifted run is refused by the shared admission contract. If the host begins closing during an async read, admission refuses with `LocalHostClosedError`. The entry writes nothing, opens no provider connection and creates no run. Without an injected `current_evidence` reader the host binds an empty reader, so approval- or settlement-dependent recoveries hold rather than being fabricated.
+│
+│  ## Shutdown
+│
+│ docs/architecture/local-host-persistence.md
+│ @@ -148,7 +148,7 @@
+│  - One host instance owns one adapter and one database file. A single process writer is assumed, matching the SQLite adapter's bounded writer model; other processes must use authenticated IPC rather than opening the same writer.
+│  - There is no process-global host and no lazy singleton. Applications compose a host explicitly per principal and lifetime.
+│  - The host-backed run persists state transitions and their sanitized events only. Recovery of an ambiguous commit, full message history, checkpoints/resume, engine wiring for durable effect authorization/settlement and the optional remote (Prisma/PostgreSQL) backend remain follow-up work. The explicit `effects` option exposes the reviewed journal through the host, but no engine or tool starts external dispatch from it.
+│ -- The recovery entry needs two ports the local adapter does not yet publish: a scoped `read_effect_recovery_evidence` call on the host journal and a committed `run_state` read. Until those exist, `compose_recovery` is usable only when the embedding application supplies adapters over its own durable files.
+│ +- The recovery entry needs three ports the local adapter does not yet publish: a scoped `read_effect_recovery_evidence` call on the host journal, a committed `run_state` read and a current-evidence reader for approvals, retained references and settlements. Until those exist, `compose_recovery` is usable only when the embedding application supplies adapters over its own durable files; without a current-evidence adapter the host binds a fail-closed empty reader.
+│  - `LocalHost.open` does not configure an artifact root or artifact clock, so a verified checkpoint store must be composed from a directly opened `SQLiteStorage` before `compose_recovery` can accept a checkpoint reader.
+│  - The host does not create directories, credentials or provider clients. Configuration and authentication remain the embedding application's responsibility.
+│  - No CLI command selects a host mode yet.
+│ src/yantra/runtime/host.py
+│ @@ -13,10 +13,10 @@
+│  authority source with a measured emergency reserve; without it the journal
+│  surface is unreachable and fails closed. Runtime recovery is a second explicit
+│  host act: ``compose_recovery`` binds verified checkpoint, lifecycle, journal
+│ -evidence and authority ports once, and ``propose_recovery`` returns a linked
+│ -plan without writing, replaying or reopening the old run. Event sourcing inside
+│ -the run loop, external effect dispatch and the optional remote backend remain
+│ -separate concerns.
+│ +evidence, current approval/settlement evidence and authority ports once, and
+│ +``propose_recovery`` returns a linked plan without writing, replaying or
+│ +reopening the old run. Event sourcing inside the run loop, external effect
+│ +dispatch and the optional remote backend remain separate concerns.
+│
+│  See ``docs/architecture/local-host-persistence.md`` for the public contract.
+│  """
+Implemented the trust-boundary fix. No commit, stage, push or network reconciliation performed.
+
+Changed files
+
+  src/yantra/runtime/host.py
+    - Removed approvals, retained_evidence and reconciliations from
+      LocalHostRecoveryRequest. The request now carries only session_id,
+      run_id, checkpoint_id, new_run_id and allocation; extra="forbid" rejects
+      any attempt to attach approvals or settlements at parse.
+    - Added RecoveryEvidenceScope (owner/tenant/run/task),
+      TrustedRecoveryEvidence (bounded, uniqueness-checked approvals,
+      references and reconciliations plus the authority epoch it speaks for),
+      and RecoveryCurrentEvidenceSource.read_current_evidence(scope,
+      authority_epoch).
+    - LocalHostRecovery now receives the reader once at composition and reads
+      current evidence after the lifecycle/checkpoint/journal reads and after a
+      fresh authority sample. It refuses evidence naming another scope with
+      HostRecoveryEvidenceError and another epoch with
+      RecoveryPolicyDriftError.
+    - Added a host liveness probe; after the async reads it raises
+      LocalHostClosedError if the host began closing.
+    - compose_recovery gained current_evidence (optional) and binds is_open.
+      Old callers that pass only the previous members still work; without a
+      reader the host binds _AbsentRecoveryEvidence, which returns empty
+      evidence (fail-closed, no fabricated availability).
+
+  tests/unit/test_v1_host_recovery.py
+    - Rewired the host fixture and reconciliation test to supply settlements
+      through the host reader instead of the request.
+    - Added red-first coverage: unavailable reader, stale epoch, foreign scope,
+      and parse rejection of both approvals and reconciliations.
+    - Extended the trusted-input test to forbid approvals, retained_evidence
+      and reconciliations, and asserted the exact scope/epoch passed to the
+      reader on the positive path.
+
+  docs/architecture/recovery-journal-admission.md
+    - Trust-boundary table, host-composition table, request description,
+      evidence-reference and grants sections now describe the host-owned
+      current-evidence reader.
+    - Remaining obligations now state the explicit injection limitation: no
+      production RecoveryCurrentEvidenceSource exists; without one the host
+      binds the empty fail-closed reader.
+
+  docs/architecture/local-host-persistence.md
+    - Runtime recovery entry and limitations updated to include
+      current_evidence and the empty-reader default.
+
+Verification actually run
+
+  - uv run pytest tests/unit/test_v1_host_recovery.py -q
+      22 passed
+  - uv run pytest tests/unit/test_v1_host_recovery.py
+      tests/unit/test_v1_recovery_journal_admission.py
+      tests/unit/test_v1_checkpoint_runtime.py -q
+      86 passed
+  - uv run pytest -q
+      2257 passed, 6 skipped (all skips require a disposable
+      YANTRA_FIXTURE_POSTGRES_URL; no live PostgreSQL arm was claimed)
+  - uv run ruff check ...        All checks passed
+  - uv run ruff format --check   both files already formatted
+  - uv run pyright host.py and the host test
+      0 errors, 0 warnings, 0 informations
+
+Limitations / assumptions
+
+  - current_evidence is optional for caller parity; the default is an empty
+    host-owned reader. This is conservative but means approval- or
+    settlement-dependent recovery still holds until embedding code injects a
+    real reader. No production concrete store composition exists in this repo.
+  - The liveness probe is checked once after the async reads, not before every
+    individual await; a close that begins after the final check but before the
+    pure admission call is a residual race, same as the existing recomposition
+    window.
+  - I did not touch checkpoint_runtime.py, dream_build.md or the other
+    pre-existing modified/untracked files.
+
+LANE NOTES
+
+  - Effect-recovery host lane: request is now choices-only; approvals,
+    references and settlements must come from a single host-composed reader
+    bound to one exact scope and sampled epoch.
+  - Follow-up still open: a concrete RecoveryCurrentEvidenceSource (and the
+    existing RecoveryJournalEvidencePort / RecoveryRunLifecyclePort
+    production adapters). Until then compose_recovery requires injection and
+    fails closed for approval-dependent checkpoints.
+  - The reconciliation test now proves settlements enter only through the
+    host reader; the RequestAttestation refusal path is unchanged.
+
+session_id: local-191012fc5e1ef4ea1121ff1251854e0f7bdd512008c7bc6e371d3d982ca7a7f7
+EXIT=0

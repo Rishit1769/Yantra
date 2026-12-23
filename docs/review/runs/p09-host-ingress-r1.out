@@ -1,0 +1,842 @@
+FORCE lane remote fresh session (new lane)
+│ src/yantra/remote/contracts.py
+│ @@ -0,0 +1,243 @@
+│ +"""Frozen wire contracts for host-side remote ingress (approved spec 21.3-21.5)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import re
+│ +from datetime import datetime
+│ +from enum import StrEnum
+│ +from typing import Annotated
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+│ +
+│ +BoundedRemoteId = Annotated[
+│ +    str,
+│ +    Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$"),
+│ +]
+│ +
+│ +MAX_CONTENT_REFS = 8
+│ +MAX_SAFE_TEXT = 4000
+│ +SUPPORTED_SCHEMA_VERSION = 1
+│ +
+│ +_SENSITIVE_TEXT = re.compile(
+│ +    r"(?i)(\b(?:api[_-]?key|access[_-]?token|password|secret|authorization)\b\s*[:=]\s*)"
+│ +    r"([^\s,;]+)"
+│ +)
+│ +_BEARER_TEXT = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+│ +_TRUNCATION_MARKER = "...[truncated]"
+│ +
+│ +
+│ +class RemoteChannel(StrEnum):
+│ +    """Supported official chat channels."""
+│ +
+│ +    TELEGRAM = "telegram"
+│ +    DISCORD = "discord"
+│ +
+│ +
+│ +class RemoteCommand(StrEnum):
+│ +    """Normalized remote commands (spec 22.3).
+│ +
+│ +    Message text is always an objective, never a shell command or approval.
+│ +    """
+│ +
+│ +    START = "start"
+│ +    STATUS = "status"
+│ +    CANCEL = "cancel"
+│ +    SELECT_MODEL = "select_model"
+│ +    SELECT_INSTANCE = "select_instance"
+│ +    SELECT_SESSION = "select_session"
+│ +    FILE_EXCHANGE = "file_exchange"
+│ +    APPROVAL_REQUEST_HINT = "approval_request_hint"
+│ +    DENY_HINT = "deny_hint"
+│ +
+│ +
+│ +class ProhibitedRemoteAction(StrEnum):
+│ +    """Actions that are always denied regardless of granted remote scopes."""
+│ +
+│ +    SHELL = "shell"
+│ +    SENSITIVE_FILE_EXPORT = "sensitive_file_export"
+│ +    ACCOUNT_MODIFICATION = "account_modification"
+│ +    DESTRUCTIVE_EFFECT = "destructive_effect"
+│ +    APPROVAL = "approval"
+│ +
+│ +
+│ +class RemoteScope(StrEnum):
+│ +    """Explicitly grantable restricted remote scopes."""
+│ +
+│ +    START = "remote.start"
+│ +    STATUS = "remote.status"
+│ +    CANCEL = "remote.cancel"
+│ +    SELECT = "remote.select"
+│ +    FILE_EXCHANGE = "remote.file_exchange"
+│ +
+│ +
+│ +class BindingState(StrEnum):
+│ +    """Lifecycle state of a host-side relay binding."""
+│ +
+│ +    ACTIVE = "active"
+│ +    REVOKED = "revoked"
+│ +
+│ … omitted 165 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/remote/pairing.py
+│ @@ -0,0 +1,415 @@
+│ +"""Host-side pairing protocol: hashed single-use challenges and bindings.
+│ +
+│ +Implements spec 21.2, 21.5 and 21.6.1: short-lived single-use codes or link
+│ +tokens, hash-only storage, strict attempt and rate limits, private-chat
+│ +requirement, immutable platform identity, explicit host confirmation and
+│ +revocable bindings. Display names are never treated as identity.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import base64
+│ +import hashlib
+│ +import hmac
+│ +import secrets
+│ +from collections import OrderedDict, deque
+│ +from collections.abc import Callable
+│ +from dataclasses import dataclass
+│ +from datetime import UTC, datetime, timedelta
+│ +from typing import Protocol
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator
+│ +
+│ +from yantra.core.errors import YantraError
+│ +from yantra.remote.contracts import (
+│ +    BoundedRemoteId,
+│ +    BindingState,
+│ +    RelayBinding,
+│ +    RemoteChannel,
+│ +    RemoteScope,
+│ +)
+│ +
+│ +CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+│ +CODE_LENGTH = 8
+│ +CODE_ENTROPY_BITS = 40
+│ +LINK_TOKEN_BYTES = 32
+│ +MAX_CHALLENGE_TTL = timedelta(minutes=10)
+│ +MAX_CLAIM_TTL = timedelta(minutes=5)
+│ +MAX_FAILED_ATTEMPTS = 5
+│ +RATE_LIMIT_MAX_ATTEMPTS = 10
+│ +RATE_LIMIT_WINDOW = timedelta(hours=1)
+│ +_MAX_IDENTIFIER_LENGTH = 128
+│ +
+│ +
+│ +class PairingRng(Protocol):
+│ +    """Minimal deterministic-injectable randomness source."""
+│ +
+│ +    def token_bytes(self, nbytes: int = 32) -> bytes: ...
+│ +
+│ +
+│ +def _utc_now() -> datetime:
+│ +    return datetime.now(UTC)
+│ +
+│ +
+│ +class PairingError(YantraError):
+│ +    """Pairing or binding operation refused; ``reason`` is a bounded code."""
+│ +
+│ +    code = "remote_pairing_refused"
+│ +
+│ +    def __init__(self, reason: str, message: str | None = None) -> None:
+│ +        if not reason or len(reason) > 64 or not reason.replace("_", "").isalnum():
+│ +            raise ValueError("pairing refusal reason must be a bounded code")
+│ +        self.reason = reason
+│ +        super().__init__(message or f"Remote pairing refused: {reason}")
+│ +
+│ +
+│ +class PairingChallenge(BaseModel):
+│ +    """Short-lived challenge returned to the host exactly once (raw secret)."""
+│ +
+│ +    model_config = ConfigDict(frozen=True, extra="forbid")
+│ +
+│ +    challenge_id: BoundedRemoteId
+│ +    channel: RemoteChannel
+│ +    code: str | None = Field(default=None, min_length=CODE_LENGTH, max_length=CODE_LENGTH)
+│ +    link_token: str | None = Field(default=None, min_length=32, max_length=128)
+│ +    expires_at: datetime
+│ +
+│ +    @field_validator("expires_at")
+│ +    @classmethod
+│ … omitted 337 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/remote/pairing.py
+│ @@ -81,11 +81,11 @@
+│              raise ValueError("expires_at must be timezone-aware")
+│          return value
+│
+│ -    @model_validator_placeholder = None  # type: ignore[assignment]
+│ -
+│ -    def model_post_init(self, __context: object) -> None:
+│ +    @model_validator(mode="after")
+│ +    def _validate_secret(self) -> PairingChallenge:
+│          if (self.code is None) == (self.link_token is None):
+│              raise ValueError("challenge requires exactly one of code or link_token")
+│ +        return self
+│
+│
+│  class PendingClaim(BaseModel):
+│ src/yantra/remote/pairing.py
+│ @@ -18,7 +18,7 @@
+│  from datetime import UTC, datetime, timedelta
+│  from typing import Protocol
+│
+│ -from pydantic import BaseModel, ConfigDict, Field, field_validator
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+│
+│  from yantra.core.errors import YantraError
+│  from yantra.remote.contracts import (
+│ src/yantra/remote/ingress.py
+│ @@ -0,0 +1,639 @@
+│ +"""Host-side remote ingress: validation, replay protection and scope policy.
+│ +
+│ +Implements spec 21.3-21.5, 21.6.1, 21.7 and 22.3 without network I/O. The
+│ +host treats every remote envelope as a scoped untrusted request: relay
+│ +authentication is routing authority only, message text is objective text and
+│ +never an executable shell command, and approval hints never consume approvals.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +from collections import OrderedDict, deque
+│ +from collections.abc import Callable, Mapping
+│ +from datetime import UTC, datetime, timedelta
+│ +from enum import StrEnum
+│ +from uuid import NAMESPACE_URL, UUID, uuid5
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.remote.contracts import (
+│ +    SUPPORTED_SCHEMA_VERSION,
+│ +    BoundedRemoteId,
+│ +    BindingState,
+│ +    DecisionOutcome,
+│ +    DeliveryState,
+│ +    ProhibitedRemoteAction,
+│ +    RelayBinding,
+│ +    RemoteChannel,
+│ +    RemoteCommand,
+│ +    RemoteEnvelope,
+│ +    RemoteResult,
+│ +    RemoteScope,
+│ +    ResultStatus,
+│ +    make_safe_result,
+│ +)
+│ +
+│ +MAX_ENVELOPE_TTL = timedelta(minutes=15)
+│ +REPLAY_WINDOW = timedelta(minutes=5)
+│ +MAX_BODY_BYTES = 64 * 1024
+│ +MAX_LEDGER_ENTRIES = 10_000
+│ +LEDGER_TTL = timedelta(minutes=15)
+│ +MAX_TRACKED_SEQUENCES = 1024
+│ +RATE_LIMIT_MAX_PER_BINDING = 20
+│ +RATE_LIMIT_WINDOW = timedelta(seconds=60)
+│ +MAX_QUEUE_ITEMS = 64
+│ +MAX_QUEUE_ITEM_BYTES = 64 * 1024
+│ +MAX_QUEUE_TOTAL_BYTES = 1024 * 1024
+│ +DEFAULT_QUEUE_TTL_SECONDS = 300.0
+│ +
+│ +_ALWAYS_DENIED_ACTIONS = frozenset(action.value for action in ProhibitedRemoteAction) | frozenset(
+│ +    {
+│ +        "arbitrary_shell",
+│ +        "run_shell",
+│ +        "exec",
+│ +        "file_export",
+│ +        "export_sensitive_file",
+│ +        "account_modify",
+│ +        "modify_account",
+│ +        "destructive",
+│ +        "destructive_action",
+│ +        "privileged_approval",
+│ +        "approve",
+│ +        "approve_action",
+│ +        "consume_approval",
+│ +    }
+│ +)
+│ +
+│ +_REQUIRED_SCOPE: Mapping[RemoteCommand, RemoteScope] = {
+│ +    RemoteCommand.START: RemoteScope.START,
+│ +    RemoteCommand.STATUS: RemoteScope.STATUS,
+│ +    RemoteCommand.CANCEL: RemoteScope.CANCEL,
+│ +    RemoteCommand.SELECT_MODEL: RemoteScope.SELECT,
+│ +    RemoteCommand.SELECT_INSTANCE: RemoteScope.SELECT,
+│ +    RemoteCommand.SELECT_SESSION: RemoteScope.SELECT,
+│ +    RemoteCommand.FILE_EXCHANGE: RemoteScope.FILE_EXCHANGE,
+│ +}
+│ +
+│ … omitted 561 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/remote/ingress.py
+│ @@ -614,8 +614,8 @@
+│          return item.delivery, QueueOutcome.QUEUED
+│
+│
+│ -def _utc_now() -> datetime:
+│ -    return datetime.now(UTC)
+│ +def _unused() -> None:
+│ +    return None
+│
+│
+│  __all__ = [
+│ src/yantra/remote/ingress.py
+│ @@ -11,7 +11,7 @@
+│  import hashlib
+│  from collections import OrderedDict, deque
+│  from collections.abc import Callable, Mapping
+│ -from datetime import UTC, datetime, timedelta
+│ +from datetime import datetime, timedelta
+│  from enum import StrEnum
+│  from uuid import NAMESPACE_URL, UUID, uuid5
+│
+│ src/yantra/remote/ingress.py
+│ @@ -614,10 +614,6 @@
+│          return item.delivery, QueueOutcome.QUEUED
+│
+│
+│ -def _unused() -> None:
+│ -    return None
+│ -
+│ -
+│  __all__ = [
+│      "DEFAULT_QUEUE_TTL_SECONDS",
+│      "LEDGER_TTL",
+│ src/yantra/remote/__init__.py
+│ @@ -1 +1,71 @@
+│ -"""Remote channel ingress, pairing and relay contracts (approved spec chapters 21-22)."""
+│ +"""Host-side remote ingress, pairing and relay contracts (spec chapters 21-22)."""
+│ +
+│ +from yantra.remote.contracts import (
+│ +    MAX_CONTENT_REFS,
+│ +    MAX_SAFE_TEXT,
+│ +    SUPPORTED_SCHEMA_VERSION,
+│ +    BindingState,
+│ +    DecisionOutcome,
+│ +    DeliveryState,
+│ +    ProhibitedRemoteAction,
+│ +    RelayBinding,
+│ +    RemoteChannel,
+│ +    RemoteCommand,
+│ +    RemoteEnvelope,
+│ +    RemoteResult,
+│ +    RemoteScope,
+│ +    ResultStatus,
+│ +    make_safe_result,
+│ +)
+│ +from yantra.remote.ingress import (
+│ +    PolicyDecision,
+│ +    PolicyOutcome,
+│ +    QueuedDelivery,
+│ +    QueueOutcome,
+│ +    RemoteDecision,
+│ +    RemoteDeliveryQueue,
+│ +    RemoteIngress,
+│ +    RemoteScopePolicy,
+│ +    ReplayLedger,
+│ +    build_remote_principal,
+│ +)
+│ +from yantra.remote.pairing import (
+│ +    ConfirmedIdentity,
+│ +    PairingChallenge,
+│ +    PairingError,
+│ +    PairingService,
+│ +    PendingClaim,
+│ +)
+│ +
+│ +__all__ = [
+│ +    "MAX_CONTENT_REFS",
+│ +    "MAX_SAFE_TEXT",
+│ +    "SUPPORTED_SCHEMA_VERSION",
+│ +    "BindingState",
+│ +    "ConfirmedIdentity",
+│ +    "DecisionOutcome",
+│ +    "DeliveryState",
+│ +    "PairingChallenge",
+│ +    "PairingError",
+│ +    "PairingService",
+│ +    "PendingClaim",
+│ +    "PolicyDecision",
+│ +    "PolicyOutcome",
+│ +    "ProhibitedRemoteAction",
+│ +    "QueueOutcome",
+│ +    "QueuedDelivery",
+│ +    "RelayBinding",
+│ +    "RemoteChannel",
+│ +    "RemoteCommand",
+│ +    "RemoteDecision",
+│ +    "RemoteDeliveryQueue",
+│ +    "RemoteEnvelope",
+│ +    "RemoteIngress",
+│ +    "RemoteResult",
+│ +    "RemoteScope",
+│ +    "RemoteScopePolicy",
+│ +    "ReplayLedger",
+│ +    "ResultStatus",
+│ +    "build_remote_principal",
+│ +    "make_safe_result",
+│ +]
+│ tests/unit/test_v1_remote_pairing.py
+│ @@ -0,0 +1,306 @@
+│ +"""Red-first tests for host-side remote pairing (dream_build.md 21.2-21.6.1, 21.7)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +from datetime import UTC, datetime, timedelta
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.remote.contracts import BindingState, RemoteChannel, RemoteScope
+│ +from yantra.remote.pairing import (
+│ +    CODE_ALPHABET,
+│ +    MAX_CHALLENGE_TTL,
+│ +    MAX_FAILED_ATTEMPTS,
+│ +    RATE_LIMIT_MAX_ATTEMPTS,
+│ +    ConfirmedIdentity,
+│ +    PairingError,
+│ +    PairingService,
+│ +)
+│ +
+│ +NOW = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+│ +CHANNEL = RemoteChannel.TELEGRAM
+│ +
+│ +
+│ +class FakeClock:
+│ +    def __init__(self, now: datetime) -> None:
+│ +        self.now = now
+│ +
+│ +    def __call__(self) -> datetime:
+│ +        return self.now
+│ +
+│ +    def advance(self, delta: timedelta) -> None:
+│ +        self.now += delta
+│ +
+│ +
+│ +def make_service(clock: FakeClock | None = None) -> PairingService:
+│ +    return PairingService(
+│ +        instance_id="instance-1",
+│ +        owner_ref="owner-1",
+│ +        clock=clock or FakeClock(NOW),
+│ +    )
+│ +
+│ +
+│ +def claim_code(service: PairingService, challenge_code: str, **kwargs: object) -> object:
+│ +    return service.claim(
+│ +        challenge_code,
+│ +        CHANNEL,
+│ +        platform_user_id="user-1",
+│ +        chat_id="chat-1",
+│ +        is_private_chat=True,
+│ +        **kwargs,  # type: ignore[arg-type]
+│ +    )
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Challenge creation and hash-only storage
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +def test_challenge_code_is_8_unambiguous_chars_and_bounded_ttl() -> None:
+│ +    service = make_service()
+│ +    challenge = service.create_challenge(CHANNEL, timedelta(minutes=10))
+│ +    assert challenge.code is not None and len(challenge.code) == 8
+│ +    assert all(character in CODE_ALPHABET for character in challenge.code)
+│ +    assert "0" not in CODE_ALPHABET and "O" not in CODE_ALPHABET and "I" not in CODE_ALPHABET
+│ +    assert len(CODE_ALPHABET) == 32  # 32^8 = 2^40 >= 40 bits
+│ +    assert challenge.expires_at == NOW + MAX_CHALLENGE_TTL
+│ +    assert challenge.link_token is None
+│ +
+│ +
+│ +def test_challenge_ttl_over_ten_minutes_rejected() -> None:
+│ +    service = make_service()
+│ +    with pytest.raises(ValueError):
+│ +        service.create_challenge(CHANNEL, timedelta(minutes=11))
+│ +    with pytest.raises(ValueError):
+│ +        service.create_challenge(CHANNEL, timedelta(0))
+│ +
+│ … omitted 228 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_remote_ingress.py
+│ @@ -0,0 +1,514 @@
+│ +"""Red-first tests for host-side remote ingress (dream_build.md 21.2-21.7, 22.3)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +from datetime import UTC, datetime, timedelta
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.core.identity import TrustLevel
+│ +from yantra.remote.contracts import (
+│ +    BindingState,
+│ +    DecisionOutcome,
+│ +    DeliveryState,
+│ +    ProhibitedRemoteAction,
+│ +    RelayBinding,
+│ +    RemoteChannel,
+│ +    RemoteCommand,
+│ +    RemoteEnvelope,
+│ +    RemoteResult,
+│ +    RemoteScope,
+│ +    ResultStatus,
+│ +    make_safe_result,
+│ +)
+│ +from yantra.remote.ingress import (
+│ +    PolicyOutcome,
+│ +    QueueOutcome,
+│ +    RemoteDeliveryQueue,
+│ +    RemoteIngress,
+│ +    RemoteScopePolicy,
+│ +    ReplayLedger,
+│ +    build_remote_principal,
+│ +)
+│ +
+│ +NOW = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+│ +CHANNEL = RemoteChannel.TELEGRAM
+│ +ALL_SCOPES = frozenset(RemoteScope)
+│ +
+│ +
+│ +class FakeClock:
+│ +    def __init__(self, now: datetime) -> None:
+│ +        self.now = now
+│ +
+│ +    def __call__(self) -> datetime:
+│ +        return self.now
+│ +
+│ +    def advance(self, delta: timedelta) -> None:
+│ +        self.now += delta
+│ +
+│ +
+│ +def make_binding(
+│ +    *,
+│ +    scopes: frozenset[RemoteScope] = ALL_SCOPES,
+│ +    state: BindingState = BindingState.ACTIVE,
+│ +    user_id: str = "user-1",
+│ +    chat_id: str = "chat-1",
+│ +) -> RelayBinding:
+│ +    return RelayBinding(
+│ +        binding_id="binding-1",
+│ +        instance_id="instance-1",
+│ +        owner_ref="owner-1",
+│ +        channel=CHANNEL,
+│ +        user_id=user_id,
+│ +        allowed_chat_id=chat_id,
+│ +        granted_remote_scopes=scopes,
+│ +        state=state,
+│ +        created_at=NOW,
+│ +        revoked_at=NOW if state is BindingState.REVOKED else None,
+│ +    )
+│ +
+│ +
+│ +class Harness:
+│ +    def __init__(self, binding: RelayBinding | None = None) -> None:
+│ +        self.clock = FakeClock(NOW)
+│ +        self.binding = binding or make_binding()
+│ +        self.ledger = ReplayLedger(self.clock)
+│ +        self.policy = RemoteScopePolicy()
+│ … omitted 436 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/remote/__init__.py
+│ @@ -20,8 +20,8 @@
+│  from yantra.remote.ingress import (
+│      PolicyDecision,
+│      PolicyOutcome,
+│ +    QueueOutcome,
+│      QueuedDelivery,
+│ -    QueueOutcome,
+│      RemoteDecision,
+│      RemoteDeliveryQueue,
+│      RemoteIngress,
+│ tests/unit/test_v1_remote_ingress.py
+│ @@ -293,11 +293,10 @@
+│
+│  def test_binding_for_different_channel_rejected() -> None:
+│      binding = make_binding()
+│ -    envelope, body = harness = Harness(binding).envelope()
+│ -    object.__setattr__(harness, "channel", CHANNEL)
+│ +    harness = Harness(binding)
+│ +    envelope, body = harness.envelope()
+│      discord = envelope.model_copy(update={"channel": RemoteChannel.DISCORD})
+│ -    harness_ingress = Harness(binding).ingress
+│ -    assert harness_ingress.accept(discord, body).reason == "binding_mismatch"
+│ +    assert harness.ingress.accept(discord, body).reason == "binding_mismatch"
+│
+│
+│  # ---------------------------------------------------------------------------
+│ tests/unit/test_v1_remote_pairing.py
+│ @@ -17,6 +17,7 @@
+│      ConfirmedIdentity,
+│      PairingError,
+│      PairingService,
+│ +    PendingClaim,
+│  )
+│
+│  NOW = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+│ tests/unit/test_v1_remote_pairing.py
+│ @@ -43,7 +43,7 @@
+│      )
+│
+│
+│ -def claim_code(service: PairingService, challenge_code: str, **kwargs: object) -> object:
+│ +def claim_code(service: PairingService, challenge_code: str, **kwargs: object) -> PendingClaim:
+│      return service.claim(
+│          challenge_code,
+│          CHANNEL,
+│ src/yantra/remote/pairing.py
+│ @@ -382,6 +382,10 @@
+│      def get_binding(self, binding_id: str) -> RelayBinding | None:
+│          return self._bindings.get(binding_id)
+│
+│ +    @property
+│ +    def bindings(self) -> tuple[RelayBinding, ...]:
+│ +        return tuple(self._bindings.values())
+│ +
+│      def revoke(self, binding_id: str) -> RelayBinding:
+│          """Revoke a binding, record revoked_at and notify host callbacks."""
+│
+│ tests/unit/test_v1_remote_pairing.py
+│ @@ -154,7 +154,7 @@
+│
+│  def test_global_rate_limit_per_channel_user() -> None:
+│      service = make_service()
+│ -    for index in range(RATE_LIMIT_MAX_ATTEMPTS):
+│ +    for _ in range(RATE_LIMIT_MAX_ATTEMPTS):
+│          challenge = service.create_challenge(CHANNEL)
+│          assert challenge.code is not None
+│          claim_code(service, challenge.code)
+│ tests/unit/test_v1_remote_pairing.py
+│ @@ -204,7 +204,7 @@
+│              owner_ref="other-owner",
+│          )
+│      assert excinfo.value.reason == "cross_owner"
+│ -    assert service._bindings == {}
+│ +    assert service.bindings == ()
+│
+│
+│  # ---------------------------------------------------------------------------
+│ tests/unit/test_v1_remote_pairing.py
+│ @@ -217,11 +217,14 @@
+│      challenge = service.create_challenge(CHANNEL)
+│      assert challenge.code is not None
+│      claim = claim_code(service, challenge.code)
+│ -    assert claim.__class__.__name__ == "PendingClaim"
+│ -    assert service._bindings == {}
+│ +    assert isinstance(claim, PendingClaim)
+│ +    assert service.bindings == ()
+│      binding = service.confirm(
+│ -        claim.claim_id,  # type: ignore[attr-defined]
+│ -        ConfirmedIdentity(platform_user_id="user-1", granted_remote_scopes={RemoteScope.START}),
+│ +        claim.claim_id,
+│ +        ConfirmedIdentity(
+│ +            platform_user_id="user-1",
+│ +            granted_remote_scopes=frozenset({RemoteScope.START}),
+│ +        ),
+│      )
+│      assert binding.state is BindingState.ACTIVE
+│      assert binding.user_id == "user-1"
+│ tests/unit/test_v1_remote_pairing.py
+│ @@ -247,7 +247,7 @@
+│              ConfirmedIdentity(platform_user_id="user-2", display_name="user-1"),
+│          )
+│      assert excinfo.value.reason == "identity_mismatch"
+│ -    assert service._bindings == {}
+│ +    assert service.bindings == ()
+│
+│
+│  def test_claim_expires_before_confirmation() -> None:
+│ tests/unit/test_v1_remote_pairing.py
+│ @@ -272,7 +272,7 @@
+│      with pytest.raises(PairingError) as excinfo:
+│          service.confirm(claim.claim_id, identity)
+│      assert excinfo.value.reason == "claim_consumed"
+│ -    assert len(service._bindings) == 1
+│ +    assert len(service.bindings) == 1
+│
+│
+│  def test_link_token_claim_and_confirm() -> None:
+│ tests/unit/test_v1_remote_pairing.py
+│ @@ -82,7 +82,7 @@
+│      service = make_service()
+│      challenge = service.create_challenge(CHANNEL)
+│      assert challenge.code is not None
+│ -    record = service._challenges[challenge.challenge_id]
+│ +    record = service._challenges[challenge.challenge_id]  # noqa: SLF001 - hash-only storage check
+│      assert record.digest != challenge.code
+│      assert challenge.code not in record.digest
+│      expected = hashlib.sha256(challenge.code.encode() + record.salt).hexdigest()
+│ tests/unit/test_v1_remote_ingress.py
+│ @@ -355,7 +355,7 @@
+│
+│
+│  def test_prohibited_actions_cannot_be_constructed_as_envelope_commands() -> None:
+│ -    with pytest.raises(ValidationError):
+│ +    with pytest.raises(ValueError):
+│          RemoteCommand("shell")
+│
+│
+│ src/yantra/remote/pairing.py
+│ @@ -13,9 +13,9 @@
+│  import hmac
+│  import secrets
+│  from collections import OrderedDict, deque
+│ -from collections.abc import Callable
+│ +from collections.abc import Callable, Mapping
+│  from dataclasses import dataclass
+│ -from datetime import UTC, datetime, timedelta
+│ +from datetime import datetime, timedelta
+│  from typing import Protocol
+│
+│  from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+│ src/yantra/remote/pairing.py
+│ @@ -47,8 +47,8 @@
+│      def token_bytes(self, nbytes: int = 32) -> bytes: ...
+│
+│
+│ -def _utc_now() -> datetime:
+│ -    return datetime.now(UTC)
+│ +def _utc_now_placeholder() -> None:
+│ +    return None
+│
+│
+│  class PairingError(YantraError):
+│ src/yantra/remote/pairing.py
+│ @@ -190,7 +190,7 @@
+│              raise ValueError("clock must return timezone-aware datetimes")
+│          return now
+│
+│ -    def _new_id(self, prefix: str, existing: dict[str, object]) -> str:
+│ +    def _new_id(self, prefix: str, existing: Mapping[str, object]) -> str:
+│          while True:
+│              candidate = f"{prefix}-{self._rng.token_bytes(8).hex()}"
+│              if candidate not in existing:
+│ src/yantra/remote/pairing.py
+│ @@ -286,7 +286,7 @@
+│              raise PairingError("non_private_chat", "Remote pairing refused: private chat required.")
+│          if not _valid_identifier(platform_user_id) or not _valid_identifier(chat_id):
+│              raise PairingError("invalid_identity", "Remote pairing refused: invalid identity.")
+│ -        if not isinstance(code, str) or not code:
+│ +        if not code or not code.strip():
+│              raise PairingError("invalid_code", "Remote pairing refused: invalid code.")
+│          now = self._now()
+│          self._prune(now)
+│ src/yantra/remote/pairing.py
+│ @@ -45,10 +45,6 @@
+│      """Minimal deterministic-injectable randomness source."""
+│
+│      def token_bytes(self, nbytes: int = 32) -> bytes: ...
+│ -
+│ -
+│ -def _utc_now_placeholder() -> None:
+│ -    return None
+│
+│
+│  class PairingError(YantraError):
+│ tests/unit/test_v1_remote_ingress.py
+│ @@ -6,7 +6,6 @@
+│  from datetime import UTC, datetime, timedelta
+│
+│  import pytest
+│ -from pydantic import ValidationError
+│
+│  from yantra.core.identity import TrustLevel
+│  from yantra.remote.contracts import (
+│ tests/unit/test_v1_remote_pairing.py
+│ @@ -82,7 +82,7 @@
+│      service = make_service()
+│      challenge = service.create_challenge(CHANNEL)
+│      assert challenge.code is not None
+│ -    record = service._challenges[challenge.challenge_id]  # noqa: SLF001 - hash-only storage check
+│ +    record = service._challenges[challenge.challenge_id]
+│      assert record.digest != challenge.code
+│      assert challenge.code not in record.digest
+│      expected = hashlib.sha256(challenge.code.encode() + record.salt).hexdigest()
+│ docs/architecture/remote.md
+│ @@ -0,0 +1,167 @@
+│ +# Remote Ingress, Pairing and Relay Contracts
+│ +
+│ +Status: host-side contracts, pairing and ingress implemented for the approved
+│ +v1.0.0 remote slice (spec sections 21.2-21.7, 22.3 and 22.4 boundaries).
+│ +
+│ +Scope implemented in this slice (transport-agnostic, no network I/O):
+│ +
+│ +- `yantra.remote.contracts`: frozen wire models and output minimization.
+│ +- `yantra.remote.pairing`: host pairing service with hashed challenges and
+│ +  revocable bindings.
+│ +- `yantra.remote.ingress`: host ingress validation, replay ledger, scope
+│ +  policy, restricted principal mapping and bounded offline delivery queue.
+│ +
+│ +Planned / not in this slice:
+│ +
+│ +- Relay connection and outbound authenticated TLS transport, heartbeats,
+│ +  reconnect backoff, key enrollment/rotation and relay service endpoints.
+│ +- Local approval UI/task integration (`src/yantra/remote/approval.py` is a
+│ +  separate task). Approval hints only produce `local_approval_required`.
+│ +- Telegram and Discord adapter network clients and provider signature checks.
+│ +
+│ +## Contracts (`yantra.remote.contracts`)
+│ +
+│ +All models are frozen Pydantic models with `extra="forbid"` and bounded
+│ +identifiers (1-128 chars). `content_refs` and `artifact_refs` are capped at 8.
+│ +
+│ +- `RemoteEnvelope`: `schema_version, envelope_id, channel (telegram|discord),
+│ +  platform_event_id, platform_user_id, chat_id, binding_id, instance_id,
+│ +  session_ref?, command, content_refs, issued_at, expires_at, correlation_id`
+│ +  plus section 21.5 transport fields `nonce, sequence, body_digest` (64 hex
+│ +  chars). Timestamps must be timezone-aware and `expires_at > issued_at`.
+│ +- `RelayBinding`: `binding_id, instance_id, owner_ref, channel, user_id,
+│ +  allowed_chat_id, granted_remote_scopes, state (active|revoked), created_at,
+│ +  revoked_at?`. Revoked bindings require `revoked_at`; active ones forbid it.
+│ +- `RemoteResult`: `correlation_id, run_id?, status, safe_text (<=4000),
+│ +  artifact_refs, approval_preview?, delivery_state, event_cursor?`.
+│ +- `RemoteCommand`: `start, status, cancel, select_model, select_instance,
+│ +  select_session, file_exchange, approval_request_hint, deny_hint`.
+│ +- `RemoteScope`: `remote.start, remote.status, remote.cancel, remote.select,
+│ +  remote.file_exchange`.
+│ +- `make_safe_result(text, max_chars=4000)` redacts credential-style patterns
+│ +  (`api_key=...`, `password=...`, `Bearer ...`) using the same expressions as
+│ +  the observability logger and truncates with an explicit `...[truncated]`
+│ +  marker. `max_chars` must be within 1..4000.
+│ +
+│ +## Pairing (`yantra.remote.pairing`)
+│ +
+│ +`PairingService(instance_id, owner_ref, clock, rng=secrets)`:
+│ +
+│ +- `create_challenge(channel, ttl<=10min, *, link_token=False, owner_ref=None)`
+│ +  returns `PairingChallenge{challenge_id, channel, code|link_token,
+│ +  expires_at}`. Codes are 8 characters from a 32-character unambiguous
+│ +  alphabet (40 bits, derived from 5 random bytes). Link tokens are 32 random
+│ +  bytes (base64url, 43 chars). Only `sha256(secret + salt)` and the random
+│ +  salt are stored; the raw secret is returned once to the host.
+│ +- `claim(code, channel, platform_user_id, chat_id, is_private_chat,
+│ +  *, owner_ref=None)` requires a private chat, a matching channel and a live
+│ +  unused challenge. Failures are capped at 5 per channel identity (the 6th
+│ +  attempt is refused even with the correct code, reason `attempts_exhausted`)
+│ +  and all attempts are rate limited to 10 per channel identity per hour
+│ +  (`rate_limited`). Successful claims reset the failure counter.
+│ +- Claim returns `PendingClaim`; no binding exists until the host calls
+│ +  `confirm(claim_id, ConfirmedIdentity(platform_user_id, display_name?,
+│ +  granted_remote_scopes), *, owner_ref=None)`. Confirmation requires the exact
+│ +  immutable platform user ID; display names never participate in identity.
+│ +  Claims expire after at most 5 minutes or the challenge expiry, and replay of
+│ +  a claim or confirmation is refused (`challenge_consumed`, `claim_consumed`).
+│ +- Cross-owner creation, claim or confirmation with a mismatched `owner_ref`
+│ +  is refused (`cross_owner`). Unknown codes, wrong channel, expired challenges
+│ +  and reused codes are refused (`invalid_code`, `challenge_expired`,
+│ +  `challenge_consumed`).
+│ +- Confirmation atomically stores one active `RelayBinding`.
+│ +- `revoke(binding_id)` sets `state=revoked`, records `revoked_at` and invokes
+│ +  registered callbacks so the host can terminate sessions and invalidate
+│ +  pending remote approvals/callbacks. Revocation is idempotent; callbacks run
+│ +  once. `get_binding` and the `bindings` property expose stored bindings for
+│ +  ingress wiring.
+│ +
+│ … omitted 89 diff line(s) across 1 additional file(s)/section(s)
+Files: src/yantra/remote/{__init__,contracts,pairing,ingress}.py, tests/unit/test_v1_remote_{ingress,pairing}.py, docs/architecture/remote.md (dream_build.md and approval.py untouched).
+Verification: 64 remote tests pass; targeted+contracts 73 passed; `ruff check .` clean; `ruff format --check .` 350 files clean; `pyright` 0 errors. No commits made.
+Notes: Principal mapped to TrustLevel.UNTRUSTED, policy_ref encodes granted-scope digest, decision carries remote_scopes.
+LANE NOTES: Duplicate outcome returns stored prior RemoteResult (same correlation_id); validation failures (stale sequence, replay window, digest, nonce, rate limit) return rejected without recording ledger/sequence; accepted/hint/denied deliveries do record. Sequence + ledger are in-process/bounded (restart resets sequence). Pairing maps cross-owner via optional owner_ref on create/claim/confirm plus per-instance service isolation; hint commands grant no scopes and queue drops hints with local_approval_required. Relay transport, key rotation, provider adapters and local approval UI remain planned.
+
+session_id: local-a2e14cf14894f395cd5b353dc4ba16da3965fe9d3d19a641f9ed6341fa5d98dc
+EXIT=0

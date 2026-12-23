@@ -1,0 +1,487 @@
+ds: lane 'p02-lazy-recovery-r20261130' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p02-lazy-recovery-r20261130.md
+│ tests/unit/test_v1_lazy_resources.py
+│ @@ -3,6 +3,7 @@
+│  from __future__ import annotations
+│
+│  import asyncio
+│ +import math
+│
+│  import pytest
+│
+│ src/yantra/runtime/resources.py
+│ @@ -9,6 +9,7 @@
+│  from __future__ import annotations
+│
+│  import asyncio
+│ +import math
+│  import time
+│  from collections.abc import Awaitable, Callable, Mapping
+│  from contextlib import AbstractAsyncContextManager
+│ src/yantra/runtime/resources.py
+│ @@ -55,7 +55,6 @@
+│      """Base class for lazy resource lifecycle failures."""
+│
+│      code = "resource_error"
+│ -
+│
+│  class ResourceClosedError(ResourceError):
+│      """The pool has closed admission and refuses new acquisitions."""
+│ src/yantra/runtime/resources.py
+│ @@ -49,6 +49,26 @@
+│      "ResourceState",
+│      "ShutdownReport",
+│  ]
+│ +
+│ +
+│ +def _validate_duration(name: str, value: float, *, positive: bool) -> None:
+│ +    """Reject non-finite or out-of-range lifecycle durations.
+│ +
+│ +    The bound must be enforceable before the event loop starts the operation; infinity and NaN
+│ +    would silently defeat ``asyncio.timeout``, so they are configuration errors.
+│ +    """
+│ +
+│ +    try:
+│ +        numeric = float(value)
+│ +    except (TypeError, ValueError) as exc:  # pragma: no cover - defensive
+│ +        raise ValueError(f"{name} must be a finite number") from exc
+│ +    if not math.isfinite(numeric):
+│ +        raise ValueError(f"{name} must be finite")
+│ +    if positive:
+│ +        if numeric <= 0:
+│ +            raise ValueError(f"{name} must be positive")
+│ +    elif numeric < 0:
+│ +        raise ValueError(f"{name} must not be negative")
+│
+│
+│  class ResourceError(YantraError):
+│ src/yantra/runtime/resources.py
+│ @@ -245,16 +245,11 @@
+│      ) -> None:
+│          if max_entries < 1:
+│              raise ValueError("max_entries must be at least 1")
+│ -        for name, value in (
+│ -            ("initialization_timeout", initialization_timeout),
+│ -            ("close_timeout", close_timeout),
+│ -        ):
+│ -            if value <= 0:
+│ -                raise ValueError(f"{name} must be positive")
+│ -        if retry_cooldown < 0:
+│ -            raise ValueError("retry_cooldown must not be negative")
+│ -        if idle_timeout is not None and idle_timeout < 0:
+│ -            raise ValueError("idle_timeout must not be negative")
+│ +        _validate_duration("initialization_timeout", initialization_timeout, positive=True)
+│ +        _validate_duration("close_timeout", close_timeout, positive=True)
+│ +        _validate_duration("retry_cooldown", retry_cooldown, positive=False)
+│ +        if idle_timeout is not None:
+│ +            _validate_duration("idle_timeout", idle_timeout, positive=False)
+│
+│          self._factory = factory
+│          self._close = close
+│ @@ -270,6 +265,9 @@
+│          self._closed = False
+│          self._generation = 0
+│          self._report: ShutdownReport | None = None
+│ +        self._shutdown_task: asyncio.Task[ShutdownReport] | None = None
+│ +        # Closers that outlive their deadline stay referenced here until they actually settle.
+│ +        self._close_tasks: set[asyncio.Task[bool]] = set()
+│
+│      # -- inspection -------------------------------------------------------------------
+│
+│ src/yantra/runtime/resources.py
+│ @@ -285,11 +285,19 @@
+│      # -- acquisition ------------------------------------------------------------------
+│
+│      async def acquire(self, key: ResourceKey) -> ResourceLease[T]:
+│ -        """Return a lease for ``key``, initializing at most once per concurrent caller set."""
+│ +        """Return a lease for ``key``, initializing at most once per concurrent caller set.
+│ +
+│ +        Each waiter bounds its own wait by ``initialization_timeout`` so a trusted initializer
+│ +        that swallows cancellation cannot suspend callers indefinitely. A timed-out waiter
+│ +        abandons its generation: the initializer is cancelled once, the entry stays reserved until
+│ +        it actually settles, and a late resource is closed exactly once before the key can be
+│ +        initialized again.
+│ +        """
+│          while True:
+│ +            future: asyncio.Future[object] | None = None
+│ +            settling: asyncio.Task[None] | None = None
+│ +            entry: _Entry | None = None
+│              generation = 0
+│ -            future: asyncio.Future[object] | None = None
+│ -            entry: _Entry | None = None
+│
+│              async with self._condition:
+│                  if self._closed:
+│ @@ -309,6 +317,15 @@
+│                  if entry.state is ResourceState.INITIALIZING:
+│                      future = entry.ready
+│                      generation = entry.generation
+│ +                    entry.waiters += 1
+│ +                elif (
+│ +                    entry.state is ResourceState.FAILED
+│ +                    and entry.task is not None
+│ +                    and not entry.task.done()
+│ +                ):
+│ +                    # An abandoned initializer may still be settling. Reserve the entry instead of
+│ +                    # multiplying cancellation-resistant work per key.
+│ +                    settling = entry.task
+│                      entry.waiters += 1
+│                  else:
+│                      if entry.state is ResourceState.FAILED:
+│ @@ -334,14 +351,41 @@
+│                      entry.waiters += 1
+│                      entry.task = asyncio.create_task(self._initialize(entry))
+│
+│ +            assert entry is not None
+│ +
+│ +            if settling is not None:
+│ +                try:
+│ +                    async with asyncio.timeout(self._initialization_timeout):
+│ +                        await asyncio.shield(settling)
+│ +                except TimeoutError:
+│ +                    await self._drop_waiter(entry)
+│ +                    raise ResourceInitializationError(
+│ +                        "resource initialization is still settling",
+│ +                        key=key,
+│ +                        retry_after=self._retry_cooldown,
+│ +                    ) from None
+│ +                except BaseException:
+│ +                    await self._drop_waiter(entry)
+│ +                    raise
+│ +                await self._drop_waiter(entry)
+│ +                continue
+│ +
+│              if future is None:  # pragma: no cover - shutdown raced this admission
+│ +                await self._drop_waiter(entry)
+│                  raise ResourceShutdownError()
+│ +
+│              try:
+│ -                value = await asyncio.shield(future)
+│ +                async with asyncio.timeout(self._initialization_timeout):
+│ +                    value = await asyncio.shield(future)
+│ +            except TimeoutError:
+│ +                await self._abandon_initialization(key, entry, generation)
+│ +                raise ResourceInitializationError(
+│ +                    "resource initialization timed out",
+│ +                    key=key,
+│ +                    retry_after=self._retry_cooldown,
+│ +                ) from None
+│              except BaseException:
+│ -                async with self._condition:
+│ … omitted 54 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/resources.py
+│ @@ -454,6 +454,15 @@
+│      # -- release and eviction ---------------------------------------------------------
+│
+│      async def _release(self, entry: _Entry) -> None:
+│ +        """Release one lease without losing the decrement if the caller is cancelled.
+│ +
+│ +        The actual bookkeeping runs in a shielded task, so cancelling ``release`` still lowers
+│ +        the refcount exactly once and a shutdown drain can proceed.
+│ +        """
+│ +        worker = asyncio.create_task(self._release_once(entry))
+│ +        await asyncio.shield(worker)
+│ +
+│ +    async def _release_once(self, entry: _Entry) -> None:
+│          close_value: object | None = None
+│          async with self._condition:
+│              if entry.leases > 0:
+│ src/yantra/runtime/resources.py
+│ @@ -528,12 +528,26 @@
+│          Entries still leased after ``drain_timeout`` are reported as unresolved; their resource is
+│          closed when the final lease is released. Initialization that resists cancellation is
+│          reported as unresolved and its late resource is closed as soon as it settles.
+│ +
+│ +        Concurrent callers share one shutdown task and one report. Cancelling a caller detaches it
+│ +        but does not abort cleanup, so the remaining callers still receive the settled report.
+│          """
+│ -        if self._closed and self._report is not None:
+│ +        _validate_duration("drain_timeout", drain_timeout, positive=False)
+│ +        _validate_duration("settle_timeout", settle_timeout, positive=False)
+│ +        if self._report is not None:
+│              return self._report
+│ -
+│ +        task = self._shutdown_task
+│ +        if task is None:
+│ +            task = asyncio.create_task(self._shutdown(drain_timeout, settle_timeout))
+│ +            self._shutdown_task = task
+│ +            task.add_done_callback(_consume_task_result)
+│ +        return await asyncio.shield(task)
+│ +
+│ +    async def _shutdown(self, drain_timeout: float, settle_timeout: float) -> ShutdownReport:
+│          cancelled: list[asyncio.Task[None]] = []
+│          pending_keys: list[ResourceKey] = []
+│ +        settling: list[asyncio.Task[None]] = []
+│ +        settling_keys: list[ResourceKey] = []
+│          async with self._condition:
+│              self._closed = True
+│              for entry in list(self._entries.values()):
+│ @@ -547,6 +561,14 @@
+│                          pending_keys.append(entry.key)
+│                      if ready is not None and not ready.done():
+│                          ready.set_exception(ResourceShutdownError())
+│ +                elif (
+│ +                    entry.state is ResourceState.FAILED
+│ +                    and entry.task is not None
+│ +                    and not entry.task.done()
+│ +                ):
+│ +                    # Already abandoned and cancelled once; do not cancel resistant work again.
+│ +                    settling.append(entry.task)
+│ +                    settling_keys.append(entry.key)
+│              self._condition.notify_all()
+│
+│          try:
+│ @@ -558,21 +580,16 @@
+│              pass
+│
+│          unresolved: list[ResourceKey] = []
+│ -        lingering: list[asyncio.Task[None]] = []
+│ -        if cancelled:
+│ -            done, still_pending = await asyncio.wait(cancelled, timeout=settle_timeout)
+│ +        awaitable = cancelled + settling
+│ +        awaitable_keys = pending_keys + settling_keys
+│ +        if awaitable:
+│ +            done, still_pending = await asyncio.wait(awaitable, timeout=settle_timeout)
+│              for task in done:
+│ -                if task.cancelled():
+│ -                    continue
+│ -                try:
+│ -                    task.exception()
+│ -                except BaseException:  # pragma: no cover - defensive, keeps references quiet
+│ -                    continue
+│ +                _consume_task_result(task)
+│              for task in still_pending:
+│                  task.add_done_callback(_consume_task_result)
+│ -                lingering.append(task)
+│              settled = {id(task) for task in done}
+│ -            for task, key in zip(cancelled, pending_keys, strict=True):
+│ +            for task, key in zip(awaitable, awaitable_keys, strict=True):
+│                  if id(task) not in settled:
+│                      unresolved.append(key)
+│
+│ src/yantra/runtime/resources.py
+│ @@ -630,14 +630,21 @@
+│      async def _initialize(self, entry: _Entry) -> None:
+│          resource: T | None = None
+│          try:
+│ -            async with self._capacity():
+│ -                async with asyncio.timeout(self._initialization_timeout):
+│ +            async with asyncio.timeout(self._initialization_timeout):
+│ +                async with self._capacity():
+│                      resource = await self._factory(entry.key)
+│          except asyncio.CancelledError:
+│ -            await self._settle_failure(
+│ -                entry,
+│ -                ResourceShutdownError("resource initialization cancelled during shutdown"),
+│ -            )
+│ +            if self._closed:
+│ +                error: ResourceError = ResourceShutdownError(
+│ +                    "resource initialization cancelled during shutdown"
+│ +                )
+│ +            else:
+│ +                error = ResourceInitializationError(
+│ +                    "resource initialization was cancelled",
+│ +                    key=entry.key,
+│ +                    retry_after=self._retry_cooldown,
+│ +                )
+│ +            await self._settle_failure(entry, error)
+│              raise
+│          except TimeoutError:
+│              await self._settle_failure(
+│ @@ -662,14 +669,15 @@
+│          await self._publish(entry, resource)
+│
+│      async def _settle_failure(self, entry: _Entry, error: ResourceError) -> None:
+│ -        ready = entry.ready
+│          async with self._condition:
+│ +            ready = entry.ready
+│              entry.ready = None
+│ -            entry.task = None
+│              if entry.state is ResourceState.INITIALIZING:
+│                  entry.state = ResourceState.FAILED
+│                  entry.retry_at = self._clock() + self._retry_cooldown
+│                  entry.failure = error
+│ +            if entry.task is asyncio.current_task():
+│ +                entry.task = None
+│              self._condition.notify_all()
+│          if ready is not None and not ready.done():
+│              ready.set_exception(error)
+│ @@ -680,7 +688,6 @@
+│          ready: asyncio.Future[object] | None
+│          publish = False
+│          async with self._condition:
+│ -            entry.task = None
+│              ready = entry.ready
+│              entry.ready = None
+│              if entry.state is ResourceState.INITIALIZING:
+│ @@ -692,6 +699,8 @@
+│                      entry.resource = resource
+│                      entry.idle_since = self._clock()
+│                      publish = True
+│ +                    if entry.task is task:
+│ +                        entry.task = None
+│              self._condition.notify_all()
+│
+│          if publish:
+│ @@ -699,21 +708,52 @@
+│                  ready.set_result(resource)
+│              return
+│
+│ -        # The resource was produced after the entry stopped accepting users: never leak it.
+│ -        await self._close_bounded(entry.key, resource)
+│ -        if ready is not None and not ready.done():
+│ -            ready.set_exception(ResourceShutdownError())
+│ +        # The entry stopped accepting users (shutdown or waiter timeout): never leak the late
+│ +        # resource, and keep the reservation until this exactly-once close attempt returns.
+│ +        try:
+│ +            await self._close_bounded(entry.key, resource)
+│ +        finally:
+│ +            async with self._condition:
+│ +                if entry.task is task:
+│ +                    entry.task = None
+│ … omitted 44 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/resources.py
+│ @@ -16,7 +16,7 @@
+│  from dataclasses import dataclass
+│  from enum import StrEnum
+│  from types import TracebackType
+│ -from typing import Generic, TypeVar, cast
+│ +from typing import Any, Generic, TypeVar, cast
+│
+│  from yantra.core.errors import YantraError
+│
+│ tests/unit/test_v1_lazy_resources.py
+│ @@ -598,6 +598,37 @@
+│      assert recorder.closed == ["client:account-a"]
+│
+│
+│ +async def test_cancelled_shutdown_caller_does_not_abort_shared_cleanup() -> None:
+│ +    gate = CapacityGate()
+│ +    closed: list[str] = []
+│ +
+│ +    async def factory(key: ResourceKey) -> str:
+│ +        return f"client:{key.account_ref}"
+│ +
+│ +    async def closer(value: str) -> None:
+│ +        await asyncio.sleep(0.05)
+│ +        closed.append(value)
+│ +
+│ +    pool: ResourcePool[str] = ResourcePool(
+│ +        factory=factory, close=closer, capacity=gate, close_timeout=1.0, idle_timeout=None
+│ +    )
+│ +    lease = await pool.acquire(KEY_A)
+│ +    await lease.release()
+│ +
+│ +    first = asyncio.create_task(pool.shutdown(drain_timeout=0.1, settle_timeout=0.05))
+│ +    await asyncio.sleep(0)
+│ +    second = asyncio.create_task(pool.shutdown(drain_timeout=0.1, settle_timeout=0.05))
+│ +    await asyncio.sleep(0)
+│ +
+│ +    first.cancel()
+│ +    with pytest.raises(asyncio.CancelledError):
+│ +        await first
+│ +
+│ +    report = await asyncio.wait_for(second, 2.0)
+│ +    assert report.closed == (KEY_A,)
+│ +    assert closed == ["client:account-a"]
+│ +
+│ +
+│  async def test_error_messages_do_not_expose_key_payload() -> None:
+│      gate = CapacityGate()
+│      recorder = Recorder()
+│ docs/architecture/lazy-resource-lifecycle.md
+│ @@ -57,7 +57,11 @@
+│  ```
+│
+│  `acquire` also works as `async with await pool.acquire(key) as lease:`. `shutdown` is idempotent
+│ -and returns the first `ShutdownReport`.
+│ +and returns the first `ShutdownReport`; concurrent callers share one shutdown task and report.
+│ +
+│ +All durations must be finite. `initialization_timeout`, `close_timeout` must be positive;
+│ +`retry_cooldown`, `idle_timeout` and the `shutdown(drain_timeout, settle_timeout)` arguments must
+│ +be non-negative. `None` disables idle eviction only.
+│
+│  ## Lifecycle guarantees
+│
+│ @@ -68,13 +72,21 @@
+│  - **Capacity before creation.** The factory enters the injected initialization-capacity context
+│    manager *before* creating the resource and leaves it as soon as creation settles (success,
+│    failure, timeout or cancellation), so initialization consumes the same admission budget as the
+│ -  work that requested it. No pool lock is held across factory or close awaits.
+│ +  work that requested it. No pool lock is held across factory or close awaits. The
+│ +  `initialization_timeout` deadline covers both the capacity wait and the factory call.
+│ +- **Independently bounded waiters.** Each waiter bounds its own wait by
+│ +  `initialization_timeout`, so a trusted initializer that swallows cancellation cannot suspend
+│ +  callers. A timed-out waiter marks that generation `FAILED`, cancels the initializer at most
+│ +  once, and keeps the entry reserved until the initializer actually settles. A late resource is
+│ +  closed exactly once before the key can be initialized again; new acquisitions during the
+│ +  reservation wait on the settling task rather than starting a second factory.
+│  - **Bounded failure.** A failed or timed-out initialization raises
+│    `ResourceInitializationError` to every waiter, releases capacity, and marks the entry `FAILED`
+│    with `retry_at = now + retry_cooldown`. An acquisition before that deadline raises immediately
+│    with `retry_after`; after it, exactly one new attempt may run. There is no inline retry loop.
+│ -- **Leases.** `release` is idempotent. Refcounts are per entry; releasing a stale lease (one from
+│ -  an evicted generation) cannot close the replacement instance.
+│ +- **Leases.** `release` is idempotent and cancellation-safe: the refcount decrement runs in a
+│ +  shielded task, so cancelling the caller still lowers it exactly once. Refcounts are per entry;
+│ +  releasing a stale lease (one from an evicted generation) cannot close the replacement instance.
+│  - **Idle eviction.** `evict_idle` closes only `READY` entries whose lease count and waiter count
+│    are zero and whose idle deadline has passed. The generation is captured under the pool lock and
+│    re-checked before closing; eviction only removes that entry and never affects other keys.
+│ @@ -84,7 +96,12 @@
+│    still leased, and initializers that resist cancellation, are reported as unresolved; a late
+│    resource produced by such an initializer is closed as soon as it settles rather than cached.
+│    Close results are reported in `ShutdownReport.closed` / `cleanup_failures`; children are closed
+│ -  by the host in dependency order using the same mechanism.
+│ +  by the host in dependency order using the same mechanism. Concurrent callers share one
+│ +  operation and the same report, and cancelling one caller does not abort cleanup for the others.
+│ +- **Bounded close.** A closer runs in its own task, so a close that ignores cancellation still
+│ +  returns `False` to the report by `close_timeout`. The task remains referenced and is never
+│ +  cancelled by the deadline, so cleanup continues in the background without leaking or being
+│ +  retried twice.
+│
+│  `ShutdownReport` fields: `closed`, `unresolved`, `cancelled_initializations`,
+│  `cleanup_failures`.
+│ docs/architecture/lazy-resource-lifecycle.md
+│ @@ -126,5 +126,9 @@
+│  - Cached bytes, sockets, subprocesses and threads are bounded by the host's `max_entries` and
+│    capacity gate, not measured by the pool.
+│  - Generation is a pool-wide counter, not a per-key one, so it is monotonic but not contiguous.
+│ +- An initializer or closer that ignores cancellation cannot be forcibly stopped. The pool bounds
+│ +  its own reporting: the entry stays reserved until a resistant initializer settles, and a
+│ +  resistant closer keeps a referenced background task after the deadline. Both are reported as
+│ +  unresolved / failed rather than silently dropped.
+│  - Integration with provider transports (`src/yantra/providers/http.py`) and the agent engine is
+│    outstanding.
+│ src/yantra/runtime/resources.py
+│ @@ -539,6 +539,8 @@
+│              return self._report
+│          task = self._shutdown_task
+│          if task is None:
+│ +            # Close admission synchronously so no acquisition slips in before the task first runs.
+│ +            self._closed = True
+│              task = asyncio.create_task(self._shutdown(drain_timeout, settle_timeout))
+│              self._shutdown_task = task
+│              task.add_done_callback(_consume_task_result)
+│ docs/architecture/lazy-resource-lifecycle.md
+│ @@ -112,7 +112,7 @@
+│  |---|---|
+│  | `ResourceClosedError` | `acquire` after shutdown began |
+│  | `ResourceCapacityError` | bounded entry count (`max_entries`) is full |
+│ -| `ResourceInitializationError` | factory failure, timeout, cooldown, or entry replaced mid-wait |
+│ +| `ResourceInitializationError` | factory failure, timeout, cooldown, abandoned/settling generation, or entry replaced mid-wait |
+│  | `ResourceShutdownError` | initialization was cancelled by shutdown |
+│
+│  Messages carry the failure type name only; they never include credential material, payloads or
+Changed `src/yantra/runtime/resources.py:54` (finite validation), `:288` acquire waiter deadlines, `:411` reserved settlement, `:457` shielded release, `:521` shared shutdown, `:633` gate+factory deadline, `:688` exactly-once late close, `:734` bounded detached closers.
+Tests `tests/unit/test_v1_lazy_resources.py:375-649`: 16 new cases covering non-finite settings, capacity deadline, cancellation-resistant factory/closer, concurrent/cancelled shutdown, cancelled release, and key-payload redaction.
+Docs `docs/architecture/lazy-resource-lifecycle.md`: guarantees, error semantics, and unresolvable-cancellation limitations updated.
+Red: draft ran 7 old passes then new tests failed/hung. Green: focused `pytest tests/unit/test_v1_lazy_resources.py` 23 passed; full `pytest` 370 passed; Ruff check passed and format clean; Pyright on resources.py 0 errors.
+Full-repo Pyright still reports 1 pre-existing error at `src/yantra/runtime/engine.py:192` (sibling host-capacity lane, untouched).
+Assumptions: shutdown drain/settle accept zero but reject negatives/non-finites; the first concurrent shutdown caller's timeouts win; reuse may proceed after the bounded late-close attempt while a resistant closer continues in the background.
+Skipped: no commits/push/deploy; no Windows/macOS parity claim beyond this local macOS run; `dream_build.md` and sibling files untouched.
+
+LANE NOTES: ResourcePool is a standalone stdlib-only primitive not yet wired to providers/engine; its timer inputs must stay finite or `asyncio.timeout` silently never fires. Timed-out initializers intentionally retain `_Entry.task` as a reservation until `_publish` closes a late result exactly once. `_close_tasks` is the intentional reference holder for closers that outlive `close_timeout`.
+
+session_id: local-1fde3189535900b67117c0693ff7e49972cf1dbd80f66f3ad3e01bc548213748
+EXIT=0

@@ -1,0 +1,10 @@
+Approved §10 skill packages. Validate bounded JSON manifests, exact declared resource bytes, compatibility and canonical package digest. POSIX directory load requires pinned no-follow relative descriptors and bounded scans; unsupported hosts use immutable mapping seam. No approvals or grants inferred from declared capabilities. Test tests/unit/test_v1_skill_manifest.py. Version registry/review and dependency resolution pending.
+
+
+Registry validates exact package identity and limits, quarantines imports, and resolves pinned exact dependency locks under current policy and available_tools. Install SkillReviewVerifier on host-owned SkillRegistry; per-call SkillReviewAuthority is metadata. Verifier keys on owner/tenant, action, reviewer, policy, skill version/digest, scopes and tools. Missing verifier refuses approval/revocation. Resolution never increases grants. Focused: tests/unit/test_v1_skill_registry.py. Discovery and runtime resource loading are separate.
+
+
+SkillRegistry.discover exposes bounded read-only current principal metadata, filtered by ID substring, exact numeric version, tags and declared capabilities. Quarantined/revoked remain status only. Optional canonical tags enter digest only if nonempty; require_manifest_integrity validates tags independently even for constructed manifests with matching digest.
+
+
+SkillBuilder validates immutable packages and runs bounded inert exact offline case sets. Generated approval through any registry path requires host-installed SkillCandidateEvaluator confirming the exact candidate before human review; SkillBuilder.confirm revalidates and executes current cases. Builder-only report is not review evidence. No eval gate on revoke or local/imported approval. Tests: tests/unit/test_v1_skill_builder.py.

@@ -1,0 +1,828 @@
+FORCE lane sqlite-persistence fresh session (context limit)
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -642,6 +642,39 @@
+│      return digest.hexdigest()
+│
+│
+│ +def _validate_evidence_fields(
+│ +    *,
+│ +    disposition: RetainedEffectDisposition,
+│ +    evidence_kind: EvidenceKind,
+│ +    trusted_executor: bool,
+│ +    evidence_digest: str,
+│ +    observed_at: datetime,
+│ +    expires_at: datetime,
+│ +    now: datetime,
+│ +) -> None:
+│ +    """Validate the time and trust fields that any retained outcome carries."""
+│ +    _require_digest(evidence_digest, "evidence digest")
+│ +    observed = _require_utc(observed_at, "observation time")
+│ +    expiry = _require_utc(expires_at, "evidence expiry")
+│ +    if observed > now:
+│ +        raise RestoreEvidenceRefused("retained outcome was observed after the trusted clock")
+│ +    if now >= expiry:
+│ +        raise RestoreEvidenceRefused("retained outcome evidence has expired")
+│ +    if observed > expiry:
+│ +        raise RestoreEvidenceRefused("retained outcome evidence expires before it was observed")
+│ +    expected_kind, expected_trust = _DISPOSITION_RULES[disposition]
+│ +    if evidence_kind is not expected_kind:
+│ +        raise RestoreEvidenceRefused(
+│ +            "retained outcome disposition is not supported by its evidence kind"
+│ +        )
+│ +    if expected_trust is not None and trusted_executor is not expected_trust:
+│ +        raise RestoreEvidenceRefused(
+│ +            "retained outcome disposition requires the matching executor trust"
+│ +        )
+│ +    if disposition is RetainedEffectDisposition.DISPATCH_CONFIRMED and not trusted_executor:
+│ +        raise RestoreEvidenceRefused("a confirmed outcome requires a trusted executor")
+│ +
+│ +
+│  def _validate_outcome(
+│      outcome: RetainedEffectOutcome,
+│      *,
+│ @@ -660,28 +693,15 @@
+│          raise RestoreEvidenceRefused("retained outcome invocation does not match the snapshot")
+│      if _require_digest(outcome.claim_digest, "claim digest") != attempt.claim_digest:
+│          raise RestoreEvidenceRefused("retained outcome claim does not match the snapshot")
+│ -    _require_digest(outcome.evidence_digest, "evidence digest")
+│ -    observed_at = _require_utc(outcome.observed_at, "observation time")
+│ -    expires_at = _require_utc(outcome.expires_at, "evidence expiry")
+│ -    if observed_at > now:
+│ -        raise RestoreEvidenceRefused("retained outcome was observed after the trusted clock")
+│ -    if now >= expires_at:
+│ -        raise RestoreEvidenceRefused("retained outcome evidence has expired")
+│ -    if observed_at > expires_at:
+│ -        raise RestoreEvidenceRefused("retained outcome evidence expires before it was observed")
+│ -    expected_kind, expected_trust = _DISPOSITION_RULES[outcome.disposition]
+│ -    if outcome.evidence_kind is not expected_kind:
+│ -        raise RestoreEvidenceRefused(
+│ -            "retained outcome disposition is not supported by its evidence kind"
+│ -        )
+│ -    if expected_trust is not None and outcome.trusted_executor is not expected_trust:
+│ -        raise RestoreEvidenceRefused(
+│ -            "retained outcome disposition requires the matching executor trust"
+│ -        )
+│ -    if outcome.disposition is RetainedEffectDisposition.DISPATCH_CONFIRMED and (
+│ -        not outcome.trusted_executor
+│ -    ):
+│ -        raise RestoreEvidenceRefused("a confirmed outcome requires a trusted executor")
+│ +    _validate_evidence_fields(
+│ +        disposition=outcome.disposition,
+│ +        evidence_kind=outcome.evidence_kind,
+│ +        trusted_executor=outcome.trusted_executor,
+│ +        evidence_digest=outcome.evidence_digest,
+│ +        observed_at=outcome.observed_at,
+│ +        expires_at=outcome.expires_at,
+│ +        now=now,
+│ +    )
+│
+│
+│  def _validate_tombstone(tombstone: RetainedTombstone, *, now: datetime) -> None:
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -392,6 +392,172 @@
+│          ...
+│
+│
+│ +class RetainedPostBackupAttempt:
+│ +    """One attempt that exists only in retained host records, not in the snapshot.
+│ +
+│ +    A verified backup is a point-in-time copy. Work that was authorized (and
+│ +    possibly dispatched) after the snapshot was taken leaves no row inside the
+│ +    restored file, so a host that only looks at the snapshot cannot see it and
+│ +    cannot tell whether it completed. This type is the typed, exact declaration
+│ +    of such an attempt: the effect, attempt sequence, invocation and claim
+│ +    digest the host retained, the conservative disposition of what happened, and
+│ +    the window in which the host still considers that evidence current.
+│ +
+│ +    Attempts are keyed by the run they belong to (via the enclosing
+│ +    :class:`RestoreRunReconciliationEvidence`). An attempt that is present in
+│ +    the snapshot is not a post-backup attempt and is refused here.
+│ +    """
+│ +
+│ +    __slots__ = (
+│ +        "attempt_sequence",
+│ +        "claim_digest",
+│ +        "disposition",
+│ +        "effect_id",
+│ +        "evidence_digest",
+│ +        "evidence_kind",
+│ +        "expires_at",
+│ +        "invocation_id",
+│ +        "observed_at",
+│ +        "trusted_executor",
+│ +    )
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        *,
+│ +        effect_id: UUID,
+│ +        attempt_sequence: int,
+│ +        invocation_id: UUID,
+│ +        claim_digest: str,
+│ +        disposition: RetainedEffectDisposition,
+│ +        evidence_kind: EvidenceKind,
+│ +        evidence_digest: str,
+│ +        trusted_executor: bool,
+│ +        observed_at: datetime,
+│ +        expires_at: datetime,
+│ +    ) -> None:
+│ +        self.effect_id = effect_id
+│ +        self.attempt_sequence = attempt_sequence
+│ +        self.invocation_id = invocation_id
+│ +        self.claim_digest = claim_digest
+│ +        self.disposition = disposition
+│ +        self.evidence_kind = evidence_kind
+│ +        self.evidence_digest = evidence_digest
+│ +        self.trusted_executor = trusted_executor
+│ +        self.observed_at = observed_at
+│ +        self.expires_at = expires_at
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class RestoreUnresolvedAttempt:
+│ +    """One attempt the quarantined snapshot left without a final outcome."""
+│ +
+│ +    effect_id: UUID
+│ +    attempt_sequence: int
+│ +    invocation_id: UUID
+│ +    claim_digest: str
+│ +    state: str
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class RestoreRunInventory:
+│ +    """What one run inside the quarantined snapshot requires to be reconciled."""
+│ +
+│ +    scope: RecoveryEffectScope
+│ +    effect_ids: tuple[UUID, ...]
+│ +    unresolved: tuple[RestoreUnresolvedAttempt, ...]
+│ +
+│ +
+│ … omitted 94 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -392,6 +392,7 @@
+│          ...
+│
+│
+│ +@dataclass(frozen=True, slots=True)
+│  class RetainedPostBackupAttempt:
+│      """One attempt that exists only in retained host records, not in the snapshot.
+│
+│ @@ -408,43 +409,16 @@
+│      the snapshot is not a post-backup attempt and is refused here.
+│      """
+│
+│ -    __slots__ = (
+│ -        "attempt_sequence",
+│ -        "claim_digest",
+│ -        "disposition",
+│ -        "effect_id",
+│ -        "evidence_digest",
+│ -        "evidence_kind",
+│ -        "expires_at",
+│ -        "invocation_id",
+│ -        "observed_at",
+│ -        "trusted_executor",
+│ -    )
+│ -
+│ -    def __init__(
+│ -        self,
+│ -        *,
+│ -        effect_id: UUID,
+│ -        attempt_sequence: int,
+│ -        invocation_id: UUID,
+│ -        claim_digest: str,
+│ -        disposition: RetainedEffectDisposition,
+│ -        evidence_kind: EvidenceKind,
+│ -        evidence_digest: str,
+│ -        trusted_executor: bool,
+│ -        observed_at: datetime,
+│ -        expires_at: datetime,
+│ -    ) -> None:
+│ -        self.effect_id = effect_id
+│ -        self.attempt_sequence = attempt_sequence
+│ -        self.invocation_id = invocation_id
+│ -        self.claim_digest = claim_digest
+│ -        self.disposition = disposition
+│ -        self.evidence_kind = evidence_kind
+│ -        self.evidence_digest = evidence_digest
+│ -        self.trusted_executor = trusted_executor
+│ -        self.observed_at = observed_at
+│ -        self.expires_at = expires_at
+│ +    effect_id: UUID
+│ +    attempt_sequence: int
+│ +    invocation_id: UUID
+│ +    claim_digest: str
+│ +    disposition: RetainedEffectDisposition
+│ +    evidence_kind: EvidenceKind
+│ +    evidence_digest: str
+│ +    trusted_executor: bool
+│ +    observed_at: datetime
+│ +    expires_at: datetime
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -815,6 +815,42 @@
+│          raise RestoreEvidenceRefused("a confirmed outcome requires a trusted executor")
+│
+│
+│ +def _validate_post_backup(
+│ +    attempts: tuple[RetainedPostBackupAttempt, ...],
+│ +    *,
+│ +    persisted: dict[UUID, dict[int, _PersistedAttempt]],
+│ +    now: datetime,
+│ +) -> None:
+│ +    """Validate attempts that exist only in retained host records.
+│ +
+│ +    Such an attempt must not also be in the snapshot (that would contradict the
+│ +    file), must be unique, and must carry the same exact digests, trust and
+│ +    validity window as any other retained outcome.
+│ +    """
+│ +    seen: set[tuple[UUID, int]] = set()
+│ +    for attempt in attempts:
+│ +        if attempt.attempt_sequence < 1:
+│ +            raise RestoreEvidenceRefused("retained post-backup attempt sequence is invalid")
+│ +        key = (attempt.effect_id, attempt.attempt_sequence)
+│ +        if key in seen:
+│ +            raise RestoreEvidenceRefused("retained evidence holds duplicate post-backup attempts")
+│ +        seen.add(key)
+│ +        if attempt.attempt_sequence in persisted.get(attempt.effect_id, {}):
+│ +            raise RestoreEvidenceRefused(
+│ +                "retained post-backup attempt is already recorded in the snapshot"
+│ +            )
+│ +        _require_digest(attempt.claim_digest, "claim digest")
+│ +        _validate_evidence_fields(
+│ +            disposition=attempt.disposition,
+│ +            evidence_kind=attempt.evidence_kind,
+│ +            trusted_executor=attempt.trusted_executor,
+│ +            evidence_digest=attempt.evidence_digest,
+│ +            observed_at=attempt.observed_at,
+│ +            expires_at=attempt.expires_at,
+│ +            now=now,
+│ +        )
+│ +
+│ +
+│  def _validate_outcome(
+│      outcome: RetainedEffectOutcome,
+│      *,
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -1174,6 +1174,7 @@
+│      provenance: str,
+│      bundle_digest: str,
+│      now: datetime,
+│ +    post_backup: tuple[RetainedPostBackupAttempt, ...] = (),
+│  ) -> RestoreEvidenceMergeReport:
+│      scope = evidence.scope
+│      try:
+│ @@ -1204,6 +1205,7 @@
+│          )
+│      for tombstone in evidence.tombstones:
+│          _validate_tombstone(tombstone, now=now)
+│ +    _validate_post_backup(post_backup, persisted=attempts, now=now)
+│
+│      incoming_claims: dict[tuple[UUID, int], tuple[UUID, str, str, bool]] = {}
+│      classes_by_effect: dict[UUID, list[RetainedEffectDisposition]] = {}
+│ @@ -1215,6 +1217,14 @@
+│              outcome.disposition.resolved,
+│          )
+│          classes_by_effect.setdefault(outcome.effect_id, []).append(outcome.disposition)
+│ +    for attempt in post_backup:
+│ +        incoming_claims[(attempt.effect_id, attempt.attempt_sequence)] = (
+│ +            attempt.invocation_id,
+│ +            attempt.claim_digest,
+│ +            attempt.disposition.value,
+│ +            attempt.disposition.resolved,
+│ +        )
+│ +        classes_by_effect.setdefault(attempt.effect_id, []).append(attempt.disposition)
+│      incoming_dispositions: dict[UUID, str] = {}
+│      unresolved_counts: dict[UUID, int] = {}
+│      for effect_id, classes in classes_by_effect.items():
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -1346,6 +1346,7 @@
+│      claim_count = _count(connection, _CLAIM_TABLE, scope)
+│      tombstone_count = _count(connection, _TOMBSTONE_TABLE, scope)
+│      disposition_count = _count(connection, _DISPOSITION_TABLE, scope)
+│ +    retained_outcome_count = len(evidence.outcomes) + len(post_backup)
+│      if existing_merge is None:
+│          connection.execute(
+│              "INSERT INTO yantra_restore_evidence_merge"
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -1362,7 +1362,7 @@
+│                  marker.source_schema_version,
+│                  marker.marker_digest,
+│                  evidence_digest,
+│ -                len(evidence.outcomes),
+│ +                retained_outcome_count,
+│                  claim_count,
+│                  tombstone_count,
+│                  disposition_count,
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -1378,7 +1378,7 @@
+│              " WHERE owner_id = ? AND tenant_id = ? AND run_id = ?",
+│              (
+│                  evidence_digest,
+│ -                len(evidence.outcomes),
+│ +                retained_outcome_count,
+│                  claim_count,
+│                  tombstone_count,
+│                  disposition_count,
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -1408,6 +1408,485 @@
+│      return 0 if row is None else int(str(row[0]))
+│
+│
+│ +def _open_reader(path: Path) -> sqlite3.Connection:
+│ +    connection = sqlite3.connect(
+│ +        f"{path.as_uri()}?mode=ro",
+│ +        uri=True,
+│ +        timeout=_BUSY_TIMEOUT_MS / 1000,
+│ +        isolation_level=None,
+│ +    )
+│ +    try:
+│ +        connection.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+│ +    except sqlite3.Error:
+│ +        connection.close()
+│ +        raise
+│ +    return connection
+│ +
+│ +
+│ +def _inventory_digest(
+│ +    marker: RestoreQuarantineMarker, runs: tuple[RestoreRunInventory, ...]
+│ +) -> str:
+│ +    parts: list[str] = [
+│ +        "yantra-restore-inventory",
+│ +        marker.provenance_sha256,
+│ +        str(marker.source_schema_version),
+│ +        marker.marker_digest,
+│ +    ]
+│ +    for run in runs:
+│ +        scope = run.scope
+│ +        parts.extend(
+│ +            ("run", str(scope.owner_id), str(scope.tenant_id), str(scope.run_id))
+│ +        )
+│ +        for effect_id in run.effect_ids:
+│ +            parts.extend(("effect", str(effect_id)))
+│ +        for attempt in run.unresolved:
+│ +            parts.extend(
+│ +                (
+│ +                    "attempt",
+│ +                    str(attempt.effect_id),
+│ +                    str(attempt.attempt_sequence),
+│ +                    str(attempt.invocation_id),
+│ +                    attempt.claim_digest,
+│ +                    attempt.state,
+│ +                )
+│ +            )
+│ +    return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()
+│ +
+│ +
+│ +def _read_inventory(
+│ +    connection: sqlite3.Connection, *, marker: RestoreQuarantineMarker
+│ +) -> RestoreSnapshotInventory:
+│ +    """Read the complete effect-journal scope of one quarantined snapshot."""
+│ +    _require_effect_journal(connection)
+│ +    rows = connection.execute(
+│ +        "SELECT e.owner_id, e.tenant_id, e.run_id, e.effect_id,"
+│ +        " a.sequence, a.invocation_id, a.state, a.claim_digest"
+│ +        " FROM effect_journal_effect AS e"
+│ +        " LEFT JOIN effect_journal_attempt AS a"
+│ +        "   ON a.owner_id = e.owner_id AND a.tenant_id = e.tenant_id"
+│ +        "  AND a.effect_id = e.effect_id"
+│ +        " ORDER BY e.owner_id, e.tenant_id, e.run_id, e.effect_id, a.sequence"
+│ +    ).fetchall()
+│ +
+│ +    runs: dict[tuple[UUID, UUID, UUID], dict[str, object]] = {}
+│ +    for (
+│ +        owner_text,
+│ +        tenant_text,
+│ +        run_text,
+│ +        effect_text,
+│ +        sequence,
+│ +        invocation_text,
+│ +        state,
+│ +        claim_digest,
+│ +    ) in rows:
+│ +        try:
+│ +            owner_id = UUID(str(owner_text))
+│ +            tenant_id = UUID(str(tenant_text))
+│ +            run_id = UUID(str(run_text))
+│ … omitted 407 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -1468,7 +1468,9 @@
+│          " ORDER BY e.owner_id, e.tenant_id, e.run_id, e.effect_id, a.sequence"
+│      ).fetchall()
+│
+│ -    runs: dict[tuple[UUID, UUID, UUID], dict[str, object]] = {}
+│ +    runs: dict[
+│ +        tuple[UUID, UUID, UUID], tuple[list[UUID], list[RestoreUnresolvedAttempt]]
+│ +    ] = {}
+│      for (
+│          owner_text,
+│          tenant_text,
+│ @@ -1488,12 +1490,8 @@
+│              raise RestoreEvidenceRefused(
+│                  "restored effect journal metadata is not readable"
+│              ) from exc
+│ -        bucket = runs.setdefault(
+│ -            (owner_id, tenant_id, run_id),
+│ -            {"effects": [], "unresolved": []},
+│ -        )
+│ -        effects = bucket["effects"]
+│ -        assert isinstance(effects, list)
+│ +        key = (owner_id, tenant_id, run_id)
+│ +        effects, unresolved = runs.setdefault(key, ([], []))
+│          if effect_id not in effects:
+│              effects.append(effect_id)
+│          if sequence is None:
+│ @@ -1514,8 +1512,6 @@
+│              raise RestoreEvidenceRefused(
+│                  "restored snapshot records an attempt state that cannot be classified"
+│              )
+│ -        unresolved = bucket["unresolved"]
+│ -        assert isinstance(unresolved, list)
+│          unresolved.append(
+│              RestoreUnresolvedAttempt(
+│                  effect_id=effect_id,
+│ @@ -1530,10 +1526,7 @@
+│      for (owner_id, tenant_id, run_id) in sorted(
+│          runs, key=lambda item: (str(item[0]), str(item[1]), str(item[2]))
+│      ):
+│ -        bucket = runs[(owner_id, tenant_id, run_id)]
+│ -        effects = bucket["effects"]
+│ -        unresolved = bucket["unresolved"]
+│ -        assert isinstance(effects, list) and isinstance(unresolved, list)
+│ +        effects, unresolved = runs[(owner_id, tenant_id, run_id)]
+│          inventory_runs.append(
+│              RestoreRunInventory(
+│                  scope=RecoveryEffectScope(
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -1938,20 +1938,33 @@
+│
+│
+│  __all__ = [
+│ +    "OutstandingRestoreEffect",
+│ +    "RestoreEvidenceConflict",
+│ +    "RestoreEvidenceError",
+│ +    "RestoreEvidenceMergeReport",
+│ +    "RestoreEvidenceRefused",
+│ +    "RestoreReconciliationAttestation",
+│ +    "RestoreReconciliationAuthority",
+│ +    "RestoreReconciliationEvidence",
+│ +    "RestoreReconciliationReport",
+│ +    "RestoreRunInventory",
+│ +    "RestoreRunReconciliationEvidence",
+│ +    "RestoreSnapshotInventory",
+│ +    "RestoreUnresolvedAttempt",
+│      "RetainedEffectDisposition",
+│      "RetainedEffectOutcome",
+│      "RetainedEvidenceAttestation",
+│ +    "RetainedPostBackupAttempt",
+│      "RetainedRestoreEvidence",
+│      "RetainedTombstone",
+│      "RetainedTombstoneKind",
+│      "RestoreEvidenceAuthority",
+│      "RestoreEvidenceClock",
+│ -    "RestoreEvidenceConflict",
+│ -    "RestoreEvidenceError",
+│ -    "RestoreEvidenceMergeReport",
+│ -    "RestoreEvidenceRefused",
+│ +    "canonical_restore_reconciliation_digest",
+│      "canonical_retained_evidence_digest",
+│ +    "inspect_restore_effect_inventory",
+│      "merge_restored_effect_evidence",
+│      "read_effect_disposition",
+│ +    "reconcile_restored_effect_evidence",
+│      "require_restore_claim_admissible",
+│  ]
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -0,0 +1,1027 @@
+│ +"""Whole-snapshot host reconciliation for a quarantined SQLite restore (§12.8).
+│ +
+│ +The unit under test is the host entry point that follows the per-run merge: it
+│ +derives the complete restore scope from the restored file, requires retained
+│ +evidence that answers that scope run for run, and merges everything in one
+│ +writer transaction. Every test drives the real storage adapter, the real
+│ +verified backup/restore and the real quarantine marker on temporary local
+│ +files. No effect is dispatched, no provider is contacted and the quarantine
+│ +marker is never removed here.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import sqlite3
+│ +from dataclasses import dataclass
+│ +from datetime import UTC, datetime
+│ +from pathlib import Path
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.events import RunCreatedEvent
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.disk_reserve import (
+│ +    DEFAULT_RESERVE_FILENAME,
+│ +    DiskReservePolicy,
+│ +    SpaceSample,
+│ +)
+│ +from yantra.storage.effect_contract import (
+│ +    ApprovalConsumption,
+│ +    ApprovalState,
+│ +    AuthorizeAttemptRequest,
+│ +    DispatchClaim,
+│ +    EffectBinding,
+│ +    EffectState,
+│ +    EvidenceKind,
+│ +    LeaseFence,
+│ +    LogicalEffect,
+│ +    proposal_digest,
+│ +)
+│ +from yantra.storage.effect_sql import (
+│ +    LeaseProvisioningRequest,
+│ +    RecoveryEffectScope,
+│ +    TrustedAuthority,
+│ +)
+│ +from yantra.storage.sqlite import (
+│ +    SQLiteQuarantinedError,
+│ +    SQLiteReserveConfig,
+│ +    SQLiteStorage,
+│ +)
+│ +from yantra.storage.sqlite_backup import backup_database, restore_database
+│ +from yantra.storage.sqlite_effects import SQLiteEffectJournal
+│ +from yantra.storage.sqlite_restore_quarantine import (
+│ +    RestoreQuarantineMarker,
+│ +    inspect_quarantine_path,
+│ +)
+│ +from yantra.storage.sqlite_restore_retained_evidence import (
+│ +    OutstandingRestoreEffect,
+│ +    RestoreEvidenceRefused,
+│ +    RestoreReconciliationAttestation,
+│ +    RestoreReconciliationEvidence,
+│ +    RestoreReconciliationReport,
+│ +    RestoreRunReconciliationEvidence,
+│ +    RestoreSnapshotInventory,
+│ +    RetainedEffectDisposition,
+│ +    RetainedEffectOutcome,
+│ +    RetainedPostBackupAttempt,
+│ +    RetainedRestoreEvidence,
+│ +    RetainedTombstone,
+│ +    RetainedTombstoneKind,
+│ +    canonical_restore_reconciliation_digest,
+│ +    inspect_restore_effect_inventory,
+│ +    merge_restored_effect_evidence,
+│ +    read_effect_disposition,
+│ +    reconcile_restored_effect_evidence,
+│ +    require_restore_claim_admissible,
+│ +)
+│ … omitted 949 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -115,11 +115,11 @@
+│  T_NOW = datetime(2026, 1, 1, 13, 0, tzinfo=UTC)
+│
+│  MIB = 1024 * 1024
+│ -RESERVE = 64 * MIB
+│ -MARGIN = 128 * MIB
+│ +RESERVE = 1 * MIB
+│ +MARGIN = 1 * MIB
+│  CHUNK = 64 * 1024
+│ -MAX_DEMAND = 8 * MIB
+│ -ORDINARY_DEMAND = 256 * 1024
+│ +MAX_DEMAND = 4 * MIB
+│ +ORDINARY_DEMAND = 1 * MIB
+│  CRITICAL_DEMAND = 1 * MIB
+│
+│  RESOURCE = CanonicalResource(kind=ResourceKind.MAIL_DRAFT, identifier="draft-0001")
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -571,15 +571,6 @@
+│      }
+│
+│
+│ -def _scalar(path: Path, statement: str, parameters: tuple[object, ...] = ()) -> object:
+│ -    connection = sqlite3.connect(path)
+│ -    try:
+│ -        row = connection.execute(statement, parameters).fetchone()
+│ -        return None if row is None else row[0]
+│ -    finally:
+│ -        connection.close()
+│ -
+│ -
+│  def _disposition(path: Path, ids: Ids) -> str | None:
+│      connection = sqlite3.connect(path)
+│      try:
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -111,7 +111,7 @@
+│  T0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│  T_EXPIRES = datetime(2026, 1, 1, 12, 5, tzinfo=UTC)
+│  T_LATER = datetime(2026, 1, 1, 12, 10, tzinfo=UTC)
+│ -T_EVIDENCE_EXPIRY = datetime(2026, 1, 1, 12, 30, tzinfo=UTC)
+│ +T_EVIDENCE_EXPIRY = datetime(2026, 2, 1, 12, 0, tzinfo=UTC)
+│  T_NOW = datetime(2026, 1, 1, 13, 0, tzinfo=UTC)
+│
+│  MIB = 1024 * 1024
+│ docs/architecture/sqlite-backup.md
+│ @@ -225,8 +225,54 @@
+│  and is unaffected.
+│
+│  The authority/source and clock are host wiring; this unit does not choose or
+│ -construct them. Authorized release from quarantine, verified backup rotation and
+│ -restore reconciliation itself remain separate units.
+│ +construct them. Authorized release from quarantine and verified backup rotation
+│ +remain separate units.
+│ +
+│ +### Whole-snapshot host reconciliation
+│ +
+│ +`reconcile_restored_effect_evidence` is the host entry point above the per-run
+│ +merge. A per-run call can reconcile one run the caller names; it cannot show
+│ +that the rest of the restored file was considered. This entry point derives the
+│ +complete restore scope from the file and reconciles all of it in one writer
+│ +transaction.
+│ +
+│ +* `inspect_restore_effect_inventory` reads the quarantined file read-only and
+│ +  reports every run that has an effect row, every effect id it knows, and every
+│ +  attempt still unresolved (with its exact invocation and claim digest). The
+│ +  inventory carries a canonical digest; inspection creates nothing.
+│ +* `RestoreReconciliationEvidence` must echo that inventory digest and answer the
+│ +  inventory run for run: one `RestoreRunReconciliationEvidence` per run, no
+│ +  duplicates, no foreign run, no missing run. A bundle assembled for a different
+│ +  or older snapshot, or for an incomplete view of this one, is refused.
+│ +* `RetainedPostBackupAttempt` covers work that happened after the snapshot was
+│ +  taken and therefore has no row inside it. Each is bound to its run, must be
+│ +  absent from the snapshot's attempt rows, and carries the same exact digests,
+│ +  executor trust and validity window as any other retained outcome. A
+│ +  post-backup attempt that is still potentially completed is recorded as
+│ +  `reconciling` and listed in `RestoreReconciliationReport.outstanding`; its
+│ +  claim is durably invalidated so nothing can replay it.
+│ +* `RestoreReconciliationAuthority` attests one exact
+│ +  `canonical_restore_reconciliation_digest` over the whole bundle and inventory.
+│ +  The verdict is sampled after the write lock is held. An absent authority, a
+│ +  negative verdict or an attestation for another bundle, marker, inventory or
+│ +  run set is refused.
+│ +* Every run's merge, plus any post-backup attempt rows, commits in a single
+│ +  `BEGIN IMMEDIATE` transaction. The file is re-inventoried under that lock and
+│ +  must still match the inventory the evidence answers, so a snapshot that
+│ +  changed between inspection and merge is refused. Any refusal rolls back to the
+│ +  unchanged quarantined file.
+│ +
+│ +The report is a statement of what was recorded, not a release: the quarantine
+│ +marker is untouched, ordinary opens still fail closed, and an empty
+│ +`outstanding` tuple means reconciliation is complete, not that the store may be
+│ +resumed. Authorized release remains a separate unit.
+│ +
+│ +Limits: completeness of the host's revocation/deletion record is attested by the
+│ +authority over the exact bundle; this seam can reject malformed, expired,
+│ +withdrawn or foreign tombstones but cannot independently re-derive the host's
+│ +artifact store. A run created entirely after the backup is not part of the
+│ +restored snapshot and is refused here rather than merged. Artifact-manifest
+│ +reconciliation alongside the database snapshot remains open.
+│
+│  ## Error taxonomy
+│
+│ docs/architecture/sqlite-backup.md
+│ @@ -344,8 +344,11 @@
+│    limitation statement for expired backups;
+│  * snapshot encryption and key management;
+│  * artifact manifest and hash references alongside the database snapshot;
+│ -* effect reconciliation and resumption after a merge (the merge records
+│ -  dispositions and invalidations but does not act on them);
+│ +* effect reconciliation and resumption after a merge: the merge records
+│ +  dispositions, invalidations and post-backup evidence across the whole restored
+│ +  snapshot, but nothing acts on them and nothing can resume the store;
+│ +  authorized release, artifact-manifest merging and host wiring of the
+│ +  reconciliation authority remain open;
+│  * dedicated Windows and Linux verification.
+│
+│  Backup copying has a 30-second watchdog between SQLite page batches. Publication rejects an existing database or journal sidecar at the destination. Restore requires a self-contained snapshot and checks that its source digest stays unchanged during copying.
+│ docs/architecture/sqlite-backup.md
+│ @@ -335,6 +335,18 @@
+│  The tests use only temporary local files under `tmp_path`. No production
+│  database, backup or credential is touched.
+│
+│ +`tests/unit/test_v1_sqlite_restore_retained_evidence.py` covers the per-run
+│ +merge; `tests/unit/test_v1_sqlite_restore_host_reconciliation.py` covers the
+│ +whole-snapshot entry point: a read-only inventory of two runs, complete coverage
+│ +merging both in one transaction while the marker survives, idempotent replay of
+│ +identical evidence, and refusal (with no table created) for missing run
+│ +coverage, a foreign run, a stale inventory digest, a stale claim digest, an
+│ +unreadable revocation, a missing or negative host authority, a post-backup
+│ +attempt that contradicts the snapshot and a post-backup attempt that belongs to
+│ +another run. A post-backup-only attempt that is still potentially completed is
+│ +recorded as `reconciling`, listed as outstanding, and its claim is denied on
+│ +redemption.
+│ +
+│  ## Remaining work
+│
+│  * lifecycle wiring beyond the pre-migration snapshot: restore rehearsal and
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -39,6 +39,16 @@
+│    The trust inputs are a host-owned attestation authority over the exact
+│    canonical bundle and a host-owned clock; the evidence itself is typed and
+│    structurally validated against the restored rows.
+│ +
+│ +Whole-snapshot entry point
+│ +--------------------------
+│ +:func:`merge_restored_effect_evidence` reconciles one run the caller names.
+│ +:func:`reconcile_restored_effect_evidence` is the host entry point above it: it
+│ +derives the complete effect scope of the restored file with
+│ +:func:`inspect_restore_effect_inventory`, requires evidence that answers that
+│ +inventory run for run, accepts typed post-backup-only attempts that exist solely
+│ +in retained host records, and runs every run's merge in one writer transaction.
+│ +It still never releases the store.
+│
+│  Trust boundary
+│  --------------
+Implementation complete and verified. Report:
+
+WHAT CHANGED
+
+src/yantra/storage/sqlite_restore_retained_evidence.py (+744/-32)
+  - New whole-snapshot host entry point above the existing per-run merge:
+    - inspect_restore_effect_inventory(path): read-only derivation of the complete
+      restore scope from the restored file itself — every run holding an effect row,
+      every effect id, every still-unresolved attempt with exact invocation/claim
+      digest and state — plus a canonical inventory digest. Refuses a file that is
+      not quarantined, has no effect journal, or has an unclassifiable attempt state.
+      Creates nothing.
+    - RestoreSnapshotInventory / RestoreRunInventory / RestoreUnresolvedAttempt,
+      RetainedPostBackupAttempt, RestoreRunReconciliationEvidence,
+      RestoreReconciliationEvidence, RestoreReconciliationAttestation,
+      RestoreReconciliationAuthority, OutstandingRestoreEffect,
+      RestoreReconciliationReport.
+    - canonical_restore_reconciliation_digest / _run_evidence_digest: run digest equals
+      the existing canonical bundle digest when there are no post-backup attempts, so
+      prior emitted evidence identity is unchanged.
+    - reconcile_restored_effect_evidence(...): one BEGIN IMMEDIATE transaction that
+      re-reads marker and inventory under the lock, requires the evidence to echo the
+      inventory digest and cover every inventory run exactly once (no missing, extra,
+      duplicate or foreign run), requires a host attestation sampled after the lock,
+      then runs every run's merge plus post-backup-only attempt rows atomically.
+  - _merge_in_transaction gained an additive post_backup parameter (default empty;
+    single-run caller behavior and stored digests unchanged). Post-backup attempts must
+    be absent from the snapshot's attempt rows, carry the same disposition/evidence-kind/
+    trust/expiry rules, and are durably invalidated so redemption is denied.
+  - Field validation extracted into _validate_evidence_fields, shared by outcomes and
+    post-backup attempts; messages and check order preserved.
+
+Also added: RestoreEvidenceAuthority unchanged; no unblock/force flag introduced.
+Report.outstanding is a requirement list, not a permission — the quarantine marker is
+never removed.
+
+tests/unit/test_v1_sqlite_restore_host_reconciliation.py (new, 14 tests)
+  Real adapter, real verified backup/restore, real marker. Covers: read-only inventory
+  of two runs; refusal for a non-quarantined file; whole-snapshot merge of both runs with
+  marker surviving and replay denied; idempotent replay; missing run coverage; foreign run;
+  stale inventory digest; stale claim digest; unreadable revocation; absent and negative
+  authority; post-backup-only potentially completed effect recorded as reconciling,
+  listed outstanding and replay-barred; post-backup attempt contradicting the snapshot;
+  post-backup attempt belonging to another run.
+
+docs/architecture/sqlite-backup.md
+  New "Whole-snapshot host reconciliation" section (inputs, refusals, trust boundary,
+  explicit non-release semantics, limits), verification paragraph, and updated remaining
+  work. dream_build.md untouched.
+
+VERIFICATION ACTUALLY RUN
+  - uv run pytest tests/unit/test_v1_sqlite_restore_retained_evidence.py \
+      test_v1_sqlite_restore_host_reconciliation.py test_v1_sqlite_backup.py \
+      test_v1_effect_recovery_evidence.py test_v1_effect_sql_redeem.py \
+      test_v1_sqlite_migration_backup.py test_v1_sqlite_effect_writer.py
+      -> 117 passed
+  - uv run pytest -q -> 2181 passed, 6 skipped (pre-existing skips gated on
+      YANTRA_FIXTURE_POSTGRES_URL; no live PostgreSQL run here)
+  - uv run ruff check . -> All checks passed
+  - uv run ruff format --check . -> 224 files already formatted
+  - uv run pyright -> 0 errors, 0 warnings
+  Scope check: only the two files above plus the new test file are modified by me
+  (git status otherwise shows pre-existing unrelated changes: dream_build.md,
+  PROGRESS.md, docs/review/, and infra/persistence-service files owned by the
+  concurrent PostgreSQL worker). Nothing staged, committed, pushed or deployed.
+
+BEHAVIORAL GAPS (deliberate, conservative reading)
+  1. Release from quarantine is not implemented here; ordinary SQLiteStorage.open still
+     refuses a reconciled file. Release stays a separate authorized unit.
+  2. Completeness of revocation/deletion evidence is attested by the host authority over
+     the exact bundle; this seam rejects malformed, expired, withdrawn or foreign
+     tombstones but cannot independently re-derive the host's artifact store, and
+     artifact-manifest merge is not part of this file. "Missing revocation" is therefore
+     unprovable from the database alone — documented explicitly, not papered over.
+  3. A run created entirely after the backup is not part of the restored snapshot and is
+     refused as foreign rather than merged; only post-backup attempts on runs the
+     snapshot knows are admitted.
+  4. Real host wiring (constructing the authority/clock from retained records, LocalHost
+     or engine integration) and any dispatch/retry on recorded dispositions remain
+     out of scope.
+  5. Windows and Linux are still unverified.
+
+LANE NOTES
+  - Additive internal parameter: _merge_in_transaction(..., post_backup=()) — verified
+    by the 22 existing per-run tests and the full suite; run-level merge rows keep the
+    established evidence_digest when no post-backup attempts are supplied.
+  - The entry point refuses multi-owner snapshots implicitly (per-run _require_scope
+    against the authenticated principal), so a shared file must be reconciled per
+    authenticated owner/tenant scope.
+  - Next natural units: authorized release (marker removal with its own proof), artifact
+    manifest/tombstone merge alongside the DB snapshot, and host composition of
+    RestoreReconciliationAuthority. I did not touch PROGRESS.md (FORCE-owned).
+
+session_id: local-ff4aec6b7cabdcc6ee0e34385485bff6d77f3d17c8c973643043ebcdc8ff5617
+EXIT=0

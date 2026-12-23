@@ -1,0 +1,267 @@
+FORCE lane scheduling fresh session (new lane)
+│ src/yantra/workflows/schedule.py
+│ @@ -0,0 +1,472 @@
+│ +"""Pure, bounded schedule occurrence computation.
+│ +
+│ +This module contains no I/O, storage or timer handling. It validates immutable
+│ +schedule definitions, resolves local wall times across daylight-saving gaps and
+│ +folds, and derives deterministic occurrence identities so a durable scheduler
+│ +can atomically claim unique firings.
+│ +
+│ +All public functions accept timezone-aware UTC datetimes and raise
+│ +:class:`ScheduleValidationError` for invalid input. Messages are generic and
+│ +never echo user content.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import json
+│ +import re
+│ +from collections.abc import Iterator
+│ +from datetime import UTC, date, datetime, time, timedelta
+│ +from enum import StrEnum
+│ +from typing import Annotated, Final, Literal
+│ +from uuid import UUID
+│ +from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator
+│ +
+│ +from yantra.core.errors import YantraError
+│ +
+│ +#: Bounded limits from the approved scheduling contract (§15.3, §15.6).
+│ +MAX_TIMES_PER_DAY: Final = 24
+│ +MIN_INTERVAL_MINUTES: Final = 5
+│ +MAX_INTERVAL_MINUTES: Final = 10_080
+│ +MAX_CATCH_UP_CAP: Final = 3
+│ +MAX_CATCH_UP_WINDOW_SECONDS: Final = 7 * 24 * 60 * 60
+│ +MAX_OCCURRENCE_LIMIT: Final = 1000
+│ +MAX_DUE_SCAN: Final = 5000
+│ +
+│ +_ZONE_PATTERN: Final = re.compile(r"^[A-Za-z][A-Za-z0-9_+\-]*(?:/[A-Za-z0-9_+\-]+)*$")
+│ +_TARGET_PATTERN: Final = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}@[1-9][0-9]{0,5}$")
+│ +_OCCURRENCE_ID_PATTERN: Final = re.compile(r"^[0-9a-f]{64}$")
+│ +
+│ +Fold = Literal[0, 1]
+│ +
+│ +
+│ +class ScheduleValidationError(YantraError):
+│ +    """A schedule definition or occurrence query violates the contract."""
+│ +
+│ +    code = "schedule_validation_error"
+│ +
+│ +
+│ +class OverlapPolicy(StrEnum):
+│ +    """Behavior when a prior occurrence is still running."""
+│ +
+│ +    NO_OVERLAP = "no_overlap"
+│ +    SKIP = "skip"
+│ +    DEFER = "defer"
+│ +
+│ +
+│ +class GapPolicy(StrEnum):
+│ +    """Behavior for local wall times that do not exist during a DST gap."""
+│ +
+│ +    SKIP = "skip"
+│ +    SHIFT_FORWARD = "shift_forward"
+│ +
+│ +
+│ +class FoldPolicy(StrEnum):
+│ +    """Behavior for local wall times repeated during a DST fold."""
+│ +
+│ +    FIRST = "first"
+│ +    SECOND = "second"
+│ +    BOTH = "both"
+│ +
+│ +
+│ +def _validate_timezone_name(value: str) -> str:
+│ +    if len(value) > 64 or not _ZONE_PATTERN.fullmatch(value):
+│ +        raise ScheduleValidationError("invalid timezone name")
+│ +    if value.lower() in {"localtime", "posixrules"}:
+│ +        raise ScheduleValidationError("invalid timezone name")
+│ … omitted 394 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_schedule_occurrences.py
+│ @@ -0,0 +1,347 @@
+│ +"""Tests for pure schedule occurrence computation (YANTRA-001 scheduling)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from datetime import UTC, datetime, time, timedelta
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.workflows.schedule import (
+│ +    Daily,
+│ +    FoldPolicy,
+│ +    GapPolicy,
+│ +    Interval,
+│ +    ScheduleDefinition,
+│ +    ScheduleValidationError,
+│ +    Weekly,
+│ +    due_occurrences,
+│ +    next_occurrence,
+│ +    occurrences_between,
+│ +)
+│ +
+│ +SCHEDULE_ID = UUID("11111111-1111-4111-8111-111111111111")
+│ +OWNER_ID = UUID("22222222-2222-4222-8222-222222222222")
+│ +TENANT_ID = UUID("33333333-3333-4333-8333-333333333333")
+│ +
+│ +
+│ +def make_definition(
+│ +    *,
+│ +    timezone: str = "America/New_York",
+│ +    recurrence: Daily | Weekly | Interval | None = None,
+│ +    gap_policy: GapPolicy = GapPolicy.SKIP,
+│ +    fold_policy: FoldPolicy = FoldPolicy.FIRST,
+│ +    catch_up_cap: int = 3,
+│ +    catch_up_window_seconds: int = 86_400,
+│ +    enabled: bool = True,
+│ +    version: int = 1,
+│ +) -> ScheduleDefinition:
+│ +    return ScheduleDefinition(
+│ +        schedule_id=SCHEDULE_ID,
+│ +        version=version,
+│ +        owner_id=OWNER_ID,
+│ +        tenant_id=TENANT_ID,
+│ +        timezone=timezone,
+│ +        recurrence=recurrence or Daily(times=(time(9, 0),)),
+│ +        enabled=enabled,
+│ +        gap_policy=gap_policy,
+│ +        fold_policy=fold_policy,
+│ +        catch_up_cap=catch_up_cap,
+│ +        catch_up_window_seconds=catch_up_window_seconds,
+│ +        target="mail-reader@1",
+│ +    )
+│ +
+│ +
+│ +def test_spring_forward_gap_skip_drops_nonexistent_time() -> None:
+│ +    defn = make_definition(
+│ +        timezone="America/New_York",
+│ +        recurrence=Daily(times=(time(2, 30),)),
+│ +        gap_policy=GapPolicy.SKIP,
+│ +    )
+│ +    after = datetime(2024, 3, 9, 12, 0, tzinfo=UTC)
+│ +    occurrence = next_occurrence(defn, after)
+│ +    assert occurrence is not None
+│ +    # 2024-03-10 02:30 does not exist in New York; next is 2024-03-11 02:30 EDT.
+│ +    assert occurrence.local_time == datetime(2024, 3, 11, 2, 30)
+│ +    assert occurrence.utc == datetime(2024, 3, 11, 6, 30, tzinfo=UTC)
+│ +
+│ +
+│ +def test_spring_forward_gap_shift_forward_moves_to03_00() -> None:
+│ +    defn = make_definition(
+│ +        timezone="America/New_York",
+│ +        recurrence=Daily(times=(time(2, 30),)),
+│ +        gap_policy=GapPolicy.SHIFT_FORWARD,
+│ +    )
+│ +    after = datetime(2024, 3, 9, 12, 0, tzinfo=UTC)
+│ +    occurrence = next_occurrence(defn, after)
+│ +    assert occurrence is not None
+│ … omitted 269 diff line(s) across 1 additional file(s)/section(s)
+│ pyproject.toml
+│ @@ -22,6 +22,7 @@
+│    "httpcore>=1,<2",
+│    "httpx>=0.28,<1",
+│    "pydantic>=2.10,<3",
+│ +  "tzdata>=2024.1; sys_platform == \"win32\"",
+│  ]
+│
+│  [project.optional-dependencies]
+│ src/yantra/workflows/schedule.py
+│ @@ -422,7 +422,7 @@
+│      """Return bounded occurrences in the inclusive UTC interval ``[start, end]``."""
+│      start = _require_utc(start_utc, "start_utc")
+│      end = _require_utc(end_utc, "end_utc")
+│ -    if not isinstance(limit, int) or isinstance(limit, bool) or not (1 <= limit <= 1000):
+│ +    if not (1 <= limit <= 1000):
+│          raise ScheduleValidationError("limit must be between 1 and 1000")
+│      if not defn.enabled or end < start:
+│          return ()
+│ src/yantra/workflows/schedule.py
+│ @@ -94,12 +94,6 @@
+│      if tuple(sorted(set(values))) != values:
+│          raise ValueError("times must be unique and sorted")
+│      return values
+│ -
+│ -
+│ -def _validate_naive_datetime(value: datetime | None, label: str) -> datetime | None:
+│ -    if value is not None and (value.tzinfo is not None or value.utcoffset() is not None):
+│ -        raise ValueError(f"{label} must be a naive local time")
+│ -    return value
+│
+│
+│  def _validate_naive_required(value: datetime, label: str) -> datetime:
+│ tests/unit/test_v1_schedule_occurrences.py
+│ @@ -189,7 +189,8 @@
+│      now = datetime(2024, 5, 3, 10, 0, tzinfo=UTC)
+│      result = due_occurrences(defn, last_evaluated, now)
+│      assert result.run == ()
+│ -    assert len(result.missed) == 2
+│ +    assert len(result.missed) == 3
+│ +    assert [occ.local_time.day for occ in result.missed] == [1, 2, 3]
+│
+│
+│  def test_catch_up_cap_zero_runs_nothing() -> None:
+│ src/yantra/workflows/schedule.py
+│ @@ -340,8 +340,7 @@
+│                          if after_utc < utc <= until_utc:
+│                              day_candidates.append(_build_occurrence(defn, actual_local, fold, utc))
+│                  day_candidates.sort(key=lambda item: (item.utc, item.fold, item.local_time))
+│ -                for occurrence in day_candidates:
+│ -                    yield occurrence
+│ +                yield from day_candidates
+│              day += timedelta(days=1)
+│          return
+│      anchor = recurrence.anchor_local
+│ tests/unit/test_v1_schedule_occurrences.py
+│ @@ -242,13 +242,7 @@
+│
+│  def test_non_utc_aware_datetime_inputs_raise() -> None:
+│      defn = make_definition(timezone="UTC")
+│ -    offset = datetime(2024, 5, 1, 0, 0, tzinfo=UTC).astimezone(
+│ -        datetime.now().astimezone().tzinfo
+│ -    ) if datetime.now().astimezone().utcoffset() != timedelta(0) else None
+│ -    if offset is None:
+│ -        from zoneinfo import ZoneInfo
+│ -
+│ -        offset = datetime(2024, 5, 1, 2, 0, tzinfo=ZoneInfo("Europe/Berlin"))
+│ +    offset = datetime(2024, 5, 1, 2, 0, tzinfo=ZoneInfo("Europe/Berlin"))
+│      with pytest.raises(ScheduleValidationError):
+│          next_occurrence(defn, offset)
+│
+│ tests/unit/test_v1_schedule_occurrences.py
+│ @@ -4,6 +4,7 @@
+│
+│  from datetime import UTC, datetime, time, timedelta
+│  from uuid import UUID
+│ +from zoneinfo import ZoneInfo
+│
+│  import pytest
+│  from pydantic import ValidationError
+│ tests/unit/test_v1_schedule_occurrences.py
+│ @@ -2,7 +2,7 @@
+│
+│  from __future__ import annotations
+│
+│ -from datetime import UTC, datetime, time, timedelta
+│ +from datetime import UTC, datetime, time
+│  from uuid import UUID
+│  from zoneinfo import ZoneInfo
+│
+Files: src/yantra/workflows/schedule.py (new), tests/unit/test_v1_schedule_occurrences.py (new), pyproject.toml (tzdata win32 line), uv.lock (tzdata added).
+Tests: 17 passed in tests/unit/test_v1_schedule_occurrences.py.
+Checks: targeted ruff check + format pass; pyright on schedule.py 0 errors; uv sync --locked passes.
+Repo-wide ruff/pyright currently fail on concurrent worker's src/yantra/workflows/predicates.py (untouched).
+Dream_build.md untouched; no staging or commits.
+
+LANE NOTES:
+- Semantics chosen: occurrences_between is inclusive [start, end]; limit must be 1..1000. due_occurrences classifies (last_evaluated, now], runs last catch_up_cap within window, reports all other due occurrences (including older-than-window) as missed; scan capped at 5000 raw occurrences.
+- Inputs must be offset-0 UTC; non-UTC aware datetimes rejected with ScheduleValidationError.
+- shift_forward uses binary search to first valid post-gap local instant (NY 02:30 -> 03:00 EDT = 07:00Z); fold both dedupes by occurrence_id. Recurrence union uses separate Daily/Weekly/Interval models with kind defaults, not discriminated union.
+- Src/yantra/workflows/__init__.py was added concurrently by another worker; not touched.
+
+session_id: local-a864c557057e0b02c43f32adcc61aae1fdddce6a3104f0bedbc6bf7eb29e2901
+EXIT=0

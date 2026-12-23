@@ -1,0 +1,724 @@
+FORCE lane postgres-persistence fresh session (new lane)
+│ infra/persistence-service/package.json
+│ @@ -0,0 +1,32 @@
+│ +{
+│ +  "name": "@yantra/persistence-service",
+│ +  "version": "0.1.0",
+│ +  "private": true,
+│ +  "description": "Optional TypeScript/Prisma/PostgreSQL persistence service foundation for YANTRA.",
+│ +  "type": "module",
+│ +  "engines": {
+│ +    "node": ">=24.0.0"
+│ +  },
+│ +  "scripts": {
+│ +    "prisma:validate": "prisma validate",
+│ +    "prisma:generate": "prisma generate",
+│ +    "prisma:migration:diff": "prisma migrate diff --from-empty --to-schema prisma/schema.prisma --script",
+│ +    "check:schema": "node scripts/check-schema-invariants.mjs",
+│ +    "check:migration": "node scripts/check-migration-invariants.mjs",
+│ +    "typecheck": "tsc --noEmit",
+│ +    "build": "tsc --outDir dist --declaration false --sourceMap false",
+│ +    "check": "npm run prisma:validate && npm run prisma:generate && npm run typecheck && npm run check:schema && npm run check:migration"
+│ +  },
+│ +  "dependencies": {
+│ +    "@prisma/adapter-pg": "7.10.1",
+│ +    "@prisma/client": "7.10.1",
+│ +    "dotenv": "18.0.10",
+│ +    "pg": "8.23.1"
+│ +  },
+│ +  "devDependencies": {
+│ +    "@types/node": "24.19.4",
+│ +    "@types/pg": "8.23.1",
+│ +    "prisma": "7.10.1",
+│ +    "typescript": "5.9.3"
+│ +  }
+│ +}
+│ infra/persistence-service/.gitignore
+│ @@ -0,0 +1,7 @@
+│ +node_modules/
+│ +dist/
+│ +prisma/generated/
+│ +.env
+│ +.env.*
+│ +!.env.example
+│ +*.tsbuildinfo
+│ infra/persistence-service/prisma.config.ts
+│ @@ -0,0 +1,22 @@
+│ +import "dotenv/config";
+│ +import { defineConfig } from "prisma/config";
+│ +
+│ +// Prisma ORM 7 does not load .env files on its own; the import above does it for
+│ +// the CLI. Schema-only commands (validate, generate, migrate diff --from-empty)
+│ +// never open a connection, but the config still needs a non-empty URL so that
+│ +// `prisma migrate deploy` fails loudly when DATABASE_URL is absent instead of
+│ +// silently reading an empty string. The fallback below is a synthetic local
+│ +// placeholder, not a credential, and is never used by this package's checks.
+│ +const datasourceUrl =
+│ +  process.env["DATABASE_URL"] ??
+│ +  "postgresql://yantra_app:placeholder@127.0.0.1:55432/yantra?schema=public";
+│ +
+│ +export default defineConfig({
+│ +  schema: "prisma/schema.prisma",
+│ +  migrations: {
+│ +    path: "prisma/migrations",
+│ +  },
+│ +  datasource: {
+│ +    url: datasourceUrl,
+│ +  },
+│ +});
+│ infra/persistence-service/tsconfig.json
+│ @@ -0,0 +1,18 @@
+│ +{
+│ +  "compilerOptions": {
+│ +    "target": "ES2023",
+│ +    "lib": ["ES2023"],
+│ +    "module": "NodeNext",
+│ +    "moduleResolution": "NodeNext",
+│ +    "types": ["node"],
+│ +    "strict": true,
+│ +    "noUncheckedIndexedAccess": true,
+│ +    "noImplicitOverride": true,
+│ +    "noFallthroughCasesInSwitch": true,
+│ +    "forceConsistentCasingInFileNames": true,
+│ +    "verbatimModuleSyntax": true,
+│ +    "skipLibCheck": true,
+│ +    "noEmit": true
+│ +  },
+│ +  "include": ["src/**/*.ts", "prisma.config.ts"]
+│ +}
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -0,0 +1,688 @@
+│ +// YANTRA optional persistence schema (dream_build.md 12.1, 12.3-12.5, 12.7, 12.9).
+│ +//
+│ +// The TypeScript service is the sole owner of PostgreSQL DDL and migrations.
+│ +// Every private row carries its owning principal (owner_id) and tenant
+│ +// (tenant_id); every foreign key is composite over that scope so a relation
+│ +// cannot point at another owner's or tenant's row. Enum values map onto the
+│ +// lowercase JSON strings already used by the Python contracts where one exists
+│ +// (run state, message role, provenance, receipt states).
+│ +//
+│ +// Identifiers are supplied explicitly by the service; no database default
+│ +// generates them so replaying a request can preserve a known ID.
+│ +// Digests are lowercase hex SHA-256 strings.
+│ +
+│ +generator client {
+│ +  provider            = "prisma-client"
+│ +  output              = "./generated"
+│ +  moduleFormat        = "esm"
+│ +  importFileExtension = "js"
+│ +}
+│ +
+│ +datasource db {
+│ +  provider = "postgresql"
+│ +}
+│ +
+│ +enum OwnerStatus {
+│ +  ACTIVE
+│ +  SUSPENDED
+│ +  DISABLED
+│ +}
+│ +
+│ +// Mirrors yantra.core.states.RunState; values are the serialized contract.
+│ +enum RunState {
+│ +  CREATED            @map("created")
+│ +  QUEUED             @map("queued")
+│ +  READY              @map("ready")
+│ +  RESOURCE_BLOCKED   @map("resource_blocked")
+│ +  RUNNING            @map("running")
+│ +  WAITING_FOR_MODEL  @map("waiting_for_model")
+│ +  WAITING_FOR_TOOL   @map("waiting_for_tool")
+│ +  WAITING_FOR_APPROVAL @map("waiting_for_approval")
+│ +  WAITING_FOR_CHILDREN @map("waiting_for_children")
+│ +  WAITING_FOR_RETRY  @map("waiting_for_retry")
+│ +  SUSPENDED          @map("suspended")
+│ +  COMPLETED          @map("completed")
+│ +  FAILED             @map("failed")
+│ +  CANCELLED          @map("cancelled")
+│ +  BUDGET_EXHAUSTED   @map("budget_exhausted")
+│ +  DEADLINE_EXCEEDED  @map("deadline_exceeded")
+│ +  OUTCOME_UNKNOWN    @map("outcome_unknown")
+│ +}
+│ +
+│ +// Mirrors yantra.core.messages.MessageRole.
+│ +enum MessageRole {
+│ +  SYSTEM    @map("system")
+│ +  DEVELOPER @map("developer")
+│ +  USER      @map("user")
+│ +  ASSISTANT @map("assistant")
+│ +  TOOL      @map("tool")
+│ +}
+│ +
+│ +// Mirrors yantra.core.messages.ProvenanceSource.
+│ +enum ProvenanceSource {
+│ +  HOST     @map("host")
+│ +  USER     @map("user")
+│ +  MODEL    @map("model")
+│ +  TOOL     @map("tool")
+│ +  EXTERNAL @map("external")
+│ +}
+│ +
+│ +enum TaskStatus {
+│ +  PENDING
+│ +  RUNNING
+│ +  WAITING_FOR_CHILDREN
+│ +  COMPLETED
+│ +  FAILED
+│ +  CANCELLED
+│ +}
+│ +
+│ … omitted 610 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/client.ts
+│ @@ -0,0 +1,54 @@
+│ +import { PrismaPg } from "@prisma/adapter-pg";
+│ +
+│ +import { PrismaClient } from "../prisma/generated/client.js";
+│ +
+│ +/** Bounded connection settings for one service process. */
+│ +export interface PersistenceClientOptions {
+│ +  readonly connectionString: string;
+│ +  readonly maxConnections?: number;
+│ +  readonly connectionTimeoutMs?: number;
+│ +  readonly idleTimeoutMs?: number;
+│ +}
+│ +
+│ +/**
+│ + * Build a Prisma Client bound to PostgreSQL through the official driver
+│ + * adapter. Prisma ORM 7 has no query engine binary, so the adapter is required
+│ + * rather than optional.
+│ + *
+│ + * The pool is deliberately bounded per process: the service owns all database
+│ + * access, so connection count is a deployment property, not a caller choice.
+│ + */
+│ +export function createPersistenceClient(options: PersistenceClientOptions): PrismaClient {
+│ +  const adapter = new PrismaPg({
+│ +    connectionString: options.connectionString,
+│ +    max: options.maxConnections ?? 10,
+│ +    connectionTimeoutMillis: options.connectionTimeoutMs ?? 5_000,
+│ +    idleTimeoutMillis: options.idleTimeoutMs ?? 30_000,
+│ +    application_name: "yantra-persistence-service",
+│ +  });
+│ +
+│ +  return new PrismaClient({ adapter });
+│ +}
+│ +
+│ +/** A client created by {@link createPersistenceClient}. */
+│ +export type PersistenceClient = ReturnType<typeof createPersistenceClient>;
+│ +
+│ +/**
+│ + * Build a client from `DATABASE_URL`. The URL is a deployment secret supplied
+│ + * by the environment; it is never defaulted here, so a missing value fails
+│ + * before the service accepts requests instead of silently using a placeholder.
+│ + */
+│ +export function createPersistenceClientFromEnv(
+│ +  env: NodeJS.ProcessEnv = process.env,
+│ +): PersistenceClient {
+│ +  const connectionString = env["DATABASE_URL"];
+│ +  if (connectionString === undefined || connectionString.length === 0) {
+│ +    throw new Error("DATABASE_URL must be set for the persistence service");
+│ +  }
+│ +  return createPersistenceClient({ connectionString });
+│ +}
+│ +
+│ +/** Close pooled connections during graceful shutdown. */
+│ +export async function closePersistenceClient(client: PersistenceClient): Promise<void> {
+│ +  await client.$disconnect();
+│ +}
+│ infra/persistence-service/src/index.ts
+│ @@ -0,0 +1,9 @@
+│ +export {
+│ +  closePersistenceClient,
+│ +  createPersistenceClient,
+│ +  createPersistenceClientFromEnv,
+│ +  type PersistenceClient,
+│ +  type PersistenceClientOptions,
+│ +} from "./client.js";
+│ +
+│ +export { Prisma, PrismaClient } from "../prisma/generated/client.js";
+│ infra/persistence-service/scripts/check-schema-invariants.mjs
+│ @@ -0,0 +1,167 @@
+│ +#!/usr/bin/env node
+│ +// Schema invariant check for the optional PostgreSQL persistence service.
+│ +//
+│ +// This does not replace Prisma validation. It asserts the properties Prisma
+│ +// cannot express declaratively here: every private model is owner-scoped,
+│ +// every foreign key carries the owner and tenant, and the ordering constraints
+│ +// named by dream_build.md 12.3-12.5 exist as unique tuples.
+│ +//
+│ +// Usage: node scripts/check-schema-invariants.mjs [schemaPath]
+│ +// Exit 0 = all invariants hold; exit 1 = at least one violation.
+│ +
+│ +import { readFileSync } from "node:fs";
+│ +import { resolve } from "node:path";
+│ +
+│ +const schemaPath = resolve(process.argv[2] ?? "prisma/schema.prisma");
+│ +
+│ +const failures = [];
+│ +const fail = (message) => failures.push(message);
+│ +
+│ +let source;
+│ +try {
+│ +  source = readFileSync(schemaPath, "utf8");
+│ +} catch (error) {
+│ +  console.error(`Cannot read schema at ${schemaPath}: ${error.message}`);
+│ +  process.exit(1);
+│ +}
+│ +
+│ +// Strip comments so documentation text cannot satisfy a check.
+│ +const schema = source.replace(/^\s*\/\/.*$/gm, "");
+│ +
+│ +const models = new Map();
+│ +for (const match of schema.matchAll(/^model\s+(\w+)\s*\{([\s\S]*?)^\}/gm)) {
+│ +  models.set(match[1], match[2]);
+│ +}
+│ +for (const match of schema.matchAll(/^enum\s+(\w+)\s*\{([\s\S]*?)^\}/gm)) {
+│ +  models.set(`enum:${match[1]}`, match[2]);
+│ +}
+│ +
+│ +if (models.size < 20) {
+│ +  fail(`expected at least 20 models, parsed ${models.size}`);
+│ +}
+│ +
+│ +const modelNames = [...models.keys()].filter((name) => !name.startsWith("enum:"));
+│ +const enumBody = (name) => models.get(`enum:${name}`) ?? "";
+│ +
+│ +const normalize = (list) => list.split(",").map((value) => value.trim()).filter(Boolean);
+│ +const uniqueTuples = (body) =>
+│ +  [...body.matchAll(/@@unique\(\[([^\]]+)\]\)/g)].map((match) => normalize(match[1]));
+│ +
+│ +const NON_OWNED_MODELS = new Set(["Owner", "Migration"]);
+│ +
+│ +for (const model of modelNames) {
+│ +  const body = models.get(model);
+│ +  const fieldLines = body.split("\n").filter((line) => /^\s*\w+\s+\S/.test(line));
+│ +  const fields = new Map();
+│ +  for (const line of fieldLines) {
+│ +    const match = line.match(/^\s*(\w+)\s+([A-Za-z0-9_]+(?:\[\])?\??)/);
+│ +    if (match) fields.set(match[1], match[2]);
+│ +  }
+│ +
+│ +  if (!NON_OWNED_MODELS.has(model)) {
+│ +    for (const required of ["ownerId", "tenantId"]) {
+│ +      const type = fields.get(required);
+│ +      if (type === undefined) fail(`${model} is missing required field ${required}`);
+│ +      else if (type.endsWith("?")) fail(`${model}.${required} must not be nullable`);
+│ +    }
+│ +  }
+│ +
+│ +  if (!/@@map\("snake_case_placeholder"\)/.test(body) && !/@@map\("[a-z0-9_]+"\)/.test(body)) {
+│ +    fail(`${model} has no explicit @@map table name`);
+│ +  }
+│ +
+│ +  for (const match of body.matchAll(/@relation\(([^)]*)\)/g)) {
+│ +    const fieldsMatch = match[1].match(/fields:\s*\[([^\]]+)\]/);
+│ +    if (fieldsMatch === null) continue;
+│ +    const relationFields = normalize(fieldsMatch[1]);
+│ +    for (const required of ["ownerId", "tenantId"]) {
+│ +      if (!relationFields.includes(required)) {
+│ … omitted 89 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/scripts/check-schema-invariants.mjs
+│ @@ -66,7 +66,7 @@
+│      }
+│    }
+│
+│ -  if (!/@@map\("snake_case_placeholder"\)/.test(body) && !/@@map\("[a-z0-9_]+"\)/.test(body)) {
+│ +  if (!/@@map\("[a-z0-9_]+"\)/.test(body)) {
+│      fail(`${model} has no explicit @@map table name`);
+│    }
+│
+│ infra/persistence-service/scripts/check-schema-invariants.mjs
+│ @@ -156,10 +156,13 @@
+│    process.exit(1);
+│  }
+│
+│ -const relationCount = [...models.values()]
+│ -  .filter((_, index) => modelNames[index] !== undefined)
+│ +const relationCount = modelNames
+│ +  .map((model) => models.get(model))
+│    .join("\n")
+│    .match(/@relation\(/g)?.length ?? 0;
+│ +if (relationCount < 20) {
+│ +  fail(`expected at least 20 owner-scoped foreign keys, found ${relationCount}`);
+│ +}
+│
+│  console.log(
+│    `Schema invariants hold: ${modelNames.length} models, ${relationCount} owner-scoped relations, ` +
+│ infra/persistence-service/scripts/check-schema-invariants.mjs
+│ @@ -150,12 +150,6 @@
+│    }
+│  }
+│
+│ -if (failures.length > 0) {
+│ -  console.error(`Schema invariant check failed (${failures.length}):`);
+│ -  for (const failure of failures) console.error(`- ${failure}`);
+│ -  process.exit(1);
+│ -}
+│ -
+│  const relationCount = modelNames
+│    .map((model) => models.get(model))
+│    .join("\n")
+│ @@ -164,6 +158,12 @@
+│    fail(`expected at least 20 owner-scoped foreign keys, found ${relationCount}`);
+│  }
+│
+│ +if (failures.length > 0) {
+│ +  console.error(`Schema invariant check failed (${failures.length}):`);
+│ +  for (const failure of failures) console.error(`- ${failure}`);
+│ +  process.exit(1);
+│ +}
+│ +
+│  console.log(
+│    `Schema invariants hold: ${modelNames.length} models, ${relationCount} owner-scoped relations, ` +
+│      `${REQUIRED_UNIQUE_TUPLES.length} ordering/uniqueness tuples verified.`,
+│ infra/persistence-service/scripts/fixtures/red-schema.prisma
+│ @@ -0,0 +1,22 @@
+│ +// Intentionally wrong fixture for scripts/check-schema-invariants.mjs.
+│ +// It exists so the checker's rejection path is reproducible:
+│ +//   node scripts/check-schema-invariants.mjs scripts/fixtures/red-schema.prisma
+│ +// must exit non-zero. This file is not a Prisma project schema and is never
+│ +// loaded by the CLI.
+│ +
+│ +model Owner {
+│ +  ownerId String @id
+│ +}
+│ +
+│ +model Message {
+│ +  messageId String @id
+│ +  sessionId String
+│ +  ordinal   Int
+│ +
+│ +  session Session @relation(fields: [sessionId], references: [sessionId])
+│ +}
+│ +
+│ +model Session {
+│ +  sessionId String @id
+│ +  messages  Message[]
+│ +}
+│ infra/persistence-service/scripts/check-migration-invariants.mjs
+│ @@ -0,0 +1,206 @@
+│ +#!/usr/bin/env node
+│ +// Migration invariant check for the initial PostgreSQL migration.
+│ +//
+│ +// Verifies that the reviewed SQL contains the owner/tenant scoping and ordering
+│ +// constraints required by dream_build.md 12.3-12.5, and that the committed
+│ +// migration is byte-identical to what `prisma migrate diff` regenerates from the
+│ +// schema with the pinned Prisma version.
+│ +//
+│ +// Usage: node scripts/check-migration-invariants.mjs [migration.sql]
+│ +// Exit 0 = all invariants hold; exit 1 = violation or non-reproducible SQL.
+│ +
+│ +import { spawnSync } from "node:child_process";
+│ +import { createHash } from "node:crypto";
+│ +import { readdirSync, readFileSync, existsSync } from "node:fs";
+│ +import { join, resolve } from "node:path";
+│ +
+│ +const root = process.cwd();
+│ +const failures = [];
+│ +const fail = (message) => failures.push(message);
+│ +
+│ +function latestMigration() {
+│ +  if (process.argv[2]) return resolve(process.argv[2]);
+│ +  const migrationsDir = join(root, "prisma", "migrations");
+│ +  const directories = readdirSync(migrationsDir, { withFileTypes: true })
+│ +    .filter((entry) => entry.isDirectory())
+│ +    .map((entry) => entry.name)
+│ +    .sort();
+│ +  const latest = directories.at(-1);
+│ +  if (latest === undefined) throw new Error("no migration directories found");
+│ +  return join(migrationsDir, latest, "migration.sql");
+│ +}
+│ +
+│ +let sqlPath;
+│ +let sql;
+│ +try {
+│ +  sqlPath = latestMigration();
+│ +  sql = readFileSync(sqlPath, "utf8");
+│ +} catch (error) {
+│ +  console.error(`Cannot read migration: ${error.message}`);
+│ +  process.exit(1);
+│ +}
+│ +
+│ +const normalize = (list) =>
+│ +  list
+│ +    .split(",")
+│ +    .map((value) => value.trim().replace(/^"|"$/g, ""))
+│ +    .filter(Boolean);
+│ +
+│ +const tables = new Map();
+│ +for (const match of sql.matchAll(/CREATE TABLE "([^"]+)" \(([\s\S]*?)\n\);/g)) {
+│ +  const columns = new Map();
+│ +  for (const line of match[2].matchAll(/^\s+"([^"]+)"\s+([A-Z][A-Z0-9_ ]*?)(?:,)?$/gm)) {
+│ +    columns.set(line[1], line[2].trim());
+│ +  }
+│ +  tables.set(match[1], columns);
+│ +}
+│ +
+│ +const uniqueIndexes = [];
+│ +const ordinaryIndexes = [];
+│ +for (const match of sql.matchAll(/CREATE (UNIQUE )?INDEX "[^"]+" ON "([^"]+)"\(([^)]*)\);/g)) {
+│ +  const entry = { table: match[2], columns: normalize(match[3]) };
+│ +  (match[1] === "UNIQUE " ? uniqueIndexes : ordinaryIndexes).push(entry);
+│ +}
+│ +
+│ +const foreignKeys = [];
+│ +for (const match of sql.matchAll(
+│ +  /ALTER TABLE "([^"]+)" ADD CONSTRAINT "[^"]+" FOREIGN KEY \(([^)]*)\) REFERENCES "([^"]+)"\(([^)]*)\)/g,
+│ +)) {
+│ +  foreignKeys.push({
+│ +    childTable: match[1],
+│ +    childColumns: normalize(match[2]),
+│ +    parentTable: match[3],
+│ +    parentColumns: normalize(match[4]),
+│ +  });
+│ +}
+│ +
+│ +if (tables.size < 20) fail(`expected at least 20 tables, found ${tables.size}`);
+│ +if (foreignKeys.length < 20) fail(`expected at least 20 foreign keys, found ${foreignKeys.length}`);
+│ … omitted 128 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tsconfig.build.json
+│ @@ -0,0 +1,11 @@
+│ +{
+│ +  "extends": "./tsconfig.json",
+│ +  "compilerOptions": {
+│ +    "noEmit": false,
+│ +    "outDir": "dist",
+│ +    "rootDir": ".",
+│ +    "declaration": false,
+│ +    "sourceMap": false
+│ +  },
+│ +  "include": ["src/**/*.ts", "prisma.config.ts"]
+│ +}
+│ infra/persistence-service/package.json
+│ @@ -14,7 +14,7 @@
+│      "check:schema": "node scripts/check-schema-invariants.mjs",
+│      "check:migration": "node scripts/check-migration-invariants.mjs",
+│      "typecheck": "tsc --noEmit",
+│ -    "build": "tsc --outDir dist --declaration false --sourceMap false",
+│ +    "build": "tsc -p tsconfig.build.json",
+│      "check": "npm run prisma:validate && npm run prisma:generate && npm run typecheck && npm run check:schema && npm run check:migration"
+│    },
+│    "dependencies": {
+│ infra/persistence-service/package.json
+│ @@ -15,7 +15,7 @@
+│      "check:migration": "node scripts/check-migration-invariants.mjs",
+│      "typecheck": "tsc --noEmit",
+│      "build": "tsc -p tsconfig.build.json",
+│ -    "check": "npm run prisma:validate && npm run prisma:generate && npm run typecheck && npm run check:schema && npm run check:migration"
+│ +    "check": "npm run prisma:validate && npm run prisma:generate && npm run typecheck && npm run check:schema && npm run check:migration && npm run build"
+│    },
+│    "dependencies": {
+│      "@prisma/adapter-pg": "7.10.1",
+│ infra/persistence-service/.env.example
+│ @@ -0,0 +1,3 @@
+│ +# Synthetic example only. Supply the real URL from the deployment secret store.
+│ +# compose.yaml at the repository root maps the database to 127.0.0.1:55432.
+│ +DATABASE_URL="postgresql://yantra_app:placeholder@127.0.0.1:55432/yantra?schema=public"
+│ docs/database/prisma.md
+│ @@ -3,3 +3,86 @@
+│  Prisma schema and generated Client live in the TypeScript persistence service. Conventions: explicit model/column mapping, stable identifiers, timestamps in UTC, database constraints mirrored by application validation, tenant ownership, and indexes justified by query plans. Prisma Client is instantiated per service process, configured with bounded pooling, and accessed through repository/service methods rather than exposed to Python.
+│
+│  Prisma Migrate migrations are reviewed, committed, and run as a controlled deployment job, not concurrently by every app replica. Expand/contract migrations preserve compatibility with old/new service versions where rolling deploys are supported. Transaction callbacks must be short and contain only database work. Database errors are mapped to stable persistence contract categories without leaking SQL or row contents. Prisma support for PostgreSQL extensions and custom types is version-sensitive; raw SQL for pgvector must be parameterized, narrowly scoped, reviewed, and tested against supported versions. Do not assume native support for every vector operation.
+│ +
+│ +## Status
+│ +
+│ +| Part | State |
+│ +|---|---|
+│ +| Scoped Node package, pinned Prisma 7 toolchain and lockfile | Implemented |
+│ +| Typed schema for the logical model in dream_build.md 12.3-12.5 | Implemented |
+│ +| Initial deterministic migration `20261202000000_init` | Implemented; generated from the schema, not applied to a database |
+│ +| Generated-client wiring with the PostgreSQL driver adapter | Implemented |
+│ +| Schema/migration invariant checks | Implemented and executed |
+│ +| HTTP endpoints, service authentication, deployment job, pgvector | Planned, not implemented here |
+│ +| Runtime cross-owner and concurrency tests against PostgreSQL | Not executed; no disposable server was available |
+│ +
+│ +## Ownership boundary
+│ +
+│ +The TypeScript service is the sole owner of PostgreSQL DDL, Prisma Client, migrations, transaction boundaries and query tuning. Python keeps its own SQLite and in-memory adapters and never opens a PostgreSQL connection (ADR 0005-0007). `infra/persistence-service` is optional infrastructure: simple local execution still requires no Node runtime and no external database.
+│ +
+│ +## Package and toolchain
+│ +
+│ +Located at `infra/persistence-service`:
+│ +
+│ +- Node.js 24.20.0 on the development host, `node >= 24.0.0` declared in `package.json`.
+│ +- `prisma`, `@prisma/client` and `@prisma/adapter-pg` pinned to `7.10.1` (the current 7.x stable line; Prisma 8 pre-releases are not used).
+│ +- `pg` 8.23.1, `typescript` 5.9.3, `@types/node` 24.19.4, `@types/pg` 8.23.1.
+│ +- `package-lock.json` is committed; `npm ci` is the supported install.
+│ +- `prisma.config.ts` supplies the schema path, migration directory and `DATABASE_URL` reference. Prisma 7 does not read `.env` itself, so the config imports `dotenv/config`. A synthetic local placeholder URL is used only when `DATABASE_URL` is absent; schema-only commands never connect, while a real deployment must supply the variable.
+│ +- `prisma/generated`, `dist`, `node_modules` and `.env*` are ignored; generated artifacts are never committed. Run `npm run prisma:generate` after checkout.
+│ +
+│ +## Schema decisions
+│ +
+│ +The schema maps the entities from dream_build.md 12.3 and the effect tables from 12.5, with explicit `@map`/`@@map` names.
+│ +
+│ +- **Owner scope.** Every private model carries `owner_id` and `tenant_id`. Every foreign key is composite over both columns (`FOREIGN KEY (parent_id, owner_id, tenant_id) REFERENCES parent(...)`), so a row cannot reference another owner's or tenant's row even when its ID is known. The `Event` key additionally includes `session_id` so an event cannot be attached to a run in a different session.
+│ +- **Ordering.** `message(session_id, ordinal)` is unique, which makes "append order" and duplicate-ordinal conflicts a database decision. `event(run_id, sequence)` is unique, so the next-sequence allocation in the committing transaction and a stale append cannot both commit. `checkpoint(run_id, state_version)` is unique.
+│ +- **Effect journal.** `effect(owner_id, idempotency_ref)` is unique; `effect_attempt(effect_id, attempt_number)` and `effect_attempt(invocation_id)` are unique. `approval(execution_id, proposal_hash)` binds one single-use approval to the exact execution and proposal; consumption is a compare-and-set on `consumed_at` by the service.
+│ +- **Schedules.** `schedule_occurrence(schedule_id, occurrence_key)` is the unique firing key, so a replayed occurrence cannot create a second run for the same due instant. Claim scans use `(status, due_at)` and `(schedule_id, status, due_at)`.
+│ +- **Indexes.** Owner/session/run lookups (`session(owner_id, updated_at)`, `run(session_id, created_at)`, `run(owner_id, state)`, `event(session_id, sequence)`), pending effects (`effect(owner_id, state)`), schedule due time (`schedule(enabled, next_due)`) and approval expiry (`approval(expires_at)`) are indexed. No broad JSONB GIN index exists without a measured query need.
+│ +- **Serialized values.** `RunState`, `MessageRole` and `ProvenanceSource` map to the lowercase strings already serialized by the Python contracts; `ReceiptState` keeps the distinct accepted/confirmed/partial/failed/unknown outcomes. Other state enums are service-owned.
+│ +- **No secrets.** Only `credential_ref`-style pointers exist; no token, password or key column is modeled.
+│ +- **Deletion.** `RESTRICT` is used for evidence-bearing parents (owner, session to run, run to effect, tool execution to approval) so retention jobs must delete or tombstone deliberately; dependent children such as messages, events, checkpoints and attempts cascade from their parent. This is conservative, not a retention policy implementation.
+│ +- **Task depth.** `task.depth` and `task.parent_task_id` are stored and indexed; acyclicity and the depth bound are enforced by the service in the inserting transaction because a self-referencing PostgreSQL constraint cannot express them.
+│ +- **Migration ledger.** The `migration(version, checksum)` table records service-visible ledger data; Prisma Migrate's own `_prisma_migrations` table remains the authority for applied migration state.
+│ +
+│ +## Migration
+│ +
+│ +`prisma/migrations/20261202000000_init/migration.sql` is generated deterministically with:
+│ +
+│ +```bash
+│ +npx prisma migrate diff --from-empty --to-schema prisma/schema.prisma --script
+│ +```
+│ +
+│ +It creates 25 tables, 23 composite owner/tenant foreign keys and 22 unique indexes. The recorded SHA-256 of the committed file is `188162ecd2d777461f558bbf163690c281cef621177ab9e7eb5b7fd75009e12e`. `scripts/check-migration-invariants.mjs` regenerates the diff with the pinned Prisma version and fails if the fresh output differs, so the migration cannot silently drift from the schema.
+│ +
+│ +Applying it is a deployment-authority action and has not been performed:
+│ +
+│ +```bash
+│ +DATABASE_URL=... npx prisma migrate deploy
+│ +```
+│ +
+│ +Migrations must run once from the controlled job with migration credentials, never from application replicas. A destructive migration requires a verified backup and a rehearsed restore first (dream_build.md 12.7).
+│ +
+│ +## Local verification
+│ +
+│ +```bash
+│ +cd infra/persistence-service
+│ +npm ci
+│ +npm run check
+│ +```
+│ +
+│ +`npm run check` runs, in order: `prisma validate`, `prisma generate`, `tsc --noEmit`, the schema invariant check, the migration invariant check (including the reproducibility comparison) and the TypeScript build.
+│ +
+│ +The invariant scripts exist because Prisma validation cannot express "every foreign key is owner-scoped" or "this exact ordering tuple is unique". They parse the schema and the generated SQL and fail loudly; `scripts/fixtures/red-schema.prisma` is a deliberately invalid fixture used to prove the rejection path (the checker exits non-zero on it).
+│ +
+│ +Observed on macOS arm64 with Node 24.20.0, Prisma 7.10.1, TypeScript 5.9.3: `npm ci` from the committed lockfile, `prisma validate`, `prisma generate`, `tsc --noEmit`, the schema check (25 models, 23 owner-scoped relations, 8 ordering/uniqueness tuples), the migration check (25 tables, 23 composite owner-scoped FKs, 22 unique indexes) and the build all succeeded.
+│ +
+│ … omitted 8 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -204,6 +204,10 @@
+│  /// Immutable message. Ordering is the append ordinal within one session; the
+│  /// unique (session_id, ordinal) index is the authority for "append order" and
+│  /// makes a duplicate ordinal a database conflict rather than last-write-wins.
+│ +/// `run_id` is a provenance pointer, not a foreign key: adding a second
+│ +/// composite relation over owner_id/tenant_id is not expressible without
+│ +/// duplicating the scope columns, so the service verifies it belongs to the
+│ +/// same session inside the appending transaction.
+│  model Message {
+│    messageId   String            @id @map("message_id") @db.Uuid
+│    sessionId   String            @map("session_id") @db.Uuid
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -311,7 +311,9 @@
+│  }
+│
+│  /// One external or model attempt record. Every attempt has its own ID; retries
+│ -/// never reuse an attempt row.
+│ +/// never reuse an attempt row. `task_id` is an optional pointer validated by the
+│ +/// service; the owner-scoped foreign key on the run already prevents the
+│ +/// invocation from leaving its owner's scope.
+│  model Invocation {
+│    invocationId  String            @id @map("invocation_id") @db.Uuid
+│    runId         String            @map("run_id") @db.Uuid
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -611,7 +611,8 @@
+│
+│  /// Durable logical effect. The logical effect survives retries; each external
+│  /// attempt is a separate EffectAttempt with a new invocation ID. Pending work
+│ -/// is indexed by (owner_id, state).
+│ +/// is indexed by (owner_id, state). `task_id` is a pointer validated by the
+│ +/// service; the run foreign key already fixes owner scope.
+│  model Effect {
+│    effectId        String      @id @map("effect_id") @db.Uuid
+│    ownerId         String      @map("owner_id") @db.Uuid
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -490,6 +490,7 @@
+│
+│  /// One firing of a schedule. status/due_at is the claim index; the unique
+│  /// (schedule_id, occurrence_key) key makes a duplicate firing impossible.
+│ +/// `run_id` is a provenance pointer validated by the service.
+│  model ScheduleOccurrence {
+│    occurrenceId  String                   @id @map("occurrence_id") @db.Uuid
+│    scheduleId    String                   @map("schedule_id") @db.Uuid
+│ infra/persistence-service/scripts/check-schema-invariants.mjs
+│ @@ -36,11 +36,11 @@
+│    models.set(`enum:${match[1]}`, match[2]);
+│  }
+│
+│ -if (models.size < 20) {
+│ -  fail(`expected at least 20 models, parsed ${models.size}`);
+│ +const modelNames = [...models.keys()].filter((name) => !name.startsWith("enum:"));
+│ +if (modelNames.length < 20) {
+│ +  fail(`expected at least 20 models, parsed ${modelNames.length}`);
+│  }
+│
+│ -const modelNames = [...models.keys()].filter((name) => !name.startsWith("enum:"));
+│  const enumBody = (name) => models.get(`enum:${name}`) ?? "";
+│
+│  const normalize = (list) => list.split(",").map((value) => value.trim()).filter(Boolean);
+Foundation is in place and verified as far as a database-free environment allows.
+
+ASSUMPTIONS
+- "Supported Prisma 7" = 7.10.1 (npm `latest` currently points at 8.0.0-rc.36; I pinned the 7.x stable line explicitly).
+- TypeScript pinned to 5.9.3 rather than the TS 7 native line, to stay on Prisma's documented peer range (>=5.4) and avoid an unproven compiler for this foundation.
+- IDs are supplied explicitly by the service (no database-side UUID defaults), so replay can preserve a known ID.
+- Four references cannot be second composite FKs without duplicating owner columns (message.run_id, invocation.task_id, effect.task_id, schedule_occurrence.run_id). They are stored as indexed pointers and documented as service-validated. Every declared relation is composite over owner_id + tenant_id.
+- Deletion uses RESTRICT for evidence-bearing parents (owner, session→run, run→effect, tool_execution→approval); dependent children cascade. This is conservative, not a retention implementation.
+
+RED FIRST (actual results)
+- Before any schema existed: `npm run prisma:validate` -> exit 1, "Error: Could not find Prisma Schema that is required for this command."
+- Deliberately invalid fixture `scripts/fixtures/red-schema.prisma` -> checker exit 1 with 40 violations (missing owner scope, unscoped FK, missing ordering tuples, missing enum mappings).
+- Migration checker against empty SQL -> exit 1 with 21 violations.
+
+FILES CREATED (infra/persistence-service)
+  .env.example
+  .gitignore
+  package.json
+  package-lock.json            (lockfileVersion 3, exact pins)
+  prisma.config.ts
+  tsconfig.json
+  tsconfig.build.json
+  prisma/schema.prisma
+  prisma/migrations/migration_lock.toml
+  prisma/migrations/20261202000000_init/migration.sql
+  scripts/check-schema-invariants.mjs
+  scripts/check-migration-invariants.mjs
+  scripts/fixtures/red-schema.prisma
+  src/client.ts
+  src/index.ts
+
+FILES MODIFIED
+  docs/database/prisma.md  (+83 lines; status table, schema decisions, commands, honest verification limits)
+
+Untouched: compose.yaml, infra/postgres/init/10-create-application-role.sh, dream_build.md, all Python code.
+
+VERIFICATION ACTUALLY RUN (macOS arm64, Node 24.20.0, npm 11.19.0)
+- `npm ci` from the committed lockfile: exit 0, 158 packages; exact tree `prisma/@prisma/client/@prisma/adapter-pg 7.10.1, pg 8.23.1, typescript 5.9.3`.
+- `npm run check` (validate -> generate -> tsc --noEmit -> schema check -> migration check -> build): exit 0.
+  - prisma validate: "The schema at prisma/schema.prisma is valid"
+  - prisma generate: client generated to prisma/generated (gitignored, not tracked)
+  - tsc: no errors; build emits dist/ (gitignored)
+  - schema check: 25 models, 23 owner-scoped relations, 8 ordering/uniqueness tuples
+  - migration check: 25 tables, 23 composite owner/tenant FKs, 22 unique indexes, 37 indexes
+- `git add --dry-run` confirms 15 package files + the doc only; node_modules, prisma/generated, dist are ignored.
+- npm 11 reports Prisma lifecycle scripts as "not yet covered by allowScripts"; the pinned CLI still resolved its bundled schema engine and every command above passed. Worth knowing for CI policy.
+
+MIGRATION PROOF
+- Generated solely by `prisma migrate diff --from-empty --to-schema prisma/schema.prisma --script`.
+- The checker re-runs that diff under the pinned version and fails on any byte difference, so migration.sql cannot drift from schema.prisma.
+- sha256 of committed migration.sql: 188162ecd2d777461f558bbf163690c281cef621177ab9e7eb5b7fd75009e12e
+- Demonstrated invariants: message(session_id, ordinal) unique; event(run_id, sequence) unique with the FK additionally pinning session_id; checkpoint(run_id, state_version); approval(execution_id, proposal_hash); effect_attempt(effect_id, attempt_number) plus unique invocation_id; schedule_occurrence(schedule_id, occurrence_key); worker_lease(task_id, fencing_version); effect(owner_id, idempotency_ref); indexes on effect(owner_id, state), schedule(enabled, next_due), schedule_occurrence(status, due_at), approval(expires_at); RunState serialized as the Python contract's lowercase strings; no token/password/secret columns.
+
+NOT RUN / NOT TRUE
+- No migration was applied and no SQL executed. Docker daemon is not running and nothing listens on 127.0.0.1:5432 or :55432. Therefore cross-owner insert rejection, concurrent sequence allocation, stale state_version, idempotent replay, and migration/restore checks from 12.7.1 are unverified at runtime. The checks prove schema and SQL shape only.
+- Python pytest was not run: no Python file was touched, and the working tree currently contains other lanes' uncommitted Python files (sqlite.py, effect_contract.py, tests) that are outside this scope.
+
+RESIDUAL API/AUTH/DATA EVIDENCE
+- HTTP/JSON endpoints from 12.6, TLS/workload auth and tenant identity from 12.7, Prisma-error-to-contract mapping, retention/backup jobs, and optional pgvector (ADR 0008) are not implemented here.
+- No commit, push, deploy, cloud DB or credential was used. HEAD advanced during the session from another lane's commit (fdc3215); nothing here was committed.
+
+LANE NOTES
+- Domain: postgres-persistence. Scope respected: infra/persistence-service + docs/database/prisma.md only.
+- Reviewer should confirm three judgment calls: Prisma 7.10.1 vs the now-published 8 RC; TS 5.9.3 vs TS 7; and accepting scalar, service-validated pointers for the four optional cross-references rather than duplicating owner columns or dropping the run FK.
+- If a disposable PostgreSQL becomes available, the next acceptance step is applying 20261202000000_init and adding negative tests for cross-owner FK rejection, duplicate (run_id, sequence), stale state_version and duplicate schedule occurrence.
+- docs/database/prisma.md records the current migration sha256; it must be updated whenever the schema changes.
+
+session_id: local-9d7cb1919e14eddacb9ff84e9b992bb120404d8a6bf204ef286e71ca935c9f15
+EXIT=0

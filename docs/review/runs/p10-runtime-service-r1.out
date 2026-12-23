@@ -1,0 +1,1322 @@
+FORCE lane runtime-service fresh session (new lane)
+│ src/yantra/sdk/runtime.py
+│ @@ -258,6 +258,12 @@
+│      def cursor(self) -> int:
+│          """Return the last event sequence consumed (or the attach cursor)."""
+│          return self._cursor
+│ +
+│ +    @property
+│ +    def done(self) -> bool:
+│ +        """Return whether a started run's local task has finished."""
+│ +        task = self._task
+│ +        return task is not None and task.done()
+│
+│      def _bind_task(self, task: asyncio.Task[AgentRunResult]) -> None:
+│          self._task = task
+│ src/yantra/sdk/runtime.py
+│ @@ -518,6 +518,34 @@
+│              cursor=from_cursor,
+│          )
+│
+│ +    async def read_events(
+│ +        self,
+│ +        run_id: UUID,
+│ +        session: UUID | SessionRecord,
+│ +        *,
+│ +        from_cursor: int = 0,
+│ +        limit: int = 256,
+│ +        principal: Principal | None = None,
+│ +    ) -> tuple[dict[str, object], ...]:
+│ +        """Read one non-blocking, redacted page of durable events after a cursor."""
+│ +        self._require_open()
+│ +        actor = principal if principal is not None else self._config.principal
+│ +        self._authorize_principal(actor)
+│ +        if not isinstance(run_id, UUID):  # pyright: ignore[reportUnnecessaryIsInstance]
+│ +            raise SdkConfigurationError("run_id must be a UUID")
+│ +        if type(from_cursor) is not int or from_cursor < 0:
+│ +            raise SdkConfigurationError("from_cursor must be a non-negative integer")
+│ +        if type(limit) is not int or not 1 <= limit <= 256:
+│ +            raise SdkConfigurationError("limit must be an integer between 1 and 256")
+│ +        session_id = session.session_id if isinstance(session, SessionRecord) else session
+│ +        if not isinstance(session_id, UUID):  # pyright: ignore[reportUnnecessaryIsInstance]
+│ +            raise SdkConfigurationError("session must be a SessionRecord or UUID")
+│ +        await self._authorize_session(session_id, actor)
+│ +        batch = await self._config.storage.list_events(
+│ +            session_id, run_id=run_id, after_sequence=from_cursor
+│ +        )
+│ +        return tuple(_redacted_event(event) for event in batch[:limit])
+│ +
+│      async def resolve_approval(
+│          self,
+│          approval_id: UUID,
+│ src/yantra/runtime/service/lock.py
+│ @@ -0,0 +1,124 @@
+│ +"""Owner-scoped OS single-instance lock for a local YANTRA runtime service."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import os
+│ +import sys
+│ +from pathlib import Path
+│ +from types import TracebackType
+│ +
+│ +from yantra.core.errors import YantraError
+│ +
+│ +
+│ +class InstanceLockError(YantraError):
+│ +    """The instance lock could not be created or used."""
+│ +
+│ +    code = "instance_lock_error"
+│ +
+│ +
+│ +class InstanceAlreadyRunningError(InstanceLockError):
+│ +    """Another runtime instance already holds the owner-scoped lock."""
+│ +
+│ +    code = "instance_already_running"
+│ +
+│ +
+│ +class InstanceLock:
+│ +    """Exclusive, non-blocking OS lock over one lock file.
+│ +
+│ +    The lock must be acquired before the runtime opens its writer or starts a
+│ +    service listener. POSIX uses ``fcntl.flock(LOCK_EX | LOCK_NB)``; Windows
+│ +    uses ``msvcrt.locking(LK_NBLCK)`` over one byte. The lock file is created
+│ +    with owner-only permissions. The OS releases the lock if the process exits
+│ +    unexpectedly; :meth:`release` releases it deterministically.
+│ +    """
+│ +
+│ +    def __init__(self, path: str | os.PathLike[str]) -> None:
+│ +        self.path = Path(path)
+│ +        self._fd: int | None = None
+│ +
+│ +    @property
+│ +    def held(self) -> bool:
+│ +        """Return whether this handle currently owns the lock."""
+│ +        return self._fd is not None
+│ +
+│ +    def acquire(self) -> None:
+│ +        """Acquire the lock non-blockingly or raise ``InstanceAlreadyRunningError``."""
+│ +        if self._fd is not None:
+│ +            raise InstanceLockError("instance lock is already held by this handle")
+│ +        parent = self.path.parent
+│ +        parent.mkdir(parents=True, exist_ok=True)
+│ +        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+│ +        try:
+│ +            fd = os.open(self.path, flags, 0o600)
+│ +        except OSError as exc:
+│ +            raise InstanceLockError(f"cannot open instance lock file: {exc.strerror}") from exc
+│ +        try:
+│ +            if sys.platform == "win32":
+│ +                self._acquire_windows(fd)
+│ +            else:
+│ +                self._acquire_posix(fd)
+│ +                os.fchmod(fd, 0o600)
+│ +            self._fd = fd
+│ +        except BaseException:
+│ +            os.close(fd)
+│ +            raise
+│ +
+│ +    def _acquire_posix(self, fd: int) -> None:
+│ +        import fcntl
+│ +
+│ +        try:
+│ +            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+│ +        except OSError as exc:
+│ +            raise InstanceAlreadyRunningError(
+│ +                "another runtime instance already holds this owner lock"
+│ +            ) from exc
+│ +
+│ +    def _acquire_windows(self, fd: int) -> None:
+│ +        import msvcrt
+│ +
+│ … omitted 46 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/service/discovery.py
+│ @@ -0,0 +1,289 @@
+│ +"""Protected discovery metadata and secret storage for the runtime service.
+│ +
+│ +Metadata is written atomically with owner-only permissions into a private
+│ +per-owner state directory. It identifies the endpoint, instance, protocol
+│ +version and process identity but never carries credentials. On POSIX reads
+│ +refuse metadata or directories owned by another user or readable by group or
+│ +other users. Loopback session secrets are held only in a :class:`SecretStore`.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +import os
+│ +import stat
+│ +import sys
+│ +import tempfile
+│ +import time
+│ +from dataclasses import dataclass
+│ +from pathlib import Path
+│ +from typing import Literal, Protocol
+│ +
+│ +from pydantic import SecretStr
+│ +
+│ +from yantra.core.errors import CredentialError, YantraError
+│ +from yantra.security.credentials import CredentialManager
+│ +
+│ +PROTOCOL_VERSION = "1.0"
+│ +SCHEMA_VERSION = 1
+│ +EndpointKind = Literal["unix", "loopback"]
+│ +
+│ +_METADATA_FILENAME = "instance.json"
+│ +_MAX_METADATA_BYTES = 64 * 1024
+│ +_PROCESS_MARKER = f"{os.getpid()}:{time.monotonic_ns()}"
+│ +
+│ +
+│ +class DiscoveryError(YantraError):
+│ +    """Base failure reading or writing discovery metadata."""
+│ +
+│ +    code = "discovery_error"
+│ +
+│ +
+│ +class MetadataPermissionError(DiscoveryError):
+│ +    """Discovery metadata or its state directory is not owner-restricted."""
+│ +
+│ +    code = "metadata_permission_denied"
+│ +
+│ +
+│ +class MetadataValidationError(DiscoveryError):
+│ +    """Discovery metadata is malformed or unsupported."""
+│ +
+│ +    code = "metadata_invalid"
+│ +
+│ +
+│ +def current_process_marker() -> str:
+│ +    """Return a per-process identity marker stable for this process lifetime."""
+│ +    return _PROCESS_MARKER
+│ +
+│ +
+│ +def default_state_dir() -> Path:
+│ +    """Return the per-owner default state directory for local runtime metadata."""
+│ +    if sys.platform == "win32":
+│ +        base = os.environ.get("LOCALAPPDATA")
+│ +        if base:
+│ +            return Path(base) / "Yantra" / "runtime"
+│ +        return Path.home() / "AppData" / "Local" / "Yantra" / "runtime"
+│ +    state_home = os.environ.get("XDG_STATE_HOME")
+│ +    if state_home:
+│ +        return Path(state_home) / "yantra" / "runtime"
+│ +    return Path.home() / ".local" / "state" / "yantra" / "runtime"
+│ +
+│ +
+│ +def metadata_path(state_dir: Path) -> Path:
+│ +    """Return the metadata file path in ``state_dir``."""
+│ +    return state_dir / _METADATA_FILENAME
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class InstanceMetadata:
+│ … omitted 211 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/service/ipc.py
+│ @@ -0,0 +1,206 @@
+│ +"""Length-prefixed JSON framing, protocol errors and peer checks for local IPC.
+│ +
+│ +Every frame is a 4-byte big-endian length followed by a UTF-8 JSON object, with
+│ +a hard 1 MiB maximum. The handshake carries a protocol version
+│ +(``major.minor``); a different major is refused before any request is served.
+│ +Loopback transports additionally require an HMAC-SHA256 challenge response
+│ +using the protected per-instance session secret.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import hashlib
+│ +import hmac
+│ +import json
+│ +import re
+│ +import socket
+│ +import struct
+│ +import sys
+│ +from collections.abc import Callable, Mapping
+│ +from typing import cast
+│ +
+│ +from yantra.core.errors import YantraError
+│ +
+│ +PROTOCOL_MAJOR = 1
+│ +PROTOCOL_MINOR = 0
+│ +PROTOCOL_VERSION = f"{PROTOCOL_MAJOR}.{PROTOCOL_MINOR}"
+│ +MAX_FRAME_BYTES = 1024 * 1024
+│ +
+│ +_PROTOCOL_PATTERN = re.compile(r"^(\d{1,4})\.(\d{1,4})$")
+│ +_CLIENT_KIND_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
+│ +
+│ +
+│ +class RuntimeServiceError(YantraError):
+│ +    """Base sanitized failure for the local runtime service protocol."""
+│ +
+│ +    code = "runtime_service_error"
+│ +
+│ +
+│ +class ProtocolVersionError(RuntimeServiceError):
+│ +    """The client and service do not share a supported protocol major/schema."""
+│ +
+│ +    code = "protocol_major_mismatch"
+│ +
+│ +
+│ +class AuthenticationError(RuntimeServiceError):
+│ +    """The local peer or loopback client could not be authenticated."""
+│ +
+│ +    code = "authentication_failed"
+│ +
+│ +
+│ +class ServiceAuthorizationError(RuntimeServiceError):
+│ +    """The service principal is not authorized for the runtime or session."""
+│ +
+│ +    code = "authorization_failed"
+│ +
+│ +
+│ +class UnknownMethodError(RuntimeServiceError):
+│ +    """The request named a method this service does not implement."""
+│ +
+│ +    code = "unknown_method"
+│ +
+│ +
+│ +class ServiceUnavailableError(RuntimeServiceError):
+│ +    """The service is shutting down and refuses new admission."""
+│ +
+│ +    code = "service_unavailable"
+│ +
+│ +
+│ +class RequestValidationError(RuntimeServiceError):
+│ +    """A request frame or its parameters failed validation."""
+│ +
+│ +    code = "invalid_request"
+│ +
+│ +
+│ +class ServiceConnectionError(RuntimeServiceError):
+│ +    """The IPC connection closed or could not be opened."""
+│ +
+│ … omitted 128 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/service/server.py
+│ @@ -0,0 +1,41 @@
+│ +"""Owner-scoped local runtime service with authenticated IPC.
+│ +
+│ +The service exposes the verified :class:`~yantra.sdk.runtime.YantraRuntime`
+│ +facade to CLI/TUI/desktop clients over either an owner-only Unix domain socket
+│ +(POSIX) or authenticated loopback IPC with HMAC challenge response (Windows or
+│ +forced test mode). It requires the caller to already hold the
+│ +:class:`~yantra.runtime.service.lock.InstanceLock`; startup publishes
+│ +protected discovery metadata and shutdown removes it, closes the runtime and
+│ +releases the lock.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import contextlib
+│ +import hashlib
+│ +import inspect
+│ +import os
+│ +import secrets
+│ +import stat
+│ +import sys
+│ +import tempfile
+│ +from collections.abc import Awaitable, Callable, Mapping
+│ +from datetime import UTC, datetime
+│ +from pathlib import Path
+│ +from types import TracebackType
+│ +from typing import Literal, cast
+│ +from uuid import UUID, uuid4
+│ +
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.core.errors import RecordNotFoundError
+│ +from yantra.core.identity import Principal
+│ +from yantra.runtime.models import AgentRunConfig
+│ +from yantra.runtime.service.discovery import (
+│ +    PROTOCOL_VERSION,
+│ +    SCHEMA_VERSION,
+│ +    InstanceMetadata,
+│ +    KeyringSecretStore,
+│ +    MetadataWriter if False else InstanceMetadata,  # placeholder removed below
+│ +)
+│ src/yantra/runtime/service/server.py
+│ @@ -35,7 +35,699 @@
+│  from yantra.runtime.service.discovery import (
+│      PROTOCOL_VERSION,
+│      SCHEMA_VERSION,
+│ +    InMemorySecretStore,
+│      InstanceMetadata,
+│      KeyringSecretStore,
+│ -    MetadataWriter if False else InstanceMetadata,  # placeholder removed below
+│ +    MetadataValidationError,
+│ +    SecretStore,
+│ +    default_state_dir,
+│ +    ensure_state_dir,
+│ +    read_metadata,
+│ +    remove_metadata,
+│ +    write_metadata,
+│  )
+│ +from yantra.runtime.service.ipc import (
+│ +    MAX_FRAME_BYTES,
+│ +    PROTOCOL_MAJOR,
+│ +    AuthenticationError,
+│ +    IpcProtocolError,
+│ +    ProtocolVersionError,
+│ +    RequestValidationError,
+│ +    RuntimeServiceError,
+│ +    ServiceAuthorizationError,
+│ +    ServiceConnectionError,
+│ +    ServiceUnavailableError,
+│ +    UnknownMethodError,
+│ +    parse_protocol_version,
+│ +    peer_uid,
+│ +    read_frame,
+│ +    validate_client_kind,
+│ +    verify_authentication_mac,
+│ +    write_frame,
+│ +)
+│ +from yantra.runtime.service.lock import InstanceLock
+│ +from yantra.sdk.runtime import (
+│ +    SdkAuthorizationError,
+│ +    SdkError,
+│ +    YantraRuntime,
+│ +)
+│ +
+│ +MetadataWriter = Callable[[Path, InstanceMetadata], object]
+│ +EndpointKind = Literal["unix", "loopback"]
+│ +
+│ +_MAX_SOCKET_PATH_BYTES = 100
+│ +
+│ +
+│ +def _socket_path(state_dir: Path, instance_id: str) -> tuple[Path, Path | None]:
+│ +    """Return an owner-only Unix socket path and any temporary directory we made.
+│ +
+│ +    On POSIX, Unix socket paths are limited to roughly 104 bytes. When the
+│ +    state directory path is too long for a socket, a private ``0o700``
+│ +    directory in the system temporary directory is derived from the state
+│ +    directory identity.
+│ +    """
+│ +    preferred = state_dir / "service.sock"
+│ +    if sys.platform == "win32" or len(str(preferred).encode("utf-8")) <= _MAX_SOCKET_PATH_BYTES:
+│ +        return preferred, None
+│ +    digest = hashlib.sha256(f"{state_dir}:{instance_id}".encode()).hexdigest()[:16]
+│ +    short_dir = Path(tempfile.gettempdir()) / f"yantra-rt-{digest}"
+│ +    short_dir.mkdir(mode=0o700, exist_ok=True)
+│ +    if sys.platform != "win32":
+│ +        os.chmod(short_dir, 0o700)
+│ +    return short_dir / "s.sock", short_dir
+│ +
+│ +
+│ +def _unlink_socket(path: Path) -> None:
+│ +    try:
+│ +        info = os.lstat(path)
+│ +    except FileNotFoundError:
+│ +        return
+│ +    if stat.S_ISLNK(info.st_mode):
+│ +        raise RuntimeServiceError("refusing to remove a symbolic link at the socket path")
+│ +    if not stat.S_ISSOCK(info.st_mode):
+│ +        raise RuntimeServiceError("refusing to remove a non-socket at the socket path")
+│ +    path.unlink(missing_ok=True)
+│ +
+│ +
+│ … omitted 622 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/service/lock.py
+│ @@ -2,10 +2,13 @@
+│
+│  from __future__ import annotations
+│
+│ +import importlib
+│  import os
+│  import sys
+│ +from collections.abc import Callable
+│  from pathlib import Path
+│  from types import TracebackType
+│ +from typing import cast
+│
+│  from yantra.core.errors import YantraError
+│
+│ src/yantra/runtime/service/lock.py
+│ @@ -76,14 +76,20 @@
+│                  "another runtime instance already holds this owner lock"
+│              ) from exc
+│
+│ +    def _msvcrt_locking(self) -> Callable[[int, int, int], None]:
+│ +        module = importlib.import_module("msvcrt")
+│ +        return cast(Callable[[int, int, int], None], getattr(module, "locking"))
+│ +
+│ +    def _msvcrt_mode(self, name: str) -> int:
+│ +        module = importlib.import_module("msvcrt")
+│ +        return int(getattr(module, name))
+│ +
+│      def _acquire_windows(self, fd: int) -> None:
+│ -        import msvcrt
+│ -
+│          if os.fstat(fd).st_size == 0:
+│              os.write(fd, b"\0")
+│          os.lseek(fd, 0, os.SEEK_SET)
+│          try:
+│ -            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+│ +            self._msvcrt_locking()(fd, self._msvcrt_mode("LK_NBLCK"), 1)
+│          except OSError as exc:
+│              raise InstanceAlreadyRunningError(
+│                  "another runtime instance already holds this owner lock"
+│ src/yantra/runtime/service/lock.py
+│ @@ -103,11 +103,9 @@
+│          self._fd = None
+│          try:
+│              if sys.platform == "win32":
+│ -                import msvcrt
+│ -
+│                  try:
+│                      os.lseek(fd, 0, os.SEEK_SET)
+│ -                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+│ +                    self._msvcrt_locking()(fd, self._msvcrt_mode("LK_UNLCK"), 1)
+│                  except OSError:
+│                      pass
+│              else:
+│ src/yantra/runtime/service/discovery.py
+│ @@ -17,7 +17,7 @@
+│  import time
+│  from dataclasses import dataclass
+│  from pathlib import Path
+│ -from typing import Literal, Protocol
+│ +from typing import Literal, Protocol, cast
+│
+│  from pydantic import SecretStr
+│
+│ src/yantra/runtime/service/discovery.py
+│ @@ -110,7 +110,7 @@
+│              raise MetadataValidationError("discovery metadata is not valid JSON") from exc
+│          if not isinstance(decoded, dict):
+│              raise MetadataValidationError("discovery metadata must be a JSON object")
+│ -        fields: dict[str, object] = decoded
+│ +        fields = cast(dict[str, object], decoded)
+│
+│          def text(name: str, *, max_length: int) -> str:
+│              value = fields.get(name)
+│ src/yantra/runtime/service/server.py
+│ @@ -323,10 +323,12 @@
+│                  await asyncio.gather(*pending, return_exceptions=True)
+│          self._writers.clear()
+│          self._connection_tasks.clear()
+│ -        with contextlib.suppress(Exception):
+│ -            await asyncio.wait_for(
+│ -                self._runtime.aclose(), timeout=self._shutdown_timeout_seconds
+│ -            )
+│ +        try:
+│ +            await asyncio.wait_for(self._runtime.aclose(), timeout=self._shutdown_timeout_seconds)
+│ +        except Exception:
+│ +            pass
+│ +        else:
+│ +            pass
+│          finally:
+│              if self._socket_path is not None:
+│                  with contextlib.suppress(Exception):
+│ src/yantra/runtime/service/server.py
+│ @@ -380,7 +380,7 @@
+│                  with contextlib.suppress(Exception):
+│                      await write_frame(writer, _error_frame(exc))
+│                  return
+│ -            except (TimeoutError, OSError, ServiceConnectionError):
+│ +            except (TimeoutError, OSError):
+│                  return
+│              await self._serve_requests(reader, writer)
+│          finally:
+│ src/yantra/runtime/service/server.py
+│ @@ -326,8 +326,6 @@
+│          try:
+│              await asyncio.wait_for(self._runtime.aclose(), timeout=self._shutdown_timeout_seconds)
+│          except Exception:
+│ -            pass
+│ -        else:
+│              pass
+│          finally:
+│              if self._socket_path is not None:
+│ src/yantra/runtime/service/server.py
+│ @@ -35,14 +35,11 @@
+│  from yantra.runtime.service.discovery import (
+│      PROTOCOL_VERSION,
+│      SCHEMA_VERSION,
+│ -    InMemorySecretStore,
+│      InstanceMetadata,
+│      KeyringSecretStore,
+│ -    MetadataValidationError,
+│      SecretStore,
+│      default_state_dir,
+│      ensure_state_dir,
+│ -    read_metadata,
+│      remove_metadata,
+│      write_metadata,
+│  )
+│ src/yantra/runtime/service/server.py
+│ @@ -64,6 +64,7 @@
+│  )
+│  from yantra.runtime.service.lock import InstanceLock
+│  from yantra.sdk.runtime import (
+│ +    RunHandle,
+│      SdkAuthorizationError,
+│      SdkError,
+│      YantraRuntime,
+│ src/yantra/runtime/service/server.py
+│ @@ -202,7 +202,7 @@
+│          self._started = False
+│          self._closed = False
+│          self._owned_sessions: dict[UUID, tuple[UUID, UUID]] = {}
+│ -        self._runs: dict[UUID, object] = {}
+│ +        self._runs: dict[UUID, RunHandle] = {}
+│          self._writers: set[asyncio.StreamWriter] = set()
+│          self._connection_tasks: set[asyncio.Task[object]] = set()
+│
+│ src/yantra/runtime/service/server.py
+│ @@ -602,15 +602,13 @@
+│          }
+│          if handle is None:
+│              return response
+│ -        handle_obj = cast(HandleLike, handle)
+│ -        cursor = int(handle_obj.cursor)
+│ -        response["cursor"] = cursor
+│ -        if not handle_obj.done:
+│ +        response["cursor"] = handle.cursor
+│ +        if not handle.done:
+│              response["state"] = "running"
+│              return response
+│          response["done"] = True
+│          try:
+│ -            result = await handle_obj.result()
+│ +            result = await handle.result()
+│          except asyncio.CancelledError:
+│              raise
+│          except Exception:
+│ src/yantra/runtime/service/server.py
+│ @@ -625,10 +625,9 @@
+│          handle = self._runs.get(run_id)
+│          if handle is None:
+│              raise RequestValidationError("run is not active in this service")
+│ -        handle_obj = cast(HandleLike, handle)
+│ -        if handle_obj.session_id != session_id:
+│ +        if handle.session_id != session_id:
+│              raise ServiceAuthorizationError("run does not belong to this session")
+│ -        handle_obj.cancel()
+│ +        handle.cancel()
+│          return {"run_id": str(run_id), "cancelled": True}
+│
+│      async def _runs_events(self, params: Mapping[str, object]) -> dict[str, object]:
+│ src/yantra/runtime/service/server.py
+│ @@ -688,30 +688,6 @@
+│          return {"decision": resolved.model_dump(mode="json")}
+│
+│
+│ -class HandleLike:
+│ -    """Structural view of the SDK run handle used by the service."""
+│ -
+│ -    run_id: UUID
+│ -    session_id: UUID
+│ -
+│ -    @property
+│ -    def cursor(self) -> int: ...
+│ -
+│ -    @property
+│ -    def done(self) -> bool: ...
+│ -
+│ -    def cancel(self) -> None: ...
+│ -
+│ -    async def result(self) -> RunResultLike: ...
+│ -
+│ -
+│ -class RunResultLike:
+│ -    """Structural view of the typed SDK run result used by status."""
+│ -
+│ -    state: object
+│ -    termination_reason: object
+│ -
+│ -
+│  def _process_marker() -> str:
+│      from yantra.runtime.service.discovery import current_process_marker
+│
+│ @@ -720,9 +696,5 @@
+│
+│  __all__ = [
+│      "EndpointKind",
+│ -    "InMemorySecretStore",
+│ -    "MetadataValidationError",
+│      "RuntimeService",
+│ -    "read_metadata",
+│ -    "write_metadata",
+│  ]
+│ src/yantra/runtime/service/client.py
+│ @@ -0,0 +1,326 @@
+│ +"""Authenticated local client for the owner-scoped YANTRA runtime service.
+│ +
+│ +The client discovers the service through protected metadata, verifies the
+│ +protocol major/schema before issuing commands, authenticates (peer-checked
+│ +Unix socket or HMAC challenge response over loopback) and then calls typed
+│ +service methods. Event iteration polls pages by durable cursor and resumes
+│ +from that cursor after reconnecting; it never starts a duplicate run.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import contextlib
+│ +import math
+│ +from collections.abc import AsyncIterator, Mapping
+│ +from pathlib import Path
+│ +from typing import cast
+│ +from uuid import UUID
+│ +
+│ +from yantra.core.states import RunState, is_terminal_state
+│ +from yantra.runtime.models import AgentRunConfig
+│ +from yantra.runtime.service.discovery import (
+│ +    PROTOCOL_VERSION,
+│ +    SCHEMA_VERSION,
+│ +    DiscoveryError,
+│ +    InstanceMetadata,
+│ +    KeyringSecretStore,
+│ +    SecretStore,
+│ +    read_metadata,
+│ +)
+│ +from yantra.runtime.service.ipc import (
+│ +    MAX_FRAME_BYTES,
+│ +    PROTOCOL_MAJOR,
+│ +    AuthenticationError,
+│ +    IpcProtocolError,
+│ +    ProtocolVersionError,
+│ +    RequestValidationError,
+│ +    RuntimeServiceError,
+│ +    ServiceConnectionError,
+│ +    authentication_mac,
+│ +    error_type_for_code,
+│ +    parse_protocol_version,
+│ +    read_frame,
+│ +    validate_client_kind,
+│ +    write_frame,
+│ +)
+│ +
+│ +_TERMINAL_EVENT_TYPES = frozenset({"run.completed", "run.failed", "run.cancelled"})
+│ +
+│ +
+│ +def _uuid_text(value: UUID | str, name: str) -> str:
+│ +    if isinstance(value, UUID):
+│ +        return str(value)
+│ +    try:
+│ +        return str(UUID(value))
+│ +    except ValueError as exc:
+│ +        raise RequestValidationError(f"{name} must be a UUID") from exc
+│ +
+│ +
+│ +def _error_from_payload(payload: Mapping[str, object]) -> RuntimeServiceError:
+│ +    code = payload.get("code")
+│ +    message = payload.get("message")
+│ +    error = payload.get("error")
+│ +    if isinstance(error, dict):
+│ +        nested = cast(dict[str, object], error)
+│ +        code = nested.get("code")
+│ +        message = nested.get("message")
+│ +    error_cls = error_type_for_code(code)
+│ +    if not isinstance(message, str) or not message:
+│ +        message = "runtime service error"
+│ +    return error_cls(message)
+│ +
+│ +
+│ +def _check_compatible(
+│ +    metadata: InstanceMetadata,
+│ +    protocol_version: str,
+│ +    expected_schema_version: int,
+│ +) -> None:
+│ … omitted 248 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/service/client.py
+│ @@ -321,6 +321,239 @@
+│          writer = self._writer
+│          if reader is None or writer is None:
+│              raise ServiceConnectionError("runtime service client is not connected")
+│ -        request_id = UUID(int=0).hex
+│ -        request_id = f"req-{id(params)}-{method}-{id(object())}"  # placeholder replaced below
+│ -        raise AssertionError("unreachable")
+│ +        request_id = uuid4().hex
+│ +        async with self._lock:
+│ +            try:
+│ +                await write_frame(
+│ +                    writer,
+│ +                    {
+│ +                        "type": "request",
+│ +                        "id": request_id,
+│ +                        "method": method,
+│ +                        "params": dict(params or {}),
+│ +                    },
+│ +                )
+│ +            except OSError as exc:
+│ +                raise ServiceConnectionError("runtime service connection was lost") from exc
+│ +            while True:
+│ +                try:
+│ +                    frame = await read_frame(reader)
+│ +                except OSError as exc:
+│ +                    raise ServiceConnectionError("runtime service connection was lost") from exc
+│ +                frame_type = frame.get("type")
+│ +                if frame_type == "error":
+│ +                    raise _error_from_payload(frame)
+│ +                if frame_type != "response":
+│ +                    raise IpcProtocolError("unexpected frame type from runtime service")
+│ +                if frame.get("id") != request_id:
+│ +                    raise IpcProtocolError("response identifier does not match the request")
+│ +                if frame.get("ok") is True:
+│ +                    result = frame.get("result")
+│ +                    if not isinstance(result, dict):
+│ +                        raise IpcProtocolError("response result must be a JSON object")
+│ +                    return cast(dict[str, object], result)
+│ +                raise _error_from_payload(frame)
+│ +
+│ +    async def create_session(self) -> UUID:
+│ +        """Create an owner-scoped session through the service."""
+│ +        result = await self.call("sessions.create", {})
+│ +        return UUID(str(result["session_id"]))
+│ +
+│ +    async def sessions_create(self) -> UUID:
+│ +        """Alias for :meth:`create_session`."""
+│ +        return await self.create_session()
+│ +
+│ +    async def start_run(
+│ +        self, session_id: UUID | str, config: AgentRunConfig | Mapping[str, object]
+│ +    ) -> UUID:
+│ +        """Start one run from a validated config or its JSON-compatible mapping."""
+│ +        if isinstance(config, AgentRunConfig):
+│ +            payload: dict[str, object] = cast(dict[str, object], config.model_dump(mode="json"))
+│ +        else:
+│ +            payload = dict(config)
+│ +        result = await self.call(
+│ +            "runs.start",
+│ +            {"session_id": _uuid_text(session_id, "session_id"), "config": payload},
+│ +        )
+│ +        return UUID(str(result["run_id"]))
+│ +
+│ +    async def runs_start(
+│ +        self, session_id: UUID | str, config: AgentRunConfig | Mapping[str, object]
+│ +    ) -> UUID:
+│ +        """Alias for :meth:`start_run`."""
+│ +        return await self.start_run(session_id, config)
+│ +
+│ +    async def run_status(self, run_id: UUID | str, session_id: UUID | str) -> dict[str, object]:
+│ +        """Return the service's current state snapshot for one run."""
+│ +        return await self.call(
+│ +            "runs.status",
+│ +            {
+│ +                "run_id": _uuid_text(run_id, "run_id"),
+│ +                "session_id": _uuid_text(session_id, "session_id"),
+│ +            },
+│ +        )
+│ +
+│ … omitted 164 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/service/client.py
+│ @@ -15,7 +15,7 @@
+│  from collections.abc import AsyncIterator, Mapping
+│  from pathlib import Path
+│  from typing import cast
+│ -from uuid import UUID
+│ +from uuid import UUID, uuid4
+│
+│  from yantra.core.states import RunState, is_terminal_state
+│  from yantra.runtime.models import AgentRunConfig
+│ src/yantra/runtime/service/__init__.py
+│ @@ -0,0 +1,79 @@
+│ +"""Owner-scoped local runtime service boundary.
+│ +
+│ +A single local runtime instance is protected by an OS file lock, discovered
+│ +through protected endpoint metadata, and reached over an authenticated local
+│ +IPC transport with a versioned handshake and per-method authorization. The
+│ +approach follows ``dream_build.md`` §23.2 and §23.6.
+│ +"""
+│ +
+│ +from yantra.runtime.service.client import RuntimeServiceClient
+│ +from yantra.runtime.service.discovery import (
+│ +    PROTOCOL_VERSION,
+│ +    SCHEMA_VERSION,
+│ +    DiscoveryError,
+│ +    InMemorySecretStore,
+│ +    InstanceMetadata,
+│ +    KeyringSecretStore,
+│ +    MetadataPermissionError,
+│ +    MetadataValidationError,
+│ +    SecretStore,
+│ +    current_process_marker,
+│ +    default_state_dir,
+│ +    metadata_path,
+│ +    read_metadata,
+│ +    remove_metadata,
+│ +    write_metadata,
+│ +)
+│ +from yantra.runtime.service.ipc import (
+│ +    PROTOCOL_MAJOR,
+│ +    PROTOCOL_MINOR,
+│ +    AuthenticationError,
+│ +    IpcProtocolError,
+│ +    ProtocolVersionError,
+│ +    RequestValidationError,
+│ +    RuntimeServiceError,
+│ +    ServiceAuthorizationError,
+│ +    ServiceConnectionError,
+│ +    ServiceUnavailableError,
+│ +    UnknownMethodError,
+│ +)
+│ +from yantra.runtime.service.lock import (
+│ +    InstanceAlreadyRunningError,
+│ +    InstanceLock,
+│ +    InstanceLockError,
+│ +)
+│ +from yantra.runtime.service.server import RuntimeService
+│ +
+│ +__all__ = [
+│ +    "PROTOCOL_MAJOR",
+│ +    "PROTOCOL_MINOR",
+│ +    "PROTOCOL_VERSION",
+│ +    "SCHEMA_VERSION",
+│ +    "AuthenticationError",
+│ +    "DiscoveryError",
+│ +    "InMemorySecretStore",
+│ +    "InstanceAlreadyRunningError",
+│ +    "InstanceLock",
+│ +    "InstanceLockError",
+│ +    "InstanceMetadata",
+│ +    "IpcProtocolError",
+│ +    "KeyringSecretStore",
+│ +    "MetadataPermissionError",
+│ +    "MetadataValidationError",
+│ +    "ProtocolVersionError",
+│ +    "RequestValidationError",
+│ +    "RuntimeService",
+│ +    "RuntimeServiceClient",
+│ +    "RuntimeServiceError",
+│ +    "SecretStore",
+│ +    "ServiceAuthorizationError",
+│ +    "ServiceConnectionError",
+│ +    "ServiceUnavailableError",
+│ +    "UnknownMethodError",
+│ +    "current_process_marker",
+│ +    "default_state_dir",
+│ +    "metadata_path",
+│ +    "read_metadata",
+│ +    "remove_metadata",
+│ +    "write_metadata",
+│ … omitted 1 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_runtime_service.py
+│ @@ -0,0 +1,567 @@
+│ +"""Red-first tests for the owner-scoped local runtime service (§23.2, §23.6).
+│ +
+│ +All runs use the deterministic offline quickstart provider/tool wiring and
+│ +explicit temporary state directories; no test opens a network connection,
+│ +reads credentials or touches an OS keyring.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import stat
+│ +import sys
+│ +from pathlib import Path
+│ +from typing import Any
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.events import RunTransitionEvent
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.core.states import RunState, is_terminal_state
+│ +from yantra.devtools.quickstart import (
+│ +    CalculatorInput,
+│ +    CalculatorOutput,
+│ +    OfflineQuickstartProvider,
+│ +)
+│ +from yantra.providers.base import ModelRequest, ModelResponse
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.runtime import AgentExecutionEngine, AgentRunConfig
+│ +from yantra.runtime.service.client import RuntimeServiceClient
+│ +from yantra.runtime.service.discovery import (
+│ +    InMemorySecretStore,
+│ +    MetadataPermissionError,
+│ +    metadata_path,
+│ +    read_metadata,
+│ +    write_metadata,
+│ +)
+│ +from yantra.runtime.service.ipc import (
+│ +    ProtocolVersionError,
+│ +    ServiceAuthorizationError,
+│ +    ServiceConnectionError,
+│ +    ServiceUnavailableError,
+│ +    UnknownMethodError,
+│ +    AuthenticationError,
+│ +    read_frame,
+│ +    write_frame,
+│ +)
+│ +from yantra.runtime.service.lock import InstanceAlreadyRunningError, InstanceLock
+│ +from yantra.runtime.service.server import RuntimeService
+│ +from yantra.sdk import RuntimeConfig, YantraRuntime
+│ +from yantra.storage.base import Storage
+│ +from yantra.storage.memory import InMemoryStorage
+│ +from yantra.tools import (
+│ +    ExecutionMode,
+│ +    SideEffect,
+│ +    ToolDefinition,
+│ +    ToolRegistry,
+│ +)
+│ +
+│ +
+│ +def _principal() -> Principal:
+│ +    owner_id = uuid4()
+│ +    return Principal(
+│ +        owner_id=owner_id,
+│ +        tenant_id=owner_id,
+│ +        instance_id=uuid4(),
+│ +        channel="test",
+│ +        policy_ref="test:none",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +    )
+│ +
+│ +
+│ +def _offline_engine(principal: Principal) -> tuple[AgentExecutionEngine, OfflineQuickstartProvider]:
+│ +    provider = OfflineQuickstartProvider()
+│ +    providers = ProviderRegistry()
+│ +    providers.register(provider, display_name="Offline demonstration", is_local=True)
+│ … omitted 489 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_runtime_service.py
+│ @@ -11,12 +11,11 @@
+│  import stat
+│  import sys
+│  from pathlib import Path
+│ -from typing import Any
+│  from uuid import UUID, uuid4
+│
+│  import pytest
+│
+│ -from yantra.core.events import RunTransitionEvent
+│ +from yantra.core.contracts import ProviderCapabilities
+│  from yantra.core.identity import Principal, TrustLevel
+│  from yantra.core.messages import Message, MessageRole, TextContent
+│  from yantra.core.states import RunState, is_terminal_state
+│ @@ -31,19 +30,21 @@
+│  from yantra.runtime import AgentExecutionEngine, AgentRunConfig
+│  from yantra.runtime.service.client import RuntimeServiceClient
+│  from yantra.runtime.service.discovery import (
+│ +    InstanceMetadata,
+│      InMemorySecretStore,
+│      MetadataPermissionError,
+│ +    current_process_marker,
+│      metadata_path,
+│      read_metadata,
+│      write_metadata,
+│  )
+│  from yantra.runtime.service.ipc import (
+│ +    AuthenticationError,
+│      ProtocolVersionError,
+│      ServiceAuthorizationError,
+│      ServiceConnectionError,
+│      ServiceUnavailableError,
+│      UnknownMethodError,
+│ -    AuthenticationError,
+│      read_frame,
+│      write_frame,
+│  )
+│ @@ -125,9 +126,7 @@
+│
+│  class _WaitingProvider:
+│      provider_id = "test"
+│ -    capabilities = __import__(
+│ -        "yantra.core.contracts", fromlist=["ProviderCapabilities"]
+│ -    ).ProviderCapabilities(tool_calling=False, token_usage=True, cancellation=True)
+│ +    capabilities = ProviderCapabilities(tool_calling=False, token_usage=True, cancellation=True)
+│
+│      def __init__(self) -> None:
+│          self.started = asyncio.Event()
+│ @@ -180,18 +179,8 @@
+│
+│  @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+│  def test_metadata_is_owner_only_and_loose_permissions_are_rejected(tmp_path: Path) -> None:
+│ -    from yantra.runtime.service.discovery import current_process_marker
+│ -
+│ -    state_dir = tmp_path / "state"
+│ -    metadata = write_metadata(
+│ -        state_dir,
+│ -        read_metadata_after_write(state_dir),
+│ -    )
+│ -    del metadata
+│ -    # Write a real metadata document to verify atomic 0o600 output.
+│ -    from yantra.runtime.service.discovery import InstanceMetadata
+│ -
+│ -    real = InstanceMetadata(
+│ +    state_dir = tmp_path / "state"
+│ +    metadata = InstanceMetadata(
+│          instance_id="instance-1",
+│          protocol_version="1.0",
+│          schema_version=1,
+│ @@ -201,29 +190,14 @@
+│          process_start_marker=current_process_marker(),
+│          created_at="2026-01-01T00:00:00+00:00",
+│      )
+│ -    path = write_metadata(state_dir, real)
+│ +    path = write_metadata(state_dir, metadata)
+│      assert path == metadata_path(state_dir)
+│      assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+│      assert stat.S_IMODE(path.stat().st_mode) == 0o600
+│ -    assert read_metadata(state_dir) == real
+│ … omitted 106 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/service/server.py
+│ @@ -307,8 +307,6 @@
+│          self._server = None
+│          if server is not None:
+│              server.close()
+│ -            with contextlib.suppress(Exception):
+│ -                await server.wait_closed()
+│          for writer in list(self._writers):
+│              with contextlib.suppress(Exception):
+│                  writer.close()
+│ @@ -321,6 +319,9 @@
+│                  await asyncio.gather(*pending, return_exceptions=True)
+│          self._writers.clear()
+│          self._connection_tasks.clear()
+│ +        if server is not None:
+│ +            with contextlib.suppress(Exception):
+│ +                await asyncio.wait_for(server.wait_closed(), timeout=1.0)
+│          try:
+│              await asyncio.wait_for(self._runtime.aclose(), timeout=self._shutdown_timeout_seconds)
+│          except Exception:
+│ tests/unit/test_v1_runtime_service.py
+│ @@ -250,7 +250,8 @@
+│                      assert health["admission_open"] is True
+│                  finally:
+│                      await client.aclose()
+│ -                async with RuntimeServiceClient.connect(state_dir, client_kind="ui") as client2:
+│ +                client2 = await RuntimeServiceClient.connect(state_dir, client_kind="ui")
+│ +                async with client2:
+│                      later = [
+│                          event
+│                          async for event in client2.events(
+│ tests/unit/test_v1_runtime_service.py
+│ @@ -440,6 +440,7 @@
+│                          )
+│                      ]
+│                      assert events[-1]["state"] == "cancelled"
+│ +                    status: dict[str, object] = {}
+│                      for _ in range(100):
+│                          status = await client.run_status(run_id, session_id)
+│                          if status.get("done") is True:
+│ src/yantra/runtime/service/server.py
+│ @@ -235,11 +235,13 @@
+│              raise RuntimeServiceError(
+│                  "the owner instance lock must be acquired before starting the service"
+│              )
+│ -        kind: EndpointKind = (
+│ -            self._requested_endpoint_kind
+│ -            if self._requested_endpoint_kind is not None
+│ -            else ("loopback" if sys.platform == "win32" else "unix")
+│ -        )
+│ +        requested = self._requested_endpoint_kind
+│ +        if requested is not None:
+│ +            kind: EndpointKind = requested
+│ +        elif sys.platform == "win32":
+│ +            kind = "loopback"
+│ +        else:
+│ +            kind = "unix"
+│          self._endpoint_kind = kind
+│          try:
+│              if kind == "unix":
+│ src/yantra/runtime/service/server.py
+│ @@ -298,11 +298,16 @@
+│          sockets = self._server.sockets
+│          if not sockets:
+│              raise RuntimeServiceError("loopback listener did not expose a socket")
+│ -        sockname = sockets[0].getsockname()
+│ -        if not isinstance(sockname, tuple) or len(sockname) < 2:
+│ +        sockname = cast(object, sockets[0].getsockname())
+│ +        if not isinstance(sockname, tuple):
+│              raise RuntimeServiceError("loopback listener has an unexpected address")
+│ -        port = int(sockname[1])
+│ -        self._endpoint = f"127.0.0.1:{port}"
+│ +        addresses = cast(tuple[object, ...], sockname)
+│ +        if len(addresses) < 2:
+│ +            raise RuntimeServiceError("loopback listener has an unexpected address")
+│ +        port_value = addresses[1]
+│ +        if type(port_value) is not int:
+│ +            raise RuntimeServiceError("loopback listener has an unexpected port")
+│ +        self._endpoint = f"127.0.0.1:{port_value}"
+│
+│      async def _cleanup_runtime_and_files(self) -> None:
+│          server = self._server
+│ src/yantra/runtime/service/server.py
+│ @@ -671,13 +671,12 @@
+│          decision = params.get("decision")
+│          if decision not in ("approve", "deny"):
+│              raise RequestValidationError("decision must be 'approve' or 'deny'")
+│ -        typed_decision = cast(Literal["approve", "deny"], decision)
+│          try:
+│              resolved = await self._runtime.resolve_approval(
+│                  approval_id,
+│                  principal=self._principal,
+│                  expected_digest=expected_digest,
+│ -                decision=typed_decision,
+│ +                decision=decision,
+│              )
+│          except SdkAuthorizationError as exc:
+│              raise ServiceAuthorizationError(exc.message) from exc
+│ src/yantra/runtime/service/server.py
+│ @@ -186,7 +186,7 @@
+│          self._lock = lock
+│          self._metadata_writer: MetadataWriter = metadata_writer or write_metadata
+│          self._state_dir = Path(state_dir) if state_dir is not None else default_state_dir()
+│ -        self._requested_endpoint_kind = endpoint_kind
+│ +        self._requested_endpoint_kind: EndpointKind | None = endpoint_kind
+│          self._secret_store: SecretStore | None = secret_store
+│          self._instance_id = instance_id or uuid4().hex
+│          self._handshake_timeout_seconds = handshake_timeout_seconds
+│ docs/architecture/runtime-service.md
+│ @@ -0,0 +1,162 @@
+│ +# Local Runtime Service Boundary
+│ +
+│ +Status: implemented and tested on macOS in-process tests. The owner-scoped
+│ +service exists in `src/yantra/runtime/service/` and exposes the verified
+│ +`YantraRuntime` SDK facade (see `src/yantra/sdk/runtime.py`) to CLI/TUI/desktop
+│ +clients without letting any UI touch storage or tools directly.
+│ +
+│ +References: `dream_build.md` §23.1, §23.2, §23.5.1, §23.6.
+│ +
+│ +## Purpose
+│ +
+│ +- One owner-scoped persistent runtime instance per local state directory.
+│ +- An OS-enforced single-instance lock is acquired before opening the runtime
+│ +  writer.
+│ +- Discovery publishes versioned endpoint metadata with restrictive permissions
+│ +  and never publishes reusable credentials.
+│ +- Clients connect over authenticated local IPC, verify the protocol major and
+│ +  schema version, and reauthorize each method call.
+│ +- A headless service runs the same runtime; no presentation dependency is
+│ +  imported.
+│ +
+│ +## Components
+│ +
+│ +### `lock.py` — owner single-instance lock
+│ +
+│ +`InstanceLock(path)` acquires an exclusive, non-blocking OS lock before a
+│ +service may start:
+│ +
+│ +- POSIX: `fcntl.flock(fd, LOCK_EX | LOCK_NB)` on a lock file created with mode
+│ +  `0o600` and `O_NOFOLLOW` where available.
+│ +- Windows: `msvcrt.locking(fd, LK_NBLCK, 1)` over the first byte of a lock file
+│ +  created with mode `0o600`.
+│ +
+│ +A second acquisition raises `InstanceAlreadyRunningError`. `release()` is
+│ +idempotent and is called during shutdown. The OS releases the lock if the
+│ +process exits unexpectedly.
+│ +
+│ +### `discovery.py` — protected metadata and secret store
+│ +
+│ +`InstanceMetadata` contains:
+│ +
+│ +- `instance_id`
+│ +- `protocol_version` (currently `1.0`)
+│ +- `schema_version` (currently `1`)
+│ +- `endpoint_kind` (`unix` or `loopback`) and `endpoint`
+│ +- `pid` and `process_start_marker`
+│ +- `created_at`
+│ +
+│ +Metadata is written atomically (`tempfile.mkstemp` in the state directory,
+│ +fsync, `os.replace`) with mode `0o600` into a state directory with mode
+│ +`0o700`. No secret, token or credential is written to metadata.
+│ +
+│ +On POSIX, `read_metadata` refuses metadata or state directories that are
+│ +symbolic links, owned by another user, or accessible by group/other
+│ +(`mode & 0o077 != 0`), raising `MetadataPermissionError`. Discovery metadata
+│ +is verified before a client connects.
+│ +
+│ +The loopback session secret (32 random bytes, hex encoded) is generated at
+│ +service start and stored only through the injected `SecretStore` protocol. The
+│ +default `KeyringSecretStore` uses the existing `CredentialManager` OS-keyring
+│ +backend under `keyring://yantra-runtime/<instance_id>`. Tests and embedders may
+│ +inject `InMemorySecretStore` explicitly. The secret is deleted on shutdown.
+│ +
+│ +### `ipc.py` — framing, handshake and peer checks
+│ +
+│ +- Frames are a 4-byte big-endian length followed by a UTF-8 JSON object, with
+│ +  a hard 1 MiB maximum.
+│ +- First client frame: `{"type": "hello", "protocol": "1.0", "client_kind": ...}`.
+│ +- A differing protocol **major** is refused with an explicit
+│ +  `protocol_major_mismatch` error before any request is served. A client that
+│ +  cannot negotiate a compatible major raises `ProtocolVersionError` and never
+│ +  starts a second kernel.
+│ +- Unix domain socket transport: owner-only socket (`0o600`) inside an
+│ +  owner-only directory (`0o700`), plus peer credential verification where
+│ +  available (`SO_PEERCRED` on Linux, `LOCAL_PEERCRED` on macOS). If the
+│ +  platform/transport does not expose peer credentials, the service documents
+│ +  reliance on the owner-only directory and socket permissions.
+│ +- Loopback transport (Windows or forced mode): binds only `127.0.0.1`, sends a
+│ … omitted 84 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/service/server.py
+│ @@ -492,9 +492,9 @@
+│      async def _dispatch(self, method: str, params: Mapping[str, object]) -> dict[str, object]:
+│          if not self._admission_open and method != "health":
+│              raise ServiceUnavailableError("runtime service is not admitting work")
+│ +        self._authorize_service()
+│          if method == "health":
+│              return self._health()
+│ -        self._authorize_service()
+│          if method == "sessions.create":
+│              return await self._sessions_create(params)
+│          if method == "runs.start":
+│ src/yantra/runtime/service/server.py
+│ @@ -171,8 +171,8 @@
+│          principal: Principal,
+│          lock: InstanceLock,
+│          metadata_writer: MetadataWriter | None = None,
+│ +        state_dir: Path | None = None,
+│          *,
+│ -        state_dir: Path | None = None,
+│          endpoint_kind: EndpointKind | None = None,
+│          secret_store: SecretStore | None = None,
+│          instance_id: str | None = None,
+│ src/yantra/runtime/service/server.py
+│ @@ -356,6 +356,14 @@
+│          self._started = False
+│          self._admission_open = False
+│          await self._cleanup_runtime_and_files()
+│ +
+│ +    async def close(self) -> None:
+│ +        """Alias for :meth:`aclose`."""
+│ +        await self.aclose()
+│ +
+│ +    async def stop(self) -> None:
+│ +        """Alias for :meth:`aclose`."""
+│ +        await self.aclose()
+│
+│      async def __aenter__(self) -> RuntimeService:
+│          await self.start()
+│ src/yantra/runtime/service/lock.py
+│ @@ -42,6 +42,11 @@
+│      @property
+│      def held(self) -> bool:
+│          """Return whether this handle currently owns the lock."""
+│ +        return self._fd is not None
+│ +
+│ +    @property
+│ +    def acquired(self) -> bool:
+│ +        """Alias for :attr:`held`."""
+│          return self._fd is not None
+│
+│      def acquire(self) -> None:
+│ src/yantra/runtime/service/lock.py
+│ @@ -123,6 +123,10 @@
+│          finally:
+│              os.close(fd)
+│
+│ +    def close(self) -> None:
+│ +        """Alias for :meth:`release`."""
+│ +        self.release()
+│ +
+│      def __enter__(self) -> InstanceLock:
+│          self.acquire()
+│          return self
+Files: src/yantra/runtime/service/{__init__,lock,discovery,ipc,server,client}.py; src/yantra/sdk/runtime.py (additive `RunHandle.done`, `YantraRuntime.read_events`); tests/unit/test_v1_runtime_service.py; docs/architecture/runtime-service.md.
+Verification: `uv run pytest -q tests/unit/test_v1_runtime_service.py tests/unit/test_v1_sdk_runtime.py` -> 17 passed; `uv run ruff check .` clean; `uv run ruff format --check .` clean (373 files); `uv run pyright` 0 errors. Full `pytest -q` hit my 240s foreground cap mid-run (~84%, no failures shown); did not complete.
+Git: dream_build.md untouched (preexisting modification); nothing staged/committed.
+
+LANE NOTES:
+- Metadata is `instance.json` in state dir (0o700 dir, 0o600 atomic file); POSIX reads reject symlinks, foreign owner, and group/other bits.
+- Unix mode verifies peer uid via `SO_PEERCRED` (Linux) / `LOCAL_PEERCRED` (macOS); loopback uses HMAC challenge-response with secret in injected `SecretStore` (default keyring, tests inject `InMemorySecretStore`).
+- `RuntimeService.start()` requires an already-acquired `InstanceLock`; `aclose()`/`close()`/`stop()` stop admission, close IPC, bounded-close runtime, remove socket/metadata, delete loopback secret, release lock.
+- Long state-dir paths fall back to a private temp socket dir to stay under POSIX socket path limits; socket still 0o600.
+- Client exposes aliases (`sessions_create`, `runs_start/status/cancel/events`, `approvals_resolve`) plus `events(..., from_cursor)` with cursor-resume reconnect; no duplicate run starts.
+
+session_id: local-323098c06813d8b29466a93ec0e35c9ef0d71c16141dcb56235143a11b89f2f9
+EXIT=0

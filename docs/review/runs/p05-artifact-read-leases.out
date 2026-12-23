@@ -1,0 +1,465 @@
+FORCE lane artifact-persistence resuming local-de8840622b32deaf20233e25aa72ce384f02d9b6927f78cf087809e695260781
+↻ Resumed session local-de8840622b32deaf20233e25aa72ce384f02d9b6927f78cf087809e695260781 (1 user message, 112 total messages)
+│ src/yantra/storage/artifact_leases.py
+│ @@ -0,0 +1,820 @@
+│ +"""Bounded artifact read leases and privileged cleanup eligibility (§12.1, §12.8).
+│ +
+│ +Scope
+│ +-----
+│ +This module implements the lease half of the artifact transaction protocol:
+│ +
+│ +* acquisition takes an exact, owner- and tenant-scoped match against one active
+│ +  metadata row: the row must exist, belong to the authenticated principal, be
+│ +  active and carry the caller's ``expected_version``. The content digest and
+│ +  version are copied from that row, so a caller cannot lease a content address
+│ +  it did not resolve through committed metadata;
+│ +* a lease is bounded: the caller supplies a trusted ``issued_at`` and a
+│ +  positive lifetime no larger than :data:`MAX_ARTIFACT_LEASE_LIFETIME`;
+│ +  ``expires_at`` is derived here, never supplied by the caller. ``released_at``
+│ +  is a trusted clock value and may not precede the issue;
+│ +* release is compare-and-set and idempotent by lease id: a live lease flips to
+│ +  ``released`` once, and a later release of the same lease returns the same
+│ +  recorded evidence instead of extending it;
+│ +* a tombstone stops new leases immediately (the metadata row is no longer
+│ +  active), while a lease issued before the tombstone keeps protecting the
+│ +  content digest for cleanup purposes until it is released or expires. A lease
+│ +  never keeps *read* access alive: tombstoning revokes reads regardless of any
+│ +  lease, and this module has no read path;
+│ +* :func:`evaluate_artifact_cleanup_eligibility` is the privileged, store-wide
+│ +  calculation for old content. It runs in one ``BEGIN IMMEDIATE`` transaction,
+│ +  compares every reference and lease for one digest across all owners and
+│ +  tenants, and returns a bounded verdict plus a digest of the exact evidence it
+│ +  observed. It never unlinks, moves or truncates bytes, never returns another
+│ +  owner's identifiers or counts, and never treats an unreadable or partial
+│ +  observation as eligible.
+│ +
+│ +Deduplicated content is the reason eligibility is store-wide: several owners
+│ +may register the same content address under different artifact ids, and a
+│ +tombstone for one owner's reference says nothing about the others. Removal is
+│ +only provable when *no* active reference and *no* live lease exists for the
+│ +digest anywhere in the store and every tombstone has respected the orphan
+│ +grace period.
+│ +
+│ +Trust boundary
+│ +--------------
+│ +* The authenticated ``Principal`` is supplied by the host and is the only
+│ +  source of owner and tenant. Acquisition, release and lookup are filtered by
+│ +  both; a foreign lease is indistinguishable from a missing one.
+│ +* The content digest and version come from committed metadata, never from the
+│ +  request. The request carries only an artifact id, an expected version, a
+│ +  bounded lifetime and a trusted issue time.
+│ +* Timestamps must be timezone-aware UTC. Eligibility requires an explicit,
+│ +  bounded ``orphan_grace`` and an explicit trusted ``now``; there is no
+│ +  default grace and no ambient clock.
+│ +* Eligibility results contain only the digest, the observation time, the
+│ +  bounded blocker vocabulary and one evidence digest. Reference and lease rows
+│ +  from other principals are hashed into that evidence digest, not disclosed.
+│ +
+│ +What this module deliberately does not claim
+│ +--------------------------------------------
+│ +* It does not unlink, move or truncate artifact bytes. "Eligible" is evidence
+│ +  for a later purge step, not an action.
+│ +* It does not authorize a stale proof. A verdict is bound to the instant and
+│ +  the evidence digest recorded with it; a purge must re-run eligibility under
+│ +  the same trusted authority and the same grace, and must refuse when the
+│ +  evidence digest changed. This module cannot hold a filesystem lock, so the
+│ +  store-level exclusion during the final recheck and unlink belongs to the
+│ +  purge unit.
+│ +* It does not alter the shared SQLite adapter, its migration ledger or the
+│ +  metadata table. Schema setup here is idempotent and additive; wiring it into
+│ +  the adapter's migration sequence remains upstream work.
+│ +* It does not evaluate lineage, classification or disclosure policy, and it
+│ +  does not decide retention. Declared deletion dependencies are treated as
+│ +  unproven until a trusted proof seam supplies evidence, so a dependent
+│ +  artifact never becomes eligible through this unit.
+│ +* It is blocking. Call it from a worker thread with an idle connection.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +import re
+│ +import sqlite3
+│ … omitted 742 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/artifact_leases.py
+│ @@ -216,9 +216,11 @@
+│          _require_lifetime(self.lifetime)
+│          _require_utc("issued_at", self.issued_at)
+│          try:
+│ -            self.issued_at + self.lifetime
+│ +            expiry = self.issued_at + self.lifetime
+│          except OverflowError:
+│              raise ValueError("lease expiry is outside the supported range") from None
+│ +        if expiry > datetime.max.replace(tzinfo=UTC):
+│ +            raise ValueError("lease expiry is outside the supported range")
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ src/yantra/storage/artifact_leases.py
+│ @@ -305,7 +305,8 @@
+│          or value > MAX_ARTIFACT_LEASE_LIFETIME
+│      ):
+│          raise ValueError(
+│ -            f"lifetime must be positive and at most {MAX_ARTIFACT_LEASE_LIFETIME.total_seconds():g} seconds"
+│ +            "lifetime must be positive and at most"
+│ +            f" {MAX_ARTIFACT_LEASE_LIFETIME.total_seconds():g} seconds"
+│          )
+│      return value
+│
+│ src/yantra/storage/artifact_leases.py
+│ @@ -314,7 +314,8 @@
+│  def _require_grace(value: object) -> timedelta:
+│      if not isinstance(value, timedelta) or value <= timedelta(0) or value > MAX_ORPHAN_GRACE:
+│          raise ValueError(
+│ -            f"orphan_grace must be positive and at most {MAX_ORPHAN_GRACE.total_seconds():g} seconds"
+│ +            "orphan_grace must be positive and at most"
+│ +            f" {MAX_ORPHAN_GRACE.total_seconds():g} seconds"
+│          )
+│      return value
+│
+│ src/yantra/storage/artifact_leases.py
+│ @@ -216,11 +216,9 @@
+│          _require_lifetime(self.lifetime)
+│          _require_utc("issued_at", self.issued_at)
+│          try:
+│ -            expiry = self.issued_at + self.lifetime
+│ +            self.issued_at + self.lifetime
+│          except OverflowError:
+│              raise ValueError("lease expiry is outside the supported range") from None
+│ -        if expiry > datetime.max.replace(tzinfo=UTC):
+│ -            raise ValueError("lease expiry is outside the supported range")
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ src/yantra/storage/artifact_leases.py
+│ @@ -215,10 +215,7 @@
+│          _require_version(self.expected_version)
+│          _require_lifetime(self.lifetime)
+│          _require_utc("issued_at", self.issued_at)
+│ -        try:
+│ -            self.issued_at + self.lifetime
+│ -        except OverflowError:
+│ -            raise ValueError("lease expiry is outside the supported range") from None
+│ +        _lease_expiry(self.issued_at, self.lifetime)
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ src/yantra/storage/artifact_leases.py
+│ @@ -337,6 +337,13 @@
+│      if not isinstance(value, ArtifactLeaseRequest):
+│          raise TypeError("request must be an ArtifactLeaseRequest")
+│      return value
+│ +
+│ +
+│ +def _lease_expiry(issued_at: datetime, lifetime: timedelta) -> datetime:
+│ +    try:
+│ +        return issued_at + lifetime
+│ +    except OverflowError:
+│ +        raise ValueError("lease expiry is outside the supported range") from None
+│
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/storage/artifact_leases.py
+│ @@ -385,7 +385,7 @@
+│      authenticated = _require_principal(principal)
+│      resolved = _require_request(request)
+│      lease_id = uuid4()
+│ -    expires_at = resolved.issued_at + resolved.lifetime
+│ +    expires_at = _lease_expiry(resolved.issued_at, resolved.lifetime)
+│      try:
+│          with _immediate_transaction(connection, "acquiring artifact lease"):
+│              record = get_artifact_metadata(
+│ tests/unit/test_v1_artifact_read_leases.py
+│ @@ -0,0 +1,659 @@
+│ +"""Focused tests for bounded artifact leases and cleanup eligibility.
+│ +
+│ +Every fixture works in pytest's temporary directory with a real temporary
+│ +SQLite database. No production database, artifact store or host path outside
+│ +the test directory is used, and the module under test performs no filesystem
+│ +work.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import dataclasses
+│ +import hashlib
+│ +import sqlite3
+│ +from collections.abc import Iterator
+│ +from datetime import UTC, datetime, timedelta, timezone
+│ +from pathlib import Path
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification, Lineage, SourceKind
+│ +from yantra.storage.artifact_bytes import ArtifactByteReceipt
+│ +from yantra.storage.artifact_leases import (
+│ +    MAX_ARTIFACT_LEASE_LIFETIME,
+│ +    MAX_ORPHAN_GRACE,
+│ +    ArtifactCleanupBlock,
+│ +    ArtifactCleanupEligibility,
+│ +    ArtifactLease,
+│ +    ArtifactLeaseConflict,
+│ +    ArtifactLeaseError,
+│ +    ArtifactLeaseInitializationError,
+│ +    ArtifactLeaseIntegrityError,
+│ +    ArtifactLeaseNotFound,
+│ +    ArtifactLeaseRequest,
+│ +    ArtifactLeaseState,
+│ +    acquire_artifact_lease,
+│ +    ensure_artifact_lease_schema,
+│ +    evaluate_artifact_cleanup_eligibility,
+│ +    get_artifact_lease,
+│ +    release_artifact_lease,
+│ +)
+│ +from yantra.storage.artifact_metadata import (
+│ +    ArtifactMetadataNotFound,
+│ +    ArtifactRegistrationRequest,
+│ +    ArtifactTombstoneReason,
+│ +    ArtifactTombstoneRequest,
+│ +    ensure_artifact_metadata_schema,
+│ +    normalize_content_ref,
+│ +    register_artifact_metadata,
+│ +    tombstone_artifact_metadata,
+│ +)
+│ +
+│ +SAMPLE = b"yantra artifact lease fixture bytes"
+│ +SAMPLE_DIGEST = hashlib.sha256(SAMPLE).hexdigest()
+│ +
+│ +OWNER = UUID("00000000-0000-4000-8000-0000000000a1")
+│ +TENANT = UUID("00000000-0000-4000-8000-0000000000a2")
+│ +OTHER_OWNER = UUID("00000000-0000-4000-8000-0000000000b1")
+│ +OTHER_TENANT = UUID("00000000-0000-4000-8000-0000000000b2")
+│ +ARTIFACT_A = UUID("00000000-0000-4000-8000-0000000000c1")
+│ +ARTIFACT_B = UUID("00000000-0000-4000-8000-0000000000c2")
+│ +INSTANCE = UUID("00000000-0000-4000-8000-0000000000d1")
+│ +
+│ +REGISTERED_AT = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│ +TOMBSTONED_AT = datetime(2026, 1, 1, 12, 1, tzinfo=UTC)
+│ +LIFETIME = timedelta(minutes=10)
+│ +GRACE = timedelta(minutes=5)
+│ +
+│ +
+│ +def principal(*, owner: UUID = OWNER, tenant: UUID = TENANT) -> Principal:
+│ +    return Principal(
+│ +        owner_id=owner,
+│ +        tenant_id=tenant,
+│ +        instance_id=INSTANCE,
+│ +        channel="local",
+│ +        policy_ref="local:none",
+│ +        trust_level=TrustLevel.STANDARD,
+│ … omitted 581 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_artifact_read_leases.py
+│ @@ -417,7 +417,7 @@
+│      database: sqlite3.Connection,
+│  ) -> None:
+│      _ = register(database)
+│ -    lease = acquire(database)
+│ +    _ = acquire(database)
+│      tombstone(database)
+│      blocked = evaluate(database, now=TOMBSTONED_AT + GRACE)
+│      assert blocked.blockers == (ArtifactCleanupBlock.LIVE_LEASE,)
+│ tests/unit/test_v1_artifact_read_leases.py
+│ @@ -524,7 +524,7 @@
+│      _ = register(database, owner=OTHER_OWNER, tenant=OTHER_TENANT, artifact_id=ARTIFACT_B)
+│      acquire(database, owner=OTHER_OWNER, tenant=OTHER_TENANT, artifact_id=ARTIFACT_B)
+│      tombstone(database)
+│ -    result = evaluate(database, now=TOMBSTONED_AT)
+│ +    result = evaluate(database, now=TOMBSTONED_AT + GRACE)
+│      assert result.blockers == (
+│          ArtifactCleanupBlock.ACTIVE_REFERENCE,
+│          ArtifactCleanupBlock.LIVE_LEASE,
+│ docs/architecture/artifact-metadata.md
+│ @@ -207,6 +207,88 @@
+│  Two indexes support later work without adding a query surface:
+│  `(owner_id, digest, state)` for content/orphan reconciliation and
+│  `(state, tombstoned_at)` for tombstone cleanup ordering.
+│ +
+│ +## Read leases and cleanup eligibility
+│ +
+│ +`yantra.storage.artifact_leases` adds the lease and cleanup half of the same
+│ +protocol. It is a separate module so this committed primitive and its evidence
+│ +digest stay unchanged.
+│ +
+│ +> Deletion marks tombstone in DB, revokes access immediately, removes physical
+│ +> bytes only after refs/leases end; record pending cleanup.
+│ +
+│ +### Lease lifecycle
+│ +
+│ +* `acquire_artifact_lease` opens one `BEGIN IMMEDIATE` transaction, resolves
+│ +  the row through `get_artifact_metadata` and requires an active, owner- and
+│ +  tenant-scoped artifact at the caller's exact `expected_version`. The content
+│ +  digest and version are copied from the committed row; the request carries
+│ +  neither.
+│ +* A lease is bounded: the caller supplies a trusted UTC `issued_at` and a
+│ +  positive `lifetime` of at most 15 minutes; `expires_at` is derived by this
+│ +  module. `release_artifact_lease` records a trusted `released_at`, refuses a
+│ +  time before the issue and is idempotent by lease id.
+│ +* A tombstone hides the row from `get_artifact_metadata`, so acquisition after
+│ +  a tombstone is `record_not_found`. A lease issued before the tombstone keeps
+│ +  protecting the digest for cleanup until it is released or expires. It never
+│ +  preserves read access: tombstoning revokes reads regardless of any lease, and
+│ +  the read path does not consult leases.
+│ +* Lookup, release and acquisition are filtered by both owner and tenant, so a
+│ +  foreign lease is indistinguishable from a missing one.
+│ +
+│ +### Store-wide eligibility for one digest
+│ +
+│ +`evaluate_artifact_cleanup_eligibility` is the privileged calculation for old
+│ +content. It runs in one `BEGIN IMMEDIATE` transaction and observes every
+│ +metadata reference and every lease for the digest across all owners and
+│ +tenants. `eligible` is true only when all of the following hold:
+│ +
+│ +| Gate | Blocker when violated |
+│ +|---|---|
+│ +| at least one metadata reference exists for the digest | `no_reference` |
+│ +| no reference is still `active` anywhere in the store | `active_reference` |
+│ +| no lease for the digest is live at `now` anywhere in the store | `live_lease` |
+│ +| every tombstone is at least `orphan_grace` old (a future tombstone cannot prove grace) | `grace_not_elapsed` |
+│ +| no reference declares an unproven deletion dependency | `dependency_unproven` |
+│ +
+│ +Deduplicated content makes this store-wide: two owners may register the same
+│ +content address under different artifact ids, and tombstoning one says nothing
+│ +about the other. A digest with no reference at all is never eligible here; that
+│ +is orphan-sweep territory with its own staging evidence.
+│ +
+│ +The verdict is a bounded value: digest, observation time, an ordered tuple of
+│ +blockers and one evidence digest. It contains no foreign owner, tenant,
+│ +artifact id, reference count or lease count. The evidence digest hashes the
+│ +complete observation plus the grace and blockers, so a verdict cannot be
+│ +assembled from partial state; unreadable lease or reference rows raise
+│ +`ArtifactLeaseIntegrityError` instead of producing a result.
+│ +
+│ +### Stale proofs and the later purge
+│ +
+│ +Eligibility is evidence, not an action. This module never unlinks, moves or
+│ +truncates bytes and exposes no purge entry point. A verdict is bound to
+│ +`observed_at` and `evidence_digest`; because the transaction ends when the
+│ +function returns, a new reference or lease can be committed immediately
+│ +afterwards. The purge unit must therefore:
+│ +
+│ +1. re-run eligibility under the same trusted authority, grace and clock;
+│ +2. refuse to remove anything unless the recomputed verdict is eligible and its
+│ +   evidence digest matches the proof being acted on (or simply use the fresh
+│ +   verdict);
+│ +3. hold the store-level writer exclusion while the final check and unlink run,
+│ +   which this SQLite module cannot provide;
+│ +4. journal pending cleanup before unlinking, per the artifact transaction
+│ +   protocol.
+│ +
+│ +### Lease and eligibility errors
+│ +
+│ … omitted 10 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/artifact-metadata.md
+│ @@ -362,13 +362,42 @@
+│    final row always tombstoned;
+│  * idempotent schema setup and refusal on an open transaction.
+│
+│ +`tests/unit/test_v1_artifact_read_leases.py` covers, on a temporary database
+│ +only:
+│ +
+│ +* acquisition and release round-trip with copied digest/version, derived
+│ +  expiry, live/released state and idempotent re-release;
+│ +* exact active matching (missing, foreign owner, other tenant, stale expected
+│ +  version, post-tombstone), with no lease row left behind on refusal;
+│ +* bounded lifetime and typed UTC clocks, and release times before the issue;
+│ +* a tombstone blocking new leases while the pre-existing lease keeps the digest
+│ +  from becoming eligible until release, and expired leases ceasing to protect
+│ +  without a release;
+│ +* the tombstone/lease race resolved in both orders;
+│ +* the same digest registered by two owners: an active cross-owner reference
+│ +  blocks, and so does a live cross-owner lease, until each ends;
+│ +* grace measured per tombstone, including a future tombstone time failing to
+│ +  prove grace, and an absent reference never being eligible;
+│ +* declared deletion dependencies blocking until proven;
+│ +* multiple blockers reported together, and the verdict disclosing no foreign
+│ +  owner, tenant, artifact id or count;
+│ +* a stale eligible proof becoming ineligible after a new same-digest
+│ +  registration, with a different evidence digest;
+│ +* bounded digest/grace/time inputs, idle-connection refusal, idempotent schema
+│ +  setup, and tampered lease or reference evidence raising integrity instead of
+│ +  producing a verdict.
+│ +
+│  Run with:
+│
+│  ```bash
+│ -uv run pytest tests/unit/test_v1_artifact_metadata.py
+│ -uv run ruff check src/yantra/storage/artifact_metadata.py tests/unit/test_v1_artifact_metadata.py
+│ -uv run ruff format --check src/yantra/storage/artifact_metadata.py tests/unit/test_v1_artifact_metadata.py
+│ -uv run pyright src/yantra/storage/artifact_metadata.py
+│ +uv run pytest tests/unit/test_v1_artifact_metadata.py tests/unit/test_v1_artifact_read_leases.py
+│ +uv run ruff check src/yantra/storage/artifact_metadata.py \
+│ +  src/yantra/storage/artifact_leases.py \
+│ +  tests/unit/test_v1_artifact_metadata.py tests/unit/test_v1_artifact_read_leases.py
+│ +uv run ruff format --check src/yantra/storage/artifact_metadata.py \
+│ +  src/yantra/storage/artifact_leases.py \
+│ +  tests/unit/test_v1_artifact_metadata.py tests/unit/test_v1_artifact_read_leases.py
+│ +uv run pyright src/yantra/storage/artifact_metadata.py src/yantra/storage/artifact_leases.py
+│  ```
+│
+│  ## Remaining work
+│ docs/architecture/artifact-metadata.md
+│ @@ -402,14 +402,22 @@
+│
+│  ## Remaining work
+│
+│ -* wire `ensure_artifact_metadata_schema` into the main adapter's migration
+│ -  ledger and writer queue, including schema-version reporting;
+│ -* leases and in-flight read/write tracking that defer tombstone cleanup; the
+│ -  verified read path (`yantra.storage.artifact_read`) closes revocation at the
+│ -  end of its own call but takes no lease, so a tombstone landing after that
+│ -  check cannot recall bytes already returned;
+│ -* orphan sweep consuming `.staging` leftovers and tombstoned rows after a
+│ -  grace period, with physical deletion as a separate authorized step;
+│ +* wire `ensure_artifact_metadata_schema` and `ensure_artifact_lease_schema`
+│ +  into the main adapter's migration ledger and writer queue, including
+│ +  schema-version reporting;
+│ +* runtime wiring of `acquire_artifact_lease` / `release_artifact_lease` into
+│ +  the verified read path, so a caller's in-flight use of returned bytes is
+│ +  covered by a live lease; the read path currently closes revocation at the end
+│ +  of its own call but takes no lease, so a tombstone landing after that check
+│ +  cannot recall bytes already returned;
+│ +* the purge step itself: re-run `evaluate_artifact_cleanup_eligibility` under
+│ +  the same trusted authority and grace, hold the store-level writer exclusion
+│ +  across the final check and unlink, journal pending cleanup, and unlink only
+│ +  in a separate authorized operation — none of that exists in this unit;
+│ +* a trusted deletion-dependency proof seam so `dependency_unproven` can be
+│ +  cleared deliberately rather than never;
+│ +* orphan sweep consuming `.staging` leftovers with its own staged-byte
+│ +  evidence, distinct from this metadata/lease eligibility;
+│  * retention policy and backup manifests that record referenced content
+│    digests;
+│  * runtime registration after a real artifact-producing tool call;
+All checks are green. Final state of the work:
+
+## What changed
+
+**`src/yantra/storage/artifact_leases.py`** (new, narrowly scoped storage module)
+- `artifact_leases` table (own schema, additive/idempotent `ensure_artifact_lease_schema`; the shared adapter, migration ledger and `artifact_metadata` table are untouched). Columns: lease id, owner, tenant, artifact, artifact version, content digest, issued/expires/released times, state.
+- `acquire_artifact_lease`: one `BEGIN IMMEDIATE` transaction; resolves through `get_artifact_metadata`, so it requires an active, owner+tenant-scoped row at the caller's exact `expected_version`. Digest/version are copied from committed metadata, never supplied by the request. Post-tombstone acquisition is `record_not_found`.
+- Bounded lifetime: trusted UTC `issued_at` + positive `lifetime` ≤ 15 min; `expires_at` derived internally. `release_artifact_lease` records a trusted `released_at`, refuses a pre-issue time, is idempotent by lease id, and is owner+tenant scoped. `get_artifact_lease` is scoped the same way.
+- `evaluate_artifact_cleanup_eligibility`: privileged store-wide computation for one digest in one `BEGIN IMMEDIATE` transaction. Eligible only when a reference exists, no active reference anywhere, no live lease anywhere, every tombstone age ≥ explicit bounded grace, and no unproven deletion dependency. Returns digest, `observed_at`, ordered blockers and an `evidence_digest` over the complete observation — no foreign owners, tensants, artifacts, reference counts or lease counts. Undecodable rows raise `ArtifactLeaseIntegrityError` and never yield a verdict. No filesystem import, no unlink, no purge entry point, no automatic cleanup.
+
+**`tests/unit/test_v1_artifact_read_leases.py`** (new, 22 tests) — acquisition/release round-trip and idempotent re-release, exact active matching (missing/foreign owner/other tenant/stale version/post-tombstone), bounded lifetime and clocks, tombstone-blocks-new-lease while the existing lease protects, lazy expiry ending protection, both tombstone/lease race orders, same digest across two owners (active reference and live lease gates), per-tombstone grace including a future tombstone, absent reference never eligible, dependency blocker, combined blockers, non-disclosure of foreign scope/counts, stale proof invalidated by a new same-digest reference, input bounds, idle-connection refusal, schema idempotency, tampered lease/reference evidence.
+
+**`docs/architecture/artifact-metadata.md`** — new "Read leases and cleanup eligibility" section (lease lifecycle, gate table, stale-proof/purge recheck steps, lease error taxonomy), expanded verification list, and updated remaining work (runtime lease wiring, real purge with same-authority recheck and writer exclusion, dependency proof seam, orphan sweep).
+
+## Checks actually run
+
+- `uv run pytest tests/unit/test_v1_artifact_read_leases.py -q` → **22 passed**
+- `uv run pytest tests/unit/test_v1_artifact_read_leases.py tests/unit/test_v1_artifact_metadata.py -q` → **45 passed**
+- `uv run pytest -q` (full suite) → **2008 passed**
+- `uv run ruff check src/yantra/storage/artifact_leases.py src/yantra/storage/artifact_metadata.py tests/unit/test_v1_artifact_read_leases.py` → pass; `ruff format --check` on the same files → clean; full `uv run ruff check .` → pass
+- `uv run pyright src/yantra/storage/artifact_leases.py src/yantra/storage/artifact_metadata.py` → 0 errors; full `uv run pyright` → 0 errors
+- Platform: macOS arm64 26.5.1, CPython 3.12.15. No Linux/Windows parity claimed.
+
+## LANE NOTES
+
+- Conservative readings, documented in the module and doc: (1) eligibility treats any declared `deletion_dependency_ids` as `dependency_unproven`, since no trusted dependency proof seam exists yet — dependent artifacts cannot become eligible through this unit; (2) `orphan_grace` must be explicitly positive and ≤ 30 days (no zero/ambient default); (3) the 15-minute lease cap and 30-day grace cap are policy bounds chosen here, not values from the spec — review before runtime wiring; (4) eligibility uses `BEGIN IMMEDIATE` even though it is read-only, trading writer concurrency for a store-wide consistent snapshot.
+- A lease protects *cleanup*, not *read*: tombstoning still revokes reads immediately and the read path does not consult leases (unchanged, per scope). Runtime wiring of acquire/release into `artifact_read` remains open.
+- Release idempotency returns the originally recorded `released_at`, so a repeated release cannot extend or rewrite audit evidence.
+- No commit, push or deploy. `dream_build.md` was not modified; the other dirty files in the tree belong to concurrent lanes.
+
+session_id: local-de8840622b32deaf20233e25aa72ce384f02d9b6927f78cf087809e695260781
+EXIT=0

@@ -1,0 +1,649 @@
+FORCE lane postgres-persistence fresh session (context limit)
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -360,10 +360,39 @@
+│    invocation Invocation @relation(fields: [invocationId, ownerId, tenantId], references: [invocationId, ownerId, tenantId], onDelete: Cascade)
+│    approvals  Approval[]
+│    outcomeReceipts ExecutionReceipt[]
+│ +  outcomeEvidence ExecutionEvidence[]
+│
+│    @@unique([executionId, ownerId, tenantId])
+│    @@index([invocationId, status])
+│    @@map("tool_execution")
+│ +}
+│ +
+│ +/// Host-owned evidence that a trusted outcome recorder independently validated
+│ +/// for one exact tool execution. Write-once: the unique
+│ +/// (execution_id, owner_id, tenant_id) tuple makes replacement impossible, so a
+│ +/// settlement cannot be re-pointed at different evidence. Only `CONFIRMED`
+│ +/// authorizes a `succeeded` settlement; ACCEPTED, PARTIAL, FAILED and UNKNOWN
+│ +/// remain distinct and never establish success. `evidence_digest` is the
+│ +/// canonical digest of the bound owner/tenant/execution/invocation/ref/state,
+│ +/// recomputed during settlement so a row that no longer matches its binding is
+│ +/// refused. No raw payload or credential is a column.
+│ +model ExecutionEvidence {
+│ +  evidenceId     String       @id @map("evidence_id") @db.Uuid
+│ +  executionId    String       @map("execution_id") @db.Uuid
+│ +  invocationId   String       @map("invocation_id") @db.Uuid
+│ +  ownerId        String       @map("owner_id") @db.Uuid
+│ +  tenantId       String       @map("tenant_id") @db.Uuid
+│ +  evidenceRef    String       @map("evidence_ref")
+│ +  evidenceDigest String       @map("evidence_digest")
+│ +  state          ReceiptState @map("state")
+│ +  recorderRef    String       @map("recorder_ref")
+│ +  recordedAt     DateTime     @default(now()) @map("recorded_at") @db.Timestamptz(6)
+│ +
+│ +  execution ToolExecution @relation(fields: [executionId, ownerId, tenantId], references: [executionId, ownerId, tenantId], onDelete: Restrict)
+│ +
+│ +  @@unique([executionId, ownerId, tenantId])
+│ +  @@index([ownerId, tenantId, state])
+│ +  @@map("execution_evidence")
+│  }
+│
+│  /// Exactly one durable settlement receipt per tool execution. `version` is 1
+│ infra/persistence-service/prisma/migrations/20261202030000_execution_outcome_evidence/migration.sql
+│ @@ -0,0 +1,32 @@
+│ +-- Additive host-owned evidence table for one tool execution.
+│ +--
+│ +-- A trusted outcome recorder, never the outcome HTTP route, writes this row.
+│ +-- The unique (execution_id, owner_id, tenant_id) tuple makes the evidence
+│ +-- write-once and prevents re-pointing a settlement at different evidence.
+│ +-- Only a CONFIRMED row can authorize a `succeeded` settlement. No existing
+│ +-- table, enum or column is altered.
+│ +
+│ +-- CreateTable
+│ +CREATE TABLE "execution_evidence" (
+│ +    "evidence_id" UUID NOT NULL,
+│ +    "execution_id" UUID NOT NULL,
+│ +    "invocation_id" UUID NOT NULL,
+│ +    "owner_id" UUID NOT NULL,
+│ +    "tenant_id" UUID NOT NULL,
+│ +    "evidence_ref" TEXT NOT NULL,
+│ +    "evidence_digest" TEXT NOT NULL,
+│ +    "state" "ReceiptState" NOT NULL,
+│ +    "recorder_ref" TEXT NOT NULL,
+│ +    "recorded_at" TIMESTAMPTZ(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+│ +
+│ +    CONSTRAINT "execution_evidence_pkey" PRIMARY KEY ("evidence_id")
+│ +);
+│ +
+│ +-- CreateIndex
+│ +CREATE INDEX "execution_evidence_owner_id_tenant_id_state_idx" ON "execution_evidence"("owner_id", "tenant_id", "state");
+│ +
+│ +-- CreateIndex
+│ +CREATE UNIQUE INDEX "execution_evidence_execution_id_owner_id_tenant_id_key" ON "execution_evidence"("execution_id", "owner_id", "tenant_id");
+│ +
+│ +-- AddForeignKey
+│ +ALTER TABLE "execution_evidence" ADD CONSTRAINT "execution_evidence_execution_id_owner_id_tenant_id_fkey" FOREIGN KEY ("execution_id", "owner_id", "tenant_id") REFERENCES "tool_execution"("execution_id", "owner_id", "tenant_id") ON DELETE RESTRICT ON UPDATE CASCADE;
+│ infra/persistence-service/src/contracts.ts
+│ @@ -293,6 +293,9 @@
+│  /** Versioned execution-outcome payload label, accepted beside `"1"`. */
+│  export const EXECUTION_OUTCOME_SCHEMA_VERSION = "yantra.execution-outcome.v1" as const;
+│
+│ +/** Versioned label for the canonical trusted-evidence digest document. */
+│ +export const EXECUTION_EVIDENCE_SCHEMA_VERSION = "yantra.execution-evidence.v1" as const;
+│ +
+│  /**
+│   * Normalized attempt result. `unknown` is distinct from `failed`: an ambiguous
+│   * external outcome must never be recorded as a proven failure or success.
+│ infra/persistence-service/src/contracts.ts
+│ @@ -327,6 +327,47 @@
+│    readonly committedAt: string;
+│  }
+│
+│ +/**
+│ + * Distinct trusted-evidence states, mirroring the stored `ReceiptState` values.
+│ + * Only `confirmed` authorizes a `succeeded` settlement: provider acknowledgment
+│ + * (`accepted`), a partial result, a proven failure and an ambiguous (`unknown`)
+│ + * result never establish confirmed success (dream_build.md 12.5).
+│ + */
+│ +export const EVIDENCE_STATES = [
+│ +  "accepted",
+│ +  "confirmed",
+│ +  "partial",
+│ +  "failed",
+│ +  "unknown",
+│ +] as const;
+│ +export type EvidenceState = (typeof EVIDENCE_STATES)[number];
+│ +
+│ +/**
+│ + * What a host-owned trusted outcome recorder independently validated for one
+│ + * tool execution. Every field is a bounded identifier; the recorder derives the
+│ + * digest itself and no raw payload or credential is carried. This input is
+│ + * accepted only by the recorder seam, never by the outcome HTTP route.
+│ + */
+│ +export interface RecordConfirmedExecutionEvidenceInput {
+│ +  readonly executionId: string;
+│ +  readonly invocationId: string;
+│ +  readonly evidenceRef: string;
+│ +  /** Bounded identifier of the host-owned recorder that verified the evidence. */
+│ +  readonly recorderRef: string;
+│ +}
+│ +
+│ +/** One write-once, host-owned evidence row returned by the recorder. */
+│ +export interface StoredExecutionEvidence {
+│ +  readonly evidenceId: string;
+│ +  readonly executionId: string;
+│ +  readonly invocationId: string;
+│ +  readonly evidenceRef: string;
+│ +  readonly evidenceDigest: string;
+│ +  readonly state: "confirmed";
+│ +  readonly recorderRef: string;
+│ +  readonly recordedAt: string;
+│ +}
+│ +
+│  export interface CreateRunInput {
+│    readonly runId: string;
+│    readonly sessionId: string;
+│ infra/persistence-service/src/contracts.ts
+│ @@ -421,9 +421,25 @@
+│  const CHECKPOINT_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+│  const OPAQUE_REFERENCE_PATTERN = /^[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9_.:/-]{1,479}$/;
+│  const IDENTITY_KEYS = new Set(["ownerId", "tenantId"]);
+│ +const RECORDER_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+│
+│  export function isUuid(value: unknown): value is string {
+│    return typeof value === "string" && UUID_PATTERN.test(value);
+│ +}
+│ +
+│ +/** A bounded, scheme-prefixed opaque evidence pointer; never a raw payload. */
+│ +export function isEvidenceRef(value: unknown): value is string {
+│ +  return typeof value === "string" && value.length <= 480 && OPAQUE_REFERENCE_PATTERN.test(value);
+│ +}
+│ +
+│ +/** A bounded identifier for one host-owned trusted evidence recorder. */
+│ +export function requireRecorderRef(value: unknown, field: string): string {
+│ +  if (typeof value !== "string" || !RECORDER_REF_PATTERN.test(value)) {
+│ +    throw new ValidationError(
+│ +      `${field} must be 1-128 characters matching [A-Za-z0-9][A-Za-z0-9_.:-]*`,
+│ +    );
+│ +  }
+│ +  return value;
+│  }
+│
+│  export function requireUuid(value: unknown, field: string): string {
+│ infra/persistence-service/src/contracts.ts
+│ @@ -907,7 +907,7 @@
+│
+│    const evidenceRef = optionalString(body["evidenceRef"], "evidenceRef", { max: 480 });
+│    if (outcome === "succeeded") {
+│ -    if (evidenceRef === undefined || !OPAQUE_REFERENCE_PATTERN.test(evidenceRef)) {
+│ +    if (!isEvidenceRef(evidenceRef)) {
+│        throw new ValidationError(
+│          "a succeeded outcome requires a scheme-prefixed evidenceRef",
+│        );
+│ infra/persistence-service/src/contracts.ts
+│ @@ -1091,7 +1091,33 @@
+│    return createHash("sha256").update(canonicalJson(document)).digest("hex");
+│  }
+│
+│ -/** Validate an optional ISO timestamp and normalize it to a UTC instant. */
+│ +/**
+│ + * Digest the exact trusted-evidence binding: identity scope, execution, linked
+│ + * TOOL invocation, bounded evidence reference and evidence state. The recorder
+│ + * stores this value and settlement recomputes it, so a row that was re-pointed
+│ + * or had its state changed no longer matches and cannot authorize success.
+│ + */
+│ +export function executionEvidenceDigest(
+│ +  identity: WorkloadIdentity,
+│ +  input: {
+│ +    readonly executionId: string;
+│ +    readonly invocationId: string;
+│ +    readonly evidenceRef: string;
+│ +    readonly state: EvidenceState;
+│ +  },
+│ +): string {
+│ +  const document = {
+│ +    schemaVersion: EXECUTION_EVIDENCE_SCHEMA_VERSION,
+│ +    ownerId: identity.ownerId,
+│ +    tenantId: identity.tenantId,
+│ +    executionId: input.executionId,
+│ +    invocationId: input.invocationId,
+│ +    evidenceRef: input.evidenceRef,
+│ +    state: input.state,
+│ +  };
+│ +  return createHash("sha256").update(canonicalJson(document)).digest("hex");
+│ +}
+│ +
+│  function parseTimestamp(value: unknown, field: string): string {
+│    if (value === undefined || value === null) {
+│      return new Date().toISOString();
+│ infra/persistence-service/src/contracts.ts
+│ @@ -1118,6 +1118,7 @@
+│    return createHash("sha256").update(canonicalJson(document)).digest("hex");
+│  }
+│
+│ +/** Validate an optional ISO timestamp and normalize it to a UTC instant. */
+│  function parseTimestamp(value: unknown, field: string): string {
+│    if (value === undefined || value === null) {
+│      return new Date().toISOString();
+│ infra/persistence-service/src/outcome-recorder.ts
+│ @@ -0,0 +1,164 @@
+│ +/**
+│ + * Host-owned trusted outcome recorder.
+│ + *
+│ + * This is the *only* seam that can establish confirmed success for a tool
+│ + * execution. It is deliberately not reachable from the outcome HTTP route: the
+│ + * host process constructs it with its own database client and passes the
+│ + * already-verified owner/tenant scope, execution, linked TOOL invocation and a
+│ + * bounded evidence reference. The recorder validates the scoped rows itself,
+│ + * derives the canonical evidence digest, and writes one write-once
+│ + * `execution_evidence` row.
+│ + *
+│ + * Settlement then independently re-reads that durable row, revalidates the
+│ + * scope/execution/invocation/ref/state binding and only then CASes the execution
+│ + * to SUCCEEDED. `accepted`, `partial`, `failed` and `unknown` evidence rows do
+│ + * not authorize success. No raw payload, callback or provider call happens in
+│ + * this module or inside the settlement transaction.
+│ + */
+│ +
+│ +import { randomUUID } from "node:crypto";
+│ +
+│ +import type { PrismaClient } from "../prisma/generated/client.js";
+│ +import { ReceiptState as DbReceiptState } from "../prisma/generated/enums.js";
+│ +import type {
+│ +  RecordConfirmedExecutionEvidenceInput,
+│ +  StoredExecutionEvidence,
+│ +  WorkloadIdentity,
+│ +} from "./contracts.js";
+│ +import {
+│ +  executionEvidenceDigest,
+│ +  requireRecorderRef,
+│ +  requireUuid,
+│ +  isEvidenceRef,
+│ +} from "./contracts.js";
+│ +import {
+│ +  ConflictError,
+│ +  NotFoundError,
+│ +  PersistenceServiceError,
+│ +  PersistenceUnavailableError,
+│ +  ValidationError,
+│ +} from "./errors.js";
+│ +
+│ +/** Validate the recorder payload before any database access. */
+│ +function parseConfirmedEvidence(
+│ +  input: RecordConfirmedExecutionEvidenceInput,
+│ +): RecordConfirmedExecutionEvidenceInput {
+│ +  const executionId = requireUuid(input.executionId, "executionId");
+│ +  const invocationId = requireUuid(input.invocationId, "invocationId");
+│ +  if (!isEvidenceRef(input.evidenceRef)) {
+│ +    throw new ValidationError("evidenceRef must be a bounded scheme-prefixed reference");
+│ +  }
+│ +  return {
+│ +    executionId,
+│ +    invocationId,
+│ +    evidenceRef: input.evidenceRef,
+│ +    recorderRef: requireRecorderRef(input.recorderRef, "recorderRef"),
+│ +  };
+│ +}
+│ +
+│ +/**
+│ + * Record one independently validated, confirmed outcome for an exact
+│ + * owner/tenant tool execution. Absent and foreign are the same not-found error;
+│ + * a non-TOOL invocation, a mismatched invocation, a non-dispatched execution
+│ + * and an execution that already has evidence all conflict without writing.
+│ + */
+│ +export class TrustedOutcomeRecorder {
+│ +  readonly #client: PrismaClient;
+│ +
+│ +  constructor(client: PrismaClient) {
+│ +    this.#client = client;
+│ +  }
+│ +
+│ +  async recordConfirmedEvidence(
+│ +    identity: WorkloadIdentity,
+│ +    input: RecordConfirmedExecutionEvidenceInput,
+│ +  ): Promise<StoredExecutionEvidence> {
+│ +    const parsed = parseConfirmedEvidence(input);
+│ +    try {
+│ +      return await this.#client.$transaction(async (tx) => {
+│ … omitted 86 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -543,13 +543,18 @@
+│          );
+│        }
+│
+│ -      // Success is never granted from an unvalidated claim. No trusted scoped
+│ -      // outcome recorder exists yet, so even a bounded evidence pointer is
+│ -      // insufficient; fail closed and leave the execution DISPATCHED.
+│ +      // Success is never granted from an unvalidated claim. It requires a
+│ +      // write-once, host-recorded evidence row in this exact owner/tenant scope
+│ +      // that binds this execution, the linked TOOL invocation, the same bounded
+│ +      // reference and a CONFIRMED state, and whose canonical digest still
+│ +      // matches. Anything else fails closed and leaves the execution DISPATCHED.
+│        if (input.outcome === "succeeded") {
+│ -        throw new ConflictError(
+│ -          "a succeeded tool outcome requires validated evidence from a trusted " +
+│ -            "outcome recorder, which is not implemented in this service",
+│ +        await requireConfirmedEvidence(
+│ +          tx,
+│ +          identity,
+│ +          executionId,
+│ +          execution.invocation_id,
+│ +          input.evidenceRef,
+│          );
+│        }
+│
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -23,6 +23,7 @@
+│    InvocationOutcome as DbInvocationOutcome,
+│    MessageRole as DbMessageRole,
+│    ProvenanceSource as DbProvenanceSource,
+│ +  ReceiptState as DbReceiptState,
+│    RunState as DbRunState,
+│    ToolExecutionStatus as DbToolExecutionStatus,
+│  } from "../prisma/generated/enums.js";
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -52,6 +52,7 @@
+│  } from "./contracts.js";
+│  import {
+│    RUN_STATES,
+│ +  executionEvidenceDigest,
+│    executionOutcomeDigest,
+│    runTransitionDigest,
+│  } from "./contracts.js";
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -1124,8 +1124,7 @@
+│    };
+│  }
+│
+│ -/** Read the committing transaction's wall clock; never trust the client.
+│ - *
+│ +/** Read the committing transaction's wall clock; never trust the client. *
+│   * `clock_timestamp()` is evaluated when the statement runs, so a claim that
+│   * blocked on the task row lock measures its window from the post-wait instant.
+│   * `now()` would return transaction start and could hand out an already-expired
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -1124,7 +1124,57 @@
+│    };
+│  }
+│
+│ -/** Read the committing transaction's wall clock; never trust the client. *
+│ +/**
+│ + * Require a durable, write-once evidence row that authorizes `succeeded`.
+│ + *
+│ + * Runs inside the settlement transaction under SERIALIZABLE isolation, so the
+│ + * authority is revalidated atomically with the execution CAS. Absent, foreign,
+│ + * wrong-invocation, non-CONFIRMED and digest-mismatched evidence are the same
+│ + * conflict and write nothing.
+│ + */
+│ +async function requireConfirmedEvidence(
+│ +  tx: Transaction,
+│ +  identity: WorkloadIdentity,
+│ +  executionId: string,
+│ +  invocationId: string,
+│ +  evidenceRef: string | undefined,
+│ +): Promise<void> {
+│ +  if (evidenceRef === undefined) {
+│ +    throw new ConflictError("a succeeded tool outcome requires trusted evidence");
+│ +  }
+│ +  const row = await tx.executionEvidence.findFirst({
+│ +    where: {
+│ +      executionId,
+│ +      ownerId: identity.ownerId,
+│ +      tenantId: identity.tenantId,
+│ +      evidenceRef,
+│ +    },
+│ +    select: { invocationId: true, evidenceDigest: true, state: true },
+│ +  });
+│ +  if (row === null) {
+│ +    throw new ConflictError(
+│ +      "a succeeded tool outcome requires matching confirmed evidence from the " +
+│ +        "trusted outcome recorder",
+│ +    );
+│ +  }
+│ +  const expected = executionEvidenceDigest(identity, {
+│ +    executionId,
+│ +    invocationId,
+│ +    evidenceRef,
+│ +    state: "confirmed",
+│ +  });
+│ +  if (
+│ +    row.state !== DbReceiptState.CONFIRMED ||
+│ +    row.invocationId !== invocationId ||
+│ +    row.evidenceDigest !== expected
+│ +  ) {
+│ +    throw new ConflictError(
+│ +      "the stored evidence does not bind this exact confirmed execution outcome",
+│ +    );
+│ +  }
+│ +}
+│ +
+│ +/** Read the committing transaction's wall clock; never trust the client.
+│   * `clock_timestamp()` is evaluated when the statement runs, so a claim that
+│   * blocked on the task row lock measures its window from the post-wait instant.
+│   * `now()` would return transaction start and could hand out an already-expired
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -1175,6 +1175,7 @@
+│  }
+│
+│  /** Read the committing transaction's wall clock; never trust the client.
+│ + *
+│   * `clock_timestamp()` is evaluated when the statement runs, so a claim that
+│   * blocked on the task row lock measures its window from the post-wait instant.
+│   * `now()` would return transaction start and could hand out an already-expired
+│ infra/persistence-service/src/index.ts
+│ @@ -21,6 +21,8 @@
+│  export {
+│    API_VERSION,
+│    DEFAULT_PAGE_LIMIT,
+│ +  EVIDENCE_STATES,
+│ +  EXECUTION_EVIDENCE_SCHEMA_VERSION,
+│    EXECUTION_OUTCOMES,
+│    EXECUTION_OUTCOME_SCHEMA_VERSION,
+│    MAX_PAGE_LIMIT,
+│ @@ -35,7 +37,9 @@
+│    SERVICE_NAME,
+│    WORKER_LEASE_SCHEMA_VERSION,
+│    asObject,
+│ +  executionEvidenceDigest,
+│    executionOutcomeDigest,
+│ +  isEvidenceRef,
+│    isTerminalRunState,
+│    isUuid,
+│    parseAcquireWorkerLease,
+│ @@ -46,6 +50,7 @@
+│    parseRecordExecutionOutcome,
+│    parseRunState,
+│    parseRunTransition,
+│ +  requireRecorderRef,
+│    runTransitionDigest,
+│    validateRunStateTransition,
+│    type AppendEventInput,
+│ @@ -53,10 +58,12 @@
+│    type AcquireWorkerLeaseInput,
+│    type CreateRunInput,
+│    type CreateSessionInput,
+│ +  type EvidenceState,
+│    type ExecutionOutcome,
+│    type MessageRole,
+│    type PersistenceCapabilities,
+│    type ProvenanceSource,
+│ +  type RecordConfirmedExecutionEvidenceInput,
+│    type RecordExecutionOutcomeInput,
+│    type RunState,
+│    type RunTransitionCheckpointInput,
+│ @@ -65,6 +72,7 @@
+│    type Scope,
+│    type StoredCheckpoint,
+│    type StoredEvent,
+│ +  type StoredExecutionEvidence,
+│    type StoredExecutionOutcome,
+│    type StoredMessage,
+│    type StoredRun,
+│ infra/persistence-service/src/index.ts
+│ @@ -115,4 +115,6 @@
+│
+│  export { PrismaPersistenceStore } from "./prisma-store.js";
+│
+│ +export { TrustedOutcomeRecorder } from "./outcome-recorder.js";
+│ +
+│  export type { EventPage, MessagePage, PersistenceStore } from "./store.js";
+│ infra/persistence-service/src/store.ts
+│ @@ -85,8 +85,11 @@
+│     * tool execution. The execution and its linked `kind=TOOL` invocation are
+│     * updated with durable exact-replay evidence in one transaction; a stale
+│     * version, terminal execution, foreign/absent execution or changed
+│ -   * key/digest conflicts. A `succeeded` outcome is refused until a trusted
+│ -   * scoped outcome recorder can validate its evidence reference.
+│ +   * key/digest conflicts. A `succeeded` outcome additionally requires a
+│ +   * write-once, host-recorded `execution_evidence` row in the same scope that
+│ +   * binds this execution, the linked TOOL invocation, the same bounded
+│ +   * evidence reference and a CONFIRMED state; absent or mismatched authority
+│ +   * conflicts and writes nothing.
+│     */
+│    recordExecutionOutcome(
+│      identity: WorkloadIdentity,
+│ infra/persistence-service/scripts/check-schema-invariants.mjs
+│ @@ -95,6 +95,7 @@
+│    ["TransitionReceipt", ["ownerId", "tenantId", "idempotencyKey"], "exact run-transition replay key"],
+│    ["ExecutionReceipt", ["executionId", "ownerId", "tenantId"], "one settlement per tool execution"],
+│    ["ExecutionReceipt", ["ownerId", "tenantId", "idempotencyKey"], "exact execution-outcome replay key"],
+│ +  ["ExecutionEvidence", ["executionId", "ownerId", "tenantId"], "write-once trusted evidence per execution"],
+│  ];
+│  for (const [model, tuple, why] of REQUIRED_UNIQUE_TUPLES) {
+│    const body = models.get(model);
+│ infra/persistence-service/scripts/check-migration-invariants.mjs
+│ @@ -167,6 +167,7 @@
+│    ["transition_receipt", ["owner_id", "tenant_id", "idempotency_key"], "exact transition replay key"],
+│    ["execution_receipt", ["execution_id", "owner_id", "tenant_id"], "one settlement per tool execution"],
+│    ["execution_receipt", ["owner_id", "tenant_id", "idempotency_key"], "exact execution-outcome replay key"],
+│ +  ["execution_evidence", ["execution_id", "owner_id", "tenant_id"], "write-once trusted evidence per execution"],
+│  ];
+│  for (const [table, tuple, why] of REQUIRED_UNIQUE) {
+│    if (!hasUnique(table, tuple)) fail(`${table} is missing unique(${tuple.join(", ")}) for ${why}`);
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -505,6 +505,13 @@
+│    constructor() {
+│      this.scenario = "ok";
+│      this.receipts = new Map();
+│ +    // Simulates the host-owned trusted recorder: only a marked, exact
+│ +    // (scope, execution, reference) triple authorizes a succeeded settlement.
+│ +    this.confirmedEvidence = new Map();
+│ +  }
+│ +
+│ +  markConfirmedEvidence(executionId, evidenceRef, ownerId = OWNER, tenantId = TENANT) {
+│ +    this.confirmedEvidence.set(`${ownerId}|${tenantId}|${executionId}`, evidenceRef);
+│    }
+│
+│    #gate() {
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -690,7 +690,12 @@
+│      this.#gate();
+│      if (executionId === ABSENT_EXECUTION) throw new NotFoundError();
+│      if (input.outcome === "succeeded") {
+│ -      throw new ConflictError("fixture refuses unvalidated success");
+│ +      const confirmed = this.confirmedEvidence.get(
+│ +        `${identity.ownerId}|${identity.tenantId}|${executionId}`,
+│ +      );
+│ +      if (confirmed !== input.evidenceRef) {
+│ +        throw new ConflictError("fixture has no matching confirmed evidence");
+│ +      }
+│      }
+│      if (input.expectedVersion !== 0) throw new ConflictError("fixture stale version");
+│      const digest = executionOutcomeDigest(identity, executionId, INVOCATION, input);
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -721,9 +721,10 @@
+│    }
+│  }
+│
+│ +const fixtureStore = new FixtureStore();
+│  const handler = createServiceHandler({
+│    authenticator: new BearerTokenAuthenticator(verifier),
+│ -  store: new FixtureStore(),
+│ +  store: fixtureStore,
+│  });
+│
+│  const invoke = (method, path, { token, headers = {}, body } = {}) =>
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -870,6 +870,38 @@
+│    );
+│  }
+│
+│ +// Trusted success: a succeeded settlement is accepted only when the store
+│ +// reports matching host-recorded confirmed evidence for this scope/execution/
+│ +// reference. The response must satisfy the published schema.
+│ +{
+│ +  const trustedRef = `artifact:sha256:${"d".repeat(64)}`;
+│ +  fixtureStore.markConfirmedEvidence(EXECUTION, trustedRef);
+│ +  const response = await invoke("POST", `/v1/executions/${EXECUTION}/outcome`, {
+│ +    token: [REDACTED],
+│ +    body: {
+│ +      ...outcomeSuccessBody,
+│ +      evidenceRef: trustedRef,
+│ +      idempotencyKey: "fixture:outcome:trusted",
+│ +    },
+│ +  });
+│ +  if (response.status !== 200) {
+│ +    fail(
+│ +      `trusted success expected 200, got ${response.status} ${response.body.slice(0, 160)}`,
+│ +    );
+│ +  } else {
+│ +    const payload = JSON.parse(response.body);
+│ +    expectValid(
+│ +      "execution trusted success response",
+│ +      payload,
+│ +      document.components.schemas.ExecutionOutcomeEnvelope,
+│ +      document,
+│ +    );
+│ +    if (payload.outcome?.status !== "succeeded") {
+│ +      fail("trusted success must report status succeeded");
+│ +    }
+│ +  }
+│ +}
+│ +
+│  // Negative fixtures. Each documents the status the artifact publishes.
+│  const negativeCases = [
+│    {
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -427,7 +427,7 @@
+│          "tags": ["executions"],
+│          "summary": "Settle one dispatched tool execution with exact replay.",
+│          "x-yantra-scope": "executions:write",
+│ -        "description": "Records the normalized result of a pre-admitted, already DISPATCHED tool execution in the authenticated owner/tenant scope (dream_build.md 12.4). One SERIALIZABLE transaction locks the execution row, resolves an existing receipt, CASes DISPATCHED to the terminal status, updates the linked kind=TOOL invocation from PENDING, and inserts the durable exact-replay receipt. expectedVersion must be 0 while the execution is dispatched (the single settlement is version 1); a stale version, an already terminal execution, a non-tool/missing invocation, a foreign/absent execution and a reused key with a changed digest all conflict. Repeating the same canonical request under the same idempotencyKey returns the original result with replayed=true. unknown is a distinct terminal outcome from failed and succeeded; a terminal execution cannot reopen. succeeded is refused because no trusted scoped outcome recorder exists to validate its evidenceRef, so success is never inferred from a caller flag or path. No raw payload is accepted or stored; only a bounded opaque evidence reference is modeled.",
+│ +        "description": "Records the normalized result of a pre-admitted, already DISPATCHED tool execution in the authenticated owner/tenant scope (dream_build.md 12.4). One SERIALIZABLE transaction locks the execution row, resolves an existing receipt, CASes DISPATCHED to the terminal status, updates the linked kind=TOOL invocation from PENDING, and inserts the durable exact-replay receipt. expectedVersion must be 0 while the execution is dispatched (the single settlement is version 1); a stale version, an already terminal execution, a non-tool/missing invocation, a foreign/absent execution and a reused key with a changed digest all conflict. Repeating the same canonical request under the same idempotencyKey returns the original result with replayed=true. unknown is a distinct terminal outcome from failed and succeeded; a terminal execution cannot reopen. succeeded is accepted only when a write-once, host-recorded execution_evidence row in the same owner/tenant scope binds this exact execution, its linked TOOL invocation, the same bounded evidenceRef and a CONFIRMED state with a digest that still matches; the outcome route issues no evidence and accepts no caller success flag or raw payload. Accepting, partial, failed or unknown evidence never authorizes success.",
+│          "parameters": [
+│            { "$ref": "#/components/parameters/XVersionHeader" },
+│            { "$ref": "#/components/parameters/ExecutionIdPath" }
+│ infra/persistence-service/tests/prisma-live.test.mjs
+│ @@ -4,7 +4,9 @@
+│  import {
+│    closePersistenceClient,
+│    createPersistenceClient,
+│ +  executionEvidenceDigest,
+│    PrismaPersistenceStore,
+│ +  TrustedOutcomeRecorder,
+│  } from "../dist/src/index.js";
+│
+│  const fixtureUrl = process.env["YANTRA_FIXTURE_POSTGRES_URL"];
+│ infra/persistence-service/tests/prisma-live.test.mjs
+│ @@ -639,7 +639,7 @@
+│  /**
+│   * Provision a dispatched tool execution and its linked tool invocation.
+│   */
+│ -async function provisionExecution(client, store, identity) {
+│ +async function provisionExecution(client, store, identity, { kind = "TOOL" } = {}) {
+│    const sessionId = randomUUID();
+│    const runId = randomUUID();
+│    const invocationId = randomUUID();
+│ infra/persistence-service/tests/prisma-live.test.mjs
+│ @@ -662,8 +662,7 @@
+│        runId,
+│        ownerId: identity.ownerId,
+│        tenantId: identity.tenantId,
+│ -      kind: "TOOL",
+│ -      requestDigest: "a".repeat(64),
+│ +      kind: "TOOL",      requestDigest: "a".repeat(64),
+│      },
+│    });
+│    await client.toolExecution.create({
+│ infra/persistence-service/tests/prisma-live.test.mjs
+│ @@ -662,7 +662,8 @@
+│        runId,
+│        ownerId: identity.ownerId,
+│        tenantId: identity.tenantId,
+│ -      kind: "TOOL",      requestDigest: "a".repeat(64),
+│ +      kind: kind,
+│ +      requestDigest: "a".repeat(64),
+│      },
+│    });
+│    await client.toolExecution.create({

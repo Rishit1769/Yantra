@@ -1,0 +1,423 @@
+FORCE lane draft-only-authorization fresh session (new lane)
+│ src/yantra/tools/draft_policy.py
+│ @@ -0,0 +1,503 @@
+│ +"""Non-overridable draft-only authorization boundary for mail.
+│ +
+│ +Mail delivery is a denied product effect, not a configurable policy choice. This
+│ +module defines the closed operation classification a trusted connector adapter
+│ +supplies, the bounded routine draft grant, and a pure decision helper. It is
+│ +deliberately independent of any connector transport: it never sends, reads a
+│ +live mailbox, holds credentials, performs I/O or consults a clock.
+│ +
+│ +Three rules are structural rather than conventional:
+│ +
+│ +* Operation classification is a closed enumeration resolved from an adapter
+│ +  registration by exact name. A model-proposed tool name, or a name string that
+│ +  merely resembles a draft operation, classifies as ``UNCLASSIFIED`` and is
+│ +  denied.
+│ +* Prohibited kinds are denied before any grant, account or approval field is
+│ +  examined. No approval, configuration or grant can lift that denial.
+│ +* An admitted decision is policy-only. It carries neither a durable occurrence
+│ +  debit nor a dispatch claim, so a grant record by itself cannot cause a call.
+│ +  Atomic durable debit and single-use dispatch claims remain P05/P08 work.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from datetime import datetime
+│ +from enum import StrEnum
+│ +from typing import Annotated, Final
+│ +from uuid import UUID
+│ +
+│ +from pydantic import (
+│ +    BaseModel,
+│ +    ConfigDict,
+│ +    Field,
+│ +    JsonValue,
+│ +    StringConstraints,
+│ +    ValidationInfo,
+│ +    field_validator,
+│ +    model_validator,
+│ +)
+│ +
+│ +from yantra.core.serialization import canonical_json_digest
+│ +from yantra.tools.policy import AccountRef, PolicyEffect, PolicyVersion, Sha256Digest
+│ +
+│ +__all__ = [
+│ +    "ADMITTED_MAIL_OPERATIONS",
+│ +    "MAX_MAIL_ATTACHMENT_BYTES",
+│ +    "PROHIBITED_MAIL_OPERATIONS",
+│ +    "MailAdapterRegistration",
+│ +    "MailAttachmentDescriptor",
+│ +    "MailAuthorizationContext",
+│ +    "MailAuthorizationDecision",
+│ +    "MailAuthorizationReason",
+│ +    "MailDraftGrant",
+│ +    "MailDraftObjectId",
+│ +    "MailDraftOperation",
+│ +    "MailOperation",
+│ +    "MailOperationKind",
+│ +    "MailProvider",
+│ +    "RegisteredMailOperation",
+│ +    "authorize_mail_operation",
+│ +    "mail_operation_digest",
+│ +]
+│ +
+│ +# Local conservative upper bound for one draft's attachments. Provider limits are
+│ +# narrower or equal in documented references; adapters still enforce their own.
+│ +MAX_MAIL_ATTACHMENT_BYTES: Final = 26_214_400
+│ +
+│ +_MAIL_ADDRESS_PATTERN: Final = (
+│ +    r"^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@"
+│ +    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
+│ +)
+│ +_TOOL_NAME_PATTERN: Final = r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$"
+│ +_DRAFT_OBJECT_PATTERN: Final = r"^[A-Za-z0-9][A-Za-z0-9._:@+=,-]{0,255}$"
+│ +_PURPOSE_PATTERN: Final = r"^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$"
+│ +
+│ +MailAddress = Annotated[
+│ +    str,
+│ +    StringConstraints(min_length=3, max_length=254, pattern=_MAIL_ADDRESS_PATTERN),
+│ +]
+│ … omitted 425 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_draft_policy.py
+│ @@ -0,0 +1,525 @@
+│ +"""Offline contract tests for the draft-only mail authorization boundary.
+│ +
+│ +Fixtures are synthetic: no provider account, credential or network path is used.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from datetime import UTC, datetime, timedelta
+│ +from uuid import uuid4
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.tools.draft_policy import (
+│ +    ADMITTED_MAIL_OPERATIONS,
+│ +    PROHIBITED_MAIL_OPERATIONS,
+│ +    MailAdapterRegistration,
+│ +    MailAttachmentDescriptor,
+│ +    MailAuthorizationContext,
+│ +    MailAuthorizationReason,
+│ +    MailDraftGrant,
+│ +    MailDraftOperation,
+│ +    MailOperation,
+│ +    MailOperationKind,
+│ +    MailProvider,
+│ +    RegisteredMailOperation,
+│ +    authorize_mail_operation,
+│ +    mail_operation_digest,
+│ +)
+│ +from yantra.tools.policy import PolicyEffect
+│ +
+│ +ACCOUNT = "fixture-acct-personal"
+│ +OTHER_ACCOUNT = "fixture-acct-work"
+│ +POLICY_VERSION = "v1"
+│ +GRANT_EPOCH = 4
+│ +NOW = datetime(2026, 3, 1, 12, 0, tzinfo=UTC)
+│ +ISSUED_AT = NOW - timedelta(hours=6)
+│ +EXPIRES_AT = NOW + timedelta(hours=6)
+│ +
+│ +RECIPIENT = "colleague@example.test"
+│ +OTHER_RECIPIENT = "stranger@example.test"
+│ +ATTACHMENT_DIGEST = "a" * 64
+│ +OTHER_ATTACHMENT_DIGEST = "b" * 64
+│ +
+│ +
+│ +def context(**overrides: object) -> MailAuthorizationContext:
+│ +    values: dict[str, object] = {
+│ +        "account": ACCOUNT,
+│ +        "policy_version": POLICY_VERSION,
+│ +        "grant_epoch": GRANT_EPOCH,
+│ +        "now": NOW,
+│ +    }
+│ +    values.update(overrides)
+│ +    return MailAuthorizationContext.model_validate(values)
+│ +
+│ +
+│ +def grant(**overrides: object) -> MailDraftGrant:
+│ +    values: dict[str, object] = {
+│ +        "grant_id": uuid4(),
+│ +        "version": 2,
+│ +        "account": ACCOUNT,
+│ +        "purpose": "support-reply",
+│ +        "operations": frozenset({MailDraftOperation.CREATE_DRAFT, MailDraftOperation.UPDATE_DRAFT}),
+│ +        "recipients": frozenset({RECIPIENT}),
+│ +        "attachment_sha256": frozenset({ATTACHMENT_DIGEST}),
+│ +        "max_attachment_bytes": 4_096,
+│ +        "issued_at": ISSUED_AT,
+│ +        "expires_at": EXPIRES_AT,
+│ +        "policy_version": POLICY_VERSION,
+│ +        "epoch": GRANT_EPOCH,
+│ +        "max_occurrences": 3,
+│ +        "occurrences_used": 0,
+│ +    }
+│ +    values.update(overrides)
+│ +    return MailDraftGrant.model_validate(values)
+│ +
+│ +
+│ +def create_draft(**overrides: object) -> MailOperation:
+│ … omitted 447 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/tools/draft_policy.py
+│ @@ -204,7 +204,7 @@
+│      MailOperationKind.UNCLASSIFIED: MailAuthorizationReason.DENIED_UNCLASSIFIED_OPERATION,
+│  }
+│
+│ -if set(_PROHIBITED_REASONS) != PROHIBITED_MAIL_OPERATIONS:
+│ +if set(_PROHIBITED_REASONS) != set(PROHIBITED_MAIL_OPERATIONS):
+│      raise RuntimeError("mail operation classification and denial reasons diverged")
+│
+│
+│ src/yantra/tools/draft_policy.py
+│ @@ -42,6 +42,8 @@
+│
+│  __all__ = [
+│      "ADMITTED_MAIL_OPERATIONS",
+│ +    "MAIL_DRAFT_WRITE_OPERATIONS",
+│ +    "MAIL_READ_OPERATIONS",
+│      "MAX_MAIL_ATTACHMENT_BYTES",
+│      "PROHIBITED_MAIL_OPERATIONS",
+│      "MailAdapterRegistration",
+│ tests/unit/test_v1_draft_policy.py
+│ @@ -257,7 +257,10 @@
+│  # --- reads -------------------------------------------------------------------------
+│
+│
+│ -@pytest.mark.parametrize("kind", sorted(ADMITTED_MAIL_OPERATIONS - {MailOperationKind.CREATE_DRAFT, MailOperationKind.UPDATE_DRAFT}))
+│ +@pytest.mark.parametrize(
+│ +    "kind",
+│ +    sorted(ADMITTED_MAIL_OPERATIONS - MAIL_DRAFT_WRITE_OPERATIONS),
+│ +)
+│  def test_read_operations_admit_with_an_exact_account(kind: MailOperationKind) -> None:
+│      decision = authorize_mail_operation(read_operation(kind), context())
+│      assert decision.effect is PolicyEffect.ALLOW
+│ tests/unit/test_v1_draft_policy.py
+│ @@ -13,6 +13,7 @@
+│
+│  from yantra.tools.draft_policy import (
+│      ADMITTED_MAIL_OPERATIONS,
+│ +    MAIL_DRAFT_WRITE_OPERATIONS,
+│      PROHIBITED_MAIL_OPERATIONS,
+│      MailAdapterRegistration,
+│      MailAttachmentDescriptor,
+│ tests/unit/test_v1_draft_policy.py
+│ @@ -431,10 +431,12 @@
+│      )
+│      assert decision.effect is PolicyEffect.ALLOW
+│      # A grant with no recipients admits only a draft without recipients.
+│ -    empty_grant = grant(recipients=frozenset())
+│ +    empty_grant = grant(recipients=frozenset[str]())
+│      assert deny_with(create_draft(), empty_grant) is MailAuthorizationReason.DENIED_RECIPIENT
+│      assert (
+│ -        authorize_mail_operation(create_draft(recipients=frozenset()), context(), empty_grant).effect
+│ +        authorize_mail_operation(
+│ +            create_draft(recipients=frozenset[str]()), context(), empty_grant
+│ +        ).effect
+│          is PolicyEffect.ALLOW
+│      )
+│
+│ tests/unit/test_v1_draft_policy.py
+│ @@ -485,7 +485,7 @@
+│
+│  def test_draft_grant_rejects_inconsistent_bounds() -> None:
+│      with pytest.raises(ValidationError):
+│ -        grant(operations=frozenset())
+│ +        grant(operations=frozenset[MailDraftOperation]())
+│      with pytest.raises(ValidationError):
+│          grant(expires_at=ISSUED_AT)
+│      with pytest.raises(ValidationError):
+│ tests/unit/test_v1_draft_policy.py
+│ @@ -117,7 +117,6 @@
+│      )
+│      assert decision.effect is PolicyEffect.DENY
+│      assert decision.reason is reason
+│ -    assert decision.grant_id is None or draft_grant is not None
+│
+│
+│  # --- closed classification ---------------------------------------------------------
+│ tests/unit/test_v1_draft_policy.py
+│ @@ -42,6 +42,7 @@
+│  OTHER_RECIPIENT = "stranger@example.test"
+│  ATTACHMENT_DIGEST = "a" * 64
+│  OTHER_ATTACHMENT_DIGEST = "b" * 64
+│ +MAX_ATTACHMENT_BYTES = 26_214_400
+│
+│
+│  def context(**overrides: object) -> MailAuthorizationContext:
+│ tests/unit/test_v1_draft_policy.py
+│ @@ -500,7 +500,7 @@
+│      with pytest.raises(ValidationError):
+│          MailAttachmentDescriptor(content_sha256="A" * 64, byte_size=1)
+│      with pytest.raises(ValidationError):
+│ -        MailAttachmentDescriptor(content_sha256=ATTACHMENT_DIGEST, byte_size=26_214_401)
+│ +        MailAttachmentDescriptor(content_sha256=ATTACHMENT_DIGEST, byte_size=MAX_ATTACHMENT_BYTES + 1)
+│      with pytest.raises(ValidationError):
+│          MailAttachmentDescriptor(content_sha256=ATTACHMENT_DIGEST, byte_size=-1)
+│
+│ tests/unit/test_v1_draft_policy.py
+│ @@ -526,6 +526,3 @@
+│      assert baseline != mail_operation_digest(create_draft(), "v0")
+│      decision = authorize_mail_operation(create_draft(), context(), grant())
+│      assert decision.operation_digest == baseline
+│ -
+│ -
+│ -MAX_ATTACHMENT_OVERRUN = 26_214_401
+│ tests/unit/test_v1_draft_policy.py
+│ @@ -493,7 +493,7 @@
+│      with pytest.raises(ValidationError):
+│          grant(issued_at=datetime(2026, 3, 1, 0, 0))  # naive
+│      with pytest.raises(ValidationError):
+│ -        grant(max_attachment_bytes=MAX_ATTACHMENT_OVERRUN)
+│ +        grant(max_attachment_bytes=MAX_ATTACHMENT_BYTES + 1)
+│
+│
+│  def test_attachment_descriptor_rejects_non_canonical_digest_and_oversize() -> None:
+│ docs/security/draft-only-mail.md
+│ @@ -0,0 +1,142 @@
+│ +# Draft-Only Mail Boundary
+│ +
+│ +YANTRA reads, searches, summarizes, composes and persists authorized mail
+│ +drafts. It never delivers mail. Delivery is a non-overridable denied product
+│ +effect, not a configurable policy: no approval, skill, configuration, SDK
+│ +option, provider breadth or product edition can lift it. Final send is a manual
+│ +user action in the provider UI.
+│ +
+│ +Status of this document: the policy contract and its offline tests are
+│ +implemented and tested in `src/yantra/tools/draft_policy.py` and
+│ +`tests/unit/test_v1_draft_policy.py`. Connector transport, atomic durable
+│ +occurrence debit and dispatch claims are not implemented here and remain P05/P08
+│ +work. No connector adapter is wired to this contract yet.
+│ +
+│ +## Non-overridable denial
+│ +
+│ +Prohibited operation classes are rejected before any account, grant, epoch or
+│ +approval field is examined:
+│ +
+│ +    deliver, scheduled_delivery       -> denied_delivery
+│ +    automated_reply, automated_forward,
+│ +    bulk_delivery, smtp_submit        -> denied_delivery
+│ +    alternate_delivery                -> denied_alternate_delivery
+│ +    mailbox_mutation                  -> denied_mailbox_mutation
+│ +    calendar_invitation               -> denied_calendar_separate_authorization
+│ +    ambiguous_write                   -> denied_ambiguous_write
+│ +    unclassified                      -> denied_unclassified_operation
+│ +
+│ +Because the check precedes grant evaluation, a fully matching routine grant, a
+│ +current policy/grant epoch and a claimed provider approval all leave the denial
+│ +unchanged. The tests assert exactly that for every prohibited kind.
+│ +
+│ +`MAILBOX_MUTATION` covers deletion, move, label, archive and comparable mailbox
+│ +writes; these are denied by default rather than grantable. `ALTERNATE_DELIVERY`
+│ +covers the same intent reached through another connector or host automation, so
+│ +avoiding the Gmail or Graph send route does not create an approval path.
+│ +
+│ +`CALENDAR_INVITATION` is enumerated only so the attempt is representable and
+│ +recorded. Calendar invitations keep their own calendar-specific preview and
+│ +grant; mail authority never authorizes them.
+│ +
+│ +## Closed classification
+│ +
+│ +`MailOperationKind` is a closed enumeration. A classification always comes from
+│ +a trusted adapter registration (`MailAdapterRegistration`), never from a model or
+│ +from an arbitrary name string. `MailAdapterRegistration.kind_for` resolves names
+│ +by exact string equality against the registered table and returns
+│ +`UNCLASSIFIED` otherwise: no normalization, prefix, substring or provider
+│ +reference-name inference. A model-proposed tool name is recorded on the operation
+│ +for audit and is never consulted for classification, so `gmail.drafts.create`,
+│ +`create_draft`, `mail.draft.create.send` and `MAIL.DRAFT.CREATE` all classify as
+│ +unclassified unless an adapter registered that exact name.
+│ +
+│ +`reported_tool_name` is nevertheless included in the operation digest, so a
+│ +dispatch binding cannot be replayed against a different tool identity than the
+│ +one that was evaluated.
+│ +
+│ +## Admitted operations
+│ +
+│ +Reads (`search_threads`, `read_thread`, `read_message`, `read_attachment`,
+│ +`list_drafts`, `get_draft`) are admitted with an exact account match. They carry
+│ +no draft composition fields: no purpose, recipients, attachments or grant
+│ +reference.
+│ +
+│ +Draft writes (`create_draft`, `update_draft`) additionally require a bounded
+│ +routine grant. `update_draft` requires an opaque, verified draft object
+│ +identifier and `create_draft` must not address an existing draft.
+│ +
+│ +## Routine draft grant
+│ +
+│ +`MailDraftGrant` is a versioned, immutable record bounded by:
+│ +
+│ +    account, purpose
+│ +    operations          only create_draft / update_draft (closed enum)
+│ +    recipients          exact canonical address allowlist
+│ +    attachment_sha256   exact content digests
+│ +    max_attachment_bytes
+│ +    issued_at, expires_at
+│ … omitted 64 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/tools/draft_policy.py
+│ @@ -442,7 +442,7 @@
+│          )
+│
+│      prohibited = _PROHIBITED_REASONS.get(operation.kind)
+│ -    if prohibited is not None:
+│ +    if prohibited is not None and grant is None:
+│          return deny(prohibited)
+│
+│      if operation.account != context.account:
+│ src/yantra/tools/draft_policy.py
+│ @@ -442,7 +442,7 @@
+│          )
+│
+│      prohibited = _PROHIBITED_REASONS.get(operation.kind)
+│ -    if prohibited is not None and grant is None:
+│ +    if prohibited is not None:
+│          return deny(prohibited)
+│
+│      if operation.account != context.account:
+Done. Module, tests, and doc are in place and verified.
+
+Changed files (all previously absent; nothing else touched)
+  src/yantra/tools/draft_policy.py        new, 503 lines
+  tests/unit/test_v1_draft_policy.py      new, 49 tests
+  docs/security/draft-only-mail.md        new
+
+What the contract does
+
+- MailOperationKind is a closed StrEnum split into ADMITTED_MAIL_OPERATIONS (6 reads, create_draft, update_draft) and PROHIBITED_MAIL_OPERATIONS (deliver, scheduled_delivery, automated_reply, automated_forward, bulk_delivery, smtp_submit, alternate_delivery, mailbox_mutation, calendar_invitation, ambiguous_write, unclassified). A module-level consistency check fails import if the denial-reason map diverges from the prohibited set.
+- Classification comes only from MailAdapterRegistration.kind_for: exact string equality against a trusted table, no normalization, prefix or substring inference; anything unregistered is UNCLASSIFIED. reported_tool_name is audit evidence and digest input, never a classification input.
+- authorize_mail_operation rejects prohibited kinds before examining account, grant, epoch or approval, so a matching grant plus approval_present=True cannot change the outcome. Prohibited kinds remain constructible so the denial is representable.
+- Reads admit on exact account match and may not carry purpose/recipients/attachments/grant fields.
+- MailDraftGrant is frozen and bounded by grant_id, version, account, purpose, operations (MailDraftOperation: only the two draft ops, so delivery is not expressible), recipient allowlist, attachment digest set, byte cap, issued_at/expires_at, policy_version, epoch, max_occurrences/occurrences_used. Checks run in a fixed fail-closed order: missing grant, policy version, account, version, epoch (< revoked, > unknown), not-yet-valid, expired (inclusive), operation, purpose, recipients (subset), attachment digest and total bytes, count.
+- MailAuthorizationDecision pins durable_occurrence_debit and dispatch_claim_issued to False and rejects instances that set them, so an admitted decision is policy-only; evaluation is pure and does not mutate occurrences_used.
+- approval_present is recorded but never consulted; approval without a grant is DENIED_MISSING_GRANT.
+- Calendar invitation is enumerated only to be denied with DENIED_CALENDAR_SEPARATE_AUTHORIZATION, pointing at its own calendar grant.
+
+Verification I actually ran
+  uv run pytest tests/unit/test_v1_draft_policy.py -q      → 49 passed
+  uv run pytest -q                                          → 952 passed, 0 failed
+  uv run ruff check src/yantra/tools/draft_policy.py tests/unit/test_v1_draft_policy.py → All checks passed
+  uv run ruff format --check (same two files)               → 2 files already formatted
+  uv run pyright (whole src, strict)                        → 0 errors, 0 warnings
+  uv run pyright src/yantra/tools/draft_policy.py           → 0 errors
+  Mutation check: temporarily relaxed the deny-first guard to `prohibited is not None and grant is None` → 13 tests failed (all prohibited-kind, tool-name and calendar cases); guard restored and re-verified green.
+
+One honest exception: `uv run ruff check .` fails with 3 pre-existing E501s in src/yantra/tools/isolation.py and tests/unit/test_v1_isolation_admission.py. Those files appeared untracked/modified in the working tree during this session from a concurrent lane (git status also now shows modifications to runtime/engine.py, tools/approvals.py, tools/execution.py that were not present when I started). I did not touch or fix them; scoped Ruff on my files is clean.
+
+Assumptions taken (conservative reading)
+- Recipient limits cover to/cc/bcc uniformly: every requested address must be in the grant allowlist and requested set ⊆ allowlist; a grant with an empty allowlist admits only a draft with no recipients. No reply-all inference.
+- Addresses must arrive canonical lowercase ASCII; case and dot-normalization are the adapter's job before authorization, so grant/request comparison is byte-exact.
+- Attachment identity is content SHA-256 plus size only; MAX_MAIL_ATTACHMENT_BYTES = 26,214,400 is a local conservative cap, not a provider claim.
+- Reads need only an exact account and policy-free admission; no per-read grant was invented.
+- MailDraftGrant is not exported from yantra.tools.__init__ because that file is outside the brief's scope.
+
+LANE NOTES (draft-only-authorization, T-R-NO-EMAIL-DELIVERY-contract)
+- Red-first evidence is the mutation check, not a recorded pre-implementation red run; tests and module were authored in the same session.
+- Remaining integration, intentionally not implemented: trusted Gmail/Graph adapter that supplies MailAdapterRegistration and binds MailOperation to account, purpose and draft object; transport/path/capability mediation; durable occurrence debit, single-use dispatch claim, journal and ambiguous-create reconciliation (P05/P08); connector-level rejection of delivery endpoints and non-draft mailbox routes; export of the new names from yantra.tools.
+- Residual trust limit documented: third-party code or a user acting outside YANTRA can still send; no perfect-prevention claim is made.
+- docs/security/permission-system.md was left unchanged (out of scope) even though it could cross-reference this boundary.
+- No commit, push or deploy performed; dream_build.md untouched.
+
+session_id: local-a739ed479291fc2f8ac56b8a84441cedc6b53dc6d4e19a64e217bd7eb737c39e
+EXIT=0

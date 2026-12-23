@@ -1,0 +1,319 @@
+FORCE lane multi-agent fresh session (new lane)
+│ src/yantra/agents/factory.py
+│ @@ -0,0 +1,281 @@
+│ +"""Dynamic specialist agent definitions validated against trusted templates.
+│ +
+│ +Implements the bounded agent-factory portion of dream_build.md §16.1, §16.3 and
+│ +§16.4: candidates proposed by a root agent are validated against operator-owned
+│ +templates and parent authority, never creating tool handlers, accounts or
+│ +credentials. Execution, delegation joining and cancellation live elsewhere.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import json
+│ +from collections.abc import Mapping
+│ +from typing import Annotated, Any, Literal
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator
+│ +
+│ +ID_PATTERN = r"^[a-z][a-z0-9_.-]{0,63}$"
+│ +MAX_ITEMS = 64
+│ +MAX_OUTPUT_SCHEMA_BYTES = 16 * 1024
+│ +MAX_DEPTH = 16
+│ +MAX_BUDGET_VALUE = 1_000_000_000
+│ +
+│ +Ident = Annotated[str, Field(pattern=ID_PATTERN)]
+│ +BoundedInt = Annotated[int, Field(ge=0, le=MAX_BUDGET_VALUE)]
+│ +DepthInt = Annotated[int, Field(ge=0, le=MAX_DEPTH)]
+│ +ModelName = Annotated[str, Field(min_length=1, max_length=200)]
+│ +
+│ +
+│ +class AgentFactoryError(Exception):
+│ +    """Base error for agent factory validation failures."""
+│ +
+│ +
+│ +class UnknownAgentTemplateError(AgentFactoryError):
+│ +    """Raised when a candidate references a template that is not configured."""
+│ +
+│ +
+│ +class AgentCandidateRejectedError(AgentFactoryError):
+│ +    """Raised when a proposed specialist exceeds trusted authority or policy."""
+│ +
+│ +
+│ +class AgentDepthLimitError(AgentCandidateRejectedError):
+│ +    """Raised when allocating a child would exceed maximum delegation depth."""
+│ +
+│ +
+│ +def _validate_collection(value: frozenset[str]) -> frozenset[str]:
+│ +    if len(value) > MAX_ITEMS:
+│ +        raise ValueError(f"collection exceeds {MAX_ITEMS} entries")
+│ +    return value
+│ +
+│ +
+│ +def _canonical_json(value: Any) -> str:
+│ +    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+│ +
+│ +
+│ +def _bounded_output_schema(value: dict[str, Any]) -> dict[str, Any]:
+│ +    try:
+│ +        serialized = _canonical_json(value)
+│ +    except (TypeError, ValueError) as exc:
+│ +        raise ValueError("output_schema must be JSON-serializable") from exc
+│ +    if len(serialized.encode("utf-8")) > MAX_OUTPUT_SCHEMA_BYTES:
+│ +        raise ValueError("output_schema exceeds 16KiB")
+│ +    return value
+│ +
+│ +
+│ +class AgentBudget(BaseModel):
+│ +    """Finite resource envelope for one logical agent."""
+│ +
+│ +    model_config = ConfigDict(frozen=True, extra="forbid")
+│ +
+│ +    max_steps: BoundedInt
+│ +    max_model_attempts: BoundedInt
+│ +    max_tool_attempts: BoundedInt
+│ +    max_cost_micros: BoundedInt
+│ +    max_parallel: BoundedInt
+│ +    max_depth: DepthInt
+│ +
+│ +
+│ … omitted 203 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/agents/__init__.py
+│ @@ -0,0 +1,27 @@
+│ +"""Bounded multi-agent definitions and dynamic specialist factory."""
+│ +
+│ +from yantra.agents.factory import (
+│ +    AgentBudget,
+│ +    AgentCandidate,
+│ +    AgentCandidateRejectedError,
+│ +    AgentDefinition,
+│ +    AgentDepthLimitError,
+│ +    AgentFactory,
+│ +    AgentFactoryError,
+│ +    AgentTemplate,
+│ +    ParentAuthority,
+│ +    UnknownAgentTemplateError,
+│ +)
+│ +
+│ +__all__ = [
+│ +    "AgentBudget",
+│ +    "AgentCandidate",
+│ +    "AgentCandidateRejectedError",
+│ +    "AgentDefinition",
+│ +    "AgentDepthLimitError",
+│ +    "AgentFactory",
+│ +    "AgentFactoryError",
+│ +    "AgentTemplate",
+│ +    "ParentAuthority",
+│ +    "UnknownAgentTemplateError",
+│ +]
+│ tests/unit/test_v1_agent_factory.py
+│ @@ -0,0 +1,207 @@
+│ +"""Tests for the dynamic specialist agent factory (dream_build §16.1-16.4)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.agents import (
+│ +    AgentBudget,
+│ +    AgentCandidate,
+│ +    AgentCandidateRejectedError,
+│ +    AgentDepthLimitError,
+│ +    AgentFactory,
+│ +    AgentTemplate,
+│ +    ParentAuthority,
+│ +    UnknownAgentTemplateError,
+│ +)
+│ +
+│ +
+│ +def _budget(**overrides: int) -> AgentBudget:
+│ +    values = {
+│ +        "max_steps": 10,
+│ +        "max_model_attempts": 5,
+│ +        "max_tool_attempts": 20,
+│ +        "max_cost_micros": 1000,
+│ +        "max_parallel": 2,
+│ +        "max_depth": 4,
+│ +    }
+│ +    values.update(overrides)
+│ +    return AgentBudget(**values)
+│ +
+│ +
+│ +def _template(**overrides: object) -> AgentTemplate:
+│ +    values: dict[str, object] = {
+│ +        "template_id": "mail-triage",
+│ +        "version": "1.0.0",
+│ +        "role": "triage",
+│ +        "instructions_ref": "instructions://mail-triage",
+│ +        "allowed_models": ("provider/balanced",),
+│ +        "allowed_tools": frozenset({"mail.read", "mail.draft"}),
+│ +        "allowed_skills": frozenset({"summarize"}),
+│ +        "allowed_scopes": frozenset({"mail:read"}),
+│ +        "policy_ref": "policy://default",
+│ +        "max_budget": _budget(),
+│ +    }
+│ +    values.update(overrides)
+│ +    return AgentTemplate(**values)  # type: ignore[arg-type]
+│ +
+│ +
+│ +def _candidate(**overrides: object) -> AgentCandidate:
+│ +    values: dict[str, object] = {
+│ +        "role": "triage",
+│ +        "instructions_ref": "instructions://mail-triage",
+│ +        "model_preference": "provider/balanced",
+│ +        "requested_tools": frozenset({"mail.read"}),
+│ +        "requested_skills": frozenset({"summarize"}),
+│ +        "requested_scopes": frozenset({"mail:read"}),
+│ +        "output_schema": {"type": "object", "properties": {"summary": {"type": "string"}}},
+│ +        "estimated_budget": _budget(max_steps=4),
+│ +    }
+│ +    values.update(overrides)
+│ +    return AgentCandidate(**values)  # type: ignore[arg-type]
+│ +
+│ +
+│ +def _parent(**overrides: object) -> ParentAuthority:
+│ +    values: dict[str, object] = {
+│ +        "tools": frozenset({"mail.read", "mail.draft"}),
+│ +        "skills": frozenset({"summarize"}),
+│ +        "scopes": frozenset({"mail:read"}),
+│ +        "models": frozenset({"provider/balanced"}),
+│ +        "remaining_budget": _budget(),
+│ +        "depth": 0,
+│ +    }
+│ +    values.update(overrides)
+│ +    return ParentAuthority(**values)  # type: ignore[arg-type]
+│ +
+│ +
+│ +def _factory(**overrides: object) -> AgentFactory:
+│ … omitted 129 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/multi-agent.md
+│ @@ -0,0 +1,27 @@
+│ +# Multi-Agent
+│ +
+│ +## Implemented
+│ +
+│ +The dynamic specialist agent factory (`src/yantra/agents/factory.py`, milestone §16.1/§16.3/§16.4) validates candidate specialist definitions against trusted operator templates and parent authority:
+│ +
+│ +- `AgentBudget` — finite, frozen bounds (`max_steps`, `max_model_attempts`, `max_tool_attempts`, `max_cost_micros`, `max_parallel`, `max_depth` ≤ 16).
+│ +- `AgentTemplate` — trusted operator configuration: role, instructions reference (plus optional allow-list), allowed models/tools/skills/scopes, policy reference and maximum budget.
+│ +- `AgentCandidate` — untrusted proposal carrying role, instructions_ref, model preference, requested tools/skills/scopes, bounded JSON `output_schema` (≤ 16 KiB) and estimated budget.
+│ +- `AgentDefinition` — immutable validated result with intersect-granted tools/skills/scopes, clamped budget and deterministic SHA-256 `digest` over canonical JSON.
+│ +- `AgentFactory` — rejects unknown templates, depth overflow, disallowed models/instructions and out-of-authority requests (mode `reject`), or drops out-of-authority items (mode `reduce`) while rejecting definitions left with no tools or skills.
+│ +
+│ +Effective authority is always the intersection of template allowance, parent authority and candidate request. The factory never creates tool handlers, accounts, credentials or infrastructure.
+│ +
+│ +## Planned
+│ +
+│ +- Task decomposition proposal flow, delegation records and atomic parent budget reservation (§16.2, §16.4).
+│ +- Child joining, cancellation propagation and unknown-effect reconciliation (§16.5).
+│ +- Admission integration with the shared scheduler queue.
+│ +
+│ +## Error handling
+│ +
+│ +`AgentFactoryError` is the base error; `UnknownAgentTemplateError`, `AgentCandidateRejectedError` and `AgentDepthLimitError` signal specific rejections. Messages are generic and never echo rejected capability names.
+│ +
+│ +## Security considerations
+│ +
+│ +Candidates are treated as untrusted proposals: they cannot invent executable handlers, accounts or permissions, cannot select models outside both template and parent authority, and cannot supply free-text instructions. Credentials and account handles are never part of a definition.
+│ src/yantra/agents/factory.py
+│ @@ -22,6 +22,9 @@
+│  MAX_BUDGET_VALUE = 1_000_000_000
+│
+│  Ident = Annotated[str, Field(pattern=ID_PATTERN)]
+│ +VersionId = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_.-]{0,31}$")]
+│ +RefId = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_.:/-]{0,127}$")]
+│ +ScopeId = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_.:-]{0,63}$")]
+│  BoundedInt = Annotated[int, Field(ge=0, le=MAX_BUDGET_VALUE)]
+│  DepthInt = Annotated[int, Field(ge=0, le=MAX_DEPTH)]
+│  ModelName = Annotated[str, Field(min_length=1, max_length=200)]
+│ src/yantra/agents/factory.py
+│ @@ -85,15 +85,15 @@
+│      model_config = ConfigDict(frozen=True, extra="forbid")
+│
+│      template_id: Ident
+│ -    version: Ident
+│ +    version: VersionId
+│      role: Ident
+│ -    instructions_ref: Ident
+│ +    instructions_ref: RefId
+│      allowed_models: tuple[ModelName, ...] = Field(min_length=1, max_length=MAX_ITEMS)
+│      allowed_tools: frozenset[Ident]
+│      allowed_skills: frozenset[Ident]
+│ -    allowed_scopes: frozenset[Ident]
+│ -    allowed_instructions_refs: frozenset[Ident] = frozenset()
+│ -    policy_ref: Ident
+│ +    allowed_scopes: frozenset[ScopeId]
+│ +    allowed_instructions_refs: frozenset[RefId] = frozenset()
+│ +    policy_ref: RefId
+│      max_budget: AgentBudget
+│
+│      @field_validator(
+│ src/yantra/agents/factory.py
+│ @@ -110,11 +110,11 @@
+│      model_config = ConfigDict(frozen=True, extra="forbid")
+│
+│      role: Ident
+│ -    instructions_ref: Ident
+│ +    instructions_ref: RefId
+│      model_preference: ModelName
+│      requested_tools: frozenset[Ident] = frozenset()
+│      requested_skills: frozenset[Ident] = frozenset()
+│ -    requested_scopes: frozenset[Ident] = frozenset()
+│ +    requested_scopes: frozenset[ScopeId] = frozenset()
+│      output_schema: dict[str, Any] = Field(default_factory=dict)
+│      estimated_budget: AgentBudget
+│
+│ src/yantra/agents/factory.py
+│ @@ -136,7 +136,7 @@
+│
+│      tools: frozenset[Ident]
+│      skills: frozenset[Ident]
+│ -    scopes: frozenset[Ident]
+│ +    scopes: frozenset[ScopeId]
+│      models: frozenset[ModelName]
+│      remaining_budget: AgentBudget
+│      depth: DepthInt
+│ src/yantra/agents/factory.py
+│ @@ -154,14 +154,14 @@
+│
+│      definition_id: Ident
+│      template_id: Ident
+│ -    template_version: Ident
+│ +    template_version: VersionId
+│      role: Ident
+│ -    instructions_ref: Ident
+│ +    instructions_ref: RefId
+│      model: ModelName
+│      tools: frozenset[Ident]
+│      skills: frozenset[Ident]
+│ -    scopes: frozenset[Ident]
+│ -    policy_ref: Ident
+│ +    scopes: frozenset[ScopeId]
+│ +    policy_ref: RefId
+│      budget: AgentBudget
+│      output_schema: dict[str, Any]
+│      digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+│ tests/unit/test_v1_agent_factory.py
+│ @@ -198,7 +198,7 @@
+│              output_schema={"description": "x" * (16 * 1024 + 1)},
+│          )
+│      with pytest.raises(ValidationError):
+│ -        _candidate(requested_tools=frozenset(f"tool{i}" for i in range(65)))
+│ +        _candidate(requested_tools=frozenset({f"tool{i}" for i in range(65)}))
+│      with pytest.raises(ValidationError):
+│          _budget(max_depth=17)
+│      with pytest.raises(ValidationError):
+Created src/yantra/agents/__init__.py, src/yantra/agents/factory.py, tests/unit/test_v1_agent_factory.py, docs/architecture/multi-agent.md. 11/11 factory tests pass; ruff check, ruff format --check, pyright all clean. No commits made; dream_build.md untouched.
+
+LANE NOTES:
+- Non-role identifiers use broader patterns than role/ids: ScopeId allows ":", RefId allows ":"/"//", VersionId allows leading digits ("1.0.0"); role/template_id/definition_id/tools/skills keep ^[a-z][a-z0-9_.-]{0,63}$.
+- AgentTemplate gained optional allowed_instructions_refs (default empty) per brief's allow-list requirement.
+- Model rejection applies in both reject and reduce modes (no fallback model selection); zero tools AND zero skills rejected; depth overflow raises AgentDepthLimitError(AgentCandidateRejectedError).
+- definition_id derived deterministically as "def_" + digest[:24]; digest SHA-256 over sorted canonical JSON of effective definition.
+
+session_id: local-d10d9d1f11c659a398245e5f5755f13ececd964e5dfbb0e5ed429f45f65d3351
+EXIT=0

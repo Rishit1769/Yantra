@@ -1,0 +1,334 @@
+FORCE lane sqlite-persistence resuming local-df341bf9bec2d581fc2edff1a924b29cb4177a8eeaf6d70f8d2aa43c63fbe6b3
+↻ Resumed session local-df341bf9bec2d581fc2edff1a924b29cb4177a8eeaf6d70f8d2aa43c63fbe6b3 (1 user message, 98 total messages)
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -1840,22 +1840,23 @@
+│        the snapshot or in another later-only run;
+│      * carry each exact claim digest at most once, so one authorization is never
+│        fenced twice under different attempts.
+│ +    ``_require_post_backup_runs`` docstring update below.
+│      """
+│      expected_runs = {run.scope.run_id: run for run in inventory.runs}
+│ -    snapshot_effect_runs = {
+│ +    # Every effect id already spoken for maps to the one run that owns it. A
+│ +    # later-only run may add more attempt sequences for an effect it already
+│ +    # owns, but never claim an effect that belongs to the snapshot or to a
+│ +    # different later-only run: the disposition ledger is keyed per effect.
+│ +    effect_owner: dict[UUID, UUID] = {
+│          effect_id: run_id for run_id, run in expected_runs.items() for effect_id in run.effect_ids
+│      }
+│      snapshot_claims = {attempt.claim_digest for run in inventory.runs for attempt in run.unresolved}
+│ -    # Post-backup attempts already declared for a snapshot run own their effect
+│ -    # ids and claim digests too; a later-only run may not reclaim either.
+│ -    declared_effects = set(snapshot_effect_runs)
+│      for entry in evidence.runs:
+│          for attempt in entry.post_backup_attempts:
+│ -            declared_effects.add(attempt.effect_id)
+│ +            effect_owner.setdefault(attempt.effect_id, entry.bundle.scope.run_id)
+│              snapshot_claims.add(attempt.claim_digest)
+│      seen_runs: set[UUID] = set()
+│      seen_attempts: set[tuple[UUID, int]] = set()
+│ -    seen_effects: set[UUID] = declared_effects
+│      seen_claims: set[str] = snapshot_claims
+│      declared: list[RetainedPostBackupRun] = []
+│      for run in evidence.post_backup_runs:
+│ @@ -1881,11 +1882,17 @@
+│                      "retained evidence holds duplicate post-backup attempts"
+│                  )
+│              seen_attempts.add(key)
+│ -            if attempt.effect_id in seen_effects:
+│ +            owner = effect_owner.get(attempt.effect_id)
+│ +            if owner is None:
+│ +                effect_owner[attempt.effect_id] = run_id
+│ +            elif owner != run_id:
+│ +                if owner in expected_runs:
+│ +                    raise RestoreEvidenceRefused(
+│ +                        "a retained post-backup effect is already known to the restored snapshot"
+│ +                    )
+│                  raise RestoreEvidenceRefused(
+│ -                    "a retained post-backup effect is already known to the restored snapshot"
+│ +                    "a retained post-backup effect belongs to another post-backup run"
+│                  )
+│ -            seen_effects.add(attempt.effect_id)
+│              claim_digest = _require_digest(attempt.claim_digest, "claim digest")
+│              if claim_digest in seen_claims:
+│                  raise RestoreEvidenceRefused(
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -1836,11 +1836,11 @@
+│      later-only run must:
+│      * be owned by the authenticated principal;
+│      * be absent from the restored inventory and carry at least one attempt;
+│ -    * be declared once, with no attempt key or effect id that already appears in
+│ -      the snapshot or in another later-only run;
+│ +    * be declared once, with no duplicate attempt key and no effect id that
+│ +      belongs to the snapshot or to a different later-only run (several distinct
+│ +      attempt sequences for one effect inside the same run are allowed);
+│      * carry each exact claim digest at most once, so one authorization is never
+│        fenced twice under different attempts.
+│ -    ``_require_post_backup_runs`` docstring update below.
+│      """
+│      expected_runs = {run.scope.run_id: run for run in inventory.runs}
+│      # Every effect id already spoken for maps to the one run that owns it. A
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -1903,6 +1903,66 @@
+│      return tuple(sorted(declared, key=lambda item: str(item.scope.run_id)))
+│
+│
+│ +def _require_durable_scope_coverage(
+│ +    connection: sqlite3.Connection,
+│ +    *,
+│ +    inventory: RestoreSnapshotInventory,
+│ +    post_backup_runs: tuple[RetainedPostBackupRun, ...],
+│ +    marker: RestoreQuarantineMarker,
+│ +) -> None:
+│ +    """Refuse a bundle that would withdraw a scope already merged in this file.
+│ +
+│ +    The snapshot inventory cannot see the restore ledger, so a host that only
+│ +    reads the file would compute an inventory that a re-merge of live later-only
+│ +    runs also answers. Without this check a newer, fully attested bundle could
+│ +    omit a previously merged later-only run and quietly drop its claims and its
+│ +    ``outstanding`` entry. The durable scopes are read under the writer lock,
+│ +    before any mutation, and every scope that is not a snapshot run must still
+│ +    be declared with its exact owner/tenant/run.
+│ +    """
+│ +    if not _table_present(connection, _MERGE_TABLE):
+│ +        return
+│ +    rows = connection.execute(
+│ +        "SELECT owner_id, tenant_id, run_id, provenance_sha256, marker_digest"
+│ +        " FROM yantra_restore_evidence_merge"
+│ +    ).fetchall()
+│ +    inventory_scopes = {run.scope.run_id: run.scope for run in inventory.runs}
+│ +    declared_later = {run.scope.run_id: run.scope for run in post_backup_runs}
+│ +    for owner_text, tenant_text, run_text, provenance, marker_digest in rows:
+│ +        try:
+│ +            owner_id = UUID(str(owner_text))
+│ +            tenant_id = UUID(str(tenant_text))
+│ +            run_id = UUID(str(run_text))
+│ +        except (ValueError, TypeError) as exc:
+│ +            raise RestoreEvidenceRefused(
+│ +                "persisted restore merge rows are not readable"
+│ +            ) from exc
+│ +        if str(provenance) != marker.provenance_sha256:
+│ +            raise RestoreEvidenceConflict(
+│ +                "the restored file holds merge state from another restore provenance"
+│ +            )
+│ +        if str(marker_digest) != marker.marker_digest:
+│ +            raise RestoreEvidenceConflict(
+│ +                "the restored file holds merge state for another quarantine marker"
+│ +            )
+│ +        scope = inventory_scopes.get(run_id)
+│ +        if scope is not None:
+│ +            if scope.owner_id != owner_id or scope.tenant_id != tenant_id:
+│ +                raise RestoreEvidenceConflict(
+│ +                    "a previously merged snapshot scope no longer matches the inventory"
+│ +                )
+│ +            continue
+│ +        declared = declared_later.get(run_id)
+│ +        if declared is None:
+│ +            raise RestoreEvidenceConflict(
+│ +                "retained evidence cannot withdraw a previously merged post-backup run"
+│ +            )
+│ +        if declared.owner_id != owner_id or declared.tenant_id != tenant_id:
+│ +            raise RestoreEvidenceConflict(
+│ +                "retained evidence contradicts a previously merged post-backup scope"
+│ +            )
+│ +
+│ +
+│  def _outstanding_effects(
+│      evidence: RestoreReconciliationEvidence,
+│  ) -> tuple[OutstandingRestoreEffect, ...]:
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -2097,6 +2097,12 @@
+│      evidence_digest: str,
+│      now: datetime,
+│  ) -> RestoreReconciliationReport:
+│ +    _require_durable_scope_coverage(
+│ +        connection,
+│ +        inventory=inventory,
+│ +        post_backup_runs=post_backup_runs,
+│ +        marker=marker,
+│ +    )
+│      first_merge = False
+│      changed = False
+│      claim_count = 0
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -57,6 +57,7 @@
+│  )
+│  from yantra.storage.sqlite_restore_retained_evidence import (
+│      OutstandingRestoreEffect,
+│ +    RestoreEvidenceConflict,
+│      RestoreEvidenceRefused,
+│      RestoreReconciliationAttestation,
+│      RestoreReconciliationEvidence,
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -1267,6 +1267,119 @@
+│
+│
+│  @pytest.mark.asyncio
+│ +async def test_withdrawing_a_merged_post_backup_run_is_refused_atomically(
+│ +    tmp_path: Path,
+│ +) -> None:
+│ +    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+│ +    inventory = inspect_restore_effect_inventory(restore.path)
+│ +    later_run = RetainedPostBackupRun(
+│ +        scope=RecoveryEffectScope(owner_id=OWNER, tenant_id=TENANT, run_id=LATER.run),
+│ +        attempts=(_post_backup(LATER, DIGEST_D, attempt_sequence=1),),
+│ +    )
+│ +    full = _evidence(inventory, (_complete_run_a(restore),), post_backup_runs=(later_run,))
+│ +    first = _reconcile(restore, inventory, full)
+│ +    assert first.outstanding == (
+│ +        OutstandingRestoreEffect(
+│ +            scope=later_run.scope, effect_id=LATER.effect, unresolved_attempts=1
+│ +        ),
+│ +    )
+│ +
+│ +    # The snapshot inventory cannot see the retained ledger, so this bundle is
+│ +    # otherwise valid and fully attested. It must still not withdraw the merged
+│ +    # later-only run, and the refusal must leave every durable row untouched.
+│ +    omitted = _evidence(inventory, (_complete_run_a(restore),))
+│ +    with pytest.raises(RestoreEvidenceConflict, match="cannot withdraw"):
+│ +        _reconcile(restore, inventory, omitted)
+│ +
+│ +    assert _disposition(restore.path, LATER) == "reconciling"
+│ +    _assert_replay_denied(restore.path, LATER, DIGEST_D)
+│ +    assert inspect_quarantine_path(str(restore.path)) == restore.marker
+│ +    # The outstanding later-only effect is still reported, not silently empty.
+│ +    again = _reconcile(restore, inventory, full)
+│ +    assert again.outstanding == first.outstanding
+│ +    assert again.changed is False
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_post_backup_run_allows_distinct_attempts_for_one_effect(
+│ +    tmp_path: Path,
+│ +) -> None:
+│ +    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+│ +    inventory = inspect_restore_effect_inventory(restore.path)
+│ +    later_run = RetainedPostBackupRun(
+│ +        scope=RecoveryEffectScope(owner_id=OWNER, tenant_id=TENANT, run_id=LATER.run),
+│ +        attempts=(
+│ +            _post_backup(LATER, DIGEST_D, attempt_sequence=1),
+│ +            _post_backup(
+│ +                LATER,
+│ +                DIGEST_C,
+│ +                attempt_sequence=2,
+│ +                disposition=RetainedEffectDisposition.NO_EXTERNAL_REQUEST,
+│ +                kind=EvidenceKind.PRE_DISPATCH_FAILED,
+│ +                trusted=True,
+│ +            ),
+│ +        ),
+│ +    )
+│ +    evidence = _evidence(inventory, (_complete_run_a(restore),), post_backup_runs=(later_run,))
+│ +
+│ +    report = _reconcile(restore, inventory, evidence)
+│ +
+│ +    assert report.post_backup_run_count == 1
+│ +    assert report.post_backup_count == 2
+│ +    # One attempt is still ambiguous, so the effect stays outstanding.
+│ +    assert report.outstanding == (
+│ +        OutstandingRestoreEffect(
+│ +            scope=later_run.scope, effect_id=LATER.effect, unresolved_attempts=1
+│ +        ),
+│ +    )
+│ +    assert _disposition(restore.path, LATER) == "reconciling"
+│ +    _assert_replay_denied(restore.path, LATER, DIGEST_D, sequence=1)
+│ +    _assert_replay_denied(restore.path, LATER, DIGEST_C, sequence=2)
+│ +    await _assert_still_quarantined(restore.path, restore.marker)
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_same_effect_in_two_post_backup_runs_is_refused(tmp_path: Path) -> None:
+│ +    restore = await _quarantined_restore(tmp_path, (RUN_A,))
+│ +    inventory = inspect_restore_effect_inventory(restore.path)
+│ … omitted 41 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/sqlite-backup.md
+│ @@ -260,10 +260,17 @@
+│    session, run, task or effect row, so the file stays a faithful copy of the
+│    backup. A later-only run must belong to the authenticated principal, be
+│    absent from the snapshot, be declared once, carry at least one attempt, and
+│ -  not reuse a snapshot effect id, an attempt key or a claim digest. Any attempt
+│ -  still possibly completed leaves its effect `reconciling` and listed as
+│ -  outstanding. Tombstones for a later-only run are not merged here; artifact
+│ -  revocation remains a separate unit.
+│ +  not reuse a snapshot effect id, an attempt key or a claim digest. Several
+│ +  distinct attempt sequences for one effect inside the same run are allowed;
+│ +  the same effect id in a different run is refused, as is a duplicate exact
+│ +  attempt. Because the snapshot inventory cannot see the restore ledger, a
+│ +  newer bundle that omits a previously merged later-only run is refused as an
+│ +  attempted withdrawal: the durable merge scopes are re-read under the writer
+│ +  lock before any mutation, so a re-merge cannot drop claims or make the
+│ +  outstanding report falsely empty. Any attempt still possibly completed
+│ +  leaves its effect `reconciling` and listed as outstanding. Tombstones for a
+│ +  later-only run are not merged here; artifact revocation remains a separate
+│ +  unit.
+│  * `RestoreReconciliationAuthority` attests one exact
+│    `canonical_restore_reconciliation_digest` over the whole bundle and inventory.
+│    The verdict is sampled after the write lock is held. An absent authority, a
+│ docs/architecture/sqlite-backup.md
+│ @@ -375,6 +375,11 @@
+│  it refuses a later-only run from another owner, one duplicating a snapshot run,
+│  one reusing a snapshot effect id or claim digest, a duplicate declaration, an
+│  attempt-free declaration, and an attestation that echoes only the snapshot runs.
+│ +The later-only path also accepts several distinct attempt sequences for one
+│ +effect inside the same run while refusing the same effect in another run and a
+│ +duplicate exact attempt, and it refuses an otherwise valid attested bundle that
+│ +omits an already merged later-only run (proving the withdrawal refusal is atomic
+│ +and the outstanding report is unchanged).
+│
+│  ## Remaining work
+│
+Both gaps fixed within the existing later-only draft. No release, no snapshot fabrication, quarantine preserved.
+
+Changed files (mine only)
+  src/yantra/storage/sqlite_restore_retained_evidence.py
+  tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+  docs/architecture/sqlite-backup.md
+
+Gap 1 — withdrawal of a merged later-only run
+- `_require_durable_scope_coverage` runs at the top of `_reconcile_in_transaction`, inside
+  `BEGIN IMMEDIATE` and before any mutation. It reads every row of `yantra_restore_evidence_merge`;
+  each durable scope must either be a snapshot inventory run with the exact owner/tenant, or still
+  be declared in `post_backup_runs` with the exact owner/tenant/run. A bundle that omits a previously
+  merged later-only run raises `RestoreEvidenceConflict` ("cannot withdraw"), as does a durable row
+  from another provenance/marker.
+- Because a refused bundle cannot drop the durable later run, `outstanding` can no longer become
+  falsely empty: the effect stays `reconciling`, its claim stays fenced, and re-presenting the full
+  bundle still reports it (and is `changed=False`).
+
+Gap 2 — multiple attempts per effect inside one later-only run
+- `_require_post_backup_runs` now maps effect id → owning run instead of a global seen-set.
+  Distinct attempt sequences for one effect inside the same later-only run are accepted; the same
+  effect claimed by the snapshot (or a snapshot run's post-backup attempt) still fails with
+  "already known to the restored snapshot", by another later-only run with "belongs to another
+  post-backup run", and an exact duplicate attempt key with "duplicate post-backup attempts".
+  Claim-digest uniqueness remains global.
+
+New tests (red-first coverage)
+- `test_withdrawing_a_merged_post_backup_run_is_refused_atomically`: merge an outstanding later-only
+  run, then present an otherwise valid, freshly attested bundle that omits it → `RestoreEvidenceConflict`;
+  disposition, claim denial, marker and outstanding report all proven unchanged afterwards.
+- `test_post_backup_run_allows_distinct_attempts_for_one_effect`: seq 1 unknown + seq 2 trusted
+  pre-dispatch failure in one run → both claims fenced, effect stays `reconciling` with 1 unresolved.
+- `test_same_effect_in_two_post_backup_runs_is_refused`, `test_duplicate_exact_post_backup_attempt_is_refused`.
+
+Verification actually run
+  uv run pytest tests/unit/test_v1_sqlite_restore_host_reconciliation.py -q -> 28 passed
+  uv run pytest tests/unit/test_v1_sqlite_restore_host_reconciliation.py tests/unit/test_v1_sqlite_restore_retained_evidence.py tests/unit/test_v1_sqlite_backup.py tests/unit/test_v1_effect_sql_redeem.py -q -> 90 passed
+  uv run pytest tests/unit -k "sqlite or effect_sql" -q -> 304 passed, 1926 deselected (rerun; see notes)
+  uv run ruff check (source + test) -> clean; ruff format --check -> clean
+  uv run pyright (source + test) -> 0 errors
+Not run: full-repo suite/build, Windows/Linux.
+
+LANE NOTES
+- One earlier `-k "sqlite or effect_sql"` run reported 2 failures in
+  `test_v1_recovery_journal_admission.py` (301 passed). Those tests are outside this domain, do not
+  import this module, pass alone (51/51), and pass with my two test files (101 passed); the rerun of
+  the same selection passed 304. Deselected counts also shifted between runs (1918 → 1926), so the
+  tree is being edited concurrently by another lane. I attribute that transient to in-flight
+  recovery-journal work, not to this change, and did not touch those files.
+- Contract note: the durable-scope check makes re-merging a quarantined file sensitive to restore
+  ledger rows only; `merge_restored_effect_evidence` (single-scope) is unchanged.
+- Remaining gaps unchanged: later-only tombstone merge, session/task metadata provisioning,
+  host authority/clock construction, authorized release, backup rotation, Windows/Linux.
+
+session_id: local-df341bf9bec2d581fc2edff1a924b29cb4177a8eeaf6d70f8d2aa43c63fbe6b3
+EXIT=0

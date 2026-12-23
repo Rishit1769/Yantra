@@ -1,0 +1,392 @@
+FORCE lane postgres-persistence fresh session (session changed outside FORCE)
+│ tests/unit/test_v1_persistence_transition_parity.py
+│ @@ -0,0 +1,661 @@
+│ +"""Shared transition/checkpoint contract across memory, SQLite and Prisma.
+│ +
+│ +The same test bodies run against the three actual adapters that implement the
+│ +overlap of :class:`yantra.storage.transitions.PersistenceTransitionPort`:
+│ +
+│ +* the in-memory adapter (``InMemoryStorage``);
+│ +* the durable SQLite adapter (``SQLiteStorage``);
+│ +* the optional Prisma/PostgreSQL adapter through the authenticated Python
+│ +  HTTPS client (``PostgresTransitionPort`` over ``PostgresServiceClient``).
+│ +
+│ +The overlap exercised here is intentionally narrow and exact (dream_build.md
+│ +12.4, 13.1): a committed transition replays byte-identically, a reused
+│ +idempotency key with a changed canonical request conflicts, a stale version
+│ +conflicts without mutating, a foreign authenticated scope cannot transition or
+│ +read a checkpoint, and one committed checkpoint reads back exactly.
+│ +
+│ +Only the memory and SQLite arms run by default. The Prisma arm is opt-in and
+│ +requires a disposable, migrated PostgreSQL plus a built service:
+│ +
+│ +    export YANTRA_FIXTURE_POSTGRES_URL="postgres://user:pass@127.0.0.1:5432/fixture"
+│ +    # one-time in infra/persistence-service: npm ci && npm run build
+│ +    # migrate the disposable database: npx prisma migrate deploy
+│ +    uv run pytest tests/unit/test_v1_persistence_transition_parity.py -q
+│ +
+│ +The live arm starts a disposable self-signed HTTPS listener (via ``openssl``)
+│ +around the package's ``startHttpsServer`` and a Prisma-backed store. It never
+│ +uses Docker, provider credentials or a network beyond loopback. When the URL is
+│ +absent the live arm is skipped; setting ``YANTRA_REQUIRE_LIVE_PG=1`` turns that
+│ +absence into a failure so a required run cannot silently pass.
+│ +
+│ +This is a parity test for the transition/checkpoint overlap only. It does not
+│ +claim full ``Storage`` parity: the Prisma boundary is reference-only and does
+│ +not carry messages, events lists or the durable effect journal as ``Storage``
+│ +does.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import json
+│ +import os
+│ +import shutil
+│ +import subprocess
+│ +import sys
+│ +import tempfile
+│ +import time
+│ +from collections.abc import AsyncIterator, Awaitable, Callable
+│ +from contextlib import asynccontextmanager
+│ +from dataclasses import dataclass
+│ +from datetime import UTC, datetime
+│ +from pathlib import Path
+│ +from typing import cast
+│ +from uuid import UUID, uuid4
+│ +
+│ +import httpx
+│ +import pytest
+│ +
+│ +from yantra.core.errors import RecordNotFoundError, StorageConflictError
+│ +from yantra.core.events import RunTransitionEvent
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.states import RunState
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.memory import InMemoryStorage
+│ +from yantra.storage.postgres_client import PostgresServiceClient
+│ +from yantra.storage.postgres_transitions import PostgresTransitionPort
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +from yantra.storage.transitions import (
+│ +    PersistenceCapabilities,
+│ +    TransitionCheckpoint,
+│ +    TransitionRequest,
+│ +    TransitionResult,
+│ +)
+│ +
+│ +OCCURRED_AT = datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
+│ +CHECKPOINT_DIGEST = "c" * 64
+│ +STATE_REF = f"artifact:sha256:{'d' * 64}"
+│ +
+│ +ADAPTERS = ("memory", "sqlite", "prisma-postgres")
+│ … omitted 583 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/fixtures/live-transition-server.mjs
+│ @@ -0,0 +1,127 @@
+│ +// Disposable live HTTPS fixture for the Python transition/checkpoint parity
+│ +// arm.
+│ +//
+│ +// The Python test supplies a migrated PostgreSQL URL, a disposable TLS
+│ +// certificate generated with `openssl`, and a descriptor path. This script:
+│ +//
+│ +//   1. provisions one primary and one foreign owner row with random identities;
+│ +//   2. starts the package's real bounded HTTPS listener over the Prisma store;
+│ +//   3. writes the origin, CA path and fixture bearer tokens to the descriptor;
+│ +//   4. serves until SIGTERM/SIGINT, then closes the listener and the pool.
+│ +//
+│ +// It exists only under `tests/` and is never part of the service build. It
+│ +// carries no production credential: the tokens are local fixture strings and
+│ +// the certificate lives in a temporary directory owned by the test.
+│ +
+│ +import { randomUUID } from "node:crypto";
+│ +import { readFileSync, writeFileSync } from "node:fs";
+│ +import process from "node:process";
+│ +
+│ +import {
+│ +  closePersistenceClient,
+│ +  createPersistenceClient,
+│ +  PrismaPersistenceStore,
+│ +  startHttpsServer,
+│ +} from "../../dist/src/index.js";
+│ +
+│ +const databaseUrl = process.env["YANTRA_FIXTURE_POSTGRES_URL"];
+│ +const keyPath = process.env["YANTRA_FIXTURE_TLS_KEY"];
+│ +const certPath = process.env["YANTRA_FIXTURE_TLS_CERT"];
+│ +const descriptorPath = process.env["YANTRA_FIXTURE_DESCRIPTOR_PATH"];
+│ +
+│ +if (!databaseUrl) {
+│ +  throw new Error("YANTRA_FIXTURE_POSTGRES_URL is required");
+│ +}
+│ +if (!keyPath || !certPath) {
+│ +  throw new Error("YANTRA_FIXTURE_TLS_KEY and YANTRA_FIXTURE_TLS_CERT are required");
+│ +}
+│ +if (!descriptorPath) {
+│ +  throw new Error("YANTRA_FIXTURE_DESCRIPTOR_PATH is required");
+│ +}
+│ +
+│ +const primaryToken = "[REDACTED]";
+│ +const foreignToken = "[REDACTED]";
+│ +const scopes = ["sessions:read", "sessions:write", "events:read", "events:write"];
+│ +
+│ +const primary = {
+│ +  subjectId: "fixture-primary",
+│ +  ownerId: randomUUID(),
+│ +  tenantId: randomUUID(),
+│ +  scopes,
+│ +};
+│ +const foreign = {
+│ +  subjectId: "fixture-foreign",
+│ +  ownerId: randomUUID(),
+│ +  tenantId: randomUUID(),
+│ +  scopes,
+│ +};
+│ +
+│ +const tokens = new Map([
+│ +  [primaryToken, primary],
+│ +  [foreignToken, foreign],
+│ +]);
+│ +const verifier = {
+│ +  async verify(token) {
+│ +    return tokens.get(token) ?? null;
+│ +  },
+│ +};
+│ +
+│ +const client = createPersistenceClient({ connectionString: databaseUrl });
+│ +let server;
+│ +
+│ +try {
+│ +  const store = new PrismaPersistenceStore(client);
+│ +  for (const identity of [primary, foreign]) {
+│ +    await client.owner.create({
+│ +      data: {
+│ +        ownerId: identity.ownerId,
+│ +        tenantId: identity.tenantId,
+│ … omitted 49 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_persistence_transition_parity.py
+│ @@ -44,7 +44,7 @@
+│  import sys
+│  import tempfile
+│  import time
+│ -from collections.abc import AsyncIterator, Awaitable, Callable
+│ +from collections.abc import AsyncGenerator, Awaitable, Callable
+│  from contextlib import asynccontextmanager
+│  from dataclasses import dataclass
+│  from datetime import UTC, datetime
+│ tests/unit/test_v1_persistence_transition_parity.py
+│ @@ -163,7 +163,7 @@
+│
+│
+│  @asynccontextmanager
+│ -async def _memory_case() -> AsyncIterator[_Case]:
+│ +async def _memory_case() -> AsyncGenerator[_Case]:
+│      storage = InMemoryStorage()
+│      principal = _principal()
+│      foreign = _principal()
+│ tests/unit/test_v1_persistence_transition_parity.py
+│ @@ -201,7 +201,7 @@
+│
+│
+│  @asynccontextmanager
+│ -async def _sqlite_case(tmp_path: Path) -> AsyncIterator[_Case]:
+│ +async def _sqlite_case(tmp_path: Path) -> AsyncGenerator[_Case]:
+│      principal = _principal()
+│      foreign = _principal()
+│      storage = await SQLiteStorage.open(
+│ tests/unit/test_v1_persistence_transition_parity.py
+│ @@ -322,7 +322,7 @@
+│
+│
+│  @asynccontextmanager
+│ -async def _live_service() -> AsyncIterator[_LiveDescriptor]:
+│ +async def _live_service() -> AsyncGenerator[_LiveDescriptor]:
+│      """Start the disposable Node HTTPS listener against the given database."""
+│      url = os.environ[LIVE_URL_ENV]
+│      service_directory = _live_service_directory()
+│ tests/unit/test_v1_persistence_transition_parity.py
+│ @@ -430,7 +430,7 @@
+│
+│
+│  @asynccontextmanager
+│ -async def _prisma_case(tmp_path: Path) -> AsyncIterator[_Case]:
+│ +async def _prisma_case(tmp_path: Path) -> AsyncGenerator[_Case]:
+│      del tmp_path  # the live fixture allocates its own disposable directory
+│      async with _live_service() as live:
+│          principal = _principal(
+│ tests/unit/test_v1_persistence_transition_parity.py
+│ @@ -476,7 +476,7 @@
+│
+│
+│  @asynccontextmanager
+│ -async def _open_case(adapter: str, tmp_path: Path) -> AsyncIterator[_Case]:
+│ +async def _open_case(adapter: str, tmp_path: Path) -> AsyncGenerator[_Case]:
+│      if adapter == "memory":
+│          async with _memory_case() as case:
+│              yield case
+│ docs/database/postgres-transition-parity.md
+│ @@ -0,0 +1,131 @@
+│ +# Transition/Checkpoint Parity Across Memory, SQLite and Prisma
+│ +
+│ +`tests/unit/test_v1_persistence_transition_parity.py` runs one shared contract
+│ +against the three adapters that implement the overlap of
+│ +`yantra.storage.transitions.PersistenceTransitionPort`:
+│ +
+│ +| Arm | Adapter | Durable | Transition path |
+│ +|---|---|---|---|
+│ +| `memory` | `InMemoryStorage` | No | in-process lock |
+│ +| `sqlite` | `SQLiteStorage` | Yes | one `BEGIN IMMEDIATE` writer transaction |
+│ +| `prisma-postgres` | `PostgresTransitionPort` over `PostgresServiceClient` | Yes | authenticated HTTPS to the TypeScript/Prisma service |
+│ +
+│ +The contract is deliberately narrow. It covers only the guarantees every arm
+│ +actually shares today: exact transition replay, changed-request conflict under
+│ +a reused idempotency key, stale-version conflict, foreign-scope denial, and an
+│ +exact committed checkpoint read. It does not assert full `Storage` parity (see
+│ +[Limits](#limits)).
+│ +
+│ +## Covered guarantees
+│ +
+│ +Each test body runs unchanged against all three arms:
+│ +
+│ +1. **Capabilities** — the adapter reports atomic transitions and a supported
+│ +   schema version. `durable` is asserted per arm (`False` for memory, `True`
+│ +   for SQLite and Prisma).
+│ +2. **Atomic commit and exact checkpoint read** — one transition commits the
+│ +   state, the ordered event and the optional checkpoint together; the returned
+│ +   `TransitionResult` matches the request; the checkpoint reads back equal to
+│ +   the committed boundary; the event cursor advances by exactly the new event.
+│ +3. **Exact replay** — repeating the same canonical request with the same key
+│ +   returns the original result with `replayed=True`, the same version, digest
+│ +   and `committed_at`, and inserts no second event.
+│ +4. **Changed canonical request conflicts** — reusing the key with a changed
+│ +   event payload (different `activity`, hence a different canonical digest)
+│ +   raises `StorageConflictError` and inserts no event; the unchanged request
+│ +   still replays.
+│ +5. **Stale version conflicts without mutation** — a request expecting the old
+│ +   version/state with a fresh key conflicts, and a correctly versioned follow-up
+│ +   transition still commits.
+│ +6. **Foreign authenticated scope is denied** — a second principal cannot
+│ +   transition the run (`RecordNotFoundError`); the owner's run remains
+│ +   unchanged and can still advance.
+│ +
+│ +The two local arms raise the more specific `IdempotencyConflictError` (a
+│ +`StorageConflictError` subclass) for case 4. The Prisma service deliberately
+│ +reports a stale version, a stale cursor and a reused key as one redacted 409,
+│ +so the shared assertion is the common base class `StorageConflictError`; the
+│ +port cannot claim the narrower type.
+│ +
+│ +## Provisioning boundaries
+│ +
+│ +The two local adapters create a session and start a run's history at event
+│ +sequence 1. The Prisma service creates every run with a `run.created` admission
+│ +event at sequence 1, so its first transition is sequence 2. The test harness
+│ +encodes this per arm (`first_transition_sequence`) rather than renumbering
+│ +either history; the live arm provisions the run through
+│ +`PostgresServiceClient.create_run`.
+│ +
+│ +## Running
+│ +
+│ +The memory and SQLite arms need no external service:
+│ +
+│ +```bash
+│ +uv run pytest tests/unit/test_v1_persistence_transition_parity.py -q
+│ +```
+│ +
+│ +The Prisma arm is opt-in. It needs a disposable, migrated PostgreSQL and a
+│ +built persistence service, then starts a disposable self-signed HTTPS listener
+│ +over loopback (via the package's `startHttpsServer` and the host `openssl`). No
+│ +Docker, provider credential or outbound network is used.
+│ +
+│ +```bash
+│ +export YANTRA_FIXTURE_POSTGRES_URL="postgres://yantra:secret@127.0.0.1:55432/yantra_fixture"
+│ +
+│ +# One-time preparation of the optional package.
+│ +cd infra/persistence-service
+│ +npm ci
+│ +npm run build
+│ … omitted 53 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_persistence_transition_parity.py
+│ @@ -561,8 +561,11 @@
+│  @_ADAPTER_MARK
+│  async def test_reused_key_with_a_changed_request_conflicts(adapter: str, tmp_path: Path) -> None:
+│      async with _open_case(adapter, tmp_path) as case:
+│ +        before = await case.event_sequences(case.run_id)
+│          original = _request(case, idempotency_key="fixture:changed:1", activity="start")
+│          committed = await case.transition(original)
+│ +        after_commit = await case.event_sequences(case.run_id)
+│ +        assert after_commit == (*before, case.first_transition_sequence)
+│          changed = _request(case, idempotency_key="fixture:changed:1", activity="resume")
+│          assert changed.request_digest != committed.request_digest
+│
+│ @@ -571,7 +574,7 @@
+│
+│          # The conflict inserted no second event, and the unchanged request still
+│          # replays the original result.
+│ -        assert len(await case.event_sequences(case.run_id)) == 1
+│ +        assert await case.event_sequences(case.run_id) == after_commit
+│          assert (await case.transition(original)).replayed is True
+│
+│
+│ tests/unit/test_v1_persistence_transition_parity.py
+│ @@ -581,6 +581,7 @@
+│  @_ADAPTER_MARK
+│  async def test_stale_version_conflicts_without_mutating(adapter: str, tmp_path: Path) -> None:
+│      async with _open_case(adapter, tmp_path) as case:
+│ +        before = await case.event_sequences(case.run_id)
+│          await case.transition(_request(case, idempotency_key="fixture:first:1"))
+│          stale = _request(
+│              case,
+│ @@ -605,6 +606,7 @@
+│          assert advanced.version == 2
+│          assert advanced.state is RunState.RUNNING
+│          assert await case.event_sequences(case.run_id) == (
+│ +            *before,
+│              case.first_transition_sequence,
+│              case.first_transition_sequence + 1,
+│          )
+Done. Added a shared transition/checkpoint contract test across memory, SQLite, and Prisma-through-Python-HTTPS, plus a disposable live fixture and parity docs. No commits, no push.
+
+Changed files (new only; unrelated worker changes left untouched)
+  tests/unit/test_v1_persistence_transition_parity.py
+  infra/persistence-service/tests/fixtures/live-transition-server.mjs
+  docs/database/postgres-transition-parity.md
+
+What the contract covers (same bodies on all three arms)
+  - capabilities: atomic transitions + supported schema; durable asserted per arm
+  - commit with an optional checkpoint, exact committed checkpoint read-back
+  - exact replay (same key/digest => replayed original, no extra event)
+  - reused key with a changed canonical request => StorageConflictError, no event
+  - stale version => StorageConflictError, then a valid versioned follow-up commits
+  - foreign authenticated scope cannot transition or read the checkpoint
+  - per-arm provisioning boundary: local arms start at sequence 1; Prisma run is created with a run.created admission event and starts at sequence 2
+
+Live Prisma arm
+  - Opt-in via YANTRA_FIXTURE_POSTGRES_URL (disposable, migrated PostgreSQL).
+  - Starts a disposable self-signed TLS listener over loopback using the package startHttpsServer + PrismaPersistenceStore; Python client keeps TLS verification on with a custom CA transport.
+  - No Docker, no provider credentials, no outbound network; tokens are local fixture strings.
+  - YANTRA_REQUIRE_LIVE_PG=1 turns a missing URL into a failure instead of a skip.
+
+Verification actually run
+  - Focused parity suite: 12 passed, 6 skipped (Prisma arm skipped: no URL and no local PostgreSQL installed).
+  - YANTRA_REQUIRE_LIVE_PG=1 without a URL: 6 errors (fails, does not skip) — verified.
+  - Existing transition suites (memory, SQLite, postgres port) + new suite: 73 passed, 6 skipped.
+  - Full unit suite: 2114 passed, 6 skipped.
+  - ruff check + ruff format --check on the new test: clean.
+  - pyright (strict) on the test file and on src: 0 errors, 0 warnings.
+  - node --check on the fixture script: clean; a bogus-URL smoke run reached Prisma owner.create (proves fixture imports/env wiring) and failed only on DB reachability.
+
+Live arm not exercised here: this host has no PostgreSQL server (and the brief forbids Docker/network). Reproducible setup for orchestrator:
+  export YANTRA_FIXTURE_POSTGRES_URL="postgres://user:***@127.0.0.1:55432/fixture"
+  cd infra/persistence-service && npm ci && npm run build
+  DATABASE_URL="$YANTRA_FIXTURE_POSTGRES_URL" npx prisma migrate deploy && cd -
+  uv run pytest tests/unit/test_v1_persistence_transition_parity.py -q
+The six skipped bodies will then run against the wire path.
+
+Scope/assumptions
+  - Conservative reading: assert the common StorageConflictError base for idempotency conflicts (the Prisma service redacts stale-version/cursor/key reuse into one 409), and do not claim full Storage/effect/search/lease parity.
+  - dream_build.md was preserved; I did not edit it. Other concurrent working-tree changes (sqlite.py, artifact_*.py, docs, tests) were not touched or staged.
+
+LANE NOTES
+  - The live fixture needs infra/persistence-service/dist built before use; absence raises a clear RuntimeError, and the required mode still fails rather than skipping.
+  - One shared test initially assumed a single event in the log; corrected to compare against the admission baseline so the Prisma run (which has sequence 1 pre-existing) is handled correctly.
+  - If the orchestrator prefers the live arm to auto-provision PostgreSQL (initdb), that would be a separate test-only fixture decision; current design takes an explicit URL as decided.
+
+session_id: local-183024425835f780d682723d23f3d5c9cbfa23dffc02e859e512fc1dbaf109fd
+EXIT=0

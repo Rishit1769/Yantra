@@ -1,0 +1,329 @@
+FORCE lane context-compiler--2 fresh session (new lane)
+│ src/yantra/context/definitions.py
+│ @@ -266,6 +266,12 @@
+│          """
+│          return tuple(self._entries.values())
+│
+│ +    def _peek(self, key: DefinitionKey) -> DefinitionEntry | None:
+│ +        """Return the exact retained entry without changing access order."""
+│ +        if not key.belongs_to(self._principal):
+│ +            return None
+│ +        return self._entries.get(key.as_tuple())
+│ +
+│      def get(self, key: DefinitionKey) -> DefinitionEntry | None:
+│          """Return the exact verified definition, marking it most recently used.
+│
+│ src/yantra/context/definitions.py
+│ @@ -478,15 +478,28 @@
+│          stored = entry.admission
+│          if stored is None or stored != admission:
+│              return None
+│ -        if stored.expires_at <= self._current_time():
+│ -            self._cache.discard(key)
+│ +        now = self._current_time()
+│ +        if stored.expires_at <= now:
+│ +            self._discard_if_retained(key, entry)
+│              return None
+│          if definition_digest(entry.payload) != key.digest:
+│ -            self._cache.discard(key)
+│ +            self._discard_if_retained(key, entry)
+│              return None
+│          if not self._is_live(key, stored):
+│ -            self._cache.discard(key)
+│ -            return None
+│ +            self._discard_if_retained(key, entry)
+│ +            return None
+│ +        if self._cache._peek(key) is not entry:
+│ +            return None
+│ +        release_time = self._current_time()
+│ +        if release_time < now:
+│ +            self._discard_if_retained(key, entry)
+│ +            raise ContextContractError("the definition cache clock regressed during authorization")
+│ +        if stored.expires_at <= release_time:
+│ +            self._discard_if_retained(key, entry)
+│ +            return None
+│ +        if self._cache._peek(key) is not entry:
+│ +            return None
+│ +        self._cache.get(key)
+│          return entry
+│
+│      def keys(self) -> tuple[DefinitionKey, ...]:
+│ @@ -498,17 +511,33 @@
+│          tampered, refused or undeclinable entries are pruned. Entries inserted
+│          through the plain primitive API (no admission) are not exposed here.
+│          """
+│ -        self._prune()
+│          retained: list[DefinitionKey] = []
+│          for entry in self._cache.entries():
+│              stored = entry.admission
+│              if stored is None:
+│                  continue
+│ +            if self._cache._peek(entry.key) is not entry:
+│ +                continue
+│ +            now = self._current_time()
+│ +            if stored.expires_at <= now:
+│ +                self._discard_if_retained(entry.key, entry)
+│ +                continue
+│              if definition_digest(entry.payload) != entry.key.digest:
+│ -                self._cache.discard(entry.key)
+│ +                self._discard_if_retained(entry.key, entry)
+│                  continue
+│              if not self._is_live(entry.key, stored):
+│ -                self._cache.discard(entry.key)
+│ +                self._discard_if_retained(entry.key, entry)
+│ +                continue
+│ +            if self._cache._peek(entry.key) is not entry:
+│ +                continue
+│ +            release_time = self._current_time()
+│ +            if release_time < now:
+│ +                self._discard_if_retained(entry.key, entry)
+│ +                raise ContextContractError("the definition cache clock regressed during authorization")
+│ +            if stored.expires_at <= release_time:
+│ +                self._discard_if_retained(entry.key, entry)
+│ +                continue
+│ +            if self._cache._peek(entry.key) is not entry:
+│                  continue
+│              retained.append(entry.key)
+│          return tuple(retained)
+│ src/yantra/context/definitions.py
+│ @@ -593,6 +593,11 @@
+│                  removed += 1
+│          return removed
+│
+│ +    def _discard_if_retained(self, key: DefinitionKey, entry: DefinitionEntry) -> None:
+│ +        """Remove only the exact entry observed before a host callback."""
+│ +        if self._cache._peek(key) is entry:
+│ +            self._cache.discard(key)
+│ +
+│      def _is_live(self, key: DefinitionKey, admission: DefinitionAdmission) -> bool:
+│          """Ask the host authority once; any denial or error means no content.
+│
+│ tests/unit/test_v1_context_scoped_definition_cache.py
+│ @@ -20,6 +20,7 @@
+│
+│  from __future__ import annotations
+│
+│ +from collections.abc import Callable
+│  from datetime import UTC, datetime, timedelta
+│  from typing import Any, cast
+│  from uuid import UUID, uuid4
+│ tests/unit/test_v1_context_scoped_definition_cache.py
+│ @@ -66,9 +66,15 @@
+│  class AuthoritySpy:
+│      """Records live checks; can be flipped to refuse or to raise."""
+│
+│ -    def __init__(self, allow: bool = True, error: Exception | None = None) -> None:
+│ +    def __init__(
+│ +        self,
+│ +        allow: bool = True,
+│ +        error: Exception | None = None,
+│ +        hook: Callable[[], None] | None = None,
+│ +    ) -> None:
+│          self.allow = allow
+│          self.error = error
+│ +        self.hook = hook
+│          self.calls: list[DefinitionKey] = []
+│
+│      def is_authorized(
+│ @@ -79,6 +85,8 @@
+│          admission: DefinitionAdmission,
+│      ) -> bool:
+│          self.calls.append(key)
+│ +        if self.hook is not None:
+│ +            self.hook()
+│          if self.error is not None:
+│              raise self.error
+│          return self.allow
+│ tests/unit/test_v1_context_scoped_definition_cache.py
+│ @@ -503,3 +503,201 @@
+│      assert isinstance(AuthoritySpy(), DefinitionAccessAuthority)
+│      with pytest.raises(ContextContractError):
+│          ScopedDefinitionCache(DefinitionCache(principal()), object())
+│ +
+│ +
+│ +def test_fetch_discards_expired_entry_when_clock_advances_during_authorization() -> None:
+│ +    cache = DefinitionCache(principal())
+│ +    clock = FrozenClock(BASE)
+│ +    value = payload()
+│ +    key = key_for(value)
+│ +    bound = admission(expires_at=BASE + timedelta(seconds=60))
+│ +
+│ +    def expire() -> None:
+│ +        clock.now = BASE + timedelta(seconds=60)
+│ +
+│ +    spy = AuthoritySpy(hook=expire)
+│ +    scoped = accessor(cache=cache, authority=spy, clock=clock)
+│ +    scoped.put(key, value, admission=bound)
+│ +
+│ +    assert scoped.fetch(key, admission=bound) is None
+│ +    assert spy.calls == [key]
+│ +    assert cache.keys() == ()
+│ +    assert scoped.keys() == ()
+│ +
+│ +
+│ +def test_fetch_regression_during_authorization_fails_closed_for_only_that_key() -> None:
+│ +    cache = DefinitionCache(principal())
+│ +    clock = FrozenClock(BASE)
+│ +    value = payload()
+│ +    other = payload(name="other-skill")
+│ +    key = key_for(value)
+│ +    other_key = key_for(other)
+│ +    bound = admission(expires_at=BASE + timedelta(seconds=60))
+│ +
+│ +    def regress() -> None:
+│ +        clock.now = BASE - timedelta(seconds=1)
+│ +
+│ +    spy = AuthoritySpy(hook=regress)
+│ +    scoped = accessor(cache=cache, authority=spy, clock=clock)
+│ +    scoped.put(key, value, admission=bound)
+│ +    scoped.put(other_key, other, admission=admission(grant_ref="grant.beta"))
+│ +
+│ +    with pytest.raises(ContextContractError, match="regressed"):
+│ +        scoped.fetch(key, admission=bound)
+│ +    assert spy.calls == [key]
+│ +    assert cache.keys() == (other_key,)
+│ +
+│ +
+│ +@pytest.mark.parametrize("allow", [True, False])
+│ +def test_fetch_deletion_during_authorization_is_a_miss(allow: bool) -> None:
+│ +    cache = DefinitionCache(principal())
+│ +    value = payload()
+│ +    key = key_for(value)
+│ +    bound = admission()
+│ +
+│ +    def remove() -> None:
+│ +        assert cache.discard(key)
+│ +
+│ +    spy = AuthoritySpy(allow=allow, hook=remove)
+│ +    scoped = accessor(cache=cache, authority=spy)
+│ +    scoped.put(key, value, admission=bound)
+│ +
+│ +    assert scoped.fetch(key, admission=bound) is None
+│ +    assert spy.calls == [key]
+│ +    assert cache.keys() == ()
+│ +
+│ +
+│ +@pytest.mark.parametrize("allow", [True, False])
+│ +def test_fetch_replacement_during_authorization_is_preserved(allow: bool) -> None:
+│ +    cache = DefinitionCache(principal())
+│ +    clock = FrozenClock(BASE)
+│ +    value = payload()
+│ +    key = key_for(value)
+│ +    old_bound = admission(expires_at=BASE + timedelta(seconds=60))
+│ +    new_bound = admission(grant_ref="grant.beta", expires_at=BASE + timedelta(minutes=10))
+│ +    scoped: ScopedDefinitionCache
+│ +
+│ +    def replace() -> None:
+│ … omitted 123 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/context/definitions.py
+│ @@ -488,7 +488,7 @@
+│          if not self._is_live(key, stored):
+│              self._discard_if_retained(key, entry)
+│              return None
+│ -        if self._cache._peek(key) is not entry:
+│ +        if not self._is_retained(key, entry):
+│              return None
+│          release_time = self._current_time()
+│          if release_time < now:
+│ @@ -497,7 +497,7 @@
+│          if stored.expires_at <= release_time:
+│              self._discard_if_retained(key, entry)
+│              return None
+│ -        if self._cache._peek(key) is not entry:
+│ +        if not self._is_retained(key, entry):
+│              return None
+│          self._cache.get(key)
+│          return entry
+│ src/yantra/context/definitions.py
+│ @@ -516,7 +516,7 @@
+│              stored = entry.admission
+│              if stored is None:
+│                  continue
+│ -            if self._cache._peek(entry.key) is not entry:
+│ +            if not self._is_retained(entry.key, entry):
+│                  continue
+│              now = self._current_time()
+│              if stored.expires_at <= now:
+│ src/yantra/context/definitions.py
+│ @@ -528,7 +528,7 @@
+│              if not self._is_live(entry.key, stored):
+│                  self._discard_if_retained(entry.key, entry)
+│                  continue
+│ -            if self._cache._peek(entry.key) is not entry:
+│ +            if not self._is_retained(entry.key, entry):
+│                  continue
+│              release_time = self._current_time()
+│              if release_time < now:
+│ @@ -537,7 +537,7 @@
+│              if stored.expires_at <= release_time:
+│                  self._discard_if_retained(entry.key, entry)
+│                  continue
+│ -            if self._cache._peek(entry.key) is not entry:
+│ +            if not self._is_retained(entry.key, entry):
+│                  continue
+│              retained.append(entry.key)
+│          return tuple(retained)
+│ src/yantra/context/definitions.py
+│ @@ -593,9 +593,13 @@
+│                  removed += 1
+│          return removed
+│
+│ +    def _is_retained(self, key: DefinitionKey, entry: DefinitionEntry) -> bool:
+│ +        """Report whether the exact entry observed before a callback is still stored."""
+│ +        return self._cache._peek(key) is entry  # pyright: ignore[reportPrivateUsage]
+│ +
+│      def _discard_if_retained(self, key: DefinitionKey, entry: DefinitionEntry) -> None:
+│          """Remove only the exact entry observed before a host callback."""
+│ -        if self._cache._peek(key) is entry:
+│ +        if self._is_retained(key, entry):
+│              self._cache.discard(key)
+│
+│      def _is_live(self, key: DefinitionKey, admission: DefinitionAdmission) -> bool:
+│ tests/unit/test_v1_context_scoped_definition_cache.py
+│ @@ -693,11 +693,11 @@
+│      for key, value in zip(keys, values, strict=True):
+│          scoped.put(key, value, admission=admission())
+│
+│ -    assert scoped.keys() == (keys[0], keys[1])
+│ -    assert scoped.fetch(keys[0], admission=admission()) is not None
+│ +    assert scoped.keys() == (keys[1], keys[2])
+│ +    assert scoped.fetch(keys[1], admission=admission()) is not None
+│ +    assert cache.keys() == (keys[2], keys[1])
+│ +    assert scoped.keys() == (keys[2], keys[1])
+│ +
+│ +    scoped.put(keys[0], values[0], admission=admission())
+│      assert cache.keys() == (keys[1], keys[0])
+│ -    assert scoped.keys() == (keys[1], keys[0])
+│ -
+│ -    scoped.put(keys[2], values[2], admission=admission())
+│ -    assert cache.keys() == (keys[0], keys[2])
+│ -    assert scoped.fetch(keys[1], admission=admission()) is None
+│ +    assert scoped.fetch(keys[2], admission=admission()) is None
+Changed files:
+- src/yantra/context/definitions.py
+- tests/unit/test_v1_context_scoped_definition_cache.py
+
+What changed:
+- Added a private non-touching lookup on DefinitionCache for exact retained-entry checks.
+- Hardened ScopedDefinitionCache.fetch and keys so both re-check the clock and exact retained entry after the live authorization callback before serving or listing.
+- Added identity-guarded discards so expired, denied, tampered, or regressed checks never remove a replacement inserted during the callback.
+- Treated clock regression after authorization as a sanitized ContextContractError matching the existing summary adapter policy, discarding only the exact observed entry.
+- Removed the separate pre-loop listing prune in favor of per-entry expiry checks and post-callback rechecks.
+- Preserved LRU access behavior on successful fetch and left unrelated keys untouched.
+
+Verification actually run:
+- uv run pytest tests/unit/test_v1_context_scoped_definition_cache.py -q: 31 passed.
+- uv run pytest tests/unit/test_v1_context_definition_cache.py tests/unit/test_v1_context_scoped_definition_cache.py -q: 52 passed.
+- uv run ruff check src/yantra/context/definitions.py tests/unit/test_v1_context_scoped_definition_cache.py: passed.
+- uv run ruff format --check src/yantra/context/definitions.py tests/unit/test_v1_context_scoped_definition_cache.py: passed.
+- uv run pyright src/yantra/context/definitions.py tests/unit/test_v1_context_scoped_definition_cache.py: 0 errors.
+- git diff --check on the two files: clean.
+
+LANE NOTES:
+- Assumption: clock regression during authorization fails closed with ContextContractError("the definition cache clock regressed during authorization") and removes the exact observed entry, mirroring the established SummarySupplementAdapter pattern.
+- Listing now performs per-entry clock sampling so callbacks that advance or regress the clock affect the target entry deterministically.
+- Replacements made during callbacks are preserved and not served under the stale authorization result; the next fetch/listing must authorize them fresh.
+- No runtime integration, cache-key surface, staging, or commit performed.
+
+session_id: local-0cc94f8fe467f77cfc906851a8ca3f3deb566da6455ab87ccc18d25eecdac83c
+EXIT=0

@@ -1,0 +1,885 @@
+FORCE lane runtime-host resuming local-b1ad353a24a74f4382adf4b0e3812c83ddae37f058cc1dedc0b95fdfbe67524f
+↻ Resumed session local-b1ad353a24a74f4382adf4b0e3812c83ddae37f058cc1dedc0b95fdfbe67524f (1 user message, 117 total messages)
+│ tests/unit/test_v1_local_run_transitions.py
+│ @@ -0,0 +1,368 @@
+│ +"""Focused tests for host-backed run state and transition persistence.
+│ +
+│ +Each test drives the real engine with an offline scripted provider. Durable
+│ +cases use an explicit temporary SQLite host; failure-ordering cases use a
+│ +bounded in-process stand-in so the failure point is exact.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from collections.abc import Callable
+│ +from pathlib import Path
+│ +from typing import Any
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│ +from yantra.core.errors import ConfigurationError, RecordNotFoundError, StorageConflictError
+│ +from yantra.core.events import RunTransitionEvent
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.core.states import RunState, is_terminal_state
+│ +from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.runtime import (
+│ +    AgentExecutionEngine,
+│ +    AgentRunConfig,
+│ +    AgentTerminationReason,
+│ +    LocalHost,
+│ +    LocalHostClosedError,
+│ +)
+│ +from yantra.runtime.admission import AdmissionScheduler, ResourceVector
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.transitions import TransitionRequest, TransitionResult
+│ +from yantra.tools import ToolRegistry
+│ +
+│ +
+│ +def _principal() -> Principal:
+│ +    owner_id = uuid4()
+│ +    return Principal(
+│ +        owner_id=owner_id,
+│ +        tenant_id=owner_id,
+│ +        instance_id=uuid4(),
+│ +        channel="test",
+│ +        policy_ref="test:none",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +    )
+│ +
+│ +
+│ +def _user_message(text: str = "hello") -> Message:
+│ +    return Message(role=MessageRole.USER, content=(TextContent(text=text),))
+│ +
+│ +
+│ +def _config(
+│ +    *,
+│ +    run_id: UUID | None = None,
+│ +    session_id: UUID | None = None,
+│ +    timeout_seconds: float = 30.0,
+│ +) -> AgentRunConfig:
+│ +    return AgentRunConfig(
+│ +        model="test/model",
+│ +        messages=(_user_message(),),
+│ +        timeout_seconds=timeout_seconds,
+│ +        run_id=run_id or uuid4(),
+│ +        session_id=session_id or uuid4(),
+│ +    )
+│ +
+│ +
+│ +class _ScriptedProvider:
+│ +    provider_id = "test"
+│ +    capabilities = ProviderCapabilities(tool_calling=False, token_usage=True, cancellation=True)
+│ +
+│ +    def __init__(self, text: str = "done") -> None:
+│ +        self._text = text
+│ +        self.calls: list[ModelRequest] = []
+│ +
+│ … omitted 290 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_local_run_transitions.py
+│ @@ -28,6 +28,7 @@
+│      AgentExecutionEngine,
+│      AgentRunConfig,
+│      AgentTerminationReason,
+│ +    CancellationToken,
+│      LocalHost,
+│      LocalHostClosedError,
+│  )
+│ tests/unit/test_v1_local_run_transitions.py
+│ @@ -348,16 +348,12 @@
+│      provider = _WaitingProvider()
+│      engine = _engine(provider, principal=principal)
+│      config = _config()
+│ -    token = [REDACTED] = None
+│ -    host = await LocalHost.open(principal=principal, data_directory=tmp_path)
+│ -    try:
+│ -        from yantra.runtime import CancellationToken
+│ -
+│ -        engine_token = [REDACTED]
+│ -        token = [REDACTED]
+│ +    token = [REDACTED]
+│ +    host = await LocalHost.open(principal=principal, data_directory=tmp_path)
+│ +    try:
+│          task = asyncio.create_task(engine.run_with_host(host, config, cancellation=token))
+│          await provider.started.wait()
+│ -        engine_token.cancel()
+│ +        token.cancel()
+│          result = await task
+│
+│          assert result.state is RunState.CANCELLED
+│ src/yantra/core/events.py
+│ @@ -23,6 +23,7 @@
+│  from yantra.core.contracts import TokenUsage
+│  from yantra.core.messages import ToolResult
+│  from yantra.core.serialization import CanonicalJSONError, canonical_json_loads
+│ +from yantra.core.states import RunState
+│
+│  SUPPORTED_EVENT_SCHEMA_VERSION: Final = "1"
+│  _EVENT_TYPE_PATTERN: Final = re.compile(r"^[a-z][a-z0-9_.-]{0,127}$")
+│ src/yantra/core/events.py
+│ @@ -68,6 +68,21 @@
+│
+│  class RunStartedEvent(EventEnvelope):
+│      event_type: Literal["run.started"] = "run.started"
+│ +
+│ +
+│ +class RunTransitionEvent(EventEnvelope):
+│ +    """One committed run-state transition with sanitized metadata only.
+│ +
+│ +    The event carries the bounded transition label, the committed state and an
+│ +    optional bounded error code. Message content, prompts, tool arguments,
+│ +    observations and credentials are deliberately absent: durable history must
+│ +    never be assembled from this event alone.
+│ +    """
+│ +
+│ +    event_type: Literal["run.transition"] = "run.transition"
+│ +    activity: str = Field(min_length=1, max_length=64)
+│ +    state: RunState
+│ +    error_code: str | None = Field(default=None, min_length=1, max_length=128)
+│
+│
+│  class ModelRequestCreatedEvent(EventEnvelope):
+│ src/yantra/core/events.py
+│ @@ -145,6 +145,7 @@
+│  type ExecutionEvent = Annotated[
+│      RunCreatedEvent
+│      | RunStartedEvent
+│ +    | RunTransitionEvent
+│      | ModelRequestCreatedEvent
+│      | ModelResponseReceivedEvent
+│      | ToolCallRequestedEvent
+│ src/yantra/core/events.py
+│ @@ -164,6 +164,7 @@
+│      {
+│          "run.created",
+│          "run.started",
+│ +        "run.transition",
+│          "model.request_created",
+│          "model.response_received",
+│          "tool.call_requested",
+│ src/yantra/runtime/engine.py
+│ @@ -6,13 +6,22 @@
+│  from collections.abc import Awaitable, Callable, Sequence
+│  from datetime import UTC, datetime, timedelta
+│  from decimal import Decimal
+│ -from typing import Protocol, TypeVar
+│ +from typing import TYPE_CHECKING, Protocol, TypeVar
+│  from uuid import UUID, uuid4
+│
+│  from pydantic import BaseModel, ConfigDict
+│
+│  from yantra.core.contracts import TokenUsage
+│ -from yantra.core.errors import ProviderError, ToolNotFoundError, YantraError
+│ +from yantra.core.errors import (
+│ +    ConfigurationError,
+│ +    ProviderError,
+│ +    RecordNotFoundError,
+│ +    StorageConflictError,
+│ +    StorageError,
+│ +    ToolNotFoundError,
+│ +    YantraError,
+│ +)
+│ +from yantra.core.events import RunTransitionEvent
+│  from yantra.core.identity import Principal
+│  from yantra.core.messages import Message, MessageRole, ToolCall, ToolResult
+│  from yantra.core.states import RunState, is_terminal_state, validate_transition
+│ @@ -35,6 +44,8 @@
+│      AgentTerminationReason,
+│      ExecutionTraceEntry,
+│  )
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.transitions import TransitionRequest
+│  from yantra.tools.approvals import (
+│      ApprovalDecision,
+│      ApprovalProvider,
+│ src/yantra/runtime/engine.py
+│ @@ -84,6 +84,9 @@
+│  from yantra.tools.subprocess_boundary import SubprocessExecutionBoundary
+│
+│  _T = TypeVar("_T")
+│ +
+│ +if TYPE_CHECKING:
+│ +    from yantra.runtime.host import HostStorage, LocalHost
+│
+│
+│  class CancellationToken:
+│ src/yantra/runtime/engine.py
+│ @@ -194,6 +194,81 @@
+│      if value < 0:
+│          raise ValueError(f"{name} must be a nonnegative integer")
+│      return value
+│ +
+│ +
+│ +class _RunTransitionJournal:
+│ +    """Commit one host-backed run's state transitions before it progresses.
+│ +
+│ +    The journal keeps its own durable cursor, separate from the engine's
+│ +    diagnostic trace sequence. A transition is recorded only after the storage
+│ +    port confirms it, so the engine never reports a state it did not persist.
+│ +    """
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        storage: HostStorage,
+│ +        principal: Principal,
+│ +        config: AgentRunConfig,
+│ +    ) -> None:
+│ +        self._storage = storage
+│ +        self._principal = principal
+│ +        self._session_id = config.session_id
+│ +        self._run_id = config.run_id
+│ +        self._state = RunState.CREATED
+│ +        self._version = 0
+│ +        self._sequence = 0
+│ +
+│ +    async def ensure_session(self) -> None:
+│ +        """Bind the run to a session owned by the trusted host principal.
+│ +
+│ +        An existing session must already belong to this principal. A missing
+│ +        session is created once; a concurrent creation race is resolved by
+│ +        re-reading, so a foreign owner still fails closed through the storage
+│ +        adapter's owner scope.
+│ +        """
+│ +        try:
+│ +            await self._storage.get_session(self._session_id)
+│ +            return
+│ +        except RecordNotFoundError:
+│ +            pass
+│ +        try:
+│ +            await self._storage.create_session(SessionRecord(session_id=self._session_id))
+│ +        except StorageConflictError:
+│ +            await self._storage.get_session(self._session_id)
+│ +
+│ +    async def commit(
+│ +        self,
+│ +        next_state: RunState,
+│ +        activity: str,
+│ +        error_code: str | None,
+│ +    ) -> None:
+│ +        """Commit one CAS-guarded transition and its sanitized event."""
+│ +        sequence = self._sequence + 1
+│ +        request = TransitionRequest.for_principal(
+│ +            self._principal,
+│ +            session_id=self._session_id,
+│ +            run_id=self._run_id,
+│ +            current_state=self._state,
+│ +            next_state=next_state,
+│ +            expected_version=self._version,
+│ +            next_version=self._version + 1,
+│ +            expected_event_sequence=sequence,
+│ +            event=RunTransitionEvent(
+│ +                session_id=self._session_id,
+│ +                run_id=self._run_id,
+│ +                sequence=sequence,
+│ +                activity=activity,
+│ +                state=next_state,
+│ +                error_code=error_code,
+│ +            ),
+│ +            idempotency_key=f"run-transition:{self._run_id}:{sequence}",
+│ +        )
+│ +        result = await self._storage.transition(request)
+│ +        # Advance only after the adapter confirmed the commit. The local state
+│ +        # and durable version therefore cannot drift ahead of stored evidence.
+│ +        self._state = result.state
+│ +        self._version = result.version
+│ +        self._sequence = result.event_sequence
+│ … omitted 3 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/engine.py
+│ @@ -362,8 +362,52 @@
+│          *,
+│          principal: Principal | None = None,
+│          cancellation: CancellationToken | None = None,
+│ +        host: LocalHost | None = None,
+│      ) -> AgentRunResult:
+│ +        """Execute one bounded run.
+│ +
+│ +        Without ``host`` this is the legacy in-memory execution path, unchanged.
+│ +        Supplying ``host`` routes through :meth:`run_with_host`, which persists
+│ +        every state transition before the run advances.
+│ +        """
+│ +        if host is not None:
+│ +            if principal is not None:
+│ +                raise ConfigurationError(
+│ +                    "a host-backed run takes its principal from the host"
+│ +                )
+│ +            return await self.run_with_host(host, config, cancellation=cancellation)
+│          return await self._run(config, cancellation, principal=principal)
+│ +
+│ +    async def run_with_host(
+│ +        self,
+│ +        host: LocalHost,
+│ +        config: AgentRunConfig,
+│ +        *,
+│ +        cancellation: CancellationToken | None = None,
+│ +    ) -> AgentRunResult:
+│ +        """Execute one run whose state transitions are committed through a host.
+│ +
+│ +        The host and the engine must share the trusted principal. The run is
+│ +        associated with ``config.session_id`` (created once if missing), and
+│ +        every state transition is an atomic CAS commit through the host's
+│ +        storage port before the engine observes the new state. Persistence
+│ +        failures therefore surface as typed storage errors before a provider or
+│ +        tool call can proceed, and a failed terminal commit aborts the run
+│ +        instead of returning a speculative success.
+│ +        """
+│ +        if host.principal != self.principal:
+│ +            raise ConfigurationError(
+│ +                "host principal must match the engine principal for persisted runs"
+│ +            )
+│ +        storage = host.storage
+│ +        journal = _RunTransitionJournal(storage, host.principal, config)
+│ +        await journal.ensure_session()
+│ +        return await self._run(
+│ +            config,
+│ +            cancellation,
+│ +            principal=host.principal,
+│ +            journal=journal,
+│ +        )
+│
+│      @property
+│      def host_capacity_diagnostics(self) -> dict[str, object] | None:
+│ src/yantra/runtime/engine.py
+│ @@ -487,6 +487,7 @@
+│          cancellation: CancellationToken | None,
+│          *,
+│          principal: Principal | None = None,
+│ +        journal: _RunTransitionJournal | None = None,
+│      ) -> AgentRunResult:
+│          scheduler = self.admission
+│          scheduled = scheduler is not None
+│ src/yantra/runtime/engine.py
+│ @@ -514,9 +514,13 @@
+│          # DEADLINE_EXCEEDED; the effect journal owns that settlement later.
+│          effect_in_flight = False
+│
+│ -        def set_state(target: RunState, *, event: str, error_code: str | None = None) -> None:
+│ +        async def set_state(target: RunState, *, event: str, error_code: str | None = None) -> None:
+│              nonlocal state
+│              validate_transition(state, target)
+│ +            # A host-backed run advances only after the transition commit is
+│ +            # confirmed; a failed commit raises before state or trace changes.
+│ +            if journal is not None:
+│ +                await journal.commit(target, event, error_code)
+│              state = target
+│              trace.append(
+│                  ExecutionTraceEntry(
+│ src/yantra/runtime/engine.py
+│ @@ -555,7 +555,9 @@
+│                  )
+│              )
+│
+│ -        def terminal(target: RunState, event: str, *, error_code: str | None = None) -> RunState:
+│ +        async def terminal(
+│ +            target: RunState, event: str, *, error_code: str | None = None
+│ +        ) -> RunState:
+│              """Settle a terminal state and return the state actually recorded.
+│
+│              READY has no direct failure edge in the v1 contract, so a run that
+│ @@ -566,12 +568,12 @@
+│                  return state
+│              if state != target:
+│                  if state == RunState.READY and target == RunState.FAILED:
+│ -                    set_state(
+│ +                    await set_state(
+│                          RunState.RESOURCE_BLOCKED,
+│                          event="admission_blocked",
+│                          error_code=error_code,
+│                      )
+│ -                set_state(target, event=event, error_code=error_code)
+│ +                await set_state(target, event=event, error_code=error_code)
+│              return state
+│
+│          lease: AdmissionLease | None = None
+│ src/yantra/runtime/engine.py
+│ @@ -679,7 +679,7 @@
+│                  if not infeasible and (
+│                      capacity.queued > 0 or not request.demand.fits_within(capacity.available)
+│                  ):
+│ -                    set_state(RunState.RESOURCE_BLOCKED, event="resource_blocked")
+│ +                    await set_state(RunState.RESOURCE_BLOCKED, event="resource_blocked")
+│
+│              async def reserve() -> None:
+│                  nonlocal lease
+│ src/yantra/runtime/engine.py
+│ @@ -696,7 +696,7 @@
+│              if deadline <= loop.time():
+│                  raise TimeoutError
+│              if state == RunState.RESOURCE_BLOCKED:
+│ -                set_state(RunState.READY, event="resource_available")
+│ +                await set_state(RunState.READY, event="resource_available")
+│              add_trace("execution_lease_acquired", outcome="granted")
+│              if retained_lease is None and not retained_demand.is_zero():
+│                  # Partition the trusted grant atomically inside the scheduler:
+│ src/yantra/runtime/engine.py
+│ @@ -776,15 +776,15 @@
+│                  return
+│
+│          if scheduled:
+│ -            set_state(RunState.READY, event="run_ready")
+│ +            await set_state(RunState.READY, event="run_ready")
+│          else:
+│ -            set_state(RunState.QUEUED, event="run_queued")
+│ +            await set_state(RunState.QUEUED, event="run_queued")
+│          self._active_runs += 1
+│          self._start_maintenance()
+│          try:
+│              await refresh_capacity()
+│              await acquire_execution_lease()
+│ -            set_state(RunState.RUNNING, event="run_started")
+│ +            await set_state(RunState.RUNNING, event="run_started")
+│              for _ in range(config.max_steps):
+│                  if cancellation is not None and cancellation.is_cancelled:
+│                      raise _CancellationRequested
+│ src/yantra/runtime/engine.py
+│ @@ -794,7 +794,7 @@
+│                      if total_usage.total_tokens >= config.token_budget:
+│                          return self._result(
+│                              config,
+│ -                            terminal(
+│ +                            await terminal(
+│                                  budget_terminal,
+│                                  "token_budget_exhausted",
+│                                  error_code="token_budget_exhausted",
+│ src/yantra/runtime/engine.py
+│ @@ -909,7 +909,7 @@
+│                  if config.cost_budget_usd is not None and not cost_known:
+│                      return self._result(
+│                          config,
+│ -                        terminal(
+│ +                        await terminal(
+│                              RunState.FAILED,
+│                              "cost_budget_unverifiable",
+│                              error_code="cost_budget_unverifiable",
+│ src/yantra/runtime/engine.py
+│ @@ -938,7 +938,7 @@
+│                  ):
+│                      return self._result(
+│                          config,
+│ -                        terminal(
+│ +                        await terminal(
+│                              budget_terminal,
+│                              "token_budget_exhausted",
+│                              error_code="token_budget_exhausted",
+│ src/yantra/runtime/engine.py
+│ @@ -890,7 +890,7 @@
+│                  if config.token_budget is not None and not usage_complete:
+│                      return self._result(
+│                          config,
+│ -                        terminal(
+│ +                        await terminal(
+│                              RunState.FAILED,
+│                              "token_budget_unverifiable",
+│                              error_code="token_budget_unverifiable",
+│ src/yantra/runtime/engine.py
+│ @@ -960,7 +960,7 @@
+│                  ):
+│                      return self._result(
+│                          config,
+│ -                        terminal(
+│ +                        await terminal(
+│                              RunState.FAILED,
+│                              "invalid_response",
+│                              error_code="duplicate_tool_call_id",
+│ src/yantra/runtime/engine.py
+│ @@ -986,7 +986,7 @@
+│                  ):
+│                      return self._result(
+│                          config,
+│ -                        terminal(
+│ +                        await terminal(
+│                              budget_terminal,
+│                              "cost_budget_exhausted",
+│                              error_code="cost_budget_exhausted",
+│ src/yantra/runtime/engine.py
+│ @@ -1009,7 +1009,7 @@
+│                          )
+│                      return self._result(
+│                          config,
+│ -                        terminal(RunState.COMPLETED, "run_completed"),
+│ +                        await terminal(RunState.COMPLETED, "run_completed"),
+│                          AgentTerminationReason.FINAL_RESPONSE,
+│                          steps,
+│                          tool_results,
+│ src/yantra/runtime/engine.py
+│ @@ -1028,7 +1028,7 @@
+│                  if tool_count + len(response.message.tool_calls) > config.max_tool_calls:
+│                      return self._result(
+│                          config,
+│ -                        terminal(
+│ +                        await terminal(
+│                              RunState.FAILED,
+│                              "tool_budget_exhausted",
+│                              error_code="tool_budget_exhausted",
+│ src/yantra/runtime/engine.py
+│ @@ -810,7 +810,7 @@
+│                              "token_budget_exhausted",
+│                              "token budget exhausted",
+│                          )
+│ -                set_state(RunState.WAITING_FOR_MODEL, event="model_waiting")
+│ +                await set_state(RunState.WAITING_FOR_MODEL, event="model_waiting")
+│                  await release_execution_lease()
+│                  remaining_tokens = None
+│                  if config.token_budget is not None:
+│ src/yantra/runtime/engine.py
+│ @@ -853,9 +853,9 @@
+│                              failure_event="provider_request_lease_release_failed",
+│                          )
+│                  if scheduled:
+│ -                    set_state(RunState.READY, event="model_settled")
+│ +                    await set_state(RunState.READY, event="model_settled")
+│                  await acquire_execution_lease()
+│ -                set_state(RunState.RUNNING, event="model_received")
+│ +                await set_state(RunState.RUNNING, event="model_received")
+│                  response = gateway_result.response
+│                  if response.message.role != MessageRole.ASSISTANT:
+│                      raise ValueError("model response was not an assistant message")
+│ src/yantra/runtime/engine.py
+│ @@ -1044,7 +1044,7 @@
+│                          "tool_budget_exhausted",
+│                          "maximum tool calls exceeded",
+│                      )
+│ -                set_state(RunState.WAITING_FOR_TOOL, event="tools_waiting")
+│ +                await set_state(RunState.WAITING_FOR_TOOL, event="tools_waiting")
+│                  for call in response.message.tool_calls:
+│                      if call.name not in config.tool_names:
+│                          decision = PolicyDecision(
+│ src/yantra/runtime/engine.py
+│ @@ -1456,11 +1456,11 @@
+│                          outcome="error" if result.is_error else "success",
+│                      )
+│                  if scheduled:
+│ -                    set_state(RunState.READY, event="tools_settled")
+│ -                set_state(RunState.RUNNING, event="tools_completed")
+│ +                    await set_state(RunState.READY, event="tools_settled")
+│ +                await set_state(RunState.RUNNING, event="tools_completed")
+│              return self._result(
+│                  config,
+│ -                terminal(RunState.FAILED, "max_steps", error_code="max_steps"),
+│ +                await terminal(RunState.FAILED, "max_steps", error_code="max_steps"),
+│                  AgentTerminationReason.MAX_STEPS,
+│                  steps,
+│                  tool_results,
+│ src/yantra/runtime/engine.py
+│ @@ -1473,7 +1473,7 @@
+│                  "maximum model steps reached",
+│              )
+│          except _CancellationRequested:
+│ -            cancelled = terminal(RunState.CANCELLED, "run_cancelled")
+│ +            cancelled = await terminal(RunState.CANCELLED, "run_cancelled")
+│              return self._result(
+│                  config,
+│                  cancelled,
+│ src/yantra/runtime/engine.py
+│ @@ -1491,7 +1491,7 @@
+│          except TimeoutError:
+│              # A timeout with an attempt possibly in flight is an ambiguous
+│              # external effect; only a settled slice settles DEADLINE_EXCEEDED.
+│ -            timed_out = terminal(
+│ +            timed_out = await terminal(
+│                  RunState.DEADLINE_EXCEEDED
+│                  if scheduled and not effect_in_flight
+│                  else RunState.FAILED,
+│ src/yantra/runtime/engine.py
+│ @@ -1513,7 +1513,7 @@
+│                  "agent run exceeded its wall-clock timeout",
+│              )
+│          except ProviderError as exc:
+│ -            failed = terminal(RunState.FAILED, "provider_failure", error_code=exc.code)
+│ +            failed = await terminal(RunState.FAILED, "provider_failure", error_code=exc.code)
+│              return self._result(
+│                  config,
+│                  failed,
+│ src/yantra/runtime/engine.py
+│ @@ -1529,8 +1529,12 @@
+│                  exc.message,
+│              )
+│          except (YantraError, ValueError) as exc:
+│ +            if journal is not None and isinstance(exc, StorageError):
+│ +                # A durable commit failed. Never classify it as a model/tool
+│ +                # failure or attempt a second terminal commit that can only fail.
+│ +                raise
+│              error_code = getattr(exc, "code", "invalid_response")
+│ -            failed = terminal(RunState.FAILED, "invalid_response", error_code=error_code)
+│ +            failed = await terminal(RunState.FAILED, "invalid_response", error_code=error_code)
+│              return self._result(
+│                  config,
+│                  failed,
+│ src/yantra/runtime/engine.py
+│ @@ -1555,7 +1555,9 @@
+│              )
+│          except Exception:
+│              add_trace("provider_failure", outcome="unexpected_error", error_code="provider_error")
+│ -            failed = terminal(RunState.FAILED, "provider_failure", error_code="provider_error")
+│ +            failed = await terminal(
+│ +                RunState.FAILED, "provider_failure", error_code="provider_error"
+│ +            )
+│              return self._result(
+│                  config,
+│                  failed,
+│ src/yantra/runtime/engine.py
+│ @@ -45,7 +45,7 @@
+│      ExecutionTraceEntry,
+│  )
+│  from yantra.storage.base import SessionRecord
+│ -from yantra.storage.transitions import TransitionRequest
+│ +from yantra.storage.transitions import TransitionRequest, TransitionResult
+│  from yantra.tools.approvals import (
+│      ApprovalDecision,
+│      ApprovalProvider,
+│ src/yantra/runtime/engine.py
+│ @@ -214,9 +214,9 @@
+│          self._principal = principal
+│          self._session_id = config.session_id
+│          self._run_id = config.run_id
+│ -        self._state = RunState.CREATED
+│ -        self._version = 0
+│ -        self._sequence = 0
+│ +        self._state: RunState = RunState.CREATED
+│ +        self._version: int = 0
+│ +        self._sequence: int = 0
+│
+│      async def ensure_session(self) -> None:
+│          """Bind the run to a session owned by the trusted host principal.
+│ src/yantra/runtime/engine.py
+│ @@ -263,7 +263,7 @@
+│              ),
+│              idempotency_key=f"run-transition:{self._run_id}:{sequence}",
+│          )
+│ -        result = await self._storage.transition(request)
+│ +        result: TransitionResult = await self._storage.transition(request)
+│          # Advance only after the adapter confirmed the commit. The local state
+│          # and durable version therefore cannot drift ahead of stored evidence.
+│          self._state = result.state
+│ tests/unit/test_v1_local_run_transitions.py
+│ @@ -176,9 +176,8 @@
+│          assert result.state is RunState.COMPLETED
+│          assert result.termination_reason is AgentTerminationReason.FINAL_RESPONSE
+│          assert len(provider.calls) == 1
+│ -        assert await host.storage.get_session(config.session_id) == SessionRecord(
+│ -            session_id=config.session_id
+│ -        )
+│ +        session = await host.storage.get_session(config.session_id)
+│ +        assert session.session_id == config.session_id
+│
+│          events = await _durable_events(host, config)
+│          assert [event.sequence for event in events] == list(range(1, len(events) + 1))
+│ docs/architecture/local-host-persistence.md
+│ @@ -1,6 +1,6 @@
+│  # Local Host Persistence
+│
+│ -`yantra.runtime.host.LocalHost` is the composition root for one local runtime host. It acquires exactly one persistence adapter for one trusted principal, negotiates that adapter's capabilities before returning, and owns the adapter until the host is closed. It does not start providers, tools or the agent loop.
+│ +`yantra.runtime.host.LocalHost` is the composition root for one local runtime host. It acquires exactly one persistence adapter for one trusted principal, negotiates that adapter's capabilities before returning, and owns the adapter until the host is closed. It does not start providers, tools or the agent loop itself; the execution engine can run through it when durable run state is required.
+│
+│  ## Public surface
+│
+│ docs/architecture/local-host-persistence.md
+│ @@ -60,6 +60,27 @@
+│  - `PersistenceCapabilityError` / `PersistenceSchemaError` — the backend contradicts the requested mode, cannot commit atomic transitions, or reports an unknown schema version.
+│  - `LocalHostClosedError` — the host's storage was already released. Subclass of `StorageError`.
+│
+│ +## Host-backed run transitions
+│ +
+│ +`AgentExecutionEngine.run_with_host(host, config, *, cancellation=None)` — equivalently `run(config, host=host)` — executes one bounded run whose state transitions are durable. Without a host, `run` keeps the legacy in-memory behaviour unchanged.
+│ +
+│ +The host-backed path has these properties:
+│ +
+│ +- The engine and host must share the trusted principal. A mismatch raises `ConfigurationError` before any provider, tool or admission work begins.
+│ +- A closed host raises `LocalHostClosedError` before provider acquisition.
+│ +- The run is associated with `config.session_id`. A missing session is created once under the host principal; an existing session must already belong to that principal, so a foreign session fails closed through the adapter's owner scope.
+│ +- Every state change is one CAS-guarded `TransitionRequest` committed through `host.storage.transition` before the engine adopts the new state. The request binds the principal, session, run, current and next state version, and the next durable event sequence.
+│ +- The durable event is `RunTransitionEvent`: a bounded activity label, the committed state and an optional bounded error code. It never contains prompt text, message content, tool arguments, observations, credentials or raw history.
+│ +- The journal keeps its own durable sequence (`1, 2, 3, ...`), distinct from `ExecutionTraceEntry.sequence`. The diagnostic trace stays complete, includes non-state entries and is not a durable cursor.
+│ +- Reused ownership is rejected by existing CAS. A second run with the same `run_id` in the same session conflicts on the expected version (0) before its provider is called, and a `run_id` already bound to another session is rejected by the adapter's run/session binding.
+│ +- A persistence failure before, during or after a transition propagates as the adapter's typed `StorageError` subclass. The run aborts, no `AgentRunResult` is returned, and a failed terminal commit is never reported as success. The engine's existing `finally` still settles active and retained admission leases.
+│ +
+│ +```python
+│ +result = await engine.run_with_host(host, config)
+│ +```
+│ +
+│ +Recovery of an ambiguous in-flight commit (for example a hard task cancellation while a commit has been sent but not acknowledged) and checkpoint/resume remain outside this boundary; the last confirmed commit is the durable evidence.
+│ +
+│  ## Shutdown
+│
+│  `close` is idempotent and safe to call concurrently. Repeated calls return after the first release, and a second call never opens or re-releases the adapter. A cancellation delivered during close is re-raised only after the underlying writer and reader pool are released, so ownership is never abandoned mid-shutdown. Once close begins, `host.closed` is true and `host.storage` raises `LocalHostClosedError`.
+│ docs/architecture/local-host-persistence.md
+│ @@ -91,7 +91,7 @@
+│
+│  - One host instance owns one adapter and one database file. A single process writer is assumed, matching the SQLite adapter's bounded writer model; other processes must use authenticated IPC rather than opening the same writer.
+│  - There is no process-global host and no lazy singleton. Applications compose a host explicitly per principal and lifetime.
+│ -- Event sourcing inside the agent loop, durable effect authorization/execution, checkpoint recovery, disk-reserve integration and the optional remote (Prisma/PostgreSQL) backend are not wired by this boundary. The host exposes the transition port; it does not drive the run loop.
+│ +- The host-backed run persists state transitions and their sanitized events only. Full message history, checkpoints/resume, durable effect authorization/execution, disk-reserve integration and the optional remote (Prisma/PostgreSQL) backend remain follow-up work.
+│  - The host does not create directories, credentials or provider clients. Configuration and authentication remain the embedding application's responsibility.
+│  - No CLI command selects a host mode yet.
+│
+│ tests/unit/test_v1_local_run_transitions.py
+│ @@ -17,7 +17,12 @@
+│
+│  from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│  from yantra.core.errors import ConfigurationError, RecordNotFoundError, StorageConflictError
+│ -from yantra.core.events import RunTransitionEvent
+│ +from yantra.core.events import (
+│ +    RunTransitionEvent,
+│ +    deserialize_event,
+│ +    read_event_observation,
+│ +    serialize_event,
+│ +)
+│  from yantra.core.identity import Principal, TrustLevel
+│  from yantra.core.messages import Message, MessageRole, TextContent
+│  from yantra.core.states import RunState, is_terminal_state
+│ tests/unit/test_v1_local_run_transitions.py
+│ @@ -167,6 +167,30 @@
+│      return tuple(event for event in events if isinstance(event, RunTransitionEvent))
+│
+│
+│ +def test_run_transition_event_round_trips_with_bounded_metadata() -> None:
+│ +    event = RunTransitionEvent(
+│ +        session_id=uuid4(),
+│ +        run_id=uuid4(),
+│ +        sequence=1,
+│ +        activity="run_queued",
+│ +        state=RunState.QUEUED,
+│ +    )
+│ +    restored = deserialize_event(serialize_event(event))
+│ +    assert restored == event
+│ +    observed = read_event_observation(serialize_event(event))
+│ +    assert observed.known is True
+│ +    assert observed.event_type == "run.transition"
+│ +
+│ +    with pytest.raises(ValueError):
+│ +        RunTransitionEvent(
+│ +            session_id=uuid4(),
+│ +            run_id=uuid4(),
+│ +            sequence=1,
+│ +            activity="x" * 65,
+│ +            state=RunState.QUEUED,
+│ +        )
+│ +
+│ +
+│  async def test_host_backed_run_persists_ordered_transitions_and_final_state(
+│      tmp_path: Path,
+│  ) -> None:
+│ docs/architecture/local-host-persistence.md
+│ @@ -79,7 +79,7 @@
+│  result = await engine.run_with_host(host, config)
+│  ```
+│
+│ -Recovery of an ambiguous in-flight commit (for example a hard task cancellation while a commit has been sent but not acknowledged) and checkpoint/resume remain outside this boundary; the last confirmed commit is the durable evidence.
+│ +Recovery of an ambiguous in-flight commit (for example a hard task cancellation while a commit has been sent but not acknowledged) and checkpoint/resume remain outside this boundary; the last confirmed commit is the durable evidence. Cooperative cancellation through `CancellationToken` settles `CANCELLED` durably; a hard task cancellation aborts without issuing another commit.
+│
+│  ## Shutdown
+│
+│ tests/unit/test_v1_local_run_transitions.py
+│ @@ -225,6 +225,7 @@
+│              assert "done" not in payload
+│          # Diagnostic trace entries are not the durable event cursor.
+│          assert len(result.trace) > len(events)
+│ +        assert result.trace[-1].sequence > events[-1].sequence
+│      finally:
+│          await host.close()
+│
+│ tests/unit/test_v1_local_run_transitions.py
+│ @@ -268,6 +268,29 @@
+│          await host.close()
+│
+│
+│ +async def test_memory_host_run_keeps_transitions_in_process_only() -> None:
+│ +    principal = _principal()
+│ +    provider = _ScriptedProvider()
+│ +    engine = _engine(provider, principal=principal)
+│ +    config = _config()
+│ +    host = await LocalHost.open(principal=principal, mode=LocalPersistenceMode.MEMORY)
+│ +    try:
+│ +        result = await engine.run_with_host(host, config)
+│ +        assert result.state is RunState.COMPLETED
+│ +        assert host.capabilities.durable is False
+│ +        events = await _durable_events(host, config)
+│ +        assert events[-1].state is RunState.COMPLETED
+│ +    finally:
+│ +        await host.close()
+│ +
+│ +    second = await LocalHost.open(principal=principal, mode=LocalPersistenceMode.MEMORY)
+│ +    try:
+│ +        with pytest.raises(RecordNotFoundError):
+│ +            await second.storage.get_session(config.session_id)
+│ +    finally:
+│ +        await second.close()
+│ +
+│ +
+│  async def test_closed_host_is_rejected_before_provider_invocation(tmp_path: Path) -> None:
+│      principal = _principal()
+│      provider = _ScriptedProvider()
+│ tests/unit/test_v1_local_run_transitions.py
+│ @@ -36,6 +36,7 @@
+│      CancellationToken,
+│      LocalHost,
+│      LocalHostClosedError,
+│ +    LocalPersistenceMode,
+│  )
+│  from yantra.runtime.admission import AdmissionScheduler, ResourceVector
+│  from yantra.storage.base import SessionRecord
+FORCE-Task: T-F08-local-storage-lifecycle (run transitions) — implementation complete, uncommitted per brief.
+
+CHANGED FILES
+  src/yantra/runtime/engine.py
+  src/yantra/core/events.py
+  tests/unit/test_v1_local_run_transitions.py   (new, 12 tests)
+  docs/architecture/local-host-persistence.md   (tracked, extended)
+  (src/yantra/runtime/host.py unchanged; no edits to engine behavior when no host is supplied)
+
+IMPLEMENTATION
+  - Added RunTransitionEvent ("run.transition") to the typed event union: bounded `activity`, committed `state`, optional bounded `error_code`; no prompts, messages, tool arguments, observations or credentials.
+  - AgentExecutionEngine.run_with_host(host, config, *, cancellation=None); run(config, host=host) is the equivalent keyword route. Legacy run() is untouched.
+  - Requires host.principal == engine.principal (ConfigurationError otherwise) and resolves host.storage before any work, so a closed host fails with LocalHostClosedError.
+  - The run's config.session_id is bound to the host principal: read once, created once if missing, concurrent creation re-read; a foreign-owned session fails closed through adapter owner scope.
+  - Internal _RunTransitionJournal commits one CAS TransitionRequest per state change (principal-bound, expected/next version, expected/next durable event sequence, deterministic idempotency key) and advances local state only after the adapter confirms. The durable cursor is independent of ExecutionTraceEntry.sequence.
+  - set_state/terminal are now async internally; every call site awaits them. With no journal they behave exactly as before.
+  - Persistence errors propagate as the adapter's typed StorageError subclasses: startup/intermediate failures abort before the next provider/tool step; terminal commit failure aborts instead of returning a result. The existing (YantraError, ValueError) classifier re-raises StorageError only for journal-backed runs, preserving legacy classification. The engine's finally still settles active and retained admission leases.
+  - Reused run ownership is rejected by existing CAS/binding: same run_id+session conflicts at expected version 0 before the second provider call; same run_id bound to another session/different principal conflicts at the adapter.
+
+VERIFICATION (actually run, macOS arm64 / CPython 3.12.15)
+  .venv/bin/pytest tests/unit/test_v1_local_run_transitions.py -q
+    12 passed in 5.66s
+  .venv/bin/pytest <local_run_transitions, local_host, serialization, contracts, agent_engine, engine_states, engine_admission, engine_reservations, sqlite_transitions, memory_transitions> -q
+    182 passed in 19.54s
+  .venv/bin/pytest -q --ignore=tests/unit/test_v1_effect_sql_settle.py
+    1515 passed in 48.32s
+  .venv/bin/ruff check <4 changed files>            -> All checks passed
+  .venv/bin/ruff format --check <4 changed files>   -> all formatted
+  uv run pyright src/yantra/runtime/engine.py src/yantra/core/events.py src/yantra/runtime/host.py
+    0 errors, 0 warnings, 0 informations
+  git diff --check -> clean
+  dream_build.md sha256 7166dd3e059e538f6a0e59351564890f0d827d3500068fbce38cbe5db3431f99 (unchanged)
+
+OUT-OF-SCOPE RED SUITE (not mine, do not attribute to this lane)
+  A plain `pytest -q` now shows 17 failures, all in tests/unit/test_v1_effect_sql_settle.py against src/yantra/storage/effect_sql.py:
+  TypeError: _advance_batch_continuation() missing 1 required keyword-only argument: 'settled_proposal_digest' (effect_sql.py:1650).
+  Evidence it is a concurrent lane: src/yantra/storage/effect_sql.py has 608 uncommitted insertions and the settle test file is untracked; I did not touch either. The same full suite passed 1540 tests earlier in this session before that lane's latest edit. Excluding only that file, everything passes.
+
+TESTS COVER
+  - SQLite host run -> 5 ordered durable transitions (run_queued, run_started, model_waiting, model_received, run_completed), final state COMPLETED, reopen equality, session persisted, no prompt/output text in events, durable cursor < diagnostic trace cursor.
+  - Legacy direct run unchanged; memory-mode host persists in-process only; run(host=...) route.
+  - Closed host and principal mismatch rejected before provider invocation.
+  - Startup persistence failure blocks provider (typed StorageConflictError, one attempted commit).
+  - CAS reuse: second run with same run_id/session conflicts before its provider; foreign principal with same run_id and a new session is rejected by run/session binding; original evidence unchanged.
+  - Terminal commit failure is typed, no result returned, provider ran once, admission snapshot shows zero active/queued/reserved leases.
+  - Cooperative cancellation settles CANCELLED durably (last event run_cancelled/CANCELLED).
+  - Event round-trip, known-event observation and 64-char activity bound.
+
+ASSUMPTIONS
+  - Host-backed runs use the host principal for admission, tool authorization and persistence; engine.principal must equal it, and passing both principal= and host= to run() is rejected as ambiguous.
+  - A host-backed run may use memory mode; durability is then explicit ephemeral (documented).
+  - Hard asyncio task cancellation during an in-flight commit aborts without another commit; recovery/reconciliation and checkpoint/resume are follow-up. Cooperative CancellationToken is the supported cancellation path and persists CANCELLED.
+
+LANE NOTES
+  - Durable event type is RunTransitionEvent ("run.transition") in core/events.py, added to ExecutionEvent and _KNOWN_EVENT_TYPES; read_event_observation treats it as known.
+  - Journal is per-run and stateless across runs; commits are awaited inline (no background writer, no queue).
+  - run_with_host uses host.storage directly; engine imports host types only under TYPE_CHECKING, so no runtime import cycle.
+  - Not wired: full message-history persistence, checkpoints/resume, durable effects, disk-reserve integration, remote backend, CLI selection. No commit, push or deploy performed.
+
+session_id: local-b1ad353a24a74f4382adf4b0e3812c83ddae37f058cc1dedc0b95fdfbe67524f
+EXIT=0

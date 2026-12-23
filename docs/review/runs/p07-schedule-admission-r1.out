@@ -1,0 +1,1005 @@
+FORCE lane scheduling resuming local-a864c557057e0b02c43f32adcc61aae1fdddce6a3104f0bedbc6bf7eb29e2901
+↻ Resumed session local-a864c557057e0b02c43f32adcc61aae1fdddce6a3104f0bedbc6bf7eb29e2901 (1 user message, 43 total messages)
+│ src/yantra/storage/sqlite_schedule_schema.py
+│ @@ -0,0 +1,126 @@
+│ +"""Frozen migration-7 tables for durable schedule admission (§15.3, §15.6).
+│ +
+│ +Scope
+│ +-----
+│ +This module is schema only: it defines the persisted schedule definition and
+│ +occurrence tables, their column checks and the earliest-due index. The
+│ +principal-bound admission, claim and settlement operations live in
+│ +:mod:`yantra.storage.sqlite_schedule`. Migration 7 is additive and leaves every
+│ +migration-1 to migration-6 statement and recorded checksum byte-for-byte
+│ +unchanged.
+│ +
+│ +Checksum contract
+│ +-----------------
+│ +Migration 7 records a checksum over exactly :data:`MIGRATION_7_STATEMENTS`, so
+│ +no statement below may be edited once applied. An edit makes every existing v7
+│ +database fail closed by design.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Mapping
+│ +from typing import Final
+│ +
+│ +#: Exact name of the migration-7 earliest-due index.
+│ +SCHEDULE_DEFINITION_NEXT_DUE_INDEX: Final = "schedule_definition_next_due"
+│ +
+│ +#: Exact key columns and order the earliest-due index must own.
+│ +SCHEDULE_DEFINITION_NEXT_DUE_COLUMNS: Final[tuple[str, ...]] = (
+│ +    "owner_id",
+│ +    "tenant_id",
+│ +    "next_due_utc",
+│ +)
+│ +
+│ +#: Exact ordered column shape of every v7 schedule table.
+│ +SCHEDULE_TABLE_COLUMNS: Final[Mapping[str, tuple[str, ...]]] = {
+│ +    "schedule_definition": (
+│ +        "owner_id",
+│ +        "tenant_id",
+│ +        "schedule_id",
+│ +        "version",
+│ +        "definition_json",
+│ +        "definition_digest",
+│ +        "enabled",
+│ +        "next_due_utc",
+│ +        "last_evaluated_utc",
+│ +        "updated_at",
+│ +    ),
+│ +    "schedule_occurrence": (
+│ +        "owner_id",
+│ +        "tenant_id",
+│ +        "occurrence_id",
+│ +        "schedule_id",
+│ +        "schedule_version",
+│ +        "local_time",
+│ +        "fold",
+│ +        "due_utc",
+│ +        "state",
+│ +        "run_id",
+│ +        "claimed_at",
+│ +        "settled_at",
+│ +    ),
+│ +}
+│ +
+│ +#: Tables this migration owns, exported for the adapter's required-table check.
+│ +SCHEDULE_TABLES: Final[frozenset[str]] = frozenset(
+│ +    {
+│ +        "schedule_definition",
+│ +        "schedule_occurrence",
+│ +    }
+│ +)
+│ +
+│ +#: Migration 7 additive statements; order is part of the recorded checksum.
+│ +MIGRATION_7_STATEMENTS: Final[tuple[str, ...]] = (
+│ +    """
+│ +    CREATE TABLE IF NOT EXISTS schedule_definition (
+│ +        owner_id TEXT NOT NULL,
+│ +        tenant_id TEXT NOT NULL,
+│ +        schedule_id TEXT NOT NULL,
+│ … omitted 48 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_schedule.py
+│ @@ -0,0 +1,471 @@
+│ +"""Durable schedule admission on the SQLite adapter (§15.3, §15.4, §15.6).
+│ +
+│ +The store is bound to one authenticated :class:`~yantra.core.identity.Principal`
+│ +and runs every mutation through the adapter's single writer lane inside one
+│ +``BEGIN IMMEDIATE`` transaction. Occurrence ids are the deterministic hashes
+│ +computed by :mod:`yantra.workflows.schedule`, so an atomic unique insert makes
+│ +repeated claims, restarts and concurrent callers observe one firing at most
+│ +once. A claim creates a fresh run id for each newly claimed occurrence and
+│ +links missed occurrences to no run at all; missed firings never imply success.
+│ +
+│ +No timer loop, deferred execution engine or outbound notification path is
+│ +implemented here: callers pass aware UTC ``now`` and use ``earliest_due`` /
+│ +``next_wake_delay`` to schedule the host timer.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import sqlite3
+│ +from collections.abc import Callable, Generator
+│ +from contextlib import contextmanager
+│ +from dataclasses import dataclass
+│ +from datetime import UTC, datetime, timedelta
+│ +from typing import Final, Protocol, TypeVar
+│ +from uuid import UUID, uuid4
+│ +
+│ +from yantra.core.errors import StorageError
+│ +from yantra.core.identity import Principal
+│ +from yantra.storage.sqlite_schedule_schema import SCHEDULE_TABLES  # noqa: F401
+│ +from yantra.workflows.schedule import (
+│ +    GapPolicy,
+│ +    Occurrence,
+│ +    OverlapPolicy,
+│ +    ScheduleDefinition,
+│ +    due_occurrences,
+│ +    next_occurrence,
+│ +)
+│ +
+│ +_ResultT = TypeVar("_ResultT")
+│ +
+│ +#: At most this many schedules are examined in one admission call.
+│ +MAX_SCHEDULES_PER_CLAIM: Final = 64
+│ +
+│ +#: Automatic settlement outcomes accepted by :meth:`SQLiteScheduleStore.settle`.
+│ +_SETTLEABLE_STATES: Final = frozenset({"completed", "failed", "cancelled"})
+│ +
+│ +
+│ +class SQLiteScheduleError(StorageError):
+│ +    """A durable schedule definition, claim or settlement operation failed."""
+│ +
+│ +    code = "sqlite_schedule_error"
+│ +
+│ +
+│ +class ScheduleEngine(Protocol):
+│ +    """The subset of the SQLite engine the schedule store needs."""
+│ +
+│ +    async def submit_write(
+│ +        self,
+│ +        operation: Callable[[sqlite3.Connection], _ResultT],
+│ +        *,
+│ +        demand_bytes: int | None = None,
+│ +    ) -> _ResultT:
+│ +        """Run one ordinary writer command."""
+│ +        ...
+│ +
+│ +    async def submit_read(self, operation: Callable[[sqlite3.Connection], _ResultT]) -> _ResultT:
+│ +        """Run one bounded read on the shared reader pool."""
+│ +        ...
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class ClaimedOccurrence:
+│ +    """One newly claimed occurrence paired with its fresh run id."""
+│ +
+│ +    occurrence: Occurrence
+│ +    run_id: UUID
+│ +
+│ +
+│ … omitted 393 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite.py
+│ @@ -159,6 +159,14 @@
+│      MIGRATION_6_STATEMENTS,
+│  )
+│  from yantra.storage.sqlite_memory_serving import SQLiteMemoryServing
+│ +from yantra.storage.sqlite_schedule import SQLiteScheduleStore
+│ +from yantra.storage.sqlite_schedule_schema import (
+│ +    SCHEDULE_DEFINITION_NEXT_DUE_COLUMNS,
+│ +    SCHEDULE_DEFINITION_NEXT_DUE_INDEX,
+│ +    SCHEDULE_TABLE_COLUMNS,
+│ +    SCHEDULE_TABLES,
+│ +    MIGRATION_7_STATEMENTS,
+│ +)
+│  from yantra.storage.transitions import (
+│      SUPPORTED_BACKEND_SCHEMA_VERSION,
+│      PersistenceCapabilities,
+│ src/yantra/storage/sqlite.py
+│ @@ -182,7 +182,7 @@
+│  # Version of the additive migration ledger stored in the database file. It is
+│  # independent of the shared persistence protocol version reported by
+│  # PersistenceCapabilities.schema_version.
+│ -SCHEMA_VERSION: Final = 6
+│ +SCHEMA_VERSION: Final = 7
+│  DEFAULT_WRITER_CAPACITY: Final = 128
+│  # Reserved settlement capacity (dream_build.md §12.8, "prototype 128 ordinary,
+│  # 32 settlement slots"). Only the internal settlement seam may use this lane;
+│ src/yantra/storage/sqlite.py
+│ @@ -421,6 +421,10 @@
+│  # Migration 6 adds only the covering retained-memory keyword term-lookup index.
+│  # Its statements are frozen alongside migration 5 for the same checksum reason.
+│  _MIGRATION_6_CHECKSUM: Final = _statements_checksum(MIGRATION_6_STATEMENTS)
+│ +# Migration 7 adds the durable schedule definition and occurrence tables plus
+│ +# the earliest-due index. Its statements are frozen in ``sqlite_schedule_schema``
+│ +# for the same checksum reason as migrations 3-6.
+│ +_MIGRATION_7_CHECKSUM: Final = _statements_checksum(MIGRATION_7_STATEMENTS)
+│
+│  # version -> (statements, checksum). Applied versions are never rewritten.
+│  _MIGRATIONS: Final[Mapping[int, tuple[tuple[str, ...], str]]] = {
+│ @@ -430,6 +434,7 @@
+│      4: (MIGRATION_4_STATEMENTS, _MIGRATION_4_CHECKSUM),
+│      5: (MIGRATION_5_STATEMENTS, _MIGRATION_5_CHECKSUM),
+│      6: (MIGRATION_6_STATEMENTS, _MIGRATION_6_CHECKSUM),
+│ +    7: (MIGRATION_7_STATEMENTS, _MIGRATION_7_CHECKSUM),
+│  }
+│  _MIGRATION_CHECKSUMS: Final[Mapping[int, str]] = {
+│      version: checksum for version, (_statements, checksum) in _MIGRATIONS.items()
+│ src/yantra/storage/sqlite.py
+│ @@ -474,6 +474,7 @@
+│      | _EFFECT_TABLES
+│      | _ARTIFACT_TABLES
+│      | MEMORY_TABLES
+│ +    | SCHEDULE_TABLES
+│  )
+│
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -867,6 +867,55 @@
+│          raise SQLiteInitializationError("database memory keyword index is invalid")
+│
+│
+│ +def _schedule_next_due_index_is_exact(connection: sqlite3.Connection) -> bool:
+│ +    """Whether the v7 earliest-due index has its exact shape and ordering."""
+│ +    row = connection.execute(
+│ +        "SELECT type, tbl_name FROM sqlite_master WHERE name = ?",
+│ +        (SCHEDULE_DEFINITION_NEXT_DUE_INDEX,),
+│ +    ).fetchone()
+│ +    if row is None or str(row[0]) != "index" or str(row[1]) != "schedule_definition":
+│ +        return False
+│ +    listed = [
+│ +        item
+│ +        for item in connection.execute("PRAGMA index_list(schedule_definition)").fetchall()
+│ +        if str(item[1]) == SCHEDULE_DEFINITION_NEXT_DUE_INDEX
+│ +    ]
+│ +    if len(listed) != 1:
+│ +        return False
+│ +    _, _, unique, origin, partial = listed[0]
+│ +    if int(unique) != 0 or str(origin) != "c" or int(partial) != 0:
+│ +        return False
+│ +    xinfo = connection.execute(
+│ +        f"PRAGMA index_xinfo({SCHEDULE_DEFINITION_NEXT_DUE_INDEX})"
+│ +    ).fetchall()
+│ +    key_rows = [item for item in xinfo if int(item[5]) == 1]
+│ +    if len(key_rows) != len(SCHEDULE_DEFINITION_NEXT_DUE_COLUMNS):
+│ +        return False
+│ +    for seqno, (item, expected_name) in enumerate(
+│ +        zip(key_rows, SCHEDULE_DEFINITION_NEXT_DUE_COLUMNS, strict=True)
+│ +    ):
+│ +        _, cid, name, desc, coll, _ = item
+│ +        if (
+│ +            int(item[0]) != seqno
+│ +            or int(cid) < 0
+│ +            or name is None
+│ +            or str(name) != expected_name
+│ +            or int(desc) != 0
+│ +            or str(coll).upper() != "BINARY"
+│ +        ):
+│ +            return False
+│ +    return True
+│ +
+│ +
+│ +def _verify_v7_schedule_schema(connection: sqlite3.Connection) -> None:
+│ +    """Fail closed unless the v7 schedule tables and earliest-due index are exact."""
+│ +    for table, expected_columns in SCHEDULE_TABLE_COLUMNS.items():
+│ +        if _table_columns(connection, table) != expected_columns:
+│ +            raise SQLiteInitializationError("database schedule schema is invalid")
+│ +    if not _schedule_next_due_index_is_exact(connection):
+│ +        raise SQLiteInitializationError("database schedule earliest-due index is invalid")
+│ +
+│ +
+│  def _verify_ledger(connection: sqlite3.Connection) -> tuple[int, ...]:
+│      """Validate the applied migration ledger and return its contiguous versions."""
+│      rows = connection.execute(
+│ src/yantra/storage/sqlite.py
+│ @@ -1036,6 +1036,7 @@
+│          if missing:
+│              raise SQLiteInitializationError("database schema is incomplete")
+│          _verify_v6_memory_schema(connection)
+│ +        _verify_v7_schedule_schema(connection)
+│      except BaseException:
+│          _safe_rollback(connection)
+│          raise
+│ src/yantra/storage/sqlite.py
+│ @@ -2578,6 +2578,17 @@
+│          )
+│
+│      @property
+│ +    def schedules(self) -> SQLiteScheduleStore:
+│ +        """Return the principal-bound durable schedule admission store.
+│ +
+│ +        Definitions, atomic occurrence claims and settlements all run through
+│ +        the single writer inside one ``BEGIN IMMEDIATE`` transaction. Callers
+│ +        pass aware UTC ``now`` and use ``earliest_due`` or ``next_wake_delay``
+│ +        for event-driven host timers; no polling loop lives here.
+│ +        """
+│ +        return SQLiteScheduleStore(self._engine, self._principal)
+│ +
+│ +    @property
+│      def memory(self) -> SQLiteMemoryStore:
+│          """Return the principal-bound durable memory write/deletion surface.
+│
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -73,6 +73,7 @@
+│      _validated_database_path,  # pyright: ignore[reportPrivateUsage]
+│      _verify_ledger,  # pyright: ignore[reportPrivateUsage]
+│      _verify_v6_memory_schema,  # pyright: ignore[reportPrivateUsage]
+│ +    _verify_v7_schedule_schema,  # pyright: ignore[reportPrivateUsage]
+│  )
+│  from yantra.storage.sqlite_restore_quarantine import (
+│      RestoreQuarantineMarker,
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -124,6 +124,8 @@
+│  # Migration 6 adds only a covering keyword index and no new tables, so its
+│  # table set is deliberately the exact v5 set.
+│  _V6_TABLES: Final = _V5_TABLES
+│ +# Migration 7 binds the durable schedule definition and occurrence tables.
+│ +_V7_TABLES: Final = _V6_TABLES | {"schedule_definition", "schedule_occurrence"}
+│  _TABLES_BY_VERSION: Final[Mapping[int, frozenset[str]]] = {
+│      1: _V1_TABLES,
+│      2: _V2_TABLES,
+│ @@ -131,6 +133,7 @@
+│      4: _V4_TABLES,
+│      5: _V5_TABLES,
+│      6: _V6_TABLES,
+│ +    7: _V7_TABLES,
+│  }
+│
+│
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -420,6 +420,13 @@
+│          except SQLiteInitializationError as exc:
+│              raise SQLiteBackupVerificationError(
+│                  "snapshot memory schema or keyword index is invalid"
+│ +            ) from exc
+│ +    if version >= 7:
+│ +        try:
+│ +            _verify_v7_schedule_schema(connection)
+│ +        except SQLiteInitializationError as exc:
+│ +            raise SQLiteBackupVerificationError(
+│ +                "snapshot schedule schema or earliest-due index is invalid"
+│              ) from exc
+│      return version
+│
+│ src/yantra/storage/sqlite_schedule.py
+│ @@ -26,9 +26,7 @@
+│
+│  from yantra.core.errors import StorageError
+│  from yantra.core.identity import Principal
+│ -from yantra.storage.sqlite_schedule_schema import SCHEDULE_TABLES  # noqa: F401
+│  from yantra.workflows.schedule import (
+│ -    GapPolicy,
+│      Occurrence,
+│      OverlapPolicy,
+│      ScheduleDefinition,
+│ src/yantra/storage/sqlite_schedule.py
+│ @@ -404,9 +404,7 @@
+│          tenant_text = str(self._principal.tenant_id)
+│
+│          def _read(connection: sqlite3.Connection) -> datetime | None:
+│ -            from yantra.storage.sqlite import (  # pyright: ignore[reportPrivateUsage]
+│ -                _read_transaction,
+│ -            )
+│ +            from yantra.storage.sqlite import _read_transaction  # pyright: ignore[reportPrivateUsage]
+│
+│              with _read_transaction(connection):
+│                  row = connection.execute(
+│ tests/unit/test_v1_sqlite_schedule.py
+│ @@ -0,0 +1,384 @@
+│ +"""Durable SQLite schedule admission tests (§15.3, §15.4, §15.6)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import sqlite3
+│ +from collections.abc import AsyncGenerator
+│ +from contextlib import asynccontextmanager
+│ +from datetime import UTC, datetime, time, timedelta
+│ +from pathlib import Path
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.storage import sqlite as sqlite_module
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +from yantra.storage.sqlite_backup import verify_snapshot
+│ +from yantra.storage.sqlite_schedule import SQLiteScheduleError
+│ +from yantra.workflows.schedule import (
+│ +    Daily,
+│ +    OverlapPolicy,
+│ +    ScheduleDefinition,
+│ +)
+│ +
+│ +OWNER = UUID("123e4567-e89b-12d3-a456-426614174000")
+│ +TENANT = UUID("223e4567-e89b-12d3-a456-426614174001")
+│ +OTHER_OWNER = UUID("0f8fad5b-d9cb-469f-a165-70867728950e")
+│ +OTHER_TENANT = UUID("0f8fad5b-d9cb-469f-a165-70867728950f")
+│ +SCHEDULE_ID = UUID("11111111-1111-4111-8111-111111111111")
+│ +
+│ +
+│ +def _principal(owner: UUID = OWNER, tenant: UUID = TENANT) -> Principal:
+│ +    return Principal(
+│ +        owner_id=owner,
+│ +        tenant_id=tenant,
+│ +        instance_id=uuid4(),
+│ +        channel="test",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +        policy_ref="test:none",
+│ +    )
+│ +
+│ +
+│ +def _definition(
+│ +    *,
+│ +    version: int = 1,
+│ +    hour: int = 9,
+│ +    overlap: OverlapPolicy = OverlapPolicy.NO_OVERLAP,
+│ +    catch_up_cap: int = 3,
+│ +    catch_up_window_seconds: int = 7 * 24 * 60 * 60,
+│ +    enabled: bool = True,
+│ +    timezone: str = "UTC",
+│ +    schedule_id: UUID = SCHEDULE_ID,
+│ +) -> ScheduleDefinition:
+│ +    return ScheduleDefinition(
+│ +        schedule_id=schedule_id,
+│ +        version=version,
+│ +        owner_id=OWNER,
+│ +        tenant_id=TENANT,
+│ +        timezone=timezone,
+│ +        recurrence=Daily(times=(time(hour, 0),)),
+│ +        enabled=enabled,
+│ +        overlap=overlap,
+│ +        catch_up_cap=catch_up_cap,
+│ +        catch_up_window_seconds=catch_up_window_seconds,
+│ +        target="mail-reader@1",
+│ +    )
+│ +
+│ +
+│ +@asynccontextmanager
+│ +async def _opened(
+│ +    path: Path,
+│ +    principal: Principal | None = None,
+│ +) -> AsyncGenerator[SQLiteStorage]:
+│ +    storage = await SQLiteStorage.open(path, principal=principal or _principal())
+│ +    try:
+│ +        yield storage
+│ +    finally:
+│ … omitted 306 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_schedule.py
+│ @@ -287,7 +287,7 @@
+│                  str(first[0].run_id),
+│              )
+│          ]
+│ -        assert await storage.schedules.earliest_due() == datetime(2024, 5, 2, 10, 0, tzinfo=UTC)
+│ +        assert await storage.schedules.earliest_due() == datetime(2024, 5, 1, 10, 0, tzinfo=UTC)
+│          with pytest.raises(SQLiteScheduleError):
+│              await storage.schedules.upsert(
+│                  _definition(version=2, hour=11),
+│ tests/unit/test_v1_sqlite_storage.py
+│ @@ -123,9 +123,10 @@
+│          # migration (v2), the additive effect-journal migration (v3), the
+│          # additive artifact metadata/lease migration (v4), the additive
+│          # durable retained-memory schema migration (v5) and the additive
+│ -        # covering keyword term-lookup index migration (v6). The shared
+│ +        # covering keyword term-lookup index migration (v6) and the additive
+│ +        # durable schedule admission migration (v7). The shared
+│          # persistence protocol version is separate.
+│ -        assert guarantees.schema_version == 6
+│ +        assert guarantees.schema_version == 7
+│          assert guarantees.lock_probe_verified is True
+│          assert guarantees.writer_capacity == 128
+│          assert guarantees.reader_pool_size == 4
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -579,7 +579,7 @@
+│  async def test_fresh_database_applies_the_immutable_effect_migration(tmp_path: Path) -> None:
+│      path = tmp_path / "fresh.db"
+│      async with _opened(path) as storage:
+│ -        assert storage.guarantees.schema_version == 6
+│ +        assert storage.guarantees.schema_version == 7
+│          assert storage.effect_journal.principal == storage.principal
+│
+│      assert sqlite_module._SCHEMA_CHECKSUM == V1_CHECKSUM
+│ @@ -613,7 +613,7 @@
+│      _write_v2_database(path)
+│
+│      async with _opened(path) as storage:
+│ -        assert storage.guarantees.schema_version == 6
+│ +        assert storage.guarantees.schema_version == 7
+│
+│      snapshots = sorted(tmp_path.glob("*.pre-migration-v2-*.bak"))
+│      assert len(snapshots) == 1
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -595,12 +595,12 @@
+│          (4, V4_CHECKSUM),
+│          (5, V5_CHECKSUM),
+│          (6, V6_CHECKSUM),
+│ +        (7, sqlite_module._MIGRATION_7_CHECKSUM),
+│      ]
+│      assert EFFECT_TABLES <= _tables(path)
+│      # The backup verifier owns its own frozen table map per migration version;
+│      # it must describe exactly the schema the ledger says was applied.
+│ -    assert sqlite_backup._TABLES_BY_VERSION[5] == frozenset(_tables(path))
+│ -    assert sqlite_backup._TABLES_BY_VERSION[6] == frozenset(_tables(path))
+│ +    assert sqlite_backup._TABLES_BY_VERSION[7] == frozenset(_tables(path))
+│      # The v3 table map still describes only the v3 schema, so an old database
+│      # that stops at migration 3 remains verifiable.
+│      assert EFFECT_TABLES <= sqlite_backup._TABLES_BY_VERSION[3]
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -627,6 +627,7 @@
+│          (4, V4_CHECKSUM),
+│          (5, V5_CHECKSUM),
+│          (6, V6_CHECKSUM),
+│ +        (7, sqlite_module._MIGRATION_7_CHECKSUM),
+│      ]
+│      assert EFFECT_TABLES <= _tables(path)
+│
+│ tests/unit/test_v1_sqlite_effect_writer.py
+│ @@ -646,7 +646,7 @@
+│      async with _opened(
+│          path, reserve=_reserve_config(tmp_path, probe), authority=authority, seed=False
+│      ):
+│ -        assert _ledger(path)[-1] == (6, V6_CHECKSUM)
+│ +        assert _ledger(path)[-1] == (7, sqlite_module._MIGRATION_7_CHECKSUM)
+│          assert EFFECT_TABLES <= _tables(path)
+│          assert _count(path, "effect_journal_lease") == 1
+│
+│ tests/unit/test_v1_sqlite_artifact_writer.py
+│ @@ -262,7 +262,7 @@
+│      path = tmp_path / "fresh.db"
+│      root = _private_root(tmp_path)
+│      async with _opened(path, root=root, clock=FixedClock()) as storage:
+│ -        assert storage.guarantees.schema_version == 6
+│ +        assert storage.guarantees.schema_version == 7
+│          assert storage.artifacts.enabled is True
+│
+│      assert sqlite_module._SCHEMA_CHECKSUM == V1_CHECKSUM
+│ tests/unit/test_v1_sqlite_artifact_writer.py
+│ @@ -278,12 +278,13 @@
+│          (4, V4_CHECKSUM),
+│          (5, V5_CHECKSUM),
+│          (6, V6_CHECKSUM),
+│ +        (7, sqlite_module._MIGRATION_7_CHECKSUM),
+│      ]
+│      assert ARTIFACT_TABLES <= _tables(path)
+│
+│      # Reopening an already current ledger is not a migration.
+│      async with _opened(path, root=root, clock=FixedClock()) as reopened:
+│ -        assert reopened.guarantees.schema_version == 6
+│ +        assert reopened.guarantees.schema_version == 7
+│      assert _ledger(path) == [
+│          (1, V1_CHECKSUM),
+│          (2, V2_CHECKSUM),
+│ @@ -291,6 +292,7 @@
+│          (4, V4_CHECKSUM),
+│          (5, V5_CHECKSUM),
+│          (6, V6_CHECKSUM),
+│ +        (7, sqlite_module._MIGRATION_7_CHECKSUM),
+│      ]
+│      assert sorted(tmp_path.glob("*.pre-migration-v6-*.bak")) == []
+│
+│ tests/unit/test_v1_sqlite_artifact_writer.py
+│ @@ -312,7 +312,7 @@
+│      assert ARTIFACT_TABLES.isdisjoint(_tables(path))
+│
+│      async with _opened(path, root=root, clock=FixedClock()) as storage:
+│ -        assert storage.guarantees.schema_version == 6
+│ +        assert storage.guarantees.schema_version == 7
+│
+│      snapshots = sorted(tmp_path.glob("*.pre-migration-v3-*.bak"))
+│      assert len(snapshots) == 1
+│ tests/unit/test_v1_sqlite_artifact_writer.py
+│ @@ -334,6 +334,7 @@
+│          (4, V4_CHECKSUM),
+│          (5, V5_CHECKSUM),
+│          (6, V6_CHECKSUM),
+│ +        (7, sqlite_module._MIGRATION_7_CHECKSUM),
+│      ]
+│      assert ARTIFACT_TABLES <= _tables(path)
+│
+│ tests/unit/test_v1_sqlite_artifact_writer.py
+│ @@ -645,7 +645,7 @@
+│
+│      # The ordinary data surface still migrated to the current schema without
+│      # artifact enablement.
+│ -    assert _ledger(path)[-1] == (6, V6_CHECKSUM)
+│ +    assert _ledger(path)[-1] == (7, sqlite_module._MIGRATION_7_CHECKSUM)
+│      assert ARTIFACT_TABLES <= _tables(path)
+│
+│
+│ tests/unit/test_v1_sqlite_transitions.py
+│ @@ -228,7 +228,7 @@
+│          # Shared persistence protocol version, not the on-disk ledger version.
+│          assert capabilities.schema_version == SUPPORTED_BACKEND_SCHEMA_VERSION
+│          assert storage.guarantees.schema_version == sqlite.SCHEMA_VERSION  # pyright: ignore[reportPrivateUsage]
+│ -        assert storage.guarantees.schema_version == 6
+│ +        assert storage.guarantees.schema_version == 7
+│
+│
+│  @pytest.mark.asyncio
+│ @@ -641,7 +641,7 @@
+│      shutil.copyfile(path, backup)
+│
+│      async with _opened(path, principal=principal) as storage:
+│ -        assert storage.guarantees.schema_version == 6
+│ +        assert storage.guarantees.schema_version == 7
+│          assert _ledger(path) == [
+│              (1, sqlite._SCHEMA_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│              (2, sqlite._MIGRATION_2_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│ tests/unit/test_v1_sqlite_transitions.py
+│ @@ -649,6 +649,7 @@
+│              (4, sqlite._MIGRATION_4_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│              (5, sqlite._MIGRATION_5_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│              (6, sqlite._MIGRATION_6_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│ +            (7, sqlite._MIGRATION_7_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│          ]
+│          assert await storage.get_session(session.session_id) == session
+│          assert await storage.list_events(session.session_id, run_id=run_id) == (
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -260,15 +260,15 @@
+│      path = tmp_path / "fresh.db"
+│      async with _opened(path) as storage:
+│          assert storage.guarantees.schema_version == sqlite_module.SCHEMA_VERSION
+│ -        assert sqlite_module.SCHEMA_VERSION == 6
+│ -
+│ -    assert _ledger(path)[-1] == (6, sqlite_module._MIGRATION_6_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+│ -    assert _ledger(path)[-2] == (5, sqlite_module._MIGRATION_5_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+│ +        assert sqlite_module.SCHEMA_VERSION == 7
+│ +
+│ +    assert _ledger(path)[-1] == (7, sqlite_module._MIGRATION_7_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+│ +    assert _ledger(path)[-2] == (6, sqlite_module._MIGRATION_6_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+│      assert MEMORY_TABLES <= _tables(path)
+│
+│ -    report = verify_snapshot(path, expected_schema_version=6)
+│ +    report = verify_snapshot(path, expected_schema_version=7)
+│      assert report.ok is True
+│ -    assert report.schema_version == 6
+│ +    assert report.schema_version == 7
+│
+│
+│  async def test_keyword_baseline_uses_plain_index_not_fts5(tmp_path: Path) -> None:
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -326,7 +326,7 @@
+│      assert "memory_keyword_term_lookup" not in _indexes_for(path, "memory_keyword")
+│
+│      async with _opened(path) as storage:
+│ -        assert storage.guarantees.schema_version == 6
+│ +        assert storage.guarantees.schema_version == 7
+│          stored = await storage.get_session(session.session_id)
+│          assert stored == session
+│          messages = await storage.list_messages(session.session_id)
+│ @@ -335,7 +335,7 @@
+│          assert isinstance(block, TextContent)
+│          assert block.text == "keep me"
+│
+│ -    assert _ledger(path)[-1] == (6, sqlite_module._MIGRATION_6_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+│ +    assert _ledger(path)[-1] == (7, sqlite_module._MIGRATION_7_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+│      assert MEMORY_TABLES <= _tables(path)
+│      assert "memory_keyword_term_lookup" in _indexes_for(path, "memory_keyword")
+│      # The verified pre-migration snapshot was taken for the v4 state.
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -354,10 +354,11 @@
+│      assert "memory_keyword_lookup" in _indexes_for(path, "memory_keyword")
+│
+│      async with _opened(path) as storage:
+│ -        assert storage.guarantees.schema_version == 6
+│ -
+│ -    assert _ledger(path)[-1] == (6, sqlite_module._MIGRATION_6_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+│ -    assert _ledger(path)[-2] == (5, sqlite_module._MIGRATION_5_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+│ +        assert storage.guarantees.schema_version == 7
+│ +
+│ +    assert _ledger(path)[-1] == (7, sqlite_module._MIGRATION_7_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+│ +    assert _ledger(path)[-2] == (6, sqlite_module._MIGRATION_6_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+│ +    assert _ledger(path)[-3] == (5, sqlite_module._MIGRATION_5_CHECKSUM)  # pyright: ignore[reportPrivateUsage]
+│      assert "memory_keyword_term_lookup" in _indexes_for(path, "memory_keyword")
+│      assert _rows(
+│          path,
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -403,7 +403,7 @@
+│      # With the real migration restored the same file upgrades cleanly.
+│      monkeypatch.undo()
+│      async with _opened(path) as storage:
+│ -        assert storage.guarantees.schema_version == 6
+│ +        assert storage.guarantees.schema_version == 7
+│          assert (await storage.get_session(session.session_id)) == session
+│      assert MEMORY_TABLES <= _tables(path)
+│
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -430,7 +430,7 @@
+│
+│      monkeypatch.undo()
+│      async with _opened(path) as storage:
+│ -        assert storage.guarantees.schema_version == 6
+│ +        assert storage.guarantees.schema_version == 7
+│          assert (await storage.get_session(session.session_id)) == session
+│      assert "memory_keyword_term_lookup" in _indexes_for(path, "memory_keyword")
+│      assert _rows(
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -718,7 +718,7 @@
+│      path = tmp_path / "damaged-v6.db"
+│      async with _opened(path):
+│          pass
+│ -    assert _ledger(path)[-1][0] == 6
+│ +    assert _ledger(path)[-1][0] == 7
+│
+│      connection = _connect(path)
+│      try:
+│ @@ -728,7 +728,7 @@
+│      with pytest.raises(SQLiteInitializationError, match="keyword index"):
+│          await SQLiteStorage.open(path, principal=_principal())
+│      assert "memory_keyword_term_lookup" not in _indexes_for(path, "memory_keyword")
+│ -    assert _ledger(path)[-1][0] == 6
+│ +    assert _ledger(path)[-1][0] == 7
+│
+│      connection = _connect(path)
+│      try:
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -744,7 +744,7 @@
+│      with pytest.raises(SQLiteInitializationError, match="keyword index"):
+│          await SQLiteStorage.open(path, principal=_principal())
+│      with pytest.raises(SQLiteBackupVerificationError):
+│ -        verify_snapshot(path, expected_schema_version=6)
+│ +        verify_snapshot(path, expected_schema_version=7)
+│      assert _index_columns(path, "memory_keyword_term_lookup") == ["owner_id", "token"]
+│      connection = _connect(path)
+│      try:
+│ tests/unit/test_v1_sqlite_memory_schema.py
+│ @@ -758,7 +758,7 @@
+│
+│
+│  def test_migration_ledger_rejects_an_unknown_version(tmp_path: Path) -> None:
+│ -    # The contiguity rule still fails closed; a fabricated v7 row is unknown.
+│ +    # The contiguity rule still fails closed; a fabricated v8 row is unknown.
+│      path = tmp_path / "gap.db"
+│
+│      async def _create() -> None:
+│ @@ -774,7 +774,7 @@
+│      try:
+│          connection.execute(
+│              "INSERT INTO yantra_schema_migration (version, checksum, applied_at) "
+│ -            "VALUES (7, 'unknown', ?)",
+│ +            "VALUES (8, 'unknown', ?)",
+│              (datetime.now(UTC).isoformat(),),
+│          )
+│          connection.commit()
+│ docs/architecture/sqlite-storage.md
+│ @@ -76,7 +76,7 @@
+│
+│  | Report | Meaning |
+│  |---|---|
+│ -| `storage.guarantees.schema_version` | on-disk migration-ledger version (`6` today) |
+│ +| `storage.guarantees.schema_version` | on-disk migration-ledger version (`7` today) |
+│  | `(await storage.capabilities()).schema_version` | shared persistence protocol version (`1`), checked against `MIN_SUPPORTED_BACKEND_SCHEMA_VERSION`/`SUPPORTED_BACKEND_SCHEMA_VERSION` |
+│
+│  Migrations 2 through 6 are local storage details. They add transition,
+│ docs/architecture/sqlite-storage.md
+│ @@ -79,11 +79,11 @@
+│  | `storage.guarantees.schema_version` | on-disk migration-ledger version (`7` today) |
+│  | `(await storage.capabilities()).schema_version` | shared persistence protocol version (`1`), checked against `MIN_SUPPORTED_BACKEND_SCHEMA_VERSION`/`SUPPORTED_BACKEND_SCHEMA_VERSION` |
+│
+│ -Migrations 2 through 6 are local storage details. They add transition,
+│ -effect-journal, artifact metadata/lease and durable retained-memory tables plus
+│ -the additive memory keyword term-lookup index without changing the canonical
+│ -request, result or capability contract, so the shared protocol version stays
+│ -at 1.
+│ +Migrations 2 through 7 are local storage details. They add transition,
+│ +effect-journal, artifact metadata/lease, durable retained-memory and schedule
+│ +admission tables plus the additive memory keyword term-lookup index without
+│ +changing the canonical request, result or capability contract, so the shared
+│ +protocol version stays at 1.
+│
+│  ## Schema and migration ledger
+│
+│ docs/architecture/sqlite-storage.md
+│ @@ -155,6 +155,24 @@
+│  open and snapshot verification check the exact v6 memory table columns and
+│  covering-index columns/order before candidate work, failing closed without
+│  modifying a suspicious index.
+│ +
+│ +Additive migration version 7 creates the durable schedule admission tables
+│ +(§15.3, §15.6):
+│ +
+│ +| Table | Purpose |
+│ +|---|---|
+│ +| `schedule_definition` | owner/tenant-scoped schedule id, monotonically increasing version, canonical definition JSON and digest, enabled flag, `next_due_utc`, `last_evaluated_utc` and update time |
+│ +| `schedule_occurrence` | scope-unique occurrence id, schedule id/version, canonical local time with fold, due UTC, state (`claimed`, `missed`, `completed`, `failed`, `cancelled`), optional unique `run_id`, claim/settle times |
+│ +
+│ +Migration 7 also adds the `schedule_definition_next_due
+│ +(owner_id, tenant_id, next_due_utc)` index for earliest-due wake calculation.
+│ +Its statements are frozen in `sqlite_schedule_schema.py` and checksummed like
+│ +migrations 3-6; v1-v6 statement bodies and recorded checksums are unchanged. An
+│ +existing v6 database is snapshotted to a verified
+│ +`<database>.pre-migration-v6-*.bak` before v7 runs. Open and snapshot
+│ +verification require the exact v7 schedule table columns and earliest-due index
+│ +shape, and the backup verifier's frozen table map records that v7 owns exactly
+│ +the v6 tables plus the two schedule tables.
+│
+│  Indexes cover owner/tenant/session lookups, session message order,
+│  `(session_id, run_id, sequence)` event cursors, run-state lookup by session and
+│ docs/architecture/sqlite-storage.md
+│ @@ -382,6 +382,37 @@
+│  transaction is open; the asyncio loop only schedules the command and awaits its
+│  future. External dispatch, provider queries, recovery runs, retry-authority
+│  provisioning and restore fencing remain separate units.
+│ +
+│ +## Durable schedule admission
+│ +
+│ +`storage.schedules` returns a principal-bound `SQLiteScheduleStore` over the
+│ +same single writer. Every mutation runs inside one `BEGIN IMMEDIATE`
+│ +transaction and only the bound principal's owner/tenant scope is read or
+│ +written:
+│ +
+│ +| Operation | Behavior |
+│ +|---|---|
+│ +| `upsert(definition, now_utc=None)` | Persists a `ScheduleDefinition`; an existing schedule id requires a strictly greater version. Already claimed occurrence rows are preserved; `last_evaluated_utc` and the first `next_due_utc` are anchored at `now_utc` (current UTC wall clock when omitted). |
+│ +| `disable(schedule_id, now_utc=None)` | Marks the schedule disabled and clears `next_due_utc`. |
+│ +| `earliest_due()` | Returns the earliest enabled `next_due_utc` in scope, or `None`, over the reader pool. |
+│ +| `next_wake_delay(now_utc)` | Returns non-negative seconds until `earliest_due()`, or `None` when idle; monotonic waiting remains the host timer's job. |
+│ +| `claim_due(now_utc)` | Processes at most 64 due enabled schedules ordered by `next_due_utc`, calls pure `due_occurrences`, claims each runnable occurrence with a fresh `uuid4` run id, records missed occurrences as `missed` with no run id, settles overlap policy, then advances `last_evaluated_utc` to `now` and `next_due_utc` via `next_occurrence`. |
+│ +| `settle(occurrence_id, state, now_utc=None)` | Transitions one claimed occurrence to `completed`, `failed` or `cancelled`; foreign, missing or already settled rows fail closed. |
+│ +
+│ +Occurrence ids are the deterministic hashes from
+│ +`yantra.workflows.schedule`, and `(owner_id, tenant_id, occurrence_id)` is the
+│ +primary key, so repeated polling, restarts and concurrent claimers insert at
+│ +most one row per firing and `claim_due` returns only rows newly claimed by that
+│ +call. `INSERT OR IGNORE` preserves an existing claimed row when a definition
+│ +version is edited. Catch-up is bounded by the definition's `catch_up_cap`
+│ +(prototype maximum 3) and `catch_up_window_seconds`; occurrences the pure
+│ +planner reports as missed are persisted as `missed` and never imply success.
+│ +Default overlap `no_overlap` (and `skip`) records newly due occurrences as
+│ +`missed` while any earlier occurrence of the schedule remains `claimed`;
+│ +`defer` leaves them unclaimed without advancing `last_evaluated_utc` so a
+│ +later claim retries them after settlement. No polling loop, execution engine,
+│ +scheduled email sending or outbound notification path is implemented in this
+│ +store.
+│
+│  ## Concurrency model
+│
+│ docs/architecture/sqlite-storage.md
+│ @@ -561,8 +561,7 @@
+│  * same-key/changed-digest rejection without a second event;
+│  * stale-version conflicts leaving committed state untouched;
+│  * cross-owner transitions not found, borrowed requests rejected, and no
+│ -  receipt written;
+│ -* rollback of state, checkpoint and receipt when the event sequence fails;
+│ +  receipt written;* rollback of state, checkpoint and receipt when the event sequence fails;
+│  * a v1-only database (built from the frozen v1 statements) upgraded in place
+│    with a consistent pre-migration backup that remains a valid v1 file;
+│  * unknown, gapped and checksum-mismatched ledgers failing closed;
+│ docs/architecture/sqlite-storage.md
+│ @@ -561,7 +561,8 @@
+│  * same-key/changed-digest rejection without a second event;
+│  * stale-version conflicts leaving committed state untouched;
+│  * cross-owner transitions not found, borrowed requests rejected, and no
+│ -  receipt written;* rollback of state, checkpoint and receipt when the event sequence fails;
+│ +  receipt written;
+│ +* rollback of state, checkpoint and receipt when the event sequence fails;
+│  * a v1-only database (built from the frozen v1 statements) upgraded in place
+│    with a consistent pre-migration backup that remains a valid v1 file;
+│  * unknown, gapped and checksum-mismatched ledgers failing closed;
+│ docs/architecture/sqlite-storage.md
+│ @@ -570,6 +570,23 @@
+│    retrying successfully;
+│  * legacy `append_event` interop sharing the same ordering.
+│
+│ +`tests/unit/test_v1_sqlite_schedule.py` covers durable schedule admission:
+│ +
+│ +* a v6 database upgrading to v7 with a verified `pre-migration-v6` snapshot
+│ +  and preserved session data;
+│ +* repeated `claim_due` calls and close/reopen returning each occurrence at most
+│ +  once with one persisted claimed row;
+│ +* ten missed daily occurrences after restart claiming at most three and
+│ +  recording the other seven as missed;
+│ +* default `no_overlap` recording a newly due occurrence as missed while a prior
+│ +  claim remains unsettled, and `defer` retrying after settlement;
+│ +* a version edit preserving an already claimed row while rejecting a
+│ +  non-increasing version;
+│ +* foreign scope unable to read, claim, settle, disable or write a mismatched
+│ +  definition;
+│ +* `earliest_due`, `next_wake_delay`, `disable` and settlement state validation,
+│ +  plus rejection of naive timestamps.
+│ +
+│  `tests/unit/test_v1_sqlite_migration_backup.py` covers the mandatory
+│  pre-migration snapshot gate:
+│
+│ docs/architecture/workflows.md
+│ @@ -2,14 +2,21 @@
+│
+│  Status: **Implemented** — typed, versioned workflow definition model, bounded
+│  predicate AST and definition validation (`src/yantra/workflows/definition.py`,
+│ -`predicates.py`). **Planned** — graph scheduling, resource reservation,
+│ -execution, result aggregation, persistent schedule admission and recurring
+│ -tasks (§15.2–§15.6); none of that exists in this package yet and no scheduling
+│ -code is imported or invoked by these contracts.
+│ +`predicates.py`); pure schedule occurrence computation with DST gap/fold
+│ +policies and bounded catch-up classification (`src/yantra/workflows/schedule.py`);
+│ +durable principal-scoped schedule admission, atomic occurrence claims, restart
+│ +recovery and earliest-due wake calculation on SQLite
+│ +(`src/yantra/storage/sqlite_schedule.py`, migration 7). **Planned** — graph
+│ +scheduling, resource reservation, execution and result aggregation (§15.2,
+│ +§15.5); the execution engine is not implemented and no scheduling code is
+│ +imported or invoked by these contracts.
+│
+│ -Specification anchors: dream_build.md §15.1–§15.2, §15.5.1 bullet 1
+│ +Specification anchors: dream_build.md §15.1–§15.6, §15.5.1 bullet 1
+│  ("Invalid graph, missing dependency and excessive depth are rejected before
+│ -work starts"). No execution or storage is performed here.
+│ +work starts") and bullet 3 ("Schedule restart does not duplicate a firing;
+│ +missed runs obey configured catch-up limit"). The schedule computation and
+│ +admission store are pure/durable units; no run execution, timer loop or
+│ +scheduled email sending exists.
+│
+│  ## Implemented model
+│
+│ docs/architecture/workflows.md
+│ @@ -89,11 +89,44 @@
+│  array right-hand side). Composite nodes apply ordinary boolean logic to child
+│  results.
+│
+│ +## Schedule occurrence computation
+│ +
+│ +`src/yantra/workflows/schedule.py` is pure (no I/O or storage):
+│ +
+│ +- `ScheduleDefinition` is a frozen, bounded pydantic model with schedule UUID,
+│ +  positive version, owner/tenant UUIDs, IANA timezone validated via
+│ +  `ZoneInfo`, a typed `Recurrence` (`Daily`, `Weekly` with ISO weekdays,
+│ +  `Interval` in 5–10080 minutes anchored to a naive local time), enabled flag,
+│ +  overlap policy (`no_overlap` default, `skip`, `defer`), gap policy (`skip`
+│ +  default, `shift_forward`), fold policy (`first` default, `second`, `both`),
+│ +  catch-up cap 0–3 (default 3), catch-up window up to 7 days (default 1 day)
+│ +  and a pinned `name@version` target. Validation failures raise
+│ +  `ScheduleValidationError(YantraError)` with generic messages.
+│ +- `next_occurrence(defn, after_utc)` returns the first occurrence strictly
+│ +  after an aware UTC time; `occurrences_between(defn, start_utc, end_utc,
+│ +  limit)` returns up to 1000 occurrences in the inclusive interval;
+│ +  `due_occurrences(defn, last_evaluated_utc, now_utc)` returns
+│ +  `DueResult{run, missed}` where at most the most recent `catch_up_cap`
+│ +  in-window occurrences are runnable and all other due occurrences are reported
+│ +  as missed. Disabled schedules produce nothing; naive or non-UTC inputs raise.
+│ +- DST gaps skip nonexistent local times or shift forward to the first valid
+│ +  instant after the gap; repeated fall-back times select the first, second or
+│ +  both distinct UTC instants.
+│ +- `Occurrence` has a deterministic `occurrence_id`: SHA-256 over canonical JSON
+│ +  binding schedule id, version, canonical local ISO time, fold and UTC ISO
+│ +  time. It is stable across calls and changes when the version changes.
+│ +
+│ +Durable admission is provided separately by
+│ +`yantra.storage.sqlite.SQLiteScheduleStore` (`storage.schedules`, SQLite
+│ +migration 7): persisted definitions, atomic unique occurrence claims linked to
+│ +fresh run ids, restart recovery within the bounded catch-up window, overlap
+│ +handling and earliest-due/next-wake calculation. See
+│ +[sqlite-storage.md](sqlite-storage.md).
+│ +
+│  ## Not implemented (Planned)
+│
+│  Graph scheduling and execution semantics (§15.2), join execution and partial
+│ -failure propagation (§15.5), schedule admission, occurrence claims and
+│ -catch-up policy (§15.3, §15.6), and recurring task/notification handling
+│ -(§15.4). No runtime engine, storage, provider, tool or agent call exists in
+│ -`src/yantra/workflows`; a future `schedule.py` and execution engine are
+│ -separate tasks.
+│ +failure propagation (§15.5), recurring task/notification runtime delivery
+│ +(§15.4), and the host timer loop that consumes `earliest_due`/`next_wake_delay`
+│ +remain unimplemented. No runtime engine, provider, tool or agent call exists in
+│ +`src/yantra/workflows`; workflow execution is a separate task.
+│ tests/unit/test_v1_sqlite_migration_backup.py
+│ @@ -405,6 +405,7 @@
+│          (4, sqlite_module._MIGRATION_4_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│          (5, sqlite_module._MIGRATION_5_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│          (6, sqlite_module._MIGRATION_6_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│ +        (7, sqlite_module._MIGRATION_7_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│      ]
+│      _assert_no_staging_leftovers(tmp_path)
+│
+│ tests/unit/test_v1_sqlite_migration_backup.py
+│ @@ -452,6 +452,7 @@
+│          (4, sqlite_module._MIGRATION_4_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│          (5, sqlite_module._MIGRATION_5_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│          (6, sqlite_module._MIGRATION_6_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│ +        (7, sqlite_module._MIGRATION_7_CHECKSUM),  # pyright: ignore[reportPrivateUsage]
+│      ]
+│      assert _event_rows(path) == [(str(event.event_id), event.sequence) for event in events]
+│      report = verify_snapshot(backups[0], expected_schema_version=1)
+│ tests/unit/test_v1_sqlite_transitions.py
+│ @@ -711,7 +711,7 @@
+│      connection = sqlite3.connect(tampered)
+│      try:
+│          connection.execute(
+│ -            "INSERT INTO yantra_schema_migration (version, checksum, applied_at) VALUES (7, ?, ?)",
+│ +            "INSERT INTO yantra_schema_migration (version, checksum, applied_at) VALUES (8, ?, ?)",
+│              ("0" * 64, datetime.now(UTC).isoformat()),
+│          )
+│          connection.commit()
+Files: new src/yantra/storage/sqlite_schedule_schema.py, src/yantra/storage/sqlite_schedule.py, tests/unit/test_v1_sqlite_schedule.py; edited src/yantra/storage/sqlite.py, sqlite_backup.py, docs/architecture/sqlite-storage.md, workflows.md, and version-only assertions in 6 existing SQLite migration test files.
+Tests: new schedule store 10 passed; full `pytest -q tests/unit -k "sqlite or schedule"` 385 passed, 2583 deselected.
+Checks: `ruff check .`, `ruff format --check .`, `pyright` all pass; no staging/commits; dream_build.md untouched.
+
+LANE NOTES:
+- `upsert(defn, now_utc=None)` accepts optional positional/keyword anchor; when omitted it uses current UTC wall clock because brief specified `upsert(defn)` with no clock param. Callers wanting deterministic arming should pass `now_utc`. Same optional `now_utc` on `disable`/`settle` for timestamps.
+- Overlap: existing `claimed` row blocks new run occurrences; `no_overlap`/`skip` persist them as `missed`; `defer` leaves them unclaimed and keeps `last_evaluated_utc`/`next_due_utc` unchanged for retry. Occurrence claims within one call up to catch-up cap are all claimed together (matches 3-claimed restart test).
+- `earliest_due`/claims are scoped to bound principal only. Migration 7 checksum frozen; backup verifier v7 table map added; existing migration tests updated to expect version 7 (and unknown-version tests use version 8).
+
+session_id: local-a864c557057e0b02c43f32adcc61aae1fdddce6a3104f0bedbc6bf7eb29e2901
+EXIT=0

@@ -1,0 +1,309 @@
+FORCE lane sqlite-persistence fresh session (context changed)
+│ src/yantra/storage/sqlite_restore_quarantine.py
+│ @@ -0,0 +1,228 @@
+│ +"""Durable restore-quarantine marker for SQLite snapshots (§12.8, §13.1).
+│ +
+│ +A verified restore is not a reconciled store. This module persists that fact
+│ +inside the restored SQLite database itself, so any later open of the same file
+│ +can refuse to start writers, run migrations or admit reserve capacity before it
+│ +has reconciled external effects and post-backup evidence.
+│ +
+│ +Design
+│ +------
+│ +* The marker is one row in ``yantra_restore_quarantine``. It records only a
+│ +  format version, the SHA-256 digest of the trusted backup the copy was restored
+│ +  from, the ledger version of that backup, and an integrity digest over those
+│ +  fields. It never records host paths, payloads, credentials or effect data.
+│ +* The table is deliberately outside the versioned migration ledger. The locked
+│ +  migration bodies and checksums are unchanged and a marked file still verifies
+│ +  against its original ledger version.
+│ +* Reading is strict: the table must exist with exactly the expected columns and
+│ +  one exact row. A missing column, an extra row, an unknown format or a
+│ +  digest/field mismatch fails closed rather than being treated as unmarked.
+│ +* There is no unquarantine switch here. Authorized merge, invalidation and
+│ +  reconciliation are separate units; until then the marker must survive.
+│ +
+│ +Limits
+│ +------
+│ +* The marker lives in the database file. An actor who can rewrite the file can
+│ +  also remove the marker; this marker proves provenance and quarantine state to
+│ +  cooperative readers, not tamper-proof authenticity against a hostile writer.
+│ +* Inspection opens the file read-only through SQLite's URI mode and creates or
+│ +  modifies nothing.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import re
+│ +import sqlite3
+│ +from dataclasses import dataclass
+│ +from typing import Final
+│ +
+│ +QUARANTINE_TABLE: Final = "yantra_restore_quarantine"
+│ +_MARKER_FORMAT_VERSION: Final = 1
+│ +_MARKER_COLUMNS: Final[tuple[str, ...]] = (
+│ +    "marker_id",
+│ +    "format_version",
+│ +    "provenance_sha256",
+│ +    "source_schema_version",
+│ +    "marker_digest",
+│ +)
+│ +_MARKER_TYPES: Final[tuple[str, ...]] = ("INTEGER", "INTEGER", "TEXT", "INTEGER", "TEXT")
+│ +_DIGEST_PATTERN: Final = re.compile(r"[0-9a-f]{64}\Z")
+│ +_MARKER_DOMAIN: Final = b"yantra-restore-quarantine"
+│ +_BUSY_TIMEOUT_MS: Final = 2000
+│ +
+│ +_CREATE_TABLE_SQL: Final = (
+│ +    "CREATE TABLE yantra_restore_quarantine ("
+│ +    "marker_id INTEGER NOT NULL PRIMARY KEY CHECK (marker_id = 1), "
+│ +    "format_version INTEGER NOT NULL, "
+│ +    "provenance_sha256 TEXT NOT NULL, "
+│ +    "source_schema_version INTEGER NOT NULL CHECK (source_schema_version >= 1), "
+│ +    "marker_digest TEXT NOT NULL"
+│ +    ")"
+│ +)
+│ +
+│ +
+│ +class SQLiteQuarantineMarkerError(Exception):
+│ +    """A quarantine marker is present but does not have its expected structure."""
+│ +
+│ +    code = "sqlite_quarantine_marker_error"
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class RestoreQuarantineMarker:
+│ +    """Durable proof that a restored database is still quarantined."""
+│ +
+│ +    format_version: int
+│ +    provenance_sha256: str
+│ +    source_schema_version: int
+│ +    marker_digest: str
+│ … omitted 150 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_restore_quarantine.py
+│ @@ -167,7 +167,7 @@
+│      _require_provenance(provenance)
+│      if source_schema_version < 1:
+│          raise SQLiteQuarantineMarkerError("quarantine source schema version is invalid")
+│ -    if sqlite3.connect is not None and _table_present(connection):
+│ +    if _table_present(connection):
+│          raise SQLiteQuarantineMarkerError("quarantine marker table already exists")
+│      digest = _marker_digest(_MARKER_FORMAT_VERSION, provenance, source_schema_version)
+│      connection.execute("BEGIN IMMEDIATE")
+│ src/yantra/storage/sqlite.py
+│ @@ -186,6 +186,13 @@
+│      """The database location or schema cannot provide required guarantees."""
+│
+│      code = "sqlite_initialization_error"
+│ +
+│ +
+│ +class SQLiteQuarantinedError(SQLiteInitializationError):
+│ +    """The database is a restored snapshot that is still under quarantine."""
+│ +
+│ +    code = "sqlite_quarantined"
+│ +
+│
+│
+│  class SQLiteIntegrityError(SQLiteStorageError):
+│ src/yantra/storage/sqlite.py
+│ @@ -2546,6 +2546,7 @@
+│      artifact_clock: ArtifactClockSource | None,
+│  ) -> _SQLiteEngine:
+│      database_path = _validated_database_path(path)
+│ +    _refuse_quarantined_database(Path(database_path))
+│      if artifact_stager is not None and reserve_config is not None:
+│          # The reserve admits bytes by free space on the database volume. A
+│          # staged blob on another volume would not be covered by that measurement,
+│ src/yantra/storage/sqlite.py
+│ @@ -2532,6 +2532,35 @@
+│      return _ReserveGate(reserve, config)
+│
+│
+│ +def _refuse_quarantined_database(database_path: Path) -> None:
+│ +    """Refuse a restored snapshot before any writer, migration or reserve work.
+│ +
+│ +    The durable quarantine marker lives in the database file. Inspecting it
+│ +    read-only here means a marked destination never starts a writer, never runs
+│ +    a migration and never allocates reserve capacity, including through
+│ +    ``LocalHost.open``. A marker that is present but malformed is a hard
+│ +    failure rather than an unmarked database.
+│ +    """
+│ +    if not database_path.exists():
+│ +        return
+│ +    # Local import keeps the marker module independent of this module's ledger.
+│ +    from yantra.storage.sqlite_restore_quarantine import (
+│ +        SQLiteQuarantineMarkerError,
+│ +        inspect_quarantine_path,
+│ +    )
+│ +
+│ +    try:
+│ +        marker = inspect_quarantine_path(os.fspath(database_path))
+│ +    except SQLiteQuarantineMarkerError as exc:
+│ +        raise SQLiteInitializationError(
+│ +            "database restore quarantine marker is not valid"
+│ +        ) from exc
+│ +    if marker is not None:
+│ +        raise SQLiteQuarantinedError(
+│ +            "database is a quarantined restore and must be reconciled before use"
+│ +        )
+│ +
+│ +
+│  def _initialize_engine(
+│      path: Path,
+│      loop: asyncio.AbstractEventLoop,
+│ src/yantra/storage/sqlite.py
+│ @@ -2685,6 +2685,7 @@
+│      "SQLiteInitializationError",
+│      "SQLiteIntegrityError",
+│      "SQLiteIntegrityReport",
+│ +    "SQLiteQuarantinedError",
+│      "SQLiteReserveConfig",
+│      "SQLiteReserveDiagnostics",
+│      "SQLiteStorage",
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -72,6 +72,12 @@
+│      SQLiteStorageError,
+│      _validated_database_path,  # pyright: ignore[reportPrivateUsage]
+│      _verify_ledger,  # pyright: ignore[reportPrivateUsage]
+│ +)
+│ +from yantra.storage.sqlite_restore_quarantine import (
+│ +    RestoreQuarantineMarker,
+│ +    SQLiteQuarantineMarkerError,
+│ +    install_quarantine_marker,
+│ +    read_quarantine_marker,
+│  )
+│
+│  _STAGING_PREFIX: Final = ".yantra-sqlite-backup-"
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -165,11 +165,17 @@
+│      event_count: int
+│      size_bytes: int
+│      sha256: str
+│ +    quarantine: RestoreQuarantineMarker | None = None
+│
+│      @property
+│      def ok(self) -> bool:
+│          """Whether SQLite reported a healthy database and no orphan rows."""
+│          return self.integrity_check == ("ok",) and self.foreign_key_violations == 0
+│ +
+│ +    @property
+│ +    def quarantined(self) -> bool:
+│ +        """Whether this snapshot carries a durable restore-quarantine marker."""
+│ +        return self.quarantine is not None
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -470,6 +470,12 @@
+│              raise SQLiteBackupVerificationError("snapshot schema version does not match")
+│          _validate_event_order(connection)
+│          _validate_identity(connection)
+│ +        try:
+│ +            quarantine = read_quarantine_marker(connection)
+│ +        except SQLiteQuarantineMarkerError as exc:
+│ +            raise SQLiteBackupVerificationError(
+│ +                "snapshot restore quarantine marker is not valid"
+│ +            ) from exc
+│          counts = (
+│              _scalar(connection, "SELECT COUNT(*) FROM sessions"),
+│              _scalar(connection, "SELECT COUNT(*) FROM runs"),
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -497,6 +497,7 @@
+│          event_count=counts[3],
+│          size_bytes=path.stat().st_size,
+│          sha256=_sha256(path),
+│ +        quarantine=quarantine,
+│      )
+│
+│
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -586,6 +586,48 @@
+│      for sidecar in _sidecar_paths(staging):
+│          if sidecar.exists():
+│              raise SQLiteBackupVerificationError("snapshot left a journal sidecar behind")
+│ +
+│ +
+│ +def _install_quarantine(
+│ +    staging: Path,
+│ +    *,
+│ +    provenance_sha256: str,
+│ +    source_schema_version: int,
+│ +) -> RestoreQuarantineMarker:
+│ +    """Write the durable quarantine marker into a validated staging copy.
+│ +
+│ +    The staging file is self-contained and offline. The marker is installed
+│ +    after the trusted backup has been validated and compared, and before the
+│ +    destination is published, so a published restore is always marked.
+│ +    """
+│ +    connection: sqlite3.Connection | None = None
+│ +    try:
+│ +        try:
+│ +            connection = sqlite3.connect(
+│ +                os.fspath(staging),
+│ +                timeout=BUSY_TIMEOUT_MS / 1000,
+│ +                isolation_level=None,
+│ +            )
+│ +        except sqlite3.Error as exc:
+│ +            raise SQLiteBackupVerificationError(
+│ +                "quarantine marker could not be written to the staged copy"
+│ +            ) from exc
+│ +        try:
+│ +            marker = install_quarantine_marker(
+│ +                connection,
+│ +                provenance_sha256=provenance_sha256,
+│ +                source_schema_version=source_schema_version,
+│ +            )
+│ +        except sqlite3.Error as exc:
+│ +            raise SQLiteBackupVerificationError(
+│ +                "quarantine marker could not be committed to the staged copy"
+│ +            ) from exc
+│ +    finally:
+│ +        _close_quietly(connection)
+│ +    for sidecar in _sidecar_paths(staging):
+│ +        if sidecar.exists():
+│ +            raise SQLiteBackupVerificationError("quarantine marker left a journal sidecar behind")
+│ +    return marker
+│
+│
+│  def _produce_snapshot(source: Path, staging: Path) -> None:
+│ src/yantra/storage/sqlite_backup.py
+│ @@ -721,6 +721,30 @@
+│              source_report.event_count,
+│          ):
+│              raise SQLiteBackupVerificationError("restored snapshot differs from the backup")
+│ +        # The trusted copy is compared; now persist quarantine inside the
+│ +        # staged database so the published file refuses ordinary opens until an
+│ +        # authorized reconciliation exists.
+│ +        _install_quarantine(
+│ +            staging,
+│ +            provenance_sha256=source_report.sha256,
+│ +            source_schema_version=source_report.schema_version,
+│ +        )
+│ +        _fsync_file(staging)
+│ +        final = _validate_snapshot(staging, expected_schema_version)
+│ +        if final.quarantine is None:
+│ +            raise SQLiteBackupVerificationError("restored snapshot was not quarantined")
+│ +        if (
+│ +            final.session_count,
+│ +            final.run_count,
+│ +            final.message_count,
+│ +            final.event_count,
+│ +        ) != (
+│ +            source_report.session_count,
+│ +            source_report.run_count,
+│ +            source_report.message_count,
+│ +            source_report.event_count,
+│ +        ):
+│ +            raise SQLiteBackupVerificationError("restored snapshot differs from the backup")
+│          _publish(staging, destination_path)
+│          published = True
+│      finally:
+│ @@ -729,7 +753,7 @@
+│      return SQLiteRestoreReport(
+│          backup=backup_path,
+│          destination=destination_path,
+│ -        snapshot=_snapshot_at(snapshot, destination_path),
+│ +        snapshot=_snapshot_at(final, destination_path),
+│          restored_at=datetime.now(UTC),
+│      )
+│

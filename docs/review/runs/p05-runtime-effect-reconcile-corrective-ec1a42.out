@@ -1,0 +1,875 @@
+FORCE lane effect-recovery fresh session (session changed outside FORCE)
+│ src/yantra/runtime/recovery.py
+│ @@ -64,7 +64,7 @@
+│  # Versioned payload contract covered by the proposal digest.
+│  RECOVERY_PROPOSAL_SCHEMA_VERSION: Final = "yantra.recovery-proposal.v1"
+│  # Versioned payload contract covered by a reconciliation-evidence digest.
+│ -EFFECT_RECONCILIATION_SCHEMA_VERSION: Final = "yantra.effect-reconciliation.v1"
+│ +EFFECT_RECONCILIATION_SCHEMA_VERSION: Final = "yantra.effect-reconciliation.v2"
+│
+│  MAX_OBSERVATION_REFS: Final = 256
+│  MAX_REQUIRED_EVIDENCE: Final = 256
+│ src/yantra/runtime/recovery.py
+│ @@ -452,12 +452,15 @@
+│      row the verified journal snapshot already holds, and it may never target an
+│      attempt that already carries a terminal receipt.
+│
+│ -    The model refuses an untrusted assertion outright. Digest-only evidence is
+│ -    carried as ``evidence_digest`` plus ``source``; no provider payload,
+│ -    message body, argument or credential is representable here. ``expires_at``
+│ -    bounds how long the host treats the evidence as authoritative, and
+│ -    ``observed_at`` must be no earlier than the attempt's issue time and no
+│ -    later than the trusted admission clock.
+│ +    This model carries evidence only; it grants no authority on its own. A
+│ +    caller can construct one with any well-formed source enum and digest, so
+│ +    the journal seam refuses to apply it unless a separate host-owned verifier
+│ +    attests the exact canonical reconciliation and snapshot scope at the current
+│ +    authority epoch. Digest-only evidence is carried as ``evidence_digest`` plus
+│ +    ``source``; no provider payload, message body, argument or credential is
+│ +    representable here. ``expires_at`` bounds how long the host treats the
+│ +    evidence as authoritative, and ``observed_at`` must be no earlier than the
+│ +    attempt's issue time and no later than the trusted admission clock.
+│
+│      This model performs no I/O. Obtaining the provider receipt or the human
+│      decision, and converting retained storage evidence into this shape, remain
+│ src/yantra/runtime/recovery.py
+│ @@ -480,7 +480,6 @@
+│      source: ReconciliationSource
+│      disposition: EffectDisposition
+│      evidence_digest: Sha256Digest
+│ -    trusted: bool = Field(strict=True)
+│      observed_at: datetime
+│      expires_at: datetime
+│
+│ @@ -489,13 +488,6 @@
+│      def disposition_is_settleable(cls, value: EffectDisposition) -> EffectDisposition:
+│          if value not in _RECONCILABLE_DISPOSITIONS:
+│              raise ValueError("reconciliation evidence may only settle confirmed, partial or failed")
+│ -        return value
+│ -
+│ -    @field_validator("trusted")
+│ -    @classmethod
+│ -    def trusted_is_attested(cls, value: bool) -> bool:
+│ -        if value is not True:
+│ -            raise ValueError("reconciliation evidence must be produced by the trusted host")
+│          return value
+│
+│      @field_validator("observed_at", "expires_at")
+│ src/yantra/runtime/recovery.py
+│ @@ -516,7 +516,6 @@
+│              "source": self.source.value,
+│              "disposition": self.disposition.value,
+│              "evidence_digest": self.evidence_digest,
+│ -            "trusted": self.trusted,
+│              "observed_at": self.observed_at.astimezone(UTC).isoformat(),
+│              "expires_at": self.expires_at.astimezone(UTC).isoformat(),
+│          }
+│ src/yantra/runtime/recovery.py
+│ @@ -24,9 +24,12 @@
+│  ``reopens_original=False``. :class:`EffectReconciliation` is the only input
+│  that may settle an unresolved attempt into ``confirmed``, ``partial`` or
+│  ``failed``; obtaining provider evidence or a human decision and mapping
+│ -retained storage evidence into it remain host obligations. Restoration of
+│ -state, automatic approval replay, network reconciliation, persistent schema
+│ -changes, engine wiring and dispatch remain outside this module.
+│ +retained storage evidence into it remain host obligations. A reconciliation
+│ +model is inert on its own: the journal seam applies one only behind a separate
+│ +host-owned attestation over the exact snapshot and reconciliation scope.
+│ +Restoration of state, automatic approval replay, network reconciliation,
+│ +persistent schema changes, engine wiring and dispatch remain outside this
+│ +module.
+│
+│  Every refusal is typed. Denials raise a :class:`RecoveryError` subclass;
+│  missing retained evidence raises :class:`RecoveryUserInputRequired`, which
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -29,13 +29,15 @@
+│  ======================  ===================================  =================
+│
+│  The one exception is explicit reconciliation. An ``ACCEPTED`` receipt, an
+│ -outbound-unsettled attempt or an ``UNKNOWN`` attempt may be settled by a trusted
+│ +outbound-unsettled attempt or an ``UNKNOWN`` attempt may be settled by an
+│  :class:`~yantra.runtime.recovery.EffectReconciliation` that names the exact
+│ -persisted attempt identity and carries provider-receipt,
+│ -deterministic-external-ID or human-review evidence. Reconciliation can only
+│ -yield ``confirmed``, ``partial`` or ``failed``; it can never claim proven
+│ -non-dispatch, can never target a settled attempt, and can never be supplied for
+│ -an attempt the snapshot does not hold.
+│ +persisted attempt identity. That model is evidence only and grants nothing by
+│ +itself: the caller must also pass a separate host-owned verifier that attests
+│ +the exact canonical reconciliation digests, the exact journal snapshot digest,
+│ +the owner/tenant/run/task scope and the current authority epoch. Reconciliation
+│ +can only yield ``confirmed``, ``partial`` or ``failed``; it can never claim
+│ +proven non-dispatch, can never target a settled attempt, and can never be
+│ +supplied for an attempt the snapshot does not hold.
+│
+│  Resolved attempt references are opaque SHA-256 references to the exact receipt
+│  or pre-dispatch proof that the verified snapshot joined, never raw provider
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -46,11 +46,12 @@
+│  explicitly supplied current decisions.
+│
+│  Nothing here writes, retries, dispatches, samples a clock, opens a connection
+│ -or changes schema. Supplied :class:`EffectReconciliation` evidence is only
+│ -applied to the snapshot's conservative classification; obtaining it from a
+│ -provider or a human reviewer is the host's obligation. A returned proposal is
+│ -still only a linked plan: the caller must obtain a fresh scoped lifecycle read,
+│ -current authority and an admission CAS before any new run is created.
+│ +or changes schema. Supplied :class:`EffectReconciliation` evidence is inert
+│ +until the separate host verifier attests it, and is only applied to the
+│ +snapshot's conservative classification afterwards; obtaining it from a provider
+│ +or a human reviewer is the host's obligation. A returned proposal is still only
+│ +a linked plan: the caller must obtain a fresh scoped lifecycle read, current
+│ +authority and an admission CAS before any new run is created.
+│  """
+│
+│  from __future__ import annotations
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -57,13 +57,15 @@
+│  from __future__ import annotations
+│
+│  from collections.abc import Mapping
+│ +from dataclasses import dataclass
+│  from datetime import UTC, datetime
+│ -from typing import Final
+│ +from typing import Final, Protocol, cast
+│  from uuid import UUID
+│
+│ -from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+│ +from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+│
+│  from yantra.core.identity import Principal
+│ +from yantra.core.serialization import canonical_json_digest
+│  from yantra.core.states import RunState
+│  from yantra.runtime.recovery import (
+│      MAX_APPROVALS,
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -126,6 +126,81 @@
+│      code = "recovery_reconciliation_invalid"
+│
+│
+│ +class RecoveryAttestationError(RecoveryError):
+│ +    """A host-owned attestation is absent, negative or attests different evidence.
+│ +
+│ +    Reconciliation evidence models are caller-constructible, so a well-formed
+│ +    digest or source enum proves nothing. The seam refuses to apply any
+│ +    reconciliation unless a separate host verifier echoes the exact snapshot
+│ +    digest, owner/tenant/run/task scope, authority epoch and reconciliation
+│ +    digests being admitted.
+│ +    """
+│ +
+│ +    code = "recovery_attestation_invalid"
+│ +
+│ +
+│ +# Versioned payload contract covered by the journal-snapshot digest a host
+│ +# verifier must echo. It covers every persisted scope, effect, attempt, grant
+│ +# and lease fact the snapshot carries, so a verifier verdict for one snapshot
+│ +# cannot be replayed for another.
+│ +RECOVERY_JOURNAL_SNAPSHOT_SCHEMA_VERSION: Final = "yantra.recovery-journal-snapshot.v1"
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class RecoveryReconciliationScope:
+│ +    """Exact owner/tenant/run/task scope a reconciliation attestation covers."""
+│ +
+│ +    owner_id: UUID
+│ +    tenant_id: UUID
+│ +    run_id: UUID
+│ +    task_id: UUID
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class RecoveryReconciliationAttestation:
+│ +    """A host verdict over one exact snapshot and reconciliation set.
+│ +
+│ +    Every field echoes what the host actually verified. The seam refuses unless
+│ +    all of them match the snapshot, scope, epoch and digests being admitted, so
+│ +    a caller cannot satisfy it with a bare boolean or a digest-shaped string.
+│ +    """
+│ +
+│ +    snapshot_digest: str
+│ +    owner_id: UUID
+│ +    tenant_id: UUID
+│ +    run_id: UUID
+│ +    task_id: UUID
+│ +    authority_epoch: int
+│ +    reconciliation_digests: tuple[str, ...]
+│ +
+│ +
+│ +class RecoveryReconciliationAuthority(Protocol):
+│ +    """Host-owned verifier over the exact snapshot and reconciliation evidence.
+│ +
+│ +    Implementations are supplied through the ``reconciliation_authority``
+│ +    keyword of :func:`propose_journal_recovery`, never through the request
+│ +    model, so a deserializable request cannot carry one. ``attest`` must be
+│ +    local and bounded: it receives the snapshot being admitted plus the exact
+│ +    reconciliation models and their canonical digests, and returns an
+│ +    attestation only when this host actually verified that evidence for the
+│ +    named scope at the current authority epoch. An absent authority, a ``None``
+│ +    verdict, an exception or a verdict for other evidence is a refusal.
+│ +    """
+│ +
+│ +    def attest(
+│ +        self,
+│ +        *,
+│ +        snapshot: RecoveryJournalSnapshot,
+│ +        snapshot_digest: str,
+│ +        scope: RecoveryReconciliationScope,
+│ +        reconciliations: tuple[EffectReconciliation, ...],
+│ +        reconciliation_digests: tuple[str, ...],
+│ +        authority_epoch: int,
+│ +    ) -> RecoveryReconciliationAttestation | None:
+│ +        """Return the host attestation, or ``None`` when this host cannot vouch."""
+│ +        ...
+│ +
+│ +
+│ … omitted 3 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -247,9 +247,11 @@
+│      exact run. ``approvals`` and ``retained_evidence`` remain explicit current
+│      inputs: snapshot grants never become permits and no amount of snapshot
+│      metadata can stand in for a current approval decision. ``reconciliations``
+│ -    are exact, host-attested settlements for attempts the snapshot cannot
+│ -    resolve on its own; they can only settle an attempt into confirmed, partial
+│ -    or failed and can never create a retry right.
+│ +    are exact settlements for attempts the snapshot cannot resolve on its own;
+│ +    they can only settle an attempt into confirmed, partial or failed, can never
+│ +    create a retry right, and are applied only when a separate host-owned
+│ +    verifier attests them. The request model has no field for that verifier, so
+│ +    a deserializable instance can never grant reconciliation authority.
+│      """
+│
+│      model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -293,19 +293,27 @@
+│          return self
+│
+│
+│ -def propose_journal_recovery(request: JournalRecoveryRequest) -> RecoveryProposal:
+│ +def propose_journal_recovery(
+│ +    request: JournalRecoveryRequest,
+│ +    *,
+│ +    reconciliation_authority: RecoveryReconciliationAuthority | None = None,
+│ +) -> RecoveryProposal:
+│      """Return a linked recovery proposal built from a verified journal snapshot.
+│
+│      The snapshot is checked against the retained checkpoint scope and trusted
+│ -    authority epoch first, then every effect and attempt is re-shaped into the
+│ -    conservative recovery contract. Unresolved attempts raise
+│ -    :class:`~yantra.runtime.recovery.RecoveryUnresolvedEffectError`; a missing
+│ -    required reference or pending approval raises
+│ +    authority epoch first, then any reconciliation evidence must be attested by
+│ +    the separate host verifier, then every effect and attempt is re-shaped into
+│ +    the conservative recovery contract. A request with no reconciliation
+│ +    evidence needs no verifier, so ordinary callers are unaffected; a request
+│ +    that carries reconstructions without one is refused. Unresolved attempts
+│ +    raise :class:`~yantra.runtime.recovery.RecoveryUnresolvedEffectError`; a
+│ +    missing required reference or pending approval raises
+│      :class:`~yantra.runtime.recovery.RecoveryUserInputRequired`.
+│      """
+│      _require_snapshot_scope(request)
+│      _require_snapshot_authority(request)
+│      _require_snapshot_bounds(request)
+│ +    _require_reconciliation_authority(request, reconciliation_authority)
+│      effects, derived_evidence = _snapshot_effect_evidence(
+│          request.snapshot, request.reconciliations, request.now
+│      )
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -406,6 +406,168 @@
+│          raise RecoveryJournalEvidenceError("the snapshot exceeds the bounded attempt limit")
+│
+│
+│ +def _require_reconciliation_authority(
+│ +    request: JournalRecoveryRequest,
+│ +    authority: RecoveryReconciliationAuthority | None,
+│ +) -> None:
+│ +    """Require a host verdict over the exact snapshot and reconciliation evidence.
+│ +
+│ +    With no reconciliation evidence there is nothing to attest, so ordinary
+│ +    callers are unaffected. Otherwise an absent authority, a negative verdict,
+│ +    an exception or any mismatch in snapshot digest, scope, authority epoch or
+│ +    reconciliation digests is a refusal. The evidence models are
+│ +    caller-constructible, so their own fields never stand in for this verdict.
+│ +    """
+│ +    if not request.reconciliations:
+│ +        return
+│ +    if authority is None:
+│ +        raise RecoveryAttestationError(
+│ +            "reconciliation evidence requires a host-owned attestation authority"
+│ +        )
+│ +    retained = request.retained
+│ +    scope = RecoveryReconciliationScope(
+│ +        owner_id=retained.owner_id,
+│ +        tenant_id=retained.tenant_id,
+│ +        run_id=retained.run_id,
+│ +        task_id=retained.task_id,
+│ +    )
+│ +    snapshot_digest = recovery_journal_snapshot_digest(request.snapshot)
+│ +    digests = tuple(item.digest for item in request.reconciliations)
+│ +    epoch = request.authority.authority_epoch
+│ +    try:
+│ +        attestation = authority.attest(
+│ +            snapshot=request.snapshot,
+│ +            snapshot_digest=snapshot_digest,
+│ +            scope=scope,
+│ +            reconciliations=request.reconciliations,
+│ +            reconciliation_digests=digests,
+│ +            authority_epoch=epoch,
+│ +        )
+│ +    except Exception as exc:
+│ +        raise RecoveryAttestationError(
+│ +            "host reconciliation authority could not attest the evidence"
+│ +        ) from exc
+│ +    if attestation is None:
+│ +        raise RecoveryAttestationError(
+│ +            "host reconciliation authority did not attest the evidence"
+│ +        )
+│ +    if (
+│ +        attestation.snapshot_digest != snapshot_digest
+│ +        or attestation.owner_id != scope.owner_id
+│ +        or attestation.tenant_id != scope.tenant_id
+│ +        or attestation.run_id != scope.run_id
+│ +        or attestation.task_id != scope.task_id
+│ +        or attestation.authority_epoch != epoch
+│ +        or attestation.reconciliation_digests != digests
+│ +    ):
+│ +        raise RecoveryAttestationError(
+│ +            "host reconciliation authority attested a different snapshot, scope, "
+│ +            "epoch or reconciliation set"
+│ +        )
+│ +
+│ +
+│ +def recovery_journal_snapshot_digest(snapshot: RecoveryJournalSnapshot) -> str:
+│ +    """Return the canonical digest a host attestation must echo for this snapshot.
+│ +
+│ +    It covers every persisted scope, effect, attempt, grant and lease fact the
+│ +    snapshot carries, so changing any field yields a digest no host attested.
+│ +    """
+│ +    return canonical_json_digest(
+│ +        _snapshot_document(snapshot), schema_version=RECOVERY_JOURNAL_SNAPSHOT_SCHEMA_VERSION
+│ +    )
+│ +
+│ +
+│ +def _snapshot_document(snapshot: RecoveryJournalSnapshot) -> dict[str, JsonValue]:
+│ +    return {
+│ +        "scope": {
+│ +            "owner_id": str(snapshot.scope.owner_id),
+│ … omitted 90 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -808,8 +808,14 @@
+│
+│
+│  __all__ = [
+│ +    "RECOVERY_JOURNAL_SNAPSHOT_SCHEMA_VERSION",
+│      "JournalRecoveryRequest",
+│ +    "RecoveryAttestationError",
+│      "RecoveryJournalEvidenceError",
+│ +    "RecoveryReconciliationAttestation",
+│ +    "RecoveryReconciliationAuthority",
+│      "RecoveryReconciliationError",
+│ +    "RecoveryReconciliationScope",
+│      "propose_journal_recovery",
+│ +    "recovery_journal_snapshot_digest",
+│  ]
+│ tests/unit/test_v1_recovery_journal_admission.py
+│ @@ -387,7 +387,6 @@
+│          "source": ReconciliationSource.PROVIDER_RECEIPT,
+│          "disposition": EffectDisposition.CONFIRMED,
+│          "evidence_digest": "5" * 64,
+│ -        "trusted": True,
+│          "observed_at": NOW,
+│          "expires_at": NOW + timedelta(hours=1),
+│      }
+│ tests/unit/test_v1_recovery_journal_admission.py
+│ @@ -41,9 +41,13 @@
+│  )
+│  from yantra.runtime.recovery_journal import (
+│      JournalRecoveryRequest,
+│ +    RecoveryAttestationError,
+│      RecoveryJournalEvidenceError,
+│ +    RecoveryReconciliationAttestation,
+│      RecoveryReconciliationError,
+│ +    RecoveryReconciliationScope,
+│      propose_journal_recovery,
+│ +    recovery_journal_snapshot_digest,
+│  )
+│  from yantra.storage.effect_contract import (
+│      ApprovalConsumption,
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -103,7 +103,9 @@
+│      RecoveryAttemptEvidence,
+│      RecoveryAttemptEvidenceClass,
+│      RecoveryEffectEvidence,
+│ +    RecoveryGrantEvidence,
+│      RecoveryJournalSnapshot,
+│ +    RecoveryLeaseEvidence,
+│  )
+│  from yantra.storage.transitions import TransitionCheckpoint
+│
+│ tests/unit/test_v1_recovery_journal_admission.py
+│ @@ -426,6 +426,107 @@
+│      )
+│
+│
+│ +class ReconciliationAuthority:
+│ +    """Host-owned verifier attesting one exact snapshot and reconciliation set.
+│ +
+│ +    It vouches only for the snapshot and reconciliation models it was built
+│ +    from, for the exact scope and authority epoch it kept. A foreign snapshot,
+│ +    another reconciliation set, a different scope or a negative verdict is a
+│ +    ``None`` result, as it would be for a real host that never verified those
+│ +    claims.
+│ +    """
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        snapshot: RecoveryJournalSnapshot,
+│ +        reconciliations: tuple[EffectReconciliation, ...],
+│ +        *,
+│ +        scope: RecoveryReconciliationScope | None = None,
+│ +        authority_epoch: int = 3,
+│ +        trusted: bool = True,
+│ +    ) -> None:
+│ +        self._snapshot_digest = recovery_journal_snapshot_digest(snapshot)
+│ +        self._digests = tuple(item.digest for item in reconciliations)
+│ +        self._scope = scope or RecoveryReconciliationScope(
+│ +            owner_id=OWNER, tenant_id=TENANT, run_id=RUN, task_id=TASK
+│ +        )
+│ +        self._authority_epoch = authority_epoch
+│ +        self._trusted = trusted
+│ +
+│ +    def attest(
+│ +        self,
+│ +        *,
+│ +        snapshot: RecoveryJournalSnapshot,
+│ +        snapshot_digest: str,
+│ +        scope: RecoveryReconciliationScope,
+│ +        reconciliations: tuple[EffectReconciliation, ...],
+│ +        reconciliation_digests: tuple[str, ...],
+│ +        authority_epoch: int,
+│ +    ) -> RecoveryReconciliationAttestation | None:
+│ +        del snapshot, reconciliations
+│ +        if not self._trusted:
+│ +            return None
+│ +        if (
+│ +            snapshot_digest != self._snapshot_digest
+│ +            or scope != self._scope
+│ +            or authority_epoch != self._authority_epoch
+│ +            or reconciliation_digests != self._digests
+│ +        ):
+│ +            return None
+│ +        return RecoveryReconciliationAttestation(
+│ +            snapshot_digest=snapshot_digest,
+│ +            owner_id=scope.owner_id,
+│ +            tenant_id=scope.tenant_id,
+│ +            run_id=scope.run_id,
+│ +            task_id=scope.task_id,
+│ +            authority_epoch=authority_epoch,
+│ +            reconciliation_digests=reconciliation_digests,
+│ +        )
+│ +
+│ +
+│ +class DigestOnlyReconciliationAuthority:
+│ +    """A verifier that answers with a well-formed but unrelated attestation."""
+│ +
+│ +    def attest(
+│ +        self,
+│ +        *,
+│ +        snapshot: RecoveryJournalSnapshot,
+│ +        snapshot_digest: str,
+│ +        scope: RecoveryReconciliationScope,
+│ +        reconciliations: tuple[EffectReconciliation, ...],
+│ +        reconciliation_digests: tuple[str, ...],
+│ +        authority_epoch: int,
+│ +    ) -> RecoveryReconciliationAttestation | None:
+│ +        del snapshot, snapshot_digest, reconciliations, reconciliation_digests
+│ +        return RecoveryReconciliationAttestation(
+│ +            snapshot_digest="0" * 64,
+│ +            owner_id=scope.owner_id,
+│ … omitted 29 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_recovery_journal_admission.py
+│ @@ -685,10 +685,9 @@
+│  def test_reconciliation_settles_an_accepted_receipt_into_a_linked_run() -> None:
+│      effect = _effect((_attempt(RecoveryAttemptEvidenceClass.ACCEPTED),), state=EffectState.ACCEPTED)
+│      reconciliation = _reconciliation()
+│ -
+│ -    proposal = propose_journal_recovery(
+│ -        _request(snapshot=_snapshot(effects=(effect,)), reconciliations=(reconciliation,))
+│ -    )
+│ +    request = _request(snapshot=_snapshot(effects=(effect,)), reconciliations=(reconciliation,))
+│ +
+│ +    proposal = propose_journal_recovery(request, reconciliation_authority=_host(request))
+│
+│      assert proposal.new_run_id == NEW_RUN
+│      assert proposal.original_run_id == RUN
+│ @@ -700,10 +699,9 @@
+│      reconciliation = _reconciliation(
+│          source=ReconciliationSource.HUMAN_REVIEW, disposition=EffectDisposition.FAILED
+│      )
+│ -
+│ -    proposal = propose_journal_recovery(
+│ -        _request(snapshot=_snapshot(effects=(effect,)), reconciliations=(reconciliation,))
+│ -    )
+│ +    request = _request(snapshot=_snapshot(effects=(effect,)), reconciliations=(reconciliation,))
+│ +
+│ +    proposal = propose_journal_recovery(request, reconciliation_authority=_host(request))
+│
+│      assert proposal.reopens_original is False
+│      assert "reconciliations" not in type(proposal).model_fields
+│ @@ -717,23 +715,118 @@
+│          required_evidence=(reference,),
+│      )
+│      effect = _effect((_attempt(RecoveryAttemptEvidenceClass.ACCEPTED),), state=EffectState.ACCEPTED)
+│ -
+│ -    proposal = propose_journal_recovery(
+│ -        _request(
+│ -            retained=retained,
+│ -            checkpoint=_checkpoint(retained),
+│ -            snapshot=_snapshot(effects=(effect,)),
+│ -            reconciliations=(_reconciliation(),),
+│ -        )
+│ -    )
+│ +    request = _request(
+│ +        retained=retained,
+│ +        checkpoint=_checkpoint(retained),
+│ +        snapshot=_snapshot(effects=(effect,)),
+│ +        reconciliations=(_reconciliation(),),
+│ +    )
+│ +
+│ +    proposal = propose_journal_recovery(request, reconciliation_authority=_host(request))
+│
+│      assert reference not in proposal.unavailable_observations
+│      assert [item.ref for item in proposal.observations] == [reference]
+│
+│
+│ -def test_untrusted_reconciliation_assertion_is_refused() -> None:
+│ +def test_reconciliation_has_no_caller_trust_flag() -> None:
+│ +    assert "trusted" not in EffectReconciliation.model_fields
+│ +
+│      with pytest.raises(ValidationError):
+│ -        _reconciliation(trusted=False)
+│ +        EffectReconciliation.model_validate({**dict(_reconciliation()), "trusted": True})
+│ +
+│ +
+│ +def test_forged_reconciliation_without_host_attestation_is_refused() -> None:
+│ +    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+│ +    forged = _reconciliation(
+│ +        source=ReconciliationSource.HUMAN_REVIEW,
+│ +        disposition=EffectDisposition.CONFIRMED,
+│ +        evidence_digest="5" * 64,
+│ +    )
+│ +    request = _request(snapshot=_snapshot(effects=(effect,)), reconciliations=(forged,))
+│ +
+│ +    with pytest.raises(RecoveryAttestationError):
+│ +        propose_journal_recovery(request)
+│ +
+│ +
+│ +def test_negative_host_attestation_is_refused() -> None:
+│ +    effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+│ +    request = _request(
+│ … omitted 79 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_recovery_journal_admission.py
+│ @@ -846,126 +846,119 @@
+│
+│  def test_reconciliation_for_a_foreign_owner_is_denied() -> None:
+│      effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+│ +    request = _request(
+│ +        snapshot=_snapshot(effects=(effect,)),
+│ +        reconciliations=(_reconciliation(owner_id=OTHER_OWNER),),
+│ +    )
+│
+│      with pytest.raises(RecoveryScopeDeniedError):
+│ -        propose_journal_recovery(
+│ -            _request(
+│ -                snapshot=_snapshot(effects=(effect,)),
+│ -                reconciliations=(_reconciliation(owner_id=OTHER_OWNER),),
+│ -            )
+│ -        )
+│ +        propose_journal_recovery(request, reconciliation_authority=_host(request))
+│
+│
+│  def test_reconciliation_for_an_unheld_attempt_is_refused() -> None:
+│      effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+│ +    request = _request(
+│ +        snapshot=_snapshot(effects=(effect,)),
+│ +        reconciliations=(_reconciliation(attempt_id=SECOND_INVOCATION),),
+│ +    )
+│
+│      with pytest.raises(RecoveryReconciliationError):
+│ -        propose_journal_recovery(
+│ -            _request(
+│ -                snapshot=_snapshot(effects=(effect,)),
+│ -                reconciliations=(_reconciliation(attempt_id=SECOND_INVOCATION),),
+│ -            )
+│ -        )
+│ +        propose_journal_recovery(request, reconciliation_authority=_host(request))
+│
+│
+│  def test_reconciliation_must_match_the_persisted_claim_digest() -> None:
+│      effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+│ +    request = _request(
+│ +        snapshot=_snapshot(effects=(effect,)),
+│ +        reconciliations=(_reconciliation(claim_digest="0" * 64),),
+│ +    )
+│
+│      with pytest.raises(RecoveryReconciliationError):
+│ -        propose_journal_recovery(
+│ -            _request(
+│ -                snapshot=_snapshot(effects=(effect,)),
+│ -                reconciliations=(_reconciliation(claim_digest="0" * 64),),
+│ -            )
+│ -        )
+│ +        propose_journal_recovery(request, reconciliation_authority=_host(request))
+│
+│
+│  def test_reconciliation_must_match_the_persisted_attempt_sequence() -> None:
+│      effect = _effect((_attempt(RecoveryAttemptEvidenceClass.UNKNOWN),), state=EffectState.UNKNOWN)
+│ +    request = _request(
+│ +        snapshot=_snapshot(effects=(effect,)),
+│ +        reconciliations=(_reconciliation(attempt_sequence=2),),
+│ +    )
+│
+│      with pytest.raises(RecoveryReconciliationError):
+│ -        propose_journal_recovery(
+│ -            _request(
+│ -                snapshot=_snapshot(effects=(effect,)),
+│ -                reconciliations=(_reconciliation(attempt_sequence=2),),
+│ -            )
+│ -        )
+│ +        propose_journal_recovery(request, reconciliation_authority=_host(request))
+│
+│
+│  def test_reconciliation_cannot_relabel_a_settled_attempt() -> None:
+│      effect = _effect(
+│          (_attempt(RecoveryAttemptEvidenceClass.CONFIRMED),), state=EffectState.CONFIRMED
+│      )
+│ +    request = _request(
+│ +        snapshot=_snapshot(effects=(effect,)),
+│ +        reconciliations=(_reconciliation(disposition=EffectDisposition.FAILED),),
+│ +    )
+│
+│ … omitted 107 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_recovery_journal_admission.py
+│ @@ -1300,11 +1300,20 @@
+│  ) -> None:
+│      request = _sql_journal_request(journal_connection, ReceiptOutcome.ACCEPTED, reconciling=True)
+│
+│ -    proposal = propose_journal_recovery(request)
+│ +    proposal = propose_journal_recovery(request, reconciliation_authority=_host(request))
+│
+│      assert proposal.original_run_id == RUN
+│      assert proposal.new_run_id == NEW_RUN
+│      assert proposal.reopens_original is False
+│ +
+│ +
+│ +def test_real_sqlite_accepted_receipt_denies_recovery_without_attestation(
+│ +    journal_connection: sqlite3.Connection,
+│ +) -> None:
+│ +    request = _sql_journal_request(journal_connection, ReceiptOutcome.ACCEPTED, reconciling=True)
+│ +
+│ +    with pytest.raises(RecoveryAttestationError):
+│ +        propose_journal_recovery(request)
+│
+│
+│  def test_real_sqlite_confirmed_receipt_is_not_relabelled_by_reconciliation(
+│ @@ -1313,4 +1322,4 @@
+│      request = _sql_journal_request(journal_connection, ReceiptOutcome.CONFIRMED, reconciling=True)
+│
+│      with pytest.raises(RecoveryReconciliationError):
+│ -        propose_journal_recovery(request)
+│ +        propose_journal_recovery(request, reconciliation_authority=_host(request))
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -453,6 +453,10 @@
+│          raise RecoveryAttestationError(
+│              "host reconciliation authority did not attest the evidence"
+│          )
+│ +    if not isinstance(attestation, RecoveryReconciliationAttestation):
+│ +        raise RecoveryAttestationError(
+│ +            "host reconciliation authority returned an unrecognized verdict"
+│ +        )
+│      if (
+│          attestation.snapshot_digest != snapshot_digest
+│          or attestation.owner_id != scope.owner_id
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -453,10 +453,6 @@
+│          raise RecoveryAttestationError(
+│              "host reconciliation authority did not attest the evidence"
+│          )
+│ -    if not isinstance(attestation, RecoveryReconciliationAttestation):
+│ -        raise RecoveryAttestationError(
+│ -            "host reconciliation authority returned an unrecognized verdict"
+│ -        )
+│      if (
+│          attestation.snapshot_digest != snapshot_digest
+│          or attestation.owner_id != scope.owner_id
+│ src/yantra/runtime/recovery_journal.py
+│ @@ -543,7 +543,9 @@
+│          "argument_sha256": grant.argument_sha256,
+│          "authorization_sha256": grant.authorization_sha256,
+│          "preview_digest": grant.preview_digest,
+│ -        "provisioned_at": None if grant.provisioned_at is None else _timestamp(grant.provisioned_at),
+│ +        "provisioned_at": (
+│ +            None if grant.provisioned_at is None else _timestamp(grant.provisioned_at)
+│ +        ),
+│      }
+│
+│
+│ docs/architecture/recovery-journal-admission.md
+│ @@ -29,14 +29,19 @@
+│  | `authority` | The host's current verified definition, policy and authority epoch. |
+│  | `approvals` | The current explicit decision for each retained approval. The snapshot's grants are **not** used. |
+│  | `retained_evidence` | The current set of references the trusted store still holds. |
+│ -| `reconciliations` | Exact host-attested settlements for attempts the snapshot cannot resolve. The host obtains them from a provider receipt, deterministic external identifier or explicit human review; `trusted` must be `True`. |
+│ +| `reconciliations` | Exact settlement evidence for attempts the snapshot cannot resolve. The model carries no trust flag: source enums and digests are caller-writable, so this evidence is inert unless the separate verifier below attests it. |
+│ +| `reconciliation_authority` (keyword argument, never a request field) | A host-owned verifier that attests the exact canonical reconciliation digests, the exact journal snapshot digest, the owner/tenant/run/task scope and the current authority epoch. Absent, negative, raising or mismatched verdicts are refused. |
+│  | `original_state` | The committed terminal state of the old run. |
+│  | `new_run_id`, `allocation`, `now` | Caller-supplied new allocation, foreign clock is never read here. |
+│
+│  The request model has no `effects` field. Caller-supplied attempt
+│  classifications cannot exist; the only way an unresolved attempt becomes
+│  terminal is a fully-scoped `EffectReconciliation`, which is restricted to
+│ -`confirmed`, `partial` and `failed`.
+│ +`confirmed`, `partial` and `failed` and is applied only behind a host verdict.
+│ +The verifier is passed as a keyword argument to `propose_journal_recovery`, so a
+│ +deserializable `JournalRecoveryRequest` instance can never carry or grant
+│ +reconciliation authority. A request with no reconciliation evidence needs no
+│ +verifier, so ordinary callers are unaffected.
+│
+│  ## Snapshot binding checks
+│
+│ docs/architecture/recovery-journal-admission.md
+│ @@ -98,8 +98,23 @@
+│  - a `disposition` of `confirmed`, `partial` or `failed` only;
+│  - a digest-only `evidence_digest`, both `observed_at` and `expires_at`.
+│
+│ -The model refuses `trusted=False`, so a bare caller assertion cannot exist.
+│ -`_require_reconciliation` then enforces, in order:
+│ +Those fields are evidence, not authority. A caller can construct a
+│ +self-consistent reconciliation with any source and digest, so a well-formed
+│ +model (or a digest-shaped string) never grants trust. Whenever `reconciliations`
+│ +is non-empty the seam first requires the host-owned `reconciliation_authority`
+│ +and refuses with `RecoveryAttestationError` when:
+│ +
+│ +1. the authority is absent;
+│ +2. the authority raises or returns a negative (`None`) verdict;
+│ +3. the verdict echoes a different snapshot digest, owner/tenant/run/task scope,
+│ +   authority epoch, or set of canonical reconciliation digests.
+│ +
+│ +The verdict (`RecoveryReconciliationAttestation`) must echo exactly what was
+│ +admitted. `recovery_journal_snapshot_digest` is the canonical, versioned digest
+│ +over every persisted scope, effect, attempt, grant and lease field, so changing
+│ +any snapshot fact invalidates a prior verdict.
+│ +
+│ +Only after that verdict does `_require_reconciliation` enforce, in order:
+│
+│  1. `RecoveryScopeDeniedError` — the reconciliation names another owner, tenant,
+│     run, task or effect than the persisted binding.
+│ docs/architecture/recovery-journal-admission.md
+│ @@ -169,6 +169,11 @@
+│  - query a provider, obtain a human decision, retry, compensate or otherwise
+│    reconcile an effect itself — it only applies exact evidence the host already
+│    holds;
+│ +- provide a production `RecoveryReconciliationAuthority`. The protocol fixes
+│ +  only the contract; the host must implement provider/human verification, live
+│ +  epoch sampling and mapping of trusted retained evidence into
+│ +  `EffectReconciliation`. Until that composition exists, a real deployment has
+│ +  no verifier and every reconciliation request fails closed;
+│  - convert storage-lane retained evidence (`RetainedEffectOutcome`) into
+│    `EffectReconciliation`: that adapter is not implemented yet, so until it
+│    exists the host must construct the reconciliation from its own trusted source;
+│ docs/architecture/safe-checkpoint-recovery.md
+│ @@ -126,7 +126,10 @@
+│  - Automatically replaying or re-granting approvals.
+│  - Querying a provider, compensating an effect or re-executing it. The pure API
+│    accepts reconciliation evidence a trusted host already obtained; it never
+│ -  fetches it.
+│ +  fetches it. `EffectReconciliation` carries no caller trust flag: a
+│ +  self-consistent model is evidence only, and the journal seam applies one only
+│ +  when a separate host-owned verifier attests the exact snapshot, scope,
+│ +  authority epoch and reconciliation digests.
+│  - New persistent schema or changes to `TransitionCheckpoint`.
+│  - Engine/`LocalHost` wiring or dispatching the proposed run.
+│  - Returning raw model buffers or secrets as observations.
+Done. Caller-controlled trust is removed and the journal seam now requires a separate host-owned attestation.
+
+CHANGED FILES (5; no staging, commit, push, or deploy)
+
+  src/yantra/runtime/recovery.py
+    - Removed `EffectReconciliation.trusted` (field, validator, canonical-document
+      entry). A self-consistent model is now inert evidence.
+    - Bumped the reconciliation digest contract to
+      `yantra.effect-reconciliation.v2` because the covered payload changed.
+    - Updated module/class docs to state that authority comes only from the
+      journal seam's host verifier.
+
+  src/yantra/runtime/recovery_journal.py
+    - New `RecoveryAttestationError` (code `recovery_attestation_invalid`).
+    - New `RecoveryReconciliationScope`, `RecoveryReconciliationAttestation`,
+      and `RecoveryReconciliationAuthority` Protocol.
+    - New `recovery_journal_snapshot_digest`: versioned canonical digest over
+      every persisted scope/effect/attempt/grant/lease field.
+    - `propose_journal_recovery(request, *, reconciliation_authority=None)`:
+      reconciliations require the keyword-only host verifier; absent, raising,
+      negative, or mismatched (snapshot digest, scope, epoch, digest set)
+      verdicts fail closed. No-reconciliation callers are unchanged.
+    - The verifier is not a request field, so a deserializable
+      `JournalRecoveryRequest` cannot carry or grant authority.
+
+  tests/unit/test_v1_recovery_journal_admission.py
+    - Trust flag removed from fixtures; old `trusted=False` test replaced.
+    - Added host verifier fixtures and coverage for: forged reconciliation
+      without attestation, negative verdict, foreign scope, wrong epoch, stale
+      reconciliation set, digest-shaped verdict, request-model parity, the
+      no-reconciliation bypass, and real-SQLite attested vs unattested paths.
+
+  docs/architecture/recovery-journal-admission.md
+  docs/architecture/safe-checkpoint-recovery.md
+    - Trust boundary, refusal order, host composition limits and the removed
+      flag documented honestly.
+
+VERIFICATION ACTUALLY RUN
+
+  - Focused recovery files: 118 passed
+    (`test_v1_recovery_journal_admission.py` 51, safe recovery 45-ish, effect
+    recovery evidence remainder).
+  - Full unit suite: 2224 passed, 6 skipped (live PostgreSQL parity arm
+    skipped for missing disposable DB URL).
+  - `ruff check`: all checks passed.
+  - `ruff format --check`: 3 files already formatted.
+  - `pyright` on the two modules and focused test: 0 errors, 0 warnings.
+
+COUNTS
+
+  - Tests added/rewritten: 10 attestation/parity tests replacing 1 obsolete
+    trust-flag test; 12 existing reconciliation calls updated to pass the host.
+  - New public symbols: 1 error, 2 dataclasses, 1 Protocol, 1 digest function,
+    1 schema-version constant.
+
+LIMITATIONS (honest)
+
+  - Protocol-based trust is compositional: the runtime cannot prove a passed
+    object is host-owned. This matches the existing `sample_authority` /
+    restore-attestation pattern; a caller supplying its own verifier still
+    holds authority. Production wiring must supply the real host verifier.
+  - No production `RecoveryReconciliationAuthority` composition exists yet
+    (provider/human verification, live epoch sampling, retained-evidence
+    mapping). Until it does, real reconciliation requests fail closed.
+  - The epoch echoed is `request.authority.authority_epoch`, still a request
+    model; genuine drift is caught later by `propose_recovery`.
+  - Snapshot digest is computed from the snapshot object passed in; the host
+    must independently ensure it came from `read_effect_recovery_evidence`.
+  - No network, restore release, retry, replay, schema change, or engine
+    wiring was added.
+
+LANE NOTES (for orchestrator review)
+
+  - Schema bump to `yantra.effect-reconciliation.v2` is a deliberate
+    consequence of removing the trust field; flag if downstream digest
+    pinning exists.
+  - Attestation is checked before per-reconciliation scope/time checks, so
+    structural-refusal tests now supply a cooperating stub verifier; this keeps
+    the two refusal classes independently testable.
+  - `dream_build.md` and unrelated pre-existing working-tree changes (docs,
+    infra, sqlite restore) were not touched.
+
+session_id: local-c707a78260aa21f666d21b74e39f1eedbef15e76cbbf93aa7706d6474379b15b
+EXIT=0

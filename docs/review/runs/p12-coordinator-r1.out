@@ -1,0 +1,991 @@
+FORCE lane distributed fresh session (new lane)
+│ src/yantra/distributed/errors.py
+│ @@ -0,0 +1,253 @@
+│ +"""Typed errors for distributed worker coordination."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from uuid import UUID
+│ +
+│ +from yantra.core.errors import YantraError
+│ +
+│ +
+│ +class DistributedError(YantraError):
+│ +    """Base class for distributed coordination errors."""
+│ +
+│ +    code = "distributed_error"
+│ +
+│ +
+│ +class EnrollmentError(DistributedError):
+│ +    """Worker enrollment was rejected."""
+│ +
+│ +    code = "enrollment_error"
+│ +
+│ +
+│ +class WorkerNotFoundError(DistributedError):
+│ +    """No worker with this identity is enrolled."""
+│ +
+│ +    code = "worker_not_found"
+│ +
+│ +    def __init__(self, message: str, *, worker_id: UUID) -> None:
+│ +        self.worker_id = worker_id
+│ +        super().__init__(message)
+│ +
+│ +
+│ +class WorkerAlreadyEnrolledError(DistributedError):
+│ +    """A worker with this identity is already enrolled."""
+│ +
+│ +    code = "worker_already_enrolled"
+│ +
+│ +    def __init__(self, message: str, *, worker_id: UUID) -> None:
+│ +        self.worker_id = worker_id
+│ +        super().__init__(message)
+│ +
+│ +
+│ +class WorkerRevokedError(DistributedError):
+│ +    """The worker or its credential was revoked or rotated away."""
+│ +
+│ +    code = "worker_revoked"
+│ +
+│ +    def __init__(self, message: str, *, worker_id: UUID) -> None:
+│ +        self.worker_id = worker_id
+│ +        super().__init__(message)
+│ +
+│ +
+│ +class CredentialRevokedError(WorkerRevokedError):
+│ +    """The presented credential reference is no longer the active one."""
+│ +
+│ +    code = "credential_revoked"
+│ +
+│ +
+│ +class CredentialExpiredError(WorkerRevokedError):
+│ +    """The presented credential reference passed its expiry."""
+│ +
+│ +    code = "credential_expired"
+│ +
+│ +
+│ +class CredentialScopeError(WorkerRevokedError):
+│ +    """The presented credential lacks the required scope."""
+│ +
+│ +    code = "credential_scope"
+│ +
+│ +
+│ +class IncompatibleWorkerError(DistributedError):
+│ +    """The worker cannot satisfy the task's capability or resource needs."""
+│ +
+│ +    code = "incompatible_worker"
+│ +
+│ +    def __init__(self, message: str, *, reasons: tuple[str, ...]) -> None:
+│ +        self.reasons = reasons
+│ +        super().__init__(message)
+│ +
+│ … omitted 175 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/distributed/models.py
+│ @@ -0,0 +1,333 @@
+│ +"""Frozen contracts for distributed task coordination (YANTRA v1 F20).
+│ +
+│ +Every model is immutable and rejects unknown fields. Credentials never appear
+│ +in task envelopes or leases: enrollment carries only a :class:`CredentialRef`
+│ +reference URI that is resolved at the authorized execution boundary, never a
+│ +raw secret.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import json
+│ +import math
+│ +import re
+│ +from enum import StrEnum
+│ +from uuid import UUID
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+│ +
+│ +from yantra.runtime.admission import ResourceVector
+│ +
+│ +#: Capability scopes a worker credential may carry.
+│ +CLAIM_SCOPE = "distributed:claim"
+│ +HEARTBEAT_SCOPE = "distributed:heartbeat"
+│ +EFFECT_SCOPE = "distributed:effect"
+│ +SETTLE_SCOPE = "distributed:settle"
+│ +
+│ +_ALLOWED_REF_SCHEMES = frozenset({"vault", "secret", "keyring", "credential"})
+│ +_REF_PATTERN = re.compile(r"^[a-z][a-z0-9+.-]*://[^\s]+$")
+│ +_SCOPE_PATTERN = re.compile(r"^[a-z][a-z0-9:._-]{0,63}$")
+│ +_SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+│ +
+│ +
+│ +class DistributedModel(BaseModel):
+│ +    """Common frozen, extra-forbid base for distributed contracts."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +
+│ +class TaskStatus(StrEnum):
+│ +    """Lifecycle of a coordinated task."""
+│ +
+│ +    PENDING = "pending"
+│ +    LEASED = "leased"
+│ +    RECONCILIATION_REQUIRED = "reconciliation_required"
+│ +    COMPLETED = "completed"
+│ +    CANCELLED = "cancelled"
+│ +
+│ +
+│ +class LeaseState(StrEnum):
+│ +    """Lifecycle of one claim lease."""
+│ +
+│ +    ACTIVE = "active"
+│ +    EXPIRED = "expired"
+│ +    RELEASED = "released"
+│ +    CANCELLED = "cancelled"
+│ +
+│ +
+│ +class EffectState(StrEnum):
+│ +    """Lifecycle of one externally consequential effect."""
+│ +
+│ +    IN_FLIGHT = "in_flight"
+│ +    SUCCEEDED = "succeeded"
+│ +    FAILED = "failed"
+│ +    OUTCOME_UNKNOWN = "outcome_unknown"
+│ +    NOT_EXECUTED = "not_executed"
+│ +
+│ +
+│ +class ReconcileResolution(StrEnum):
+│ +    """Owner-supplied resolution of an outcome-unknown effect."""
+│ +
+│ +    SUCCEEDED = "succeeded"
+│ +    FAILED = "failed"
+│ +    NOT_EXECUTED = "not_executed"
+│ +
+│ +
+│ +class CredentialRef(DistributedModel):
+│ +    """Scoped reference to a credential; never the raw secret itself."""
+│ … omitted 255 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/distributed/store.py
+│ @@ -0,0 +1,625 @@
+│ +"""Lease store protocol and in-memory reference implementation.
+│ +
+│ +Status: ``InMemoryLeaseStore`` is implemented and unit-tested for single-host
+│ +and test use. A PostgreSQL-backed durable store is planned and will implement
+│ +the same CAS-oriented :class:`LeaseStore` protocol: every mutation is
+│ +conditional on ``(task_id, fence, lease_id)`` and reports a typed
+│ +:class:`MutationCode` instead of raising for stale fences.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from typing import Literal, Protocol, runtime_checkable
+│ +from uuid import UUID
+│ +
+│ +from pydantic import Field
+│ +
+│ +from yantra.distributed.errors import DuplicateTaskError, TaskNotFoundError
+│ +from yantra.distributed.models import (
+│ +    DistributedModel,
+│ +    EffectRecord,
+│ +    EffectState,
+│ +    LeaseState,
+│ +    LeaseView,
+│ +    ReconcileResolution,
+│ +    TaskDefinition,
+│ +    TaskRecord,
+│ +    TaskStatus,
+│ +)
+│ +from yantra.runtime.admission import ResourceVector
+│ +
+│ +
+│ +class MutationCode(str):
+│ +    """Namespace-style placeholder; see :class:`Code` below."""
+│ +
+│ +    # Replaced by StrEnum below; kept out of the public API.
+│ +
+│ +
+│ +from enum import StrEnum  # noqa: E402
+│ +
+│ +
+│ +class Code(StrEnum):
+│ +    """Typed outcome of a CAS mutation attempt."""
+│ +
+│ +    OK = "ok"
+│ +    TASK_NOT_FOUND = "task_not_found"
+│ +    TASK_NOT_CLAIMABLE = "task_not_claimable"
+│ +    DUPLICATE_CLAIM = "duplicate_claim"
+│ +    BLOCKED_UNKNOWN_EFFECT = "blocked_unknown_effect"
+│ +    STALE_FENCE = "stale_fence"
+│ +    LEASE_EXPIRED = "lease_expired"
+│ +    TASK_CANCELLED = "task_cancelled"
+│ +    DEADLINE_EXCEEDED = "deadline_exceeded"
+│ +    DUPLICATE_EFFECT = "duplicate_effect"
+│ +    EFFECT_NOT_FOUND = "effect_not_found"
+│ +    EFFECT_NOT_IN_FLIGHT = "effect_not_in_flight"
+│ +    EFFECT_NOT_UNKNOWN = "effect_not_unknown"
+│ +    IN_FLIGHT_EFFECTS = "in_flight_effects"
+│ +
+│ +
+│ +class ClaimResult(DistributedModel):
+│ +    """Typed result of a claim CAS."""
+│ +
+│ +    code: Code
+│ +    task: TaskRecord | None = None
+│ +    lease: LeaseView | None = None
+│ +
+│ +
+│ +class LeaseResult(DistributedModel):
+│ +    """Typed result of a heartbeat renewal CAS."""
+│ +
+│ +    code: Code
+│ +    task: TaskRecord | None = None
+│ +    lease: LeaseView | None = None
+│ +
+│ +
+│ +class EffectResult(DistributedModel):
+│ +    """Typed result of an effect authorization or outcome CAS."""
+│ … omitted 547 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/distributed/store.py
+│ @@ -10,12 +10,14 @@
+│  from __future__ import annotations
+│
+│  import asyncio
+│ -from typing import Literal, Protocol, runtime_checkable
+│ +from collections.abc import Literal
+│ +from enum import StrEnum
+│ +from typing import Protocol, runtime_checkable
+│  from uuid import UUID
+│
+│ -from pydantic import Field
+│ -
+│ -from yantra.distributed.errors import DuplicateTaskError, TaskNotFoundError
+│ +from pydantic import BaseModel
+│ +
+│ +from yantra.distributed.errors import DuplicateTaskError
+│  from yantra.distributed.models import (
+│      DistributedModel,
+│      EffectRecord,
+│ @@ -27,16 +29,6 @@
+│      TaskRecord,
+│      TaskStatus,
+│  )
+│ -from yantra.runtime.admission import ResourceVector
+│ -
+│ -
+│ -class MutationCode(str):
+│ -    """Namespace-style placeholder; see :class:`Code` below."""
+│ -
+│ -    # Replaced by StrEnum below; kept out of the public API.
+│ -
+│ -
+│ -from enum import StrEnum  # noqa: E402
+│
+│
+│  class Code(StrEnum):
+│ src/yantra/distributed/store.py
+│ @@ -10,12 +10,9 @@
+│  from __future__ import annotations
+│
+│  import asyncio
+│ -from collections.abc import Literal
+│  from enum import StrEnum
+│ -from typing import Protocol, runtime_checkable
+│ +from typing import Literal, Protocol, runtime_checkable
+│  from uuid import UUID
+│ -
+│ -from pydantic import BaseModel
+│
+│  from yantra.distributed.errors import DuplicateTaskError
+│  from yantra.distributed.models import (
+│ src/yantra/distributed/coordinator.py
+│ @@ -0,0 +1,922 @@
+│ +"""Coordinator for leased, fenced distributed task coordination (YANTRA v1 F20).
+│ +
+│ +Status: in-memory single-host reference implementation backed by
+│ +:class:`~yantra.distributed.store.LeaseStore`. A PostgreSQL-backed durable store
+│ +is planned and will implement the same CAS-oriented protocol.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import math
+│ +import time
+│ +from collections import deque
+│ +from collections.abc import Callable
+│ +from dataclasses import dataclass, field
+│ +from typing import Literal
+│ +from uuid import UUID, uuid4
+│ +
+│ +from yantra.distributed.errors import (
+│ +    ArtifactExpiredError,
+│ +    CredentialExpiredError,
+│ +    CredentialRevokedError,
+│ +    CredentialScopeError,
+│ +    DistributedError,
+│ +    DuplicateClaimError,
+│ +    DuplicateEffectError,
+│ +    EffectNotActiveError,
+│ +    EnrollmentError,
+│ +    IncompatibleWorkerError,
+│ +    InFlightEffectUnknownError,
+│ +    InvalidAllocationError,
+│ +    LeaseExpiredError,
+│ +    QueueSaturatedError,
+│ +    ReassignmentBlockedError,
+│ +    StaleFenceError,
+│ +    TaskCancelledError,
+│ +    TaskDeadlineExceededError,
+│ +    TaskNotFoundError,
+│ +    TaskNotClaimableError,
+│ +    UnknownEffectError,
+│ +    WorkerAlreadyEnrolledError,
+│ +    WorkerNotFoundError,
+│ +    WorkerRevokedError,
+│ +)
+│ +from yantra.distributed.models import (
+│ +    CLAIM_SCOPE,
+│ +    EFFECT_SCOPE,
+│ +    HEARTBEAT_SCOPE,
+│ +    SETTLE_SCOPE,
+│ +    CreditInfo,
+│ +    CredentialRef,
+│ +    EffectRecord,
+│ +    EnrollmentRequest,
+│ +    LeaseView,
+│ +    ReconcileResolution,
+│ +    SettleReceipt,
+│ +    TaskDefinition,
+│ +    TaskEnvelope,
+│ +    TaskRecord,
+│ +    TaskStatus,
+│ +    WorkerEnrollment,
+│ +    WorkerIdentity,
+│ +    WorkerLimits,
+│ +    CapabilityManifest,
+│ +)
+│ +from yantra.distributed.store import (
+│ +    Code,
+│ +    EffectResult,
+│ +    ExpireResult,
+│ +    LeaseResult,
+│ +    LeaseStore,
+│ +    ReconcileResult,
+│ +    SettleResult,
+│ +)
+│ +from yantra.runtime.admission import ResourceVector
+│ +
+│ +
+│ +@dataclass
+│ … omitted 844 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/distributed/coordinator.py
+│ @@ -24,6 +24,7 @@
+│      DistributedError,
+│      DuplicateClaimError,
+│      DuplicateEffectError,
+│ +    DuplicateTaskError,
+│      EffectNotActiveError,
+│      EnrollmentError,
+│      IncompatibleWorkerError,
+│ @@ -47,9 +48,11 @@
+│      EFFECT_SCOPE,
+│      HEARTBEAT_SCOPE,
+│      SETTLE_SCOPE,
+│ +    CapabilityManifest,
+│      CreditInfo,
+│      CredentialRef,
+│      EffectRecord,
+│ +    EffectState,
+│      EnrollmentRequest,
+│      LeaseView,
+│      ReconcileResolution,
+│ @@ -61,7 +64,6 @@
+│      WorkerEnrollment,
+│      WorkerIdentity,
+│      WorkerLimits,
+│ -    CapabilityManifest,
+│  )
+│  from yantra.distributed.store import (
+│      Code,
+│ @@ -87,11 +89,7 @@
+│
+│
+│  class WorkerLease:
+│ -    """Worker-side view of one claimed lease and its envelope.
+│ -
+│ -    Every mutation re-validates the live lease and fence against the
+│ -    coordinator. A stale lease cannot authorize effects or settle.
+│ -    """
+│ +    """Worker-side view of one claimed lease and its immutable envelope."""
+│
+│      def __init__(
+│          self,
+│ @@ -184,7 +182,7 @@
+│
+│
+│  class Coordinator:
+│ -    """Lease coordinator with compatibility checks and bounded pending queue."""
+│ +    """Lease coordinator with compatibility checks and a bounded pending queue."""
+│
+│      def __init__(
+│          self,
+│ @@ -212,7 +210,7 @@
+│      # -- enrollment and credential lifecycle -------------------------------
+│
+│      async def enroll(self, request: EnrollmentRequest) -> WorkerEnrollment:
+│ -        """Enroll an owner-approved worker with a verified manifest and reference."""
+│ +        """Enroll an owner-approved worker with verified capabilities and a ref."""
+│          if not request.approved_by_owner:
+│              raise EnrollmentError("owner approval is required to enroll a worker")
+│          if not request.manifest.verified:
+│ @@ -258,7 +256,7 @@
+│          *,
+│          new_credential: CredentialRef,
+│      ) -> WorkerEnrollment:
+│ -        """Rotate a worker's scoped credential reference and revoke the old one."""
+│ +        """Rotate the scoped credential reference and revoke the old one."""
+│          now = self._clock()
+│          self._require_live_credential_ref(new_credential, now=now)
+│          async with self._lock:
+│ @@ -268,12 +266,10 @@
+│                      f"worker {worker_id} is not enrolled", worker_id=worker_id
+│                  )
+│              if worker.revoked:
+│ -                raise WorkerRevokedError(
+│ -                    f"worker {worker_id} is revoked", worker_id=worker_id
+│ -                )
+│ -            for existing in worker.credentials.values():
+│ -                if existing.credential_id == worker.current_credential_id:
+│ -                    worker.credentials[existing.credential_id] = existing.model_copy(
+│ +                raise WorkerRevokedError(f"worker {worker_id} is revoked", worker_id=worker_id)
+│ … omitted 360 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/distributed/__init__.py
+│ @@ -0,0 +1,128 @@
+│ +"""YANTRA v1 F20 distributed task coordination core (in-memory reference store)."""
+│ +
+│ +from yantra.distributed.coordinator import Coordinator, WorkerLease
+│ +from yantra.distributed.errors import (
+│ +    ArtifactExpiredError,
+│ +    CredentialExpiredError,
+│ +    CredentialRevokedError,
+│ +    CredentialScopeError,
+│ +    DistributedError,
+│ +    DuplicateClaimError,
+│ +    DuplicateEffectError,
+│ +    DuplicateTaskError,
+│ +    EffectNotActiveError,
+│ +    EnrollmentError,
+│ +    IncompatibleWorkerError,
+│ +    InFlightEffectUnknownError,
+│ +    InvalidAllocationError,
+│ +    LeaseExpiredError,
+│ +    QueueSaturatedError,
+│ +    ReassignmentBlockedError,
+│ +    StaleFenceError,
+│ +    TaskCancelledError,
+│ +    TaskDeadlineExceededError,
+│ +    TaskNotFoundError,
+│ +    TaskNotClaimableError,
+│ +    UnknownEffectError,
+│ +    WorkerAlreadyEnrolledError,
+│ +    WorkerNotFoundError,
+│ +    WorkerRevokedError,
+│ +)
+│ +from yantra.distributed.models import (
+│ +    CLAIM_SCOPE,
+│ +    EFFECT_SCOPE,
+│ +    HEARTBEAT_SCOPE,
+│ +    SETTLE_SCOPE,
+│ +    ArtifactRef,
+│ +    CapabilityManifest,
+│ +    CreditInfo,
+│ +    CredentialRef,
+│ +    EffectRecord,
+│ +    EffectState,
+│ +    EnrollmentRequest,
+│ +    LeaseState,
+│ +    LeaseView,
+│ +    ReconcileResolution,
+│ +    SettleReceipt,
+│ +    TaskDefinition,
+│ +    TaskEnvelope,
+│ +    TaskRecord,
+│ +    TaskStatus,
+│ +    WorkerEnrollment,
+│ +    WorkerIdentity,
+│ +    WorkerLimits,
+│ +)
+│ +from yantra.distributed.store import (
+│ +    CancelResult,
+│ +    ClaimResult,
+│ +    Code,
+│ +    EffectResult,
+│ +    ExpireResult,
+│ +    InMemoryLeaseStore,
+│ +    LeaseResult,
+│ +    LeaseStore,
+│ +    ReconcileResult,
+│ +    SettleResult,
+│ +)
+│ +
+│ +__all__ = [
+│ +    "ArtifactExpiredError",
+│ +    "ArtifactRef",
+│ +    "CLAIM_SCOPE",
+│ +    "CancelResult",
+│ +    "CapabilityManifest",
+│ +    "ClaimResult",
+│ +    "Code",
+│ +    "Coordinator",
+│ +    "CredentialExpiredError",
+│ +    "CredentialRef",
+│ … omitted 50 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/distributed/coordinator.py
+│ @@ -514,6 +514,14 @@
+│              self._require_worker(worker_id, credential_id, SETTLE_SCOPE)
+│              now = self._clock()
+│              await self._reap_expired_locked(now)
+│ +            current = await self._store.get_task(task_id)
+│ +            applied = consumed if consumed is not None else ResourceVector()
+│ +            if current is not None and not applied.fits_within(
+│ +                current.definition.resource_reservation
+│ +            ):
+│ +                raise InvalidAllocationError(
+│ +                    "consumed allocation exceeds the task reservation"
+│ +                )
+│              result: SettleResult = await self._store.settle(
+│                  task_id,
+│                  lease_id=lease_id,
+│ src/yantra/distributed/coordinator.py
+│ @@ -547,11 +547,6 @@
+│              )
+│              assert result.task is not None
+│              reservation = result.task.definition.resource_reservation
+│ -            applied = consumed if consumed is not None else ResourceVector()
+│ -            if not applied.fits_within(reservation):
+│ -                raise InvalidAllocationError(
+│ -                    "consumed allocation exceeds the task reservation"
+│ -                )
+│              released = reservation.minus(applied)
+│              self._release_lease_allocation(lease_id)
+│              self._queued_discard(task_id)
+│ tests/unit/test_v1_distributed.py
+│ @@ -0,0 +1,603 @@
+│ +"""Unit tests for YANTRA v1 F20 distributed task coordination core."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.distributed import (
+│ +    CLAIM_SCOPE,
+│ +    EFFECT_SCOPE,
+│ +    HEARTBEAT_SCOPE,
+│ +    SETTLE_SCOPE,
+│ +    CapabilityManifest,
+│ +    Coordinator,
+│ +    CredentialExpiredError,
+│ +    CredentialRef,
+│ +    CredentialRevokedError,
+│ +    CredentialScopeError,
+│ +    DuplicateClaimError,
+│ +    EnrollmentError,
+│ +    EnrollmentRequest,
+│ +    IncompatibleWorkerError,
+│ +    InFlightEffectUnknownError,
+│ +    InMemoryLeaseStore,
+│ +    LeaseExpiredError,
+│ +    QueueSaturatedError,
+│ +    ReassignmentBlockedError,
+│ +    ReconcileResolution,
+│ +    StaleFenceError,
+│ +    TaskCancelledError,
+│ +    TaskDefinition,
+│ +    TaskEnvelope,
+│ +    TaskStatus,
+│ +    WorkerIdentity,
+│ +    WorkerLimits,
+│ +    WorkerRevokedError,
+│ +)
+│ +from yantra.runtime.admission import ResourceVector
+│ +
+│ +
+│ +class FakeClock:
+│ +    def __init__(self, start: float = 100.0) -> None:
+│ +        self.now = start
+│ +
+│ +    def __call__(self) -> float:
+│ +        return self.now
+│ +
+│ +    def advance(self, seconds: float) -> None:
+│ +        self.now += seconds
+│ +
+│ +
+│ +def all_scopes() -> frozenset[str]:
+│ +    return frozenset({CLAIM_SCOPE, HEARTBEAT_SCOPE, EFFECT_SCOPE, SETTLE_SCOPE})
+│ +
+│ +
+│ +def make_coordinator(clock: FakeClock, **kwargs: object) -> Coordinator:
+│ +    return Coordinator(InMemoryLeaseStore(), clock=clock, **kwargs)  # type: ignore[arg-type]
+│ +
+│ +
+│ +async def enroll(
+│ +    coordinator: Coordinator,
+│ +    *,
+│ +    worker_id: UUID | None = None,
+│ +    capabilities: frozenset[str] = frozenset({"cpu"}),
+│ +    tools: frozenset[str] | None = None,
+│ +    capacity: ResourceVector | None = None,
+│ +    scopes: frozenset[str] | None = None,
+│ +    max_concurrent_tasks: int = 1,
+│ +    worker_tools: frozenset[str] | None = None,
+│ +):
+│ +    owner_id = uuid4()
+│ +    wid = worker_id or uuid4()
+│ +    manifest = CapabilityManifest(
+│ +        capabilities=capabilities,
+│ +        tools=worker_tools if worker_tools is not None else tools or frozenset({"search"}),
+│ +        verified=True,
+│ … omitted 525 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/distributed/coordinator.py
+│ @@ -83,7 +83,9 @@
+│      manifest: CapabilityManifest
+│      limits: WorkerLimits
+│      revoked: bool = False
+│ -    credentials: dict[UUID, CreditInfo] = field(default_factory=dict)
+│ +    credentials: dict[UUID, CreditInfo] = field(
+│ +        default_factory=lambda: dict[UUID, CreditInfo]()
+│ +    )
+│      current_credential_id: UUID | None = None
+│      generation: int = 0
+│
+│ src/yantra/distributed/coordinator.py
+│ @@ -643,6 +643,11 @@
+│          async with self._lock:
+│              return self._reserved.get(worker_id, ResourceVector())
+│
+│ +    async def get_task(self, task_id: UUID) -> TaskRecord | None:
+│ +        """Return the authoritative task record or ``None``."""
+│ +        async with self._lock:
+│ +            return await self._store.get_task(task_id)
+│ +
+│      async def task_effects(self, task_id: UUID) -> tuple[EffectRecord, ...]:
+│          """Return all effect records for a task."""
+│          async with self._lock:
+│ tests/unit/test_v1_distributed.py
+│ @@ -149,7 +149,7 @@
+│
+│      receipt = await lease2.settle("result-new")
+│      assert receipt.fence == 2
+│ -    record = await coordinator._store.get_task(task.task_id)
+│ +    record = await coordinator.get_task(task.task_id)
+│      assert record is not None
+│      assert record.status is TaskStatus.COMPLETED
+│      assert record.result_digest == "result-new"
+│ @@ -216,7 +216,7 @@
+│          await lease.heartbeat()
+│      result = await coordinator.cleanup()
+│      assert any(view.lease_id == lease.lease_id for view in result.expired_leases)
+│ -    record = await coordinator._store.get_task(task.task_id)
+│ +    record = await coordinator.get_task(task.task_id)
+│      assert record is not None
+│      assert record.status is TaskStatus.PENDING
+│
+│ @@ -237,7 +237,7 @@
+│      clock.advance(11.0)
+│      result = await coordinator.cleanup()
+│      assert any(e.effect_id == effect.effect_id for e in result.unknown_effects)
+│ -    record = await coordinator._store.get_task(task.task_id)
+│ +    record = await coordinator.get_task(task.task_id)
+│      assert record is not None
+│      assert record.status is TaskStatus.RECONCILIATION_REQUIRED
+│      effects = await coordinator.task_effects(task.task_id)
+│ @@ -280,7 +280,7 @@
+│      with pytest.raises(InFlightEffectUnknownError) as excinfo:
+│          await lease.settle("digest")
+│      assert excinfo.value.effect_ids == (effect.effect_id,)
+│ -    record = await coordinator._store.get_task(task.task_id)
+│ +    record = await coordinator.get_task(task.task_id)
+│      assert record is not None
+│      assert record.status is TaskStatus.RECONCILIATION_REQUIRED
+│
+│ tests/unit/test_v1_distributed.py
+│ @@ -435,8 +435,11 @@
+│              worker_id=worker.worker_id, credential_id=rotated.credential_id
+│          )
+│          is None
+│ -        or True
+│ -    )
+│ +    )
+│ +    with pytest.raises(WorkerRevokedError):
+│ +        await coordinator.claim_next(
+│ +            worker_id=worker.worker_id, credential_id=rotated.credential_id
+│ +        )
+│
+│
+│  async def test_enrollment_requires_owner_approval_verified_manifest_and_reference() -> None:
+│ tests/unit/test_v1_distributed.py
+│ @@ -445,26 +445,32 @@
+│  async def test_enrollment_requires_owner_approval_verified_manifest_and_reference() -> None:
+│      clock = FakeClock()
+│      coordinator = make_coordinator(clock)
+│ -    base = {
+│ -        "identity": WorkerIdentity(worker_id=uuid4(), owner_id=uuid4(), name="w"),
+│ -        "manifest": CapabilityManifest(capabilities=frozenset({"cpu"}), verified=True),
+│ -        "limits": WorkerLimits(capacity=ResourceVector(worker_slots=1), max_concurrent_tasks=1),
+│ -        "credential": CredentialRef(
+│ -            uri="vault://workers/w/credential", scopes=frozenset({CLAIM_SCOPE})
+│ -        ),
+│ -        "approved_by_owner": True,
+│ -    }
+│ -    with pytest.raises(EnrollmentError):
+│ -        await coordinator.enroll(EnrollmentRequest(**{**base, "approved_by_owner": False}))
+│ +    identity = WorkerIdentity(worker_id=uuid4(), owner_id=uuid4(), name="w")
+│ +    manifest = CapabilityManifest(capabilities=frozenset({"cpu"}), verified=True)
+│ +    limits = WorkerLimits(capacity=ResourceVector(worker_slots=1), max_concurrent_tasks=1)
+│ +    credential = CredentialRef(
+│ +        uri="vault://workers/w/credential", scopes=frozenset({CLAIM_SCOPE})
+│ +    )
+│      with pytest.raises(EnrollmentError):
+│          await coordinator.enroll(
+│              EnrollmentRequest(
+│ -                **{
+│ -                    **base,
+│ -                    "manifest": CapabilityManifest(
+│ -                        capabilities=frozenset({"cpu"}), verified=False
+│ -                    ),
+│ -                }
+│ +                identity=identity,
+│ +                manifest=manifest,
+│ +                limits=limits,
+│ +                credential=credential,
+│ +                approved_by_owner=False,
+│ +            )
+│ +        )
+│ +    with pytest.raises(EnrollmentError):
+│ +        await coordinator.enroll(
+│ +            EnrollmentRequest(
+│ +                identity=identity,
+│ +                manifest=CapabilityManifest(
+│ +                    capabilities=frozenset({"cpu"}), verified=False
+│ +                ),
+│ +                limits=limits,
+│ +                credential=credential,
+│ +                approved_by_owner=True,
+│              )
+│          )
+│      with pytest.raises(Exception):
+│ @@ -472,7 +478,15 @@
+│      with pytest.raises(Exception):
+│          CredentialRef(uri="vault://workers/w/credential", scopes=frozenset({"*"}))
+│
+│ -    enrollment = await coordinator.enroll(EnrollmentRequest(**base))
+│ +    enrollment = await coordinator.enroll(
+│ +        EnrollmentRequest(
+│ +            identity=identity,
+│ +            manifest=manifest,
+│ +            limits=limits,
+│ +            credential=credential,
+│ +            approved_by_owner=True,
+│ +        )
+│ +    )
+│      assert enrollment.generation == 1
+│
+│
+│ tests/unit/test_v1_distributed.py
+│ @@ -519,13 +519,12 @@
+│      task2 = make_definition(clock)
+│      await coordinator.register_task(task2)
+│      clock.advance(25.0)
+│ -    lease2 = await coordinator.claim_task(
+│ -        task2.task_id,
+│ -        worker_id=expiring.worker_id,
+│ -        credential_id=rotated.credential_id,
+│ -    )
+│      with pytest.raises(CredentialExpiredError):
+│ -        await lease2.heartbeat()
+│ +        await coordinator.claim_task(
+│ +            task2.task_id,
+│ +            worker_id=expiring.worker_id,
+│ +            credential_id=rotated.credential_id,
+│ +        )
+│
+│
+│  async def test_cancellation_propagates_to_worker_and_stops_effects() -> None:
+│ tests/unit/test_v1_distributed.py
+│ @@ -430,12 +430,6 @@
+│              worker_id=worker.worker_id,
+│              credential_id=rotated.credential_id,
+│          )
+│ -    assert (
+│ -        await coordinator.claim_next(
+│ -            worker_id=worker.worker_id, credential_id=rotated.credential_id
+│ -        )
+│ -        is None
+│ -    )
+│      with pytest.raises(WorkerRevokedError):
+│          await coordinator.claim_next(
+│              worker_id=worker.worker_id, credential_id=rotated.credential_id
+│ tests/unit/test_v1_distributed.py
+│ @@ -333,7 +333,7 @@
+│      )
+│      envelope = TaskEnvelope.from_definition(definition, fence=7)
+│      assert envelope.fence == 7
+│ -    with pytest.raises(Exception):
+│ +    with pytest.raises(ValidationError):
+│          TaskEnvelope.model_validate(
+│              {**envelope.model_dump(), "credentials": {"token": "raw"}}
+│          )
+│ tests/unit/test_v1_distributed.py
+│ @@ -467,9 +467,9 @@
+│                  approved_by_owner=True,
+│              )
+│          )
+│ -    with pytest.raises(Exception):
+│ +    with pytest.raises(ValidationError):
+│          CredentialRef(uri="[REDACTED]", scopes=frozenset({CLAIM_SCOPE}))
+│ -    with pytest.raises(Exception):
+│ +    with pytest.raises(ValidationError):
+│          CredentialRef(uri="vault://workers/w/credential", scopes=frozenset({"*"}))
+│
+│      enrollment = await coordinator.enroll(
+│ tests/unit/test_v1_distributed.py
+│ @@ -609,5 +609,5 @@
+│      )
+│      effect_id = uuid4()
+│      await lease.authorize_effect(effect_id)
+│ -    with pytest.raises(Exception):
+│ +    with pytest.raises(DuplicateEffectError):
+│          await lease.authorize_effect(effect_id)
+│ tests/unit/test_v1_distributed.py
+│ @@ -6,6 +6,7 @@
+│  from uuid import UUID, uuid4
+│
+│  import pytest
+│ +from pydantic import ValidationError
+│
+│  from yantra.distributed import (
+│      CLAIM_SCOPE,
+│ @@ -19,6 +20,7 @@
+│      CredentialRevokedError,
+│      CredentialScopeError,
+│      DuplicateClaimError,
+│ +    DuplicateEffectError,
+│      EnrollmentError,
+│      EnrollmentRequest,
+│      IncompatibleWorkerError,
+│ tests/unit/test_v1_distributed.py
+│ @@ -213,10 +213,10 @@
+│      assert renewed.expires_at == pytest.approx(clock.now + 10.0)
+│
+│      clock.advance(10.5)
+│ +    result = await coordinator.cleanup()
+│ +    assert any(view.lease_id == lease.lease_id for view in result.expired_leases)
+│      with pytest.raises(LeaseExpiredError):
+│          await lease.heartbeat()
+│ -    result = await coordinator.cleanup()
+│ -    assert any(view.lease_id == lease.lease_id for view in result.expired_leases)
+│      record = await coordinator.get_task(task.task_id)
+│      assert record is not None
+│      assert record.status is TaskStatus.PENDING
+│ docs/features/distributed-workers.md
+│ @@ -0,0 +1,55 @@
+│ +# Distributed workers
+│ +
+│ +## Overview
+│ +YANTRA v1 F20 distributed task coordination core for approved spec sections 26.2, 26.4.1 and 26.5 (first paragraph). Implements leased, fenced task claims, worker enrollment with scoped credential references, compatibility-checked assignment, effect authorization, CAS settlement, cancellation propagation, bounded queues and reconciliation of outcome-unknown effects.
+│ +
+│ +Status: in-memory reference implementation (`src/yantra/distributed/`). The `LeaseStore` protocol is async and CAS-oriented; `InMemoryLeaseStore` is implemented and unit-tested for single-host and test use. A PostgreSQL-backed durable store is planned and not yet implemented. No network services, Postgres or Redis are required by this slice.
+│ +
+│ +## Functional requirements
+│ +1. Trusted worker enrollment requires an owner-approved identity (`approved_by_owner=True`), a verified capability manifest (`verified=True`), resource limits and a scoped credential *reference* (`vault://`, `secret://`, `keyring://` or `credential://` URI; never a raw secret). Credential rotation revokes the old reference; worker revocation invalidates all credentials.
+│ +2. Worker credentials carry explicit capability scopes: `distributed:claim`, `distributed:heartbeat`, `distributed:effect` and `distributed:settle`. Each coordinator operation requires its matching scope. Expiry of a referenced credential is enforced against the coordinator clock.
+│ +3. `TaskEnvelope` is frozen and extra-forbid. It carries owner, run/task identifiers, definition snapshot digest, allowed tools, resource reservation, absolute monotone deadline, policy epoch, scoped artifact references (with isn't-expired check, sha256 and expiry) and a monotonically increasing `fence`. It carries no credential, secret or token fields.
+│ +4. `Coordinator.claim_task` / `claim_next` assign only compatible tasks: required capabilities, allowed tools, remaining worker resource capacity and `max_concurrent_tasks` are checked before the CAS claim. A claim persists the lease expiry and the next strictly increasing fence, including after expiry and reassignment.
+│ +5. `heartbeat` renews within the task deadline (lease expiry is clamped to the task deadline). Missed heartbeats (network partition) expire the lease, release its allocation and return the task to pending, or to reconciliation-required when an effect was in flight.
+│ +6. `authorize_effect` and `settle` validate the live lease and current fence against the authoritative store, so a stale worker cannot dispatch a new effect or commit state after reassignment. Stale results surface as typed `StaleFenceError` / `LeaseExpiredError` / `TaskCancelledError`.
+│ +7. An effect recorded in flight when the lease is lost (expiry, cleanup, cancellation or a settle with unresolved in-flight effects) becomes `OUTCOME_UNKNOWN`, and the task is blocked for reassignment (`ReassignmentBlockedError`) until `reconcile_effect` resolves it to `succeeded`, `failed` or `not_executed`. Unknown effects are never blindly replayed and late reports from stale workers are rejected.
+│ +8. `settle` uses CAS, records the result digest, releases the full worker allocation after completion and reports `reservation`, `consumed` and `released` unused allocation. Cleanup of expired leases releases allocations too.
+│ +9. `cancel_task` revokes the active lease, stops new effects, releases its allocation and propagates cancellation to the worker through `WorkerLease.wait_for_cancellation()` / `cancelled`.
+│ +10. `register_task` enforces a bounded pending queue (`queue_limit`) and raises typed `QueueSaturatedError` under backpressure.
+│ +
+│ +## Architecture
+│ +- `src/yantra/distributed/models.py`: frozen, extra-forbid Pydantic contracts and enums for credentials, manifests, limits, enrollment, artifact refs, task definitions, task envelopes, lease/task/effect records, settle receipts and reconciliation resolutions.
+│ +- `src/yantra/distributed/store.py`: `LeaseStore` async protocol and `InMemoryLeaseStore`. Every mutation is conditional on `(task_id, fence, lease_id)` and returns a typed `ClaimResult`, `LeaseResult`, `EffectResult`, `SettleResult`, `CancelResult`, `ExpireResult` or `ReconcileResult` with a `Code`; stale fences are reported as codes rather than exceptions at the store layer.
+│ +- `src/yantra/distributed/coordinator.py`: `Coordinator` orchestrates enrollment, credential lifecycle, allocation accounting, compatibility, bounded queueing, expiry cleanup, cancellation signals and reconciliation. `WorkerLease` is the worker-side handle for the immutable envelope and scoped lease operations; its public methods raise typed `DistributedError` subclasses.
+│ +- `src/yantra/distributed/errors.py`: typed error hierarchy.
+│ +- Reuses `yantra.runtime.admission.ResourceVector` for reservations and limits without modifying it. Outcome-unknown handling follows the same conservative principle as `yantra.runtime.durable_effects` (no blind replay; reconcile before continuing).
+│ +
+│ +## Persistence
+│ +In-memory only in this slice (`InMemoryLeaseStore`). PostgreSQL-backed durable coordination is planned behind the same CAS-oriented `LeaseStore` protocol. Redis is not required.
+│ +
+│ +## Configuration
+│ +`Coordinator(store, *, clock=time.monotonic, default_lease_ttl=30.0, queue_limit=64)`. The clock is injectable so expiry, deadlines and credential expiry are deterministic in tests. No new dependencies.
+│ +
+│ +## Security
+│ +- Credential references are validated as reference URIs with an allowed scheme and non-empty, non-wildcard scopes; raw secrets are rejected.
+│ +- Enrollment fails closed without owner approval or a verified capability manifest.
+│ +- Rotation revokes the previous credential reference; revocation stops all coordinator operations for that worker.
+│ +- Task envelopes reject unknown fields (including any `credentials` field) and contain no secret material.
+│ +- Artifact references carry scope, expiry, sha256 and optional lineage; expired artifacts block claiming.
+│ +- In-flight external effects cannot be revoked by a fence; on lease loss they become outcome-unknown and require explicit reconciliation.
+│ +
+│ +## Error handling
+│ +Typed errors: `EnrollmentError`, `WorkerNotFoundError`, `WorkerAlreadyEnrolledError`, `WorkerRevokedError` (with `CredentialRevokedError`, `CredentialExpiredError`, `CredentialScopeError`), `IncompatibleWorkerError`, `DuplicateTaskError`, `TaskNotFoundError`, `TaskNotClaimableError`, `TaskDeadlineExceededError`, `ArtifactExpiredError`, `DuplicateClaimError`, `StaleFenceError`, `LeaseExpiredError`, `TaskCancelledError`, `ReassignmentBlockedError`, `QueueSaturatedError`, `DuplicateEffectError`, `UnknownEffectError`, `EffectNotActiveError`, `InFlightEffectUnknownError`, `InvalidAllocationError`.
+│ +
+│ +## Known limitations
+│ +- Postgres-backed `LeaseStore` is planned, not implemented; state is process-local and not shared across hosts yet.
+│ +- `Coordinator` uses one in-process asyncio lock around mutations; the store protocol itself is CAS-oriented for a future durable implementation.
+│ +- Credential scope names are defined by this module (`distributed:*`); integration with the existing security credential manager is not wired yet.
+│ +- Worker transport/relay, artifact byte transfer and owner/worker identity provider binding are out of scope for this slice.
+│ +- Requeueing an expired or reconciled task intentionally does not consume the queue-limit admission slot (the bound applies to newly registered work).
+│ +
+│ +## Testing
+│ +`tests/unit/test_v1_distributed.py` covers stale worker settle/authorize after reassignment, concurrent split-lease claims with exactly one winner, duplicate claim rejection, network partition/missed heartbeat expiry, in-flight effect becoming unknown and blocking reassignment until reconciliation, settle with in-flight effects, strictly increasing fences across reassignment, envelope credential-field absence and extra-field rejection, incompatible worker capability/resource/concurrency checks, revoked/rotated/expired/scoped credential enforcement, enrollment approval/manifest validation, cancellation propagation, bounded queue saturation, and allocation release on settle and cleanup.
+│ +
+│ +## Dependencies
+│ +`yantra.runtime.admission.ResourceVector`, `yantra.core.errors.YantraError`, Pydantic v2 and the standard library. No new dependencies.
+│ docs/features/distributed-workers.md
+│ @@ -8,7 +8,7 @@
+│  ## Functional requirements
+│  1. Trusted worker enrollment requires an owner-approved identity (`approved_by_owner=True`), a verified capability manifest (`verified=True`), resource limits and a scoped credential *reference* (`vault://`, `secret://`, `keyring://` or `credential://` URI; never a raw secret). Credential rotation revokes the old reference; worker revocation invalidates all credentials.
+│  2. Worker credentials carry explicit capability scopes: `distributed:claim`, `distributed:heartbeat`, `distributed:effect` and `distributed:settle`. Each coordinator operation requires its matching scope. Expiry of a referenced credential is enforced against the coordinator clock.
+│ -3. `TaskEnvelope` is frozen and extra-forbid. It carries owner, run/task identifiers, definition snapshot digest, allowed tools, resource reservation, absolute monotone deadline, policy epoch, scoped artifact references (with isn't-expired check, sha256 and expiry) and a monotonically increasing `fence`. It carries no credential, secret or token fields.
+│ +3. `TaskEnvelope` is frozen and extra-forbid. It carries owner, run/task identifiers, definition snapshot digest, allowed tools, resource reservation, absolute monotone deadline, policy epoch, scoped artifact references (with scope, sha256 and expiry) and a monotonically increasing `fence`. It carries no credential, secret or token fields.
+│  4. `Coordinator.claim_task` / `claim_next` assign only compatible tasks: required capabilities, allowed tools, remaining worker resource capacity and `max_concurrent_tasks` are checked before the CAS claim. A claim persists the lease expiry and the next strictly increasing fence, including after expiry and reassignment.
+│  5. `heartbeat` renews within the task deadline (lease expiry is clamped to the task deadline). Missed heartbeats (network partition) expire the lease, release its allocation and return the task to pending, or to reconciliation-required when an effect was in flight.
+│  6. `authorize_effect` and `settle` validate the live lease and current fence against the authoritative store, so a stale worker cannot dispatch a new effect or commit state after reassignment. Stale results surface as typed `StaleFenceError` / `LeaseExpiredError` / `TaskCancelledError`.
+Done. Implemented YANTRA v1 F20 distributed coordination core without committing.
+
+Changed files (new):
+- src/yantra/distributed/__init__.py
+- src/yantra/distributed/models.py
+- src/yantra/distributed/errors.py
+- src/yantra/distributed/store.py (LeaseStore protocol + InMemoryLeaseStore)
+- src/yantra/distributed/coordinator.py (Coordinator + WorkerLease)
+- tests/unit/test_v1_distributed.py (16 tests)
+- docs/features/distributed-workers.md
+
+Verification actually run:
+- uv run pytest -q tests/unit/test_v1_distributed.py -> 16 passed
+- uv run ruff check src/yantra/distributed tests/unit/test_v1_distributed.py -> passed
+- uv run ruff format --check src/yantra/distributed tests/unit/test_v1_distributed.py -> 6 files formatted
+- uv run pyright src/yantra/distributed -> 0 errors
+- uv run pytest -q (full suite) -> 3481 passed, 37 skipped
+
+Pre-existing failures unrelated to this scope (left untouched):
+- uv run ruff check . fails on src/yantra/config/models.py (E501) and src/yantra/config/secrets.py (I001/E501)
+- uv run pyright fails on src/yantra/config/registry.py (reportUnnecessaryIsInstance/reportUnnecessaryCast)
+- dream_build.md was already modified before this task and was not touched; untracked config files/docs belong to other work and were not touched.
+
+Deviations / assumptions:
+- Store mutations return typed result models with Code enum instead of raising for stale fences; Coordinator surfaces typed errors (StaleFenceError/LeaseExpiredError/TaskCancelledError etc.) to workers.
+- Credential scopes use module-defined names: distributed:claim, distributed:heartbeat, distributed:effect, distributed:settle.
+- Coordinator uses an injectable monotonic clock; deadlines are absolute monotonic instants.
+- Requeued tasks after expiry/reconciliation intentionally bypass the queue_limit admission check (bound applies to newly registered tasks), documented in the feature doc.
+- ResourceVector reused from runtime.admission, no edits to existing modules, no new dependencies.
+
+LANE NOTES: Postgres-backed LeaseStore is the planned follow-up behind the same CAS protocol. Potential design review points: scope vocabulary naming, whether owner id should gate worker-to-task compatibility, and whether settle should allow late reconciliation vs refusing settled/cancelled tasks with unknown effects (currently CANCELLED/COMPLETED tasks still allow reconcile_effect resolution without status change).
+
+session_id: local-5d4379e9a18ca1c8ac6e0f6e7779071b840536e4b36c3abc4ee96b3e3657e2a6
+EXIT=0

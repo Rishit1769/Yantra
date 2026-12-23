@@ -1,0 +1,335 @@
+FORCE lane postgres-persistence resuming local-15b7a253a777264eaa7b278953c219f886d46073c5060e82327d8ed69ce0ee8b
+↻ Resumed session local-15b7a253a777264eaa7b278953c219f886d46073c5060e82327d8ed69ce0ee8b (1 user message, 89 total messages)
+│ infra/persistence-service/src/memory-revocation.ts
+│ @@ -0,0 +1,454 @@
+│ +/**
+│ + * Private PostgreSQL revocation writer for one already-admitted protected
+│ + * memory record (dream_build.md 12.7, 14.3-14.5).
+│ + *
+│ + * A revocation is permanent, scope-bound evidence: it appends one tombstone to
+│ + * the append-only `memory_revocation` ledger, removes that record's derived
+│ + * lexical index entry and retention evidence, and advances the single
+│ + * authoritative `memory_index_epoch` row for the exact owner/tenant scope. It
+│ + * never deletes or rewrites the protected payload, the record metadata or any
+│ + * other record, and it never touches another scope.
+│ + *
+│ + * Trust boundaries:
+│ + *  - identity is the verified workload identity; owner and tenant are exact,
+│ + *    never taken from the admitted request;
+│ + *  - the caller supplies only `memoryId`, the CAS assertion `expectedEpoch` and
+│ + *    an idempotency `requestRef`. It cannot supply a reason, an owner/tenant, a
+│ + *    tombstone id or an epoch field;
+│ + *  - `MemoryDeletionAuthority` is the host-owned, independent deletion-policy
+│ + *    port. It decides the policy `reason` for this exact principal and target
+│ + *    and must echo the exact `memoryId`, `ownerId`, `tenantId`, `sourceEpoch`
+│ + *    and `requestRef`, so a grant cannot be re-pointed at another record,
+│ + *    scope, epoch or request;
+│ + *  - inside one serializable transaction the writer locks the exact scope epoch
+│ + *    row, samples the database clock, authorizes deletion, then appends the
+│ + *    tombstone, removes the derived rows and bumps the epoch together. A stale
+│ + *    epoch, a foreign or malformed grant or a conflicting replay fails closed.
+│ + *
+│ + * Replay and idempotency: the ledger is immutable. A second revocation of the
+│ + * same record in the same scope with the same `requestRef` and `reason` is a
+│ + * replay that writes nothing and returns the committed evidence; any different
+│ + * shape is a `ConflictError`. A tombstone at an older epoch still matches the
+│ + * record forever, so a later epoch bump cannot resurrect a revoked record id.
+│ + *
+│ + * A scope-wide tombstone (`memory_id IS NULL`) is honoured by every reader but
+│ + * has no writer here: this unit only revokes one exact record. The epoch bump
+│ + * makes older-epoch derived rows temporarily unavailable until a separately
+│ + * reviewed re-projection unit republishes them; record metadata is untouched.
+│ + *
+│ + * The module is deliberately not exported from `index.ts`. There is no route,
+│ + * no capability, no migration, no Python storage and no physical payload
+│ + * cleanup in this unit; `keywordSearch` stays false and the default store
+│ + * remains read-fail-closed.
+│ + */
+│ +
+│ +import { Prisma, type PrismaClient } from "../prisma/generated/client.js";
+│ +import { isEvidenceRef, isUuid, type WorkloadIdentity } from "./contracts.js";
+│ +import {
+│ +  ConflictError,
+│ +  ForbiddenError,
+│ +  PersistenceUnavailableError,
+│ +  ValidationError,
+│ +} from "./errors.js";
+│ +
+│ +/** Mirrored by the migration CHECK on `memory_revocation."reason"`. */
+│ +export const MAX_REVOCATION_REASON_BYTES = 128;
+│ +
+│ +/** PostgreSQL `integer` upper bound for an epoch assertion. */
+│ +const MAX_INT32 = 2_147_483_647;
+│ +const MAX_WRITE_ATTEMPTS = 3;
+│ +const CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
+│ +const EPOCH_REASON = "record_revoked";
+│ +
+│ +/** One already-admitted revocation request: exact target and CAS assertion. */
+│ +export interface AdmittedMemoryRevocation {
+│ +  readonly memoryId: string;
+│ +  readonly expectedEpoch: number;
+│ +  /** Host-visible idempotency/correlation reference for this deletion request. */
+│ +  readonly requestRef: string;
+│ +}
+│ +
+│ +/**
+│ + * Host-owned deletion-policy grant for the exact admitted request.
+│ + *
+│ + * It must echo the exact record, verified scope, epoch and request reference it
+│ + * decided under, and it supplies the bounded policy reason stored on the
+│ + * tombstone.
+│ + */
+│ +export interface MemoryRevocationGrant {
+│ … omitted 376 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/memory-revocation.ts
+│ @@ -443,7 +443,10 @@
+│    async #callAuthority<T>(call: () => Promise<T>): Promise<T> {
+│      try {
+│        return await call();
+│ -    } catch {
+│ +    } catch (error) {
+│ +      if (isServiceError(error)) {
+│ +        throw error;
+│ +      }
+│        throw new PersistenceUnavailableError("protected memory revocation is unavailable");
+│      }
+│    }
+│ infra/persistence-service/src/memory-candidate-query.ts
+│ @@ -285,8 +285,10 @@
+│               SELECT 1 FROM "memory_revocation" v
+│                WHERE v."owner_id" = e."owner_id"
+│                  AND v."tenant_id" = e."tenant_id"
+│ -                AND (v."memory_id" IS NULL OR v."memory_id" = e."memory_id")
+│ -                AND v."source_epoch" >= e."source_epoch"
+│ +                AND (
+│ +                  v."memory_id" = e."memory_id"
+│ +                  OR (v."memory_id" IS NULL AND v."source_epoch" >= e."source_epoch")
+│ +                )
+│             )
+│           ORDER BY "score" DESC, m."created_at" DESC, e."memory_id" ASC
+│           LIMIT ${query.limit}
+│ infra/persistence-service/src/memory-hydration.ts
+│ @@ -570,8 +570,10 @@
+│               SELECT 1 FROM "memory_revocation" v
+│                WHERE v."owner_id" = e."owner_id"
+│                  AND v."tenant_id" = e."tenant_id"
+│ -                AND (v."memory_id" IS NULL OR v."memory_id" = e."memory_id")
+│ -                AND v."source_epoch" >= e."source_epoch"
+│ +                AND (
+│ +                  v."memory_id" = e."memory_id"
+│ +                  OR (v."memory_id" IS NULL AND v."source_epoch" >= e."source_epoch")
+│ +                )
+│             )
+│        `);
+│      } catch {
+│ infra/persistence-service/tests/memory-revocation.test.mjs
+│ @@ -0,0 +1,542 @@
+│ +// Focused tests for the *private* PostgreSQL protected-memory revocation
+│ +// writer (dream_build.md 12.7, 14.3-14.5).
+│ +//
+│ +// The writer is not a route and not a public capability. These checks drive it
+│ +// directly against a migrated PostgreSQL together with the private publication
+│ +// writer, candidate query and hydration adapter: a host deletion authority
+│ +// authorizes one exact record, and the writer appends a permanent tombstone,
+│ +// removes that record's derived rows and advances the scope epoch atomically.
+│ +//
+│ +// Static assertions always run. Live assertions need a migrated PostgreSQL and
+│ +// are skipped unless YANTRA_FIXTURE_POSTGRES_URL is set (the repository's
+│ +// scripts/verify-postgres-fixture.sh supplies one).
+│ +
+│ +import assert from "node:assert/strict";
+│ +import { randomUUID } from "node:crypto";
+│ +import { readFileSync } from "node:fs";
+│ +import { resolve } from "node:path";
+│ +import test from "node:test";
+│ +
+│ +import { closePersistenceClient, createPersistenceClient } from "../dist/src/index.js";
+│ +import { PostgresMemoryCandidateQuery } from "../dist/src/memory-candidate-query.js";
+│ +import { PostgresMemorySearchStore } from "../dist/src/memory-hydration.js";
+│ +import {
+│ +  MAX_REVOCATION_REASON_BYTES,
+│ +  PostgresMemoryRecordRevoker,
+│ +} from "../dist/src/memory-revocation.js";
+│ +import { PostgresMemoryRecordWriter } from "../dist/src/memory-writer.js";
+│ +
+│ +const fixtureUrl = process.env["YANTRA_FIXTURE_POSTGRES_URL"];
+│ +const DIGEST = "a".repeat(64);
+│ +const SOURCE_DIGEST = "b".repeat(64);
+│ +const FIXED_EXPIRY = "2099-01-01T00:00:00.000Z";
+│ +const SEARCH_QUERY = {
+│ +  query: "revoketerm",
+│ +  maxResults: 5,
+│ +  tokenBudget: 64,
+│ +  searchStrategy: "keyword",
+│ +};
+│ +
+│ +test("revocation writer stays private and never deletes records", () => {
+│ +  const index = readFileSync(resolve("src/index.ts"), "utf8");
+│ +  assert.doesNotMatch(index, /memory-revocation/, "the revoker is not a public export");
+│ +
+│ +  const source = readFileSync(resolve("src/memory-revocation.ts"), "utf8")
+│ +    .replace(/\/\*[\s\S]*?\*\//g, "")
+│ +    .replace(/^\s*\/\/.*$/gm, "");
+│ +  assert.doesNotMatch(source, /console\./, "the revoker never logs");
+│ +  assert.doesNotMatch(source, /\bfetch\(/, "the revoker makes no external request");
+│ +  assert.doesNotMatch(source, /content_ref/, "the revoker never touches the locator column");
+│ +  assert.doesNotMatch(source, /memoryRecord\.delete/, "record metadata is never deleted");
+│ +  assert.doesNotMatch(source, /memoryIndexEntry\.deleteMany\(\s*\{\s*\}\s*\)/, "deletes are scoped");
+│ +  assert.match(source, /FOR UPDATE/, "the scope epoch row is locked");
+│ +  assert.match(source, /clock_timestamp\(\)/, "timestamps use database time");
+│ +  assert.match(source, /TransactionIsolationLevel\.Serializable/, "writes are serializable");
+│ +  assert.match(source, /epoch: \{ increment: 1 \}/, "the scope epoch is advanced once");
+│ +
+│ +  assert.throws(
+│ +    () => new PostgresMemoryRecordRevoker({ client: {}, authority: {} }),
+│ +    /not configured/,
+│ +  );
+│ +});
+│ +
+│ +async function setupScope(client, { epoch = 1, display = "fixture-revocation" } = {}) {
+│ +  const ownerId = randomUUID();
+│ +  const tenantId = randomUUID();
+│ +  await client.owner.create({ data: { ownerId, tenantId, display } });
+│ +  await client.$executeRaw`
+│ +    INSERT INTO "memory_index_epoch" ("epoch_id", "owner_id", "tenant_id", "epoch", "reason", "updated_at")
+│ +    VALUES (${randomUUID()}::uuid, ${ownerId}::uuid, ${tenantId}::uuid, ${epoch}, 'fixture', clock_timestamp())
+│ +  `;
+│ +  return { ownerId, tenantId };
+│ +}
+│ +
+│ +const identityFor = ({ ownerId, tenantId }, scopes = ["memory:write"]) => ({
+│ +  subjectId: "fixture-memory-revocation",
+│ +  ownerId,
+│ +  tenantId,
+│ +  scopes,
+│ … omitted 464 diff line(s) across 1 additional file(s)/section(s)
+│ docs/database/postgres-memory-revocation.md
+│ @@ -0,0 +1,122 @@
+│ +# PostgreSQL protected-memory revocation
+│ +
+│ +Status: implemented as a **private** module of the optional TypeScript/Prisma
+│ +service (`src/memory-revocation.ts`). It is not exported from `index.ts`, not a
+│ +route and not a capability. `keywordSearch` stays `false`, the default Prisma
+│ +store remains read-fail-closed, and no migration, OpenAPI artifact, HTTP handler,
+│ +Python storage or physical payload cleanup changes in this unit.
+│ +
+│ +## Purpose
+│ +
+│ +Migrations `20261202060000_memory_protected_index` define the append-only
+│ +`memory_revocation` tombstone ledger and the single authoritative
+│ +`memory_index_epoch` row per `(owner, tenant)` scope (dream_build.md 12.7,
+│ +14.3-14.5). This module is the write side for **one exact record**: it appends a
+│ +permanent record tombstone, removes that record's derived lexical index entry and
+│ +retention evidence, and advances the scope epoch — all in one serializable
+│ +transaction, so retrieval cannot observe a half-revoked record.
+│ +
+│ +It never deletes or rewrites the protected payload, the `memory_record` metadata
+│ +or its `content_ref`, and it never mutates another record or another scope.
+│ +Physical cleanup of the external protected payload, restore/reapply of the
+│ +tombstone manifest, correction and re-projection are separate units.
+│ +
+│ +## Seam
+│ +
+│ +```ts
+│ +new PostgresMemoryRecordRevoker({ client, authority })
+│ +  .revokeMemoryRecord(identity, { memoryId, expectedEpoch, requestRef })
+│ +    : Promise<RevokedMemoryRecord>
+│ +```
+│ +
+│ +`identity` is the verified `WorkloadIdentity` with `memory:write`; owner and
+│ +tenant come only from it. The caller supplies exactly `memoryId` (target), the
+│ +CAS assertion `expectedEpoch` and an opaque idempotency `requestRef` (a bounded
+│ +scheme-prefixed reference). Unknown fields are rejected, so a caller cannot
+│ +supply a scope, a policy reason, a tombstone id or epoch evidence.
+│ +
+│ +`MemoryDeletionAuthority.authorizeRevocation(identity, request)` is the
+│ +host-owned, independent deletion-policy port. It decides the bounded policy
+│ +`reason` (1..128 UTF-8 bytes, no control characters) and must echo the exact
+│ +`memoryId`, verified `ownerId`/`tenantId`, `sourceEpoch` (equal to the admitted
+│ +`expectedEpoch`) and `requestRef`. A `null` grant is a denial (`ForbiddenError`);
+│ +a malformed or mismatched grant is an integrity failure
+│ +(`PersistenceUnavailableError`). The port is bounded and local: it must not
+│ +re-enter this writer or make outbound requests, and it is consulted inside the
+│ +locked transaction.
+│ +
+│ +`RevokedMemoryRecord` returns `memoryId`, `revokedEpoch` (the epoch the tombstone
+│ +was recorded at), `epoch` (the current scope epoch after the call), `revokedAt`
+│ +and `replay` — never the policy reason, the locator or the payload.
+│ +
+│ +## Write flow (fail closed)
+│ +
+│ +One serializable transaction per attempt, bounded to three retries for
+│ +serialization/unique conflicts:
+│ +
+│ +1. Lock the exact scope row (`memory_index_epoch … FOR UPDATE`) and sample
+│ +   `clock_timestamp()` in the same statement. An absent row means revocation is
+│ +   not provisioned: there is no implicit epoch.
+│ +2. Ask the deletion authority for the current decision and validate that its
+│ +   grant is bound to the exact record, scope, admitted epoch and request
+│ +   reference.
+│ +3. Look up the permanent tombstone for this exact `(owner, tenant, memory)`.
+│ +   An existing tombstone with the same `requestRef` and reason is a replay that
+│ +   writes nothing; any different shape is a `ConflictError`. The ledger is
+│ +   immutable and is never overwritten.
+│ +4. A fresh revocation requires the locked epoch to equal `expectedEpoch`;
+│ +   otherwise it is stale (`ConflictError`).
+│ +5. Insert the tombstone at the locked epoch with `revoked_at` from the database
+│ +   clock sample, delete that record's `memory_index_entry` and
+│ +   `memory_retention_evidence` rows in the exact scope, and increment the scope
+│ +   epoch by one with reason `record_revoked`.
+│ +6. Concurrent duplicate revocations converge: the epoch row is updated by both
+│ +   attempts, so the serialization failure is retried and the retry replays the
+│ +   committed tombstone instead of appending a second one.
+│ +
+│ +A failure anywhere in the transaction — including a mid-transaction epoch
+│ +update — rolls back the tombstone and the derived-row deletes too, so there is
+│ … omitted 44 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/memory-revocation.test.mjs
+│ @@ -490,7 +490,7 @@
+│      assert.deepEqual(hydrated.hits, [], "content fetched under a revoked grant is never released");
+│
+│      // A publication racing the revocation settles without resurrecting data.
+│ -    const racing = admitted();
+│ +    const racing = admitted({ expectedEpoch: 2 });
+│      const raceRequest = revocationRequest(racing);
+│      const raceRevoker = revokerFor(client, scope, raceRequest);
+│      const settle = await Promise.allSettled([
+│ infra/persistence-service/src/memory-candidate-query.ts
+│ @@ -18,8 +18,9 @@
+│   *    legacy row or an unrestorable backup is unavailable, not empty-but-served);
+│   *  - both expiry fences (index-entry defensive expiry and authoritative
+│   *    retention expiry) are compared against a single database clock sample;
+│ - *  - any current applicable tombstone — record-scoped or scope-wide — denies the
+│ - *    candidate;
+│ + *  - any current applicable tombstone denies the candidate: a record-scoped
+│ + *    tombstone matches its `memory_id` permanently at any epoch, and a
+│ + *    scope-wide tombstone matches entries at or below its `source_epoch`;
+│   *  - only parameterized values reach the statement; the keyword query is
+│   *    normalized by PostgreSQL's pinned `pg_catalog.simple` parser, so no term,
+│   *    snippet, `content_ref` or payload is ever rendered into SQL text, returned
+Done. Changed paths (unstaged, no commits):
+
+- infra/persistence-service/src/memory-revocation.ts (new, private `PostgresMemoryRecordRevoker`)
+- infra/persistence-service/tests/memory-revocation.test.mjs (new, 8 live/static tests)
+- docs/database/postgres-memory-revocation.md (new)
+- infra/persistence-service/src/memory-candidate-query.ts (predicate + doc)
+- infra/persistence-service/src/memory-hydration.ts (same predicate in the live re-check)
+
+Writer behavior: `revokeMemoryRecord(identity, { memoryId, expectedEpoch, requestRef })` runs one serializable transaction — lock the exact `memory_index_epoch` row with `FOR UPDATE` + `clock_timestamp()`, consult the independent `MemoryDeletionAuthority` (grant must echo exact memory, owner, tenant, sourceEpoch and requestRef, plus a bounded reason), then either replay an existing tombstone (same requestRef + reason, writes nothing) or require `epoch === expectedEpoch`, insert the permanent tombstone at that epoch with DB time, delete only that record's `memory_index_entry` and `memory_retention_evidence` rows in the exact scope, and increment the scope epoch by one (`record_revoked`). Bounded P2034/P2002 retries make concurrent duplicate revocations converge on one tombstone and one bump. `memory_record` metadata, `content_ref` and every other record/scope are untouched.
+
+Reader fix (narrow): both candidate selection and hydration re-check now treat a record-scoped tombstone as permanent (`v.memory_id = e.memory_id` at any epoch) while a scope-wide tombstone still gates at `source_epoch >= e.source_epoch`. This mirrors the publication writer's gate and prevents resurrection after a later epoch advance or re-projection.
+
+Actual checks run:
+- `npm run check` — prisma validate/generate, `tsc --noEmit`, schema invariants (36 models/38 scoped relations/20 tuples), migration invariants (36 tables/38 FKs/37 unique/49 indexes), build, contract check (16 operations, 16 routes, 8 scopes). Passed.
+- `bash scripts/verify-postgres-fixture.sh` — Node: 163 tests, 163 pass, 0 fail, 0 skipped (8 new revocation tests ran live); contract passed; Python parity 18 passed; PostgreSQL 16.16 embedded. Passed.
+
+LANE NOTES:
+- Conservative reading: this unit writes record tombstones only. Scope-wide revocation writes (`memory_id IS NULL`) are honoured by readers but deferred; the mixed-scope admission still fails closed as "not provisioned".
+- `memory_record` row is preserved deliberately (metadata + locator are the only remaining scope link); only derived lexical/retention rows are deleted, matching "remove derived rows, preserve minimal evidence". Physical payload deletion remains separate.
+- The frozen schema has no digest column on `memory_revocation`, so `request_ref` is the canonical idempotency evidence; no migration was rewritten or added.
+- Epoch bumps make older-epoch derived rows in the same scope temporarily unavailable until re-projection; documented in the module and doc. Other principals keep their epoch, candidates and hydration (tested).
+- Race tests cover revocation during an awaited hydration resolver (post-check drops content) and a publication racing a revocation (entry never survives, tombstone always present).
+- Feature flag unchanged: `keywordSearch` stays false; module is not exported from `index.ts`. Nothing staged, committed, pushed or deployed; `dream_build.md` untouched.
+
+session_id: local-15b7a253a777264eaa7b278953c219f886d46073c5060e82327d8ed69ce0ee8b
+EXIT=0

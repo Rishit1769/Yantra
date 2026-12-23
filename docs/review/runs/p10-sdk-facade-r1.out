@@ -1,0 +1,466 @@
+FORCE lane sdk fresh session (new lane)
+│ src/yantra/sdk/runtime.py
+│ @@ -0,0 +1,587 @@
+│ +"""Public asynchronous Python SDK facade over the YANTRA runtime.
+│ +
+│ +Implements the embedded runtime surface described by ``dream_build.md``
+│ +§23.1 and §23.3: one owner-scoped runtime over an existing
+│ +:class:`~yantra.runtime.engine.AgentExecutionEngine` and storage port,
+│ +sessions, typed asynchronous completion, durable event-cursor streaming,
+│ +cancellation, and trusted approval resolution.
+│ +
+│ +Trust boundary
+│ +--------------
+│ +``RuntimeConfig`` holds live, host-constructed components (engine or factory,
+│ +storage, trusted principal, optional approval store/provider). The SDK never
+│ +reads credentials or environment variables and never accepts model output as
+│ +identity. Every session, start, attach and approval resolution checks the
+│ +caller's host-supplied principal against the runtime/session owner and tenant.
+│ +
+│ +Event stream
+│ +------------
+│ +Start runs are host-backed so the engine commits ordered per-run transition
+│ +events through storage before advancing. ``RunHandle.events()`` is a durable
+│ +cursor iterator: every poll asks storage for events strictly after the last
+│ +yielded sequence, each event is returned as a redacted dictionary, and the
+│ +iterator returns after a terminal event. ``RunHandle.cursor`` (and
+│ +``YantraRuntime.attach``) allow a client to reconnect without starting a new
+│ +run. Event payloads are metadata only and are redacted before exposed.
+│ +
+│ +Approval resolution
+│ +-------------------
+│ +:class:`PendingApprovalProvider` is a trusted in-process ``ApprovalProvider``
+│ +whose pending requests are completed by
+│ +:meth:`YantraRuntime.resolve_approval`. The resolver verifies the caller's
+│ +principal and the exact preview digest (``approval_preview_digest``) before
+│ +constructing the bound ``ApprovalDecision``. It is never registered as a model
+│ +tool.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import inspect
+│ +import math
+│ +from collections.abc import AsyncIterator, Awaitable, Callable
+│ +from dataclasses import dataclass
+│ +from typing import Literal, cast
+│ +from uuid import UUID
+│ +
+│ +from yantra.core.errors import RecordNotFoundError, YantraError
+│ +from yantra.core.events import ExecutionEvent, RunTransitionEvent
+│ +from yantra.core.identity import Principal
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.core.states import is_terminal_state
+│ +from yantra.observability.logging import _redact_value  # pyright: ignore[reportPrivateUsage]
+│ +from yantra.runtime.engine import AgentExecutionEngine, CancellationToken
+│ +from yantra.runtime.host import LocalHost
+│ +from yantra.runtime.models import AgentRunConfig, AgentRunResult
+│ +from yantra.storage.base import SessionRecord, Storage
+│ +from yantra.tools.approvals import (
+│ +    ApprovalDecision,
+│ +    ApprovalProvider,
+│ +    ApprovalRequest,
+│ +    ApprovalStatus,
+│ +    ApprovalStore,
+│ +    approval_preview_digest,
+│ +)
+│ +
+│ +_TERMINAL_EVENT_TYPES = frozenset({"run.completed", "run.failed", "run.cancelled"})
+│ +
+│ +
+│ +class SdkError(YantraError):
+│ +    """Base class for public SDK facade failures."""
+│ +
+│ +    code = "sdk_error"
+│ +
+│ +
+│ +class SdkConfigurationError(SdkError):
+│ +    """The SDK was composed or called with an incoherent configuration."""
+│ +
+│ +    code = "sdk_configuration_error"
+│ … omitted 509 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/sdk/__init__.py
+│ @@ -0,0 +1,25 @@
+│ +"""Public Python SDK facade for the YANTRA runtime."""
+│ +
+│ +from yantra.sdk.runtime import (
+│ +    PendingApprovalProvider,
+│ +    RunHandle,
+│ +    RuntimeConfig,
+│ +    SdkApprovalError,
+│ +    SdkAuthorizationError,
+│ +    SdkConfigurationError,
+│ +    SdkError,
+│ +    SessionsAPI,
+│ +    YantraRuntime,
+│ +)
+│ +
+│ +__all__ = [
+│ +    "PendingApprovalProvider",
+│ +    "RunHandle",
+│ +    "RuntimeConfig",
+│ +    "SdkApprovalError",
+│ +    "SdkAuthorizationError",
+│ +    "SdkConfigurationError",
+│ +    "SdkError",
+│ +    "SessionsAPI",
+│ +    "YantraRuntime",
+│ +]
+│ tests/unit/test_v1_sdk_runtime.py
+│ @@ -0,0 +1,488 @@
+│ +"""Red-first tests for the public Python SDK runtime facade (§23.1, §23.3).
+│ +
+│ +All runs use the deterministic offline quickstart provider/tool wiring; no
+│ +test opens a network connection or reads credentials.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from datetime import UTC, datetime, timedelta
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +from pydantic import BaseModel
+│ +
+│ +from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│ +from yantra.core.events import ExecutionEvent, RunCreatedEvent
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.core.states import RunState
+│ +from yantra.devtools.quickstart import (
+│ +    CalculatorInput,
+│ +    CalculatorOutput,
+│ +    OfflineQuickstartProvider,
+│ +)
+│ +from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.runtime import (
+│ +    AgentExecutionEngine,
+│ +    AgentRunConfig,
+│ +    AgentTerminationReason,
+│ +)
+│ +from yantra.sdk import (
+│ +    PendingApprovalProvider,
+│ +    RuntimeConfig,
+│ +    SdkApprovalError,
+│ +    SdkAuthorizationError,
+│ +    SdkError,
+│ +    YantraRuntime,
+│ +)
+│ +from yantra.storage.base import SessionRecord, Storage
+│ +from yantra.storage.memory import InMemoryStorage
+│ +from yantra.tools import (
+│ +    ApprovalRequest,
+│ +    ExecutionMode,
+│ +    PolicyEffect,
+│ +    PolicyReason,
+│ +    SideEffect,
+│ +    ToolDefinition,
+│ +    ToolRegistry,
+│ +    ToolRiskLevel,
+│ +)
+│ +from yantra.tools.approvals import approval_preview_digest, compose_approval_preview
+│ +
+│ +
+│ +def _principal() -> Principal:
+│ +    owner_id = uuid4()
+│ +    return Principal(
+│ +        owner_id=owner_id,
+│ +        tenant_id=owner_id,
+│ +        instance_id=uuid4(),
+│ +        channel="test",
+│ +        policy_ref="test:none",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +    )
+│ +
+│ +
+│ +def _user_message(text: str = "hello") -> Message:
+│ +    return Message(role=MessageRole.USER, content=(TextContent(text=text),))
+│ +
+│ +
+│ +def _offline_engine(principal: Principal) -> tuple[AgentExecutionEngine, OfflineQuickstartProvider]:
+│ +    provider = OfflineQuickstartProvider()
+│ +    providers = ProviderRegistry()
+│ +    providers.register(provider, display_name="Offline demonstration", is_local=True)
+│ +    gateway = ModelGateway(providers, default_model="offline-demo/calculator")
+│ +    tools = ToolRegistry()
+│ … omitted 410 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/sdk/runtime.py
+│ @@ -176,7 +176,7 @@
+│          if preview is None:
+│              raise SdkApprovalError("approval request has no bound preview digest")
+│          digest = approval_preview_digest(preview)
+│ -        if not isinstance(expected_digest, str) or expected_digest != digest:
+│ +        if expected_digest != digest:
+│              raise SdkApprovalError("approval preview digest does not match")
+│          if decision == "approve":
+│              status = ApprovalStatus.APPROVED
+│ src/yantra/sdk/runtime.py
+│ @@ -276,7 +276,7 @@
+│      async def events(self, from_cursor: int | None = None) -> AsyncIterator[dict[str, object]]:
+│          """Yield redacted events strictly after the cursor, stopping at terminal."""
+│          cursor = self._cursor if from_cursor is None else from_cursor
+│ -        if isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0:
+│ +        if type(cursor) is not int or cursor < 0:
+│              raise SdkError("event cursor must be a non-negative integer")
+│          self._cursor = cursor
+│          while True:
+│ src/yantra/sdk/runtime.py
+│ @@ -39,7 +39,7 @@
+│  import asyncio
+│  import inspect
+│  import math
+│ -from collections.abc import AsyncIterator, Awaitable, Callable
+│ +from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+│  from dataclasses import dataclass
+│  from typing import Literal, cast
+│  from uuid import UUID
+│ src/yantra/sdk/runtime.py
+│ @@ -357,7 +357,8 @@
+│      if tools_attr is None:
+│          tools_attr = getattr(agent, "tools", None)
+│      if isinstance(tools_attr, (frozenset, set, tuple, list)):
+│ -        tool_names = tuple(sorted(str(item) for item in tools_attr))
+│ +        tool_items = cast(Iterable[object], tools_attr)
+│ +        tool_names = tuple(sorted(str(item) for item in tool_items))
+│      messages = (
+│          Message(role=MessageRole.USER, content=(TextContent(text=objective),)),
+│      )
+│ src/yantra/sdk/runtime.py
+│ @@ -502,7 +502,7 @@
+│          self._require_open()
+│          actor = principal if principal is not None else self._config.principal
+│          self._authorize_principal(actor)
+│ -        if isinstance(from_cursor, bool) or not isinstance(from_cursor, int) or from_cursor < 0:
+│ +        if type(from_cursor) is not int or from_cursor < 0:
+│              raise SdkConfigurationError("from_cursor must be a non-negative integer")
+│          session_id = session.session_id if isinstance(session, SessionRecord) else session
+│          if not isinstance(session_id, UUID):  # pyright: ignore[reportUnnecessaryIsInstance]
+│ tests/unit/test_v1_sdk_runtime.py
+│ @@ -13,7 +13,7 @@
+│  import pytest
+│  from pydantic import BaseModel
+│
+│ -from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│ +from yantra.core.contracts import ProviderCapabilities
+│  from yantra.core.events import ExecutionEvent, RunCreatedEvent
+│  from yantra.core.identity import Principal, TrustLevel
+│  from yantra.core.messages import Message, MessageRole, TextContent
+│ tests/unit/test_v1_sdk_runtime.py
+│ @@ -23,7 +23,7 @@
+│      CalculatorOutput,
+│      OfflineQuickstartProvider,
+│  )
+│ -from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│ +from yantra.providers.base import ModelRequest, ModelResponse
+│  from yantra.providers.gateway import ModelGateway
+│  from yantra.providers.registry import ProviderRegistry
+│  from yantra.runtime import (
+│ tests/unit/test_v1_sdk_runtime.py
+│ @@ -235,7 +235,7 @@
+│          result = await handle.result()
+│          assert result.state is RunState.COMPLETED
+│          assert len(provider.requests) == 2
+│ -        assert provider.requests[0].messages[-1].content[0].text == "Calculate 12 + 8."
+│ +        assert provider.requests[0].messages[-1] == _user_message("Calculate 12 + 8.")
+│
+│
+│  async def test_sdk_attach_from_cursor_yields_only_later_events_without_new_run() -> None:
+│ tests/unit/test_v1_sdk_runtime.py
+│ @@ -260,12 +260,10 @@
+│          await handle.result()
+│          assert len(provider.requests) == 2
+│
+│ -        attached = await runtime.attach(
+│ -            handle.run_id, session.session_id, 2, principal=principal
+│ -        )
+│ +        attached = await runtime.attach(handle.run_id, session.session_id, 2, principal=principal)
+│          later = [event async for event in attached.events()]
+│ -        assert [event["sequence"] for event in later] == [
+│ -            event["sequence"] for event in events if event["sequence"] > 2
+│ +        assert [_sequence(event) for event in later] == [
+│ +            _sequence(event) for event in events if _sequence(event) > 2
+│          ]
+│          assert attached.cursor == events[-1]["sequence"]
+│          assert len(provider.requests) == 2
+│ tests/unit/test_v1_sdk_runtime.py
+│ @@ -106,6 +106,12 @@
+│      )
+│
+│
+│ +def _sequence(event: dict[str, object]) -> int:
+│ +    value = event["sequence"]
+│ +    assert isinstance(value, int)
+│ +    return value
+│ +
+│ +
+│  def _run_config(session_id: UUID) -> AgentRunConfig:
+│      return AgentRunConfig(
+│          model="offline-demo/calculator",
+│ tests/unit/test_v1_sdk_runtime.py
+│ @@ -205,7 +205,7 @@
+│          assert result.termination_reason is AgentTerminationReason.FINAL_RESPONSE
+│          assert result.output == "12 + 8 = 20. The sum is 20."
+│          assert len(provider.requests) == 2
+│ -        sequences = [event["sequence"] for event in events]
+│ +        sequences = [_sequence(event) for event in events]
+│          assert sequences == list(range(1, len(events) + 1))
+│          assert events[-1]["event_type"] == "run.transition"
+│          assert events[-1]["state"] == "completed"
+│ tests/unit/test_v1_sdk_runtime.py
+│ @@ -210,6 +210,7 @@
+│          assert events[-1]["event_type"] == "run.transition"
+│          assert events[-1]["state"] == "completed"
+│          assert handle.cursor == sequences[-1]
+│ +        assert sequences == list(range(1, len(events) + 1))
+│
+│
+│  async def test_sdk_start_from_definition_uses_objective_and_tools() -> None:
+│ docs/features/sdk.md
+│ @@ -2,39 +2,109 @@
+│
+│  ## Overview
+│  Public typed Python interfaces expose agents, runtime, tools, skills, providers, sessions, workflows, memory, persistence, and execution results.
+│ +
+│  ## Motivation
+│  Applications should integrate through stable public contracts rather than internal modules.
+│ +
+│  ## Functional requirements
+│  1. `YANTRA-SDK-001`: Provide documented async APIs with typed inputs/results and explicit cancellation.
+│  2. `YANTRA-SDK-002`: Keep infrastructure adapters optional and support an in-memory local path.
+│  3. `YANTRA-SDK-003`: Version public APIs and expose no Prisma dependency.
+│ +
+│  ## Non-functional requirements
+│  Security: validated configuration. Performance: bounded async resources. Reliability: stable errors. Scalability: adapter boundaries. Maintainability: public/private module policy.
+│ +
+│  ## Architecture
+│  Package facade over runtime/contracts and optional extras.
+│ +
+│  ## Data flow
+│  Application definitions -> SDK validation -> runtime -> adapters -> typed result/events.
+│ +
+│  ## Interfaces
+│ -Conceptual `Agent`, `Runtime`, `Tool`, `Skill`, `Provider`, `Session`, `Workflow`, `Memory`, `Persistence`, `ExecutionResult`; API is not implemented.
+│ +### Implemented (embedded runtime facade)
+│ +`yantra.sdk` exports the async runtime facade over an existing
+│ +`AgentExecutionEngine` and storage port:
+│ +
+│ +- `RuntimeConfig(storage, principal, engine=..., engine_factory=...,
+│ +  approval_store=..., approval_provider=..., owns_engine=False,
+│ +  owns_storage=False, poll_interval_seconds=0.05)` holds already-constructed
+│ +  trusted components. The SDK does not read credentials or environment
+│ +  variables. Exactly one of `engine` or `engine_factory` is required.
+│ +- `async with YantraRuntime(config) as runtime:` opens the runtime, verifies the
+│ +  engine principal, and on exit cancels/awaits active runs and closes owned
+│ +  components (`engine.aclose()`, and `storage.close()` when `owns_storage`).
+│ +- `runtime.sessions.create(principal=owner)` creates a session in the runtime's
+│ +  owner/tenant namespace.
+│ +- `handle = await runtime.start(agent=AgentRunConfig-or-definition,
+│ +  principal=owner, session=session_id, objective="...")` starts a host-backed
+│ +  run as an asyncio task. An `AgentRunConfig` must already name the requested
+│ +  session; a definition object must provide `model` and an `objective`.
+│ +- `handle.events()` is a durable cursor iterator over redacted event
+│ +  dictionaries (strictly after the cursor, stopping at a terminal event).
+│ +  `handle.cursor` reports the last consumed sequence.
+│ +- `handle.result()` awaits the typed `AgentRunResult`; `handle.cancel()` sets
+│ +  the cooperative `CancellationToken`.
+│ +- `runtime.attach(run_id, session, from_cursor, principal=owner)` re-creates an
+│ +  event iterator without starting a new run.
+│ +- `PendingApprovalProvider` implements the trusted `ApprovalProvider` contract;
+│ +  `runtime.resolve_approval(approval_id, principal=owner,
+│ +  expected_digest=..., decision="approve"|"deny")` resolves one pending request
+│ +  only after the caller principal and exact `approval_preview_digest` match.
+│ +  It is trusted host code, never a model tool.
+│ +- Typed errors: `SdkError`, `SdkConfigurationError`, `SdkAuthorizationError`,
+│ +  `SdkApprovalError` (all `YantraError` subclasses).
+│ +
+│ +### Illustrative / not yet implemented
+│ +The wider v1.0.0 surface named in `dream_build.md` §23.1/§23.3 (full `Agent`,
+│ +`Tool`, `Skill`, `Provider`, `Workflow`, `Memory`, `Persistence` facade
+│ +objects, local runtime service IPC and inspector clients) remains proposed.
+│ +The spec example is illustrative, not a literal import guarantee.
+│ +
+│  ## Persistence
+│ -Injected port; SDK has no direct Prisma/database driver requirement.
+│ +Injected port; SDK has no direct Prisma/database driver requirement. Host-backed
+│ +runs require a transition-capable storage adapter bound to the runtime
+│ +principal's owner/tenant scope.
+│ +
+│  ## Configuration
+│  Typed config object and secret references.
+│ +
+│  ## Security
+│ -No implicit network/tool capability and no credential serialization.
+│ +No implicit network/tool capability and no credential serialization. Every
+│ +session, start, attach and approval-resolution call requires a host-supplied
+│ +`Principal` matching the runtime owner/tenant; mismatch raises
+│ +`SdkAuthorizationError`. Events are redacted before exposure using the shared
+│ +observability redaction rules. Approval resolution refuses digest or principal
+│ … omitted 38 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sdk_runtime.py
+│ @@ -210,7 +210,6 @@
+│          assert events[-1]["event_type"] == "run.transition"
+│          assert events[-1]["state"] == "completed"
+│          assert handle.cursor == sequences[-1]
+│ -        assert sequences == list(range(1, len(events) + 1))
+│
+│
+│  async def test_sdk_start_from_definition_uses_objective_and_tools() -> None:
+│ tests/unit/test_v1_sdk_runtime.py
+│ @@ -241,7 +241,12 @@
+│          result = await handle.result()
+│          assert result.state is RunState.COMPLETED
+│          assert len(provider.requests) == 2
+│ -        assert provider.requests[0].messages[-1] == _user_message("Calculate 12 + 8.")
+│ +        message = provider.requests[0].messages[-1]
+│ +        assert message.role is MessageRole.USER
+│ +        assert any(
+│ +            isinstance(block, TextContent) and block.text == "Calculate 12 + 8."
+│ +            for block in message.content
+│ +        )
+│
+│
+│  async def test_sdk_attach_from_cursor_yields_only_later_events_without_new_run() -> None:
+│ tests/unit/test_v1_sdk_runtime.py
+│ @@ -294,7 +294,7 @@
+│      async with YantraRuntime(config) as runtime:
+│          session = await runtime.sessions.create(principal=principal)
+│          run_config = AgentRunConfig(
+│ -            model="offline-demo/calculator",
+│ +            model="test/model",
+│              messages=(_user_message(),),
+│              timeout_seconds=30,
+│              session_id=session.session_id,
+│ tests/unit/test_v1_sdk_runtime.py
+│ @@ -171,8 +171,8 @@
+│          )
+│
+│      async def transition(self, request: object) -> object:
+│ -        transition = getattr(self._inner, "transition")
+│ -        result: object = await transition(request)
+│ +        inner = cast(Any, self._inner)
+│ +        result: object = await inner.transition(request)
+│          return result
+│
+│      async def close(self) -> None:
+│ tests/unit/test_v1_sdk_runtime.py
+│ @@ -8,6 +8,7 @@
+│
+│  import asyncio
+│  from datetime import UTC, datetime, timedelta
+│ +from typing import Any, cast
+│  from uuid import UUID, uuid4
+│
+│  import pytest
+Files: created src/yantra/sdk/__init__.py, src/yantra/sdk/runtime.py, tests/unit/test_v1_sdk_runtime.py; updated docs/features/sdk.md (implemented vs illustrative).
+Tests: `uv run pytest -q tests/unit/test_v1_sdk_runtime.py` → 8 passed.
+Checks: `uv run ruff check .` clean; `uv run ruff format --check .` clean; `uv run pyright` 0 errors.
+Implemented: RuntimeConfig (engine/factory, principal, storage, optional approval store/provider, ownership flags), YantraRuntime async context manager, SessionsAPI, RunHandle (events/result/cancel/cursor), start from AgentRunConfig or definition, attach from cursor, PendingApprovalProvider-backed resolve_approval with digest/principal refusal, Sdk* typed errors, redacted event dicts via shared observability redaction.
+Assumptions: host-backed runs require transition-capable storage; AgentRunConfig must match the requested session; resolve_approval supports PendingApprovalProvider (fallback to engine approval provider if config omits it); top-level yantra/__init__.py left unchanged since it was not in scope.
+LANE NOTES: Other worker changes in observability/ and dream_build.md were present and untouched. No commits made.
+
+session_id: local-7d45d963a37a51f1ae43d0461ae28ef83b40278c719e2d4269cf6c2cb30c94ee
+EXIT=0

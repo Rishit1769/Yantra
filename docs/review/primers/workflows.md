@@ -1,0 +1,5 @@
+Workflows (approved §15.1–15.5). Package src/yantra/workflows.
+- definition.py (79ea06d): frozen WorkflowDefinition/WorkflowTask with AgentTarget/ToolTarget/WorkflowTarget, WorkflowBudget{max_steps,max_parallel,max_depth}, JoinPolicy fail_fast|skip_dependents|continue_partial, BoundedRepeat (<=16). validate_workflow rejects duplicates, missing deps, cycles (memoized ancestors), fan-out>32, >256 tasks, nested depth via optional resolver, step overrun, predicate/input refs to non-ancestors with WorkflowValidationError (generic messages). topological_order deterministic.
+- predicates.py: typed AST (Compare/All/Any/Not, FieldRef path<=8, nodes<=64); evaluate_predicate missing/mismatch => False; no eval.
+- execution.py (e74a2fc): execute_workflow with async WorkflowTaskRunner, WorkflowTaskAuthority (called before every start), TaskClassifier (MailOperationKind from tools/draft_policy.py). Prohibited delivery kinds denied before any port call. Atomic step reservation, semaphore max_parallel, timeouts, repeats, deterministic aggregate WorkflowResult.
+Tests: tests/unit/test_v1_workflow_definition.py, test_v1_workflow_execution.py. Docs: docs/architecture/workflows.md.

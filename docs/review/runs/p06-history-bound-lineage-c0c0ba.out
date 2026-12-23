@@ -1,0 +1,381 @@
+FORCE lane context-compiler fresh session (context limit)
+│ src/yantra/runtime/history_supplements.py
+│ @@ -10,9 +10,14 @@
+│
+│  * the adapter is bound at construction to one trusted :class:`Principal`, one
+│    exact session identifier and explicit exclusive cursor/message/byte limits;
+│ -* owner, tenant, instance and session are checked before any storage call, and
+│ -  the injected live :class:`HistorySelectionAuthority` is consulted before the
+│ -  read and again before disclosure, so a revoked authority closes the turn;
+│ +* owner, tenant, instance, session and purpose are checked before any storage
+│ +  call, and the injected live :class:`HistorySelectionAuthority` is consulted
+│ +  before the read with the exact immutable session/cursor/bounds and again
+│ +  before disclosure with the same selection and the finite ordered record IDs,
+│ +  so a revoked record or authority closes the turn;
+│ +* the returned window and eligible text are validated first, the trusted clock
+│ +  is read before the final authority, and nothing is awaited or read after the
+│ +  final authority;
+│  * only ordinary visible ``user``/``assistant`` text is eligible. Historic
+│    ``system``/``developer``/``tool`` messages, tool calls, tool results,
+│    structured/media blocks and empty visible bodies make the whole window
+│ @@ -20,17 +25,21 @@
+│  * the rendered body contains only role labels and visible text; message ids,
+│    call ids, timestamps, provider extensions, metadata, arguments, observations
+│    and private reasoning are never forwarded, and the supplement is always
+│ -  untrusted user data rendered by the bounded compiler.
+│ +  untrusted user data rendered by the bounded compiler;
+│ +* emitted provenance binds the exact scoped selection and bounded revision with
+│ +  stable deterministic digests, while record and session identities stay out of
+│ +  model-facing text.
+│  """
+│
+│  from __future__ import annotations
+│
+│  from collections.abc import Callable, Sequence
+│ +from dataclasses import dataclass
+│  from datetime import UTC, datetime
+│ -from typing import Protocol, runtime_checkable
+│ +from typing import Final, Protocol, runtime_checkable
+│  from uuid import UUID
+│
+│ -from pydantic import ValidationError
+│ +from pydantic import JsonValue, ValidationError
+│
+│  from yantra.context.assembly import MAX_SUPPLEMENT_TEXT_BYTES, HostSupplement
+│  from yantra.context.errors import ContextContractError
+│ @@ -39,18 +48,32 @@
+│  from yantra.core.identity import Principal
+│  from yantra.core.lineage import Classification
+│  from yantra.core.messages import Message, MessageRole, ProvenanceSource, TextContent
+│ -from yantra.runtime.supplements import SupplementRequest
+│ +from yantra.core.serialization import CanonicalJSONError, canonical_json_digest
+│ +from yantra.runtime.supplements import SupplementPurpose, SupplementRequest
+│  from yantra.storage.sqlite_history import (
+│      MAX_HISTORY_WINDOW_BYTES,
+│      MAX_HISTORY_WINDOW_MESSAGES,
+│      HistoryWindow,
+│  )
+│
+│ -#: Static provenance identifiers; no raw message or call identifiers are exported.
+│ -HISTORY_SOURCE_REF = "history.session.window"
+│ -HISTORY_SOURCE_VERSION = "window.v1"
+│ +#: Base provenance identifiers; emitted values append deterministic digests so
+│ +#: distinct selections and revisions never share provenance.
+│ +HISTORY_SOURCE_REF_PREFIX = "history.session.window"
+│ +HISTORY_SOURCE_VERSION_PREFIX = "window.v1"
+│ +HISTORY_PROVENANCE_SCHEMA_VERSION = "yantra.runtime.history_provenance.v1"
+│ +_PROVENANCE_MAX_BYTES: Final = 1_048_576
+│
+│  _ELIGIBLE_ROLES = frozenset({MessageRole.USER, MessageRole.ASSISTANT})
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class HistorySelection:
+│ +    """Immutable exact session/cursor/bounds for one bounded history read."""
+│ +
+│ +    session_id: UUID
+│ +    after_ordinal: int
+│ +    max_messages: int
+│ +    max_bytes: int
+│
+│
+│ … omitted 275 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/__init__.py
+│ @@ -8,6 +8,7 @@
+│      RunSettlementUncertainError,
+│  )
+│  from yantra.runtime.history_supplements import (
+│ +    HistorySelection,
+│      HistorySelectionAuthority,
+│      HistorySupplementAdapter,
+│      HistoryWindowReader,
+│ src/yantra/runtime/__init__.py
+│ @@ -46,6 +46,7 @@
+│      "ExecutionTraceEntry",
+│      "HostStorage",
+│      "HostSupplementPort",
+│ +    "HistorySelection",
+│      "HistorySelectionAuthority",
+│      "HistorySupplementAdapter",
+│      "HistoryWindowReader",
+│ tests/unit/test_v1_context_runtime_history.py
+│ @@ -47,13 +47,14 @@
+│  from yantra.runtime import (
+│      AgentExecutionEngine,
+│      AgentRunConfig,
+│ +    HistorySelection,
+│      HistorySupplementAdapter,
+│      SupplementPurpose,
+│      SupplementRequest,
+│  )
+│  from yantra.runtime.history_supplements import (
+│ -    HISTORY_SOURCE_REF,
+│ -    HISTORY_SOURCE_VERSION,
+│ +    HISTORY_SOURCE_REF_PREFIX,
+│ +    HISTORY_SOURCE_VERSION_PREFIX,
+│      HistorySelectionAuthority,
+│  )
+│  from yantra.storage.base import SessionRecord
+│ tests/unit/test_v1_context_runtime_history.py
+│ @@ -90,15 +90,37 @@
+│          *,
+│          responses: Sequence[bool] = (True, True),
+│          error: Exception | None = None,
+│ +        revoked_record_id: UUID | None = None,
+│      ) -> None:
+│          self._responses = list(responses)
+│          self.error = error
+│ -        self.calls: list[tuple[Principal, SupplementRequest]] = []
+│ -
+│ -    def is_authorized(self, *, principal: Principal, request: SupplementRequest) -> bool:
+│ -        self.calls.append((principal, request))
+│ +        self.revoked_record_id = revoked_record_id
+│ +        self.calls: list[dict[str, Any]] = []
+│ +
+│ +    def is_authorized(
+│ +        self,
+│ +        *,
+│ +        principal: Principal,
+│ +        request: SupplementRequest,
+│ +        selection: HistorySelection,
+│ +        record_ids: tuple[UUID, ...] | None = None,
+│ +    ) -> bool:
+│ +        self.calls.append(
+│ +            {
+│ +                "principal": principal,
+│ +                "request": request,
+│ +                "selection": selection,
+│ +                "record_ids": record_ids,
+│ +            }
+│ +        )
+│          if self.error is not None:
+│              raise self.error
+│ +        if (
+│ +            record_ids is not None
+│ +            and self.revoked_record_id is not None
+│ +            and self.revoked_record_id in record_ids
+│ +        ):
+│ +            return False
+│          if len(self._responses) == 1:
+│              return self._responses[0]
+│          if not self._responses:
+│ tests/unit/test_v1_context_runtime_history.py
+│ @@ -559,8 +559,8 @@
+│      (supplement,) = await adapter_for(CountingReader(window)).supplements_for_turn(request_for())
+│      assert supplement.kind is SegmentKind.HISTORY
+│      assert supplement.owner_id == OWNER and supplement.tenant_id == TENANT
+│ -    assert supplement.source_ref == HISTORY_SOURCE_REF
+│ -    assert supplement.source_version == HISTORY_SOURCE_VERSION
+│ +    assert supplement.source_ref.startswith(f"{HISTORY_SOURCE_REF_PREFIX}:")
+│ +    assert supplement.source_version.startswith(f"{HISTORY_SOURCE_VERSION_PREFIX}:")
+│      assert supplement.retrieved_at == RETRIEVED_AT
+│      assert supplement.sensitivity is Classification.USER_PRIVATE
+│
+│ tests/unit/test_v1_context_runtime_history.py
+│ @@ -578,7 +578,7 @@
+│      assert history_segment.trust is ContextTrust.UNTRUSTED
+│      assert history_segment.provenance is ProvenanceSource.EXTERNAL
+│      assert history_segment.owner_id == OWNER
+│ -    assert history_segment.source_ref == HISTORY_SOURCE_REF
+│ +    assert history_segment.source_ref == supplement.source_ref
+│      history_message = [
+│          message
+│          for message in assembled.messages
+│ tests/unit/test_v1_context_runtime_history.py
+│ @@ -662,8 +662,8 @@
+│          kind=SegmentKind.HISTORY,
+│          owner_id=OWNER,
+│          tenant_id=TENANT,
+│ -        source_ref=HISTORY_SOURCE_REF,
+│ -        source_version=HISTORY_SOURCE_VERSION,
+│ +        source_ref=f"{HISTORY_SOURCE_REF_PREFIX}:selection",
+│ +        source_version=f"{HISTORY_SOURCE_VERSION_PREFIX}:revision",
+│          retrieved_at=RETRIEVED_AT,
+│          provenance=ProvenanceSource.USER,
+│          text="history",
+│ tests/unit/test_v1_context_runtime_history.py
+│ @@ -427,6 +427,130 @@
+│      assert "Retained history body." not in (result.error_message or "")
+│
+│
+│ +async def test_final_authority_sees_exact_references_and_denies_revoked_record() -> None:
+│ +    first = Message(
+│ +        role=MessageRole.USER,
+│ +        content=(TextContent(text="Visible first question."),),
+│ +        metadata={"secret_meta": "authority-must-not-see-meta"},
+│ +        provider_extensions={"vendor.api": {"reasoning_content": "authority-must-not-see-reasoning"}},
+│ +    )
+│ +    second = assistant_message("Visible second answer.")
+│ +    window = HistoryWindow(
+│ +        session_id=SESSION,
+│ +        messages=(first, second),
+│ +        next_ordinal=2,
+│ +        window_bytes=128,
+│ +    )
+│ +    authority = AuthoritySpy(revoked_record_id=second.message_id)
+│ +    adapter = adapter_for(
+│ +        CountingReader(window),
+│ +        authority=authority,
+│ +        after_ordinal=4,
+│ +        max_messages=8,
+│ +        max_bytes=2048,
+│ +    )
+│ +    with pytest.raises(ContextContractError):
+│ +        await adapter.supplements_for_turn(request_for())
+│ +
+│ +    assert len(authority.calls) == 2
+│ +    pre, post = authority.calls
+│ +    expected_selection = HistorySelection(
+│ +        session_id=SESSION,
+│ +        after_ordinal=4,
+│ +        max_messages=8,
+│ +        max_bytes=2048,
+│ +    )
+│ +    assert pre["selection"] == expected_selection
+│ +    assert pre["record_ids"] is None
+│ +    assert post["selection"] is pre["selection"]
+│ +    assert post["record_ids"] == (first.message_id, second.message_id)
+│ +    assert set(post) == {"principal", "request", "selection", "record_ids"}
+│ +    authority_arguments = repr(authority.calls)
+│ +    for forbidden in (
+│ +        "Visible first question.",
+│ +        "Visible second answer.",
+│ +        "authority-must-not-see-meta",
+│ +        "authority-must-not-see-reasoning",
+│ +    ):
+│ +        assert forbidden not in authority_arguments
+│ +
+│ +
+│ +async def test_distinct_sessions_and_windows_emit_distinct_provenance() -> None:
+│ +    shared_message = user_message("Shared visible body.")
+│ +    shared_window = HistoryWindow(
+│ +        session_id=SESSION,
+│ +        messages=(shared_message,),
+│ +        next_ordinal=None,
+│ +        window_bytes=64,
+│ +    )
+│ +    (first,) = await adapter_for(
+│ +        CountingReader(shared_window),
+│ +        session_id=SESSION,
+│ +        after_ordinal=0,
+│ +        max_messages=4,
+│ +        max_bytes=1024,
+│ +    ).supplements_for_turn(request_for())
+│ +    (repeated,) = await adapter_for(
+│ +        CountingReader(shared_window),
+│ +        session_id=SESSION,
+│ +        after_ordinal=0,
+│ +        max_messages=4,
+│ +        max_bytes=1024,
+│ +    ).supplements_for_turn(request_for())
+│ +    (other_session,) = await adapter_for(
+│ +        CountingReader(shared_window.model_copy(update={"session_id": OTHER_SESSION})),
+│ +        session_id=OTHER_SESSION,
+│ +        after_ordinal=0,
+│ +        max_messages=4,
+│ … omitted 52 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_context_runtime_history.py
+│ @@ -756,6 +756,20 @@
+│                  )
+│              )
+│          ).supplements_for_turn(request_for())
+│ +    with pytest.raises(ContextContractError):
+│ +        await adapter_for(
+│ +            CountingReader(
+│ +                HistoryWindow(
+│ +                    session_id=SESSION,
+│ +                    messages=(
+│ +                        user_message("y" * 9_000),
+│ +                        assistant_message("z" * 9_000),
+│ +                    ),
+│ +                    next_ordinal=None,
+│ +                    window_bytes=128,
+│ +                )
+│ +            )
+│ +        ).supplements_for_turn(request_for())
+│
+│
+│  def test_adapter_rejects_non_authority_and_out_of_range_limits() -> None:
+│ docs/architecture/context-compiler.md
+│ @@ -105,10 +105,10 @@
+│
+│  `yantra.runtime.history_supplements.HistorySupplementAdapter` is the explicit host-composed adapter exposing one bounded SQLite history window per model turn as an optional `history` supplement. It is constructed with a principal-bound storage view (the bound `read_session_history_window` seam), the trusted `Principal`, one exact `session_id`, a live `HistorySelectionAuthority`, and explicit exclusive `after_ordinal`/`max_messages`/`max_bytes` bounds. It reads at most one window per turn through the existing `HostSupplementPort`; there is no pagination, fallback, scan, durable-memory access or additional source.
+│
+│ -- Before any storage call, `supplements_for_turn` validates the `SupplementRequest`, requires its owner, tenant, instance and session to match the adapter's bound principal and exact session, and asks the host authority whether this turn may select history. A foreign, missing or denied request fails closed with `ContextContractError` and zero reads.
+│ -- The adapter calls `read_session_history_window` exactly once with its explicit cursor and limits. After the await it re-checks request scope and the live authority again before validating or rendering anything, so a revoked authority closes the turn with no supplement and no provider call; storage and authority errors are sanitized.
+│ +- Before any storage call, `supplements_for_turn` validates the `SupplementRequest`, requires its owner, tenant, instance, session and purpose to match the adapter's bound principal and exact session, and asks the host authority whether this turn may select history. The authority receives an immutable `HistorySelection` with the exact session, exclusive `after_ordinal`, `max_messages` and `max_bytes`. A foreign, missing or denied request fails closed with `ContextContractError` and zero reads.
+│ +- The adapter calls `read_session_history_window` exactly once with the bound session ID and its explicit cursor and limits. After the await it re-checks request scope, validates the returned window bounds and eligible text first, and reads the trusted clock before the final authority call. The final authority sees the same immutable selection plus the finite ordered record IDs selected for disclosure, so it can deny a revoked record; neither authority call receives message content, metadata or provider extensions. After the final authority nothing is awaited, read or consulted again, and a denial closes the turn with no supplement and no provider call; storage and authority errors are sanitized.
+│  - Only ordinary visible `user`/`assistant` text is eligible. Any `system`/`developer`/`tool` role, tool call, tool result, non-text content block or empty body makes the whole window ineligible and is refused as one unit. Historic protocol calls/args/observations are never reconstructed, and historic trusted-role constraints are never promoted.
+│ -- The entire window is rendered as a single indivisible `HostSupplement` of kind `history` with untrusted `external` provenance and `user_private` sensitivity, using static bounded source metadata and the injected host clock. Only role labels and visible text are exported: message/call/provider identifiers, timestamps, metadata, provider extensions and private reasoning are not forwarded. The rendered body must fit `MAX_SUPPLEMENT_TEXT_BYTES` or the window is refused rather than truncated.
+│ +- The entire window is rendered as a single indivisible `HostSupplement` of kind `history` with untrusted `external` provenance and `user_private` sensitivity, using deterministic provenance digests and the injected host clock. `source_ref` binds the exact scoped selection and `source_version` binds the bounded window revision, so distinct sessions or windows do not share provenance. Only role labels and visible text are exported: message/session/call/provider identifiers, timestamps, metadata, provider extensions and private reasoning are not forwarded. The renderer counts UTF-8 bytes while it builds and refuses a window over `MAX_SUPPLEMENT_TEXT_BYTES` rather than joining a large body or truncating it.
+│  - Through `assemble_host_request_context` the record remains optional lowest-priority untrusted `user` data and cannot become trusted policy. The active run's real protocol pairs, objective, mandatory policy, required tool schemas and budget behavior are unchanged. Without this explicit port, runtime behavior is unchanged.
+│
+│  ## Errors
+│ src/yantra/runtime/history_supplements.py
+│ @@ -306,10 +306,13 @@
+│              return ()
+│          record_ids = tuple(message.message_id for message in validated.messages)
+│          source_ref = f"{HISTORY_SOURCE_REF_PREFIX}:{history_selection_digest(selection)}"
+│ -        source_version = (
+│ -            f"{HISTORY_SOURCE_VERSION_PREFIX}:"
+│ -            f"{history_revision_digest(selection, record_ids, next_ordinal=validated.next_ordinal, window_bytes=validated.window_bytes)}"
+│ +        revision_digest = history_revision_digest(
+│ +            selection,
+│ +            record_ids,
+│ +            next_ordinal=validated.next_ordinal,
+│ +            window_bytes=validated.window_bytes,
+│          )
+│ +        source_version = f"{HISTORY_SOURCE_VERSION_PREFIX}:{revision_digest}"
+│          retrieved_at = self._current_time()
+│          if not self._is_authorized(request, record_ids=record_ids):
+│              raise ContextContractError("history selection is no longer authorized")
+│ tests/unit/test_v1_context_runtime_history.py
+│ @@ -432,7 +432,9 @@
+│          role=MessageRole.USER,
+│          content=(TextContent(text="Visible first question."),),
+│          metadata={"secret_meta": "authority-must-not-see-meta"},
+│ -        provider_extensions={"vendor.api": {"reasoning_content": "authority-must-not-see-reasoning"}},
+│ +        provider_extensions={
+│ +            "vendor.api": {"reasoning_content": "authority-must-not-see-reasoning"}
+│ +        },
+│      )
+│      second = assistant_message("Visible second answer.")
+│      window = HistoryWindow(
+Implemented the history model-turn draft corrections within scope.
+
+Changed files
+- src/yantra/runtime/history_supplements.py
+  - Added immutable `HistorySelection(session_id, after_ordinal, max_messages, max_bytes)`.
+  - Pre-read authority now receives the exact selection with `record_ids=None`.
+  - Post-read authority now receives the same selection object plus the finite ordered `message_id` tuple, after window bounds and eligible text validation.
+  - Trusted clock is sampled before the final authority; nothing is awaited, read or called back afterward.
+  - Authority receives no message content, metadata or provider extensions.
+  - Added explicit purpose check alongside owner/tenant/instance/session checks.
+  - Storage read uses the bound `selection.session_id`, removing the type-ignore.
+  - Replaced constant provenance with deterministic canonical digests: `source_ref` binds the scoped selection, `source_version` binds the bounded revision (selection, ordered record IDs, next ordinal, window bytes).
+  - Renderer now enforces `MAX_SUPPLEMENT_TEXT_BYTES` incrementally while building and refuses oversize without truncation.
+- src/yantra/runtime/__init__.py
+  - Exported `HistorySelection`.
+- tests/unit/test_v1_context_runtime_history.py
+  - Updated authority spy for exact selection and record IDs.
+  - Added test proving final authority sees exact selection/references, can deny a revoked record, and receives no content/metadata/extensions.
+  - Added test proving distinct sessions, cursors and bounds have distinct provenance, repeat calls are deterministic, and session/message IDs stay out of model-facing text.
+  - Added multi-message incremental oversize refusal check.
+- docs/architecture/context-compiler.md
+  - Updated scoped history supplement section for exact authority inputs, validation order, deterministic provenance and incremental renderer cap.
+
+Verification actually run
+- `uv run pytest -q tests/unit/test_v1_context_runtime_history.py tests/unit/test_v1_context_supplements.py tests/unit/test_v1_context_runtime_supplements.py tests/unit/test_v1_context_compiler.py tests/unit/test_v1_sqlite_history_window.py` -> 78 passed.
+- `uv run ruff check ...` on the changed Python files -> passed.
+- `uv run ruff format --check ...` on the changed Python files -> 3 files already formatted.
+- `uv run pyright ...` on the changed Python files -> 0 errors, 0 warnings.
+- `git diff --check` on scoped files -> clean.
+
+LANE NOTES
+- `dream_build.md` was not modified; no staging, commits, pushes or deployment performed.
+- Other working-tree changes present in the repo (including concurrent lane files) were left untouched.
+- `HistorySelectionAuthority.is_authorized` remains the single authority seam with an optional `record_ids` argument so pre-read uses `None` and post-read uses the exact ordered tuple.
+- Adapter remains explicitly host-composed and unwired from automatic runtime composition.
+
+session_id: local-47f94fb9ffe060793a9c20f3406d8b90d806989a1c25e088884e72a4026e00e2
+EXIT=0

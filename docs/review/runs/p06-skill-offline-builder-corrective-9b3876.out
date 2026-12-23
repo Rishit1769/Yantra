@@ -1,0 +1,571 @@
+FORCE lane skill-registry fresh session (context limit)
+│ src/yantra/skills/registry.py
+│ @@ -18,6 +18,14 @@
+│    action, owner, tenant, skill identity, version, digest, declared scopes,
+│    tool requirements and policy reference; a per-call label object cannot
+│    supply its own verifier, and request labels alone never authorize anything;
+│ +* a ``generated`` candidate additionally requires a separate trusted
+│ +  :class:`SkillCandidateEvaluator` installed on the registry at construction.
+│ +  Approval asks it to confirm the exact registered package by running its own
+│ +  bounded, deterministic current-case evaluation. A missing, raising or
+│ +  non-confirming evaluator leaves the candidate quarantined even when human
+│ +  review is complete. Supplied reports, labels and self-declared digests are
+│ +  never accepted as evaluation evidence, and ordinary local or imported
+│ +  candidates are unaffected;
+│  * every record is scoped to the authenticated :class:`~yantra.core.identity.Principal`
+│    owner and tenant. A foreign principal sees the same answer as a missing
+│    record, so ownership cannot be used as an existence oracle;
+│ src/yantra/skills/registry.py
+│ @@ -192,6 +192,12 @@
+│      """The independent host review verifier refused or could not confirm."""
+│
+│      code = "skill_review_unverified"
+│ +
+│ +
+│ +class SkillEvaluationUnverifiedError(SkillRegistryError):
+│ +    """A generated candidate has no confirmed exact offline evaluation."""
+│ +
+│ +    code = "skill_evaluation_unverified"
+│
+│
+│  class SkillToolUnavailableError(SkillRegistryError):
+│ src/yantra/skills/registry.py
+│ @@ -297,6 +297,48 @@
+│
+│      def verify(self, request: SkillReviewRequest) -> bool:
+│          """Return whether the exact review request is independently confirmed."""
+│ +        ...
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class SkillCandidateEvaluationRequest:
+│ +    """The exact registered candidate presented to a trusted evaluator.
+│ +
+│ +    The registry builds this from its own immutable record and the
+│ +    authenticated principal. It carries no caller-supplied report, label or
+│ +    digest, so a caller cannot present self-declared evidence as evaluation.
+│ +    """
+│ +
+│ +    owner_id: UUID
+│ +    tenant_id: UUID
+│ +    skill_id: str
+│ +    version: str
+│ +    package_digest: str
+│ +    manifest_digest: str
+│ +    provenance: str
+│ +    package: SkillPackage
+│ +
+│ +    def __post_init__(self) -> None:
+│ +        _require_identifier(self.skill_id, "skill_id", _SKILL_ID_PATTERN)
+│ +        _require_identifier(self.version, "version", _VERSION_PATTERN)
+│ +        _require_sha256(self.package_digest, "package_digest")
+│ +        _require_sha256(self.manifest_digest, "manifest_digest")
+│ +        if not isinstance(self.package, SkillPackage):
+│ +            raise SkillRegistryInvalidError("a SkillPackage is required")
+│ +
+│ +
+│ +class SkillCandidateEvaluator(Protocol):
+│ +    """Trusted registry-construction authority for generated-candidate tests.
+│ +
+│ +    Implementations re-run their own bounded, deterministic offline evaluation
+│ +    over the exact package in the request and return ``True`` only when that
+│ +    current evaluation passes for this exact package and case set. A report or
+│ +    digest supplied by an operation, a model or the package itself must never
+│ +    be treated as confirmation. Exceptions fail closed.
+│ +    """
+│ +
+│ +    def confirm(self, request: SkillCandidateEvaluationRequest) -> bool:
+│ +        """Return whether the exact current candidate evaluation passes."""
+│          ...
+│
+│
+│ src/yantra/skills/registry.py
+│ @@ -323,8 +323,6 @@
+│          _require_identifier(self.version, "version", _VERSION_PATTERN)
+│          _require_sha256(self.package_digest, "package_digest")
+│          _require_sha256(self.manifest_digest, "manifest_digest")
+│ -        if not isinstance(self.package, SkillPackage):
+│ -            raise SkillRegistryInvalidError("a SkillPackage is required")
+│
+│
+│  class SkillCandidateEvaluator(Protocol):
+│ src/yantra/skills/registry.py
+│ @@ -477,10 +477,18 @@
+│          max_resolution_depth: int = DEFAULT_MAX_RESOLUTION_DEPTH,
+│          max_resolved_skills: int = DEFAULT_MAX_RESOLVED_SKILLS,
+│          verifier: SkillReviewVerifier | None = None,
+│ +        candidate_evaluator: SkillCandidateEvaluator | None = None,
+│      ) -> None:
+│          if verifier is not None and not callable(getattr(verifier, "verify", None)):
+│              raise SkillRegistryInvalidError("verifier must expose a callable verify method")
+│ +        if candidate_evaluator is not None and not callable(
+│ +            getattr(candidate_evaluator, "confirm", None)
+│ +        ):
+│ +            raise SkillRegistryInvalidError(
+│ +                "candidate_evaluator must expose a callable confirm method"
+│ +            )
+│          self._verifier = verifier
+│ +        self._candidate_evaluator = candidate_evaluator
+│          self._max_versions_per_skill = _require_bound(
+│              "max_versions_per_skill",
+│              max_versions_per_skill,
+│ src/yantra/skills/registry.py
+│ @@ -568,6 +568,7 @@
+│                  raise SkillReviewMismatchError(
+│                      "the reviewed package digest does not match the registered version"
+│                  )
+│ +            _require_candidate_evaluation(self._candidate_evaluator, owner, record)
+│              _require_verification(self._verifier, review, SkillReviewAction.APPROVE, record, owner)
+│              if record.state is SkillReviewState.APPROVED:
+│                  return record
+│ src/yantra/skills/registry.py
+│ @@ -549,7 +549,13 @@
+│          *,
+│          expected_package_digest: str,
+│      ) -> SkillVersionRecord:
+│ -        """Approve exactly the digest the independent reviewer inspected."""
+│ +        """Approve exactly the digest the independent reviewer inspected.
+│ +
+│ +        A ``generated`` candidate must additionally be confirmed by the exact
+│ +        trusted evaluator installed on this registry; a missing or failed
+│ +        evaluation raises :class:`SkillEvaluationUnverifiedError` and the
+│ +        version stays quarantined. Local and imported candidates are unaffected.
+│ +        """
+│          owner = _require_principal(principal)
+│          review = _require_authority(authority)
+│          identifier = _require_identifier(skill_id, "skill_id", _SKILL_ID_PATTERN)
+│ src/yantra/skills/registry.py
+│ @@ -800,7 +800,6 @@
+│
+│  def _require_verification(
+│      verifier: SkillReviewVerifier | None,
+│ -    authority: SkillReviewAuthority,
+│      action: SkillReviewAction,
+│      record: SkillVersionRecord,
+│      owner: Principal,
+│ src/yantra/skills/registry.py
+│ @@ -798,8 +798,49 @@
+│      return value
+│
+│
+│ +def _require_candidate_evaluation(
+│ +    evaluator: SkillCandidateEvaluator | None,
+│ +    owner: Principal,
+│ +    record: SkillVersionRecord,
+│ +) -> None:
+│ +    """Require a trusted, current, exact evaluation for a generated candidate.
+│ +
+│ +    Ordinary local and imported candidates keep the existing review-only path.
+│ +    A generated candidate is confirmed only by the evaluator installed on the
+│ +    registry at construction, which re-runs its own bounded cases over the
+│ +    exact registered package. Nothing the operation supplied is consulted.
+│ +    """
+│ +    if record.package.manifest.provenance != "generated":
+│ +        return
+│ +    if evaluator is None:
+│ +        raise SkillEvaluationUnverifiedError(
+│ +            "no independent candidate evaluator is installed for a generated candidate"
+│ +        )
+│ +    request = SkillCandidateEvaluationRequest(
+│ +        owner_id=owner.owner_id,
+│ +        tenant_id=owner.tenant_id,
+│ +        skill_id=record.skill_id,
+│ +        version=record.version,
+│ +        package_digest=record.package_digest,
+│ +        manifest_digest=record.manifest_digest,
+│ +        provenance=record.package.manifest.provenance,
+│ +        package=record.package,
+│ +    )
+│ +    try:
+│ +        confirmed = evaluator.confirm(request)
+│ +    except Exception:
+│ +        raise SkillEvaluationUnverifiedError(
+│ +            "the candidate evaluation could not complete"
+│ +        ) from None
+│ +    if confirmed is not True:
+│ +        raise SkillEvaluationUnverifiedError(
+│ +            "the exact candidate evaluation did not pass for this generated version"
+│ +        )
+│ +
+│ +
+│  def _require_verification(
+│      verifier: SkillReviewVerifier | None,
+│ +    authority: SkillReviewAuthority,
+│      action: SkillReviewAction,
+│      record: SkillVersionRecord,
+│      owner: Principal,
+│ src/yantra/skills/registry.py
+│ @@ -1202,6 +1202,8 @@
+│      "MAX_TOOL_NAME_LENGTH",
+│      "MAX_VERSIONS_PER_SKILL_CEILING",
+│      "RESOLUTION_DIGEST_SCHEMA",
+│ +    "SkillCandidateEvaluationRequest",
+│ +    "SkillCandidateEvaluator",
+│      "SkillDependencyCycleError",
+│      "SkillDependencyError",
+│      "SkillDiscoveryQuery",
+│ src/yantra/skills/registry.py
+│ @@ -1208,6 +1208,7 @@
+│      "SkillDependencyError",
+│      "SkillDiscoveryQuery",
+│      "SkillDiscoveryResult",
+│ +    "SkillEvaluationUnverifiedError",
+│      "SkillMetadataEntry",
+│      "SkillNotApprovedError",
+│      "SkillProhibitedCapabilityError",
+│ src/yantra/skills/builder.py
+│ @@ -74,7 +74,11 @@
+│      load_skill_package,
+│      verify_skill_package,
+│  )
+│ -from yantra.skills.registry import SkillRegistry, SkillVersionRecord
+│ +from yantra.skills.registry import (
+│ +    SkillCandidateEvaluationRequest,
+│ +    SkillRegistry,
+│ +    SkillVersionRecord,
+│ +)
+│
+│  # ---------------------------------------------------------------------------
+│  # Public constants.
+│ src/yantra/skills/builder.py
+│ @@ -28,7 +28,13 @@
+│    when evidence is supplied for them it must still be exact and passing;
+│  * importing never approves, activates, registers a tool, widens a scope or
+│    returns a grant. It delegates to the registry's quarantined import and
+│ -  returns that record unchanged.
+│ +  returns that record unchanged;
+│ +* the builder also implements the registry's trusted candidate-evaluation
+│ +  port. A host may install the same builder on a
+│ +  :class:`~yantra.skills.registry.SkillRegistry` so that approving a
+│ +  ``generated`` candidate re-runs the builder's own current cases over the
+│ +  exact registered package. That port never reads a supplied report, label or
+│ +  self-declared digest: it evaluates the package itself.
+│
+│  What this module deliberately does not claim
+│  --------------------------------------------
+│ src/yantra/skills/builder.py
+│ @@ -399,6 +399,33 @@
+│          if checked.manifest.provenance == "generated" or evidence is not None:
+│              self._require_evidence(checked, evidence)
+│          return registry.import_candidate(principal, checked)
+│ +
+│ +    # -- trusted candidate-evaluation port --------------------------------
+│ +
+│ +    def confirm(self, request: object) -> bool:
+│ +        """Confirm a generated candidate for registry approval, from scratch.
+│ +
+│ +        This implements :class:`~yantra.skills.registry.SkillCandidateEvaluator`.
+│ +        It ignores any report, label or digest the caller may have supplied:
+│ +        it re-verifies the exact package in the registry-built request and
+│ +        re-runs this builder's currently configured cases. ``True`` means the
+│ +        package identity matches and every current case passes.
+│ +        """
+│ +        if not isinstance(request, SkillCandidateEvaluationRequest):
+│ +            return False
+│ +        package = request.package
+│ +        if package.manifest.provenance != "generated":
+│ +            return False
+│ +        if not hmac.compare_digest(request.package_digest, package.package_digest):
+│ +            return False
+│ +        if not hmac.compare_digest(request.manifest_digest, package.manifest.digest):
+│ +            return False
+│ +        report = self.evaluate(package)
+│ +        return (
+│ +            report.passed
+│ +            and hmac.compare_digest(report.package_digest, package.package_digest)
+│ +            and hmac.compare_digest(report.cases_digest, self._cases_digest)
+│ +        )
+│
+│      # -- internals ---------------------------------------------------------
+│
+│ src/yantra/skills/__init__.py
+│ @@ -91,10 +91,13 @@
+│      MAX_TOOL_NAME_LENGTH,
+│      MAX_VERSIONS_PER_SKILL_CEILING,
+│      RESOLUTION_DIGEST_SCHEMA,
+│ +    SkillCandidateEvaluationRequest,
+│ +    SkillCandidateEvaluator,
+│      SkillDependencyCycleError,
+│      SkillDependencyError,
+│      SkillDiscoveryQuery,
+│      SkillDiscoveryResult,
+│ +    SkillEvaluationUnverifiedError,
+│      SkillMetadataEntry,
+│      SkillNotApprovedError,
+│      SkillProhibitedCapabilityError,
+│ src/yantra/skills/__init__.py
+│ @@ -170,6 +170,8 @@
+│      "SkillBuilderError",
+│      "SkillBuilderInvalidError",
+│      "SkillBuilderLimitExceededError",
+│ +    "SkillCandidateEvaluationRequest",
+│ +    "SkillCandidateEvaluator",
+│      "SkillCaseCheck",
+│      "SkillCaseExpectation",
+│      "SkillCaseOutcome",
+│ src/yantra/skills/__init__.py
+│ @@ -185,6 +185,7 @@
+│      "SkillEvaluationCase",
+│      "SkillEvaluationEvidenceError",
+│      "SkillEvaluationReport",
+│ +    "SkillEvaluationUnverifiedError",
+│      "SkillFile",
+│      "SkillManifest",
+│      "SkillManifestError",
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -114,10 +114,12 @@
+│  def _registry(
+│      *packages: Any,
+│      verifier: SkillReviewVerifier | None = None,
+│ +    candidate_evaluator: Any = None,
+│      **bounds: Any,
+│  ) -> SkillRegistry:
+│      return SkillRegistry(
+│          verifier=_review_store(*packages) if verifier is None else verifier,
+│ +        candidate_evaluator=candidate_evaluator,
+│          **bounds,
+│      )
+│
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -22,9 +22,14 @@
+│      MANIFEST_DIGEST_SCHEMA,
+│      MAX_MANIFEST_BYTES_CEILING,
+│      SCHEMA_VERSION,
+│ +    SkillBuilder,
+│ +    SkillCaseCheck,
+│ +    SkillCaseExpectation,
+│      SkillDependencyCycleError,
+│      SkillDependencyError,
+│      SkillDiscoveryQuery,
+│ +    SkillEvaluationCase,
+│ +    SkillEvaluationUnverifiedError,
+│      SkillManifestInvalidError,
+│      SkillNotApprovedError,
+│      SkillProhibitedCapabilityError,
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -571,6 +571,195 @@
+│
+│
+│  # ---------------------------------------------------------------------------
+│ +# Generated candidates require exact evaluation as well as review.
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +def _generated_package(*, body: bytes | None = None) -> Any:
+│ +    return _package(body=body, provenance="generated")
+│ +
+│ +
+│ +def _passing_builder() -> SkillBuilder:
+│ +    return SkillBuilder(
+│ +        runtime_version=RUNTIME,
+│ +        cases=(
+│ +            SkillEvaluationCase(
+│ +                case_id="heading",
+│ +                expectations=(
+│ +                    SkillCaseExpectation(
+│ +                        check=SkillCaseCheck.INSTRUCTIONS_CONTAINS,
+│ +                        expected="# alpha",
+│ +                    ),
+│ +                ),
+│ +            ),
+│ +        ),
+│ +    )
+│ +
+│ +
+│ +def _failing_builder() -> SkillBuilder:
+│ +    return SkillBuilder(
+│ +        runtime_version=RUNTIME,
+│ +        cases=(
+│ +            SkillEvaluationCase(
+│ +                case_id="absent",
+│ +                expectations=(
+│ +                    SkillCaseExpectation(
+│ +                        check=SkillCaseCheck.INSTRUCTIONS_CONTAINS,
+│ +                        expected="text that is not present",
+│ +                    ),
+│ +                ),
+│ +            ),
+│ +        ),
+│ +    )
+│ +
+│ +
+│ +class _RecordingEvaluator:
+│ +    """Trusted evaluator stub that records the exact registry-built request."""
+│ +
+│ +    def __init__(self, *, confirmed: bool = True) -> None:
+│ +        self.confirmed = confirmed
+│ +        self.observed: list[Any] = []
+│ +
+│ +    def confirm(self, request: Any) -> bool:
+│ +        self.observed.append(request)
+│ +        return self.confirmed
+│ +
+│ +
+│ +class _DigestBoundEvaluator:
+│ +    """Evaluator that only confirms one exact package digest."""
+│ +
+│ +    def __init__(self, digest: str) -> None:
+│ +        self.digest = digest
+│ +
+│ +    def confirm(self, request: Any) -> bool:
+│ +        return request.package_digest == self.digest
+│ +
+│ +
+│ +class _ExplodingEvaluator:
+│ +    def confirm(self, request: Any) -> bool:
+│ +        raise RuntimeError("evaluation backend unavailable")
+│ +
+│ +
+│ +def test_generated_candidate_imported_directly_cannot_be_approved_by_review_alone() -> None:
+│ +    package = _generated_package()
+│ +    registry = _registry(package)  # human review store confirms this package
+│ +    registry.import_candidate(_principal(), package)
+│ +
+│ +    with pytest.raises(SkillEvaluationUnverifiedError):
+│ … omitted 117 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_skill_builder.py
+│ @@ -21,6 +21,7 @@
+│      SkillBuilder,
+│      SkillBuilderInvalidError,
+│      SkillBuilderLimitExceededError,
+│ +    SkillCandidateEvaluationRequest,
+│      SkillCaseCheck,
+│      SkillCaseExpectation,
+│      SkillEvaluationCase,
+│ tests/unit/test_v1_skill_builder.py
+│ @@ -432,7 +432,6 @@
+│
+│
+│  def test_builder_never_approves_widens_or_grants() -> None:
+│ -    builder = _builder()
+│      package = builder.build(_base_manifest(), _base_files())
+│      report = builder.evaluate(package)
+│
+│ tests/unit/test_v1_skill_builder.py
+│ @@ -432,6 +432,7 @@
+│
+│
+│  def test_builder_never_approves_widens_or_grants() -> None:
+│ +    builder = _builder()
+│      package = builder.build(_base_manifest(), _base_files())
+│      report = builder.evaluate(package)
+│
+│ tests/unit/test_v1_skill_builder.py
+│ @@ -467,3 +467,56 @@
+│      assert record.package.manifest.requested_scopes == ("workspace.read",)
+│      assert record.state is SkillReviewState.QUARANTINED
+│      assert isinstance(report, SkillEvaluationReport)
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Trusted candidate-evaluation port.
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +def _evaluation_request(package: Any) -> SkillCandidateEvaluationRequest:
+│ +    manifest = package.manifest
+│ +    return SkillCandidateEvaluationRequest(
+│ +        owner_id=OWNER,
+│ +        tenant_id=TENANT,
+│ +        skill_id=manifest.skill_id,
+│ +        version=manifest.version,
+│ +        package_digest=package.package_digest,
+│ +        manifest_digest=manifest.digest,
+│ +        provenance=manifest.provenance,
+│ +        package=package,
+│ +    )
+│ +
+│ +
+│ +def test_confirm_evaluates_current_package_and_ignores_other_objects() -> None:
+│ +    builder = _builder()
+│ +    package = _generated_package(builder)
+│ +
+│ +    assert builder.confirm(object()) is False
+│ +    assert builder.confirm(_evaluation_request(package)) is True
+│ +
+│ +    failing = _builder(
+│ +        cases=(
+│ +            SkillEvaluationCase(
+│ +                case_id="impossible",
+│ +                expectations=(
+│ +                    SkillCaseExpectation(
+│ +                        check=SkillCaseCheck.INSTRUCTIONS_CONTAINS, expected="absent text"
+│ +                    ),
+│ +                ),
+│ +            ),
+│ +        )
+│ +    )
+│ +    assert failing.confirm(_evaluation_request(package)) is False
+│ +
+│ +
+│ +def test_confirm_refuses_a_request_bound_to_another_digest_or_provenance() -> None:
+│ +    builder = _builder()
+│ +    package = _generated_package(builder)
+│ +    request = _evaluation_request(package)
+│ +
+│ +    tampered = replace(request, package_digest="0" * 64)
+│ +    assert builder.confirm(tampered) is False
+│ +
+│ +    local = builder.build(_base_manifest(), _base_files())
+│ +    assert builder.confirm(_evaluation_request(local)) is False
+│ docs/architecture/skill-engine.md
+│ @@ -67,6 +67,7 @@
+│  - `approve` and `revoke` require a separate `SkillReviewAuthority` supplied by the trusted host and the exact package digest the reviewer inspected. A mismatch raises `SkillReviewMismatchError`; a revoked version cannot be re-approved in this unit.
+│  - The verifier is installed on the `SkillRegistry` at construction, not carried by the per-call authority. The authority supplies only bounded reviewer/policy labels and cannot bring its own permissive check. Before any state change the registry builds a `SkillReviewRequest` from its own record and the authenticated principal — the exact `SkillReviewAction` (`approve`/`revoke`), owner, tenant, reviewer and policy references, `skill_id`, version, package digest, declared scopes and declared tool requirements — and requires the host verifier to return `True` for exactly those facts. A refusal, a non-`True` result or a verifier exception raises `SkillReviewUnverifiedError` and leaves the record unchanged.
+│  - Because the request binds the actual owner and tenant, the same skill identity, version and digest reviewed for one principal cannot authorize another principal, even when the package bytes and review labels are identical. A registry built without a verifier still accepts quarantined imports but fails approval and revocation closed.
+│ +- A `generated` candidate additionally requires a trusted `SkillCandidateEvaluator` installed on the registry at construction, separate from the human review verifier. Before approval the registry builds a `SkillCandidateEvaluationRequest` from its own record and principal and requires the evaluator to return `True` after re-running its own bounded, deterministic cases over that exact package. A missing, raising or non-confirming evaluator raises `SkillEvaluationUnverifiedError` and leaves the version `QUARANTINED`, even when review is complete. A report, label or digest supplied by the operation, the model or the package itself is never accepted as evaluation. Local and imported candidates keep the review-only path.
+│  - Review state is registry metadata, never a package field. The manifest still has no representable approval, trust or grant field.
+│  - Records are scoped to the authenticated `Principal` owner and tenant. A foreign principal receives the same answer as a missing record, so ownership cannot be probed.
+│
+│ docs/architecture/skill-engine.md
+│ @@ -132,6 +132,12 @@
+│  - Evidence supplied for a `local` or `imported` candidate is held to the same exact standard. A local or imported candidate may still be hand-imported directly through the registry, which keeps existing callers working.
+│  - The builder exposes no `approve`, `revoke` or resolution method. Approval still requires the separate host verifier and authority, and resolution still intersects declared scopes and tools with current policy, so evidence is never a grant.
+│
+│ +### Trusted approval-time evaluation
+│ +
+│ +- `SkillBuilder.confirm(request)` implements the registry's `SkillCandidateEvaluator` port, so a host may install the same builder on the `SkillRegistry`. It accepts only a registry-built `SkillCandidateEvaluationRequest`, requires `generated` provenance and exact package/manifest digests, then calls `evaluate` itself and returns `True` only when every currently configured case passes.
+│ +- The port never reads an operation-supplied report, reviewer label or self-declared digest. Consequently direct `SkillRegistry.import_candidate` of a generated package cannot be approved by human review alone: without the installed evaluator, or with a failing or stale case set, approval raises `SkillEvaluationUnverifiedError` and the candidate remains quarantined.
+│ +- Evaluation at approval is a test result, not an authority. It cannot add a scope, tool or grant; resolution still applies the same host policy intersection.
+│ +
+│  ### Limits and known limitations
+│
+│  - Case sets, expectations, identifiers, descriptions and expectation text are bounded; the canonical case and report documents have a fixed size ceiling. Package byte/file/resource bounds are the loader's existing `SkillPackageLimits`.
+Implemented the generated-candidate approval gate.
+
+Changed files
+- src/yantra/skills/registry.py
+  - Added `SkillCandidateEvaluationRequest` (registry-built identity: owner, tenant, skill/version, package/manifest digests, provenance, exact package).
+  - Added `SkillCandidateEvaluator` protocol (`confirm(request)`), installed on `SkillRegistry` at construction.
+  - Added `SkillEvaluationUnverifiedError`.
+  - `approve` now requires a confirmed exact current evaluation for `provenance == "generated"` in addition to the human review verifier. Missing evaluator, exception or non-`True` result leaves the record `QUARANTINED`. Local/imported candidates keep the review-only path; revoke is unchanged.
+- src/yantra/skills/builder.py
+  - `SkillBuilder.confirm(request)` implements the port by re-verifying the exact package and re-running its own current cases. It accepts only the registry-built request and ignores any supplied report/label/digest-looking data.
+  - Module docstring updated.
+- src/yantra/skills/__init__.py
+  - Exported the request type, protocol and error.
+- tests/unit/test_v1_skill_registry.py
+  - Added the generated-candidate approval matrix: direct import plus trusted review but no evaluator; failing current cases; passing cases plus review; exact-request binding; wrong evaluated digest; evaluator exception; local-candidate parity; forged-labels case; malformed evaluator.
+- tests/unit/test_v1_skill_builder.py
+  - Added focused `confirm` tests for exact package evaluation, foreign object/request rejection, wrong digest and non-generated provenance.
+- docs/architecture/skill-engine.md
+  - Documented the approval-time evaluation gate and the builder's port.
+
+Verification actually run
+- `uv run pytest tests/unit/test_v1_skill_registry.py tests/unit/test_v1_skill_builder.py tests/unit/test_v1_skill_manifest.py -q` -> 111 passed in 0.12s
+- `uv run ruff check .` -> All checks passed
+- `uv run ruff format --check .` -> 261 files already formatted
+- `uv run pyright` -> 0 errors, 0 warnings, 0 informations
+- `uv run pytest -q` -> 2547 passed, 6 skipped (live PostgreSQL fixture absent: `YANTRA_FIXTURE_POSTGRES_URL` not set), 267.01s
+
+Not staged, not committed, not pushed. `dream_build.md` was not edited; its 3-line working-tree change predates this task and is untouched.
+
+LANE NOTES
+- Trust boundary: the evaluator is host-installed construction state, separate from `SkillReviewAuthority`; per-call labels cannot supply or replace it. The registry builds the evaluation request from its own record, so an operation-supplied report or matching self-declared digest is unreachable.
+- Fail-closed ordering: digest mismatch is still `SkillReviewMismatchError`; a generated package then hits `SkillEvaluationUnverifiedError` before human verification. Revocation remains ungated so unsafe versions can always be withdrawn.
+- Parity: generated approval gains one precondition; local/imported approval and all resolution/scope/tool behavior are unchanged. Package digests and review metadata are byte-stable.
+- Behavioral note for review: re-approving an already-approved generated version re-runs the current case set, so changing the builder's configured cases invalidates a later idempotent approval (the candidate stays approved until acted on; nothing is revoked automatically). This is the conservative reading of "exact current evaluation".
+- Other modified/untracked working-tree files (context, storage, PROGRESS.md, review runs) are from concurrent work and were not touched.
+
+session_id: local-5267bf7f64bd32b867d8530749261cf4e62540e16f302bad6a0a9c741b5ec7ae
+EXIT=0

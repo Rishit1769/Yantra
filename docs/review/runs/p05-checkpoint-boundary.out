@@ -1,0 +1,332 @@
+FORCE lane runtime-host fresh session (context limit)
+│ src/yantra/runtime/checkpoint_boundary.py
+│ @@ -0,0 +1,491 @@
+│ +"""Host-only boundary between canonical retained metadata and one commit.
+│ +
+│ +Implements the storage-facing half of dream_build.md 3.2, 12.4-12.5 and 13.1:
+│ +
+│ +* :meth:`SafeCheckpointBoundary.bind_transition` attaches a canonical
+│ +  :class:`~yantra.runtime.recovery.RetainedCheckpoint` to the exact
+│ +  :class:`~yantra.storage.transitions.TransitionRequest` it describes, after
+│ +  verifying the trusted principal, the session/run/state/version/cursor
+│ +  binding, the stable protected state locator, the metadata digest and the
+│ +  explicit safe-boundary facts the host reports. It performs no I/O;
+│ +* :meth:`SafeCheckpointBoundary.commit` binds and then commits through the
+│ +  existing :class:`~yantra.storage.transitions.PersistenceTransitionPort`, so
+│ +  the checkpoint, its event, the compare-and-set on the run version and the
+│ +  idempotency receipt land in one backend transaction;
+│ +* :meth:`SafeCheckpointBoundary.reload` re-reads one committed checkpoint
+│ +  through the existing principal-bound ``get_checkpoint`` lookup and an
+│ +  injected trusted protected-evidence reader, then validates the digest, the
+│ +  state locator and every scope and boundary field before returning metadata.
+│ +  Missing, foreign, malformed, corrupt or mismatched evidence fails closed.
+│ +
+│ +The module reuses the canonical ``RetainedCheckpoint`` contract and the
+│ +storage invariants; it adds no fallback and no second encoding. It never
+│ +accepts message content, tool arguments, model streams or provider payloads,
+│ +and nothing here authorizes execution: a reload returns opaque retained
+│ +metadata only, and recovery that would reopen a prior run stays in
+│ +:mod:`yantra.runtime.recovery`, which always proposes a new linked run.
+│ +
+│ +See ``docs/architecture/safe-checkpoint-boundary.md`` for the public contract.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
+│ +from uuid import UUID
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, ValidationError
+│ +
+│ +from yantra.core.errors import StorageError
+│ +from yantra.core.identity import Principal
+│ +from yantra.core.serialization import (
+│ +    CanonicalJSONError,
+│ +    canonical_json_digest,
+│ +    canonical_json_loads,
+│ +)
+│ +from yantra.core.states import RunState
+│ +from yantra.runtime.recovery import (
+│ +    SAFE_CHECKPOINT_SCHEMA_VERSION,
+│ +    OpaqueReference,
+│ +    RetainedCheckpoint,
+│ +    Sha256Digest,
+│ +)
+│ +from yantra.storage.transitions import (
+│ +    PersistenceTransitionPort,
+│ +    TransitionCheckpoint,
+│ +    TransitionRequest,
+│ +    TransitionResult,
+│ +)
+│ +
+│ +if TYPE_CHECKING:
+│ +    from yantra.runtime.local_host_stub import LocalHost  # pragma: no cover
+│ +
+│ +_MAX_SIGNED_64: Final = 2**63 - 1
+│ +
+│ +
+│ +class CheckpointBoundaryError(StorageError):
+│ +    """A safe-checkpoint boundary operation was refused or could not verify."""
+│ +
+│ +    code = "checkpoint_boundary_error"
+│ +
+│ +
+│ +class CheckpointScopeDeniedError(CheckpointBoundaryError):
+│ +    """The request, checkpoint or retained metadata belongs to another scope."""
+│ +
+│ +    code = "checkpoint_scope_denied"
+│ +
+│ +
+│ +class CheckpointBoundaryMismatchError(CheckpointBoundaryError):
+│ +    """The checkpoint does not describe the exact transition or expectation."""
+│ … omitted 413 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/checkpoint_boundary.py
+│ @@ -57,7 +57,7 @@
+│  )
+│
+│  if TYPE_CHECKING:
+│ -    from yantra.runtime.local_host_stub import LocalHost  # pragma: no cover
+│ +    from yantra.runtime.host import LocalHost
+│
+│  _MAX_SIGNED_64: Final = 2**63 - 1
+│
+│ src/yantra/runtime/checkpoint_boundary.py
+│ @@ -304,8 +304,8 @@
+│
+│          document = await self._read_canonical_metadata(expectation, checkpoint)
+│          retained = _decode_retained(document, checkpoint)
+│ -        _require_loaded_scope(retained, expectation)
+│ -        _require_loaded_boundary(retained, expectation, checkpoint)
+│ +        self._require_loaded_scope(retained, expectation)
+│ +        _require_loaded_boundary(retained, expectation)
+│          return retained
+│
+│      # -- binding checks ----------------------------------------------------
+│ src/yantra/runtime/checkpoint_boundary.py
+│ @@ -30,10 +30,10 @@
+│
+│  from __future__ import annotations
+│
+│ -from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
+│ +from typing import TYPE_CHECKING, Final, Protocol, cast, runtime_checkable
+│  from uuid import UUID
+│
+│ -from pydantic import BaseModel, ConfigDict, Field, ValidationError
+│ +from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+│
+│  from yantra.core.errors import StorageError
+│  from yantra.core.identity import Principal
+│ src/yantra/runtime/checkpoint_boundary.py
+│ @@ -203,13 +203,13 @@
+│          storage: CheckpointStoragePort,
+│          reader: ProtectedRetainedEvidenceReader,
+│      ) -> None:
+│ -        if not isinstance(principal, Principal):
+│ +        if not isinstance(principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise CheckpointBoundaryError("a safe boundary requires a trusted principal")
+│ -        if not isinstance(storage, CheckpointStoragePort):
+│ +        if not isinstance(storage, CheckpointStoragePort):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise CheckpointBoundaryError(
+│                  "storage cannot read committed checkpoints or commit transitions"
+│              )
+│ -        if not isinstance(reader, ProtectedRetainedEvidenceReader):
+│ +        if not isinstance(reader, ProtectedRetainedEvidenceReader):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise CheckpointBoundaryError(
+│                  "a safe boundary requires a trusted retained-evidence reader"
+│              )
+│ src/yantra/runtime/checkpoint_boundary.py
+│ @@ -222,7 +222,12 @@
+│          cls, host: LocalHost, *, reader: ProtectedRetainedEvidenceReader
+│      ) -> SafeCheckpointBoundary:
+│          """Bind this seam to an open :class:`~yantra.runtime.host.LocalHost`."""
+│ -        return cls(principal=host.principal, storage=host.storage, reader=reader)
+│ +        storage = host.storage
+│ +        if not isinstance(storage, CheckpointStoragePort):
+│ +            raise CheckpointBoundaryError(
+│ +                "host storage cannot read committed checkpoints"
+│ +            )
+│ +        return cls(principal=host.principal, storage=storage, reader=reader)
+│
+│      @property
+│      def principal(self) -> Principal:
+│ src/yantra/runtime/checkpoint_boundary.py
+│ @@ -447,7 +447,7 @@
+│
+│
+│  def _decode_retained(
+│ -    document: dict[str, object], checkpoint: TransitionCheckpoint
+│ +    document: dict[str, JsonValue], checkpoint: TransitionCheckpoint
+│  ) -> RetainedCheckpoint:
+│      try:
+│          retained = RetainedCheckpoint.model_validate(document)
+│ @@ -462,24 +462,25 @@
+│      return retained
+│
+│
+│ -def _require_loaded_scope(
+│ +def _require_loaded_boundary(
+│      retained: RetainedCheckpoint, expectation: SafeBoundaryExpectation
+│  ) -> None:
+│ -    if (retained.owner_id, retained.tenant_id) != (expectation_owner := (
+│ -        expectation.run_id,
+│ -        expectation.run_id,
+│ -    )):
+│ -        # Unreachable branch guard: expectations carry no owner; see below.
+│ -        del expectation_owner
+│ -    raise AssertionError("unreachable")
+│ -
+│ -
+│ -def _require_loaded_boundary(
+│ -    retained: RetainedCheckpoint,
+│ -    expectation: SafeBoundaryExpectation,
+│ -    checkpoint: TransitionCheckpoint,
+│ -) -> None:
+│ -    raise AssertionError("unreachable")
+│ +    if retained.state != expectation.state:
+│ +        raise CheckpointBoundaryMismatchError(
+│ +            "retained metadata state does not match the committed boundary"
+│ +        )
+│ +    if retained.state_version != expectation.state_version:
+│ +        raise CheckpointBoundaryMismatchError(
+│ +            "retained metadata state version does not match the committed boundary"
+│ +        )
+│ +    if retained.event_cursor != expectation.event_cursor:
+│ +        raise CheckpointBoundaryMismatchError(
+│ +            "retained metadata cursor does not match the committed boundary"
+│ +        )
+│ +    if retained.state_ref != expectation.state_ref:
+│ +        raise CheckpointBoundaryMismatchError(
+│ +            "retained metadata state locator does not match the committed boundary"
+│ +        )
+│
+│
+│  __all__ = [
+│ src/yantra/runtime/checkpoint_boundary.py
+│ @@ -373,15 +373,39 @@
+│
+│      # -- reload checks -----------------------------------------------------
+│
+│ +    def _require_loaded_scope(
+│ +        self, retained: RetainedCheckpoint, expectation: SafeBoundaryExpectation
+│ +    ) -> None:
+│ +        if (retained.owner_id, retained.tenant_id) != (
+│ +            self._principal.owner_id,
+│ +            self._principal.tenant_id,
+│ +        ):
+│ +            raise CheckpointScopeDeniedError(
+│ +                "retained metadata belongs to a different principal"
+│ +            )
+│ +        if retained.session_id != expectation.session_id:
+│ +            raise CheckpointScopeDeniedError(
+│ +                "retained metadata belongs to a different session"
+│ +            )
+│ +        if retained.run_id != expectation.run_id:
+│ +            raise CheckpointScopeDeniedError("retained metadata belongs to a different run")
+│ +        if retained.checkpoint_id != expectation.checkpoint_id:
+│ +            raise CheckpointScopeDeniedError(
+│ +                "retained metadata has a different checkpoint identifier"
+│ +            )
+│ +
+│      async def _read_canonical_metadata(
+│          self,
+│          expectation: SafeBoundaryExpectation,
+│          checkpoint: TransitionCheckpoint,
+│ -    ) -> dict[str, object]:
+│ +    ) -> dict[str, JsonValue]:
+│          try:
+│ -            raw: object = await self._reader.read_retained_metadata(
+│ -                checkpoint_id=expectation.checkpoint_id,
+│ -                state_ref=expectation.state_ref,
+│ +            raw = cast(
+│ +                object,
+│ +                await self._reader.read_retained_metadata(
+│ +                    checkpoint_id=expectation.checkpoint_id,
+│ +                    state_ref=expectation.state_ref,
+│ +                ),
+│              )
+│          except CheckpointBoundaryError:
+│              raise
+│ tests/unit/test_v1_checkpoint_boundary.py
+│ @@ -0,0 +1,419 @@
+│ +"""Focused tests for the host-only safe-checkpoint boundary (§3.2, 12.4, 13.1).
+│ +
+│ +Each durable case drives the real host, commits one bound transition and reads
+│ +it back through the principal-bound checkpoint lookup. Memory and SQLite run
+│ +through the same assertions; evidence failures use small injected readers so
+│ +the refusal point is exact.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import AsyncIterator
+│ +from contextlib import asynccontextmanager
+│ +from datetime import UTC, datetime
+│ +from pathlib import Path
+│ +from typing import Any, cast
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.core.errors import RecordNotFoundError, StorageConflictError
+│ +from yantra.core.events import RunStartedEvent
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.serialization import canonical_json_dumps
+│ +from yantra.core.states import RunState
+│ +from yantra.runtime.checkpoint_boundary import (
+│ +    CheckpointBoundaryMismatchError,
+│ +    CheckpointEvidenceError,
+│ +    CheckpointScopeDeniedError,
+│ +    CheckpointUnsafeBoundaryError,
+│ +    SafeBoundaryExpectation,
+│ +    SafeBoundaryFacts,
+│ +    SafeCheckpointBoundary,
+│ +)
+│ +from yantra.runtime.host import LocalHost, LocalPersistenceMode
+│ +from yantra.runtime.recovery import SAFE_CHECKPOINT_SCHEMA_VERSION, RetainedCheckpoint
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.transitions import TransitionCheckpoint, TransitionRequest
+│ +
+│ +NOW = datetime(2026, 3, 1, 12, 0, tzinfo=UTC)
+│ +OWNER_ID = UUID("11111111-1111-4111-8111-111111111111")
+│ +TENANT_ID = UUID("22222222-2222-4222-8222-222222222222")
+│ +SESSION_ID = UUID("33333333-3333-4333-8333-333333333333")
+│ +RUN_ID = UUID("44444444-4444-4444-8444-444444444444")
+│ +TASK_ID = UUID("55555555-5555-4555-8555-555555555555")
+│ +CHECKPOINT_ID = UUID("66666666-6666-4666-8666-666666666666")
+│ +OTHER_CHECKPOINT_ID = UUID("77777777-7777-4777-8777-777777777777")
+│ +STATE_REF = "artifact:sha256:" + "f" * 64
+│ +OTHER_STATE_REF = "artifact:sha256:" + "e" * 64
+│ +
+│ +BACKENDS = pytest.mark.parametrize(
+│ +    "mode",
+│ +    [LocalPersistenceMode.MEMORY, LocalPersistenceMode.SQLITE],
+│ +    ids=["memory", "sqlite"],
+│ +)
+│ +
+│ +
+│ +def _principal(*, owner_id: UUID = OWNER_ID, tenant_id: UUID = TENANT_ID) -> Principal:
+│ +    return Principal(
+│ +        owner_id=owner_id,
+│ +        tenant_id=tenant_id,
+│ +        instance_id=uuid4(),
+│ +        channel="test",
+│ +        policy_ref="test:none",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +    )
+│ +
+│ +
+│ +def _retained(**updates: Any) -> RetainedCheckpoint:
+│ +    document: dict[str, Any] = {
+│ +        "checkpoint_id": CHECKPOINT_ID,
+│ +        "owner_id": OWNER_ID,
+│ +        "tenant_id": TENANT_ID,
+│ +        "session_id": SESSION_ID,
+│ +        "run_id": RUN_ID,
+│ +        "task_id": TASK_ID,
+│ +        "state": RunState.READY.value,
+│ +        "state_version": 1,
+│ … omitted 341 diff line(s) across 1 additional file(s)/section(s)
+
+session_id: local-dbbe0898914fca2c5442fbdb0bacd5f5c46e8dd6a5894905a0b506549a600946
+EXIT=130

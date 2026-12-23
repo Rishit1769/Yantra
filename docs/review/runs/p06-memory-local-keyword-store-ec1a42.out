@@ -1,0 +1,331 @@
+FORCE lane retained-memory resuming local-04c25843f2d51fd70b3ecdb0e3f4755bfee53965ac75f08ca56da3a7edec4ca8
+↻ Resumed session local-04c25843f2d51fd70b3ecdb0e3f4755bfee53965ac75f08ca56da3a7edec4ca8 (1 user message, 63 total messages)
+│ src/yantra/memory/local_store.py
+│ @@ -0,0 +1,311 @@
+│ +"""Explicitly ephemeral, bounded in-memory keyword memory (§14.3-§14.4).
+│ +
+│ +This adapter is the process-local baseline of §14.3: a bounded in-memory scan
+│ +for temporary records. It is deliberately not a durable backend and is never
+│ +installed by default. A caller must construct it explicitly and pass it as the
+│ +:class:`~yantra.memory.retrieval.MemoryCandidatePort`,
+│ +:class:`~yantra.memory.retrieval.MemoryHydrationPort` and, when the store's own
+│ +revocation state is sufficient, the
+│ +:class:`~yantra.memory.retrieval.HydrationAuthority`.
+│ +
+│ +Retention is never silent. ``write`` runs the existing
+│ +:func:`~yantra.memory.admission.admit_memory_write` gate against the trusted
+│ +principal, live policy version and a host-bound
+│ +:class:`~yantra.memory.admission.RetentionAuthority`; a denied record is never
+│ +indexed, and a missing authority fails closed. Only admitted, in-bounds
+│ +content is tokenized.
+│ +
+│ +Bounds are checked before any index or content allocation: the live record
+│ +count, the total UTF-8 content bytes and the per-snippet size are all capped.
+│ +Keyword matching is a deterministic lowercase token intersection with no
+│ +vector, embedding, network or provider call.
+│ +
+│ +Revocation is atomic under one lock. ``delete`` removes the record and its
+│ +content together; a candidate obtained earlier then matches no stored object
+│ +and hydrates to empty text. A deleted ``memory_id`` is tombstoned and cannot be
+│ +re-added with different content, so an earlier candidate can never observe
+│ +replaced content. If the bounded tombstone set fills, the store seals itself
+│ +against further writes rather than forgetting a revocation.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import re
+│ +from datetime import datetime
+│ +from threading import Lock
+│ +from typing import Final
+│ +from uuid import UUID
+│ +
+│ +from yantra.core.errors import YantraError
+│ +from yantra.core.identity import Principal
+│ +from yantra.memory.admission import (
+│ +    MemoryDecision,
+│ +    RetentionAuthority,
+│ +    admit_memory_write,
+│ +)
+│ +from yantra.memory.contracts import (
+│ +    MAX_SNIPPET_CHARS,
+│ +    MemoryQuery,
+│ +    MemoryRecord,
+│ +)
+│ +from yantra.memory.retrieval import HydratedMemory, RetrievalContext
+│ +
+│ +#: Hard ceilings for one ephemeral store; constructors may only narrow them.
+│ +MAX_LOCAL_RECORDS: Final = 256
+│ +MAX_LOCAL_BYTES: Final = 1_048_576
+│ +MAX_LOCAL_TEXT_BYTES: Final = MAX_SNIPPET_CHARS * 4
+│ +MAX_LOCAL_TOMBSTONES: Final = MAX_LOCAL_RECORDS
+│ +
+│ +#: Unicode word tokens; underscores are separators, matching is casefolded.
+│ +_TOKEN_PATTERN: Final = re.compile(r"[^\W_]+", re.UNICODE)
+│ +
+│ +
+│ +class MemoryStoreError(YantraError):
+│ +    """The ephemeral store refused an operation to stay within its bounds."""
+│ +
+│ +    code = "memory_store_error"
+│ +
+│ +
+│ +def _require_positive(value: object, label: str) -> int:
+│ +    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+│ +        raise ValueError(f"{label} must be a positive integer")
+│ +    return value
+│ +
+│ +
+│ +def _utf8_size(text: str) -> int:
+│ +    try:
+│ +        return len(text.encode("utf-8"))
+│ +    except UnicodeEncodeError as exc:
+│ … omitted 233 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/memory/__init__.py
+│ @@ -53,6 +53,14 @@
+│      SearchStrategy,
+│      memory_record_digest,
+│  )
+│ +from yantra.memory.local_store import (
+│ +    MAX_LOCAL_BYTES,
+│ +    MAX_LOCAL_RECORDS,
+│ +    MAX_LOCAL_TEXT_BYTES,
+│ +    MAX_LOCAL_TOMBSTONES,
+│ +    LocalMemoryStore,
+│ +    MemoryStoreError,
+│ +)
+│  from yantra.memory.retrieval import (
+│      MAX_CANDIDATES,
+│      HydratedMemory,
+│ @@ -70,6 +78,10 @@
+│
+│  __all__ = [
+│      "MAX_CANDIDATES",
+│ +    "MAX_LOCAL_BYTES",
+│ +    "MAX_LOCAL_RECORDS",
+│ +    "MAX_LOCAL_TEXT_BYTES",
+│ +    "MAX_LOCAL_TOMBSTONES",
+│      "MAX_QUERY_CHARS",
+│      "MAX_RESULTS",
+│      "MAX_RETENTION_DAYS",
+│ @@ -80,6 +92,7 @@
+│      "MEMORY_RECORD_SCHEMA_VERSION",
+│      "HydratedMemory",
+│      "HydrationAuthority",
+│ +    "LocalMemoryStore",
+│      "MemoryCandidatePort",
+│      "MemoryDecision",
+│      "MemoryDenialReason",
+│ @@ -91,6 +104,7 @@
+│      "MemoryRetrievalError",
+│      "MemoryRetrievalResult",
+│      "MemoryScopeGrant",
+│ +    "MemoryStoreError",
+│      "MemoryTimeFilter",
+│      "RetrievalContext",
+│      "RetentionAuthority",
+│ tests/unit/test_v1_memory_local_store.py
+│ @@ -0,0 +1,398 @@
+│ +"""Focused tests for the explicitly ephemeral bounded in-memory keyword store."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from datetime import UTC, datetime, timedelta
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification, DisclosureSurface, Lineage, PayloadRef, SourceKind
+│ +from yantra.memory import (
+│ +    MAX_LOCAL_BYTES,
+│ +    MAX_SNIPPET_CHARS,
+│ +    HydrationAuthority,
+│ +    LocalMemoryStore,
+│ +    MemoryDenialReason,
+│ +    MemoryKind,
+│ +    MemoryQuery,
+│ +    MemoryRecord,
+│ +    MemoryRetrievalError,
+│ +    MemoryStoreError,
+│ +    RetentionConsent,
+│ +    RetentionPolicy,
+│ +    RetrievalContext,
+│ +    estimate_tokens,
+│ +    retrieve_memory,
+│ +)
+│ +
+│ +NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+│ +OWNER = UUID("123e4567-e89b-12d3-a456-426614174000")
+│ +TENANT = UUID("223e4567-e89b-12d3-a456-426614174001")
+│ +OTHER_OWNER = UUID("0f8fad5b-d9cb-469f-a165-70867728950e")
+│ +OTHER_TENANT = UUID("0f8fad5b-d9cb-469f-a165-70867728950f")
+│ +POLICY_REF = "memory.default"
+│ +POLICY_VERSION = 1
+│ +
+│ +PRINCIPAL = Principal(
+│ +    owner_id=OWNER,
+│ +    tenant_id=TENANT,
+│ +    instance_id=UUID("323e4567-e89b-12d3-a456-426614174002"),
+│ +    channel="local",
+│ +    policy_ref=POLICY_REF,
+│ +    trust_level=TrustLevel.STANDARD,
+│ +)
+│ +
+│ +OTHER_PRINCIPAL = Principal(
+│ +    owner_id=OTHER_OWNER,
+│ +    tenant_id=OTHER_TENANT,
+│ +    instance_id=UUID("423e4567-e89b-12d3-a456-426614174003"),
+│ +    channel="local",
+│ +    policy_ref=POLICY_REF,
+│ +    trust_level=TrustLevel.STANDARD,
+│ +)
+│ +
+│ +CONTEXT = RetrievalContext(
+│ +    purpose="memory.retrieval",
+│ +    destination="model",
+│ +    surface=DisclosureSurface.MODEL,
+│ +)
+│ +
+│ +
+│ +class AllowRetention:
+│ +    def __init__(self, allow: bool = True) -> None:
+│ +        self.allow = allow
+│ +        self.seen: list[MemoryRecord] = []
+│ +
+│ +    def authorize_retention(self, record: MemoryRecord) -> bool:
+│ +        self.seen.append(record)
+│ +        return self.allow
+│ +
+│ +
+│ +class StaleCandidatePort:
+│ +    """A port that replays candidates captured before a deletion."""
+│ +
+│ +    def __init__(self, records: tuple[MemoryRecord, ...]) -> None:
+│ +        self.records = records
+│ +
+│ … omitted 320 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_memory_local_store.py
+│ @@ -380,7 +380,6 @@
+│      with pytest.raises(MemoryStoreError):
+│          _write(store, _record(), "x" * 21)
+│      assert store.total_bytes == len(text.encode("utf-8"))
+│ -    assert _write(store, first, text)._ if False else True  # noqa: SIM223
+│
+│
+│  def test_retrieval_returns_only_matching_bounded_content() -> None:
+│ tests/unit/test_v1_memory_local_store.py
+│ @@ -10,7 +10,6 @@
+│  from yantra.core.identity import Principal, TrustLevel
+│  from yantra.core.lineage import Classification, DisclosureSurface, Lineage, PayloadRef, SourceKind
+│  from yantra.memory import (
+│ -    MAX_LOCAL_BYTES,
+│      MAX_SNIPPET_CHARS,
+│      HydrationAuthority,
+│      LocalMemoryStore,
+│ @@ -18,7 +17,6 @@
+│      MemoryKind,
+│      MemoryQuery,
+│      MemoryRecord,
+│ -    MemoryRetrievalError,
+│      MemoryStoreError,
+│      RetentionConsent,
+│      RetentionPolicy,
+│ docs/architecture/memory-engine.md
+│ @@ -47,7 +47,7 @@
+│  ```mermaid
+│  flowchart LR
+│    Write[MemoryRecord] --> Gate[admit_memory_write]
+│ -  Gate -->|allowed| Store[Persistence port - pending]
+│ +  Gate -->|allowed| Store[LocalMemoryStore - ephemeral]
+│    Gate -->|denied| Denial[Typed MemoryDecision]
+│    Query[MemoryQuery] --> QGate[admit_memory_query]
+│    QGate -->|denied| Denial
+│ @@ -61,8 +61,19 @@
+│    Recheck -->|allowed| Hit[Bounded lower-trust hit]
+│  ```
+│
+│ +## Ephemeral local store (§14.3-§14.4)
+│ +
+│ +`LocalMemoryStore` is the explicit in-process baseline for temporary records. It is never installed by default and is not a durable backend (`durable = False`); durable SQLite FTS5 and PostgreSQL full-text adapters remain separate future work.
+│ +
+│ +- **Write is policy-gated and never silent.** `write` first runs `admit_memory_write` against the trusted principal, live policy version and a host-bound `RetentionAuthority`. Explicit consent, compatible policy provenance and bounded expiry are all re-checked; a denial returns the typed `MemoryDecision` and leaves the store untouched. A missing authority fails closed.
+│ +- **Bounds precede allocation.** Constructor limits may only narrow the hard ceilings (`256` records, `1 MiB` content, `1024` characters / `4096` bytes per snippet). Record count, total UTF-8 bytes and per-snippet size are checked before the content or token index is allocated; structural overflow raises `MemoryStoreError` instead of evicting.
+│ +- **Only admitted content is tokenized.** Tokenization is a deterministic Unicode word split after `casefold`, used for set intersection with the query tokens. Non-matching records are never candidates.
+│ +- **Reads isolate owner, tenant, scope and expiry.** `candidates` filters on exact authenticated owner/tenant, skips records at or past expiry, honors requested `scope_refs`, and returns at most `limit` matches ordered by matched-term count, then recency, then `memory_id`. `hydrate` additionally requires the exact record object the store issued, so copied, foreign, expired or stale records yield empty text.
+│ +- **Revocation is atomic and replay-proof.** `delete` removes the record and its content under one lock, subtracts its bytes and tombstones the id. A candidate captured before deletion then fails both the store's `authorize_hydration` and `hydrate`, producing no hit. A revoked id cannot be re-added, so an earlier candidate never observes replacement content. If the bounded tombstone set fills, the store seals itself against all further writes rather than forgetting a revocation.
+│ +- **No external path.** There is no vector index, embedding model, provider call, network access, log of content, durable file or database in this adapter.
+│ +
+│  ## Pending work
+│
+│ -The keyword index itself (`MemoryCandidatePort` implementation), owner-scoped persistence (SQLite FTS5 / PostgreSQL full text), optional authorized embeddings, durable tombstone invalidation and the production adapter that re-applies revocation after restore are not implemented here. No memory provider is called and no persistence is activated.
+│ +Durable owner-scoped keyword persistence (SQLite FTS5 / PostgreSQL full text), optional authorized embeddings, durable tombstone invalidation and the production adapter that re-applies revocation after restore are not implemented here. The in-memory adapter exists only for explicit ephemeral use. No memory provider is called and no persistence is activated.
+│
+│  See [context engine](context-engine.md), [memory storage](../database/memory-storage.md), and [feature policy](../features/memory.md).
+│ tests/unit/test_v1_memory_local_store.py
+│ @@ -222,7 +222,12 @@
+│      assert store.candidates(_query(), principal=OTHER_PRINCIPAL, now=NOW, limit=10) == ()
+│      hydrated = store.hydrate(record, principal=OTHER_PRINCIPAL, now=NOW, max_chars=100)
+│      assert hydrated.text == ""
+│ -    assert store.authorize_hydration(record, _query(), CONTEXT, principal=OTHER_PRINCIPAL, now=NOW) is False
+│ +    assert (
+│ +        store.authorize_hydration(
+│ +            record, _query(), CONTEXT, principal=OTHER_PRINCIPAL, now=NOW
+│ +        )
+│ +        is False
+│ +    )
+│
+│      assert store.delete(record.memory_id, principal=OTHER_PRINCIPAL) is False
+│      assert len(store) == 1
+│ tests/unit/test_v1_memory_local_store.py
+│ @@ -244,7 +244,9 @@
+│      assert _write(store, matching, "Release checklist: verify sign-off").allowed is True
+│      assert _write(store, unrelated, "Lunch menu preferences").allowed is True
+│
+│ -    candidates = store.candidates(_query(query="RELEASE checklist"), principal=PRINCIPAL, now=NOW, limit=10)
+│ +    candidates = store.candidates(
+│ +        _query(query="RELEASE checklist"), principal=PRINCIPAL, now=NOW, limit=10
+│ +    )
+│      assert [record.memory_id for record in candidates] == [matching.memory_id]
+│
+│      empty = store.candidates(_query(query="invoice"), principal=PRINCIPAL, now=NOW, limit=10)
+│ tests/unit/test_v1_memory_local_store.py
+│ @@ -301,7 +301,10 @@
+│      assert store.total_bytes == 0
+│      assert store.candidates(_query(), principal=PRINCIPAL, now=NOW, limit=10) == ()
+│      assert store.hydrate(stale[0], principal=PRINCIPAL, now=NOW, max_chars=100).text == ""
+│ -    assert store.authorize_hydration(stale[0], _query(), CONTEXT, principal=PRINCIPAL, now=NOW) is False
+│ +    assert (
+│ +        store.authorize_hydration(stale[0], _query(), CONTEXT, principal=PRINCIPAL, now=NOW)
+│ +        is False
+│ +    )
+│
+│      replayed = retrieve_memory(
+│          _query(),
+│ tests/unit/test_v1_memory_local_store.py
+│ @@ -348,7 +348,10 @@
+│      later = NOW + timedelta(hours=2)
+│      assert store.candidates(_query(), principal=PRINCIPAL, now=later, limit=10) == ()
+│      assert store.hydrate(record, principal=PRINCIPAL, now=later, max_chars=100).text == ""
+│ -    assert store.authorize_hydration(record, _query(), CONTEXT, principal=PRINCIPAL, now=later) is False
+│ +    assert (
+│ +        store.authorize_hydration(record, _query(), CONTEXT, principal=PRINCIPAL, now=later)
+│ +        is False
+│ +    )
+│      expired = _retrieve(store, now=later)
+│      assert expired.hits == ()
+│
+│ tests/unit/test_v1_memory_local_store.py
+│ @@ -371,8 +371,9 @@
+│      assert LocalMemoryStore.durable is False
+│      assert LocalMemoryStore().sealed is False
+│      store = LocalMemoryStore(max_records=1, max_tombstones=1)
+│ -    assert _write(store, _record(), "release checklist one").allowed is True
+│ -    assert store.delete(next(iter(store.candidates(_query(), principal=PRINCIPAL, now=NOW, limit=1))).memory_id, principal=PRINCIPAL) is True
+│ +    first = _record()
+│ +    assert _write(store, first, "release checklist one").allowed is True
+│ +    assert store.delete(first.memory_id, principal=PRINCIPAL) is True
+│
+│      second = _record()
+│      assert _write(store, second, "release checklist two").allowed is True
+EXIT=130

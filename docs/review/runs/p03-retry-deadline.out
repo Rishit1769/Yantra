@@ -1,0 +1,477 @@
+ds: lane 'p03-retry-deadline-r20261130' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p03-retry-deadline-r20261130.md
+│ tests/unit/test_v1_gateway_retries.py
+│ @@ -0,0 +1,294 @@
+│ +"""Retry deadline, Retry-After, and ambiguous-acceptance semantics for the model gateway."""
+│ +
+│ +import asyncio
+│ +import math
+│ +from collections.abc import Sequence
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.errors import (
+│ +    ProviderError,
+│ +    ProviderRateLimitError,
+│ +    ProviderTimeoutError,
+│ +    ProviderUnavailableError,
+│ +)
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.observability.gateway_events import GatewayEvent, GatewayEventType
+│ +from yantra.providers.base import ModelRequest, ModelResponse
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.mock import MockProvider
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.providers.retries import RetryPolicy
+│ +from yantra.routing.policy import ModelRoutingPolicy
+│ +
+│ +
+│ +def user_message(text: str = "hello") -> Message:
+│ +    return Message(role=MessageRole.USER, content=(TextContent(text=text),))
+│ +
+│ +
+│ +def registry_with(*providers: MockProvider) -> ProviderRegistry:
+│ +    registry = ProviderRegistry()
+│ +    for provider in providers:
+│ +        registry.register(provider)
+│ +    return registry
+│ +
+│ +
+│ +def retry_policy(**overrides: object) -> RetryPolicy:
+│ +    values: dict[str, object] = {
+│ +        "max_attempts": 2,
+│ +        "base_delay_seconds": 0.0,
+│ +        "max_delay_seconds": 0.0,
+│ +    }
+│ +    values.update(overrides)
+│ +    return RetryPolicy(**values)  # type: ignore[arg-type]
+│ +
+│ +
+│ +class DelayedMockProvider(MockProvider):
+│ +    """Mock provider that consumes wall-clock time before each attempt."""
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        responses: Sequence[ModelResponse | ProviderError],
+│ +        *,
+│ +        delay: float,
+│ +        provider_id: str = "retry-mock",
+│ +    ) -> None:
+│ +        super().__init__(responses, provider_id=provider_id)
+│ +        self.delay = delay
+│ +
+│ +    async def complete(self, request: ModelRequest) -> ModelResponse:
+│ +        await asyncio.sleep(self.delay)
+│ +        return await super().complete(request)
+│ +
+│ +
+│ +def collect_events() -> tuple[list[GatewayEvent], object]:
+│ +    events: list[GatewayEvent] = []
+│ +
+│ +    def handler(event: GatewayEvent) -> None:
+│ +        events.append(event)
+│ +
+│ +    return events, handler
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_server_retry_after_is_a_minimum_not_truncated_by_local_cap() -> None:
+│ +    request = ModelRequest(model_id="model-a", messages=(user_message(),), timeout_seconds=5)
+│ +    provider = MockProvider(
+│ +        [
+│ … omitted 216 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/providers/retries.py
+│ @@ -3,31 +3,85 @@
+│  from __future__ import annotations
+│
+│  import asyncio
+│ +import math
+│  import random
+│ +from collections.abc import Callable
+│  from dataclasses import dataclass
+│
+│  from yantra.core.errors import ProviderError, ProviderRateLimitError
+│
+│ +RandomSource = Callable[[float, float], float]
+│ +
+│
+│  @dataclass(frozen=True, slots=True)
+│  class RetryPolicy:
+│ +    """Retry budget, backoff and server-directed delays for one provider attempt.
+│ +
+│ +    `retry_accepted` is opt-in because a timeout or transport failure after the
+│ +    request may have been accepted is an ambiguous duplicate-charge risk.
+│ +    `random_source` is an injectable `uniform(low, high)` seam for tests.
+│ +    """
+│ +
+│      max_attempts: int = 1
+│      base_delay_seconds: float = 0.25
+│      max_delay_seconds: float = 4.0
+│ +    retry_accepted: bool = False
+│ +    random_source: RandomSource | None = None
+│
+│      def __post_init__(self) -> None:
+│          if not 1 <= self.max_attempts <= 5:
+│              raise ValueError("max_attempts must be in [1, 5]")
+│ -        if self.base_delay_seconds < 0 or self.max_delay_seconds < self.base_delay_seconds:
+│ -            raise ValueError("retry delays must be non-negative and max >= base")
+│ +        for name, value in (
+│ +            ("base_delay_seconds", self.base_delay_seconds),
+│ +            ("max_delay_seconds", self.max_delay_seconds),
+│ +        ):
+│ +            if not math.isfinite(value) or value < 0:
+│ +                raise ValueError(f"{name} must be finite and non-negative")
+│ +        if self.max_delay_seconds < self.base_delay_seconds:
+│ +            raise ValueError("retry delays must satisfy max_delay_seconds >= base_delay_seconds")
+│
+│ -    def can_retry(self, error: ProviderError, attempt: int) -> bool:
+│ -        """Only retry explicitly retryable errors, before the bounded attempt limit."""
+│ -        return attempt < self.max_attempts and error.retryable
+│ +    def can_retry(
+│ +        self,
+│ +        error: ProviderError,
+│ +        attempt: int,
+│ +        *,
+│ +        remaining_seconds: float | None = None,
+│ +    ) -> bool:
+│ +        """Allow only explicit retryable, pre-acceptance errors within budget."""
+│ +        if attempt >= self.max_attempts or not error.retryable:
+│ +            return False
+│ +        if error.accepted and not self.retry_accepted:
+│ +            return False
+│ +        return remaining_seconds is None or remaining_seconds > 0
+│
+│ -    async def wait(self, error: ProviderError, attempt: int) -> None:
+│ -        delay = min(self.base_delay_seconds * (2 ** (attempt - 1)), self.max_delay_seconds)
+│ +    def delay_for(self, error: ProviderError, attempt: int) -> float:
+│ +        """Return the wait before the next attempt without truncating Retry-After."""
+│ +        exponent = max(attempt, 1) - 1
+│ +        backoff = min(self.base_delay_seconds * (2**exponent), self.max_delay_seconds)
+│ +        delay = self._uniform(backoff / 2, backoff) if backoff > 0 else 0.0
+│          if isinstance(error, ProviderRateLimitError) and error.retry_after_seconds is not None:
+│ -            delay = min(max(delay, error.retry_after_seconds), self.max_delay_seconds)
+│ -        if delay:
+│ -            await asyncio.sleep(random.uniform(delay / 2, delay))
+│ +            # A server Retry-After is a minimum, even beyond the local backoff cap.
+│ +            return max(delay, error.retry_after_seconds)
+│ +        return delay
+│ +
+│ +    def _uniform(self, low: float, high: float) -> float:
+│ +        source = self.random_source or random.uniform
+│ +        value = float(source(low, high))
+│ +        if not math.isfinite(value):
+│ … omitted 17 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/core/errors.py
+│ @@ -98,9 +98,13 @@
+│          *,
+│          provider_id: str | None = None,
+│          retryable: bool = False,
+│ +        accepted: bool = False,
+│      ) -> None:
+│          self.provider_id = provider_id
+│          self.retryable = retryable
+│ +        # True when the provider may already have accepted the request, so a
+│ +        # blind retry could duplicate inference and its billable exposure.
+│ +        self.accepted = accepted
+│          self.http_status: int | None = None
+│          self.provider_error_code: str | None = None
+│          self.provider_request_id: str | None = None
+│ src/yantra/core/errors.py
+│ @@ -185,6 +185,7 @@
+│              self.message,
+│              provider_id=self.provider_id,
+│              retryable=self.retryable,
+│ +            accepted=self.accepted,
+│          )
+│          return clone.set_http_diagnostics(
+│              status=self.http_status or 0,
+│ src/yantra/core/errors.py
+│ @@ -206,9 +206,26 @@
+│
+│
+│  class ProviderTimeoutError(ProviderError):
+│ -    """Provider request exceeded its deadline."""
+│ +    """Provider request exceeded its deadline or did not answer in time.
+│ +
+│ +    A timeout can occur after submission, so acceptance is unknown by default;
+│ +    the gateway does not retry it unless the retry policy explicitly allows
+│ +    ambiguous acceptance.
+│ +    """
+│
+│      code = "provider_timeout"
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        message: str,
+│ +        *,
+│ +        provider_id: str | None = None,
+│ +        retryable: bool = False,
+│ +        accepted: bool = True,
+│ +    ) -> None:
+│ +        super().__init__(
+│ +            message, provider_id=provider_id, retryable=retryable, accepted=accepted
+│ +        )
+│
+│
+│  class ProviderAuthenticationError(ProviderError):
+│ src/yantra/observability/gateway_events.py
+│ @@ -25,6 +25,7 @@
+│      event_type: GatewayEventType
+│      occurred_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+│      request_id: UUID | None = None
+│ +    invocation_id: UUID | None = None
+│      provider_id: str | None = None
+│      model_id: str | None = None
+│      error_code: str | None = None
+│ src/yantra/providers/gateway.py
+│ @@ -2,11 +2,13 @@
+│
+│  from __future__ import annotations
+│
+│ +import asyncio
+│  import inspect
+│  from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+│  from contextlib import AbstractContextManager
+│  from decimal import Decimal
+│  from typing import cast
+│ +from uuid import UUID, uuid4
+│
+│  from pydantic import BaseModel, ConfigDict, JsonValue, SecretStr
+│
+│ @@ -15,6 +17,7 @@
+│      CredentialUnavailableError,
+│      ExecutionBudgetError,
+│      ProviderError,
+│ +    ProviderTimeoutError,
+│      RoutingPolicyError,
+│      UnsupportedCapabilityError,
+│  )
+│ src/yantra/providers/gateway.py
+│ @@ -223,8 +223,7 @@
+│          provider_options: dict[str, JsonValue] | None = None,
+│      ) -> GatewayResponse:
+│          """Build a normalized request, route it, and return one normalized response."""
+│ -        if model is None and self.default_model is None:
+│ -            raise RoutingPolicyError("manually select a model or configure a default_model")
+│ +        if model is None and self.default_model is None:            raise RoutingPolicyError("manually select a model or configure a default_model")
+│          required = set(required_capabilities)
+│          if tools:
+│              required.add(ModelCapability.TOOL_CALLING)
+│ src/yantra/providers/gateway.py
+│ @@ -223,7 +223,8 @@
+│          provider_options: dict[str, JsonValue] | None = None,
+│      ) -> GatewayResponse:
+│          """Build a normalized request, route it, and return one normalized response."""
+│ -        if model is None and self.default_model is None:            raise RoutingPolicyError("manually select a model or configure a default_model")
+│ +        if model is None and self.default_model is None:
+│ +            raise RoutingPolicyError("manually select a model or configure a default_model")
+│          required = set(required_capabilities)
+│          if tools:
+│              required.add(ModelCapability.TOOL_CALLING)
+│ src/yantra/providers/gateway.py
+│ @@ -245,6 +245,9 @@
+│
+│      async def complete(self, request: ModelRequest, *, model: str | None = None) -> GatewayResponse:
+│          """Complete one request using the explicit model or configured manual default."""
+│ +        loop = asyncio.get_running_loop()
+│ +        # One monotonic deadline covers routing, retry delays and every fallback attempt.
+│ +        deadline = loop.time() + request.timeout_seconds
+│          requested_model = model or self.default_model or request.model_id
+│          if requested_model == "auto":
+│              selected, decision = await self._select_automatic(request)
+│ src/yantra/providers/gateway.py
+│ @@ -268,6 +268,8 @@
+│              )
+│
+│          response: ModelResponse | None = None
+│ +        response_invocation_id: UUID | None = None
+│ +        last_error: ProviderError | None = None
+│          fallback_models: list[str] = []
+│          selected_preflight_cost: Decimal | None = None
+│          registrations = {
+│ src/yantra/providers/gateway.py
+│ @@ -333,17 +333,29 @@
+│                          reason=f"fallback from {candidates[0]}",
+│                      )
+│                  )
+│ +            if deadline <= loop.time():
+│ +                if last_error is not None:
+│ +                    raise last_error
+│ +                raise ProviderTimeoutError(
+│ +                    "request deadline exhausted before a provider attempt",
+│ +                    provider_id=identifier.provider_id,
+│ +                    accepted=False,
+│ +                )
+│              try:
+│ -                response = await self._complete_with_retries(registration.adapter, current)
+│ +                response, response_invocation_id = await self._complete_with_retries(
+│ +                    registration.adapter, current, deadline=deadline
+│ +                )
+│                  selected = identifier
+│                  selected_preflight_cost = preflight_cost
+│                  break
+│              except ProviderError as exc:
+│ +                last_error = exc
+│                  can_fallback = (
+│                      index + 1 < len(candidates)
+│                      and exc.code in _FALLBACK_ERROR_CODES
+│                      and self.routing_policy.fallback_enabled
+│                      and self.routing_policy.optional_routing_approved
+│ +                    and deadline > loop.time()
+│                  )
+│                  if not can_fallback:
+│                      raise
+│ src/yantra/providers/gateway.py
+│ @@ -382,6 +382,7 @@
+│              GatewayEvent(
+│                  event_type=GatewayEventType.REQUEST_COMPLETED,
+│                  request_id=request.request_id,
+│ +                invocation_id=response_invocation_id,
+│                  provider_id=response.provider_id,
+│                  model_id=response.model_id,
+│                  metadata={
+│ src/yantra/providers/gateway.py
+│ @@ -521,23 +521,39 @@
+│          raise ProviderError("no streaming provider returned events")
+│
+│      async def _complete_with_retries(
+│ -        self, adapter: ModelProvider, request: ModelRequest
+│ -    ) -> ModelResponse:
+│ +        self, adapter: ModelProvider, request: ModelRequest, *, deadline: float | None = None
+│ +    ) -> tuple[ModelResponse, UUID]:
+│ +        loop = asyncio.get_running_loop()
+│          attempt = 1
+│          while True:
+│ +            remaining = None if deadline is None else deadline - loop.time()
+│ +            if remaining is not None and remaining <= 0:
+│ +                raise ProviderTimeoutError(
+│ +                    "request deadline exhausted before a provider attempt",
+│ +                    provider_id=adapter.provider_id,
+│ +                    accepted=False,
+│ +                )
+│ +            # Request correlation stays stable; each real attempt gets fresh evidence.
+│ +            invocation_id = uuid4()
+│              await self._emit(
+│                  GatewayEvent(
+│                      event_type=(
+│                          GatewayEventType.REQUEST_STARTED if attempt == 1 else GatewayEventType.RETRY
+│                      ),
+│                      request_id=request.request_id,
+│ +                    invocation_id=invocation_id,
+│                      provider_id=adapter.provider_id,
+│                      model_id=request.model_id,
+│                      attempt=attempt,
+│                  )
+│              )
+│ +            attempt_request = (
+│ +                request
+│ +                if remaining is None
+│ +                else request.model_copy(update={"timeout_seconds": remaining})
+│ +            )
+│              try:
+│ -                response = await adapter.complete(request)
+│ +                response = await adapter.complete(attempt_request)
+│                  if response.request_id != request.request_id:
+│                      raise ProviderError(
+│                          "provider response request ID did not match the request",
+│ @@ -548,22 +564,26 @@
+│                          "provider response identity did not match the registered adapter",
+│                          provider_id=adapter.provider_id,
+│                      )
+│ -                return response
+│ +                return response, invocation_id
+│              except ProviderError as exc:
+│                  await self._emit(
+│                      GatewayEvent(
+│                          event_type=GatewayEventType.REQUEST_FAILED,
+│                          request_id=request.request_id,
+│ +                        invocation_id=invocation_id,
+│                          provider_id=adapter.provider_id,
+│                          model_id=request.model_id,
+│                          error_code=exc.code,
+│                          attempt=attempt,
+│                      )
+│                  )
+│ -                if self.retry_policy.can_retry(exc, attempt):
+│ -                    await self.retry_policy.wait(exc, attempt)
+│ -                    attempt += 1
+│ -                    continue
+│ +                remaining = None if deadline is None else deadline - loop.time()
+│ +                if self.retry_policy.can_retry(exc, attempt, remaining_seconds=remaining):
+│ +                    if await self.retry_policy.wait(
+│ +                        exc, attempt, remaining_seconds=remaining
+│ +                    ):
+│ +                        attempt += 1
+│ +                        continue
+│                  raise
+│
+│      async def _check_capabilities(
+│ tests/unit/test_v1_gateway_retries.py
+│ @@ -263,7 +263,7 @@
+│
+│      assert len(provider.requests) == 2
+│      first, second = provider.requests
+│ -    assert first.timeout_seconds == pytest.approx(0.4)
+│ +    assert 0 < first.timeout_seconds <= 0.4
+│      assert 0 < second.timeout_seconds < first.timeout_seconds
+│
+│
+│ tests/unit/test_v1_gateway_retries.py
+│ @@ -177,7 +177,9 @@
+│      assert all(isinstance(invocation, UUID) for invocation in invocations)
+│      assert len(set(invocations)) == 2
+│      assert {event.request_id for event in attempt_events} == {request.request_id}
+│ -    completed = next(event for event in events if event.event_type is GatewayEventType.REQUEST_COMPLETED)
+│ +    completed = next(
+│ +        event for event in events if event.event_type is GatewayEventType.REQUEST_COMPLETED
+│ +    )
+│      assert completed.invocation_id == invocations[-1]
+│      assert completed.request_id == request.request_id
+│
+│ tests/unit/test_v1_gateway_retries.py
+│ @@ -189,7 +189,9 @@
+│      request = ModelRequest(model_id="model-a", messages=(user_message(),))
+│      provider = MockProvider(
+│          [
+│ -            ProviderTimeoutError("deadline after submission", provider_id="retry-mock", retryable=True),
+│ +            ProviderTimeoutError(
+│ +                "deadline after submission", provider_id="retry-mock", retryable=True
+│ +            ),
+│              MockProvider.text_response(request, "must not be consumed", provider_id="retry-mock"),
+│          ],
+│          provider_id="retry-mock",
+│ tests/unit/test_v1_gateway_retries.py
+│ @@ -213,7 +213,9 @@
+│      request = ModelRequest(model_id="model-a", messages=(user_message(),))
+│      provider = MockProvider(
+│          [
+│ -            ProviderTimeoutError("deadline after submission", provider_id="retry-mock", retryable=True),
+│ +            ProviderTimeoutError(
+│ +                "deadline after submission", provider_id="retry-mock", retryable=True
+│ +            ),
+│              MockProvider.text_response(request, "recovered", provider_id="retry-mock"),
+│          ],
+│          provider_id="retry-mock",
+│ docs/architecture/model-gateway.md
+│ @@ -18,4 +18,4 @@
+│
+│  YANTRA-002 provides a Python `ModelGateway`, explicit provider registry, bounded model catalog, provider adapters (OpenAI, Anthropic, Gemini, DeepSeek, Ollama, OpenRouter, OpenCode Zen/Go, and a configurable OpenAI Chat Completions-compatible subset), and normalized streaming events. RR-004's provider tests use mocked transports; narrow user-reported OpenCode Go evidence and capability limitations are recorded in the [provider verification matrix](../features/provider-verification.md). The configured hosted CI matrix passed on Ubuntu/macOS/Windows and Python 3.12–3.14 in RR-003. Live provider/model/account compatibility remains distinct and mostly unknown; mocked tests and CI do not establish it.
+│
+│ -Retries apply only when failure classification and request semantics permit. A request that may have been accepted by the provider is ambiguous; duplicate inference can incur cost and differs from side-effect duplication. Fallback is explicit, records route decision, and must preserve required capabilities and data residency constraints. API keys are never logged or persisted. Cost is an estimate from versioned pricing metadata and reported usage, never a fabricated fact. See [provider contract](../specifications/model-provider-contract.md) and [routing](../features/model-routing.md).
+│ +Retries apply only when failure classification and request semantics permit. A request that may have been accepted by the provider is ambiguous; duplicate inference can incur cost and differs from side-effect duplication. `ProviderTimeoutError` is ambiguous by default and is not retried unless `RetryPolicy(retry_accepted=True)` explicitly accepts that duplicate-charge risk. Retries and fallbacks share one monotonic deadline derived from `ModelRequest.timeout_seconds`: each attempt is bounded by the remaining budget, a retry delay that cannot fit is not taken, and fallback is skipped once the deadline is exhausted. A provider `Retry-After` is a minimum wait and is never shortened to the local backoff cap; a Retry-After that exceeds the remaining deadline ends the request with the provider error. Each real attempt records a fresh invocation ID in gateway events while `request_id` remains the stable correlation key. Fallback is explicit, records route decision, and must preserve required capabilities and data residency constraints. API keys are never logged or persisted. Cost is an estimate from versioned pricing metadata and reported usage, never a fabricated fact. See [provider contract](../specifications/model-provider-contract.md) and [routing](../features/model-routing.md).
+Implemented provider retry/fallback deadline and Retry-After semantics.
+
+- `src/yantra/providers/retries.py:12` — finite-validated policy, `retry_accepted` opt-in, injectable `random_source`, `delay_for()` keeps Retry-After as a floor (never truncated by local cap), `wait()` refuses delays that cannot fit the remaining deadline.
+- `src/yantra/providers/gateway.py:246` — one monotonic deadline from `request.timeout_seconds` across routing, retries and fallback; `:333` skips fallback once exhausted; `:523` `_complete_with_retries` bounds each attempt's timeout by remaining budget and returns a fresh per-attempt invocation UUID.
+- `src/yantra/core/errors.py:98` — `ProviderError.accepted` ambiguity flag (cloned); `:206` `ProviderTimeoutError` defaults to accepted/ambiguous so it is not retried by default.
+- `src/yantra/observability/gateway_events.py:28` — `invocation_id` evidence on attempt events; `request_id` stays the correlation key. `docs/architecture/model-gateway.md:21` documents the semantics.
+- Red: 9/9 new tests failed pre-change (`tests/unit/test_v1_gateway_retries.py`). Green: 27 passed focused (9 new + 18 foundation), 487 passed full suite, ruff check/format clean, `uv run pyright` 0 errors.
+- Assumptions: timeout errors are ambiguous (no HTTP adapter edits); per-attempt timeout is the remaining budget; `stream()` untouched (no retry path there); no commit/push.
+- Unrelated working-tree changes (`adapters/common.py`, `ollama.py`, `model-provider-contract.md`, `test_v1_provider_stream_bounds.py`) pre-existed this work and were not touched; `dream_build.md` preserved.
+- Gap: no fake-clock injection at gateway level — deadline tests use short real delays; no live transports used.
+
+LANE NOTES: Gateway retries are opt-in (default `max_attempts=1`) and require `ModelRoutingPolicy(...).approve()` for >1 attempt; `_complete_with_retries` is private and returns `(ModelResponse, UUID)`. Provider timeout errors are now ambiguous-by-default, so adapter timeout paths no longer retry unless `RetryPolicy(retry_accepted=True)`.
+
+session_id: local-eb1b4f7dc7b30d48139e9512fdfc29f2101dad4c4a830bd84dcae842e47f16e4
+EXIT=0

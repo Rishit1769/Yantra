@@ -1,0 +1,365 @@
+FORCE lane persistence-transactions fresh session (session changed outside FORCE)
+│ tests/unit/test_v1_memory_transitions.py
+│ @@ -0,0 +1,491 @@
+│ +"""Atomic transition tests for the in-memory persistence adapter.
+│ +
+│ +These are ephemeral fixture proofs only. They pin dream_build.md 12.1, 12.4 and
+│ +13.1 for memory mode: one in-process lock makes the owner check, the
+│ +compare-and-set on the run state version, the state update, the ordered event
+│ +append, the optional safe checkpoint and the idempotency receipt commit
+│ +together. Memory mode is explicitly non-durable, so these tests say nothing
+│ +about restart recovery, SQLite, or the optional Prisma/PostgreSQL service.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from datetime import UTC, datetime
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.errors import (
+│ +    InvalidStateTransitionError,
+│ +    RecordNotFoundError,
+│ +    StorageConflictError,
+│ +)
+│ +from yantra.core.events import RunStartedEvent
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.states import RunState
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.memory import BoundInMemoryStorage, InMemoryStorage
+│ +from yantra.storage.transitions import (
+│ +    SUPPORTED_BACKEND_SCHEMA_VERSION,
+│ +    IdempotencyConflictError,
+│ +    PersistenceTransitionError,
+│ +    PersistenceTransitionPort,
+│ +    TransitionCheckpoint,
+│ +    TransitionRequest,
+│ +    TransitionResult,
+│ +)
+│ +
+│ +OCCURRED_AT = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│ +CHECKPOINT_DIGEST = "c" * 64
+│ +
+│ +
+│ +def principal(*, owner_id: UUID | None = None) -> Principal:
+│ +    owner = owner_id or uuid4()
+│ +    return Principal(
+│ +        owner_id=owner,
+│ +        tenant_id=owner,
+│ +        instance_id=uuid4(),
+│ +        channel="local",
+│ +        policy_ref="local:none",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +    )
+│ +
+│ +
+│ +async def new_view() -> tuple[BoundInMemoryStorage, SessionRecord]:
+│ +    view = InMemoryStorage().bind_principal(principal())
+│ +    session = SessionRecord()
+│ +    await view.create_session(session)
+│ +    return view, session
+│ +
+│ +
+│ +def checkpoint_for(
+│ +    *, run_id: UUID, state_version: int = 1, event_cursor: int = 1
+│ +) -> TransitionCheckpoint:
+│ +    return TransitionCheckpoint(
+│ +        checkpoint_id=uuid4(),
+│ +        run_id=run_id,
+│ +        state_version=state_version,
+│ +        event_cursor=event_cursor,
+│ +        digest=CHECKPOINT_DIGEST,
+│ +        state_ref=f"artifact:sha256:{'d' * 64}",
+│ +    )
+│ +
+│ +
+│ +def transition(
+│ +    view: BoundInMemoryStorage,
+│ +    *,
+│ +    session_id: UUID,
+│ +    run_id: UUID,
+│ … omitted 413 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_memory_transitions.py
+│ @@ -10,6 +10,7 @@
+│
+│  from __future__ import annotations
+│
+│ +import asyncio
+│  from datetime import UTC, datetime
+│  from uuid import UUID, uuid4
+│
+│ @@ -135,13 +136,11 @@
+│
+│      result = await view.transition(request)
+│
+│ -    assert result == TransitionResult.from_request(
+│ -        request, committed_at=result.committed_at
+│ -    )
+│      assert not result.replayed
+│      assert result.state is RunState.READY
+│      assert result.version == 1
+│      assert result.event_sequence == 1
+│ +    assert result.request_digest == request.request_digest
+│      assert result.checkpoint_id == safe_point.checkpoint_id
+│      assert (await view.list_events(session.session_id, run_id=run_id)) == (request.event,)
+│      assert await view.get_checkpoint(session.session_id, safe_point.checkpoint_id) == safe_point
+│ @@ -164,7 +163,7 @@
+│          idempotency_key="transition:create:b",
+│      )
+│
+│ -    outcomes = await __import__("asyncio").gather(
+│ +    outcomes = await asyncio.gather(
+│          view.transition(first), view.transition(second), return_exceptions=True
+│      )
+│
+│ @@ -174,17 +173,18 @@
+│      assert len(conflicts) == 1
+│      assert len(await view.list_events(session.session_id, run_id=run_id)) == 1
+│
+│ -    follow_up = transition(
+│ -        view,
+│ -        session_id=session.session_id,
+│ -        run_id=run_id,
+│ -        idempotency_key="transition:start:1",
+│ -        sequence=2,
+│ -        current_state=RunState.READY,
+│ -        next_state=RunState.RUNNING,
+│ -        expected_version=1,
+│ -    )
+│ -    advanced = await view.transition(follow_up)
+│ +    advanced = await view.transition(
+│ +        transition(
+│ +            view,
+│ +            session_id=session.session_id,
+│ +            run_id=run_id,
+│ +            idempotency_key="transition:start:1",
+│ +            sequence=2,
+│ +            current_state=RunState.READY,
+│ +            next_state=RunState.RUNNING,
+│ +            expected_version=1,
+│ +        )
+│ +    )
+│      assert advanced.version == 2
+│      assert len(await view.list_events(session.session_id, run_id=run_id)) == 2
+│
+│ @@ -236,6 +236,14 @@
+│          await view.transition(changed)
+│
+│      assert len(await view.list_events(session.session_id, run_id=run_id)) == 1
+│ +    assert (await view.transition(changed.__class__.model_validate(
+│ +        transition(
+│ +            view,
+│ +            session_id=session.session_id,
+│ +            run_id=run_id,
+│ +            idempotency_key="transition:create:1",
+│ +        ).model_dump()
+│ +    ))).replayed
+│
+│
+│  @pytest.mark.asyncio
+│ @@ -405,14 +413,13 @@
+│  async def test_duplicate_event_identity_conflicts_without_advancing_state() -> None:
+│ … omitted 65 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_memory_transitions.py
+│ @@ -215,14 +215,13 @@
+│  async def test_reused_key_with_changed_digest_conflicts_without_a_second_event() -> None:
+│      view, session = await new_view()
+│      run_id = uuid4()
+│ -    committed = await view.transition(
+│ -        transition(
+│ -            view,
+│ -            session_id=session.session_id,
+│ -            run_id=run_id,
+│ -            idempotency_key="transition:create:1",
+│ -        )
+│ -    )
+│ +    original = transition(
+│ +        view,
+│ +        session_id=session.session_id,
+│ +        run_id=run_id,
+│ +        idempotency_key="transition:create:1",
+│ +    )
+│ +    committed = await view.transition(original)
+│      changed = transition(
+│          view,
+│          session_id=session.session_id,
+│ @@ -236,14 +235,7 @@
+│          await view.transition(changed)
+│
+│      assert len(await view.list_events(session.session_id, run_id=run_id)) == 1
+│ -    assert (await view.transition(changed.__class__.model_validate(
+│ -        transition(
+│ -            view,
+│ -            session_id=session.session_id,
+│ -            run_id=run_id,
+│ -            idempotency_key="transition:create:1",
+│ -        ).model_dump()
+│ -    ))).replayed
+│ +    assert (await view.transition(original)).replayed
+│
+│
+│  @pytest.mark.asyncio
+│ src/yantra/storage/memory.py
+│ @@ -1,4 +1,16 @@
+│ -"""Async in-memory storage adapter with isolated state and event ordering checks."""
+│ +"""Async in-memory storage adapter with isolated state and atomic transitions.
+│ +
+│ +The adapter keeps the legacy session/message/event surface unchanged and adds
+│ +the :class:`~yantra.storage.transitions.PersistenceTransitionPort` on the same
+│ +principal-bound views. One store-wide :class:`asyncio.Lock` covers the owner
+│ +check, the compare-and-set on the run state version, the state update, the
+│ +ordered event append, the optional safe checkpoint and the idempotency receipt,
+│ +so two writers that expect the same version can never both commit.
+│ +
+│ +This is explicitly ephemeral. The lock makes a transition atomic inside one
+│ +event loop only; nothing here is a durable journal, so a process restart loses
+│ +committed state and offers no crash-recovery guarantee (dream_build.md 12.1).
+│ +"""
+│
+│  from __future__ import annotations
+│
+│ @@ -9,7 +21,21 @@
+│  from yantra.core.events import ExecutionEvent
+│  from yantra.core.identity import Principal
+│  from yantra.core.messages import Message
+│ +from yantra.core.states import RunState
+│  from yantra.storage.base import SessionRecord
+│ +from yantra.storage.transitions import (
+│ +    SUPPORTED_BACKEND_SCHEMA_VERSION,
+│ +    PersistenceCapabilities,
+│ +    TransitionCheckpoint,
+│ +    TransitionRequest,
+│ +    TransitionResult,
+│ +    resolve_idempotent_replay,
+│ +)
+│ +
+│ +# Idempotency receipts are scoped to one authenticated owner identity, so
+│ +# reusing a key for a different run or payload is a conflict rather than a
+│ +# silently misassociated replay.
+│ +_ReceiptKey = tuple[UUID, UUID, str]
+│
+│
+│  class _StoreState:
+│ @@ -24,6 +50,11 @@
+│          self.run_sessions: dict[UUID, UUID] = {}
+│          self.run_sequences: dict[UUID, list[ExecutionEvent]] = {}
+│          self.event_ids: set[UUID] = set()
+│ +        # State and version committed by the last accepted transition.
+│ +        self.run_states: dict[UUID, tuple[RunState, int]] = {}
+│ +        # Original committed result per owner idempotency key.
+│ +        self.transition_receipts: dict[_ReceiptKey, TransitionResult] = {}
+│ +        self.checkpoints: dict[UUID, TransitionCheckpoint] = {}
+│
+│
+│  class _PrincipalBoundOperations:
+│ @@ -72,30 +103,38 @@
+│                  message.model_copy(deep=True) for message in self._state.messages[session_id]
+│              )
+│
+│ +    def _append_event_locked(self, event: ExecutionEvent) -> None:
+│ +        """Append one event in sequence order; the caller holds the store lock.
+│ +
+│ +        Every validation runs before the first mutation, so a rejected append
+│ +        leaves the shared event ordering untouched.
+│ +        """
+│ +        if event.event_id in self._state.event_ids:
+│ +            raise StorageConflictError(f"event {event.event_id} already exists")
+│ +
+│ +        known_session = self._state.run_sessions.get(event.run_id)
+│ +        if known_session is not None and known_session != event.session_id:
+│ +            raise StorageConflictError("a run cannot be associated with multiple sessions")
+│ +
+│ +        run_events = self._state.run_sequences.get(event.run_id, [])
+│ +        expected_sequence = len(run_events) + 1
+│ +        if event.sequence != expected_sequence:
+│ +            raise StorageConflictError(
+│ +                f"run {event.run_id} expected event sequence {expected_sequence}, "
+│ +                f"received {event.sequence}"
+│ +            )
+│ +
+│ +        stored_event = event.model_copy(deep=True)
+│ +        self._state.run_sessions[event.run_id] = event.session_id
+│ … omitted 137 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/persistence-architecture.md
+│ @@ -1,6 +1,20 @@
+│  # Persistence Architecture
+│
+│ +## Storage modes
+│ +
+│ +Three adapters implement one asynchronous persistence port: an in-memory adapter for explicit ephemeral testing, a SQLite adapter for default durable local execution, and an optional authenticated TypeScript/Prisma/PostgreSQL service for shared durability. They share semantics wherever supported, not identical guarantees; `PersistenceCapabilities` reports what a selected backend actually provides.
+│ +
+│  Python runtime contracts depend on a language-neutral, versioned persistence port. The TypeScript service implements that port using Prisma Client and owns all database queries and Prisma Migrate execution. The Python package must not import Prisma, generated TypeScript types, SQL drivers for application persistence, or database schema assumptions beyond the API contract.
+│ +
+│ +## Memory mode: ephemeral atomic transitions
+│ +
+│ +The in-memory adapter implements the same typed transition boundary as the durable adapters while remaining explicitly non-durable. One store-wide `asyncio.Lock` covers the whole commit: principal and owner scoping, the run/session binding, the compare-and-set on the caller's expected version and current state, the state update, the ordered event append, the optional safe checkpoint and the idempotency receipt. Two writers that expect the same version cannot both commit; the loser receives `StorageConflictError` and no total order is assumed. A transition rejected before its commit point mutates nothing, so a stale, mismatched or cross-owner request never leaves a half-applied state, event cursor or checkpoint.
+│ +
+│ +Idempotency receipts are keyed by the authenticated owner identity and the request's idempotency key. Replaying the same canonical request returns the original committed `TransitionResult` (with `replayed=True` and the original commit instant); reusing the key with a different request digest raises `IdempotencyConflictError`. The adapter reports `atomic_transitions=True` with `durable=False`, `durable_effect_journal=False` and no distributed leases.
+│ +
+│ +Memory mode is a fixture and testing backend, not a recovery mechanism. The lock is in-process only: committed state, event order, checkpoints and receipts are lost at process exit, there is no journal or restart assurance, and one event loop per store is assumed. Consequential external writes therefore require a backend with a verified durable effect journal; they must not be authorized against memory mode. Durable SQLite and the optional Prisma/PostgreSQL service follow the same transition contract separately, with their own transactional compare-and-set and rollback evidence.
+│ +
+│ +## Transport
+│
+│  **Initial transport recommendation: authenticated HTTP/JSON over TLS**, using versioned routes and OpenAPI/JSON Schema generated/validated from shared contract artifacts. It is simple to debug, deploy, proxy, and secure for the expected low-frequency durable operations. gRPC offers generated typed clients and efficient streaming but adds protobuf/toolchain and operational complexity; database drivers in Python would violate ownership; in-process bindings defeat service separation. See the [comparison](../database/persistence-service.md).
+│
+│ tests/unit/test_v1_memory_transitions.py
+│ @@ -190,6 +190,27 @@
+│
+│
+│  @pytest.mark.asyncio
+│ +async def test_concurrent_duplicate_requests_commit_once_and_replay() -> None:
+│ +    view, session = await new_view()
+│ +    run_id = uuid4()
+│ +    request = transition(
+│ +        view,
+│ +        session_id=session.session_id,
+│ +        run_id=run_id,
+│ +        idempotency_key="transition:create:1",
+│ +    )
+│ +
+│ +    outcomes = await asyncio.gather(
+│ +        view.transition(request), view.transition(request), return_exceptions=True
+│ +    )
+│ +
+│ +    assert all(isinstance(outcome, TransitionResult) for outcome in outcomes)
+│ +    results = [outcome for outcome in outcomes if isinstance(outcome, TransitionResult)]
+│ +    assert sorted(result.replayed for result in results) == [False, True]
+│ +    assert len(await view.list_events(session.session_id, run_id=run_id)) == 1
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│  async def test_replay_with_same_key_and_digest_returns_one_committed_result() -> None:
+│      view, session = await new_view()
+│      run_id = uuid4()
+Implemented T-F08-memory-transitions.
+
+CHANGED FILES
+- src/yantra/storage/memory.py — added `capabilities()`, `transition()`, `get_checkpoint()` to the principal-bound views. One store-wide asyncio lock now spans principal check, owner-scoped session check, run/session binding, version+state CAS, ordered event append, optional checkpoint and idempotency receipt. Idempotency receipts are keyed by (owner, tenant, key); replay of the same canonical request returns the stored result with `replayed=True` and the original commit instant; a changed digest raises `IdempotencyConflictError`. Refactored event append into `_append_event_locked` so legacy `append_event` and `transition` share one ordering path; all validation now precedes any mutation, so rejected appends no longer even create an empty sequence entry.
+- tests/unit/test_v1_memory_transitions.py (new) — 14 tests: one winner under concurrent same-version writers, concurrent duplicate-request replay, single-event replay, digest conflict, stale version and claimed-state mismatch leaving state untouched, cross-owner fencing (RecordNotFoundError) and borrowed-principal rejection, checkpoint not stored when the event sequence conflicts, duplicate event identity, run bound to one session, legacy append_event ordering, capabilities.
+- docs/architecture/persistence-architecture.md — added storage-modes framing and a memory-mode section: lock scope, idempotency semantics, capabilities, and the explicit no-journal/no-restart limitation; SQLite and Prisma remain separate.
+
+ASSUMPTIONS
+- A run with no recorded transition is implicitly (CREATED, version 0), matching the contract's version-0 rule; no separate create-run API was added.
+- Idempotency keys are scoped per authenticated owner/tenant, so reusing a key across runs is a typed conflict rather than a second receipt.
+- Checkpoint IDs are unique store-wide (same invariant style as event IDs).
+- `get_checkpoint` was added as the narrow principal-bound read needed to prove checkpoint/state/event commit together; no other public surface changed.
+
+VERIFICATION (actually run, uv)
+- Red first: 12 of 13 initial tests failed with AttributeError before implementation.
+- Focused: `pytest tests/unit/test_v1_memory_transitions.py tests/unit/test_storage.py tests/unit/test_v1_storage_transition_contract.py` → 69 passed.
+- Full working tree: `pytest -q` → 1381 passed (includes other lanes' untracked SQLite/effect tests).
+- `ruff check .` → clean; `ruff format --check .` → 162 files formatted; `pyright` (strict, src) → 0 errors.
+- `git diff --check` clean. No builds run (out of this task's checks).
+
+LIMITS
+- Ephemeral fixture proof only: in-process lock, one event loop per store, no journal, checkpoints or receipts surviving restart; nothing here says anything about SQLite/Prisma CAS or rollback.
+- Memory receipts/checkpoints are unbounded (no retention logic), consistent with its test-fixture role.
+- I did not touch dream_build.md (its pre-existing APPROVED-marker modification remains), transitions.py, SQLite, Prisma or runtime files, and did not commit/push; note another worker's prisma files are currently staged in the index.
+
+LANE NOTES
+- Race coverage includes concurrent identical requests: second call replays, one event.
+- `_append_event_locked` now validates fully before mutating; legacy behavior is otherwise identical and the full suite confirms no regressions.
+
+session_id: local-0b943eb2a95de1d3e78e4625b5119ec9a9e7eee87949ff0f05c4eaa3bb05af96
+EXIT=0

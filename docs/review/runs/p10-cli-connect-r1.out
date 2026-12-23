@@ -1,0 +1,675 @@
+FORCE lane cli fresh session (previous task failed or was interrupted)
+│ tests/unit/test_v1_cli_commands.py
+│ @@ -4,7 +4,6 @@
+│
+│  from uuid import UUID, uuid4
+│
+│ -import argparse
+│  import pytest
+│
+│  import yantra.cli as cli
+│ tests/unit/test_v1_cli_commands.py
+│ @@ -463,6 +463,8 @@
+│
+│
+│  def test_connect_and_remote_subcommands_have_no_secret_flags() -> None:
+│ +    import argparse
+│ +
+│      parser = cli._build_parser()  # noqa: SLF001
+│      for command in ("connect", "remote"):
+│          for action in parser._actions:  # noqa: SLF001
+│ src/yantra/runtime/service/server.py
+│ @@ -24,12 +24,12 @@
+│  from datetime import UTC, datetime
+│  from pathlib import Path
+│  from types import TracebackType
+│ -from typing import Literal, cast
+│ +from typing import TYPE_CHECKING, Literal, cast
+│  from uuid import UUID, uuid4
+│
+│  from pydantic import ValidationError
+│
+│ -from yantra.core.errors import RecordNotFoundError
+│ +from yantra.core.errors import RecordNotFoundError, YantraError
+│  from yantra.core.identity import Principal
+│  from yantra.runtime.models import AgentRunConfig
+│  from yantra.runtime.service.discovery import (
+│ src/yantra/runtime/service/server.py
+│ @@ -69,6 +69,15 @@
+│      SdkError,
+│      YantraRuntime,
+│  )
+│ +
+│ +if TYPE_CHECKING:
+│ +    from yantra.integrations.accounts import (
+│ +        AccountBinding,
+│ +        AccountRegistry,
+│ +        PendingAuthorization,
+│ +        ProviderOAuthConfig,
+│ +    )
+│ +    from yantra.remote.pairing import PairingService
+│
+│  MetadataWriter = Callable[[Path, InstanceMetadata], object]
+│  EndpointKind = Literal["unix", "loopback"]
+│ src/yantra/runtime/service/server.py
+│ @@ -191,6 +191,9 @@
+│          instance_id: str | None = None,
+│          handshake_timeout_seconds: float = 10.0,
+│          shutdown_timeout_seconds: float = 5.0,
+│ +        account_registry: AccountRegistry | None = None,
+│ +        account_providers: Mapping[str, ProviderOAuthConfig] | None = None,
+│ +        pairing_service: PairingService | None = None,
+│      ) -> None:
+│          if not isinstance(principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise RuntimeServiceError("runtime service requires a trusted principal")
+│ src/yantra/runtime/service/server.py
+│ @@ -221,6 +221,14 @@
+│          self._runs: dict[UUID, RunHandle] = {}
+│          self._writers: set[asyncio.StreamWriter] = set()
+│          self._connection_tasks: set[asyncio.Task[object]] = set()
+│ +        self._account_registry = account_registry
+│ +        self._account_providers: dict[str, ProviderOAuthConfig] = (
+│ +            dict(account_providers) if account_providers is not None else {}
+│ +        )
+│ +        self._pairing_service = pairing_service
+│ +        self._pending_authorizations: dict[
+│ +            str, tuple[PendingAuthorization, str, str | None]
+│ +        ] = {}
+│
+│      @property
+│      def instance_id(self) -> str:
+│ src/yantra/runtime/service/server.py
+│ @@ -370,6 +370,7 @@
+│                  with contextlib.suppress(Exception):
+│                      self._secret_store.delete_secret(self._instance_id)
+│              self._session_secret = None
+│ +            self._pending_authorizations.clear()
+│              self._lock.release()
+│
+│      async def aclose(self) -> None:
+│ src/yantra/runtime/service/server.py
+│ @@ -540,6 +540,22 @@
+│              return await self._runs_events(params)
+│          if method == "approvals.resolve":
+│              return await self._approvals_resolve(params)
+│ +        if method == "accounts.list":
+│ +            return self._accounts_list(params)
+│ +        if method == "accounts.disconnect":
+│ +            return self._accounts_disconnect(params)
+│ +        if method == "accounts.begin_connect":
+│ +            return self._accounts_begin_connect(params)
+│ +        if method == "accounts.reauthorize":
+│ +            return self._accounts_reauthorize(params)
+│ +        if method == "remote.list":
+│ +            return self._remote_list(params)
+│ +        if method == "remote.revoke":
+│ +            return self._remote_revoke(params)
+│ +        if method == "remote.status":
+│ +            return self._remote_status(params)
+│ +        if method == "remote.begin_pair":
+│ +            return self._remote_begin_pair(params)
+│          raise UnknownMethodError(f"unknown method {method!r}")
+│
+│      def _authorize_service(self) -> None:
+│ src/yantra/runtime/service/server.py
+│ @@ -733,6 +733,235 @@
+│              raise RequestValidationError(exc.message) from exc
+│          return {"decision": resolved.model_dump(mode="json")}
+│
+│ +    # ------------------------------------------- optional accounts capability
+│ +    def _require_account_registry(self) -> AccountRegistry:
+│ +        registry = self._account_registry
+│ +        if registry is None:
+│ +            raise UnknownMethodError(
+│ +                "accounts capability is not configured for this runtime service"
+│ +            )
+│ +        return registry
+│ +
+│ +    def _require_pairing_service(self) -> PairingService:
+│ +        pairing = self._pairing_service
+│ +        if pairing is None:
+│ +            raise UnknownMethodError(
+│ +                "remote capability is not configured for this runtime service"
+│ +            )
+│ +        return pairing
+│ +
+│ +    def _provider_config(self, key: str) -> ProviderOAuthConfig:
+│ +        config = self._account_providers.get(key)
+│ +        if config is None:
+│ +            for candidate in self._account_providers.values():
+│ +                if candidate.provider == key:
+│ +                    config = candidate
+│ +                    break
+│ +        if config is None:
+│ +            raise RequestValidationError(
+│ +                f"account provider {key!r} is not configured for this runtime service"
+│ +            )
+│ +        return config
+│ +
+│ +    def _begin_account_authorization(
+│ +        self,
+│ +        *,
+│ +        provider_label: str,
+│ +        config: ProviderOAuthConfig,
+│ +        requested_scopes: tuple[str, ...],
+│ +        account_id: str | None = None,
+│ +    ) -> tuple[str, dict[str, object]]:
+│ +        from yantra.integrations.accounts import start_authorization
+│ +
+│ +        self._prune_pending_authorizations()
+│ +        owner_id = str(self._principal.owner_id)
+│ +        try:
+│ +            pending = start_authorization(owner_id, config, requested_scopes)
+│ +        except RuntimeServiceError:
+│ +            raise
+│ +        except (ValueError, YantraError) as exc:
+│ +            detail = str(exc)[:512] or "account authorization could not start"
+│ +            raise RequestValidationError(detail) from exc
+│ +        attempt_id = uuid4().hex
+│ +        self._pending_authorizations[attempt_id] = (pending, provider_label, account_id)
+│ +        return attempt_id, {
+│ +            "attempt_id": attempt_id,
+│ +            "provider": provider_label,
+│ +            "authorization_url": pending.authorization_url,
+│ +            "expires_at": pending.expires_at.isoformat(),
+│ +        }
+│ +
+│ +    def _prune_pending_authorizations(self) -> None:
+│ +        now = datetime.now(UTC)
+│ +        for attempt_id, (pending, _label, _account_id) in list(
+│ +            self._pending_authorizations.items()
+│ +        ):
+│ +            if pending.expires_at <= now:
+│ +                del self._pending_authorizations[attempt_id]
+│ +
+│ +    @staticmethod
+│ +    def _account_summary(binding: AccountBinding) -> dict[str, object]:
+│ +        return {
+│ +            "account_id": binding.account_id,
+│ +            "provider": binding.provider,
+│ +            "display_email": binding.display_email,
+│ +            "alias": binding.alias,
+│ +            "status": binding.status.value,
+│ +            "granted_scopes": list(binding.granted_scopes),
+│ … omitted 157 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/service/server.py
+│ @@ -77,6 +77,7 @@
+│          PendingAuthorization,
+│          ProviderOAuthConfig,
+│      )
+│ +    from yantra.remote.contracts import RelayBinding
+│      from yantra.remote.pairing import PairingService
+│
+│  MetadataWriter = Callable[[Path, InstanceMetadata], object]
+│ src/yantra/runtime/service/server.py
+│ @@ -875,21 +875,20 @@
+│
+│      # --------------------------------------------- optional remote capability
+│      @staticmethod
+│ -    def _binding_summary(binding: object) -> dict[str, object]:
+│ -        channel = binding.channel  # type: ignore[attr-defined]
+│ -        state = binding.state  # type: ignore[attr-defined]
+│ -        created_at = binding.created_at  # type: ignore[attr-defined]
+│ -        revoked_at = binding.revoked_at  # type: ignore[attr-defined]
+│ -        scopes = binding.granted_remote_scopes  # type: ignore[attr-defined]
+│ +    def _binding_summary(binding: RelayBinding) -> dict[str, object]:
+│          return {
+│ -            "binding_id": binding.binding_id,  # type: ignore[attr-defined]
+│ -            "channel": channel.value,
+│ -            "state": state.value,
+│ -            "user_id": binding.user_id,  # type: ignore[attr-defined]
+│ -            "allowed_chat_id": binding.allowed_chat_id,  # type: ignore[attr-defined]
+│ -            "granted_remote_scopes": sorted(scope.value for scope in scopes),
+│ -            "created_at": created_at.isoformat(),
+│ -            "revoked_at": revoked_at.isoformat() if revoked_at is not None else None,
+│ +            "binding_id": binding.binding_id,
+│ +            "channel": binding.channel.value,
+│ +            "state": binding.state.value,
+│ +            "user_id": binding.user_id,
+│ +            "allowed_chat_id": binding.allowed_chat_id,
+│ +            "granted_remote_scopes": sorted(
+│ +                scope.value for scope in binding.granted_remote_scopes
+│ +            ),
+│ +            "created_at": binding.created_at.isoformat(),
+│ +            "revoked_at": (
+│ +                binding.revoked_at.isoformat() if binding.revoked_at is not None else None
+│ +            ),
+│          }
+│
+│      def _remote_list(self, params: Mapping[str, object]) -> dict[str, object]:
+│ src/yantra/runtime/service/client.py
+│ @@ -55,6 +55,12 @@
+│          return str(UUID(value))
+│      except ValueError as exc:
+│          raise RequestValidationError(f"{name} must be a UUID") from exc
+│ +
+│ +
+│ +def _plain_text(value: str, name: str, *, max_length: int = 128) -> str:
+│ +    if not isinstance(value, str) or not 0 < len(value) <= max_length:
+│ +        raise RequestValidationError(f"{name} must be a bounded non-empty string")
+│ +    return value
+│
+│
+│  def _error_from_payload(payload: Mapping[str, object]) -> RuntimeServiceError:
+│ src/yantra/runtime/service/client.py
+│ @@ -483,6 +483,60 @@
+│      async def health(self) -> dict[str, object]:
+│          """Return a sanitized service health snapshot."""
+│          return await self.call("health", {})
+│ +
+│ +    # ------------------------------------------- optional accounts capability
+│ +    async def accounts_list(self) -> dict[str, object]:
+│ +        """List owner-scoped account bindings from the service."""
+│ +        return await self.call("accounts.list", {})
+│ +
+│ +    async def accounts_disconnect(self, account_id: str) -> dict[str, object]:
+│ +        """Disconnect one account through the service's binding registry."""
+│ +        return await self.call(
+│ +            "accounts.disconnect",
+│ +            {"account_id": _plain_text(account_id, "account_id")},
+│ +        )
+│ +
+│ +    async def accounts_begin_connect(self, provider: str) -> dict[str, object]:
+│ +        """Start a provider authorization attempt and return its public URL."""
+│ +        return await self.call(
+│ +            "accounts.begin_connect",
+│ +            {"provider": _plain_text(provider, "provider", max_length=64)},
+│ +        )
+│ +
+│ +    async def accounts_reauthorize(self, account_id: str) -> dict[str, object]:
+│ +        """Start a fresh authorization attempt for an existing binding."""
+│ +        return await self.call(
+│ +            "accounts.reauthorize",
+│ +            {"account_id": _plain_text(account_id, "account_id")},
+│ +        )
+│ +
+│ +    # --------------------------------------------- optional remote capability
+│ +    async def remote_list(self) -> dict[str, object]:
+│ +        """List owner-scoped remote bindings from the service."""
+│ +        return await self.call("remote.list", {})
+│ +
+│ +    async def remote_revoke(self, binding_id: str) -> dict[str, object]:
+│ +        """Revoke one remote binding through the service's pairing authority."""
+│ +        return await self.call(
+│ +            "remote.revoke",
+│ +            {"binding_id": _plain_text(binding_id, "binding_id")},
+│ +        )
+│ +
+│ +    async def remote_status(self, binding_id: str | None = None) -> dict[str, object]:
+│ +        """Return redacted remote online state, optionally for one binding."""
+│ +        if binding_id is None:
+│ +            return await self.call("remote.status", {})
+│ +        return await self.call(
+│ +            "remote.status",
+│ +            {"binding_id": _plain_text(binding_id, "binding_id")},
+│ +        )
+│ +
+│ +    async def remote_begin_pair(self, channel: str) -> dict[str, object]:
+│ +        """Create a short single-use pairing challenge for one channel."""
+│ +        return await self.call(
+│ +            "remote.begin_pair",
+│ +            {"channel": _plain_text(channel, "channel", max_length=32)},
+│ +        )
+│
+│      async def events(
+│          self,
+│ src/yantra/cli_runtime.py
+│ @@ -66,6 +66,22 @@
+│      async def call(
+│          self, method: str, params: Mapping[str, object] | None = None
+│      ) -> dict[str, object]: ...
+│ +
+│ +    async def accounts_list(self) -> dict[str, object]: ...
+│ +
+│ +    async def accounts_disconnect(self, account_id: str) -> dict[str, object]: ...
+│ +
+│ +    async def accounts_begin_connect(self, provider: str) -> dict[str, object]: ...
+│ +
+│ +    async def accounts_reauthorize(self, account_id: str) -> dict[str, object]: ...
+│ +
+│ +    async def remote_list(self) -> dict[str, object]: ...
+│ +
+│ +    async def remote_revoke(self, binding_id: str) -> dict[str, object]: ...
+│ +
+│ +    async def remote_status(self, binding_id: str | None = None) -> dict[str, object]: ...
+│ +
+│ +    async def remote_begin_pair(self, channel: str) -> dict[str, object]: ...
+│
+│
+│  type ClientConnector = Callable[[], Awaitable[ServiceClient]]
+│ src/yantra/cli_runtime.py
+│ @@ -97,8 +97,8 @@
+│          detail = exc.message if isinstance(exc, (DiscoveryError, RuntimeServiceError)) else str(exc)
+│          raise CliServiceError(
+│              "no runtime service is available "
+│ -            f"({detail}). This command does not start background services; "
+│ -            "start or connect a runtime service first."
+│ +            f"({detail}). This command requires runtime service discovery and "
+│ +            "does not start background services; start or connect a runtime service first."
+│          ) from exc
+│      return cast(ServiceClient, client)
+│
+│ src/yantra/runtime/service/client.py
+│ @@ -58,7 +58,7 @@
+│
+│
+│  def _plain_text(value: str, name: str, *, max_length: int = 128) -> str:
+│ -    if not isinstance(value, str) or not 0 < len(value) <= max_length:
+│ +    if not value or len(value) > max_length:
+│          raise RequestValidationError(f"{name} must be a bounded non-empty string")
+│      return value
+│
+│ src/yantra/runtime/service/server.py
+│ @@ -897,6 +897,7 @@
+│          return {"bindings": [self._binding_summary(binding) for binding in pairing.bindings]}
+│
+│      def _remote_revoke(self, params: Mapping[str, object]) -> dict[str, object]:
+│ +        from yantra.remote.contracts import BindingState
+│          from yantra.remote.pairing import PairingError
+│
+│          pairing = self._require_pairing_service()
+│ @@ -905,11 +906,10 @@
+│              binding = pairing.revoke(binding_id)
+│          except PairingError as exc:
+│              raise RequestValidationError(str(exc)[:512]) from exc
+│ -        state = binding.state.value
+│          return {
+│              "binding_id": binding.binding_id,
+│ -            "state": state,
+│ -            "revoked": state == "REVOKED",
+│ +            "state": binding.state.value,
+│ +            "revoked": binding.state is BindingState.REVOKED,
+│          }
+│
+│      def _remote_status(self, params: Mapping[str, object]) -> dict[str, object]:
+│ tests/unit/test_v1_runtime_service.py
+│ @@ -683,7 +683,7 @@
+│                      bindings = remote_list["bindings"]
+│                      assert isinstance(bindings, list) and len(bindings) == 1
+│                      assert bindings[0]["binding_id"] == confirmed.binding_id
+│ -                    assert bindings[0]["state"] == "ACTIVE"
+│ +                    assert bindings[0]["state"] == "active"
+│
+│                      status = await client.remote_status(confirmed.binding_id)
+│                      assert status["known"] is True
+│ tests/unit/test_v1_runtime_service.py
+│ @@ -687,7 +687,7 @@
+│
+│                      status = await client.remote_status(confirmed.binding_id)
+│                      assert status["known"] is True
+│ -                    assert status["state"] == "ACTIVE"
+│ +                    assert status["state"] == "active"
+│                      assert status["online"] is False
+│
+│                      revoked = await client.remote_revoke(confirmed.binding_id)
+│ tests/unit/test_v1_runtime_service.py
+│ @@ -692,7 +692,7 @@
+│
+│                      revoked = await client.remote_revoke(confirmed.binding_id)
+│                      assert revoked["binding_id"] == confirmed.binding_id
+│ -                    assert revoked["state"] == "REVOKED"
+│ +                    assert revoked["state"] == "revoked"
+│                      status_after = await client.remote_status(confirmed.binding_id)
+│                      assert status_after["state"] == "REVOKED"
+│              finally:
+│ tests/unit/test_v1_runtime_service.py
+│ @@ -694,7 +694,7 @@
+│                      assert revoked["binding_id"] == confirmed.binding_id
+│                      assert revoked["state"] == "revoked"
+│                      status_after = await client.remote_status(confirmed.binding_id)
+│ -                    assert status_after["state"] == "REVOKED"
+│ +                    assert status_after["state"] == "revoked"
+│              finally:
+│                  await service.aclose()
+│      finally:
+│ src/yantra/cli_runtime.py
+│ @@ -280,3 +280,187 @@
+│  def run_async_operation(connect: ClientConnector, operation: ServiceOperation) -> int:
+│      """Entry point used by the synchronous CLI for one service-backed operation."""
+│      return asyncio.run(run_service_operation(connect, operation))
+│ +
+│ +
+│ +def _field_text(value: object, *, max_length: int = 200) -> str | None:
+│ +    """Return bounded printable text for one allowlisted scalar field."""
+│ +    if isinstance(value, bool):
+│ +        return None
+│ +    if isinstance(value, int):
+│ +        return str(value)
+│ +    if isinstance(value, str):
+│ +        cleaned = "".join(
+│ +            char if char.isprintable() and char not in "\r\n\t" else " " for char in value
+│ +        )
+│ +        cleaned = " ".join(cleaned.split())
+│ +        if not cleaned:
+│ +            return None
+│ +        return cleaned[:max_length]
+│ +    return None
+│ +
+│ +
+│ +def _print_authorization_started(result: Mapping[str, object], *, subject: str) -> int:
+│ +    attempt_id = _field_text(result.get("attempt_id"))
+│ +    url = _field_text(result.get("authorization_url"), max_length=2048)
+│ +    expires = _field_text(result.get("expires_at"))
+│ +    if attempt_id is None or url is None:
+│ +        print("Runtime service error: account authorization response is malformed")
+│ +        return 1
+│ +    print(f"{subject} authorization started.")
+│ +    print(f"Attempt: {attempt_id}")
+│ +    print(f"Authorization URL: {url}")
+│ +    if expires is not None:
+│ +        print(f"Expires: {expires}")
+│ +    print(
+│ +        "Open the URL in a browser to authorize; no credentials were accepted on the command line."
+│ +    )
+│ +    return 0
+│ +
+│ +
+│ +async def connect_begin_command(client: ServiceClient, *, provider: str) -> int:
+│ +    """Start account authorization and print only the public URL and attempt id."""
+│ +    result = await client.accounts_begin_connect(provider)
+│ +    return _print_authorization_started(result, subject=f"Account {provider}")
+│ +
+│ +
+│ +async def connect_list_command(client: ServiceClient) -> int:
+│ +    """List connected accounts using an allowlisted scalar projection."""
+│ +    result = await client.accounts_list()
+│ +    raw = result.get("accounts")
+│ +    if not isinstance(raw, list):
+│ +        print("Runtime service error: accounts list is malformed")
+│ +        return 1
+│ +    entries = cast(list[object], raw)
+│ +    if not entries:
+│ +        print("No connected accounts.")
+│ +        return 0
+│ +    for item in entries:
+│ +        if not isinstance(item, dict):
+│ +            print("Runtime service error: account entry is malformed")
+│ +            return 1
+│ +        entry = cast(dict[str, object], item)
+│ +        account_id = _field_text(entry.get("account_id")) or "?"
+│ +        provider = _field_text(entry.get("provider")) or "unknown"
+│ +        status = _field_text(entry.get("status")) or "unknown"
+│ +        alias = _field_text(entry.get("alias")) or "-"
+│ +        email = _field_text(entry.get("display_email")) or "-"
+│ +        print(f"Account: {account_id} provider={provider} status={status} alias={alias} email={email}")
+│ +    return 0
+│ +
+│ +
+│ +async def connect_disconnect_command(client: ServiceClient, *, account_id: str) -> int:
+│ +    """Disconnect one account and report provider revocation state."""
+│ +    result = await client.accounts_disconnect(account_id)
+│ +    if result.get("disconnected") is not True:
+│ +        print("Runtime service error: account disconnect response is malformed")
+│ +        return 1
+│ +    returned = _field_text(result.get("account_id")) or _field_text(account_id) or "?"
+│ … omitted 109 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/cli.py
+│ @@ -20,8 +20,16 @@
+│      approvals_resolve_command,
+│      approvals_show_command,
+│      cancel_command,
+│ +    connect_begin_command,
+│ +    connect_disconnect_command,
+│ +    connect_list_command,
+│ +    connect_reauthorize_command,
+│      connect_service,
+│      events_command,
+│ +    remote_list_command,
+│ +    remote_pair_command,
+│ +    remote_revoke_command,
+│ +    remote_status_command,
+│      run_async_operation,
+│      run_command,
+│      status_command,
+│ src/yantra/cli.py
+│ @@ -307,8 +307,7 @@
+│      return 1
+│
+│
+│ -def _run_tui(args: argparse.Namespace) -> int:
+│ -    if (args.run_id is None) != (args.session is None):
+│ +def _run_tui(args: argparse.Namespace) -> int:    if (args.run_id is None) != (args.session is None):
+│          print("Error: --run-id and --session must be provided together")
+│          return 2
+│
+│ src/yantra/cli.py
+│ @@ -299,15 +299,8 @@
+│      return bool(os.environ.get(variable))
+│
+│
+│ -def _service_not_available(subject: str, detail: str) -> int:
+│ -    print(
+│ -        f"{subject} requires runtime service {detail}; no action taken. "
+│ -        "No credentials were requested or stored."
+│ -    )
+│ -    return 1
+│ -
+│ -
+│ -def _run_tui(args: argparse.Namespace) -> int:    if (args.run_id is None) != (args.session is None):
+│ +def _run_tui(args: argparse.Namespace) -> int:
+│ +    if (args.run_id is None) != (args.session is None):
+│          print("Error: --run-id and --session must be provided together")
+│          return 2
+│
+│ src/yantra/cli.py
+│ @@ -403,15 +403,45 @@
+│              ),
+│          )
+│      if args.command == "connect":
+│ -        return _service_not_available(
+│ -            f"Connect {args.connect_command}", "account authorization support"
+│ +        if args.connect_command in _CONNECT_PROVIDERS:
+│ +            provider = args.connect_command
+│ +            return run_async_operation(
+│ +                connect_service,
+│ +                lambda client: connect_begin_command(client, provider=provider),
+│ +            )
+│ +        if args.connect_command == "list":
+│ +            return run_async_operation(connect_service, connect_list_command)
+│ +        if args.connect_command == "disconnect":
+│ +            account = args.account
+│ +            return run_async_operation(
+│ +                connect_service,
+│ +                lambda client: connect_disconnect_command(client, account_id=account),
+│ +            )
+│ +        account = args.account
+│ +        return run_async_operation(
+│ +            connect_service,
+│ +            lambda client: connect_reauthorize_command(client, account_id=account),
+│          )
+│      if args.command == "remote":
+│          if args.remote_command == "pair":
+│ -            subject = f"Remote pair {args.channel}"
+│ -        else:
+│ -            subject = f"Remote {args.remote_command}"
+│ -        return _service_not_available(subject, "pairing support")
+│ +            channel = args.channel
+│ +            return run_async_operation(
+│ +                connect_service,
+│ +                lambda client: remote_pair_command(client, channel=channel),
+│ +            )
+│ +        if args.remote_command == "list":
+│ +            return run_async_operation(connect_service, remote_list_command)
+│ +        if args.remote_command == "revoke":
+│ +            binding_id = args.binding_id
+│ +            return run_async_operation(
+│ +                connect_service,
+│ +                lambda client: remote_revoke_command(client, binding_id=binding_id),
+│ +            )
+│ +        binding = args.binding_id
+│ +        return run_async_operation(
+│ +            connect_service,
+│ +            lambda client: remote_status_command(client, binding_id=binding),
+│ +        )
+│      if args.command == "tui":
+│          return _run_tui(args)
+│      parser.error("unknown command")
+│ docs/features/cli.md
+│ @@ -79,22 +79,39 @@
+│  ## v1 command catalogue (YANTRA v1 F15)
+│
+│  Status: **Implemented** for `run`, `status`, `cancel`, `events --after/--limit`,
+│ -`approvals list|show|approve|deny` and `tui`. These commands talk to the local
+│ -runtime service through discovery and the authenticated IPC client. They use the
+│ -same client methods as the SDK, so policy and approval behaviour are identical.
+│ -If no service is running, they exit non-zero. They never start a background
+│ -service. Approve/deny requires the proposal digest. No command takes secrets as
+│ -arguments. Events and approvals are printed through a redacting allowlist, never
+│ -as raw payloads.
+│ +`approvals list|show|approve|deny`, `connect …`, `remote …` and `tui`. These
+│ +commands talk to the local runtime service through discovery and the
+│ +authenticated IPC client. They use the same client methods as the SDK, so policy
+│ +and approval behaviour are identical. If no service is running, they exit
+│ +non-zero. They never start a background service. Approve/deny requires the
+│ +proposal digest. No command takes secrets as arguments. Events and approvals are
+│ +printed through a redacting allowlist, never as raw payloads.
+│ +
+│ +`connect` and `remote` require the optional capabilities to be configured on the
+│ +runtime service:
+│ +
+│ +| Command | Runtime service method | Behavior |
+│ +|---|---|---|
+│ +| `yantra connect PROVIDER` | `accounts.begin_connect` | Starts the existing PKCE loopback authorization for a configured provider and prints only the public authorization URL and opaque attempt id. |
+│ +| `yantra connect list` | `accounts.list` | Lists owner-scoped accounts with an allowlisted scalar projection. |
+│ +| `yantra connect disconnect ACCOUNT` | `accounts.disconnect` | Disconnects through the account binding registry, revoking local access, cancelling pending approvals and deleting the stored token record. |
+│ +| `yantra connect reauthorize ACCOUNT` | `accounts.reauthorize` | Starts a fresh authorization URL for an existing account binding. |
+│ +| `yantra remote pair CHANNEL` | `remote.begin_pair` | Creates a short single-use pairing code from the host pairing authority. |
+│ +| `yantra remote list` | `remote.list` | Lists owner-scoped remote bindings. |
+│ +| `yantra remote revoke BINDING` | `remote.revoke` | Revokes through the pairing authority so host revocation callbacks run. |
+│ +| `yantra remote status [BINDING]` | `remote.status` | Shows redacted binding state and offline/online state. |
+│ +
+│ +The runtime service reports an unknown/unconfigured capability as a typed error
+│ +and the CLI exits non-zero with a clear message. Account authorization results
+│ +never include verifier or token material, remote pairing results print only the
+│ +short code, and credentials are never accepted on argv or printed. `connect` and
+│ +`remote` do not implement an in-CLI browser callback listener yet: the CLI
+│ +prints the authorization URL for the user to open.
+│
+│  `doctor` also prints redacted capability readiness: optional extras, storage
+│  mode and service discovery. It makes no network calls and runs no paid
+│  inference.
+│
+│ -**Planned:** `connect …` and `remote …` subcommands are parsed. Until the
+│ -runtime service exposes account-authorization and pairing methods, they report
+│ -that support is not available and exit non-zero.
+│ -
+│  `yantra tui` is a stdlib line-mode interface. It shows run status labels and a
+│  live redacted event stream with cursor reconnect and deduplication. It also
+│  supports approval preview/approve/deny and cancel.
+│ src/yantra/cli_runtime.py
+│ @@ -344,7 +344,10 @@
+│          status = _field_text(entry.get("status")) or "unknown"
+│          alias = _field_text(entry.get("alias")) or "-"
+│          email = _field_text(entry.get("display_email")) or "-"
+│ -        print(f"Account: {account_id} provider={provider} status={status} alias={alias} email={email}")
+│ +        print(
+│ +            f"Account: {account_id} provider={provider} status={status} "
+│ +            f"alias={alias} email={email}"
+│ +        )
+│      return 0
+│
+│
+Recoverable worker timeout after 20 minutes; review partial output before retry.
+
+session_id: local-c4ecd1a6c6632a2e9355f36ed3cd7cce10917a65198166ba201301dbc4350c36
+EXIT=130

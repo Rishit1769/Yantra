@@ -1,0 +1,374 @@
+FORCE lane artifact-persistence--2 fresh session (new lane)
+│ src/yantra/storage/artifact_backup_manifest.py
+│ @@ -0,0 +1,622 @@
+│ +"""Host-privileged verified artifact snapshot manifest (dream_build.md §12.8).
+│ +
+│ +Scope
+│ +-----
+│ +The artifact transaction protocol requires a backup to cover both the database
+│ +and the immutable artifact content it references, and to verify hashes and
+│ +lineage. This module is the manifest half of that requirement:
+│ +
+│ +* a snapshot file is validated offline with the existing
+│ +  :func:`yantra.storage.sqlite_backup.verify_snapshot` primitive, so SQLite
+│ +  integrity, the migration ledger, foreign keys and the recorded row identities
+│ +  are proven before any artifact row is read;
+│ +* every committed *active* artifact reference in that snapshot is decoded with
+│ +  the artifact metadata module's canonical row decoder, which re-derives the
+│ +  immutable evidence digest from the stored columns and the exact normalized
+│ +  content reference. A row that is tombstoned is excluded; a row that no longer
+│ +  matches its own evidence, a malformed content reference or an inconsistent
+│ +  owner/lineage/identity/time/size value fails the whole manifest;
+│ +* the manifest binds the snapshot's SHA-256 to one canonical, versioned,
+│ +  ordered list of entries. Each entry carries only the identity and hash fields
+│ +  needed to verify it: owner, tenant, artifact id, content reference, digest,
+│ +  size, version, registration time and the metadata evidence digest;
+│ +* referenced content is proven through
+│ +  :class:`yantra.storage.artifact_bytes.ArtifactByteReader`, which revalidates
+│ +  the trusted store root and re-hashes the exact bytes at the content address.
+│ +  Absent, truncated or mismatched bytes are a failure, never a skipped entry;
+│ +* byte reads are deduplicated by digest while every distinct owner/tenant
+│ +  reference stays a separate entry, so a shared content blob is hashed once
+│ +  but never collapses two scopes;
+│ +* the scan is bounded: reference count, per-artifact read size and the
+│ +  aggregate distinct-content byte budget are all explicit, and a snapshot whose
+│ +  active reference count exceeds the bound is refused rather than partially
+│ +  read;
+│ +* the snapshot is re-hashed and its file identity re-checked after the scan, so
+│ +  a snapshot that changed while the manifest was being built fails closed.
+│ +
+│ +The produced manifest is private trusted evidence for a backup/restore path. It
+│ +is never disclosed to a model or connector and it deliberately contains no raw
+│ +artifact bytes: the bytes are read, hashed and discarded.
+│ +
+│ +Trust boundary
+│ +--------------
+│ +* This is a host-privileged, store-wide operation. It does not accept a
+│ +  ``Principal`` and performs no per-request authorization; it is only for the
+│ +  trusted backup/restore owner of the host store. Scope identity is carried in
+│ +  every entry so a later restore can bind content back to its owner/tenant.
+│ +* The snapshot path is a host-supplied local file. It is resolved and validated
+│ +  by the existing backup primitive and opened read-only; no path, SQL text or
+│ +  content reference is accepted from a caller, model or request payload.
+│ +* The byte reader is host-supplied and already bound to one verified private
+│ +  store root. Its failures are collapsed into one bounded "not available"
+│ +  outcome; no host path, digest or payload is disclosed in an error message.
+│ +* The manifest digest is a canonical JSON SHA-256 over the snapshot hash, the
+│ +  snapshot size and schema version, the total content evidence and every
+│ +  ordered entry. Recomputing it detects any altered field.
+│ +
+│ +What this module deliberately does not claim
+│ +--------------------------------------------
+│ +* It does not copy, move, encrypt, purge or restore artifact bytes, and it does
+│ +  not produce the database backup itself. Physical backup, purge eligibility
+│ +  and restore admission remain separate units.
+│ +* It does not take a read lease and does not exclude a concurrent writer. A
+│ +  tombstone or purge committed after the snapshot was taken cannot invalidate
+│ +  the snapshot's evidence; reconciling post-backup tombstones belongs to the
+│ +  restore path. Conversely, a purge that removes bytes between the manifest
+│ +  scan and a later restore surfaces as unavailable content.
+│ +* It does not prove that the store root is unmodified after the manifest is
+│ +  produced; verification requires running this module again against the same
+│ +  snapshot and store.
+│ +* It is blocking. Call it from a worker thread.
+│ +* No Windows or non-POSIX host is verified here. The underlying byte reader and
+│ +  backup primitives fail closed where their required host operations are
+│ +  unavailable.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ … omitted 544 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/artifact_backup_manifest.py
+│ @@ -78,7 +78,6 @@
+│  import hashlib
+│  import os
+│  import sqlite3
+│ -import stat as stat_module
+│  from dataclasses import dataclass
+│  from datetime import datetime
+│  from pathlib import Path
+│ src/yantra/storage/artifact_backup_manifest.py
+│ @@ -96,7 +96,7 @@
+│  from yantra.storage.artifact_metadata import (
+│      _SELECT_COLUMNS as _METADATA_COLUMNS,  # pyright: ignore[reportPrivateUsage]
+│      ArtifactMetadataError,
+│ -    ArtifactMetadataIntegrityError,
+│ +    ArtifactMetadataRecord,
+│      ArtifactMetadataState,
+│      _decode_row,  # pyright: ignore[reportPrivateUsage]
+│  )
+│ src/yantra/storage/artifact_backup_manifest.py
+│ @@ -410,7 +410,7 @@
+│      return rows
+│
+│
+│ -def _decode_active_row(row: tuple[object, ...]) -> object:
+│ +def _decode_active_row(row: tuple[object, ...]) -> ArtifactMetadataRecord:
+│      """Decode one row with the canonical metadata decoder and require active."""
+│      try:
+│          record = _decode_row(row)
+│ src/yantra/storage/artifact_backup_manifest.py
+│ @@ -594,13 +594,6 @@
+│          pass
+│
+│
+│ -def _is_regular_file(path: Path) -> bool:
+│ -    try:
+│ -        return stat_module.S_ISREG(path.stat().st_mode)
+│ -    except OSError:
+│ -        return False
+│ -
+│ -
+│  __all__ = [
+│      "ArtifactBackupLimits",
+│      "ArtifactBackupManifest",
+│ tests/unit/test_v1_artifact_backup_manifest.py
+│ @@ -0,0 +1,465 @@
+│ +"""Focused tests for the host-privileged verified artifact snapshot manifest.
+│ +
+│ +Every fixture is a temporary SQLite database created through the real adapter,
+│ +a temporary private artifact store, and a snapshot produced by the verified
+│ +backup primitive. No production database, host-wide path or external effect is
+│ +used. The POSIX-only staging and directory-relative checks fail closed on other
+│ +hosts; this suite records no Windows parity evidence.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import hashlib
+│ +import sqlite3
+│ +from dataclasses import dataclass, replace
+│ +from datetime import UTC, datetime
+│ +from pathlib import Path
+│ +from typing import cast
+│ +from unittest import mock
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification, Lineage, SourceKind
+│ +from yantra.storage.artifact_backup_manifest import (
+│ +    DEFAULT_MAX_REFERENCES,
+│ +    MANIFEST_SCHEMA_VERSION,
+│ +    ArtifactBackupLimits,
+│ +    ArtifactBackupManifest,
+│ +    ArtifactBackupManifestIntegrityError,
+│ +    ArtifactBackupManifestInvalidRequestError,
+│ +    ArtifactBackupManifestLimitExceededError,
+│ +    ArtifactBackupManifestUnavailableError,
+│ +    ArtifactManifestEntry,
+│ +    create_artifact_backup_manifest,
+│ +    verify_artifact_backup_manifest,
+│ +)
+│ +from yantra.storage.artifact_bytes import (
+│ +    ArtifactByteReader,
+│ +    ArtifactByteReceipt,
+│ +    ArtifactByteStager,
+│ +)
+│ +from yantra.storage.artifact_metadata import (
+│ +    ArtifactRegistrationRequest,
+│ +    ArtifactTombstoneReason,
+│ +    ArtifactTombstoneRequest,
+│ +    ensure_artifact_metadata_schema,
+│ +    register_artifact_metadata,
+│ +    tombstone_artifact_metadata,
+│ +)
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +from yantra.storage.sqlite_backup import backup_database, verify_snapshot
+│ +
+│ +SAMPLE = b"yantra verified artifact manifest fixture bytes"
+│ +OTHER = b"yantra second artifact manifest fixture bytes"
+│ +SAMPLE_DIGEST = hashlib.sha256(SAMPLE).hexdigest()
+│ +OTHER_DIGEST = hashlib.sha256(OTHER).hexdigest()
+│ +
+│ +OWNER = UUID("00000000-0000-4000-8000-0000000000a1")
+│ +TENANT = UUID("00000000-0000-4000-8000-0000000000a2")
+│ +OTHER_OWNER = UUID("00000000-0000-4000-8000-0000000000b1")
+│ +OTHER_TENANT = UUID("00000000-0000-4000-8000-0000000000b2")
+│ +INSTANCE = UUID("00000000-0000-4000-8000-0000000000d1")
+│ +
+│ +ARTIFACT_A = UUID("00000000-0000-4000-8000-0000000000c1")
+│ +ARTIFACT_B = UUID("00000000-0000-4000-8000-0000000000c2")
+│ +ARTIFACT_C = UUID("00000000-0000-4000-8000-0000000000c3")
+│ +
+│ +REGISTERED_AT = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│ +TOMBSTONED_AT = datetime(2026, 1, 1, 12, 5, tzinfo=UTC)
+│ +
+│ +
+│ +def principal(*, owner: UUID = OWNER, tenant: UUID = TENANT) -> Principal:
+│ +    return Principal(
+│ +        owner_id=owner,
+│ +        tenant_id=tenant,
+│ +        instance_id=INSTANCE,
+│ … omitted 387 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_artifact_backup_manifest.py
+│ @@ -12,12 +12,13 @@
+│  import asyncio
+│  import hashlib
+│  import sqlite3
+│ +from collections.abc import Iterator
+│  from dataclasses import dataclass, replace
+│  from datetime import UTC, datetime
+│  from pathlib import Path
+│  from typing import cast
+│  from unittest import mock
+│ -from uuid import UUID, uuid4
+│ +from uuid import UUID
+│
+│  import pytest
+│
+│ tests/unit/test_v1_artifact_backup_manifest.py
+│ @@ -189,7 +189,7 @@
+│
+│
+│  @pytest.fixture
+│ -def store(tmp_path: Path) -> Fixture:
+│ +def store(tmp_path: Path) -> Iterator[Fixture]:
+│      fixture = _build(
+│          tmp_path,
+│          (
+│ tests/unit/test_v1_artifact_backup_manifest.py
+│ @@ -421,10 +421,11 @@
+│
+│
+│  def test_aggregate_budget_is_enforced_over_distinct_content(store: Fixture) -> None:
+│ +    ceiling = max(len(SAMPLE), len(OTHER)) + 8
+│      limits = ArtifactBackupLimits(
+│          max_references=DEFAULT_MAX_REFERENCES,
+│ -        max_read_bytes=1024,
+│ -        max_aggregate_bytes=len(SAMPLE) + len(OTHER) - 1,
+│ +        max_read_bytes=ceiling,
+│ +        max_aggregate_bytes=ceiling,
+│      )
+│
+│      with pytest.raises(ArtifactBackupManifestLimitExceededError):
+│ tests/unit/test_v1_artifact_backup_manifest.py
+│ @@ -464,4 +464,5 @@
+│          registered_at=REGISTERED_AT,
+│          evidence_digest="0" * 64,
+│      )
+│ -    assert entry.artifact_id != uuid4()
+│ +    assert entry.artifact_id == ARTIFACT_C
+│ +    assert entry.content_ref.endswith(SAMPLE_DIGEST)
+│ docs/architecture/artifact-backup-manifest.md
+│ @@ -0,0 +1,212 @@
+│ +# Verified Artifact Snapshot Manifest
+│ +
+│ +Status: implemented and tested as a standalone host-privileged primitive. No
+│ +physical backup, no purge, no restore admission and no runtime wiring is
+│ +included.
+│ +
+│ +`yantra.storage.artifact_backup_manifest` implements the manifest half of the
+│ +approved backup requirement (dream_build.md §12.8):
+│ +
+│ +> Backup snapshots DB and referenced immutable artifact manifest, verifies
+│ +> hashes and lineage. Restore in quarantine; merge current revocation/deletion
+│ +> tombstones and post-backup effect evidence ... DB references missing/corrupt
+│ +> bytes are unavailable, not success.
+│ +
+│ +The primitive binds one verified SQLite snapshot to one canonical, versioned,
+│ +ordered manifest of every committed **active** artifact reference in that
+│ +snapshot, and proves the referenced immutable content by SHA-256 and size using
+│ +`ArtifactByteReader`.
+│ +
+│ +## What it proves
+│ +
+│ +1. The snapshot file passes the reviewed offline validation in
+│ +   `yantra.storage.sqlite_backup.verify_snapshot` (`integrity_check`,
+│ +   `foreign_key_check`, migration ledger, table set, event order and row
+│ +   identity), and its ledger is at least migration 4, the version that owns
+│ +   `artifact_metadata`.
+│ +2. Every `active` artifact row decodes through the artifact metadata module's
+│ +   canonical row decoder: the typed lineage, the exact normalized content
+│ +   reference, the digest, size, owner and registration time are re-derived and
+│ +   must match the stored immutable evidence digest. Tombstoned rows are
+│ +   excluded, never replayed.
+│ +3. The snapshot's SHA-256 is bound into the manifest, together with its size and
+│ +   schema version, and the file is re-hashed and its identity re-checked after
+│ +   the scan; a snapshot that changed while the manifest was built fails closed.
+│ +4. Every distinct content digest is read once through
+│ +   `ArtifactByteReader.read_verified`, which revalidates the trusted store root
+│ +   and re-hashes the exact bytes. Absent, truncated or mismatched bytes raise
+│ +   `ArtifactBackupManifestUnavailableError`; they never become a skipped entry.
+│ +5. Distinct owner/tenant references to the same content stay separate manifest
+│ +   entries while the shared blob is hashed once. Deduplication never collapses
+│ +   two scopes.
+│ +6. The manifest digest is a canonical JSON SHA-256 over the snapshot binding,
+│ +   the deduplicated content totals and every ordered entry. Verification
+│ +   re-derives the manifest from the snapshot and requires an exact match.
+│ +
+│ +## Public surface
+│ +
+│ +```python
+│ +from yantra.storage.artifact_backup_manifest import (
+│ +    ArtifactBackupLimits,
+│ +    create_artifact_backup_manifest,
+│ +    verify_artifact_backup_manifest,
+│ +)
+│ +from yantra.storage.artifact_bytes import ArtifactByteReader
+│ +
+│ +with ArtifactByteReader.open("/var/lib/yantra/artifacts") as reader:
+│ +    manifest = create_artifact_backup_manifest(
+│ +        "/var/lib/yantra/yantra.db.snapshot",        # verified snapshot file
+│ +        reader=reader,                                # trusted store root
+│ +        limits=ArtifactBackupLimits(
+│ +            max_references=1_000,                     # bounded scan
+│ +            max_read_bytes=64 * 1024 * 1024,          # per-artifact read limit
+│ +            max_aggregate_bytes=2 * 1024 * 1024 * 1024,  # distinct content budget
+│ +        ),
+│ +    )
+│ +
+│ +    report = verify_artifact_backup_manifest(
+│ +        "/var/lib/yantra/yantra.db.snapshot",
+│ +        manifest,
+│ +        reader=reader,
+│ +    )
+│ +```
+│ +
+│ +`ArtifactBackupManifest` carries:
+│ +
+│ +* `snapshot_sha256`, `snapshot_size_bytes`, `snapshot_schema_version`;
+│ +* `entries`: an ordered tuple of `ArtifactManifestEntry` — `owner_id`,
+│ +  `tenant_id`, `artifact_id`, `content_ref`, `digest`, `size_bytes`, `version`,
+│ … omitted 134 diff line(s) across 1 additional file(s)/section(s)
+Implemented and verified. No commit was made (per brief).
+
+Changed files (only the scoped three)
+- src/yantra/storage/artifact_backup_manifest.py (new)
+  - `ArtifactBackupLimits` (max_references default 1,000 / ceiling 5,000; max_read_bytes default 1 GiB; max_aggregate_bytes default 8 GiB / 1 TiB ceiling)
+  - `ArtifactManifestEntry` (owner, tenant, artifact id, content ref, digest, size, version, registered_at, metadata evidence digest — no bytes, no path)
+  - `ArtifactBackupManifest` (snapshot sha256/size/schema version + ordered entries + deduped content totals + canonical manifest digest)
+  - `ArtifactBackupManifestReport`
+  - `create_artifact_backup_manifest`, `verify_artifact_backup_manifest`
+- tests/unit/test_v1_artifact_backup_manifest.py (new, 18 tests)
+- docs/architecture/artifact-backup-manifest.md (new)
+
+Behavior
+- Snapshot validated through the existing `verify_snapshot` (integrity, FK, ledger, table set, event order, row identity) and must be ledger >= 4.
+- Only `state='active'` rows scanned, bounded by `max_references + 1`; ordered by (owner, tenant, artifact). Tombstones excluded.
+- Each row decoded with the metadata module's canonical row decoder, so the evidence digest, exact normalized content ref, owner/lineage agreement, UTC time, size and version bounds are re-verified; missing/changed/malformed evidence is an integrity failure.
+- Distinct digests read once through `ArtifactByteReader.read_verified`; separate owner/tenant references remain distinct entries. Absent/truncated/mismatched bytes are unavailable, not skipped.
+- Per-artifact read limit and aggregate distinct-content budget enforced before any byte read.
+- Snapshot re-hashed and file identity re-checked after the scan; verification re-derives everything and requires exact equality with the supplied manifest (including its own canonical digest).
+- Errors are typed and payload/path-free.
+
+Verification actually run (macOS arm64, CPython 3.12.15)
+- `uv run pytest tests/unit/test_v1_artifact_backup_manifest.py -q` → 18 passed
+- related suites (`test_v1_artifact_bytes`, `_metadata`, `_read_leases`, `_verified_read`, `test_v1_sqlite_migration_backup`) → 132 passed
+- `uv run ruff check` and `uv run ruff format --check` on both changed Python files → clean
+- `uv run pyright` on the module → 0 errors; full-project `uv run pyright` → 0 errors
+- Full `uv run pytest -q` → 2053 passed, 4 failed — all in other lanes' in-progress files (`tests/unit/test_v1_engine_durable_effects.py`, `tests/unit/test_v1_sqlite_artifact_writer.py`), untouched by this task.
+
+LANE NOTES
+- Assumption: host-privileged, store-wide, no `Principal` (trusted backup/restore owner only). Scope identity is preserved per entry.
+- Assumption: reused `artifact_metadata._decode_row` / `_SELECT_COLUMNS` (private) via `pyright: ignore[reportPrivateUsage]` so the manifest and access path share one canonical evidence implementation; the metadata module was not modified. Ruff splits the private import into its own block — expected.
+- Snapshot-only test fixture builds a genuine v4 DB via `SQLiteStorage.open(artifact_root=...)`, registers metadata with the standalone helpers, then `backup_database`; no dependence on the uncommitted v4 writer adapter.
+- No Windows/Linux parity evidence; byte-store primitives fail closed on unsupported hosts.
+- Remaining: physical content backup/encryption, restore quarantine/reconciliation, purge + writer exclusion, runtime wiring, service manifest.
+
+session_id: local-a64496dc573a75bda5b8f88ccd348bb66ec8a42e3a6cc8fac7cfb926f069b304
+EXIT=0

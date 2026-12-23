@@ -1,0 +1,732 @@
+FORCE lane sqlite-persistence fresh session (previous task failed or was interrupted)
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -1724,6 +1724,18 @@
+│      )
+│
+│
+│ +def read_restore_snapshot_inventory(
+│ +    connection: sqlite3.Connection, *, marker: RestoreQuarantineMarker
+│ +) -> RestoreSnapshotInventory:
+│ +    """Read the restore inventory over an already-open connection.
+│ +
+│ +    Companion modules that already hold a writer lock (for example authorized
+│ +    release) use this to re-derive the inventory inside their own transaction.
+│ +    The caller owns the connection; this function only reads.
+│ +    """
+│ +    return _read_inventory(connection, marker=marker)
+│ +
+│ +
+│  def inspect_restore_effect_inventory(
+│      database: str | os.PathLike[str],
+│  ) -> RestoreSnapshotInventory:
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -2796,6 +2796,7 @@
+│      "inspect_restore_effect_inventory",
+│      "merge_restored_effect_evidence",
+│      "read_effect_disposition",
+│ +    "read_restore_snapshot_inventory",
+│      "reconcile_restored_effect_evidence",
+│      "require_restore_claim_admissible",
+│  ]
+│ src/yantra/storage/sqlite_restore_release.py
+│ @@ -0,0 +1,1086 @@
+│ +"""Explicit host-authorized release of a fully reconciled SQLite restore (§12.8, §13.4).
+│ +
+│ +A verified restore stays quarantined until the host has reconciled every
+│ +external effect, retained claim, revocation and exact artifact deletion. The
+│ +merge modules record that work durably but never remove the marker. This module
+│ +is the one seam that may retire it, and only with an explicit host authorization.
+│ +
+│ +What a release requires
+│ +-----------------------
+│ +* A :class:`RestoreReleaseState` read from the restored file itself. It carries
+│ +  the exact quarantine marker, the exact snapshot inventory digest and a
+│ +  canonical digest over every durable reconciliation row: merge rows, claim
+│ +  invalidations, effect dispositions, generic tombstones and artifact
+│ +  deletions. The host attests that exact state digest.
+│ +* A host-owned :class:`RestoreReleaseAuthority`. It receives the exact marker,
+│ +  inventory and state and returns a :class:`RestoreReleaseAttestation` echoing
+│ +  every one of them, the exact run set, the exact artifact-id set and the exact
+│ +  set of generic revocations the host can prove an existing consumer enforces.
+│ +  An absent authority, a negative verdict, an exception, an expired verdict or
+│ +  an attestation for another marker, inventory, run set, artifact set or
+│ +  revocation set is refused. A :class:`RestoreReleaseState` or a path alone is
+│ +  never enough.
+│ +* Under one ``BEGIN IMMEDIATE`` transaction, the marker, inventory and durable
+│ +  ledger are re-read and must match the attested state digest exactly. Every
+│ +  snapshot run must have a merge row; every unresolved attempt must have its
+│ +  exact durable invalidation; every invalidation must be resolved; every effect
+│ +  disposition must be final; every later-only scope must remain absent from
+│ +  ``sessions``/``runs``; every artifact deletion must still match a tombstoned
+│ +  ``artifact_metadata`` row with the exact version, digest, reference, evidence
+│ +  and tombstone fields; and every generic tombstone must have a declared
+│ +  enforcing consumer. A missing, ambiguous or foreign row refuses the release.
+│ +
+│ +What one release does
+│ +---------------------
+│ +It inserts one durable ``yantra_restore_release`` audit row and then drops the
+│ +``yantra_restore_quarantine`` table in the same transaction, so ordinary opens
+│ +succeed only after the whole commit. A refusal or crash before commit rolls
+│ +back to the unchanged quarantined file: the marker stays readable, no release
+│ +row exists, and every reconciliation row remains. Claim invalidations are never
+│ +deleted, so an old claim stays fenced across the release and every restart.
+│ +
+│ +Limits
+│ +------
+│ +* The marker is cooperative state, not tamper protection: an actor who can
+│ +  rewrite the file can remove it without this module. The durable release row
+│ +  records that a legitimate release happened for cooperative readers.
+│ +* The host authority, clock and artifact store are host wiring. This unit
+│ +  contacts no provider, dispatches no effect, removes no artifact bytes and
+│ +  performs no physical cleanup.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import os
+│ +import re
+│ +import sqlite3
+│ +from dataclasses import dataclass
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from typing import Final, Protocol
+│ +from uuid import UUID
+│ +
+│ +from yantra.core.identity import Principal
+│ +from yantra.storage.artifact_metadata import (
+│ +    ArtifactMetadataError,
+│ +    ArtifactMetadataIntegrityError,
+│ +    ArtifactMetadataNotFound,
+│ +    ArtifactMetadataState,
+│ +    load_artifact_metadata_record,
+│ +)
+│ +from yantra.storage.effect_sql import RecoveryEffectScope
+│ +from yantra.storage.sqlite_restore_quarantine import (
+│ +    QUARANTINE_TABLE,
+│ +    RestoreQuarantineMarker,
+│ +    SQLiteQuarantineMarkerError,
+│ +    read_quarantine_marker,
+│ +)
+│ … omitted 1008 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_restore_release.py
+│ @@ -635,12 +635,12 @@
+│      )
+│      dispositions = {(row.scope.run_id, row.effect_id): row for row in ledger.dispositions}
+│      pending: set[UUID] = {
+│ -        run.scope.run_id: row.effect_id
+│ +        effect_id
+│          for run in inventory.runs
+│          for effect_id in run.effect_ids
+│ -        for row in (dispositions.get((run.scope.run_id, effect_id)),)
+│ -        if row is None or row.disposition == _RECONCILING_DISPOSITION
+│ -    }.values()
+│ +        if (row := dispositions.get((run.scope.run_id, effect_id))) is None
+│ +        or row.disposition == _RECONCILING_DISPOSITION
+│ +    }
+│      pending.update(
+│          row.effect_id for row in ledger.dispositions if row.disposition == _RECONCILING_DISPOSITION
+│      )
+│ src/yantra/storage/sqlite_restore_release.py
+│ @@ -959,8 +959,6 @@
+│      """
+│      path = _validate_path(database)
+│      digest = _require_digest(state_digest, "state digest")
+│ -    inventory = _read_inventory(_open_reader_checked(path), marker=marker) if False else None
+│ -    del inventory  # inventory is re-derived under the writer lock below
+│
+│      connection = _open_writer(path)
+│      try:
+│ src/yantra/storage/sqlite_restore_release.py
+│ @@ -77,29 +77,79 @@
+│      read_quarantine_marker,
+│  )
+│
+│ -# Companion restore modules own these tables and their exact shapes. Re-reading
+│ -# the same ledger under the release lock must use one definition, so the names
+│ -# and shape check are imported rather than duplicated.
+│ -from yantra.storage.sqlite_restore_retained_evidence import (
+│ -    _ARTIFACT_DELETION_TABLE,
+│ -    _CLAIM_TABLE,
+│ -    _DISPOSITION_TABLE,
+│ -    _MERGE_TABLE,
+│ -    _RECONCILING_DISPOSITION,
+│ -    _TOMBSTONE_TABLE,
+│ -    RestoreEvidenceClock,
+│ -    RestoreEvidenceConflict,
+│ -    RestoreEvidenceError,
+│ -    RestoreEvidenceRefused,
+│ -    RestoreRunInventory,
+│ -    RestoreSnapshotInventory,
+│ -    RestoreUnresolvedAttempt,
+│ -    _open_writer,
+│ -    _read_inventory,
+│ -    _require_table_shape,
+│ -    _table_present,
+│ -    _validate_path,
+│ -)
+│ +# Companion restore modules own the reconciliation ledger. Release re-reads the
+│ +# same tables with their exact expected shape; the names and column order are
+│ +# restated here so this module depends only on the public inventory reader.
+│ +_ARTIFACT_DELETION_TABLE: Final = "yantra_restore_artifact_deletion"
+│ +_CLAIM_TABLE: Final = "yantra_restore_claim_invalidation"
+│ +_DISPOSITION_TABLE: Final = "yantra_restore_effect_disposition"
+│ +_MERGE_TABLE: Final = "yantra_restore_evidence_merge"
+│ +_TOMBSTONE_TABLE: Final = "yantra_restore_tombstone"
+│ +_RECONCILING_DISPOSITION: Final = "reconciling"
+│ +
+│ +_TABLE_COLUMNS: Final[dict[str, tuple[str, ...]]] = {
+│ +    _MERGE_TABLE: (
+│ +        "owner_id",
+│ +        "tenant_id",
+│ +        "run_id",
+│ +        "provenance_sha256",
+│ +        "source_schema_version",
+│ +        "marker_digest",
+│ +        "evidence_digest",
+│ +        "outcome_count",
+│ +        "claim_count",
+│ +        "tombstone_count",
+│ +        "disposition_count",
+│ +        "merged_at",
+│ +        "updated_at",
+│ +    ),
+│ +    _CLAIM_TABLE: (
+│ +        "owner_id",
+│ +        "tenant_id",
+│ +        "run_id",
+│ +        "effect_id",
+│ +        "attempt_sequence",
+│ +        "invocation_id",
+│ +        "claim_digest",
+│ +        "classification",
+│ +        "resolved",
+│ +        "evidence_digest",
+│ +        "invalidated_at",
+│ +    ),
+│ +    _TOMBSTONE_TABLE: (
+│ +        "owner_id",
+│ +        "tenant_id",
+│ +        "run_id",
+│ +        "kind",
+│ +        "resource_digest",
+│ +        "tombstone_digest",
+│ +        "revoked_at",
+│ +    ),
+│ +    _DISPOSITION_TABLE: (
+│ +        "owner_id",
+│ +        "tenant_id",
+│ +        "run_id",
+│ … omitted 24 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_restore_release.py
+│ @@ -75,6 +75,13 @@
+│      RestoreQuarantineMarker,
+│      SQLiteQuarantineMarkerError,
+│      read_quarantine_marker,
+│ +)
+│ +from yantra.storage.sqlite_restore_retained_evidence import (
+│ +    RestoreEvidenceClock,
+│ +    RestoreEvidenceError,
+│ +    RestoreRunInventory,
+│ +    RestoreSnapshotInventory,
+│ +    read_restore_snapshot_inventory,
+│  )
+│
+│  # Companion restore modules own the reconciliation ledger. Release re-reads the
+│ src/yantra/storage/sqlite_restore_release.py
+│ @@ -393,6 +393,62 @@
+│          raise RestoreReleaseRefused(f"persisted release {label} is not readable") from exc
+│
+│
+│ +def _validate_path(path: str | os.PathLike[str]) -> Path:
+│ +    raw = os.fspath(path)
+│ +    if not raw or raw == ":memory:" or raw.startswith("file:"):
+│ +        raise RestoreReleaseRefused("restore release requires a local database file path")
+│ +    resolved = Path(raw)
+│ +    if not resolved.exists():
+│ +        raise RestoreReleaseRefused("restore release target does not exist")
+│ +    if os.path.islink(resolved):
+│ +        raise RestoreReleaseRefused("restore release target is a symlink")
+│ +    if not resolved.is_file():
+│ +        raise RestoreReleaseRefused("restore release target is not a regular file")
+│ +    parent = resolved.parent if str(resolved.parent) else Path(".")
+│ +    if parent.is_symlink():
+│ +        raise RestoreReleaseRefused("restore release directory is a symlink")
+│ +    if not parent.is_dir():
+│ +        raise RestoreReleaseRefused("restore release directory does not exist")
+│ +    if os.name == "posix" and parent.stat().st_mode & 0o022:
+│ +        raise RestoreReleaseRefused("restore release directory is group- or world-writable")
+│ +    return resolved.absolute()
+│ +
+│ +
+│ +def _open_writer(path: Path) -> sqlite3.Connection:
+│ +    connection = sqlite3.connect(
+│ +        f"{path.as_uri()}?mode=rw",
+│ +        uri=True,
+│ +        timeout=_BUSY_TIMEOUT_MS / 1000,
+│ +        isolation_level=None,
+│ +    )
+│ +    try:
+│ +        connection.execute("PRAGMA foreign_keys = ON")
+│ +        connection.execute("PRAGMA synchronous = FULL")
+│ +        connection.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+│ +    except sqlite3.Error:
+│ +        connection.close()
+│ +        raise
+│ +    return connection
+│ +
+│ +
+│ +def _table_present(connection: sqlite3.Connection, name: str) -> bool:
+│ +    row = connection.execute(
+│ +        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+│ +    ).fetchone()
+│ +    return row is not None
+│ +
+│ +
+│ +def _require_table_shape(connection: sqlite3.Connection, name: str) -> None:
+│ +    if not _table_present(connection, name):
+│ +        return
+│ +    info = connection.execute(f"PRAGMA table_info({name})").fetchall()
+│ +    names = tuple(str(row[1]).lower() for row in info)
+│ +    if names != _TABLE_COLUMNS[name]:
+│ +        raise RestoreReleaseRefused(
+│ +            "an existing restore ledger table has an unrecognized structure"
+│ +        )
+│ +
+│ +
+│  def _sample_clock(clock: RestoreEvidenceClock) -> datetime:
+│      sample = clock.sample()
+│      if sample.tzinfo is None or sample.utcoffset() != timedelta(0):
+│ src/yantra/storage/sqlite_restore_release.py
+│ @@ -782,7 +782,7 @@
+│          raise RestoreReleaseRefused("restore quarantine marker is not valid") from exc
+│      if marker is None:
+│          raise RestoreReleaseRefused("database is not a quarantined restored snapshot")
+│ -    inventory = _read_inventory(connection, marker=marker)
+│ +    inventory = read_restore_snapshot_inventory(connection, marker=marker)
+│      return _build_state(marker, inventory, _read_ledger(connection))
+│
+│
+│ src/yantra/storage/sqlite_restore_release.py
+│ @@ -1090,7 +1090,9 @@
+│                  raise RestoreReleaseRefused(
+│                      "supplied quarantine marker does not match the durable marker"
+│                  )
+│ -            durable_inventory = _read_inventory(connection, marker=durable_marker)
+│ +            durable_inventory = read_restore_snapshot_inventory(
+│ +                connection, marker=durable_marker
+│ +            )
+│              ledger = _read_ledger(connection)
+│              state = _build_state(durable_marker, durable_inventory, ledger)
+│              if state.digest != digest:
+│ src/yantra/storage/sqlite_restore_release.py
+│ @@ -747,16 +747,26 @@
+│          key=str,
+│      )
+│      dispositions = {(row.scope.run_id, row.effect_id): row for row in ledger.dispositions}
+│ -    pending: set[UUID] = {
+│ -        effect_id
+│ -        for run in inventory.runs
+│ -        for effect_id in run.effect_ids
+│ -        if (row := dispositions.get((run.scope.run_id, effect_id))) is None
+│ -        or row.disposition == _RECONCILING_DISPOSITION
+│ -    }
+│ -    pending.update(
+│ -        row.effect_id for row in ledger.dispositions if row.disposition == _RECONCILING_DISPOSITION
+│ -    )
+│ +    pending: set[UUID] = set()
+│ +    for run in inventory.runs:
+│ +        invalidated = {
+│ +            (row.effect_id, row.attempt_sequence): row
+│ +            for row in ledger.invalidations
+│ +            if row.scope.run_id == run.scope.run_id
+│ +        }
+│ +        for attempt in run.unresolved:
+│ +            if (row := invalidated.get((attempt.effect_id, attempt.attempt_sequence))) is None or (
+│ +                not row.resolved
+│ +            ):
+│ +                pending.add(attempt.effect_id)
+│ +        for effect_id in {row.effect_id for row in invalidated.values()}:
+│ +            if (row := dispositions.get((run.scope.run_id, effect_id))) is None or (
+│ +                row.disposition == _RECONCILING_DISPOSITION
+│ +            ):
+│ +                pending.add(effect_id)
+│ +    for row in ledger.dispositions:
+│ +        if row.disposition == _RECONCILING_DISPOSITION or row.unresolved_attempts != 0:
+│ +            pending.add(row.effect_id)
+│      return RestoreReleaseState(
+│          marker=marker,
+│          inventory=inventory,
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -95,6 +95,13 @@
+│      reconcile_restored_effect_evidence,
+│      require_restore_claim_admissible,
+│  )
+│ +from yantra.storage.sqlite_restore_release import (
+│ +    RestoreReleaseAttestation,
+│ +    RestoreReleaseRefused,
+│ +    RestoreReleaseState,
+│ +    inspect_restore_release_state,
+│ +    release_restored_database,
+│ +)
+│  from yantra.tools.approvals import (
+│      ApprovalDecision,
+│      ApprovalPreview,
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -71,7 +71,9 @@
+│  )
+│  from yantra.storage.sqlite_restore_release import (
+│      RestoreReleaseAttestation,
+│ +    RestoreReleaseAuthority,
+│      RestoreReleaseRefused,
+│ +    RestoreReleaseReport,
+│      RestoreReleaseState,
+│      inspect_restore_release_state,
+│      release_restored_database,
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -1920,23 +1920,17 @@
+│      restore: _Restored,
+│      state: RestoreReleaseState,
+│      *,
+│ -    authority: object | None = None,
+│ +    authority: RestoreReleaseAuthority | None = None,
+│      clock: FixedClock | None = None,
+│ -) -> object:
+│ -    from yantra.storage.sqlite_restore_release import RestoreReleaseReport
+│ -
+│ -    report = release_restored_database(
+│ +) -> RestoreReleaseReport:
+│ +    return release_restored_database(
+│          restore.path,
+│          marker=restore.marker,
+│          principal=_principal(),
+│          state_digest=state.digest,
+│          clock=clock if clock is not None else FixedClock(),
+│ -        authority=(
+│ -            HostReleaseAuthority(state) if authority is None else authority  # type: ignore[arg-type]
+│ -        ),
+│ -    )
+│ -    assert isinstance(report, RestoreReleaseReport)
+│ -    return report
+│ +        authority=HostReleaseAuthority(state) if authority is None else authority,
+│ +    )
+│
+│
+│  def _reconcile_resolved(restore: _Restored, ids: tuple[Ids, ...]) -> RestoreReleaseState:
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -1997,8 +1997,8 @@
+│
+│      report = _release(restore, state)
+│
+│ -    assert report.marker_digest == restore.marker.marker_digest  # type: ignore[attr-defined]
+│ -    assert report.run_count == 2  # type: ignore[attr-defined]
+│ +    assert report.marker_digest == restore.marker.marker_digest
+│ +    assert report.run_count == 2
+│      assert inspect_quarantine_path(str(restore.path)) is None
+│      rows = _release_rows(restore.path)
+│      assert len(rows) == 1
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -2139,7 +2139,7 @@
+│          state,
+│          authority=HostReleaseAuthority(state, enforced_tombstone_digests=(token,)),
+│      )
+│ -    assert report.enforced_tombstone_count == 1  # type: ignore[attr-defined]
+│ +    assert report.enforced_tombstone_count == 1
+│      assert inspect_quarantine_path(str(restore.path)) is None
+│
+│
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -2303,6 +2303,6 @@
+│
+│      released = _release(restore, state)
+│
+│ -    assert released.run_count == 2  # type: ignore[attr-defined]
+│ +    assert released.run_count == 2
+│      assert inspect_quarantine_path(str(restore.path)) is None
+│      _assert_replay_denied(restore.path, LATER, DIGEST_D)
+│ src/yantra/storage/sqlite_restore_release.py
+│ @@ -1040,7 +1040,8 @@
+│          or attestation.enforced_tombstone_digests != state.tombstone_digests
+│      ):
+│          raise RestoreReleaseRefused(
+│ -            "host release authority attested a different state, scope or revocation set"
+│ +            "host release authority attested a different state, run set, artifact set"
+│ +            " or revocation set"
+│          )
+│      valid_until = _require_utc(attestation.valid_until, "authority validity")
+│      if now >= valid_until:
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -2261,7 +2261,7 @@
+│      )
+│      await storage.close()
+│
+│ -    with pytest.raises(RestoreEvidenceRefused):
+│ +    with pytest.raises(RestoreReleaseRefused):
+│          inspect_restore_release_state(source)
+│      assert _release_rows(source) == []
+│
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -2305,4 +2305,4 @@
+│
+│      assert released.run_count == 2
+│      assert inspect_quarantine_path(str(restore.path)) is None
+│ -    _assert_replay_denied(restore.path, LATER, DIGEST_D)
+│ +    _assert_replay_denied(restore.path, LATER, DIGEST_D, sequence=2)
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -2237,9 +2237,9 @@
+│
+│      _execute(
+│          restore.path,
+│ -        "UPDATE artifact_metadata SET state = 'active'"
+│ +        "UPDATE artifact_metadata SET digest = ?"
+│          " WHERE owner_id = ? AND tenant_id = ? AND artifact_id = ?",
+│ -        (str(OWNER), str(TENANT), str(ARTIFACT_A)),
+│ +        ("e" * 64, str(OWNER), str(TENANT), str(ARTIFACT_A)),
+│      )
+│      state = inspect_restore_release_state(restore.path)
+│      with pytest.raises(RestoreReleaseRefused):
+│ docs/architecture/sqlite-backup.md
+│ @@ -175,8 +175,9 @@
+│  * `verify_snapshot` and `backup_database` still read a marked file, and report
+│    it through `SQLiteSnapshotReport.quarantine`. Restoring a backup of a marked
+│    file keeps the original marker.
+│ -* There is no unquarantine operation. A restored store therefore cannot be
+│ -  resumed until authorized reconciliation is implemented.
+│ +* There is no unquarantine switch and no configuration flag. Only the explicit
+│ +  host-authorized release described below retires the marker, and it does so
+│ +  only inside one protected writer transaction over a fully reconciled file.
+│  * The marker is cooperative state, not tamper protection: anyone who can rewrite
+│    the database file can remove it.
+│
+│ docs/architecture/sqlite-backup.md
+│ @@ -336,7 +336,56 @@
+│  session or task metadata, which the restored file does not contain. Nothing
+│  creates those rows, and ordinary opens keep refusing the file.
+│
+│ -## Error taxonomy
+│ +## Authorized release from quarantine
+│ +
+│ +`src/yantra/storage/sqlite_restore_release.py` is the only seam that retires the
+│ +marker. It runs after reconciliation and requires an explicit host decision; a
+│ +path, a reconciliation report or a boolean is never enough.
+│ +
+│ +* `inspect_restore_release_state` reads the quarantined file read-only and
+│ +  returns `RestoreReleaseState`: the exact marker, the exact snapshot inventory,
+│ +  the exact run ids, the applied artifact-deletion ids, the generic revocation
+│ +  tokens, the effects still pending, and a canonical `digest` over every durable
+│ +  merge, invalidation, disposition, tombstone and artifact-deletion row.
+│ +* The host returns a `RestoreReleaseAttestation` from a
+│ +  `RestoreReleaseAuthority`. The verdict must echo the exact state digest,
+│ +  marker digest, provenance, inventory digest, run set and artifact-id set, and
+│ +  must name the complete set of generic revocations an existing consumer can
+│ +  prove it enforces. It also carries `valid_until`. An absent authority, a
+│ +  negative verdict, an exception, an expired verdict or any echoed mismatch is
+│ +  refused, including a revocation the host cannot prove is enforced.
+│ +* Inside one `BEGIN IMMEDIATE` transaction the marker, inventory and whole
+│ +  durable ledger are re-read and must still match the attested state digest.
+│ +  Every snapshot run must have a merge row bound to the same marker; every
+│ +  unresolved attempt must have its exact durable invalidation; every
+│ +  invalidation must be resolved; every effect disposition must be final with
+│ +  zero unresolved attempts; a snapshot run with no effect attempts still needs
+│ +  its merge row; every later-only scope must have at least one resolved
+│ +  invalidation, must be absent from `sessions`/`runs`, and must have no
+│ +  disposition for an effect its claims do not name; no orphan ledger row may
+│ +  exist without a merge record.
+│ +* Every applied artifact deletion is re-proved against the live
+│ +  `artifact_metadata` row: same owner, tenant, id, resulting version, digest,
+│ +  normalized reference, immutable evidence digest, tombstone time and reason.
+│ +  A row that was reactivated or altered refuses the release.
+│ +* On success the transaction inserts one `yantra_restore_release` audit row and
+│ +  drops the `yantra_restore_quarantine` table. Only after that commit can
+│ +  ordinary `SQLiteStorage.open` succeed. A refusal, exception or crash before
+│ +  the commit rolls back: the marker stays readable, no release row exists and
+│ +  every reconciliation row survives.
+│ +* Claim invalidations are never deleted. `require_restore_claim_admissible`
+│ +  and `redeem_effect_claim` keep denying an old restored claim after the
+│ +  release and across every restart, so a released store cannot replay a
+│ +  redeemed or pre-restore claim.
+│ +
+│ +The release is a local host act: it contacts no provider, dispatches no effect,
+│ +removes no artifact bytes and performs no cleanup. The host constructs the
+│ +authority, clock and retained records; this unit only revalidates the durable
+│ +store against them. A store with an effect still awaiting provider evidence or
+│ +review, a generic revocation whose enforcement cannot be proven, or an artifact
+│ +whose metadata no longer matches its deletion remains quarantined.
+│ +
+│ +
+│
+│  | Error | Meaning |
+│  |---|---|
+│ docs/architecture/sqlite-backup.md
+│ @@ -385,7 +385,7 @@
+│  review, a generic revocation whose enforcement cannot be proven, or an artifact
+│  whose metadata no longer matches its deletion remains quarantined.
+│
+│ -
+│ +## Error taxonomy
+│
+│  | Error | Meaning |
+│  |---|---|
+│ docs/architecture/sqlite-backup.md
+│ @@ -226,7 +226,7 @@
+│  and is unaffected.
+│
+│  The authority/source and clock are host wiring; this unit does not choose or
+│ -construct them. Authorized release from quarantine and verified backup rotation
+│ +construct them. Verified backup rotation and host construction of those sources
+│  remain separate units.
+│
+│  ### Whole-snapshot host reconciliation
+│ docs/architecture/sqlite-backup.md
+│ @@ -286,7 +286,8 @@
+│  The report is a statement of what was recorded, not a release: the quarantine
+│  marker is untouched, ordinary opens still fail closed, and an empty
+│  `outstanding` tuple means reconciliation is complete, not that the store may be
+│ -resumed. Authorized release remains a separate unit.
+│ +resumed. Authorized release is a separate, explicitly attested transaction (see
+│ +below) and is not implied by an empty `outstanding` report.
+│
+│  ### Retained artifact deletions
+│
+│ docs/architecture/sqlite-backup.md
+│ @@ -331,7 +331,9 @@
+│  Limits: completeness of the host's revocation/deletion record is attested by the
+│  authority over the exact bundle; this seam cannot independently re-derive the
+│  host's artifact store. Artifact-manifest reconciliation, physical cleanup and
+│ -authorized release remain open. A run created entirely after the backup is
+│ +authorized release is now implemented as the separately attested transaction
+│ +described above; artifact-manifest reconciliation and physical cleanup remain
+│ +open. A run created entirely after the backup is
+│  reconciled only from the typed retained record the host attests: the merge can
+│  fence its claims and keep its effects outstanding, but it cannot prove the run's
+│  session or task metadata, which the restored file does not contain. Nothing
+│ docs/architecture/sqlite-backup.md
+│ @@ -481,26 +481,36 @@
+│  is refused. `tests/unit/test_v1_artifact_metadata.py` covers the exact-digest
+│  compare-and-set and the tombstoned-row read used by that path.
+│
+│ +The same file covers authorized release. A fully reconciled two-run restore
+│ +releases only after an attested state: the marker disappears, the release audit
+│ +row is durable, ordinary opens succeed on repeated restarts, and every restored
+│ +claim remains denied. Release refuses an absent, negative, raising, expired or
+│ +mismatched authority; a state digest from before the last ledger change; an
+│ +effect still `reconciling` or an effect whose disposition was removed; an
+│ +unknown effect row; a generic revocation the host cannot prove is enforced (and
+│ +accepts the same state once it can); an artifact-id set the host did not review
+│ +and an artifact whose metadata no longer matches its deletion; a later-only run
+│ +with no resolved invalidation; and a database that is not quarantined. Every
+│ +refusal leaves the marker readable, creates no release row and preserves the
+│ +claim invalidations.
+│ +
+│  ## Remaining work
+│
+│  * lifecycle wiring beyond the pre-migration snapshot: restore rehearsal and
+│ -  authorized release from quarantine, plus host construction of the retained
+│ -  evidence authority and clock used by the merge seam;
+│ +  host construction of the release authority, retained-evidence authority and
+│ +  clocks used by the reconciliation and release seams;
+│  * backup rotation, scheduling, retention and expiry, with an explicit
+│    limitation statement for expired backups;
+│  * snapshot encryption and key management;
+│  * artifact manifest and hash references alongside the database snapshot;
+│ -* effect reconciliation and resumption after a merge: the merge records
+│ -  dispositions, invalidations and post-backup evidence across the whole restored
+│ -  snapshot, but nothing acts on them and nothing can resume the store;
+│ -  authorized release, artifact-manifest merging and host wiring of the
+│ -  reconciliation authority remain open;
+│ +* resumption policy after a release: release proves reconciliation and retires
+│ +  quarantine, but how a host chooses to resume runs, and how it re-provisions or
+│ +  retires later-only runs, remains host policy outside this seam; host wiring of
+│ +  the reconciliation authority, artifact-manifest merging and physical cleanup
+│ +  of revoked bytes remain open;
+│  * later-only runs are reconciled as retained claims only: their session/task
+│    metadata does not exist in the restored file and this unit never fabricates
+│ -  it, so how such a run is re-provisioned or retired remains host policy outside
+│ -  this seam. Exact artifact deletions are applied from the whole-snapshot
+│ -  bundle; physical cleanup of revoked bytes and artifact-manifest reconciliation
+│ -  remain open;
+│ +  it. Exact artifact deletions are applied from the whole-snapshot bundle;
+│  * dedicated Windows and Linux verification.
+│
+│  Backup copying has a 30-second watchdog between SQLite page batches. Publication rejects an existing database or journal sidecar at the destination. Restore requires a self-contained snapshot and checks that its source digest stays unchanged during copying.
+│ src/yantra/storage/sqlite_restore_release.py
+│ @@ -927,10 +927,28 @@
+│              raise RestoreReleaseRefused(
+│                  "a restored claim invalidation is not final; quarantine is preserved"
+│              )
+│ -    if invalidations and disposition_effects != invalidation_effects:
+│ +    if disposition_effects != invalidation_effects:
+│ +        if disposition_effects - invalidation_effects:
+│ +            raise RestoreReleaseRefused(
+│ +                "restore ledger holds a disposition for an unknown effect"
+│ +            )
+│          raise RestoreReleaseRefused(
+│              "restore ledger holds an effect with an invalidated claim but no final disposition"
+│          )
+│ +    by_effect: dict[UUID, list[str]] = {}
+│ +    for row in invalidations:
+│ +        if row.classification not in _FINAL_DISPOSITIONS:
+│ +            raise RestoreReleaseRefused(
+│ +                "a restored claim invalidation has an ambiguous classification"
+│ +            )
+│ +        by_effect.setdefault(row.effect_id, []).append(row.classification)
+│ +    by_disposition = {row.effect_id: row for row in dispositions}
+│ +    for effect_id, classes in by_effect.items():
+│ +        expected = _conservative_disposition(classes)
+│ +        if by_disposition[effect_id].disposition != expected:
+│ +            raise RestoreReleaseConflict(
+│ +                "a restored effect disposition does not match its invalidated claims"
+│ +            )
+│      if not later_only:
+│          persisted = {(row.effect_id, row.attempt_sequence): row for row in invalidations}
+│          for attempt in run.unresolved:
+│ src/yantra/storage/sqlite_restore_release.py
+│ @@ -460,6 +460,17 @@
+│      return f"{kind}:{resource_digest}:{tombstone_digest}"
+│
+│
+│ +def _conservative_disposition(classes: list[str]) -> str:
+│ +    """Re-derive the same conservative effect disposition the merge records."""
+│ +    if "confirmed" in classes:
+│ +        return "confirmed"
+│ +    if "partial" in classes:
+│ +        return "partial"
+│ +    if "failed" in classes:
+│ +        return "failed"
+│ +    return "no_external_request"
+│ +
+│ +
+│  def _artifact_digest(ledger: _Ledger) -> str:
+│      """Canonical digest over every artifact-deletion row (owner/tenant wide)."""
+│      parts: list[str] = ["yantra-restore-artifact-deletions"]
+│ tests/unit/test_v1_sqlite_restore_host_reconciliation.py
+│ @@ -72,6 +72,7 @@
+│  from yantra.storage.sqlite_restore_release import (
+│      RestoreReleaseAttestation,
+│      RestoreReleaseAuthority,
+│ +    RestoreReleaseConflict,
+│      RestoreReleaseRefused,
+│      RestoreReleaseReport,
+│      RestoreReleaseState,
+│ src/yantra/storage/sqlite_restore_release.py
+│ @@ -918,6 +918,16 @@
+│              raise RestoreReleaseConflict(
+│                  "a later-only restore scope now exists in the restored snapshot"
+│              )
+│ +    else:
+│ +        row = connection.execute(
+│ +            "SELECT 1 FROM runs AS r JOIN sessions AS s ON s.session_id = r.session_id"
+│ +            " WHERE r.run_id = ? AND s.owner_id = ? AND s.tenant_id = ?",
+│ +            (str(scope.run_id), str(scope.owner_id), str(scope.tenant_id)),
+│ +        ).fetchone()
+│ +        if row is None:
+│ +            raise RestoreReleaseRefused(
+│ +                "a restored run is no longer present in its authenticated scope"
+│ +            )
+│      disposition_effects = {row.effect_id for row in dispositions}
+│      if not disposition_effects <= expected_effects:
+│          raise RestoreReleaseRefused("restore ledger holds a disposition for an unknown effect")
+Recoverable worker timeout after 20 minutes; review partial output before retry.
+
+session_id: local-812944af9040cc0f12d7fb8469628efd2ebdb6ba84c3e6dab193c55f799b625f
+EXIT=130

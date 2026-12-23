@@ -1,0 +1,534 @@
+FORCE lane runtime-host fresh session (context limit)
+│ src/yantra/runtime/recovery.py
+│ @@ -0,0 +1,881 @@
+│ +"""Bounded safe-checkpoint metadata and pure recovery admission (§13.1-13.3).
+│ +
+│ +Implements the declarative half of dream_build.md 13.1 and the recovery row of
+│ +13.2-13.3:
+│ +
+│ +* :class:`RetainedCheckpoint` is the canonical, immutable set of facts a safe
+│ +  boundary retains: the definition identity and digest, owner/tenant/session,
+│ +  run and task, committed state version and event cursor, permitted observation
+│ +  references and the remaining budget. It has no field for a partial model
+│ +  stream, a message buffer, a credential or any other raw content, so a
+│ +  checkpoint can never smuggle unfinished output into recovery.
+│ +* :class:`RecoveryAuthority` carries the host-verified *current* definition and
+│ +  policy identity; :class:`ApprovalEvidence` and :class:`EffectAttemptEvidence`
+│ +  carry the trusted current approval decisions and the reconciled outcome of
+│ +  every external attempt.
+│ +* :func:`propose_recovery` is pure. It compares the persisted
+│ +  :class:`~yantra.storage.transitions.TransitionCheckpoint` with the canonical
+│ +  retained metadata, verifies scope, current authority, approvals, effects,
+│ +  required evidence and the new allocation, and returns a
+│ +  :class:`RecoveryProposal` for an explicitly new linked run.
+│ +
+│ +A terminal run is never reopened: the proposal always names a caller-supplied
+│ +``new_run_id`` distinct from the original run and records
+│ +``reopens_original=False``. Restoration of state, automatic approval replay,
+│ +provider reconciliation implementation, persistent schema changes, engine
+│ +wiring and dispatch remain outside this module.
+│ +
+│ +Every refusal is typed. Denials raise a :class:`RecoveryError` subclass;
+│ +missing retained evidence raises :class:`RecoveryUserInputRequired`, which
+│ +:attr:`RecoveryError.holds_for_user_input` marks as a hold rather than a
+│ +denial.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import re
+│ +from datetime import UTC, datetime
+│ +from decimal import Decimal
+│ +from enum import StrEnum
+│ +from typing import Annotated, Final
+│ +from uuid import UUID
+│ +
+│ +from pydantic import (
+│ +    BaseModel,
+│ +    ConfigDict,
+│ +    Field,
+│ +    JsonValue,
+│ +    field_validator,
+│ +    model_validator,
+│ +)
+│ +
+│ +from yantra.core.errors import YantraError
+│ +from yantra.core.identity import BoundedIdentifier, Principal
+│ +from yantra.core.serialization import canonical_json_digest
+│ +from yantra.core.states import RunState, is_terminal_state
+│ +from yantra.runtime.admission import DIMENSIONS, ResourceVector
+│ +from yantra.storage.transitions import TransitionCheckpoint
+│ +
+│ +# Versioned payload contract covered by every retained-metadata digest.
+│ +SAFE_CHECKPOINT_SCHEMA_VERSION: Final = "yantra.safe-checkpoint.v1"
+│ +# Versioned payload contract covered by the proposal digest.
+│ +RECOVERY_PROPOSAL_SCHEMA_VERSION: Final = "yantra.recovery-proposal.v1"
+│ +
+│ +MAX_OBSERVATION_REFS: Final = 256
+│ +MAX_REQUIRED_EVIDENCE: Final = 256
+│ +MAX_APPROVALS: Final = 64
+│ +MAX_EFFECT_ATTEMPTS: Final = 256
+│ +MAX_EVIDENCE_REFS: Final = 256
+│ +
+│ +_SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+│ +# Same scheme-prefixed opaque reference grammar as the transition contract:
+│ +# no whitespace, no absolute path, never interpreted by this module.
+│ +_OPAQUE_REFERENCE_PATTERN: Final = r"^[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9_.:/-]{1,479}$"
+│ +
+│ +OpaqueReference = Annotated[
+│ +    str, Field(min_length=3, max_length=512, pattern=_OPAQUE_REFERENCE_PATTERN)
+│ +]
+│ +Sha256Digest = Annotated[str, Field(pattern=_SHA256_HEX.pattern)]
+│ … omitted 803 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/recovery.py
+│ @@ -76,8 +76,6 @@
+│      str, Field(min_length=3, max_length=512, pattern=_OPAQUE_REFERENCE_PATTERN)
+│  ]
+│  Sha256Digest = Annotated[str, Field(pattern=_SHA256_HEX.pattern)]
+│ -
+│ -_BOUNDED_INT = Field(strict=True, ge=0, le=2**63 - 1)
+│
+│
+│  class RecoveryError(YantraError):
+│ src/yantra/runtime/recovery.py
+│ @@ -269,59 +269,69 @@
+│              raise ValueError("cost_usd exceeds the supported amount or precision")
+│          return value
+│
+│ -    def terms(self) -> dict[str, int | Decimal | None]:
+│ -        """Return every term keyed by the canonical budget dimension name."""
+│ -        return {"tokens": self.tokens, "cost_usd": self.cost_usd, **self.resources.to_mapping()}
+│ +    def _known_terms(self) -> dict[str, int | Decimal]:
+│ +        """Return the terms that were retained or allocated, keyed by dimension."""
+│ +        terms: dict[str, int | Decimal] = dict(self.resources.to_mapping())
+│ +        if self.tokens is not None:
+│ +            terms["tokens"] = self.tokens
+│ +        if self.cost_usd is not None:
+│ +            terms["cost_usd"] = self.cost_usd
+│ +        return terms
+│
+│      @property
+│      def is_positive(self) -> bool:
+│          """Return whether any term is greater than zero."""
+│ -        return any(value is not None and value > 0 for value in self.terms().values())
+│ +        return any(value > 0 for value in self._known_terms().values())
+│
+│      def exceeds(self, limit: BudgetEnvelope) -> tuple[str, ...]:
+│          """Return dimensions where this known term is greater than a known limit."""
+│ -        mine = self.terms()
+│ -        theirs = limit.terms()
+│ +        mine = self._known_terms()
+│ +        theirs = limit._known_terms()
+│          return tuple(
+│              name
+│              for name in _BUDGET_DIMENSIONS
+│ -            if mine[name] is not None
+│ -            and theirs[name] is not None
+│ -            and mine[name] > theirs[name]
+│ +            if name in mine and name in theirs and mine[name] > theirs[name]
+│          )
+│
+│      def unverified(self, limit: BudgetEnvelope) -> tuple[str, ...]:
+│          """Return dimensions with a positive term whose limit was not retained."""
+│ -        mine = self.terms()
+│ -        theirs = limit.terms()
+│ +        mine = self._known_terms()
+│ +        theirs = limit._known_terms()
+│          return tuple(
+│              name
+│              for name in _BUDGET_DIMENSIONS
+│ -            if mine[name] is not None and mine[name] > 0 and theirs[name] is None
+│ +            if name in mine and mine[name] > 0 and name not in theirs
+│          )
+│
+│      def remaining_after(self, allocation: BudgetEnvelope) -> BudgetEnvelope:
+│          """Return this envelope minus an allocation that already fits."""
+│ -        mine = self.terms()
+│ -        theirs = allocation.terms()
+│ -
+│ -        def left(name: str) -> int | Decimal | None:
+│ -            current = mine[name]
+│ -            if current is None:
+│ -                return None
+│ -            spent = theirs[name]
+│ -            return current if spent is None else current - spent
+│ -
+│ +        resources = {
+│ +            name: current - allocated
+│ +            for name, current, allocated in zip(
+│ +                DIMENSIONS,
+│ +                self.resources.to_mapping().values(),
+│ +                allocation.resources.to_mapping().values(),
+│ +                strict=True,
+│ +            )
+│ +        }
+│ +        tokens = (
+│ +            None
+│ +            if self.tokens is None
+│ +            else self.tokens - (0 if allocation.tokens is None else allocation.tokens)
+│ +        )
+│ +        cost_usd = (
+│ +            None
+│ +            if self.cost_usd is None
+│ … omitted 17 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/recovery.py
+│ @@ -37,7 +37,7 @@
+│  from datetime import UTC, datetime
+│  from decimal import Decimal
+│  from enum import StrEnum
+│ -from typing import Annotated, Final
+│ +from typing import Annotated, Final, cast
+│  from uuid import UUID
+│
+│  from pydantic import (
+│ src/yantra/runtime/recovery.py
+│ @@ -421,8 +421,8 @@
+│      run_id: UUID
+│      task_id: UUID
+│      state: RunState
+│ -    state_version: int = _BOUNDED_INT
+│ -    event_cursor: int = _BOUNDED_INT
+│ +    state_version: int = Field(strict=True, ge=0, le=2**63 - 1)
+│ +    event_cursor: int = Field(strict=True, ge=0, le=2**63 - 1)
+│      definition_id: BoundedIdentifier
+│      definition_digest: Sha256Digest
+│      policy_ref: BoundedIdentifier
+│ src/yantra/runtime/recovery.py
+│ @@ -577,8 +577,8 @@
+│      task_id: UUID
+│      checkpoint_id: UUID
+│      source_state: RunState
+│ -    source_state_version: int = _BOUNDED_INT
+│ -    event_cursor: int = _BOUNDED_INT
+│ +    source_state_version: int = Field(strict=True, ge=0, le=2**63 - 1)
+│ +    event_cursor: int = Field(strict=True, ge=0, le=2**63 - 1)
+│      definition_id: BoundedIdentifier
+│      definition_digest: Sha256Digest
+│      policy_ref: BoundedIdentifier
+│ src/yantra/runtime/recovery.py
+│ @@ -322,7 +322,8 @@
+│          cost_usd = (
+│              None
+│              if self.cost_usd is None
+│ -            else self.cost_usd - (Decimal("0") if allocation.cost_usd is None else allocation.cost_usd)
+│ +            else self.cost_usd
+│ +            - (Decimal("0") if allocation.cost_usd is None else allocation.cost_usd)
+│          )
+│          return BudgetEnvelope(
+│              resources=ResourceVector(**resources), tokens=tokens, cost_usd=cost_usd
+│ tests/unit/test_v1_safe_recovery.py
+│ @@ -0,0 +1,524 @@
+│ +"""Focused tests for safe-checkpoint recovery admission (§13.1-13.3).
+│ +
+│ +Each test builds canonical retained metadata and the persisted transition
+│ +checkpoint that would carry its digest, then exercises one refusal path or the
+│ +linked proposal. No storage is opened: recovery admission is pure.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +from datetime import UTC, datetime, timedelta
+│ +from decimal import Decimal
+│ +from typing import Any
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.states import RunState
+│ +from yantra.runtime.admission import ResourceVector
+│ +from yantra.runtime.recovery import (
+│ +    ApprovalEvidence,
+│ +    ApprovalRejection,
+│ +    ApprovalStatus,
+│ +    BudgetEnvelope,
+│ +    EffectAttemptEvidence,
+│ +    EffectDisposition,
+│ +    ObservationKind,
+│ +    ObservationRef,
+│ +    RecoveryApprovalError,
+│ +    RecoveryAuthority,
+│ +    RecoveryBudgetError,
+│ +    RecoveryCheckpointIntegrityError,
+│ +    RecoveryCheckpointStateError,
+│ +    RecoveryDefinitionDriftError,
+│ +    RecoveryPolicyDriftError,
+│ +    RecoveryRequest,
+│ +    RecoveryScopeDeniedError,
+│ +    RecoveryUnresolvedEffectError,
+│ +    RecoveryUserInputRequired,
+│ +    RetainedCheckpoint,
+│ +    propose_recovery,
+│ +)
+│ +from yantra.storage.transitions import TransitionCheckpoint
+│ +
+│ +NOW = datetime(2026, 3, 1, 12, 0, tzinfo=UTC)
+│ +OWNER_ID = UUID("11111111-1111-4111-8111-111111111111")
+│ +TENANT_ID = UUID("22222222-2222-4222-8222-222222222222")
+│ +SESSION_ID = UUID("33333333-3333-4333-8333-333333333333")
+│ +RUN_ID = UUID("44444444-4444-4444-8444-444444444444")
+│ +TASK_ID = UUID("55555555-5555-4555-8555-555555555555")
+│ +CHECKPOINT_ID = UUID("66666666-6666-4666-8666-666666666666")
+│ +APPROVAL_ID = UUID("77777777-7777-4777-8777-777777777777")
+│ +EVIDENCE_REF = "event:run-4/step-9"
+│ +APPROVAL_SCOPE = "a" * 64
+│ +DEFINITION_DIGEST = "b" * 64
+│ +POLICY_DIGEST = "c" * 64
+│ +OTHER_DEFINITION_DIGEST = "d" * 64
+│ +OTHER_POLICY_DIGEST = "e" * 64
+│ +
+│ +
+│ +def _principal(*, owner_id: UUID = OWNER_ID, tenant_id: UUID = TENANT_ID) -> Principal:
+│ +    return Principal(
+│ +        owner_id=owner_id,
+│ +        tenant_id=tenant_id,
+│ +        instance_id=uuid4(),
+│ +        channel="test",
+│ +        policy_ref="test:none",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +    )
+│ +
+│ +
+│ +def _retained(**updates: Any) -> RetainedCheckpoint:
+│ +    base = RetainedCheckpoint(
+│ +        checkpoint_id=CHECKPOINT_ID,
+│ +        owner_id=OWNER_ID,
+│ +        tenant_id=TENANT_ID,
+│ … omitted 446 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_safe_recovery.py
+│ @@ -279,14 +279,13 @@
+│
+│  def test_checkpoint_rejects_stream_buffers_and_message_content() -> None:
+│      with pytest.raises(ValidationError):
+│ -        RetainedCheckpoint(
+│ -            **{
+│ -                **_retained().model_dump(),
+│ -                "partial_stream": "unfinished model output",
+│ -            }
+│ +        RetainedCheckpoint.model_validate(
+│ +            {**_retained().model_dump(), "partial_stream": "unfinished model output"}
+│          )
+│      with pytest.raises(ValidationError):
+│ -        RetainedCheckpoint(**{**_retained().model_dump(), "messages": [{"role": "assistant"}]})
+│ +        RetainedCheckpoint.model_validate(
+│ +            {**_retained().model_dump(), "messages": [{"role": "assistant"}]}
+│ +        )
+│
+│
+│  def test_observation_reference_rejects_raw_content() -> None:
+│ tests/unit/test_v1_safe_recovery.py
+│ @@ -295,8 +295,8 @@
+│
+│  def test_required_evidence_must_be_a_permitted_observation() -> None:
+│      with pytest.raises(ValidationError):
+│ -        RetainedCheckpoint(
+│ -            **{
+│ +        RetainedCheckpoint.model_validate(
+│ +            {
+│                  **_retained().model_dump(),
+│                  "required_evidence": ("receipt:never-permitted",),
+│              }
+│ tests/unit/test_v1_safe_recovery.py
+│ @@ -510,7 +510,9 @@
+│
+│  def test_retained_checkpoint_rejects_terminal_state() -> None:
+│      with pytest.raises(ValidationError):
+│ -        RetainedCheckpoint(**{**_retained().model_dump(), "state": RunState.FAILED.value})
+│ +        RetainedCheckpoint.model_validate(
+│ +            {**_retained().model_dump(), "state": RunState.FAILED.value}
+│ +        )
+│
+│
+│  def test_retained_digest_is_stable_across_equivalent_spellings() -> None:
+│ tests/unit/test_v1_safe_recovery.py
+│ @@ -519,11 +519,12 @@
+│          )
+│
+│
+│ -def test_retained_digest_is_stable_across_equivalent_spellings() -> None:
+│ -    retained = _retained()
+│ -    other = _retained()
+│ -
+│ -    assert retained.metadata_digest == other.metadata_digest
+│ -    assert hashlib.sha256(retained.metadata_digest.encode()).hexdigest() == (
+│ -        hashlib.sha256(other.metadata_digest.encode()).hexdigest()
+│ -    )
+│ +def test_retained_digest_normalizes_timestamp_spelling() -> None:
+│ +    plus_two = timezone(timedelta(hours=2))
+│ +    retained = _retained()
+│ +    other_offset = retained.model_copy(
+│ +        update={"committed_at": retained.committed_at.astimezone(plus_two)}
+│ +    )
+│ +
+│ +    assert other_offset.committed_at == retained.committed_at
+│ +    assert other_offset.metadata_digest == retained.metadata_digest
+│ tests/unit/test_v1_safe_recovery.py
+│ @@ -8,7 +8,7 @@
+│  from __future__ import annotations
+│
+│  import hashlib
+│ -from datetime import UTC, datetime, timedelta
+│ +from datetime import UTC, datetime, timedelta, timezone
+│  from decimal import Decimal
+│  from typing import Any
+│  from uuid import UUID, uuid4
+│ tests/unit/test_v1_safe_recovery.py
+│ @@ -7,7 +7,7 @@
+│
+│  from __future__ import annotations
+│
+│ -import hashlib
+│ +import hashlib  # noqa: F401 - retained-digest invariants are asserted via recovery
+│  from datetime import UTC, datetime, timedelta, timezone
+│  from decimal import Decimal
+│  from typing import Any
+│ tests/unit/test_v1_safe_recovery.py
+│ @@ -7,7 +7,6 @@
+│
+│  from __future__ import annotations
+│
+│ -import hashlib  # noqa: F401 - retained-digest invariants are asserted via recovery
+│  from datetime import UTC, datetime, timedelta, timezone
+│  from decimal import Decimal
+│  from typing import Any
+│ docs/architecture/safe-checkpoint-recovery.md
+│ @@ -0,0 +1,140 @@
+│ +# Safe Checkpoint and Recovery Admission
+│ +
+│ +dream_build.md 13.1 requires recovery to load a committed safe checkpoint,
+│ +validate the definition, policy and owner, inspect unresolved external attempts,
+│ +reconcile or mark the outcome unknown, and resume from observations with
+│ +remaining budget. 13.2 adds that an expired or revoked approval never
+│ +dispatches, and that a terminal failed/unknown run is never reopened: a new
+│ +recovery attempt links to it and carries explicitly allocated budget.
+│ +
+│ +`yantra.runtime.recovery` implements the declarative half of that flow. It is
+│ +pure: it opens no storage, starts no provider or tool, writes no schema and
+│ +never dispatches. It compares one persisted
+│ +[`TransitionCheckpoint`](persistence-transition-contract.md) with canonical
+│ +retained metadata and returns either a linked `RecoveryProposal` or a typed
+│ +refusal.
+│ +
+│ +Status: implemented and unit-tested (`tests/unit/test_v1_safe_recovery.py`).
+│ +Restoration of state, automatic approval replay, provider reconciliation
+│ +implementation, checkpoint emission by the engine and new-run dispatch are not
+│ +part of this module.
+│ +
+│ +## Trust sources
+│ +
+│ +The caller supplies every input; the module never infers one. Documented sources:
+│ +
+│ +| Input | Trusted source |
+│ +| --- | --- |
+│ +| `checkpoint` | The row returned by `HostStorage.get_checkpoint` bound to the authenticated `Principal`. A checkpoint from another principal or session cannot be read. |
+│ +| `retained` | Canonical `RetainedCheckpoint` metadata written by the committing transition writer in the same atomic commit that stored the checkpoint digest. It is derived from persisted facts, never from model output. |
+│ +| `authority` | The host's verified current definition and policy identity (the same authority the runtime uses at admission). |
+│ +| `approvals` | The approval journal's current decision for each required approval, including its exact scope digest and expiry. |
+│ +| `effects` | Reconciled attempt outcomes from the trusted effect executor, provider receipts/idempotency evidence, or explicit human review. An unreconciled attempt is `unknown`/`unreconciled`, never assumed successful. |
+│ +| `retained_evidence` | The set of opaque references the trusted store still retains. A required reference absent from it means the evidence is gone. |
+│ +| `original_state` | The committed run state read from persistence. |
+│ +
+│ +Model output, prompt text, tool arguments and credentials are never accepted as
+│ +evidence. The checkpoint contract has no field for them.
+│ +
+│ +## Retained checkpoint metadata
+│ +
+│ +`RetainedCheckpoint` is immutable (`extra="forbid"`, `frozen=True`) and bounded:
+│ +
+│ +- owner, tenant, session, run and task identifiers;
+│ +- the nonterminal run state, committed `state_version` and `event_cursor`;
+│ +- immutable definition identity and SHA-256 digest;
+│ +- policy reference and SHA-256 digest;
+│ +- an optional scheme-prefixed `state_ref` matching the persisted checkpoint;
+│ +- up to 256 permitted observation references (`event`, `artifact`, `receipt`,
+│ +  `observation`, `memory`), each an opaque scheme-prefixed reference with an
+│ +  optional digest — never the referenced content;
+│ +- up to 256 required evidence references, which must be a subset of the
+│ +  permitted observations;
+│ +- up to 64 approval records with exact scope digest, status and expiry;
+│ +- the remaining budget: `ResourceVector` plus optional token and USD terms;
+│ +- the commit instant, normalized to UTC.
+│ +
+│ +There is deliberately no field for a partial model stream, message history,
+│ +tool arguments, secret values or provider payloads. Constructing one with such
+│ +a field is a validation error, so an in-flight model call can never be recorded
+│ +as completed content.
+│ +
+│ +`metadata_digest` is the SHA-256 digest over the canonical JSON encoding of the
+│ +whole document under `yantra.safe-checkpoint.v1`. Every committing writer must
+│ +store exactly this value as the persisted checkpoint `digest`; anything else is
+│ +treated as tampering.
+│ +
+│ +## Admission
+│ +
+│ +`propose_recovery(request) -> RecoveryProposal` evaluates in this fixed order.
+│ +All refusals are typed errors carrying a stable `code`.
+│ +
+│ +1. `RecoveryScopeDeniedError` — the owner/tenant does not match the
+│ +   authenticated principal, or the checkpoint belongs to another run or has a
+│ +   different checkpoint identifier.
+│ +2. `RecoveryCheckpointIntegrityError` — persisted `state_version`,
+│ +   `event_cursor`, `state_ref` or `digest` disagrees with the canonical retained
+│ +   metadata.
+│ +3. `RecoveryCheckpointStateError` — the original run is still active (fence and
+│ … omitted 62 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/recovery.py
+│ @@ -650,10 +650,12 @@
+│      available = set(request.retained_evidence)
+│      observations = tuple(item for item in retained.observations if item.ref in available)
+│      unavailable = tuple(item.ref for item in retained.observations if item.ref not in available)
+│ +    required_approvals = {item.approval_id for item in retained.approvals}
+│      approvals = tuple(
+│          evidence.approval_id
+│          for evidence in request.approvals
+│ -        if evidence.status is ApprovalStatus.GRANTED
+│ +        if evidence.approval_id in required_approvals
+│ +        and evidence.status is ApprovalStatus.GRANTED
+│      )
+│      return RecoveryProposal(
+│          new_run_id=request.new_run_id,
+Done. Implementation, tests, and docs are in place; nothing staged, committed, or pushed.
+
+## Changed files (new only)
+
+    src/yantra/runtime/recovery.py                 (pure contract + admission)
+    tests/unit/test_v1_safe_recovery.py            (38 tests)
+    docs/architecture/safe-checkpoint-recovery.md  (contract + documented trust sources)
+
+No existing file was modified. `dream_build.md` remains untouched (its pre-existing `M` predates this session).
+
+## What was built
+
+`RetainedCheckpoint` — immutable bounded metadata: owner/tenant/session/run/task, nonterminal state + `state_version` + `event_cursor`, definition identity/digest, policy ref/digest, `state_ref`, up to 256 permitted observation refs (opaque, no content), required evidence (subset of permitted refs), up to 64 approvals, remaining budget (`ResourceVector` + tokens/USD), commit instant. No field accepts stream buffers, messages, tool args or secrets; `metadata_digest` is the canonical SHA-256 the persisted `TransitionCheckpoint.digest` must equal.
+
+`propose_recovery(request) -> RecoveryProposal` — pure, fixed evaluation order: scope → checkpoint binding (version/cursor/state_ref/digest) → run state (active/completed denied) → definition drift → policy drift → unresolved effects → budget → approvals; then holds. Typed refusals: `recovery_scope_denied`, `recovery_checkpoint_integrity`, `recovery_state_invalid`, `recovery_definition_drift`, `recovery_policy_drift`, `recovery_unresolved_effect`, `recovery_approval_invalid` (expired/revoked/consumed/scope), `recovery_budget_invalid` (empty/over/unverified), and `recovery_user_input_required` as a hold (`holds_for_user_input=True`, sorted `missing`). Proposal always uses a distinct explicit `new_run_id`, `reopens_original=False`, links the original run, and carries `remaining_after_allocation` and `proposal_digest`.
+
+## Verification actually run
+
+    uv run pytest tests/unit/test_v1_safe_recovery.py -q        38 passed
+    uv run ruff check src tests                                  All checks passed
+    uv run ruff format --check src tests                         165 files already formatted
+    uv run pyright (strict, src)                                 0 errors, 0 warnings
+    uv run pyright src/yantra/runtime/recovery.py                0 errors
+    uv run pytest -q                                            1628 passed
+
+Notes: two intermediate full-suite runs hit a transient shared-tree state (60 SQLite failures, then a Pyright error at `storage/sqlite.py:1819`) while another lane was mid-edit on `sqlite.py`; re-runs after that edit settled are fully green. Nothing in those failures touched this unit.
+
+## Assumptions (conservative reading)
+
+- `checkpoint.digest` is defined to be `retained.metadata_digest`; the committing writer must store it that way. Any other digest is treated as tampering.
+- Recovery requires the original run to be terminal and not `COMPLETED`; an active run must be fenced/stopped first, and a completed run has nothing to recover.
+- `PENDING` approvals and missing retained evidence are holds (retryable), not denials; consumed approvals are never replayed.
+- `None` remaining budget means "not retained" and fails closed for any positive allocation in that dimension; an allocation must be positive.
+- Trust source for supplied evidence is documented as: persisted checkpoint via principal-bound `get_checkpoint`, retained metadata from the committing writer, approvals from the approval journal, effects from the trusted executor/receipts/human review, retention set from storage.
+
+## LANE NOTES
+
+- Engine does not yet emit checkpoints; this unit defines the digest convention the future emitter must follow. No engine/host wiring, schema, restoration, replay, reconciliation or dispatch included.
+- `yantra.runtime.__init__` was not touched (scope-limited); tests import `yantra.runtime.recovery` directly. Orchestrator may want a follow-up to re-export once wiring lands.
+- Related docs links resolve to existing files (`persistence-transition-contract.md`, `local-host-persistence.md`, `execution-lifecycle.md`, `state-machine.md`, `effect-journal-contract.md`); no index/roadmap edits made, so a docs-index addition may be needed at milestone close.
+
+session_id: local-cbf6f015e4503e4ea1b48d533eb3369f17da52b8888266e1625b31f22c42d8da
+EXIT=0

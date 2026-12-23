@@ -1,0 +1,637 @@
+FORCE lane runtime-host fresh session (context limit)
+│ src/yantra/runtime/engine.py
+│ @@ -3,10 +3,11 @@
+│  from __future__ import annotations
+│
+│  import asyncio
+│ +import re
+│  from collections.abc import Awaitable, Callable, Sequence
+│  from datetime import UTC, datetime, timedelta
+│  from decimal import Decimal
+│ -from typing import TYPE_CHECKING, Protocol, TypeVar
+│ +from typing import TYPE_CHECKING, Final, Protocol, TypeVar
+│  from uuid import UUID, uuid4
+│
+│  from pydantic import BaseModel, ConfigDict
+│ src/yantra/runtime/engine.py
+│ @@ -197,12 +197,64 @@
+│      return value
+│
+│
+│ +# A run's terminal settlement may use a short, fixed grace beyond the run
+│ +# deadline so a timeout or cooperative cancellation can still record an
+│ +# outcome on the writer. It is a persistence allowance, not extra run time: no
+│ +# provider, tool or approval work starts after the run deadline.
+│ +DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS: Final = 5.0
+│ +_MAX_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS: Final = 60.0
+│ +
+│ +# Durable error codes are bounded, lowercase opaque tokens. Provider-defined
+│ +# detail is never persisted: an unrecognized code degrades to a fixed value so
+│ +# it can neither leak nor make an otherwise valid transition unpersistable.
+│ +_DURABLE_ERROR_CODE_PATTERN: Final = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
+│ +_FALLBACK_DURABLE_ERROR_CODE: Final = "run_error"
+│ +
+│ +
+│ +class RunSettlementUncertainError(StorageError):
+│ +    """A durable run transition did not confirm inside its bounded wait.
+│ +
+│ +    The adapter may still commit the issued transition on its writer, so the
+│ +    run stops without adopting a new state and without attempting a second
+│ +    transition from an unconfirmed version. Recovery reads the durable record.
+│ +    """
+│ +
+│ +    code = "run_settlement_uncertain"
+│ +
+│ +
+│ +def _durable_error_code(value: str | None) -> str | None:
+│ +    """Return a bounded, lowercase durable error code.
+│ +
+│ +    Provider-defined detail (messages, headers, tokens) must never reach the
+│ +    durable event, and a malformed or over-long value must not turn a valid
+│ +    transition into a validation failure.
+│ +    """
+│ +    if value is None:
+│ +        return None
+│ +    if _DURABLE_ERROR_CODE_PATTERN.fullmatch(value) is None:
+│ +        return _FALLBACK_DURABLE_ERROR_CODE
+│ +    return value
+│ +
+│ +
+│ +def _discard_transition_outcome(task: asyncio.Task[TransitionResult]) -> None:
+│ +    """Mark a detached commit outcome as observed.
+│ +
+│ +    A commit that outlives its caller's wait is intentionally not cancelled: it
+│ +    may still land on the writer. Retrieving its outcome here only avoids an
+│ +    unretrieved-exception warning; the caller's wait already decided the run.
+│ +    """
+│ +    if not task.cancelled():
+│ +        task.exception()
+│ +
+│ +
+│  class _RunTransitionJournal:
+│      """Commit one host-backed run's state transitions before it progresses.
+│
+│      The journal keeps its own durable cursor, separate from the engine's
+│      diagnostic trace sequence. A transition is recorded only after the storage
+│      port confirms it, so the engine never reports a state it did not persist.
+│ +    Every wait is bounded by the run's absolute monotonic deadline; terminal
+│ +    settlement gets one documented settlement allowance on top.
+│      """
+│
+│      def __init__(
+│ @@ -210,11 +262,16 @@
+│          storage: HostStorage,
+│          principal: Principal,
+│          config: AgentRunConfig,
+│ +        *,
+│ +        deadline: float,
+│ +        terminal_settlement_allowance: float,
+│      ) -> None:
+│          self._storage = storage
+│          self._principal = principal
+│          self._session_id = config.session_id
+│          self._run_id = config.run_id
+│ +        self._deadline = deadline
+│ +        self._terminal_settlement_allowance = terminal_settlement_allowance
+│ … omitted 3 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/engine.py
+│ @@ -283,16 +283,25 @@
+│          session is created once; a concurrent creation race is resolved by
+│          re-reading, so a foreign owner still fails closed through the storage
+│          adapter's owner scope.
+│ +
+│ +        Lookup and creation are bounded by the run's absolute deadline, which
+│ +        starts before this call. A stalled backend therefore cannot consume the
+│ +        run's budget before any transition exists; the startup failure is a
+│ +        plain ``TimeoutError`` and no provider is dispatched.
+│          """
+│ -        try:
+│ -            await self._storage.get_session(self._session_id)
+│ -            return
+│ -        except RecordNotFoundError:
+│ -            pass
+│ -        try:
+│ -            await self._storage.create_session(SessionRecord(session_id=self._session_id))
+│ -        except StorageConflictError:
+│ -            await self._storage.get_session(self._session_id)
+│ +        remaining = self._deadline - asyncio.get_running_loop().time()
+│ +        if remaining <= 0:
+│ +            raise TimeoutError
+│ +        async with asyncio.timeout(remaining):
+│ +            try:
+│ +                await self._storage.get_session(self._session_id)
+│ +                return
+│ +            except RecordNotFoundError:
+│ +                pass
+│ +            try:
+│ +                await self._storage.create_session(SessionRecord(session_id=self._session_id))
+│ +            except StorageConflictError:
+│ +                await self._storage.get_session(self._session_id)
+│
+│      async def commit(
+│          self,
+│ @@ -317,16 +326,66 @@
+│                  sequence=sequence,
+│                  activity=activity,
+│                  state=next_state,
+│ -                error_code=error_code,
+│ +                error_code=_durable_error_code(error_code),
+│              ),
+│              idempotency_key=f"run-transition:{self._run_id}:{sequence}",
+│          )
+│ -        result: TransitionResult = await self._storage.transition(request)
+│ +        terminal = is_terminal_state(next_state)
+│ +        bound = self._deadline + (
+│ +            self._terminal_settlement_allowance if terminal else 0.0
+│ +        )
+│ +        result = await self._commit_bounded(request, bound=bound, settlement=terminal)
+│          # Advance only after the adapter confirmed the commit. The local state
+│          # and durable version therefore cannot drift ahead of stored evidence.
+│          self._state = result.state
+│          self._version = result.version
+│          self._sequence = result.event_sequence
+│ +
+│ +    async def _commit_bounded(
+│ +        self,
+│ +        request: TransitionRequest,
+│ +        *,
+│ +        bound: float,
+│ +        settlement: bool,
+│ +    ) -> TransitionResult:
+│ +        """Confirm one transition inside an absolute bound.
+│ +
+│ +        The storage call runs in its own task so an expired wait never cancels
+│ +        an issued commit into a retry: the adapter may still commit it on the
+│ +        writer. A commit that does not confirm in time raises
+│ +        :class:`RunSettlementUncertainError`, and the caller must not advance
+│ +        its version or issue another transition from it.
+│ +        """
+│ +        loop = asyncio.get_running_loop()
+│ +        remaining = bound - loop.time()
+│ +        if remaining <= 0:
+│ +            if not settlement:
+│ +                # Nothing was issued yet: the run deadline expired before this
+│ +                # transition, so the run may still settle terminally.
+│ +                raise TimeoutError
+│ +            raise RunSettlementUncertainError(
+│ … omitted 25 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/engine.py
+│ @@ -331,9 +331,11 @@
+│              idempotency_key=f"run-transition:{self._run_id}:{sequence}",
+│          )
+│          terminal = is_terminal_state(next_state)
+│ -        bound = self._deadline + (
+│ -            self._terminal_settlement_allowance if terminal else 0.0
+│ -        )
+│ +        bound = self._deadline
+│ +        if terminal:
+│ +            # One documented settlement allowance lets a timeout or
+│ +            # cancellation still record its outcome on a busy writer.
+│ +            bound += self._terminal_settlement_allowance
+│          result = await self._commit_bounded(request, bound=bound, settlement=terminal)
+│          # Advance only after the adapter confirmed the commit. The local state
+│          # and durable version therefore cannot drift ahead of stored evidence.
+│ src/yantra/runtime/engine.py
+│ @@ -412,6 +412,9 @@
+│          provider_admission: bool = False,
+│          worker_admission: bool = False,
+│          exact_grant_resolver: ExactGrantResolver | None = None,
+│ +        terminal_settlement_allowance_seconds: float = (
+│ +            DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS
+│ +        ),
+│      ) -> None:
+│          self.gateway = gateway
+│          if admission_demand is not None and admission_demand.is_zero():
+│ src/yantra/runtime/engine.py
+│ @@ -477,6 +477,16 @@
+│          if not 0 < approval_ttl_seconds <= 3600:
+│              raise ValueError("approval_ttl_seconds must be between 0 and 3600")
+│          self.approval_ttl_seconds = approval_ttl_seconds
+│ +        if not (
+│ +            0
+│ +            < terminal_settlement_allowance_seconds
+│ +            <= _MAX_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS
+│ +        ):
+│ +            raise ValueError(
+│ +                "terminal_settlement_allowance_seconds must be greater than 0 and at most "
+│ +                f"{_MAX_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS:g}"
+│ +            )
+│ +        self.terminal_settlement_allowance_seconds = terminal_settlement_allowance_seconds
+│
+│      async def run(
+│          self,
+│ src/yantra/runtime/engine.py
+│ @@ -524,19 +524,32 @@
+│          failures therefore surface as typed storage errors before a provider or
+│          tool call can proceed, and a failed terminal commit aborts the run
+│          instead of returning a speculative success.
+│ +
+│ +        The absolute monotonic deadline is taken here, before session
+│ +        association, and bounds the session lookup/create plus every nonterminal
+│ +        transition. Only terminal settlement may use the documented settlement
+│ +        allowance, so a timeout or cancellation can still record an outcome.
+│          """
+│          if host.principal != self.principal:
+│              raise ConfigurationError(
+│                  "host principal must match the engine principal for persisted runs"
+│              )
+│          storage = host.storage
+│ -        journal = _RunTransitionJournal(storage, host.principal, config)
+│ +        deadline = asyncio.get_running_loop().time() + config.timeout_seconds
+│ +        journal = _RunTransitionJournal(
+│ +            storage,
+│ +            host.principal,
+│ +            config,
+│ +            deadline=deadline,
+│ +            terminal_settlement_allowance=self.terminal_settlement_allowance_seconds,
+│ +        )
+│          await journal.ensure_session()
+│          return await self._run(
+│              config,
+│              cancellation,
+│              principal=host.principal,
+│              journal=journal,
+│ +            deadline=deadline,
+│          )
+│
+│      @property
+│ src/yantra/runtime/engine.py
+│ @@ -631,6 +631,7 @@
+│          *,
+│          principal: Principal | None = None,
+│          journal: _RunTransitionJournal | None = None,
+│ +        deadline: float | None = None,
+│      ) -> AgentRunResult:
+│          scheduler = self.admission
+│          scheduled = scheduler is not None
+│ src/yantra/runtime/engine.py
+│ @@ -652,7 +652,10 @@
+│          total_cost: Decimal | None = Decimal("0")
+│          cost_known = True
+│          tool_count = 0
+│ -        deadline = asyncio.get_running_loop().time() + config.timeout_seconds
+│ +        # A host-backed run already took its absolute deadline before session
+│ +        # association; the legacy path starts the same deadline here.
+│ +        if deadline is None:
+│ +            deadline = asyncio.get_running_loop().time() + config.timeout_seconds
+│          # True while a provider or tool effect may be in flight. A deadline
+│          # that interrupts such an attempt is ambiguous, so it is not settled as
+│          # DEADLINE_EXCEEDED; the effect journal owns that settlement later.
+│ src/yantra/runtime/__init__.py
+│ @@ -1,7 +1,12 @@
+│  """Bounded asynchronous agent execution."""
+│
+│  from yantra.runtime.diagnostics import format_run_result
+│ -from yantra.runtime.engine import AgentExecutionEngine, CancellationToken
+│ +from yantra.runtime.engine import (
+│ +    DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS,
+│ +    AgentExecutionEngine,
+│ +    CancellationToken,
+│ +    RunSettlementUncertainError,
+│ +)
+│  from yantra.runtime.host import (
+│      DEFAULT_DATABASE_NAME,
+│      HostStorage,
+│ src/yantra/runtime/__init__.py
+│ @@ -25,6 +25,7 @@
+│
+│  __all__ = [
+│      "DEFAULT_DATABASE_NAME",
+│ +    "DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS",
+│      "AgentExecutionEngine",
+│      "AgentRunConfig",
+│      "AgentRunResult",
+│ @@ -37,5 +38,6 @@
+│      "LocalHostClosedError",
+│      "LocalHostConfigurationError",
+│      "LocalPersistenceMode",
+│ +    "RunSettlementUncertainError",
+│      "format_run_result",
+│  ]
+│ tests/unit/test_v1_local_run_transitions.py
+│ @@ -16,7 +16,13 @@
+│  import pytest
+│
+│  from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│ -from yantra.core.errors import ConfigurationError, RecordNotFoundError, StorageConflictError
+│ +from yantra.core.errors import (
+│ +    ConfigurationError,
+│ +    ProviderError,
+│ +    ProviderTimeoutError,
+│ +    RecordNotFoundError,
+│ +    StorageConflictError,
+│ +)
+│  from yantra.core.events import (
+│      RunTransitionEvent,
+│      deserialize_event,
+│ tests/unit/test_v1_local_run_transitions.py
+│ @@ -36,6 +36,7 @@
+│  from yantra.providers.gateway import ModelGateway
+│  from yantra.providers.registry import ProviderRegistry
+│  from yantra.runtime import (
+│ +    DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS,
+│      AgentExecutionEngine,
+│      AgentRunConfig,
+│      AgentTerminationReason,
+│ @@ -43,6 +44,7 @@
+│      LocalHost,
+│      LocalHostClosedError,
+│      LocalPersistenceMode,
+│ +    RunSettlementUncertainError,
+│  )
+│  from yantra.runtime.admission import AdmissionScheduler, ResourceVector
+│  from yantra.storage.base import SessionRecord
+│ tests/unit/test_v1_local_run_transitions.py
+│ @@ -126,6 +126,7 @@
+│      *,
+│      principal: Principal | None = None,
+│      scheduler: AdmissionScheduler | None = None,
+│ +    settlement_allowance_seconds: float = DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS,
+│  ) -> AgentExecutionEngine:
+│      providers = ProviderRegistry()
+│      providers.register(provider, is_local=True)
+│ @@ -134,6 +135,7 @@
+│          ToolRegistry(),
+│          principal=principal,
+│          admission=scheduler,
+│ +        terminal_settlement_allowance_seconds=settlement_allowance_seconds,
+│      )
+│
+│
+│ tests/unit/test_v1_local_run_transitions.py
+│ @@ -163,6 +163,37 @@
+│          return TransitionResult.from_request(request)
+│
+│
+│ +class _StalledStorage(_StubStorage):
+│ +    """Transition stand-in that can park a storage await until released."""
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        *,
+│ +        stall_session: bool = False,
+│ +        stall_transition: Callable[[TransitionRequest], bool] | None = None,
+│ +    ) -> None:
+│ +        super().__init__(fail_when=lambda request: False)
+│ +        self._stall_session = stall_session
+│ +        self._stall_transition = stall_transition
+│ +        self.session_entered = asyncio.Event()
+│ +        self.release_session = asyncio.Event()
+│ +        self.transition_entered = asyncio.Event()
+│ +        self.release_transition = asyncio.Event()
+│ +
+│ +    async def get_session(self, session_id: UUID) -> SessionRecord:
+│ +        if self._stall_session:
+│ +            self.session_entered.set()
+│ +            await self.release_session.wait()
+│ +        return await super().get_session(session_id)
+│ +
+│ +    async def transition(self, request: TransitionRequest) -> TransitionResult:
+│ +        self.transitions.append(request)
+│ +        if self._stall_transition is not None and self._stall_transition(request):
+│ +            self.transition_entered.set()
+│ +            await self.release_transition.wait()
+│ +        return TransitionResult.from_request(request)
+│ +
+│ +
+│  class _StubHost:
+│      def __init__(self, principal: Principal, storage: _StubStorage) -> None:
+│          self.principal = principal
+│ tests/unit/test_v1_local_run_transitions.py
+│ @@ -457,3 +457,144 @@
+│          assert events[-1].state is RunState.CANCELLED
+│      finally:
+│          await host.close()
+│ +
+│ +
+│ +async def test_run_deadline_bounds_a_stalled_session_lookup() -> None:
+│ +    principal = _principal()
+│ +    provider = _ScriptedProvider()
+│ +    engine = _engine(provider, principal=principal)
+│ +    storage = _StalledStorage(stall_session=True)
+│ +    host = _StubHost(principal, storage)
+│ +
+│ +    with pytest.raises(TimeoutError):
+│ +        await engine.run_with_host(host, _config(timeout_seconds=0.05))  # type: ignore[arg-type]
+│ +
+│ +    assert storage.session_entered.is_set() is True
+│ +    assert provider.calls == []
+│ +    assert storage.transitions == []
+│ +
+│ +
+│ +async def test_run_deadline_bounds_a_stalled_nonterminal_transition() -> None:
+│ +    principal = _principal()
+│ +    provider = _ScriptedProvider()
+│ +    engine = _engine(provider, principal=principal)
+│ +    storage = _StalledStorage(
+│ +        stall_transition=lambda request: not is_terminal_state(request.next_state)
+│ +    )
+│ +    host = _StubHost(principal, storage)
+│ +
+│ +    try:
+│ +        with pytest.raises(RunSettlementUncertainError):
+│ +            await engine.run_with_host(host, _config(timeout_seconds=0.05))  # type: ignore[arg-type]
+│ +    finally:
+│ +        # Release the abandoned commit so its task settles before loop teardown.
+│ +        storage.release_transition.set()
+│ +        for _ in range(5):
+│ +            await asyncio.sleep(0)
+│ +
+│ +    assert provider.calls == []
+│ +    # Exactly one transition was attempted; no terminal commit follows the
+│ +    # unconfirmed version.
+│ +    assert [request.next_state for request in storage.transitions] == [RunState.QUEUED]
+│ +
+│ +
+│ +async def test_ambiguous_terminal_commit_is_typed_and_never_retried() -> None:
+│ +    principal = _principal()
+│ +    provider = _ScriptedProvider()
+│ +    engine = _engine(provider, principal=principal, settlement_allowance_seconds=0.05)
+│ +    storage = _StalledStorage(
+│ +        stall_transition=lambda request: is_terminal_state(request.next_state)
+│ +    )
+│ +    host = _StubHost(principal, storage)
+│ +
+│ +    try:
+│ +        with pytest.raises(RunSettlementUncertainError):
+│ +            await engine.run_with_host(host, _config())  # type: ignore[arg-type]
+│ +    finally:
+│ +        storage.release_transition.set()
+│ +        for _ in range(5):
+│ +            await asyncio.sleep(0)
+│ +
+│ +    # The model call completed, but the unconfirmed commit is never reported as
+│ +    # success and is never followed by a second transition.
+│ +    assert len(provider.calls) == 1
+│ +    terminal_attempts = [
+│ +        request for request in storage.transitions if is_terminal_state(request.next_state)
+│ +    ]
+│ +    assert len(terminal_attempts) == 1
+│ +    assert terminal_attempts[0].next_state is RunState.COMPLETED
+│ +
+│ +
+│ +async def test_settlement_allowance_records_a_timeout_outcome_after_the_deadline() -> None:
+│ +    principal = _principal()
+│ +    provider = _WaitingProvider()
+│ +    engine = _engine(provider, principal=principal, settlement_allowance_seconds=1.0)
+│ +    storage = _StalledStorage(
+│ +        stall_transition=lambda request: is_terminal_state(request.next_state)
+│ +    )
+│ … omitted 66 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_local_run_transitions.py
+│ @@ -509,7 +509,10 @@
+│
+│      try:
+│          with pytest.raises(RunSettlementUncertainError):
+│ -            await engine.run_with_host(host, _config())  # type: ignore[arg-type]
+│ +            await engine.run_with_host(
+│ +                host,  # type: ignore[arg-type]
+│ +                _config(timeout_seconds=0.2),
+│ +            )
+│      finally:
+│          storage.release_transition.set()
+│          for _ in range(5):
+│ tests/unit/test_v1_local_run_transitions.py
+│ @@ -511,7 +511,7 @@
+│          with pytest.raises(RunSettlementUncertainError):
+│              await engine.run_with_host(
+│                  host,  # type: ignore[arg-type]
+│ -                _config(timeout_seconds=0.2),
+│ +                _config(timeout_seconds=1.0),
+│              )
+│      finally:
+│          storage.release_transition.set()
+│ docs/architecture/local-host-persistence.md
+│ @@ -59,6 +59,7 @@
+│  - `SQLiteInitializationError` and the other `SQLiteStorageError` subclasses — the durable backend could not provide its required guarantees; propagated unchanged.
+│  - `PersistenceCapabilityError` / `PersistenceSchemaError` — the backend contradicts the requested mode, cannot commit atomic transitions, or reports an unknown schema version.
+│  - `LocalHostClosedError` — the host's storage was already released. Subclass of `StorageError`.
+│ +- `RunSettlementUncertainError` — a durable transition did not confirm inside its bounded wait and may still commit on the writer. Subclass of `StorageError`; see below.
+│
+│  ## Host-backed run transitions
+│
+│ @@ -68,9 +69,15 @@
+│
+│  - The engine and host must share the trusted principal. A mismatch raises `ConfigurationError` before any provider, tool or admission work begins.
+│  - A closed host raises `LocalHostClosedError` before provider acquisition.
+│ +- The run's absolute deadline is one monotonic instant, `monotonic_now + config.timeout_seconds`, taken in `run_with_host` *before* session association. A slow backend therefore cannot extend the run's total budget.
+│ +- Session lookup and creation are bounded by that deadline. An acquisition that overruns it raises `TimeoutError` before any transition is attempted and before any provider is dispatched; no run record is written.
+│  - The run is associated with `config.session_id`. A missing session is created once under the host principal; an existing session must already belong to that principal, so a foreign session fails closed through the adapter's owner scope.
+│  - Every state change is one CAS-guarded `TransitionRequest` committed through `host.storage.transition` before the engine adopts the new state. The request binds the principal, session, run, current and next state version, and the next durable event sequence.
+│ +- Every nonterminal transition must confirm within the same run deadline. If it does not, the run raises `RunSettlementUncertainError`: the adapter may still commit the issued request on its writer, so the engine neither adopts the new state nor issues another transition from an unconfirmed version.
+│ +- Terminal settlement (`COMPLETED`, `FAILED`, `CANCELLED`, `BUDGET_EXHAUSTED`, `DEADLINE_EXCEEDED`, `OUTCOME_UNKNOWN`) gets one documented settlement allowance beyond the deadline: `DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS` (5 seconds), configurable per engine through `terminal_settlement_allowance_seconds` (greater than 0 and at most 60). The allowance exists so a timeout or cooperative cancellation can still record an outcome on a busy writer. It is persistence time only — no provider, tool or approval work starts after the run deadline.
+│ +- The already-issued terminal commit is shielded, so a hard task cancellation cannot cancel it mid-flight; the caller waits at most the remaining allowance before its cancellation propagates. A terminal commit that still does not confirm inside the allowance raises `RunSettlementUncertainError` instead of reporting the run as complete.
+│  - The durable event is `RunTransitionEvent`: a bounded activity label, the committed state and an optional bounded error code. It never contains prompt text, message content, tool arguments, observations, credentials or raw history.
+│ +- Durable `error_code` values are restricted to a bounded lowercase token (`[a-z][a-z0-9_.-]{0,63}`). A provider- or adapter-defined code that does not match is replaced with `run_error` in the durable event, so upstream detail cannot leak into storage and an oversized or malformed code cannot make an otherwise valid transition unpersistable. The in-memory `AgentRunResult` keeps its existing error code.
+│  - The journal keeps its own durable sequence (`1, 2, 3, ...`), distinct from `ExecutionTraceEntry.sequence`. The diagnostic trace stays complete, includes non-state entries and is not a durable cursor.
+│  - Reused ownership is rejected by existing CAS. A second run with the same `run_id` in the same session conflicts on the expected version (0) before its provider is called, and a `run_id` already bound to another session is rejected by the adapter's run/session binding.
+│  - A persistence failure before, during or after a transition propagates as the adapter's typed `StorageError` subclass. The run aborts, no `AgentRunResult` is returned, and a failed terminal commit is never reported as success. The engine's existing `finally` still settles active and retained admission leases.
+│ @@ -79,7 +86,7 @@
+│  result = await engine.run_with_host(host, config)
+│  ```
+│
+│ -Recovery of an ambiguous in-flight commit (for example a hard task cancellation while a commit has been sent but not acknowledged) and checkpoint/resume remain outside this boundary; the last confirmed commit is the durable evidence. Cooperative cancellation through `CancellationToken` settles `CANCELLED` durably; a hard task cancellation aborts without issuing another commit.
+│ +Recovery of an ambiguous in-flight commit (for example a hard task cancellation while a commit has been sent but not acknowledged) remains outside this boundary; the last confirmed commit is the durable evidence. A commit that outruns its bound surfaces as `RunSettlementUncertainError` and recovery must read the durable record rather than retry from the caller's stale version. Cooperative cancellation through `CancellationToken` settles `CANCELLED` durably inside the settlement allowance; a hard task cancellation no longer cancels an already-issued terminal commit, but the caller still observes the cancellation.
+│
+│  ## Shutdown
+│
+│ docs/architecture/local-host-persistence.md
+│ @@ -98,7 +98,7 @@
+│
+│  - One host instance owns one adapter and one database file. A single process writer is assumed, matching the SQLite adapter's bounded writer model; other processes must use authenticated IPC rather than opening the same writer.
+│  - There is no process-global host and no lazy singleton. Applications compose a host explicitly per principal and lifetime.
+│ -- The host-backed run persists state transitions and their sanitized events only. Full message history, checkpoints/resume, durable effect authorization/execution, disk-reserve integration and the optional remote (Prisma/PostgreSQL) backend remain follow-up work.
+│ +- The host-backed run persists state transitions and their sanitized events only. Recovery of an ambiguous commit, full message history, checkpoints/resume, durable effect authorization/execution, disk-reserve integration and the optional remote (Prisma/PostgreSQL) backend remain follow-up work.
+│  - The host does not create directories, credentials or provider clients. Configuration and authentication remain the embedding application's responsibility.
+│  - No CLI command selects a host mode yet.
+│
+│ src/yantra/runtime/engine.py
+│ @@ -308,8 +308,15 @@
+│          next_state: RunState,
+│          activity: str,
+│          error_code: str | None,
+│ +        *,
+│ +        settlement: bool = False,
+│      ) -> None:
+│ -        """Commit one CAS-guarded transition and its sanitized event."""
+│ +        """Commit one CAS-guarded transition and its sanitized event.
+│ +
+│ +        ``settlement`` marks a transition that is part of a terminal
+│ +        settlement sequence, so it may use the settlement allowance even though
+│ +        the intermediate state itself is not terminal.
+│ +        """
+│          sequence = self._sequence + 1
+│          request = TransitionRequest.for_principal(
+│              self._principal,
+│ src/yantra/runtime/engine.py
+│ @@ -337,7 +337,7 @@
+│              ),
+│              idempotency_key=f"run-transition:{self._run_id}:{sequence}",
+│          )
+│ -        terminal = is_terminal_state(next_state)
+│ +        terminal = settlement or is_terminal_state(next_state)
+│          bound = self._deadline
+│          if terminal:
+│              # One documented settlement allowance lets a timeout or
+│ src/yantra/runtime/engine.py
+│ @@ -665,13 +665,19 @@
+│          # DEADLINE_EXCEEDED; the effect journal owns that settlement later.
+│          effect_in_flight = False
+│
+│ -        async def set_state(target: RunState, *, event: str, error_code: str | None = None) -> None:
+│ +        async def set_state(
+│ +            target: RunState,
+│ +            *,
+│ +            event: str,
+│ +            error_code: str | None = None,
+│ +            settlement: bool = False,
+│ +        ) -> None:
+│              nonlocal state
+│              validate_transition(state, target)
+│              # A host-backed run advances only after the transition commit is
+│              # confirmed; a failed commit raises before state or trace changes.
+│              if journal is not None:
+│ -                await journal.commit(target, event, error_code)
+│ +                await journal.commit(target, event, error_code, settlement=settlement)
+│              state = target
+│              trace.append(
+│                  ExecutionTraceEntry(
+│ src/yantra/runtime/engine.py
+│ @@ -729,6 +729,7 @@
+│                          RunState.RESOURCE_BLOCKED,
+│                          event="admission_blocked",
+│                          error_code=error_code,
+│ +                        settlement=True,
+│                      )
+│                  await set_state(target, event=event, error_code=error_code)
+│              return state
+Work is complete, uncommitted as instructed. Report:
+
+Changed files
+- src/yantra/runtime/engine.py — absolute deadline is now taken in `run_with_host` before session association and passed into `_run`; `_RunTransitionJournal` bounds session lookup/create and every nonterminal transition by that deadline; terminal settlement (and the READY→RESOURCE_BLOCKED settlement hop) gets one documented settlement allowance under a bounded shield; a commit that does not confirm raises the new typed `RunSettlementUncertainError` and is neither adopted nor retried; durable `error_code` values are sanitized to `[a-z][a-z0-9_.-]{0,63}` (fallback `run_error`). New `DEFAULT_TERMINAL_SETTLEMENT_ALLOWANCE_SECONDS = 5.0` and engine keyword `terminal_settlement_allowance_seconds` (0 < x <= 60).
+- src/yantra/runtime/__init__.py — exports `RunSettlementUncertainError` and the allowance constant.
+- tests/unit/test_v1_local_run_transitions.py — added `_StalledStorage` and 6 tests: stalled session lookup (TimeoutError, no provider, no transition), stalled nonterminal transition (typed uncertainty, exactly one attempt, no provider), stalled terminal commit (typed uncertainty, exactly one terminal attempt, no success), settlement allowance records `run_timeout` after the deadline, durable error-code sanitization plus preservation of a canonical provider code.
+- docs/architecture/local-host-persistence.md — documents the pre-session deadline, bounded session/nonterminal waits, the settlement allowance and shield, the uncertainty error, error-code sanitization, and the remaining ambiguous-commit recovery limit.
+
+Assumptions
+- A session-acquisition overrun raises plain `TimeoutError` (startup abort, no run record exists) rather than the uncertainty error.
+- Terminal bound is absolute `deadline + allowance`, so the allowance matters only once the deadline has passed; a normal run's terminal commit is still bounded by its own deadline.
+- Sanitization applies only to the durable event; `AgentRunResult`/trace keep existing codes, preserving legacy behavior.
+
+Verification (actually run)
+- `uv run pytest tests/unit/test_v1_local_run_transitions.py -q` → 17 passed.
+- `uv run pytest tests/unit/test_v1_local_host.py tests/unit/test_agent_engine.py tests/unit/test_v1_engine_admission.py tests/unit/test_v1_engine_reservations.py tests/unit/test_v1_engine_states.py tests/unit/test_v1_memory_transitions.py tests/unit/test_v1_serialization.py tests/unit/test_v1_storage_transition_contract.py tests/unit/test_v1_local_run_transitions.py -q` → 213 passed, 11.3s.
+- `uv run ruff check src/yantra/runtime tests/unit/test_v1_local_run_transitions.py` → All checks passed.
+- `uv run ruff format --check src/yantra/runtime tests/unit/test_v1_local_run_transitions.py` → 9 files already formatted.
+- `uv run pyright src/yantra/runtime` → 0 errors, 0 warnings.
+- `uv run pytest -q` (full) → 1566 passed, 1 failed: `tests/unit/test_v1_sqlite_migration_backup.py::test_corrupt_snapshot_prevents_the_upgrade` (digest assertion). That file imports only storage modules, and it passes in isolation; `src/yantra/storage/sqlite.py` and `effect_sql.py` are being rewritten concurrently by the SQLite/effect lane (an earlier full run in this session showed 71 transient failures in `test_v1_effect_sql_settle.py` that disappeared). Not attributable to this change.
+- `uv run ruff format --check .` repo-wide still flags `src/yantra/storage/effect_sql.py:1043`, an uncommitted file owned by the SQLite/effect lane; I did not edit it.
+- `git diff --check` on my files → clean. No commit, push or deploy.
+
+LANE NOTES
+- `effect_sql.py` repo-wide format failure and the full-suite SQLite backup failure are pre-existing/other-lane working-tree state; leave them to the SQLite owner.
+- Full-suite results fluctuate because other lanes edit `src/yantra/storage/*` and effect docs concurrently; rerun the focused set before committing.
+- If a future change needs a different settlement grace, pass `terminal_settlement_allowance_seconds` on the engine; do not edit the constant per-call site.
+
+session_id: local-3e2d6a3e3affee8d4e7f799968f855f078cb720cfaecbf23ee5fc64b2a65b5ed
+EXIT=0

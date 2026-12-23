@@ -1,0 +1,168 @@
+FORCE lane runtime-host fresh session (previous task failed or was interrupted)
+│ tests/unit/test_v1_checkpoint_boundary.py
+│ @@ -8,7 +8,7 @@
+│
+│  from __future__ import annotations
+│
+│ -from collections.abc import AsyncIterator
+│ +from collections.abc import AsyncGenerator
+│  from contextlib import asynccontextmanager
+│  from datetime import UTC, datetime
+│  from pathlib import Path
+│ tests/unit/test_v1_checkpoint_boundary.py
+│ @@ -27,6 +27,7 @@
+│      CheckpointBoundaryMismatchError,
+│      CheckpointEvidenceError,
+│      CheckpointScopeDeniedError,
+│ +    CheckpointStoragePort,
+│      CheckpointUnsafeBoundaryError,
+│      SafeBoundaryExpectation,
+│      SafeBoundaryFacts,
+│ tests/unit/test_v1_checkpoint_boundary.py
+│ @@ -159,8 +159,13 @@
+│          return cast("str | bytes", {"not": "a canonical document"})
+│
+│
+│ +def _checkpoints(host: LocalHost) -> CheckpointStoragePort:
+│ +    """Expose the host's principal-bound checkpoint lookup for assertions."""
+│ +    return cast(CheckpointStoragePort, host.storage)
+│ +
+│ +
+│  @asynccontextmanager
+│ -async def _open_host(mode: LocalPersistenceMode, tmp_path: Path) -> AsyncIterator[LocalHost]:
+│ +async def _open_host(mode: LocalPersistenceMode, tmp_path: Path) -> AsyncGenerator[LocalHost, None]:
+│      if mode is LocalPersistenceMode.MEMORY:
+│          host = await LocalHost.open(principal=_principal(), mode=mode)
+│      else:
+│ tests/unit/test_v1_checkpoint_boundary.py
+│ @@ -202,7 +202,7 @@
+│          assert result.checkpoint_id == CHECKPOINT_ID
+│          assert result.request_digest == bound.request_digest
+│
+│ -        persisted = await host.storage.get_checkpoint(SESSION_ID, CHECKPOINT_ID)
+│ +        persisted = await _checkpoints(host).get_checkpoint(SESSION_ID, CHECKPOINT_ID)
+│          assert persisted == bound.checkpoint
+│          events = await host.storage.list_events(SESSION_ID, run_id=RUN_ID)
+│          assert [event.sequence for event in events] == [1]
+│ tests/unit/test_v1_checkpoint_boundary.py
+│ @@ -220,7 +220,7 @@
+│                  facts=_facts(orphan),
+│              )
+│          with pytest.raises(RecordNotFoundError):
+│ -            await host.storage.get_checkpoint(SESSION_ID, OTHER_CHECKPOINT_ID)
+│ +            await _checkpoints(host).get_checkpoint(SESSION_ID, OTHER_CHECKPOINT_ID)
+│          assert [event.sequence for event in await host.storage.list_events(SESSION_ID)] == [1]
+│
+│
+│ tests/unit/test_v1_checkpoint_boundary.py
+│ @@ -347,7 +347,7 @@
+│          other_principal = _principal(owner_id=uuid4(), tenant_id=uuid4())
+│          foreign_boundary = SafeCheckpointBoundary(
+│              principal=other_principal,
+│ -            storage=host.storage,
+│ +            storage=_checkpoints(host),
+│              reader=_Reader(_payload(retained)),
+│          )
+│          with pytest.raises(CheckpointScopeDeniedError):
+│ docs/architecture/safe-checkpoint-boundary.md
+│ @@ -0,0 +1,118 @@
+│ +# Safe Checkpoint Boundary
+│ +
+│ +dream_build.md 3.2, 12.4-12.5 and 13.1 require a checkpoint to describe an
+│ +exact committed transition, and recovery to load that checkpoint only after
+│ +verifying its owner, definition, policy, state, cursor, locator and retained
+│ +evidence. 13.1 fixes the safe boundary *between* steps: never mid-stream and
+│ +never with an unresolved external attempt.
+│ +
+│ +`yantra.runtime.checkpoint_boundary` is the small host-only seam between the
+│ +canonical [`RetainedCheckpoint`](safe-checkpoint-recovery.md) metadata and the
+│ +existing [`PersistenceTransitionPort`](persistence-transition-contract.md)
+│ +commit. It adds no second encoding, no fallback path and no execution
+│ +authority.
+│ +
+│ +Status: implemented and unit-tested (`tests/unit/test_v1_checkpoint_boundary.py`)
+│ +against the real in-memory and SQLite adapters. Engine wiring that decides
+│ +where runtime evidence is complete, message/history storage, checkpoints inside
+│ +the agent loop, and recovery dispatch are not part of this module.
+│ +
+│ +## Public surface
+│ +
+│ +```text
+│ +SafeCheckpointBoundary.from_host(host, reader=...)
+│ +SafeCheckpointBoundary.bind_transition(request, retained=..., facts=...) -> TransitionRequest
+│ +SafeCheckpointBoundary.commit(request, retained=..., facts=...)        -> TransitionResult
+│ +SafeCheckpointBoundary.reload(expectation)                            -> RetainedCheckpoint
+│ +```
+│ +
+│ +- `SafeBoundaryExpectation` — the exact identity a caller expects to bind or
+│ +  reload: checkpoint, session, run, state, state version, event cursor, opaque
+│ +  `state_ref` and metadata digest.
+│ +- `SafeBoundaryFacts` — explicit facts the host reports about the candidate
+│ +  boundary. It has no field for message content, stream buffers, tool
+│ +  arguments, credentials or provider payloads.
+│ +- `ProtectedRetainedEvidenceReader` — injected trusted reader returning the
+│ +  canonical metadata bytes committed for one checkpoint at one locator.
+│ +
+│ +The principal, storage port and evidence reader are fixed at construction and
+│ +are never accepted per operation. `from_host` binds the boundary to the host's
+│ +trusted principal and its principal-bound storage; both adapters already
+│ +provide the shared transition port and the committed-checkpoint lookup.
+│ +
+│ +## Bind and commit
+│ +
+│ +`bind_transition` is pure and evaluates in a fixed order:
+│ +
+│ +1. the transition request binds the boundary's authenticated principal;
+│ +2. the retained metadata belongs to the same owner, tenant, session and run as
+│ +   the request;
+│ +3. retained state, committed state version and event cursor equal the
+│ +   transition's `next_state`, `next_version` and `expected_event_sequence`;
+│ +4. reported facts equal `SafeBoundaryExpectation.from_retained(retained)`,
+│ +   which requires a stable protected state locator — metadata without
+│ +   `state_ref` cannot be a resumable boundary;
+│ +5. the boundary facts are safe: protected state committed first, no pending
+│ +   external attempt, no open model stream;
+│ +6. the request did not already carry a checkpoint. An existing checkpoint is
+│ +   never replaced.
+│ +
+│ +The attached `TransitionCheckpoint` copies `checkpoint_id`, `run_id`,
+│ +`state_version`, `event_cursor`, the metadata digest as `digest`, and the
+│ +locator as `state_ref`. The whole request is then re-validated through
+│ +`TransitionRequest`, so the existing structural, state-machine and checkpoint
+│ +invariants still apply and the request digest covers the attachment.
+│ +
+│ +`commit` binds and then calls `PersistenceTransitionPort.transition`. The
+│ +adapter's single transaction covers the run-version compare-and-set, the
+│ +ordered event, the checkpoint row and the idempotency receipt. A conflicting or
+│ +refused commit therefore leaves no checkpoint and no event behind; the
+│ +compare-and-set is not weakened by attaching a checkpoint.
+│ +
+│ +## Exact authorized reload
+│ +
+│ +`reload` performs no write and grants no authority to execute:
+│ +
+│ +1. the persisted row is read through the principal-bound
+│ +   `get_checkpoint(session_id, checkpoint_id)`; a missing, foreign or wrong
+│ +   session fails closed as the adapter's `RecordNotFoundError`;
+│ … omitted 40 diff line(s) across 1 additional file(s)/section(s)
+Task complete. The interrupted run's implementation was sound; I verified it against the contracts, fixed the test file's strict-typing and formatting gaps, and added the missing architecture doc.
+
+Changed files (all scoped, all untracked/new)
+- src/yantra/runtime/checkpoint_boundary.py — reviewed, unchanged. Host-only `SafeCheckpointBoundary` (`from_host` / `bind_transition` / `commit` / `reload`) over the existing `RetainedCheckpoint`, `TransitionRequest`/`TransitionCheckpoint` and `PersistenceTransitionPort`; typed errors, no fallback, no execution authority.
+- tests/unit/test_v1_checkpoint_boundary.py — fixed: `AsyncGenerator` return type for `@asynccontextmanager`, added `_checkpoints(host)` cast to `CheckpointStoragePort` for the two direct `get_checkpoint` assertions and the foreign-principal boundary construction. No behavioral test changes.
+- docs/architecture/safe-checkpoint-boundary.md — new: public contract, bind/commit/reload ordering, trust sources, failure codes, explicit out-of-scope (engine wiring, history, dispatch).
+
+Verification actually run
+- `uv run pytest tests/unit/test_v1_checkpoint_boundary.py -q` → 7 passed (memory + SQLite parameterized commit/reload, SQLite reopen, bind refusals, reload mismatches, evidence failures, no-reopen/no-write).
+- `uv run ruff check` + `ruff format --check` on both files → clean, formatted.
+- `uv run pyright` (project config is `typeCheckingMode = "strict"`) on both files → 0 errors, 0 warnings.
+- No commit/push; other dirty worktree entries from prior tasks left untouched. `dream_build.md` untouched.
+
+LANE NOTES (orchestrator review)
+- Scope enforcement nuance: `get_checkpoint` intentionally hides foreign/missing sessions as `RecordNotFoundError`. A boundary constructed with a different principal but host-bound storage therefore passes the lookup and is refused by the explicit decoded-metadata principal check (`CheckpointScopeDeniedError`); the test exercises exactly that path. Reload expectation changes surface as `CheckpointBoundaryMismatchError` or adapter `RecordNotFoundError` before evidence is read.
+- Boundary facts are host-reported (`protected_state_committed`, `pending_external_attempts == 0`, `model_stream_open == False`); this is the deliberate "explicit safe facts" seam — later engine wiring must supply them from real runtime state, and that is called out in the doc.
+- Doc states atomicity depends on the adapter's single transaction; both memory and SQLite satisfy it, PostgreSQL reuses the same port semantics.
+- Suggested next task: engine-side emission calling `bind_transition`/`commit` at step boundaries, plus a trusted evidence reader backed by the artifact store; both remain out of scope here.
+
+session_id: local-5ce8cacc121c75e0e96ec2d00ee9c9fc2ca44fe56bd65fbe8d3735154dc0c12c
+EXIT=0

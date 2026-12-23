@@ -1,0 +1,995 @@
+FORCE lane calendar-connectors fresh session (new lane)
+│ src/yantra/integrations/calendar/contract.py
+│ @@ -0,0 +1,806 @@
+│ +"""Unified calendar contract shared by Google Calendar MCP and Microsoft Graph.
+│ +
+│ +Implements the normalized contract of dream_build.md §20.1–20.5. All-day
+│ +events use local date boundaries (end exclusive), never an assumed midnight UTC
+│ +instant. Timed events carry naive local wall times with an explicit IANA
+│ +timezone and are resolved through ``zoneinfo``; nonexistent (daylight-saving
+│ +gap) or ambiguous (fold) local times raise
+│ +:class:`CalendarTimeAmbiguityError` unless the caller states an explicit
+│ +``fold`` / ``gap_resolution``. Free/busy snapshots are best-effort and never a
+│ +lock on availability. Participant addresses are validated emails and are never
+│ +inferred.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import json
+│ +import re
+│ +from dataclasses import dataclass
+│ +from datetime import UTC, date, datetime, timedelta
+│ +from enum import StrEnum
+│ +from typing import Any, Final, Literal
+│ +from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+│ +
+│ +MAX_TITLE_LENGTH: Final = 998
+│ +MAX_RECURRENCE_LENGTH: Final = 512
+│ +MAX_ATTENDEES: Final = 100
+│ +MAX_ADDRESS_LENGTH: Final = 254
+│ +MAX_IDENTIFIER_LENGTH: Final = 512
+│ +MAX_LOCATION_LENGTH: Final = 512
+│ +MAX_DESCRIPTION_LENGTH: Final = 20_000
+│ +MAX_POLICY_LENGTH: Final = 128
+│ +MAX_CALENDARS_PER_QUERY: Final = 50
+│ +
+│ +_HARD_FORBIDDEN: Final = ("\r", "\n", "\x00")
+│ +_CONTROL_PATTERN: Final = re.compile(r"[\x00-\x1f\x7f]")
+│ +_IDENTIFIER_PATTERN: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._=+:@/-]{0,511}$")
+│ +_LOCAL_PART_PATTERN: Final = re.compile(
+│ +    r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*$"
+│ +)
+│ +_DOMAIN_LABEL_PATTERN: Final = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+│ +_SHA256_PATTERN: Final = re.compile(r"^[0-9a-f]{64}$")
+│ +_TIMEZONE_PATTERN: Final = re.compile(r"^[A-Za-z0-9_+./-]{1,64}$")
+│ +
+│ +
+│ +class CalendarContractError(ValueError):
+│ +    """Raised when normalized calendar input violates the bounded contract."""
+│ +
+│ +
+│ +class CalendarTimeAmbiguityError(CalendarContractError):
+│ +    """A local wall time is nonexistent (DST gap) or ambiguous without resolution."""
+│ +
+│ +
+│ +def validate_timezone(value: str) -> str:
+│ +    """Validate an IANA timezone name against the installed zoneinfo database."""
+│ +
+│ +    if (
+│ +        not value
+│ +        or not _TIMEZONE_PATTERN.fullmatch(value)
+│ +        or any(marker in value for marker in _HARD_FORBIDDEN)
+│ +    ):
+│ +        raise CalendarContractError("timezone must be a bounded IANA timezone name")
+│ +    try:
+│ +        ZoneInfo(value)
+│ +    except (ZoneInfoNotFoundError, ValueError) as exc:
+│ +        raise CalendarContractError("timezone is not a known IANA timezone") from exc
+│ +    return value
+│ +
+│ +
+│ +def validate_identifier(value: str, *, label: str = "identifier") -> str:
+│ +    """Validate a bounded provider/account identifier without URL-unsafe text."""
+│ +
+│ +    if (
+│ +        not value
+│ +        or len(value) > MAX_IDENTIFIER_LENGTH
+│ +        or value in {".", ".."}
+│ … omitted 728 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/calendar/contract.py
+│ @@ -646,6 +646,10 @@
+│      def local_iso(self) -> str:
+│          return ""
+│
+│ +    @property
+│ +    def local_iso(self) -> str:
+│ +        return ""
+│ +
+│      @model_validator(mode="after")
+│      def _check_digest(self) -> EventPreview:
+│          if not _SHA256_PATTERN.fullmatch(self.preview_digest):
+│ src/yantra/integrations/calendar/contract.py
+│ @@ -642,14 +642,6 @@
+│      occurrence_scope: OccurrenceScope | None = None
+│      preview_digest: str
+│
+│ -    @property
+│ -    def local_iso(self) -> str:
+│ -        return ""
+│ -
+│ -    @property
+│ -    def local_iso(self) -> str:
+│ -        return ""
+│ -
+│      @model_validator(mode="after")
+│      def _check_digest(self) -> EventPreview:
+│          if not _SHA256_PATTERN.fullmatch(self.preview_digest):
+│ src/yantra/integrations/calendar/contract.py
+│ @@ -19,7 +19,7 @@
+│  from dataclasses import dataclass
+│  from datetime import UTC, date, datetime, timedelta
+│  from enum import StrEnum
+│ -from typing import Any, Final, Literal
+│ +from typing import Any, Final, Literal, cast
+│  from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+│
+│  from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+│ src/yantra/integrations/calendar/contract.py
+│ @@ -253,7 +253,7 @@
+│      """Resolve a bounded naive local time in an IANA timezone."""
+│
+│      tz_name = validate_timezone(timezone)
+│ -    if not isinstance(naive, datetime) or naive.tzinfo is not None:
+│ +    if naive.tzinfo is not None:
+│          raise CalendarContractError(f"{label} must be a naive local datetime")
+│      aware = _resolve_wall_time(
+│          naive,
+│ src/yantra/integrations/calendar/contract.py
+│ @@ -374,7 +374,9 @@
+│                  raise CalendarContractError(
+│                      "all-day events require date boundaries (not datetimes)"
+│                  )
+│ -            if self.end <= self.start:  # type: ignore[operator]  # validated dates
+│ +            start_date = cast(date, self.start)
+│ +            end_date = cast(date, self.end)
+│ +            if end_date <= start_date:
+│                  raise CalendarContractError("end must be after start (exclusive)")
+│          else:
+│              if not isinstance(self.start, datetime) or not isinstance(self.end, datetime):
+│ src/yantra/integrations/calendar/contract.py
+│ @@ -410,11 +410,10 @@
+│      """Resolve event boundaries into local and UTC representations."""
+│
+│      if event.all_day:
+│ -        assert _is_date_only(event.start) and _is_date_only(event.end)
+│ -        start_date = event.start if isinstance(event.start, date) else None
+│ -        end_date = event.end if isinstance(event.end, date) else None
+│ -        if start_date is None or end_date is None:
+│ +        if not _is_date_only(event.start) or not _is_date_only(event.end):
+│              raise CalendarContractError("all-day events require date boundaries")
+│ +        start_date = cast(date, event.start)
+│ +        end_date = cast(date, event.end)
+│          return ResolvedTimes(
+│              all_day=True,
+│              start_local=start_date.isoformat(),
+│ src/yantra/integrations/calendar/effects.py
+│ @@ -0,0 +1,136 @@
+│ +"""Sealed effect executor adapter for calendar backends.
+│ +
+│ +Wraps one approved ``(CalendarBinding, EventMutation)`` per journal effect id
+│ +and translates the normalized :class:`EventResult` into bounded
+│ +``ExecutorReceipt`` evidence for ``DurableEffectCoordinator``. An UNKNOWN
+│ +outcome is preserved as dispatch-uncertain; it is never converted into a
+│ +success. Only a confirmed/updated/cancelled result settles as accepted, and
+│ +conflicts/denials/failures settle as provider-rejected.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import hashlib
+│ +import re
+│ +from collections.abc import Callable, Mapping
+│ +from datetime import UTC, datetime
+│ +from typing import Final, Protocol
+│ +from uuid import UUID
+│ +
+│ +from yantra.runtime.durable_effects import ExecutorReceipt, SealedDispatch
+│ +from yantra.storage.effect_contract import (
+│ +    EffectEvidence,
+│ +    EvidenceKind,
+│ +    ReceiptOutcome,
+│ +    UncertaintyReason,
+│ +)
+│ +
+│ +from .contract import (
+│ +    CalendarBinding,
+│ +    CalendarContractError,
+│ +    EventMutation,
+│ +    EventResult,
+│ +    EventState,
+│ +)
+│ +
+│ +_PROVIDER_REFERENCE_PATTERN: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$")
+│ +
+│ +
+│ +class CalendarExecutorError(CalendarContractError):
+│ +    """The sealed dispatch has no exact approved calendar mutation or output."""
+│ +
+│ +
+│ +class CalendarBackend(Protocol):
+│ +    """Backend surface used by the sealed calendar executor."""
+│ +
+│ +    async def apply_mutation(
+│ +        self,
+│ +        binding: CalendarBinding,
+│ +        mutation: EventMutation,
+│ +        *,
+│ +        effect_id: UUID | None = None,
+│ +    ) -> EventResult:
+│ +        """Perform one pre-approved calendar mutation."""
+│ +
+│ +
+│ +def _provider_reference(value: str | None) -> str | None:
+│ +    if value is None or not _PROVIDER_REFERENCE_PATTERN.fullmatch(value):
+│ +        return None
+│ +    return value
+│ +
+│ +
+│ +class CalendarEffectExecutor:
+│ +    """Trusted ``SealedEffectExecutor`` for one calendar backend.
+│ +
+│ +    The host supplies the exact pre-approved binding and mutation keyed by the
+│ +    committed effect id; the executor never invents, widens or replays an
+│ +    effect and never retries automatically.
+│ +    """
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        backend: CalendarBackend,
+│ +        plan: Mapping[UUID, tuple[CalendarBinding, EventMutation]],
+│ +        *,
+│ +        utcnow: Callable[[], datetime] | None = None,
+│ +    ) -> None:
+│ +        self._backend = backend
+│ … omitted 58 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/calendar/effects.py
+│ @@ -52,6 +52,8 @@
+│          effect_id: UUID | None = None,
+│      ) -> EventResult:
+│          """Perform one pre-approved calendar mutation."""
+│ +
+│ +        ...
+│
+│
+│  def _provider_reference(value: str | None) -> str | None:
+│ src/yantra/integrations/calendar/google.py
+│ @@ -0,0 +1,770 @@
+│ +"""Google Calendar MCP backend for the unified calendar contract.
+│ +
+│ +Implements the semantics map and approval boundary of dream_build.md §20.2–20.3:
+│ +read tools (``list_calendars``, ``list_events``, ``get_event``,
+│ +``search_events``, ``suggest_time``) are classified READ_ONLY; write tools
+│ +(``create_event``, ``update_event``, ``delete_event``, ``respond_to_event``)
+│ +are REVERSIBLE/IRREVERSIBLE calendar effects whose attendee notifications need
+│ +explicit runtime approval. Provider elicitation is an additional confirmation
+│ +and is denied unless a trusted host callback approves it. ``suggest_time``
+│ +partial/unknown completeness is reported as unknown, never as a guarantee.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import json
+│ +from collections.abc import Awaitable, Callable, Mapping
+│ +from datetime import UTC, date, datetime
+│ +from typing import Any, Final, cast
+│ +from uuid import UUID
+│ +from zoneinfo import ZoneInfo
+│ +
+│ +from pydantic import SecretStr  # noqa: F401  (typing parity with provider connectors)
+│ +from yantra.core.errors import YantraError
+│ +from yantra.integrations.accounts.bindings import AccountBinding
+│ +from yantra.integrations.accounts.policy import ProviderDataPolicy, ScopePolicyError
+│ +from yantra.integrations.accounts.quota import ConnectorQuota, QuotaExhaustedError
+│ +from yantra.integrations.mcp.catalog import ToolSemantics
+│ +from yantra.tools.base import SideEffect
+│ +
+│ +from .contract import (
+│ +    AvailabilityQuery,
+│ +    AvailabilitySnapshot,
+│ +    BusyInterval,
+│ +    CalendarBinding,
+│ +    CalendarContractError,
+│ +    CalendarEvent,
+│ +    EventMutation,
+│ +    EventResult,
+│ +    EventState,
+│ +    build_event_preview,
+│ +    resolve_event_times,
+│ +)
+│ +from .effects import CalendarEffectExecutor
+│ +
+│ +_MAX_EVENT_LIST = 250
+│ +_READ_SCOPE_TOKENS: Final = frozenset(
+│ +    {
+│ +        "calendar",
+│ +        "calendar.readonly",
+│ +        "calendar.events",
+│ +        "calendar.events.readonly",
+│ +        "calendar.events.owned",
+│ +        "calendar.freebusy",
+│ +    }
+│ +)
+│ +_WRITE_SCOPE_TOKENS: Final = frozenset(
+│ +    {"calendar", "calendar.events", "calendar.events.owned"}
+│ +)
+│ +
+│ +#: Tool classification map aligned with the operator-managed MCP catalog.
+│ +GOOGLE_CALENDAR_TOOL_SEMANTICS: Final[Mapping[str, ToolSemantics]] = {
+│ +    "list_calendars": ToolSemantics(side_effect=SideEffect.READ_ONLY),
+│ +    "list_events": ToolSemantics(side_effect=SideEffect.READ_ONLY),
+│ +    "get_event": ToolSemantics(side_effect=SideEffect.READ_ONLY),
+│ +    "search_events": ToolSemantics(side_effect=SideEffect.READ_ONLY),
+│ +    "suggest_time": ToolSemantics(side_effect=SideEffect.READ_ONLY),
+│ +    "create_event": ToolSemantics(side_effect=SideEffect.REVERSIBLE),
+│ +    "update_event": ToolSemantics(side_effect=SideEffect.REVERSIBLE),
+│ +    "delete_event": ToolSemantics(side_effect=SideEffect.IRREVERSIBLE),
+│ +    "respond_to_event": ToolSemantics(side_effect=SideEffect.IRREVERSIBLE),
+│ +}
+│ +
+│ +WRITE_TOOLS: Final[frozenset[str]] = frozenset(
+│ +    {"create_event", "update_event", "delete_event", "respond_to_event"}
+│ +)
+│ +
+│ +
+│ … omitted 692 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/calendar/google.py
+│ @@ -12,7 +12,6 @@
+│
+│  from __future__ import annotations
+│
+│ -import hashlib
+│  import json
+│  from collections.abc import Awaitable, Callable, Mapping
+│  from datetime import UTC, date, datetime
+│ @@ -20,7 +19,6 @@
+│  from uuid import UUID
+│  from zoneinfo import ZoneInfo
+│
+│ -from pydantic import SecretStr  # noqa: F401  (typing parity with provider connectors)
+│  from yantra.core.errors import YantraError
+│  from yantra.integrations.accounts.bindings import AccountBinding
+│  from yantra.integrations.accounts.policy import ProviderDataPolicy, ScopePolicyError
+│ src/yantra/integrations/calendar/google.py
+│ @@ -745,24 +745,6 @@
+│      "GoogleCalendarScopeError",
+│      "GoogleToolInvoker",
+│      "TrustedConfirmation",
+│ -    "has_calendar_plan_digest",
+│      "tool_requires_approval",
+│      "tool_semantics",
+│  ]
+│ -
+│ -
+│ -def has_calendar_plan_digest(mutation: EventMutation, digest: str) -> bool:
+│ -    """Return True only for an exact lowercase sha256 approval digest match."""
+│ -
+│ -    return (
+│ -        isinstance(digest, str)
+│ -        and len(digest) == 64
+│ -        and all(character in "0123456789abcdef" for character in digest)
+│ -        and mutation.approved_digest == digest
+│ -    )
+│ -
+│ -
+│ -# Keep json import referenced for strict static analysis parity with digest helpers.
+│ -_DIGEST_SEED = json.dumps(["google-calendar"], separators=(",", ":")).encode("utf-8")
+│ -_DIGEST_PREFIX = hashlib.sha256(_DIGEST_SEED).hexdigest()[:8]
+│ -SecretStr  # noqa: B018
+│ src/yantra/integrations/calendar/google.py
+│ @@ -533,13 +533,15 @@
+│                  except (ValueError, CalendarContractError):
+│                      continue
+│          completeness_raw = response.get("completeness")
+│ -        completeness = "complete" if completeness_raw == "complete" else "unknown"
+│ -        if response.get("busy_complete") is not True and completeness_raw != "complete":
+│ -            completeness = "unknown"
+│ +        completeness = (
+│ +            "complete"
+│ +            if completeness_raw == "complete" and response.get("busy_complete") is not False
+│ +            else "unknown"
+│ +        )
+│          return AvailabilitySnapshot(
+│              busy_intervals=tuple(busy),
+│              source="google_calendar_mcp:suggest_time",
+│ -            completeness=cast(Any, completeness),
+│ +            completeness=completeness,
+│              retrieved_at=retrieved_at,
+│          )
+│
+│ src/yantra/integrations/calendar/google.py
+│ @@ -12,7 +12,6 @@
+│
+│  from __future__ import annotations
+│
+│ -import json
+│  from collections.abc import Awaitable, Callable, Mapping
+│  from datetime import UTC, date, datetime
+│  from typing import Any, Final, cast
+│ src/yantra/integrations/calendar/microsoft.py
+│ @@ -0,0 +1,1045 @@
+│ +"""Microsoft Graph v1.0 Calendar connector for the unified calendar contract.
+│ +
+│ +Implements dream_build.md §20.1–20.5 over delegated Graph access with the
+│ +``Calendars.Read`` / ``Calendars.ReadWrite`` scopes. A request guard validates
+│ +the origin, method and exact calendar route before any token lookup, quota
+│ +acquisition or HTTP dispatch; ``/sendMail`` and ``/messages`` paths are
+│ +permanently refused (and ``Mail.Send`` is refused at binding validation). The
+│ +connector never infers a default calendar: every operation names an explicit
+│ +calendar binding. Create requests carry a deterministic ``transactionId``
+│ +derived from the effect id for provider-side idempotency; updates compare the
+│ +provider ``changeKey`` and use ``If-Match``, and a stale version yields
+│ +``CONFLICT`` without any PATCH. Cancellation uses the organizer ``cancel``
+│ +action unless explicit DELETE approval is configured.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import re
+│ +from collections.abc import Awaitable, Callable, Mapping
+│ +from datetime import UTC, date, datetime, timedelta
+│ +from typing import Any, Final, Literal, cast
+│ +from urllib.parse import quote, urlsplit
+│ +from uuid import NAMESPACE_URL, UUID, uuid5
+│ +
+│ +import httpx
+│ +from pydantic import SecretStr
+│ +
+│ +from yantra.core.errors import YantraError
+│ +from yantra.integrations.accounts.bindings import AccountBinding
+│ +from yantra.integrations.accounts.policy import ProviderDataPolicy, ScopePolicyError
+│ +from yantra.integrations.accounts.quota import ConnectorQuota, QuotaExhaustedError
+│ +from yantra.runtime.durable_effects import ExecutorReceipt, SealedDispatch
+│ +
+│ +from .contract import (
+│ +    AvailabilityQuery,
+│ +    AvailabilitySnapshot,
+│ +    BusyInterval,
+│ +    CalendarBinding,
+│ +    CalendarContractError,
+│ +    CalendarEvent,
+│ +    Completeness,
+│ +    EventMutation,
+│ +    EventResult,
+│ +    EventState,
+│ +    build_event_preview,
+│ +    query_window_days,
+│ +    resolve_event_times,
+│ +)
+│ +from .effects import CalendarEffectExecutor
+│ +
+│ +GRAPH_BASE_URL: Final = "https://graph.microsoft.com/v1.0"
+│ +GRAPH_HOST: Final = "graph.microsoft.com"
+│ +MAX_PAGE_SIZE: Final = 50
+│ +DEFAULT_PAGE_SIZE: Final = 50
+│ +MAX_CALENDAR_VIEW_DAYS: Final = 62.0
+│ +DEFAULT_RETRY_AFTER_SECONDS: Final = 60.0
+│ +MAX_RETRY_AFTER_SECONDS: Final = 86_400.0
+│ +
+│ +_READ_SCOPE_TOKENS: Final = frozenset(
+│ +    {"calendars.read", "calendars.readbasic", "calendars.readwrite"}
+│ +)
+│ +_WRITE_SCOPE_TOKENS: Final = frozenset({"calendars.readwrite"})
+│ +_FORBIDDEN_SEGMENTS: Final = frozenset(
+│ +    {
+│ +        "sendmail",
+│ +        "messages",
+│ +        "mailfolders",
+│ +        "mailfolder",
+│ +        "drafts",
+│ +        "send",
+│ +        "reply",
+│ +        "replyall",
+│ +        "forward",
+│ +    }
+│ +)
+│ +_SEGMENT = r"[A-Za-z0-9%._~-]{1,512}"
+│ +_GET_ROUTES: Final = (
+│ … omitted 967 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/calendar/microsoft.py
+│ @@ -15,11 +15,10 @@
+│
+│  from __future__ import annotations
+│
+│ -import hashlib
+│  import re
+│  from collections.abc import Awaitable, Callable, Mapping
+│  from datetime import UTC, date, datetime, timedelta
+│ -from typing import Any, Final, Literal, cast
+│ +from typing import Any, Final, cast
+│  from urllib.parse import quote, urlsplit
+│  from uuid import NAMESPACE_URL, UUID, uuid5
+│
+│ @@ -30,7 +29,6 @@
+│  from yantra.integrations.accounts.bindings import AccountBinding
+│  from yantra.integrations.accounts.policy import ProviderDataPolicy, ScopePolicyError
+│  from yantra.integrations.accounts.quota import ConnectorQuota, QuotaExhaustedError
+│ -from yantra.runtime.durable_effects import ExecutorReceipt, SealedDispatch
+│
+│  from .contract import (
+│      AvailabilityQuery,
+│ @@ -45,7 +43,6 @@
+│      EventState,
+│      build_event_preview,
+│      query_window_days,
+│ -    resolve_event_times,
+│  )
+│  from .effects import CalendarEffectExecutor
+│
+│ src/yantra/integrations/calendar/microsoft.py
+│ @@ -794,8 +794,6 @@
+│          denied = self._authorize_mutation(binding, mutation)
+│          if denied is not None:
+│              return denied
+│ -        if mutation.effect_id_mismatch if False else False:  # pragma: no cover
+│ -            pass
+│          if mutation.operation != "create" or mutation.event_fields is None:
+│              return EventResult(state=EventState.DENIED, receipt="not_a_create")
+│          if mutation.event_fields.recurrence is not None:
+│ src/yantra/integrations/calendar/__init__.py
+│ @@ -0,0 +1,106 @@
+│ +"""Unified calendar availability, event and invitation connectors (§20).
+│ +
+│ +Status: implemented and unit-tested against mocked provider boundaries.
+│ +Google Calendar MCP and Microsoft Graph connectors share one normalized
+│ +contract; live provider verification remains required.
+│ +"""
+│ +
+│ +from .contract import (
+│ +    MAX_ATTENDEES,
+│ +    MAX_CALENDARS_PER_QUERY,
+│ +    MAX_DESCRIPTION_LENGTH,
+│ +    MAX_LOCATION_LENGTH,
+│ +    MAX_RECURRENCE_LENGTH,
+│ +    MAX_TITLE_LENGTH,
+│ +    AvailabilityQuery,
+│ +    AvailabilitySnapshot,
+│ +    BusyInterval,
+│ +    CalendarBinding,
+│ +    CalendarContractError,
+│ +    CalendarEvent,
+│ +    CalendarTimeAmbiguityError,
+│ +    EventMutation,
+│ +    EventPreview,
+│ +    EventResult,
+│ +    EventState,
+│ +    OccurrenceScope,
+│ +    Operation,
+│ +    ResolvedTimes,
+│ +    build_event_preview,
+│ +    query_window_days,
+│ +    resolve_event_times,
+│ +    resolve_local_datetime,
+│ +    validate_address,
+│ +    validate_identifier,
+│ +    validate_recurrence,
+│ +    validate_timezone,
+│ +)
+│ +from .effects import CalendarBackend, CalendarEffectExecutor, CalendarExecutorError
+│ +from .google import (
+│ +    GOOGLE_CALENDAR_TOOL_SEMANTICS,
+│ +    WRITE_TOOLS,
+│ +    GoogleCalendarConnector,
+│ +    GoogleCalendarError,
+│ +    GoogleCalendarScopeError,
+│ +    tool_requires_approval,
+│ +    tool_semantics,
+│ +)
+│ +from .microsoft import (
+│ +    GRAPH_BASE_URL,
+│ +    MicrosoftCalendarConnector,
+│ +    MicrosoftCalendarError,
+│ +    MicrosoftCalendarForbiddenRouteError,
+│ +    MicrosoftCalendarPaginationError,
+│ +    MicrosoftCalendarRateLimitedError,
+│ +    MicrosoftCalendarResponseError,
+│ +    MicrosoftCalendarScopeError,
+│ +)
+│ +
+│ +__all__ = [
+│ +    "GOOGLE_CALENDAR_TOOL_SEMANTICS",
+│ +    "GRAPH_BASE_URL",
+│ +    "MAX_ATTENDEES",
+│ +    "MAX_CALENDARS_PER_QUERY",
+│ +    "MAX_DESCRIPTION_LENGTH",
+│ +    "MAX_LOCATION_LENGTH",
+│ +    "MAX_RECURRENCE_LENGTH",
+│ +    "MAX_TITLE_LENGTH",
+│ +    "WRITE_TOOLS",
+│ +    "AvailabilityQuery",
+│ +    "AvailabilitySnapshot",
+│ +    "BusyInterval",
+│ +    "CalendarBackend",
+│ +    "CalendarBinding",
+│ +    "CalendarContractError",
+│ +    "CalendarEffectExecutor",
+│ +    "CalendarEvent",
+│ +    "CalendarExecutorError",
+│ +    "CalendarTimeAmbiguityError",
+│ … omitted 28 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/calendar/microsoft.py
+│ @@ -171,16 +171,16 @@
+│
+│  def _event_to_graph_payload(event: CalendarEvent, *, transaction_id: str | None) -> dict[str, Any]:
+│      if event.all_day:
+│ -        if not isinstance(event.start, date) or isinstance(event.start, datetime):
+│ -            raise CalendarContractError("all-day event requires a date start")
+│ -        if not isinstance(event.end, date) or isinstance(event.end, datetime):
+│ -            raise CalendarContractError("all-day event requires a date end")
+│ +        if isinstance(event.start, datetime) or isinstance(event.end, datetime):
+│ +            raise CalendarContractError("all-day event requires date boundaries")
+│ +        start_date = cast(date, event.start)
+│ +        end_date = cast(date, event.end)
+│          start_payload = {
+│ -            "dateTime": f"{event.start.isoformat()}T00:00:00",
+│ +            "dateTime": f"{start_date.isoformat()}T00:00:00",
+│              "timeZone": event.timezone,
+│          }
+│          end_payload = {
+│ -            "dateTime": f"{event.end.isoformat()}T00:00:00",
+│ +            "dateTime": f"{end_date.isoformat()}T00:00:00",
+│              "timeZone": event.timezone,
+│          }
+│      else:
+│ src/yantra/integrations/calendar/microsoft.py
+│ @@ -524,7 +524,9 @@
+│              params={"$select": _EVENT_SELECT},
+│          )
+│
+│ -    async def get_event(self, calendar_id: str, event_id: str, *, timezone: str = "UTC") -> CalendarEvent | None:
+│ +    async def get_event(
+│ +        self, calendar_id: str, event_id: str, *, timezone: str = "UTC"
+│ +    ) -> CalendarEvent | None:
+│          """Fetch one event, returning None on 404."""
+│
+│          if not self._has_scope(_READ_SCOPE_TOKENS):
+│ src/yantra/integrations/calendar/google.py
+│ @@ -131,9 +131,8 @@
+│      raw_id = payload.get("id") if isinstance(payload.get("id"), str) else payload.get(
+│          "provider_event_id"
+│      )
+│ -    raw_version = payload.get("version") if isinstance(payload.get("version"), str) else payload.get(
+│ -        "etag"
+│ -    )
+│ +    raw_version_raw = payload.get("version")
+│ +    raw_version = raw_version_raw if isinstance(raw_version_raw, str) else payload.get("etag")
+│      title_raw = payload.get("title") if isinstance(payload.get("title"), str) else payload.get(
+│          "summary"
+│      )
+│ src/yantra/integrations/calendar/microsoft.py
+│ @@ -173,8 +173,8 @@
+│      if event.all_day:
+│          if isinstance(event.start, datetime) or isinstance(event.end, datetime):
+│              raise CalendarContractError("all-day event requires date boundaries")
+│ -        start_date = cast(date, event.start)
+│ -        end_date = cast(date, event.end)
+│ +        start_date = event.start
+│ +        end_date = event.end
+│          start_payload = {
+│              "dateTime": f"{start_date.isoformat()}T00:00:00",
+│              "timeZone": event.timezone,
+│ tests/unit/test_v1_calendar_contract.py
+│ @@ -0,0 +1,390 @@
+│ +"""Red-first tests for the unified calendar contract (dream_build.md §20.1–20.5)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from datetime import UTC, date, datetime, timedelta
+│ +from typing import Any, cast
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.integrations.calendar.contract import (
+│ +    AvailabilityQuery,
+│ +    AvailabilitySnapshot,
+│ +    BusyInterval,
+│ +    CalendarBinding,
+│ +    CalendarContractError,
+│ +    CalendarEvent,
+│ +    CalendarTimeAmbiguityError,
+│ +    EventMutation,
+│ +    build_event_preview,
+│ +    resolve_event_times,
+│ +    resolve_local_datetime,
+│ +    validate_address,
+│ +    validate_recurrence,
+│ +)
+│ +
+│ +BINDING = CalendarBinding(
+│ +    account_id="acct-1",
+│ +    calendar_id="cal-1",
+│ +    display_name="Work",
+│ +    timezone="America/New_York",
+│ +    access_role="owner",
+│ +)
+│ +
+│ +
+│ +def make_event(**overrides: object) -> CalendarEvent:
+│ +    payload: dict[str, object] = {
+│ +        "account_id": "acct-1",
+│ +        "calendar_id": "cal-1",
+│ +        "title": "Planning",
+│ +        "start": datetime(2026, 5, 1, 9, 0),
+│ +        "end": datetime(2026, 5, 1, 10, 0),
+│ +        "timezone": "America/New_York",
+│ +        "all_day": False,
+│ +        "attendees": ["a@example.com"],
+│ +        "notification_policy": "none",
+│ +    }
+│ +    payload.update(overrides)
+│ +    return CalendarEvent.model_validate(payload)
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Timezone / DST semantics
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +def test_new_york_spring_forward_gap_requires_explicit_resolution() -> None:
+│ +    with pytest.raises(CalendarTimeAmbiguityError):
+│ +        make_event(
+│ +            start=datetime(2026, 3, 8, 2, 30),
+│ +            end=datetime(2026, 3, 8, 4, 0),
+│ +        )
+│ +
+│ +
+│ +def test_spring_forward_gap_shift_forward_resolves_post_transition() -> None:
+│ +    event = make_event(
+│ +        start=datetime(2026, 3, 8, 2, 30),
+│ +        end=datetime(2026, 3, 8, 4, 0),
+│ +        gap_resolution="shift_forward",
+│ +    )
+│ +    resolved = resolve_event_times(event)
+│ +    assert resolved.start_local.startswith("2026-03-08T03:30:00-04:00")
+│ +    assert resolved.start_utc == datetime(2026, 3, 8, 7, 30, tzinfo=UTC)
+│ +
+│ +
+│ +def test_spring_forward_gap_shift_backward_resolves_pre_transition() -> None:
+│ +    event = make_event(
+│ +        start=datetime(2026, 3, 8, 2, 30),
+│ … omitted 312 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_calendar_connectors.py
+│ @@ -0,0 +1,839 @@
+│ +"""Red-first tests for Google Calendar MCP and Microsoft Graph calendar connectors."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +from collections.abc import Callable
+│ +from datetime import UTC, date, datetime, timedelta
+│ +from typing import Any, cast
+│ +from uuid import NAMESPACE_URL, UUID, uuid5
+│ +
+│ +import httpx
+│ +import pytest
+│ +from pydantic import SecretStr
+│ +
+│ +from yantra.integrations.accounts.bindings import AccountBinding
+│ +from yantra.integrations.accounts.quota import (
+│ +    ConnectorQuota,
+│ +    QuotaConfig,
+│ +    QuotaExhaustedError,
+│ +)
+│ +from yantra.integrations.calendar.contract import (
+│ +    AvailabilityQuery,
+│ +    CalendarBinding,
+│ +    CalendarContractError,
+│ +    CalendarEvent,
+│ +    EventMutation,
+│ +    EventResult,
+│ +    EventState,
+│ +    build_event_preview,
+│ +)
+│ +from yantra.integrations.calendar.effects import CalendarEffectExecutor
+│ +from yantra.integrations.calendar.google import (
+│ +    GOOGLE_CALENDAR_TOOL_SEMANTICS,
+│ +    GoogleCalendarConnector,
+│ +    GoogleCalendarError,
+│ +    GoogleCalendarScopeError,
+│ +    tool_requires_approval,
+│ +)
+│ +from yantra.integrations.calendar.microsoft import (
+│ +    MicrosoftCalendarConnector,
+│ +    MicrosoftCalendarForbiddenRouteError,
+│ +    MicrosoftCalendarScopeError,
+│ +)
+│ +from yantra.runtime.durable_effects import SealedDispatch
+│ +from yantra.storage.effect_contract import EvidenceKind, ReceiptOutcome, UncertaintyReason
+│ +from yantra.tools.base import SideEffect
+│ +from yantra.tools.policy import CanonicalResource, ResourceKind
+│ +
+│ +ACCOUNT_ID = "acct-1"
+│ +GRAPH_WRITE = "https://graph.microsoft.com/Calendars.ReadWrite"
+│ +GRAPH_READ = "https://graph.microsoft.com/Calendars.Read"
+│ +GOOGLE_WRITE = "https://www.googleapis.com/auth/calendar.events"
+│ +
+│ +
+│ +def make_account_binding(
+│ +    *,
+│ +    provider: str = "microsoft",
+│ +    scopes: tuple[str, ...] = (GRAPH_WRITE, GRAPH_READ),
+│ +    account_id: str = ACCOUNT_ID,
+│ +) -> AccountBinding:
+│ +    if provider == "google":
+│ +        return AccountBinding(
+│ +            account_id=account_id,
+│ +            owner_id="owner-1",
+│ +            provider="google",
+│ +            issuer="https://accounts.google.com",
+│ +            subject="sub-1",
+│ +            display_email="user@gmail.com",
+│ +            alias="Personal",
+│ +            granted_scopes=scopes,
+│ +            credential_ref=f"keyring://yantra-accounts/{account_id}",
+│ +        )
+│ +    return AccountBinding(
+│ +        account_id=account_id,
+│ +        owner_id="owner-1",
+│ +        provider="microsoft",
+│ +        issuer="https://login.microsoftonline.com/tenant/v2.0",
+│ +        subject="sub-1",
+│ … omitted 761 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/integrations/calendar/contract.py
+│ @@ -49,8 +49,12 @@
+│      """Raised when normalized calendar input violates the bounded contract."""
+│
+│
+│ -class CalendarTimeAmbiguityError(CalendarContractError):
+│ -    """A local wall time is nonexistent (DST gap) or ambiguous without resolution."""
+│ +class CalendarTimeAmbiguityError(Exception):
+│ +    """A local wall time is nonexistent (DST gap) or ambiguous without resolution.
+│ +
+│ +    Deliberately not a ``ValueError`` so pydantic model validators propagate it
+│ +    directly instead of wrapping it in ``ValidationError``.
+│ +    """
+│
+│
+│  def validate_timezone(value: str) -> str:
+│ src/yantra/integrations/calendar/contract.py
+│ @@ -235,15 +235,16 @@
+│              raise CalendarTimeAmbiguityError(
+│                  f"{label} is ambiguous in {timezone_name}; supply an explicit fold"
+│              )
+│ -        return aware0 if fold == 0 else aware1
+│ +        return (aware0 if fold == 0 else aware1).astimezone(tz)
+│      if not valid0 and not valid1:
+│          if gap_resolution is None:
+│              raise CalendarTimeAmbiguityError(
+│                  f"{label} does not exist in {timezone_name}; supply a gap_resolution"
+│              )
+│ -        return aware0 if gap_resolution == "shift_forward" else aware1
+│ +        chosen = aware0 if gap_resolution == "shift_forward" else aware1
+│ +        return chosen.astimezone(tz)
+│      # One interpretation round-trips cleanly; use it.
+│ -    return aware0 if valid0 else aware1
+│ +    return (aware0 if valid0 else aware1).astimezone(tz)
+│
+│
+│  def resolve_local_datetime(
+│ src/yantra/integrations/calendar/microsoft.py
+│ @@ -454,8 +454,14 @@
+│              or any(character in next_link for character in ("\r", "\n", "\x00"))
+│          ):
+│              raise MicrosoftCalendarPaginationError("pagination link is malformed")
+│ +        parsed = urlsplit(next_link)
+│ +        if parsed.scheme != "https" or (parsed.hostname or "").lower() != GRAPH_HOST:
+│ +            raise MicrosoftCalendarPaginationError("pagination link has a foreign origin")
+│ +        if parsed.username is not None or parsed.password is not None or parsed.port is not None:
+│ +            raise MicrosoftCalendarPaginationError(
+│ +                "pagination link carries forbidden authority"
+│ +            )
+│          self._validate_target("GET", next_link)
+│ -        parsed = urlsplit(next_link)
+│          if not any(
+│              route.fullmatch(parsed.path)
+│              for route in (
+│ src/yantra/integrations/calendar/contract.py
+│ @@ -235,16 +235,17 @@
+│              raise CalendarTimeAmbiguityError(
+│                  f"{label} is ambiguous in {timezone_name}; supply an explicit fold"
+│              )
+│ -        return (aware0 if fold == 0 else aware1).astimezone(tz)
+│ +        chosen = aware0 if fold == 0 else aware1
+│ +        return chosen.astimezone(UTC).astimezone(tz)
+│      if not valid0 and not valid1:
+│          if gap_resolution is None:
+│              raise CalendarTimeAmbiguityError(
+│                  f"{label} does not exist in {timezone_name}; supply a gap_resolution"
+│              )
+│          chosen = aware0 if gap_resolution == "shift_forward" else aware1
+│ -        return chosen.astimezone(tz)
+│ +        return chosen.astimezone(UTC).astimezone(tz)
+│      # One interpretation round-trips cleanly; use it.
+│ -    return (aware0 if valid0 else aware1).astimezone(tz)
+│ +    return (aware0 if valid0 else aware1).astimezone(UTC).astimezone(tz)
+│
+│
+│  def resolve_local_datetime(
+│ docs/features/calendar.md
+│ @@ -0,0 +1,90 @@
+│ +# Calendar Connectors (Google Calendar MCP and Microsoft Graph)
+│ +
+│ +## Overview
+│ +Unified calendar contract plus two provider backends for explicit availability,
+│ +event changes, invitations and cross-provider scheduling (dream_build.md
+│ +§20.1–20.5). Multiple calendars under one account are separately selectable; no
+│ +default calendar is ever inferred from free text.
+│ +
+│ +## Status
+│ +Implemented and unit-tested against mocked provider boundaries:
+│ +- `src/yantra/integrations/calendar/contract.py`
+│ +  - `CalendarBinding`, `CalendarEvent`, `EventMutation`, `AvailabilityQuery`,
+│ +    `AvailabilitySnapshot`, `EventPreview`, `EventResult`.
+│ +  - Timed events use naive local wall times plus an explicit IANA timezone
+│ +    resolved via `zoneinfo`; nonexistent DST gap or ambiguous fold wall times
+│ +    raise `CalendarTimeAmbiguityError` unless an explicit `gap_resolution` /
+│ +    `fold` is supplied.
+│ +  - All-day events use local `date` boundaries (end exclusive) and never a
+│ +    midnight UTC instant (no UTC instant for all-day previews).
+│ +  - Validation: end after start, required title, bounded explicit `RRULE:`
+│ +    recurrence (no CR/LF/NUL), up to 100 validated bare attendee emails that are
+│ +    never inferred, bounded identifiers and text fields.
+│ +  - `EventPreview` includes selected calendar, timezone, local/UTC boundaries,
+│ +    attendees, notification setting, notification consequence text, recurrence,
+│ +    occurrence scope and a deterministic sha256 `preview_digest` for approval
+│ +    binding.
+│ +  - Free/busy snapshots are best-effort (`complete | partial | unknown`) and
+│ +    never claim a lock on availability (`claims_lock` is always false).
+│ +- `src/yantra/integrations/calendar/google.py`
+│ +  - Semantics map over the MCP catalog `ToolSemantics`: `list_calendars`,
+│ +    `list_events`, `get_event`, `search_events`, `suggest_time` are READ_ONLY;
+│ +    `create_event`, `update_event` are REVERSIBLE; `delete_event`,
+│ +    `respond_to_event` are IRREVERSIBLE calendar effects (notifications require
+│ +    explicit approval).
+│ +  - Writes require `approved_digest == preview_digest`, account/calendar
+│ +    binding match and a calendar write scope. Provider elicitation is denied
+│ +    with `provider_confirmation_required` unless a trusted host confirmation
+│ +    callback approves it.
+│ +  - Update/cancel read the current provider version and yield `CONFLICT`
+│ +    without any write when the expected version is missing or stale.
+│ +  - `suggest_time` returns completeness `unknown` unless the provider reports
+│ +    complete free/busy data.
+│ +  - Ambiguous create reports `UNKNOWN`; reconciliation matches title + start +
+│ +    calendar exactly and never asserts existence on zero or multiple matches.
+│ +  - Quota permit acquired per tool call; `QuotaExhaustedError` blocks dispatch.
+│ +- `src/yantra/integrations/calendar/microsoft.py`
+│ +  - Graph routes: `GET /me/calendars`,
+│ +    `GET /me/calendars/{id}/calendarView` (bounded ≤62 day window, page size
+│ +    ≤50, same-origin nextLink validation), `POST /me/calendar/getSchedule`,
+│ +    `POST /me/calendars/{id}/events`, `PATCH /me/events/{id}` with `If-Match`,
+│ +    `POST /me/events/{id}/cancel`, and DELETE only when explicitly configured.
+│ +  - Internal request guard refuses foreign origins, unknown methods/routes,
+│ +    `/sendMail` and `/messages` paths before token lookup, quota or HTTP;
+│ +    `Mail.Send` is refused at binding validation; reads require
+│ +    `Calendars.Read`-class scopes and writes require `Calendars.ReadWrite`.
+│ +  - Create sends a deterministic `transactionId` derived from the effect id;
+│ +    ambiguous create is `UNKNOWN` and reconciliation re-sends the same
+│ +    `transactionId` without creating a duplicate.
+│ +  - Update/cancel compare provider `changeKey` and return `CONFLICT` without
+│ +    any PATCH/cancel when stale.
+│ +  - Quota permit acquired per request; 429 records `Retry-After` on the permit.
+│ +- `src/yantra/integrations/calendar/effects.py`
+│ +  - `CalendarEffectExecutor` implements `SealedEffectExecutor` for
+│ +    `DurableEffectCoordinator`; confirmed/updated/cancelled results settle as
+│ +    accepted provider-acknowledged evidence, `UNKNOWN` maps to
+│ +    dispatch-uncertain, and conflicts/denials/failures map to rejected.
+│ +- Tests: `tests/unit/test_v1_calendar_contract.py`,
+│ +  `tests/unit/test_v1_calendar_connectors.py`.
+│ +
+│ +Requires live verification (not yet performed):
+│ +- Real Google Calendar MCP tool discovery for account-specific scopes, preview
+│ +  limitations, actual attendee notification behavior and `suggest_time`
+│ +  free/busy coverage.
+│ +- Real Microsoft Entra delegated consent with `Calendars.Read` /
+│ +  `Calendars.ReadWrite` (and confirmation that `Mail.Send` is absent from the
+│ +  OAuth request), live `getSchedule`/`calendarView` behavior, organizer cancel
+│ +  rules, Graph idempotent `transactionId` replay and real tenant quota pressure.
+│ +- Windows/macOS cross-platform verification of these connector paths.
+│ … omitted 12 diff line(s) across 1 additional file(s)/section(s)
+Files: `src/yantra/integrations/calendar/{__init__,contract,effects,google,microsoft}.py`, `tests/unit/test_v1_calendar_contract.py`, `tests/unit/test_v1_calendar_connectors.py`, `docs/features/calendar.md`.
+Tests: 70 passed (31 contract + 39 connectors); mocked boundaries only.
+Checks: `ruff check .` passed; `ruff format --check .` passed; `pyright` 0 errors.
+Implemented: DST gap/fold validation, all-day date boundaries, digest-bound previews, Google MCP semantics/elicitation/partial-unknown/reconcile, Graph route guard/transactionId/changeKey If-Match/cancel/DELETE opt-in, quota permits, sealed effect executor.
+Docs: calendar feature doc added; live Google/Graph verification marked required; Graph recurrence writes explicitly UNSUPPORTED.
+Not committed per instructions; did not modify dream_build.md or unrelated concurrent files (`mail/*`, `accounts/*`, `pyproject.toml`, `uv.lock`).
+LANE NOTES: Graph cancel sends `If-Match`; Graph create requires explicit recurrence-free mutation or returns UNSUPPORTED; Google reconcile requires exactly one title+start+calendar match.
+
+session_id: local-4faa5ebceb186ce1f00b3214c419191b6fd1f908d5acb09aa7588e3e3eb93f96
+EXIT=0

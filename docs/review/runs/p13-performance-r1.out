@@ -1,0 +1,1806 @@
+FORCE lane performance fresh session (new lane)
+│ src/yantra/devtools/benchmark/stats.py
+│ @@ -0,0 +1,44 @@
+│ +"""Summary statistics used by the benchmark harness.
+│ +
+│ +All percentile calculations use the nearest-rank definition so a small sample
+│ +still has a deterministic worst-case value: the p95 of a five-element sample is
+│ +the fifth ordered element, never an interpolated value between neighbours.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import math
+│ +import statistics
+│ +from collections.abc import Sequence
+│ +
+│ +
+│ +def percentile(values: Sequence[float], q: float) -> float:
+│ +    """Return the nearest-rank percentile ``q`` (0..100) of non-empty values."""
+│ +    if not values:
+│ +        raise ValueError("percentile requires at least one value")
+│ +    if not 0.0 <= q <= 100.0 or math.isnan(q):
+│ +        raise ValueError("percentile q must be between 0 and 100")
+│ +    ordered = sorted(float(value) for value in values)
+│ +    rank = math.ceil((q / 100.0) * len(ordered))
+│ +    index = min(max(rank - 1, 0), len(ordered) - 1)
+│ +    return ordered[index]
+│ +
+│ +
+│ +def summarize(values: Sequence[float | int]) -> dict[str, float | int | None]:
+│ +    """Return count, median, p95, worst and best for a sample series."""
+│ +    if not values:
+│ +        return {"count": 0, "median": None, "p95": None, "worst": None, "best": None}
+│ +    floats = [float(value) for value in values]
+│ +    return {
+│ +        "count": len(floats),
+│ +        "median": float(statistics.median(floats)),
+│ +        "p95": percentile(floats, 95.0),
+│ +        "worst": max(floats),
+│ +        "best": min(floats),
+│ +    }
+│ +
+│ +
+│ +def summarize_optional(values: Sequence[float | int | None]) -> dict[str, float | int | None]:
+│ +    """Summarize only the non-null values; an all-null series has no statistics."""
+│ +    present = [value for value in values if value is not None]
+│ +    return summarize(present)
+│ src/yantra/devtools/benchmark/proc.py
+│ @@ -0,0 +1,344 @@
+│ +"""Cross-platform process-tree resource sampling with stdlib fallbacks.
+│ +
+│ +Linux reads ``/proc`` (including ``smaps_rollup`` for PSS/private bytes).
+│ +macOS uses ``ps -axo``. Windows uses ``CreateToolhelp32Snapshot`` plus
+│ +``GetProcessMemoryInfo``/``GetProcessTimes`` through ctypes. When a metric is
+│ +not available on the current platform it is reported as ``None``; it is never
+│ +estimated or defaulted to zero.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import os
+│ +import platform
+│ +import re
+│ +import subprocess
+│ +import sys
+│ +import time
+│ +from dataclasses import dataclass, replace
+│ +from pathlib import Path
+│ +
+│ +
+│ +@dataclass(slots=True, frozen=True)
+│ +class ProcessSample:
+│ +    root_pid: int
+│ +    pids: tuple[int, ...]
+│ +    root_rss_bytes: int | None
+│ +    tree_rss_bytes: int | None
+│ +    pss_bytes: int | None
+│ +    private_bytes: int | None
+│ +    cpu_time_seconds: float | None
+│ +    sampling_seconds: float
+│ +    source: str
+│ +
+│ +
+│ +@dataclass(slots=True, frozen=True)
+│ +class _ProcInfo:
+│ +    pid: int
+│ +    ppid: int
+│ +    rss_bytes: int | None
+│ +    pss_bytes: int | None = None
+│ +    private_bytes: int | None = None
+│ +    cpu_time_seconds: float | None = None
+│ +
+│ +
+│ +def _tree_pids(snapshot: dict[int, _ProcInfo], root_pid: int) -> tuple[int, ...]:
+│ +    if root_pid not in snapshot:
+│ +        return ()
+│ +    children: dict[int, list[int]] = {}
+│ +    for pid, info in snapshot.items():
+│ +        children.setdefault(info.ppid, []).append(pid)
+│ +    ordered: list[int] = []
+│ +    stack = [root_pid]
+│ +    seen: set[int] = set()
+│ +    while stack:
+│ +        pid = stack.pop()
+│ +        if pid in seen or pid not in snapshot:
+│ +            continue
+│ +        seen.add(pid)
+│ +        ordered.append(pid)
+│ +        stack.extend(children.get(pid, ()))
+│ +    return tuple(ordered)
+│ +
+│ +
+│ +def _aggregate(
+│ +    snapshot: dict[int, _ProcInfo],
+│ +    root_pid: int,
+│ +    *,
+│ +    sampling_seconds: float,
+│ +    source: str,
+│ +) -> ProcessSample:
+│ +    pids = _tree_pids(snapshot, root_pid)
+│ +    if not pids:
+│ +        return ProcessSample(
+│ +            root_pid=root_pid,
+│ +            pids=(),
+│ +            root_rss_bytes=None,
+│ +            tree_rss_bytes=None,
+│ +            pss_bytes=None,
+│ … omitted 266 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/devtools/benchmark/environment.py
+│ @@ -0,0 +1,315 @@
+│ +"""Host/environment record for reproducible benchmark runs.
+│ +
+│ +Every record carries the fields the approved protocol asks to pin: OS/build,
+│ +architecture, Python, CPU count/quota, RAM, disk type when detectable, git
+│ +commit, lockfile digest, config and fixture digests, enabled optional extras,
+│ +and a coarse background-load snapshot. Detection never raises: unavailable
+│ +values are recorded as ``None``.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import importlib.util
+│ +import json
+│ +import os
+│ +import platform
+│ +import shutil
+│ +import subprocess
+│ +import sys
+│ +from collections.abc import Mapping
+│ +from datetime import UTC, datetime
+│ +from pathlib import Path
+│ +
+│ +
+│ +def _canonical_json(value: object) -> str:
+│ +    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+│ +
+│ +
+│ +def canonical_digest(value: object) -> str:
+│ +    """Return the SHA-256 hex digest of canonical JSON for ``value``."""
+│ +    return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
+│ +
+│ +
+│ +def _sha256_file(path: Path) -> str | None:
+│ +    try:
+│ +        digest = hashlib.sha256()
+│ +        with path.open("rb") as handle:
+│ +            for chunk in iter(lambda: handle.read(65536), b""):
+│ +                digest.update(chunk)
+│ +        return digest.hexdigest()
+│ +    except OSError:
+│ +        return None
+│ +
+│ +
+│ +def _repo_root() -> Path:
+│ +    return Path(__file__).resolve().parents[4]
+│ +
+│ +
+│ +def _git(args: list[str], root: Path) -> str | None:
+│ +    if shutil.which("git") is None:
+│ +        return None
+│ +    try:
+│ +        completed = subprocess.run(
+│ +            ["git", *args],
+│ +            cwd=str(root),
+│ +            capture_output=True,
+│ +            text=True,
+│ +            timeout=10,
+│ +            check=False,
+│ +        )
+│ +    except (OSError, subprocess.SubprocessError):
+│ +        return None
+│ +    if completed.returncode != 0:
+│ +        return None
+│ +    value = completed.stdout.strip()
+│ +    return value or None
+│ +
+│ +
+│ +def _memory_total_bytes() -> int | None:
+│ +    if sys.platform == "win32":
+│ +        try:
+│ +            import ctypes
+│ +            from ctypes import wintypes
+│ +
+│ +            class MemoryStatusEx(ctypes.Structure):
+│ +                _fields_ = [
+│ +                    ("dwLength", wintypes.DWORD),
+│ +                    ("dwMemoryLoad", wintypes.DWORD),
+│ … omitted 237 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/devtools/benchmark/fixture.py
+│ @@ -0,0 +1,316 @@
+│ +"""Deterministic offline fixture workloads shared by the benchmark harness.
+│ +
+│ +The fixture is deliberately small and stable: one mock model provider, one
+│ +synchronous calculator tool and a bounded fan-out/fan-in workflow DAG. No
+│ +network, credentials or external services are involved.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import hashlib
+│ +import time
+│ +from collections.abc import Mapping
+│ +from uuid import UUID, uuid5
+│ +
+│ +from pydantic import BaseModel, JsonValue
+│ +
+│ +from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
+│ +from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.runtime import (
+│ +    AgentExecutionEngine,
+│ +    AgentRunConfig,
+│ +    AgentRunResult,
+│ +    AgentTerminationReason,
+│ +)
+│ +from yantra.tools import ExecutionMode, SideEffect, ToolDefinition, ToolRegistry
+│ +from yantra.tools.draft_policy import MailOperationKind
+│ +from yantra.workflows.definition import (
+│ +    JoinPolicy,
+│ +    LiteralInput,
+│ +    ToolTarget,
+│ +    WorkflowBudget,
+│ +    WorkflowDefinition,
+│ +    WorkflowTask,
+│ +)
+│ +from yantra.workflows.execution import (
+│ +    TaskOutcome,
+│ +    TaskRunRequest,
+│ +    WorkflowTaskAuthority,
+│ +    WorkflowTaskRunner,
+│ +    execute_workflow,
+│ +)
+│ +
+│ +_PRINCIPAL_NAMESPACE = UUID("6b6f2b1e-6a3d-4f40-9a80-2db6f3c0c001")
+│ +
+│ +
+│ +def benchmark_principal() -> Principal:
+│ +    """Return a deterministic owner-scoped principal for benchmark databases."""
+│ +    owner = uuid5(_PRINCIPAL_NAMESPACE, "owner")
+│ +    return Principal(
+│ +        owner_id=owner,
+│ +        tenant_id=owner,
+│ +        instance_id=uuid5(_PRINCIPAL_NAMESPACE, "instance"),
+│ +        channel="benchmark",
+│ +        policy_ref="benchmark:none",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +    )
+│ +
+│ +
+│ +class CalculatorInput(BaseModel):
+│ +    left: int
+│ +    right: int
+│ +
+│ +
+│ +class CalculatorOutput(BaseModel):
+│ +    total: int
+│ +
+│ +
+│ +class FixtureProvider:
+│ +    """Deterministic model fixture: propose one calculator call then answer."""
+│ +
+│ +    provider_id = "benchmark-fixture"
+│ +    capabilities = ProviderCapabilities(tool_calling=True, token_usage=True)
+│ +
+│ … omitted 238 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/devtools/benchmark/child.py
+│ @@ -0,0 +1,220 @@
+│ +"""Subprocess entry points used by the benchmark harness.
+│ +
+│ +The harness spawns fresh short-lived processes so cold/warm startup and process
+│ +tree measurements include real interpreter and import costs and never mix the
+│ +measured process with the harness itself.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import argparse
+│ +import asyncio
+│ +import json
+│ +import os
+│ +import signal
+│ +import sys
+│ +import time
+│ +from collections.abc import Sequence
+│ +from pathlib import Path
+│ +
+│ +from yantra.config.registry import ConfigRegistry
+│ +from yantra.devtools.benchmark.fixture import (
+│ +    benchmark_principal,
+│ +    create_fixture_engine,
+│ +    run_active_workload,
+│ +    run_dag,
+│ +)
+│ +from yantra.runtime.service.discovery import ensure_state_dir
+│ +from yantra.runtime.service.lock import InstanceLock
+│ +from yantra.runtime.service.server import RuntimeService
+│ +from yantra.sdk.runtime import RuntimeConfig, YantraRuntime
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +
+│ +
+│ +def _write_ready(path: Path, payload: dict[str, object]) -> None:
+│ +    path.parent.mkdir(parents=True, exist_ok=True)
+│ +    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+│ +    temporary.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+│ +    temporary.replace(path)
+│ +
+│ +
+│ +def _install_stop_handlers() -> asyncio.Event:
+│ +    stop = asyncio.Event()
+│ +    loop = asyncio.get_running_loop()
+│ +    for name in ("SIGTERM", "SIGINT"):
+│ +        number = getattr(signal, name, None)
+│ +        if number is None:
+│ +            continue
+│ +        try:
+│ +            loop.add_signal_handler(number, stop.set)
+│ +        except (NotImplementedError, RuntimeError):
+│ +            try:
+│ +                signal.signal(number, lambda _signum, _frame: stop.set())
+│ +            except (ValueError, OSError):
+│ +                pass
+│ +    return stop
+│ +
+│ +
+│ +async def _service_process(
+│ +    *,
+│ +    db_path: Path,
+│ +    state_dir: Path,
+│ +    ready_file: Path,
+│ +    serve_until_stopped: bool,
+│ +) -> int:
+│ +    started = time.perf_counter()
+│ +    config_started = time.perf_counter()
+│ +    ConfigRegistry(environment={})
+│ +    config_ms = (time.perf_counter() - config_started) * 1000.0
+│ +
+│ +    principal = benchmark_principal()
+│ +    await asyncio.to_thread(lambda: ensure_state_dir(state_dir))
+│ +    sqlite_started = time.perf_counter()
+│ +    storage = await SQLiteStorage.open(db_path, principal=principal)
+│ +    sqlite_open_ms = (time.perf_counter() - sqlite_started) * 1000.0
+│ +
+│ +    engine, _provider = create_fixture_engine(principal)
+│ +    runtime = YantraRuntime(
+│ +        RuntimeConfig(
+│ … omitted 142 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/devtools/benchmark/proc.py
+│ @@ -25,8 +25,10 @@
+│      pids: tuple[int, ...]
+│      root_rss_bytes: int | None
+│      tree_rss_bytes: int | None
+│ -    pss_bytes: int | None
+│ -    private_bytes: int | None
+│ +    root_pss_bytes: int | None
+│ +    tree_pss_bytes: int | None
+│ +    root_private_bytes: int | None
+│ +    tree_private_bytes: int | None
+│      cpu_time_seconds: float | None
+│      sampling_seconds: float
+│      source: str
+│ src/yantra/devtools/benchmark/proc.py
+│ @@ -77,8 +77,10 @@
+│              pids=(),
+│              root_rss_bytes=None,
+│              tree_rss_bytes=None,
+│ -            pss_bytes=None,
+│ -            private_bytes=None,
+│ +            root_pss_bytes=None,
+│ +            tree_pss_bytes=None,
+│ +            root_private_bytes=None,
+│ +            tree_private_bytes=None,
+│              cpu_time_seconds=None,
+│              sampling_seconds=sampling_seconds,
+│              source=source,
+│ src/yantra/devtools/benchmark/proc.py
+│ @@ -86,13 +86,14 @@
+│              source=source,
+│          )
+│      infos = [snapshot[pid] for pid in pids]
+│ -    root_rss = snapshot[root_pid].rss_bytes
+│ +    root = snapshot[root_pid]
+│ +    root_rss = root.rss_bytes
+│      rss_values = [info.rss_bytes for info in infos if info.rss_bytes is not None]
+│      tree_rss = sum(rss_values) if rss_values else None
+│      pss_values = [info.pss_bytes for info in infos if info.pss_bytes is not None]
+│ -    pss = sum(pss_values) if pss_values else None
+│ +    tree_pss = sum(pss_values) if pss_values else None
+│      private_values = [info.private_bytes for info in infos if info.private_bytes is not None]
+│ -    private = sum(private_values) if private_values else None
+│ +    tree_private = sum(private_values) if private_values else None
+│      cpu_values = [info.cpu_time_seconds for info in infos if info.cpu_time_seconds is not None]
+│      cpu = sum(cpu_values) if cpu_values else None
+│      return ProcessSample(
+│ @@ -100,8 +101,10 @@
+│          pids=pids,
+│          root_rss_bytes=root_rss,
+│          tree_rss_bytes=tree_rss,
+│ -        pss_bytes=pss,
+│ -        private_bytes=private,
+│ +        root_pss_bytes=root.pss_bytes,
+│ +        tree_pss_bytes=tree_pss,
+│ +        root_private_bytes=root.private_bytes,
+│ +        tree_private_bytes=tree_private,
+│          cpu_time_seconds=cpu,
+│          sampling_seconds=sampling_seconds,
+│          source=source,
+│ src/yantra/devtools/benchmark/thresholds.py
+│ @@ -0,0 +1,454 @@
+│ +"""Candidate-threshold comparator for benchmark summaries.
+│ +
+│ +Thresholds are the initial engineering candidates from dream_build.md §29.3
+│ +and §29.7. They are not achieved results. The comparator is deliberately
+│ +three-valued: ``pass`` only when a finite numeric observation beats a present
+│ +candidate, ``fail`` when it does not, and ``unknown`` whenever the metric or
+│ +its observed value is missing. Missing data is never coerced to ``pass``.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +import math
+│ +from collections.abc import Mapping
+│ +from dataclasses import dataclass
+│ +from pathlib import Path
+│ +from typing import Literal
+│ +
+│ +Operator = Literal["<", "<=", "=="]
+│ +Status = Literal["pass", "fail", "unknown"]
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class Threshold:
+│ +    id: str
+│ +    metric: str
+│ +    statistic: str
+│ +    operator: Operator
+│ +    limit: float
+│ +    unit: str
+│ +    section: str
+│ +    description: str
+│ +
+│ +
+│ +def _t(
+│ +    identifier: str,
+│ +    metric: str,
+│ +    statistic: str,
+│ +    operator: Operator,
+│ +    limit: float,
+│ +    unit: str,
+│ +    section: str,
+│ +    description: str,
+│ +) -> Threshold:
+│ +    return Threshold(
+│ +        id=identifier,
+│ +        metric=metric,
+│ +        statistic=statistic,
+│ +        operator=operator,
+│ +        limit=limit,
+│ +        unit=unit,
+│ +        section=section,
+│ +        description=description,
+│ +    )
+│ +
+│ +
+│ +MIB = 1024 * 1024
+│ +
+│ +# Order follows the spec tables so compare output is easy to audit.
+│ +THRESHOLDS: tuple[Threshold, ...] = (
+│ +    _t(
+│ +        "idle_core_rss_mb",
+│ +        "idle_core_rss_mb",
+│ +        "median",
+│ +        "<",
+│ +        100.0,
+│ +        "MiB",
+│ +        "29.3",
+│ +        "Idle core memory after warm-up (RSS on POSIX, working set on Windows)",
+│ +    ),
+│ +    _t(
+│ +        "active_single_agent_rss_mb",
+│ +        "active_single_agent_rss_mb",
+│ +        "worst",
+│ +        "<",
+│ +        250.0,
+│ +        "MiB",
+│ +        "29.3",
+│ … omitted 376 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/devtools/benchmark/thresholds.py
+│ @@ -14,7 +14,7 @@
+│  from collections.abc import Mapping
+│  from dataclasses import dataclass
+│  from pathlib import Path
+│ -from typing import Literal
+│ +from typing import Literal, cast
+│
+│  Operator = Literal["<", "<=", "=="]
+│  Status = Literal["pass", "fail", "unknown"]
+│ src/yantra/devtools/benchmark/thresholds.py
+│ @@ -331,20 +331,25 @@
+│      return number
+│
+│
+│ +def _mapping(value: object) -> dict[str, object] | None:
+│ +    if isinstance(value, dict):
+│ +        return cast(dict[str, object], value)
+│ +    if isinstance(value, Mapping):
+│ +        mapping = cast(Mapping[object, object], value)
+│ +        return {str(key): item for key, item in mapping.items()}
+│ +    return None
+│ +
+│ +
+│  def _observed(summary: Mapping[str, object], threshold: Threshold) -> tuple[float | None, str | None]:
+│ -    metrics_raw = summary.get("metrics")
+│ -    if not isinstance(metrics_raw, Mapping):
+│ +    metrics = _mapping(summary.get("metrics"))
+│ +    if metrics is None:
+│          return None, "summary has no metrics mapping"
+│ -    metrics = dict(metrics_raw)
+│ -    entry = metrics.get(threshold.metric)
+│ -    if not isinstance(entry, Mapping):
+│ +    entry = _mapping(metrics.get(threshold.metric))
+│ +    if entry is None:
+│          return None, f"metric {threshold.metric!r} not present in summary"
+│ -    metrics_entry = dict(entry)
+│ -    statistics_raw = metrics_entry.get("statistics")
+│ -    if not isinstance(statistics_raw, Mapping):
+│ -        statistics_entry = metrics_entry
+│ -    else:
+│ -        statistics_entry = dict(statistics_raw)
+│ +    statistics_entry = _mapping(entry.get("statistics"))
+│ +    if statistics_entry is None:
+│ +        statistics_entry = entry
+│      raw_value = statistics_entry.get(threshold.statistic)
+│      if raw_value is None:
+│          return None, (
+│ src/yantra/devtools/benchmark/thresholds.py
+│ @@ -428,8 +428,9 @@
+│      lines: list[str] = []
+│      results_raw = report.get("results")
+│      if isinstance(results_raw, list):
+│ -        for item in results_raw:
+│ -            if not isinstance(item, Mapping):
+│ +        for raw_item in cast(list[object], results_raw):
+│ +            item = _mapping(raw_item)
+│ +            if item is None:
+│                  continue
+│              status = str(item.get("status", "unknown")).upper()
+│              identifier = str(item.get("id", "?"))
+│ @@ -441,19 +442,13 @@
+│                  f"{status:7} {identifier}: observed={observed} "
+│                  f"threshold {operator} {limit} {unit}"
+│              )
+│ -    counts_raw = report.get("counts")
+│ -    if isinstance(counts_raw, Mapping):
+│ +    counts = _mapping(report.get("counts"))
+│ +    if counts is not None:
+│          lines.append(
+│ -            "pass={pass} fail={fail} unknown={unknown}".format(
+│ -                pass_=counts_raw.get("pass", 0),
+│ -                fail=counts_raw.get("fail", 0),
+│ -                unknown=counts_raw.get("unknown", 0),
+│ -            )
+│ -            if False
+│ -            else "pass={} fail={} unknown={}".format(
+│ -                counts_raw.get("pass", 0),
+│ -                counts_raw.get("fail", 0),
+│ -                counts_raw.get("unknown", 0),
+│ +            "pass={} fail={} unknown={}".format(
+│ +                counts.get("pass", 0),
+│ +                counts.get("fail", 0),
+│ +                counts.get("unknown", 0),
+│              )
+│          )
+│      return "\n".join(lines)
+│ src/yantra/devtools/benchmark/profiles.py
+│ @@ -0,0 +1,106 @@
+│ +"""Benchmark profiles for the YANTRA performance harness.
+│ +
+│ +Profiles encode duration/protocol presets. The targets in dream_build.md are
+│ +candidate thresholds, not claimed results; the profiles only decide how long
+│ +and how many trials a local run performs.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from dataclasses import asdict, dataclass
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class Profile:
+│ +    name: str
+│ +    description: str
+│ +    cold_trials: int
+│ +    warm_trials: int
+│ +    warmup_seconds: float
+│ +    idle_seconds: float
+│ +    sample_interval_seconds: float
+│ +    active_seconds: float
+│ +    dag_repeats: int
+│ +    dag_fanout: int
+│ +    dag_task_seconds: float
+│ +    storage_events: int
+│ +    storage_latency_tasks: int
+│ +    soak_seconds: float
+│ +
+│ +    def as_dict(self) -> dict[str, object]:
+│ +        return dict(asdict(self))
+│ +
+│ +
+│ +QUICK = Profile(
+│ +    name="quick",
+│ +    description="Short CI smoke profile; not a substitute for the initial protocol.",
+│ +    cold_trials=2,
+│ +    warm_trials=3,
+│ +    warmup_seconds=0.1,
+│ +    idle_seconds=1.0,
+│ +    sample_interval_seconds=0.2,
+│ +    active_seconds=0.5,
+│ +    dag_repeats=1,
+│ +    dag_fanout=4,
+│ +    dag_task_seconds=0.02,
+│ +    storage_events=40,
+│ +    storage_latency_tasks=8,
+│ +    soak_seconds=0.0,
+│ +)
+│ +
+│ +INITIAL = Profile(
+│ +    name="initial",
+│ +    description=(
+│ +        "Initial protocol from dream_build.md §29.3: warmed five-minute idle "
+│ +        "window, five cold/warm trials, active mock-agent workload and bounded "
+│ +        "DAG/storage checks."
+│ +    ),
+│ +    cold_trials=5,
+│ +    warm_trials=5,
+│ +    warmup_seconds=5.0,
+│ +    idle_seconds=300.0,
+│ +    sample_interval_seconds=1.0,
+│ +    active_seconds=30.0,
+│ +    dag_repeats=3,
+│ +    dag_fanout=4,
+│ +    dag_task_seconds=0.1,
+│ +    storage_events=1000,
+│ +    storage_latency_tasks=100,
+│ +    soak_seconds=0.0,
+│ +)
+│ +
+│ +EXTENDED = Profile(
+│ +    name="extended",
+│ +    description=(
+│ +        "Extended protocol from dream_build.md §29.7: 10 trials, 30-minute "
+│ +        "active window and 24-hour soak. Documented for dedicated hosts; not "
+│ +        "run by the unit test suite."
+│ +    ),
+│ … omitted 28 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/devtools/benchmark/harness.py
+│ @@ -0,0 +1,1278 @@
+│ +"""Reproducible benchmark harness for the YANTRA v1 performance candidates.
+│ +
+│ +The harness writes raw samples to ``raw_samples.jsonl`` and aggregate
+│ +statistics to ``summary.json``. It never labels a measurement as an achieved
+│ +result: targets live in :mod:`yantra.devtools.benchmark.thresholds` and are
+│ +evaluated separately by the ``compare`` subcommand.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import json
+│ +import math
+│ +import os
+│ +import signal
+│ +import statistics
+│ +import subprocess
+│ +import sys
+│ +import tempfile
+│ +import time
+│ +from collections.abc import Sequence
+│ +from datetime import UTC, datetime
+│ +from pathlib import Path
+│ +from typing import TextIO
+│ +from uuid import uuid4
+│ +
+│ +from yantra.config.registry import ConfigRegistry
+│ +from yantra.core.events import RunCreatedEvent, RunTransitionEvent
+│ +from yantra.core.states import RunState
+│ +from yantra.devtools.benchmark.environment import (
+│ +    canonical_digest,
+│ +    environment_record,
+│ +)
+│ +from yantra.devtools.benchmark.fixture import (
+│ +    FIXTURE_SPEC,
+│ +    benchmark_principal,
+│ +)
+│ +from yantra.devtools.benchmark.proc import ProcessSample, sample_process_tree
+│ +from yantra.devtools.benchmark.profiles import Profile
+│ +from yantra.devtools.benchmark.stats import summarize
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +
+│ +MIB = 1024 * 1024
+│ +RAW_FILE_NAME = "raw_samples.jsonl"
+│ +SUMMARY_FILE_NAME = "summary.json"
+│ +
+│ +
+│ +def _child_command(*args: str) -> list[str]:
+│ +    return [sys.executable, "-m", "yantra.devtools.benchmark.child", *args]
+│ +
+│ +
+│ +class _Recorder:
+│ +    def __init__(self, path: Path) -> None:
+│ +        self._handle: TextIO = path.open("w", encoding="utf-8")
+│ +        self.sequence = 0
+│ +
+│ +    def record(
+│ +        self,
+│ +        *,
+│ +        metric: str,
+│ +        category: str,
+│ +        value: float | int | None,
+│ +        unit: str,
+│ +        trial: int = 0,
+│ +        phase: str = "",
+│ +        details: dict[str, object] | None = None,
+│ +    ) -> None:
+│ +        self.sequence += 1
+│ +        payload: dict[str, object] = {
+│ +            "sequence": self.sequence,
+│ +            "timestamp": time.time(),
+│ +            "metric": metric,
+│ +            "category": category,
+│ +            "unit": unit,
+│ +            "value": value,
+│ +            "trial": trial,
+│ +            "phase": phase,
+│ … omitted 1200 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/devtools/benchmark/__init__.py
+│ @@ -0,0 +1,31 @@
+│ +"""Reproducible performance benchmark harness for YANTRA's v1 candidates."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from yantra.devtools.benchmark.environment import environment_record
+│ +from yantra.devtools.benchmark.harness import run_benchmark
+│ +from yantra.devtools.benchmark.proc import ProcessSample, sample_process_tree
+│ +from yantra.devtools.benchmark.profiles import PROFILES, Profile, get_profile
+│ +from yantra.devtools.benchmark.stats import percentile, summarize
+│ +from yantra.devtools.benchmark.thresholds import (
+│ +    THRESHOLDS,
+│ +    compare_summary,
+│ +    format_report_text,
+│ +    load_summary,
+│ +)
+│ +
+│ +__all__ = [
+│ +    "PROFILES",
+│ +    "THRESHOLDS",
+│ +    "ProcessSample",
+│ +    "Profile",
+│ +    "compare_summary",
+│ +    "environment_record",
+│ +    "format_report_text",
+│ +    "get_profile",
+│ +    "load_summary",
+│ +    "percentile",
+│ +    "run_benchmark",
+│ +    "sample_process_tree",
+│ +    "summarize",
+│ +]
+│ src/yantra/devtools/benchmark/__main__.py
+│ @@ -0,0 +1,150 @@
+│ +"""CLI entry point for ``python -m yantra.devtools.benchmark``."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import argparse
+│ +import json
+│ +import sys
+│ +from collections.abc import Sequence
+│ +from dataclasses import replace
+│ +from pathlib import Path
+│ +
+│ +from yantra.devtools.benchmark.harness import run_benchmark
+│ +from yantra.devtools.benchmark.profiles import PROFILES, Profile, get_profile
+│ +from yantra.devtools.benchmark.thresholds import (
+│ +    compare_summary,
+│ +    format_report_text,
+│ +    load_summary,
+│ +)
+│ +
+│ +
+│ +def _positive_float(value: str) -> float:
+│ +    try:
+│ +        parsed = float(value)
+│ +    except ValueError as exc:
+│ +        raise argparse.ArgumentTypeError("must be a number") from exc
+│ +    if not parsed > 0:
+│ +        raise argparse.ArgumentTypeError("must be greater than zero")
+│ +    return parsed
+│ +
+│ +
+│ +def _non_negative_float(value: str) -> float:
+│ +    try:
+│ +        parsed = float(value)
+│ +    except ValueError as exc:
+│ +        raise argparse.ArgumentTypeError("must be a number") from exc
+│ +    if parsed < 0:
+│ +        raise argparse.ArgumentTypeError("must be zero or greater")
+│ +    return parsed
+│ +
+│ +
+│ +def _positive_int(value: str) -> int:
+│ +    try:
+│ +        parsed = int(value)
+│ +    except ValueError as exc:
+│ +        raise argparse.ArgumentTypeError("must be an integer") from exc
+│ +    if parsed < 1:
+│ +        raise argparse.ArgumentTypeError("must be one or greater")
+│ +    return parsed
+│ +
+│ +
+│ +def _with_overrides(profile: Profile, args: argparse.Namespace) -> Profile:
+│ +    updates: dict[str, object] = {}
+│ +    mapping = {
+│ +        "cold_trials": args.cold_trials,
+│ +        "warm_trials": args.warm_trials,
+│ +        "warmup_seconds": args.warmup_seconds,
+│ +        "idle_seconds": args.idle_seconds,
+│ +        "sample_interval_seconds": args.sample_interval,
+│ +        "active_seconds": args.active_seconds,
+│ +        "dag_repeats": args.dag_repeats,
+│ +        "storage_events": args.storage_events,
+│ +        "storage_latency_tasks": args.storage_latency_tasks,
+│ +        "soak_seconds": args.soak_seconds,
+│ +    }
+│ +    for field, value in mapping.items():
+│ +        if value is not None:
+│ +            updates[field] = value
+│ +    if not updates:
+│ +        return profile
+│ +    return replace(profile, **updates)
+│ +
+│ +
+│ +def _run_command(args: argparse.Namespace) -> int:
+│ +    try:
+│ +        profile = _with_overrides(get_profile(str(args.profile)), args)
+│ +    except ValueError as exc:
+│ +        print(f"Error: {exc}", file=sys.stderr)
+│ +        return 2
+│ … omitted 72 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/devtools/benchmark/thresholds.py
+│ @@ -250,7 +250,7 @@
+│      ),
+│      _t(
+│          "wal_steady_mb",
+│ -        "wal_peak_mib",
+│ +        "sqlite_wal_peak_mib",
+│          "worst",
+│          "<",
+│          64.0,
+│ src/yantra/devtools/benchmark/harness.py
+│ @@ -407,7 +407,7 @@
+│              value=value,
+│              unit="milliseconds",
+│              phase="migrations",
+│ -            details={"schema_version": getattr(fresh, "guarantees", None) is not None},
+│ +            details={"source": "fresh-vs-reopen-open-timing"},
+│          )
+│
+│      storage = await SQLiteStorage.open(db_path, principal=principal)
+│ src/yantra/devtools/benchmark/harness.py
+│ @@ -690,18 +690,7 @@
+│                  if process is not None:
+│                      _terminate_process(process)
+│                      try:
+│ -                        _out, stderr = process.communicate(timeout=5)
+│ -                        if process.returncode not in (0, -signal.SIGTERM, -signal.SIGKILL):
+│ -                            if stderr:
+│ -                                collector.fail(
+│ -                                    "cold_startup",
+│ -                                    "cold child exited with an error",
+│ -                                    detail={
+│ -                                        "trial": trial,
+│ -                                        "returncode": process.returncode,
+│ -                                        "stderr_tail": stderr[-1000:],
+│ -                                    },
+│ -                                )
+│ +                        process.communicate(timeout=5)
+│                      except (subprocess.TimeoutExpired, ValueError):
+│                          pass
+│
+│ src/yantra/devtools/benchmark/harness.py
+│ @@ -876,19 +876,9 @@
+│          if service_process is not None:
+│              _terminate_process(service_process)
+│              try:
+│ -                _out, stderr = service_process.communicate(timeout=5)
+│ +                service_process.communicate(timeout=5)
+│              except (subprocess.TimeoutExpired, ValueError):
+│ -                stderr = ""
+│ -            if service_process.returncode not in (0, -signal.SIGTERM, -signal.SIGKILL):
+│ -                if stderr:
+│ -                    collector.fail(
+│ -                        "service_shutdown",
+│ -                        "service child exited with an error",
+│ -                        detail={
+│ -                            "returncode": service_process.returncode,
+│ -                            "stderr_tail": stderr[-1000:],
+│ -                        },
+│ -                    )
+│ +                pass
+│              service_process = None
+│
+│          # ------------------------------------------------------------------
+│ src/yantra/devtools/benchmark/proc.py
+│ @@ -296,8 +296,9 @@
+│                              ctypes.byref(kernel),
+│                              ctypes.byref(user),
+│                          ):
+│ -                            to_int = lambda ft: (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
+│ -                            ticks = to_int(kernel) + to_int(user)
+│ +                            ticks = (
+│ +                                (int(kernel.dwHighDateTime) << 32) | int(kernel.dwLowDateTime)
+│ +                            ) + ((int(user.dwHighDateTime) << 32) | int(user.dwLowDateTime))
+│                              cpu = ticks / 10_000_000.0
+│                      finally:
+│                          kernel32.CloseHandle(handle)
+│ src/yantra/devtools/benchmark/thresholds.py
+│ @@ -340,7 +340,9 @@
+│      return None
+│
+│
+│ -def _observed(summary: Mapping[str, object], threshold: Threshold) -> tuple[float | None, str | None]:
+│ +def _observed(
+│ +    summary: Mapping[str, object], threshold: Threshold
+│ +) -> tuple[float | None, str | None]:
+│      metrics = _mapping(summary.get("metrics"))
+│      if metrics is None:
+│          return None, "summary has no metrics mapping"
+│ src/yantra/devtools/benchmark/harness.py
+│ @@ -21,7 +21,7 @@
+│  from collections.abc import Sequence
+│  from datetime import UTC, datetime
+│  from pathlib import Path
+│ -from typing import TextIO
+│ +from typing import TextIO, cast
+│  from uuid import uuid4
+│
+│  from yantra.config.registry import ConfigRegistry
+│ src/yantra/devtools/benchmark/harness.py
+│ @@ -117,7 +117,7 @@
+│          finite: float | int | None
+│          if value is None:
+│              finite = None
+│ -        elif isinstance(value, (int, float)) and math.isfinite(float(value)):
+│ +        elif math.isfinite(float(value)):
+│              finite = float(value)
+│          else:
+│              finite = None
+│ src/yantra/devtools/benchmark/harness.py
+│ @@ -243,6 +243,16 @@
+│          pass
+│
+│
+│ +def _json_object(text: str) -> dict[str, object] | None:
+│ +    try:
+│ +        parsed = json.loads(text)
+│ +    except json.JSONDecodeError:
+│ +        return None
+│ +    if not isinstance(parsed, dict):
+│ +        return None
+│ +    return cast(dict[str, object], parsed)
+│ +
+│ +
+│  def _wait_for_ready(
+│      process: subprocess.Popen[str],
+│      ready_file: Path,
+│ @@ -254,11 +264,12 @@
+│      while time.monotonic() < deadline:
+│          if ready_file.exists():
+│              try:
+│ -                parsed = json.loads(ready_file.read_text(encoding="utf-8"))
+│ -            except (OSError, json.JSONDecodeError):
+│ -                parsed = None
+│ -            if isinstance(parsed, dict):
+│ -                return dict(parsed)
+│ +                text = ready_file.read_text(encoding="utf-8")
+│ +            except OSError:
+│ +                text = ""
+│ +            parsed = _json_object(text) if text else None
+│ +            if parsed is not None:
+│ +                return parsed
+│          if process.poll() is not None:
+│              return None
+│          time.sleep(poll_interval)
+│ src/yantra/devtools/benchmark/harness.py
+│ @@ -709,6 +709,7 @@
+│          # Long-lived local runtime service: warm CLI, idle, soak
+│          # ------------------------------------------------------------------
+│          service_ready = False
+│ +        state_dir: Path | None = None
+│          try:
+│              service_process, state_dir, ready_payload = _start_service(
+│                  collector, work_dir
+│ src/yantra/devtools/benchmark/harness.py
+│ @@ -1005,11 +1005,8 @@
+│                          (line for line in reversed(stdout.splitlines()) if line.strip()),
+│                          "",
+│                      )
+│ -                    try:
+│ -                        active_result = json.loads(last_line)
+│ -                    except json.JSONDecodeError:
+│ -                        active_result = None
+│ -                    if not isinstance(active_result, dict) or active_result.get("ok") is not True:
+│ +                    active_result = _json_object(last_line)
+│ +                    if active_result is None or active_result.get("ok") is not True:
+│                          collector.fail(
+│                              "active",
+│                              "active workload result was missing or failed",
+│ @@ -1019,7 +1016,9 @@
+│                      else:
+│                          iterations = active_result.get("iterations")
+│                          assertions["active_iterations"] = iterations
+│ -                        if isinstance(iterations, (int, float)):
+│ +                        if isinstance(iterations, (int, float)) and not isinstance(
+│ +                            iterations, bool
+│ +                        ):
+│                              collector.add(
+│                                  "active_single_agent_iterations",
+│                                  float(iterations),
+│ src/yantra/devtools/benchmark/harness.py
+│ @@ -1086,8 +1086,8 @@
+│                          ),
+│                          "",
+│                      )
+│ -                    parsed = json.loads(last_line)
+│ -                    if not isinstance(parsed, dict) or parsed.get("status") != "succeeded":
+│ +                    parsed = _json_object(last_line)
+│ +                    if parsed is None or parsed.get("status") != "succeeded":
+│                          sink.append(None)
+│                          collector.fail(
+│                              "dag",
+│ src/yantra/devtools/benchmark/thresholds.py
+│ @@ -420,7 +420,7 @@
+│      parsed = json.loads(target.read_text(encoding="utf-8"))
+│      if not isinstance(parsed, dict):
+│          raise ValueError("benchmark summary must be a JSON object")
+│ -    return parsed
+│ +    return cast(dict[str, object], parsed)
+│
+│
+│  def format_report_text(report: Mapping[str, object]) -> str:
+│ src/yantra/devtools/benchmark/fixture.py
+│ @@ -140,7 +140,7 @@
+│      payload = {
+│          "single_agent": FIXTURE_SPEC,
+│          "dag": {
+│ -            "workflow_id": "benchmark.dag",
+│ +            "workflow_id": "benchmark-dag",
+│              "fanout": dag_fanout,
+│              "join": True,
+│              "task_seconds": dag_task_seconds,
+│ src/yantra/devtools/benchmark/fixture.py
+│ @@ -276,7 +276,7 @@
+│          )
+│      )
+│      return WorkflowDefinition(
+│ -        workflow_id="benchmark.dag",
+│ +        workflow_id="benchmark-dag",
+│          version=1,
+│          budget=WorkflowBudget(
+│              max_steps=fanout + 1,
+│ src/yantra/devtools/benchmark/harness.py
+│ @@ -612,7 +612,7 @@
+│      fixture_payload: dict[str, object] = {
+│          "single_agent": FIXTURE_SPEC,
+│          "dag": {
+│ -            "workflow_id": "benchmark.dag",
+│ +            "workflow_id": "benchmark-dag",
+│              "fanout": profile.dag_fanout,
+│              "join": True,
+│              "task_seconds": profile.dag_task_seconds,
+│ src/yantra/devtools/benchmark/harness.py
+│ @@ -389,9 +389,8 @@
+│      await fresh.close()
+│
+│      reopen_started = time.perf_counter()
+│ -    reopened = await SQLiteStorage.open(db_path, principal=principal)
+│ +    storage = await SQLiteStorage.open(db_path, principal=principal)
+│      reopen_ms = (time.perf_counter() - reopen_started) * 1000.0
+│ -    await reopened.close()
+│
+│      migration_ms = max(fresh_ms - reopen_ms, 0.0)
+│      for name, value, description in (
+│ @@ -421,7 +420,6 @@
+│              details={"source": "fresh-vs-reopen-open-timing"},
+│          )
+│
+│ -    storage = await SQLiteStorage.open(db_path, principal=principal)
+│      try:
+│          session = SessionRecord()
+│          await storage.create_session(session)
+│ src/yantra/devtools/benchmark/harness.py
+│ @@ -207,6 +207,28 @@
+│          return path.stat().st_size
+│      except OSError:
+│          return 0
+│ +
+│ +
+│ +def _force_kill(process: subprocess.Popen[str]) -> None:
+│ +    """Stop a measured child immediately; measurement is already complete."""
+│ +    if process.poll() is not None:
+│ +        return
+│ +    try:
+│ +        if os.name == "nt":
+│ +            process.kill()
+│ +        else:
+│ +            try:
+│ +                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+│ +            except OSError:
+│ +                process.kill()
+│ +    except OSError:
+│ +        pass
+│ +    try:
+│ +        process.wait(timeout=5)
+│ +    except subprocess.TimeoutExpired:
+│ +        pass
+│ +    if process.stderr is not None:
+│ +        process.stderr.close()
+│
+│
+│  def _terminate_process(process: subprocess.Popen[str]) -> None:
+│ src/yantra/devtools/benchmark/harness.py
+│ @@ -717,11 +717,7 @@
+│                  )
+│              finally:
+│                  if process is not None:
+│ -                    _terminate_process(process)
+│ -                    try:
+│ -                        process.communicate(timeout=5)
+│ -                    except (subprocess.TimeoutExpired, ValueError):
+│ -                        pass
+│ +                    _force_kill(process)
+│
+│          # ------------------------------------------------------------------
+│          # Long-lived local runtime service: warm CLI, idle, soak
+│ src/yantra/devtools/benchmark/harness.py
+│ @@ -891,17 +891,13 @@
+│                      )
+│          else:
+│              if service_process is not None:
+│ -                _terminate_process(service_process)
+│ +                _force_kill(service_process)
+│              service_process = None
+│
+│          # Always stop the service before the active/single-agent process tree
+│          # measurements so those trees are isolated.
+│          if service_process is not None:
+│ -            _terminate_process(service_process)
+│ -            try:
+│ -                service_process.communicate(timeout=5)
+│ -            except (subprocess.TimeoutExpired, ValueError):
+│ -                pass
+│ +            _force_kill(service_process)
+│              service_process = None
+│
+│          # ------------------------------------------------------------------
+│ src/yantra/devtools/benchmark/harness.py
+│ @@ -1199,7 +1199,7 @@
+│          )
+│      finally:
+│          if service_process is not None:
+│ -            _terminate_process(service_process)
+│ +            _force_kill(service_process)
+│          recorder.close()
+│          raw_digest = _file_sha256(raw_path)
+│          if not keep_work:
+│ src/yantra/devtools/benchmark/dag.py
+│ @@ -0,0 +1,131 @@
+│ +"""Deterministic bounded workflow DAG fixture for sequential/parallel comparison."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import hashlib
+│ +import time
+│ +from typing import Protocol
+│ +
+│ +from pydantic import JsonValue
+│ +
+│ +from yantra.tools.draft_policy import MailOperationKind
+│ +from yantra.workflows.definition import (
+│ +    JoinPolicy,
+│ +    LiteralInput,
+│ +    ToolTarget,
+│ +    WorkflowBudget,
+│ +    WorkflowDefinition,
+│ +    WorkflowTask,
+│ +)
+│ +from yantra.workflows.execution import (
+│ +    TaskOutcome,
+│ +    TaskRunRequest,
+│ +    execute_workflow,
+│ +)
+│ +
+│ +DAG_SPEC: dict[str, object] = {
+│ +    "workflow_id": "benchmark-dag",
+│ +    "version": 1,
+│ +    "leaf_tool": "benchmark.fixture",
+│ +    "join_tool": "benchmark.fixture",
+│ +    "default_fanout": 4,
+│ +    "default_task_seconds": 0.05,
+│ +}
+│ +
+│ +
+│ +class _Runner:
+│ +    def __init__(self, *, task_seconds: float) -> None:
+│ +        self._task_seconds = task_seconds
+│ +
+│ +    async def run(self, request: TaskRunRequest) -> TaskOutcome:
+│ +        if self._task_seconds > 0:
+│ +            await asyncio.sleep(self._task_seconds)
+│ +        if request.task_id == "join":
+│ +            count = request.inputs.get("member_count")
+│ +            return TaskOutcome(output={"joined": count if isinstance(count, int) else 0})
+│ +        index = request.inputs.get("index")
+│ +        numeric = index if isinstance(index, int) else 0
+│ +        return TaskOutcome(output={"index": numeric, "value": numeric * 2})
+│ +
+│ +
+│ +class _Authority:
+│ +    async def authorize(self, request: TaskRunRequest) -> bool:
+│ +        del request
+│ +        return True
+│ +
+│ +
+│ +class _Classifier(Protocol):
+│ +    async def mail_operation(self, target: object) -> MailOperationKind | None: ...
+│ +
+│ +
+│ +class _NoMail:
+│ +    async def mail_operation(self, target: object) -> MailOperationKind | None:
+│ +        del target
+│ +        return None
+│ +
+│ +
+│ +def _workflow_definition(*, max_parallel: int, fanout: int) -> WorkflowDefinition:
+│ +    tasks: list[WorkflowTask] = []
+│ +    member_ids: list[str] = []
+│ +    for index in range(fanout):
+│ +        task_id = f"step-{index}"
+│ +        member_ids.append(task_id)
+│ +        tasks.append(
+│ +            WorkflowTask(
+│ +                id=task_id,
+│ +                target=ToolTarget(tool_name="benchmark.fixture", version=1),
+│ +                inputs={"index": LiteralInput(kind="literal", value=index)},
+│ … omitted 53 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/devtools/benchmark/dag.py
+│ @@ -5,7 +5,6 @@
+│  import asyncio
+│  import hashlib
+│  import time
+│ -from typing import Protocol
+│
+│  from pydantic import JsonValue
+│
+│ src/yantra/devtools/benchmark/dag.py
+│ @@ -52,10 +52,6 @@
+│      async def authorize(self, request: TaskRunRequest) -> bool:
+│          del request
+│          return True
+│ -
+│ -
+│ -class _Classifier(Protocol):
+│ -    async def mail_operation(self, target: object) -> MailOperationKind | None: ...
+│
+│
+│  class _NoMail:
+│ src/yantra/devtools/benchmark/fixture.py
+│ @@ -1,19 +1,16 @@
+│ -"""Deterministic offline fixture workloads shared by the benchmark harness.
+│ +"""Deterministic offline single-agent fixture workload.
+│
+│ -The fixture is deliberately small and stable: one mock model provider, one
+│ -synchronous calculator tool and a bounded fan-out/fan-in workflow DAG. No
+│ -network, credentials or external services are involved.
+│ +One mock model provider and one synchronous calculator tool; no network,
+│ +credentials or external services are involved.
+│  """
+│
+│  from __future__ import annotations
+│
+│ -import asyncio
+│ -import hashlib
+│  import time
+│  from collections.abc import Mapping
+│  from uuid import UUID, uuid5
+│
+│ -from pydantic import BaseModel, JsonValue
+│ +from pydantic import BaseModel
+│
+│  from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│  from yantra.core.identity import Principal, TrustLevel
+│ @@ -28,22 +25,6 @@
+│      AgentTerminationReason,
+│  )
+│  from yantra.tools import ExecutionMode, SideEffect, ToolDefinition, ToolRegistry
+│ -from yantra.tools.draft_policy import MailOperationKind
+│ -from yantra.workflows.definition import (
+│ -    JoinPolicy,
+│ -    LiteralInput,
+│ -    ToolTarget,
+│ -    WorkflowBudget,
+│ -    WorkflowDefinition,
+│ -    WorkflowTask,
+│ -)
+│ -from yantra.workflows.execution import (
+│ -    TaskOutcome,
+│ -    TaskRunRequest,
+│ -    WorkflowTaskAuthority,
+│ -    WorkflowTaskRunner,
+│ -    execute_workflow,
+│ -)
+│
+│  _PRINCIPAL_NAMESPACE = UUID("6b6f2b1e-6a3d-4f40-9a80-2db6f3c0c001")
+│
+│ @@ -135,21 +116,6 @@
+│  }
+│
+│
+│ -def fixture_digest(*, dag_fanout: int, dag_task_seconds: float) -> str:
+│ -    """Return the SHA-256 digest of the deterministic fixture definition."""
+│ -    payload = {
+│ -        "single_agent": FIXTURE_SPEC,
+│ -        "dag": {
+│ -            "workflow_id": "benchmark-dag",
+│ -            "fanout": dag_fanout,
+│ -            "join": True,
+│ -            "task_seconds": dag_task_seconds,
+│ -        },
+│ -    }
+│ -    encoded = repr(sorted(payload.items())).encode("utf-8")
+│ -    return hashlib.sha256(encoded).hexdigest()
+│ -
+│ -
+│  def create_fixture_engine(
+│      principal: Principal | None = None,
+│  ) -> tuple[AgentExecutionEngine, FixtureProvider]:
+│ @@ -221,94 +187,3 @@
+│          "ok": ok,
+│          "last_output": last_output,
+│      }
+│ -
+│ -
+│ -class _FixtureRunner(WorkflowTaskRunner):
+│ -    def __init__(self, *, task_seconds: float) -> None:
+│ -        self._task_seconds = task_seconds
+│ -
+│ … omitted 85 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/devtools/benchmark/child.py
+│ @@ -1,8 +1,8 @@
+│  """Subprocess entry points used by the benchmark harness.
+│
+│ -The harness spawns fresh short-lived processes so cold/warm startup and process
+│ -tree measurements include real interpreter and import costs and never mix the
+│ -measured process with the harness itself.
+│ +Imports are intentionally lazy per command so a ``client`` invocation measures
+│ +only the real client path and ``dag``/``active`` children do not pay for modules
+│ +they never use.
+│  """
+│
+│  from __future__ import annotations
+│ @@ -11,24 +11,10 @@
+│  import asyncio
+│  import json
+│  import os
+│ -import signal
+│  import sys
+│  import time
+│  from collections.abc import Sequence
+│  from pathlib import Path
+│ -
+│ -from yantra.config.registry import ConfigRegistry
+│ -from yantra.devtools.benchmark.fixture import (
+│ -    benchmark_principal,
+│ -    create_fixture_engine,
+│ -    run_active_workload,
+│ -    run_dag,
+│ -)
+│ -from yantra.runtime.service.discovery import ensure_state_dir
+│ -from yantra.runtime.service.lock import InstanceLock
+│ -from yantra.runtime.service.server import RuntimeService
+│ -from yantra.sdk.runtime import RuntimeConfig, YantraRuntime
+│ -from yantra.storage.sqlite import SQLiteStorage
+│
+│
+│  def _write_ready(path: Path, payload: dict[str, object]) -> None:
+│ @@ -38,30 +24,20 @@
+│      temporary.replace(path)
+│
+│
+│ -def _install_stop_handlers() -> asyncio.Event:
+│ -    stop = asyncio.Event()
+│ -    loop = asyncio.get_running_loop()
+│ -    for name in ("SIGTERM", "SIGINT"):
+│ -        number = getattr(signal, name, None)
+│ -        if number is None:
+│ -            continue
+│ -        try:
+│ -            loop.add_signal_handler(number, stop.set)
+│ -        except (NotImplementedError, RuntimeError):
+│ -            try:
+│ -                signal.signal(number, lambda _signum, _frame: stop.set())
+│ -            except (ValueError, OSError):
+│ -                pass
+│ -    return stop
+│ -
+│ -
+│  async def _service_process(
+│      *,
+│      db_path: Path,
+│      state_dir: Path,
+│      ready_file: Path,
+│ -    serve_until_stopped: bool,
+│  ) -> int:
+│ +    from yantra.config.registry import ConfigRegistry
+│ +    from yantra.devtools.benchmark.fixture import benchmark_principal, create_fixture_engine
+│ +    from yantra.runtime.service.discovery import ensure_state_dir
+│ +    from yantra.runtime.service.lock import InstanceLock
+│ +    from yantra.runtime.service.server import RuntimeService
+│ +    from yantra.sdk.runtime import RuntimeConfig, YantraRuntime
+│ +    from yantra.storage.sqlite import SQLiteStorage
+│ +
+│      started = time.perf_counter()
+│      config_started = time.perf_counter()
+│      ConfigRegistry(environment={})
+│ @@ -92,21 +68,18 @@
+│          await service.start()
+│          service_start_ms = (time.perf_counter() - service_started) * 1000.0
+│ … omitted 65 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/devtools/benchmark/__init__.py
+│ @@ -1,31 +1,6 @@
+│ -"""Reproducible performance benchmark harness for YANTRA's v1 candidates."""
+│ +"""Reproducible performance benchmark harness for YANTRA's v1 candidates.
+│
+│ -from __future__ import annotations
+│ -
+│ -from yantra.devtools.benchmark.environment import environment_record
+│ -from yantra.devtools.benchmark.harness import run_benchmark
+│ -from yantra.devtools.benchmark.proc import ProcessSample, sample_process_tree
+│ -from yantra.devtools.benchmark.profiles import PROFILES, Profile, get_profile
+│ -from yantra.devtools.benchmark.stats import percentile, summarize
+│ -from yantra.devtools.benchmark.thresholds import (
+│ -    THRESHOLDS,
+│ -    compare_summary,
+│ -    format_report_text,
+│ -    load_summary,
+│ -)
+│ -
+│ -__all__ = [
+│ -    "PROFILES",
+│ -    "THRESHOLDS",
+│ -    "ProcessSample",
+│ -    "Profile",
+│ -    "compare_summary",
+│ -    "environment_record",
+│ -    "format_report_text",
+│ -    "get_profile",
+│ -    "load_summary",
+│ -    "percentile",
+│ -    "run_benchmark",
+│ -    "sample_process_tree",
+│ -    "summarize",
+│ -]
+│ +Submodules are kept import-light so child processes started with
+│ +``python -m yantra.devtools.benchmark.child`` do not pay for the harness or
+│ +workload imports before they begin their measured work.
+│ +"""
+│ src/yantra/devtools/benchmark/__main__.py
+│ @@ -114,7 +114,7 @@
+│      run.add_argument("--profile", choices=sorted(PROFILES), required=True)
+│      run.add_argument("--out", required=True, help="output directory for raw/summary")
+│      run.add_argument("--keep-work", action="store_true", help="keep temporary work dir")
+│ -    run.add_argument("--cold-trials", type=_positive_int, default=None)
+│ +    run.add_argument("--cold-trials", type=_non_negative_int, default=None)
+│      run.add_argument("--warm-trials", type=_positive_int, default=None)
+│      run.add_argument("--warmup-seconds", type=_non_negative_float, default=None)
+│      run.add_argument("--idle-seconds", type=_non_negative_float, default=None)
+│ src/yantra/devtools/benchmark/__main__.py
+│ @@ -33,6 +33,16 @@
+│          parsed = float(value)
+│      except ValueError as exc:
+│          raise argparse.ArgumentTypeError("must be a number") from exc
+│ +    if parsed < 0:
+│ +        raise argparse.ArgumentTypeError("must be zero or greater")
+│ +    return parsed
+│ +
+│ +
+│ +def _non_negative_int(value: str) -> int:
+│ +    try:
+│ +        parsed = int(value)
+│ +    except ValueError as exc:
+│ +        raise argparse.ArgumentTypeError("must be an integer") from exc
+│      if parsed < 0:
+│          raise argparse.ArgumentTypeError("must be zero or greater")
+│      return parsed
+│ src/yantra/devtools/benchmark/harness.py
+│ @@ -724,23 +724,27 @@
+│          # ------------------------------------------------------------------
+│          service_ready = False
+│          state_dir: Path | None = None
+│ -        try:
+│ -            service_process, state_dir, ready_payload = _start_service(collector, work_dir)
+│ -            if service_process is not None and state_dir is not None:
+│ -                service_ready = True
+│ -                recorder.record(
+│ -                    metric="runtime_service_ready",
+│ -                    category="core",
+│ -                    value=1,
+│ -                    unit="boolean",
+│ -                    phase="service",
+│ -                    details=dict(ready_payload or {}),
+│ +        needs_service = (
+│ +            profile.warm_trials > 0 or profile.idle_seconds > 0 or profile.soak_seconds > 0
+│ +        )
+│ +        if needs_service:
+│ +            try:
+│ +                service_process, state_dir, ready_payload = _start_service(collector, work_dir)
+│ +                if service_process is not None and state_dir is not None:
+│ +                    service_ready = True
+│ +                    recorder.record(
+│ +                        metric="runtime_service_ready",
+│ +                        category="core",
+│ +                        value=1,
+│ +                        unit="boolean",
+│ +                        phase="service",
+│ +                        details=dict(ready_payload or {}),
+│ +                    )
+│ +            except Exception as exc:
+│ +                collector.fail(
+│ +                    "service_start",
+│ +                    f"service startup stage failed: {type(exc).__name__}: {exc}",
+│                  )
+│ -        except Exception as exc:
+│ -            collector.fail(
+│ -                "service_start",
+│ -                f"service startup stage failed: {type(exc).__name__}: {exc}",
+│ -            )
+│
+│          if service_ready and service_process is not None and state_dir is not None:
+│              # Warm client startup trials: each is a fresh process over local IPC.
+│ tests/unit/test_v1_benchmark.py
+│ @@ -0,0 +1,260 @@
+│ +"""Focused tests for the reproducible benchmark harness (dream_build §29.3/§29.7)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +import os
+│ +import signal
+│ +import subprocess
+│ +import sys
+│ +import time
+│ +from dataclasses import replace
+│ +from pathlib import Path
+│ +
+│ +from yantra.devtools.benchmark.__main__ import main as benchmark_main
+│ +from yantra.devtools.benchmark.environment import environment_record
+│ +from yantra.devtools.benchmark.proc import sample_process_tree
+│ +from yantra.devtools.benchmark.profiles import QUICK
+│ +from yantra.devtools.benchmark.stats import percentile, summarize, summarize_optional
+│ +from yantra.devtools.benchmark.thresholds import THRESHOLDS, compare_summary
+│ +
+│ +
+│ +def test_statistics_use_nearest_rank_percentiles() -> None:
+│ +    assert percentile([1, 2, 3, 4, 5], 50) == 3.0
+│ +    assert percentile([1, 2, 3, 4, 5], 95) == 5.0
+│ +    assert percentile(list(range(1, 101)), 95) == 95.0
+│ +    stats = summarize([1, 2, 3, 4])
+│ +    assert stats == {
+│ +        "count": 4,
+│ +        "median": 2.5,
+│ +        "p95": 4.0,
+│ +        "worst": 4.0,
+│ +        "best": 1.0,
+│ +    }
+│ +    empty = summarize([])
+│ +    assert empty == {"count": 0, "median": None, "p95": None, "worst": None, "best": None}
+│ +    assert summarize_optional([None, None])["count"] == 0
+│ +    assert summarize_optional([None, 3.5, 9.5]) == {
+│ +        "count": 2,
+│ +        "median": 6.5,
+│ +        "p95": 9.5,
+│ +        "worst": 9.5,
+│ +        "best": 3.5,
+│ +    }
+│ +
+│ +
+│ +def test_threshold_comparator_reports_pass_fail_and_unknown() -> None:
+│ +    summary: dict[str, object] = {
+│ +        "profile": "quick",
+│ +        "metrics": {
+│ +            "idle_core_rss_mb": {
+│ +                "statistics": {"median": 50.0, "p95": 50.0, "worst": 50.0}
+│ +            },
+│ +            "active_single_agent_rss_mb": {
+│ +                "statistics": {"median": 300.0, "p95": 300.0, "worst": 300.0}
+│ +            },
+│ +            "warm_cli_startup_seconds": {
+│ +                # The threshold evaluates p95; a missing p95 must stay unknown.
+│ +                "statistics": {"median": 0.5, "p95": None, "worst": 0.5}
+│ +            },
+│ +            "sqlite_commit_latency_ms": {
+│ +                "statistics": {"median": 4.0, "p95": 10.0, "worst": 20.0}
+│ +            },
+│ +        },
+│ +    }
+│ +    report = compare_summary(summary)
+│ +    results = {
+│ +        str(item["id"]): item
+│ +        for item in report["results"]  # type: ignore[union-attr]
+│ +        if isinstance(item, dict)
+│ +    }
+│ +    assert results["idle_core_rss_mb"]["status"] == "pass"
+│ +    assert results["active_single_agent_rss_mb"]["status"] == "fail"
+│ +    assert results["warm_cli_startup_seconds"]["status"] == "unknown"
+│ +    assert "p95" in str(results["warm_cli_startup_seconds"]["reason"])
+│ +    assert results["sqlite_commit_p95_ms"]["status"] == "pass"
+│ +    assert results["sqlite_critical_commit_p95_ms"]["status"] == "unknown"
+│ +    assert results["idle_cpu_percent"]["status"] == "unknown"
+│ +    counts = report["counts"]
+│ … omitted 182 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_benchmark.py
+│ @@ -8,7 +8,6 @@
+│  import subprocess
+│  import sys
+│  import time
+│ -from dataclasses import replace
+│  from pathlib import Path
+│
+│  from yantra.devtools.benchmark.__main__ import main as benchmark_main
+│ tests/unit/test_v1_benchmark.py
+│ @@ -13,7 +13,6 @@
+│  from yantra.devtools.benchmark.__main__ import main as benchmark_main
+│  from yantra.devtools.benchmark.environment import environment_record
+│  from yantra.devtools.benchmark.proc import sample_process_tree
+│ -from yantra.devtools.benchmark.profiles import QUICK
+│  from yantra.devtools.benchmark.stats import percentile, summarize, summarize_optional
+│  from yantra.devtools.benchmark.thresholds import THRESHOLDS, compare_summary
+│
+│ tests/unit/test_v1_benchmark.py
+│ @@ -157,7 +157,6 @@
+│          if sample.root_rss_bytes is not None:
+│              assert sample.tree_rss_bytes >= sample.root_rss_bytes
+│          assert sample.sampling_seconds >= 0.0
+│ -        assert sample.pss_bytes if False else True
+│          if sample.tree_pss_bytes is not None:
+│              assert sample.tree_pss_bytes >= 0
+│          if sample.tree_private_bytes is not None:
+│ src/yantra/devtools/benchmark/harness.py
+│ @@ -328,10 +328,17 @@
+│      return samples
+│
+│
+│ -def _add_rss_metrics(collector: _Collector, prefix: str, samples: Sequence[ProcessSample]) -> None:
+│ +def _add_rss_metrics(
+│ +    collector: _Collector,
+│ +    prefix: str,
+│ +    samples: Sequence[ProcessSample],
+│ +    *,
+│ +    core_rss_metric: str | None = None,
+│ +) -> None:
+│ +    core_name = core_rss_metric or f"{prefix}_core_rss_mb"
+│      for sample in samples:
+│          collector.add(
+│ -            f"{prefix}_core_rss_mb",
+│ +            core_name,
+│              _bytes_to_mib(sample.root_rss_bytes),
+│              category="core",
+│              unit="MiB",
+│ src/yantra/devtools/benchmark/harness.py
+│ @@ -964,7 +964,12 @@
+│                      )
+│                      _terminate_process(active_process)
+│                  if active_samples:
+│ -                    _add_rss_metrics(collector, "active", [sample for _t, sample in active_samples])
+│ +                    _add_rss_metrics(
+│ +                        collector,
+│ +                        "active",
+│ +                        [sample for _t, sample in active_samples],
+│ +                        core_rss_metric="active_single_agent_rss_mb",
+│ +                    )
+│                      active_values = [
+│                          _bytes_to_mib(sample.root_rss_bytes) for _t, sample in active_samples
+│                      ]
+│ docs/development/benchmarking.md
+│ @@ -0,0 +1,165 @@
+│ +# Performance Benchmarking
+│ +
+│ +YANTRA includes a reproducible, stdlib-only benchmark harness under
+│ +`src/yantra/devtools/benchmark/`. It measures the performance candidates in
+│ +`dream_build.md` §29.3 and §29.7 and records raw evidence. The numbers in the
+│ +specification are **candidate thresholds, not achieved results**. No benchmark
+│ +result is claimed in repository documentation unless it comes from a committed
+│ +raw-sample file labelled with the host environment and produced by this
+│ +harness.
+│ +
+│ +## Quick start
+│ +
+│ +```bash
+│ +uv run python -m yantra.devtools.benchmark run --profile quick --out /tmp/yantra-bench-quick
+│ +uv run python -m yantra.devtools.benchmark compare --summary /tmp/yantra-bench-quick/summary.json
+│ +uv run python -m yantra.devtools.benchmark compare --summary /tmp/yantra-bench-quick/summary.json --format text
+│ +```
+│ +
+│ +`run` writes two files in the output directory:
+│ +
+│ +- `raw_samples.jsonl` — one JSON object per raw sample or trial, including
+│ +  timestamps, phase, unit, value and per-sample details.
+│ +- `summary.json` — the environment record, measurement config, deterministic
+│ +  fixture description and digests, per-metric `median`/`p95`/`worst` statistics
+│ +  (`nearest-rank` p95), failure list and instrumentation-overhead summary.
+│ +
+│ +Every run prints the summary JSON to stdout and returns exit code 0 after
+│ +writing the files. `compare` evaluates a summary and exits 1 when any candidate
+│ +threshold fails; `unknown` does not count as a failure, and is never coerced to
+│ +`pass`.
+│ +
+│ +## Profiles and overrides
+│ +
+│ +| Profile | Purpose |
+│ +|---|---|
+│ +| `quick` | Short CI smoke; exercises startup, idle sampling, active agent, DAG and storage stages with small durations. Not a substitute for the initial protocol. |
+│ +| `initial` | Implements the §29.3 protocol shape: warm-up plus five-minute idle sample, repeated cold/warm trials, active single-agent window, sequential/parallel DAG and SQLite growth/queue measurements. |
+│ +| `extended` | Implements the §29.7 durations shape: 10 cold/warm trials, 30-minute active window and 24-hour soak (plus the bounded idle/storage checks). Intended for dedicated hosts and not run by the test suite. |
+│ +
+│ +Durations can be shortened for smoke runs, for example:
+│ +
+│ +```bash
+│ +uv run python -m yantra.devtools.benchmark run --profile quick \
+│ +  --out /tmp/yantra-bench-smoke \
+│ +  --cold-trials 0 --warm-trials 1 --warmup-seconds 0 \
+│ +  --idle-seconds 0.05 --active-seconds 0.02 --sample-interval 0.05 \
+│ +  --storage-events 1 --storage-latency-tasks 1 --dag-repeats 1
+│ +```
+│ +
+│ +`--cold-trials 0` is allowed only as a smoke override; normal profiles use the
+│ +full stage set.
+│ +
+│ +## Measurements and protocol
+│ +
+│ +- **Cold core startup** — spawns a fresh child process with a fresh SQLite
+│ +  database and a fresh state directory. The child loads default configuration,
+│ +  opens the SQLite storage (including migrations on the fresh file), constructs
+│ +  the deterministic fixture engine, acquires the instance lock, starts the
+│ +  local runtime service and publishes discovery metadata. The harness measures
+│ +  wall time from process spawn to the readiness marker. Child-reported config,
+│ +  SQLite-open and service-start timings are included in the raw sample details.
+│ +- **Warm CLI startup** — a long-lived local runtime service is started once
+│ +  over local IPC. Each trial launches a fresh helper client process that
+│ +  connects to the discovered service, calls `health()` and exits. This is the
+│ +  local-IPC equivalent of a status-like CLI invocation; it does not start a
+│ +  background service.
+│ +- **Idle memory and CPU** — after the warm-up delay the harness samples the
+│ +  complete process tree (root plus descendants) at the configured interval
+│ +  (default one second). It reports root/core RSS separately from complete-tree
+│ +  RSS, plus PSS/private bytes where the platform exposes them. Idle CPU is the
+│ +  tree CPU-time delta divided by wall time, multiplied by 100, where 100 means
+│ +  one logical CPU. Unavailable metrics are `null`.
+│ +- **Active single-agent** — spawns a child running the deterministic offline
+│ +  fixture (mock model plus calculator tool) for the active window while the
+│ +  harness samples its process tree. Per-sample statistics give steady state
+│ +  (median) and peak (`worst`); explicit peak and second-half steady-state
+│ +  metrics are also emitted. Worker/browser/inference processes are not part of
+│ +  this fixture and are reported separately (or remain unknown).
+│ … omitted 87 diff line(s) across 1 additional file(s)/section(s)
+Recoverable worker timeout after 20 minutes; review partial output before retry.
+
+session_id: local-9c5efa69724f0619aa71ec57ba3dcfa5c3286d9d95e53292eaf074a970ec8034
+EXIT=130

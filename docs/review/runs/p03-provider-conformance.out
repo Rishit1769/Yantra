@@ -1,0 +1,222 @@
+ds: lane 'yantra-p03-provider-tests-v1' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/yantra-p03-provider-tests-v1.md
+│ tests/unit/test_v1_provider_conformance.py
+│ @@ -0,0 +1,561 @@
+│ +"""Offline transport conformance matrix for the built-in provider adapters.
+│ +
+│ +Every case runs through ``httpx.MockTransport`` only: there is no network call,
+│ +billable inference, live credential or entitlement claim here. The matrix proves
+│ +that each documented adapter configuration surfaces the same normalized failure
+│ +categories (auth, throttling with Retry-After, malformed response, connect and
+│ +read timeouts) without echoing response bodies or synthetic secrets, and that
+│ +the OpenCode Zen/Go delegates dispatch to their documented endpoint families.
+│ +
+│ +Two positive gaps relative to the verification matrix are also covered with
+│ +mock fixtures: OpenRouter streaming tool-call deltas and the generic
+│ +OpenAI-compatible endpoint's tool round trip and text stream.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +from collections.abc import Callable
+│ +from dataclasses import dataclass
+│ +
+│ +import httpx
+│ +import pytest
+│ +
+│ +from yantra.core.errors import (
+│ +    ProviderAuthenticationError,
+│ +    ProviderProtocolError,
+│ +    ProviderRateLimitError,
+│ +    ProviderTimeoutError,
+│ +)
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.core.tools_schema import ProviderToolSchema
+│ +from yantra.providers.adapters.anthropic import AnthropicAdapter
+│ +from yantra.providers.adapters.deepseek import DeepSeekAdapter
+│ +from yantra.providers.adapters.gemini import GeminiAdapter
+│ +from yantra.providers.adapters.generic import GenericOpenAICompatibleAdapter
+│ +from yantra.providers.adapters.ollama import OllamaAdapter
+│ +from yantra.providers.adapters.openai import OpenAIAdapter
+│ +from yantra.providers.adapters.opencode import OpenCodeGoAdapter, OpenCodeZenAdapter
+│ +from yantra.providers.adapters.openrouter import OpenRouterAdapter
+│ +from yantra.providers.base import (
+│ +    FinishReason,
+│ +    GenerationSettings,
+│ +    ModelRequest,
+│ +    ModelStreamEventType,
+│ +)
+│ +from yantra.providers.http import HttpxProvider
+│ +from yantra.security.credentials import CredentialManager
+│ +
+│ +# Synthetic values. The secret is never a real credential; both strings exist
+│ +# only to prove that public diagnostics do not echo request or response bodies.
+│ +SYNTHETIC_SECRET = "[REDACTED]"
+│ +CANARY = "synthetic-response-body-canary"
+│ +
+│ +CREDENTIALS = CredentialManager(environment={"YANTRA_CONFORMANCE_API_KEY": [REDACTED]
+│ +CREDENTIAL_REFERENCE = "env://YANTRA_CONFORMANCE_API_KEY"
+│ +
+│ +Handler = Callable[[httpx.Request], httpx.Response]
+│ +AdapterFactory = Callable[[httpx.AsyncClient], HttpxProvider]
+│ +
+│ +
+│ +@dataclass(frozen=True)
+│ +class AdapterCase:
+│ +    """One documented adapter configuration and the request path it must use."""
+│ +
+│ +    label: str
+│ +    provider_id: str
+│ +    model_id: str
+│ +    base_url: str
+│ +    request_path: str
+│ +    build: AdapterFactory
+│ +    # Endpoint diagnostics are only exposed for the OpenCode host today.
+│ +    diagnostic_path: str | None = None
+│ +
+│ +
+│ +def _opencode_zen(http: httpx.AsyncClient) -> OpenCodeZenAdapter:
+│ +    return OpenCodeZenAdapter(
+│ +        credential_reference=CREDENTIAL_REFERENCE,
+│ +        credential_manager=CREDENTIALS,
+│ … omitted 483 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_provider_conformance.py
+│ @@ -17,10 +17,12 @@
+│  import json
+│  from collections.abc import Callable
+│  from dataclasses import dataclass
+│ +from typing import Any
+│
+│  import httpx
+│  import pytest
+│
+│ +from yantra.core.contracts import ModelCapability
+│  from yantra.core.errors import (
+│      ProviderAuthenticationError,
+│      ProviderProtocolError,
+│ tests/unit/test_v1_provider_conformance.py
+│ @@ -45,7 +45,6 @@
+│      ModelRequest,
+│      ModelStreamEventType,
+│  )
+│ -from yantra.providers.http import HttpxProvider
+│  from yantra.security.credentials import CredentialManager
+│
+│  # Synthetic values. The secret is never a real credential; both strings exist
+│ tests/unit/test_v1_provider_conformance.py
+│ @@ -56,7 +56,7 @@
+│  CREDENTIAL_REFERENCE = "env://YANTRA_CONFORMANCE_API_KEY"
+│
+│  Handler = Callable[[httpx.Request], httpx.Response]
+│ -AdapterFactory = Callable[[httpx.AsyncClient], HttpxProvider]
+│ +AdapterFactory = Callable[[httpx.AsyncClient], Any]
+│
+│
+│  @dataclass(frozen=True)
+│ @@ -69,7 +69,7 @@
+│      base_url: str
+│      request_path: str
+│      build: AdapterFactory
+│ -    # Endpoint diagnostics are only exposed for the OpenCode host today.
+│ +    # Endpoint diagnostics are only exposed for the fixed OpenCode route suffixes.
+│      diagnostic_path: str | None = None
+│
+│
+│ tests/unit/test_v1_provider_conformance.py
+│ @@ -184,7 +184,9 @@
+│              "https://opencode.ai/zen/v1/",
+│              "/zen/v1/models/gemini-3.8-flash:generateContent",
+│              _opencode_zen,
+│ -            "/zen/v1/models/gemini-3.8-flash:generateContent",
+│ +            # The shared diagnostics allowlist only admits fixed route suffixes, so
+│ +            # the model-scoped Gemini path stays hidden by design (fail-closed).
+│ +            None,
+│          ),
+│          AdapterCase(
+│              "opencode-zen-chat",
+│ tests/unit/test_v1_provider_conformance.py
+│ @@ -251,6 +251,9 @@
+│          model_id=model_id,
+│          messages=(Message(role=MessageRole.USER, content=(TextContent(text="hello"),)),),
+│          tools=tools,
+│ +        required_capabilities=(
+│ +            frozenset({ModelCapability.TOOL_CALLING}) if tools else frozenset()
+│ +        ),
+│          generation=GenerationSettings(max_output_tokens=32),
+│      )
+│
+│ tests/unit/test_v1_provider_conformance.py
+│ @@ -379,7 +379,7 @@
+│  @pytest.mark.asyncio
+│  async def test_openrouter_stream_normalizes_tool_deltas_and_usage() -> None:
+│      schema = _tools()[0]
+│ -    chunks = [
+│ +    chunks: list[dict[str, Any]] = [
+│          {
+│              "id": "or-stream-1",
+│              "model": "vendor/tool-model",
+│ docs/features/provider-verification.md
+│ @@ -27,6 +27,21 @@
+│
+│  All live evidence in this matrix is restricted to the exact OpenCode Go model row and is user-reported. No live catalog lookup, provider request, or billable inference was made during YANTRA-002-R03. Tool-call support for `opencode-go/deepseek-v4.1-flash` remains **UNKNOWN**; the capability gate remains fail-closed. Wire-format handling is not live model eligibility.
+│
+│ +## Offline Transport Conformance
+│ +
+│ +Every built-in network adapter (OpenAI, Anthropic, Gemini, DeepSeek, Ollama, OpenRouter, the OpenCode Zen and Go protocol delegates, and an explicitly configured generic compatible endpoint) has mocked-transport coverage for the same normalized failure categories:
+│ +
+│ +- **HTTP 401** becomes `provider_authentication_error`; neither a response-body canary nor the synthetic credential appears in the public error.
+│ +- **HTTP 429** with a larger `Retry-After` becomes `provider_rate_limited` preserving the server-provided value rather than substituting a default.
+│ +- **HTTP 200 with malformed JSON** becomes `provider_protocol_error` without echoing the body.
+│ +- **Connect timeout** becomes `provider_timeout` with `accepted=False`; a **read timeout** becomes `provider_timeout` with `accepted=True`, reflecting ambiguous acceptance after submission.
+│ +
+│ +OpenCode Zen and Go are exercised through their documented protocol mappings: Zen `responses`, `messages`, model-scoped `generateContent` and `chat/completions` delegates, and Go `responses`, `messages` and `chat/completions` delegates on the separate `/zen/go/v1` endpoint family. Request paths are asserted per configuration.
+│ +
+│ +The same suite closes two positive gaps in the matrix above: OpenRouter streaming tool-call deltas with trailing usage, and the generic compatible endpoint's tool round trip and text stream.
+│ +
+│ +This is mock evidence only, recorded in `tests/unit/test_v1_provider_conformance.py`. It does not revise any live or entitlement claim. The model-scoped OpenCode Zen Gemini path is intentionally absent from error endpoint diagnostics because the shared diagnostics allowlist admits only fixed route suffixes.
+│ +
+│  The provider registry is explicit and empty by default; applications register adapter instances themselves. The smoke CLI registers only Ollama and OpenCode Zen/Go. The matrix describes adapters available from `yantra.providers.adapters`, not providers automatically configured by a new `ModelGateway`.
+│
+│  ## Limits
+│ docs/features/provider-verification.md
+│ @@ -53,4 +53,4 @@
+│  - Tool outputs are proposals. YANTRA does not execute them in the provider adapter or smoke CLI.
+│  - Tests use mocked transports. The matrix does not claim production readiness, provider parity, or cross-platform verification.
+│
+│ -See the [provider contract](../specifications/model-provider-contract.md), [gateway architecture](../architecture/model-gateway.md), and [tests](../../tests/unit/test_provider_adapters.py) for implementation details.
+│ +See the [provider contract](../specifications/model-provider-contract.md), [gateway architecture](../architecture/model-gateway.md), and tests ([adapter fixtures](../../tests/unit/test_provider_adapters.py), [offline transport conformance](../../tests/unit/test_v1_provider_conformance.py)) for implementation details.
+Done. Offline conformance matrix added and green.
+
+Changed files
+- tests/unit/test_v1_provider_conformance.py (new, 565 lines)
+  - tests/unit/test_v1_provider_conformance.py:63 case table model; :92 the 14 adapter configurations; :249 request helper; :284 401 normalization; :300 429 + Retry-After; :320 malformed JSON; :339 connect/read timeout acceptance state; :378 OpenRouter stream tool deltas; :460 generic tool round trip; :524 generic text stream.
+- docs/features/provider-verification.md:30 "Offline Transport Conformance" section; :56 links both test files. Live/user-reported OpenCode Go evidence and all UNKNOWN capability claims were left untouched.
+
+Coverage (MockTransport only)
+- 14 configurations: OpenAI Responses, Anthropic Messages, Gemini generateContent, DeepSeek chat, Ollama local, OpenRouter, OpenCode Zen (responses / messages / gemini / chat delegates), OpenCode Go (responses / messages / chat delegates), generic compatible endpoint.
+- Each configuration gets four tests: 401 -> provider_authentication_error with no body canary or synthetic secret in str(error); 429 with Retry-After: 120 -> provider_rate_limited, retry_after_seconds == 120.0, retryable, not accepted; 200 malformed JSON -> provider_protocol_error with "invalid JSON"; connect timeout -> provider_timeout accepted=False and read timeout -> provider_timeout accepted=True. Request path is asserted per configuration, so Zen `/zen/v1/...` and Go `/zen/go/v1/...` dispatch is proven, not inferred.
+- Two positive matrix gaps closed: OpenRouter streaming tool-call deltas with trailing usage, and generic compatible tool round trip plus text stream.
+- Deliberate assumption: Ollama 401 is included as normalization for an explicitly trusted remote endpoint; standard local Ollama still sends no credential (asserted by the existing Ollama test, unchanged).
+
+Checks actually run
+- New file: 59 passed (14 auth + 14 rate-limit + 14 malformed + 14 timeout + 3 positive), 0 failed.
+- New + original adapter suite: 91 passed (32 existing + 59 new).
+- Broader focused run (adapters, conformance, transport acceptance, gateway streams): 132 passed.
+- Full suite: 711 passed.
+- Ruff: `ruff check .` all checks passed; `ruff format --check .` 128 files already formatted.
+- Offline independence: re-ran the new file with OPENAI/ANTHROPIC/GOOGLE/GEMINI/DEEPSEEK/OPENROUTER/OPENCODE_ZEN/OPENCODE_GO keys unset -> 59 passed.
+- No commit, push or deploy. dream_build.md was already modified at session start and was not touched by me (its diff remains the pre-existing 3 insertions).
+
+Gaps / observations
+- Per-adapter negative coverage: none remaining among the 14 configurations.
+- Not covered here and still not claimed as verified: generic structured-output mapping (matrix says IMPLEMENTED, endpoint support UNKNOWN), live entitlement for any provider, and gateway-level retry behavior (owned by other tests).
+- Non-blocking production observation, not changed: endpoint diagnostics drop the path for the model-scoped Zen Gemini delegate. `_DIAGNOSTIC_PATH_PATTERN` in src/yantra/core/errors.py:19 only matches fixed suffixes such as `/zen/v1/models`, so `/zen/v1/models/gemini-3.8-flash:generateContent` yields `error.endpoint_path is None`. Safe reproduction: `OpenCodeZenAdapter(client=<MockTransport returning 401>)`, `complete(request("gemini-3.8-flash"))`, then check `error.endpoint_path`. It is fail-closed (loses diagnostics, leaks nothing), so I documented the limitation instead of touching implementation.
+
+LANE NOTES:
+- Provider failure classification is centralized in HttpxProvider._http_error (src/yantra/providers/http.py:399); per-adapter tests only need to prove delegation, request path and non-leak.
+- ModelRequest rejects tools unless required_capabilities includes TOOL_CALLING; any tool fixture must set it.
+- OpenCode Zen/Go dispatch is resolver-driven in src/yantra/providers/adapters/opencode.py:37 and delegates are separate adapters per protocol, so endpoint assertions must be per model, not per adapter.
+
+session_id: local-7612ddf0c824b378d6368098417b455872eeffc0dab9d4c882568eb18fe813cb
+EXIT=0

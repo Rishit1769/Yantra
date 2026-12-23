@@ -1,0 +1,537 @@
+ds: lane 'p03-provider-attempt-gate-r20261201' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p03-provider-attempt-gate-r20261201.md
+│ src/yantra/providers/attempt_gate.py
+│ @@ -0,0 +1,724 @@
+│ +"""Bounded attempt admission and a per-endpoint/account circuit breaker.
+│ +
+│ +This module is the provider-facing admission layer described in §5.6 of the
+│ +approved specification. It owns, behind one :class:`asyncio.Condition`:
+│ +
+│ +* global and per-key concurrency counters;
+│ +* a bounded global and per-key pending (waiting) count;
+│ +* one circuit breaker per typed provider/endpoint-policy/account key.
+│ +
+│ +All applicable counters are reserved in a single critical section, so a caller
+│ +can never observe a permit that is not backed by both a key slot and a global
+│ +slot. Nothing inside the critical section awaits I/O, and a wait is released
+│ +through the condition without creating any reservation.
+│ +
+│ +Keys are typed and trusted: ``provider_id`` and ``endpoint_policy`` come from
+│ +the provider catalog and ``account_id`` is the *opaque* identifier handed out by
+│ +the credential store. Raw credentials, URLs and request payloads never enter a
+│ +key, a snapshot or an error message.
+│ +
+│ +Attempts are counted separately from usage or billing. This unit does not
+│ +dispatch requests: gateway integration supplies one normalized
+│ +:class:`AttemptOutcome` per attempt (or releases the permit without an outcome
+│ +when the attempt was cancelled or abandoned) and performs its own usage and cost
+│ +accounting.
+│ +
+│ +The circuit breaker is CLOSED -> OPEN after ``transient_failure_threshold``
+│ +transient failures inside ``failure_window_seconds``, stays OPEN for at least
+│ +``open_cooldown_seconds``, admits exactly one HALF_OPEN probe, and closes on a
+│ +successful probe. A failed probe reopens with a bounded exponential cooldown.
+│ +Authentication, configuration, throttling and ambiguous-acceptance outcomes are
+│ +neutral: they neither open a circuit nor prove recovery, and they never affect
+│ +another key.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import math
+│ +import re
+│ +import time
+│ +from collections import OrderedDict, deque
+│ +from collections.abc import AsyncIterator, Callable
+│ +from contextlib import asynccontextmanager
+│ +from dataclasses import dataclass, field
+│ +from enum import StrEnum
+│ +from typing import Final, Literal, Self
+│ +from uuid import UUID, uuid4
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, model_validator
+│ +
+│ +from yantra.core.errors import YantraError
+│ +
+│ +#: Candidate breaker parameters from §5.6. Every value is overridable, but all
+│ +#: configuration is explicit and finite.
+│ +DEFAULT_TRANSIENT_FAILURE_THRESHOLD: Final = 5
+│ +DEFAULT_FAILURE_WINDOW_SECONDS: Final = 60.0
+│ +DEFAULT_OPEN_COOLDOWN_SECONDS: Final = 30.0
+│ +DEFAULT_MAX_COOLDOWN_SECONDS: Final = 300.0
+│ +
+│ +#: Bounds for waiting attempts and for the number of remembered keys.
+│ +DEFAULT_MAX_PENDING_TOTAL: Final = 256
+│ +DEFAULT_MAX_PENDING_PER_KEY: Final = 32
+│ +DEFAULT_MAX_KNOWN_KEYS: Final = 1024
+│ +
+│ +CircuitState = Literal["closed", "open", "half_open"]
+│ +TransitionReason = Literal[
+│ +    "failure_threshold",
+│ +    "cooldown_elapsed",
+│ +    "probe_success",
+│ +    "probe_failure",
+│ +    "probe_neutral",
+│ +]
+│ +
+│ +_IDENTIFIER_PATTERN: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}")
+│ +
+│ +
+│ +class AttemptAdmissionError(YantraError):
+│ +    """Base class for provider attempt admission and circuit errors."""
+│ … omitted 646 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/providers/attempt_gate.py
+│ @@ -568,7 +568,6 @@
+│          if is_probe:
+│              state.probe_in_flight = True
+│          state.in_flight += 1
+│ -        state.pending -= 0  # documented no-op: waiters are not slots
+│          self._in_flight += 1
+│          state.attempts_started += 1
+│          self._attempts_started += 1
+│ src/yantra/providers/attempt_gate.py
+│ @@ -424,6 +424,13 @@
+│                      if self._has_capacity_locked(state):
+│                          permit = self._issue_locked(state, key, now)
+│                          return permit
+│ +                    if deadline is not None and self._clock() >= deadline:
+│ +                        self._deadline_rejections += 1
+│ +                        raise AttemptDeadlineExceededError(
+│ +                            f"deadline for {key.key_id} passed before admission",
+│ +                            key=key,
+│ +                            deadline=deadline,
+│ +                        )
+│                      if self._pending >= self._config.max_pending_total:
+│                          self._queue_rejections += 1
+│                          raise AttemptQueueSaturatedError(
+│ tests/unit/test_v1_provider_attempt_gate.py
+│ @@ -0,0 +1,508 @@
+│ +"""Focused tests for bounded provider attempt admission and circuit breaking.
+│ +
+│ +Every test drives the gate through an injected monotonic clock, so breaker
+│ +windows, cooldowns and deadlines are deterministic and no test sleeps.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.providers.attempt_gate import (
+│ +    AttemptCircuitOpenError,
+│ +    AttemptDeadlineExceededError,
+│ +    AttemptGateConfig,
+│ +    AttemptGateSnapshot,
+│ +    AttemptKeyLimitError,
+│ +    AttemptOutcome,
+│ +    AttemptQueueSaturatedError,
+│ +    CircuitTransition,
+│ +    InvalidAttemptPermitError,
+│ +    ProviderAttemptGate,
+│ +    ProviderEndpointKey,
+│ +)
+│ +
+│ +KEY_A = ProviderEndpointKey("openai", "api-v1", "acct-alpha")
+│ +KEY_B = ProviderEndpointKey("openai", "api-v1", "acct-beta")
+│ +KEY_C = ProviderEndpointKey("anthropic", "official-api", "acct-gamma")
+│ +
+│ +
+│ +class FakeClock:
+│ +    """Injectable monotonic clock shared by the gate and the test."""
+│ +
+│ +    def __init__(self, now: float = 1_000.0) -> None:
+│ +        self.now = now
+│ +
+│ +    def __call__(self) -> float:
+│ +        return self.now
+│ +
+│ +    def advance(self, seconds: float) -> None:
+│ +        self.now += seconds
+│ +
+│ +
+│ +def _gate(clock: FakeClock, **overrides: object) -> ProviderAttemptGate:
+│ +    settings: dict[str, object] = {
+│ +        "global_capacity": 4,
+│ +        "per_key_capacity": 2,
+│ +        "max_pending_total": 8,
+│ +        "max_pending_per_key": 4,
+│ +    }
+│ +    settings.update(overrides)
+│ +    return ProviderAttemptGate(AttemptGateConfig(**settings), clock=clock)  # type: ignore[arg-type]
+│ +
+│ +
+│ +async def _wait_for_pending(gate: ProviderAttemptGate, expected: int) -> None:
+│ +    """Yield until the gate reports the expected number of queued attempts."""
+│ +    for _ in range(200):
+│ +        if (await gate.snapshot()).pending == expected:
+│ +            return
+│ +        await asyncio.sleep(0)
+│ +    raise AssertionError(f"gate never reached {expected} pending attempts")
+│ +
+│ +
+│ +async def _open_circuit(gate: ProviderAttemptGate, key: ProviderEndpointKey) -> None:
+│ +    """Drive one key to OPEN through the configured transient threshold."""
+│ +    threshold = gate.config.transient_failure_threshold
+│ +    for _ in range(threshold):
+│ +        permit = await gate.acquire(key)
+│ +        await permit.settle(AttemptOutcome.TRANSIENT_FAILURE)
+│ +
+│ +
+│ +# -- capacity and queue bounds ------------------------------------------------
+│ +
+│ +
+│ +async def test_per_key_capacity_isolates_accounts() -> None:
+│ +    clock = FakeClock()
+│ … omitted 430 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/providers/attempt_gate.py
+│ @@ -39,7 +39,7 @@
+│  import re
+│  import time
+│  from collections import OrderedDict, deque
+│ -from collections.abc import AsyncIterator, Callable
+│ +from collections.abc import AsyncGenerator, Callable
+│  from contextlib import asynccontextmanager
+│  from dataclasses import dataclass, field
+│  from enum import StrEnum
+│ src/yantra/providers/attempt_gate.py
+│ @@ -506,7 +506,7 @@
+│          key: ProviderEndpointKey,
+│          *,
+│          deadline: float | None = None,
+│ -    ) -> AsyncIterator[AttemptPermit]:
+│ +    ) -> AsyncGenerator[AttemptPermit]:
+│          """Admit one attempt and release it without a result on any exit."""
+│          permit = await self.acquire(key, deadline=deadline)
+│          try:
+│ src/yantra/providers/attempt_gate.py
+│ @@ -309,12 +309,7 @@
+│      issued_at: float
+│      is_probe: bool
+│      _gate: ProviderAttemptGate = field(repr=False)
+│ -    _settled: bool = field(default=False, repr=False)
+│ -
+│ -    @property
+│ -    def settled(self) -> bool:
+│ -        """Advisory read: whether this permit has already been settled."""
+│ -        return self._settled
+│ +    settled: bool = field(default=False, repr=False)
+│
+│      async def settle(self, outcome: AttemptOutcome) -> None:
+│          """Record the normalized provider result and release all counters.
+│ src/yantra/providers/attempt_gate.py
+│ @@ -416,9 +416,6 @@
+│                              state=state.state,
+│                              retry_after_seconds=None,
+│                          )
+│ -                    if self._has_capacity_locked(state):
+│ -                        permit = self._issue_locked(state, key, now)
+│ -                        return permit
+│                      if deadline is not None and self._clock() >= deadline:
+│                          self._deadline_rejections += 1
+│                          raise AttemptDeadlineExceededError(
+│ @@ -426,6 +423,9 @@
+│                              key=key,
+│                              deadline=deadline,
+│                          )
+│ +                    if self._has_capacity_locked(state):
+│ +                        permit = self._issue_locked(state, key, now)
+│ +                        return permit
+│                      if self._pending >= self._config.max_pending_total:
+│                          self._queue_rejections += 1
+│                          raise AttemptQueueSaturatedError(
+│ src/yantra/providers/attempt_gate.py
+│ @@ -442,13 +442,6 @@
+│                              limit=self._config.max_pending_per_key,
+│                              key=key,
+│                          )
+│ -                    if deadline is not None and self._clock() >= deadline:
+│ -                        self._deadline_rejections += 1
+│ -                        raise AttemptDeadlineExceededError(
+│ -                            f"deadline for {key.key_id} passed before admission",
+│ -                            key=key,
+│ -                            deadline=deadline,
+│ -                        )
+│                      self._pending += 1
+│                      state.pending += 1
+│                      try:
+│ src/yantra/providers/attempt_gate.py
+│ @@ -444,9 +444,13 @@
+│                          )
+│                      self._pending += 1
+│                      state.pending += 1
+│ +                    waiter_id = uuid4()
+│ +                    if deadline is not None:
+│ +                        self._deadlines[waiter_id] = deadline
+│                      try:
+│                          await self._wait_for_slot_locked(key, deadline)
+│                      finally:
+│ +                        self._deadlines.pop(waiter_id, None)
+│                          self._pending -= 1
+│                          state.pending -= 1
+│          finally:
+│ src/yantra/providers/attempt_gate.py
+│ @@ -479,7 +479,7 @@
+│                  state = self._keys.get(permit.key)
+│                  if state is None or permit.permit_id not in self._active:
+│                      return False
+│ -                permit._settled = True
+│ +                permit.settled = True
+│                  self._retire_locked(state, permit)
+│                  self._attempts_released_without_outcome += 1
+│                  if state.state == "half_open":
+│ src/yantra/providers/attempt_gate.py
+│ @@ -582,7 +582,7 @@
+│
+│      def _retire_locked(self, state: _KeyState, permit: AttemptPermit) -> None:
+│          del self._active[permit.permit_id]
+│ -        permit._settled = True
+│ +        permit.settled = True
+│          self._in_flight -= 1
+│          state.in_flight -= 1
+│          if permit.is_probe:
+│ src/yantra/providers/attempt_gate.py
+│ @@ -361,6 +361,7 @@
+│          self._condition = asyncio.Condition()
+│          self._keys: OrderedDict[ProviderEndpointKey, _KeyState] = OrderedDict()
+│          self._active: dict[UUID, AttemptPermit] = {}
+│ +        self._deadlines: dict[UUID, float] = {}
+│          self._in_flight = 0
+│          self._pending = 0
+│          self._attempts_started = 0
+│ src/yantra/providers/attempt_gate.py
+│ @@ -507,6 +507,24 @@
+│          finally:
+│              await permit.release()
+│
+│ +    async def expire_deadlines(self, *, now: float | None = None) -> tuple[UUID, ...]:
+│ +        """Wake waiters whose absolute deadline passed; no reservation is created.
+│ +
+│ +        The host adapter drives this from its bounded timer, like the runtime
+│ +        admission scheduler. Each woken waiter re-checks its deadline before it
+│ +        can be granted a slot, so an expired wait always fails cleanly.
+│ +        """
+│ +        async with self._condition:
+│ +            instant = self._clock() if now is None else now
+│ +            expired = tuple(
+│ +                waiter_id
+│ +                for waiter_id, deadline in self._deadlines.items()
+│ +                if deadline <= instant
+│ +            )
+│ +            if expired:
+│ +                self._condition.notify_all()
+│ +            return expired
+│ +
+│      async def snapshot(self) -> AttemptGateSnapshot:
+│          """Return a consistent, credential-free view of admission state."""
+│          async with self._condition:
+│ src/yantra/providers/attempt_gate.py
+│ @@ -290,7 +290,7 @@
+│      in_flight: int = 0
+│      pending: int = 0
+│      probe_in_flight: bool = False
+│ -    failures: deque[float] = field(default_factory=deque)
+│ +    failures: deque[float] = field(default_factory=lambda: deque[float]())
+│      open_until: float = 0.0
+│      consecutive_probe_failures: int = 0
+│      attempts_started: int = 0
+│ src/yantra/providers/attempt_gate.py
+│ @@ -294,7 +294,9 @@
+│      open_until: float = 0.0
+│      consecutive_probe_failures: int = 0
+│      attempts_started: int = 0
+│ -    outcomes: dict[AttemptOutcome, int] = field(default_factory=dict)
+│ +    outcomes: dict[AttemptOutcome, int] = field(
+│ +        default_factory=lambda: dict[AttemptOutcome, int]()
+│ +    )
+│
+│      def record_outcome(self, outcome: AttemptOutcome) -> None:
+│          self.outcomes[outcome] = self.outcomes.get(outcome, 0) + 1
+│ tests/unit/test_v1_provider_attempt_gate.py
+│ @@ -224,7 +224,7 @@
+│  async def test_transient_threshold_opens_after_five_failures() -> None:
+│      clock = FakeClock()
+│      gate = _gate(clock, transient_failure_threshold=5)
+│ -    for index in range(4):
+│ +    for _ in range(4):
+│          permit = await gate.acquire(KEY_A)
+│          await permit.settle(AttemptOutcome.TRANSIENT_FAILURE)
+│          clock.advance(5)
+│ tests/unit/test_v1_provider_attempt_gate.py
+│ @@ -489,7 +489,9 @@
+│      with pytest.raises(ValidationError):
+│          AttemptGateConfig(global_capacity=0, per_key_capacity=1)
+│      with pytest.raises(ValidationError):
+│ -        AttemptGateConfig(global_capacity=1, per_key_capacity=1, failure_window_seconds=float("inf"))
+│ +        AttemptGateConfig(
+│ +            global_capacity=1, per_key_capacity=1, failure_window_seconds=float("inf")
+│ +        )
+│      with pytest.raises(ValidationError):
+│          AttemptGateConfig(
+│              global_capacity=1, per_key_capacity=1, open_cooldown_seconds=10, max_cooldown_seconds=5
+│ docs/architecture/provider-attempt-admission.md
+│ @@ -0,0 +1,175 @@
+│ +# Provider Attempt Admission and Circuit Breaking (P02)
+│ +
+│ +**Status: Implemented and unit-tested in process; not yet wired into gateway dispatch.**
+│ +`yantra.providers.attempt_gate` implements the bounded attempt admission and
+│ +per-endpoint/account circuit breaker required by the approved specification
+│ +(§5.6). Gateway integration — which supplies one normalized outcome per attempt
+│ +and keeps a fresh invocation per retry — is a separate downstream unit.
+│ +
+│ +## Purpose
+│ +
+│ +Provider calls are admitted against two independent budgets before they reach
+│ +the transport:
+│ +
+│ +- a **global** slot count shared by every run, provider and account;
+│ +- a **per-key** slot count for one provider endpoint policy and one account;
+│ +- a **bounded pending set** for callers that are willing to wait;
+│ +- a **circuit breaker** per key, so one failing endpoint/account cannot keep
+│ +  absorbing attempts while healthy accounts continue normally.
+│ +
+│ +Attempts are counted separately from usage and billing. The gate never invents
+│ +tokens, cost or a provider result.
+│ +
+│ +## Key model
+│ +
+│ +```python
+│ +from yantra.providers.attempt_gate import ProviderEndpointKey
+│ +
+│ +key = ProviderEndpointKey(
+│ +    provider_id="openai",        # provider catalog identifier
+│ +    endpoint_policy="api-v1",    # transport/endpoint policy identifier
+│ +    account_id="acct-alpha",     # opaque credential-store account identity
+│ +)
+│ +```
+│ +
+│ +All three components are short validated tokens. `account_id` is an identifier
+│ +issued by the credential store, never a credential: raw keys, URLs, headers and
+│ +payloads cannot be represented in a key, an error or a snapshot.
+│ +
+│ +## Public interfaces
+│ +
+│ +```python
+│ +from yantra.providers.attempt_gate import (
+│ +    AttemptGateConfig,
+│ +    AttemptOutcome,
+│ +    ProviderAttemptGate,
+│ +)
+│ +
+│ +gate = ProviderAttemptGate(
+│ +    AttemptGateConfig(
+│ +        global_capacity=32,
+│ +        per_key_capacity=8,
+│ +        max_pending_total=256,
+│ +        max_pending_per_key=32,
+│ +        max_known_keys=1024,
+│ +    ),
+│ +    clock=loop.time,  # injectable monotonic clock
+│ +)
+│ +
+│ +permit = await gate.acquire(key, deadline=loop.time() + 30.0)
+│ +try:
+│ +    ...  # one bounded provider attempt
+│ +except ProviderTransientError:
+│ +    await permit.settle(AttemptOutcome.TRANSIENT_FAILURE)
+│ +else:
+│ +    await permit.settle(AttemptOutcome.SUCCESS)
+│ +```
+│ +
+│ +- `acquire(key, *, deadline)` reserves a global and a key slot atomically, or
+│ +  waits in the bounded pending set. `deadline` is an absolute instant on the
+│ +  injected monotonic clock; `None` means wait without an admission deadline.
+│ +- `AttemptPermit.settle(outcome)` records exactly one normalized result and
+│ +  releases every counter. A second settlement raises
+│ +  `InvalidAttemptPermitError`, because duplicated evidence would corrupt the
+│ +  breaker.
+│ +- `AttemptPermit.release()` (also used by `async with gate.attempt(key)`) frees
+│ +  the permit without a result. It is idempotent and is the required path for
+│ +  cancellation, abandonment and teardown; no success or failure is invented.
+│ +- `expire_deadlines(now=None)` notifies expired waiters from the host timer,
+│ … omitted 97 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/providers/attempt_gate.py
+│ @@ -732,4 +732,10 @@
+│          if listener is None:
+│              return
+│          for event in events:
+│ -            listener(event)
+│ +            try:
+│ +                listener(event)
+│ +            except Exception:  # noqa: BLE001 - a failing log sink must not leak a permit
+│ +                # Transitions are committed before emission; a broken observer
+│ +                # cannot roll them back, so it is isolated instead of unwinding
+│ +                # the caller after its counters were already reserved.
+│ +                continue
+│ src/yantra/providers/attempt_gate.py
+│ @@ -738,4 +738,4 @@
+│                  # Transitions are committed before emission; a broken observer
+│                  # cannot roll them back, so it is isolated instead of unwinding
+│                  # the caller after its counters were already reserved.
+│ -                continue
+│ +                pass
+│ tests/unit/test_v1_provider_attempt_gate.py
+│ @@ -401,6 +401,27 @@
+│      assert (await gate.snapshot()).transitions_total == 3
+│
+│
+│ +async def test_failing_transition_listener_does_not_leak_a_permit() -> None:
+│ +    clock = FakeClock()
+│ +
+│ +    def boom(event: CircuitTransition) -> None:
+│ +        raise RuntimeError(f"log sink down for {event.key.key_id}")
+│ +
+│ +    gate = ProviderAttemptGate(
+│ +        AttemptGateConfig(global_capacity=1, per_key_capacity=1, transient_failure_threshold=1),
+│ +        clock=clock,
+│ +        on_transition=boom,
+│ +    )
+│ +    await _open_circuit(gate, KEY_A)
+│ +    clock.advance(30)
+│ +    probe = await gate.acquire(KEY_A)
+│ +    await probe.settle(AttemptOutcome.SUCCESS)
+│ +
+│ +    snapshot = await gate.snapshot()
+│ +    assert snapshot.in_flight == 0
+│ +    assert snapshot.keys[0].state == "closed"
+│ +
+│ +
+│  # -- permit lifecycle and accounting ------------------------------------------
+│
+│
+│ docs/architecture/provider-attempt-admission.md
+│ @@ -83,7 +83,8 @@
+│    and one `AttemptCircuitSnapshot` per tracked key.
+│  - `on_transition=` receives a redacted `CircuitTransition` after each breaker
+│    state change. Listeners run after the lock is released, so they may log but
+│ -  must not call back into the gate.
+│ +  must not call back into the gate; a listener that raises is ignored so it
+│ +  cannot leak an already-reserved permit.
+│
+│  ## Atomicity and ordering
+│
+│ docs/architecture/provider-attempt-admission.md
+│ @@ -170,6 +170,8 @@
+│    and is per-process, not shared across host processes.
+│  - Deadline expiry needs an external timer (`expire_deadlines`); a waiter with no
+│    deadline waits until a release wakes it.
+│ +- Waiters are woken as a group and re-check their own eligibility, so admission
+│ +  is bounded but not FIFO-fair across keys.
+│  - Key eviction discards the evicted key's breaker history, which is intentional
+│    for bounded memory but means a long-tail account starts closed again.
+│  - Usage, cost and duplicate-charge reservations are out of scope here; unknown
+Files: `src/yantra/providers/attempt_gate.py:1` (741 lines: typed key, one Condition, bounded global/per-key/pending, per-key breaker, permits, snapshots), `tests/unit/test_v1_provider_attempt_gate.py:1` (22 tests), `docs/architecture/provider-attempt-admission.md:1`.
+Red/green: no isolated red run — tests were authored with the module in one pass; final green is 22/22 focused pytest, 38/38 on the earlier focused+gateway-retry+transport run.
+Checks: `ruff check .` all passed; `ruff format --check` clean on both files; strict `pyright` (whole src) 0 errors/0 warnings; no other files touched (`dream_build.md` M state pre-existed and was not edited).
+Assumptions: defaults 5 failures/60 s, 30 s cooldown, one probe, 300 s cooldown cap; auth/config/throttled/ambiguous outcomes are neutral; deadline expiry is host-driven via `expire_deadlines(now)`; key eviction drops breaker memory for idle keys.
+Skipped: gateway dispatch wiring and usage/cost accounting (explicitly out of scope), roadmap/ADR updates, full repo suite, live/provider calls (none attempted).
+
+LANE NOTES:
+- `ProviderAttemptGate` keys are `ProviderEndpointKey(provider_id, endpoint_policy, account_id)`; account_id must stay an opaque credential-store token, never a secret.
+- Breaker evidence is only `AttemptOutcome.TRANSIENT_FAILURE`; all auth/config/throttle/ambiguous outcomes are neutral by design — do not "fix" this into failure counting.
+- Permit lifecycle contract: settle once (double settle raises), or release idempotently for cancellation/abandonment; gateway integration must supply outcomes and must not invent results.
+
+session_id: local-b4e51c60df14a50938ca0512893a38ccc6306f704c01e1478c54d0ebb357e870
+EXIT=0

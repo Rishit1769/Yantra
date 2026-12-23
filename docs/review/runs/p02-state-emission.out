@@ -1,0 +1,545 @@
+ds: lane 'p02-state-emission-r20261130' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p02-state-emission-r20261130.md
+│ tests/unit/test_v1_engine_states.py
+│ @@ -0,0 +1,274 @@
+│ +"""v1 run-state emission from the scheduler-backed engine path (dream_build 4.2-4.4).
+│ +
+│ +Every test drives the real engine with offline providers, an in-process
+│ +admission scheduler and event-controlled gates. Nothing samples the host.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from collections.abc import Callable
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│ +from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
+│ +from yantra.core.states import RunState
+│ +from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.runtime import (
+│ +    AgentExecutionEngine,
+│ +    AgentRunConfig,
+│ +    AgentTerminationReason,
+│ +)
+│ +from yantra.runtime.admission import (
+│ +    AdmissionRequest,
+│ +    AdmissionScheduler,
+│ +    ResourceVector,
+│ +)
+│ +from yantra.tools import ToolRegistry
+│ +
+│ +
+│ +def user_message(text: str = "hello") -> Message:
+│ +    return Message(role=MessageRole.USER, content=(TextContent(text=text),))
+│ +
+│ +
+│ +def config_for(
+│ +    *,
+│ +    timeout_seconds: float = 30.0,
+│ +    token_budget: int | None = None,
+│ +    max_tool_calls: int = 16,
+│ +    run_id: UUID | None = None,
+│ +) -> AgentRunConfig:
+│ +    values: dict[str, object] = {
+│ +        "model": "test/model",
+│ +        "messages": (user_message(),),
+│ +        "timeout_seconds": timeout_seconds,
+│ +        "token_budget": token_budget,
+│ +        "max_tool_calls": max_tool_calls,
+│ +    }
+│ +    if run_id is not None:
+│ +        values["run_id"] = run_id
+│ +    return AgentRunConfig(**values)  # type: ignore[arg-type]
+│ +
+│ +
+│ +class ScriptedProvider:
+│ +    """Return pre-built responses in order; calls are recorded for assertions."""
+│ +
+│ +    provider_id = "test"
+│ +    capabilities = ProviderCapabilities(tool_calling=True, token_usage=True, cancellation=True)
+│ +
+│ +    def __init__(self, *responses: Callable[[ModelRequest], ModelResponse]) -> None:
+│ +        self._responses = list(responses)
+│ +        self.calls: list[ModelRequest] = []
+│ +
+│ +    async def complete(self, request: ModelRequest) -> ModelResponse:
+│ +        self.calls.append(request)
+│ +        return self._responses.pop(0)(request)
+│ +
+│ +
+│ +def text_response(request: ModelRequest, text: str = "done") -> ModelResponse:
+│ +    return ModelResponse(
+│ +        request_id=request.request_id,
+│ +        provider_id="test",
+│ +        model_id=request.model_id,
+│ +        message=Message(role=MessageRole.ASSISTANT, content=(TextContent(text=text),)),
+│ +        finish_reason=FinishReason.STOP,
+│ … omitted 196 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/engine.py
+│ @@ -13,7 +13,7 @@
+│  from yantra.core.errors import ProviderError, ToolNotFoundError, YantraError
+│  from yantra.core.identity import Principal
+│  from yantra.core.messages import Message, MessageRole, ToolCall, ToolResult
+│ -from yantra.core.states import RunState, validate_transition
+│ +from yantra.core.states import RunState, is_terminal_state, validate_transition
+│  from yantra.core.tools_schema import ProviderToolSchema
+│  from yantra.providers.base import GenerationSettings
+│  from yantra.providers.gateway import GatewayResponse, ModelGateway
+│ src/yantra/runtime/engine.py
+│ @@ -269,6 +269,7 @@
+│          principal: Principal | None = None,
+│      ) -> AgentRunResult:
+│          scheduler = self.admission
+│ +        scheduled = scheduler is not None
+│          active_principal = principal if principal is not None else self.principal
+│          if not isinstance(active_principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise TypeError("principal must be a host-supplied Principal")
+│ src/yantra/runtime/engine.py
+│ @@ -285,6 +285,10 @@
+│          cost_known = True
+│          tool_count = 0
+│          deadline = asyncio.get_running_loop().time() + config.timeout_seconds
+│ +        # True while a provider or tool effect may be in flight. A deadline
+│ +        # that interrupts such an attempt is ambiguous, so it is not settled as
+│ +        # DEADLINE_EXCEEDED; the effect journal owns that settlement later.
+│ +        effect_in_flight = False
+│
+│          def set_state(target: RunState, *, event: str, error_code: str | None = None) -> None:
+│              nonlocal state
+│ src/yantra/runtime/engine.py
+│ @@ -328,9 +328,28 @@
+│              )
+│
+│          def terminal(target: RunState, event: str, *, error_code: str | None = None) -> RunState:
+│ +            """Settle a terminal state and return the state actually recorded.
+│ +
+│ +            READY has no direct failure edge in the v1 contract, so a run that
+│ +            fails before its first permit is first recorded as
+│ +            RESOURCE_BLOCKED (admitted but unable to run, then impossible).
+│ +            """
+│ +            if is_terminal_state(state):
+│ +                return state
+│              if state != target:
+│ +                if state == RunState.READY and target in {
+│ +                    RunState.FAILED,
+│ +                    RunState.BUDGET_EXHAUSTED,
+│ +                    RunState.DEADLINE_EXCEEDED,
+│ +                    RunState.OUTCOME_UNKNOWN,
+│ +                }:
+│ +                    set_state(
+│ +                        RunState.RESOURCE_BLOCKED,
+│ +                        event="admission_blocked",
+│ +                        error_code=error_code,
+│ +                    )
+│                  set_state(target, event=event, error_code=error_code)
+│ -            return target
+│ +            return state
+│
+│          lease: AdmissionLease | None = None
+│
+│ src/yantra/runtime/engine.py
+│ @@ -375,6 +375,14 @@
+│                  deadline=deadline,
+│              )
+│
+│ +            if scheduled and state == RunState.READY:
+│ +                # The scheduler admits immediately only when its queue is empty
+│ +                # and the demand fits the current effective capacity. Recording
+│ +                # the wait before it happens keeps the queued evidence ordered.
+│ +                capacity = await self._await(admitted.snapshot, cancellation, deadline=deadline)
+│ +                if capacity.queued > 0 or not request.demand.fits_within(capacity.available):
+│ +                    set_state(RunState.RESOURCE_BLOCKED, event="resource_blocked")
+│ +
+│              async def reserve() -> None:
+│                  nonlocal lease
+│                  lease = await admitted.acquire(request)
+│ @@ -389,6 +397,8 @@
+│                  raise _CancellationRequested
+│              if deadline <= loop.time():
+│                  raise TimeoutError
+│ +            if state == RunState.RESOURCE_BLOCKED:
+│ +                set_state(RunState.READY, event="resource_available")
+│              add_trace("execution_lease_acquired", outcome="granted")
+│
+│          async def release_execution_lease() -> None:
+│ src/yantra/runtime/engine.py
+│ @@ -460,7 +460,10 @@
+│                  # failure never changes the run outcome.
+│                  return
+│
+│ -        set_state(RunState.QUEUED, event="run_queued")
+│ +        if scheduled:
+│ +            set_state(RunState.READY, event="run_ready")
+│ +        else:
+│ +            set_state(RunState.QUEUED, event="run_queued")
+│          self._active_runs += 1
+│          self._start_maintenance()
+│          try:
+│ src/yantra/runtime/engine.py
+│ @@ -270,6 +270,9 @@
+│      ) -> AgentRunResult:
+│          scheduler = self.admission
+│          scheduled = scheduler is not None
+│ +        # Scheduler-backed runs report the v1 stop-specific terminal; the
+│ +        # legacy embedded path keeps its historical FAILED result.
+│ +        budget_terminal = RunState.BUDGET_EXHAUSTED if scheduled else RunState.FAILED
+│          active_principal = principal if principal is not None else self.principal
+│          if not isinstance(active_principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise TypeError("principal must be a host-supplied Principal")
+│ src/yantra/runtime/engine.py
+│ @@ -483,7 +483,7 @@
+│                          return self._result(
+│                              config,
+│                              terminal(
+│ -                                RunState.FAILED,
+│ +                                budget_terminal,
+│                                  "token_budget_exhausted",
+│                                  error_code="token_budget_exhausted",
+│                              ),
+│ src/yantra/runtime/engine.py
+│ @@ -607,7 +607,7 @@
+│                      return self._result(
+│                          config,
+│                          terminal(
+│ -                            RunState.FAILED,
+│ +                            budget_terminal,
+│                              "token_budget_exhausted",
+│                              error_code="token_budget_exhausted",
+│                          ),
+│ src/yantra/runtime/engine.py
+│ @@ -655,7 +655,7 @@
+│                      return self._result(
+│                          config,
+│                          terminal(
+│ -                            RunState.FAILED,
+│ +                            budget_terminal,
+│                              "cost_budget_exhausted",
+│                              error_code="cost_budget_exhausted",
+│                          ),
+│ src/yantra/runtime/engine.py
+│ @@ -517,11 +517,15 @@
+│                          timeout_seconds=config.timeout_seconds,
+│                      )
+│
+│ +                effect_in_flight = True
+│                  gateway_result = await self._await(
+│                      lambda output_token_limit=remaining_tokens: request_model(output_token_limit),
+│                      cancellation,
+│                      deadline=deadline,
+│                  )
+│ +                effect_in_flight = False
+│ +                if scheduled:
+│ +                    set_state(RunState.READY, event="model_settled")
+│                  await acquire_execution_lease()
+│                  set_state(RunState.RUNNING, event="model_received")
+│                  response = gateway_result.response
+│ src/yantra/runtime/engine.py
+│ @@ -934,11 +934,13 @@
+│                              )
+│
+│                          await release_execution_lease()
+│ +                        effect_in_flight = True
+│                          result = await self._await(
+│                              execute_tool,
+│                              cancellation,
+│                              deadline=deadline,
+│                          )
+│ +                        effect_in_flight = False
+│                          await acquire_execution_lease()
+│                      tool_results.append(result)
+│                      tool_count += 1
+│ src/yantra/runtime/engine.py
+│ @@ -951,6 +951,8 @@
+│                          call_id=call.call_id,
+│                          outcome="error" if result.is_error else "success",
+│                      )
+│ +                if scheduled:
+│ +                    set_state(RunState.READY, event="tools_settled")
+│                  set_state(RunState.RUNNING, event="tools_completed")
+│              return self._result(
+│                  config,
+│ src/yantra/runtime/engine.py
+│ @@ -969,11 +969,10 @@
+│                  "maximum model steps reached",
+│              )
+│          except _CancellationRequested:
+│ -            if state not in {RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED}:
+│ -                set_state(RunState.CANCELLED, event="run_cancelled")
+│ +            cancelled = terminal(RunState.CANCELLED, "run_cancelled")
+│              return self._result(
+│                  config,
+│ -                RunState.CANCELLED,
+│ +                cancelled,
+│                  AgentTerminationReason.CANCELLED,
+│                  steps,
+│                  tool_results,
+│ @@ -986,11 +985,18 @@
+│                  "agent run was cancelled",
+│              )
+│          except TimeoutError:
+│ -            if state not in {RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED}:
+│ -                set_state(RunState.FAILED, event="run_timeout", error_code="run_timeout")
+│ +            # A timeout with an attempt possibly in flight is an ambiguous
+│ +            # external effect; only a settled slice settles DEADLINE_EXCEEDED.
+│ +            timed_out = terminal(
+│ +                RunState.DEADLINE_EXCEEDED
+│ +                if scheduled and not effect_in_flight
+│ +                else RunState.FAILED,
+│ +                "run_timeout",
+│ +                error_code="run_timeout",
+│ +            )
+│              return self._result(
+│                  config,
+│ -                RunState.FAILED,
+│ +                timed_out,
+│                  AgentTerminationReason.TIMEOUT,
+│                  steps,
+│                  tool_results,
+│ @@ -1003,11 +1009,10 @@
+│                  "agent run exceeded its wall-clock timeout",
+│              )
+│          except ProviderError as exc:
+│ -            if state not in {RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED}:
+│ -                set_state(RunState.FAILED, event="provider_failure", error_code=exc.code)
+│ +            failed = terminal(RunState.FAILED, "provider_failure", error_code=exc.code)
+│              return self._result(
+│                  config,
+│ -                RunState.FAILED,
+│ +                failed,
+│                  AgentTerminationReason.PROVIDER_FAILURE,
+│                  steps,
+│                  tool_results,
+│ @@ -1021,11 +1026,10 @@
+│              )
+│          except (YantraError, ValueError) as exc:
+│              error_code = getattr(exc, "code", "invalid_response")
+│ -            if state not in {RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED}:
+│ -                set_state(RunState.FAILED, event="invalid_response", error_code=error_code)
+│ +            failed = terminal(RunState.FAILED, "invalid_response", error_code=error_code)
+│              return self._result(
+│                  config,
+│ -                RunState.FAILED,
+│ +                failed,
+│                  (
+│                      AgentTerminationReason.INVALID_RESPONSE
+│                      if isinstance(exc, ValueError)
+│ @@ -1043,11 +1047,10 @@
+│              )
+│          except Exception:
+│              add_trace("provider_failure", outcome="unexpected_error", error_code="provider_error")
+│ -            if state not in {RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED}:
+│ -                set_state(RunState.FAILED, event="provider_failure", error_code="provider_error")
+│ +            failed = terminal(RunState.FAILED, "provider_failure", error_code="provider_error")
+│              return self._result(
+│                  config,
+│ -                RunState.FAILED,
+│ +                failed,
+│                  AgentTerminationReason.PROVIDER_FAILURE,
+│                  steps,
+│                  tool_results,
+│ tests/unit/test_v1_engine_states.py
+│ @@ -40,6 +40,7 @@
+│      timeout_seconds: float = 30.0,
+│      token_budget: int | None = None,
+│      max_tool_calls: int = 16,
+│ +    tool_names: tuple[str, ...] = (),
+│      run_id: UUID | None = None,
+│  ) -> AgentRunConfig:
+│      values: dict[str, object] = {
+│ @@ -48,6 +49,7 @@
+│          "timeout_seconds": timeout_seconds,
+│          "token_budget": token_budget,
+│          "max_tool_calls": max_tool_calls,
+│ +        "tool_names": tool_names,
+│      }
+│      if run_id is not None:
+│          values["run_id"] = run_id
+│ tests/unit/test_v1_engine_states.py
+│ @@ -153,11 +153,14 @@
+│      )
+│      engine = engine_for(provider, scheduler)
+│
+│ -    result = await engine.run(config_for())
+│ +    result = await engine.run(config_for(tool_names=("not.enabled",)))
+│
+│      assert result.state == RunState.COMPLETED
+│      events = [entry.event for entry in result.trace]
+│ -    assert events[events.index("tools_waiting") : events.index("model_received", 8)] == [
+│ +    first_model = events.index("model_received")
+│ +    assert events[
+│ +        events.index("tools_waiting") : events.index("model_received", first_model + 1) + 1
+│ +    ] == [
+│          "tools_waiting",
+│          "execution_lease_released",
+│          "execution_lease_acquired",
+│ @@ -168,6 +171,7 @@
+│          "execution_lease_released",
+│          "model_settled",
+│          "execution_lease_acquired",
+│ +        "model_received",
+│      ]
+│      states = {entry.event: entry.state for entry in result.trace}
+│      assert states["tools_waiting"] == RunState.WAITING_FOR_TOOL
+│ tests/unit/test_v1_engine_states.py
+│ @@ -206,10 +206,12 @@
+│      assert result.trace[0].state == RunState.READY
+│      assert result.trace[1].event == "resource_blocked"
+│      assert result.trace[1].state == RunState.RESOURCE_BLOCKED
+│ -    assert result.trace[2].event == "execution_lease_acquired"
+│ +    assert result.trace[2].event == "resource_available"
+│      assert result.trace[2].state == RunState.READY
+│ -    assert result.trace[3].event == "run_started"
+│ -    assert result.trace[3].state == RunState.RUNNING
+│ +    assert result.trace[3].event == "execution_lease_acquired"
+│ +    assert result.trace[3].state == RunState.READY
+│ +    assert result.trace[4].event == "run_started"
+│ +    assert result.trace[4].state == RunState.RUNNING
+│
+│
+│  @pytest.mark.asyncio
+│ tests/unit/test_v1_engine_admission.py
+│ @@ -232,11 +232,12 @@
+│      result = await engine_with(KeyedProvider(), scheduler).run(config_for("alpha"))
+│
+│      assert [entry.event for entry in result.trace] == [
+│ -        "run_queued",
+│ +        "run_ready",
+│          "execution_lease_acquired",
+│          "run_started",
+│          "model_waiting",
+│          "execution_lease_released",
+│ +        "model_settled",
+│          "execution_lease_acquired",
+│          "model_received",
+│          "model_response",
+│ tests/unit/test_v1_engine_admission.py
+│ @@ -306,7 +306,7 @@
+│          engine.run(config_for("delta", timeout_seconds=0.05)), timeout=5
+│      )
+│
+│ -    assert result.state == RunState.FAILED
+│ +    assert result.state == RunState.DEADLINE_EXCEEDED
+│      assert result.termination_reason == AgentTerminationReason.TIMEOUT
+│      assert result.error_code == "run_timeout"
+│      assert provider.calls == []
+│ tests/unit/test_v1_engine_admission.py
+│ @@ -563,7 +563,7 @@
+│          engine.run(config_for("alpha", timeout_seconds=0.03)), timeout=5
+│      )
+│
+│ -    assert result.state == RunState.FAILED
+│ +    assert result.state == RunState.DEADLINE_EXCEEDED
+│      assert result.termination_reason == AgentTerminationReason.TIMEOUT
+│      assert provider.calls == []
+│      assert sampler.calls == 1
+│ tests/unit/test_v1_engine_admission.py
+│ @@ -469,7 +469,7 @@
+│      # The initial host snapshot replaced the host-supplied eight slots before
+│      # the provider callback saw the scheduler.
+│      assert provider.seen_capacity == [2]
+│ -    assert result.trace[0].event == "run_queued"
+│ +    assert result.trace[0].event == "run_ready"
+│      snapshot = await scheduler.snapshot()
+│      assert snapshot.capacity.execution == 2
+│      assert sampler.calls >= 1
+│ docs/architecture/agent-execution-engine.md
+│ @@ -96,6 +96,20 @@
+│  waits and obtains a reservation before processing the result. Cancellation
+│  and deadline expiry settle queued or newly granted leases. The engine checks
+│  the deadline before starting the callback.
+│ +
+│ +Scheduler-backed runs emit the v1 run states from dream_build.md 4.2-4.4.
+│ +Admission transitions CREATED to READY (`run_ready`); a feasible request that
+│ +must wait in the scheduler queue is recorded as RESOURCE_BLOCKED and returns
+│ +to READY (`resource_available`) before RUNNING. Provider and tool waits settle
+│ +through READY (`model_settled`, `tools_settled`) before the next RUNNING slice,
+│ +and the ordered trace keeps the lease evidence around each wait. Exhausted
+│ +token or cost budgets settle as BUDGET_EXHAUSTED, and a deadline expiring with
+│ +no attempt in flight settles as DEADLINE_EXCEEDED; the termination reason
+│ +remains TOKEN_BUDGET, COST_BUDGET or TIMEOUT. A deadline that interrupts an
+│ +in-flight provider or tool attempt keeps the historical FAILED result because
+│ +that external effect is ambiguous, and the effect journal owns its settlement
+│ +in a later phase. Runs without a scheduler keep the legacy QUEUED/FAILED
+│ +sequence and result behavior.
+│
+│  ### Host-capacity feedback
+│
+│ src/yantra/runtime/engine.py
+│ @@ -381,9 +381,13 @@
+│              if scheduled and state == RunState.READY:
+│                  # The scheduler admits immediately only when its queue is empty
+│                  # and the demand fits the current effective capacity. Recording
+│ -                # the wait before it happens keeps the queued evidence ordered.
+│ +                # the wait before it happens keeps the queued evidence ordered;
+│ +                # demand that can never fit is rejected instead of queued.
+│                  capacity = await self._await(admitted.snapshot, cancellation, deadline=deadline)
+│ -                if capacity.queued > 0 or not request.demand.fits_within(capacity.available):
+│ +                infeasible = bool(request.demand.exceeds(capacity.capacity))
+│ +                if not infeasible and (
+│ +                    capacity.queued > 0 or not request.demand.fits_within(capacity.available)
+│ +                ):
+│                      set_state(RunState.RESOURCE_BLOCKED, event="resource_blocked")
+│
+│              async def reserve() -> None:
+│ tests/unit/test_v1_engine_states.py
+│ @@ -261,7 +261,6 @@
+│
+│  @pytest.mark.asyncio
+│  async def test_unscheduled_results_keep_legacy_states_and_trace() -> None:
+│ -    provider = ScriptedProvider(
+│          lambda request: tool_response(
+│              request, TokenUsage(input_tokens=2, output_tokens=2, total_tokens=4)
+│          )
+│ tests/unit/test_v1_engine_states.py
+│ @@ -260,7 +260,29 @@
+│
+│
+│  @pytest.mark.asyncio
+│ +async def test_scheduler_backed_infeasible_demand_fails_consistently() -> None:
+│ +    scheduler = AdmissionScheduler(ResourceVector(execution=1))
+│ +    provider = ScriptedProvider(text_response)
+│ +    providers = ProviderRegistry()
+│ +    providers.register(provider, is_local=True)
+│ +    engine = AgentExecutionEngine(
+│ +        ModelGateway(providers),
+│ +        ToolRegistry(),
+│ +        admission=scheduler,
+│ +        admission_demand=ResourceVector(execution=2),
+│ +    )
+│ +
+│ +    result = await engine.run(config_for())
+│ +
+│ +    assert result.state == RunState.FAILED
+│ +    assert result.error_code == "demand_not_satisfiable"
+│ +    assert result.trace[-1].state == result.state
+│ +    assert provider.calls == []
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│  async def test_unscheduled_results_keep_legacy_states_and_trace() -> None:
+│ +    provider = ScriptedProvider(
+│          lambda request: tool_response(
+│              request, TokenUsage(input_tokens=2, output_tokens=2, total_tokens=4)
+│          )
+1. engine.py:269-273 start: scheduler-backed runs emit `run_ready` (CREATED->READY); unscheduled runs keep `run_queued` (QUEUED).
+2. engine.py:378-405 use scheduler snapshot to record RESOURCE_BLOCKED only for feasible demand that queues, then `resource_available` (READY) before the lease/RUNNING; infeasible demand skips the wait evidence.
+3. engine.py:517-529,934-953 model/tool settlement now returns through READY (`model_settled`, `tools_settled`) before RUNNING; `effect_in_flight` marks unresolved attempts.
+4. engine.py:331-353,969-1055 `terminal()` returns the state actually traced; READY failure hops RESOURCE_BLOCKED->FAILED; scheduled budgets settle BUDGET_EXHAUSTED, settled deadlines DEADLINE_EXCEEDED, in-flight-ambiguous deadlines keep FAILED.
+5. tests/unit/test_v1_engine_states.py adds 7 tests (ordering, blocked queue, deadline, budget, infeasible, legacy parity, tool settlement); red baseline 5 failed/1 passed -> green 7 passed.
+6. tests/unit/test_v1_engine_admission.py:235-567 updated only the 4 superseded scheduler-backed assertions; focused state/engine suites 115 passed, full suite 444 passed, ruff/format clean, pyright strict 0 errors.
+7. Remaining: effect-journal settlement for ambiguous in-flight effects, persistent CAS run writer, approval resume; unscheduled callers unchanged.
+8. Assumption: `AdmissionScheduler.snapshot()` is the queue-evidence source and a tool batch settles once through READY; no live providers used.
+
+LANE NOTES:
+- Scheduler-backed engine state evidence lives in `ExecutionTraceEntry.state`; `run_ready`/`model_settled`/`tools_settled` are the READY-return markers, legacy engines still start `run_queued`.
+- READY has no direct FAILED edge in `core/states.py`; engine failure settlement from READY must hop through RESOURCE_BLOCKED.
+- Deadline with an in-flight provider/tool attempt stays FAILED by design; only settled slices produce DEADLINE_EXCEEDED (journal owns OUTCOME_UNKNOWN later).
+
+session_id: local-8af79c9f7502bb8d2baa521a54e50b0c2bf157d2191eeda9e97f8c0340888884
+EXIT=0

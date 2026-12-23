@@ -1,0 +1,553 @@
+FORCE lane effect-recovery fresh session (context limit)
+│ src/yantra/storage/effect_sql.py
+│ @@ -1,4 +1,4 @@
+│ -"""Durable SQLite transactions A and B for the effect journal (spec 12.5 / 13.4).
+│ +"""Durable SQLite transactions A, B and C for the effect journal (spec 12.5 / 13.4).
+│
+│  Transaction A is the only commit that happens before a consequential external
+│  call. In one ``BEGIN IMMEDIATE`` transaction it:
+│ src/yantra/storage/effect_sql.py
+│ @@ -53,15 +53,37 @@
+│  point rolls the whole transaction back, so an approval debit and the journal
+│  rows commit together or not at all.
+│
+│ +Transaction C (``settle_effect_attempt``) is the receipt commit after the
+│ +external call. In one ``BEGIN IMMEDIATE`` transaction it:
+│ +
+│ +* re-checks the authenticated principal against the persisted owner/tenant
+│ +  scope and rebuilds the exact ``EffectBinding`` from persisted metadata;
+│ +* samples the host-trusted clock/policy/epoch after the write lock and refuses
+│ +  caller timestamps ahead of it, stale authority, or evidence observed after
+│ +  settlement;
+│ +* rebuilds the persisted attempt identity and requires the request to carry the
+│ +  exact invocation, claim digest, attempt state and effect version;
+│ +* CAS-settles the attempt to ``RECEIPT_RECORDED`` and advances the effect to the
+│ +  state implied by the receipt outcome with ``version + 1``;
+│ +* commits the minimal receipt, the normalized observation, one ordered
+│ +  ``effect.settled`` event and, only for a fully accepted or confirmed outcome,
+│ +  the versioned next batch cursor;
+│ +* replays a byte-identical request as the committed result without a second
+│ +  write or dispatch, and refuses a changed receipt, claim or continuation.
+│ +
+│ +A partial, failed or unknown receipt never advances the batch cursor: the
+│ +uncertainty is preserved for reconciliation instead of letting a batch skip
+│ +past an effect whose outcome is unproven.
+│ +
+│  Scope
+│  -----
+│ -Transactions A and B only. Transaction C (receipt settlement), reconciliation,
+│ -recovery and the database writer pool are not implemented here. The host
+│ -supplies SQLite connections and seeds the ``effect_journal_lease``,
+│ -``effect_journal_approval`` and ``effect_journal_retry_authority`` rows from its
+│ -own lease, approval and retry subsystems; this module neither mints leases,
+│ -approvals nor retry authority. Writer integration follows once the SQLite
+│ -foundation is committed.
+│ +Transactions A, B and C only. Provider reconciliation, recovery runs, protected
+│ +reconciliation evidence, restore fencing and the database writer pool are not
+│ +implemented here. The host supplies SQLite connections and seeds the
+│ +``effect_journal_lease``, ``effect_journal_approval`` and
+│ +``effect_journal_retry_authority`` rows from its own lease, approval and retry
+│ +subsystems; this module neither mints leases, approvals nor retry authority.
+│ +Writer integration follows once the SQLite foundation is committed.
+│  """
+│
+│  from __future__ import annotations
+│ src/yantra/storage/effect_sql.py
+│ @@ -88,6 +88,7 @@
+│
+│  from __future__ import annotations
+│
+│ +import json
+│  import sqlite3
+│  from collections.abc import Callable, Generator
+│  from contextlib import contextmanager
+│ @@ -109,21 +110,35 @@
+│      EffectAttempt,
+│      EffectBinding,
+│      EffectState,
+│ +    EffectEvidence,
+│      EvidenceKind,
+│      LeaseFence,
+│      OutboundIntent,
+│ +    ReceiptOutcome,
+│      RedeemClaimReceipt,
+│      RedeemClaimRequest,
+│ +    SettlementConflict,
+│ +    SettlementReceipt,
+│ +    SettleAttemptReceipt,
+│ +    SettleAttemptRequest,
+│ +    UncertaintyReason,
+│ +    require_effect_transition,
+│ +    settlement_is_exact_replay,
+│  )
+│  from yantra.tools.policy import CanonicalResource, ResourceKind, proposal_digest
+│
+│ -EFFECT_JOURNAL_SCHEMA_VERSION: Final = 3
+│ +EFFECT_JOURNAL_SCHEMA_VERSION: Final = 4
+│  # Short-lived claim bound; a later redemption must still revalidate fence and
+│  # policy, so this only limits how long an unredeemed claim stays attemptable.
+│  CLAIM_LIFETIME: Final = timedelta(seconds=30)
+│
+│  _AUTHORIZED_EVENT_KIND: Final = "effect.authorized"
+│  _REDEEMED_EVENT_KIND: Final = "effect.redeemed"
+│ +_SETTLED_EVENT_KIND: Final = "effect.settled"
+│ +
+│ +# Only a fully accepted or confirmed outcome may advance a batch cursor; a
+│ +# partial, failed or unknown result is preserved for reconciliation instead.
+│ +_CURSOR_ADVANCING_OUTCOMES: Final = frozenset({ReceiptOutcome.ACCEPTED, ReceiptOutcome.CONFIRMED})
+│
+│
+│  class EffectJournalError(StorageError):
+│ src/yantra/storage/effect_sql.py
+│ @@ -335,6 +335,63 @@
+│  )
+│  """
+│
+│ +_SETTLEMENT_DDL: Final = """
+│ +CREATE TABLE IF NOT EXISTS effect_journal_settlement (
+│ +    owner_id TEXT NOT NULL,
+│ +    tenant_id TEXT NOT NULL,
+│ +    effect_id TEXT NOT NULL,
+│ +    invocation_id TEXT NOT NULL,
+│ +    attempt_sequence INTEGER NOT NULL CHECK (attempt_sequence >= 1),
+│ +    claim_digest TEXT NOT NULL,
+│ +    outcome TEXT NOT NULL,
+│ +    receipt_digest TEXT NOT NULL,
+│ +    request_digest TEXT NOT NULL,
+│ +    committed_version INTEGER NOT NULL CHECK (committed_version >= 0),
+│ +    event_sequence INTEGER NOT NULL CHECK (event_sequence >= 1),
+│ +    cursor INTEGER NOT NULL CHECK (cursor >= 0),
+│ +    settled_at TEXT NOT NULL,
+│ +    created_at TEXT NOT NULL,
+│ +    PRIMARY KEY (owner_id, effect_id, attempt_sequence),
+│ +    UNIQUE (owner_id, invocation_id),
+│ +    FOREIGN KEY (owner_id, tenant_id, effect_id)
+│ +        REFERENCES effect_journal_effect (owner_id, tenant_id, effect_id)
+│ +)
+│ +"""
+│ +
+│ +_OBSERVATION_DDL: Final = """
+│ +CREATE TABLE IF NOT EXISTS effect_journal_observation (
+│ +    owner_id TEXT NOT NULL,
+│ +    tenant_id TEXT NOT NULL,
+│ +    effect_id TEXT NOT NULL,
+│ +    attempt_sequence INTEGER NOT NULL CHECK (attempt_sequence >= 1),
+│ +    evidence_kind TEXT NOT NULL,
+│ +    evidence_digest TEXT NOT NULL,
+│ +    observed_at TEXT NOT NULL,
+│ +    provider_reference TEXT,
+│ +    trusted_executor INTEGER NOT NULL CHECK (trusted_executor IN (0, 1)),
+│ +    uncertainty_reason TEXT,
+│ +    created_at TEXT NOT NULL,
+│ +    PRIMARY KEY (owner_id, effect_id, attempt_sequence),
+│ +    FOREIGN KEY (owner_id, tenant_id, effect_id)
+│ +        REFERENCES effect_journal_effect (owner_id, tenant_id, effect_id)
+│ +)
+│ +"""
+│ +
+│ +_BATCH_CONTINUATION_DDL: Final = """
+│ +CREATE TABLE IF NOT EXISTS effect_journal_batch_continuation (
+│ +    owner_id TEXT NOT NULL,
+│ +    tenant_id TEXT NOT NULL,
+│ +    run_id TEXT NOT NULL,
+│ +    response_digest TEXT NOT NULL,
+│ +    proposal_digests TEXT NOT NULL,
+│ +    next_position INTEGER NOT NULL CHECK (next_position >= 0),
+│ +    pending_approval_id TEXT,
+│ +    version INTEGER NOT NULL CHECK (version >= 1),
+│ +    updated_at TEXT NOT NULL,
+│ +    PRIMARY KEY (owner_id, run_id)
+│ +)
+│ +"""
+│ +
+│  _SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
+│      _EFFECT_DDL,
+│      _LEASE_DDL,
+│ @@ -343,6 +400,9 @@
+│      _ATTEMPT_DDL,
+│      _OUTBOUND_INTENT_DDL,
+│      _EVENT_DDL,
+│ +    _SETTLEMENT_DDL,
+│ +    _OBSERVATION_DDL,
+│ +    _BATCH_CONTINUATION_DDL,
+│  )
+│
+│
+│ src/yantra/storage/effect_sql.py
+│ @@ -1312,6 +1312,425 @@
+│          raise EffectJournalError("effect journal storage operation failed") from exc
+│
+│
+│ +def _rebuild_settlement_receipt(
+│ +    *,
+│ +    effect_id: UUID,
+│ +    binding: EffectBinding,
+│ +    settlement_row: tuple[object, ...],
+│ +    observation_row: tuple[object, ...],
+│ +) -> SettlementReceipt:
+│ +    """Rebuild and verify the committed receipt from settlement and observation rows."""
+│ +    (
+│ +        stored_invocation,
+│ +        stored_sequence,
+│ +        stored_claim_digest,
+│ +        stored_outcome,
+│ +        stored_receipt_digest,
+│ +        stored_settled_at,
+│ +    ) = settlement_row
+│ +    (
+│ +        stored_kind,
+│ +        stored_evidence_digest,
+│ +        stored_observed_at,
+│ +        stored_reference,
+│ +        stored_trusted,
+│ +        stored_reason,
+│ +    ) = observation_row
+│ +    del binding
+│ +    try:
+│ +        receipt = SettlementReceipt(
+│ +            effect_id=effect_id,
+│ +            invocation_id=UUID(str(stored_invocation)),
+│ +            attempt_sequence=int(str(stored_sequence)),
+│ +            claim_digest=str(stored_claim_digest),
+│ +            outcome=ReceiptOutcome(str(stored_outcome)),
+│ +            evidence=EffectEvidence(
+│ +                kind=EvidenceKind(str(stored_kind)),
+│ +                evidence_digest=str(stored_evidence_digest),
+│ +                observed_at=_parse_utc(str(stored_observed_at)),
+│ +                provider_reference=(
+│ +                    str(stored_reference) if stored_reference is not None else None
+│ +                ),
+│ +                trusted_executor=bool(int(str(stored_trusted))),
+│ +            ),
+│ +            uncertainty_reason=(
+│ +                UncertaintyReason(str(stored_reason)) if stored_reason is not None else None
+│ +            ),
+│ +            settled_at=_parse_utc(str(stored_settled_at)),
+│ +        )
+│ +    except (ValueError, TypeError) as exc:
+│ +        raise EffectJournalError("persisted settlement receipt is invalid") from exc
+│ +    if receipt.digest() != str(stored_receipt_digest):
+│ +        raise EffectJournalError("persisted settlement receipt digest does not match its metadata")
+│ +    return receipt
+│ +
+│ +
+│ +def _advance_batch_continuation(
+│ +    connection: sqlite3.Connection,
+│ +    *,
+│ +    binding: EffectBinding,
+│ +    request: SettleAttemptRequest,
+│ +    trusted: TrustedAuthority,
+│ +) -> int:
+│ +    """Persist a strictly advancing batch cursor, returning the committed cursor."""
+│ +    continuation = request.continuation
+│ +    if continuation is None:
+│ +        return 0
+│ +    if request.receipt.outcome not in _CURSOR_ADVANCING_OUTCOMES:
+│ +        raise EffectJournalDenied("an uncertain outcome cannot advance the batch cursor")
+│ +
+│ +    now_text = _utc_text(trusted.now)
+│ +    encoded = json.dumps(list(continuation.proposal_digests), separators=(",", ":"))
+│ +    pending_approval = (
+│ +        str(continuation.pending_approval_id)
+│ +        if continuation.pending_approval_id is not None
+│ +        else None
+│ +    )
+│ +    row = _fetch_one(
+│ … omitted 353 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/effect_sql.py
+│ @@ -1315,7 +1315,6 @@
+│  def _rebuild_settlement_receipt(
+│      *,
+│      effect_id: UUID,
+│ -    binding: EffectBinding,
+│      settlement_row: tuple[object, ...],
+│      observation_row: tuple[object, ...],
+│  ) -> SettlementReceipt:
+│ @@ -1336,7 +1335,6 @@
+│          stored_trusted,
+│          stored_reason,
+│      ) = observation_row
+│ -    del binding
+│      try:
+│          receipt = SettlementReceipt(
+│              effect_id=effect_id,
+│ src/yantra/storage/effect_sql.py
+│ @@ -1570,12 +1570,10 @@
+│                  )
+│                  if observation_row is None:
+│                      raise EffectJournalError("committed settlement is missing its observation")
+│ -                replay_identity = settlement_row[:3]
+│ +                replay_identity = settlement_row[:6]
+│                  stored_receipt = _rebuild_settlement_receipt(
+│                      effect_id=request.effect_id,
+│ -                    binding=persisted_binding,
+│ -                    settlement_row=replay_identity
+│ -                    + (settlement_row[3], settlement_row[4], settlement_row[5]),
+│ +                    settlement_row=replay_identity,
+│                      observation_row=observation_row,
+│                  )
+│                  try:
+│ src/yantra/storage/effect_sql.py
+│ @@ -1418,7 +1418,7 @@
+│      decoded: object = json.loads(str(stored_proposals))
+│      stored_digests: tuple[str, ...]
+│      if isinstance(decoded, list):
+│ -        stored_digests = tuple(str(item) for item in decoded)
+│ +        stored_digests = tuple(str(item) for item in cast("list[object]", decoded))
+│      else:
+│          raise EffectJournalError("persisted batch continuation proposals are invalid")
+│      if stored_digests != continuation.proposal_digests:
+│ src/yantra/storage/effect_sql.py
+│ @@ -94,7 +94,7 @@
+│  from contextlib import contextmanager
+│  from dataclasses import dataclass
+│  from datetime import UTC, datetime, timedelta
+│ -from typing import Final
+│ +from typing import Final, cast
+│  from uuid import UUID
+│
+│  from yantra.core.errors import StorageConflictError, StorageError
+│ tests/unit/test_v1_effect_sql_settle.py
+│ @@ -0,0 +1,941 @@
+│ +"""Red-first SQLite transaction C (receipt settlement) fixtures for the effect journal."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import sqlite3
+│ +import threading
+│ +from collections.abc import Iterator
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.storage.effect_contract import (
+│ +    ApprovalConsumption,
+│ +    ApprovalState,
+│ +    AttemptState,
+│ +    AuthorizeAttemptReceipt,
+│ +    AuthorizeAttemptRequest,
+│ +    BatchContinuation,
+│ +    DispatchClaim,
+│ +    EffectBinding,
+│ +    EffectEvidence,
+│ +    EffectState,
+│ +    EvidenceKind,
+│ +    LeaseFence,
+│ +    LogicalEffect,
+│ +    ReceiptOutcome,
+│ +    RedeemClaimRequest,
+│ +    SettlementReceipt,
+│ +    SettleAttemptReceipt,
+│ +    SettleAttemptRequest,
+│ +    UncertaintyReason,
+│ +)
+│ +from yantra.storage.effect_sql import (
+│ +    EffectJournalConflict,
+│ +    EffectJournalDenied,
+│ +    TrustedAuthority,
+│ +    authorize_effect_attempt,
+│ +    ensure_effect_journal_schema,
+│ +    redeem_effect_claim,
+│ +    settle_effect_attempt,
+│ +)
+│ +from yantra.tools.policy import (
+│ +    CanonicalResource,
+│ +    EffectClass,
+│ +    ExactPolicyDecision,
+│ +    GrantProposal,
+│ +    PolicyEffect,
+│ +    PolicyReason,
+│ +    ResourceKind,
+│ +    proposal_digest,
+│ +)
+│ +
+│ +OWNER = UUID("00000000-0000-4000-8000-0000000000a1")
+│ +TENANT = UUID("00000000-0000-4000-8000-0000000000a2")
+│ +OTHER_OWNER = UUID("00000000-0000-4000-8000-0000000000b1")
+│ +OTHER_TENANT = UUID("00000000-0000-4000-8000-0000000000b2")
+│ +RUN = UUID("00000000-0000-4000-8000-0000000000a3")
+│ +TASK = UUID("00000000-0000-4000-8000-0000000000a4")
+│ +OTHER_TASK = UUID("00000000-0000-4000-8000-0000000000b4")
+│ +EFFECT = UUID("00000000-0000-4000-8000-0000000000a5")
+│ +INVOCATION = UUID("00000000-0000-4000-8000-0000000000a6")
+│ +CLAIM_ID = UUID("00000000-0000-4000-8000-0000000000a7")
+│ +HOLDER = UUID("00000000-0000-4000-8000-0000000000a8")
+│ +APPROVAL = UUID("00000000-0000-4000-8000-0000000000a9")
+│ +
+│ +POLICY = "v1"
+│ +ACCOUNT = "synthetic-account"
+│ +SCOPE = "mail.send"
+│ +DIGEST_A = "a" * 64
+│ +DIGEST_B = "b" * 64
+│ +DIGEST_C = "c" * 64
+│ +T0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│ +T_EXPIRES = datetime(2026, 1, 1, 12, 5, tzinfo=UTC)
+│ +T_LATER = datetime(2026, 1, 1, 12, 10, tzinfo=UTC)
+│ +
+│ … omitted 863 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/effect_sql.py
+│ @@ -1467,7 +1467,7 @@
+│      binding = request.binding
+│      if principal.owner_id != binding.owner_id or principal.tenant_id != binding.tenant_id:
+│          raise EffectJournalDenied("authenticated principal does not own the effect journal scope")
+│ -    if request.receipt.settled_at > request.receipt.evidence.observed_at:
+│ +    if request.receipt.settled_at < request.receipt.evidence.observed_at:
+│          raise EffectJournalDenied("settlement time cannot precede the observed evidence")
+│      try:
+│          with _immediate_transaction(connection):
+│ tests/unit/test_v1_effect_sql_settle.py
+│ @@ -279,12 +279,13 @@
+│      observed_at: datetime = T0,
+│      settled_at: datetime = T0,
+│      provider_reference: str | None = "provider-message-1",
+│ +    claim_digest: str | None = None,
+│  ) -> SettlementReceipt:
+│      return SettlementReceipt(
+│          effect_id=EFFECT,
+│          invocation_id=INVOCATION,
+│          attempt_sequence=1,
+│ -        claim_digest=(claim or authorize_claim()).digest(),
+│ +        claim_digest=claim_digest or (claim or authorize_claim()).digest(),
+│          outcome=outcome,
+│          evidence=evidence(outcome, observed_at=observed_at, provider_reference=provider_reference),
+│          uncertainty_reason=(
+│ tests/unit/test_v1_effect_sql_settle.py
+│ @@ -653,12 +653,18 @@
+│          request=settle_request(),
+│          sample_authority=trusted,
+│      )
+│ +    changed = settle_request().model_copy(
+│ +        update={
+│ +            "claim_digest": DIGEST_A,
+│ +            "receipt": receipt(claim_digest=DIGEST_A),
+│ +        }
+│ +    )
+│
+│      with pytest.raises(EffectJournalConflict, match="claim"):
+│          settle_effect_attempt(
+│              connection,
+│              principal=principal(),
+│ -            request=settle_request(claim_digest=DIGEST_A),
+│ +            request=changed,
+│              sample_authority=trusted,
+│          )
+│
+│ docs/architecture/sqlite-effect-settlement.md
+│ @@ -0,0 +1,173 @@
+│ +# SQLite effect settlement (transaction C)
+│ +
+│ +Status: implemented and tested on local SQLite fixture databases. Provider
+│ +reconciliation, recovery runs, protected reconciliation evidence, restore
+│ +fencing and writer-pool integration are not implemented.
+│ +
+│ +This document describes the transaction-C half of `yantra.storage.effect_sql`
+│ +from the approved specification (12.5, 13.4). Transaction A is documented in
+│ +[sqlite effect authorization](sqlite-effect-authorization.md), transaction B in
+│ +[sqlite effect redemption](sqlite-effect-redemption.md), and the immutable
+│ +request/receipt shapes live in
+│ +[effect journal contracts](effect-journal-contract.md).
+│ +
+│ +## Purpose
+│ +
+│ +Transaction C is the commit that follows the external call. It records one
+│ +receipt, settles the attempt and logical effect, appends one ordered audit
+│ +event, writes the normalized observation and — only for a fully accepted or
+│ +confirmed outcome — advances the versioned batch cursor, all in one atomic
+│ +commit. The network call is never performed inside it.
+│ +
+│ +`settle_effect_attempt(connection, principal=..., request=...,
+│ +sample_authority=...)` performs the commit on a caller-supplied
+│ +`sqlite3.Connection` and returns the `SettleAttemptReceipt` only after `COMMIT`.
+│ +
+│ +## Transaction contents
+│ +
+│ +All statements run inside one `BEGIN IMMEDIATE` transaction:
+│ +
+│ +1. **Principal and time sanity.** The authenticated `Principal.owner_id` and
+│ +   `tenant_id` must equal the request binding's owner/tenant. `settled_at` may
+│ +   not precede the recorded `observed_at`, so a settlement cannot be written
+│ +   before its evidence existed.
+│ +2. **Trusted authority under the write lock.** The host-supplied
+│ +   `sample_authority()` runs after the lock is acquired and returns
+│ +   `TrustedAuthority(now, policy_version, authority_epoch)`. The sampler must be
+│ +   local and bounded. `settled_at` and `evidence.observed_at` may not be later
+│ +   than the trusted clock.
+│ +3. **Persisted effect binding.** The effect row is loaded for
+│ +   `(owner_id, effect_id)` and the exact `EffectBinding` is rebuilt from the
+│ +   persisted owner/tenant/run/task/account/policy/epoch columns. The request
+│ +   binding must equal it; a caller cannot settle against a re-scoped binding.
+│ +   The persisted policy version and authority epoch must equal the trusted
+│ +   live values.
+│ +4. **Persisted attempt identity.** The attempt row is loaded for
+│ +   `(owner_id, effect_id, attempt_sequence)`. The request invocation, claim
+│ +   digest, expected attempt state and effect version must match the persisted
+│ +   attempt and effect rows. A changed claim digest is refused before any write.
+│ +5. **Replay detection.** If a settlement row already exists for the attempt it
+│ +   is rebuilt from the persisted settlement and observation columns, its
+│ +   receipt digest is re-derived, and the requested receipt must be
+│ +   byte-identical (`settlement_is_exact_replay`). The stored canonical request
+│ +   digest must also match, so a changed continuation or expected version is a
+│ +   conflict even when the receipt itself is unchanged. An identical replay
+│ +   returns the committed version, event sequence and cursor without a second
+│ +   write.
+│ +6. **State and version CAS.** The effect must still be `IN_PROGRESS` at the
+│ +   requested version and current attempt; the effect transition
+│ +   `IN_PROGRESS -> ACCEPTED/CONFIRMED/PARTIAL/FAILED/UNKNOWN` is validated before
+│ +   writing. The attempt is CAS-settled
+│ +   `expected_attempt_state -> RECEIPT_RECORDED` and the effect is CAS-advanced
+│ +   with `version + 1`, both guarded by the values read inside this transaction.
+│ +7. **Versioned batch cursor.** Only an `ACCEPTED` or `CONFIRMED` receipt may
+│ +   carry a continuation. A first continuation row is inserted at version 1; a
+│ +   later one must repeat the same response digest and proposal list and advance
+│ +   `next_position` strictly, bumping the row version. A non-advancing cursor, a
+│ +   changed response digest or a changed proposal list is a typed conflict.
+│ +   Entries are keyed `(owner_id, run_id)` and scoped to the effect's tenant.
+│ +8. **Receipt and observation.** One minimal settlement row records the identity,
+│ +   claim digest, outcome, receipt digest, canonical request digest, committed
+│ +   version, event sequence, cursor and settlement time. One observation row
+│ +   records the evidence kind, evidence digest, observed time, bounded provider
+│ +   reference, trusted-executor flag and bounded uncertainty reason.
+│ +9. **Ordered event.** One `effect.settled` event is appended with the next
+│ +   `(owner_id, run_id)` sequence and the canonical settlement-request digest as
+│ +   evidence. The event does not distinguish outcomes; the settlement row does.
+│ +
+│ +`COMMIT` returns the receipt. Any exception rolls back the attempt update, the
+│ … omitted 95 diff line(s) across 1 additional file(s)/section(s)
+Transaction C is implemented, tested, and documented. No commit or push was made.
+
+CHANGED FILES (mine)
+- src/yantra/storage/effect_sql.py — added `settle_effect_attempt`, plus `_rebuild_settlement_receipt`, `_advance_batch_continuation`; schema version 3 → 4 with three new tables (`effect_journal_settlement`, `effect_journal_observation`, `effect_journal_batch_continuation`); module docstring/scope updated; `settle_effect_attempt` exported.
+- tests/unit/test_v1_effect_sql_settle.py — 26 new tests.
+- docs/architecture/sqlite-effect-settlement.md — new transaction-C document.
+
+Not mine (present in the shared tree from a concurrent worker, left untouched): dream_build.md, src/yantra/core/events.py, src/yantra/runtime/engine.py, src/yantra/storage/sqlite.py, PROGRESS.md, docs/review/, tests/unit/test_v1_local_run_transitions.py, tests/unit/test_v1_sqlite_critical_queue.py.
+
+WHAT TRANSACTION C DOES
+One `BEGIN IMMEDIATE` commit: principal check → host authority sampled under the write lock → persisted effect binding rebuilt and compared (owner/tenant/run/task/account/policy/epoch) → persisted attempt invocation/claim digest checked → replay path (identical request returns committed version/event_sequence/cursor with no write; changed receipt, claim or continuation conflicts) → attempt CAS to RECEIPT_RECORDED and effect CAS to the outcome state at version+1 → versioned batch cursor (strictly advancing, first insert at version 1) → settlement row + observation row + one ordered `effect.settled` event. PARTIAL/FAILED/UNKNOWN never advance the cursor; UNKNOWN keeps its uncertainty reason and `needs_reconciliation`.
+
+VERIFICATION (actual runs, via uv)
+- tests/unit/test_v1_effect_sql_settle.py: 26 passed
+- A/B/C + contract suites (settle, redeem, authorize, effect_contract): 105 passed
+- Full suite `uv run pytest -q`: 1533 passed, 0 failed
+- `uv run ruff check .`: pass; `uv run ruff format --check .`: 174 files formatted; `uv run pyright`: 0 errors, 0 warnings
+- One intermediate full-suite run showed 54 failures in engine/tool-policy/transitions files while the concurrent worker was mid-write on sqlite.py; a clean rerun after it settled gave 1533 passed, and those files pass individually. One intermediate full-repo pyright reported 5 errors in that same sqlite.py; re-run after it settled is clean. Not attributable to this change.
+
+ASSUMPTIONS (conservative reading)
+- `expected_version` is the post-B effect version (2 for the first attempt); receipt returns 3.
+- `SettleAttemptReceipt.cursor` is the committed batch `next_position`, or 0 with no continuation. It is not the event sequence (`event_sequence` reports the event).
+- Continuation is refused for PARTIAL/FAILED/UNKNOWN — continuing a batch past an unproven outcome could duplicate work.
+- Settlement requires effect state IN_PROGRESS; ACCEPTED→CONFIRMED reconciliation, retry authority, expiry/revocation after dispatch and restore fencing stay separate tasks.
+- Evidence must be observed at or before `settled_at`, and both are bounded by the trusted clock.
+- Batch row requires identical response digest and proposal list across advances; only `next_position` may move forward.
+
+LANE NOTES
+- Contract mismatch (not changed, scope): `_ATTEMPT_TRANSITIONS` has no `REDEEMED -> RECEIPT_RECORDED` (only OUTBOUND_STARTED/UNKNOWN reach it), while `SettleAttemptRequest` permits settling a REDEEMED attempt. C applies the contract's settleable-state validator plus a persisted-state CAS instead of `require_attempt_transition`. Recommend a contract revision (or an explicit OUTBOUND_STARTED write in B) in a later unit.
+- Stale doc: docs/architecture/sqlite-effect-redemption.md still says "schema version 3" and lists C as out of scope; that file was outside this task's scope, so it was not edited.
+- docs/architecture/effect-journal-contract.md also still frames C as fixture-only; same reason for leaving it.
+- No runtime wiring, writer-pool routing, reconciliation evidence or migration-ledger entry was added; schema creation remains idempotent `CREATE TABLE IF NOT EXISTS` in `ensure_effect_journal_schema`.
+
+session_id: local-b185fc52a13b492ea43433def47c6908391c3598a3bc34970f6a5d152474fa8e
+EXIT=0

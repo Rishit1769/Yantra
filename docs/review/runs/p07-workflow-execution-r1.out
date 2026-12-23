@@ -1,0 +1,480 @@
+FORCE lane workflows resuming local-170a488d7371299ed1b0474d491c02288c490ea1cc32fda40d0925da6ce6217b
+↻ Resumed session local-170a488d7371299ed1b0474d491c02288c490ea1cc32fda40d0925da6ce6217b (1 user message, 76 total messages)
+│ src/yantra/workflows/execution.py
+│ @@ -0,0 +1,619 @@
+│ +"""Bounded DAG workflow executor (§15.2, §15.5).
+│ +
+│ +This module composes verified :class:`WorkflowDefinition` graphs with
+│ +host-supplied async ports (task runner, per-action authority and mail
+│ +classifier). It performs no I/O, storage, agent, tool or provider call itself
+│ +and never executes model-generated code. All work starts only after:
+│ +
+│ +1. ``validate_workflow`` re-validates the definition;
+│ +2. every task target is classified through the trusted classifier and any
+│ +   prohibited mail delivery kind denies the entire workflow before any work;
+│ +3. each task start is approved by ``WorkflowTaskAuthority.authorize`` and its
+│ +   step allocation is atomically reserved from the workflow step budget.
+│ +
+│ +Concurrency is bounded by ``budget.max_parallel`` through an ``asyncio``
+│ +semaphore; steps are reserved from a shared counter; per-task execution is
+│ +bounded by ``asyncio.timeout(task.timeout_seconds)``. Results are ordered
+│ +deterministically by topological order regardless of completion order.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import inspect
+│ +import re
+│ +from collections.abc import Awaitable, Mapping
+│ +from dataclasses import dataclass, field
+│ +from datetime import UTC, datetime, timedelta
+│ +from enum import StrEnum
+│ +from types import MappingProxyType
+│ +from typing import Any, Protocol, cast
+│ +from uuid import uuid4
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+│ +
+│ +from yantra.core.errors import YantraError
+│ +from yantra.tools.draft_policy import MailOperationKind
+│ +from yantra.workflows.definition import (
+│ +    FieldRef,
+│ +    JoinPolicy,
+│ +    LiteralInput,
+│ +    TaskTarget,
+│ +    WorkflowDefinition,
+│ +    WorkflowResolver,
+│ +    WorkflowTask,
+│ +    topological_order,
+│ +    validate_workflow,
+│ +)
+│ +from yantra.workflows.predicates import evaluate_predicate
+│ +
+│ +CANCEL_WAIT_SECONDS = 1.0
+│ +
+│ +# Prohibited *delivery* operations deny a whole workflow before any work starts.
+│ +PROHIBITED_DELIVERY_KINDS: frozenset[MailOperationKind] = frozenset(
+│ +    {
+│ +        MailOperationKind.DELIVER,
+│ +        MailOperationKind.SCHEDULED_DELIVERY,
+│ +        MailOperationKind.AUTOMATED_REPLY,
+│ +        MailOperationKind.AUTOMATED_FORWARD,
+│ +        MailOperationKind.BULK_DELIVERY,
+│ +        MailOperationKind.SMTP_SUBMIT,
+│ +        MailOperationKind.ALTERNATE_DELIVERY,
+│ +    }
+│ +)
+│ +
+│ +_ERROR_CLASS_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+│ +
+│ +
+│ +class WorkflowDeniedError(YantraError):
+│ +    """A workflow was denied before any task work started."""
+│ +
+│ +    code = "workflow_denied"
+│ +
+│ +
+│ +class NodeState(StrEnum):
+│ +    """Terminal state of one workflow node."""
+│ +
+│ +    SUCCEEDED = "succeeded"
+│ +    FAILED = "failed"
+│ … omitted 541 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/workflows/execution.py
+│ @@ -586,10 +586,11 @@
+│                          NodeState.FAILED, error_class=_safe_error_class(exc)
+│                      )
+│                  mark_terminal(task_id, attempt_result)
+│ -                if attempt_result.state in _FAILURE_STATES:
+│ +            for task_id in done_ids:
+│ +                if terminal[task_id].state in _FAILURE_STATES:
+│                      handle_failure(task_id)
+│ -                if fail_fast:
+│ -                    break
+│ +                    if fail_fast:
+│ +                        break
+│      except asyncio.CancelledError:
+│          for running_task in list(running.values()):
+│              running_task.cancel()
+│ src/yantra/workflows/__init__.py
+│ @@ -30,6 +30,22 @@
+│      topological_order,
+│      validate_workflow,
+│  )
+│ +from yantra.workflows.execution import (
+│ +    CANCEL_WAIT_SECONDS,
+│ +    PROHIBITED_DELIVERY_KINDS,
+│ +    BudgetSummary,
+│ +    NodeResult,
+│ +    NodeState,
+│ +    TaskClassifier,
+│ +    TaskOutcome,
+│ +    TaskRunRequest,
+│ +    WorkflowDeniedError,
+│ +    WorkflowResult,
+│ +    WorkflowStatus,
+│ +    WorkflowTaskAuthority,
+│ +    WorkflowTaskRunner,
+│ +    execute_workflow,
+│ +)
+│  from yantra.workflows.predicates import (
+│      MAX_FIELD_PATH_SEGMENTS,
+│      MAX_PREDICATE_DEPTH,
+│ @@ -47,6 +63,7 @@
+│  )
+│
+│  __all__ = [
+│ +    "CANCEL_WAIT_SECONDS",
+│      "MAX_DEPTH",
+│      "MAX_FAN_OUT",
+│      "MAX_FIELD_PATH_SEGMENTS",
+│ @@ -55,27 +72,40 @@
+│      "MAX_REPEAT_ITERATIONS",
+│      "MAX_TASK_TIMEOUT_SECONDS",
+│      "MAX_WORKFLOW_TASKS",
+│ +    "PROHIBITED_DELIVERY_KINDS",
+│      "AgentTarget",
+│      "AllPredicate",
+│      "AnyPredicate",
+│      "BoundedRepeat",
+│ +    "BudgetSummary",
+│      "ComparePredicate",
+│      "FieldRef",
+│      "InputValue",
+│      "JoinPolicy",
+│      "LiteralInput",
+│ +    "NodeResult",
+│ +    "NodeState",
+│      "NotPredicate",
+│      "PredicateNode",
+│      "PredicateOp",
+│ +    "TaskClassifier",
+│ +    "TaskOutcome",
+│ +    "TaskRunRequest",
+│      "TaskTarget",
+│      "ToolTarget",
+│      "WorkflowBudget",
+│      "WorkflowDefinition",
+│ +    "WorkflowDeniedError",
+│      "WorkflowResolver",
+│ +    "WorkflowResult",
+│ +    "WorkflowStatus",
+│      "WorkflowTarget",
+│      "WorkflowTask",
+│ +    "WorkflowTaskAuthority",
+│ +    "WorkflowTaskRunner",
+│      "WorkflowValidationError",
+│      "evaluate_predicate",
+│ +    "execute_workflow",
+│      "predicate_field_refs",
+│      "topological_order",
+│      "validate_predicate_bounds",
+│ tests/unit/test_v1_workflow_execution.py
+│ @@ -0,0 +1,622 @@
+│ +"""Red-first contracts for bounded DAG workflow execution (§15.2, §15.5)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from collections.abc import Awaitable, Callable
+│ +from typing import Any
+│ +
+│ +import pytest
+│ +
+│ +from yantra.tools.draft_policy import MailOperationKind
+│ +from yantra.workflows import (
+│ +    NodeState,
+│ +    TaskOutcome,
+│ +    TaskRunRequest,
+│ +    ToolTarget,
+│ +    WorkflowDefinition,
+│ +    WorkflowDeniedError,
+│ +    WorkflowTarget,
+│ +    WorkflowTask,
+│ +    WorkflowValidationError,
+│ +    execute_workflow,
+│ +)
+│ +
+│ +ClassifierMap = dict[str, MailOperationKind]
+│ +Handler = Callable[[TaskRunRequest], Awaitable[TaskOutcome]]
+│ +
+│ +
+│ +def _task(task_id: str, **extra: Any) -> dict[str, Any]:
+│ +    task: dict[str, Any] = {"id": task_id}
+│ +    if "target" not in extra:
+│ +        task["agent"] = f"{task_id}-agent@1"
+│ +    task.update(extra)
+│ +    return task
+│ +
+│ +
+│ +def _definition(
+│ +    tasks: list[dict[str, Any]],
+│ +    *,
+│ +    max_steps: int = 50,
+│ +    max_parallel: int = 2,
+│ +    max_depth: int = 2,
+│ +) -> WorkflowDefinition:
+│ +    return WorkflowDefinition.model_validate(
+│ +        {
+│ +            "workflow_id": "exec-wf",
+│ +            "version": 1,
+│ +            "budget": {
+│ +                "max_steps": max_steps,
+│ +                "max_parallel": max_parallel,
+│ +                "max_depth": max_depth,
+│ +            },
+│ +            "tasks": tasks,
+│ +        }
+│ +    )
+│ +
+│ +
+│ +class _Runner:
+│ +    def __init__(self, handler: Handler | None = None) -> None:
+│ +        self.requests: list[TaskRunRequest] = []
+│ +        self.handler = handler
+│ +
+│ +    async def run(self, request: TaskRunRequest) -> TaskOutcome:
+│ +        self.requests.append(request)
+│ +        if self.handler is not None:
+│ +            return await self.handler(request)
+│ +        return TaskOutcome(output={"task": request.task_id})
+│ +
+│ +
+│ +class _Authority:
+│ +    def __init__(self, deny: set[str] | None = None) -> None:
+│ +        self.requests: list[TaskRunRequest] = []
+│ +        self.deny = deny or set()
+│ +
+│ +    async def authorize(self, request: TaskRunRequest) -> bool:
+│ +        self.requests.append(request)
+│ +        return request.task_id not in self.deny
+│ +
+│ … omitted 544 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/workflows/execution.py
+│ @@ -239,7 +239,7 @@
+│
+│  @dataclass
+│  class _Progress:
+│ -    child_task_ids: list[str] = field(default_factory=list)
+│ +    child_task_ids: list[str] = field(default_factory=lambda: list[str]())
+│      steps_used: int = 0
+│
+│
+│ src/yantra/workflows/execution.py
+│ @@ -272,7 +272,7 @@
+│      current: Any = outputs[ref.task_id]
+│      for segment in ref.path:
+│          if isinstance(current, Mapping):
+│ -            mapping: Mapping[str, Any] = current
+│ +            mapping: Mapping[object, object] = cast(Mapping[object, object], current)
+│              if segment not in mapping:
+│                  return None
+│              current = mapping[segment]
+│ src/yantra/workflows/execution.py
+│ @@ -295,7 +295,7 @@
+│      for key, binding in task.inputs.items():
+│          if isinstance(binding, LiteralInput):
+│              resolved[key] = binding.value
+│ -        elif isinstance(binding, FieldRef):
+│ +        else:
+│              if states.get(binding.task_id) is NodeState.SUCCEEDED:
+│                  resolved[key] = _resolve_field_ref(binding, outputs)
+│      return resolved, metadata
+│ src/yantra/workflows/execution.py
+│ @@ -417,7 +417,7 @@
+│                  prog.steps_used += allocated
+│                  try:
+│                      async with asyncio.timeout(task.timeout_seconds):
+│ -                        outcome = await runner.run(request)
+│ +                        raw_outcome: object = await runner.run(request)
+│                  except TimeoutError:
+│                      return _AttemptResult(NodeState.TIMED_OUT, error_class="timed_out")
+│                  except asyncio.CancelledError:
+│ @@ -426,10 +426,11 @@
+│                      return _AttemptResult(
+│                          NodeState.FAILED, error_class=_safe_error_class(exc)
+│                      )
+│ -                if not isinstance(outcome, TaskOutcome):
+│ +                if not isinstance(raw_outcome, TaskOutcome):
+│                      return _AttemptResult(
+│                          NodeState.FAILED, error_class="invalid_outcome"
+│                      )
+│ +                outcome = raw_outcome
+│                  if outcome.steps_used is not None:
+│                      effective = min(max(outcome.steps_used, 0), allocated)
+│                      budget.adjust_used(allocated, effective)
+│ tests/unit/test_v1_workflow_execution.py
+│ @@ -227,19 +227,15 @@
+│          max_steps=10,
+│          max_parallel=1,
+│      )
+│ -    handler = lambda request: _outcome(
+│ -        TaskOutcome(succeeded=False, error_class="boom")
+│ -        if request.task_id == "failer"
+│ -        else TaskOutcome(output="never")
+│ -    )
+│ +    async def handler(request: TaskRunRequest) -> TaskOutcome:
+│ +        if request.task_id == "failer":
+│ +            return TaskOutcome(succeeded=False, error_class="boom")
+│ +        return TaskOutcome(output="never")
+│ +
+│      result = await _run(definition, runner=_Runner(handler))
+│      assert _node(result, "failer").state is NodeState.FAILED
+│      assert _node(result, "never").state is NodeState.CANCELLED
+│      assert _node(result, "never").child_task_ids == ()
+│ -
+│ -
+│ -async def _outcome(outcome: TaskOutcome) -> TaskOutcome:
+│ -    return outcome
+│
+│
+│  async def test_skip_dependents_keeps_independent_branch_both_policy_sites() -> None:
+│ tests/unit/test_v1_workflow_execution.py
+│ @@ -271,7 +271,6 @@
+│      )
+│      result = await _run(second, runner=_Runner(handler))
+│      assert _node(result, "failer").state is NodeState.FAILED
+│ -    assert _node(result, "dependent").state is NodeState.PARTIAL if False else True
+│      assert _node(result, "dependent").state is NodeState.SKIPPED
+│      assert _node(result, "independent").state is NodeState.SUCCEEDED
+│      assert result.status == "partial"
+│ src/yantra/workflows/execution.py
+│ @@ -417,7 +417,7 @@
+│                  prog.steps_used += allocated
+│                  try:
+│                      async with asyncio.timeout(task.timeout_seconds):
+│ -                        raw_outcome: object = await runner.run(request)
+│ +                        raw_outcome: object = cast(object, await runner.run(request))
+│                  except TimeoutError:
+│                      return _AttemptResult(NodeState.TIMED_OUT, error_class="timed_out")
+│                  except asyncio.CancelledError:
+│ src/yantra/workflows/__init__.py
+│ @@ -1,9 +1,9 @@
+│ -"""Typed, versioned, bounded workflow definitions (§15.1-§15.2).
+│ +"""Typed, versioned, bounded workflow definitions and DAG execution (§15.1-§15.2, §15.5).
+│
+│ -This package currently implements the immutable workflow definition model,
+│ -predicate AST and definition validation only. Graph scheduling, resource
+│ -reservation, execution and persistent schedule admission are not implemented
+│ -here.
+│ +This package implements the immutable workflow definition model, predicate AST,
+│ +definition validation and a bounded asynchronous executor composed from
+│ +host-supplied ports. It performs no storage, provider, agent or tool I/O and
+│ +does not implement persistent schedule admission or recurring task delivery.
+│  """
+│
+│  from __future__ import annotations
+│ docs/architecture/workflows.md
+│ @@ -2,21 +2,24 @@
+│
+│  Status: **Implemented** — typed, versioned workflow definition model, bounded
+│  predicate AST and definition validation (`src/yantra/workflows/definition.py`,
+│ -`predicates.py`); pure schedule occurrence computation with DST gap/fold
+│ -policies and bounded catch-up classification (`src/yantra/workflows/schedule.py`);
+│ -durable principal-scoped schedule admission, atomic occurrence claims, restart
+│ -recovery and earliest-due wake calculation on SQLite
+│ -(`src/yantra/storage/sqlite_schedule.py`, migration 7). **Planned** — graph
+│ -scheduling, resource reservation, execution and result aggregation (§15.2,
+│ -§15.5); the execution engine is not implemented and no scheduling code is
+│ -imported or invoked by these contracts.
+│ +`predicates.py`); bounded asynchronous DAG execution with host-supplied ports
+│ +(`src/yantra/workflows/execution.py`); pure schedule occurrence computation
+│ +with DST gap/fold policies and bounded catch-up classification
+│ +(`src/yantra/workflows/schedule.py`); durable principal-scoped schedule
+│ +admission, atomic occurrence claims, restart recovery and earliest-due wake
+│ +calculation on SQLite (`src/yantra/storage/sqlite_schedule.py`, migration 7).
+│ +**Planned** — recurring task/notification runtime delivery and the host timer
+│ +loop (§15.4); the executor itself performs no I/O and no run timer exists.
+│
+│  Specification anchors: dream_build.md §15.1–§15.6, §15.5.1 bullet 1
+│  ("Invalid graph, missing dependency and excessive depth are rejected before
+│ -work starts") and bullet 3 ("Schedule restart does not duplicate a firing;
+│ -missed runs obey configured catch-up limit"). The schedule computation and
+│ -admission store are pure/durable units; no run execution, timer loop or
+│ -scheduled email sending exists.
+│ +work starts"), bullet 2 (bounded concurrent execution with deterministic
+│ +join), bullet 3 ("Schedule restart does not duplicate a firing; missed runs
+│ +obey configured catch-up limit") and bullet 4 (automated email delivery is
+│ +denied; scheduled draft only within an authorized grant). The schedule
+│ +computation and admission store are pure/durable units; workflow execution is
+│ +composed only from host-supplied async ports; no timer loop or scheduled email
+│ +sending exists.
+│
+│  ## Implemented model
+│
+│ docs/architecture/workflows.md
+│ @@ -126,10 +126,60 @@
+│  handling and earliest-due/next-wake calculation. See
+│  [sqlite-storage.md](sqlite-storage.md).
+│
+│ +## Bounded DAG executor (`execution.py`)
+│ +
+│ +`execute_workflow(definition, *, runner, authority, classifier, run_id=None,
+│ +resolver=None)` runs a validated definition over three async host ports:
+│ +`WorkflowTaskRunner.run(request) -> TaskOutcome`,
+│ +`WorkflowTaskAuthority.authorize(request) -> bool` (called before every task
+│ +start and every repeat iteration) and `TaskClassifier.mail_operation(target)
+│ +-> MailOperationKind | None`.
+│ +
+│ +- **Admission before any work:** `validate_workflow` re-runs first; every task
+│ +  target is classified and any prohibited delivery kind (`DELIVER`,
+│ +  `SCHEDULED_DELIVERY`, `AUTOMATED_REPLY`, `AUTOMATED_FORWARD`,
+│ +  `BULK_DELIVERY`, `SMTP_SUBMIT`, `ALTERNATE_DELIVERY`) raises
+│ +  `WorkflowDeniedError` with no authority or runner call. Draft kinds proceed
+│ +  only when the per-start authority approves. Classification errors fail
+│ +  closed.
+│ +- **Deterministic scheduling:** ready tasks (all dependencies terminal, join
+│ +  policy satisfied, predicate true; false predicate marks `SKIPPED`) start in
+│ +  `topological_order`; concurrency is limited to `budget.max_parallel` by an
+│ +  `asyncio.Semaphore`. `TaskRunRequest` carries fresh `run_id`/`child_task_id`
+│ +  values, typed resolved inputs, optional dependency-status metadata,
+│ +  `allocated_steps` and an aware UTC `deadline`.
+│ +- **Atomic step reservation:** each start reserves `budget_steps` from the
+│ +  shared budget counter before the runner call; exhaustion marks
+│ +  `BLOCKED_BUDGET` without calling the runner and counts as a failure. Per-call
+│ +  `steps_used` reported by a runner reduces aggregate `used`, never `reserved`.
+│ +- **Join/failure policy:** `fail_fast` cancels running tasks (cancellation
+│ +  awaited with a bounded timeout) and marks not-started tasks `CANCELLED`;
+│ +  `skip_dependents` skips the failed task's branch and lets independent
+│ +  branches continue; `continue_partial` runs the dependent with omitted failed
+│ +  dependency outputs and `input_metadata[dep_id] == {"status": "<state>"}`.
+│ +  The failed task's non-default policy or, under `fail_fast`, the dependent's
+│ +  policy governs each dependent. A later node never receives a failed
+│ +  prerequisite's output as a success.
+│ +- **Bounds and classification:** per-start timeout via
+│ +  `asyncio.timeout(timeout_seconds)` yields `TIMED_OUT`; runner and authority
+│ +  exceptions are caught and reduced to a bounded `error_class` token, never
+│ +  re-raised raw or echoed. External cancellation cancels children and
+│ +  propagates `CancelledError`.
+│ +- **Repeat and nesting:** `BoundedRepeat` runs up to `max_iterations`
+│ +  sequentially while the condition holds, re-evaluating the condition each
+│ +  iteration and reserving steps per iteration. A `WorkflowTarget` is passed to
+│ +  the runner unchanged; the executor never recurses into nested workflows.
+│ +- **Result:** `WorkflowResult` contains `workflow_id`, `version`, `run_id`,
+│ +  aggregate `status` (`succeeded`, `partial`, `failed`, `cancelled`, `denied`),
+│ +  `nodes` in deterministic topological order (`NodeResult` with `task_id`,
+│ +  `state`, `output`, `error_class`, `child_task_ids`, `steps_used`) and
+│ +  `budget {reserved, used}`. `partial` is reported when failures coexist with
+│ +  at least one success; a task authority denial yields status `denied`.
+│ +
+│  ## Not implemented (Planned)
+│
+│ -Graph scheduling and execution semantics (§15.2), join execution and partial
+│ -failure propagation (§15.5), recurring task/notification runtime delivery
+│ -(§15.4), and the host timer loop that consumes `earliest_due`/`next_wake_delay`
+│ -remain unimplemented. No runtime engine, provider, tool or agent call exists in
+│ -`src/yantra/workflows`; workflow execution is a separate task.
+│ +Recurring task/notification runtime delivery (§15.4) and the host timer loop
+│ +that consumes `earliest_due`/`next_wake_delay` remain unimplemented. No
+│ +runtime engine, provider, tool or agent I/O is performed by
+│ +`src/yantra/workflows`; workflow execution is composed purely from
+│ +host-supplied ports.
+Files: src/yantra/workflows/execution.py (new), src/yantra/workflows/__init__.py, tests/unit/test_v1_workflow_execution.py (new), docs/architecture/workflows.md; schedule.py/storage untouched.
+Checks: targeted pytest 45 passed (execution 27 + definition 18); `uv run ruff check .` passed; `ruff format --check .` passed; `uv run pyright` clean (0 errors).
+LANE NOTES: `execute_workflow` uses async ports (sync classifier also tolerated), fresh uuid4 child per iteration, atomic step counter, `input_metadata[dep]={"status": ...}` for failed/skipped continue_partial deps; authority denial -> DENIED (status denied), validation/classification denial raises before any port call; wrapper models frozen extra=forbid.
+LANE NOTES: join policy precedence is failed task's non-default policy, else dependent's policy under fail_fast (so both `skip_dependents`/`continue_partial` placement styles work); no-dependents fail_fast cancels running siblings; repeat budgets reserve per iteration; external CancelledError cancels children bounded then propagates.
+LANE NOTES: docs updated atop concurrent schedule/sqlite docs edits; other dirty files in git status belong to sibling lanes. No commit/stage.
+
+session_id: local-170a488d7371299ed1b0474d491c02288c490ea1cc32fda40d0925da6ce6217b
+EXIT=0

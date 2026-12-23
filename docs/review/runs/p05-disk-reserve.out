@@ -1,0 +1,424 @@
+FORCE lane sqlite-persistence--2 fresh session (new lane)
+│ src/yantra/storage/disk_reserve.py
+│ @@ -0,0 +1,846 @@
+│ +"""Emergency disk reserve lifecycle for the local durable store (P05, §12.8).
+│ +
+│ +Scope
+│ +-----
+│ +This module implements the emergency-reserve mechanics described in the
+│ +approved specification (dream_build.md §12.8): a preallocated, actually
+│ +allocated reserve file on the same volume as the trusted database directory,
+│ +admission accounting that charges predicted growth plus a safety margin and the
+│ +reserve before consequential writes are accepted, one controlled release under
+│ +critical low space, and guarded recreation before writes resume.
+│ +
+│ +The lifecycle is a small explicit state machine per reserve:
+│ +
+│ +    READY --release_once()--> RELEASED --recreate()--> READY
+│ +      |                          |
+│ +      +-------- close() ---------+--> CLOSED
+│ +
+│ +While ``RELEASED`` no consequential write is admitted: the caller must call
+│ +``recreate()`` and obtain fresh allocation evidence first. ``close()`` is
+│ +terminal and idempotent.
+│ +
+│ +Trust boundary
+│ +--------------
+│ +* The reserve directory is an operator-chosen, absolute path. Its filesystem
+│ +  identity (device plus inode) is recorded once and revalidated before every
+│ +  operation, so a replaced or remounted path is detected instead of followed.
+│ +* Only the single configured reserve file name is ever created or removed, and
+│ +  removal is verified against the recorded inode of the file this instance
+│ +  created. No arbitrary path is deleted.
+│ +* Symlinks are rejected for the directory and for the reserve path itself.
+│ +* Allocation must be proven: the file is written in bounded chunks, fsynced,
+│ +  and its allocated block count must cover the requested size. A sparse file,
+│ +  a missing block-count attribute, a failed write or a failed fsync raises
+│ +  ``DiskReserveUnprovenAllocationError`` and releases the partial file.
+│ +* Free-space figures come from ``statvfs`` on the same directory. When that
+│ +  evidence is unavailable, admission fails closed rather than assuming space.
+│ +
+│ +What this module deliberately does not claim
+│ +--------------------------------------------
+│ +* It does not make SQLite or the writer transactional; wiring the decision
+│ +  into the transaction writer is a later unit.
+│ +* It cannot stop unrelated processes from filling the volume, encrypt the
+│ +  reserve file, or provide backup/restore.
+│ +* Windows has no verified dir-relative, no-follow or block-accounting support
+│ +  in this repository, so no Windows parity is claimed; unsupported primitives
+│ +  fail closed instead of being simulated.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import errno as errno_module
+│ +import os
+│ +import stat as stat_module
+│ +import threading
+│ +from collections.abc import Callable
+│ +from dataclasses import dataclass
+│ +from enum import StrEnum
+│ +from pathlib import Path
+│ +from typing import Final, NoReturn
+│ +
+│ +from yantra.core.errors import YantraError
+│ +
+│ +MIB: Final = 1024 * 1024
+│ +
+│ +DEFAULT_RESERVE_BYTES: Final = 64 * MIB
+│ +DEFAULT_SAFETY_MARGIN_BYTES: Final = 128 * MIB
+│ +DEFAULT_WRITE_CHUNK_BYTES: Final = 1 * MIB
+│ +DEFAULT_MAX_DEMAND_BYTES: Final = 256 * MIB
+│ +
+│ +MAX_RESERVE_BYTES: Final = 1024 * MIB
+│ +MAX_SAFETY_MARGIN_BYTES: Final = 4096 * MIB
+│ +MAX_WRITE_CHUNK_BYTES: Final = 8 * MIB
+│ +MAX_DEMAND_BYTES: Final = 1024 * MIB
+│ +
+│ +DEFAULT_RESERVE_FILENAME: Final = ".yantra-emergency-reserve"
+│ +_MAX_FILENAME_LENGTH: Final = 128
+│ +_BLOCK_SIZE_BYTES: Final = 512
+│ +
+│ … omitted 768 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_disk_reserve.py
+│ @@ -0,0 +1,436 @@
+│ +"""Focused tests for the P05 emergency disk reserve lifecycle.
+│ +
+│ +Every fixture works inside pytest's temporary directory. Disk pressure is
+│ +injected through a scripted probe; failures are injected through the module's
+│ +private seams. No host-wide stress, real user database or arbitrary path
+│ +removal is involved.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import os
+│ +import stat as stat_module
+│ +from pathlib import Path
+│ +
+│ +import pytest
+│ +
+│ +import yantra.storage.disk_reserve as reserve_module
+│ +from yantra.storage.disk_reserve import (
+│ +    MIB,
+│ +    AdmissionReason,
+│ +    DiskPressure,
+│ +    DiskReserve,
+│ +    DiskReserveChangedError,
+│ +    DiskReserveInsufficientSpaceError,
+│ +    DiskReserveInvalidRequestError,
+│ +    DiskReservePathRejectedError,
+│ +    DiskReservePolicy,
+│ +    DiskReserveStateError,
+│ +    DiskReserveUnprovenAllocationError,
+│ +    ReserveState,
+│ +    SpaceSample,
+│ +    default_space_probe,
+│ +)
+│ +
+│ +RESERVE = 512 * 1024
+│ +CHUNK = 64 * 1024
+│ +MARGIN = 1 * MIB
+│ +AMPLE = 64 * MIB
+│ +
+│ +
+│ +def _policy(**overrides: int) -> DiskReservePolicy:
+│ +    values: dict[str, object] = {
+│ +        "reserve_bytes": RESERVE,
+│ +        "safety_margin_bytes": MARGIN,
+│ +        "write_chunk_bytes": CHUNK,
+│ +        "max_demand_bytes": 4 * MIB,
+│ +    }
+│ +    values.update(overrides)
+│ +    return DiskReservePolicy(**values)  # pyright: ignore[reportArgumentType]
+│ +
+│ +
+│ +class ScriptedProbe:
+│ +    """Return scripted free-space samples in order, repeating the last one."""
+│ +
+│ +    def __init__(self, *samples: SpaceSample) -> None:
+│ +        self._samples = list(samples)
+│ +        self.calls = 0
+│ +
+│ +    def __call__(self, path: str) -> SpaceSample:
+│ +        del path
+│ +        index = min(self.calls, len(self._samples) - 1)
+│ +        self.calls += 1
+│ +        return self._samples[index]
+│ +
+│ +
+│ +def _device(path: Path) -> int:
+│ +    return int(os.stat(path).st_dev)
+│ +
+│ +
+│ +def _reserve_path(directory: Path, policy: DiskReservePolicy | None = None) -> Path:
+│ +    return directory / (policy or _policy()).file_name
+│ +
+│ +
+│ +def _entries(directory: Path) -> set[str]:
+│ +    return {entry.name for entry in directory.iterdir()}
+│ +
+│ +
+│ +def test_allocates_real_bytes_and_proves_allocation(tmp_path: Path) -> None:
+│ … omitted 358 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/disk_reserve.py
+│ @@ -694,11 +694,16 @@
+│                      )
+│                  try:
+│                      _write_bounded(fd, policy.reserve_bytes, policy.write_chunk_bytes)
+│ -                    _fsync(fd)
+│                  except DiskReserveError:
+│                      raise
+│                  except OSError as exc:
+│                      _raise_filesystem_error(exc, context="allocating the emergency reserve")
+│ +                try:
+│ +                    _fsync(fd)
+│ +                except OSError:
+│ +                    raise DiskReserveUnprovenAllocationError(
+│ +                        "the emergency reserve file could not be flushed to stable storage"
+│ +                    ) from None
+│                  observed = _fstat(fd)
+│              finally:
+│                  os.close(fd)
+│ tests/unit/test_v1_disk_reserve.py
+│ @@ -133,7 +133,11 @@
+│  def test_denies_open_when_allocation_evidence_is_sparse(
+│      tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+│  ) -> None:
+│ -    monkeypatch.setattr(reserve_module, "_allocated_bytes", lambda observed: 0)
+│ +    def no_allocated_bytes(observed: os.stat_result) -> int:
+│ +        del observed
+│ +        return 0
+│ +
+│ +    monkeypatch.setattr(reserve_module, "_allocated_bytes", no_allocated_bytes)
+│      with pytest.raises(DiskReserveUnprovenAllocationError):
+│          DiskReserve.open(
+│              tmp_path,
+│ tests/unit/test_v1_disk_reserve.py
+│ @@ -235,11 +235,12 @@
+│      )
+│      try:
+│          reserve.release_once()
+│ -        monkeypatch.setattr(
+│ -            reserve_module,
+│ -            "_fsync",
+│ -            lambda fd: (_ for _ in ()).throw(OSError(5, "injected fsync failure")),
+│ -        )
+│ +
+│ +        def failing_fsync(fd: int) -> None:
+│ +            del fd
+│ +            raise OSError(5, "injected fsync failure")
+│ +
+│ +        monkeypatch.setattr(reserve_module, "_fsync", failing_fsync)
+│          with pytest.raises(DiskReserveUnprovenAllocationError):
+│              reserve.recreate()
+│          assert reserve.state is ReserveState.RELEASED
+│ tests/unit/test_v1_disk_reserve.py
+│ @@ -278,7 +278,8 @@
+│          assert not short.admitted
+│          assert short.reason is AdmissionReason.INSUFFICIENT_HEADROOM
+│          assert short.free_bytes == required - 1
+│ -        assert short.pressure is DiskPressure.LOW
+│ +        # Pressure classifies absolute free space, independently of the demand.
+│ +        assert short.pressure is DiskPressure.NORMAL
+│      finally:
+│          reserve.close()
+│
+│ tests/unit/test_v1_disk_reserve.py
+│ @@ -405,7 +405,6 @@
+│          assert reserve_path.read_bytes() == b"foreign"
+│          assert reserve.state is ReserveState.READY
+│      finally:
+│ -        reserve.state  # noqa: B018 - keep state observable before cleanup
+│          os.unlink(reserve_path)
+│
+│
+│ src/yantra/storage/disk_reserve.py
+│ @@ -379,7 +379,7 @@
+│          partially created reserve file is removed before the error escapes.
+│          """
+│          effective_policy = policy or DiskReservePolicy()
+│ -        if not os.open in os.supports_dir_fd or not os.unlink in os.supports_dir_fd:
+│ +        if os.open not in os.supports_dir_fd or os.unlink not in os.supports_dir_fd:
+│              raise DiskReserveUnsupportedError(
+│                  "verified directory-relative file operations are unavailable on this host"
+│              )
+│ @@ -391,7 +391,9 @@
+│          except FileNotFoundError:
+│              raise DiskReservePathRejectedError("the reserve directory does not exist") from None
+│          except OSError:
+│ -            raise DiskReservePathRejectedError("the reserve directory cannot be inspected") from None
+│ +            raise DiskReservePathRejectedError(
+│ +                "the reserve directory cannot be inspected"
+│ +            ) from None
+│          if stat_module.S_ISLNK(observed.st_mode):
+│              raise DiskReservePathRejectedError("the reserve directory must not be a symlink")
+│          if not stat_module.S_ISDIR(observed.st_mode):
+│ src/yantra/storage/disk_reserve.py
+│ @@ -529,7 +529,11 @@
+│              admitted = free >= required
+│              return self._decision(
+│                  admitted=admitted,
+│ -                reason=AdmissionReason.ADMITTED if admitted else AdmissionReason.INSUFFICIENT_HEADROOM,
+│ +                reason=(
+│ +                    AdmissionReason.ADMITTED
+│ +                    if admitted
+│ +                    else AdmissionReason.INSUFFICIENT_HEADROOM
+│ +                ),
+│                  demand=demand_bytes,
+│                  free=free,
+│                  pressure=self._classify(free),
+│ src/yantra/storage/disk_reserve.py
+│ @@ -791,7 +791,9 @@
+│      def _revalidate_directory(self) -> None:
+│          os.close(self._open_directory())
+│
+│ -    def _unlink_owned(self, directory_fd: int, expected_inode: int, *, tolerate_errors: bool = False) -> bool:
+│ +    def _unlink_owned(
+│ +        self, directory_fd: int, expected_inode: int, *, tolerate_errors: bool = False
+│ +    ) -> bool:
+│          name = self._policy.file_name
+│          try:
+│              observed = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+│ docs/architecture/sqlite-emergency-reserve.md
+│ @@ -0,0 +1,156 @@
+│ +# SQLite Emergency Disk Reserve
+│ +
+│ +Status: implemented and tested as a standalone store helper. It is not yet
+│ +wired into the transaction writer, and no backup/restore integration exists.
+│ +
+│ +This module implements the emergency-reserve mechanics of the approved
+│ +specification (dream_build.md §12.8). It provides one primitive: a preallocated,
+│ +actually allocated reserve file on the same volume as the trusted database
+│ +directory, with admission accounting, a single controlled release under critical
+│ +low space, and guarded recreation before writes may resume.
+│ +
+│ +The SQLite adapter itself (`yantra.storage.sqlite`) does not import this module
+│ +yet. Transactional wiring, WAL/checkpoint ordering and backup/restore remain
+│ +separate units.
+│ +
+│ +## Public surface
+│ +
+│ +```python
+│ +from yantra.storage.disk_reserve import DiskReserve, DiskReservePolicy
+│ +
+│ +reserve = DiskReserve.open(
+│ +    workspace_dir,                  # trusted, operator-chosen absolute directory
+│ +    policy=DiskReservePolicy(),     # 64 MiB reserve, 128 MiB margin
+│ +    expected_volume_of=database_dir,  # optional same-volume enforcement
+│ +)
+│ +
+│ +decision = reserve.admit(predicted_growth_bytes)
+│ +if not decision.admitted:
+│ +    # Do not start the consequential operation; report decision.reason.
+│ +    ...
+│ +
+│ +reserve.release_once()   # critical low space: frees the reserve exactly once
+│ +reserve.recreate()       # must succeed before any further write is admitted
+│ +reserve.close()          # terminal, removes only the file this instance created
+│ +```
+│ +
+│ +`DiskReserve` exposes `state`, `evidence`, `release_count`, `identity`,
+│ +`policy`, `pressure()` and `admit(demand_bytes)`.
+│ +
+│ +### Lifecycle
+│ +
+│ +```
+│ +READY --release_once()--> RELEASED --recreate()--> READY
+│ +  |                          |
+│ +  +---------- close() -------+--> CLOSED
+│ +```
+│ +
+│ +* `READY` — the reserve file exists and its allocation is proven.
+│ +* `RELEASED` — the reserve was freed under pressure. Every admission is denied
+│ +  with `reserve_released` until `recreate()` returns fresh evidence.
+│ +* `CLOSED` — terminal. `close()` is idempotent and refuses further transitions.
+│ +
+│ +`release_once()` is single-shot per pressure event: a second call while
+│ +`RELEASED` raises `DiskReserveStateError`. After a successful `recreate()` a new
+│ +pressure event may release once again.
+│ +
+│ +### Admission accounting
+│ +
+│ +Admission is conservative and matches the specification sentence "stop new
+│ +consequential actions when free space minus reserved demand is below safety
+│ +margin (candidate 128 MiB plus reserve)":
+│ +
+│ +```
+│ +required = demand_bytes + safety_margin_bytes + reserve_bytes
+│ +admitted = free_bytes >= required
+│ +```
+│ +
+│ +`demand_bytes` is the caller's predicted dataset plus WAL/journal growth for the
+│ +operation, bounded by `max_demand_bytes`. A denied decision is a normal result,
+│ +not an exception. Admission is denied (never allowed) when the state is
+│ +`RELEASED` or `CLOSED`, when free-space probing fails (`probe_unavailable`), or
+│ +when the probe reports a different device (`volume_changed`).
+│ +
+│ +`pressure()` is an absolute classification, independent of any demand:
+│ +
+│ +| Free space | Class |
+│ +|---|---|
+│ +| `>= safety_margin + reserve` | normal |
+│ … omitted 78 diff line(s) across 1 additional file(s)/section(s)
+All work is complete and verified. Report follows.
+
+Changed files (only the scoped trio)
+  src/yantra/storage/disk_reserve.py                    (new, 855 lines)
+  tests/unit/test_v1_disk_reserve.py                    (new, 441 lines, 20 tests)
+  docs/architecture/sqlite-emergency-reserve.md         (new, 156 lines)
+
+What the module does
+  - DiskReserve.open() pins the trusted absolute directory (device+inode), rejects
+    symlinked directories, symlinked/foreign reserve paths and cross-volume
+    directories (expected_volume_of), then allocates a real 64 MiB reserve in
+    bounded 1 MiB O_NOFOLLOW writes, fsyncs file and directory, and requires
+    st_size == requested and st_blocks*512 >= requested. Sparse, missing block
+    evidence, short write or failed fsync raises Unproven and removes only the
+    inode this instance created.
+  - admit(demand) charges demand + 128 MiB margin + reserve against statvfs free
+    space. Denied is a normal result with a typed reason (insufficient_headroom,
+    reserve_released, reserve_closed, probe_unavailable, volume_changed); probe
+    failures and foreign devices fail closed.
+  - release_once() removes the reserve exactly once, verified by inode, then
+    refuses all consequential admissions until recreate() returns fresh evidence.
+    A failed recreate leaves the instance RELEASED. close() is terminal,
+    idempotent, and never deletes a file whose identity changed.
+  - The documented admission formula takes the spec's literal wording ("free
+    space minus reserved demand ... below safety margin plus reserve"), so the
+    reserve is counted in required headroom even though the file already
+    occupies that space — stated as an assumption in the module and doc.
+
+Checks actually run (macOS 26.5.1 arm64, CPython 3.12.15, statvfs and dir_fd
+available)
+  uv run pytest tests/unit/test_v1_disk_reserve.py -q     20 passed
+  uv run pytest -q                                        1416 passed
+  uv run ruff check .                                     all checks passed
+  uv run ruff format --check .                            166 files already formatted
+  uv run pyright (strict, project include)                0 errors, 0 warnings
+
+Injected coverage includes: real byte/block evidence on a temp file, insufficient
+space at open, sparse-allocation denial, ENOSPC mid-write, fsync failure at open
+and at recreate, scripted free-space boundaries at exactly required and one byte
+under, probe OSError and foreign-device admission denials, double release,
+release of a replaced file (foreign bytes preserved), symlinked directory and
+symlinked reserve target (target untouched), cross-volume rejection via an
+injected stat device shift, and bounded chunk count. No host-wide stress, no
+real user database, no writes outside pytest temp dirs.
+
+Remaining writer integration obligations (not implemented here)
+  - Open the reserve in the trusted workspace with the DB directory as
+    expected_volume_of; call admit() before enqueuing consequential writes while
+    still permitting bounded critical receipts.
+  - On critical pressure: stop ordinary writes, release_once(), checkpoint only
+    if safe, commit bounded receipt/unknown state, recreate() before resuming.
+  - On persistent ENOSPC: stop external dispatch, preserve the journal, report
+    unknown outcome pending reconciliation.
+  - Backup/restore must never assume a reserve exists without fresh evidence.
+
+LNANE NOTES: Pre-existing modifications in docs/database/*, infra/persistence-service/*,
+src/yantra/storage/sqlite.py and dream_build.md belong to other lanes/earlier
+state; I did not touch them. Nothing committed or pushed.
+
+session_id: local-f7a45bffa3427de4a8170a5f491e338c8193908b9d71502b8fe379e06bab01c6
+EXIT=0

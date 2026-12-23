@@ -1,0 +1,313 @@
+FORCE lane draft-only-authorization fresh session (idle limit)
+│ src/yantra/tools/registry.py
+│ @@ -1,6 +1,10 @@
+│  """In-process deterministic tool registry."""
+│
+│ +from __future__ import annotations
+│ +
+│  from collections.abc import Iterable
+│ +from dataclasses import dataclass
+│ +from enum import StrEnum
+│
+│  from pydantic import ValidationError as PydanticValidationError
+│
+│ @@ -11,8 +15,57 @@
+│  )
+│  from yantra.core.tools_schema import ProviderToolSchema
+│  from yantra.tools._worker import WORKER_HANDLER_IDS
+│ -from yantra.tools.base import ToolDefinition
+│ +from yantra.tools.base import SideEffect, ToolDefinition
+│ +from yantra.tools.draft_policy import (
+│ +    MAIL_DRAFT_WRITE_OPERATIONS,
+│ +    MAIL_READ_OPERATIONS,
+│ +    PROHIBITED_MAIL_OPERATIONS,
+│ +    MailAdapterRegistration,
+│ +    MailOperationKind,
+│ +)
+│  from yantra.tools.execution import ToolExecutionBoundaryMode
+│ +from yantra.tools.policy import AccountRef
+│ +
+│ +__all__ = [
+│ +    "MailAdmissionStatus",
+│ +    "MailOperationAdmission",
+│ +    "ToolRegistry",
+│ +]
+│ +
+│ +
+│ +class MailAdmissionStatus(StrEnum):
+│ +    """Where an adapter-registered mail tool ended up in this registry."""
+│ +
+│ +    ADMITTED = "admitted"
+│ +    """Executable and advertised: an explicitly classified read operation."""
+│ +
+│ +    QUARANTINED = "quarantined"
+│ +    """Classified draft write, recorded but never executable or advertised."""
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class MailOperationAdmission:
+│ +    """One adapter-declared tool name and the authority this registry granted it."""
+│ +
+│ +    tool_name: str
+│ +    kind: MailOperationKind
+│ +    status: MailAdmissionStatus
+│ +
+│ +
+│ +def _validate_definition(tool: ToolDefinition) -> None:
+│ +    """Validate one definition's boundary reference and schemas."""
+│ +    if (
+│ +        tool.execution_boundary == ToolExecutionBoundaryMode.SUBPROCESS
+│ +        and tool.worker_handler_id not in WORKER_HANDLER_IDS
+│ +    ):
+│ +        raise InvalidToolDefinitionError("tool references an unregistered trusted worker handler")
+│ +    try:
+│ +        tool.input_model.model_json_schema()
+│ +        if tool.output_model is not None:
+│ +            tool.output_model.model_json_schema()
+│ +        tool.provider_schema()
+│ +    except (PydanticValidationError, TypeError, ValueError) as exc:
+│ +        raise InvalidToolDefinitionError(f"tool {tool.name!r} has an invalid schema") from exc
+│
+│
+│  class ToolRegistry:
+│ @@ -20,52 +73,159 @@
+│
+│      def __init__(self) -> None:
+│          self._tools: dict[str, ToolDefinition] = {}
+│ +        self._quarantined_mail: dict[str, ToolDefinition] = {}
+│ +        self._mail_admissions: dict[str, MailOperationAdmission] = {}
+│
+│      def register(self, tool: ToolDefinition) -> None:
+│ -        """Validate and register one tool, rejecting duplicate names."""
+│ … omitted 181 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/tools/registry.py
+│ @@ -157,7 +157,9 @@
+│                      f"mail tool {definition.name!r} has an unrecognized operation class"
+│                  )
+│              if definition.name in seen:
+│ -                raise DuplicateToolError(f"tool {definition.name!r} is repeated in this registration")
+│ +                raise DuplicateToolError(
+│ +                    f"tool {definition.name!r} is repeated in this registration"
+│ +                )
+│              if definition.name in self._tools or definition.name in self._quarantined_mail:
+│                  raise DuplicateToolError(f"tool {definition.name!r} is already registered")
+│              _validate_definition(definition)
+│ tests/unit/test_v1_draft_registry.py
+│ @@ -0,0 +1,358 @@
+│ +"""Registry admission tests for the draft-only mail boundary.
+│ +
+│ +Fixtures are synthetic: no provider account, credential, connector or network
+│ +path is used. The registry is the only component under test; transport, auth,
+│ +journal and dispatch claims are out of scope for this file.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import pytest
+│ +from pydantic import BaseModel
+│ +
+│ +from yantra.core.errors import (
+│ +    DuplicateToolError,
+│ +    InvalidToolDefinitionError,
+│ +    ToolNotFoundError,
+│ +)
+│ +from yantra.core.messages import ToolCall
+│ +from yantra.tools.base import ExecutionMode, SideEffect, ToolDefinition
+│ +from yantra.tools.draft_policy import (
+│ +    PROHIBITED_MAIL_OPERATIONS,
+│ +    MailAdapterRegistration,
+│ +    MailOperationKind,
+│ +    MailProvider,
+│ +    RegisteredMailOperation,
+│ +)
+│ +from yantra.tools.executor import ToolExecutor
+│ +from yantra.tools.registry import MailAdmissionStatus, MailOperationAdmission, ToolRegistry
+│ +
+│ +ACCOUNT = "fixture-acct-personal"
+│ +OTHER_ACCOUNT = "fixture-acct-work"
+│ +
+│ +
+│ +class MailInput(BaseModel):
+│ +    draft_id: str | None = None
+│ +
+│ +
+│ +class MailOutput(BaseModel):
+│ +    reference: str
+│ +
+│ +
+│ +def tool(
+│ +    name: str,
+│ +    *,
+│ +    side_effect: SideEffect = SideEffect.READ_ONLY,
+│ +    scopes: tuple[str, ...] = ("mail:read",),
+│ +) -> ToolDefinition:
+│ +    def execute(arguments: MailInput) -> MailOutput:
+│ +        return MailOutput(reference=arguments.draft_id or "none")
+│ +
+│ +    return ToolDefinition(
+│ +        name=name,
+│ +        description="fixture mail tool",
+│ +        input_model=MailInput,
+│ +        output_model=MailOutput,
+│ +        executor=execute,
+│ +        execution_mode=ExecutionMode.SYNC,
+│ +        permission_scopes=frozenset(scopes),
+│ +        side_effect=side_effect,
+│ +    )
+│ +
+│ +
+│ +def draft_tool(name: str) -> ToolDefinition:
+│ +    return tool(name, side_effect=SideEffect.REVERSIBLE, scopes=("mail:draft",))
+│ +
+│ +
+│ +def registration(
+│ +    entries: dict[str, MailOperationKind],
+│ +    *,
+│ +    account: str = ACCOUNT,
+│ +) -> MailAdapterRegistration:
+│ +    return MailAdapterRegistration(
+│ +        provider=MailProvider.GMAIL,
+│ +        account=account,
+│ +        operations=tuple(
+│ +            RegisteredMailOperation(tool_name=name, kind=kind)
+│ +            for name, kind in sorted(entries.items())
+│ +        ),
+│ … omitted 280 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_draft_registry.py
+│ @@ -254,7 +254,9 @@
+│
+│      with pytest.raises(InvalidToolDefinitionError):
+│          registry.register_mail_adapter(
+│ -            registration({"mail.threads.search": MailOperationKind.SEARCH_THREADS}, account=OTHER_ACCOUNT),
+│ +            registration(
+│ +                {"mail.threads.search": MailOperationKind.SEARCH_THREADS}, account=OTHER_ACCOUNT
+│ +            ),
+│              [tool("mail.threads.search")],
+│              account=ACCOUNT,
+│          )
+│ docs/security/draft-only-mail.md
+│ @@ -8,9 +8,13 @@
+│
+│  Status of this document: the policy contract and its offline tests are
+│  implemented and tested in `src/yantra/tools/draft_policy.py` and
+│ -`tests/unit/test_v1_draft_policy.py`. Connector transport, atomic durable
+│ -occurrence debit and dispatch claims are not implemented here and remain P05/P08
+│ -work. No connector adapter is wired to this contract yet.
+│ +`tests/unit/test_v1_draft_policy.py`. Registry admission is implemented in
+│ +`ToolRegistry.register_mail_adapter` (`src/yantra/tools/registry.py`) with
+│ +focused coverage in `tests/unit/test_v1_draft_registry.py`; it refuses
+│ +prohibited and unclassified operations before mutation and quarantines draft
+│ +writes. Connector transport, atomic durable occurrence debit and dispatch claims
+│ +are not implemented here and remain P05/P08 work. No connector adapter is wired
+│ +to this contract yet.
+│
+│  ## Non-overridable denial
+│
+│ docs/security/draft-only-mail.md
+│ @@ -58,6 +58,49 @@
+│  `reported_tool_name` is nevertheless included in the operation digest, so a
+│  dispatch binding cannot be replayed against a different tool identity than the
+│  one that was evaluated.
+│ +
+│ +## Registry admission
+│ +
+│ +`ToolRegistry.register_mail_adapter` is the only entry point that gives a tool
+│ +mail semantics. It takes one `MailAdapterRegistration`, the definitions the
+│ +adapter supplies and the exact account this host is configured to connect, and
+│ +admits the batch atomically:
+│ +
+│ +- a definition whose exact name the registration did not classify is refused as
+│ +  unclassified, even when the name looks like a draft, search or send method;
+│ +- a definition the registration classifies as any prohibited kind is refused, so
+│ +  delivery, alternate delivery, mailbox mutation, calendar invitation and
+│ +  ambiguous writes can never be registered, listed or exported;
+│ +- a classified read must declare `read_only`; a classified draft write must
+│ +  declare `reversible` and at least one permission scope. `unknown`,
+│ +  `irreversible` or mismatched declarations are refused, so undeclared external
+│ +  write semantics deny instead of passing as a read or a draft;
+│ +- the registration account must equal the configured account exactly, so an
+│ +  adapter cannot widen the account surface by being registered against the wrong
+│ +  host configuration.
+│ +
+│ +Every definition in a batch is validated before the registry is mutated, so one
+│ +refused entry leaves the registry unchanged: nothing is half-registered and
+│ +nothing is advertised. `export_provider_schemas()` therefore never contains a
+│ +prohibited operation.
+│ +
+│ +Admitted reads are registered normally and become executable and visible.
+│ +Admitted **draft writes are quarantined**: the definition is recorded in
+│ +`mail_admissions()` as `QUARANTINED`, but `get()` raises `ToolNotFoundError`,
+│ +`list()` omits it, and neither the provider schema export nor the local executor
+│ +can reach it. Durable occurrence debit, single-use dispatch claims and journal
+│ +reconciliation (P05/P08) do not exist yet, so no process-local path may dispatch
+│ +a draft write. Registering the same name through the ordinary `register()` entry
+│ +point is refused as a duplicate, so quarantine cannot be bypassed that way. The
+│ +definition is retained only so a later journal-mediated adapter can be wired to
+│ +the same declared name.
+│ +
+│ +`register()` remains the ordinary trusted-code entry point for local callables. A
+│ +trusted adapter that never calls `register_mail_adapter` is outside this
+│ +classification entirely; that is the documented trusted-code residual below, not
+│ +something this registry can close on its own. Skills, schedules, MCP servers and
+│ +connector integrations must reach mail through `register_mail_adapter` to
+│ +inherit these rules.
+│
+│  ## Admitted operations
+│
+│ docs/security/draft-only-mail.md
+│ @@ -181,9 +181,15 @@
+│  Open integration work:
+│
+│  - Gmail and Microsoft Graph adapters that supply the trusted registration and
+│ -  bind `MailOperation` to an exact account and draft object (P05/P06).
+│ +  bind `MailOperation` to an exact account and draft object (P05/P06). No adapter
+│ +  calls `register_mail_adapter` yet.
+│  - Durable occurrence debit, single-use claims, journal and reconciliation of
+│ -  ambiguous draft creation (P05/P08).
+│ +  ambiguous draft creation (P05/P08). Until they exist, registered draft writes
+│ +  stay quarantined and cannot be resolved for execution.
+│  - Connector-level rejection of delivery endpoints and non-draft mailbox routes.
+│ -- Export of the mail contracts from `yantra.tools` once the adapter surface
+│ -  lands; only the module-level import path exists today.
+│ +- Skills, schedules, MCP servers and other tool sources that expose mail must be
+│ +  validated through the same `register_mail_adapter` entry rather than the plain
+│ +  trusted-code `register()` path; that wiring does not exist yet.
+│ +- Export of the mail contracts and registry admission types from `yantra.tools`
+│ +  once the adapter surface lands; only the module-level import paths exist
+│ +  today.
+Done. No commit made.
+
+Changed files
+- src/yantra/tools/registry.py — added `MailAdmissionStatus`, `MailOperationAdmission`, `ToolRegistry.register_mail_adapter(registration, definitions, *, account)` and `mail_admissions()`; factored definition/boundary/schema validation into `_validate_definition`; `register()` now refuses quarantine names; `get()` refuses quarantine names with `ToolNotFoundError`; `list()`/`export_provider_schemas()` never see them; `unregister()` handles quarantine and drops the admission record.
+- tests/unit/test_v1_draft_registry.py — new, 30 tests, fixture-only.
+- docs/security/draft-only-mail.md — new "Registry admission" section, updated status paragraph and open-integration list.
+
+Behaviour implemented
+- Classification comes only from `MailAdapterRegistration.kind_for` exact name equality; a definition the adapter did not classify is refused as unclassified, including names that look like `mail.draft.create`.
+- All prohibited kinds are refused under any name; parametrized test covers every member of `PROHIBITED_MAIL_OPERATIONS`.
+- Side-effect semantics must agree with the classification: read ⇒ `read_only`, draft write ⇒ `reversible` plus at least one permission scope; `unknown`/`irreversible`/mismatch deny.
+- Registration account must equal the host-configured exact account.
+- All-or-nothing: every definition is validated before any dict mutation, so a refused batch leaves `list()`, `export_provider_schemas()` and `mail_admissions()` empty.
+- Draft writes are quarantined: recorded as `QUARANTINED`, absent from list/export, `get()` raises `ToolNotFoundError`, and `ToolExecutor.execute` on that name returns `{"error_code": "tool_not_found", ...}` (tested via the real executor, no executor changes).
+- A quarantined name cannot be re-registered through plain `register()` (DuplicateToolError), so the quarantine is not bypassable.
+
+Verification actually run (uv, macOS, CPython 3.12.15)
+- Red first: ran the new test file against `git show HEAD:src/yantra/tools/registry.py` in scratch — collection fails with `ImportError: cannot import name 'MailAdmissionStatus'`, confirming the tests exercise new behaviour.
+- `uv run pytest tests/unit/test_v1_draft_registry.py` → 30 passed.
+- Focused: `test_v1_draft_registry.py + test_v1_draft_policy.py + test_registry.py` → 88 passed (before the parallel lane's edits landed, 4-file run also green).
+- Full suite `uv run pytest -q` → 1231 passed (includes other lanes' uncommitted work now in the tree).
+- `uv run ruff check .` → clean; `uv run ruff format --check` on my two files → clean. Repo-wide `ruff format --check .` still reports 3 pre-existing unformatted files owned by other lanes (http_read_tool.py, subprocess_boundary.py, test_v1_restricted_worker.py) — untouched.
+- `uv run pyright` (strict, src) → 0 errors.
+
+Incident disclosure
+One command chain of mine accidentally included `git stash -q`, which temporarily removed tracked working-tree changes (dream_build.md plus my registry edit and the parallel lane's execution/executor/subprocess edits). I restored it immediately with `git stash pop stash@{0}`; `git status` and `git diff --stat` show the tree back as before (dream_build.md still the pre-existing 3-line modification, untouched by me; the older unrelated stash `On fix/tui-command-system-integration` is intact). No history was rewritten, nothing was committed or pushed.
+
+LANE NOTES (integration risks)
+- No live adapter calls `register_mail_adapter` yet; Gmail/Graph connectors must supply the registration, account and definitions together.
+- Draft writes stay quarantined until P05/P08 journal, durable occurrence debit and single-use claims exist; wiring them to the executor is the next required step of this lane.
+- Skills, schedules and MCP servers still reach tools via plain `register()`; until they are routed through this entry (or a mail-named register is validated), the documented trusted-code residual remains.
+- `mail_admissions()` is the only visibility surface for quarantined definitions; whatever journal-mediated adapter lands later should read it rather than re-deriving kinds.
+- Registry admission types are not yet exported from `yantra.tools`; only module paths exist.
+
+session_id: local-37b382b839a772aa5995278d2b11abc9e0024e0c39b756640f83acc9935eca8a
+EXIT=0

@@ -1,0 +1,466 @@
+FORCE lane artifact-persistence resuming local-8afea5247585fb93ccfc57c4bee9b7f17a40f3df113bb188fd8ce0c4ecc41956
+↻ Resumed session local-8afea5247585fb93ccfc57c4bee9b7f17a40f3df113bb188fd8ce0c4ecc41956 (1 user message, 97 total messages)
+│ src/yantra/storage/artifact_metadata.py
+│ @@ -0,0 +1,778 @@
+│ +"""Owner-scoped SQLite metadata and tombstones for protected artifacts (dream_build.md §12.1, §12.8).
+│ +
+│ +Scope
+│ +-----
+│ +This module implements the metadata half of the artifact transaction protocol:
+│ +
+│ +* after bytes are staged, validated and flushed, one ``BEGIN IMMEDIATE``
+│ +  transaction registers a metadata row that binds the authenticated
+│ +  owner/tenant, the exact content reference, the digest and size, and the
+│ +  producer's immutable lineage evidence;
+│ +* visibility follows commit: nothing is returned or readable through this
+│ +  module until the registration transaction commits;
+│ +* retrieval is scoped to the authenticated principal and returns a row only
+│ +  when it is active. A missing row, a row owned by another principal, a row
+│ +  under another tenant, and a tombstoned row all raise the same
+│ +  ``ArtifactMetadataNotFound`` (the shared ``record_not_found`` code), so a
+│ +  foreign id cannot be distinguished from a revoked one;
+│ +* tombstones are compare-and-set and immediate: the row flips
+│ +  ``active -> tombstoned`` with ``version + 1`` in one transaction, and every
+│ +  subsequent retrieval denies it. No filesystem call is made, so physical
+│ +  bytes are never removed here and access is revoked before cleanup;
+│ +* every read reconstructs the typed lineage, re-derives the immutable evidence
+│ +  digest from the stored columns and the exact normalized content reference,
+│ +  and raises ``ArtifactMetadataIntegrityError`` when the row no longer matches
+│ +  its own evidence. A tampered row is unavailable, never silently accepted.
+│ +
+│ +Metadata is necessary for access but is not proof that the bytes remain
+│ +readable. This module performs no filesystem access and its record has no
+│ +availability field: the access path must resolve the content reference and
+│ +verify the bytes against the digest, and treat a missing, truncated or
+│ +mismatched file as unavailable even when the metadata row is valid.
+│ +
+│ +Trust boundary
+│ +--------------
+│ +* The authenticated ``Principal`` is supplied by the host. Every row is keyed
+│ +  and filtered by its ``owner_id`` and ``tenant_id``; a request object cannot
+│ +  carry or override owner or tenant. The producer lineage must name the same
+│ +  authenticated owner.
+│ +* The content reference is never a path supplied by a caller. It must be
+│ +  byte-equal to the normalized form derived from the validated digest
+│ +  (``artifacts/<first two hex digits>/<digest>``), so an absolute path,
+│ +  separator, ``..`` or prefix cannot enter a later filesystem lookup.
+│ +* Registration accepts only a durable ``ArtifactByteReceipt`` whose digest,
+│ +  size, reference and flush flags are consistent, so metadata cannot be
+│ +  committed for bytes that were not staged and flushed.
+│ +* Request timestamps must be timezone-aware UTC, and a tombstone may not
+│ +  precede the recorded registration.
+│ +* Stored evidence is typed and immutable in meaning: owner, tenant, artifact
+│ +  id, content reference, digest, size, registration time and the complete
+│ +  lineage record are covered by one canonical SHA-256 digest. Version, state
+│ +  and tombstone audit columns are the only mutable fields and are guarded by
+│ +  compare-and-set, not by the evidence digest.
+│ +
+│ +What this module deliberately does not claim
+│ +--------------------------------------------
+│ +* It does not wire the main SQLite writer, migration ledger or connection
+│ +  pool. A caller supplies an idle ``sqlite3.Connection`` whose configuration
+│ +  and schema ownership belong to the storage adapter.
+│ +* It does not read, verify, move or delete artifact bytes, and does not list
+│ +  rows. Orphan sweeping, leases, retention, backup manifests and physical
+│ +  cleanup consume the state retained here in later units.
+│ +* It does not decide whether an artifact may be disclosed to a model or
+│ +  connector. Classification, purposes, destinations, expiry and policy version
+│ +  are stored as lineage evidence for the existing access-decision helpers;
+│ +  they are not evaluated here.
+│ +* It is not a defense against a process that can write the SQLite file
+│ +  directly. The database file is host-trusted; tamper detection covers rows
+│ +  that no longer match their immutable evidence digest.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +import re
+│ +import sqlite3
+│ +from collections.abc import Generator
+│ +from contextlib import contextmanager
+│ +from dataclasses import dataclass
+│ … omitted 700 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/artifact_metadata.py
+│ @@ -91,8 +91,6 @@
+│
+│  EVIDENCE_SCHEMA_VERSION: Final = "artifact.metadata/1"
+│  _SHA256_HEX: Final = re.compile(r"[0-9a-f]{64}")
+│ -_MAX_IDENTIFIER_LENGTH: Final = 128
+│ -_SCHEMA_VERSION_COLUMN: Final = 1
+│
+│  _SELECT_COLUMNS: Final = (
+│      "owner_id, tenant_id, artifact_id, content_ref, digest, size_bytes,"
+│ src/yantra/storage/artifact_metadata.py
+│ @@ -226,8 +226,6 @@
+│      registered_at: datetime
+│
+│      def __post_init__(self) -> None:
+│ -        if not isinstance(self.artifact_id, UUID):
+│ -            raise ValueError("artifact_id must be a UUID")
+│          if _SHA256_HEX.fullmatch(self.receipt.digest) is None:
+│              raise ValueError("artifact digest must be 64 lowercase hexadecimal characters")
+│          if self.receipt.size_bytes < 0:
+│ src/yantra/storage/artifact_metadata.py
+│ @@ -252,8 +252,6 @@
+│      tombstoned_at: datetime
+│
+│      def __post_init__(self) -> None:
+│ -        if not isinstance(self.artifact_id, UUID):
+│ -            raise ValueError("artifact_id must be a UUID")
+│          if isinstance(self.expected_version, bool) or self.expected_version < 1:
+│              raise ValueError("expected_version must be a positive integer")
+│          if self.tombstoned_at.tzinfo is None or self.tombstoned_at.utcoffset() != timedelta(0):
+│ src/yantra/storage/artifact_metadata.py
+│ @@ -561,7 +561,7 @@
+│      for key in ("purposes", "destinations", "deletion_dependency_ids"):
+│          values = document.get(key)
+│          if isinstance(values, list):
+│ -            document[key] = sorted(cast("list[str]", values))
+│ +            document[key] = cast("JsonValue", sorted(cast("list[str]", values)))
+│      return document
+│
+│
+│ tests/unit/test_v1_artifact_metadata.py
+│ @@ -0,0 +1,637 @@
+│ +"""Focused tests for owner-scoped artifact metadata commits and tombstones.
+│ +
+│ +Every fixture works in pytest's temporary directory. Staging uses the real
+│ +small-file primitive; failures are injected with SQLite triggers and races with
+│ +two short-lived connections. No production database or artifact store is used.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import sqlite3
+│ +import threading
+│ +from collections.abc import Iterator
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification, Lineage, SourceKind
+│ +from yantra.storage.artifact_bytes import ArtifactByteReceipt, ArtifactByteStager
+│ +from yantra.storage.artifact_metadata import (
+│ +    ArtifactMetadataConflict,
+│ +    ArtifactMetadataDenied,
+│ +    ArtifactMetadataError,
+│ +    ArtifactMetadataInitializationError,
+│ +    ArtifactMetadataIntegrityError,
+│ +    ArtifactMetadataNotFound,
+│ +    ArtifactMetadataState,
+│ +    ArtifactRegistrationRequest,
+│ +    ArtifactTombstoneReason,
+│ +    ArtifactTombstoneRequest,
+│ +    ensure_artifact_metadata_schema,
+│ +    get_artifact_metadata,
+│ +    normalize_content_ref,
+│ +    register_artifact_metadata,
+│ +    tombstone_artifact_metadata,
+│ +)
+│ +
+│ +SAMPLE = b"yantra protected artifact metadata fixture bytes"
+│ +SAMPLE_DIGEST = hashlib.sha256(SAMPLE).hexdigest()
+│ +
+│ +OWNER = UUID("00000000-0000-4000-8000-0000000000a1")
+│ +TENANT = UUID("00000000-0000-4000-8000-0000000000a2")
+│ +OTHER_OWNER = UUID("00000000-0000-4000-8000-0000000000b1")
+│ +OTHER_TENANT = UUID("00000000-0000-4000-8000-0000000000b2")
+│ +ARTIFACT = UUID("00000000-0000-4000-8000-0000000000c1")
+│ +OTHER_ARTIFACT = UUID("00000000-0000-4000-8000-0000000000c2")
+│ +INSTANCE = UUID("00000000-0000-4000-8000-0000000000d1")
+│ +
+│ +REGISTERED_AT = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│ +TOMBSTONED_AT = datetime(2026, 1, 1, 12, 5, tzinfo=UTC)
+│ +
+│ +
+│ +def principal(*, owner: UUID = OWNER, tenant: UUID = TENANT) -> Principal:
+│ +    return Principal(
+│ +        owner_id=owner,
+│ +        tenant_id=tenant,
+│ +        instance_id=INSTANCE,
+│ +        channel="local",
+│ +        policy_ref="local:none",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +    )
+│ +
+│ +
+│ +def lineage(**overrides: object) -> Lineage:
+│ +    values: dict[str, object] = {
+│ +        "owner_id": OWNER,
+│ +        "source_kind": SourceKind.LOCAL,
+│ +        "source_ref": "artifact-source",
+│ +        "source_version": "v1",
+│ +        "classification": Classification.USER_PRIVATE,
+│ +        "provider_policy_version": 1,
+│ +        "purposes": ("artifact.store",),
+│ +        "destinations": ("local",),
+│ +        "content_digest": None,
+│ +        "deletion_dependency_ids": (),
+│ … omitted 559 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_artifact_metadata.py
+│ @@ -369,7 +369,7 @@
+│          assert _count(connection) == 1
+│          stored = _row(connection)
+│          assert stored[1] == "tombstoned"
+│ -        assert int(stored[2]) == 2
+│ +        assert int(str(stored[2])) == 2
+│          assert stored[6] is not None
+│          assert stored[7] == ArtifactTombstoneReason.USER_DELETED.value
+│          assert blob.read_bytes() == SAMPLE
+│ tests/unit/test_v1_artifact_metadata.py
+│ @@ -439,7 +439,7 @@
+│      stored = _row(database)
+│      assert str(stored[0]) == str(TENANT)
+│      assert stored[1] == "active"
+│ -    assert int(stored[2]) == 1
+│ +    assert int(str(stored[2])) == 1
+│
+│
+│  @pytest.mark.parametrize(
+│ @@ -502,7 +502,7 @@
+│          tombstone_artifact_metadata(database, principal=principal(), request=tombstone_request())
+│      stored = _row(database)
+│      assert stored[1] == "active"
+│ -    assert int(stored[2]) == 1
+│ +    assert int(str(stored[2])) == 1
+│      assert get_artifact_metadata(database, principal=principal(), artifact_id=ARTIFACT).version == 1
+│
+│
+│ tests/unit/test_v1_artifact_metadata.py
+│ @@ -23,7 +23,6 @@
+│  from yantra.storage.artifact_metadata import (
+│      ArtifactMetadataConflict,
+│      ArtifactMetadataDenied,
+│ -    ArtifactMetadataError,
+│      ArtifactMetadataInitializationError,
+│      ArtifactMetadataIntegrityError,
+│      ArtifactMetadataNotFound,
+│ src/yantra/storage/artifact_metadata.py
+│ @@ -1,4 +1,4 @@
+│ -"""Owner-scoped SQLite metadata and tombstones for protected artifacts (dream_build.md §12.1, §12.8).
+│ +"""Owner-scoped SQLite metadata and tombstones for protected artifacts (§12.1, §12.8).
+│
+│  Scope
+│  -----
+│ tests/unit/test_v1_artifact_metadata.py
+│ @@ -318,7 +318,7 @@
+│              source_lineage=lineage(content_digest="b" * 64)
+│          )
+│      with pytest.raises(ValueError):
+│ -        registration(registered_at=datetime(2026, 1, 1, 12, 0))  # noqa: DTZ001
+│ +        registration(registered_at=datetime(2026, 1, 1, 12, 0))
+│
+│
+│  def test_lineage_owner_must_match_the_authenticated_principal(
+│ tests/unit/test_v1_artifact_metadata.py
+│ @@ -579,6 +579,41 @@
+│      database_path = tmp_path / "artifact-metadata.db"
+│      setup = connect(database_path)
+│      setup.close()
+│ +    outcomes: dict[str, object] = {}
+│ +    failures: list[BaseException] = []
+│ +
+│ +    def tombstone_worker(artifact_id: UUID, barrier: threading.Barrier) -> None:
+│ +        connection = connect(database_path)
+│ +        try:
+│ +            barrier.wait(timeout=10)
+│ +            outcomes[f"tombstone:{artifact_id}"] = tombstone_artifact_metadata(
+│ +                connection,
+│ +                principal=principal(),
+│ +                request=tombstone_request(artifact_id=artifact_id),
+│ +            )
+│ +        except BaseException as exc:  # surfaced by the assertions below
+│ +            failures.append(exc)
+│ +        finally:
+│ +            connection.close()
+│ +
+│ +    def register_worker(
+│ +        artifact_id: UUID,
+│ +        request: ArtifactRegistrationRequest,
+│ +        barrier: threading.Barrier,
+│ +    ) -> None:
+│ +        connection = connect(database_path)
+│ +        try:
+│ +            barrier.wait(timeout=10)
+│ +            outcomes[f"register:{artifact_id}"] = register_artifact_metadata(
+│ +                connection, principal=principal(), request=request
+│ +            )
+│ +        except ArtifactMetadataConflict as exc:
+│ +            outcomes[f"conflict:{artifact_id}"] = exc
+│ +        except BaseException as exc:  # surfaced by the assertions below
+│ +            failures.append(exc)
+│ +        finally:
+│ +            connection.close()
+│ +
+│      for _ in range(3):
+│          artifact_id = uuid4()
+│          request = registration(artifact_id=artifact_id)
+│ @@ -587,38 +622,9 @@
+│          preparer.close()
+│
+│          barrier = threading.Barrier(2)
+│ -        outcomes: dict[str, object] = {}
+│ -        failures: list[BaseException] = []
+│ -
+│ -        def tombstone_worker() -> None:
+│ -            connection = connect(database_path)
+│ -            try:
+│ -                barrier.wait(timeout=10)
+│ -                outcomes["tombstone"] = tombstone_artifact_metadata(
+│ -                    connection, principal=principal(), request=tombstone_request(artifact_id=artifact_id)
+│ -                )
+│ -            except BaseException as exc:  # noqa: BLE001 - surfaced by the assertions below
+│ -                failures.append(exc)
+│ -            finally:
+│ -                connection.close()
+│ -
+│ -        def register_worker() -> None:
+│ -            connection = connect(database_path)
+│ -            try:
+│ -                barrier.wait(timeout=10)
+│ -                outcomes["register"] = register_artifact_metadata(
+│ -                    connection, principal=principal(), request=request
+│ -                )
+│ -            except ArtifactMetadataConflict as exc:
+│ -                outcomes["register_conflict"] = exc
+│ -            except BaseException as exc:  # noqa: BLE001
+│ -                failures.append(exc)
+│ -            finally:
+│ -                connection.close()
+│ -
+│          threads = [
+│ -            threading.Thread(target=tombstone_worker),
+│ -            threading.Thread(target=register_worker),
+│ +            threading.Thread(target=tombstone_worker, args=(artifact_id, barrier)),
+│ … omitted 13 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/artifact-metadata.md
+│ @@ -0,0 +1,297 @@
+│ +# Artifact Metadata and Tombstones
+│ +
+│ +Status: implemented and tested as a standalone primitive. No runtime or main
+│ +SQLite adapter wiring is included; `yantra.storage.sqlite` and its migration
+│ +ledger are owned by a parallel lane.
+│ +
+│ +`yantra.storage.artifact_metadata` implements the metadata half of the approved
+│ +artifact transaction protocol (dream_build.md §12.1 and §12.8):
+│ +
+│ +> write temp file under protected same-volume directory, validate digest and
+│ +> size, flush/fsync, atomic rename to content-addressed location, then commit
+│ +> metadata/reference with lineage and state. Never expose before metadata
+│ +> commit.
+│ +
+│ +Bytes are published first by `yantra.storage.artifact_bytes`, which returns a
+│ +private digest/size/fsync receipt. This module then commits one owner-scoped
+│ +SQLite row that references those bytes. Metadata is the visibility gate: until
+│ +the registration transaction commits, the row cannot be read, and a tombstone
+│ +revokes it immediately without touching the filesystem.
+│ +
+│ +## Sequence
+│ +
+│ +```mermaid
+│ +sequenceDiagram
+│ +  participant H as Host worker
+│ +  participant B as ArtifactByteStager
+│ +  participant M as artifact_metadata
+│ +  participant DB as SQLite
+│ +
+│ +  H->>B: stage(bytes, digest, size)
+│ +  B-->>H: receipt (digest, size, ref, fsync facts)
+│ +  H->>M: register(principal, request)
+│ +  M->>DB: BEGIN IMMEDIATE
+│ +  M->>DB: owner/tenant + active + evidence checks
+│ +  M->>DB: INSERT artifact_metadata
+│ +  M->>DB: COMMIT
+│ +  M-->>H: ArtifactRegistrationReceipt (version 1)
+│ +  H->>M: get(principal, artifact_id)
+│ +  M->>DB: SELECT scoped row
+│ +  M-->>H: active record, or NotFound
+│ +  H->>M: tombstone(principal, expected_version, reason)
+│ +  M->>DB: BEGIN IMMEDIATE; CAS active -> tombstoned, version + 1
+│ +  M-->>H: tombstone receipt (bytes untouched)
+│ +```
+│ +
+│ +## Public surface
+│ +
+│ +```python
+│ +from yantra.storage.artifact_metadata import (
+│ +    ArtifactMetadataNotFound,
+│ +    ArtifactRegistrationRequest,
+│ +    ArtifactTombstoneReason,
+│ +    ArtifactTombstoneRequest,
+│ +    ensure_artifact_metadata_schema,
+│ +    get_artifact_metadata,
+│ +    register_artifact_metadata,
+│ +    tombstone_artifact_metadata,
+│ +)
+│ +
+│ +ensure_artifact_metadata_schema(connection)          # idempotent, idle connection
+│ +
+│ +request = ArtifactRegistrationRequest(
+│ +    artifact_id=artifact_id,
+│ +    receipt=byte_receipt,                            # from ArtifactByteStager
+│ +    lineage=lineage,                                 # yantra.core.lineage.Lineage
+│ +    registered_at=trusted_now,
+│ +)
+│ +receipt = register_artifact_metadata(connection, principal=principal, request=request)
+│ +
+│ +record = get_artifact_metadata(connection, principal=principal, artifact_id=artifact_id)
+│ +receipt = tombstone_artifact_metadata(
+│ +    connection,
+│ +    principal=principal,
+│ +    request=ArtifactTombstoneRequest(
+│ +        artifact_id=artifact_id,
+│ +        expected_version=record.version,
+│ +        reason=ArtifactTombstoneReason.USER_DELETED,
+│ +        tombstoned_at=trusted_now,
+│ … omitted 219 diff line(s) across 1 additional file(s)/section(s)
+Task complete on the metadata half only. No commit, push or deploy.
+
+Changed files (all new; nothing else touched — `dream_build.md` and the concurrent lanes' files are exactly as found):
+
+  src/yantra/storage/artifact_metadata.py
+  tests/unit/test_v1_artifact_metadata.py
+  docs/architecture/artifact-metadata.md
+
+What was implemented
+- `ensure_artifact_metadata_schema`: idempotent `artifact_metadata` table plus two indexes, owned by this module only (no sqlite.py/migration wiring).
+- `register_artifact_metadata`: one `BEGIN IMMEDIATE` transaction after a durable `ArtifactByteReceipt`. Enforces authenticated owner/tenant, lineage owner == principal owner, receipt flush flags, canonical digest, and `content_ref == "artifacts/<2 hex>/<digest>"`. Inserts `active` version 1; exact evidence replay returns `created=False`; different evidence conflicts; tombstoned IDs cannot be revived.
+- `get_artifact_metadata`: scoped single-row read. Absent, foreign owner, other tenant and tombstoned rows all raise `ArtifactMetadataNotFound` (`record_not_found`) with one message; tenant is checked before decoding so foreign corrupt rows stay hidden. Every read reconstructs `Lineage` and re-derives a canonical SHA-256 over immutable columns; mismatch raises `ArtifactMetadataIntegrityError`.
+- `tombstone_artifact_metadata`: compare-and-set `active -> tombstoned`, `version + 1`, bounded reason and UTC time; stale version/already tombstoned/changed row conflict; tombstone before registration denied; no filesystem call and no unlink.
+- `ArtifactMetadataRecord` has no availability field by design; metadata is necessary but cannot assert bytes remain readable.
+- Retained audit/cleanup state: owner/tenant/artifact, content_ref, digest, size, state, version, registered_at, tombstone time/reason, lineage columns, evidence digest; indexes `(owner_id, digest, state)` and `(state, tombstoned_at)`.
+
+Verification actually run (macOS arm64 26.5.1, CPython 3.12.15)
+- `uv run pytest tests/unit/test_v1_artifact_metadata.py -q` → 22 passed
+- `uv run pytest -q` (full suite, final state) → 1816 passed
+- `uv run ruff check ...` → All checks passed
+- `uv run ruff format --check ...` → 2 files already formatted
+- `uv run pyright src/yantra/storage/artifact_metadata.py` → 0 errors, 0 warnings
+
+Tests cover: orphan staged bytes invisible before commit; exact scoped retrieval and typed lineage round-trip; same artifact id isolated across owners; idempotent replay and changed size/time/lineage conflicts; unordered lineage terms producing identical evidence; request refusal for non-durable receipts, path-like/non-normalized refs, non-canonical digests, mismatched lineage content digest and naive timestamps; lineage owner denial; tombstone immediate denial with bytes retained, no revival, repeated/stale tombstone conflicts; uniform `record_not_found` for absent/foreign/other-tenant/tombstoned; six tamper columns refused; trigger-injected rollback of insert and update; metadata still readable after bytes deletion (proving it does not assert availability); two-connection register/tombstone race ending tombstoned; schema idempotency and open-transaction refusal.
+
+Assumptions / conservative readings
+- The authenticated `Principal` is host-supplied and is the only owner/tenant source; requests cannot override them. `Lineage` carries no tenant, so tenant is the principal's.
+- Registration accepts only receipts with both fsync flags true; this is stricter than merely having a digest and prevents metadata ahead of durable bytes.
+- `Lineage.content_digest`, when declared, must equal the artifact digest; lineage purposes/destinations/dependencies are canonicalized by sorting so evidence is order-insensitive.
+- Exact replay means identical evidence including `registered_at`; a different time is a conflict, not an idempotent replay.
+- Tombstoned retrieval and tombstone mutation differ: retrieval hides with `record_not_found`, while a second tombstone/re-registration is an explicit conflict for the owning tenant.
+- Timestamps are caller-supplied UTC audit values, not a trusted clock; no future-time check is performed because no clock sampler was in scope.
+- Row-level tampering is detected via the evidence digest; direct SQLite-file tampering remains outside the trust boundary, as in the existing storage modules.
+- No Linux/Windows parity claimed; no encryption; payloads are never stored.
+
+LANE NOTES for orchestrator
+- Integration limitation: the main adapter (`sqlite.py`) and its migration ledger are untouched, so `ensure_artifact_metadata_schema` must be called by the owning lane, and no writer-queue/backpressure integration exists. The module is synchronous and expects an idle caller-owned connection.
+- Layout contract: `content_ref` is exactly `artifacts/<digest[:2]>/<digest>` using `BLOB_DIRNAME` imported from `artifact_bytes`, so metadata and bytes cannot drift to different directory names.
+- Cleanup contract for the sweep lane: tombstoned rows keep `content_ref`, `digest`, `size_bytes`, `tombstoned_at` and `tombstone_reason`; there is intentionally no list/read API, so the sweep must query the table directly (indexes above) and must not treat tombstoned metadata as byte availability.
+- Read-path contract: `get_artifact_metadata` performs no filesystem work; resolution must verify bytes against the digest and map missing/corrupt bytes to unavailable, never to success. Metadata validity alone is not availability.
+- Replay/race invariant verified: a committed tombstone cannot be followed by an active row; concurrent register either replays before the tombstone or conflicts after it.
+- No PROGRESS.md, plan, or `sqlite.py` edits were made; only the three scoped files were created.
+
+session_id: local-8afea5247585fb93ccfc57c4bee9b7f17a40f3df113bb188fd8ce0c4ecc41956
+EXIT=0

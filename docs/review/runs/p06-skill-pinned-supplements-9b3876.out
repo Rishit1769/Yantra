@@ -1,0 +1,591 @@
+FORCE lane skill-registry resuming local-5267bf7f64bd32b867d8530749261cf4e62540e16f302bad6a0a9c741b5ec7ae
+↻ Resumed session local-5267bf7f64bd32b867d8530749261cf4e62540e16f302bad6a0a9c741b5ec7ae (1 user message, 73 total messages)
+│ src/yantra/skills/supplements.py
+│ @@ -0,0 +1,413 @@
+│ +"""Explicitly selected approved skill resources as host context supplements.
+│ +
+│ +This module is a host-owned adapter for the verified local supplement port in
+│ +:mod:`yantra.runtime.supplements`. It is never composed automatically: a host
+│ +must construct it with one authenticated principal, exact trusted run pins and
+│ +its own live policy/tool providers, then install it as the run's
+│ +``HostSupplementPort``.
+│ +
+│ +Each turn the adapter:
+│ +
+│ +* accepts only the predefined agent-turn purpose and the exact bound
+│ +  owner/tenant/instance scope; any other request fails closed;
+│ +* reads the host's *current* policy and available-tool set through callables,
+│ +  so scope loss, policy denial or tool loss is observed on the next turn;
+│ +* re-resolves every selected skill root through
+│ +  :class:`~yantra.skills.registry.SkillRegistry` at the pinned exact version,
+│ +  which re-checks approval, revocation, runtime compatibility and the approved
+│ +  dependency graph;
+│ +* compares the resolved rule/package and manifest digests with the pins
+│ +  captured by the host at run start; a reversioned, revoked, foreign or
+│ +  mutated pin fails closed;
+│ +* reads only the explicitly selected declared paths of that exact immutable
+│ +  package, decodes bounded UTF-8 text and rejects non-text media, invalid
+│ +  UTF-8, control-laden or oversized fragments.
+│ +
+│ +Rendered fragments are lower-trust ``External`` provenance user data of kind
+│ +``skill``. They are never host instructions, never create a system/developer
+│ +message, never register a tool, never execute code and never add a scope or
+│ +permission. Unselected and binary resources are not hydrated, and nothing is
+│ +cached across turns, so a revocation takes effect on the next model turn.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import hmac
+│ +import re
+│ +from collections.abc import Callable, Sequence
+│ +from dataclasses import dataclass
+│ +from datetime import datetime
+│ +from typing import Final, cast
+│ +
+│ +from yantra.context.assembly import (
+│ +    MAX_HOST_SUPPLEMENTS,
+│ +    MAX_SUPPLEMENT_TEXT_BYTES,
+│ +    MAX_SUPPLEMENT_TOTAL_TEXT_BYTES,
+│ +    HostSupplement,
+│ +)
+│ +from yantra.context.segments import SegmentKind
+│ +from yantra.core.identity import Principal
+│ +from yantra.core.lineage import Classification
+│ +from yantra.core.messages import ProvenanceSource
+│ +from yantra.runtime.supplements import SupplementPurpose, SupplementRequest
+│ +from yantra.skills.manifest import (
+│ +    SkillError,
+│ +    SkillManifestInvalidError,
+│ +    require_safe_skill_path,
+│ +)
+│ +from yantra.skills.package import SkillFile, SkillPackage
+│ +from yantra.skills.registry import SkillRegistry
+│ +from yantra.tools.policy import PolicyContext
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Public constants.
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +#: Bounds for one adapter configuration.
+│ +DEFAULT_MAX_SELECTIONS: Final = 8
+│ +MAX_SELECTIONS_CEILING: Final = 16
+│ +DEFAULT_MAX_PATHS_PER_SELECTION: Final = 4
+│ +MAX_PATHS_PER_SELECTION_CEILING: Final = 8
+│ +MAX_SOURCE_REF_LENGTH: Final = 128
+│ +
+│ +_SKILL_ID_PATTERN: Final = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$")
+│ +_VERSION_PATTERN: Final = re.compile(
+│ +    r"^(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})$"
+│ +)
+│ +_SHA256_PATTERN: Final = re.compile(r"^[0-9a-f]{64}$")
+│ … omitted 335 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/skills/supplements.py
+│ @@ -305,8 +305,6 @@
+│      items = cast("Sequence[object]", value)
+│      if len(items) > MAX_SELECTIONS_CEILING:
+│          raise SkillSupplementInvalidError("the configured selection set exceeds its bound")
+│ -    if len(items) > DEFAULT_MAX_SELECTIONS:
+│ -        raise SkillSupplementInvalidError("the configured selection set exceeds its bound")
+│      checked: list[SkillResourceSelection] = []
+│      seen: set[tuple[str, str]] = set()
+│      for item in items:
+│ src/yantra/skills/supplements.py
+│ @@ -128,26 +128,13 @@
+│      paths: tuple[str, ...]
+│
+│      def __post_init__(self) -> None:
+│ -        if not isinstance(self.skill_id, str) or _SKILL_ID_PATTERN.fullmatch(self.skill_id) is None:
+│ -            raise SkillSupplementInvalidError("a selected skill_id is malformed")
+│ -        if not isinstance(self.version, str) or _VERSION_PATTERN.fullmatch(self.version) is None:
+│ -            raise SkillSupplementInvalidError("a selected version is malformed")
+│ -        for name in ("package_digest", "manifest_digest"):
+│ -            value = getattr(self, name)
+│ -            if not isinstance(value, str) or _SHA256_PATTERN.fullmatch(value) is None:
+│ -                raise SkillSupplementInvalidError("a selected digest is malformed")
+│ -        if not isinstance(self.paths, tuple) or not self.paths:
+│ -            raise SkillSupplementInvalidError("a selection requires a non-empty path tuple")
+│ -        if len(self.paths) > MAX_PATHS_PER_SELECTION_CEILING:
+│ -            raise SkillSupplementInvalidError("a selection declares too many paths")
+│ +        _require_selection_identifier(self.skill_id, "skill_id", _SKILL_ID_PATTERN)
+│ +        _require_selection_identifier(self.version, "version", _VERSION_PATTERN)
+│ +        _require_selection_digest(self.package_digest, "package_digest")
+│ +        _require_selection_digest(self.manifest_digest, "manifest_digest")
+│ +        paths = _require_selection_paths(self.paths)
+│          seen: set[str] = set()
+│ -        for path in self.paths:
+│ -            if not isinstance(path, str):
+│ -                raise SkillSupplementInvalidError("a selected path must be text")
+│ -            try:
+│ -                require_safe_skill_path(path)
+│ -            except SkillManifestInvalidError:
+│ -                raise SkillSupplementInvalidError("a selected path is not a safe skill path") from None
+│ +        for path in paths:
+│              if path in seen:
+│                  raise SkillSupplementInvalidError("a selection declares a duplicate path")
+│              seen.add(path)
+│ src/yantra/skills/supplements.py
+│ @@ -156,10 +156,10 @@
+│      def __init__(
+│          self,
+│          *,
+│ -        registry: SkillRegistry,
+│ -        principal: Principal,
+│ -        selections: Sequence[SkillResourceSelection],
+│ -        runtime_version: str,
+│ +        registry: object,
+│ +        principal: object,
+│ +        selections: object,
+│ +        runtime_version: object,
+│          policy_provider: Callable[[], PolicyContext],
+│          available_tools_provider: Callable[[], set[str] | frozenset[str]],
+│          clock: Callable[[], datetime],
+│ src/yantra/skills/supplements.py
+│ @@ -287,7 +287,6 @@
+│
+│
+│  def _configured_selections(value: object) -> tuple[SkillResourceSelection, ...]:
+│ -    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+│          raise SkillSupplementInvalidError("selections must be a sequence of selections")
+│      items = cast("Sequence[object]", value)
+│      if len(items) > MAX_SELECTIONS_CEILING:
+│ src/yantra/skills/supplements.py
+│ @@ -286,7 +286,42 @@
+│  # ---------------------------------------------------------------------------
+│
+│
+│ +def _require_selection_identifier(
+│ +    value: object, name: str, pattern: re.Pattern[str]
+│ +) -> str:
+│ +    if not isinstance(value, str) or pattern.fullmatch(value) is None:
+│ +        raise SkillSupplementInvalidError(f"a selected {name} is malformed")
+│ +    return value
+│ +
+│ +
+│ +def _require_selection_digest(value: object, name: str) -> str:
+│ +    if not isinstance(value, str) or _SHA256_PATTERN.fullmatch(value) is None:
+│ +        raise SkillSupplementInvalidError(f"a selected {name} is malformed")
+│ +    return value
+│ +
+│ +
+│ +def _require_selection_paths(value: object) -> tuple[str, ...]:
+│ +    if not isinstance(value, tuple) or not value:
+│ +        raise SkillSupplementInvalidError("a selection requires a non-empty path tuple")
+│ +    items = cast("tuple[object, ...]", value)
+│ +    if len(items) > MAX_PATHS_PER_SELECTION_CEILING:
+│ +        raise SkillSupplementInvalidError("a selection declares too many paths")
+│ +    paths: list[str] = []
+│ +    for path in items:
+│ +        if not isinstance(path, str):
+│ +            raise SkillSupplementInvalidError("a selected path must be text")
+│ +        try:
+│ +            require_safe_skill_path(path)
+│ +        except SkillManifestInvalidError:
+│ +            raise SkillSupplementInvalidError(
+│ +                "a selected path is not a safe skill path"
+│ +            ) from None
+│ +        paths.append(path)
+│ +    return tuple(paths)
+│ +
+│ +
+│  def _configured_selections(value: object) -> tuple[SkillResourceSelection, ...]:
+│ +    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+│          raise SkillSupplementInvalidError("selections must be a sequence of selections")
+│      items = cast("Sequence[object]", value)
+│      if len(items) > MAX_SELECTIONS_CEILING:
+│ @@ -295,7 +330,9 @@
+│      seen: set[tuple[str, str]] = set()
+│      for item in items:
+│          if not isinstance(item, SkillResourceSelection):
+│ -            raise SkillSupplementInvalidError("a configured selection is not a SkillResourceSelection")
+│ +            raise SkillSupplementInvalidError(
+│ +                "a configured selection is not a SkillResourceSelection"
+│ +            )
+│          key = (item.skill_id, item.version)
+│          if key in seen:
+│              raise SkillSupplementInvalidError("the selection set repeats a skill version")
+│ src/yantra/skills/supplements.py
+│ @@ -262,7 +262,9 @@
+│          )
+│          root = resolution.root
+│          if root.skill_id != selection.skill_id or root.version != selection.version:
+│ -            raise SkillSupplementPinMismatchError("the resolved root identity is not the pinned one")
+│ +            raise SkillSupplementPinMismatchError(
+│ +                "the resolved root identity is not the pinned one"
+│ +            )
+│          if not hmac.compare_digest(root.package_digest, selection.package_digest):
+│              raise SkillSupplementPinMismatchError(
+│                  "the resolved package digest does not match the captured run pin"
+│ tests/unit/test_v1_skill_supplements.py
+│ @@ -0,0 +1,526 @@
+│ +"""Focused tests for the explicitly selected skill supplement adapter (§10, §7.1-7.4).
+│ +
+│ +Every package and registry is in memory. No network, filesystem substitution,
+│ +persistence, execution, tool registration or provider call is exercised, and no
+│ +Windows parity evidence is claimed.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +from dataclasses import replace
+│ +from datetime import UTC, datetime, timedelta
+│ +from typing import Any
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +
+│ +from yantra.context.assembly import assemble_host_request_context
+│ +from yantra.context.segments import SegmentKind
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.messages import Message, MessageRole, ProvenanceSource, TextContent
+│ +from yantra.runtime.supplements import (
+│ +    SupplementPurpose,
+│ +    SupplementRequest,
+│ +    require_supplement_port,
+│ +    select_turn_supplements,
+│ +)
+│ +from yantra.skills.manifest import SCHEMA_VERSION, parse_skill_manifest
+│ +from yantra.skills.package import load_skill_package
+│ +from yantra.skills.registry import (
+│ +    SkillNotApprovedError,
+│ +    SkillRegistry,
+│ +    SkillReviewAuthority,
+│ +    SkillReviewState,
+│ +    SkillScopeUnmetError,
+│ +    SkillToolUnavailableError,
+│ +    SkillVersionRevokedError,
+│ +)
+│ +from yantra.skills.supplements import (
+│ +    SkillResourceSelection,
+│ +    SkillSupplementAdapter,
+│ +    SkillSupplementInvalidError,
+│ +    SkillSupplementPinMismatchError,
+│ +)
+│ +from yantra.tools.policy import PolicyContext
+│ +
+│ +OWNER = UUID(int=1)
+│ +TENANT = UUID(int=2)
+│ +INSTANCE = UUID(int=3)
+│ +RUNTIME = "1.5.0"
+│ +NOW = datetime(2026, 12, 11, 9, 0, tzinfo=UTC)
+│ +
+│ +
+│ +class _AllowVerifier:
+│ +    """Test host review store that confirms every exact request."""
+│ +
+│ +    def verify(self, request: Any) -> bool:
+│ +        return True
+│ +
+│ +
+│ +def _principal(
+│ +    owner: UUID = OWNER, tenant: UUID = TENANT, instance: UUID = INSTANCE
+│ +) -> Principal:
+│ +    return Principal(
+│ +        owner_id=owner,
+│ +        tenant_id=tenant,
+│ +        instance_id=instance,
+│ +        channel="local",
+│ +        policy_ref="local:skills",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +    )
+│ +
+│ +
+│ +def _policy(*, granted: tuple[str, ...] = ()) -> PolicyContext:
+│ +    return PolicyContext(
+│ +        granted_scopes=frozenset(granted),
+│ +        denied_scopes=frozenset(),
+│ +        approval_required_scopes=frozenset(),
+│ … omitted 448 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_skill_supplements.py
+│ @@ -218,7 +218,7 @@
+│  # ---------------------------------------------------------------------------
+│
+│
+│ -@pytest.mark.anyio
+│ +@pytest.mark.asyncio
+│  async def test_selected_resource_is_returned_with_exact_pins_across_turns() -> None:
+│      package = _skill_with_resources(skill_id="alpha", version="1.0.0")
+│      registry = _registry(package)
+│ @@ -245,7 +245,7 @@
+│      assert host.clock_calls == 2
+│
+│
+│ -@pytest.mark.anyio
+│ +@pytest.mark.asyncio
+│  async def test_unselected_and_binary_resources_are_not_hydrated() -> None:
+│      package = _skill_with_resources(skill_id="alpha", version="1.0.0")
+│      registry = _registry(package)
+│ @@ -263,7 +263,7 @@
+│          await binary.supplements_for_turn(_request())
+│
+│
+│ -@pytest.mark.anyio
+│ +@pytest.mark.asyncio
+│  async def test_non_text_invalid_utf8_and_oversized_fragments_fail_closed() -> None:
+│      binary = _package(
+│          skill_id="alpha",
+│ @@ -287,7 +287,7 @@
+│          await too_big.supplements_for_turn(_request())
+│
+│
+│ -@pytest.mark.anyio
+│ +@pytest.mark.asyncio
+│  async def test_total_fragment_bytes_are_bounded() -> None:
+│      resources = tuple(
+│          _resource(f"part-{index}.txt", b"a" * 16_000, media_type="text/plain")
+│ @@ -340,7 +340,7 @@
+│  # ---------------------------------------------------------------------------
+│
+│
+│ -@pytest.mark.anyio
+│ +@pytest.mark.asyncio
+│  async def test_foreign_owner_tenant_or_instance_request_is_refused() -> None:
+│      package = _skill_with_resources(skill_id="alpha", version="1.0.0")
+│      registry = _registry(package)
+│ @@ -356,7 +356,7 @@
+│              await adapter.supplements_for_turn(request)
+│
+│
+│ -@pytest.mark.anyio
+│ +@pytest.mark.asyncio
+│  async def test_foreign_bound_principal_cannot_resolve_supplied_pins() -> None:
+│      package = _skill_with_resources(skill_id="alpha", version="1.0.0")
+│      registry = _registry(package)
+│ @@ -371,7 +371,7 @@
+│          await foreign.supplements_for_turn(_request(owner=UUID(int=9)))
+│
+│
+│ -@pytest.mark.anyio
+│ +@pytest.mark.asyncio
+│  async def test_mutated_or_reversioned_pins_fail_closed() -> None:
+│      package = _skill_with_resources(skill_id="alpha", version="1.0.0")
+│      registry = _registry(package)
+│ @@ -390,7 +390,7 @@
+│          await _adapter(registry, (reversioned,), host).supplements_for_turn(_request())
+│
+│
+│ -@pytest.mark.anyio
+│ +@pytest.mark.asyncio
+│  async def test_revoked_pin_fails_on_the_next_turn() -> None:
+│      package = _skill_with_resources(skill_id="alpha", version="1.0.0")
+│      registry = _registry(package)
+│ @@ -409,7 +409,7 @@
+│          await adapter.supplements_for_turn(_request())
+│
+│
+│ -@pytest.mark.anyio
+│ +@pytest.mark.asyncio
+│  async def test_approved_dependency_is_required_by_resolution() -> None:
+│ … omitted 29 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_skill_supplements.py
+│ @@ -302,7 +302,8 @@
+│          await adapter.supplements_for_turn(_request())
+│
+│
+│ -def test_selection_configuration_is_bounded_and_rejects_unsafe_paths() -> None:
+│ +@pytest.mark.asyncio
+│ +async def test_selection_configuration_is_bounded_and_rejects_unsafe_paths() -> None:
+│      package = _skill_with_resources(skill_id="alpha", version="1.0.0")
+│      registry = _registry(package)
+│      host = _LiveHost()
+│ tests/unit/test_v1_skill_supplements.py
+│ @@ -331,9 +331,7 @@
+│      # A selected path that the exact package does not declare is refused.
+│      undeclared = _adapter(registry, (_pin(package, "absent.md"),), host)
+│      with pytest.raises(SkillSupplementInvalidError):
+│ -        import asyncio
+│ -
+│ -        asyncio.run(undeclared.supplements_for_turn(_request()))
+│ +        await undeclared.supplements_for_turn(_request())
+│
+│
+│  # ---------------------------------------------------------------------------
+│ tests/unit/test_v1_skill_supplements.py
+│ @@ -207,7 +207,7 @@
+│      return _package(
+│          resources=(
+│              _resource("checklist.md", b"- [ ] Read the diff\n"),
+│ -            _resource("diagram.bin", b"\x00\x01binary", media_type="application/octet-stream"),
+│ +            _resource("diagram.bin", b"\x00\x01binary", media_type="image/png"),
+│          ),
+│          **kwargs,
+│      )
+│ tests/unit/test_v1_skill_supplements.py
+│ @@ -291,13 +291,22 @@
+│  async def test_total_fragment_bytes_are_bounded() -> None:
+│      resources = tuple(
+│          _resource(f"part-{index}.txt", b"a" * 16_000, media_type="text/plain")
+│ -        for index in range(9)
+│ +        for index in range(3)
+│      )
+│      package = _package(skill_id="alpha", version="1.0.0", resources=resources)
+│      registry = _registry(package)
+│      host = _LiveHost()
+│ -    paths = tuple(f"part-{index}.txt" for index in range(9))
+│ -    adapter = _adapter(registry, (_pin(package, *paths),), host)
+│ +    paths = tuple(f"part-{index}.txt" for index in range(3))
+│ +    adapter = SkillSupplementAdapter(
+│ +        registry=registry,
+│ +        principal=_principal(),
+│ +        selections=(_pin(package, *paths),),
+│ +        runtime_version=RUNTIME,
+│ +        policy_provider=lambda: host.policy,
+│ +        available_tools_provider=lambda: host.tools,
+│ +        clock=host.clock,
+│ +        max_total_bytes=32_768,
+│ +    )
+│      with pytest.raises(SkillSupplementInvalidError):
+│          await adapter.supplements_for_turn(_request())
+│
+│ tests/unit/test_v1_skill_supplements.py
+│ @@ -207,7 +207,7 @@
+│      return _package(
+│          resources=(
+│              _resource("checklist.md", b"- [ ] Read the diff\n"),
+│ -            _resource("diagram.bin", b"\x00\x01binary", media_type="image/png"),
+│ +            _resource("diagram.png", b"\x00\x01binary", media_type="image/png"),
+│          ),
+│          **kwargs,
+│      )
+│ tests/unit/test_v1_skill_supplements.py
+│ @@ -258,7 +258,7 @@
+│      supplied = await selected.supplements_for_turn(_request())
+│      assert [item.text for item in supplied] == ["- [ ] Read the diff\n"]
+│
+│ -    binary = _adapter(registry, (_pin(package, "diagram.bin"),), host)
+│ +    binary = _adapter(registry, (_pin(package, "diagram.png"),), host)
+│      with pytest.raises(SkillSupplementInvalidError):
+│          await binary.supplements_for_turn(_request())
+│
+│ docs/architecture/skill-engine.md
+│ @@ -144,3 +144,28 @@
+│  - Cases check only static package facts and UTF-8 resources. There is no model-behaviour evaluation, no tool execution, no network access and no provider call.
+│  - Draft synthesis from retained workflows is a separate unit and is not implemented here.
+│  - Focused evidence lives in `tests/unit/test_v1_skill_builder.py`; macOS/POSIX behaviour is exercised, and Windows parity is not claimed.
+│ +
+│ +## Explicit skill resource supplements (implemented)
+│ +
+│ +`yantra.skills.supplements.SkillSupplementAdapter` is an opt-in host adapter that implements `yantra.runtime.supplements.HostSupplementPort`. Nothing constructs or installs it automatically; a host must bind one authenticated principal, exact run pins and its own live providers.
+│ +
+│ +### Construction
+│ +
+│ +- Each `SkillResourceSelection` names an exact `skill_id`, exact numeric `version`, the captured `package_digest` and `manifest_digest`, and one to eight safe declared paths. Duplicate skills/versions and duplicate paths are refused, and the total configured path set is bounded by `MAX_HOST_SUPPLEMENTS`.
+│ +- Policy and available tools are passed as callables, not snapshots, so the adapter observes revocation of a scope or loss of a tool on the next turn. The clock is a host callable that must return an aware timestamp; the adapter never reads system time itself.
+│ +- A malformed registry, principal, runtime version, selection, provider or byte bound raises `SkillSupplementInvalidError` before any turn is served.
+│ +
+│ +### Per-turn behaviour
+│ +
+│ +- Only the predefined `agent.model-turn` purpose is accepted, and the request owner, tenant and instance must exactly match the bound principal. A mismatch raises `SkillSupplementInvalidError`; a bound foreign principal cannot resolve the pins at all.
+│ +- Every selected root is re-resolved through `SkillRegistry.resolve` with the current policy and available tools. Approval, revocation, runtime compatibility and the approved exact dependency graph are therefore re-checked each turn; there is no cross-turn cache.
+│ +- The fresh resolution's root identity and both digests must match the captured pins. A reversioned, revoked, foreign or mutated pin raises `SkillSupplementPinMismatchError` (or the registry's own typed error) and the turn fails closed.
+│ +- Only the explicitly selected declared paths of that exact package are read. Instructions may be selected explicitly as skill text; nothing else in the package, dependency or filesystem is loaded, and unselected or binary resources are never hydrated.
+│ +- Text must be a permitted static `text/*`/JSON media type, strict UTF-8, non-empty, free of NUL and within the per-fragment and per-turn byte bounds. Non-text media, invalid UTF-8 or oversized fragments raise `SkillSupplementInvalidError` rather than truncating.
+│ +- Each fragment becomes a `HostSupplement` of kind `skill` with `External` provenance, `USER_PRIVATE` sensitivity, a bounded deterministic `source_ref`, the exact source version and the trusted clock timestamp. The assembler renders it as an optional lowest-priority untrusted user message; text claiming to be a system message remains data.
+│ +
+│ +### Guarantees and limitations
+│ +
+│ +- The adapter has no approve, revoke, resolve, install, register or grant operation. It never adds a tool, scope or permission, never executes package content and never talks to a provider.
+│ +- Revoking a skill or withdrawing policy/tool authority fails the next turn closed rather than serving stale text. Tool dispatch revocation after selection is a separate runtime integration and is not claimed here.
+│ +- Focused evidence lives in `tests/unit/test_v1_skill_supplements.py`; macOS/POSIX behaviour is exercised, and Windows parity is not claimed.
+│ tests/unit/test_v1_skill_supplements.py
+│ @@ -502,9 +502,12 @@
+│          reserved_output_tokens=1024,
+│      )
+│      # The skill text can never become a system/developer instruction.
+│ -    assert not any(message.role in (MessageRole.SYSTEM, MessageRole.DEVELOPER) for message in assembled.messages)
+│ +    trusted_roles = (MessageRole.SYSTEM, MessageRole.DEVELOPER)
+│ +    assert not any(message.role in trusted_roles for message in assembled.messages)
+│      skill_segments = [
+│ -        segment for segment in assembled.compiled.ordered_segments if segment.kind is SegmentKind.SKILL
+│ +        segment
+│ +        for segment in assembled.compiled.ordered_segments
+│ +        if segment.kind is SegmentKind.SKILL
+│      ]
+│      assert skill_segments
+│      assert all(segment.provenance is ProvenanceSource.EXTERNAL for segment in skill_segments)
+│ src/yantra/skills/supplements.py
+│ @@ -54,6 +54,7 @@
+│  from yantra.skills.manifest import (
+│      SkillError,
+│      SkillManifestInvalidError,
+│ +    parse_runtime_version,
+│      require_safe_skill_path,
+│  )
+│  from yantra.skills.package import SkillFile, SkillPackage
+│ src/yantra/skills/supplements.py
+│ @@ -176,6 +176,10 @@
+│          self._selections = _configured_selections(selections)
+│          if not isinstance(runtime_version, str) or not runtime_version:
+│              raise SkillSupplementInvalidError("runtime_version must be a dotted version")
+│ +        try:
+│ +            parse_runtime_version(runtime_version)
+│ +        except SkillManifestInvalidError:
+│ +            raise SkillSupplementInvalidError("runtime_version must be a dotted version") from None
+│          self._runtime_version = runtime_version
+│          if not callable(policy_provider):
+│              raise SkillSupplementInvalidError("policy_provider must be callable")
+│ src/yantra/skills/supplements.py
+│ @@ -66,9 +66,7 @@
+│  # ---------------------------------------------------------------------------
+│
+│  #: Bounds for one adapter configuration.
+│ -DEFAULT_MAX_SELECTIONS: Final = 8
+│  MAX_SELECTIONS_CEILING: Final = 16
+│ -DEFAULT_MAX_PATHS_PER_SELECTION: Final = 4
+│  MAX_PATHS_PER_SELECTION_CEILING: Final = 8
+│  MAX_SOURCE_REF_LENGTH: Final = 128
+│
+│ src/yantra/skills/supplements.py
+│ @@ -421,8 +421,6 @@
+│
+│
+│  __all__ = [
+│ -    "DEFAULT_MAX_PATHS_PER_SELECTION",
+│ -    "DEFAULT_MAX_SELECTIONS",
+│      "MAX_PATHS_PER_SELECTION_CEILING",
+│      "MAX_SELECTIONS_CEILING",
+│      "SkillResourceSelection",
+Implemented the exact-pin skill supplement adapter.
+
+Changed files
+- src/yantra/skills/supplements.py (new)
+  - `SkillSupplementAdapter` implementing `yantra.runtime.supplements.HostSupplementPort`, bound at construction to one `Principal`, exact `SkillResourceSelection` pins (skill id, version, package digest, manifest digest, declared paths), runtime version, live `policy_provider`, live `available_tools_provider`, and a trusted clock.
+  - Per turn: validates the predefined `agent.model-turn` purpose and exact owner/tenant/instance; re-resolves every pinned root through `SkillRegistry.resolve` with current policy/tools (approval, revocation, runtime compatibility, approved dependency graph); compares resolved root identity and both digests to the pins; reads only explicitly selected declared paths; decodes strict UTF-8 within per-fragment and per-turn byte bounds.
+  - Returns `HostSupplement(kind=skill, provenance=External, sensitivity=UserPrivate, source_version=exact version, retrieved_at=trusted clock)`. Non-text media, invalid UTF-8, NUL, oversized fragments and undeclared paths fail closed with typed errors.
+  - `SkillSupplementInvalidError`, `SkillSupplementPinMismatchError`; no approve/revoke/resolve/install/register/grant surface.
+- tests/unit/test_v1_skill_supplements.py (new)
+  - Exact pins across two turns, clock use, foreign owner/tenant/instance request, foreign bound principal, mutated and reversioned pins, revocation on the next turn, approved-dependency requirement, policy and tool loss between turns, unselected/binary non-hydration, non-text/invalid-UTF-8/oversized/total-byte rejection, selection bounds and unsafe paths, port composition, and "SYSTEM:" text remaining an External user-data skill segment rather than trusted policy.
+- docs/architecture/skill-engine.md
+  - Added "Explicit skill resource supplements (implemented)" with construction, per-turn behavior, guarantees and limitations.
+
+Checks actually run
+- `uv run pytest tests/unit/test_v1_skill_supplements.py tests/unit/test_v1_skill_registry.py tests/unit/test_v1_skill_builder.py tests/unit/test_v1_skill_manifest.py tests/unit/test_v1_context_supplements.py tests/unit/test_v1_context_runtime_supplements.py tests/unit/test_v1_context_runtime.py -q` -> 170 passed in 0.40s
+- `uv run ruff check src/yantra/skills/supplements.py tests/unit/test_v1_skill_supplements.py` -> All checks passed
+- `uv run ruff format --check` on the same two files -> 2 files already formatted
+- `uv run pyright` (whole repo) -> 0 errors, 0 warnings, 0 informations
+- `uv run pytest -q` (whole repo) -> 2598 passed, 6 skipped (live PostgreSQL fixture absent), 2 failed, in 274.53s
+- `git diff --check` -> clean
+
+Repo-wide/caveats
+- The 2 full-suite failures are in the untracked `tests/unit/test_v1_context_scoped_definition_cache.py` (concurrent context-lane work, alongside modified `src/yantra/context/definitions.py`), not in this change; repo-wide `ruff check .` likewise reports one pre-existing E501 in that same untracked file. I did not touch those files.
+- `dream_build.md` was not edited; its working-tree change predates this task.
+
+Limitations
+- Instruction documents are selectable only by explicit path; they still render as lower-trust External user data, never host policy.
+- Only text-like static media (`text/*` or `application/json`) is accepted; binaries are not hydrated even when selected.
+- NUL-containing text is refused outright (conservative reading of "plain text").
+- No cross-turn cache: every turn re-resolves and re-checks, so revocation/policy/tool loss applies on the next turn.
+- Tool dispatch revocation after selection is a separate runtime integration and is not claimed.
+- The module is imported directly as `yantra.skills.supplements`; it is intentionally not re-exported from `yantra.skills.__init__` to avoid a skills→runtime import cycle.
+
+LANE NOTES
+- Opt-in only: nothing constructs or installs the adapter; the existing engine `supplement_port` path is unchanged and default-off.
+- Authority is re-derived, not trusted from the request: the port validates purpose and exact principal scope, then the registry decides approval/revocation/compatibility; policy and tool sets come from host callables each turn.
+- Pins bind both package and manifest digests, so silent re-versioning or a swapped immutable package fails closed; `SkillNotApprovedError`/`SkillVersionRevokedError` propagate for missing or revoked pins.
+- No grant path: returned records are inert `HostSupplement` values; the adapter never registers tools, executes code, broad-reads the package/dependency/filesystem, or writes registry state.
+- Working tree contains other lanes' modified/untracked files (context definitions, storage, PROGRESS.md, review runs); none were modified, and nothing was staged, committed or pushed.
+
+session_id: local-5267bf7f64bd32b867d8530749261cf4e62540e16f302bad6a0a9c741b5ec7ae
+EXIT=0

@@ -1,0 +1,262 @@
+FORCE lane retained-memory resuming local-03b6b41aaf155b81f47b7647b8259d33e3ddd434c46ac44155d4bc6c1e82cb81
+↻ Resumed session local-03b6b41aaf155b81f47b7647b8259d33e3ddd434c46ac44155d4bc6c1e82cb81 (1 user message, 77 total messages)
+│ src/yantra/memory/admission.py
+│ @@ -3,20 +3,24 @@
+│  Nothing here persists, retrieves or calls a provider. Each function inspects a
+│  caller-supplied record or query against the host-supplied
+│  :class:`~yantra.core.identity.Principal`, the trusted ``now`` and the live
+│ -policy version, and returns a :class:`MemoryDecision`. A denied decision always
+│ -carries at least one typed :class:`MemoryDenialReason`; no reason string ever
+│ -echoes recorded content.
+│ +policy version, and returns a :class:`MemoryDecision`. Privileged outcomes
+│ +(explicit retention consent and any broader query scope) additionally require a
+│ +host-bound authority object to approve the exact record or query; a flag or
+│ +grant carried by the request can never authorize itself. A denied decision
+│ +always carries at least one typed :class:`MemoryDenialReason`; no reason string
+│ +ever echoes recorded content.
+│  """
+│
+│  from __future__ import annotations
+│
+│  from datetime import datetime, timedelta
+│  from enum import StrEnum
+│ +from typing import Protocol
+│
+│  from pydantic import BaseModel, ConfigDict, model_validator
+│
+│  from yantra.core.identity import Principal
+│ -from yantra.core.lineage import Classification, SourceKind
+│ +from yantra.core.lineage import Classification, SourceKind, classification_rank
+│  from yantra.memory.contracts import (
+│      MAX_RETENTION_DAYS,
+│      MemoryKind,
+│ @@ -28,21 +32,43 @@
+│  )
+│
+│
+│ +class RetentionAuthority(Protocol):
+│ +    """Host-bound authority that approves retaining one exact record."""
+│ +
+│ +    def authorize_retention(self, record: MemoryRecord) -> bool:
+│ +        """Return True only when the host independently authorized this record."""
+│ +        ...
+│ +
+│ +
+│ +class ScopeAuthority(Protocol):
+│ +    """Host-bound authority that approves one exact broader-scope query."""
+│ +
+│ +    def authorize_scope(self, query: MemoryQuery, grant: MemoryScopeGrant) -> bool:
+│ +        """Return True only when the host independently authorized this query/grant."""
+│ +        ...
+│ +
+│ +
+│  class MemoryDenialReason(StrEnum):
+│      """Deterministic reasons for refusing to retain or retrieve memory."""
+│
+│      WORKING_MEMORY_NOT_RETAINABLE = "working_memory_not_retainable"
+│      CONSENT_REQUIRED = "consent_required"
+│ +    CONSENT_UNAUTHORIZED = "consent_unauthorized"
+│      EXPIRY_REQUIRED = "expiry_required"
+│      EXPIRED = "expired"
+│      RETENTION_EXCEEDS_BOUND = "retention_exceeds_bound"
+│ +    EXPIRY_EXCEEDS_SOURCE = "expiry_exceeds_source"
+│ +    FUTURE_TIMESTAMP = "future_timestamp"
+│      OWNER_MISMATCH = "owner_mismatch"
+│      TENANT_MISMATCH = "tenant_mismatch"
+│      PROVENANCE_OWNER_MISMATCH = "provenance_owner_mismatch"
+│      UNKNOWN_PROVENANCE = "unknown_provenance"
+│      CREDENTIAL_SENSITIVITY = "credential_sensitivity"
+│ +    CLASSIFICATION_DOWNGRADED = "classification_downgraded"
+│ +    POLICY_REF_MISMATCH = "policy_ref_mismatch"
+│      POLICY_VERSION_MISMATCH = "policy_version_mismatch"
+│      UNAUTHORIZED_SCOPE = "unauthorized_scope"
+│ +    SCOPE_UNAUTHORIZED = "scope_unauthorized"
+│      SCOPE_GRANT_EXPIRED = "scope_grant_expired"
+│      FOREIGN_SCOPE = "foreign_scope"
+│      UNAUTHORIZED_SEARCH_STRATEGY = "unauthorized_search_strategy"
+│ @@ -88,13 +114,17 @@
+│      principal: Principal,
+│      current_policy_version: int,
+│      now: datetime,
+│ +    authority: RetentionAuthority | None = None,
+│      max_retention_days: int = MAX_RETENTION_DAYS,
+│ … omitted 121 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/memory/__init__.py
+│ @@ -25,6 +25,8 @@
+│  from yantra.memory.admission import (
+│      MemoryDecision,
+│      MemoryDenialReason,
+│ +    RetentionAuthority,
+│ +    ScopeAuthority,
+│      admit_memory_query,
+│      admit_memory_write,
+│  )
+│ src/yantra/memory/__init__.py
+│ @@ -69,8 +69,10 @@
+│      "MemoryRecord",
+│      "MemoryScopeGrant",
+│      "MemoryTimeFilter",
+│ +    "RetentionAuthority",
+│      "RetentionConsent",
+│      "RetentionPolicy",
+│ +    "ScopeAuthority",
+│      "ScoreType",
+│      "SearchStrategy",
+│      "admit_memory_query",
+│ tests/unit/test_v1_memory_contract.py
+│ @@ -24,8 +24,10 @@
+│      MemoryRecord,
+│      MemoryScopeGrant,
+│      MemoryTimeFilter,
+│ +    RetentionAuthority,
+│      RetentionConsent,
+│      RetentionPolicy,
+│ +    ScopeAuthority,
+│      ScoreType,
+│      SearchStrategy,
+│      admit_memory_query,
+│ @@ -38,15 +40,41 @@
+│  TENANT = UUID("223e4567-e89b-12d3-a456-426614174001")
+│  OTHER_OWNER = UUID("0f8fad5b-d9cb-469f-a165-70867728950e")
+│  OTHER_TENANT = UUID("0f8fad5b-d9cb-469f-a165-70867728950f")
+│ +POLICY_REF = "memory.default"
+│ +POLICY_VERSION = 1
+│
+│  PRINCIPAL = Principal(
+│      owner_id=OWNER,
+│      tenant_id=TENANT,
+│      instance_id=UUID("323e4567-e89b-12d3-a456-426614174002"),
+│      channel="local",
+│ -    policy_ref="local:none",
+│ +    policy_ref=POLICY_REF,
+│      trust_level=TrustLevel.STANDARD,
+│  )
+│ +
+│ +
+│ +class AllowRetention:
+│ +    """Test host authority that records the exact record it was asked about."""
+│ +
+│ +    def __init__(self, allow: bool = True) -> None:
+│ +        self.allow = allow
+│ +        self.seen: list[MemoryRecord] = []
+│ +
+│ +    def authorize_retention(self, record: MemoryRecord) -> bool:
+│ +        self.seen.append(record)
+│ +        return self.allow
+│ +
+│ +
+│ +class AllowScope:
+│ +    """Test host authority that records the exact query and grant it was asked about."""
+│ +
+│ +    def __init__(self, allow: bool = True) -> None:
+│ +        self.allow = allow
+│ +        self.seen: list[tuple[MemoryQuery, MemoryScopeGrant]] = []
+│ +
+│ +    def authorize_scope(self, query: MemoryQuery, grant: MemoryScopeGrant) -> bool:
+│ +        self.seen.append((query, grant))
+│ +        return self.allow
+│
+│
+│  def _lineage(**overrides: object) -> Lineage:
+│ @@ -56,7 +84,7 @@
+│          "source_ref": "run-1",
+│          "source_version": "1",
+│          "classification": Classification.USER_PRIVATE,
+│ -        "provider_policy_version": 1,
+│ +        "provider_policy_version": POLICY_VERSION,
+│          "expires_at": None,
+│      }
+│      values.update(overrides)
+│ @@ -78,8 +106,8 @@
+│  def _retention(**overrides: object) -> RetentionPolicy:
+│      values: dict[str, object] = {
+│          "consent": RetentionConsent.EXPLICIT_OPT_IN,
+│ -        "policy_ref": "memory.default",
+│ -        "policy_version": 1,
+│ +        "policy_ref": POLICY_REF,
+│ +        "policy_version": POLICY_VERSION,
+│      }
+│      values.update(overrides)
+│      return RetentionPolicy(**values)  # type: ignore[arg-type]
+│ @@ -124,106 +152,242 @@
+│          "owner_id": OWNER,
+│          "tenant_id": TENANT,
+│          "scope_refs": ("team-a", "team-b"),
+│ -        "policy_ref": "memory.scope",
+│ … omitted 425 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/memory-engine.md
+│ @@ -16,13 +16,17 @@
+│  `src/yantra/memory` implements the typed, bounded record/query/hit contracts and the pure admission gates. It contains no persistence, keyword index, embedding route or provider call.
+│
+│  - `MemoryRecord` carries `memory_id`, exact `owner_id`/`tenant_id`, `kind`, an opaque `PayloadRef` content reference, bounded `source_refs`, timezone-aware `created_at`/`updated_at`/`expiry`, `sensitivity` (reusing `Classification`), bounded `confidence`, a `RetentionPolicy`, and `Lineage` provenance. Optional embedding references must be declared with their model and never carry content. The model is frozen and forbids unknown fields.
+│ -- `RetentionPolicy` defaults to `NOT_GRANTED`; only `EXPLICIT_OPT_IN` satisfies admission.
+│ +- `RetentionPolicy` defaults to `NOT_GRANTED`; only `EXPLICIT_OPT_IN` satisfies admission. Its `policy_ref` and `policy_version` must equal the trusted `Principal.policy_ref` and live policy version, so a caller cannot declare its own policy identity.
+│  - `MemoryQuery` defaults to bounded keyword search (`SearchStrategy.KEYWORD`), with 1-50 results, a 1-8192 token budget, at most 8 scope references, an ordered optional time filter, and a 512-character query ceiling.
+│ -- `MemoryScopeGrant` is the explicit, expiring authorization required for any query that names `scope_refs` beyond the caller's own scope; it must match the authenticated owner/tenant and live policy version.
+│ +- `MemoryScopeGrant` is the explicit, expiring authorization required for any query that names `scope_refs` beyond the caller's own scope; it must match the authenticated owner/tenant and the principal's policy reference and live version.
+│  - `MemoryHit` carries a bounded snippet and deterministic score components; scores are relevance signals, never truth or authorization.
+│  - `MemoryRecord.digest` returns a schema-versioned SHA-256 digest over canonical JSON metadata (`memory.record/1`). It contains only opaque references and bounded metadata and is re-derivable from the record.
+│
+│ -`admit_memory_write` fails closed with typed `MemoryDenialReason` values: working memory is never retainable, consent and bounded expiry are mandatory, owner/tenant must equal the authenticated `Principal`, provenance must be known, non-credential, owner-consistent and policy-compatible, and credential-classified records are refused. `admit_memory_query` denies missing, expired, foreign or non-covering scope grants and any non-keyword strategy, because no authorized embedding route exists in this unit.
+│ +### Host-bound authority
+│ +
+│ +Privileged admission outcomes are never decided by the request itself. `admit_memory_write` requires a host-bound `RetentionAuthority` whose `authorize_retention(record)` is called with the exact record; `admit_memory_query` requires a host-bound `ScopeAuthority` whose `authorize_scope(query, grant)` is called with the exact query and grant. Passing no authority refuses the privileged case: a caller-declared `EXPLICIT_OPT_IN` or a caller-constructed grant cannot authorize itself. Owner-scoped keyword queries remain authority-free.
+│ +
+│ +`admit_memory_write` fails closed with typed `MemoryDenialReason` values: working memory is never retainable; consent and bounded expiry are mandatory; owner/tenant must equal the authenticated `Principal`; the retention policy must match the principal's policy reference and live version; provenance must be known, owner-consistent and policy-compatible; record timestamps must not be in the future; the record's sensitivity may not understate (`CLASSIFICATION_DOWNGRADED`) the provenance classification; and the record's expiry may not extend the source lineage's expiry. Credential-classified records are refused. `admit_memory_query` denies missing, expired, foreign, non-covering or policy-mismatched scope grants, any non-keyword strategy (no authorized embedding route exists in this unit), and any grant the bound authority does not approve.
+│
+│  Denials are deterministic and never echo content, references or credentials.
+│
+│ src/yantra/memory/__init__.py
+│ @@ -15,7 +15,9 @@
+│  * records never embed raw content, provider reasoning or credentials, only
+│    opaque references and bounded metadata;
+│  * retrieval defaults to bounded keyword search over the caller's own scope and
+│ -  requires an explicit, unexpired grant for any broader scope;
+│ +  requires an explicit, unexpired grant plus a host-bound authority for any
+│ +  broader scope; a record's own consent flag never authorizes retention without
+│ +  the host-bound retention authority;
+│  * immutable record digests are derived from the canonical JSON encoding so a
+│    stored reference can be re-verified without trusting the caller.
+│  """
+Repaired the admission authority layer. No commit, stage, push, deploy, credential or network access.
+
+Changed files
+  src/yantra/memory/admission.py        RetentionAuthority / ScopeAuthority protocols; policy-ref+version checks; classification-downgrade, source-expiry-extension and future-timestamp denials; host authority required for consent and broader scope
+  src/yantra/memory/__init__.py         exports RetentionAuthority / ScopeAuthority; docstring updated
+  tests/unit/test_v1_memory_contract.py 23 focused tests (was 17)
+  docs/architecture/memory-engine.md    host-bound authority and new denial rules documented
+  (src/yantra/memory/contracts.py unchanged this round)
+
+What the gate now enforces
+  - A record's `EXPLICIT_OPT_IN` is necessary but not sufficient: `admit_memory_write` calls `RetentionAuthority.authorize_retention(exact_record)`; absent or denying authority yields CONSENT_UNAUTHORIZED even when the record says consent.
+  - A caller-supplied `MemoryScopeGrant` is never self-authorizing: `ScopeAuthority.authorize_scope(exact_query, exact_grant)` must approve; absent/denying yields SCOPE_UNAUTHORIZED. Owner-scoped keyword queries still need no authority.
+  - `RetentionPolicy.policy_ref` must equal `Principal.policy_ref` and `policy_version` must equal the live version (POLICY_REF_MISMATCH / POLICY_VERSION_MISMATCH); the grant's policy ref/version are checked the same way.
+  - Record sensitivity may not rank below `provenance.classification` (CLASSIFICATION_DOWNGRADED), so credential provenance cannot be relabelled ordinary; credential sensitivity is still refused.
+  - Record expiry may not exceed `provenance.expires_at` (EXPIRY_EXCEEDS_SOURCE); expired sources still yield EXPIRED.
+  - `created_at` / `updated_at` after the trusted `now` yield FUTURE_TIMESTAMP.
+  - Existing owner/tenant/provenance/working-memory/ref-limit/keyword-bounds behaviour preserved.
+
+Verification actually run
+  uv run --no-sync pytest tests/unit/test_v1_memory_contract.py -q   -> 23 passed
+  uv run --no-sync ruff check src/yantra/memory tests/unit/test_v1_memory_contract.py -> All checks passed
+  uv run --no-sync ruff format --check ... -> 4 files already formatted
+  uv run --no-sync pyright src/yantra/memory -> 0 errors, 0 warnings
+  grep for yantra.storage / yantra.providers / embedding() in src/yantra/memory -> no matches
+
+Red-first coverage added
+  caller-declared consent with no authority denied; denying authority denied and receives the exact record; exact approved record passes; caller-constructed grant with no authority denied; denying scope authority receives the exact (query, grant); approved grant passes; stale retention policy ref/version fail; credential provenance relabelled ordinary fails; expiry beyond source expiry fails; future timestamps fail; owner-scoped keyword read still passes authority-free.
+
+Limitations / assumptions
+  - The protocols define the contract only; the host must bind an object that genuinely represents authenticated consent/grant. Structural checks can never prove that by themselves.
+  - The write authority is consulted whenever consent is declared, even if other checks already fail, so failures never short-circuit the host's decision. Decisions still fail closed.
+  - Grant lifetime has no separate maximum here beyond "not expired"; bounding issuance is left to the host authority.
+  - Provenance has no write-timestamp field, so FUTURE_TIMESTAMP covers record timestamps only.
+  - No storage, index, embeddings or implicit persistence introduced.
+
+LANE NOTES
+  - Other P06 lanes have since staged context files and modified skill-engine.md/context-engine.md; I did not touch them. `src/yantra/memory/` and its test remain untracked, memory-engine.md modified, dream_build.md/PROGRESS.md untouched.
+  - Whole-repo pyright still reports the three known errors in untracked src/yantra/skills/manifest.py; scoped pyright on src/yantra/memory is clean.
+  - Recommended next step for this lane remains host composition of a real authority adapter (and later owner-scoped keyword search); do not treat the example authorities as production trust.
+
+session_id: local-03b6b41aaf155b81f47b7647b8259d33e3ddd434c46ac44155d4bc6c1e82cb81
+EXIT=0

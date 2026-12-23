@@ -1,0 +1,351 @@
+ds: lane 'p02-owned-provider-r20261130' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p02-owned-provider-r20261130.md
+│ src/yantra/providers/lazy.py
+│ @@ -0,0 +1,246 @@
+│ +"""Lazy provider adapter backed by the keyed resource pool.
+│ +
+│ +The adapter is cheap registry metadata: constructing it performs no I/O and creates no provider
+│ +client. It declares its configured capabilities immediately and only resolves the real provider
+│ +after the host admits a request and the keyed pool grants a lease (approved specification
+│ +§2.4–§2.6). The host owns the adapter, its factory, its closer and the admission context, and it
+│ +is responsible for calling :meth:`LazyProviderAdapter.shutdown` or
+│ +:meth:`LazyProviderAdapter.evict_idle`.
+│ +
+│ +This module imports no optional provider transport and never reads credentials. The
+│ +``ResourceKey`` carries only an opaque account reference, trust domain, transport and
+│ +configuration version, so no raw secret can reach the pool or its diagnostics.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import time
+│ +from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+│ +from contextlib import AbstractAsyncContextManager
+│ +from typing import cast
+│ +
+│ +from yantra.core.contracts import ProviderCapabilities
+│ +from yantra.core.errors import ProviderError, UnsupportedCapabilityError, YantraError
+│ +from yantra.providers.base import (
+│ +    ModelProvider,
+│ +    ModelRequest,
+│ +    ModelResponse,
+│ +    ModelStreamEvent,
+│ +    StreamingModelProvider,
+│ +)
+│ +from yantra.runtime.resources import (
+│ +    DEFAULT_CLOSE_TIMEOUT,
+│ +    DEFAULT_IDLE_TIMEOUT,
+│ +    DEFAULT_INITIALIZATION_TIMEOUT,
+│ +    DEFAULT_RETRY_COOLDOWN,
+│ +    ResourceError,
+│ +    ResourceKey,
+│ +    ResourceLease,
+│ +    ResourcePool,
+│ +    ResourceState,
+│ +    ShutdownReport,
+│ +)
+│ +
+│ +__all__ = ["LazyProviderAdapter", "build_resource_key"]
+│ +
+│ +ResourceContext = Callable[[], AbstractAsyncContextManager[None]]
+│ +ProviderFactory = Callable[[ResourceKey], Awaitable[ModelProvider]]
+│ +ProviderCloser = Callable[[ModelProvider], Awaitable[None]]
+│ +
+│ +MAX_KEY_FIELD_LENGTH = 128
+│ +
+│ +
+│ +def build_resource_key(
+│ +    *,
+│ +    account_ref: str,
+│ +    trust_domain: str,
+│ +    transport: str,
+│ +    config_version: str,
+│ +) -> ResourceKey:
+│ +    """Build a bounded resource key from non-secret identity fields.
+│ +
+│ +    Lengths are capped so an accidental raw token or credential blob cannot silently become part
+│ +    of a pool key. Values must already be opaque references supplied by host configuration.
+│ +    """
+│ +
+│ +    key = ResourceKey(
+│ +        account_ref=account_ref,
+│ +        trust_domain=trust_domain,
+│ +        transport=transport,
+│ +        config_version=config_version,
+│ +    )
+│ +    _require_bounded_key(key)
+│ +    return key
+│ +
+│ +
+│ +def _require_bounded_key(key: ResourceKey) -> None:
+│ +    for name in ("account_ref", "trust_domain", "transport", "config_version"):
+│ +        value = getattr(key, name)
+│ … omitted 168 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_lazy_provider.py
+│ @@ -0,0 +1,380 @@
+│ +"""P02 tests: lazy provider activation through the registry, gateway and engine.
+│ +
+│ +Everything is deterministic and offline. The factory, closer and admission contexts are
+│ +instrumented doubles, so the assertions cover single-flight creation, exactly-one startup
+│ +reservation, lease release on cancellation and host-owned shutdown.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from typing import Any
+│ +from uuid import uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│ +from yantra.core.errors import ProviderError, UnsupportedCapabilityError
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.core.states import RunState
+│ +from yantra.providers.base import (
+│ +    FinishReason,
+│ +    ModelRequest,
+│ +    ModelResponse,
+│ +    ModelStreamEvent,
+│ +    ModelStreamEventType,
+│ +)
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.lazy import LazyProviderAdapter, build_resource_key
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.runtime import AgentExecutionEngine, AgentRunConfig
+│ +from yantra.runtime.resources import ResourceKey, ResourceState
+│ +from yantra.tools import ToolRegistry
+│ +
+│ +PROVIDER_ID = "lazy-test"
+│ +CAPABILITIES = ProviderCapabilities(
+│ +    tool_calling=True,
+│ +    streaming=True,
+│ +    token_usage=True,
+│ +    cancellation=True,
+│ +)
+│ +KEY = ResourceKey(
+│ +    account_ref="account-ref-opaque",
+│ +    trust_domain="local",
+│ +    transport="https",
+│ +    config_version="cfg-1",
+│ +)
+│ +
+│ +
+│ +def user_message(text: str) -> Message:
+│ +    return Message(role=MessageRole.USER, content=(TextContent(text=text),))
+│ +
+│ +
+│ +def request_for(text: str = "hello") -> ModelRequest:
+│ +    return ModelRequest(model_id=f"{PROVIDER_ID}/model", messages=(user_message(text),))
+│ +
+│ +
+│ +class Gate:
+│ +    """Instrumented async context manager counting entries and exits."""
+│ +
+│ +    def __init__(self) -> None:
+│ +        self.entered = 0
+│ +        self.exited = 0
+│ +        self.active = 0
+│ +        self.peak = 0
+│ +
+│ +    def __call__(self) -> Gate:
+│ +        return self
+│ +
+│ +    async def __aenter__(self) -> None:
+│ +        self.active += 1
+│ +        self.entered += 1
+│ +        self.peak = max(self.peak, self.active)
+│ +
+│ +    async def __aexit__(self, *_: object) -> None:
+│ +        self.active -= 1
+│ +        self.exited += 1
+│ +
+│ +
+│ … omitted 302 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/providers/lazy.py
+│ @@ -109,7 +109,7 @@
+│          idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
+│          clock: Callable[[], float] = time.monotonic,
+│      ) -> None:
+│ -        if not isinstance(provider_id, str) or not provider_id.strip():
+│ +        if not isinstance(provider_id, str) or not provider_id.strip():  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise ValueError("provider_id must be a non-empty string")
+│          if not isinstance(capabilities, ProviderCapabilities):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise TypeError("capabilities must be a ProviderCapabilities model")
+│ tests/unit/test_v1_lazy_provider.py
+│ @@ -298,8 +298,7 @@
+│      assert report.closed == (KEY,)
+│      assert report.unresolved == ()
+│      assert closer.calls == 1
+│ -    adapter_release = asyncio.get_running_loop()
+│ -    assert adapter_release.is_running()
+│ +    assert adapter.snapshot() == {}
+│
+│
+│  @pytest.mark.asyncio
+│ tests/unit/test_v1_lazy_provider.py
+│ @@ -100,24 +100,28 @@
+│              usage=TokenUsage(input_tokens=1, output_tokens=1, total_tokens=2),
+│          )
+│
+│ -    async def stream(self, request: ModelRequest) -> Any:
+│ -        base = {
+│ -            "request_id": request.request_id,
+│ -            "provider_id": self.provider_id,
+│ -            "model_id": request.model_id,
+│ -        }
+│ -        yield ModelStreamEvent(event_type=ModelStreamEventType.RESPONSE_STARTED, **base)
+│ +    async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
+│ +        yield ModelStreamEvent(
+│ +            event_type=ModelStreamEventType.RESPONSE_STARTED,
+│ +            request_id=request.request_id,
+│ +            provider_id=self.provider_id,
+│ +            model_id=request.model_id,
+│ +        )
+│          yield ModelStreamEvent(
+│              event_type=ModelStreamEventType.TEXT_DELTA,
+│ +            request_id=request.request_id,
+│ +            provider_id=self.provider_id,
+│ +            model_id=request.model_id,
+│              text_delta="lazy",
+│ -            **base,
+│          )
+│          self.blocked.set()
+│          await self.release.wait()
+│          yield ModelStreamEvent(
+│              event_type=ModelStreamEventType.RESPONSE_COMPLETED,
+│ +            request_id=request.request_id,
+│ +            provider_id=self.provider_id,
+│ +            model_id=request.model_id,
+│              finish_reason=FinishReason.STOP,
+│ -            **base,
+│          )
+│
+│
+│ tests/unit/test_v1_lazy_provider.py
+│ @@ -8,7 +8,7 @@
+│  from __future__ import annotations
+│
+│  import asyncio
+│ -from typing import Any
+│ +from collections.abc import AsyncIterator
+│  from uuid import uuid4
+│
+│  import pytest
+│ src/yantra/providers/lazy.py
+│ @@ -77,7 +77,9 @@
+│      for name in ("account_ref", "trust_domain", "transport", "config_version"):
+│          value = getattr(key, name)
+│          if len(value) > MAX_KEY_FIELD_LENGTH:
+│ -            raise ValueError(f"resource key {name} must be at most {MAX_KEY_FIELD_LENGTH} characters")
+│ +            raise ValueError(
+│ +                f"resource key {name} must be at most {MAX_KEY_FIELD_LENGTH} characters"
+│ +            )
+│
+│
+│  class _ProviderIdentityMismatch(YantraError):
+│ docs/architecture/lazy-resource-lifecycle.md
+│ @@ -1,9 +1,10 @@
+│  # Lazy Resource Lifecycle
+│
+│ -**Status: Implemented (primitive only).** `src/yantra/runtime/resources.py` provides the keyed
+│ -single-flight factory and lease primitive required by the master specification (chapter 2.4 and
+│ -2.6). It is not yet wired into provider transports, the agent engine or the scheduler; those
+│ -owners adopt it in later work. Tests: `tests/unit/test_v1_lazy_resources.py`.
+│ +**Status: Implemented.** `src/yantra/runtime/resources.py` provides the keyed single-flight
+│ +factory and lease primitive required by the master specification (chapter 2.4 and 2.6), and
+│ +`src/yantra/providers/lazy.py` wires it into the provider contract. Provider transports are not
+│ +bound to a concrete network client yet; the host injects the factory. Tests:
+│ +`tests/unit/test_v1_lazy_resources.py` and `tests/unit/test_v1_lazy_provider.py`.
+│
+│  ## Purpose
+│
+│ docs/architecture/lazy-resource-lifecycle.md
+│ @@ -63,6 +63,49 @@
+│  All durations must be finite. `initialization_timeout`, `close_timeout` must be positive;
+│  `retry_cooldown`, `idle_timeout` and the `shutdown(drain_timeout, settle_timeout)` arguments must
+│  be non-negative. `None` disables idle eviction only.
+│ +
+│ +## Lazy provider adapter
+│ +
+│ +`src/yantra/providers/lazy.py` exposes `LazyProviderAdapter`, a provider-contract proxy the host
+│ +can register like any eager adapter:
+│ +
+│ +```python
+│ +adapter = LazyProviderAdapter(
+│ +    provider_id="opencode",
+│ +    capabilities=declared_capabilities,   # served before activation
+│ +    key=build_resource_key(                # opaque, bounded, no raw credentials
+│ +        account_ref="account-ref-7", trust_domain="local",
+│ +        transport="https", config_version="cfg-1",
+│ +    ),
+│ +    factory=create_provider,               # Callable[[ResourceKey], Awaitable[ModelProvider]]
+│ +    close=close_provider,                  # Callable[[ModelProvider], Awaitable[None]]
+│ +    admission=admission_scope,             # per-request async context manager
+│ +    capacity=initialization_scope,         # optional; defaults to `admission`
+│ +)
+│ +
+│ +registry.register(adapter, is_local=False)
+│ +response = await ModelGateway(registry).complete(request)   # activates here, once
+│ +await adapter.evict_idle()                                  # host scheduler sweep
+│ +report = await adapter.shutdown()                           # host-owned close
+│ +```
+│ +
+│ +- `provider_id` and `capabilities` are returned without activation, so registry metadata and
+│ +  capability checks stay cheap.
+│ +- `complete` and `stream` enter the admission context, acquire the configured `ResourceKey` lease,
+│ +  delegate to the real provider, and release the lease in `finally`. Cancelling a stream consumer
+│ +  therefore releases only that caller's lease; other leases are untouched.
+│ +- `stream` requires `capabilities.streaming is True` and a callable `stream` on the produced
+│ +  provider; otherwise `UnsupportedCapabilityError` is raised without activating anything.
+│ +- The factory output is validated before it can be cached: when its `provider_id` differs from the
+│ +  configured identity, the host closer is invoked once and a generic `ProviderError` is raised.
+│ +  The mismatched identity and closer failure are never included in the error chain.
+│ +- Pool lifecycle failures (`ResourceClosedError`, `ResourceCapacityError`,
+│ +  `ResourceInitializationError`, ...) surface as a generic `ProviderError` carrying the configured
+│ +  provider id; the pool's key and retry metadata are not exposed.
+│ +- `build_resource_key` (and the adapter constructor) reject key fields longer than
+│ +  `MAX_KEY_FIELD_LENGTH` (128) so a raw token cannot become a pool key.
+│ +- `evict_idle`, `shutdown`, `closed` and `snapshot` forward to the owned pool, so idle eviction,
+│ +  bounded shutdown and the `ShutdownReport` are reused rather than reimplemented.
+│
+│  ## Lifecycle guarantees
+│
+│ docs/architecture/lazy-resource-lifecycle.md
+│ @@ -166,7 +166,7 @@
+│  ## Known limitations
+│
+│  - Eviction is explicit (`evict_idle`); hosts must call it from their scheduler. There is no
+│ -  background sweeper.
+│ +  background sweeper, and the provider adapter does not schedule its own sweep.
+│  - The pool is process-local and does not coordinate across processes or replicas.
+│  - Cached bytes, sockets, subprocesses and threads are bounded by the host's `max_entries` and
+│    capacity gate, not measured by the pool.
+│ @@ -175,5 +175,9 @@
+│    its own reporting: the entry stays reserved until a resistant initializer settles, and a
+│    resistant closer keeps a referenced background task after the deadline. Both are reported as
+│    unresolved / failed rather than silently dropped.
+│ -- Integration with provider transports (`src/yantra/providers/http.py`) and the agent engine is
+│ -  outstanding.
+│ +- `LazyProviderAdapter` binds one configured `ResourceKey`; changing account or configuration
+│ +  requires a new adapter instance. Concrete network transports (`src/yantra/providers/http.py`)
+│ +  are still supplied by the host factory rather than selected by the adapter.
+│ +- When `capacity` is omitted it reuses the request `admission` context, matching the shared budget
+│ +  in §2.4. A host whose admission gate is not re-entrant (e.g. one execution permit) must pass a
+│ +  distinct initialization `capacity` gate to avoid nested acquisition.
+Files: `src/yantra/providers/lazy.py:1` (new `LazyProviderAdapter` + bounded `build_resource_key`), `tests/unit/test_v1_lazy_provider.py:1` (9 tests), `docs/architecture/lazy-resource-lifecycle.md:66` (adapter contract, limitations).
+
+Red/green: without `lazy.py` the new test file errors at collection; restored → 9/9 pass. Bounded run of new + lazy-resource + gateway + adapter + registry + engine-admission tests: 107 passed; full suite 423 passed.
+
+Checks: `ruff check .` clean, `ruff format --check .` clean (110 files), strict Pyright `0 errors` (uv interpreter), no network/credentials used.
+
+Behavior verified: capabilities readable pre-activation; 3 concurrent gateway calls → 1 factory call, 1 capacity entry, 3 request admissions; stream cancellation releases the only lease (`shutdown` reports `closed=(KEY,)`, no unresolved); unused adapter never creates/closes; identity mismatch closes the impostor once, returns a generic `ProviderError`, then a clean retry succeeds; host shutdown closes the owned adapter; engine run activates once and releases.
+
+Assumptions: `capacity` defaults to `admission` (per §2.4 shared budget); identity is validated inside the pool factory so invalid output is never cached, and pool errors are flattened to a cause-less `ProviderError`.
+
+Gaps: no auto idle sweep (host calls `evict_idle`); real transport wiring still host-supplied; `git status` also shows modified `engine.py`, `test_v1_engine_admission.py`, `agent-execution-engine.md`, `dream_build.md` from concurrent work — untouched by me, nothing committed.
+
+LANE NOTES: `LazyProviderAdapter` wraps `ResourcePool[ModelProvider]` with one configured `ResourceKey` and forwards `evict_idle`/`shutdown`/`snapshot`. Provider identity mismatches are caught in the pool factory (not after acquire), so the pool never caches a wrong provider. Tests use `tests/unit/test_v1_engine_admission.py` conventions for engine fixtures.
+
+session_id: local-5251806eb8d7e1f2b4208d03d1f96f8cf16dabdc7649ad3ca6bc922fb8946a5f
+EXIT=0

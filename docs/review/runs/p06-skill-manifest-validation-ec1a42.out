@@ -1,0 +1,696 @@
+FORCE lane skill-registry fresh session (new lane)
+│ src/yantra/skills/manifest.py
+│ @@ -0,0 +1,794 @@
+│ +"""Bounded, typed parsing of the versioned skill manifest (dream_build.md §10.1-10.3).
+│ +
+│ +Scope
+│ +-----
+│ +This module is the manifest half of the skill package input seam:
+│ +
+│ +* one manifest is decoded from bounded JSON bytes/text or an in-memory mapping.
+│ +  YAML/TOML and any other manifest syntax are deliberately out of scope, so the
+│ +  parser adds no dependency and cannot be tricked by an alternate grammar;
+│ +* the manifest is typed and strict: an unknown field, a duplicate JSON key, a
+│ +  wrong value type, an unsupported ``schema_version``, a malformed identifier or
+│ +  version, or an unbounded value fails the whole manifest. A package cannot
+│ +  self-assert approval, trust, grants or review state;
+│ +* every resource and instruction path is checked for absolute paths, drive and
+│ +  UNC prefixes, backslash separators, ``.``/``..`` segments, empty segments,
+│ +  alternate-data-stream colons, control characters, Windows device names,
+│ +  trailing dots/spaces and excessive length;
+│ +* the runtime compatibility range is parsed into bounded comparators and
+│ +  evaluated against an explicitly supplied runtime version. An unmet range is
+│ +  an explicit incompatible-skill error, never a silent downgrade;
+│ +* declared tool/scope/dependency fields are declarations only. Nothing here
+│ +  grants a permission, registers a tool, installs a dependency or executes
+│ +  anything;
+│ +* the manifest digest is a canonical JSON SHA-256 over the normalized fields.
+│ +  Equal manifest values produce the identical digest on every host.
+│ +
+│ +What this module deliberately does not claim
+│ +--------------------------------------------
+│ +* It does not read files, verify content bytes or compute a package digest.
+│ +  That binding lives in :mod:`yantra.skills.package`.
+│ +* It does not resolve dependencies, detect cross-package cycles or lock
+│ +  versions. It only bounds and shape-checks the declared dependency list;
+│ +  graph resolution and revocation belong to the registry.
+│ +* It does not approve, quarantine, sign or publish a skill. Review state is
+│ +  registry metadata and cannot be encoded in the package.
+│ +* Prerelease/build version suffixes are not accepted yet; versions are strict
+│ +  numeric ``MAJOR.MINOR.PATCH``. This is recorded as a limitation rather than
+│ +  guessed at.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import re
+│ +from collections.abc import Mapping
+│ +from dataclasses import dataclass
+│ +from typing import Final, cast
+│ +
+│ +from pydantic import JsonValue
+│ +
+│ +from yantra.core.errors import YantraError
+│ +from yantra.core.serialization import (
+│ +    CanonicalJSONError,
+│ +    canonical_json_digest,
+│ +    canonical_json_dumps,
+│ +    canonical_json_loads,
+│ +)
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Public constants.
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +#: The only manifest schema version this parser accepts.
+│ +SCHEMA_VERSION: Final = "1"
+│ +
+│ +#: Domain separator for the immutable manifest digest.
+│ +MANIFEST_DIGEST_SCHEMA: Final = "skill.manifest/1"
+│ +
+│ +#: Default and ceiling bounds for the raw manifest document.
+│ +DEFAULT_MANIFEST_BYTES: Final = 64 * 1024
+│ +MAX_MANIFEST_BYTES_CEILING: Final = 1024 * 1024
+│ +
+│ +#: Bounds on declared manifest collections.
+│ +MAX_RESOURCES: Final = 32
+│ +MAX_TOOL_REQUIREMENTS: Final = 32
+│ +MAX_SCOPE_REQUESTS: Final = 32
+│ +MAX_DEPENDENCIES: Final = 32
+│ +MAX_COMPATIBILITY_CLAUSES: Final = 8
+│ +
+│ … omitted 716 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/skills/package.py
+│ @@ -0,0 +1,695 @@
+│ +"""Bounded, immutable skill package input (dream_build.md §10.1-10.3).
+│ +
+│ +Scope
+│ +-----
+│ +This module binds a validated manifest to an exact, bounded, read-only file set:
+│ +
+│ +* the file set is either an explicit ``{relative path: bytes}`` mapping or a
+│ +  local directory. A directory is walked with a depth/entry bound, and every
+│ +  entry is checked with ``lstat`` semantics: a symbolic link, a junction/reparse
+│ +  point, a device, FIFO, socket or any other non-regular file fails the whole
+│ +  package. Files are opened with ``O_NOFOLLOW`` where the host provides it and
+│ +  re-checked with ``fstat`` after opening, so a swap between the check and the
+│ +  read cannot redirect the read;
+│ +* every path goes through :func:`yantra.skills.manifest.require_safe_skill_path`,
+│ +  every duplicate is rejected case-insensitively, and every file must be the
+│ +  declared instruction document or a declared resource. Undeclared files,
+│ +  declared executable content and executable payloads detected by content
+│ +  (ELF, PE, Mach-O, Java class, shebang) are refused even before size checks;
+│ +* each declared resource must be present with exactly the declared SHA-256 and,
+│ +  when declared, the declared size. A missing, extra, altered or renamed byte
+│ +  set is an integrity failure, never a partial load;
+│ +* per-file, per-instruction, aggregate byte, file-count and resource-count
+│ +  bounds are explicit and ceiling-checked, so a manifest cannot request an
+│ +  unbounded read;
+│ +* the package digest is a canonical JSON SHA-256 over the manifest digest and
+│ +  the sorted ``(path, media_type, sha256, size)`` of the instruction document
+│ +  and every resource. Identical input bytes and an identical manifest produce
+│ +  the identical digest regardless of mapping insertion order or filesystem
+│ +  metadata.
+│ +
+│ +Trust boundary
+│ +--------------
+│ +Instruction text and resource content are lower-trust context. They are
+│ +returned as inert bytes; nothing here parses, evaluates, imports or executes
+│ +them, and nothing here grants a tool, scope or permission. Declarations in the
+│ +manifest stay requirements for the registry to evaluate. Approval and
+│ +revocation are registry state and cannot be asserted by a package.
+│ +
+│ +What this module deliberately does not claim
+│ +--------------------------------------------
+│ +* Archives are never opened or extracted. A ZIP/TAR file is an ordinary file
+│ +  and is rejected as an undeclared resource or unsupported media type; there is
+│ +  no expansion rule to bound because expansion is out of scope.
+│ +* Windows and non-POSIX hosts are not verified here. The path and file checks
+│ +  are written to fail closed, but no Windows parity evidence is claimed.
+│ +* Blocking. Directory reads are synchronous; call from a worker thread.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hmac
+│ +import os
+│ +import stat
+│ +from collections.abc import Mapping
+│ +from dataclasses import dataclass
+│ +from pathlib import Path
+│ +from typing import Final, cast
+│ +
+│ +from pydantic import JsonValue
+│ +
+│ +from yantra.core.serialization import (
+│ +    CanonicalJSONError,
+│ +    canonical_json_digest,
+│ +)
+│ +from yantra.skills.manifest import (
+│ +    SkillError,
+│ +    SkillManifest,
+│ +    SkillManifestInvalidError,
+│ +    SkillRuntimeIncompatibleError,
+│ +    is_executable_suffix,
+│ +    looks_like_executable_payload,
+│ +    parse_runtime_version,
+│ +    require_manifest_integrity,
+│ +    require_safe_skill_path,
+│ +)
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Public constants.
+│ … omitted 617 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/skills/manifest.py
+│ @@ -370,7 +370,7 @@
+│      )
+│
+│
+│ -def require_manifest_integrity(manifest: SkillManifest) -> SkillManifest:
+│ +def require_manifest_integrity(manifest: object) -> SkillManifest:
+│      """Return ``manifest`` when its digest matches its fields."""
+│      if not isinstance(manifest, SkillManifest):
+│          raise SkillManifestInvalidError("manifest must be a SkillManifest")
+│ src/yantra/skills/manifest.py
+│ @@ -504,7 +504,7 @@
+│          )
+│      if not isinstance(document, Mapping):
+│          raise SkillManifestInvalidError("the skill manifest must be a JSON object")
+│ -    mapping = cast("Mapping[str, JsonValue]", document)
+│ +    mapping = _string_keyed(cast("Mapping[object, object]", document))
+│      if isinstance(raw, Mapping):
+│          try:
+│              canonical_json_dumps(mapping, schema_version=SCHEMA_VERSION, max_bytes=max_bytes)
+│ @@ -512,10 +512,16 @@
+│              raise SkillManifestInvalidError(
+│                  "the skill manifest is not bounded canonical JSON"
+│              ) from None
+│ -    fields = dict(mapping)
+│ -    for key in fields:
+│ +    return mapping
+│ +
+│ +
+│ +def _string_keyed(document: Mapping[object, object]) -> dict[str, JsonValue]:
+│ +    """Copy a mapping after requiring string keys, preserving insertion order."""
+│ +    fields: dict[str, JsonValue] = {}
+│ +    for key, value in document.items():
+│          if not isinstance(key, str):
+│              raise SkillManifestInvalidError("the skill manifest keys must be strings")
+│ +        fields[key] = cast("JsonValue", value)
+│      return fields
+│
+│
+│ src/yantra/skills/package.py
+│ @@ -48,6 +48,7 @@
+│
+│  from __future__ import annotations
+│
+│ +import hashlib
+│  import hmac
+│  import os
+│  import stat
+│ src/yantra/skills/package.py
+│ @@ -311,7 +311,7 @@
+│      source: Mapping[str, bytes] | str | os.PathLike[str],
+│      *,
+│      runtime_version: str,
+│ -    expected_digest: str,
+│ +    expected_digest: object,
+│      limits: SkillPackageLimits | None = None,
+│  ) -> SkillPackage:
+│      """Reload a package and require its digest to equal ``expected_digest``.
+│ src/yantra/skills/package.py
+│ @@ -351,7 +351,7 @@
+│      return _normalize_files(root, _require_limits(limits))
+│
+│
+│ -def package_digest(package: SkillPackage) -> str:
+│ +def package_digest(package: object) -> str:
+│      """Return the canonical digest over a package's manifest and exact files."""
+│      if not isinstance(package, SkillPackage):
+│          raise SkillPackageInvalidError("package must be a SkillPackage")
+│ src/yantra/skills/package.py
+│ @@ -410,11 +410,7 @@
+│  ) -> dict[str, bytes]:
+│      if isinstance(source, Mapping):
+│          return _normalize_mapping(cast("Mapping[object, object]", source), limits)
+│ -    if isinstance(source, (str, os.PathLike)):
+│ -        return _read_directory(source, limits)
+│ -    raise SkillPackageInvalidError(
+│ -        "the skill package source must be a path mapping or a directory"
+│ -    )
+│ +    return _read_directory(source, limits)
+│
+│
+│  def _normalize_mapping(
+│ src/yantra/skills/package.py
+│ @@ -226,7 +226,7 @@
+│      returned. Blocking.
+│      """
+│      effective = _require_limits(limits)
+│ -    checked_manifest = _require_manifest(manifest, effective)
+│ +    checked_manifest = _require_manifest(manifest)
+│      runtime = _require_runtime_version(runtime_version)
+│      if not checked_manifest.compatibility.contains(runtime):
+│          raise SkillRuntimeIncompatibleError(
+│ src/yantra/skills/package.py
+│ @@ -586,12 +586,7 @@
+│      return value
+│
+│
+│ -def _require_manifest(
+│ -    value: object, limits: SkillPackageLimits
+│ -) -> SkillManifest:
+│ -    if not isinstance(value, SkillManifest):
+│ -        raise SkillManifestInvalidError("manifest must be a SkillManifest")
+│ -    del limits
+│ +def _require_manifest(value: object) -> SkillManifest:
+│      return require_manifest_integrity(value)
+│
+│
+│ src/yantra/skills/package.py
+│ @@ -652,8 +652,6 @@
+│
+│
+│  def _sha256(data: bytes) -> str:
+│ -    import hashlib
+│ -
+│      return hashlib.sha256(data).hexdigest()
+│
+│
+│ src/yantra/skills/manifest.py
+│ @@ -504,8 +504,7 @@
+│          )
+│      if not isinstance(document, Mapping):
+│          raise SkillManifestInvalidError("the skill manifest must be a JSON object")
+│ -    mapping = _string_keyed(cast("Mapping[object, object]", document))
+│ -    if isinstance(raw, Mapping):
+│ +    mapping = _string_keyed(cast("Mapping[object, object]", document))    if isinstance(raw, Mapping):
+│          try:
+│              canonical_json_dumps(mapping, schema_version=SCHEMA_VERSION, max_bytes=max_bytes)
+│          except CanonicalJSONError:
+│ src/yantra/skills/manifest.py
+│ @@ -504,7 +504,8 @@
+│          )
+│      if not isinstance(document, Mapping):
+│          raise SkillManifestInvalidError("the skill manifest must be a JSON object")
+│ -    mapping = _string_keyed(cast("Mapping[object, object]", document))    if isinstance(raw, Mapping):
+│ +    mapping = _string_keyed(cast("Mapping[object, object]", document))
+│ +    if isinstance(raw, Mapping):
+│          try:
+│              canonical_json_dumps(mapping, schema_version=SCHEMA_VERSION, max_bytes=max_bytes)
+│          except CanonicalJSONError:
+│ src/yantra/skills/manifest.py
+│ @@ -728,7 +728,9 @@
+│      if value is None:
+│          return None
+│      if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+│ -        raise SkillManifestInvalidError("a skill resource size_bytes must be a non-negative integer")
+│ +        raise SkillManifestInvalidError(
+│ +            "a skill resource size_bytes must be a non-negative integer"
+│ +        )
+│      if value > 1024 * 1024 * 1024:
+│          raise SkillManifestInvalidError("a skill resource size_bytes exceeds the supported bound")
+│      return value
+│ src/yantra/skills/manifest.py
+│ @@ -486,28 +486,25 @@
+│
+│  def _decode_document(raw: object, max_bytes: int) -> dict[str, JsonValue]:
+│      """Decode bounded JSON into a string-keyed object."""
+│ -    document: object
+│      if isinstance(raw, (bytes, str)):
+│          try:
+│ -            document = canonical_json_loads(raw, max_bytes=max_bytes)
+│ +            loaded = canonical_json_loads(raw, max_bytes=max_bytes)
+│          except CanonicalJSONError:
+│              raise SkillManifestInvalidError(
+│                  "the skill manifest is not valid bounded JSON"
+│              ) from None
+│ -    elif isinstance(raw, Mapping):
+│ -        document = raw
+│ -    else:
+│ +        if not isinstance(loaded, Mapping):
+│ +            raise SkillManifestInvalidError("the skill manifest must be a JSON object")
+│ +        return _string_keyed(cast("Mapping[object, object]", loaded))
+│ +    if not isinstance(raw, Mapping):
+│          raise SkillManifestInvalidError("the skill manifest must be a mapping, str or bytes")
+│ -    if not isinstance(document, Mapping):
+│ -        raise SkillManifestInvalidError("the skill manifest must be a JSON object")
+│ -    mapping = _string_keyed(cast("Mapping[object, object]", document))
+│ -    if isinstance(raw, Mapping):
+│ -        try:
+│ -            canonical_json_dumps(mapping, schema_version=SCHEMA_VERSION, max_bytes=max_bytes)
+│ -        except CanonicalJSONError:
+│ -            raise SkillManifestInvalidError(
+│ -                "the skill manifest is not bounded canonical JSON"
+│ -            ) from None
+│ +    mapping = _string_keyed(cast("Mapping[object, object]", raw))
+│ +    try:
+│ +        canonical_json_dumps(mapping, schema_version=SCHEMA_VERSION, max_bytes=max_bytes)
+│ +    except CanonicalJSONError:
+│ +        raise SkillManifestInvalidError(
+│ +            "the skill manifest is not bounded canonical JSON"
+│ +        ) from None
+│      return mapping
+│
+│
+│ src/yantra/skills/__init__.py
+│ @@ -0,0 +1,103 @@
+│ +"""Bounded skill package input: typed manifest parsing and immutable file binding."""
+│ +
+│ +from yantra.skills.manifest import (
+│ +    DEFAULT_MANIFEST_BYTES,
+│ +    EXECUTABLE_SUFFIXES,
+│ +    MANIFEST_DIGEST_SCHEMA,
+│ +    MAX_COMPATIBILITY_CLAUSES,
+│ +    MAX_DEPENDENCIES,
+│ +    MAX_MANIFEST_BYTES_CEILING,
+│ +    MAX_PATH_LENGTH,
+│ +    MAX_RESOURCES,
+│ +    PROVENANCE_VALUES,
+│ +    SCHEMA_VERSION,
+│ +    RuntimeRange,
+│ +    SkillDependency,
+│ +    SkillError,
+│ +    SkillManifest,
+│ +    SkillManifestError,
+│ +    SkillManifestInvalidError,
+│ +    SkillManifestUnsupportedError,
+│ +    SkillResource,
+│ +    SkillRuntimeIncompatibleError,
+│ +    is_executable_suffix,
+│ +    looks_like_executable_payload,
+│ +    manifest_digest,
+│ +    parse_runtime_version,
+│ +    parse_skill_manifest,
+│ +    require_manifest_integrity,
+│ +    require_safe_media_type,
+│ +    require_safe_skill_path,
+│ +)
+│ +from yantra.skills.package import (
+│ +    DEFAULT_MAX_FILES,
+│ +    DEFAULT_MAX_FILE_BYTES,
+│ +    DEFAULT_MAX_INSTRUCTIONS_BYTES,
+│ +    DEFAULT_MAX_MANIFEST_BYTES,
+│ +    DEFAULT_MAX_RESOURCES,
+│ +    DEFAULT_MAX_TOTAL_BYTES,
+│ +    INSTRUCTION_MEDIA_TYPE,
+│ +    MAX_DIRECTORY_DEPTH,
+│ +    PACKAGE_DIGEST_SCHEMA,
+│ +    SkillFile,
+│ +    SkillPackage,
+│ +    SkillPackageError,
+│ +    SkillPackageIntegrityError,
+│ +    SkillPackageInvalidError,
+│ +    SkillPackageLimitExceededError,
+│ +    SkillPackageLimits,
+│ +    load_skill_package,
+│ +    package_digest,
+│ +    read_skill_package_directory,
+│ +    verify_skill_package,
+│ +)
+│ +
+│ +__all__ = [
+│ +    "DEFAULT_MANIFEST_BYTES",
+│ +    "DEFAULT_MAX_FILES",
+│ +    "DEFAULT_MAX_FILE_BYTES",
+│ +    "DEFAULT_MAX_INSTRUCTIONS_BYTES",
+│ +    "DEFAULT_MAX_MANIFEST_BYTES",
+│ +    "DEFAULT_MAX_RESOURCES",
+│ +    "DEFAULT_MAX_TOTAL_BYTES",
+│ +    "EXECUTABLE_SUFFIXES",
+│ +    "INSTRUCTION_MEDIA_TYPE",
+│ +    "MANIFEST_DIGEST_SCHEMA",
+│ +    "MAX_COMPATIBILITY_CLAUSES",
+│ +    "MAX_DEPENDENCIES",
+│ +    "MAX_DIRECTORY_DEPTH",
+│ +    "MAX_MANIFEST_BYTES_CEILING",
+│ +    "MAX_PATH_LENGTH",
+│ +    "MAX_RESOURCES",
+│ +    "PACKAGE_DIGEST_SCHEMA",
+│ +    "PROVENANCE_VALUES",
+│ +    "SCHEMA_VERSION",
+│ +    "RuntimeRange",
+│ +    "SkillDependency",
+│ +    "SkillError",
+│ +    "SkillFile",
+│ … omitted 25 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_skill_manifest.py
+│ @@ -0,0 +1,564 @@
+│ +"""Focused tests for bounded, immutable skill package input (dream_build.md §10.1-10.3).
+│ +
+│ +Every package is built in memory or under a temporary directory. No registry,
+│ +network, credential, runtime integration or execution path is touched, and no
+│ +Windows parity evidence is claimed.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import json
+│ +import os
+│ +from collections.abc import Mapping
+│ +from dataclasses import replace
+│ +from pathlib import Path
+│ +from typing import Any
+│ +
+│ +import pytest
+│ +
+│ +from yantra.skills import (
+│ +    MANIFEST_DIGEST_SCHEMA,
+│ +    PACKAGE_DIGEST_SCHEMA,
+│ +    SCHEMA_VERSION,
+│ +    SkillManifest,
+│ +    SkillManifestInvalidError,
+│ +    SkillManifestUnsupportedError,
+│ +    SkillPackageIntegrityError,
+│ +    SkillPackageInvalidError,
+│ +    SkillPackageLimitExceededError,
+│ +    SkillPackageLimits,
+│ +    SkillRuntimeIncompatibleError,
+│ +    load_skill_package,
+│ +    manifest_digest,
+│ +    package_digest,
+│ +    parse_skill_manifest,
+│ +    read_skill_package_directory,
+│ +    require_safe_skill_path,
+│ +    verify_skill_package,
+│ +)
+│ +
+│ +INSTRUCTIONS = b"# Repository review\n\nRead the diff and report evidence.\n"
+│ +CHECKLIST = b"- [ ] tests pass\n- [ ] lint clean\n"
+│ +TEMPLATE = b"# Template\n\nUse bounded sections.\n"
+│ +INSTRUCTIONS_SHA = hashlib.sha256(INSTRUCTIONS).hexdigest()
+│ +CHECKLIST_SHA = hashlib.sha256(CHECKLIST).hexdigest()
+│ +TEMPLATE_SHA = hashlib.sha256(TEMPLATE).hexdigest()
+│ +
+│ +EXECUTABLE_ELF = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 56
+│ +SHEBANG_SCRIPT = b"#!/bin/sh\necho hello\n"
+│ +
+│ +
+│ +def _manifest_document(**overrides: Any) -> dict[str, Any]:
+│ +    document: dict[str, Any] = {
+│ +        "schema_version": SCHEMA_VERSION,
+│ +        "skill_id": "repository-review",
+│ +        "version": "1.0.0",
+│ +        "runtime_compatibility": ">=1.0,<2",
+│ +        "instructions": "SKILL.md",
+│ +        "resources": [
+│ +            {
+│ +                "path": "checklist.md",
+│ +                "media_type": "text/markdown",
+│ +                "sha256": CHECKLIST_SHA,
+│ +                "size_bytes": len(CHECKLIST),
+│ +            }
+│ +        ],
+│ +        "requires_tools": ["workspace.read", "workspace.test"],
+│ +        "requested_scopes": ["workspace.read", "workspace.test"],
+│ +        "dependencies": [],
+│ +        "provenance": "local",
+│ +    }
+│ +    document.update(overrides)
+│ +    return document
+│ +
+│ +
+│ +def _manifest(**overrides: Any) -> SkillManifest:
+│ +    return parse_skill_manifest(_manifest_document(**overrides))
+│ +
+│ … omitted 486 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/skills/manifest.py
+│ @@ -499,8 +499,10 @@
+│      if not isinstance(raw, Mapping):
+│          raise SkillManifestInvalidError("the skill manifest must be a mapping, str or bytes")
+│      mapping = _string_keyed(cast("Mapping[object, object]", raw))
+│ +    declared = mapping.get("schema_version")
+│ +    validation_version = declared if isinstance(declared, str) else SCHEMA_VERSION
+│      try:
+│ -        canonical_json_dumps(mapping, schema_version=SCHEMA_VERSION, max_bytes=max_bytes)
+│ +        canonical_json_dumps(mapping, schema_version=validation_version, max_bytes=max_bytes)
+│      except CanonicalJSONError:
+│          raise SkillManifestInvalidError(
+│              "the skill manifest is not bounded canonical JSON"
+│ tests/unit/test_v1_skill_manifest.py
+│ @@ -166,7 +166,14 @@
+│
+│
+│  def test_manifest_rejects_invalid_compatibility_ranges() -> None:
+│ -    for value in ("", ">=1.0,", "1.0", ">=1.0,||", "~=1.0", ">=1.0,<2,>1,<=3,!=1.5,==1.2,>1,<9"):
+│ +    for value in (
+│ +        "",
+│ +        ">=1.0,",
+│ +        "1.0",
+│ +        ">=1.0,||",
+│ +        "~=1.0",
+│ +        ">=1.0,<2,>1,<=3,!=1.5,==1.2,>1,<9,==1.0",
+│ +    ):
+│          with pytest.raises(SkillManifestInvalidError):
+│              _manifest(runtime_compatibility=value)
+│
+│ tests/unit/test_v1_skill_manifest.py
+│ @@ -300,8 +300,14 @@
+│      original = load_skill_package(manifest, _files(), runtime_version="1.0.0")
+│      changed = dict(_files())
+│      changed["SKILL.md"] = INSTRUCTIONS + b"extra\n"
+│ +    altered = load_skill_package(manifest, changed, runtime_version="1.0.0")
+│ +    assert altered.package_digest != original.package_digest
+│      with pytest.raises(SkillPackageIntegrityError):
+│ -        load_skill_package(manifest, changed, runtime_version="1.0.0")
+│ +        load_skill_package(
+│ +            manifest,
+│ +            {"SKILL.md": INSTRUCTIONS, "checklist.md": CHECKLIST + b"x"},
+│ +            runtime_version="1.0.0",
+│ +        )
+│
+│      other_manifest = parse_skill_manifest(
+│          _manifest_document(
+│ tests/unit/test_v1_skill_manifest.py
+│ @@ -490,13 +490,14 @@
+│
+│
+│  def test_limits_reject_out_of_range_values() -> None:
+│ +    for kwargs in ({"max_files": 0}, {"max_files": 10_000}):
+│ +        with pytest.raises(SkillPackageLimitExceededError):
+│ +            SkillPackageLimits(**kwargs)
+│      for kwargs in (
+│ -        {"max_files": 0},
+│ -        {"max_files": 10_000},
+│          {"max_total_bytes": 1024, "max_file_bytes": 2048},
+│          {"max_instructions_bytes": 4096, "max_file_bytes": 1024},
+│      ):
+│ -        with pytest.raises(SkillPackageLimitExceededError):
+│ +        with pytest.raises(SkillPackageInvalidError):
+│              SkillPackageLimits(**kwargs)
+│
+│
+│ docs/architecture/skill-engine.md
+│ @@ -14,3 +14,41 @@
+│  ```
+│
+│  Manifest schema and `SKILL.md` convention are specified in [skill manifest](../specifications/skill-manifest.md). Executable code is not permitted by default. AI-generated skill candidates require human review; learning never escalates privileges or publishes automatically. See [skill security](../security/skill-security.md).
+│ +
+│ +## Package input seam (implemented)
+│ +
+│ +`yantra.skills` implements the package-input stage only: validated manifest parsing plus immutable binding of the declared instruction document and resources. Registry approval, dependency resolution, revocation and context compilation are not implemented here.
+│ +
+│ +### Manifest
+│ +
+│ +`parse_skill_manifest` accepts bounded JSON text/bytes or an in-memory mapping and returns a typed `SkillManifest`. YAML/TOML are not parsed; a YAML manifest must be converted to JSON before it reaches this seam, so no alternate grammar is trusted. Validation is strict:
+│ +
+│ +- `schema_version` must be `"1"`; any other value is an explicit unsupported-schema error.
+│ +- Unknown fields fail the manifest. Approval, trust, grant and review fields are therefore unrepresentable; a package cannot self-assert review state.
+│ +- `skill_id`, semantic-numeric `version`, `runtime_compatibility`, `instructions` and `provenance` are required. `requires_tools`, `requested_scopes` and `dependencies` default to empty and are declarations only.
+│ +- `runtime_compatibility` is a bounded comparator list (`>=`, `<=`, `>`, `<`, `==`, `!=`; at most eight clauses) over a dotted runtime version. An unmet range raises an explicit incompatible-skill error.
+│ +- Dependencies must be exact numeric versions and are bounded in count; self-dependency and duplicate declarations are refused. Cross-package cycle detection and digest locking remain the registry's responsibility.
+│ +- Every resource declares a lowercase SHA-256, an allowed static media type (`text/*`, `application/json`, and small image types) and an optional exact size.
+│ +- The manifest digest is a canonical JSON SHA-256 (`skill.manifest/1`) over all normalized fields, so equal manifests digest identically on every host.
+│ +
+│ +### Paths
+│ +
+│ +`require_safe_skill_path` applies host-independent rules to every instruction, resource and package path: relative forward-slash paths only, no absolute, drive, UNC or `file:stream` form, no backslash separator, no `.`/`..`/empty segment, no control character, no Windows device name (`CON`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`, ...), no trailing dot or space, and explicit length, segment-count and segment-length bounds.
+│ +
+│ +### Package binding
+│ +
+│ +`load_skill_package` binds a manifest to either a `{relative path: bytes}` mapping or a local directory and returns `SkillPackage`:
+│ +
+│ +- Directory members are inspected with `lstat` semantics. Symbolic links, junctions/reparse points, devices, FIFOs, sockets and any other non-regular file fail the package. Files are opened with `O_NOFOLLOW` where available and re-checked with `fstat`, so a swap between check and read cannot redirect the read.
+│ +- Duplicate paths are refused case-insensitively. Every file must be the declared instruction document or a declared resource; undeclared files are refused.
+│ +- Declared executable content is refused. Executable payloads are also detected by content (ELF, PE, Mach-O, Java class, shebang) and refused even when named like a document.
+│ +- Every resource must carry exactly the declared SHA-256 and, when declared, the declared size. Missing, extra or altered bytes are integrity failures; no partial package is returned.
+│ +- The instruction document must be non-empty, NUL-free UTF-8. It and all resource content are returned as inert bytes; nothing parses, imports or executes them.
+│ +- Per-file, instruction, aggregate-byte, file-count, resource-count and manifest-size bounds are explicit and ceiling-checked (`SkillPackageLimits`).
+│ +- The package digest is a canonical JSON SHA-256 (`skill.package/1`) over the manifest digest, the instruction document and the sorted resource descriptors. Identical bytes and an identical manifest produce the identical digest regardless of mapping order or filesystem metadata. `verify_skill_package` re-derives it and requires an exact match.
+│ +
+│ +### Deliberate exclusions
+│ +
+│ +- No archive is opened or expanded. A ZIP/TAR member is an ordinary file and is refused as undeclared or by media type; there is no expansion rule to bound because expansion is out of scope.
+│ +- No executable extension, plugin registration, dependency installation, network access, tool grant or scope escalation is possible through this seam.
+│ +- Windows parity is written for but not claimed: only POSIX hosts are exercised by the current tests.
+│ src/yantra/skills/package.py
+│ @@ -331,10 +331,13 @@
+│      """Read a local package directory into a bounded relative-path mapping.
+│
+│      Symbolic links, junctions, devices, FIFOs and sockets are refused; only
+│ -    regular files under a real directory are read. The returned mapping is a
+│ -    fresh private copy. Blocking.
+│ +    regular files under a real directory are read. Executable content is
+│ +    refused here as well, so the reader cannot be used as a bypass. The
+│ +    returned mapping is a fresh private copy. Blocking.
+│      """
+│ -    return _normalize_files(root, _require_limits(limits))
+│ +    files = _normalize_files(root, _require_limits(limits))
+│ +    _require_no_executable_payloads(files)
+│ +    return files
+│
+│
+│  def package_digest(package: object) -> str:
+│ tests/unit/test_v1_skill_manifest.py
+│ @@ -512,6 +512,13 @@
+│      assert read_skill_package_directory(tmp_path) == _files()
+│
+│
+│ +def test_directory_reader_refuses_executable_content(tmp_path: Path) -> None:
+│ +    _write_package(tmp_path, _files())
+│ +    (tmp_path / "tool.py").write_bytes(b"print('hello')\n")
+│ +    with pytest.raises(SkillPackageInvalidError):
+│ +        read_skill_package_directory(tmp_path)
+│ +
+│ +
+│  # ---------------------------------------------------------------------------
+│  # Filesystem link and device rejection (POSIX primitives only).
+│  # ---------------------------------------------------------------------------
+Implemented the bounded immutable skill package input seam.
+
+Changed files (all inside scope):
+- src/yantra/skills/manifest.py (new) — strict typed manifest parser, bounded compatibility range, hostile-path validation, manifest digest.
+- src/yantra/skills/package.py (new) — bounded file-set/directory ingestion, link/device rejection, exact resource verification, package digest and re-verification.
+- src/yantra/skills/__init__.py (new) — public surface.
+- tests/unit/test_v1_skill_manifest.py (new) — 33 focused tests.
+- docs/architecture/skill-engine.md — documented the implemented seam, rules and deliberate exclusions.
+
+Contracts implemented
+- Manifest: schema_version "1" only, unknown fields rejected (so approval/trust/grant self-assertion is unrepresentable), typed ids/versions/provenance, bounded comparator range ("≥1.0,<2", max 8 clauses), exact pinned dependencies (self/duplicate rejected), resources require sha256 + allowed static media type + optional size.
+- Paths: rejects absolute, drive/UNC, backslash, ":" streams, "."/".."/empty segments, control chars, Windows device names, trailing dot/space, overlong paths; duplicates rejected case-insensitively.
+- Package: directory members checked with lstat (symlink/junction/FIFO/device/socket refused), O_NOFOLLOW + post-open fstat, executable suffixes and ELF/PE/Mach-O/class/shebang payloads refused, undeclared files refused, declared digest/size mismatches are integrity errors, instructions must be non-empty NUL-free UTF-8.
+- Bounds: per-file, instructions, aggregate bytes, file count, resource count, manifest bytes, all ceiling-checked.
+- Immutability: canonical SHA-256 digests "skill.manifest/1" and "skill.package/1"; digest identical for identical bytes across mapping order and directory vs mapping; verify_skill_package requires exact match.
+- Declarations remain requirements only: no execution, grants, dependency install or archive extraction (archives are refused as undeclared/unsupported media type).
+
+Verification actually run
+- uv run pytest tests/unit/test_v1_skill_manifest.py -q → 33 passed.
+- uv run ruff check . → All checks passed; uv run ruff format --check . → 241 files already formatted.
+- uv run pyright (whole project) → 0 errors.
+- uv run pytest -q (full suite) → 2338 passed, 6 skipped, 2 failed. Both failures are tests/unit/test_v1_memory_contract.py against the untracked src/yantra/memory module from another lane, untouched by this task.
+
+Remaining gaps
+- Manifest input is JSON (bounded canonical JSON) only; the illustrative spec example is YAML. No YAML/TOML dependency was added, so YAML conversion at the import boundary is still needed.
+- Versions are strict numeric MAJOR.MINOR.PATCH; prerelease/build suffixes are refused.
+- Cross-package dependency cycles, depth/count resolution, digest locking, approval, quarantine and revocation are not implemented here (registry stage).
+- Windows behaviour is written fail-closed but only POSIX hosts were exercised; no Windows parity claim.
+
+LANE NOTES
+- dream_build.md was already modified (approval header) before this task; left untouched. Other lanes' context/memory changes left untouched. No staging/commit/push.
+- Spec acceptance "skill requesting email delivery is denied" is a resolution/policy concern, not handled in this input seam; requested_scopes are parsed and returned as inert declarations only, so the registry must intersect them with policy and deny.
+- Directory ingestion rejects any undeclared file (including OS clutter like .DS_Store); callers should import only package files.
+
+session_id: local-85ae010a446bb29b6247f9710623d363be6041861b2af39227e0b9d5ca54d483
+EXIT=0

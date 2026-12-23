@@ -1,0 +1,671 @@
+FORCE lane retained-memory resuming local-c2a78057cb9c59d952d9243abfea5d6b582198919c95f6e65a8ba23c9f05f267
+↻ Resumed session local-c2a78057cb9c59d952d9243abfea5d6b582198919c95f6e65a8ba23c9f05f267 (1 user message, 76 total messages)
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -52,12 +52,13 @@
+│
+│  import hashlib
+│  import json
+│ +import re
+│  import sqlite3
+│  from collections.abc import Callable, Generator
+│  from contextlib import contextmanager
+│  from dataclasses import dataclass
+│  from datetime import UTC, datetime
+│ -from typing import Final, Protocol, TypeVar, cast
+│ +from typing import Final, Protocol, TypeVar, cast, runtime_checkable
+│  from uuid import UUID
+│
+│  from yantra.core.errors import StorageError
+│ @@ -81,6 +82,7 @@
+│      MAX_MEMORY_SNIPPET_BYTES,
+│      MAX_MEMORY_SNIPPET_CHARS,
+│      MAX_MEMORY_TOKEN_CHARS,
+│ +    MAX_MEMORY_TOMBSTONE_REASON_CHARS,
+│  )
+│
+│  #: Hard ceiling on one record's distinct keyword tokens; only admitted content
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -163,6 +163,30 @@
+│      """A candidate lookup request or stored candidate row is not readable."""
+│
+│      code = "memory_candidate_query_error"
+│ +
+│ +
+│ +class MemoryInvalidationUnavailableError(SQLiteMemoryError):
+│ +    """The host did not bind the trusted clock and deletion authority."""
+│ +
+│ +    code = "memory_invalidation_unavailable"
+│ +
+│ +
+│ +class MemoryInvalidationInvalidRequest(SQLiteMemoryError):
+│ +    """The invalidation identity, reason or evidence digest is malformed."""
+│ +
+│ +    code = "memory_invalidation_invalid_request"
+│ +
+│ +
+│ +class MemoryInvalidationDenied(SQLiteMemoryError):
+│ +    """No active record matched, or the host authority refused the deletion."""
+│ +
+│ +    code = "memory_invalidation_denied"
+│ +
+│ +
+│ +class MemoryInvalidationConflict(SQLiteMemoryError):
+│ +    """The id is not active or was already invalidated with other evidence."""
+│ +
+│ +    code = "memory_invalidation_conflict"
+│
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -293,6 +293,55 @@
+│
+│      def authorize_payload(self, evidence: MemoryPayloadAuthorization) -> bool:
+│          """Return ``True`` only for the exact record digest and snippet bytes."""
+│ +        ...
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class MemoryInvalidationEvidence:
+│ +    """Exact evidence the host must independently approve for one invalidation.
+│ +
+│ +    ``owner_id``/``tenant_id`` come from the bound ``Principal`` and
+│ +    ``memory_id`` plus ``record_digest`` from the committed record row, all read
+│ +    inside the writer transaction; the caller supplies only the bounded
+│ +    ``reason`` and ``evidence_digest``. The authority therefore approves one
+│ +    exact record in one exact scope for one exact deletion declaration, and a
+│ +    caller can never widen or redirect it.
+│ +    """
+│ +
+│ +    owner_id: UUID
+│ +    tenant_id: UUID
+│ +    memory_id: UUID
+│ +    record_digest: str
+│ +    reason: str
+│ +    evidence_digest: str
+│ +
+│ +
+│ +@runtime_checkable
+│ +class MemoryInvalidationAuthority(Protocol):
+│ +    """Host-owned, current authorization of one exact retained-memory deletion.
+│ +
+│ +    The host binds a source at ``SQLiteStorage.open``; the authority is sampled
+│ +    on the writer thread only after ``BEGIN IMMEDIATE`` is held, so a consent
+│ +    revoked between write and deletion is observed. ``authorize_deletion`` must
+│ +    be a bounded, local decision (no I/O and no SQLite call through the writer
+│ +    connection) and must return exactly ``True``; any other value, an exception
+│ +    or a missing authority fails the invalidation closed.
+│ +    """
+│ +
+│ +    def authorize_deletion(self, evidence: MemoryInvalidationEvidence) -> bool:
+│ +        """Return ``True`` only for the exact scope, record, reason and evidence."""
+│ +        ...
+│ +
+│ +
+│ +class MemoryInvalidationAuthoritySource(Protocol):
+│ +    """Host-owned source of the current deletion authority.
+│ +
+│ +    ``sample`` is local and bounded and is invoked on the writer thread inside
+│ +    one invalidation command, after the write lock is held.
+│ +    """
+│ +
+│ +    def sample(self) -> MemoryInvalidationAuthority:
+│ +        """Return the current trusted deletion authority for one invalidation."""
+│          ...
+│
+│
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -363,6 +363,20 @@
+│      keyword_tokens: int
+│      created_at: datetime
+│      expiry: datetime
+│ +    created: bool
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class MemoryInvalidationReceipt:
+│ +    """Committed invalidation evidence; contains no content and no payload."""
+│ +
+│ +    memory_id: UUID
+│ +    owner_id: UUID
+│ +    tenant_id: UUID
+│ +    reason: str
+│ +    evidence_digest: str
+│ +    tombstoned_at: datetime
+│ +    epoch: int
+│      created: bool
+│
+│
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -428,6 +428,26 @@
+│  def _require_record(value: object) -> MemoryRecord:
+│      if not isinstance(value, MemoryRecord):
+│          raise MemoryWriteInvalidRequest("record must be a validated MemoryRecord")
+│ +    return value
+│ +
+│ +
+│ +def _require_invalidation_id(value: object) -> UUID:
+│ +    if not isinstance(value, UUID):
+│ +        raise MemoryInvalidationInvalidRequest("memory_id must be a UUID")
+│ +    return value
+│ +
+│ +
+│ +def _require_invalidation_reason(value: object) -> str:
+│ +    """Accept only a bounded, lower-case deletion reason label."""
+│ +    if not isinstance(value, str) or not _INVALIDATION_REASON_RE.fullmatch(value):
+│ +        raise MemoryInvalidationInvalidRequest("reason must be a bounded deletion label")
+│ +    return value
+│ +
+│ +
+│ +def _require_evidence_digest(value: object) -> str:
+│ +    """Accept only a bounded lower-case hexadecimal evidence digest."""
+│ +    if not isinstance(value, str) or not _EVIDENCE_DIGEST_RE.fullmatch(value):
+│ +        raise MemoryInvalidationInvalidRequest("evidence_digest must be a bounded hex digest")
+│      return value
+│
+│
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -103,6 +103,13 @@
+│  #: ``memory_id ASC, token ASC``, so it is deterministic and independent of the
+│  #: result cap; it may underfill the result cap when many records match.
+│  MAX_CANDIDATE_SAMPLE: Final = 512
+│ +
+│ +#: Bounded deletion declaration patterns; the schema caps a tombstone reason at
+│ +#: 64 characters, and evidence is an opaque lower-case hexadecimal digest.
+│ +_INVALIDATION_REASON_RE: Final = re.compile(
+│ +    rf"^[a-z][a-z0-9_.:-]{{0,{MAX_MEMORY_TOMBSTONE_REASON_CHARS - 1}}}$"
+│ +)
+│ +_EVIDENCE_DIGEST_RE: Final = re.compile(r"^[0-9a-f]{32,128}$")
+│
+│  _ResultT = TypeVar("_ResultT")
+│
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -630,12 +630,14 @@
+│          clock: MemoryClockSource | None,
+│          authority: MemoryWriteAuthoritySource | None,
+│          payload_authority: MemoryPayloadAuthority | None = None,
+│ +        deletion_authority: MemoryInvalidationAuthoritySource | None = None,
+│      ) -> None:
+│          self._engine = engine
+│          self._principal = principal
+│          self._clock = clock
+│          self._authority = authority
+│          self._payload_authority = payload_authority
+│ +        self._deletion_authority = deletion_authority
+│
+│      @property
+│      def principal(self) -> Principal:
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -653,6 +653,11 @@
+│              and self._payload_authority is not None
+│          )
+│
+│ +    @property
+│ +    def invalidation_enabled(self) -> bool:
+│ +        """Whether the host bound the trusted clock and deletion authority."""
+│ +        return self._clock is not None and self._deletion_authority is not None
+│ +
+│      async def write(self, record: MemoryRecord, text: str) -> MemoryWriteReceipt:
+│          """Admit, bind and durably retain one record and its bounded content.
+│
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -744,6 +744,204 @@
+│                  "the host payload authority refused the exact record digest and snippet"
+│              )
+│
+│ +    async def invalidate(
+│ +        self,
+│ +        memory_id: UUID,
+│ +        *,
+│ +        reason: str,
+│ +        evidence_digest: str,
+│ +    ) -> MemoryInvalidationReceipt:
+│ +        """Atomically tombstone one exact retained record under the current policy.
+│ +
+│ +        The trusted clock and the host deletion authority are sampled only after
+│ +        ``BEGIN IMMEDIATE`` is held. The authority receives the bound principal's
+│ +        exact owner/tenant, the committed record's own digest and the caller's
+│ +        bounded reason/evidence; it approves or refuses the deletion as a whole.
+│ +        On approval the record is marked ``tombstoned``, its embedding references
+│ +        are cleared, its keyword and content rows are deleted, the scope epoch is
+│ +        incremented and minimal tombstone evidence is appended in the same
+│ +        transaction. Replaying the exact same reason and evidence returns
+│ +        ``created=False``; a different declaration for an already-invalidated id
+│ +        raises :class:`MemoryInvalidationConflict`. A foreign, unknown, inactive
+│ +        or unauthorized record is refused and nothing changes.
+│ +        """
+│ +        if not self.invalidation_enabled:
+│ +            raise MemoryInvalidationUnavailableError(
+│ +                "no host memory clock and deletion authority are configured for this store"
+│ +            )
+│ +        identity = _require_invalidation_id(memory_id)
+│ +        declared_reason = _require_invalidation_reason(reason)
+│ +        declared_evidence = _require_evidence_digest(evidence_digest)
+│ +        return await self._engine.submit_write(
+│ +            lambda connection: self._invalidate(
+│ +                connection, identity, declared_reason, declared_evidence
+│ +            )
+│ +        )
+│ +
+│ +    def _sample_deletion_authority(self) -> MemoryInvalidationAuthority:
+│ +        source = self._deletion_authority
+│ +        if source is None:
+│ +            raise MemoryInvalidationUnavailableError(
+│ +                "no host memory deletion authority is configured for this store"
+│ +            )
+│ +        value = cast(object, source.sample())
+│ +        if not isinstance(value, MemoryInvalidationAuthority):
+│ +            raise MemoryInvalidationUnavailableError(
+│ +                "the host memory deletion authority source returned an invalid sample"
+│ +            )
+│ +        return value
+│ +
+│ +    def _authorize_deletion(
+│ +        self,
+│ +        authority: MemoryInvalidationAuthority,
+│ +        evidence: MemoryInvalidationEvidence,
+│ +    ) -> None:
+│ +        try:
+│ +            approved = cast(object, authority.authorize_deletion(evidence))
+│ +        except Exception:
+│ +            raise MemoryInvalidationUnavailableError(
+│ +                "host memory deletion authorization failed"
+│ +            ) from None
+│ +        if approved is not True:
+│ +            raise MemoryInvalidationDenied(
+│ +                "the host deletion authority refused the exact record and reason"
+│ +            )
+│ +
+│ +    def _invalidate(
+│ +        self,
+│ +        connection: sqlite3.Connection,
+│ +        memory_id: UUID,
+│ +        reason: str,
+│ +        evidence_digest: str,
+│ +    ) -> MemoryInvalidationReceipt:
+│ +        owner_id = self._principal.owner_id
+│ +        tenant_id = self._principal.tenant_id
+│ +        owner = str(owner_id)
+│ +        tenant = str(tenant_id)
+│ +        identity = str(memory_id)
+│ … omitted 126 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -1323,6 +1323,14 @@
+│      "MemoryCandidateQueryError",
+│      "MemoryCandidateSelection",
+│      "MemoryClockSource",
+│ +    "MemoryInvalidationAuthority",
+│ +    "MemoryInvalidationAuthoritySource",
+│ +    "MemoryInvalidationConflict",
+│ +    "MemoryInvalidationDenied",
+│ +    "MemoryInvalidationEvidence",
+│ +    "MemoryInvalidationInvalidRequest",
+│ +    "MemoryInvalidationReceipt",
+│ +    "MemoryInvalidationUnavailableError",
+│      "MemoryPayloadAuthorization",
+│      "MemoryPayloadAuthority",
+│      "MemoryPayloadDenied",
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -8,10 +8,13 @@
+│  and the deterministic keyword index in one ordinary writer command, so the
+│  three tables become visible together or not at all. The candidate selector runs
+│  one bounded statement on the shared reader pool and returns only minimal
+│ -metadata — never snippets — for a later, separately reviewed hydration unit. No
+│ -hydration, serving, ranking-for-hits, restore or backup path is implemented
+│ -here, and ``PersistenceCapabilities.keyword_search`` stays false until the
+│ -retrieval and restore units are verified.
+│ +metadata — never snippets — for a later, separately reviewed hydration unit. The
+│ +store also invalidates one exact record: a current host deletion authority is
+│ +sampled under the write lock, and the tombstone, cleared embedding references,
+│ +removed keyword and content rows and one scope-epoch increment commit
+│ +atomically. No hydration, serving, ranking-for-hits, restore or backup path is
+│ +implemented here, and ``PersistenceCapabilities.keyword_search`` stays false
+│ +until the retrieval and restore units are verified.
+│
+│  Trust boundary
+│  --------------
+│ src/yantra/storage/sqlite.py
+│ @@ -140,6 +140,7 @@
+│  from yantra.storage.sqlite_effects import EffectAuthoritySource, SQLiteEffectJournal
+│  from yantra.storage.sqlite_memory import (
+│      MemoryClockSource,
+│ +    MemoryInvalidationAuthoritySource,
+│      MemoryPayloadAuthority,
+│      MemoryQueryAuthoritySource,
+│      MemoryWriteAuthoritySource,
+│ src/yantra/storage/sqlite.py
+│ @@ -1980,6 +1980,7 @@
+│          memory_authority: MemoryWriteAuthoritySource | None = None,
+│          memory_payload_authority: MemoryPayloadAuthority | None = None,
+│          memory_query_authority: MemoryQueryAuthoritySource | None = None,
+│ +        memory_deletion_authority: MemoryInvalidationAuthoritySource | None = None,
+│      ) -> None:
+│          self.path = Path(path)
+│          self.guarantees = guarantees
+│ @@ -1990,6 +1991,7 @@
+│          self.memory_authority = memory_authority
+│          self.memory_payload_authority = memory_payload_authority
+│          self.memory_query_authority = memory_query_authority
+│ +        self.memory_deletion_authority = memory_deletion_authority
+│          self._loop = loop
+│          self._writer_capacity = writer_capacity
+│          self._critical_capacity = guarantees.critical_writer_capacity
+│ src/yantra/storage/sqlite.py
+│ @@ -2457,6 +2457,7 @@
+│          memory_authority: MemoryWriteAuthoritySource | None = None,
+│          memory_payload_authority: MemoryPayloadAuthority | None = None,
+│          memory_query_authority: MemoryQueryAuthoritySource | None = None,
+│ +        memory_deletion_authority: MemoryInvalidationAuthoritySource | None = None,
+│      ) -> SQLiteStorage:
+│          """Open or initialize a durable local database without blocking the loop.
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -2533,6 +2533,7 @@
+│                      memory_authority,
+│                      memory_payload_authority,
+│                      memory_query_authority,
+│ +                    memory_deletion_authority,
+│                  )
+│              )
+│              try:
+│ src/yantra/storage/sqlite.py
+│ @@ -2729,6 +2729,7 @@
+│      memory_authority: MemoryWriteAuthoritySource | None = None,
+│      memory_payload_authority: MemoryPayloadAuthority | None = None,
+│      memory_query_authority: MemoryQueryAuthoritySource | None = None,
+│ +    memory_deletion_authority: MemoryInvalidationAuthoritySource | None = None,
+│  ) -> _SQLiteEngine:
+│      database_path = _validated_database_path(path)
+│      _refuse_quarantined_database(Path(database_path))
+│ src/yantra/storage/sqlite.py
+│ @@ -2808,6 +2808,7 @@
+│              memory_authority=memory_authority,
+│              memory_payload_authority=memory_payload_authority,
+│              memory_query_authority=memory_query_authority,
+│ +            memory_deletion_authority=memory_deletion_authority,
+│          )
+│          try:
+│              engine.start()
+│ src/yantra/storage/sqlite.py
+│ @@ -2376,16 +2376,19 @@
+│
+│      @property
+│      def memory(self) -> SQLiteMemoryStore:
+│ -        """Return the principal-bound durable memory write surface for this view.
+│ -
+│ -        Only the host binds the trusted clock, live policy/retention authority
+│ -        and independent payload authorization, once at ``open``. Each write
+│ -        samples the clock and authority on the writer thread after the write
+│ -        lock is held, re-runs admission against the exact record, requires the
+│ -        payload authority to approve the exact snippet bytes, and commits the
+│ -        metadata, bounded content and keyword index in one ordinary writer
+│ -        command. No read, hydration or retrieval path is exposed here; when the
+│ -        host has not bound all three seams every write fails closed.
+│ +        """Return the principal-bound durable memory write/deletion surface.
+│ +
+│ +        Only the host binds the trusted clock, live policy/retention authority,
+│ +        independent payload authorization and current deletion authority, once
+│ +        at ``open``. Each write samples the clock and authority on the writer
+│ +        thread after the write lock is held, re-runs admission against the exact
+│ +        record, requires the payload authority to approve the exact snippet
+│ +        bytes, and commits the metadata, bounded content and keyword index in
+│ +        one ordinary writer command. An invalidation likewise samples the clock
+│ +        and deletion authority only under the write lock and atomically
+│ +        tombstones one exact record, clears its derived references and bumps the
+│ +        scope epoch. No read, hydration or retrieval path is exposed here; a
+│ +        missing seam makes the affected operation fail closed.
+│          """
+│          return SQLiteMemoryStore(
+│              self._engine,
+│ @@ -2393,6 +2396,7 @@
+│              clock=self._engine.memory_clock,
+│              authority=self._engine.memory_authority,
+│              payload_authority=self._engine.memory_payload_authority,
+│ +            deletion_authority=self._engine.memory_deletion_authority,
+│          )
+│
+│      @property
+│ src/yantra/storage/sqlite.py
+│ @@ -2502,6 +2502,15 @@
+│          policy/scope authorization on the reader thread per lookup. When a
+│          needed seam is omitted its surface fails closed; durable memory retrieval
+│          stays unavailable regardless.
+│ +
+│ +        `memory_deletion_authority` enables the durable invalidation operation on
+│ +        the same `storage.memory` surface. It is the host's current deletion
+│ +        authority, sampled on the writer thread only after the write lock is
+│ +        held; it approves the exact principal scope, record digest, reason and
+│ +        evidence before one tombstone, the removed keyword/content rows, the
+│ +        cleared embedding references and one scope-epoch increment commit
+│ +        atomically. Omitting it leaves writes and candidate selection unchanged
+│ +        and makes every invalidation fail closed.
+│          """
+│          if writer_capacity < 1:
+│              raise ValueError("writer_capacity must be at least 1")
+│ tests/unit/test_v1_sqlite_memory_invalidation.py
+│ @@ -0,0 +1,514 @@
+│ +"""Exact host-authorized SQLite retained-memory invalidation (§14.3-§14.5).
+│ +
+│ +These tests drive the private durable invalidation surface through the real
+│ +single-writer SQLite adapter:
+│ +
+│ +* the host binds a current deletion authority once; the caller cannot supply or
+│ +  widen it, and no invalidation runs without the seam;
+│ +* the authority is sampled only after ``BEGIN IMMEDIATE`` is held and receives
+│ +  the bound principal scope, the committed record digest, the reason and the
+│ +  evidence;
+│ +* a foreign owner/tenant, an unknown id or a withheld authorization changes
+│ +  nothing;
+│ +* the tombstone, cleared embedding references, removed keyword/content rows and
+│ +  one scope-epoch increment commit atomically, and candidate selection can no
+│ +  longer observe the record;
+│ +* an exact replay is idempotent, a changed declaration conflicts, concurrent
+│ +  duplicates apply once, a mid-transaction failure rolls back everything and a
+│ +  tombstoned id can never be written again;
+│ +* a missing seam fails closed while the write surface keeps working.
+│ +
+│ +Every fixture is a temporary local database under ``tmp_path``.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import hashlib
+│ +import sqlite3
+│ +from collections.abc import AsyncGenerator
+│ +from contextlib import asynccontextmanager
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from typing import Any
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +import yantra.storage.sqlite_memory as sqlite_memory
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification, Lineage, PayloadRef, SourceKind
+│ +from yantra.memory.contracts import (
+│ +    MemoryKind,
+│ +    MemoryQuery,
+│ +    MemoryRecord,
+│ +    RetentionConsent,
+│ +    RetentionPolicy,
+│ +)
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +from yantra.storage.sqlite_memory import (
+│ +    MemoryInvalidationAuthority,
+│ +    MemoryInvalidationConflict,
+│ +    MemoryInvalidationDenied,
+│ +    MemoryInvalidationEvidence,
+│ +    MemoryInvalidationInvalidRequest,
+│ +    MemoryInvalidationUnavailableError,
+│ +    MemoryPayloadAuthorization,
+│ +    MemoryQueryAuthority,
+│ +    MemoryWriteAuthority,
+│ +    MemoryWriteConflict,
+│ +)
+│ +
+│ +NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+│ +POLICY_REF = "memory.default"
+│ +POLICY_VERSION = 1
+│ +OWNER = UUID("123e4567-e89b-12d3-a456-426614174000")
+│ +TENANT = UUID("223e4567-e89b-12d3-a456-426614174001")
+│ +OTHER_OWNER = UUID("0f8fad5b-d9cb-469f-a165-70867728950e")
+│ +OTHER_TENANT = UUID("0f8fad5b-d9cb-469f-a165-70867728950f")
+│ +INSTANCE = UUID("323e4567-e89b-12d3-a456-426614174002")
+│ +REASON = "user-deletion"
+│ +EVIDENCE = hashlib.sha256(b"deletion-request-1").hexdigest()
+│ +
+│ +
+│ +class FixedClock:
+│ +    def __init__(self, value: datetime = NOW) -> None:
+│ +        self.value = value
+│ +
+│ +    def now(self) -> datetime:
+│ … omitted 436 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_memory_invalidation.py
+│ @@ -232,11 +232,11 @@
+│      return None if not rows else int(rows[0][0])
+│
+│
+│ -def _state(path: Path, memory_id: UUID) -> str:
+│ +def _state(path: Path, memory_id: UUID, owner: UUID = OWNER) -> str:
+│      rows = _rows(
+│          path,
+│          "SELECT state FROM memory_record WHERE owner_id = ? AND memory_id = ?",
+│ -        (str(OWNER), str(memory_id)),
+│ +        (str(owner), str(memory_id)),
+│      )
+│      return "" if not rows else str(rows[0][0])
+│
+│ tests/unit/test_v1_sqlite_memory_invalidation.py
+│ @@ -358,7 +358,7 @@
+│          with pytest.raises(MemoryInvalidationDenied):
+│              await storage.memory.invalidate(identity, reason=REASON, evidence_digest=EVIDENCE)
+│          assert deleter.seen == []
+│ -        assert _state(path, identity) == "active"
+│ +        assert _state(path, identity, OTHER_OWNER) == "active"
+│          assert _count(path, "memory_tombstone") == 0
+│          assert _epoch(path) is None
+│
+│ tests/unit/test_v1_sqlite_memory_invalidation.py
+│ @@ -195,11 +195,12 @@
+│      who: Principal | None = None,
+│      deletion: Any = None,
+│      query_authority: Any = None,
+│ +    clock: Any = None,
+│  ) -> AsyncGenerator[SQLiteStorage]:
+│      storage = await SQLiteStorage.open(
+│          path,
+│          principal=who or principal(),
+│ -        memory_clock=FixedClock(),
+│ +        memory_clock=clock if clock is not None else FixedClock(),
+│          memory_authority=FixedWriteAuthority(),
+│          memory_payload_authority=AllowPayload(),
+│          memory_query_authority=query_authority,
+│ tests/unit/test_v1_sqlite_memory_invalidation.py
+│ @@ -330,7 +330,7 @@
+│              ordered.append(("delete", _write_locked(path)))
+│              return super().authorize_deletion(evidence)
+│
+│ -    async with _opened(path, deletion=ProbeDeleter(allow=False)) as storage:
+│ +    async with _opened(path, deletion=ProbeDeleter(allow=False), clock=ProbeClock()) as storage:
+│          # Writes use the same trusted clock; only probe after the record exists.
+│          await storage.memory.write(record(memory_id=identity), "release checklist")
+│          ordered.clear()
+│ tests/unit/test_v1_sqlite_memory_invalidation.py
+│ @@ -397,8 +397,8 @@
+│          with pytest.raises(MemoryInvalidationInvalidRequest):
+│              await storage.memory.invalidate(identity, reason=REASON, evidence_digest="not-hex")
+│          with pytest.raises(MemoryInvalidationInvalidRequest):
+│ -            await storage.memory.invalidate(  # pyright: ignore[reportArgumentType]
+│ -                "not-a-uuid", reason=REASON, evidence_digest=EVIDENCE
+│ +            await storage.memory.invalidate(
+│ +                cast(Any, "not-a-uuid"), reason=REASON, evidence_digest=EVIDENCE
+│              )
+│          assert deleter.seen == []
+│          assert _state(path, identity) == "active"
+│ tests/unit/test_v1_sqlite_memory_invalidation.py
+│ @@ -30,7 +30,7 @@
+│  from contextlib import asynccontextmanager
+│  from datetime import UTC, datetime, timedelta
+│  from pathlib import Path
+│ -from typing import Any
+│ +from typing import Any, cast
+│  from uuid import UUID, uuid4
+│
+│  import pytest
+│ /Users/rishitsingh/.hermes/cache/scratch/red_invalidation.py
+│ @@ -0,0 +1,9 @@
+│ +from pathlib import Path
+│ +
+│ +p = Path("src/yantra/storage/sqlite_memory.py")
+│ +s = p.read_text()
+│ +old = "            approved = cast(object, authority.authorize_deletion(evidence))"
+│ +new = "            approved = cast(object, True)"
+│ +assert old in s
+│ +p.write_text(s.replace(old, new, 1))
+│ +print("authorization bypassed for red run")
+│ docs/architecture/memory-engine.md
+│ @@ -83,6 +83,16 @@
+│  - **Retry, conflict and tombstone rules.** Replaying the same record digest and exact content is idempotent (`created=False`) and reuses the committed row. Changed metadata or changed content for an existing id is a conflict and overwrites nothing. A `memory_tombstone` row (even after the record is purged) or a non-active record state refuses reuse and revival of that id.
+│  - **No serving claim.** The write adapter does not evaluate post-hydration policy and does not reapply a restore ledger. Durable memory must not be advertised as searchable until those separately reviewed units are verified.
+│
+│ +## Durable SQLite invalidation (§14.4-§14.5)
+│ +
+│ +`SQLiteMemoryStore.invalidate` (reached through `storage.memory`) atomically revokes one exact retained record. It is opt-in: the host binds a current `MemoryInvalidationAuthoritySource` as `memory_deletion_authority` at `SQLiteStorage.open`; without it every invalidation fails closed and the write and candidate surfaces are unchanged.
+│ +
+│ +- **Exact evidence, current consent.** The caller supplies only a bounded lower-case `reason` (1-64 characters, matching the schema) and an opaque hexadecimal `evidence_digest`. The authority is sampled on the writer thread only after `BEGIN IMMEDIATE` is held, and `authorize_deletion` receives the bound `Principal`'s exact owner/tenant, the committed record's own digest, the reason and the evidence. It must return exactly `True`; a refusal, an exception or a missing seam raises a typed error and changes nothing. Because sampling happens under the lock, a consent revoked between write and deletion is observed.
+│ +- **One atomic revocation.** On approval the same transaction appends the `memory_tombstone` evidence, flips `memory_record.state` to `tombstoned` with the timestamp and reason, clears `embedding_ref`/`embedding_model`, deletes that record's `memory_keyword` and `memory_content` rows and increments the per-owner/tenant `memory_epoch` once. The epoch is monotonic and recorded as the tombstone's `source_epoch`. Any failure rolls every change back, including the epoch increment.
+│ +- **Immediate invisibility.** Candidate selection already requires `state = 'active'` and has no keyword or content rows left, and the write path refuses a tombstoned or `memory_tombstone`-recorded id, so a deleted record cannot resurface or be recreated.
+│ +- **Retry and conflict.** Replaying the exact reason and evidence returns `created=False` with the committed timestamp and epoch and does not bump the epoch again (current consent is still re-consulted while the record row exists). A different reason or evidence for an already-invalidated id raises `MemoryInvalidationConflict`, as does a non-active record. A foreign owner/tenant or unknown id is denied without exposing whether another scope holds it.
+│ +- **Out of scope here.** This unit does not traverse a full lineage/dependency index to derive summaries, embeddings or artifacts, does not physically purge the tombstones metadata row or backups, and does not reapply a restore ledger. Those remain pending, and no capability is advertised.
+│ +
+│  ## Private SQLite candidate selection (§14.2-§14.5)
+│
+│  A separate `SQLiteMemoryCandidateReader`, reached through `storage.memory_candidates`, selects the bounded set of record ids a later trusted-hydration unit may fetch. It is private: it is not exported as a runtime port, is not advertised in `PersistenceCapabilities` (`keyword_search` stays `false`), and returns no snippet.
+│ docs/architecture/memory-engine.md
+│ @@ -91,7 +91,7 @@
+│  - **One atomic revocation.** On approval the same transaction appends the `memory_tombstone` evidence, flips `memory_record.state` to `tombstoned` with the timestamp and reason, clears `embedding_ref`/`embedding_model`, deletes that record's `memory_keyword` and `memory_content` rows and increments the per-owner/tenant `memory_epoch` once. The epoch is monotonic and recorded as the tombstone's `source_epoch`. Any failure rolls every change back, including the epoch increment.
+│  - **Immediate invisibility.** Candidate selection already requires `state = 'active'` and has no keyword or content rows left, and the write path refuses a tombstoned or `memory_tombstone`-recorded id, so a deleted record cannot resurface or be recreated.
+│  - **Retry and conflict.** Replaying the exact reason and evidence returns `created=False` with the committed timestamp and epoch and does not bump the epoch again (current consent is still re-consulted while the record row exists). A different reason or evidence for an already-invalidated id raises `MemoryInvalidationConflict`, as does a non-active record. A foreign owner/tenant or unknown id is denied without exposing whether another scope holds it.
+│ -- **Out of scope here.** This unit does not traverse a full lineage/dependency index to derive summaries, embeddings or artifacts, does not physically purge the tombstones metadata row or backups, and does not reapply a restore ledger. Those remain pending, and no capability is advertised.
+│ +- **Out of scope here.** This unit does not traverse a full lineage/dependency index to derive summaries, embeddings or artifacts, does not physically purge the tombstoned metadata row or backups, and does not reapply a restore ledger. Those remain pending, and no capability is advertised.
+│
+│  ## Private SQLite candidate selection (§14.2-§14.5)
+│
+│ tests/unit/test_v1_sqlite_memory_invalidation.py
+│ @@ -393,7 +393,9 @@
+│          with pytest.raises(MemoryInvalidationInvalidRequest):
+│              await storage.memory.invalidate(identity, reason="", evidence_digest=EVIDENCE)
+│          with pytest.raises(MemoryInvalidationInvalidRequest):
+│ -            await storage.memory.invalidate(identity, reason="User Deletion", evidence_digest=EVIDENCE)
+│ +            await storage.memory.invalidate(
+│ +                identity, reason="User Deletion", evidence_digest=EVIDENCE
+│ +            )
+│          with pytest.raises(MemoryInvalidationInvalidRequest):
+│              await storage.memory.invalidate(identity, reason=REASON, evidence_digest="not-hex")
+│          with pytest.raises(MemoryInvalidationInvalidRequest):
+Implemented exact host-authorized SQLite memory invalidation in the existing writer surface.
+
+Changed paths
+- src/yantra/storage/sqlite_memory.py — new seam `MemoryInvalidationAuthority` / `MemoryInvalidationAuthoritySource`, evidence dataclass, receipt and typed errors; `SQLiteMemoryStore.invalidate()` plus `_invalidate` running one `BEGIN IMMEDIATE` transaction: sample clock + current deletion authority under the lock, verify tombstone/active state, atomically append `memory_tombstone`, flip `state='tombstoned'`, clear `embedding_ref`/`embedding_model`, delete the record's `memory_keyword` and `memory_content` rows, and bump `memory_epoch` once (reporting it as `source_epoch`). Reason/evidence/id validated locally before SQL (lower-case bounded reason ≤64, 32–128 hex digest).
+- src/yantra/storage/sqlite.py — threaded `memory_deletion_authority` through `_SQLiteEngine`, `_initialize_engine` and `SQLiteStorage.open`, and wired it into the `storage.memory` view; docstrings updated. No capability flag or default behavior changed when the seam is absent.
+- src/yantra/storage/sqlite_memory.py module/`__all__` docstrings and exports updated.
+- tests/unit/test_v1_sqlite_memory_invalidation.py (new) — 10 tests: atomic tombstone + hidden candidates, current-consent denial sampled under the lock (probe verifies another writer is locked out during clock/sample/authorize), foreign owner/tenant denial, missing-seam fail-closed while writes still work, malformed declaration rejected before SQL, authority exception fail-closed, exact-replay idempotence (`created=False`, no second epoch) vs changed-declaration conflict, concurrent duplicate → one apply, mid-transaction rollback of every table/epoch, and no resurrection by write.
+- docs/architecture/memory-engine.md — new "Durable SQLite invalidation (§14.4-§14.5)" section.
+
+Verification actually run
+- Red-first: temporarily bypassed `authorize_deletion` (approved=True); `test_current_consent_is_required_and_sampled_under_the_lock` failed with "DID NOT RAISE MemoryInvalidationDenied", then restored (grep confirms the real call is back). The method itself did not exist at HEAD, so all new tests are new-behavior tests.
+- `pytest test_v1_sqlite_memory_invalidation + writer + candidates + schema + sqlite_storage + backup` → 93 passed.
+- `pytest tests/unit -k "sqlite or memory"` → 358 passed, 2265 deselected (184s).
+- `ruff check` on all touched files → All checks passed; `ruff format --check` → 3 files already formatted; `pyright` (whole repo) → 0 errors, 0 warnings, 0 informations.
+- No staging (`git diff --cached` empty), no commit/push.
+
+LANE NOTES
+- Evidence semantics: authority receives bound `Principal` owner/tenant, committed `record_digest`, bounded `reason` and caller `evidence_digest`; anything other than exactly `True` raises `MemoryInvalidationUnavailableError`/`MemoryInvalidationDenied` and changes nothing. Sampling happens after `BEGIN IMMEDIATE` only.
+- Retry: same (reason, evidence) returns the stored timestamp/epoch with `created=False` and re-consults current consent while the record row exists; a replay after the record row is physically purged is a pure no-op `created=False` (no digest to re-authorize, no mutation). Different declaration → `MemoryInvalidationConflict`; foreign/unknown id → `MemoryInvalidationDenied` (indistinguishable to avoid cross-scope probing).
+- I delete the content snippet synchronously (minimization), keeping only the tombstoned metadata row + tombstone evidence. Physical purge of the metadata row, backup expiry, dependency/lineage traversal and restore-ledger reapplication remain explicitly out of scope and documented as pending.
+- Epoch is the schema's per-(owner,tenant) `memory_epoch`; no new schema/migration was added. `dream_build.md` was left untouched (it already had another lane's pre-existing +3 lines).
+
+session_id: local-c2a78057cb9c59d952d9243abfea5d6b582198919c95f6e65a8ba23c9f05f267
+EXIT=0

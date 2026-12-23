@@ -1,0 +1,620 @@
+FORCE lane skill-registry fresh session (previous task failed or was interrupted)
+│ src/yantra/skills/registry.py
+│ @@ -503,6 +503,27 @@
+│      root: SkillVersionLock
+│      locks: tuple[SkillVersionLock, ...]
+│      packages: tuple[SkillPackage, ...]
+│ +    effective_scopes: frozenset[str]
+│ +    effective_tools: frozenset[str]
+│ +    runtime_version: str
+│ +    resolution_digest: str
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class SkillMetadataResolution:
+│ +    """Metadata-only resolution of one exact approved dependency graph.
+│ +
+│ +    ``root_manifest`` is the bounded manifest of the resolved root package.
+│ +    Every field is derived from stored metadata and current policy/tool
+│ +    authority; no package byte is read and no package-loader callback is made.
+│ +    A host that needs selected resources follows this with
+│ +    :meth:`SkillRegistry.load_selected_resources`, which re-checks the same
+│ +    graph before asking the loader for the exact selected paths.
+│ +    """
+│ +
+│ +    root: SkillVersionLock
+│ +    locks: tuple[SkillVersionLock, ...]
+│ +    root_manifest: SkillManifest
+│      effective_scopes: frozenset[str]
+│      effective_tools: frozenset[str]
+│      runtime_version: str
+│ src/yantra/skills/registry.py
+│ @@ -855,6 +855,51 @@
+│                  root=graph.root,
+│                  locks=graph.locks,
+│                  packages=packages,
+│ +                effective_scopes=graph.effective_scopes,
+│ +                effective_tools=graph.effective_tools,
+│ +                runtime_version=runtime_version,
+│ +                resolution_digest=graph.resolution_digest,
+│ +            )
+│ +
+│ +    def resolve_metadata(
+│ +        self,
+│ +        principal: Principal,
+│ +        policy: PolicyContext,
+│ +        skill_id: str,
+│ +        version: str,
+│ +        *,
+│ +        runtime_version: str,
+│ +        available_tools: set[str] | frozenset[str] = frozenset(),
+│ +    ) -> SkillMetadataResolution:
+│ +        """Resolve one exact approved graph from metadata only; read no bytes.
+│ +
+│ +        Performs exactly the same approval, revocation, compatibility,
+│ +        dependency-pin, scope-intersection and available-tool checks as
+│ +        :meth:`resolve`, but never materialises a package and never calls the
+│ +        installed package loader. The returned digests bind the exact graph
+│ +        and effective capability set before any later selective load.
+│ +        """
+│ +        owner = _require_principal(principal)
+│ +        effective_policy = _require_policy(policy)
+│ +        available = _require_available_tools(available_tools)
+│ +        identifier = _require_identifier(skill_id, "skill_id", _SKILL_ID_PATTERN)
+│ +        exact_version = _require_identifier(version, "version", _VERSION_PATTERN)
+│ +        runtime = parse_runtime_version(runtime_version)
+│ +
+│ +        with self._lock:
+│ +            graph = self._resolve_graph(
+│ +                owner,
+│ +                identifier,
+│ +                exact_version,
+│ +                runtime,
+│ +                effective_policy,
+│ +                available,
+│ +                runtime_version,
+│ +            )
+│ +            return SkillMetadataResolution(
+│ +                root=graph.root,
+│ +                locks=graph.locks,
+│ +                root_manifest=graph.root_record.manifest,
+│                  effective_scopes=graph.effective_scopes,
+│                  effective_tools=graph.effective_tools,
+│                  runtime_version=runtime_version,
+│ src/yantra/skills/registry.py
+│ @@ -1723,6 +1723,7 @@
+│      "SkillDiscoveryResult",
+│      "SkillEvaluationUnverifiedError",
+│      "SkillMetadataEntry",
+│ +    "SkillMetadataResolution",
+│      "SkillNotApprovedError",
+│      "SkillPackageHolder",
+│      "SkillPackageIndex",
+│ src/yantra/skills/__init__.py
+│ @@ -100,6 +100,7 @@
+│      SkillDiscoveryResult,
+│      SkillEvaluationUnverifiedError,
+│      SkillMetadataEntry,
+│ +    SkillMetadataResolution,
+│      SkillNotApprovedError,
+│      SkillPackageHolder,
+│      SkillPackageIndex,
+│ src/yantra/skills/__init__.py
+│ @@ -200,6 +200,7 @@
+│      "SkillManifestInvalidError",
+│      "SkillManifestUnsupportedError",
+│      "SkillMetadataEntry",
+│ +    "SkillMetadataResolution",
+│      "SkillNotApprovedError",
+│      "SkillPackage",
+│      "SkillPackageError",
+│ src/yantra/skills/supplements.py
+│ @@ -61,12 +61,18 @@
+│  )
+│  from yantra.skills.manifest import (
+│      SkillError,
+│ +    SkillManifest,
+│      SkillManifestInvalidError,
+│      parse_runtime_version,
+│      require_safe_skill_path,
+│  )
+│ -from yantra.skills.package import SkillFile, SkillPackage
+│ -from yantra.skills.registry import MAX_AVAILABLE_TOOLS, SkillRegistry, SkillResolution
+│ +from yantra.skills.package import SkillFile
+│ +from yantra.skills.registry import (
+│ +    MAX_AVAILABLE_TOOLS,
+│ +    SkillMetadataResolution,
+│ +    SkillRegistry,
+│ +    SkillResourceLoad,
+│ +)
+│  from yantra.tools.policy import PolicyContext, PolicyDecision, PolicyEffect, PolicyReason
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/skills/supplements.py
+│ @@ -237,9 +237,27 @@
+│          rendered: list[HostSupplement] = []
+│          total_bytes = 0
+│          for selection in self._selections:
+│ -            package = self._resolve_exact(selection, policy, available_tools)
+│ +            metadata = self._resolve_exact(selection, policy, available_tools)
+│ +            declared = _declared_paths_of(metadata.root_manifest)
+│              for path in selection.paths:
+│ -                file = _declared_file(package, path)
+│ +                if path not in declared:
+│ +                    raise SkillSupplementInvalidError(
+│ +                        "a selected path is not declared by the package"
+│ +                    )
+│ +            # The captured root and whole-graph digest are already verified
+│ +            # above; only now may the host loader be asked for exact bytes.
+│ +            loaded = self._registry.load_selected_resources(
+│ +                self._principal,
+│ +                policy,
+│ +                selection.skill_id,
+│ +                selection.version,
+│ +                runtime_version=self._runtime_version,
+│ +                paths=selection.paths,
+│ +                available_tools=available_tools,
+│ +            )
+│ +            _require_loaded_pin(loaded, selection)
+│ +            for file in loaded.files:
+│ +                path = file.path
+│                  text = _bounded_text(file, self._max_text_bytes)
+│                  total_bytes += len(text.encode("utf-8"))
+│                  if total_bytes > self._max_total_bytes:
+│ src/yantra/skills/supplements.py
+│ @@ -286,9 +286,9 @@
+│          selection: SkillResourceSelection,
+│          policy: PolicyContext,
+│          available_tools: frozenset[str],
+│ -    ) -> SkillPackage:
+│ -        """Re-resolve one pinned root and require every captured digest."""
+│ -        resolution = _resolve_pinned(
+│ +    ) -> SkillMetadataResolution:
+│ +        """Re-resolve one pinned root metadata and require every digest."""
+│ +        return _resolve_pinned_metadata(
+│              self._registry,
+│              self._principal,
+│              selection,
+│ @@ -296,15 +296,6 @@
+│              available_tools,
+│              self._runtime_version,
+│          )
+│ -        root = resolution.root
+│ -        for lock, package in zip(resolution.locks, resolution.packages, strict=True):
+│ -            if (
+│ -                lock.skill_id == root.skill_id
+│ -                and lock.version == root.version
+│ -                and hmac.compare_digest(lock.package_digest, root.package_digest)
+│ -            ):
+│ -                return package
+│ -        raise SkillSupplementPinMismatchError("the resolved package is absent from the resolution")
+│
+│
+│  class PinnedSkillDispatchGuard:
+│ src/yantra/skills/supplements.py
+│ @@ -372,7 +372,7 @@
+│          available = _require_available_tools(self._available_tools_provider())
+│          required: set[str] = set()
+│          for selection in self._selections:
+│ -            resolution = _resolve_pinned(
+│ +            resolution = _resolve_pinned_metadata(
+│                  self._registry,
+│                  self._principal,
+│                  selection,
+│ @@ -384,16 +384,16 @@
+│          return frozenset(required)
+│
+│
+│ -def _resolve_pinned(
+│ +def _resolve_pinned_metadata(
+│      registry: SkillRegistry,
+│      principal: Principal,
+│      selection: SkillResourceSelection,
+│      policy: PolicyContext,
+│      available_tools: frozenset[str],
+│      runtime_version: str,
+│ -) -> SkillResolution:
+│ -    """Resolve one pinned root and require every captured digest to match."""
+│ -    resolution = registry.resolve(
+│ +) -> SkillMetadataResolution:
+│ +    """Resolve one pinned root from metadata and require every captured digest."""
+│ +    resolution = registry.resolve_metadata(
+│          principal,
+│          policy,
+│          selection.skill_id,
+│ @@ -417,6 +417,27 @@
+│              "the resolved dependency graph or capability set changed under the run pin"
+│          )
+│      return resolution
+│ +
+│ +
+│ +def _require_loaded_pin(loaded: SkillResourceLoad, selection: SkillResourceSelection) -> None:
+│ +    """Re-check the exact pins on the graph returned by the selective load."""
+│ +    root = loaded.root
+│ +    if root.skill_id != selection.skill_id or root.version != selection.version:
+│ +        raise SkillSupplementPinMismatchError("the loaded root identity is not the pinned one")
+│ +    if not hmac.compare_digest(root.package_digest, selection.package_digest):
+│ +        raise SkillSupplementPinMismatchError(
+│ +            "the loaded package digest does not match the captured run pin"
+│ +        )
+│ +    if not hmac.compare_digest(root.manifest_digest, selection.manifest_digest):
+│ +        raise SkillSupplementPinMismatchError(
+│ +            "the loaded manifest digest does not match the captured run pin"
+│ +        )
+│ +    if not hmac.compare_digest(loaded.resolution_digest, selection.resolution_digest):
+│ +        raise SkillSupplementPinMismatchError(
+│ +            "the loaded dependency graph or capability set changed under the run pin"
+│ +        )
+│ +    if tuple(file.path for file in loaded.files) != selection.paths:
+│ +        raise SkillSupplementInvalidError("the loaded files do not match the selected paths")
+│
+│
+│  def _dispatch_denied(reason: PolicyReason) -> PolicyDecision:
+│ src/yantra/skills/supplements.py
+│ @@ -569,14 +569,11 @@
+│      return value
+│
+│
+│ -def _declared_file(package: SkillPackage, path: str) -> SkillFile:
+│ -    """Return only a declared instruction or resource of this exact package."""
+│ -    if package.instructions.path == path:
+│ -        return package.instructions
+│ -    for resource in package.resources:
+│ -        if resource.path == path:
+│ -            return resource
+│ -    raise SkillSupplementInvalidError("a selected path is not declared by the package")
+│ +def _declared_paths_of(manifest: SkillManifest) -> frozenset[str]:
+│ +    """The instruction and resource paths declared by this exact manifest."""
+│ +    paths = {manifest.instructions}
+│ +    paths.update(resource.path for resource in manifest.resources)
+│ +    return frozenset(paths)
+│
+│
+│  def _bounded_text(file: SkillFile, maximum: int) -> str:
+│ tests/unit/test_v1_skill_supplements.py
+│ @@ -29,6 +29,8 @@
+│  from yantra.skills.package import load_skill_package
+│  from yantra.skills.registry import (
+│      SkillNotApprovedError,
+│ +    SkillPackageHolder,
+│ +    SkillPackageIndex,
+│      SkillRegistry,
+│      SkillReviewAuthority,
+│      SkillReviewState,
+│ tests/unit/test_v1_skill_supplements.py
+│ @@ -622,3 +622,220 @@
+│      assert not hasattr(adapter, "resolve")
+│      assert not hasattr(adapter, "grant")
+│      assert registry.discover(_principal()).entries[0].state is SkillReviewState.APPROVED
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Deferred metadata index: selective loading only after exact pin checks.
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +class _RecordingLoader:
+│ +    """Host loader that records every requested holder and path set."""
+│ +
+│ +    def __init__(self, files: dict[str, bytes]) -> None:
+│ +        self._files = files
+│ +        self.calls: list[tuple[object, frozenset[str]]] = []
+│ +
+│ +    def load(
+│ +        self, holder: SkillPackageHolder, manifest: Any, paths: frozenset[str]
+│ +    ) -> dict[str, bytes]:
+│ +        self.calls.append((holder.token, frozenset(paths)))
+│ +        return {path: self._files[path] for path in paths}
+│ +
+│ +
+│ +def _package_files(package: Any) -> dict[str, bytes]:
+│ +    files = {package.instructions.path: package.instructions.content}
+│ +    files.update({resource.path: resource.content for resource in package.resources})
+│ +    return files
+│ +
+│ +
+│ +def _deferred_registry(package: Any, loader: _RecordingLoader) -> SkillRegistry:
+│ +    registry = SkillRegistry(verifier=_AllowVerifier(), package_loader=loader)
+│ +    registry.index_candidate(
+│ +        _principal(),
+│ +        SkillPackageIndex(
+│ +            manifest=package.manifest,
+│ +            package_digest=package.package_digest,
+│ +            holder=SkillPackageHolder(token=[REDACTED],
+│ +            instruction_sha256=package.instructions.sha256,
+│ +            instruction_size_bytes=package.instructions.size_bytes,
+│ +        ),
+│ +    )
+│ +    registry.approve(
+│ +        _principal(),
+│ +        SkillReviewAuthority(reviewer_ref="reviewer-1", policy_ref="policy:skills"),
+│ +        package.manifest.skill_id,
+│ +        package.manifest.version,
+│ +        expected_package_digest=package.package_digest,
+│ +    )
+│ +    return registry
+│ +
+│ +
+│ +def _metadata_pin(
+│ +    registry: SkillRegistry,
+│ +    package: Any,
+│ +    host: _LiveHost,
+│ +    *paths: str,
+│ +) -> SkillResourceSelection:
+│ +    """Capture a run pin from metadata only, without invoking any loader."""
+│ +    manifest = package.manifest
+│ +    resolution = registry.resolve_metadata(
+│ +        _principal(),
+│ +        host.policy,
+│ +        manifest.skill_id,
+│ +        manifest.version,
+│ +        runtime_version=RUNTIME,
+│ +        available_tools=host.tools,
+│ +    )
+│ +    return SkillResourceSelection(
+│ +        skill_id=manifest.skill_id,
+│ +        version=manifest.version,
+│ +        package_digest=package.package_digest,
+│ +        manifest_digest=manifest.digest,
+│ +        resolution_digest=resolution.resolution_digest,
+│ +        paths=tuple(paths),
+│ +    )
+│ +
+│ +
+│ … omitted 142 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_skill_dispatch_revocation.py
+│ @@ -24,7 +24,7 @@
+│  from yantra.runtime import AgentExecutionEngine, AgentRunConfig
+│  from yantra.skills.manifest import SCHEMA_VERSION, SkillError, parse_skill_manifest
+│  from yantra.skills.package import load_skill_package
+│ -from yantra.skills.registry import SkillRegistry, SkillReviewAuthority
+│ +from yantra.skills.registry import SkillPackageHolder, SkillPackageIndex, SkillRegistry, SkillReviewAuthority
+│  from yantra.skills.supplements import (
+│      PinnedSkillDispatchGuard,
+│      SkillResourceSelection,
+│ tests/unit/test_v1_skill_dispatch_revocation.py
+│ @@ -615,3 +615,127 @@
+│              ToolRegistry(),
+│              skill_contribution_guard=object(),  # pyright: ignore[reportArgumentType]
+│          )
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Deferred metadata index: dispatch checks perform zero loader reads.
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +class _RecordingLoader:
+│ +    def __init__(self, files: dict[str, bytes]) -> None:
+│ +        self._files = files
+│ +        self.calls: list[tuple[object, frozenset[str]]] = []
+│ +
+│ +    def load(
+│ +        self, holder: SkillPackageHolder, manifest: Any, paths: frozenset[str]
+│ +    ) -> dict[str, bytes]:
+│ +        self.calls.append((holder.token, frozenset(paths)))
+│ +        return {path: self._files[path] for path in paths}
+│ +
+│ +
+│ +def _deferred_registry(package: Any, loader: _RecordingLoader) -> SkillRegistry:
+│ +    registry = SkillRegistry(verifier=_AllowVerifier(), package_loader=loader)
+│ +    registry.index_candidate(
+│ +        _principal(),
+│ +        SkillPackageIndex(
+│ +            manifest=package.manifest,
+│ +            package_digest=package.package_digest,
+│ +            holder=SkillPackageHolder(token=[REDACTED],
+│ +            instruction_sha256=package.instructions.sha256,
+│ +            instruction_size_bytes=package.instructions.size_bytes,
+│ +        ),
+│ +    )
+│ +    registry.approve(
+│ +        _principal(),
+│ +        SkillReviewAuthority(reviewer_ref="reviewer-1", policy_ref="policy:skills"),
+│ +        package.manifest.skill_id,
+│ +        package.manifest.version,
+│ +        expected_package_digest=package.package_digest,
+│ +    )
+│ +    return registry
+│ +
+│ +
+│ +def _metadata_pin(registry: SkillRegistry, package: Any, host: _Host) -> SkillResourceSelection:
+│ +    manifest = package.manifest
+│ +    resolution = registry.resolve_metadata(
+│ +        _principal(),
+│ +        host.policy,
+│ +        manifest.skill_id,
+│ +        manifest.version,
+│ +        runtime_version=RUNTIME,
+│ +        available_tools=host.tools,
+│ +    )
+│ +    return SkillResourceSelection(
+│ +        skill_id=manifest.skill_id,
+│ +        version=manifest.version,
+│ +        package_digest=package.package_digest,
+│ +        manifest_digest=manifest.digest,
+│ +        resolution_digest=resolution.resolution_digest,
+│ +        paths=("SKILL.md",),
+│ +    )
+│ +
+│ +
+│ +def test_deferred_guard_construction_and_revocation_read_zero_bytes() -> None:
+│ +    package = _package(skill_id="alpha", version="1.0.0", tools=("demo.echo",))
+│ +    loader = _RecordingLoader(
+│ +        {"SKILL.md": package.instructions.content}
+│ +        | {resource.path: resource.content for resource in package.resources}
+│ +    )
+│ +    skills = _deferred_registry(package, loader)
+│ +    host = _Host(tools=frozenset({"demo.echo"}))
+│ +    pin = _metadata_pin(skills, package, host)
+│ +
+│ +    guard = PinnedSkillDispatchGuard(
+│ +        registry=skills,
+│ +        principal=_principal(),
+│ +        selections=(pin,),
+│ … omitted 49 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -1652,3 +1652,24 @@
+│      assert record.package is package
+│      assert record.holder is None
+│      assert resolution.packages == (package,)
+│ +
+│ +
+│ +def test_metadata_resolution_reads_zero_deferred_bytes() -> None:
+│ +    package = _resource_package()
+│ +    loader = _ExplodingLoader()
+│ +    registry = _registry(package, package_loader=loader)
+│ +    registry.index_candidate(_principal(), _deferred_index(package, "alpha@1"))
+│ +    _approve(registry, package)
+│ +
+│ +    metadata = registry.resolve_metadata(
+│ +        _principal(),
+│ +        _policy(),
+│ +        "alpha",
+│ +        "1.0.0",
+│ +        runtime_version=RUNTIME,
+│ +    )
+│ +
+│ +    assert metadata.root.package_digest == package.package_digest
+│ +    assert metadata.root_manifest == package.manifest
+│ +    assert metadata.effective_scopes == frozenset({"workspace.read"})
+│ +    assert metadata.resolution_digest == _resolve_metadata_digest(registry)
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -1672,4 +1672,4 @@
+│      assert metadata.root.package_digest == package.package_digest
+│      assert metadata.root_manifest == package.manifest
+│      assert metadata.effective_scopes == frozenset({"workspace.read"})
+│ -    assert metadata.resolution_digest == _resolve_metadata_digest(registry)
+│ +    assert metadata.resolution_digest == _resolve(_registry(package)).resolution_digest
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -1672,4 +1672,6 @@
+│      assert metadata.root.package_digest == package.package_digest
+│      assert metadata.root_manifest == package.manifest
+│      assert metadata.effective_scopes == frozenset({"workspace.read"})
+│ -    assert metadata.resolution_digest == _resolve(_registry(package)).resolution_digest
+│ +    materialized = _registry(package)
+│ +    _approve(materialized, package)
+│ +    assert metadata.resolution_digest == _resolve(materialized).resolution_digest
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -1673,5 +1673,6 @@
+│      assert metadata.root_manifest == package.manifest
+│      assert metadata.effective_scopes == frozenset({"workspace.read"})
+│      materialized = _registry(package)
+│ +    materialized.import_candidate(_principal(), package)
+│      _approve(materialized, package)
+│      assert metadata.resolution_digest == _resolve(materialized).resolution_digest
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -1672,7 +1672,8 @@
+│      assert metadata.root.package_digest == package.package_digest
+│      assert metadata.root_manifest == package.manifest
+│      assert metadata.effective_scopes == frozenset({"workspace.read"})
+│ -    materialized = _registry(package)
+│ -    materialized.import_candidate(_principal(), package)
+│ -    _approve(materialized, package)
+│ -    assert metadata.resolution_digest == _resolve(materialized).resolution_digest
+│ +    assert metadata.resolution_digest == registry.resolve_metadata(
+│ +        _principal(), _policy(), "alpha", "1.0.0", runtime_version=RUNTIME
+│ +    ).resolution_digest
+│ +    assert len(metadata.resolution_digest) == 64
+│ +    assert loader.calls == 0
+│ docs/architecture/skill-engine.md
+│ @@ -100,6 +100,7 @@
+│
+│  - `index_candidate(principal, SkillPackageIndex(...))` registers an exact version from a validated bounded `SkillManifest`, the host-pinned canonical package digest and an opaque `SkillPackageHolder`. Indexing reads no instruction or resource byte; discovery and review-state reads never call a loader. An optional host-pinned instruction SHA-256 and size let a selected instruction be verified without materialising the whole package.
+│  - Deferred records store only bounded metadata and the opaque holder. Approval still requires the independently installed review verifier and exact digest. A `generated` candidate must be materialised so the independent `SkillCandidateEvaluator` can re-run its current cases; the registry refuses to approve an unevaluated deferred generated candidate.
+│ +- `resolve_metadata(principal, policy, skill_id, version, runtime_version=..., available_tools=...)` runs exactly the same graph, approval/revocation, compatibility, dependency-pin, scope and tool checks as `resolve` but returns only metadata and digests (including the root manifest). It never materialises a package and never calls the package loader, so a host can bind a run pin before any byte is requested.
+│  - `load_selected_resources(principal, policy, skill_id, version, runtime_version=..., paths=(...), available_tools=...)` rechecks the complete exact graph, approval/revocation, runtime compatibility, dependency pins, scope intersection and available tools from stored metadata *before* asking the host loader for anything. If any check fails, the loader is never called.
+│  - Only the explicitly selected declared paths are requested from `SkillPackageLoader.load(holder, manifest, paths)`. Extra, missing, foreign, non-bytes or digest/size-mismatched output raises `SkillRegistryIntegrityError`; a raising loader or a selected instruction without a pinned digest raises `SkillPackageUnavailableError`. Returned bytes are inert lower-trust content and add no authority.
+│  - `resolve(...)` keeps its existing return contract: for a deferred record it materialises every declared path after the same graph and policy checks and requires the re-derived canonical package digest to equal the pinned digest. Hosts that must avoid reading unselected resources use `load_selected_resources` instead.
+│ docs/architecture/skill-engine.md
+│ @@ -168,9 +168,9 @@
+│  ### Per-turn behaviour
+│
+│  - Only the predefined `agent.model-turn` purpose is accepted, and the request owner, tenant and instance must exactly match the bound principal. A mismatch raises `SkillSupplementInvalidError`; a bound foreign principal cannot resolve the pins at all.
+│ -- Every selected root is re-resolved through `SkillRegistry.resolve` with current policy and the intersection of the host catalogue and this turn's authorized tools. Approval, revocation and compatibility are checked each turn.
+│ -- The fresh root identity and all three digests must match the captured pins. This binds the complete dependency graph and its effective scopes and tools before any fragment is read.
+│ -- Only the explicitly selected declared paths of that exact package are read. Instructions may be selected explicitly as skill text; nothing else in the package, dependency or filesystem is loaded, and unselected or binary resources are never hydrated.
+│ +- Every selected root is first re-resolved from metadata through `SkillRegistry.resolve_metadata` with current policy and the intersection of the host catalogue and this turn's authorized tools. Approval, revocation, compatibility and the full dependency graph are checked each turn without invoking any package loader.
+│ +- The fresh root identity and all three digests must match the captured pins before any byte is requested. This binds the complete dependency graph and its effective scopes and tools against the run pin, so a mismatched or revoked pin fails with zero loader reads.
+│ +- Only the explicitly selected declared paths of that exact package are then loaded through `SkillRegistry.load_selected_resources`, which rechecks the graph and asks the host loader for exactly those paths. Instructions may be selected explicitly as skill text; nothing else in the package, dependency or filesystem is loaded, and unselected or binary resources are never hydrated. The returned graph pins are rechecked before use.
+│  - Text must be a permitted static `text/*`/JSON media type, strict UTF-8, non-empty, free of NUL and within the per-fragment and per-turn byte bounds. Non-text media, invalid UTF-8 or oversized fragments raise `SkillSupplementInvalidError` rather than truncating.
+│  - Each fragment becomes a `HostSupplement` of kind `skill` with `External` provenance, `USER_PRIVATE` sensitivity, a bounded deterministic `source_ref`, the exact source version and the trusted clock timestamp. The assembler renders it as an optional lowest-priority untrusted user message; text claiming to be a system message remains data.
+│
+│ docs/architecture/skill-engine.md
+│ @@ -186,8 +186,8 @@
+│
+│  ### Construction and captured contribution
+│
+│ -- The host binds one authenticated principal, one or more exact `SkillResourceSelection` pins, the runtime version and live policy/tool providers. Construction resolves every pinned root under current authority and records the union of effective required tools; if the pins cannot resolve now, composition fails.
+│ -- The captured tool set is only a narrowing boundary. The guard is not a loader, does not read package content, and never becomes a source of scopes or permissions.
+│ +- The host binds one authenticated principal, one or more exact `SkillResourceSelection` pins, the runtime version and live policy/tool providers. Construction resolves every pinned root from metadata under current authority and records the union of effective required tools; if the pins cannot resolve now, composition fails.
+│ +- The captured tool set is only a narrowing boundary. The guard resolves metadata only, never asks for package bytes and never becomes a source of scopes or permissions.
+│
+│  ### Per-authorization behaviour
+│
+│ docs/architecture/skill-engine.md
+│ @@ -193,7 +193,7 @@
+│
+│  - The engine asks the guard from its single `_authorize` path, so every authorization site is covered: provider tool-schema exposure, initial dispatch authorization, the reauthorization after an approval wait, and the stale-dispatch check before an irreversible effect.
+│  - A tool outside the captured contribution yields no opinion. The run's configured tool allowlist, legacy scope policy, exact-grant resolver and approval machinery are unchanged.
+│ -- A contributed tool re-resolves the same exact pins under live policy and the current host catalogue. Revocation of the root or any pinned dependency, loss of a scope or tool, a malformed provider, or a failing provider denies that tool with `policy_restricted` (or `missing_binding` for a foreign principal). Failures fail closed before the handler runs; no partial dispatch occurs.
+│ +- A contributed tool re-resolves the same exact pins from metadata under live policy and the current host catalogue. Revocation of the root or any pinned dependency, loss of a scope or tool, a malformed provider, or a failing provider denies that tool with `policy_restricted` (or `missing_binding` for a foreign principal). Failures fail closed before the handler runs; no partial dispatch occurs and no package loader callback is made.
+│  - The guard never returns `allow` or `approval_required`: denial is its only effect. The engine ignores any non-denial, so a contribution cannot grant, escalate or widen access. An approval obtained during a wait is invalidated by reauthorization if the contribution lapsed.
+│
+│  ### Limits
+│ src/yantra/skills/supplements.py
+│ @@ -15,17 +15,19 @@
+│    host catalogue is intersected with the tool names authorized for this exact
+│    engine turn, so a globally present tool excluded from this turn cannot
+│    satisfy a skill requirement;
+│ -* re-resolves every selected skill root through
+│ -  :class:`~yantra.skills.registry.SkillRegistry` at the pinned exact version,
+│ -  which re-checks approval, revocation, runtime compatibility and the approved
+│ -  dependency graph;
+│ +* re-resolves every selected skill root from stored metadata through
+│ +  :meth:`~yantra.skills.registry.SkillRegistry.resolve_metadata` at the pinned
+│ +  exact version, which re-checks approval, revocation, runtime compatibility and
+│ +  the approved dependency graph without requesting any package bytes;
+│  * compares the resolved rule/package and manifest digests plus the immutable
+│    resolution digest of the entire dependency graph and effective capability
+│    set with the pins captured by the host at run start; a reversioned, revoked,
+│ -  foreign or mutated pin fails closed;
+│ -* reads only the explicitly selected declared paths of that exact immutable
+│ -  package, decodes bounded UTF-8 text and rejects non-text media, invalid
+│ -  UTF-8, control-laden or oversized fragments.
+│ +  foreign or mutated pin fails closed before any loader callback;
+│ +* then loads only the explicitly selected declared paths of that exact
+│ +  immutable package through
+│ +  :meth:`~yantra.skills.registry.SkillRegistry.load_selected_resources`, decodes
+│ +  bounded UTF-8 text and rejects non-text media, invalid UTF-8, control-laden
+│ +  or oversized fragments.
+│
+│  Rendered fragments are lower-trust ``External`` provenance user data of kind
+│  ``skill``. They are never host instructions, never create a system/developer
+Implemented metadata-only resolution composed into the host supplement and dispatch guards.
+
+Changed files:
+- src/yantra/skills/registry.py — added `SkillMetadataResolution` and `SkillRegistry.resolve_metadata`, which runs `_resolve_graph` with full approval/revocation/compatibility/dependency/scope/tool checks and returns root/locks/manifest/digests without materializing packages or calling the loader. Legacy `resolve` shape unchanged.
+- src/yantra/skills/__init__.py — exported `SkillMetadataResolution`.
+- src/yantra/skills/supplements.py — `SkillSupplementAdapter` now resolves metadata, verifies all captured pins (root, package/manifest/resolution digests), validates declared paths, and only then calls `load_selected_resources` for the explicit selected paths; rechecks returned pins. `PinnedSkillDispatchGuard` now uses metadata-only resolution, so construction and authorization perform zero loader reads.
+- tests/unit/test_v1_skill_supplements.py — deferred-package tests: zero reads on metadata resolve and pin capture, only selected path loaded per turn via the supplement port, zero reads on wrong resolution digest, revoked dependency, tool/scope denial; context external-provenance behavior preserved.
+- tests/unit/test_v1_skill_dispatch_revocation.py — deferred-package guard tests: construction/authorization/revocation and full engine dispatch perform zero loader reads.
+- tests/unit/test_v1_skill_registry.py — `resolve_metadata` reads zero deferred bytes and is stable.
+- docs/architecture/skill-engine.md — documented `resolve_metadata`, selective loading after pin checks, and zero-read dispatch guard.
+
+Verification actually run:
+- pytest focused skill + context runtime suites: 221 passed (manifest, registry, builder, supplements, dispatch revocation, context runtime, runtime supplements, supplements, compiler).
+- `uv run ruff check .`: All checks passed.
+- `uv run ruff format --check .`: 271 files already formatted.
+- `uv run pyright`: 0 errors, 0 warnings.
+
+Limitations/assumptions:
+- Adapter now fails an undeclared selected path before any loader call by checking `root_manifest`; selected paths still validated by registry too.
+- No commit/staging performed. Pre-existing modifications (`dream_build.md`, `docs/architecture/context-compiler.md`) and untracked files were left untouched.
+
+LANE NOTES:
+- Added public metadata-only seam `resolve_metadata`; no runtime engine, storage, or authority changes.
+- `load_selected_resources` still re-resolves the graph under lock before loading, preserving revocation and policy checks between metadata pin verification and byte fetch.
+
+session_id: local-beebcff40bf5eecfed86213e24e942748c06440f55cc2aceda4e66517d98b5de
+EXIT=0

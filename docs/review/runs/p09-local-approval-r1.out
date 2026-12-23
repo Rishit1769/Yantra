@@ -1,0 +1,370 @@
+FORCE lane remote-approval fresh session (new lane)
+│ src/yantra/remote/approval.py
+│ @@ -0,0 +1,369 @@
+│ +"""Independent local approval for remote-originated consequential actions.
+│ +
+│ +Approved spec ``dream_build.md`` §22.4 and §21.5: a chat/bot callback is only an
+│ +untrusted request hint. Final authorization for a consequential action requires
+│ +an independently authenticated local owner decision produced over the host's
+│ +owner-authenticated local IPC (Unix socket peer credentials or a Windows named
+│ +pipe ACL). The actual IPC transport lives in host composition; this module owns
+│ +the challenge contract, verification rules and single-use consumption.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hmac
+│ +import secrets
+│ +from collections.abc import Callable
+│ +from datetime import UTC, datetime, timedelta
+│ +from threading import Lock
+│ +from typing import Literal, Protocol
+│ +from uuid import UUID
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator
+│ +
+│ +from yantra.tools.approvals import (
+│ +    ApprovalDecision,
+│ +    ApprovalPreview,
+│ +    ApprovalRequest,
+│ +    ApprovalStatus,
+│ +    ApprovalStore,
+│ +    approval_preview_digest,
+│ +)
+│ +from yantra.tools.policy import PolicyVersion
+│ +
+│ +MAX_LOCAL_APPROVAL_TTL = timedelta(minutes=5)
+│ +NONCE_BYTES = 32
+│ +_HEX_DIGEST = r"^[a-f0-9]{64}$"
+│ +
+│ +
+│ +def _utc_now() -> datetime:
+│ +    return datetime.now(UTC)
+│ +
+│ +
+│ +class RandomSource(Protocol):
+│ +    """Source of unpredictable bytes for challenge identifiers and nonces."""
+│ +
+│ +    def randbytes(self, n: int) -> bytes: ...
+│ +
+│ +
+│ +class LocalOwnerAuthenticator(Protocol):
+│ +    """OS owner-authenticated local IPC authority.
+│ +
+│ +    Implementations are supplied by host composition (for example a Unix domain
+│ +    socket that validates peer credentials or a Windows named pipe with an
+│ +    owner-only ACL). This module never performs transport itself.
+│ +    """
+│ +
+│ +    @property
+│ +    def available(self) -> bool: ...
+│ +
+│ +    def verify(self, session: LocalOwnerSession) -> bool: ...
+│ +
+│ +
+│ +class UnavailableAuthenticator:
+│ +    """Fail-closed stub used when no trusted local UI transport is composed."""
+│ +
+│ +    @property
+│ +    def available(self) -> bool:
+│ +        return False
+│ +
+│ +    def verify(self, session: LocalOwnerSession) -> bool:
+│ +        return False
+│ +
+│ +
+│ +class LocalOwnerSession(BaseModel):
+│ +    """Proof that the local owner authenticated to the host's local IPC.
+│ +
+│ +    Only a host-composed :class:`LocalOwnerAuthenticator` can issue and verify
+│ +    these; remote channels cannot construct or transmit one.
+│ +    """
+│ … omitted 291 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/remote-approval.md
+│ @@ -0,0 +1,55 @@
+│ +# Remote approval boundary (YANTRA-remote v1.0.0 baseline)
+│ +
+│ +Implements approved specification `dream_build.md` §22.4 and §21.5 for
+│ +remote-originated consequential actions.
+│ +
+│ +## Contract
+│ +
+│ +- A Telegram/Discord callback, relay signature or chat "yes" is an untrusted
+│ +  request hint only. It never creates, consumes or changes an approval.
+│ +- The host renders the exact `ApprovalPreview` from host state. The digest of
+│ +  that preview (`approval_preview_digest`) is bound into a single-use random
+│ +  `LocalApprovalChallenge` together with owner ID, host ID, approval ID,
+│ +  policy version, grant version, expiry (at most five minutes) and a 32-byte
+│ +  nonce.
+│ +- Remote channels receive only an opaque reference plus generic text
+│ +  (`Local confirmation required on <host alias> [ref:<challenge_id>]`). Preview
+│ +  content and reusable claims never leave the host.
+│ +
+│ +## Decision path
+│ +
+│ +`LocalApprovalBroker.decide` requires a `LocalOwnerSession` verified by an
+│ +injected `LocalOwnerAuthenticator`. Real transport is host composition:
+│ +OS owner-authenticated local IPC (Unix domain socket peer-credential check on
+│ +macOS/Linux, owner-only named pipe ACL on Windows). A stub
+│ +`UnavailableAuthenticator` fails closed, so `prepare` still works but every
+│ +`decide` is denied when no trusted local UI is composed.
+│ +
+│ +Verification checks, in order: authenticator availability and session validity,
+│ +session host/owner match, constant-time nonce match, constant-time action digest
+│ +match, unchanged policy and grant versions (`update_versions` rotates them and
+│ +invalidates older challenges), expiry against the injected clock, then an atomic
+│ +single-use consume through `ApprovalStore.consume` (CAS). Any mismatch leaves
+│ +the challenge unusable and revokes the stored request. A second decision for
+│ +the same challenge fails. An explicit local `deny` returns a DENIED
+│ +`ApprovalDecision` and revokes the request.
+│ +
+│ +`invalidate(approval_id)` and `invalidate_for_binding(binding_id)` make
+│ +outstanding challenges unusable immediately (binding revocation). Callers may
+│ +pass an optional `binding_id` to `prepare` to associate a challenge with a
+│ +channel binding.
+│ +
+│ +## Configuration
+│ +
+│ +`local_only_required` defaults to `True`. An absent local UI suspends or denies
+│ +rather than bypassing local approval. A separately authenticated mobile
+│ +approval mechanism is a prototype-only candidate and is not implemented.
+│ +
+│ +## Known limitations
+│ +
+│ +- Real local IPC transport (Unix socket / Windows named pipe server) is out of
+│ +  scope; only the authenticator Protocol, session model and fail-closed stub are
+│ +  implemented.
+│ +- The in-memory `InMemoryApprovalStore` records only approved consumption via
+│ +  `ApprovalStore.consume`; denials revoke the request and return the decision.
+│ +- Version state is tracked per owner in the broker instance (process-local).
+│ tests/unit/test_v1_remote_local_approval.py
+│ @@ -0,0 +1,486 @@
+│ +"""Tests for independent local approval of remote-originated actions (spec §22.4)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import random
+│ +from datetime import UTC, datetime, timedelta
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.remote.approval import (
+│ +    LocalApprovalBroker,
+│ +    LocalApprovalChallenge,
+│ +    LocalApprovalDenied,
+│ +    LocalOwnerSession,
+│ +    UnavailableAuthenticator,
+│ +)
+│ +from yantra.tools.approvals import (
+│ +    ApprovalDecision,
+│ +    ApprovalPreview,
+│ +    ApprovalPreviewArgument,
+│ +    ApprovalRequest,
+│ +    ApprovalStatus,
+│ +    InMemoryApprovalStore,
+│ +    approval_preview_digest,
+│ +)
+│ +from yantra.tools.policy import (
+│ +    EffectClass,
+│ +    PermissionScope,
+│ +    PolicyEffect,
+│ +    PolicyReason,
+│ +    ResourceKind,
+│ +    ToolRiskLevel,
+│ +)
+│ +
+│ +
+│ +class FakeClock:
+│ +    def __init__(self, now: datetime) -> None:
+│ +        self.now = now
+│ +
+│ +    def __call__(self) -> datetime:
+│ +        return self.now
+│ +
+│ +
+│ +class FakeAuthenticator:
+│ +    def __init__(self, *, available: bool = True) -> None:
+│ +        self.available = available
+│ +        self.valid_sessions: set[UUID] = set()
+│ +
+│ +    def issue(self, *, owner_id: UUID, host_id: str) -> LocalOwnerSession:
+│ +        session = LocalOwnerSession(session_id=uuid4(), owner_id=owner_id, host_id=host_id)
+│ +        self.valid_sessions.add(session.session_id)
+│ +        return session
+│ +
+│ +    def verify(self, session: LocalOwnerSession) -> bool:
+│ +        return session.session_id in self.valid_sessions
+│ +
+│ +
+│ +OWNER = uuid4()
+│ +HOST = "macbook-host"
+│ +CHANNEL_SECRET_TEXT = "SECRET-MESSAGE-BODY-123"
+│ +
+│ +
+│ +def make_preview(
+│ +    request_id: UUID | None = None,
+│ +    *,
+│ +    now: datetime,
+│ +    with_exact: bool = True,
+│ +) -> tuple[ApprovalRequest, ApprovalPreview, UUID]:
+│ +    owner = OWNER
+│ +    invocation_id = uuid4()
+│ +    expires = now + timedelta(minutes=2)
+│ +    if with_exact:
+│ +        preview = ApprovalPreview(
+│ +            tool_name="mail.send",
+│ +            tool_version=1,
+│ +            effect_class=EffectClass.EXTERNAL_WRITE,
+│ … omitted 408 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/remote/approval.py
+│ @@ -275,11 +275,9 @@
+│                  raise reject("local session host mismatch")
+│              if local_session.owner_id != challenge.owner_id:
+│                  raise reject("local session owner mismatch")
+│ -            if not isinstance(presented_nonce, bytes) or not hmac.compare_digest(
+│ -                presented_nonce, challenge.nonce
+│ -            ):
+│ +            if not hmac.compare_digest(presented_nonce, challenge.nonce):
+│                  raise reject("challenge nonce mismatch")
+│ -            if not isinstance(presented_action_digest, str) or not hmac.compare_digest(
+│ +            if not hmac.compare_digest(
+│                  presented_action_digest.encode("utf-8"),
+│                  challenge.action_digest.encode("utf-8"),
+│              ):
+│ tests/unit/test_v1_remote_local_approval.py
+│ @@ -76,7 +76,7 @@
+│              tool_name="mail.send",
+│              tool_version=1,
+│              effect_class=EffectClass.EXTERNAL_WRITE,
+│ -            resource_kind=ResourceKind.ACCOUNT,
+│ +            resource_kind=ResourceKind.MAILBOX,
+│              resource="primary-account",
+│              account="user@example.test",
+│              policy_version="pol-v1",
+│ tests/unit/test_v1_remote_local_approval.py
+│ @@ -81,7 +81,7 @@
+│              account="user@example.test",
+│              policy_version="pol-v1",
+│              authority_epoch=1,
+│ -            required_scopes=frozenset({PermissionScope("mail.send")}),
+│ +            required_scopes=frozenset({"mail.send"}),
+│              arguments=(
+│                  ApprovalPreviewArgument(name="body", value=CHANNEL_SECRET_TEXT),
+│              ),
+│ @@ -95,7 +95,7 @@
+│          preview = ApprovalPreview(
+│              tool_name="mail.send",
+│              tool_version=1,
+│ -            required_scopes=frozenset({PermissionScope("mail.send")}),
+│ +            required_scopes=frozenset({"mail.send"}),
+│              arguments=(ApprovalPreviewArgument(name="body", value=CHANNEL_SECRET_TEXT),),
+│              consequences="The run policy requires trusted approval for this tool call.",
+│              execution_id=invocation_id,
+│ @@ -109,7 +109,7 @@
+│          invocation_id=invocation_id,
+│          tool_name="mail.send",
+│          definition_identity=1,
+│ -        required_scopes=frozenset({PermissionScope("mail.send")}),
+│ +        required_scopes=frozenset({"mail.send"}),
+│          risk_level=ToolRiskLevel.HIGH,
+│          policy_effect=PolicyEffect.APPROVAL_REQUIRED,
+│          policy_reason=PolicyReason.APPROVAL_REQUIRED,
+│ tests/unit/test_v1_remote_local_approval.py
+│ @@ -125,7 +125,7 @@
+│
+│  def setup(
+│      *,
+│ -    authenticator: FakeAuthenticator | None = None,
+│ +    authenticator: LocalOwnerAuthenticator | None = None,
+│      local_only_required: bool = True,
+│      exact: bool = True,
+│  ) -> tuple[
+│ tests/unit/test_v1_remote_local_approval.py
+│ @@ -11,6 +11,7 @@
+│
+│  from yantra.remote.approval import (
+│      LocalApprovalBroker,
+│ +    LocalOwnerAuthenticator,
+│      LocalApprovalChallenge,
+│      LocalApprovalDenied,
+│      LocalOwnerSession,
+│ tests/unit/test_v1_remote_local_approval.py
+│ @@ -178,7 +178,7 @@
+│
+│
+│  def test_remote_hint_never_approves_and_does_not_mutate_state() -> None:
+│ -    broker, store, _, auth, request, preview, _, _ = setup()
+│ +    broker, store, _, _, request, preview, _, _ = setup()
+│      hint = broker.remote_hint(str(request.request_id), {"approve": True, "text": "yes"})
+│      assert hint.approval_ref == str(request.request_id)
+│      assert "approve" not in hint.message.lower()
+│ tests/unit/test_v1_remote_local_approval.py
+│ @@ -120,6 +120,7 @@
+│          owner_id=owner,
+│          tenant_id=uuid4(),
+│          instance_id=uuid4(),
+│ +        preview=preview if with_exact else None,
+│      )
+│      return request, preview, invocation_id
+│
+│ tests/unit/test_v1_remote_local_approval.py
+│ @@ -143,11 +143,13 @@
+│      now = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+│      clock = FakeClock(now)
+│      store = InMemoryApprovalStore()
+│ -    auth = FakeAuthenticator() if authenticator is None else authenticator
+│ +    auth: FakeAuthenticator = (
+│ +        authenticator if isinstance(authenticator, FakeAuthenticator) else FakeAuthenticator()
+│ +    )
+│      broker = LocalApprovalBroker(
+│          host_id=HOST,
+│          store=store,
+│ -        authenticator=auth,
+│ +        authenticator=auth if authenticator is None else authenticator,
+│          clock=clock,
+│          rng=random.Random(1234),
+│          local_only_required=local_only_required,
+│ tests/unit/test_v1_remote_local_approval.py
+│ @@ -184,7 +184,7 @@
+│      broker, store, _, _, request, preview, _, _ = setup()
+│      hint = broker.remote_hint(str(request.request_id), {"approve": True, "text": "yes"})
+│      assert hint.approval_ref == str(request.request_id)
+│ -    assert "approve" not in hint.message.lower()
+│ +    assert "yes" not in hint.message.lower()
+│      assert "cannot approve" in hint.message.lower()
+│      assert broker.local_only_required is True
+│      # Store still holds the unconsumed request: a forged chat yes changed nothing.
+│ tests/unit/test_v1_remote_local_approval.py
+│ @@ -11,9 +11,9 @@
+│
+│  from yantra.remote.approval import (
+│      LocalApprovalBroker,
+│ -    LocalOwnerAuthenticator,
+│      LocalApprovalChallenge,
+│      LocalApprovalDenied,
+│ +    LocalOwnerAuthenticator,
+│      LocalOwnerSession,
+│      UnavailableAuthenticator,
+│  )
+│ tests/unit/test_v1_remote_local_approval.py
+│ @@ -28,7 +28,6 @@
+│  )
+│  from yantra.tools.policy import (
+│      EffectClass,
+│ -    PermissionScope,
+│      PolicyEffect,
+│      PolicyReason,
+│      ResourceKind,
+Files:
+- src/yantra/remote/approval.py (new)
+- tests/unit/test_v1_remote_local_approval.py (new)
+- docs/architecture/remote-approval.md (new)
+
+Verification: `uv run pytest -q tests/unit/test_v1_remote_local_approval.py` → 15 passed. `ruff check` and `ruff format --check` clean on both new files. `pyright` shows 0 errors in approval.py; 5 pre-existing errors in sibling src/yantra/remote/pairing.py and repo-wide ruff issues in ingress.py/pairing.py (out of scope, untouched).
+
+LANE NOTES: decide raises `LocalApprovalDenied` on any validation/CAS failure; explicit `deny` returns DENIED decision and revokes. `prepare` accepts optional `binding_id` (stored broker-side, not in challenge contract) for `invalidate_for_binding`; versions tracked per owner via `prepare`/`update_versions`. Fail-closed `UnavailableAuthenticator` default; `local_only_required` defaults True. approval.py intentionally does not edit `__init__.py` per scope.
+
+session_id: local-68db32747b7f32d46fb0ac99e93968f4ce3750ec3100eeca5561b2aa7e29d074
+EXIT=0

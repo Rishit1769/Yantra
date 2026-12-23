@@ -1,0 +1,302 @@
+FORCE lane retained-memory fresh session (context limit)
+│ tests/unit/test_v1_sqlite_memory_hydration.py
+│ @@ -130,16 +130,17 @@
+│
+│
+│  class BlockingApproval:
+│ -    """Approval that lets a test commit a revocation between read phases."""
+│ -
+│ -    def __init__(self) -> None:
+│ +    """Approval that lets a test commit a revocation during a chosen phase."""
+│ +
+│ +    def __init__(self, block_on: int = 1) -> None:
+│          self.entered = threading.Event()
+│          self.release = threading.Event()
+│ +        self.block_on = block_on
+│          self.calls = 0
+│
+│      def authorize_hydration(self, evidence: MemoryHydrationEvidence) -> bool:
+│          self.calls += 1
+│ -        if self.calls == 1:
+│ +        if self.calls == self.block_on:
+│              self.entered.set()
+│              if not self.release.wait(timeout=10):
+│                  return False
+│ tests/unit/test_v1_sqlite_memory_hydration.py
+│ @@ -442,6 +442,65 @@
+│          assert result.receipt is None
+│
+│
+│ +async def test_policy_flip_during_read_denies_hydration(tmp_path: Path) -> None:
+│ +    path = tmp_path / "policy-flip.db"
+│ +    admitted = record()
+│ +    approval = BlockingApproval(block_on=1)
+│ +    authority = FixedHydrationAuthority(approval)
+│ +
+│ +    async with _opened(path, hydration=authority) as storage:
+│ +        await storage.memory.write(admitted, "release checklist")
+│ +        (candidate,) = (await storage.memory_candidates.select(_query())).candidates
+│ +
+│ +        result_task = asyncio.create_task(
+│ +            storage.memory_hydrator.hydrate(candidate, query=_query(), context=_context())
+│ +        )
+│ +        # The reader blocks inside the pre-read approval, so the live policy is
+│ +        # superseded after the original sample but before the post-read one.
+│ +        assert await asyncio.to_thread(approval.entered.wait, 10)
+│ +        authority.policy_version = POLICY_VERSION + 1
+│ +        approval.release.set()
+│ +
+│ +        result = await result_task
+│ +        assert result.decision.allowed is False
+│ +        assert MemoryDenialReason.POLICY_VERSION_MISMATCH in result.decision.reasons
+│ +        assert result.hydrated is None
+│ +        assert result.receipt is None
+│ +
+│ +
+│ +async def test_revocation_inside_final_approval_denies_hydration(tmp_path: Path) -> None:
+│ +    path = tmp_path / "final-race.db"
+│ +    admitted = record()
+│ +    approval = BlockingApproval(block_on=2)
+│ +    deleter = Deleter()
+│ +
+│ +    async with _opened(
+│ +        path,
+│ +        hydration=FixedHydrationAuthority(approval),
+│ +        deletion=deleter,
+│ +    ) as storage:
+│ +        await storage.memory.write(admitted, "release checklist")
+│ +        (candidate,) = (await storage.memory_candidates.select(_query())).candidates
+│ +
+│ +        result_task = asyncio.create_task(
+│ +            storage.memory_hydrator.hydrate(candidate, query=_query(), context=_context())
+│ +        )
+│ +        # The approval blocks after the exact content row was read and bound
+│ +        # into the evidence; a real revocation commits before the final release,
+│ +        # so the DB-only recheck after the callback must observe it.
+│ +        assert await asyncio.to_thread(approval.entered.wait, 10)
+│ +        await storage.memory.invalidate(
+│ +            admitted.memory_id, reason="user-deletion", evidence_digest="c" * 32
+│ +        )
+│ +        approval.release.set()
+│ +
+│ +        result = await result_task
+│ +        assert result.decision.allowed is False
+│ +        assert MemoryDenialReason.RECORD_INVALIDATED in result.decision.reasons
+│ +        assert result.hydrated is None
+│ +        assert result.receipt is None
+│ +
+│ +
+│  # ---------------------------------------------------------------------------
+│  # Purpose, destination, scope and authority refusals
+│  # ---------------------------------------------------------------------------
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -1499,6 +1499,24 @@
+│  WHERE r.owner_id = ? AND r.tenant_id = ? AND r.memory_id = ?
+│  """
+│
+│ +# DB-only form of the post-read recheck: it re-reads scoped exact metadata,
+│ +# scope epoch, tombstone presence and the stored content digest/byte evidence
+│ +# on a fresh reader snapshot, but never the raw payload text.
+│ +_FINAL_SELECT: Final = """
+│ +SELECT r.state, r.record_digest, r.expiry, r.provenance_expires_at,
+│ +       COALESCE((SELECT e.epoch FROM memory_epoch AS e
+│ +         WHERE e.owner_id = r.owner_id AND e.tenant_id = r.tenant_id), 0),
+│ +       EXISTS (SELECT 1 FROM memory_tombstone AS t
+│ +         WHERE t.owner_id = r.owner_id AND t.tenant_id = r.tenant_id
+│ +           AND t.memory_id = r.memory_id),
+│ +       c.content_sha256, c.content_bytes
+│ +FROM memory_record AS r
+│ +LEFT JOIN memory_content AS c
+│ +  ON c.owner_id = r.owner_id AND c.tenant_id = r.tenant_id
+│ +     AND c.memory_id = r.memory_id
+│ +WHERE r.owner_id = ? AND r.tenant_id = ? AND r.memory_id = ?
+│ +"""
+│ +
+│
+│  @dataclass(frozen=True, slots=True)
+│  class _StoredMetadata:
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -1957,7 +1957,22 @@
+│          content_row = connection.execute(_CONTENT_SELECT, identity).fetchone()
+│          if content_row is None:
+│              return _denied_hydration(MemoryDenialReason.RECORD_INVALIDATED)
+│ -        reasons = self._recheck(metadata, content_row)
+│ +        # Sample the live policy/authority again after the content row is read,
+│ +        # so a policy superseded since the first sample is observed before any
+│ +        # exact payload is trusted.
+│ +        live_authority = self._sample_authority()
+│ +        reasons = list(
+│ +            _metadata_reasons(
+│ +                metadata,
+│ +                candidate,
+│ +                query,
+│ +                context,
+│ +                now=self._trusted_now(),
+│ +                policy_version=live_authority.current_policy_version,
+│ +                principal=self._principal,
+│ +            )
+│ +        )
+│ +        reasons.extend(self._recheck(metadata, content_row))
+│          if content_row[6] is None:
+│              # Invalidation removes the content row; the record is no longer
+│              # disclosable regardless of its remaining metadata.
+│ @@ -1970,22 +1985,32 @@
+│          if reasons:
+│              return _denied_hydration(*reasons)
+│
+│ -        # The exact bytes are now bound into the evidence; authority is
+│ -        # re-consulted and the query re-admitted on the current clock before use.
+│ +        # The exact bytes are now bound into the evidence; the re-sampled live
+│ +        # authority is consulted and the query re-admitted on the current clock
+│ +        # before use.
+│          if not self._authorize(
+│ -            authority, _hydration_evidence(self._principal, candidate, context, metadata, content)
+│ +            live_authority,
+│ +            _hydration_evidence(self._principal, candidate, context, metadata, content),
+│          ):
+│              return _denied_hydration(MemoryDenialReason.HYDRATION_UNAUTHORIZED)
+│          recheck = admit_memory_query(
+│              query,
+│              principal=self._principal,
+│ -            current_policy_version=authority.current_policy_version,
+│ +            current_policy_version=live_authority.current_policy_version,
+│              now=self._trusted_now(),
+│              scope_grant=scope_grant,
+│ -            authority=authority.scope_authority,
+│ +            authority=live_authority.scope_authority,
+│          )
+│          if not recheck.allowed:
+│              return MemoryHydrationResult(decision=recheck)
+│ +
+│ +        # After the final approval callback, re-read only the scoped metadata,
+│ +        # epoch, tombstone and stored content digest on a fresh reader snapshot.
+│ +        # A revocation committed inside the callback is observed here without
+│ +        # reading the raw payload a second time.
+│ +        final_reasons = self._final_recheck(connection, identity, metadata, content)
+│ +        if final_reasons:
+│ +            return _denied_hydration(*final_reasons)
+│
+│          truncated = len(content.text) > char_bound
+│          snippet = content.text[:char_bound]
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -2066,6 +2066,63 @@
+│              reasons.append(MemoryDenialReason.EXPIRED)
+│          return reasons
+│
+│ +    def _final_recheck(
+│ +        self,
+│ +        connection: sqlite3.Connection,
+│ +        identity: tuple[str, str, str],
+│ +        metadata: _StoredMetadata,
+│ +        content: _StoredContent,
+│ +    ) -> list[MemoryDenialReason]:
+│ +        """DB-only exact recheck after the last approval callback.
+│ +
+│ +        The reader connection runs in autocommit mode, so this statement takes a
+│ +        fresh read snapshot and observes a tombstone, epoch bump or replacement
+│ +        committed while the host callback ran. It never re-reads the raw payload;
+│ +        only the stored digest/byte evidence is compared against the bytes that
+│ +        were already verified.
+│ +        """
+│ +        row = connection.execute(_FINAL_SELECT, identity).fetchone()
+│ +        if row is None:
+│ +            return [MemoryDenialReason.STALE_CANDIDATE]
+│ +        try:
+│ +            state = str(row[0])
+│ +            record_digest = str(row[1])
+│ +            expiry_text = None if row[2] is None else str(row[2])
+│ +            provenance_expiry_text = None if row[3] is None else str(row[3])
+│ +            epoch = int(cast(int, row[4]))
+│ +            tombstone_row = int(cast(int, row[5]))
+│ +            content_sha = None if row[6] is None else str(row[6])
+│ +            content_bytes = None if row[7] is None else int(cast(int, row[7]))
+│ +        except (IndexError, TypeError, ValueError) as exc:
+│ +            raise MemoryHydrationQueryError("stored hydration evidence is not readable") from exc
+│ +
+│ +        reasons: list[MemoryDenialReason] = []
+│ +        if state != "active" or tombstone_row or content_sha is None or content_bytes is None:
+│ +            reasons.append(MemoryDenialReason.RECORD_INVALIDATED)
+│ +        if record_digest != metadata.record_digest or epoch != metadata.epoch:
+│ +            reasons.append(MemoryDenialReason.STALE_CANDIDATE)
+│ +        expected_expiry = None if metadata.expiry is None else _utc_text(metadata.expiry)
+│ +        if expiry_text != expected_expiry:
+│ +            reasons.append(MemoryDenialReason.STALE_CANDIDATE)
+│ +        expected_provenance_expiry = (
+│ +            None if metadata.lineage.expires_at is None else _utc_text(metadata.lineage.expires_at)
+│ +        )
+│ +        if provenance_expiry_text != expected_provenance_expiry:
+│ +            reasons.append(MemoryDenialReason.STALE_CANDIDATE)
+│ +        if (content_sha is not None and content_sha != content.sha256) or (
+│ +            content_bytes is not None and content_bytes != content.byte_count
+│ +        ):
+│ +            reasons.append(MemoryDenialReason.CONTENT_INTEGRITY_MISMATCH)
+│ +
+│ +        # The clock is sampled after the final callback, so a record that
+│ +        # expired while the host was deciding is never disclosed.
+│ +        now = self._trusted_now()
+│ +        if metadata.expiry is not None and now >= metadata.expiry:
+│ +            reasons.append(MemoryDenialReason.EXPIRED)
+│ +        if metadata.lineage.expires_at is not None and now >= metadata.lineage.expires_at:
+│ +            reasons.append(MemoryDenialReason.EXPIRED)
+│ +        return reasons
+│ +
+│
+│  __all__ = [
+│      "MAX_CANDIDATE_SAMPLE",
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -1778,12 +1778,14 @@
+│      record digest, scope epoch, owner/tenant, lineage purpose/destination,
+│      expiry or policy has changed. Only after a host-bound
+│      :class:`MemoryHydrationApproval` approves the exact scope, context, purpose,
+│ -    destination and lineage is the content row read. The exact bytes are then
+│ -    verified against their declared SHA-256 and length, the live clock,
+│ -    tombstone ledger, record digest and epoch are rechecked, and the approval is
+│ -    consulted again before a bounded snippet is returned. Every denial returns
+│ -    a typed :class:`MemoryDecision` with no content, and no stored snippet is
+│ -    ever logged.
+│ +    destination and lineage is the content row read. The trusted policy and
+│ +    authority are then re-sampled, the exact bytes are verified against their
+│ +    declared SHA-256 and length and the live clock is rechecked before the
+│ +    approval is consulted again. A DB-only recheck of the scoped metadata, epoch,
+│ +    tombstone and stored content digest runs after that final callback, so a
+│ +    revocation committed while the host decided is observed without re-reading
+│ +    the payload. Every denial returns a typed :class:`MemoryDecision` with no
+│ +    content, and no stored snippet is ever logged.
+│      """
+│
+│      def __init__(
+Completed the TOCTOU fix in the SQLite hydration draft. Summary:
+
+Changed paths
+- src/yantra/storage/sqlite_memory.py
+  - _hydrate (1909-2036): after the content row is read, re-sample the live host authority (`live_authority = self._sample_authority()`) and re-evaluate `_metadata_reasons` against the re-sampled policy version and a fresh clock before the exact payload is trusted; the post-read `_authorize` and query re-admission now use the re-sampled authority/scope instead of the pre-read sample.
+  - Added `_FINAL_SELECT` (1505) — DB-only projection of state, record digest, expiry, provenance expiry, epoch, tombstone, content_sha256/bytes; never selects content_text.
+  - Added `_final_recheck` (2071): runs after the final approval callback, compares exact scoped metadata/digest/epoch/tombstone/content digest+bytes and fresh expiry against the already-verified content, using a fresh autocommit reader snapshot (no second raw payload read). Denials return typed receipts with no content.
+  - Updated the `SQLiteMemoryHydrator` docstring to describe re-sampling and the final DB-only recheck.
+- tests/unit/test_v1_sqlite_memory_hydration.py
+  - `BlockingApproval` now takes `block_on` (default 1) so it can block in the final callback.
+  - Added `test_policy_flip_during_read_denies_hydration` (445) and `test_revocation_inside_final_approval_denies_hydration` (471).
+
+Red-first evidence
+- Both new tests failed against the unmodified implementation (`allowed=True` with content released in each race), then passed after the fix.
+
+Verification (actually run)
+- uv run pytest tests/unit/test_v1_sqlite_memory_hydration.py -q -> 17 passed
+- uv run pytest tests/unit/test_v1_sqlite_memory_candidates.py tests/unit/test_v1_sqlite_memory_hydration.py tests/unit/test_v1_sqlite_memory_invalidation.py tests/unit/test_v1_sqlite_memory_schema.py tests/unit/test_v1_sqlite_memory_writer.py -q -> 73 passed
+- uv run ruff check src/yantra/storage/sqlite_memory.py tests/unit/test_v1_sqlite_memory_hydration.py -> All checks passed (exit 0)
+- uv run ruff format --check <same two files> -> 2 files already formatted
+- uv run pyright src/yantra/storage/sqlite_memory.py tests/unit/test_v1_sqlite_memory_hydration.py -> 0 errors, 0 warnings, 0 informations
+- uv run ruff check . -> All checks passed
+- uv run ruff format --check . -> 2 unrelated pre-existing untracked drafts unformatted (src/yantra/storage/sqlite_history.py, tests/unit/test_v1_sqlite_history_window.py); not in scope, left untouched.
+
+Scope/parity
+- Existing five draft paths only; no new public API, migration, or storage change. Private `MemoryHydrationResult` typing and input bounds preserved. No restored/default-service release path added. Nothing staged, committed, pushed, or deployed; dream_build.md untouched by me (its pre-existing M state is unchanged).
+
+LANE NOTES
+- Post-read authorization now consumes a re-sampled authority sample, so a policy superseded between the first sample and the content read denies with POLICY_VERSION_MISMATCH (also covers lineage provider_policy_version via `_metadata_reasons`).
+- Final DB recheck relies on the reader pool's autocommit (`isolation_level=None`) giving a new read snapshot per statement; a revocation committed inside the callback is observed without a second content read. If the reader connection ever gains a long-lived transaction, this invariant needs revisiting.
+- Duplicate reasons from the second `_metadata_reasons` + `_recheck` are deduped by `_denied_hydration`, preserving prior rejection semantics.
+- Remaining: durable restore/hydration ledger reapplication and public serving capability stay out of scope as noted in the domain primer.
+
+session_id: local-9fc6557a81c05c9b95670d35c2659045179ec63949fde725aa829ab164e8716c
+EXIT=0

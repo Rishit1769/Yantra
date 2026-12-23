@@ -1,0 +1,755 @@
+FORCE lane artifact-persistence fresh session (context limit)
+│ /Users/rishitsingh/.hermes/cache/scratch/probe_scandir.py
+│ @@ -0,0 +1,21 @@
+│ +import os, tempfile
+│ +
+│ +d = tempfile.mkdtemp()
+│ +for n in ("a", "b", "c"):
+│ +    open(os.path.join(d, n), "w").close()
+│ +fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+│ +it = os.scandir(fd)
+│ +print("names", [e.name for e in it])
+│ +it.close()
+│ +try:
+│ +    print("fstat after iter close", os.fstat(fd).st_ino == os.stat(d).st_ino)
+│ +except OSError as e:
+│ +    print("fd closed by scandir?", e)
+│ +os.close(fd)
+│ +
+│ +fd2 = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+│ +it2 = os.scandir(fd2)
+│ +print("first", next(it2).name)
+│ +it2.close()
+│ +print("fd2 alive", os.fstat(fd2).st_ino == os.stat(d).st_ino)
+│ +os.close(fd2)
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -81,6 +81,7 @@
+│  import re
+│  import stat as stat_module
+│  import threading
+│ +from collections.abc import Iterator
+│  from dataclasses import dataclass
+│  from datetime import UTC, datetime
+│  from pathlib import Path
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -103,6 +103,10 @@
+│  STAGING_PREFIX: Final = ".stage-"
+│  STAGING_SUFFIX: Final = ".partial"
+│  STAGING_ATTEMPTS: Final = 4
+│ +# Each bounded sweep pass consumes at most ``limit * _SWEEP_SCAN_WINDOW_FACTOR``
+│ +# directory entries from a retained iterator, so a pass never materialises a
+│ +# whole directory and later passes continue where the previous one stopped.
+│ +_SWEEP_SCAN_WINDOW_FACTOR: Final = 8
+│
+│  DIRECTORY_MODE: Final = 0o700
+│  FILE_MODE: Final = 0o600
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -219,6 +219,7 @@
+│  _link = os.link
+│  _mkdir = os.mkdir
+│  _unlink = os.unlink
+│ +_scandir = os.scandir
+│
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -968,6 +968,17 @@
+│          self._identity = identity
+│          self._blob_identity = blob_identity
+│          self._staging_identity = staging_identity
+│ +        self._closed = False
+│ +        self._lock = threading.Lock()
+│ +        # Retained, descriptor-relative iterators. Each carries its own open
+│ +        # directory descriptors, so a later pass resumes where the previous one
+│ +        # stopped instead of rescanning from the first name. They are closed on
+│ +        # wrap, close and any failure.
+│ +        self._staged_scan: _StagedScan | None = None
+│ +        self._content_scan: _ContentScan | None = None
+│ +        # Opaque host-local keyset cursor over tombstone candidates. Only the
+│ +        # cleanup module reads or advances it; it is never included in a report.
+│ +        self._tombstone_cursor: tuple[str, str] | None = None
+│
+│      @classmethod
+│      def open(cls, root: str | os.PathLike[str]) -> ArtifactByteSweeper:
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1016,9 +1016,92 @@
+│      def identity(self) -> DirectoryIdentity:
+│          return self._identity
+│
+│ +    # -- lifecycle ----------------------------------------------------------
+│ +
+│ +    def close(self) -> None:
+│ +        """Close the sweeper and any retained scan iterators. Idempotent."""
+│ +        with self._lock:
+│ +            self._closed = True
+│ +            self._reset_staged_scan()
+│ +            self._reset_content_scan()
+│ +
+│ +    def __enter__(self) -> ArtifactByteSweeper:
+│ +        return self
+│ +
+│ +    def __exit__(self, *exc_info: object) -> None:
+│ +        self.close()
+│ +
+│ +    # -- opaque tombstone keyset progress ----------------------------------
+│ +
+│ +    @property
+│ +    def tombstone_cursor(self) -> tuple[str, str] | None:
+│ +        """Return the host-local keyset cursor over tombstone candidates."""
+│ +        with self._lock:
+│ +            return self._tombstone_cursor
+│ +
+│ +    def set_tombstone_cursor(self, cursor: tuple[str, str] | None) -> None:
+│ +        """Record the next tombstone candidate position; ``None`` wraps."""
+│ +        with self._lock:
+│ +            self._tombstone_cursor = cursor
+│ +
+│ +    def _require_open(self) -> None:
+│ +        if self._closed:
+│ +            raise ArtifactByteStateError("the artifact byte sweeper is closed")
+│ +
+│ +    # -- listing ------------------------------------------------------------
+│ +
+│      def list_staged(self, *, limit: int) -> StagedListing:
+│ -        """List up to ``limit`` validated staging files, never following links."""
+│ +        """Consume at most one scan window of staging entries, resuming later.
+│ +
+│ +        A retained iterator resumes where the previous pass stopped, so entries
+│ +        behind recent, malformed or already-removed names are still reached by
+│ +        repeated bounded passes. Nothing is materialised beyond the window.
+│ +        """
+│          bound = _require_sweep_limit(limit)
+│ +        window = bound * _SWEEP_SCAN_WINDOW_FACTOR
+│ +        with self._lock:
+│ +            self._require_open()
+│ +            scan = self._staged_scan
+│ +            if scan is None:
+│ +                scan = self._open_staged_scan()
+│ +                self._staged_scan = scan
+│ +            else:
+│ +                _verify_root_identity(self._root, self._identity)
+│ +            try:
+│ +                entries, deferred, wrapped = _consume_staged(
+│ +                    scan, self._identity.device, window, bound
+│ +                )
+│ +            except BaseException:
+│ +                self._reset_staged_scan()
+│ +                raise
+│ +            if wrapped:
+│ +                self._reset_staged_scan()
+│ +            return StagedListing(entries=tuple(entries), deferred=deferred)
+│ +
+│ +    def list_content(self, *, limit: int) -> ContentListing:
+│ +        """Consume at most one scan window of content entries, resuming later."""
+│ +        bound = _require_sweep_limit(limit)
+│ +        window = bound * _SWEEP_SCAN_WINDOW_FACTOR
+│ +        with self._lock:
+│ +            self._require_open()
+│ +            scan = self._content_scan
+│ +            if scan is None:
+│ +                scan = self._open_content_scan()
+│ +                self._content_scan = scan
+│ +            else:
+│ +                _verify_root_identity(self._root, self._identity)
+│ … omitted 71 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1624,19 +1624,119 @@
+│          raise ArtifactByteChangedError(f"{context} found a shared or linked file")
+│
+│
+│ -def _list_staged_entries(staging_fd: int, device: int, limit: int) -> StagedListing:
+│ +class _StagedScan:
+│ +    """Retained, descriptor-relative iterator over the staging directory.
+│ +
+│ +    The directory descriptor is owned by this object so a pass can resume from
+│ +    the exact name the previous pass stopped at without re-listing. ``close`` is
+│ +    idempotent and closes the iterator and the descriptor exactly once.
+│ +    """
+│ +
+│ +    __slots__ = ("fd", "iterator", "_closed")
+│ +
+│ +    def __init__(self, fd: int, iterator: Iterator[os.DirEntry[str]]) -> None:
+│ +        self.fd = fd
+│ +        self.iterator = iterator
+│ +        self._closed = False
+│ +
+│ +    def close(self) -> None:
+│ +        if self._closed:
+│ +            return
+│ +        self._closed = True
+│ +        self.iterator.close()
+│ +        try:
+│ +            os.close(self.fd)
+│ +        except OSError:
+│ +            pass
+│ +
+│ +
+│ +class _ContentScan:
+│ +    """Retained iterator over partitions and their blob entries.
+│ +
+│ +    Holds the store descriptor, the retained partition-list iterator and, when
+│ +    mid-partition, the open partition descriptor plus its retained entry
+│ +    iterator. The state is advanced one bounded window at a time and is torn
+│ +    down on wrap, close and failure, closing every open descriptor exactly once.
+│ +    """
+│ +
+│ +    __slots__ = (
+│ +        "blob_fd",
+│ +        "partition_iterator",
+│ +        "partition_fd",
+│ +        "entry_iterator",
+│ +        "prefix",
+│ +        "_closed",
+│ +    )
+│ +
+│ +    def __init__(self, blob_fd: int, partition_iterator: Iterator[os.DirEntry[str]]) -> None:
+│ +        self.blob_fd = blob_fd
+│ +        self.partition_iterator = partition_iterator
+│ +        self.partition_fd = -1
+│ +        self.entry_iterator: Iterator[os.DirEntry[str]] | None = None
+│ +        self.prefix: str | None = None
+│ +        self._closed = False
+│ +
+│ +    def current_partition(self) -> tuple[int, str] | None:
+│ +        if self.entry_iterator is None or self.prefix is None:
+│ +            return None
+│ +        return self.partition_fd, self.prefix
+│ +
+│ +    def open_partition(self, prefix: str, partition_fd: int, iterator: Iterator[os.DirEntry[str]]) -> None:
+│ +        self.close_partition()
+│ +        self.partition_fd = partition_fd
+│ +        self.prefix = prefix
+│ +        self.entry_iterator = iterator
+│ +
+│ +    def close_partition(self) -> None:
+│ +        if self.entry_iterator is not None:
+│ +            self.entry_iterator.close()
+│ +            self.entry_iterator = None
+│ +        if self.partition_fd >= 0:
+│ +            try:
+│ +                os.close(self.partition_fd)
+│ +            except OSError:
+│ +                pass
+│ +            self.partition_fd = -1
+│ +        self.prefix = None
+│ … omitted 164 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1634,7 +1634,7 @@
+│
+│      __slots__ = ("fd", "iterator", "_closed")
+│
+│ -    def __init__(self, fd: int, iterator: Iterator[os.DirEntry[str]]) -> None:
+│ +    def __init__(self, fd: int, iterator: os.ScandirIterator[str]) -> None:
+│          self.fd = fd
+│          self.iterator = iterator
+│          self._closed = False
+│ @@ -1668,11 +1668,11 @@
+│          "_closed",
+│      )
+│
+│ -    def __init__(self, blob_fd: int, partition_iterator: Iterator[os.DirEntry[str]]) -> None:
+│ +    def __init__(self, blob_fd: int, partition_iterator: os.ScandirIterator[str]) -> None:
+│          self.blob_fd = blob_fd
+│          self.partition_iterator = partition_iterator
+│          self.partition_fd = -1
+│ -        self.entry_iterator: Iterator[os.DirEntry[str]] | None = None
+│ +        self.entry_iterator: os.ScandirIterator[str] | None = None
+│          self.prefix: str | None = None
+│          self._closed = False
+│
+│ @@ -1681,7 +1681,7 @@
+│              return None
+│          return self.partition_fd, self.prefix
+│
+│ -    def open_partition(self, prefix: str, partition_fd: int, iterator: Iterator[os.DirEntry[str]]) -> None:
+│ +    def open_partition(self, prefix: str, partition_fd: int, iterator: os.ScandirIterator[str]) -> None:
+│          self.close_partition()
+│          self.partition_fd = partition_fd
+│          self.prefix = prefix
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -81,7 +81,6 @@
+│  import re
+│  import stat as stat_module
+│  import threading
+│ -from collections.abc import Iterator
+│  from dataclasses import dataclass
+│  from datetime import UTC, datetime
+│  from pathlib import Path
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -84,7 +84,7 @@
+│  from dataclasses import dataclass
+│  from datetime import UTC, datetime
+│  from pathlib import Path
+│ -from typing import Final, NoReturn
+│ +from typing import Final, NoReturn, Protocol, cast
+│  from uuid import uuid4
+│
+│  from yantra.core.errors import YantraError
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1623,6 +1623,20 @@
+│          raise ArtifactByteChangedError(f"{context} found a shared or linked file")
+│
+│
+│ +class _ScanIterator(Protocol):
+│ +    """Structural view of a retained ``os.scandir`` iterator.
+│ +
+│ +    Only what the bounded sweep needs: pull the next name and release the
+│ +    underlying directory stream when wrapping, closing or failing.
+│ +    """
+│ +
+│ +    def __next__(self) -> os.DirEntry[str]: ...
+│ +
+│ +    def __iter__(self) -> "_ScanIterator": ...
+│ +
+│ +    def close(self) -> None: ...
+│ +
+│ +
+│  class _StagedScan:
+│      """Retained, descriptor-relative iterator over the staging directory.
+│
+│ @@ -1633,7 +1647,7 @@
+│
+│      __slots__ = ("fd", "iterator", "_closed")
+│
+│ -    def __init__(self, fd: int, iterator: os.ScandirIterator[str]) -> None:
+│ +    def __init__(self, fd: int, iterator: _ScanIterator) -> None:
+│          self.fd = fd
+│          self.iterator = iterator
+│          self._closed = False
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1681,7 +1681,7 @@
+│          "_closed",
+│      )
+│
+│ -    def __init__(self, blob_fd: int, partition_iterator: os.ScandirIterator[str]) -> None:
+│ +    def __init__(self, blob_fd: int, partition_iterator: _ScanIterator) -> None:
+│          self.blob_fd = blob_fd
+│          self.partition_iterator = partition_iterator
+│          self.partition_fd = -1
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1685,7 +1685,7 @@
+│          self.blob_fd = blob_fd
+│          self.partition_iterator = partition_iterator
+│          self.partition_fd = -1
+│ -        self.entry_iterator: os.ScandirIterator[str] | None = None
+│ +        self.entry_iterator: _ScanIterator | None = None
+│          self.prefix: str | None = None
+│          self._closed = False
+│
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1694,7 +1694,7 @@
+│              return None
+│          return self.partition_fd, self.prefix
+│
+│ -    def open_partition(self, prefix: str, partition_fd: int, iterator: os.ScandirIterator[str]) -> None:
+│ +    def open_partition(self, prefix: str, partition_fd: int, iterator: _ScanIterator) -> None:
+│          self.close_partition()
+│          self.partition_fd = partition_fd
+│          self.prefix = prefix
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1112,7 +1112,7 @@
+│          finally:
+│              os.close(root_fd)
+│          try:
+│ -            iterator = _scandir(staging_fd)
+│ +            iterator = cast("_ScanIterator", _scandir(staging_fd))
+│          except BaseException:
+│              os.close(staging_fd)
+│              raise
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1130,7 +1130,7 @@
+│          finally:
+│              os.close(root_fd)
+│          try:
+│ -            iterator = _scandir(blob_fd)
+│ +            iterator = cast("_ScanIterator", _scandir(blob_fd))
+│          except BaseException:
+│              os.close(blob_fd)
+│              raise
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1833,7 +1833,7 @@
+│          if partition_fd is None:
+│              continue
+│          try:
+│ -            iterator = _scandir(partition_fd)
+│ +            iterator = cast("_ScanIterator", _scandir(partition_fd))
+│          except BaseException:
+│              os.close(partition_fd)
+│              raise
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1155,6 +1155,7 @@
+│          directory is flushed afterwards, so a crash leaves either the file or a
+│          durable absence, never a partially applied rename.
+│          """
+│ +        self._require_open()
+│          root_fd = _open_root_verified(self._root, self._identity)
+│          try:
+│              staging_fd = _open_verified_directory(
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1199,6 +1199,7 @@
+│          return self._remove_digest(digest, expected=None)
+│
+│      def _remove_digest(self, digest: str, *, expected: tuple[int, int] | None) -> bool:
+│ +        self._require_open()
+│          canonical = _require_digest(digest)
+│          root_fd = _open_root_verified(self._root, self._identity)
+│          try:
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1277,12 +1277,18 @@
+│      return DirectoryIdentity(int(observed.st_dev), int(observed.st_ino))
+│
+│
+│ -def _open_root_verified(root: Path, identity: DirectoryIdentity) -> int:
+│ -    """Revalidate a recorded root identity and open it without following links."""
+│ +def _verify_root_identity(root: Path, identity: DirectoryIdentity) -> None:
+│ +    """Revalidate a recorded root path identity without opening anything.
+│ +
+│ +    Used between retained scan passes so a replaced, relinked or removed root is
+│ +    detected rather than followed; a missing root is a fail-closed change.
+│ +    """
+│      try:
+│          observed = _lstat(os.fspath(root))
+│ -    except OSError as exc:
+│ -        _raise_os_error(exc, "revalidating the artifact root")
+│ +    except FileNotFoundError:
+│ +        raise ArtifactByteChangedError("the artifact root disappeared") from None
+│ +    except OSError:
+│ +        raise ArtifactBytePathRejectedError("the artifact root cannot be inspected") from None
+│      if stat_module.S_ISLNK(observed.st_mode):
+│          raise ArtifactBytePathRejectedError("the artifact root was replaced by a symlink")
+│      if not stat_module.S_ISDIR(observed.st_mode):
+│ @@ -1291,6 +1297,11 @@
+│          raise ArtifactBytePathRejectedError("the artifact root became group or world writable")
+│      if (int(observed.st_dev), int(observed.st_ino)) != (identity.device, identity.inode):
+│          raise ArtifactByteChangedError("the artifact root identity changed")
+│ +
+│ +
+│ +def _open_root_verified(root: Path, identity: DirectoryIdentity) -> int:
+│ +    """Revalidate a recorded root identity and open it without following links."""
+│ +    _verify_root_identity(root, identity)
+│      return _open_verified_directory(
+│          root,
+│          dir_fd=None,
+│ src/yantra/storage/artifact_cleanup.py
+│ @@ -79,10 +79,13 @@
+│  SWEEP_EVIDENCE_SCHEMA_VERSION: Final = "artifact.sweep/1"
+│
+│  _TOMBSTONE_CANDIDATES: Final = (
+│ -    "SELECT digest FROM artifact_metadata"
+│ +    "SELECT digest, MIN(tombstoned_at) AS first_tombstoned"
+│ +    " FROM artifact_metadata"
+│      " WHERE state = 'tombstoned'"
+│      " GROUP BY digest"
+│ -    " ORDER BY MIN(tombstoned_at), digest"
+│ +    " HAVING MIN(tombstoned_at) > ?"
+│ +    " OR (MIN(tombstoned_at) = ? AND digest > ?)"
+│ +    " ORDER BY first_tombstoned, digest"
+│      " LIMIT ?"
+│  )
+│
+│ src/yantra/storage/artifact_cleanup.py
+│ @@ -291,9 +291,22 @@
+│      limit: int,
+│      counters: _Counters,
+│  ) -> None:
+│ -    cursor = connection.execute(_TOMBSTONE_CANDIDATES, (limit,))
+│ -    digests = [str(row[0]) for row in cursor.fetchall()]
+│ -    for digest in digests:
+│ +    """Consider the next page of tombstone digests via a keyset cursor.
+│ +
+│ +    Ordering by ``(first_tombstoned, digest)`` and resuming strictly after the
+│ +    previous page means an old tombstone whose bytes are permanently absent can
+│ +    never pin the head of the query and starve newer candidates. The cursor is
+│ +    host-local to the bound sweeper; a full page keeps it, a short page resets
+│ +    it so the next pass wraps and revisits every candidate.
+│ +    """
+│ +    cursor = sweeper.tombstone_cursor
+│ +    after_tombstoned, after_digest = cursor if cursor is not None else ("", "")
+│ +    rows = connection.execute(
+│ +        _TOMBSTONE_CANDIDATES, (after_tombstoned, after_tombstoned, after_digest, limit)
+│ +    ).fetchall()
+│ +    candidates = [(str(row[1]), str(row[0])) for row in rows]
+│ +    wrapped = len(candidates) < limit
+│ +    for _first_tombstoned, digest in candidates:
+│          counters.scanned += 1
+│          if counters.removals >= limit:
+│              counters.retained += 1
+│ @@ -316,6 +329,7 @@
+│              counters.removed_tombstoned += 1
+│          else:
+│              counters.already_absent += 1
+│ +    sweeper.set_tombstone_cursor(None if wrapped or not candidates else candidates[-1])
+│
+│
+│  def _sweep_orphan_content(
+│ src/yantra/storage/sqlite_artifacts.py
+│ @@ -780,9 +780,17 @@
+│              raise ArtifactStoreUnavailableError(
+│                  "no host artifact clock is configured for this store"
+│              )
+│ -        if self._stager is not None and sweeper.directory != self._stager.directory:
+│ +        # Recheck the exact directory device/inode the host bound with the
+│ +        # stager, not merely the path string: a root replaced at the same path
+│ +        # (a new inode) is refused, and a missing writer root fails closed.
+│ +        stager = self._stager
+│ +        if stager is None:
+│              raise ArtifactStoreUnavailableError(
+│ -                "the artifact sweeper root differs from the configured artifact root"
+│ +                "no host artifact root is configured for this store"
+│ +            )
+│ +        if sweeper.identity != stager.identity:
+│ +            raise ArtifactStoreUnavailableError(
+│ +                "the artifact sweeper root identity differs from the configured artifact root"
+│              )
+│
+│          def operation(connection: sqlite3.Connection) -> ArtifactSweepReport:
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -1645,7 +1645,7 @@
+│
+│      def __next__(self) -> os.DirEntry[str]: ...
+│
+│ -    def __iter__(self) -> "_ScanIterator": ...
+│ +    def __iter__(self) -> _ScanIterator: ...
+│
+│      def close(self) -> None: ...
+│
+│ tests/unit/test_v1_artifact_sweep.py
+│ @@ -20,6 +20,7 @@
+│
+│  import hashlib
+│  import os
+│ +import shutil
+│  import sqlite3
+│  from collections.abc import AsyncGenerator
+│  from contextlib import asynccontextmanager
+│ @@ -29,6 +30,7 @@
+│
+│  import pytest
+│
+│ +import yantra.storage.artifact_bytes as artifact_bytes
+│  from yantra.core.identity import Principal, TrustLevel
+│  from yantra.core.lineage import Classification, Lineage, SourceKind
+│  from yantra.storage.artifact_bytes import (
+│ tests/unit/test_v1_artifact_sweep.py
+│ @@ -57,6 +57,7 @@
+│  OTHER_OWNER = UUID("00000000-0000-4000-8000-0000000000b1")
+│  OTHER_TENANT = UUID("00000000-0000-4000-8000-0000000000b2")
+│  ARTIFACT = UUID("00000000-0000-4000-8000-0000000000c1")
+│ +ARTIFACT_TWO = UUID("00000000-0000-4000-8000-0000000000c2")
+│  INSTANCE = UUID("00000000-0000-4000-8000-0000000000d1")
+│
+│  REGISTERED_AT = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+│ tests/unit/test_v1_artifact_sweep.py
+│ @@ -444,3 +444,205 @@
+│
+│          with pytest.raises(ArtifactStoreUnavailableError):
+│              await store.sweep(orphan_grace=GRACE, limit=8)
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│ +# Bounded progress: a retained iterator resumes instead of rescanning.
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +class _NamedEntry:
+│ +    __slots__ = ("name",)
+│ +
+│ +    def __init__(self, name: str) -> None:
+│ +        self.name = name
+│ +
+│ +
+│ +class _OrderedScanNames:
+│ +    """Test-only iterator yielding fixed names and counting pulls."""
+│ +
+│ +    def __init__(self, names: list[str], pulls: dict[str, int]) -> None:
+│ +        self._names = names
+│ +        self._index = 0
+│ +        self._pulls = pulls
+│ +
+│ +    def __iter__(self) -> "_OrderedScanNames":
+│ +        return self
+│ +
+│ +    def __next__(self) -> _NamedEntry:
+│ +        if self._index >= len(self._names):
+│ +            raise StopIteration
+│ +        name = self._names[self._index]
+│ +        self._index += 1
+│ +        self._pulls["count"] += 1
+│ +        return _NamedEntry(name)
+│ +
+│ +    def close(self) -> None:
+│ +        return
+│ +
+│ +
+│ +def _install_ordered_staging_scandir(
+│ +    monkeypatch: pytest.MonkeyPatch, staging_inode: int, names: list[str]
+│ +) -> dict[str, int]:
+│ +    """Force a deterministic staging order while leaving the real store order.
+│ +
+│ +    Only the staging directory descriptor is intercepted; the content scan keeps
+│ +    using the real ``os.scandir``. ``pulls`` counts how many names the staging
+│ +    iterator actually yields so the test can bound per-pass directory work.
+│ +    """
+│ +    real = artifact_bytes._scandir
+│ +    pulls = {"count": 0}
+│ +
+│ +    def fake_scandir(fd: int) -> _OrderedScanNames:  # type: ignore[override]
+│ +        try:
+│ +            inode = os.fstat(fd).st_ino
+│ +        except OSError:
+│ +            inode = None
+│ +        if inode == staging_inode:
+│ +            return _OrderedScanNames(list(names), pulls)
+│ +        return real(fd)  # type: ignore[arg-type]
+│ +
+│ +    monkeypatch.setattr(artifact_bytes, "_scandir", fake_scandir)
+│ +    return pulls
+│ +
+│ +
+│ +def _staged_file(root: Path, name: str, payload: bytes, at: datetime) -> Path:
+│ +    path = root / ".staging" / name
+│ +    path.write_bytes(payload)
+│ +    os.chmod(path, 0o600)
+│ +    _age(path, at)
+│ +    return path
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_bounded_progress_reaches_later_staged_orphan(
+│ +    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+│ +) -> None:
+│ +    """Reuse one bound sweeper with limit one.
+│ … omitted 127 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_artifact_sweep.py
+│ @@ -490,7 +490,7 @@
+│      using the real ``os.scandir``. ``pulls`` counts how many names the staging
+│      iterator actually yields so the test can bound per-pass directory work.
+│      """
+│ -    real = artifact_bytes._scandir
+│ +    real = artifact_bytes._scandir  # pyright: ignore[reportPrivateUsage]
+│      pulls = {"count": 0}
+│
+│      def fake_scandir(fd: int) -> _OrderedScanNames:  # type: ignore[override]
+│ tests/unit/test_v1_artifact_sweep.py
+│ @@ -558,7 +558,7 @@
+│
+│  @pytest.mark.asyncio
+│  async def test_retained_iterator_wraps_cleanly_and_repeats(tmp_path: Path) -> None:
+│ -    async with _opened(tmp_path) as (storage, root, _clock):
+│ +    async with _opened(tmp_path) as (_storage, root, _clock):
+│          for index in range(3):
+│              _staged_file(
+│                  root,
+│ tests/unit/test_v1_artifact_sweep.py
+│ @@ -466,7 +466,7 @@
+│          self._index = 0
+│          self._pulls = pulls
+│
+│ -    def __iter__(self) -> "_OrderedScanNames":
+│ +    def __iter__(self) -> _OrderedScanNames:
+│          return self
+│
+│      def __next__(self) -> _NamedEntry:
+│ tests/unit/test_v1_artifact_sweep.py
+│ @@ -160,8 +160,9 @@
+│      limit: int = 16,
+│  ) -> ArtifactSweepReport:
+│      clock.value = now
+│ -    store = storage.artifacts.bind_sweep(sweeper=ArtifactByteSweeper.open(root))
+│ -    return await store.sweep(orphan_grace=grace, limit=limit)
+│ +    with ArtifactByteSweeper.open(root) as sweeper:
+│ +        store = storage.artifacts.bind_sweep(sweeper=sweeper)
+│ +        return await store.sweep(orphan_grace=grace, limit=limit)
+│
+│
+│  def _metadata_rows(path: Path, digest: str = SAMPLE_DIGEST) -> list[tuple[str, int]]:
+│ src/yantra/storage/artifact_bytes.py
+│ @@ -953,6 +953,14 @@
+│      It exposes only exact staging names (``.stage-<hex>.partial``) and exact
+│      content-address names (64 lowercase hex characters inside a two-character
+│      partition). Anything else is counted as deferred and left untouched.
+│ +
+│ +    Listing keeps one descriptor-relative iterator per directory and consumes at
+│ +    most one bounded scan window per call, so repeated small passes eventually
+│ +    examine every name behind recent, malformed or already-removed candidates
+│ +    without materialising a directory or rescanning from an offset that grows
+│ +    without bound. The iterators and the opaque tombstone keyset cursor are
+│ +    host-local to this instance; ``close`` releases them, and they are also
+│ +    released on wrap and on any failure.
+│      """
+│
+│      def __init__(
+│ docs/architecture/artifact-sweep.md
+│ @@ -60,6 +60,33 @@
+│    after each successful unlink;
+│  * nothing is ever created, written, renamed or truncated.
+│
+│ +## Bounded progress
+│ +
+│ +One bound `ArtifactByteSweeper` keeps private, host-local progress so that
+│ +repeated small passes eventually consider every entry, even those queued behind
+│ +recent, malformed, already-absent or otherwise retained candidates:
+│ +
+│ +* the staging and content directories are traversed with retained,
+│ +  descriptor-relative `os.scandir` iterators. Each `list_*` call consumes at
+│ +  most one scan window (`limit × 8` directory names) from the retained
+│ +  iterator, so a pass never materialises a directory or re-lists from a growing
+│ +  offset. A later pass resumes exactly where the previous one stopped;
+│ +* an exhausted iterator is closed and dropped so the next pass wraps to the
+│ +  beginning, which makes the traversal repeatable rather than terminal; the
+│ +  iterators are also closed explicitly on `close` and on any failure;
+│ +* tombstone candidates use a keyset cursor over `(MIN(tombstoned_at), digest)`
+│ +  rather than `LIMIT` from the head. A tombstone whose bytes are permanently
+│ +  absent therefore cannot pin the query head and starve newer candidates; a
+│ +  full page keeps the cursor and a short page resets it so the next pass wraps;
+│ +* the progress cursor, like the iterators, is private to the bound sweeper and
+│ +  is never included in `ArtifactSweepReport`. Directory names and digests are
+│ +  not exposed through the public surface.
+│ +
+│ +The configuration rechecks the sweeper's exact root directory device/inode
+│ +against the stager bound by the host, not merely the path string. A root
+│ +replaced at the same path (a new inode) and a missing writer root both fail
+│ +closed before any pass may run.
+│ +
+│  ## Crash and retry behavior
+│
+│  Tombstone rows are durable and never deleted. If a process stops after an
+Done. All checks green.
+
+## What changed
+
+**`src/yantra/storage/artifact_bytes.py`**
+- Replaced `sorted(os.listdir(...))` + truncation with retained, descriptor-relative `os.scandir` iterators (`_StagedScan` / `_ContentScan`). Each `list_staged`/`list_content` call consumes at most one scan window (`limit × 8`) and resumes where the previous call stopped — no full materialization and no growing offset rescan.
+- Iterators are closed on wrap, on `close()`, and on any failure; added `close()`/context-manager and `_require_open()`; added a `_scandir` seam for controlled tests.
+- Added an opaque, host-local tombstone keyset cursor (`tombstone_cursor` / `set_tombstone_cursor`) so repeated small passes advance.
+- Extracted `_verify_root_identity` and reuse it between retained passes so a replaced/relinked/removed root fails closed.
+
+**`src/yantra/storage/artifact_cleanup.py`**
+- Tombstone selection is now keyset-paged over `(MIN(tombstoned_at), digest)` with a `HAVING` continuation, keeping the cursor on a full page and resetting on a short page (clean wrap). An old tombstone whose bytes are permanently absent can no longer pin the query head and starve newer candidates.
+- `already_absent` reporting preserved; existing corruption/missing/root/lease behavior kept.
+
+**`src/yantra/storage/sqlite_artifacts.py`**
+- `sweep` now requires a bound stager (missing writer root fails closed) and compares the sweeper's exact `DirectoryIdentity` (device/inode) to the stager's, replacing the path-string check so a root replaced at the same path is refused.
+
+**`tests/unit/test_v1_artifact_sweep.py`** — 5 new red-first tests: reused bound sweeper + limit 1 reaches a later orphan behind malformed/recent leading entries (asserting ≤ 8 pulls/pass via a counting iterator); clean repeatable wrap; tombstone keyset skips an absent head and removes a newer present one; replaced same-path root refused by identity; missing root fails closed. Existing tests preserved.
+
+**`docs/architecture/artifact-sweep.md`** — added a "Bounded progress" section and identity-check note.
+
+## Verification actually run
+- `uv run pytest tests/unit/test_v1_artifact_sweep.py -q` → 18 passed
+- `uv run pytest tests/unit/test_v1_artifact_bytes.py tests/unit/test_v1_artifact_sweep.py -q` → 51 passed
+- artifact suites (backup content/manifest, metadata, verified read, sqlite reads, leases, writer) → 108 + 116 passed
+- `uv run pytest tests/unit -q` → **2145 passed, 6 skipped** (skips are the live-Prisma/PostgreSQL parity arm; no `YANTRA_FIXTURE_POSTGRES_URL`)
+- `uv run ruff check` + `ruff format --check` on the four code/test files → clean
+- `uv run pyright src/yantra/storage tests/unit/test_v1_artifact_sweep.py` → 0 errors
+
+No commit, push, or deploy. `dream_build.md` and migrations/Prisma/engine/checkpoint files untouched.
+
+## LANE NOTES
+- Working tree already contained unrelated in-flight changes (`engine.py`, `checkpoint_runtime.py`, `infra/*`, etc.) and `artifact_bytes.py`/`sqlite_artifacts.py` already had prior uncommitted draft hunks; my edits are scoped to the sweep seam only, so `git diff` over those two files is cumulative.
+- The bound sweeper now holds staging/content descriptors between passes for progress; production binds one sweeper once (close/GC releases them). Tests wrap `ArtifactByteSweeper` in `with`.
+- Tombstone keyset relies on consistent `_utc_text` ISO-8601 `+00:00` ordering, which the metadata writer already guarantees; a full/short-page boundary gives clean wrap and eventual revisit.
+- Native `os.scandir(fd)` + dir-relative no-follow is POSIX-only; hosts lacking the primitives still fail closed at `ArtifactByteSweeper.open`. No Windows parity evidence claimed.
+
+session_id: local-0c33bd49cb863ffeb20b1da924a929387778a0ed4e219ec0b3868c9fbc4fd6f0
+EXIT=0

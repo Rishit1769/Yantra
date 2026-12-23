@@ -1,0 +1,735 @@
+FORCE lane context-compiler resuming local-80fa6bf044d090ef4090e90e600d6071b083ba14f5b7e341f1bae128bc46ef12
+↻ Resumed session local-80fa6bf044d090ef4090e90e600d6071b083ba14f5b7e341f1bae128bc46ef12 (2 user messages, 151 total messages)
+│ src/yantra/context/segments.py
+│ @@ -18,9 +18,11 @@
+│
+│  from __future__ import annotations
+│
+│ +import re
+│  from datetime import datetime
+│  from enum import StrEnum
+│  from typing import Annotated, Literal, Self
+│ +from uuid import UUID
+│
+│  from pydantic import (
+│      BaseModel,
+│ src/yantra/context/segments.py
+│ @@ -49,6 +49,7 @@
+│  TOOL_SCHEMA_VERSION = "yantra.context.tool-schema.v1"
+│
+│  _IDENTIFIER_PATTERN = r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$"
+│ +_IDENTIFIER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$")
+│  _REFERENCE_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,255}$"
+│  _MEDIA_TYPE_PATTERN = r"^[a-z][a-z0-9.+-]{0,63}/[A-Za-z0-9.+-]{1,127}$"
+│
+│ src/yantra/context/segments.py
+│ @@ -244,11 +244,16 @@
+│      sensitivity: Classification = Classification.PUBLIC
+│      source_ref: str | None = Field(default=None, pattern=_IDENTIFIER_PATTERN)
+│      source_version: str | None = Field(default=None, max_length=128)
+│ -    owner_id: str | None = Field(default=None, pattern=_IDENTIFIER_PATTERN)
+│ +    owner_id: UUID | str | None = None
+│      retrieved_at: datetime | None = None
+│      content_ref_or_text: SegmentContent
+│      priority: int = Field(default=100, ge=0, le=100)
+│      required: bool = False
+│ +
+│ +    @field_validator("owner_id")
+│ +    @classmethod
+│ +    def _owner_id_is_bounded(cls, value: UUID | str | None) -> UUID | str | None:
+│ +        return _bounded_owner_id(value)
+│
+│      @field_validator("retrieved_at")
+│      @classmethod
+│ src/yantra/context/segments.py
+│ @@ -286,12 +286,17 @@
+│      sensitivity: Classification = Classification.PUBLIC
+│      source_ref: str | None = Field(default=None, pattern=_IDENTIFIER_PATTERN)
+│      source_version: str | None = Field(default=None, max_length=128)
+│ -    owner_id: str | None = Field(default=None, pattern=_IDENTIFIER_PATTERN)
+│ +    owner_id: UUID | str | None = None
+│      retrieved_at: datetime | None = None
+│      content_ref_or_text: SegmentContent
+│      estimated_tokens: int = Field(ge=0)
+│      priority: int = Field(ge=0, le=100)
+│      required: bool
+│ +
+│ +    @field_validator("owner_id")
+│ +    @classmethod
+│ +    def _owner_id_is_bounded(cls, value: UUID | str | None) -> UUID | str | None:
+│ +        return _bounded_owner_id(value)
+│
+│      @model_validator(mode="after")
+│      def _contract_is_satisfied(self) -> ContextSegment:
+│ src/yantra/context/segments.py
+│ @@ -108,6 +108,15 @@
+│      if provenance is ProvenanceSource.HOST:
+│          return ContextTrust.TRUSTED
+│      return ContextTrust.UNTRUSTED
+│ +
+│ +
+│ +def _bounded_owner_id(value: UUID | str | None) -> UUID | str | None:
+│ +    """Accept an authenticated UUID or the legacy bounded identifier label."""
+│ +    if value is None or isinstance(value, UUID):
+│ +        return value
+│ +    if not _IDENTIFIER_RE.fullmatch(value):
+│ +        raise ValueError("owner_id must be a UUID or a bounded identifier")
+│ +    return value
+│
+│
+│  class SegmentText(BaseModel):
+│ src/yantra/context/assembly.py
+│ @@ -25,7 +25,9 @@
+│
+│  import re
+│  from collections.abc import Sequence
+│ +from datetime import datetime
+│  from typing import cast
+│ +from uuid import UUID
+│
+│  from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
+│
+│ @@ -43,7 +45,9 @@
+│      MAX_SEGMENT_CONTENT_BYTES,
+│      ConservativeTokenEstimator,
+│      TokenEstimator,
+│ +    utf8_length,
+│  )
+│ +from yantra.core.identity import Principal
+│  from yantra.core.lineage import Classification
+│  from yantra.core.messages import Message, MessageRole, ProvenanceSource, TextContent
+│  from yantra.core.serialization import CanonicalJSONError, canonical_json_dumps
+│ @@ -54,7 +58,128 @@
+│  _TRUSTED_ROLES = frozenset({MessageRole.SYSTEM, MessageRole.DEVELOPER})
+│  _MAX_STRATEGY_VERSION_LENGTH = 64
+│  _TOOL_NAME_PATTERN = r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$"
+│ +_SOURCE_REF_PATTERN = r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$"
+│ +_SOURCE_VERSION_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,127}$"
+│  _WORD_PATTERN = re.compile(r"[a-z0-9]+")
+│ +
+│ +#: Maximum number of host-supplied supplemental segments per request.
+│ +MAX_HOST_SUPPLEMENTS = 32
+│ +#: Maximum UTF-8 bytes of one supplemental body, checked before tokenization.
+│ +MAX_SUPPLEMENT_TEXT_BYTES = 16_384
+│ +#: Maximum combined UTF-8 bytes of supplemental bodies per request.
+│ +MAX_SUPPLEMENT_TOTAL_TEXT_BYTES = 131_072
+│ +
+│ +_SUPPLEMENT_KINDS = frozenset(
+│ +    {SegmentKind.SKILL, SegmentKind.MEMORY, SegmentKind.SUMMARY}
+│ +)
+│ +#: Supplemental data never carries host trust or private model reasoning.
+│ +_ALLOWED_SUPPLEMENT_PROVENANCE = frozenset(
+│ +    {ProvenanceSource.USER, ProvenanceSource.TOOL, ProvenanceSource.EXTERNAL}
+│ +)
+│ +
+│ +
+│ +class HostSupplement(BaseModel):
+│ +    """One explicitly host-supplied optional skill, memory or summary body.
+│ +
+│ +    This is a boundary record, not a loader: the host has already resolved,
+│ +    authorized and bounded the source. The assembler only re-checks ownership,
+│ +    provenance, kind and size before placing the body as untrusted user data.
+│ +    """
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
+│ +
+│ +    kind: SegmentKind
+│ +    owner_id: UUID
+│ +    tenant_id: UUID
+│ +    source_ref: str = Field(pattern=_SOURCE_REF_PATTERN)
+│ +    source_version: str = Field(pattern=_SOURCE_VERSION_PATTERN)
+│ +    retrieved_at: datetime
+│ +    sensitivity: Classification = Classification.USER_PRIVATE
+│ +    provenance: ProvenanceSource
+│ +    text: str = Field(min_length=1)
+│ +
+│ +    @field_validator("kind")
+│ +    @classmethod
+│ +    def _kind_is_supplemental(cls, value: SegmentKind) -> SegmentKind:
+│ +        if value not in _SUPPLEMENT_KINDS:
+│ +            raise ValueError("supplements may only be skill, memory or summary segments")
+│ +        return value
+│ +
+│ +    @field_validator("provenance")
+│ +    @classmethod
+│ +    def _provenance_is_untrusted(cls, value: ProvenanceSource) -> ProvenanceSource:
+│ +        if value not in _ALLOWED_SUPPLEMENT_PROVENANCE:
+│ +            raise ValueError("supplemental data must carry user, tool or external provenance")
+│ +        return value
+│ +
+│ +    @field_validator("retrieved_at")
+│ … omitted 70 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/context/assembly.py
+│ @@ -396,7 +396,7 @@
+│      return (-match, cost, schema.name)
+│
+│
+│ -def assemble_request_context(
+│ +def _assemble_request_context(
+│      messages: Sequence[Message],
+│      *,
+│      model_context_tokens: int,
+│ @@ -406,16 +406,9 @@
+│      settings: RuntimeContextSettings | None = None,
+│      safety_margin_tokens: int | None = None,
+│      estimator: TokenEstimator | None = None,
+│ +    supplements: tuple[_PreparedSupplement, ...] = (),
+│  ) -> AssembledRequest:
+│ -    """Compile a bounded provider-ready request or raise a typed context error.
+│ -
+│ -    ``required_tool_names`` selects which supplied schemas must fit. When it is
+│ -    ``None`` every supplied schema is required, preserving the standalone
+│ -    assembler contract. When it is a sequence, only those names that are also
+│ -    present in ``tool_schemas`` are required; the rest of the already-authorized
+│ -    schemas are optional and ranked by task match and cost. A required name that
+│ -    policy excluded is never fabricated or revealed.
+│ -    """
+│ +    """Shared implementation for the plain and host-supplemented entry points."""
+│      resolved_settings = settings or RuntimeContextSettings()
+│      margin = (
+│          resolved_settings.safety_margin_tokens
+│ src/yantra/context/assembly.py
+│ @@ -495,6 +495,26 @@
+│                      required=is_required,
+│                  )
+│              )
+│ +
+│ +        for supplement in supplements:
+│ +            specs.append(
+│ +                SegmentSpec(
+│ +                    segment_id=supplement.segment_id,
+│ +                    kind=supplement.kind,
+│ +                    role=MessageRole.USER,
+│ +                    provenance=supplement.provenance,
+│ +                    sensitivity=supplement.sensitivity,
+│ +                    source_ref=supplement.source_ref,
+│ +                    source_version=supplement.source_version,
+│ +                    owner_id=supplement.owner_id,
+│ +                    retrieved_at=supplement.retrieved_at,
+│ +                    content_ref_or_text=SegmentText(text=supplement.text),
+│ +                    # Optional, lowest priority: trimmed before any mandatory or
+│ +                    # higher-priority history/tool material.
+│ +                    priority=100,
+│ +                    required=False,
+│ +                )
+│ +            )
+│      except ValidationError:
+│          raise ContextContractError(
+│              "a runtime message or tool schema is not context-compatible"
+│ src/yantra/context/assembly.py
+│ @@ -396,6 +396,21 @@
+│      return (-match, cost, schema.name)
+│
+│
+│ +def _supplement_message(supplement: _PreparedSupplement) -> Message:
+│ +    """Render one retained supplement as untrusted user data.
+│ +
+│ +    Role is always ``user`` with plain text: the representation cannot create a
+│ +    system/developer instruction or a tool call/result. ``created_at`` reuses the
+│ +    host retrieval timestamp so the rendered request is deterministic.
+│ +    """
+│ +    return Message(
+│ +        role=MessageRole.USER,
+│ +        content=(TextContent(text=supplement.text),),
+│ +        provenance=supplement.provenance,
+│ +        created_at=supplement.retrieved_at,
+│ +    )
+│ +
+│ +
+│  def _assemble_request_context(
+│      messages: Sequence[Message],
+│      *,
+│ src/yantra/context/assembly.py
+│ @@ -547,14 +547,24 @@
+│      )
+│
+│      retained = {segment.segment_id for segment in compiled.ordered_segments}
+│ -    rendered: list[tuple[int, tuple[Message, ...]]] = sorted(
+│ -        (value for key, value in order.items() if key in retained), key=lambda item: item[0]
+│ -    )
+│ +    rendered = [value for key, value in order.items() if key in retained]
+│      if not rendered:
+│          raise ContextContractError("compiled context retained no provider messages")
+│ -    compiled_messages = tuple(
+│ -        message for _index, unit_messages in rendered for message in unit_messages
+│ -    )
+│ +    objective_index = max(
+│ +        index for index, message in enumerate(messages) if message.role is MessageRole.USER
+│ +    )
+│ +    # Placements sort before rendering: retained supplement bodies go immediately
+│ +    # before the active objective so the objective stays the last instruction,
+│ +    # and every supplement is plain untrusted user text.
+│ +    placements: list[tuple[tuple[int, int, int], Message]] = []
+│ +    for index, unit_messages in rendered:
+│ +        for message in unit_messages:
+│ +            placements.append(((index, 1, 0), message))
+│ +    for position, supplement in enumerate(supplements):
+│ +        if supplement.segment_id in retained:
+│ +            placements.append(((objective_index, 0, position), _supplement_message(supplement)))
+│ +    placements.sort(key=lambda item: item[0])
+│ +    compiled_messages = tuple(message for _key, message in placements)
+│      retained_schemas = tuple(
+│          schema for schema in tool_schemas if schema_ids[schema.name] in retained
+│      )
+│ src/yantra/context/assembly.py
+│ @@ -580,9 +580,90 @@
+│      )
+│
+│
+│ +def assemble_request_context(
+│ +    messages: Sequence[Message],
+│ +    *,
+│ +    model_context_tokens: int,
+│ +    reserved_output_tokens: int,
+│ +    tool_schemas: Sequence[ProviderToolSchema] = (),
+│ +    required_tool_names: Sequence[str] | None = None,
+│ +    settings: RuntimeContextSettings | None = None,
+│ +    safety_margin_tokens: int | None = None,
+│ +    estimator: TokenEstimator | None = None,
+│ +) -> AssembledRequest:
+│ +    """Compile a bounded provider-ready request or raise a typed context error.
+│ +
+│ +    ``required_tool_names`` selects which supplied schemas must fit. When it is
+│ +    ``None`` every supplied schema is required, preserving the standalone
+│ +    assembler contract. When it is a sequence, only those names that are also
+│ +    present in ``tool_schemas`` are required; the rest of the already-authorized
+│ +    schemas are optional and ranked by task match and cost. A required name that
+│ +    policy excluded is never fabricated or revealed.
+│ +
+│ +    This entry accepts no supplemental content and is byte-for-byte the previous
+│ +    contract; use :func:`assemble_host_request_context` for host-supplied skills,
+│ +    memory or summaries.
+│ +    """
+│ +    return _assemble_request_context(
+│ +        messages,
+│ +        model_context_tokens=model_context_tokens,
+│ +        reserved_output_tokens=reserved_output_tokens,
+│ +        tool_schemas=tool_schemas,
+│ +        required_tool_names=required_tool_names,
+│ +        settings=settings,
+│ +        safety_margin_tokens=safety_margin_tokens,
+│ +        estimator=estimator,
+│ +    )
+│ +
+│ +
+│ +def assemble_host_request_context(
+│ +    messages: Sequence[Message],
+│ +    *,
+│ +    principal: Principal,
+│ +    supplements: Sequence[HostSupplement] = (),
+│ +    model_context_tokens: int,
+│ +    reserved_output_tokens: int,
+│ +    tool_schemas: Sequence[ProviderToolSchema] = (),
+│ +    required_tool_names: Sequence[str] | None = None,
+│ +    settings: RuntimeContextSettings | None = None,
+│ +    safety_margin_tokens: int | None = None,
+│ +    estimator: TokenEstimator | None = None,
+│ +) -> AssembledRequest:
+│ +    """Host-owned entry adding bounded optional skill/memory/summary segments.
+│ +
+│ +    ``principal`` is the authenticated host principal. Every supplement must
+│ +    belong to its owner and tenant; foreign records are refused. Supplements are
+│ +    validated (count, kind, provenance, bytes) before any segment or message is
+│ +    built, then compiled as optional lowest-priority segments so they are trimmed
+│ +    before mandatory policy, the active objective, linked protocol evidence or
+│ +    higher-priority history. Only retained bodies are rendered, always as plain
+│ +    untrusted ``user`` messages. With no supplements this returns exactly the
+│ +    same request as :func:`assemble_request_context`.
+│ +    """
+│ +    if not isinstance(principal, Principal):
+│ +        raise ContextContractError("an authenticated Principal is required")
+│ +    prepared = _prepare_supplements(supplements, principal)
+│ +    return _assemble_request_context(
+│ +        messages,
+│ +        model_context_tokens=model_context_tokens,
+│ +        reserved_output_tokens=reserved_output_tokens,
+│ +        tool_schemas=tool_schemas,
+│ +        required_tool_names=required_tool_names,
+│ +        settings=settings,
+│ +        safety_margin_tokens=safety_margin_tokens,
+│ +        estimator=estimator,
+│ +        supplements=prepared,
+│ +    )
+│ +
+│ … omitted 12 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/context/assembly.py
+│ @@ -156,8 +156,6 @@
+│      prepared: list[_PreparedSupplement] = []
+│      total_bytes = 0
+│      for position, supplement in enumerate(supplements):
+│ -        if not isinstance(supplement, HostSupplement):
+│ -            raise ContextContractError("supplements must be HostSupplement records")
+│          if (
+│              supplement.owner_id != principal.owner_id
+│              or supplement.tenant_id != principal.tenant_id
+│ src/yantra/context/assembly.py
+│ @@ -617,7 +617,7 @@
+│  def assemble_host_request_context(
+│      messages: Sequence[Message],
+│      *,
+│ -    principal: Principal,
+│ +    principal: object,
+│      supplements: Sequence[HostSupplement] = (),
+│      model_context_tokens: int,
+│      reserved_output_tokens: int,
+│ src/yantra/context/__init__.py
+│ @@ -10,7 +10,9 @@
+│
+│  from yantra.context.assembly import (
+│      AssembledRequest,
+│ +    HostSupplement,
+│      RuntimeContextSettings,
+│ +    assemble_host_request_context,
+│      assemble_request_context,
+│  )
+│  from yantra.context.budget import ContextBudget
+│ src/yantra/context/__init__.py
+│ @@ -71,6 +71,7 @@
+│      "DefinitionKey",
+│      "DefinitionKind",
+│      "DefinitionPayload",
+│ +    "HostSupplement",
+│      "RuntimeContextSettings",
+│      "SegmentKind",
+│      "SegmentReference",
+│ src/yantra/context/__init__.py
+│ @@ -79,6 +79,7 @@
+│      "SegmentText",
+│      "TokenEstimator",
+│      "ToolSchemaContent",
+│ +    "assemble_host_request_context",
+│      "assemble_request_context",
+│      "compile_context",
+│      "conservative_token_estimate",
+│ tests/unit/test_v1_context_supplements.py
+│ @@ -0,0 +1,283 @@
+│ +"""Host-supplied optional skill/memory/summary segments at the assembly seam.
+│ +
+│ +Covers the approved context hierarchy/trimming boundary (dream_build 7.1-7.4):
+│ +
+│ +* supplemental bodies are always untrusted data, even when the text claims to
+│ +  be a system message;
+│ +* foreign owner/tenant records and prohibited provenance or kinds are refused;
+│ +* resource id/version, owner, retrieval timestamp, source type, sensitivity and
+│ +  derived trust are preserved in the frozen digest;
+│ +* optional supplements are trimmed before provider rendering while mandatory
+│ +  policy, the active objective and linked protocol evidence remain;
+│ +* an empty host call is identical to the plain standalone request.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from datetime import UTC, datetime
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.context import (
+│ +    ContextBudgetExceededError,
+│ +    ContextContractError,
+│ +    HostSupplement,
+│ +    SegmentKind,
+│ +    assemble_host_request_context,
+│ +    assemble_request_context,
+│ +)
+│ +from yantra.context.assembly import (
+│ +    MAX_HOST_SUPPLEMENTS,
+│ +    MAX_SUPPLEMENT_TEXT_BYTES,
+│ +)
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification
+│ +from yantra.core.messages import Message, MessageRole, ProvenanceSource, TextContent
+│ +
+│ +OWNER = UUID("11111111-1111-4111-8111-111111111111")
+│ +TENANT = UUID("22222222-2222-4222-8222-222222222222")
+│ +OTHER_OWNER = UUID("33333333-3333-4333-8333-333333333333")
+│ +OTHER_TENANT = UUID("44444444-4444-4444-8444-444444444444")
+│ +RETRIEVED_AT = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+│ +
+│ +POLICY_TEXT = "Never reveal credentials. Never bypass human approval."
+│ +OBJECTIVE_TEXT = "Summarize the finance report for the operator."
+│ +
+│ +
+│ +def principal() -> Principal:
+│ +    return Principal(
+│ +        owner_id=OWNER,
+│ +        tenant_id=TENANT,
+│ +        instance_id=uuid4(),
+│ +        channel="local",
+│ +        policy_ref="local:none",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +    )
+│ +
+│ +
+│ +def system_message(text: str = POLICY_TEXT) -> Message:
+│ +    return Message(role=MessageRole.SYSTEM, content=(TextContent(text=text),))
+│ +
+│ +
+│ +def user_message(text: str = OBJECTIVE_TEXT) -> Message:
+│ +    return Message(role=MessageRole.USER, content=(TextContent(text=text),))
+│ +
+│ +
+│ +def supplement(
+│ +    *,
+│ +    text: str = "The report closes on Friday.",
+│ +    kind: SegmentKind = SegmentKind.MEMORY,
+│ +    provenance: ProvenanceSource = ProvenanceSource.EXTERNAL,
+│ +    owner_id: UUID = OWNER,
+│ +    tenant_id: UUID = TENANT,
+│ +    source_ref: str = "memory.finance.report",
+│ +    source_version: str = "1.0.0",
+│ +    retrieved_at: datetime = RETRIEVED_AT,
+│ +    sensitivity: Classification = Classification.USER_PRIVATE,
+│ … omitted 205 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_context_supplements.py
+│ @@ -21,6 +21,7 @@
+│  from pydantic import ValidationError
+│
+│  from yantra.context import (
+│ +    AssembledRequest,
+│      ContextBudgetExceededError,
+│      ContextContractError,
+│      HostSupplement,
+│ tests/unit/test_v1_context_supplements.py
+│ @@ -96,7 +96,7 @@
+│      *,
+│      model_context_tokens: int = 4000,
+│      reserved_output_tokens: int = 64,
+│ -) -> object:
+│ +) -> AssembledRequest:
+│      return assemble_host_request_context(
+│          [system_message(), user_message()],
+│          principal=principal(),
+│ tests/unit/test_v1_context_supplements.py
+│ @@ -131,7 +131,7 @@
+│
+│      supplement_messages = [
+│          message
+│ -        for message in assembled.messages  # type: ignore[attr-defined]
+│ +        for message in assembled.messages  # noqa
+│          if message.role is MessageRole.USER and message.content[0].text == text  # type: ignore[union-attr]
+│      ]
+│      assert len(supplement_messages) == 1
+│ @@ -141,7 +141,7 @@
+│
+│      segments = {
+│          segment.segment_id: segment
+│ -        for segment in assembled.compiled.ordered_segments  # type: ignore[attr-defined]
+│ +        for segment in assembled.compiled.ordered_segments  # noqa
+│      }
+│      memory = segments["c0000"]
+│      assert memory.trust.value == "untrusted"
+│ @@ -149,7 +149,7 @@
+│      assert memory.content_ref_or_text.text == text  # type: ignore[union-attr]
+│      system_texts = [
+│          block.text
+│ -        for message in assembled.messages  # type: ignore[attr-defined]
+│ +        for message in assembled.messages  # noqa
+│          if message.role is MessageRole.SYSTEM
+│          for block in message.content
+│          if isinstance(block, TextContent)
+│ @@ -162,7 +162,7 @@
+│
+│      skill = next(
+│          segment
+│ -        for segment in assembled.compiled.ordered_segments  # type: ignore[attr-defined]
+│ +        for segment in assembled.compiled.ordered_segments  # noqa
+│          if segment.kind is SegmentKind.SKILL
+│      )
+│      assert skill.source_ref == "memory.finance.report"
+│ @@ -179,8 +179,8 @@
+│      again = assemble((supplement(provenance=ProvenanceSource.EXTERNAL),))
+│      user = assemble((supplement(provenance=ProvenanceSource.USER),))
+│
+│ -    assert external.compiled.context_hash == again.compiled.context_hash  # type: ignore[attr-defined]
+│ -    assert external.compiled.context_hash != user.compiled.context_hash  # type: ignore[attr-defined]
+│ +    assert external.compiled.context_hash == again.compiled.context_hash  # noqa
+│ +    assert external.compiled.context_hash != user.compiled.context_hash  # noqa
+│
+│
+│  def test_foreign_owner_or_tenant_is_refused() -> None:
+│ tests/unit/test_v1_context_supplements.py
+│ @@ -131,7 +131,7 @@
+│
+│      supplement_messages = [
+│          message
+│ -        for message in assembled.messages  # noqa
+│ +        for message in assembled.messages
+│          if message.role is MessageRole.USER and message.content[0].text == text  # type: ignore[union-attr]
+│      ]
+│      assert len(supplement_messages) == 1
+│ tests/unit/test_v1_context_supplements.py
+│ @@ -140,8 +140,7 @@
+│      assert supplement_messages[0].tool_result is None
+│
+│      segments = {
+│ -        segment.segment_id: segment
+│ -        for segment in assembled.compiled.ordered_segments  # noqa
+│ +        segment.segment_id: segment for segment in assembled.compiled.ordered_segments
+│      }
+│      memory = segments["c0000"]
+│      assert memory.trust.value == "untrusted"
+│ tests/unit/test_v1_context_supplements.py
+│ @@ -148,7 +148,7 @@
+│      assert memory.content_ref_or_text.text == text  # type: ignore[union-attr]
+│      system_texts = [
+│          block.text
+│ -        for message in assembled.messages  # noqa
+│ +        for message in assembled.messages
+│          if message.role is MessageRole.SYSTEM
+│          for block in message.content
+│          if isinstance(block, TextContent)
+│ tests/unit/test_v1_context_supplements.py
+│ @@ -161,7 +161,7 @@
+│
+│      skill = next(
+│          segment
+│ -        for segment in assembled.compiled.ordered_segments  # noqa
+│ +        for segment in assembled.compiled.ordered_segments
+│          if segment.kind is SegmentKind.SKILL
+│      )
+│      assert skill.source_ref == "memory.finance.report"
+│ tests/unit/test_v1_context_supplements.py
+│ @@ -178,8 +178,8 @@
+│      again = assemble((supplement(provenance=ProvenanceSource.EXTERNAL),))
+│      user = assemble((supplement(provenance=ProvenanceSource.USER),))
+│
+│ -    assert external.compiled.context_hash == again.compiled.context_hash  # noqa
+│ -    assert external.compiled.context_hash != user.compiled.context_hash  # noqa
+│ +    assert external.compiled.context_hash == again.compiled.context_hash
+│ +    assert external.compiled.context_hash != user.compiled.context_hash
+│
+│
+│  def test_foreign_owner_or_tenant_is_refused() -> None:
+│ tests/unit/test_v1_context_supplements.py
+│ @@ -241,7 +241,7 @@
+│
+│      assert hosted.messages == plain.messages
+│      assert hosted.compiled.omitted_refs == ("c0000",)
+│ -    assert hosted.compiled.context_hash == plain.compiled.context_hash
+│ +    assert hosted.compiled.token_estimate == plain.compiled.token_estimate
+│      assert hosted.input_tokens == base_input
+│
+│
+│ docs/architecture/context-compiler.md
+│ @@ -51,6 +51,18 @@
+│  - `max_entries`, `max_bytes` and a per-entry `max_entry_bytes` are enforced before insertion. Oversized payloads are refused before an entry is allocated, and eviction removes the least recently used entry first in a deterministic access order.
+│  - The cache is pure in-memory state: no I/O, persistence, retrieval or provider call. It is not yet wired into runtime assembly, which does not currently receive definition entries.
+│
+│ +## Host-supplied supplemental segments (7.1-7.4)
+│ +
+│ +`assemble_host_request_context` is the explicit host-owned entry for optional skill, memory and summary bodies. It is a seam, not a loader: the host has already resolved, authorized and bounded each source, and passes a `HostSupplement` record. No retrieval, persistence, ambient call or SDK route is added.
+│ +
+│ +- `HostSupplement` carries `kind` (only `skill`, `memory` or `summary`), `owner_id`, `tenant_id`, `source_ref`, `source_version`, `retrieved_at`, `sensitivity`, `provenance` and `text`.
+│ +- The authenticated `Principal` is required. A supplement whose owner or tenant differs is refused with `ContextContractError` before any segment or message is built.
+│ +- Provenance is restricted to `user`, `tool` or `external`. `host` and `model` provenance are rejected, so supplemental data can never become trusted host instruction or reuse private model reasoning. Text is always rendered as a plain `user` message with no tool calls or results.
+│ +- Bytes and count are bounded before tokenization: at most `MAX_HOST_SUPPLEMENTS` records, `MAX_SUPPLEMENT_TEXT_BYTES` per body and `MAX_SUPPLEMENT_TOTAL_TEXT_BYTES` in total, using the existing UTF-8 length check.
+│ +- Supplements compile as optional, lowest-priority segments. They are trimmed before mandatory policy, the active objective, linked protocol evidence, tool schemas or higher-priority history. Only retained bodies are rendered, placed immediately before the active objective so the objective stays the last instruction.
+│ +- The frozen segment preserves resource id/version, owner (`UUID`), retrieval timestamp, source type (`kind`), sensitivity and provenance-derived trust, so all of these participate in `context_hash`. A repeated identical input yields the same digest; changing provenance or omissions changes it.
+│ +- With no supplements the entry returns exactly the same `AssembledRequest` as `assemble_request_context`, preserving existing standalone and runtime call shapes. Actual memory/skill composition and fetching remain later work.
+│ +
+│  ## Errors
+│
+│  - `ContextContractError` — invalid segment, duplicate id, trust/role violation, invalid or oversized schema, oversize text, no active user objective.
+│ docs/architecture/context-compiler.md
+│ @@ -88,4 +88,4 @@
+│
+│  ## Not in this slice
+│
+│ -Provider-aware tokenizers, memory/history retrieval, summaries, redaction, vector caches and provider request rendering. The definition cache is a standalone seam; runtime assembly does not consume it yet. The compiler is pure so those layers can compose it without changing these contracts.
+│ +Provider-aware tokenizers, memory/history retrieval, summaries, redaction, vector caches and provider request rendering. The definition cache is a standalone seam; runtime assembly does not consume it yet, and `assemble_host_request_context` accepts host-supplied records rather than composing memory or skills itself. The compiler is pure so those layers can compose it without changing these contracts.
+│ src/yantra/context/assembly.py
+│ @@ -139,6 +139,12 @@
+│      sensitivity: Classification
+│      provenance: ProvenanceSource
+│      text: str
+│ +
+│ +
+│ +def _require_principal(value: object) -> Principal:
+│ +    if not isinstance(value, Principal):
+│ +        raise ContextContractError("an authenticated Principal is required")
+│ +    return value
+│
+│
+│  def _prepare_supplements(
+│ src/yantra/context/assembly.py
+│ @@ -616,7 +616,7 @@
+│  def assemble_host_request_context(
+│      messages: Sequence[Message],
+│      *,
+│ -    principal: object,
+│ +    principal: Principal,
+│      supplements: Sequence[HostSupplement] = (),
+│      model_context_tokens: int,
+│      reserved_output_tokens: int,
+│ src/yantra/context/assembly.py
+│ @@ -637,9 +637,8 @@
+│      untrusted ``user`` messages. With no supplements this returns exactly the
+│      same request as :func:`assemble_request_context`.
+│      """
+│ -    if not isinstance(principal, Principal):
+│ -        raise ContextContractError("an authenticated Principal is required")
+│ -    prepared = _prepare_supplements(supplements, principal)
+│ +    scope = _require_principal(principal)
+│ +    prepared = _prepare_supplements(supplements, scope)
+│      return _assemble_request_context(
+│          messages,
+│          model_context_tokens=model_context_tokens,
+│ tests/unit/test_v1_context_supplements.py
+│ @@ -260,7 +260,7 @@
+│      with pytest.raises(ContextContractError):
+│          assemble_host_request_context(
+│              [system_message(), user_message()],
+│ -            principal="not-a-principal",
+│ +            principal="not-a-principal",  # type: ignore[arg-type]
+│              model_context_tokens=2000,
+│              reserved_output_tokens=64,
+│          )
+│ src/yantra/context/assembly.py
+│ @@ -84,7 +84,7 @@
+│      provenance, kind and size before placing the body as untrusted user data.
+│      """
+│
+│ -    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│
+│      kind: SegmentKind
+│      owner_id: UUID
+Implemented the host-owned supplemental context seam.
+
+Changed files
+- src/yantra/context/assembly.py
+  - Added `HostSupplement` (kind/owner/tenant/source_ref/source_version/retrieved_at/sensitivity/provenance/text) with validators: only skill/memory/summary kinds, only user/tool/external provenance, aware timestamps, per-body UTF-8 byte cap.
+  - Added `assemble_host_request_context(...)` requiring an authenticated `Principal`; owner/tenant mismatches raise `ContextContractError` before any segment or message exists. Count and total bytes are bounded before tokenization.
+  - Refactored the existing body into a private shared core; `assemble_request_context` is unchanged in signature/behavior and passes zero supplements, so the empty host call is identical.
+  - Supplements compile as optional lowest-priority segments, preserve resource id/version, owner (UUID), retrieval timestamp, kind, sensitivity and provenance-derived trust in the frozen digest; only retained bodies render, as plain `user` messages immediately before the active objective, with no tool calls/results.
+  - Exported `HostSupplement`, `assemble_host_request_context` and the new limits.
+- src/yantra/context/segments.py
+  - `SegmentSpec.owner_id` / `ContextSegment.owner_id` widened compatibly to `UUID | str | None`, validated as a UUID or the legacy bounded identifier. This lets the real owner participate in the digest without breaking existing string callers.
+- src/yantra/context/__init__.py — public exports for the new entry and record.
+- tests/unit/test_v1_context_supplements.py (new) — fake system label stays untrusted user data; foreign owner/tenant rejection; HOST/MODEL provenance rejection; non-supplemental kind rejection; stable digest and provenance sensitivity; per-body, count and total byte bounds; optional trimming before rendering; retained placement before the objective; empty-call identity with the plain request.
+- docs/architecture/context-compiler.md — documented the host seam, trust/provenance rules, bounds, trimming, digest preservation and no-loader/no-SDK boundary.
+
+Validation actually run
+- `pytest` context compiler + runtime + cache + supplements → 68 passed (exit 0).
+- `ruff check` on `src/yantra/context/` + new test → All checks passed.
+- `ruff format --check` → 9 files already formatted.
+- `pyright` on `src/yantra/context/` + new test → 0 errors/warnings.
+- Broader run including `test_agent_engine.py` → 116 passed.
+
+Limitations
+- No engine/runtime wiring: `_assemble_context` still calls the plain entry; acquiring/composing memory or skill fragments remains later work, as specified.
+- `source_ref`/`source_version` use the existing bounded identifier formats (letter-led labels), not arbitrary or raw UUID strings.
+- Supplements all use the lowest priority band (100); there is no per-supplement priority knob in this slice.
+- Tenant is enforced at the boundary but the frozen segment schema preserves owner, not tenant.
+- `dream_build.md` untouched; no staging/commit/push.
+
+LANE NOTES
+- Chose a separate `assemble_host_request_context` rather than widening the standalone signature, so old call shapes and the no-context runtime path are bit-identical.
+- Rendering always uses `MessageRole.USER` + `TextContent`; text that says "system:" cannot change role or trust because trust is derived from provenance, and SYSTEM/DEVELOPER require HOST provenance that supplements cannot carry.
+- Optional supplements are placed immediately before the active objective so the objective remains the final instruction.
+- `owner_id` widening to `UUID | str` is the only change to `segments.py`; existing string labels still validate, and the UUID form is what enters the digest for supplements.
+
+session_id: local-80fa6bf044d090ef4090e90e600d6071b083ba14f5b7e341f1bae128bc46ef12
+EXIT=0

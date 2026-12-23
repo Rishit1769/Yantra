@@ -1,0 +1,619 @@
+FORCE lane postgres-persistence fresh session (context limit)
+│ infra/persistence-service/src/memory-reconciliation.ts
+│ @@ -51,6 +51,7 @@
+│  import {
+│    ConflictError,
+│    ForbiddenError,
+│ +  PayloadTooLargeError,
+│    PersistenceUnavailableError,
+│    ValidationError,
+│  } from "./errors.js";
+│ @@ -59,6 +60,14 @@
+│  const MAX_INT32 = 2_147_483_647;
+│  const MAX_WRITE_ATTEMPTS = 3;
+│  const MAX_REASON_BYTES = 128;
+│ +/**
+│ + * Hard bound on the reconciliation working set: the caller-supplied manifest and
+│ + * the restored ledger are each refused beyond this many tombstones. The bound
+│ + * is checked before any array is iterated and before any row is read, so an
+│ + * over-bound bundle or ledger is a typed limitation rather than a partial
+│ + * application.
+│ + */
+│ +export const MAX_MANIFEST_TOMBSTONES = 4_096;
+│  const CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
+│  const DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+│  const EPOCH_REASON = "restore_reconciled";
+│ infra/persistence-service/src/memory-reconciliation.ts
+│ @@ -350,9 +350,24 @@
+│      throw new ValidationError("retained memory evidence tombstones must be arrays");
+│    }
+│
+│ +  const rawRecordTombstones = input.recordTombstones;
+│ +  const rawScopeTombstones = input.scopeTombstones;
+│ +
+│ +  // Bound the working set before iterating a single element. A sparse array can
+│ +  // carry an enormous `length` cheaply, so this refusal must precede iteration.
+│ +  if (
+│ +    rawRecordTombstones.length > MAX_MANIFEST_TOMBSTONES ||
+│ +    rawScopeTombstones.length > MAX_MANIFEST_TOMBSTONES ||
+│ +    rawRecordTombstones.length + rawScopeTombstones.length > MAX_MANIFEST_TOMBSTONES
+│ +  ) {
+│ +    throw new PayloadTooLargeError(
+│ +      "retained memory evidence exceeds the bounded reconciliation working set",
+│ +    );
+│ +  }
+│ +
+│    const recordTombstones: NormalizedRecordTombstone[] = [];
+│    const seenRecords = new Set<string>();
+│ -  for (const entry of input.recordTombstones) {
+│ +  for (const entry of rawRecordTombstones) {
+│      if (typeof entry !== "object" || entry === null) {
+│        throw new ValidationError("retained record tombstone is malformed");
+│      }
+│ @@ -369,6 +384,11 @@
+│        throw new ValidationError("a record tombstone is newer than the evidence epoch");
+│      }
+│      const instant = canonicalInstant(revokedAt, "record tombstone revokedAt");
+│ +    if (instant.getTime() > generatedAt.getTime()) {
+│ +      throw new ValidationError(
+│ +        "a record tombstone was revoked after the evidence was generated",
+│ +      );
+│ +    }
+│      recordTombstones.push({
+│        memoryId,
+│        sourceEpoch: epoch,
+│ @@ -382,7 +402,7 @@
+│    const scopeTombstones: NormalizedScopeTombstone[] = [];
+│    const seenRequests = new Set<string>();
+│    const seenEpochs = new Set<number>();
+│ -  for (const entry of input.scopeTombstones) {
+│ +  for (const entry of rawScopeTombstones) {
+│      if (typeof entry !== "object" || entry === null) {
+│        throw new ValidationError("retained scope tombstone is malformed");
+│      }
+│ @@ -401,6 +421,11 @@
+│      seenRequests.add(request);
+│      seenEpochs.add(epoch);
+│      const instant = canonicalInstant(revokedAt, "scope tombstone revokedAt");
+│ +    if (instant.getTime() > generatedAt.getTime()) {
+│ +      throw new ValidationError(
+│ +        "a scope tombstone was revoked after the evidence was generated",
+│ +      );
+│ +    }
+│      scopeTombstones.push({
+│        sourceEpoch: epoch,
+│        reason: boundedReason(reason, "scope tombstone reason"),
+│ infra/persistence-service/src/memory-reconciliation.ts
+│ @@ -452,52 +452,67 @@
+│  }
+│
+│  /**
+│ - * Canonical SHA-256 of one manifest, bound to the exact restore identity and
+│ - * scope. The host authority must attest this exact value; changing any field —
+│ - * dropping a tombstone, lowering the epoch, moving a record to another scope —
+│ - * changes the digest the host never signed.
+│ + * Canonical SHA-256 of one *already normalized* manifest, bound to the exact
+│ + * restore identity and scope.
+│ + *
+│ + * The reconciler computes the digest it attests from exactly the normalized
+│ + * values it validated, so a caller cannot mutate a raw input array between
+│ + * validation and attestation and have the host sign a different bundle.
+│   */
+│ -export function memoryRestoreManifestDigest(
+│ -  identity: MemoryRestoreIdentity,
+│ -  evidence: RetainedMemoryScopeEvidence,
+│ +function canonicalMemoryRestoreManifestDigest(
+│ +  identity: NormalizedIdentity,
+│ +  evidence: NormalizedEvidence,
+│  ): string {
+│ -  const scope = evidence.scope;
+│    const parts: string[] = [
+│      "yantra-postgres-memory-restore-reconciliation",
+│      identity.restoreId,
+│      identity.backupDigest,
+│      String(identity.sourceSchemaVersion),
+│      evidence.provenanceSha256,
+│ -    scope.ownerId,
+│ -    scope.tenantId,
+│ +    evidence.scope.ownerId,
+│ +    evidence.scope.tenantId,
+│      String(evidence.currentEpoch),
+│ -    evidence.generatedAt,
+│ -    evidence.expiresAt,
+│ +    evidence.generatedAt.toISOString(),
+│ +    evidence.expiresAt.toISOString(),
+│    ];
+│ -  for (const tombstone of [...evidence.recordTombstones].sort((left, right) =>
+│ -    left.memoryId.localeCompare(right.memoryId),
+│ -  )) {
+│ +  for (const tombstone of evidence.recordTombstones) {
+│      parts.push(
+│        "record",
+│        tombstone.memoryId,
+│        String(tombstone.sourceEpoch),
+│        tombstone.reason,
+│        tombstone.requestRef,
+│ -      tombstone.revokedAt,
+│ +      tombstone.revokedAtIso,
+│      );
+│    }
+│ -  for (const tombstone of [...evidence.scopeTombstones].sort(
+│ -    (left, right) => left.sourceEpoch - right.sourceEpoch,
+│ -  )) {
+│ +  for (const tombstone of evidence.scopeTombstones) {
+│      parts.push(
+│        "scope",
+│        String(tombstone.sourceEpoch),
+│        tombstone.reason,
+│        tombstone.requestRef,
+│ -      tombstone.revokedAt,
+│ +      tombstone.revokedAtIso,
+│      );
+│    }
+│    return createHash("sha256").update(parts.join("\u0000"), "utf8").digest("hex");
+│ +}
+│ +
+│ +/**
+│ + * Canonical SHA-256 of one manifest, bound to the exact restore identity and
+│ + * scope. The host authority must attest this exact value; changing any field —
+│ + * dropping a tombstone, lowering the epoch, moving a record to another scope —
+│ + * changes the digest the host never signed.
+│ + *
+│ + * This normalizes its inputs exactly once and digests the normalized snapshot,
+│ + * matching what the reconciler attests internally.
+│ + */
+│ +export function memoryRestoreManifestDigest(
+│ … omitted 9 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/memory-reconciliation.ts
+│ @@ -536,6 +536,21 @@
+│    }
+│  }
+│
+│ +/**
+│ + * Refuse evidence that is not current on the supplied trusted instant: it may
+│ + * not be generated after the clock, and it may not already be expired. Called
+│ + * before the awaited attestation, again after it, and once more at the last
+│ + * safe boundary before any write so evidence cannot go stale while awaited.
+│ + */
+│ +function assertEvidenceFresh(now: Date, evidence: NormalizedEvidence): void {
+│ +  if (evidence.generatedAt.getTime() > now.getTime()) {
+│ +    throw new ConflictError("retained memory evidence was generated after the trusted clock");
+│ +  }
+│ +  if (now.getTime() >= evidence.expiresAt.getTime()) {
+│ +    throw new ConflictError("retained memory evidence has expired");
+│ +  }
+│ +}
+│ +
+│  function prismaCode(error: unknown): string | undefined {
+│    if (error instanceof Error && error.name === "DriverAdapterError") {
+│      const cause: unknown = error.cause;
+│ infra/persistence-service/src/memory-reconciliation.ts
+│ @@ -645,7 +645,9 @@
+│    ): Promise<MemoryReconciliationReport> {
+│      const normalizedIdentity = normalizeIdentity(identity);
+│      const normalized = normalizeEvidence(normalizedIdentity, evidence);
+│ -    const manifestDigest = memoryRestoreManifestDigest(identity, evidence);
+│ +    // Attest exactly the normalized snapshot; never reread the caller's mutable
+│ +    // input arrays after validation.
+│ +    const manifestDigest = canonicalMemoryRestoreManifestDigest(normalizedIdentity, normalized);
+│      return this.#reconcile(normalizedIdentity, normalized, manifestDigest);
+│    }
+│
+│ infra/persistence-service/src/memory-reconciliation.ts
+│ @@ -639,6 +639,22 @@
+│      this.#clock = options.clock;
+│    }
+│
+│ +  /** Sample the host clock once, failing closed on any unusable instant. */
+│ +  #sampleClock(): Date {
+│ +    let now: Date;
+│ +    try {
+│ +      now = this.#clock.sample();
+│ +    } catch {
+│ +      throw new PersistenceUnavailableError(
+│ +        "protected memory restore reconciliation clock is unavailable",
+│ +      );
+│ +    }
+│ +    if (!(now instanceof Date) || !Number.isFinite(now.getTime())) {
+│ +      return unverifiable();
+│ +    }
+│ +    return now;
+│ +  }
+│ +
+│    async reconcileMemoryScope(
+│      identity: MemoryRestoreIdentity,
+│      evidence: RetainedMemoryScopeEvidence,
+│ infra/persistence-service/src/memory-reconciliation.ts
+│ @@ -735,25 +735,7 @@
+│
+│      // Evidence validity is judged on the host-controlled clock, sampled only
+│      // after the scope lock is held.
+│ -    let now: Date;
+│ -    try {
+│ -      now = this.#clock.sample();
+│ -    } catch {
+│ -      throw new PersistenceUnavailableError(
+│ -        "protected memory restore reconciliation clock is unavailable",
+│ -      );
+│ -    }
+│ -    if (!(now instanceof Date) || !Number.isFinite(now.getTime())) {
+│ -      throw new PersistenceUnavailableError(
+│ -        "protected memory restore reconciliation returned an unverifiable result",
+│ -      );
+│ -    }
+│ -    if (evidence.generatedAt.getTime() > now.getTime()) {
+│ -      throw new ConflictError("retained memory evidence was generated after the trusted clock");
+│ -    }
+│ -    if (now.getTime() >= evidence.expiresAt.getTime()) {
+│ -      throw new ConflictError("retained memory evidence has expired");
+│ -    }
+│ +    assertEvidenceFresh(this.#sampleClock(), evidence);
+│
+│      // Independent host verification of the exact manifest, identity and scope.
+│      let attestation: MemoryRestoreAttestation | null;
+│ @@ -774,6 +756,10 @@
+│      }
+│      normalizeAttestation(attestation, identity, scope, manifestDigest);
+│
+│ +    // The attestation is awaited, so re-sample the trusted clock: evidence that
+│ +    // expired while the host was deciding must not be applied.
+│ +    assertEvidenceFresh(this.#sampleClock(), evidence);
+│ +
+│      const existing = await tx.memoryRevocation.findMany({
+│        where: { ownerId: scope.ownerId, tenantId: scope.tenantId },
+│        select: {
+│ @@ -783,7 +769,15 @@
+│          requestRef: true,
+│          revokedAt: true,
+│        },
+│ +      // Over-limit sentinel: a complete superset must fit the bounded working
+│ +      // set, so refuse rather than apply a truncated ledger.
+│ +      take: MAX_MANIFEST_TOMBSTONES + 1,
+│      });
+│ +    if (!Array.isArray(existing) || existing.length > MAX_MANIFEST_TOMBSTONES) {
+│ +      throw new PayloadTooLargeError(
+│ +        "the restored memory ledger exceeds the bounded reconciliation working set",
+│ +      );
+│ +    }
+│      const rows: ExistingTombstone[] = existing.map((row) => ({
+│        memoryId: row.memoryId,
+│        sourceEpoch: row.sourceEpoch,
+│ infra/persistence-service/src/memory-reconciliation.ts
+│ @@ -866,6 +866,10 @@
+│        }
+│      }
+│
+│ +    // Last safe boundary: nothing has been written yet, so re-sample the trusted
+│ +    // clock once more and refuse evidence that went stale during the reads.
+│ +    assertEvidenceFresh(this.#sampleClock(), evidence);
+│ +
+│      for (const tombstone of newRecords) {
+│        await tx.memoryRevocation.create({
+│          data: {
+│ infra/persistence-service/tests/memory-restore-reconciliation.test.mjs
+│ @@ -21,6 +21,7 @@
+│  import { PostgresMemoryCandidateQuery } from "../dist/src/memory-candidate-query.js";
+│  import { PostgresMemorySearchStore } from "../dist/src/memory-hydration.js";
+│  import {
+│ +  MAX_MANIFEST_TOMBSTONES,
+│    PostgresMemoryRestoreReconciler,
+│    memoryRestoreManifestDigest,
+│  } from "../dist/src/memory-reconciliation.js";
+│ infra/persistence-service/tests/memory-restore-reconciliation.test.mjs
+│ @@ -89,6 +89,57 @@
+│          clock: {},
+│        }),
+│      /not configured/,
+│ +  );
+│ +});
+│ +
+│ +test("an over-bound manifest is refused before iteration or any database access", async () => {
+│ +  // A cheaply oversized array: if the bound were checked after iteration this
+│ +  // getter would fire and the assertion below would fail with the wrong error.
+│ +  const bomb = new Array(MAX_MANIFEST_TOMBSTONES + 1);
+│ +  Object.defineProperty(bomb, 0, {
+│ +    enumerable: true,
+│ +    configurable: true,
+│ +    get() {
+│ +      throw new Error("the over-bound manifest was iterated");
+│ +    },
+│ +  });
+│ +  const untouchedClient = {
+│ +    $transaction() {
+│ +      throw new Error("the database was used for an over-bound manifest");
+│ +    },
+│ +  };
+│ +  const scope = { ownerId: randomUUID(), tenantId: randomUUID() };
+│ +
+│ +  await assert.rejects(
+│ +    reconcilerFor(untouchedClient).reconcileMemoryScope(
+│ +      IDENTITY,
+│ +      evidenceFor(scope, { recordTombstones: bomb }),
+│ +    ),
+│ +    /bounded reconciliation working set/,
+│ +  );
+│ +});
+│ +
+│ +test("a tombstone revoked after the manifest was generated is refused", async () => {
+│ +  const scope = { ownerId: randomUUID(), tenantId: randomUUID() };
+│ +  const untouchedClient = {
+│ +    $transaction() {
+│ +      throw new Error("the database was used for invalid evidence");
+│ +    },
+│ +  };
+│ +  await assert.rejects(
+│ +    reconcilerFor(untouchedClient).reconcileMemoryScope(
+│ +      IDENTITY,
+│ +      evidenceFor(scope, {
+│ +        generatedAt: REVOKED,
+│ +        recordTombstones: [
+│ +          recordTombstone(
+│ +            { memoryId: randomUUID() },
+│ +            { revokedAt: "2025-12-31T23:00:00.000Z" },
+│ +          ),
+│ +        ],
+│ +      }),
+│ +    ),
+│ +    /revoked after the evidence was generated/,
+│    );
+│  });
+│
+│ infra/persistence-service/tests/memory-restore-reconciliation.test.mjs
+│ @@ -621,6 +621,72 @@
+│      );
+│      assert.deepEqual(await scopeState(client, scope), baseline);
+│      assert.deepEqual(await candidateIds(client, scope), [record.memoryId]);
+│ +  } finally {
+│ +    await closePersistenceClient(client);
+│ +  }
+│ +});
+│ +
+│ +test("evidence that goes stale during the awaited attestation writes nothing", {
+│ +  skip: !fixtureUrl,
+│ +}, async () => {
+│ +  const client = createPersistenceClient({ connectionString: fixtureUrl });
+│ +  try {
+│ +    const scope = await setupScope(client, { display: "fixture-restore-stale" });
+│ +    const record = admitted();
+│ +    await publisherFor(client, scope, record)();
+│ +    const baseline = await scopeState(client, scope);
+│ +
+│ +    // First sample is current; the second sample (after the awaited verdict) is
+│ +    // exactly the expiry instant, so the evidence has aged out mid-decision.
+│ +    const instants = [new Date(NOW), new Date(EXPIRES)];
+│ +    const authority = authorityFor();
+│ +    const reconciler = new PostgresMemoryRestoreReconciler({
+│ +      client,
+│ +      authority,
+│ +      clock: { sample: () => instants.shift() ?? new Date(EXPIRES) },
+│ +    });
+│ +
+│ +    await assert.rejects(
+│ +      reconciler.reconcileMemoryScope(
+│ +        IDENTITY,
+│ +        evidenceFor(scope, { currentEpoch: 2, recordTombstones: [recordTombstone(record)] }),
+│ +      ),
+│ +      /expired/,
+│ +    );
+│ +    assert.equal(authority.calls, 1, "the verdict was requested exactly once");
+│ +    assert.deepEqual(await scopeState(client, scope), baseline);
+│ +    assert.deepEqual(await candidateIds(client, scope), [record.memoryId]);
+│ +  } finally {
+│ +    await closePersistenceClient(client);
+│ +  }
+│ +});
+│ +
+│ +test("a restored ledger larger than the manifest working set refuses without partial application", {
+│ +  skip: !fixtureUrl,
+│ +}, async () => {
+│ +  const client = createPersistenceClient({ connectionString: fixtureUrl });
+│ +  try {
+│ +    const scope = await setupScope(client, { display: "fixture-restore-oversized" });
+│ +    const record = admitted();
+│ +    await publisherFor(client, scope, record)();
+│ +
+│ +    // One past the bound: a complete superset cannot fit the working set.
+│ +    await client.$executeRaw`
+│ +      INSERT INTO "memory_revocation"
+│ +        ("revocation_id", "owner_id", "tenant_id", "memory_id", "source_epoch",
+│ +         "reason", "request_ref", "revoked_at")
+│ +      SELECT gen_random_uuid(), ${scope.ownerId}::uuid, ${scope.tenantId}::uuid,
+│ +             gen_random_uuid(), 1, 'restored_bulk', 'request:bulk-' || g,
+│ +             ${REVOKED}::timestamptz
+│ +        FROM generate_series(1, ${MAX_MANIFEST_TOMBSTONES + 1}) AS g
+│ +    `;
+│ +    const baseline = await scopeState(client, scope);
+│ +
+│ +    await assert.rejects(
+│ +      reconcilerFor(client).reconcileMemoryScope(IDENTITY, evidenceFor(scope)),
+│ +      /bounded reconciliation working set/,
+│ +    );
+│ +    assert.deepEqual(await scopeState(client, scope), baseline);
+│    } finally {
+│      await closePersistenceClient(client);
+│    }
+│ docs/database/postgres-memory-restore-reconciliation.md
+│ @@ -58,8 +58,27 @@
+│  well-formed SHA-256 string is never trust on its own.
+│
+│  `MemoryRestoreClock` is the host clock. Evidence generated after it or already
+│ -expired is refused. Both host sources are sampled only after the scope lock is
+│ -held.
+│ +expired is refused. It is sampled after the scope lock is held, again after the
+│ +awaited host attestation, and once more at the last safe boundary immediately
+│ +before any write, so evidence cannot go stale while the host is deciding. A
+│ +tombstone revoked later than the evidence's own `generatedAt` is rejected during
+│ +normalization: a manifest cannot carry revocations that did not exist when it was
+│ +generated.
+│ +
+│ +## Bounded working set
+│ +
+│ +The reconciler bounds its working set to `MAX_MANIFEST_TOMBSTONES` tombstones.
+│ +The bound is checked on the caller's evidence arrays *before* iterating them (a
+│ +sparse array can carry an enormous `length` cheaply), and the restored ledger is
+│ +read with an over-limit sentinel (`take: MAX + 1`) so at most one extra row is
+│ +fetched. A manifest or restored ledger beyond the bound is refused with a typed
+│ +`PayloadTooLargeError`, never partially applied. If the complete current evidence
+│ +cannot fit the bound, the restore stays quarantined and the caller must split or
+│ +re-author the evidence.
+│ +
+│ +The manifest digest is computed from exactly the normalized snapshot that was
+│ +validated, and the host authority attests that one digest; the disaster module
+│ +never rereads the caller's mutable input arrays after validation.
+│
+│  ## Write flow (fail closed)
+│
+│ @@ -69,16 +88,20 @@
+│  1. Lock the exact `memory_index_epoch` row `FOR UPDATE` and sample
+│     `clock_timestamp()`; an absent row means the scope is not provisioned.
+│  2. Sample the host clock and refuse future or expired evidence.
+│ -3. Require the host attestation over the exact manifest, restore identity and
+│ -   scope.
+│ -4. Read the restored ledger. The manifest must be a **complete superset** of
+│ -   every restored tombstone with the exact epoch, reason, request reference and
+│ -   revocation instant. A missing or different restored row means the bundle is
+│ -   stale, incomplete or conflicting and is refused.
+│ -5. Refuse an epoch regression (`previousEpoch > currentEpoch`).
+│ -6. Append only the tombstones absent from the restored ledger, then set the
+│ -   scope epoch to `currentEpoch` with reason `restore_reconciled`.
+│ -7. Return minimal evidence: counts, the previous and current epoch, and whether
+│ +3. Require the host attestation over the exact normalized manifest digest,
+│ +   restore identity and scope.
+│ +4. Re-sample the host clock after the awaited attestation and refuse evidence
+│ +   that expired while the host was deciding.
+│ +5. Read the restored ledger (capped by the over-limit sentinel). The manifest
+│ +   must be a **complete superset** of every restored tombstone with the exact
+│ +   epoch, reason, request reference and revocation instant. A missing or
+│ +   different restored row means the bundle is stale, incomplete or conflicting
+│ +   and is refused.
+│ +6. Refuse an epoch regression (`previousEpoch > currentEpoch`).
+│ +7. Re-sample the host clock at the last safe boundary, then append only the
+│ +   tombstones absent from the restored ledger and set the scope epoch to
+│ +   `currentEpoch` with reason `restore_reconciled`.
+│ +8. Return minimal evidence: counts, the previous and current epoch, and whether
+│     anything changed. An identical replay writes nothing and reports
+│     `changed: false`.
+│
+│ docs/database/postgres-memory-restore-reconciliation.md
+│ @@ -144,7 +144,11 @@
+│  null/mismatched/foreign attestations, expired and future evidence, provenance
+│  mismatch, epoch regression, duplicate keys and malformed fields, an incomplete or
+│  conflicting restored ledger, atomic rollback when the epoch application fails,
+│ -and preservation of an unrelated tenant. Static assertions pin that the module is
+│ -private, never logs or fetches, never deletes rows, never mentions release or a
+│ -capability, locks the epoch row, uses serializable transactions and database
+│ -time, and records scope tombstones scope-wide.
+│ +evidence that goes stale during the awaited attestation (nothing written), an
+│ +over-bound manifest refused before any iteration or database access, a tombstone
+│ +revoked after the manifest was generated, a restored ledger one past the working
+│ +set refused without partial application, and preservation of an unrelated tenant.
+│ +Static assertions pin that the module is private, never logs or fetches, never
+│ +deletes rows, never mentions release or a capability, locks the epoch row, uses
+│ +serializable transactions and database time, and records scope tombstones
+│ +scope-wide.
+│ infra/persistence-service/tests/memory-restore-reconciliation.test.mjs
+│ @@ -579,6 +579,7 @@
+│        where: { ownerId: scope.ownerId, tenantId: scope.tenantId, memoryId: record.memoryId },
+│        select: { sourceEpoch: true, reason: true, requestRef: true, revokedAt: true },
+│      });
+│ +    console.error("DEBUG stored revokedAt", stored.revokedAt, "iso", stored.revokedAt.toISOString(), "GENERATED", GENERATED);
+│      await assert.rejects(
+│        reconcilerFor(client).reconcileMemoryScope(
+│          IDENTITY,
+│ infra/persistence-service/tests/memory-restore-reconciliation.test.mjs
+│ @@ -579,7 +579,11 @@
+│        where: { ownerId: scope.ownerId, tenantId: scope.tenantId, memoryId: record.memoryId },
+│        select: { sourceEpoch: true, reason: true, requestRef: true, revokedAt: true },
+│      });
+│ -    console.error("DEBUG stored revokedAt", stored.revokedAt, "iso", stored.revokedAt.toISOString(), "GENERATED", GENERATED);
+│ +    const allRows = await client.$queryRaw`
+│ +      SELECT "memory_id"::text AS m, "source_epoch" AS e, "reason" AS r, "request_ref" AS q, "revoked_at" AS v
+│ +        FROM "memory_revocation"
+│ +       WHERE "owner_id" = ${scope.ownerId}::uuid AND "tenant_id" = ${scope.tenantId}::uuid`;
+│ +    console.error("DEBUG rows", JSON.stringify(allRows), "stored", stored.revokedAt.toISOString(), "GENERATED", GENERATED);
+│      await assert.rejects(
+│        reconcilerFor(client).reconcileMemoryScope(
+│          IDENTITY,
+│ infra/persistence-service/tests/memory-restore-reconciliation.test.mjs
+│ @@ -583,7 +583,9 @@
+│        SELECT "memory_id"::text AS m, "source_epoch" AS e, "reason" AS r, "request_ref" AS q, "revoked_at" AS v
+│          FROM "memory_revocation"
+│         WHERE "owner_id" = ${scope.ownerId}::uuid AND "tenant_id" = ${scope.tenantId}::uuid`;
+│ -    console.error("DEBUG rows", JSON.stringify(allRows), "stored", stored.revokedAt.toISOString(), "GENERATED", GENERATED);
+│ +    const castProbe = await client.$queryRaw`
+│ +      SELECT current_setting('TimeZone') AS tz, ${REVOKED}::timestamptz AS cast`;
+│ +    console.error("DEBUG rows", JSON.stringify(allRows), "castProbe", JSON.stringify(castProbe), "REVOKED", REVOKED, "GENERATED", GENERATED);
+│      await assert.rejects(
+│        reconcilerFor(client).reconcileMemoryScope(
+│          IDENTITY,
+│ infra/persistence-service/tests/memory-restore-reconciliation.test.mjs
+│ @@ -584,8 +584,11 @@
+│          FROM "memory_revocation"
+│         WHERE "owner_id" = ${scope.ownerId}::uuid AND "tenant_id" = ${scope.tenantId}::uuid`;
+│      const castProbe = await client.$queryRaw`
+│ -      SELECT current_setting('TimeZone') AS tz, ${REVOKED}::timestamptz AS cast`;
+│ -    console.error("DEBUG rows", JSON.stringify(allRows), "castProbe", JSON.stringify(castProbe), "REVOKED", REVOKED, "GENERATED", GENERATED);
+│ +      SELECT current_setting('TimeZone') AS tz,
+│ +             ${REVOKED}::timestamptz AS as_string,
+│ +             ${new Date(REVOKED)}::timestamptz AS as_date,
+│ +             '2025-12-31T22:00:00.000Z'::timestamptz AS as_literal`;
+│ +    console.error("DEBUG castProbe", JSON.stringify(castProbe), "REVOKED", REVOKED);
+│      await assert.rejects(
+│        reconcilerFor(client).reconcileMemoryScope(
+│          IDENTITY,
+│ infra/persistence-service/tests/memory-restore-reconciliation.test.mjs
+│ @@ -579,16 +579,6 @@
+│        where: { ownerId: scope.ownerId, tenantId: scope.tenantId, memoryId: record.memoryId },
+│        select: { sourceEpoch: true, reason: true, requestRef: true, revokedAt: true },
+│      });
+│ -    const allRows = await client.$queryRaw`
+│ -      SELECT "memory_id"::text AS m, "source_epoch" AS e, "reason" AS r, "request_ref" AS q, "revoked_at" AS v
+│ -        FROM "memory_revocation"
+│ -       WHERE "owner_id" = ${scope.ownerId}::uuid AND "tenant_id" = ${scope.tenantId}::uuid`;
+│ -    const castProbe = await client.$queryRaw`
+│ -      SELECT current_setting('TimeZone') AS tz,
+│ -             ${REVOKED}::timestamptz AS as_string,
+│ -             ${new Date(REVOKED)}::timestamptz AS as_date,
+│ -             '2025-12-31T22:00:00.000Z'::timestamptz AS as_literal`;
+│ -    console.error("DEBUG castProbe", JSON.stringify(castProbe), "REVOKED", REVOKED);
+│      await assert.rejects(
+│        reconcilerFor(client).reconcileMemoryScope(
+│          IDENTITY,
+│ infra/persistence-service/tests/memory-restore-reconciliation.test.mjs
+│ @@ -677,7 +677,7 @@
+│           "reason", "request_ref", "revoked_at")
+│        SELECT gen_random_uuid(), ${scope.ownerId}::uuid, ${scope.tenantId}::uuid,
+│               gen_random_uuid(), 1, 'restored_bulk', 'request:bulk-' || g,
+│ -             ${REVOKED}::timestamptz
+│ +             ${new Date(REVOKED)}::timestamptz
+│          FROM generate_series(1, ${MAX_MANIFEST_TOMBSTONES + 1}) AS g
+│      `;
+│      const baseline = await scopeState(client, scope);
+Done. All changes are in the three in-scope draft files; `dream_build.md` and unrelated working-tree changes were left untouched (not staged).
+
+Changed paths
+- infra/persistence-service/src/memory-reconciliation.ts
+  - Added exported `MAX_MANIFEST_TOMBSTONES = 4096` working-set bound.
+  - `normalizeEvidence` now refuses an over-bound caller manifest (record+scope) with `PayloadTooLargeError` *before* iterating any element; captures the raw arrays once and iterates those locals.
+  - Rejects any tombstone whose `revokedAt` is later than the manifest `generatedAt`.
+  - Manifest digest is computed from the normalized snapshot (`canonicalMemoryRestoreManifestDigest`) so the attested digest never rereads mutable caller arrays; exported `memoryRestoreManifestDigest` now normalizes once and digests the same snapshot.
+  - Added `#sampleClock` + `assertEvidenceFresh`; the trusted clock is sampled after the scope lock, re-sampled after the awaited attestation, and re-sampled at the last safe boundary immediately before writes.
+  - Restored ledger read is capped with an over-limit sentinel (`take: MAX+1`) and refuses with a typed limitation if a complete superset cannot fit; never partially applies.
+- infra/persistence-service/tests/memory-restore-reconciliation.test.mjs
+  - New: over-bound manifest refused before iteration/DB (getter bomb proves no element access, fake client proves no DB), tombstone-revoked-after-generation refused, evidence gone stale during awaited attestation writes nothing, restored ledger one past the bound refused without partial application.
+  - Fixture timestamps for the affected raw inserts now bind `Date` (see lane note) so the new future-tombstone invariant is not tripped by a session-timezone read-back artifact.
+- docs/database/postgres-memory-restore-reconciliation.md
+  - Documents the bounded working set, typed-limitation refusal, normalized-digest attestation, multi-boundary clock sampling, and future-tombstone rejection; verification list updated.
+
+Verification actually run
+- `npm run check` (prisma validate/generate, tsc, schema + migration invariants, build, contract): exit 0. Schema 36 models/38 owner-scoped relations/20 tuples; migration 36 tables/38 FKs/37 unique indexes/49 indexes; contract 16 operations/16 routes/8 scopes/33 error/25 schema-negative fixtures.
+- `bash scripts/verify-postgres-fixture.sh`: live PostgreSQL passed (16.16, embedded darwin-arm64). Node suite 184 tests, 184 pass, 0 fail, 0 skipped; contract check re-passed.
+- Static privacy assertions still hold (module not exported from index.ts; no logging/fetch/delete/release/capability).
+
+LANE NOTES
+- Discovery: the fixture DB session runs `TimeZone=Asia/Kolkata`. Binding a *string* to `::timestamptz` in `$queryRaw` round-trips shifted +5:30 here (a bare `'…Z'::timestamptz` literal reads back as `+5:30`), while binding a JS `Date` round-trips correctly. The new future-tombstone check exposed this in the existing incomplete-ledger test, which had echoed a DB-read `revokedAt`. I fixed only the affected fixture inserts by binding `Date`; no script, migration, or service-timezone change was made.
+- Assumption: "typed limitation" mapped to the existing `PayloadTooLargeError` (413) for both the over-bound manifest and the over-limit restored ledger. Bound chosen as 4096 tombstones total per reconciliation; adjust if the spec later pins a different number.
+- Capability posture unchanged: no release/unquarantine path, default store still read-fail-closed, `keywordSearch`/capabilities remain false; scope isolation and permanent-tombstone semantics preserved. No migrations or disposable fixture structure changed. Nothing staged or committed.
+
+session_id: local-c98a6bfe534541a6525a53af328c2719db90552b2ec6a0a2ffcce8e0cbe5396d
+EXIT=0

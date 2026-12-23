@@ -1,0 +1,4 @@
+Context compiler uses approved §§7.1–7.4. compile_context is pure and immutable, keeps mandatory segments and indivisible validated tool schemas, returns deterministic omission order/digest. HOST provenance required for trusted roles; runtime must derive provenance itself. Fallback one token per UTF-8 byte plus configured safety margin, with provider estimator injection. Test tests/unit/test_v1_context_compiler.py. Runtime and retrieval integration pending.
+
+
+Runtime explicit RuntimeContextSettings opt-in compiles real gateway model-window and remaining-run capacity into safe provider messages with exact call-result pairing. Pass actual max output no larger than compiled reserve or scheduler limit. Unknown capacity fails prior to dispatch. Test tests/unit/test_v1_context_runtime.py. Bounded retrieval/cache/redaction remain separate.

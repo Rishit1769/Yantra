@@ -1,0 +1,444 @@
+ds: lane 'p02-host-capacity-r20261130' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p02-host-capacity-r20261130.md
+│ src/yantra/runtime/host_capacity.py
+│ @@ -0,0 +1,817 @@
+│ +"""Host capacity sampling and pressure feedback for P02 admission.
+│ +
+│ +Status: implemented and unit-tested in process. This adapter turns measured (or
+│ +explicitly injected) host data into the effective :class:`ResourceVector` that
+│ +:class:`yantra.runtime.admission.AdmissionScheduler` consumes, and applies the
+│ +approved specification's prototype defaults for OS headroom, emergency reserve,
+│ +staleness and memory-pressure hysteresis (§4.5, §4.7).
+│ +
+│ +Measurement policy, in line with "explicit unknown, never invented values":
+│ +
+│ +* macOS is the only platform with a live memory probe (``sysctl hw.memsize``,
+│ +  ``vm_stat`` and ``kern.memorystatus_vm_pressure_level``, run as fixed argv
+│ +  with no shell, a short deadline and capped output).
+│ +* CPU count and free disk space use portable standard-library calls.
+│ +* Windows and Linux currently report unknown memory and pressure; callers
+│ +  supply a sampler with verified platform data instead.
+│ +
+│ +Blocking OS probing runs in a worker thread via :func:`asyncio.to_thread`, and at
+│ +most one sample is active per controller. Sampling is event-driven: the caller
+│ +refreshes on admission, on completion, or from its own bounded busy tick; this
+│ +module never starts a polling loop.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import math
+│ +import os
+│ +import re
+│ +import shutil
+│ +import subprocess
+│ +import sys
+│ +import time
+│ +from collections.abc import Callable, Sequence
+│ +from dataclasses import dataclass, field
+│ +from enum import StrEnum
+│ +from pathlib import Path
+│ +from typing import Final, Protocol
+│ +
+│ +from yantra.runtime.admission import AdmissionScheduler, ResourceVector
+│ +
+│ +#: One mebibyte; every memory default below is expressed with it.
+│ +MIB: Final = 1024 * 1024
+│ +
+│ +#: Hard deadline for one read-only OS probe. Probes return fixed small output.
+│ +PROBE_TIMEOUT_SECONDS: Final = 1.0
+│ +
+│ +#: Upper bound on captured probe output; anything longer is truncated.
+│ +MAX_PROBE_OUTPUT_BYTES: Final = 64 * 1024
+│ +
+│ +_MACOS_SYSCTL: Final = "/usr/sbin/sysctl"
+│ +_MACOS_VM_STAT: Final = "/usr/bin/vm_stat"
+│ +
+│ +#: A child process receives only these variables, never the parent environment.
+│ +_PROBE_ENVIRONMENT: Final[dict[str, str]] = {
+│ +    "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+│ +    "LC_ALL": "C",
+│ +}
+│ +
+│ +_MEMSIZE_ARGV: Final[tuple[str, str, str]] = (_MACOS_SYSCTL, "-n", "hw.memsize")
+│ +_PRESSURE_ARGV: Final[tuple[str, str, str]] = (
+│ +    _MACOS_SYSCTL,
+│ +    "-n",
+│ +    "kern.memorystatus_vm_pressure_level",
+│ +)
+│ +_VM_STAT_ARGV: Final[tuple[str, str]] = (_MACOS_VM_STAT,)
+│ +
+│ +_PAGE_SIZE_PATTERN: Final = re.compile(r"page size of (\d+) bytes")
+│ +_PAGE_COUNT_PATTERN: Final = re.compile(
+│ +    r"^(Pages free|Pages inactive):\s+(\d+)\.", re.MULTILINE
+│ +)
+│ +
+│ +#: macOS ``kern.memorystatus_vm_pressure_level`` values.
+│ +_OS_PRESSURE_LEVELS: Final[dict[int, "MemoryPressure"]] = {}
+│ +
+│ +
+│ +class MemoryPressure(StrEnum):
+│ +    """Observed or effective memory pressure level."""
+│ … omitted 739 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/host_capacity.py
+│ @@ -584,9 +584,8 @@
+│
+│      # -- pressure and capacity ---------------------------------------------
+│
+│ -    @staticmethod
+│      def _measure_pressure(
+│ -        sample: HostSample,
+│ +        self, sample: HostSample
+│      ) -> tuple[MemoryPressure, float | None]:
+│          ratio: float | None = None
+│          if (
+│ @@ -604,9 +603,9 @@
+│              return MemoryPressure.WARNING, ratio
+│          if ratio is None:
+│              return MemoryPressure.UNKNOWN, None
+│ -        if ratio >= 0.90:
+│ +        if ratio >= self._policy.critical_pressure_ratio:
+│              return MemoryPressure.CRITICAL, ratio
+│ -        if ratio >= 0.80:
+│ +        if ratio >= self._policy.soft_pressure_ratio:
+│              return MemoryPressure.WARNING, ratio
+│          return MemoryPressure.NORMAL, ratio
+│
+│ @@ -615,14 +614,12 @@
+│      ) -> None:
+│          policy = self._policy
+│          if measured is MemoryPressure.CRITICAL:
+│ -            if sample_rank := _PRESSURE_RANK[measured] > _PRESSURE_RANK[self._pressure]:
+│ -                if sample_rank:
+│ -                    self._pressure = MemoryPressure.CRITICAL
+│ -            else:
+│ -                self._pressure = MemoryPressure.CRITICAL
+│ +            self._pressure = MemoryPressure.CRITICAL
+│              self._recovery_since = None
+│              return
+│          if measured is MemoryPressure.WARNING:
+│ +            # Escalation is immediate; a critical level never drops to warning
+│ +            # without completing a sustained recovery window.
+│              self._pressure = (
+│                  MemoryPressure.CRITICAL
+│                  if self._pressure is MemoryPressure.CRITICAL
+│ src/yantra/runtime/host_capacity.py
+│ @@ -90,14 +90,6 @@
+│          4: MemoryPressure.CRITICAL,
+│      }
+│  )
+│ -
+│ -#: Escalation order; used to compare measured and effective pressure.
+│ -_PRESSURE_RANK: Final[dict[MemoryPressure, int]] = {
+│ -    MemoryPressure.UNKNOWN: 0,
+│ -    MemoryPressure.NORMAL: 0,
+│ -    MemoryPressure.WARNING: 1,
+│ -    MemoryPressure.CRITICAL: 2,
+│ -}
+│
+│
+│  def _is_nonnegative(value: int | None) -> bool:
+│ src/yantra/runtime/host_capacity.py
+│ @@ -70,10 +70,6 @@
+│      r"^(Pages free|Pages inactive):\s+(\d+)\.", re.MULTILINE
+│  )
+│
+│ -#: macOS ``kern.memorystatus_vm_pressure_level`` values.
+│ -_OS_PRESSURE_LEVELS: Final[dict[int, "MemoryPressure"]] = {}
+│ -
+│ -
+│  class MemoryPressure(StrEnum):
+│      """Observed or effective memory pressure level."""
+│
+│ @@ -83,13 +79,12 @@
+│      CRITICAL = "critical"
+│
+│
+│ -_OS_PRESSURE_LEVELS.update(
+│ -    {
+│ -        1: MemoryPressure.NORMAL,
+│ -        2: MemoryPressure.WARNING,
+│ -        4: MemoryPressure.CRITICAL,
+│ -    }
+│ -)
+│ +#: macOS ``kern.memorystatus_vm_pressure_level`` values.
+│ +_OS_PRESSURE_LEVELS: Final[dict[int, MemoryPressure]] = {
+│ +    1: MemoryPressure.NORMAL,
+│ +    2: MemoryPressure.WARNING,
+│ +    4: MemoryPressure.CRITICAL,
+│ +}
+│
+│
+│  def _is_nonnegative(value: int | None) -> bool:
+│ src/yantra/runtime/host_capacity.py
+│ @@ -308,11 +308,7 @@
+│
+│
+│  def _available_cpu_count() -> int | None:
+│ -    if sys.platform.startswith("linux"):
+│ -        try:
+│ -            return max(1, len(os.sched_getaffinity(0)))
+│ -        except (AttributeError, OSError):
+│ -            return None
+│ +    """Return the usable CPU count, or ``None`` when the OS does not report it."""
+│      count = os.cpu_count()
+│      return count if count is not None and count > 0 else None
+│
+│ src/yantra/runtime/host_capacity.py
+│ @@ -57,13 +57,13 @@
+│      "LC_ALL": "C",
+│  }
+│
+│ -_MEMSIZE_ARGV: Final[tuple[str, str, str]] = (_MACOS_SYSCTL, "-n", "hw.memsize")
+│ -_PRESSURE_ARGV: Final[tuple[str, str, str]] = (
+│ +_MEMSIZE_ARGV: Final[tuple[str, ...]] = (_MACOS_SYSCTL, "-n", "hw.memsize")
+│ +_PRESSURE_ARGV: Final[tuple[str, ...]] = (
+│      _MACOS_SYSCTL,
+│      "-n",
+│      "kern.memorystatus_vm_pressure_level",
+│  )
+│ -_VM_STAT_ARGV: Final[tuple[str, str]] = (_MACOS_VM_STAT,)
+│ +_VM_STAT_ARGV: Final[tuple[str, ...]] = (_MACOS_VM_STAT,)
+│
+│  _PAGE_SIZE_PATTERN: Final = re.compile(r"page size of (\d+) bytes")
+│  _PAGE_COUNT_PATTERN: Final = re.compile(
+│ tests/unit/test_v1_host_capacity.py
+│ @@ -0,0 +1,521 @@
+│ +"""Focused tests for the P02 host capacity and pressure-feedback adapter.
+│ +
+│ +Every measurement here is injected or scripted; only one opt-in test touches the
+│ +live macOS probe, and it asserts positive readings rather than exact values.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import sys
+│ +import time
+│ +from collections.abc import Sequence
+│ +from pathlib import Path
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.runtime.admission import (
+│ +    AdmissionDeadlineExceededError,
+│ +    AdmissionRequest,
+│ +    AdmissionScheduler,
+│ +    DemandNotSatisfiableError,
+│ +    ResourceVector,
+│ +)
+│ +from yantra.runtime.host_capacity import (
+│ +    MIB,
+│ +    MemoryPressure,
+│ +    HostCapacityController,
+│ +    HostCapacityPolicy,
+│ +    HostSample,
+│ +    PlatformHostSampler,
+│ +    parse_vm_stat,
+│ +    probe_macos_memory,
+│ +    run_bounded_command,
+│ +)
+│ +
+│ +OWNER = UUID("123e4567-e89b-12d3-a456-426614174000")
+│ +ROOT = UUID("aaaaaaaa-1111-4111-8111-111111111111")
+│ +
+│ +GIB = 1024 * MIB
+│ +
+│ +VM_STAT_FIXTURE = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
+│ +Pages free:                               12000.
+│ +Pages active:                            900000.
+│ +Pages inactive:                          300000.
+│ +Pages speculative:                         5000.
+│ +Pages wired down:                        200000.
+│ +"""
+│ +
+│ +
+│ +class FakeClock:
+│ +    """Injectable monotonic clock so staleness and hysteresis never sleep."""
+│ +
+│ +    def __init__(self, now: float = 1000.0) -> None:
+│ +        self.now = now
+│ +
+│ +    def __call__(self) -> float:
+│ +        return self.now
+│ +
+│ +    def advance(self, seconds: float) -> None:
+│ +        self.now += seconds
+│ +
+│ +
+│ +class ScriptedSampler:
+│ +    """Return scripted samples in order, repeating the last one afterwards."""
+│ +
+│ +    def __init__(self, *samples: HostSample) -> None:
+│ +        self._samples = list(samples)
+│ +        self.calls = 0
+│ +
+│ +    def sample(self) -> HostSample:
+│ +        self.calls += 1
+│ +        if len(self._samples) > 1:
+│ +            return self._samples.pop(0)
+│ +        return self._samples[0]
+│ +
+│ +
+│ +class SlowSampler:
+│ … omitted 443 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_host_capacity.py
+│ @@ -88,6 +88,18 @@
+│          return self._sample
+│
+│
+│ +class SwitchableSampler:
+│ +    """Return whichever sample the test currently wants."""
+│ +
+│ +    def __init__(self, sample: HostSample) -> None:
+│ +        self.current = sample
+│ +        self.calls = 0
+│ +
+│ +    def sample(self) -> HostSample:
+│ +        self.calls += 1
+│ +        return self.current
+│ +
+│ +
+│  class ExplodingSampler:
+│      def sample(self) -> HostSample:
+│          raise RuntimeError("probe exploded")
+│ tests/unit/test_v1_host_capacity.py
+│ @@ -273,7 +273,7 @@
+│
+│  async def test_high_pressure_escalates_immediately_and_recovers_with_hysteresis() -> None:
+│      clock = FakeClock()
+│ -    sampler = ScriptedSampler(_sample_at_used_ratio(0.25, cpu=4))
+│ +    sampler = SwitchableSampler(_sample_at_used_ratio(0.25, cpu=4))
+│      controller = HostCapacityController(sampler=sampler, clock=clock)
+│      scheduler = _permissive_scheduler(clock)
+│
+│ @@ -281,9 +281,8 @@
+│      assert normal.pressure is MemoryPressure.NORMAL
+│      assert normal.execution_slots == 4
+│
+│ -    sampler = ScriptedSampler(_sample_at_used_ratio(0.95, cpu=4))
+│ -    controller = HostCapacityController(sampler=sampler, clock=clock)
+│ -    critical = await controller.refresh(scheduler)
+│ +    sampler.current = _sample_at_used_ratio(0.95, cpu=4)
+│ +    critical = await controller.refresh(scheduler, force=True)
+│      assert critical.measured_pressure is MemoryPressure.CRITICAL
+│      assert critical.pressure is MemoryPressure.CRITICAL
+│      assert critical.capacity.execution == 0
+│ @@ -292,24 +291,21 @@
+│      assert critical.limiting_resource == "memory_bytes"
+│
+│      # Recovery evidence must persist for the full 15 second hold.
+│ -    sampler = ScriptedSampler(_sample_at_used_ratio(0.25, cpu=4))
+│ -    controller = HostCapacityController(sampler=sampler, clock=clock)
+│ -    controller._pressure = MemoryPressure.CRITICAL  # pre-existing escalation
+│ -
+│ +    sampler.current = _sample_at_used_ratio(0.25, cpu=4)
+│      clock.advance(14.0)
+│ -    still = await controller.refresh(scheduler)
+│ +    still = await controller.refresh(scheduler, force=True)
+│      assert still.pressure is MemoryPressure.CRITICAL
+│      assert still.capacity.execution == 0
+│
+│      clock.advance(1.0)
+│ -    stepped = await controller.refresh(scheduler)
+│ +    stepped = await controller.refresh(scheduler, force=True)
+│      assert stepped.pressure is MemoryPressure.WARNING
+│      assert stepped.capacity.execution == 1
+│      assert stepped.capacity.memory_bytes > 0
+│      assert stepped.heavy_admission_allowed is False
+│
+│      clock.advance(15.0)
+│ -    recovered = await controller.refresh(scheduler)
+│ +    recovered = await controller.refresh(scheduler, force=True)
+│      assert recovered.pressure is MemoryPressure.NORMAL
+│      assert recovered.capacity.execution == 4
+│      assert recovered.heavy_admission_allowed is True
+│ @@ -317,15 +313,13 @@
+│
+│  async def test_pressure_does_not_flap_inside_the_recovery_band() -> None:
+│      clock = FakeClock()
+│ -    sampler = ScriptedSampler(_sample_at_used_ratio(0.85))
+│ +    sampler = SwitchableSampler(_sample_at_used_ratio(0.85))
+│      controller = HostCapacityController(sampler=sampler, clock=clock)
+│
+│      warning = await controller.refresh()
+│      assert warning.pressure is MemoryPressure.WARNING
+│
+│ -    sampler = ScriptedSampler(_sample_at_used_ratio(0.75))
+│ -    controller = HostCapacityController(sampler=sampler, clock=clock)
+│ -    controller._pressure = MemoryPressure.WARNING
+│ +    sampler.current = _sample_at_used_ratio(0.75)
+│      clock.advance(60.0)
+│      held = await controller.refresh()
+│      # 75% is above the 70% recovery ratio, so warning is retained.
+│ tests/unit/test_v1_host_capacity.py
+│ @@ -292,6 +292,9 @@
+│
+│      # Recovery evidence must persist for the full 15 second hold.
+│      sampler.current = _sample_at_used_ratio(0.25, cpu=4)
+│ +    started = await controller.refresh(scheduler, force=True)
+│ +    assert started.pressure is MemoryPressure.CRITICAL  # no instant recovery
+│ +
+│      clock.advance(14.0)
+│      still = await controller.refresh(scheduler, force=True)
+│      assert still.pressure is MemoryPressure.CRITICAL
+│ tests/unit/test_v1_host_capacity.py
+│ @@ -208,8 +208,8 @@
+│      }
+│      assert snapshot.limiting_resource == "memory_bytes"
+│      assert "unknown" in snapshot.remedy
+│ -    assert snapshot.as_diagnostics()["capacities"] if False else True
+│      assert snapshot.as_diagnostics()["heavy_admission_allowed"] is False
+│ +    assert snapshot.as_diagnostics()["limiting_resource"] == "memory_bytes"
+│      assert scheduler.capacity == snapshot.capacity
+│
+│      lightweight = await scheduler.acquire(_request())
+│ tests/unit/test_v1_host_capacity.py
+│ @@ -222,13 +222,7 @@
+│
+│  async def test_measured_host_produces_bounded_capacity_with_headroom() -> None:
+│      clock = FakeClock()
+│ -    sampler = ScriptedSampler(_normal_sample())
+│ -    controller = HostCapacityController(sampler=sampler, clock=clock)
+│ -    scheduler = _permissive_scheduler(clock)
+│ -
+│ -    snapshot = await controller.refresh(scheduler)
+│ -
+│ -    # headroom = max(256 MiB, 10% of 8 GiB) = 838860800 + 0.2 rounding -> ceil
+│ +    sampler = ScriptedSampler(_normal_sample(available=4 * GIB))
+│      headroom = max(256 * MIB, -(-(8 * GIB * 10) // 100))
+│      expected_memory = 4 * GIB - headroom - 128 * MIB
+│      assert snapshot.capacity.memory_bytes == expected_memory == 3301756108
+│ tests/unit/test_v1_host_capacity.py
+│ @@ -223,6 +223,12 @@
+│  async def test_measured_host_produces_bounded_capacity_with_headroom() -> None:
+│      clock = FakeClock()
+│      sampler = ScriptedSampler(_normal_sample(available=4 * GIB))
+│ +    controller = HostCapacityController(sampler=sampler, clock=clock)
+│ +    scheduler = _permissive_scheduler(clock)
+│ +
+│ +    snapshot = await controller.refresh(scheduler)
+│ +
+│ +    # headroom = max(256 MiB, ceil(10% of 8 GiB)) = 858993460 bytes
+│      headroom = max(256 * MIB, -(-(8 * GIB * 10) // 100))
+│      expected_memory = 4 * GIB - headroom - 128 * MIB
+│      assert snapshot.capacity.memory_bytes == expected_memory == 3301756108
+│ src/yantra/runtime/host_capacity.py
+│ @@ -632,8 +632,9 @@
+│                  if self._pressure is MemoryPressure.CRITICAL
+│                  else MemoryPressure.NORMAL
+│              )
+│ -            # A further level requires its own sustained recovery window.
+│ -            self._recovery_since = None
+│ +            # The next level requires its own sustained recovery window, counted
+│ +            # from this step down.
+│ +            self._recovery_since = now
+│
+│      def _compute_capacity(
+│          self,
+
+session_id: local-aaec540fca4c66730550efff04f0a04dfd39495793088c45e3d6b8299bc2ec44
+ds: lane 'p02-host-capacity-r20261130' run failed (exit 130); next task starts a fresh session
+EXIT=130

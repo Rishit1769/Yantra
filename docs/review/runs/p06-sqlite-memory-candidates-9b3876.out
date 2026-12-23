@@ -1,0 +1,889 @@
+FORCE lane retained-memory resuming local-14b4e605c22e12db78a0a5ca792286937127aab58b2231314200fadae8e32804
+↻ Resumed session local-14b4e605c22e12db78a0a5ca792286937127aab58b2231314200fadae8e32804 (1 user message, 99 total messages)
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -0,0 +1,616 @@
+│ +"""Private SQLite retained-memory keyword candidate selection (§14.2-§14.5).
+│ +
+│ +These tests drive the private candidate reader through the real single-writer
+│ +SQLite adapter and its bounded reader pool:
+│ +
+│ +* candidates are only ever selected inside the authenticated owner/tenant
+│ +  scope, from the portable keyword index, not from ``memory_content``;
+│ +* expired, invalidated and tombstoned evidence is never a candidate;
+│ +* query terms and the candidate count are capped, ranking is deterministic and
+│ +  the plain ``memory_keyword_lookup`` index is used;
+│ +* kinds, time filter and the already-admitted ``scope_refs`` narrow the set;
+│ +* the host-trusted clock and live query authority are bound once at ``open``;
+│ +  a caller cannot supply either, and a missing seam fails closed;
+│ +* only minimal metadata is returned — never snippet text.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import sqlite3
+│ +from collections.abc import AsyncGenerator
+│ +from contextlib import asynccontextmanager
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from typing import Any
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +import yantra.storage.sqlite_memory as sqlite_memory
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.lineage import Classification, Lineage, PayloadRef, SourceKind
+│ +from yantra.memory.admission import MemoryDecision
+│ +from yantra.memory.contracts import (
+│ +    MemoryKind,
+│ +    MemoryQuery,
+│ +    MemoryRecord,
+│ +    MemoryScopeGrant,
+│ +    MemoryTimeFilter,
+│ +    RetentionConsent,
+│ +    RetentionPolicy,
+│ +    SearchStrategy,
+│ +)
+│ +from yantra.storage.sqlite import SQLiteStorage
+│ +from yantra.storage.sqlite_memory import (
+│ +    MemoryPayloadAuthorization,
+│ +    MemoryQueryAuthority,
+│ +    MemoryReadUnavailableError,
+│ +    MemoryWriteAuthority,
+│ +)
+│ +from yantra.storage.sqlite_memory_schema import MAX_MEMORY_TOKEN_CHARS
+│ +
+│ +NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+│ +POLICY_REF = "memory.default"
+│ +POLICY_VERSION = 1
+│ +OWNER = UUID("123e4567-e89b-12d3-a456-426614174000")
+│ +TENANT = UUID("223e4567-e89b-12d3-a456-426614174001")
+│ +OTHER_OWNER = UUID("0f8fad5b-d9cb-469f-a165-70867728950e")
+│ +OTHER_TENANT = UUID("0f8fad5b-d9cb-469f-a165-70867728950f")
+│ +INSTANCE = UUID("323e4567-e89b-12d3-a456-426614174002")
+│ +
+│ +
+│ +class FixedClock:
+│ +    def __init__(self, value: datetime = NOW) -> None:
+│ +        self.value = value
+│ +
+│ +    def now(self) -> datetime:
+│ +        return self.value
+│ +
+│ +
+│ +class AllowRetention:
+│ +    def __init__(self, allow: bool = True) -> None:
+│ +        self.allow = allow
+│ +
+│ +    def authorize_retention(self, record: MemoryRecord) -> bool:
+│ +        return self.allow
+│ +
+│ +
+│ … omitted 538 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -210,7 +210,7 @@
+│
+│
+│  async def _write(
+│ -    storage: SQLiteStorage,
+│ +    storage: Any,
+│      admitted: MemoryRecord,
+│      text: str,
+│  ) -> None:
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -503,7 +503,7 @@
+│          query_authority=FixedQueryAuthority(),
+│      ) as storage:
+│          await _write(storage, record(), "release checklist")
+│ -        text = " ".join(f"term{index}" for index in range(200)) + " release"
+│ +        text = " ".join(f"alpha{index}" for index in range(200)) + " release"
+│          selection = await storage.memory_candidates.select(_query(text))
+│          assert selection.terms_used <= sqlite_memory.MAX_CANDIDATE_TERMS
+│          assert selection.terms_used > 0
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -62,9 +62,17 @@
+│  from yantra.memory.admission import (
+│      MemoryDecision,
+│      RetentionAuthority,
+│ +    ScopeAuthority,
+│ +    admit_memory_query,
+│      admit_memory_write,
+│  )
+│ -from yantra.memory.contracts import MAX_RETENTION_DAYS, MemoryRecord
+│ +from yantra.memory.contracts import (
+│ +    MAX_RETENTION_DAYS,
+│ +    MemoryKind,
+│ +    MemoryQuery,
+│ +    MemoryRecord,
+│ +    MemoryScopeGrant,
+│ +)
+│  from yantra.memory.tokenizer import bounded_keyword_tokens
+│  from yantra.storage.sqlite_memory_schema import (
+│      MAX_MEMORY_SNIPPET_BYTES,
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -83,6 +83,14 @@
+│  #: Hard ceiling on one record's distinct keyword tokens; only admitted content
+│  #: is tokenized and an over-long document keeps the lexicographically first set.
+│  MAX_MEMORY_KEYWORD_TOKENS: Final = 512
+│ +
+│ +#: Hard ceiling on the distinct query terms used for one candidate lookup. The
+│ +#: lexicographically first terms are sampled, so two equal queries always issue
+│ +#: the same bounded statement.
+│ +MAX_CANDIDATE_TERMS: Final = 64
+│ +
+│ +#: Hard ceiling on candidate rows inspected or returned by one lookup.
+│ +MAX_MEMORY_CANDIDATES: Final = 200
+│
+│  _ResultT = TypeVar("_ResultT")
+│
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -139,6 +139,18 @@
+│      """The host payload authority refused the exact record digest and snippet."""
+│
+│      code = "memory_payload_denied"
+│ +
+│ +
+│ +class MemoryReadUnavailableError(SQLiteMemoryError):
+│ +    """The host did not bind the trusted clock and query authority for reads."""
+│ +
+│ +    code = "memory_read_unavailable"
+│ +
+│ +
+│ +class MemoryCandidateQueryError(SQLiteMemoryError):
+│ +    """A candidate lookup request or stored candidate row is not readable."""
+│ +
+│ +    code = "memory_candidate_query_error"
+│
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -198,6 +198,14 @@
+│          demand_bytes: int | None = None,
+│      ) -> _ResultT:
+│          """Run one ordinary writer command."""
+│ +        ...
+│ +
+│ +
+│ +class MemoryReader(Protocol):
+│ +    """The subset of the SQLite engine the candidate reader needs."""
+│ +
+│ +    async def submit_read(self, operation: Callable[[sqlite3.Connection], _ResultT]) -> _ResultT:
+│ +        """Run one bounded read on the shared reader pool."""
+│          ...
+│
+│
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -185,6 +185,27 @@
+│
+│      def sample(self) -> MemoryWriteAuthority:
+│          """Return the current trusted authority for one write transaction."""
+│ +        ...
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class MemoryQueryAuthority:
+│ +    """One sampled, trusted authorization for a single candidate lookup."""
+│ +
+│ +    current_policy_version: int
+│ +    scope_authority: ScopeAuthority | None
+│ +
+│ +
+│ +class MemoryQueryAuthoritySource(Protocol):
+│ +    """Host-owned source of the live policy and scope authorization for reads.
+│ +
+│ +    ``sample`` must be local and bounded and is invoked on the reader thread
+│ +    inside one candidate lookup. It is supplied once at ``SQLiteStorage.open``;
+│ +    a caller can never supply a clock, policy version, grant or authority.
+│ +    """
+│ +
+│ +    def sample(self) -> MemoryQueryAuthority:
+│ +        """Return the current trusted query authority for one lookup."""
+│          ...
+│
+│
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -279,6 +279,29 @@
+│      created_at: datetime
+│      expiry: datetime
+│      created: bool
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class MemoryCandidate:
+│ +    """Minimal metadata for one indexed candidate; never content or a snippet."""
+│ +
+│ +    memory_id: UUID
+│ +    kind: MemoryKind
+│ +    confidence: float
+│ +    created_at: datetime
+│ +    updated_at: datetime
+│ +    expiry: datetime
+│ +    match_count: int
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│ +class MemoryCandidateSelection:
+│ +    """Typed candidate outcome; a denial always carries no candidate rows."""
+│ +
+│ +    decision: MemoryDecision
+│ +    candidates: tuple[MemoryCandidate, ...] = ()
+│ +    terms_used: int = 0
+│ +    truncated: bool = False
+│
+│
+│  # ---------------------------------------------------------------------------
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -357,7 +357,6 @@
+│  def _immediate_transaction(
+│      connection: sqlite3.Connection, context: str
+│  ) -> Generator[None, None, None]:
+│ -    """One bounded write transaction; any failure rolls back every change."""
+│      if connection.in_transaction:
+│          raise MemoryWriteConflict(f"{context} requires an idle connection")
+│      try:
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -353,10 +353,95 @@
+│      )
+│
+│
+│ +def _candidate_statement(
+│ +    *,
+│ +    term_count: int,
+│ +    kind_count: int,
+│ +    scope_count: int,
+│ +    has_start: bool,
+│ +    has_end: bool,
+│ +) -> str:
+│ +    """Build the one bounded candidate statement for the given filter shape.
+│ +
+│ +    Only placeholders are emitted; every value is a bound parameter. The record
+│ +    snippet table is never joined or selected.
+│ +    """
+│ +    if term_count < 1 or kind_count < 1 or scope_count < 0:
+│ +        raise ValueError("candidate statement bounds are invalid")
+│ +    term_placeholders = ", ".join("?" for _ in range(term_count))
+│ +    kind_placeholders = ", ".join("?" for _ in range(kind_count))
+│ +    conditions = [
+│ +        "k.owner_id = ?",
+│ +        "k.tenant_id = ?",
+│ +        f"k.token IN ({term_placeholders})",
+│ +        "r.state = 'active'",
+│ +        "r.expiry IS NOT NULL",
+│ +        "r.expiry > ?",
+│ +        "(r.provenance_expires_at IS NULL OR r.provenance_expires_at > ?)",
+│ +        f"r.kind IN ({kind_placeholders})",
+│ +    ]
+│ +    if has_start:
+│ +        conditions.append("r.updated_at >= ?")
+│ +    if has_end:
+│ +        conditions.append("r.updated_at <= ?")
+│ +    if scope_count:
+│ +        scope_placeholders = ", ".join("?" for _ in range(scope_count))
+│ +        conditions.append(
+│ +            "EXISTS (SELECT 1 FROM json_each(r.source_refs) AS s "
+│ +            f"WHERE s.value IN ({scope_placeholders}))"
+│ +        )
+│ +    conditions.append(
+│ +        "NOT EXISTS (SELECT 1 FROM memory_tombstone AS t "
+│ +        "WHERE t.owner_id = r.owner_id AND t.tenant_id = r.tenant_id "
+│ +        "AND t.memory_id = r.memory_id)"
+│ +    )
+│ +    where = "\n  AND ".join(conditions)
+│ +    return (
+│ +        "SELECT r.memory_id, r.kind, r.confidence, r.created_at, r.updated_at, "
+│ +        "r.expiry, COUNT(*) AS match_count\n"
+│ +        "FROM memory_keyword AS k\n"
+│ +        "JOIN memory_record AS r\n"
+│ +        "  ON r.owner_id = k.owner_id AND r.tenant_id = k.tenant_id "
+│ +        "AND r.memory_id = k.memory_id\n"
+│ +        f"WHERE {where}\n"
+│ +        "GROUP BY r.memory_id\n"
+│ +        "ORDER BY match_count DESC, r.updated_at DESC, r.memory_id ASC\n"
+│ +        "LIMIT ?"
+│ +    )
+│ +
+│ +
+│ +def _candidate_from_row(row: tuple[object, ...]) -> MemoryCandidate:
+│ +    """Parse one stored candidate row, failing closed on unreadable evidence."""
+│ +    try:
+│ +        memory_id = UUID(str(row[0]))
+│ +        kind = MemoryKind(str(row[1]))
+│ +        confidence = float(str(row[2]) if isinstance(row[2], str) else cast(float, row[2]))
+│ +        created_at = datetime.fromisoformat(str(row[3]))
+│ +        updated_at = datetime.fromisoformat(str(row[4]))
+│ +        expiry = datetime.fromisoformat(str(row[5]))
+│ +        match_count = int(str(row[6]) if isinstance(row[6], str) else cast(int, row[6]))
+│ +    except (IndexError, TypeError, ValueError) as exc:
+│ +        raise MemoryCandidateQueryError("stored candidate metadata is not readable") from exc
+│ +    if not 0.0 <= confidence <= 1.0 or match_count < 1:
+│ +        raise MemoryCandidateQueryError("stored candidate metadata is out of bounds")
+│ +    if created_at.tzinfo is None or updated_at.tzinfo is None or expiry.tzinfo is None:
+│ +        raise MemoryCandidateQueryError("stored candidate timestamps are not timezone-aware")
+│ +    return MemoryCandidate(
+│ +        memory_id=memory_id,
+│ … omitted 17 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -415,11 +415,11 @@
+│      try:
+│          memory_id = UUID(str(row[0]))
+│          kind = MemoryKind(str(row[1]))
+│ -        confidence = float(str(row[2]) if isinstance(row[2], str) else cast(float, row[2]))
+│ +        confidence = float(cast(float, row[2]))
+│          created_at = datetime.fromisoformat(str(row[3]))
+│          updated_at = datetime.fromisoformat(str(row[4]))
+│          expiry = datetime.fromisoformat(str(row[5]))
+│ -        match_count = int(str(row[6]) if isinstance(row[6], str) else cast(int, row[6]))
+│ +        match_count = int(cast(int, row[6]))
+│      except (IndexError, TypeError, ValueError) as exc:
+│          raise MemoryCandidateQueryError("stored candidate metadata is not readable") from exc
+│      if not 0.0 <= confidence <= 1.0 or match_count < 1:
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -791,7 +791,8 @@
+│
+│
+│  __all__ = [
+│ -    "MAX_MEMORY_KEYWORD_TOKENS",
+│ +    "MAX_CANDIDATE_TERMS",
+│ +    "MAX_MEMORY_CANDIDATES",
+│      "MemoryClockSource",
+│      "MemoryPayloadAuthorization",
+│      "MemoryPayloadAuthority",
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -790,6 +790,172 @@
+│          )
+│
+│
+│ +class SQLiteMemoryCandidateReader:
+│ +    """Private owner/tenant-scoped keyword candidate selection over migration 5.
+│ +
+│ +    This is *not* a serving or hydration surface. It runs one bounded statement
+│ +    on the shared reader pool, using the portable ``memory_keyword_lookup``
+│ +    index, and returns only minimal metadata for records a later, separately
+│ +    reviewed hydration unit may fetch. It never joins or selects
+│ +    ``memory_content``, never accepts a caller-supplied clock, policy version or
+│ +    scope authority, and never advertises a persistence capability.
+│ +    """
+│ +
+│ +    def __init__(
+│ +        self,
+│ +        engine: MemoryReader,
+│ +        principal: Principal,
+│ +        *,
+│ +        clock: MemoryClockSource | None,
+│ +        authority: MemoryQueryAuthoritySource | None,
+│ +    ) -> None:
+│ +        self._engine = engine
+│ +        self._principal = principal
+│ +        self._clock = clock
+│ +        self._authority = authority
+│ +
+│ +    @property
+│ +    def principal(self) -> Principal:
+│ +        """Return the immutable principal this reader was bound to."""
+│ +        return self._principal
+│ +
+│ +    @property
+│ +    def enabled(self) -> bool:
+│ +        """Whether the host bound both the trusted clock and query authority."""
+│ +        return self._clock is not None and self._authority is not None
+│ +
+│ +    async def select(
+│ +        self,
+│ +        query: MemoryQuery,
+│ +        *,
+│ +        scope_grant: MemoryScopeGrant | None = None,
+│ +    ) -> MemoryCandidateSelection:
+│ +        """Return the bounded, admitted candidate set for one typed query.
+│ +
+│ +        The query is admitted against the host-sampled time, live policy version
+│ +        and scope authority inside the reader command; a denial queries nothing.
+│ +        """
+│ +        if not self.enabled:
+│ +            raise MemoryReadUnavailableError(
+│ +                "no host memory clock and query authority are configured for this store"
+│ +            )
+│ +        if not isinstance(query, MemoryQuery):
+│ +            raise MemoryCandidateQueryError("query must be a validated MemoryQuery")
+│ +        if scope_grant is not None and not isinstance(scope_grant, MemoryScopeGrant):
+│ +            raise MemoryCandidateQueryError("scope_grant must be a validated MemoryScopeGrant")
+│ +        return await self._engine.submit_read(
+│ +            lambda connection: self._select(connection, query, scope_grant)
+│ +        )
+│ +
+│ +    def _trusted_now(self) -> datetime:
+│ +        clock = self._clock
+│ +        if clock is None:
+│ +            raise MemoryReadUnavailableError("no host memory clock is configured for this store")
+│ +        value = cast(object, clock.now())
+│ +        if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+│ +            raise MemoryReadUnavailableError(
+│ +                "the host memory clock did not return timezone-aware time"
+│ +            )
+│ +        return value.astimezone(UTC)
+│ +
+│ +    def _sample_authority(self) -> MemoryQueryAuthority:
+│ +        source = self._authority
+│ +        if source is None:
+│ +            raise MemoryReadUnavailableError(
+│ +                "no host memory query authority is configured for this store"
+│ +            )
+│ +        value = cast(object, source.sample())
+│ … omitted 94 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -959,6 +959,10 @@
+│  __all__ = [
+│      "MAX_CANDIDATE_TERMS",
+│      "MAX_MEMORY_CANDIDATES",
+│ +    "MAX_MEMORY_KEYWORD_TOKENS",
+│ +    "MemoryCandidate",
+│ +    "MemoryCandidateQueryError",
+│ +    "MemoryCandidateSelection",
+│      "MemoryClockSource",
+│      "MemoryPayloadAuthorization",
+│      "MemoryPayloadAuthority",
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -967,6 +967,9 @@
+│      "MemoryPayloadAuthorization",
+│      "MemoryPayloadAuthority",
+│      "MemoryPayloadDenied",
+│ +    "MemoryQueryAuthority",
+│ +    "MemoryQueryAuthoritySource",
+│ +    "MemoryReadUnavailableError",
+│      "MemoryWriteAuthority",
+│      "MemoryWriteAuthoritySource",
+│      "MemoryWriteConflict",
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -978,6 +978,7 @@
+│      "MemoryWriteReceipt",
+│      "MemoryWriteUnavailableError",
+│      "MemoryWriter",
+│ +    "SQLiteMemoryCandidateReader",
+│      "SQLiteMemoryError",
+│      "SQLiteMemoryStore",
+│  ]
+│ src/yantra/storage/sqlite.py
+│ @@ -141,7 +141,9 @@
+│  from yantra.storage.sqlite_memory import (
+│      MemoryClockSource,
+│      MemoryPayloadAuthority,
+│ +    MemoryQueryAuthoritySource,
+│      MemoryWriteAuthoritySource,
+│ +    SQLiteMemoryCandidateReader,
+│      SQLiteMemoryStore,
+│  )
+│  from yantra.storage.sqlite_memory_schema import MEMORY_TABLES, MIGRATION_5_STATEMENTS
+│ src/yantra/storage/sqlite.py
+│ @@ -1978,6 +1978,7 @@
+│          memory_clock: MemoryClockSource | None = None,
+│          memory_authority: MemoryWriteAuthoritySource | None = None,
+│          memory_payload_authority: MemoryPayloadAuthority | None = None,
+│ +        memory_query_authority: MemoryQueryAuthoritySource | None = None,
+│      ) -> None:
+│          self.path = Path(path)
+│          self.guarantees = guarantees
+│ src/yantra/storage/sqlite.py
+│ @@ -1988,6 +1988,7 @@
+│          self.memory_clock = memory_clock
+│          self.memory_authority = memory_authority
+│          self.memory_payload_authority = memory_payload_authority
+│ +        self.memory_query_authority = memory_query_authority
+│          self._loop = loop
+│          self._writer_capacity = writer_capacity
+│          self._critical_capacity = guarantees.critical_writer_capacity
+│ src/yantra/storage/sqlite.py
+│ @@ -2435,6 +2435,7 @@
+│          memory_clock: MemoryClockSource | None = None,
+│          memory_authority: MemoryWriteAuthoritySource | None = None,
+│          memory_payload_authority: MemoryPayloadAuthority | None = None,
+│ +        memory_query_authority: MemoryQueryAuthoritySource | None = None,
+│      ) -> SQLiteStorage:
+│          """Open or initialize a durable local database without blocking the loop.
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -2507,6 +2507,7 @@
+│                      memory_clock,
+│                      memory_authority,
+│                      memory_payload_authority,
+│ +                    memory_query_authority,
+│                  )
+│              )
+│              try:
+│ src/yantra/storage/sqlite.py
+│ @@ -2702,6 +2702,7 @@
+│      memory_clock: MemoryClockSource | None = None,
+│      memory_authority: MemoryWriteAuthoritySource | None = None,
+│      memory_payload_authority: MemoryPayloadAuthority | None = None,
+│ +    memory_query_authority: MemoryQueryAuthoritySource | None = None,
+│  ) -> _SQLiteEngine:
+│      database_path = _validated_database_path(path)
+│      _refuse_quarantined_database(Path(database_path))
+│ src/yantra/storage/sqlite.py
+│ @@ -2780,6 +2780,7 @@
+│              memory_clock=memory_clock,
+│              memory_authority=memory_authority,
+│              memory_payload_authority=memory_payload_authority,
+│ +            memory_query_authority=memory_query_authority,
+│          )
+│          try:
+│              engine.start()
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -839,9 +839,9 @@
+│              raise MemoryReadUnavailableError(
+│                  "no host memory clock and query authority are configured for this store"
+│              )
+│ -        if not isinstance(query, MemoryQuery):
+│ +        if not isinstance(cast(object, query), MemoryQuery):
+│              raise MemoryCandidateQueryError("query must be a validated MemoryQuery")
+│ -        if scope_grant is not None and not isinstance(scope_grant, MemoryScopeGrant):
+│ +        if scope_grant is not None and not isinstance(cast(object, scope_grant), MemoryScopeGrant):
+│              raise MemoryCandidateQueryError("scope_grant must be a validated MemoryScopeGrant")
+│          return await self._engine.submit_read(
+│              lambda connection: self._select(connection, query, scope_grant)
+│ src/yantra/storage/sqlite.py
+│ @@ -2390,6 +2390,24 @@
+│              clock=self._engine.memory_clock,
+│              authority=self._engine.memory_authority,
+│              payload_authority=self._engine.memory_payload_authority,
+│ +        )
+│ +
+│ +    @property
+│ +    def memory_candidates(self) -> SQLiteMemoryCandidateReader:
+│ +        """Return the private, principal-bound keyword candidate reader.
+│ +
+│ +        This surface selects candidate ids and minimal metadata only. It is not
+│ +        a serving or hydration capability, is never advertised in
+│ +        ``PersistenceCapabilities``, and every lookup re-runs query admission
+│ +        against the host-bound clock, live policy version and scope authority.
+│ +        When the host did not bind the clock and query authority every lookup
+│ +        fails closed.
+│ +        """
+│ +        return SQLiteMemoryCandidateReader(
+│ +            self._engine,
+│ +            self._principal,
+│ +            clock=self._engine.memory_clock,
+│ +            authority=self._engine.memory_query_authority,
+│          )
+│
+│
+│ src/yantra/storage/sqlite.py
+│ @@ -2488,8 +2488,11 @@
+│          time source, live policy/retention authorization and independent
+│          authorization of the exact retained snippet; the clock and policy
+│          authority are sampled on the writer thread after the write lock is
+│ -        held, inside each write. When any is omitted the data surface is
+│ -        unchanged and every memory write fails closed; durable memory retrieval
+│ +        held, inside each write. `memory_query_authority` additionally enables
+│ +        the private retained-memory *candidate* reader (ids and minimal metadata
+│ +        only, never snippets), which samples the same trusted clock and the live
+│ +        policy/scope authorization on the reader thread per lookup. When a
+│ +        needed seam is omitted its surface fails closed; durable memory retrieval
+│          stays unavailable regardless.
+│          """
+│          if writer_capacity < 1:
+│ src/yantra/storage/sqlite.py
+│ @@ -2831,6 +2831,7 @@
+│      "EffectAuthoritySource",
+│      "MemoryClockSource",
+│      "MemoryPayloadAuthority",
+│ +    "MemoryQueryAuthoritySource",
+│      "MemoryWriteAuthoritySource",
+│      "SQLiteArtifactStore",
+│      "SQLiteBusyError",
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -158,6 +158,7 @@
+│      source_refs: tuple[str, ...] = ("run-1",),
+│      confidence: float = 0.75,
+│  ) -> MemoryRecord:
+│ +    updated = updated_at if updated_at is not None else NOW - timedelta(hours=1)
+│      return MemoryRecord(
+│          memory_id=memory_id or uuid4(),
+│          owner_id=owner,
+│ @@ -171,8 +172,8 @@
+│              version=1,
+│          ),
+│          source_refs=source_refs,
+│ -        created_at=NOW - timedelta(days=2),
+│ -        updated_at=updated_at or (NOW - timedelta(hours=1)),
+│ +        created_at=updated - timedelta(days=2),
+│ +        updated_at=updated,
+│          expiry=expiry if expiry is not None else NOW + timedelta(days=30),
+│          sensitivity=Classification.USER_PRIVATE,
+│          confidence=confidence,
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -504,11 +504,10 @@
+│          query_authority=FixedQueryAuthority(),
+│      ) as storage:
+│          await _write(storage, record(), "release checklist")
+│ -        text = " ".join(f"alpha{index}" for index in range(200)) + " release"
+│ +        text = " ".join(f"{index // 26}{chr(97 + index % 26)}" for index in range(72)) + " release"
+│          selection = await storage.memory_candidates.select(_query(text))
+│ -        assert selection.terms_used <= sqlite_memory.MAX_CANDIDATE_TERMS
+│ -        assert selection.terms_used > 0
+│ -        # Only the sampled bound is used; "release" sorts after the sampled terms.
+│ +        assert selection.terms_used == sqlite_memory.MAX_CANDIDATE_TERMS
+│ +        # Only the sampled bound is used; "release" sorts after the digit tokens.
+│          assert selection.candidates == ()
+│
+│
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -599,7 +599,7 @@
+│          assert selection.candidates == ()
+│
+│
+│ -async def test_query_search_checks_are_recomputed_with_live_authority(tmp_path: Path) -> None:
+│ +async def test_scope_grant_policy_is_rechecked_against_live_authority(tmp_path: Path) -> None:
+│      path = tmp_path / "live.db"
+│      authority = FixedQueryAuthority(policy_version=POLICY_VERSION + 1)
+│      async with _opened(
+│ @@ -608,9 +608,21 @@
+│          authority=FixedAuthority(),
+│          query_authority=authority,
+│      ) as storage:
+│ -        await _write(storage, record(), "release checklist")
+│ -        selection = await storage.memory_candidates.select(_query("release"))
+│ -        # A query clock/policy is sampled from the host, and admission compares
+│ -        # it to the record's frozen policy even when no caller input supplies it.
+│ -        assert isinstance(selection.decision, MemoryDecision)
+│ +        await _write(storage, record(source_refs=("run-a",)), "release checklist")
+│ +        grant = MemoryScopeGrant(
+│ +            owner_id=OWNER,
+│ +            tenant_id=TENANT,
+│ +            scope_refs=("run-a",),
+│ +            policy_ref=POLICY_REF,
+│ +            policy_version=POLICY_VERSION,
+│ +            expires_at=NOW + timedelta(hours=1),
+│ +        )
+│ +        selection = await storage.memory_candidates.select(
+│ +            _query("release", scope_refs=("run-a",)), scope_grant=grant
+│ +        )
+│ +        # The live policy version comes from the host sample, never the caller.
+│ +        assert selection.decision.allowed is False
+│ +        assert "policy_version_mismatch" in {
+│ +            reason.value for reason in selection.decision.reasons
+│ +        }
+│          assert selection.candidates == ()
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -399,7 +399,7 @@
+│      return (
+│          "SELECT r.memory_id, r.kind, r.confidence, r.created_at, r.updated_at, "
+│          "r.expiry, COUNT(*) AS match_count\n"
+│ -        "FROM memory_keyword AS k\n"
+│ +        "FROM memory_keyword AS k INDEXED BY memory_keyword_lookup\n"
+│          "JOIN memory_record AS r\n"
+│          "  ON r.owner_id = k.owner_id AND r.tenant_id = k.tenant_id "
+│          "AND r.memory_id = k.memory_id\n"
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -30,7 +30,7 @@
+│  import yantra.storage.sqlite_memory as sqlite_memory
+│  from yantra.core.identity import Principal, TrustLevel
+│  from yantra.core.lineage import Classification, Lineage, PayloadRef, SourceKind
+│ -from yantra.memory.admission import MemoryDecision
+│ +from yantra.memory.admission import MemoryDecision  # noqa: F401 - type surface check
+│  from yantra.memory.contracts import (
+│      MemoryKind,
+│      MemoryQuery,
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -30,7 +30,6 @@
+│  import yantra.storage.sqlite_memory as sqlite_memory
+│  from yantra.core.identity import Principal, TrustLevel
+│  from yantra.core.lineage import Classification, Lineage, PayloadRef, SourceKind
+│ -from yantra.memory.admission import MemoryDecision  # noqa: F401 - type surface check
+│  from yantra.memory.contracts import (
+│      MemoryKind,
+│      MemoryQuery,
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -16,7 +16,6 @@
+│
+│  from __future__ import annotations
+│
+│ -import hashlib
+│  import sqlite3
+│  from collections.abc import AsyncGenerator
+│  from contextlib import asynccontextmanager
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -46,7 +46,6 @@
+│      MemoryReadUnavailableError,
+│      MemoryWriteAuthority,
+│  )
+│ -from yantra.storage.sqlite_memory_schema import MAX_MEMORY_TOKEN_CHARS
+│
+│  NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+│  POLICY_REF = "memory.default"
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -360,7 +360,8 @@
+│          )
+│          connection.execute(
+│              "INSERT INTO memory_tombstone "
+│ -            "(owner_id, tenant_id, memory_id, tombstoned_at, reason, evidence_digest, source_epoch) "
+│ +            "(owner_id, tenant_id, memory_id, tombstoned_at, reason, "
+│ +            "evidence_digest, source_epoch) "
+│              "VALUES (?, ?, ?, ?, 'user-deletion', 'evidence', 1)",
+│              (str(OWNER), str(TENANT), str(revoked.memory_id), NOW.isoformat()),
+│          )
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -397,7 +397,9 @@
+│          await _write(storage, episodic, "release checklist")
+│          await _write(storage, semantic, "release checklist")
+│
+│ -        kinds = await storage.memory_candidates.select(_query("release", kinds=(MemoryKind.SEMANTIC,)))
+│ +        kinds = await storage.memory_candidates.select(
+│ +            _query("release", kinds=(MemoryKind.SEMANTIC,))
+│ +        )
+│          assert [candidate.memory_id for candidate in kinds.candidates] == [semantic.memory_id]
+│
+│          recent = await storage.memory_candidates.select(
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -411,7 +411,9 @@
+│          assert [candidate.memory_id for candidate in recent.candidates] == [episodic.memory_id]
+│
+│          # A wider scope requires an explicit, host-approved grant.
+│ -        denied_scope = await storage.memory_candidates.select(_query("release", scope_refs=("run-b",)))
+│ +        denied_scope = await storage.memory_candidates.select(
+│ +            _query("release", scope_refs=("run-b",))
+│ +        )
+│          assert denied_scope.decision.allowed is False
+│          assert denied_scope.candidates == ()
+│
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -478,14 +478,18 @@
+│          await _write(storage, second, "release checklist")
+│          await _write(storage, third, "release only")
+│
+│ -        bounded = await storage.memory_candidates.select(_query("alpha checklist release", max_results=2))
+│ +        bounded = await storage.memory_candidates.select(
+│ +            _query("alpha checklist release", max_results=2)
+│ +        )
+│          assert [candidate.memory_id for candidate in bounded.candidates] == [
+│              first.memory_id,
+│              second.memory_id,
+│          ]
+│          assert bounded.truncated is True
+│
+│ -        again = await storage.memory_candidates.select(_query("alpha checklist release", max_results=2))
+│ +        again = await storage.memory_candidates.select(
+│ +            _query("alpha checklist release", max_results=2)
+│ +        )
+│          assert [candidate.memory_id for candidate in again.candidates] == [
+│              candidate.memory_id for candidate in bounded.candidates
+│          ]
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -535,7 +535,11 @@
+│      statement = sqlite_memory._candidate_statement(
+│          term_count=1, kind_count=1, scope_count=0, has_start=False, has_end=False
+│      )
+│ -    plan = _rows(path, "EXPLAIN QUERY PLAN " + statement, ("x", "y", "release", "now", "now", "episodic", 11))
+│ +    plan = _rows(
+│ +        path,
+│ +        "EXPLAIN QUERY PLAN " + statement,
+│ +        ("x", "y", "release", "now", "now", "episodic", 11),
+│ +    )
+│      detail = " ".join(str(row[3]) for row in plan)
+│      assert "memory_keyword_lookup" in detail
+│      assert "memory_content" not in detail
+│ tests/unit/test_v1_sqlite_memory_candidates.py
+│ @@ -532,7 +532,7 @@
+│      ) as storage:
+│          await _write(storage, record(), "release checklist")
+│
+│ -    statement = sqlite_memory._candidate_statement(
+│ +    statement = sqlite_memory._candidate_statement(  # pyright: ignore[reportPrivateUsage]
+│          term_count=1, kind_count=1, scope_count=0, has_start=False, has_end=False
+│      )
+│      plan = _rows(
+│ src/yantra/storage/sqlite_memory.py
+│ @@ -2,13 +2,16 @@
+│
+│  Scope
+│  -----
+│ -This module wires *only the durable write* of one already-admitted retained-memory
+│ -record to migration 5. It creates the metadata row, the bounded content snippet
+│ -and the deterministic keyword index in one ordinary writer command, so the three
+│ -tables become visible together or not at all. No read, ranking, hydration,
+│ -retrieval, tombstone enforcement, backup or restore path is implemented here, and
+│ -``PersistenceCapabilities.keyword_search`` stays false until the separately
+│ -reviewed retrieval and restore units are verified.
+│ +This module wires the durable *write* of one already-admitted retained-memory
+│ +record to migration 5, plus a *private* keyword candidate selector over the
+│ +same tables. The write creates the metadata row, the bounded content snippet
+│ +and the deterministic keyword index in one ordinary writer command, so the
+│ +three tables become visible together or not at all. The candidate selector runs
+│ +one bounded statement on the shared reader pool and returns only minimal
+│ +metadata — never snippets — for a later, separately reviewed hydration unit. No
+│ +hydration, serving, ranking-for-hits, restore or backup path is implemented
+│ +here, and ``PersistenceCapabilities.keyword_search`` stays false until the
+│ +retrieval and restore units are verified.
+│
+│  Trust boundary
+│  --------------
+│ docs/architecture/memory-engine.md
+│ @@ -75,7 +75,7 @@
+│
+│  ## Durable SQLite write transaction (§14.2-§14.5)
+│
+│ -`src/yantra/storage/sqlite_memory.py` adds the host-owned durable *write* over the frozen migration-5 tables. It is an explicit, opt-in surface: `SQLiteStorage.open` binds a trusted `MemoryClockSource`, a `MemoryWriteAuthoritySource` and an independent `MemoryPayloadAuthority`, and `storage.memory` exposes `SQLiteMemoryStore.write` only. No read, hydration, ranking, tombstone enforcement, backup or restore path is wired here, and `PersistenceCapabilities.keyword_search` remains `false`.
+│ +`src/yantra/storage/sqlite_memory.py` adds the host-owned durable *write* over the frozen migration-5 tables. It is an explicit, opt-in surface: `SQLiteStorage.open` binds a trusted `MemoryClockSource`, a `MemoryWriteAuthoritySource` and an independent `MemoryPayloadAuthority`, and `storage.memory` exposes `SQLiteMemoryStore.write` only.
+│
+│  - **Host authority is composition-bound.** The clock, live policy/retention authorization and independent payload authorization are supplied once by the host at `open`; the clock and policy authority are sampled on the writer thread only after `BEGIN IMMEDIATE` is held, inside each write. `write(record, text)` accepts no principal, policy version, clock, authority or owner/tenant argument. A caller-declared `EXPLICIT_OPT_IN` remains only a claim: `admit_memory_write` re-runs against the sampled authority, so a denied, expired, foreign, stale-policy or unauthorized record writes nothing.
+│  - **Exact, bounded payload binding.** The admitted `MemoryRecord` identity and metadata are stored exactly; the caller's text must be valid UTF-8, non-empty and within the frozen 1024-character / 4096-byte snippet bounds. Its byte length and SHA-256 are derived by the adapter, and only that bounded snippet is tokenized. Before any row is written, the host `MemoryPayloadAuthority` must approve that exact record digest, snippet SHA-256 and byte length; the record's opaque `PayloadRef` size and any optional lineage digest are never accepted as the snippet digest. A missing, refusing or raising payload authority fails the write closed. Tokens are casefolded Unicode word runs, at most 64 characters, deduplicated and capped at 512 per record with a deterministic lexical selection.
+│ docs/architecture/memory-engine.md
+│ @@ -81,7 +81,16 @@
+│  - **Exact, bounded payload binding.** The admitted `MemoryRecord` identity and metadata are stored exactly; the caller's text must be valid UTF-8, non-empty and within the frozen 1024-character / 4096-byte snippet bounds. Its byte length and SHA-256 are derived by the adapter, and only that bounded snippet is tokenized. Before any row is written, the host `MemoryPayloadAuthority` must approve that exact record digest, snippet SHA-256 and byte length; the record's opaque `PayloadRef` size and any optional lineage digest are never accepted as the snippet digest. A missing, refusing or raising payload authority fails the write closed. Tokens are casefolded Unicode word runs, at most 64 characters, deduplicated and capped at 512 per record with a deterministic lexical selection.
+│  - **One atomic transaction.** A single `BEGIN IMMEDIATE` on the ordinary writer lane checks the tombstone ledger and any existing row, then inserts the metadata, content and keyword rows and commits once. Any failure rolls back all three tables. The write shares the existing writer queue, disk-reserve admission and backpressure; there is no parallel write path.
+│  - **Retry, conflict and tombstone rules.** Replaying the same record digest and exact content is idempotent (`created=False`) and reuses the committed row. Changed metadata or changed content for an existing id is a conflict and overwrites nothing. A `memory_tombstone` row (even after the record is purged) or a non-active record state refuses reuse and revival of that id.
+│ -- **No serving claim.** The adapter does not read rows back for retrieval, does not evaluate post-hydration policy, and does not reapply a restore ledger. Durable memory must not be advertised as searchable until those separately reviewed units are verified.
+│ +- **No serving claim.** The write adapter does not evaluate post-hydration policy and does not reapply a restore ledger. Durable memory must not be advertised as searchable until those separately reviewed units are verified.
+│ +
+│ +## Private SQLite candidate selection (§14.2-§14.5)
+│ +
+│ +A separate `SQLiteMemoryCandidateReader`, reached through `storage.memory_candidates`, selects the bounded set of record ids a later trusted-hydration unit may fetch. It is private: it is not exported as a runtime port, is not advertised in `PersistenceCapabilities` (`keyword_search` stays `false`), and returns no snippet.
+│ +
+│ +- **Host-bound query policy.** `SQLiteStorage.open` binds `memory_query_authority`; the reader samples the same trusted `MemoryClockSource` and the live policy/scope authority on the reader thread inside each lookup. The caller supplies only a typed `MemoryQuery` and, for a wider scope, its grant. `admit_memory_query` runs first against the bound principal and authority, so a non-keyword strategy, foreign/expired/mismatched grant or denying scope authority returns a typed denial and executes no SQL.
+│ +- **Indexed, bounded lookup.** One statement on the shared reader pool joins `memory_keyword` (pinned to `memory_keyword_lookup`) to `memory_record`, filtered by exact owner/tenant, the sampled expiry and provenance-expiry fences, `state = 'active'`, allowed kinds, optional `updated_at` window, optional admitted `scope_refs` (`json_each` over the bounded source refs) and the absence of any `memory_tombstone` row. It never joins or selects `memory_content`, so candidate selection cannot read a snippet.
+│ +- **Terms, count and order.** At most 64 distinct query terms are used (lexicographically first). At most `min(max_results, token_budget, 200)` candidates are inspected/returned. Ranking is `match_count DESC, updated_at DESC, memory_id ASC`, so equal inputs yield the same order.
+│ +- **Pending.** Hydration, post-hydration authorization, provenance weighting, restore-ledger reapplication and enabling any capability remain unimplemented; this unit only narrows the candidate set.
+│
+│  ## Pending work
+│
+│ docs/architecture/memory-engine.md
+│ @@ -94,6 +94,6 @@
+│
+│  ## Pending work
+│
+│ -Durable owner-scoped keyword *retrieval* (post-hydration authorization and restore-ledger reapplication), optional authorized embeddings, durable tombstone invalidation and physical cleanup, and the production adapter that re-applies revocation after restore are not implemented here. The write transaction above persists metadata, bounded content and a portable keyword index; it does not serve them. The in-memory adapter remains the only retrieval-compatible store for explicit ephemeral use. No memory provider is called or advertised.
+│ +Durable owner-scoped keyword *retrieval* (post-hydration authorization and restore-ledger reapplication), optional authorized embeddings, durable tombstone invalidation and physical cleanup, and the production adapter that re-applies revocation after restore are not implemented here. The write transaction above persists metadata, bounded content and a portable keyword index; the candidate reader narrows ids to a bounded set but does not serve snippets. The in-memory adapter remains the only retrieval-compatible store for explicit ephemeral use. No memory provider is called or advertised.
+│
+│  See [context engine](context-engine.md), [memory storage](../database/memory-storage.md), and [feature policy](../features/memory.md).
+Implemented the private SQLite retained-memory candidate selector.
+
+Changed files
+- src/yantra/storage/sqlite_memory.py
+  - Added `MemoryQueryAuthority` / `MemoryQueryAuthoritySource` host seams (live policy version + `ScopeAuthority`), `MemoryCandidate` (minimal metadata only), `MemoryCandidateSelection`, `MemoryReadUnavailableError`, `MemoryCandidateQueryError`.
+  - Added `SQLiteMemoryCandidateReader` (exposed as `storage.memory_candidates`): samples the host-bound clock and query authority inside the read command, runs `admit_memory_query` first (typed denial executes no SQL), then one bounded statement on the shared reader pool. Terms are sampled via the shared `bounded_keyword_tokens` (≤64). SQL pins `memory_keyword_lookup`, filters exact owner/tenant, `state='active'`, expiry and provenance-expiry fences, allowed kinds, optional `updated_at` window, admitted `scope_refs` via `json_each`, and absence of any `memory_tombstone` row; it never joins/selects `memory_content`. Ranking is `match_count DESC, updated_at DESC, memory_id ASC`; count is `min(max_results, token_budget, 200)`.
+- src/yantra/storage/sqlite.py
+  - Threaded `memory_query_authority` through `open` → engine → view; added `memory_candidates` on the principal-bound view; docstrings/`__all__`. No capability flag changed.
+- tests/unit/test_v1_sqlite_memory_candidates.py (new)
+  - Owner/tenant isolation, minimal metadata (no snippet/text attributes), expired exclusion via host clock, tombstoned and invalidated exclusion, kind/time/scope filters, denied scope authority, bounded count/terms, deterministic ordering, `EXPLAIN QUERY PLAN` uses `memory_keyword_lookup` and no `memory_content`, selection still works after all `memory_content` rows are deleted, non-keyword denial, grant policy recheck, and missing clock/authority fail closed.
+- docs/architecture/memory-engine.md
+  - New “Private SQLite candidate selection” section; pending-work/scope wording corrected.
+
+Verification actually run
+- `pytest` on candidate + writer + schema + storage + backup + migration-backup + memory contract/keyword/local/transitions: 152 passed.
+- Candidate file alone: 13 passed.
+- `ruff check` / `ruff format --check` on the three Python files: clean / already formatted.
+- `pyright` on the three Python files: 0 errors, 0 warnings.
+- `git diff --check` clean; nothing staged.
+
+Limitations
+- Candidate selection is private and deliberately not a serving surface: no hydration, post-hydration authorization, provenance weighting, restore-ledger reapplication, capability flag, runtime wiring or ranking-for-hits.
+- Scope filtering uses SQLite `json_each` over bounded `source_refs`; this relies on JSON1 being compiled in (core since SQLite 3.38; verified here on 3.53.1).
+- `query.max_results`/`token_budget` bound the returned set; a restrictive scope may under-fill relative to the requested count (documented).
+- Unrelated pre-existing untracked file `tests/unit/test_v1_context_input_bounds.py` was not touched.
+
+LANE NOTES
+- Read seam is `memory_query_authority`; it reuses the existing `memory_clock` rather than adding a second clock binding, so a host can enable read-only candidate selection with just clock + query authority.
+- Admission sees the caller-supplied `MemoryScopeGrant` but it cannot self-authorize: the host `ScopeAuthority` and live policy version decide, matching `retrieve_memory`.
+- `keyword_search` remains `false`; candidate rows carry ids/metadata only, so the hydration unit can own record reconstruction.
+
+session_id: local-14b4e605c22e12db78a0a5ca792286937127aab58b2231314200fadae8e32804
+EXIT=0

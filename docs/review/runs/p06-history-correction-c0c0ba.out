@@ -1,0 +1,380 @@
+FORCE lane context-compiler fresh session (previous task failed or was interrupted)
+│ src/yantra/storage/sqlite_history.py
+│ @@ -176,6 +176,16 @@
+│      @property
+│      def last_ordinal(self) -> int:
+│          return self.parts[-1].ordinal
+│ +
+│ +
+│ +class _OversizedRowBoundary(Exception):
+│ +    """Internal signal: an oversized standalone row ends the current page.
+│ +
+│ +    The row is left unconsumed. A caller with an already-completed prefix stops
+│ +    its window before this ordinal and continues from it later; a caller with an
+│ +    empty window turns the signal into a typed
+│ +    :class:`HistoryWindowLimitError`. It is never exposed to callers.
+│ +    """
+│
+│
+│  class _GroupBuilder:
+│ src/yantra/storage/sqlite_history.py
+│ @@ -229,6 +229,10 @@
+│              group.parts.append(part)
+│              completed.append(group)
+│          return completed
+│ +
+│ +    @property
+│ +    def has_open_group(self) -> bool:
+│ +        return self._open is not None
+│
+│      def flush(self) -> list[_Group]:
+│          if self._open is None:
+│ src/yantra/storage/sqlite_history.py
+│ @@ -307,11 +307,15 @@
+│                  size = int(payload_bytes)
+│                  if payload is None:
+│                      # Omitted by SQL: this stored row alone exceeds the window
+│ -                    # byte bound and can never be part of any window.
+│ -                    raise HistoryWindowLimitError(
+│ -                        "one stored message payload exceeds the window byte bound",
+│ -                        reason=HistoryWindowLimitReason.MESSAGE_EXCEEDS_BYTE_BOUND,
+│ -                    )
+│ +                    # byte bound and can never be part of any window. While a
+│ +                    # tool group is open its role cannot be determined safely,
+│ +                    # so fail closed instead of cutting the group.
+│ +                    if builder.has_open_group:
+│ +                        raise HistoryWindowLimitError(
+│ +                            "one stored message payload exceeds the window byte bound",
+│ +                            reason=HistoryWindowLimitReason.MESSAGE_EXCEEDS_BYTE_BOUND,
+│ +                        )
+│ +                    raise _OversizedRowBoundary from None
+│                  message = _decode_message(str(payload))
+│                  if first_part and after_ordinal > 0 and message.role is MessageRole.TOOL:
+│                      raise HistoryCursorError("after_ordinal begins inside an assistant/tool group")
+│ src/yantra/storage/sqlite_history.py
+│ @@ -368,34 +368,44 @@
+│          window: list[_Part] = []
+│          window_bytes = 0
+│          next_ordinal: int | None = None
+│ -        for group in _iter_groups(
+│ -            connection,
+│ -            session_id,
+│ -            after_ordinal=after_ordinal,
+│ -            max_messages=max_messages,
+│ -            max_bytes=max_bytes,
+│ -        ):
+│ -            if window and (
+│ -                len(window) + group.count > max_messages
+│ -                or window_bytes + group.size_bytes > max_bytes
+│ +        try:
+│ +            for group in _iter_groups(
+│ +                connection,
+│ +                session_id,
+│ +                after_ordinal=after_ordinal,
+│ +                max_messages=max_messages,
+│ +                max_bytes=max_bytes,
+│              ):
+│ -                # Stop at the group boundary; the next fetch starts at the same
+│ -                # group and can admit it whole in a fresh window.
+│ -                next_ordinal = window[-1].ordinal
+│ -                break
+│ -            if not window and (group.count > max_messages or group.size_bytes > max_bytes):
+│ +                if window and (
+│ +                    len(window) + group.count > max_messages
+│ +                    or window_bytes + group.size_bytes > max_bytes
+│ +                ):
+│ +                    # Stop at the group boundary; the next fetch starts at the
+│ +                    # same group and can admit it whole in a fresh window.
+│ +                    next_ordinal = window[-1].ordinal
+│ +                    break
+│ +                if not window and (group.count > max_messages or group.size_bytes > max_bytes):
+│ +                    raise HistoryWindowLimitError(
+│ +                        "a complete tool-call group cannot fit the window bounds",
+│ +                        reason=HistoryWindowLimitReason.GROUP_EXCEEDS_MESSAGE_BOUND,
+│ +                    )
+│ +                window.extend(group.parts)
+│ +                window_bytes += group.size_bytes
+│ +                if len(window) >= max_messages or window_bytes >= max_bytes:
+│ +                    candidate = window[-1].ordinal
+│ +                    next_ordinal = (
+│ +                        candidate if _has_rows_after(connection, session_id, candidate) else None
+│ +                    )
+│ +                    break
+│ +        except _OversizedRowBoundary:
+│ +            if not window:
+│                  raise HistoryWindowLimitError(
+│ -                    "a complete tool-call group cannot fit the window bounds",
+│ -                    reason=HistoryWindowLimitReason.GROUP_EXCEEDS_MESSAGE_BOUND,
+│ -                )
+│ -            window.extend(group.parts)
+│ -            window_bytes += group.size_bytes
+│ -            if len(window) >= max_messages or window_bytes >= max_bytes:
+│ -                candidate = window[-1].ordinal
+│ -                next_ordinal = (
+│ -                    candidate if _has_rows_after(connection, session_id, candidate) else None
+│ -                )
+│ -                break
+│ +                    "one stored message payload exceeds the window byte bound",
+│ +                    reason=HistoryWindowLimitReason.MESSAGE_EXCEEDS_BYTE_BOUND,
+│ +                ) from None
+│ +            # Return the completed prefix; the next fetch starts at the same
+│ +            # oversized standalone row and fails there.
+│ +            next_ordinal = window[-1].ordinal
+│          return HistoryWindow(
+│              session_id=session_id,
+│              messages=tuple(part.message for part in window),
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -590,6 +590,7 @@
+│      principal = _principal()
+│      session = SessionRecord()
+│      small = _user("small")
+│ +    small_bytes = _payload_size(small)
+│      huge = "x" * 4096
+│      async with _opened(tmp_path / "sql-omit.db", principal=principal) as storage:
+│          await storage.create_session(session)
+│ @@ -607,17 +608,97 @@
+│          def read(connection: sqlite3.Connection) -> list[tuple[int, str | None, int]]:
+│              rows = connection.execute(
+│                  HISTORY_WINDOW_QUERY,
+│ -                (64, str(session.session_id), 0, 10),
+│ +                (small_bytes, str(session.session_id), 0, 10),
+│              ).fetchall()
+│              return [(int(row[0]), row[1], int(row[2])) for row in rows]
+│
+│          rows = await storage._engine.submit_read(read)  # pyright: ignore[reportPrivateUsage]
+│
+│      assert rows[0][1] == small.to_json()
+│ -    assert rows[0][2] == _payload_size(small)
+│ +    assert rows[0][2] == small_bytes
+│      assert rows[1][1] is None
+│      assert rows[1][2] == len(huge.encode("utf-8"))
+│ -    assert rows[1][2] > 64
+│ +    assert rows[1][2] > small_bytes
+│ +
+│ +
+│ +    @pytest.mark.asyncio
+│ +    async def test_completed_prefix_pages_before_a_standalone_oversized_row(tmp_path: Path) -> None:
+│ +    principal = _principal()
+│ +    session = SessionRecord()
+│ +    small = _user("small")
+│ +    small_bytes = _payload_size(small)
+│ +    huge = "x" * 4096
+│ +    async with _opened(tmp_path / "prefix-oversized.db", principal=principal) as storage:
+│ +    await storage.create_session(session)
+│ +
+│ +    def seed(connection: sqlite3.Connection) -> None:
+│ +        _insert_at(connection, session.session_id, 1, small)
+│ +        connection.execute(
+│ +            "INSERT INTO messages (session_id, ordinal, message_id, payload_json) "
+│ +            "VALUES (?, ?, ?, ?)",
+│ +            (str(session.session_id), 2, str(uuid4()), huge),
+│ +        )
+│ +
+│ +    await storage._engine.submit_write(seed)  # pyright: ignore[reportPrivateUsage]
+│ +
+│ +    # The byte bound leaves slack after the small row, so the prefix is not
+│ +    # flushed by the ordinary bound; the oversized standalone row must still
+│ +    # stop the window at the completed prefix rather than failing the page.
+│ +    first = await _window(
+│ +        storage,
+│ +        principal,
+│ +        session.session_id,
+│ +        max_messages=8,
+│ +        max_bytes=small_bytes * 2,
+│ +    )
+│ +    assert _texts(first) == ["small"]
+│ +    assert first.window_bytes == small_bytes
+│ +    assert first.next_ordinal == 1
+│ +
+│ +    with pytest.raises(HistoryWindowLimitError) as raised:
+│ +        await _window(
+│ +            storage,
+│ +            principal,
+│ +            session.session_id,
+│ +            after_ordinal=first.next_ordinal,
+│ +            max_messages=8,
+│ +            max_bytes=small_bytes * 2,
+│ +        )
+│ +    assert raised.value.reason is HistoryWindowLimitReason.MESSAGE_EXCEEDS_BYTE_BOUND
+│ +
+│ +
+│ +    @pytest.mark.asyncio
+│ +    async def test_oversized_row_after_an_open_tool_group_fails_closed(tmp_path: Path) -> None:
+│ +    principal = _principal()
+│ +    session = SessionRecord()
+│ +    call = _assistant_call("call-1")
+│ … omitted 30 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_history_window.py
+│ @@ -621,83 +621,83 @@
+│      assert rows[1][2] > small_bytes
+│
+│
+│ -    @pytest.mark.asyncio
+│ -    async def test_completed_prefix_pages_before_a_standalone_oversized_row(tmp_path: Path) -> None:
+│ +@pytest.mark.asyncio
+│ +async def test_completed_prefix_pages_before_a_standalone_oversized_row(tmp_path: Path) -> None:
+│      principal = _principal()
+│      session = SessionRecord()
+│      small = _user("small")
+│      small_bytes = _payload_size(small)
+│      huge = "x" * 4096
+│      async with _opened(tmp_path / "prefix-oversized.db", principal=principal) as storage:
+│ -    await storage.create_session(session)
+│ -
+│ -    def seed(connection: sqlite3.Connection) -> None:
+│ -        _insert_at(connection, session.session_id, 1, small)
+│ -        connection.execute(
+│ -            "INSERT INTO messages (session_id, ordinal, message_id, payload_json) "
+│ -            "VALUES (?, ?, ?, ?)",
+│ -            (str(session.session_id), 2, str(uuid4()), huge),
+│ -        )
+│ -
+│ -    await storage._engine.submit_write(seed)  # pyright: ignore[reportPrivateUsage]
+│ -
+│ -    # The byte bound leaves slack after the small row, so the prefix is not
+│ -    # flushed by the ordinary bound; the oversized standalone row must still
+│ -    # stop the window at the completed prefix rather than failing the page.
+│ -    first = await _window(
+│ -        storage,
+│ -        principal,
+│ -        session.session_id,
+│ -        max_messages=8,
+│ -        max_bytes=small_bytes * 2,
+│ -    )
+│ -    assert _texts(first) == ["small"]
+│ -    assert first.window_bytes == small_bytes
+│ -    assert first.next_ordinal == 1
+│ -
+│ -    with pytest.raises(HistoryWindowLimitError) as raised:
+│ -        await _window(
+│ +        await storage.create_session(session)
+│ +
+│ +        def seed(connection: sqlite3.Connection) -> None:
+│ +            _insert_at(connection, session.session_id, 1, small)
+│ +            connection.execute(
+│ +                "INSERT INTO messages (session_id, ordinal, message_id, payload_json) "
+│ +                "VALUES (?, ?, ?, ?)",
+│ +                (str(session.session_id), 2, str(uuid4()), huge),
+│ +            )
+│ +
+│ +        await storage._engine.submit_write(seed)  # pyright: ignore[reportPrivateUsage]
+│ +
+│ +        # The byte bound leaves slack after the small row, so the prefix is not
+│ +        # flushed by the ordinary bound; the oversized standalone row must still
+│ +        # stop the window at the completed prefix rather than failing the page.
+│ +        first = await _window(
+│              storage,
+│              principal,
+│              session.session_id,
+│ -            after_ordinal=first.next_ordinal,
+│              max_messages=8,
+│              max_bytes=small_bytes * 2,
+│          )
+│ +        assert _texts(first) == ["small"]
+│ +        assert first.window_bytes == small_bytes
+│ +        assert first.next_ordinal == 1
+│ +
+│ +        with pytest.raises(HistoryWindowLimitError) as raised:
+│ +            await _window(
+│ +                storage,
+│ +                principal,
+│ +                session.session_id,
+│ +                after_ordinal=first.next_ordinal,
+│ +                max_messages=8,
+│ +                max_bytes=small_bytes * 2,
+│ +            )
+│      assert raised.value.reason is HistoryWindowLimitReason.MESSAGE_EXCEEDS_BYTE_BOUND
+│ … omitted 61 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/context-compiler.md
+│ @@ -122,9 +122,11 @@
+│
+│  - The bound `Principal` owner and tenant are re-checked with the adapter's existing scope test inside one short read transaction, so a foreign or absent session raises `RecordNotFoundError` exactly like a missing one.
+│  - Rows are selected through `messages_session_order` by the stored append `ordinal` (`WHERE session_id = ? AND ordinal > ? ORDER BY ordinal LIMIT ?`), so pagination is stable and index-backed rather than timestamp-based or a full scan.
+│ -- Each SQL page is `LIMIT`-bounded. A row's stored payload byte length is computed in SQL and checked against the window byte bound **before** the payload is decoded, so oversized or irrelevant rows are never parsed into messages.
+│ -- A window is returned only when complete: the caller receives an immutable `HistoryWindow` with messages, the total payload bytes, and a `next_ordinal` continuation cursor (`None` when the log ends). A stored payload that fails validation raises `SQLiteIntegrityError` rather than returning a partial window.
+│ -- Tool-call units are indivisible: one assistant message with `tool_calls` plus the directly following tool messages answering those call ids form one unit. The window stops before a unit that does not fit the remaining budget; a unit that cannot fit a fresh bounded window raises the typed `HistoryWindowLimitError` with a stable reason instead of being split.
+│ +- Each SQL page is `LIMIT`-bounded and iterated lazily. A row's stored payload byte length is computed in SQL and checked against the window byte bound **before** the payload is decoded: a payload above the bound is projected as `NULL` so it never crosses the driver boundary into Python, and a corrupt stored payload raises `SQLiteIntegrityError` rather than returning a partial window.
+│ +- A window is returned only when complete: the caller receives an immutable `HistoryWindow` with messages, the total payload bytes, and a `next_ordinal` continuation cursor (`None` when the log ends).
+│ +- An oversized standalone row stops the window at the last completed prefix so that prefix pages successfully with `next_ordinal` pointing at the oversized row; a subsequent fetch that starts on that row raises `HistoryWindowLimitError` with reason `message_exceeds_byte_bound`. If an oversized row appears while a tool-call group is open its role cannot be determined safely, so the read fails closed with the same typed error instead of cutting the group.
+│ +- Tool-call units are indivisible: one assistant message with `tool_calls` plus the directly following tool messages answering those call ids form one unit. The window stops before a unit that does not fit the remaining budget; a unit that cannot fit a fresh bounded window raises the typed `HistoryWindowLimitError` with a stable reason instead of being split. A stored tool result that answers no open call raises `HistoryWindowIntegrityError` rather than being rendered alone.
+│ +- A non-zero `after_ordinal` that lands inside an assistant/tool group (the first row after it is a tool result) is refused with `HistoryCursorError` before any window is formed; the cursor error and integrity error carry no payload text or record ids.
+│  - The established whole-session `list_messages` API and default runtime behavior are unchanged.
+│
+│  ## Not in this slice
+│ src/yantra/storage/sqlite_history.py
+│ @@ -23,6 +23,13 @@
+│  * a stored payload that fails validation raises the existing
+│    :class:`~yantra.storage.sqlite.SQLiteIntegrityError` instead of yielding a
+│    partial window;
+│ +* a payload larger than the window byte bound is projected as ``NULL`` by SQL.
+│ +  When it is a standalone row it ends the current page: an already-completed
+│ +  prefix is returned with the row's ordinal as ``next_ordinal`` and a later
+│ +  fetch starting on that row raises :class:`HistoryWindowLimitError` with
+│ +  ``MESSAGE_EXCEEDS_BYTE_BOUND``. When a tool group is open the row's role
+│ +  cannot be determined safely, so the read fails closed instead of cutting the
+│ +  group;
+│  * a tool-call group (one assistant message plus the tool results that answer its
+│    ``call_id`` values) is never split across a window edge. A window either
+│    contains the whole group or stops before it, and a group that cannot fit a
+│ src/yantra/storage/sqlite_history.py
+│ @@ -290,8 +290,10 @@
+│
+│      Rows are paged with ``LIMIT`` and consumed from the live cursor, so one page's
+│      payloads are never prefetched into a list. The projection already replaced
+│ -    any payload larger than ``max_bytes`` with ``NULL``; for such a row only the
+│ -    SQL-computed size is available and the read fails closed without decoding it.
+│ +    any payload larger than ``max_bytes`` with ``NULL``; a standalone such row
+│ +    stops the page at the last completed group via :class:`_OversizedRowBoundary`
+│ +    and is never decoded. If a tool group is open, the row's role cannot be
+│ +    determined safely, so the read fails closed instead of cutting the group.
+│
+│      If a non-zero cursor is followed immediately by a tool result, the cursor sits
+│      inside an assistant/tool group and :class:`HistoryCursorError` is raised
+│ src/yantra/storage/sqlite_history.py
+│ @@ -367,9 +367,12 @@
+│      one whole group: a window stops before a group that does not fit the
+│      remaining budget, and a group that cannot fit a fresh window raises
+│      :class:`HistoryWindowLimitError` instead of being split. Payloads larger than
+│ -    the byte bound are omitted by SQL before they reach Python. A non-zero cursor
+│ -    that lands inside an assistant/tool group raises :class:`HistoryCursorError`
+│ -    before any standalone tool observation is returned.
+│ +    the byte bound are omitted by SQL before they reach Python: a standalone one
+│ +    ends the window at the completed prefix (the next fetch fails on it), and
+│ +    one encountered while a tool group is open fails the read closed. A non-zero
+│ +    cursor that lands inside an assistant/tool group raises
+│ +    :class:`HistoryCursorError` before any standalone tool observation is
+│ +    returned.
+│      """
+│      _validate_bounds(after_ordinal, max_messages, max_bytes)
+│      with _read_transaction(connection):
+Completed the recovered history window patch within scope.
+
+Changes:
+- src/yantra/storage/sqlite_history.py
+  - Standalone oversized row (SQL-projected NULL) now ends the page at the last completed prefix via internal `_OversizedRowBoundary`, returning the prefix with `next_ordinal` set to its last ordinal; a fresh fetch starting on the oversized row raises `HistoryWindowLimitError` (`message_exceeds_byte_bound`).
+  - If a tool group is open when an oversized row is encountered, role cannot be determined safely, so the read still fails closed with `HistoryWindowLimitError` (`message_exceeds_byte_bound`); no group can be cut.
+  - Added `_GroupBuilder.has_open_group`; updated module/function docstrings to match.
+- tests/unit/test_v1_sqlite_history_window.py
+  - SQL projection test bound changed from 64 to the actual `small.to_json()` UTF-8 byte length (`small_bytes`), with size assertions against it.
+  - Added test for completed prefix paging before a standalone oversized row, with next fetch failing on that row.
+  - Added test that an oversized row after an open tool group fails closed.
+- docs/architecture/context-compiler.md
+  - Updated indexed-history-window section to document lazy LIMIT pages, SQL NULL projection, oversized-prefix paging vs open-group fail-closed, cursor refusal, orphan tool-result integrity error, and corrupt-payload `SQLiteIntegrityError`.
+
+Verification actually run:
+- `uv run pytest tests/unit/test_v1_sqlite_history_window.py -q` → 21 passed (exit 0).
+- `uv run ruff check src/yantra/storage/sqlite_history.py tests/unit/test_v1_sqlite_history_window.py` → All checks passed (exit 0).
+- `uv run ruff format --check src/yantra/storage/sqlite_history.py tests/unit/test_v1_sqlite_history_window.py` → 2 files already formatted (exit 0).
+
+Assumptions:
+- An oversized row while no tool group is open is treated as a non-fitting boundary even when the prefix has not exhausted the byte bound, matching the requirement that the prefix page successfully and the next fetch fails.
+- Kept `message_exceeds_byte_bound` as the reason for oversized rows, including the open-group fail-closed case.
+
+Untouched: dream_build.md (pre-existing modification present before this task), unrelated skills changes from another lane, no commits made.
+
+LANE NOTES:
+- Only scoped files edited; sqlite_history.py and its test remain untracked from the prior partial worker output.
+- SQL projection semantics verified at actual stored payload byte size; no runtime or storage-protocol wiring added.
+
+session_id: local-4001452adefa9ca8b82d2104e6071e87b9357200657c301476fca112b19eda7c
+EXIT=0

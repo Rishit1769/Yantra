@@ -1,0 +1,427 @@
+ds: lane 'p02-lazy-resources-r20261130' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p02-lazy-resources-r20261130.md
+│ src/yantra/runtime/resources.py
+│ @@ -0,0 +1,590 @@
+│ +"""Keyed lazy resource lifecycle for optional, late-bound YANTRA components.
+│ +
+│ +The pool implements the single-flight keyed factory plus lease contract described by the
+│ +approved specification (§2.4/§2.6): one initialization per immutable key, reference-counted
+│ +leases, idle-only generation-checked eviction, and bounded shutdown. It owns no imports beyond
+│ +the standard library and never imports an optional component.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import time
+│ +from collections.abc import Awaitable, Callable, Mapping
+│ +from contextlib import AbstractAsyncContextManager
+│ +from dataclasses import dataclass
+│ +from enum import StrEnum
+│ +from types import TracebackType
+│ +from typing import Generic, TypeVar, cast
+│ +
+│ +from yantra.core.errors import YantraError
+│ +
+│ +T = TypeVar("T")
+│ +
+│ +DEFAULT_MAX_ENTRIES = 32
+│ +DEFAULT_INITIALIZATION_TIMEOUT = 30.0
+│ +DEFAULT_CLOSE_TIMEOUT = 10.0
+│ +DEFAULT_RETRY_COOLDOWN = 5.0
+│ +DEFAULT_IDLE_TIMEOUT = 300.0
+│ +DEFAULT_DRAIN_TIMEOUT = 5.0
+│ +DEFAULT_SETTLE_TIMEOUT = 1.0
+│ +
+│ +__all__ = [
+│ +    "DEFAULT_CLOSE_TIMEOUT",
+│ +    "DEFAULT_DRAIN_TIMEOUT",
+│ +    "DEFAULT_IDLE_TIMEOUT",
+│ +    "DEFAULT_INITIALIZATION_TIMEOUT",
+│ +    "DEFAULT_MAX_ENTRIES",
+│ +    "DEFAULT_RETRY_COOLDOWN",
+│ +    "DEFAULT_SETTLE_TIMEOUT",
+│ +    "ResourceCapacityError",
+│ +    "ResourceClosedError",
+│ +    "ResourceError",
+│ +    "ResourceInitializationError",
+│ +    "ResourceKey",
+│ +    "ResourceLease",
+│ +    "ResourcePool",
+│ +    "ResourceShutdownError",
+│ +    "ResourceState",
+│ +    "ShutdownReport",
+│ +]
+│ +
+│ +
+│ +class ResourceError(YantraError):
+│ +    """Base class for lazy resource lifecycle failures."""
+│ +
+│ +    code = "resource_error"
+│ +
+│ +
+│ +class ResourceClosedError(ResourceError):
+│ +    """The pool has closed admission and refuses new acquisitions."""
+│ +
+│ +    code = "resource_closed"
+│ +
+│ +    def __init__(self, message: str = "resource pool is closed") -> None:
+│ +        super().__init__(message)
+│ +
+│ +
+│ +class ResourceCapacityError(ResourceError):
+│ +    """The bounded pool already holds the maximum number of entries."""
+│ +
+│ +    code = "resource_capacity_exhausted"
+│ +
+│ +    def __init__(self, message: str = "resource pool entry capacity exhausted") -> None:
+│ +        super().__init__(message)
+│ +
+│ +
+│ +class ResourceInitializationError(ResourceError):
+│ +    """A keyed factory failed, timed out, or is cooling down after a failure."""
+│ … omitted 512 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_lazy_resources.py
+│ @@ -0,0 +1,351 @@
+│ +"""Lifecycle tests for the keyed lazy resource pool (single flight, leases, shutdown)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from collections.abc import AsyncIterator
+│ +from contextlib import asynccontextmanager
+│ +
+│ +import pytest
+│ +
+│ +from yantra.runtime.resources import (
+│ +    ResourceClosedError,
+│ +    ResourceInitializationError,
+│ +    ResourceKey,
+│ +    ResourcePool,
+│ +    ResourceShutdownError,
+│ +    ResourceState,
+│ +    ShutdownReport,
+│ +)
+│ +
+│ +KEY_A = ResourceKey(
+│ +    account_ref="account-a",
+│ +    trust_domain="local",
+│ +    transport="stdio",
+│ +    config_version="cfg-1",
+│ +)
+│ +KEY_B = ResourceKey(
+│ +    account_ref="account-b",
+│ +    trust_domain="local",
+│ +    transport="stdio",
+│ +    config_version="cfg-1",
+│ +)
+│ +
+│ +
+│ +class FakeClock:
+│ +    """Deterministic monotonic clock for idle and cooldown checks."""
+│ +
+│ +    def __init__(self, now: float = 1000.0) -> None:
+│ +        self.now = now
+│ +
+│ +    def __call__(self) -> float:
+│ +        return self.now
+│ +
+│ +    def advance(self, seconds: float) -> None:
+│ +        self.now += seconds
+│ +
+│ +
+│ +class CapacityGate:
+│ +    """Instrumented initialization-capacity context manager."""
+│ +
+│ +    def __init__(self) -> None:
+│ +        self.entered = 0
+│ +        self.exited = 0
+│ +        self.active = 0
+│ +        self.peak = 0
+│ +        self._lock = asyncio.Lock()
+│ +
+│ +    def __call__(self) -> "CapacityGate":
+│ +        return self
+│ +
+│ +    async def __aenter__(self) -> None:
+│ +        async with self._lock:
+│ +            self.active += 1
+│ +            self.entered += 1
+│ +            self.peak = max(self.peak, self.active)
+│ +
+│ +    async def __aexit__(self, *_: object) -> None:
+│ +        async with self._lock:
+│ +            self.active -= 1
+│ +            self.exited += 1
+│ +
+│ +
+│ +class Recorder:
+│ +    def __init__(self) -> None:
+│ +        self.closed: list[str] = []
+│ +
+│ +    async def close(self, value: str) -> None:
+│ +        self.closed.append(value)
+│ … omitted 273 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/resources.py
+│ @@ -329,15 +329,14 @@
+│              async with self._condition:
+│                  entry.waiters = max(0, entry.waiters - 1)
+│                  self._condition.notify_all()
+│ +                if self._closed:
+│ +                    raise ResourceShutdownError()
+│                  if (
+│ -                    self._closed
+│ -                    or self._entries.get(key) is not entry
+│ +                    self._entries.get(key) is not entry
+│                      or entry.state is not ResourceState.READY
+│                      or entry.generation != generation
+│                      or entry.resource is None
+│                  ):
+│ -                    if self._closed:
+│ -                        raise ResourceShutdownError()
+│                      raise ResourceInitializationError(
+│                          "resource entry was replaced during initialization",
+│                          key=key,
+│ src/yantra/runtime/resources.py
+│ @@ -186,7 +186,8 @@
+│          if self._released:
+│              return
+│          self._released = True
+│ -        await self._pool._release(self._entry)
+│ +        # Same-module lease/pool pair; the release hook is intentionally not public API.
+│ +        await self._pool._release(self._entry)  # pyright: ignore[reportPrivateUsage]
+│
+│      async def __aenter__(self) -> ResourceLease[T]:
+│          return self
+│ tests/unit/test_v1_lazy_resources.py
+│ @@ -3,8 +3,6 @@
+│  from __future__ import annotations
+│
+│  import asyncio
+│ -from collections.abc import AsyncIterator
+│ -from contextlib import asynccontextmanager
+│
+│  import pytest
+│
+│ tests/unit/test_v1_lazy_resources.py
+│ @@ -76,15 +76,6 @@
+│          self.closed.append(value)
+│
+│
+│ -def _key(account: str) -> ResourceKey:
+│ -    return ResourceKey(
+│ -        account_ref=account,
+│ -        trust_domain="local",
+│ -        transport="stdio",
+│ -        config_version="cfg-1",
+│ -    )
+│ -
+│ -
+│  async def test_same_key_acquisitions_share_one_initialization() -> None:
+│      gate = CapacityGate()
+│      recorder = Recorder()
+│ tests/unit/test_v1_lazy_resources.py
+│ @@ -130,7 +130,7 @@
+│
+│      assert lease_a.value == "client:account-a"
+│      assert lease_b.value == "client:account-b"
+│ -    assert sorted(created) == sorted([KEY_A, KEY_B])
+│ +    assert set(created) == {KEY_A, KEY_B}
+│      assert gate.entered == 2 and gate.exited == 2
+│
+│      await lease_a.release()
+│ tests/unit/test_v1_lazy_resources.py
+│ @@ -263,7 +263,7 @@
+│      assert recorder.closed == ["client:account-b"]
+│
+│      report = await pool.shutdown()
+│ -    assert sorted(report.closed) == sorted([KEY_A, KEY_B])
+│ +    assert set(report.closed) == {KEY_A, KEY_B}
+│
+│
+│  async def test_shutdown_denies_acquisition_and_reports_active_lease() -> None:
+│ src/yantra/runtime/resources.py
+│ @@ -377,7 +377,7 @@
+│          async with self._condition:
+│              if self._closed:
+│                  return ()
+│ -            for entry in self._entries.values():
+│ +            for entry in list(self._entries.values()):
+│                  if (
+│                      entry.state is ResourceState.READY
+│                      and entry.leases == 0
+│ src/yantra/runtime/resources.py
+│ @@ -428,6 +428,7 @@
+│                      entry.ready = None
+│                      entry.state = ResourceState.DRAINING
+│                      if entry.task is not None:
+│ +                        entry.task.cancel()
+│                          cancelled.append(entry.task)
+│                          pending_keys.append(entry.key)
+│                      if ready is not None and not ready.done():
+│ src/yantra/runtime/resources.py
+│ @@ -318,7 +318,8 @@
+│                      entry.waiters += 1
+│                      entry.task = asyncio.create_task(self._initialize(entry))
+│
+│ -            assert future is not None
+│ +            if future is None:  # pragma: no cover - shutdown raced this admission
+│ +                raise ResourceShutdownError()
+│              try:
+│                  value = await asyncio.shield(future)
+│              except BaseException:
+│ src/yantra/runtime/resources.py
+│ @@ -333,12 +333,7 @@
+│                  self._condition.notify_all()
+│                  if self._closed:
+│                      raise ResourceShutdownError()
+│ -                if (
+│ -                    self._entries.get(key) is not entry
+│ -                    or entry.state is not ResourceState.READY
+│ -                    or entry.generation != generation
+│ -                    or entry.resource is None
+│ -                ):
+│ +                if not self._still_ready(key, entry, generation):
+│                      raise ResourceInitializationError(
+│                          "resource entry was replaced during initialization",
+│                          key=key,
+│ src/yantra/runtime/resources.py
+│ @@ -341,6 +341,14 @@
+│                  entry.leases += 1
+│                  entry.idle_since = None
+│                  return ResourceLease(self, entry, cast(T, value), generation)
+│ +
+│ +    def _still_ready(self, key: ResourceKey, entry: _Entry, generation: int) -> bool:
+│ +        return (
+│ +            self._entries.get(key) is entry
+│ +            and entry.state is ResourceState.READY
+│ +            and entry.generation == generation
+│ +            and entry.resource is not None
+│ +        )
+│
+│      # -- release and eviction ---------------------------------------------------------
+│
+│ src/yantra/runtime/resources.py
+│ @@ -156,7 +156,7 @@
+│      failure: ResourceError | None = None
+│
+│
+│ -class ResourceLease(Generic[T]):
+│ +class ResourceLease(Generic[T]):  # noqa: UP046 - T is used at runtime by cast() in the pool
+│      """Reference-counted claim on one initialized resource.
+│
+│      ``release`` is idempotent and cancellation-safe; it never affects another caller's lease.
+│ src/yantra/runtime/resources.py
+│ @@ -201,7 +201,7 @@
+│          await self.release()
+│
+│
+│ -class ResourcePool(Generic[T]):
+│ +class ResourcePool(Generic[T]):  # noqa: UP046 - T is used at runtime by cast()
+│      """Bounded single-flight pool of keyed lazy resources.
+│
+│      The factory is trusted host code and receives the immutable key. Before creation it must
+│ tests/unit/test_v1_lazy_resources.py
+│ @@ -53,7 +53,7 @@
+│          self.peak = 0
+│          self._lock = asyncio.Lock()
+│
+│ -    def __call__(self) -> "CapacityGate":
+│ +    def __call__(self) -> CapacityGate:
+│          return self
+│
+│      async def __aenter__(self) -> None:
+│ docs/architecture/lazy-resource-lifecycle.md
+│ @@ -0,0 +1,113 @@
+│ +# Lazy Resource Lifecycle
+│ +
+│ +**Status: Implemented (primitive only).** `src/yantra/runtime/resources.py` provides the keyed
+│ +single-flight factory and lease primitive required by the master specification (chapter 2.4 and
+│ +2.6). It is not yet wired into provider transports, the agent engine or the scheduler; those
+│ +owners adopt it in later work. Tests: `tests/unit/test_v1_lazy_resources.py`.
+│ +
+│ +## Purpose
+│ +
+│ +Optional components (browser workers, MCP sessions, connectors, embedding providers, vector
+│ +retrieval, evaluation workers, telemetry exporters, remote sockets) must activate after capability
+│ +check and task admission, not at startup. The pool owns that lazy boundary:
+│ +
+│ +- one initialization per owner/configuration key,
+│ +- reference-counted leases instead of eager sharing,
+│ +- idle-only eviction and bounded shutdown.
+│ +
+│ +The pool imports only the standard library. It never imports an optional component, adapter,
+│ +browser, provider or platform module; the host injects the factory.
+│ +
+│ +## Key
+│ +
+│ +`ResourceKey` is an immutable, hashable value with four required non-empty strings:
+│ +
+│ +| Field | Meaning |
+│ +|---|---|
+│ +| `account_ref` | Opaque credential/account reference; never a raw secret |
+│ +| `trust_domain` | Trust boundary the resource is created in |
+│ +| `transport` | Transport or adapter kind (e.g. `stdio`, `https`) |
+│ +| `config_version` | Version of the effective configuration |
+│ +
+│ +Any difference produces a distinct entry, so an account switch or configuration bump cannot reuse
+│ +a resource created for another owner.
+│ +
+│ +## API
+│ +
+│ +```python
+│ +pool: ResourcePool[Client] = ResourcePool(
+│ +    factory=create_client,          # Callable[[ResourceKey], Awaitable[Client]]
+│ +    close=close_client,             # Callable[[Client], Awaitable[None]]
+│ +    capacity=admission.scope,       # Callable[[], AbstractAsyncContextManager[None]]
+│ +    max_entries=16,
+│ +    initialization_timeout=30.0,
+│ +    close_timeout=10.0,
+│ +    retry_cooldown=5.0,
+│ +    idle_timeout=300.0,             # None disables idle eviction
+│ +    clock=time.monotonic,           # injectable for deterministic tests
+│ +)
+│ +
+│ +lease = await pool.acquire(key)     # ResourceLease[Client]
+│ +lease.value                         # typed Client
+│ +lease.generation                    # creation generation of this instance
+│ +await lease.release()               # idempotent
+│ +
+│ +await pool.evict_idle()             # bounded sweep; call from the host scheduler
+│ +report = await pool.shutdown(drain_timeout=5.0, settle_timeout=1.0)
+│ +```
+│ +
+│ +`acquire` also works as `async with await pool.acquire(key) as lease:`. `shutdown` is idempotent
+│ +and returns the first `ShutdownReport`.
+│ +
+│ +## Lifecycle guarantees
+│ +
+│ +- **Single flight.** Concurrent acquisitions of the same key await one shared future and one
+│ +  factory call. Acquisition of different keys proceeds independently.
+│ +- **Cancellation isolation.** Waiting callers await a shielded future; cancelling one waiter
+│ +  releases only that caller and never cancels the shared initialization or a peer's lease.
+│ +- **Capacity before creation.** The factory enters the injected initialization-capacity context
+│ +  manager *before* creating the resource and leaves it as soon as creation settles (success,
+│ +  failure, timeout or cancellation), so initialization consumes the same admission budget as the
+│ +  work that requested it. No pool lock is held across factory or close awaits.
+│ +- **Bounded failure.** A failed or timed-out initialization raises
+│ +  `ResourceInitializationError` to every waiter, releases capacity, and marks the entry `FAILED`
+│ +  with `retry_at = now + retry_cooldown`. An acquisition before that deadline raises immediately
+│ +  with `retry_after`; after it, exactly one new attempt may run. There is no inline retry loop.
+│ +- **Leases.** `release` is idempotent. Refcounts are per entry; releasing a stale lease (one from
+│ +  an evicted generation) cannot close the replacement instance.
+│ +- **Idle eviction.** `evict_idle` closes only `READY` entries whose lease count and waiter count
+│ … omitted 35 diff line(s) across 1 additional file(s)/section(s)
+│ docs/architecture/lazy-resource-lifecycle.md
+│ @@ -108,6 +108,6 @@
+│  - The pool is process-local and does not coordinate across processes or replicas.
+│  - Cached bytes, sockets, subprocesses and threads are bounded by the host's `max_entries` and
+│    capacity gate, not measured by the pool.
+│ -- `Generation` is a pool-wide counter, not a per-key one, so it is monotonic but not contiguous.
+│ +- Generation is a pool-wide counter, not a per-key one, so it is monotonic but not contiguous.
+│  - Integration with provider transports (`src/yantra/providers/http.py`) and the agent engine is
+│    outstanding.
+
+session_id: local-da169a05559b400495216dacf9190a7ca82283589a75d1f86ac016943cca38b7
+ds: lane 'p02-lazy-resources-r20261130' run failed (exit 130); next task starts a fresh session
+EXIT=130

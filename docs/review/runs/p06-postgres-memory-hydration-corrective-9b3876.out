@@ -1,0 +1,390 @@
+FORCE lane postgres-persistence resuming local-66f915a0b6e4c31427847f7694b905287ca976ef0607a1b4689322402025aa21
+↻ Resumed session local-66f915a0b6e4c31427847f7694b905287ca976ef0607a1b4689322402025aa21 (1 user message, 87 total messages)
+│ infra/persistence-service/src/memory-hydration.ts
+│ @@ -52,12 +52,15 @@
+│  import type { MemorySearchStore } from "./store.js";
+│
+│  /**
+│ - * Hard ceiling on the protected text one resolver call may return. The adapter
+│ - * only ever emits `MAX_MEMORY_SNIPPET_CHARS` per hit and the request token
+│ - * budget overall; the ceiling exists so a resolver cannot hand back an
+│ - * unbounded corpus buffer.
+│ + * Hard ceiling on the protected text one resolver call may return, in UTF-16
+│ + * code units and in UTF-8 bytes. The adapter only ever emits
+│ + * `MAX_MEMORY_SNIPPET_CHARS` per hit and the request token budget overall; the
+│ + * ceilings exist so a resolver cannot hand back an unbounded corpus buffer.
+│ + * The byte ceiling is the operative bound: a multibyte string can stay under
+│ + * the character ceiling while exceeding the byte ceiling.
+│   */
+│  export const MAX_HYDRATION_CONTENT_CHARS = 16_384;
+│ +export const MAX_HYDRATION_CONTENT_BYTES = 16_384;
+│
+│  const PURPOSE_CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
+│  const CONTENT_CONTROL_PATTERN = /[\u0000-\u001f\u007f]+/g;
+│ infra/persistence-service/src/memory-hydration.ts
+│ @@ -86,6 +86,8 @@
+│   * What a protected content resolver returns for one request. `content` is
+│   * protected payload text, never a `content_ref`, locator or metadata blob; the
+│   * adapter bounds it into a snippet and re-checks the identity tuple afterwards.
+│ + * The envelope must restate the exact evidence it was asked for, including
+│ + * `evidenceDigest`, `purpose` and `destination`; a mismatch fails closed.
+│   */
+│  export interface ProtectedMemoryContent {
+│    readonly memoryId: string;
+│ @@ -93,6 +95,9 @@
+│    readonly tenantId: string;
+│    readonly sourceEpoch: number;
+│    readonly sourceDigest: string;
+│ +  readonly evidenceDigest: string;
+│ +  readonly purpose: string;
+│ +  readonly destination: string;
+│    readonly content: string;
+│  }
+│
+│ infra/persistence-service/src/memory-hydration.ts
+│ @@ -229,6 +229,44 @@
+│      authorized.add(memoryId);
+│    }
+│    return { purpose, destination, memoryIds: authorized };
+│ +}
+│ +
+│ +/**
+│ + * Re-authorize the exact set that is about to be released, after the awaited
+│ + * resolver calls and before any hit leaves the adapter.
+│ + *
+│ + * The host must still allow the same purpose and destination, and its grant
+│ + * must still cover every hydrated candidate id. A revoked id, a changed
+│ + * purpose/destination, a malformed renewal or a host denial fails the whole
+│ + * result closed: content resolved under a policy that has since changed is
+│ + * never released.
+│ + */
+│ +function assertReleaseAuthorization(
+│ +  renewal: MemoryHydrationAuthorization | null,
+│ +  hydrated: readonly MemoryCandidate[],
+│ +  first: { readonly purpose: string; readonly destination: string },
+│ +): void {
+│ +  if (renewal === null || typeof renewal !== "object") {
+│ +    throw new ForbiddenError(
+│ +      "forbidden",
+│ +      "protected memory hydration is no longer authorized for the requested purpose and destination",
+│ +    );
+│ +  }
+│ +  const grant = normalizeAuthorization(renewal, hydrated);
+│ +  if (grant.purpose !== first.purpose || grant.destination !== first.destination) {
+│ +    throw new ForbiddenError(
+│ +      "forbidden",
+│ +      "protected memory hydration is no longer authorized for the requested purpose and destination",
+│ +    );
+│ +  }
+│ +  for (const candidate of hydrated) {
+│ +    if (!grant.memoryIds.has(candidate.memoryId)) {
+│ +      throw new ForbiddenError(
+│ +        "forbidden",
+│ +        "protected memory hydration is no longer authorized for the requested purpose and destination",
+│ +      );
+│ +    }
+│ +  }
+│  }
+│
+│  function toRechecked(row: RecheckRow): RecheckedCandidate {
+│ infra/persistence-service/src/memory-hydration.ts
+│ @@ -431,13 +431,18 @@
+│          content.tenantId !== scope.tenantId ||
+│          content.sourceEpoch !== candidate.sourceEpoch ||
+│          content.sourceDigest !== candidate.sourceDigest ||
+│ +        content.evidenceDigest !== candidate.evidenceDigest ||
+│ +        content.purpose !== grant.purpose ||
+│ +        content.destination !== grant.destination ||
+│          typeof content.content !== "string" ||
+│          content.content.length > MAX_HYDRATION_CONTENT_CHARS ||
+│ +        Buffer.byteLength(content.content, "utf8") > MAX_HYDRATION_CONTENT_BYTES ||
+│          // A bare locator-shaped token is never content.
+│          isEvidenceRef(content.content.trim())
+│        ) {
+│ -        // A resolver that returns foreign, stale or locator-shaped content is a
+│ -        // scope bug, not a per-record denial: fail the whole result closed.
+│ +        // A resolver that returns foreign, stale, re-purposed or locator-shaped
+│ +        // content is a scope bug, not a per-record denial: fail the whole
+│ +        // result closed.
+│          return unverifiable();
+│        }
+│        resolved.set(candidate.memoryId, content.content);
+│ @@ -445,6 +450,18 @@
+│      if (resolved.size === 0) {
+│        return { hits: [], purpose: grant.purpose };
+│      }
+│ +
+│ +    // Policy must still allow the exact purpose, destination and every record
+│ +    // that is about to be released. This re-authorization runs after the
+│ +    // awaited resolver calls, so a revoked/mutated grant cannot emit content.
+│ +    const hydrated = retained.filter((candidate) => resolved.has(candidate.memoryId));
+│ +    let renewal: MemoryHydrationAuthorization | null;
+│ +    try {
+│ +      renewal = await this.#authority.authorizeHydration(identity, hydrated);
+│ +    } catch {
+│ +      return unavailable();
+│ +    }
+│ +    assertReleaseAuthorization(renewal, hydrated, grant);
+│
+│      const after = await this.#recheck(scope, [...resolved.keys()]);
+│      const now = Date.now();
+│ infra/persistence-service/tests/memory-hydration.test.mjs
+│ @@ -164,6 +164,9 @@
+│            tenantId: scope.tenantId,
+│            sourceEpoch: request.sourceEpoch,
+│            sourceDigest: request.sourceDigest,
+│ +          evidenceDigest: request.evidenceDigest,
+│ +          purpose: request.purpose,
+│ +          destination: request.destination,
+│            content,
+│          };
+│    },
+│ infra/persistence-service/tests/memory-hydration.test.mjs
+│ @@ -262,6 +262,9 @@
+│        ["foreign record", (request, content) => ({ ...request, memoryId: foreignId, content })],
+│        ["changed digest", (request, content) => ({ ...request, sourceDigest: "c".repeat(64), content })],
+│        ["changed epoch", (request, content) => ({ ...request, sourceEpoch: request.sourceEpoch + 1, content })],
+│ +      ["changed evidence digest", (request, content) => ({ ...request, evidenceDigest: "e".repeat(64), content })],
+│ +      ["changed purpose", (request, content) => ({ ...request, purpose: "context:self-granted", content })],
+│ +      ["changed destination", (request, content) => ({ ...request, destination: "session:elsewhere", content })],
+│        ["locator-shaped content", (request) => ({ ...request, content: `protected://${request.memoryId}` })],
+│      ];
+│
+│ infra/persistence-service/tests/memory-hydration.test.mjs
+│ @@ -20,6 +20,7 @@
+│
+│  import { closePersistenceClient, createPersistenceClient, parseMemorySearch } from "../dist/src/index.js";
+│  import {
+│ +  MAX_HYDRATION_CONTENT_BYTES,
+│    MAX_HYDRATION_CONTENT_CHARS,
+│    PostgresMemorySearchStore,
+│  } from "../dist/src/memory-hydration.js";
+│ infra/persistence-service/tests/memory-hydration.test.mjs
+│ @@ -297,13 +297,24 @@
+│        );
+│      }
+│
+│ -    // Oversized resolver payloads and out-of-bounds purpose/destination fail closed.
+│ +    // Oversized resolver payloads (characters and actual UTF-8 bytes) and
+│ +    // out-of-bounds purpose/destination fail closed.
+│      const oversized = storeFor(client, scope, contents, {}, {
+│        result: (request) => ({ ...request, content: "y".repeat(MAX_HYDRATION_CONTENT_CHARS + 1) }),
+│      });
+│      await assert.rejects(
+│        oversized.store.searchMemory(identityFor(scope), query()),
+│        /hydration returned an unverifiable result/,
+│ +    );
+│ +    const multibyte = "🙂".repeat(MAX_HYDRATION_CONTENT_BYTES / 4 + 1);
+│ +    assert.ok(multibyte.length < MAX_HYDRATION_CONTENT_CHARS, "the multibyte fixture is under the char ceiling");
+│ +    const oversizedBytes = storeFor(client, scope, contents, {}, {
+│ +      result: (request) => ({ ...request, content: multibyte }),
+│ +    });
+│ +    await assert.rejects(
+│ +      oversizedBytes.store.searchMemory(identityFor(scope), query()),
+│ +      /hydration returned an unverifiable result/,
+│ +      "a multibyte payload over the UTF-8 byte ceiling is rejected",
+│      );
+│      for (const overrides of [{ purpose: "p".repeat(129) }, { destination: "no-scheme" }]) {
+│        const { store } = storeFor(client, scope, contents, overrides);
+│ infra/persistence-service/tests/memory-hydration.test.mjs
+│ @@ -367,6 +367,91 @@
+│      const none = await empty.store.searchMemory(identityFor(scope), query({ query: "absentterm" }));
+│      assert.deepEqual(none, { hits: [], purpose: "context:retrieval" });
+│      assert.equal(empty.resolver.calls.length, 0);
+│ +  } finally {
+│ +    await closePersistenceClient(client);
+│ +  }
+│ +});
+│ +
+│ +test("hydration re-authorizes the exact purpose/destination set after the fetch", {
+│ +  skip: !fixtureUrl,
+│ +}, async () => {
+│ +  const client = createPersistenceClient({ connectionString: fixtureUrl });
+│ +  try {
+│ +    const scope = await setupScope(client, { display: "fixture-hydration-renewal" });
+│ +    const first = await seed(client, scope);
+│ +    const second = await seed(client, scope);
+│ +    const contents = new Map([
+│ +      [first, "first protected content"],
+│ +      [second, "second protected content"],
+│ +    ]);
+│ +
+│ +    const renewalAuthority = (renew) => {
+│ +      let calls = 0;
+│ +      return {
+│ +        seen: [],
+│ +        async authorizeHydration(identity, candidates) {
+│ +          this.seen.push(candidates.map((candidate) => candidate.memoryId));
+│ +          calls += 1;
+│ +          const grant = {
+│ +            purpose: "context:retrieval",
+│ +            destination: "session:fixture",
+│ +            memoryIds: candidates.map((candidate) => candidate.memoryId),
+│ +          };
+│ +          return calls === 1 ? grant : renew(candidates, grant);
+│ +        },
+│ +      };
+│ +    };
+│ +
+│ +    const variations = [
+│ +      ["revoked", () => null],
+│ +      ["purpose changed", (candidates) => ({
+│ +        purpose: "context:other",
+│ +        destination: "session:fixture",
+│ +        memoryIds: candidates.map((candidate) => candidate.memoryId),
+│ +      })],
+│ +      ["destination changed", (candidates) => ({
+│ +        purpose: "context:retrieval",
+│ +        destination: "session:elsewhere",
+│ +        memoryIds: candidates.map((candidate) => candidate.memoryId),
+│ +      })],
+│ +      ["record dropped", (candidates) => ({
+│ +        purpose: "context:retrieval",
+│ +        destination: "session:fixture",
+│ +        memoryIds: candidates.slice(0, 1).map((candidate) => candidate.memoryId),
+│ +      })],
+│ +      ["malformed renewal", () => undefined],
+│ +    ];
+│ +
+│ +    for (const [label, renew] of variations) {
+│ +      const authority = renewalAuthority(renew);
+│ +      const resolver = resolverFor(scope, contents);
+│ +      const store = new PostgresMemorySearchStore({ client, authority, resolver });
+│ +      await assert.rejects(
+│ +        store.searchMemory(identityFor(scope), query()),
+│ +        (error) => {
+│ +          assert.match(
+│ +            error.message,
+│ +            /no longer authorized|unverifiable result/,
+│ +            `${label}: renewal must fail closed`,
+│ +          );
+│ +          assert.ok(!error.message.includes(first), `${label}: no record id leaks`);
+│ +          assert.ok(!error.message.includes("protected content"), `${label}: no content leaks`);
+│ +          return true;
+│ +        },
+│ +      );
+│ +      assert.equal(resolver.calls.length, 2, `${label}: content was fetched before renewal`);
+│ +      assert.equal(authority.seen.length, 2, `${label}: renewal was consulted`);
+│ +      assert.deepEqual(authority.seen[1].sort(), [first, second].sort(), `${label}: exact hydrated set`);
+│ … omitted 13 diff line(s) across 1 additional file(s)/section(s)
+│ docs/database/postgres-memory-hydration.md
+│ @@ -38,12 +38,16 @@
+│  - `MemoryHydrationAuthority.authorizeHydration(identity, candidates)` — decides
+│    the current `purpose` (≤ 128 chars, no control characters), the `destination`
+│    (a bounded scheme-prefixed reference) and the exact authorized candidate ids.
+│ -  It is consulted for every query, including an empty candidate set. A `null`
+│ -  answer is a 403 before any content is fetched.
+│ +  It is consulted for every query, including an empty candidate set, and again
+│ +  after hydration for the exact set about to be released. A `null` answer is a
+│ +  403; the renewal must repeat the same purpose/destination and still cover
+│ +  every hydrated id.
+│  - `ProtectedMemoryContentResolver.resolveProtectedContent(request)` — resolves
+│    protected payload text for one exact, already-authorized tuple
+│    `(memoryId, ownerId, tenantId, sourceEpoch, sourceDigest, evidenceDigest,
+│ -  purpose, destination)`. `null` means "no longer available"; an exception means
+│ +  purpose, destination)`. The returned envelope must restate the same
+│ +  `evidenceDigest`, `purpose` and `destination` (plus the identity tuple); a
+│ +  mismatch fails closed. `null` means "no longer available"; an exception means
+│    "backend unavailable".
+│
+│  The caller supplies only the typed `MemorySearchInput`. It cannot name a
+│ docs/database/postgres-memory-hydration.md
+│ @@ -68,15 +68,22 @@
+│     record or scope-wide tombstone. A candidate that lost any of these between
+│     selection and this check is dropped.
+│  4. Hydrate only the surviving candidates through the host resolver, one bounded
+│ -   call each. A response that misstates the exact identity tuple, epoch or
+│ -   digest, returns locator-shaped content, or exceeds the content ceiling
+│ -   (`MAX_HYDRATION_CONTENT_CHARS`, 16 KiB) fails the whole result closed. A
+│ -   resolver exception is a generic 503; a `null` response drops that candidate.
+│ -5. Post-hydration re-check of the hydrated ids with a second database clock
+│ +   call each. A response that misstates the exact identity tuple, epoch,
+│ +   `evidenceDigest`, purpose or destination, returns locator-shaped content, or
+│ +   exceeds either content ceiling (`MAX_HYDRATION_CONTENT_CHARS` UTF-16 code
+│ +   units, `MAX_HYDRATION_CONTENT_BYTES` UTF-8 bytes) fails the whole result
+│ +   closed. A resolver exception is a generic 503; a `null` response drops that
+│ +   candidate.
+│ +5. Re-authorize, after the awaited resolver calls and before any hit is built,
+│ +   the exact purpose, destination and hydrated candidate set. A revoked grant,
+│ +   a changed purpose/destination, a candidate dropped from the renewal or a
+│ +   malformed renewal fails the whole result with a generic 403: content
+│ +   resolved under a policy that has since changed is never released.
+│ +6. Post-hydration re-check of the hydrated ids with a second database clock
+│     sample. A tombstone, epoch bump, evidence digest change or expiry observed
+│     during the fetch drops that candidate — deleted derived data never
+│     resurfaces.
+│ -6. Build `StoredMemorySearchHit`s from the post-check row: DB-authoritative
+│ +7. Build `StoredMemorySearchHit`s from the post-check row: DB-authoritative
+│     `sourceRefs` and `confidence`, the candidate's keyword `score`, a
+│     deterministic normalized snippet (control characters collapsed, whitespace
+│     collapsed) bounded per hit by `MAX_MEMORY_SNIPPET_CHARS` (512) and overall by
+│ docs/database/postgres-memory-hydration.md
+│ @@ -110,11 +110,15 @@
+│  PostgreSQL from `scripts/verify-postgres-fixture.sh` (or skips the live cases
+│  when `YANTRA_FIXTURE_POSTGRES_URL` is unset) and covers: DB-authoritative
+│  provenance and bounded normalized snippets; forged resolver identity, epoch,
+│ -digest and locator-shaped content; out-of-scope/duplicate/malformed host
+│ -grants; purpose/destination denial with no fetch; a bounded partial grant;
+│ -unavailable resolver versus a per-record `null`; evidence digest change before
+│ -and during the fetch, epoch bump and tombstone during the fetch, and an entry
+│ -deleted after selection; complete no-leak checks for locators, foreign ids and
+│ -terms outside a snippet; snippet character/token bounds. Static assertions pin
+│ -that the module stays private, never reads `content_ref`, never logs and
+│ -derives its purpose/destination from the host grant.
+│ +digest, evidence digest, purpose, destination and locator-shaped content, plus
+│ +a multibyte payload over the UTF-8 byte ceiling; out-of-scope/duplicate/
+│ +malformed host grants; purpose/destination denial with no fetch; renewal
+│ +revocation or change during the fetch (revoked, purpose, destination, dropped
+│ +record, malformed) with no content released and a same-policy renewal that does
+│ +release; a bounded partial grant; unavailable resolver versus a per-record
+│ +`null`; evidence digest change before and during the fetch, epoch bump and
+│ +tombstone during the fetch, and an entry deleted after selection; complete
+│ +no-leak checks for locators, foreign ids and terms outside a snippet; snippet
+│ +character/token bounds. Static assertions pin that the module stays private,
+│ +never reads `content_ref`, never logs and derives its purpose/destination from
+│ +the host grant.
+│ infra/persistence-service/src/memory-hydration.ts
+│ @@ -16,8 +16,9 @@
+│   *    owner, tenant or candidate set;
+│   *  - `MemoryHydrationAuthority` is supplied by the host and decides, per
+│   *    verified identity and current candidate evidence, the purpose, destination
+│ - *    and exact authorized candidate ids. A denial is a `ForbiddenError` before
+│ - *    any content is fetched;
+│ + *    and exact authorized candidate ids. It is consulted again after the
+│ + *    awaited resolver calls for the exact set about to be released; a denial or
+│ + *    a changed grant is a `ForbiddenError` and no content leaves the adapter;
+│   *  - `ProtectedMemoryContentResolver` is supplied by the host and receives an
+│   *    exact, already-authorized request built from candidate evidence (never
+│   *    from request text). Its output must re-state the exact
+Done — freshness gaps closed, both gates green.
+
+Changed files
+- infra/persistence-service/src/memory-hydration.ts
+  - `ProtectedMemoryContent` now must restate the exact evidence it was asked for: `memoryId, ownerId, tenantId, sourceEpoch, sourceDigest, evidenceDigest, purpose, destination`. Any mismatch (including evidenceDigest/purpose/destination) fails the whole result with the existing generic `unverifiable` 503.
+  - New post-fetch re-authorization in `searchMemory`: after all awaited resolver calls and before any hit is built, `authorizeHydration(identity, hydratedSet)` is called again and checked by `assertReleaseAuthorization` — renewal must be non-null, keep the same purpose and destination, and still cover every hydrated id. Revocation, a changed purpose/destination, a dropped record or a malformed renewal throws a generic `ForbiddenError` ("no longer authorized…") that carries no id or content. The DB recheck still runs after this callback (so DB evidence is re-sampled after every slow call).
+  - Added `MAX_HYDRATION_CONTENT_BYTES = 16_384` and enforce `Buffer.byteLength(content, "utf8")` alongside the existing UTF-16 code-unit ceiling; multibyte payloads that slip under the char cap now fail generically.
+  - Header/authority docs updated; candidate SQL, port shapes otherwise unchanged; still unexported from `index.ts`, capability flags untouched.
+- infra/persistence-service/tests/memory-hydration.test.mjs
+  - Resolver helper now echoes the full evidence envelope.
+  - New forged cases: changed evidenceDigest, changed purpose, changed destination, plus a multibyte payload over the UTF-8 byte ceiling.
+  - New live test "re-authorizes the exact purpose/destination set after the fetch": renewal revoked, purpose changed, destination changed, record dropped from renewal, malformed renewal — all reject generically with no id/content in the error, while asserting the resolver fetched content first (proving the await happened) and the renewal saw the exact hydrated set; a same-policy renewal releases both hits. Earlier tombstone/epoch/evidence-digest races remain.
+- docs/database/postgres-memory-hydration.md
+  - Port contracts, seven-step flow (hydration → re-authorization → DB recheck → release), byte ceiling and updated verification matrix.
+
+Checks actually run
+- `npm run check` in infra/persistence-service: passed (36 models, 36 tables, 16 operations / 16 documented routes, contract fixtures unchanged).
+- `bash scripts/verify-postgres-fixture.sh`: passed end to end — Node tests 144 pass / 0 fail (12 suites), contract check, Python parity 18 passed, PostgreSQL 16.16 embedded, exit 0.
+
+Limitations / assumptions
+- Whole-result fail-closed is the conservative reading for any renewal mismatch (including a dropped id), not per-record filtering: changed policy releases nothing.
+- Renewal may authorize a superset of hydrated ids (extra ids are never hydrated); every hydrated id must be covered.
+- Resume path (early return before hydration) still consults the authority once for purpose/destination; no second call is made because nothing is released.
+- No HTTP/OpenAPI/capability/migration/Python changes; default service and Prisma store remain fail-closed. Nothing staged or committed.
+
+LANE NOTES
+- Deployment composition still the gating unit: protected payload storage + resolver + authority, then a separately reviewed capability flip.
+- The renewal call doubles host-policy latency per query; acceptable private semantics, but the eventual composition should make the authority cheap/idempotent (or return a short-lived grant id the second call validates).
+- Snippet budget remains UTF-16 code-unit based to match `verifyMemorySearchResult` in http.ts; only resolver intake is byte-bounded, so far-east content near the char cap can still exceed a naive byte estimate downstream (handler cap is char-based too, so parity holds).
+
+session_id: local-66f915a0b6e4c31427847f7694b905287ca976ef0607a1b4689322402025aa21
+EXIT=0

@@ -1,0 +1,19 @@
+Use approved §14 memory lifecycle. MemoryRecord keeps opaque references and exact Lineage. No working retention. Explicit host-only consent and broader-scope authority are independent of deserializable claims; locally validate principal policy, classification, bounds and expiry before consulting authority. Keyword is the only active strategy. Test tests/unit/test_v1_memory_contract.py. Storage, ranking and tombstone enforcement pending.
+
+
+Trusted candidate port supplies owner/tenant-scoped keyword matches; retrieval independently rechecks scope, retention, provenance purpose/destination, and host authority before/after hydration. At most cap+1 feed items are inspected and snippets count each UTF-8 byte. Test tests/unit/test_v1_memory_keyword_retrieval.py. Durable index/backing and enforced tombstones pending.
+
+
+LocalMemoryStore is an explicit host port, process-local and non-durable. Run protected disclosure through retrieve_memory for current policy, purpose and destination checks around hydration. Exact live object identity blocks stale snapshots; tombstone exhaustion seals admission. Do not treat this as the durable SQLite or PostgreSQL feature. Focused checks: tests/unit/test_v1_memory_local_store.py.
+
+
+8c9938b adds immutable SQLite migration 5 and independent backup table map. Scoped ordinary keyword index is portable without FTS5. Separate metadata, bounded snippet, indexed terms, tombstones and epoch. Writers must cap token cardinality, authorize consent and use the single SQLite writer. No durable memory serving until exact post-hydration and restore ledger reapplication are verified. Focused: tests/unit/test_v1_sqlite_memory_schema.py.
+
+
+40b0899 adds private SQLiteMemoryStore write. Host binds clock, live retention authority and exact payload authority; all sampled under BEGIN IMMEDIATE on ordinary single writer. Exact record digest + snippet SHA-256/bytes are independent of opaque PayloadRef metadata. Retry reauthorizes and is idempotent; tombstoned IDs denied. Shared keyword tokenizer. Tests: tests/unit/test_v1_sqlite_memory_writer.py.
+
+
+5273cb9 adds private SQLiteMemoryCandidateReader (bound clock and live query authority). Scoped stored retention/provider policy, expiry, tombstone, kind/time/source checks and deterministic 512-hit pre-rank sample. Never reads memory_content. Actual index range scan may exceed sample. No public capability or restore/hydration. Tests: tests/unit/test_v1_sqlite_memory_candidates.py.
+
+
+b091f52 SQLiteMemoryStore.invalidate takes exact scoped record, reason/evidence and independently authorizes after BEGIN IMMEDIATE. Atomically bumps epoch, keeps tombstone/record metadata, removes snippet/keyword and clears embeddings. Replay requires retained record proof and current consent; purged IDs still cannot be written. tests/unit/test_v1_sqlite_memory_invalidation.py.

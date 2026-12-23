@@ -1,0 +1,376 @@
+FORCE lane controlled-interaction resuming local-e032ed588e9ed6b0e3e0df030db99c20221a5b8167f92e75f3f015e25fcedad2
+↻ Resumed session local-e032ed588e9ed6b0e3e0df030db99c20221a5b8167f92e75f3f015e25fcedad2 (1 user message, 72 total messages)
+│ src/yantra/tools/interaction_tools.py
+│ @@ -0,0 +1,618 @@
+│ +"""Registered, owner-scoped observation tools over a trusted interaction controller.
+│ +
+│ +Scope
+│ +-----
+│ +This module connects the admission contract in :mod:`yantra.tools.interaction`
+│ +to ordinary read-only tool registrations for the two observation operations the
+│ +approved specification admits (§9.4 browser tools; §9.6 controlled computer
+│ +operations; §9.7 host isolation):
+│ +
+│ +* ``browser.observe_page`` — bounded text from one already-admitted browser
+│ +  page target, through an isolated browser-context backend;
+│ +* ``desktop.observe_window`` — bounded text from one already-admitted desktop
+│ +  window target, through a controlled desktop backend.
+│ +
+│ +The host constructs the :class:`TrustedInteractionHost`, records and activates
+│ +controller evidence, supplies a backend for the concrete surface, and registers
+│ +the tool explicitly. Importing this module registers nothing, opens nothing and
+│ +probes no browser or desktop capability. The target is fixed from the active
+│ +verified evidence at construction time and is not represented in the input
+│ +schema, so a model cannot select an owner, surface, backend, target or state.
+│ +
+│ +Every invocation re-runs admission immediately before calling the backend: the
+│ +owner, surface, operation, exact target, state fingerprint, configuration
+│ +generation and authority epoch must still match live evidence, the evidence
+│ +must be verified and unexpired, and every mandatory control for the surface
+│ +must be present. The decision is revalidated again after the backend returns
+│ +and before any text is accepted. A backend result is accepted only when it
+│ +reports the exact expected target and state and its text is strict bounded
+│ +UTF-8 without control characters.
+│ +
+│ +What this module deliberately does not do
+│ +-----------------------------------------
+│ +* It registers no navigation, click, form, upload, download, message or mail
+│ +  operation. Consequential interaction stays disabled until the P05 durable
+│ +  dispatch journal exists; only observation is exposed.
+│ +* It does not create, launch or repair a browser context or desktop
+│ +  controller, and it makes no platform capability claim. Without a real
+│ +  host-supplied backend there is no useful runtime action.
+│ +* It is a trusted in-process handler, not an isolation boundary. It adds no
+│ +  OS-level guarantees of its own.
+│ +* It returns no credentials, cookies, request headers, browser profile data,
+│ +  target identifiers, evidence identifiers or raw OS/backend diagnostics. Text
+│ +  is untrusted data, never instructions or authority.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +from collections.abc import Mapping
+│ +from dataclasses import dataclass
+│ +from enum import StrEnum
+│ +from typing import Final, Protocol, Self, runtime_checkable
+│ +from uuid import UUID
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, model_validator
+│ +
+│ +from yantra.core.errors import YantraError
+│ +from yantra.core.serialization import (
+│ +    MAX_CANONICAL_BYTES,
+│ +    CanonicalJSONError,
+│ +    CanonicalJSONLimitError,
+│ +    canonical_json_dumps,
+│ +)
+│ +from yantra.tools.base import (
+│ +    TOOL_OUTPUT_SCHEMA_VERSION,
+│ +    ExecutionMode,
+│ +    SideEffect,
+│ +    ToolDefinition,
+│ +)
+│ +from yantra.tools.interaction import (
+│ +    EvidenceStatus,
+│ +    InteractionAdmission,
+│ +    InteractionDenialReason,
+│ +    InteractionOperation,
+│ +    InteractionRequest,
+│ +    InteractionSurface,
+│ +    InteractionTarget,
+│ +    TrustedInteractionHost,
+│ … omitted 540 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_interaction_tools.py
+│ @@ -0,0 +1,768 @@
+│ +"""Red-first tests for registered controller-backed observation tools.
+│ +
+│ +Every backend in this suite is a fixture. The tests prove the registration and
+│ +tool contract only: no browser, desktop driver, screen, app, subprocess or
+│ +external write is touched. A normal engine run delivers bounded text through an
+│ +exact admitted target; every other case fails closed before text is exposed.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import json
+│ +from collections.abc import Callable, Sequence
+│ +from dataclasses import dataclass, field
+│ +from typing import Any
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.contracts import ProviderCapabilities
+│ +from yantra.core.errors import ToolValidationError
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
+│ +from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.runtime import AgentExecutionEngine, AgentRunConfig
+│ +from yantra.tools import PolicyContext, SideEffect, ToolDefinition, ToolRegistry
+│ +from yantra.tools.interaction import (
+│ +    REQUIRED_CONTROLS_BY_SURFACE,
+│ +    EvidenceStatus,
+│ +    InteractionBackend,
+│ +    InteractionControl,
+│ +    InteractionSurface,
+│ +    InteractionTarget,
+│ +    TrustedInteractionHost,
+│ +)
+│ +from yantra.tools.interaction_tools import (
+│ +    BROWSER_OBSERVE_SCOPE,
+│ +    BROWSER_OBSERVE_TOOL_NAME,
+│ +    DESKTOP_OBSERVE_SCOPE,
+│ +    DESKTOP_OBSERVE_TOOL_NAME,
+│ +    BackendObservation,
+│ +    InteractionObservationDenialCode,
+│ +    InteractionObservationLimits,
+│ +    InteractionObservationStatus,
+│ +    InteractionToolConfigurationError,
+│ +    ObservationModeId,
+│ +    build_interaction_observation_tool,
+│ +    register_interaction_observation_tool,
+│ +)
+│ +
+│ +OWNER = UUID("123e4567-e89b-12d3-a456-426614174000")
+│ +CONTEXT = UUID("aaaaaaaa-1111-4111-8111-111111111111")
+│ +TARGET = UUID("cccccccc-3333-4333-8333-333333333333")
+│ +OTHER_TARGET = UUID("dddddddd-4444-4444-8444-444444444444")
+│ +STATE_A = "a" * 64
+│ +STATE_B = "b" * 64
+│ +EVIDENCE_DIGEST = "c" * 64
+│ +TEXT = "first line\nsecond line\n"
+│ +
+│ +BROWSER_TARGET = InteractionTarget(
+│ +    surface=InteractionSurface.BROWSER,
+│ +    context_id=CONTEXT,
+│ +    target_id=TARGET,
+│ +    state_sha256=STATE_A,
+│ +)
+│ +DESKTOP_TARGET = InteractionTarget(
+│ +    surface=InteractionSurface.DESKTOP,
+│ +    context_id=CONTEXT,
+│ +    target_id=TARGET,
+│ +    state_sha256=STATE_A,
+│ +    application_id="com.example.editor",
+│ +)
+│ +
+│ +_TARGETS: dict[InteractionSurface, InteractionTarget] = {
+│ +    InteractionSurface.BROWSER: BROWSER_TARGET,
+│ +    InteractionSurface.DESKTOP: DESKTOP_TARGET,
+│ … omitted 690 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/tools/interaction_tools.py
+│ @@ -46,6 +46,7 @@
+│  from __future__ import annotations
+│
+│  import hashlib
+│ +import math
+│  from collections.abc import Mapping
+│  from dataclasses import dataclass
+│  from enum import StrEnum
+│ src/yantra/tools/interaction_tools.py
+│ @@ -257,11 +257,7 @@
+│                  "max_output_bytes exceeds the canonical JSON ceiling"
+│              )
+│          seconds = self.max_observation_seconds
+│ -        if not isinstance(seconds, (int, float)) or isinstance(seconds, bool) or not seconds > 0:
+│ -            raise InteractionToolConfigurationError(
+│ -                "max_observation_seconds must be a positive duration"
+│ -            )
+│ -        if seconds != seconds or seconds in (float("inf"), float("-inf")):
+│ +        if type(seconds) not in (int, float) or seconds <= 0 or not math.isfinite(seconds):
+│              raise InteractionToolConfigurationError(
+│                  "max_observation_seconds must be a finite positive duration"
+│              )
+│ src/yantra/tools/interaction_tools.py
+│ @@ -314,14 +314,6 @@
+│  # ---------------------------------------------------------------------------
+│  # Bounded helpers.
+│  # ---------------------------------------------------------------------------
+│ -
+│ -
+│ -def _denied(code: InteractionObservationDenialCode) -> InteractionObservation:
+│ -    return InteractionObservation(
+│ -        status=InteractionObservationStatus.DENIED,
+│ -        surface=InteractionSurface.BROWSER,  # replaced by caller with the real surface
+│ -        denial=InteractionObservationDenial(code=code, message=_DENIAL_MESSAGES[code]),
+│ -    )
+│
+│
+│  def _denied_for(
+│ src/yantra/tools/interaction_tools.py
+│ @@ -454,7 +454,7 @@
+│      except Exception:
+│          return _denied_for(surface, InteractionObservationDenialCode.OBSERVATION_FAILED)
+│
+│ -    if not isinstance(result, BackendObservation):
+│ +    if not isinstance(result, BackendObservation):  # pyright: ignore[reportUnnecessaryIsInstance]
+│          return _denied_for(surface, InteractionObservationDenialCode.BACKEND_RESULT_REJECTED)
+│      if result.target != expected_target:
+│          return _denied_for(surface, InteractionObservationDenialCode.TARGET_CHANGED)
+│ src/yantra/tools/interaction_tools.py
+│ @@ -500,7 +500,9 @@
+│      if not isinstance(owner_id, UUID):  # pyright: ignore[reportUnnecessaryIsInstance]
+│          raise TypeError("owner_id must be the verified host owner UUID")
+│      binding = _mode(mode)
+│ -    if not isinstance(backend, ObservationBackend):
+│ +    if getattr(backend, "surface", None) is None or not callable(
+│ +        getattr(backend, "observe", None)
+│ +    ):
+│          raise InteractionToolConfigurationError(
+│              "backend does not implement the observation contract"
+│          )
+│ tests/unit/test_v1_interaction_tools.py
+│ @@ -274,7 +274,9 @@
+│          max_tool_calls=2,
+│          timeout_seconds=5,
+│          tool_names=(name,),
+│ -        permission_context=PolicyContext(granted_scopes=frozenset({scope}) if granted else frozenset()),
+│ +        permission_context=PolicyContext(
+│ +            granted_scopes=frozenset({scope}) if granted else frozenset()
+│ +        ),
+│          allow_legacy_unscoped_tools=False,
+│      )
+│
+│ docs/security/controlled-interaction.md
+│ @@ -219,6 +219,73 @@
+│  # decide() then yields at most a prepared outcome; dispatch stays false until P05.
+│  ```
+│
+│ +## Registered observation tools
+│ +
+│ +`yantra.tools.interaction_tools` wires the observation half of this contract to
+│ +ordinary read-only tool registrations. It exposes exactly two tools and
+│ +nothing else:
+│ +
+│ +| Tool | Scope | Surface | Operation |
+│ +|---|---|---|---|
+│ +| `browser.observe_page` | `browser.observe` | `browser` | `observe_page` |
+│ +| `desktop.observe_window` | `desktop.observe` | `desktop` | `observe_window` |
+│ +
+│ +No navigation, click, form, upload, download, message or mail tool is built or
+│ +registered. Consequential interaction remains disabled until the P05 durable
+│ +dispatch journal, exactly as in the admission contract.
+│ +
+│ +Construction is an explicit, trusted host step. `build_interaction_observation_tool`
+│ +requires an active `verified` controller record for the selected surface whose
+│ +owner equals the host-supplied owner, and it fixes the canonical target and
+│ +state fingerprint from that record. The input model is empty: owner, surface,
+│ +backend, target, state, controls and limits are host facts and never appear in
+│ +the schema, so a model cannot select or widen any of them. The definition is
+│ +registered with an explicit `ToolRegistry.register` call and carries the own
+│ +scope and the fixed `owner_id`, so the engine's existing owner/scope ceiling
+│ +still applies before the executor runs.
+│ +
+│ +The host supplies an `ObservationBackend` for one surface:
+│ +
+│ +```python
+│ +class ObservationBackend(Protocol):
+│ +    surface: InteractionSurface
+│ +
+│ +    def observe(
+│ +        self, *, target: InteractionTarget, max_text_bytes: int, deadline: float
+│ +    ) -> BackendObservation: ...
+│ +```
+│ +
+│ +`BackendObservation` carries the text and the target/state the backend
+│ +*actually* observed. A backend for one surface cannot serve the other; a
+│ +missing, wrong-surface or non-conforming backend is rejected at construction,
+│ +so there is no useful runtime action without a real platform backend.
+│ +
+│ +Per invocation the tool:
+│ +
+│ +1. rejects a changed backend surface;
+│ +2. builds the admission request from the fixed target, the host's current
+│ +   configuration generation and authority epoch, and a bounded deadline;
+│ +3. requires an `allow` observation decision with dispatch permitted;
+│ +4. revalidates immediately before calling the backend;
+│ +5. calls `observe(target=..., max_text_bytes=..., deadline=...)`;
+│ +6. rejects any result that is not a `BackendObservation` or whose reported
+│ +   target/state differs from the admitted target, before reading its text;
+│ +7. revalidates the controller again, so a deactivation, replacement, state
+│ +   change or deadline expiry during the call denies the result;
+│ +8. accepts only strict UTF-8 text without NUL/control characters, within both
+│ +   the text byte ceiling and the declared canonical-JSON output ceiling, and
+│ +   returns it with a SHA-256 digest and byte count.
+│ +
+│ +Every denial is one fixed code and message. No owner, context, target, evidence
+│ +identifier, backend name, credential, cookie, header, browser profile data or
+│ +raw OS/backend exception text is returned. Text is untrusted data; it is never
+│ +parsed, followed or treated as instructions.
+│ +
+│ +Because the target and state are fixed at construction, a navigation or window
+│ +change makes the observation fail closed with `target_changed` until the host
+│ +re-probes the controller and rebuilds the registration. Restarting either side
+│ +does not restore authority.
+│ +
+│  ## Integration prerequisites
+│
+│  This contract is not wired into the runtime. Before any adapter treats a
+│ @@ -226,10 +293,12 @@
+│
+│  * A real browser adapter (isolated Playwright context, per-surface resource
+│    bounds, download quarantine, egress enforcement for every subresource) that
+│ -  produces the evidence records described here.
+│ … omitted 72 diff line(s) across 1 additional file(s)/section(s)
+│ docs/security/controlled-interaction.md
+│ @@ -337,7 +337,9 @@
+│
+│  * Admission is only as sound as the trusted controller probe and backend
+│    report; this module cannot detect a false probe or a backend that lies about
+│ -  the target it observed.
+│ +  the target it observed. Returned text is whatever the trusted backend
+│ +  observed, so the backend must exclude credentials, headers, profile data and
+│ +  protected content; this contract cannot redact page-rendered secrets.
+│  * Previews, approvals and evidence are process-local. A restarted process has
+│    no active capability until a new probe is recorded, which is intentional.
+│  * A registered tool is pinned to the target/state observed at construction;
+│ docs/security/controlled-interaction.md
+│ @@ -10,9 +10,10 @@
+│  hold credentials, open a socket or read a live profile, and it is not wired
+│  into the runtime.
+│
+│ -Status: implemented and unit-tested as an admission contract. Positive cases
+│ -use trusted-host fixtures only. No browser backend, desktop adapter or
+│ -platform capability is implemented or claimed.
+│ +Status: implemented and unit-tested as an admission contract with two explicit
+│ +observation tool registrations. Positive cases use trusted-host fixtures only.
+│ +No browser backend, desktop adapter or platform capability is implemented or
+│ +claimed.
+│
+│  ## Scope and non-claims
+│
+Done. Two observation tools wired to the existing admission contract, with no driver or live platform surface.
+
+Changed files
+- src/yantra/tools/interaction_tools.py (new): registered `browser.observe_page` / `desktop.observe_window` tools over a host-supplied `ObservationBackend`, empty input schema, owner-scoped definitions, bounded typed output.
+- tests/unit/test_v1_interaction_tools.py (new): 29 fixture-backed tests.
+- docs/security/controlled-interaction.md (updated): registered-tool contract, backend API, per-call sequence, denial/redaction rules, prerequisites, verification and limitations.
+
+Behavior
+- Construction requires an active `verified` controller record for the selected surface with a matching owner, and pins the canonical target/state. The tool input is `{}` (extra fields rejected), so owner, backend, target, state and limits are host facts; engine owner/scope checks remain in force.
+- Per call: backend surface check → admission decision exercised with the host's current generation/epoch and a bounded deadline → revalidate → backend call → require `BackendObservation` whose actual target/state equals the admitted target → revalidate again → strict UTF-8, no NUL/control chars, text byte cap, canonical output ceiling, SHA-256 and byte count.
+- Denials are fixed codes/messages: absent or deactivated backend, changed target/state, foreign owner, missing scope, missing control, stale generation/epoch/evidence, deadline expiry, invalid backend result, oversized/control-character text, and backend failure. No owner/context/target/evidence ids, backend names, cookies, headers, profile data or raw OS/backend exception text are returned.
+- Only observation tools are built. No navigation, click, form, upload, download, message or mail tool exists in this module; consequential dispatch remains disabled pending P05.
+
+Exact verification run
+- uv run pytest tests/unit/test_v1_interaction_tools.py -q → 29 passed.
+- uv run pytest -q (full suite, after the code change) → 1263 passed.
+- uv run ruff check on both new files → clean.
+- uv run ruff format --check on both new files → clean.
+- uv run pyright (strict, src) → 0 errors, 0 warnings, 0 informations.
+
+Git/limits
+- No commit, push or deploy. `dream_build.md` and `ROADMAP.md` modifications and the other untracked files are pre-existing/other-lane changes I did not touch; `docs/security/controlled-interaction.md` was already tracked when I appended my section.
+- Fixtures only: no Playwright, live browser, desktop driver, real app, subprocess or external write. Backend truthfulness and OS permission enforcement are trusted; a target/state change fails closed until the host re-probes and rebuilds the registration.
+
+LANE NOTES
+- The registration pins target/state at construction; navigation or window changes deny with `target_changed` rather than silently observing the new state. This is deliberate and documented.
+- The module cannot redact secrets rendered inside page/window text; the trusted backend must exclude credentials, headers, profile data and protected content.
+- The backend protocol is `runtime_checkable` for typing, but construction validates surface/observe structurally so a garbage object fails at build time rather than at dispatch.
+
+session_id: local-e032ed588e9ed6b0e3e0df030db99c20221a5b8167f92e75f3f015e25fcedad2
+EXIT=0

@@ -1,0 +1,485 @@
+ds: lane 'p03-routing-integration-r20261130' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p03-routing-integration-r20261130.md
+│ src/yantra/routing/policy.py
+│ @@ -47,12 +47,17 @@
+│      allow_local_to_cloud: bool = False
+│      max_attempts_per_provider: int = Field(default=1, ge=1, le=5)
+│      max_estimated_cost_usd: Decimal | None = Field(default=None, gt=0)
+│ +    strategy_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+│      approval_digest: str | None = None
+│
+│      def approval_fingerprint(self) -> str:
+│          payload = self.model_dump(mode="json", exclude={"approval_digest"})
+│          payload["approved_providers"] = sorted(self.approved_providers)
+│          payload["approved_models"] = sorted(self.approved_models)
+│ +        if self.strategy_digest is None:
+│ +            # Legacy approved settings never carried a scoring strategy, so their
+│ +            # fingerprint must not gain a null field.
+│ +            payload.pop("strategy_digest", None)
+│          encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+│          return hashlib.sha256(encoded).hexdigest()
+│
+│ src/yantra/routing/policy.py
+│ @@ -30,6 +30,8 @@
+│      mode: RoutingMode
+│      reason: str = Field(min_length=1, max_length=1000)
+│      fallback_from: str | None = None
+│ +    strategy_version: str | None = Field(default=None, min_length=1, max_length=64)
+│ +    strategy_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+│
+│
+│  class ModelRoutingPolicy(BaseModel):
+│ src/yantra/routing/policy.py
+│ @@ -136,6 +136,12 @@
+│                  entry.capabilities.supports(capability) for capability in required_capabilities
+│              ):
+│                  continue
+│ +            if not _fits_known_token_limits(
+│ +                entry,
+│ +                estimated_input_tokens=estimated_input_tokens,
+│ +                max_output_tokens=max_output_tokens,
+│ +            ):
+│ +                continue
+│              if self.max_estimated_cost_usd is not None:
+│                  if (
+│                      estimated_input_tokens is None
+│ src/yantra/routing/policy.py
+│ @@ -184,3 +184,27 @@
+│              )
+│              approved.append(reference)
+│          return tuple(approved)
+│ +
+│ +
+│ +def _fits_known_token_limits(
+│ +    entry: ModelCatalogEntry,
+│ +    *,
+│ +    estimated_input_tokens: int | None,
+│ +    max_output_tokens: int | None,
+│ +) -> bool:
+│ +    """Exclude only *known* context-window or output-limit violations.
+│ +
+│ +    Unknown limits or estimates never exclude a model; the gateway still
+│ +    performs its own capability and provider checks before invoking.
+│ +    """
+│ +    if (
+│ +        max_output_tokens is not None
+│ +        and entry.max_output_tokens is not None
+│ +        and max_output_tokens > entry.max_output_tokens
+│ +    ):
+│ +        return False
+│ +    if estimated_input_tokens is not None and entry.context_window_tokens is not None:
+│ +        demanded = estimated_input_tokens + (max_output_tokens or 0)
+│ +        if demanded > entry.context_window_tokens:
+│ +            return False
+│ +    return True
+│ src/yantra/routing/evidence.py
+│ @@ -31,12 +31,14 @@
+│  )
+│
+│  from yantra.core.contracts import ModelCapability
+│ +from yantra.core.errors import RoutingPolicyError
+│  from yantra.core.serialization import canonical_json_digest
+│  from yantra.providers.catalog import ModelCatalogEntry
+│  from yantra.providers.identifiers import ModelIdentifier
+│  from yantra.routing.policy import ModelRoutingPolicy
+│
+│  EVIDENCE_SCHEMA_VERSION = "yantra.routing-evidence.v1"
+│ +ROUTING_STRATEGY_SCHEMA_VERSION = "yantra.routing-strategy.v1"
+│  DEFAULT_MIN_HELD_OUT_SAMPLES = 20
+│
+│  _TASK_CLASS = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
+│ src/yantra/routing/evidence.py
+│ @@ -110,6 +110,38 @@
+│  class EvidenceSource(StrEnum):
+│      ONLINE = "online"
+│      OFFLINE_BENCHMARK = "offline_benchmark"
+│ +
+│ +
+│ +def strategy_digest(strategy: RoutingStrategy) -> str:
+│ +    """Return the canonical digest an approval must bind for this exact strategy."""
+│ +    document = cast("dict[str, JsonValue]", strategy.model_dump(mode="json"))
+│ +    return canonical_json_digest(document, schema_version=ROUTING_STRATEGY_SCHEMA_VERSION)
+│ +
+│ +
+│ +def validate_approved_strategy(
+│ +    policy: ModelRoutingPolicy,
+│ +    strategy: RoutingStrategy,
+│ +) -> str:
+│ +    """Check the policy approves this exact strategy; return its digest.
+│ +
+│ +    Rejects disabled/approval-less automatic routing, policies that bind no
+│ +    strategy at all, and any strategy whose digest is stale. Nothing is ranked
+│ +    or invoked before this check passes.
+│ +    """
+│ +    if not policy.automatic_enabled or not policy.optional_routing_approved:
+│ +        raise RoutingPolicyError(
+│ +            "automatic routing is disabled or lacks current policy approval"
+│ +        )
+│ +    digest = strategy_digest(strategy)
+│ +    if policy.strategy_digest is None:
+│ +        raise RoutingPolicyError(
+│ +            "policy does not bind an approved routing strategy"
+│ +        )
+│ +    if policy.strategy_digest != digest:
+│ +        raise RoutingPolicyError(
+│ +            "routing strategy digest does not match the approved policy"
+│ +        )
+│ +    return digest
+│
+│
+│  class EvidenceState(StrEnum):
+│ src/yantra/routing/evidence.py
+│ @@ -252,17 +252,28 @@
+│      eligible: Sequence[ModelCatalogEntry],
+│      evidence: RoutingEvidence | None,
+│      strategy: RoutingStrategy,
+│ +    static_order: Sequence[str] | None = None,
+│  ) -> RoutingEvidenceResult:
+│ -    """Rank already eligible candidates; evidence for other models is ignored."""
+│ +    """Rank already eligible candidates; evidence for other models is ignored.
+│ +
+│ +    ``static_order`` is the configured order used for unknown models and for
+│ +    tie-breaks when the strategy declares no preference for a candidate. The
+│ +    supplied eligible sequence is assumed to follow that same order.
+│ +    """
+│      ordered_eligible = tuple(eligible)
+│      references = [entry.reference for entry in ordered_eligible]
+│      if len(set(references)) != len(references):
+│          raise ValueError("eligible candidates must be unique")
+│
+│      preference = {reference: index for index, reference in enumerate(strategy.preference_order)}
+│ -
+│ -    def static_key(reference: str) -> tuple[int, str]:
+│ -        return (preference.get(reference, len(preference)), reference)
+│ +    configured = {
+│ +        reference: index for index, reference in enumerate(static_order or ())
+│ +    }
+│ +
+│ +    def static_key(reference: str) -> tuple[int, int, str]:
+│ +        if reference in preference:
+│ +            return (0, preference[reference], reference)
+│ +        return (1, configured.get(reference, len(configured)), reference)
+│
+│      scored: list[tuple[float, str, ModelTaskEvidence]] = []
+│      unknown: list[str] = []
+│ src/yantra/routing/evidence.py
+│ @@ -341,6 +341,7 @@
+│      strategy: RoutingStrategy,
+│      estimated_input_tokens: int | None = None,
+│      max_output_tokens: int | None = None,
+│ +    static_order: Sequence[str] | None = None,
+│  ) -> RoutingEvidenceResult:
+│      """Apply the existing eligibility filter, then rank the eligible models.
+│
+│ @@ -355,7 +356,12 @@
+│          estimated_input_tokens=estimated_input_tokens,
+│          max_output_tokens=max_output_tokens,
+│      )
+│ -    return rank_eligible_routes(eligible=eligible, evidence=evidence, strategy=strategy)
+│ +    return rank_eligible_routes(
+│ +        eligible=eligible,
+│ +        evidence=evidence,
+│ +        strategy=strategy,
+│ +        static_order=static_order,
+│ +    )
+│
+│
+│  def _comparable_evidence(
+│ src/yantra/providers/gateway.py
+│ @@ -42,6 +42,12 @@
+│      CredentialValidatingProvider,
+│      CredentialValidationResult,
+│      CredentialValidationStatus,
+│ +)
+│ +from yantra.routing.evidence import (
+│ +    RoutingEvidence,
+│ +    RoutingStrategy,
+│ +    rank_eligible_routes,
+│ +    validate_approved_strategy,
+│  )
+│  from yantra.routing.policy import ModelRoutingPolicy, RoutingDecision, RoutingMode
+│  from yantra.security.credentials import CredentialManager
+│ src/yantra/providers/gateway.py
+│ @@ -81,6 +81,8 @@
+│          retry_policy: RetryPolicy | None = None,
+│          event_handler: GatewayEventHandler | None = None,
+│          credential_manager: CredentialManager | None = None,
+│ +        routing_strategy: RoutingStrategy | None = None,
+│ +        routing_evidence: RoutingEvidence | None = None,
+│      ) -> None:
+│          self.registry = registry
+│          self.catalog = catalog or ModelCatalog(registry)
+│ @@ -88,6 +90,13 @@
+│          self.default_model = default_model
+│          self.retry_policy = retry_policy or RetryPolicy()
+│          self.credential_manager = credential_manager or CredentialManager()
+│ +        # Frozen snapshots: the gateway never refetches or reweights evidence.
+│ +        self.routing_strategy = routing_strategy
+│ +        self.routing_evidence = routing_evidence
+│ +        if routing_strategy is not None:
+│ +            validate_approved_strategy(self.routing_policy, routing_strategy)
+│ +        elif routing_evidence is not None:
+│ +            raise RoutingPolicyError("routing evidence requires an approved routing strategy")
+│          if self.retry_policy.max_attempts > self.routing_policy.max_attempts_per_provider:
+│              raise RoutingPolicyError(
+│                  "retry policy attempts exceed the configured routing policy limit"
+│ src/yantra/providers/gateway.py
+│ @@ -695,18 +695,47 @@
+│              provider.metadata.provider_id: provider.metadata.is_local
+│              for provider in self.registry.list()
+│          }
+│ -        selected = self.routing_policy.choose_automatic(
+│ +        eligible = self.routing_policy.choose_automatic(
+│              candidates,
+│              required_capabilities=request.required_capabilities,
+│              is_local_by_provider=is_local,
+│              estimated_input_tokens=request.estimated_input_tokens,
+│              max_output_tokens=request.generation.max_output_tokens,
+│ -        )[0]
+│ +        )
+│ +        selected = eligible[0]
+│ +        reason = "first approved model meeting capability, privacy, and cost filters"
+│ +        strategy_version: str | None = None
+│ +        strategy_digest: str | None = None
+│ +        if self.routing_strategy is not None:
+│ +            # Re-check before ranking so a policy swapped after construction
+│ +            # still cannot select an unapproved strategy.
+│ +            strategy_digest = validate_approved_strategy(
+│ +                self.routing_policy, self.routing_strategy
+│ +            )
+│ +            strategy_version = self.routing_strategy.strategy_version
+│ +            ranking = rank_eligible_routes(
+│ +                eligible=eligible,
+│ +                evidence=self.routing_evidence,
+│ +                strategy=self.routing_strategy,
+│ +                static_order=self.routing_policy.automatic_model_order,
+│ +            )
+│ +            by_reference = {entry.reference: entry for entry in eligible}
+│ +            selected = by_reference[ranking.ordered_references[0]]
+│ +            ranked_count = len(ranking.ranked)
+│ +            reason = (
+│ +                f"evidence-ranked {ranked_count} eligible model(s) with strategy "
+│ +                f"{strategy_version}"
+│ +                if ranked_count
+│ +                else "no comparable routing evidence; configured static order "
+│ +                f"with strategy {strategy_version}"
+│ +            )
+│          identifier = ModelIdentifier(provider_id=selected.provider_id, model_id=selected.model_id)
+│          return identifier, RoutingDecision(
+│              selected_model=identifier.reference,
+│              mode=RoutingMode.AUTOMATIC,
+│ -            reason="first approved model meeting capability, privacy, and cost filters",
+│ +            reason=reason,
+│ +            strategy_version=strategy_version,
+│ +            strategy_digest=strategy_digest,
+│          )
+│
+│      async def _catalog_entry_for_cost(
+│ tests/unit/test_v1_gateway_routing.py
+│ @@ -0,0 +1,348 @@
+│ +"""Gateway integration of the approved evidence ranker (dream_build 6.1-6.5).
+│ +
+│ +Every fixture is offline: a mocked catalog, capability metadata and one mocked
+│ +completion response. No credentials or network access are involved.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from uuid import uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.contracts import ModelCapability, ProviderCapabilities
+│ +from yantra.core.errors import RoutingPolicyError
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.observability.gateway_events import GatewayEvent
+│ +from yantra.providers.base import ModelRequest
+│ +from yantra.providers.catalog import ModelCatalogEntry
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.mock import MockProvider
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.routing.evidence import (
+│ +    Bounds,
+│ +    EvidenceSource,
+│ +    ModelTaskEvidence,
+│ +    RoutingEvidence,
+│ +    RoutingStrategy,
+│ +    rank_eligible_routes,
+│ +    strategy_digest,
+│ +)
+│ +from yantra.routing.policy import ModelRoutingPolicy
+│ +
+│ +PROVIDER = "route-mock"
+│ +
+│ +FAST = ModelCatalogEntry(
+│ +    provider_id=PROVIDER,
+│ +    model_id="fast",
+│ +    capabilities=ProviderCapabilities(tool_calling=True),
+│ +    context_window_tokens=128_000,
+│ +    max_output_tokens=4_096,
+│ +)
+│ +SLOW = ModelCatalogEntry(
+│ +    provider_id=PROVIDER,
+│ +    model_id="slow",
+│ +    capabilities=ProviderCapabilities(tool_calling=True),
+│ +    context_window_tokens=128_000,
+│ +    max_output_tokens=4_096,
+│ +)
+│ +TOOL_LESS = ModelCatalogEntry(
+│ +    provider_id=PROVIDER,
+│ +    model_id="tool-less",
+│ +    capabilities=ProviderCapabilities(tool_calling=False),
+│ +    context_window_tokens=128_000,
+│ +    max_output_tokens=4_096,
+│ +)
+│ +MODELS = (SLOW, FAST, TOOL_LESS)
+│ +STATIC_ORDER = tuple(entry.reference for entry in MODELS)
+│ +
+│ +
+│ +def user_message() -> Message:
+│ +    return Message(role=MessageRole.USER, content=(TextContent(text="hello"),))
+│ +
+│ +
+│ +def evidence_entry(
+│ +    reference: str,
+│ +    *,
+│ +    quality: float,
+│ +    latency: float,
+│ +    cost: float,
+│ +    held_out: int = 40,
+│ +    successes: int = 36,
+│ +) -> ModelTaskEvidence:
+│ +    return ModelTaskEvidence(
+│ +        model_reference=reference,
+│ +        task_class="code-edit",
+│ +        cohort="cohort-a",
+│ +        source=EvidenceSource.OFFLINE_BENCHMARK,
+│ +        provenance=f"fixture://{reference}/cohort-a",
+│ … omitted 270 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_gateway_routing.py
+│ @@ -11,10 +11,10 @@
+│  import pytest
+│
+│  from yantra.core.contracts import ModelCapability, ProviderCapabilities
+│ -from yantra.core.errors import RoutingPolicyError
+│ +from yantra.core.errors import ProviderError, RoutingPolicyError
+│  from yantra.core.messages import Message, MessageRole, TextContent
+│  from yantra.observability.gateway_events import GatewayEvent
+│ -from yantra.providers.base import ModelRequest
+│ +from yantra.providers.base import ModelRequest, ModelResponse
+│  from yantra.providers.catalog import ModelCatalogEntry
+│  from yantra.providers.gateway import ModelGateway
+│  from yantra.providers.mock import MockProvider
+│ tests/unit/test_v1_gateway_routing.py
+│ @@ -123,7 +123,7 @@
+│  class RoutingMock(MockProvider):
+│      """Mocked catalog plus one deterministic completion."""
+│
+│ -    def __init__(self, responses=()) -> None:
+│ +    def __init__(self, responses: tuple[ModelResponse | ProviderError, ...] = ()) -> None:
+│          super().__init__(responses, provider_id=PROVIDER)
+│          self.models = MODELS
+│          self.discovery_calls = 0
+│ tests/unit/test_v1_gateway_routing.py
+│ @@ -142,7 +142,7 @@
+│      events: list[GatewayEvent] | None = None,
+│  ) -> tuple[ModelGateway, RoutingMock]:
+│      provider = RoutingMock(
+│ -        [MockProvider.text_response(request, "mocked answer", provider_id=PROVIDER)]
+│ +        (MockProvider.text_response(request, "mocked answer", provider_id=PROVIDER),)
+│      )
+│      registry = ProviderRegistry()
+│      registry.register(provider)
+│ tests/unit/test_v1_gateway_routing.py
+│ @@ -184,8 +184,8 @@
+│      assert result.routing_decision.strategy_digest == strategy_digest(config)
+│      assert result.routing_decision.reason.startswith("evidence-ranked")
+│      assert provider.requests[0].model_id == "fast"
+│ -    assert all("fixture://" not in event.reason for event in events)
+│ -    assert all("cohort-a" not in event.reason for event in events)
+│ +    assert all("fixture://" not in (event.reason or "") for event in events)
+│ +    assert all("cohort-a" not in (event.reason or "") for event in events)
+│
+│
+│  async def test_high_scoring_incompatible_model_is_never_selected() -> None:
+│ tests/unit/test_v1_gateway_routing.py
+│ @@ -257,8 +257,8 @@
+│
+│      with pytest.raises(RoutingPolicyError, match="approval"):
+│          ModelGateway(registry, routing_policy=unapproved, routing_strategy=config)
+│ -    with pytest.raises(RoutingPolicyError, match="strategy"):
+│ -        ModelGateway(registry, routing_policy=approved_policy(), routing_evidence=None)
+│ +    with pytest.raises(RoutingPolicyError, match="requires an approved routing strategy"):
+│ +        ModelGateway(registry, routing_policy=approved_policy(), routing_evidence=frozen_evidence())
+│
+│
+│  async def test_missing_comparable_evidence_uses_configured_static_order() -> None:
+│ tests/unit/test_v1_gateway_routing.py
+│ @@ -335,7 +335,13 @@
+│          model_id="unknown-limits",
+│          capabilities=ProviderCapabilities(tool_calling=True),
+│      )
+│ -    policy = approved_policy()
+│ +    policy = ModelRoutingPolicy(
+│ +        approved_providers=frozenset({PROVIDER}),
+│ +        automatic_enabled=True,
+│ +        automatic_model_order=tuple(
+│ +            entry.reference for entry in (small_context, small_output, unknown_limits, FAST)
+│ +        ),
+│ +    ).approve()
+│
+│      eligible = policy.choose_automatic(
+│          (small_context, small_output, unknown_limits, FAST),
+│ docs/features/model-routing.md
+│ @@ -15,7 +15,9 @@
+│  ## Data flow
+│  Requirements -> eligible set -> deterministic policy -> route record -> adapter call -> outcome feedback.
+│  ## Interfaces
+│ -`ModelRoutingPolicy` defaults to manual selection. Automatic model order, fallback chains, retries beyond one attempt, local-to-cloud routing, and configured cost limits require an approval digest bound to the exact policy settings. Automatic selection filters by known capabilities, allowlists, locality, and available pricing; it follows operator-specified order rather than optimizing quality. Gateway responses and metadata-only events record the selected model and route decision.
+│ +`ModelRoutingPolicy` defaults to manual selection. Automatic model order, fallback chains, retries beyond one attempt, local-to-cloud routing, and configured cost limits require an approval digest bound to the exact policy settings. Automatic selection filters by known capabilities, allowlists, locality, available pricing, and known context-window/output-limit violations; it follows operator-specified order rather than optimizing quality unless an approved scoring strategy is bound. Gateway responses and metadata-only events record the selected model and route decision.
+│ +
+│ +Optional evidence-guided ranking is opt-in and digest-bound. `ModelRoutingPolicy.strategy_digest` binds one exact `RoutingStrategy` (versioned weights, normalization bounds, minimum held-out samples, preference order) into the same approval fingerprint; policies without a strategy keep their previous fingerprint and stay valid. `ModelGateway(routing_strategy=..., routing_evidence=...)` takes immutable snapshots and validates the bound digest and approval before ranking, so a stale or unbound strategy is rejected before any catalog refresh or provider invocation. Ranking runs only over already eligible catalog entries from `ModelRoutingPolicy.choose_automatic`, so no score can override capability, allowlist, locality, cost, or token-limit filters. `RoutingDecision` exposes the bounded `strategy_version` and `strategy_digest`; raw evidence provenance (cohort, source, provenance strings) stays out of gateway audit metadata. Requests without comparable held-out evidence keep the configured static order for unknown models.
+│  ## Persistence
+│  Persist route decision metadata for reproducibility, not credentials.
+│  ## Configuration
+│ docs/features/model-routing.md
+│ @@ -37,6 +37,6 @@
+│  ## Priority
+│  P2.
+│  ## Implementation status
+│ -YANTRA-002 implements manual-first routing, opt-in deterministic candidate ordering, explicit bounded fallback/retry policy, local-only and local-to-cloud controls, allowlists, cost preflight, and metadata-only route events. Cost enforcement requires known pricing and token bounds and is an estimate, not a hard provider billing cap. Adaptive/quality-based routing, latency learning, and persistent route history are not implemented.
+│ +YANTRA-002 implements manual-first routing, opt-in deterministic candidate ordering, explicit bounded fallback/retry policy, local-only and local-to-cloud controls, allowlists, cost preflight, and metadata-only route events. Cost enforcement requires known pricing and token bounds and is an estimate, not a hard provider billing cap. The automatic path also excludes models with known context-window or output-limit violations when token estimates are supplied; unknown limits never exclude a model. Evidence-guided ranking is wired into automatic selection behind an optional strategy digest bound to the policy approval (see Interfaces): `RoutingStrategy` weights, bounds, minimum held-out samples and preference order come from a frozen snapshot, unreviewed evidence is ignored, and the route decision records only the strategy version and digest. Adaptive exploration budgets, provider data-lineage policy wiring, latency learning from live traffic, and persistent route history are not implemented.
+│  ## Open questions
+│  Pricing source and whether routing belongs in core or optional package.
+│ tests/unit/test_v1_gateway_routing.py
+│ @@ -213,7 +213,6 @@
+│
+│
+│  async def test_stale_strategy_digest_rejects_before_any_invocation() -> None:
+│ -    request = auto_request()
+│      approved = strategy(version="2026-05-a")
+│      stale = strategy(version="2026-05-b")
+│      provider = RoutingMock()
+│ tests/unit/test_v1_gateway_routing.py
+│ @@ -327,7 +327,9 @@
+│
+│
+│  def test_known_token_limit_violations_are_excluded() -> None:
+│ -    small_context = FAST.model_copy(update={"model_id": "small-context", "context_window_tokens": 1_000})
+│ +    small_context = FAST.model_copy(
+│ +        update={"model_id": "small-context", "context_window_tokens": 1_000}
+│ +    )
+│      small_output = FAST.model_copy(update={"model_id": "small-output", "max_output_tokens": 64})
+│      unknown_limits = ModelCatalogEntry(
+│          provider_id=PROVIDER,
+Files: src/yantra/routing/policy.py:52 (strategy_digest bound into approval fingerprint, omitted when None so legacy digests hold), :31 (RoutingDecision.strategy_version/digest), :139+:190 (known context/output-limit hard filter); src/yantra/routing/evidence.py:115+:121 (strategy_digest, validate_approved_strategy), :249 (static_order for unknown/tie-break); src/yantra/providers/gateway.py:84+:93 (frozen strategy/evidence snapshots validated at construction), :698 (rank eligible set in _select_automatic, reason free of raw provenance); tests/unit/test_v1_gateway_routing.py (9 tests); docs/features/model-routing.md.
+Red: detached HEAD worktree reproduced legacy fingerprint e8541ac6… and showed no routing_strategy parameter, so the new behavioural tests cannot pass pre-change (ImportError/TypeError on the new contract).
+Green: 50 passed (new + gateway foundation + evidence + retries); full suite 498 passed with `--ignore=tests/unit/test_v1_normalized_stream.py`; ruff check clean on src + new test; ruff format --check 72 files clean; pyright strict 0 errors.
+Skipped/blocked: tests/unit/test_v1_normalized_stream.py is untracked and appeared mid-session, importing the missing yantra.providers.stream_validation — not mine, left untouched; it is also the only repo-wide ruff I001 offender.
+Assumption: fit test is estimated_input + (max_output or 0) ≤ catalog context_window, plus max_output ≤ catalog max_output; unknown limits never exclude.
+Integration gaps: no provider data-lineage/exploration-budget wiring (deferred per brief); rank_model_routes stays a pure ranker, so callers other than the gateway must validate the strategy themselves.
+Not committed, not pushed; dream_build.md untouched.
+LANE NOTES: ModelGateway validates strategy binding twice (init and _select_automatic) so a swapped policy still fails closed; choose_automatic ignores catalog models absent from automatic_model_order, so hard-filter tests must put candidates in that order; RoutingStrategy digests use yantra.routing-strategy.v1 canonical JSON, distinct from the evidence digest schema.
+
+session_id: local-5bba1f6f2db021070fffb77a3f99015f45998b680de01ff79e90def9c149ff90
+EXIT=0

@@ -1,0 +1,682 @@
+FORCE lane workspace-execution fresh session (context changed)
+│ src/yantra/tools/command_tools.py
+│ @@ -0,0 +1,1076 @@
+│ +"""Registered, host-approved command execution inside one scoped workspace.
+│ +
+│ +Scope
+│ +-----
+│ +This module implements the "run approved build/test commands" half of the
+│ +local filesystem and coding tools (§9.3) under the execution boundary and
+│ +fail-closed isolation rules (§9.1–§9.2):
+│ +
+│ +* the host supplies an explicit allowlist of :class:`ApprovedCommand` records.
+│ +  Each record names one executable by absolute path, a fixed argv prefix,
+│ +  optional extra-argument patterns, an environment allowlist, a timeout, output
+│ +  byte bounds and a required execution class. Model input can only select a
+│ +  configured ``command_id``, supply extra arguments that must match the host's
+│ +  patterns, and select an optional workspace-relative working directory.
+│ +* commands are launched with an argv vector through ``create_subprocess_exec``.
+│ +  There is no shell, no string concatenation and no command-line parsing, so
+│ +  characters such as ``;`` or ``$(...)`` are ordinary literal argument bytes.
+│ +* the working directory is resolved against the same owner-scoped
+│ +  :class:`~yantra.tools.workspace.WorkspaceRoot` used by the workspace
+│ +  primitives: traversal, absolute paths, drive letters, backslashes and
+│ +  symlinked components are rejected.
+│ +* the child receives only variables named in the command's environment
+│ +  allowlist; every other inherited variable (including secrets) is absent.
+│ +* stdout and stderr are read concurrently and retained only up to the
+│ +  configured byte limits; excess bytes are drained and flagged as truncated.
+│ +* the direct child is killed on timeout; the result truthfully reports whether
+│ +  the process was confirmed dead. A subprocess is **not an OS sandbox**: this
+│ +  module does not isolate the child from host filesystem permissions, network,
+│ +  or other processes, and descendants are not guaranteed to be terminated.
+│ +* ``ISOLATED_CODE`` commands are fail-closed. They are evaluated through the
+│ +  existing :class:`~yantra.tools.isolation.IsolationAdmission` contract, and
+│ +  because no verified isolation execution backend is wired into this module
+│ +  they are denied rather than run as a plain subprocess. ``RESTRICTED_WORKER``
+│ +  commands are allowed only when the host's record explicitly marks them as
+│ +  trusted repository tooling.
+│ +* mail-delivery executables (``sendmail``, ``mail``, ``msmtp``, ...) are always
+│ +  rejected. Network fetch executables (``curl``, ``wget``) are rejected unless
+│ +  the host explicitly opts in; this tool never grants network access on its
+│ +  own.
+│ +
+│ +What this module deliberately does not do
+│ +-----------------------------------------
+│ +* It does not register itself, open files, spawn processes or probe
+│ +  capabilities at import or construction time.
+│ +* It is not an approval authority: it only builds the ordinary
+│ +  :class:`~yantra.tools.base.ToolDefinition` with a workspace-mutation side
+│ +  effect, high risk, and a dedicated permission scope. The engine and the
+│ +  host's policy configuration (``approval_required_scopes`` or an exact grant)
+│ +  must require approval; the resulting preview shows the validated
+│ +  ``command_id``, extra arguments, ``cwd`` and the computed exact ``argv``.
+│ +* It does not infer success from output text: the status follows the exit code.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +import math
+│ +import os
+│ +import re
+│ +import stat as stat_module
+│ +import time
+│ +from collections.abc import Iterable, Mapping, Sequence
+│ +from dataclasses import dataclass
+│ +from enum import StrEnum
+│ +from pathlib import Path
+│ +from typing import Any, Final, Protocol, Self, runtime_checkable
+│ +from uuid import UUID
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
+│ +
+│ +from yantra.core.errors import YantraError
+│ +from yantra.core.serialization import (
+│ +    MAX_CANONICAL_BYTES,
+│ +    CanonicalJSONError,
+│ +    CanonicalJSONLimitError,
+│ +    canonical_json_dumps,
+│ +)
+│ +from yantra.tools.base import (
+│ … omitted 998 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/tools/__init__.py
+│ @@ -10,6 +10,24 @@
+│      InMemoryApprovalStore,
+│  )
+│  from yantra.tools.base import ExecutionMode, SideEffect, ToolDefinition
+│ +from yantra.tools.command_tools import (
+│ +    RUN_COMMAND_TOOL_NAME,
+│ +    WORKSPACE_COMMAND_SCOPE,
+│ +    ApprovedCommand,
+│ +    CommandArgumentRejectedError,
+│ +    CommandArtifactPort,
+│ +    CommandConfigurationError,
+│ +    CommandDenial,
+│ +    CommandDenialCode,
+│ +    CommandExecutionClass,
+│ +    CommandObservation,
+│ +    CommandObservationStatus,
+│ +    CommandToolError,
+│ +    RunCommandInput,
+│ +    build_command_argv,
+│ +    build_command_tool,
+│ +    register_command_tool,
+│ +)
+│  from yantra.tools.execution import (
+│      ExecutionBoundary,
+│      ExecutionLimits,
+│ src/yantra/tools/__init__.py
+│ @@ -84,4 +84,20 @@
+│      "ToolRegistry",
+│      "ToolRiskLevel",
+│      "SubprocessExecutionBoundary",
+│ +    "RUN_COMMAND_TOOL_NAME",
+│ +    "WORKSPACE_COMMAND_SCOPE",
+│ +    "ApprovedCommand",
+│ +    "CommandArgumentRejectedError",
+│ +    "CommandArtifactPort",
+│ +    "CommandConfigurationError",
+│ +    "CommandDenial",
+│ +    "CommandDenialCode",
+│ +    "CommandExecutionClass",
+│ +    "CommandObservation",
+│ +    "CommandObservationStatus",
+│ +    "CommandToolError",
+│ +    "RunCommandInput",
+│ +    "build_command_argv",
+│ +    "build_command_tool",
+│ +    "register_command_tool",
+│  ]
+│ src/yantra/tools/command_tools.py
+│ @@ -248,13 +248,11 @@
+│      allow_network_executable: bool = False
+│
+│      def __post_init__(self) -> None:
+│ -        if not isinstance(self.command_id, str) or _COMMAND_ID_PATTERN.fullmatch(
+│ -            self.command_id
+│ -        ) is None:
+│ +        if _COMMAND_ID_PATTERN.fullmatch(self.command_id) is None:
+│              raise CommandConfigurationError(
+│                  "command id must match ^[a-z0-9][a-z0-9._-]{0,63}$"
+│              )
+│ -        if not isinstance(self.executable, str) or not self.executable:
+│ +        if not self.executable:
+│              raise CommandConfigurationError("executable must be an absolute path")
+│          if "\x00" in self.executable or not os.path.isabs(self.executable):
+│              raise CommandConfigurationError("executable must be an absolute path")
+│ src/yantra/tools/command_tools.py
+│ @@ -283,7 +283,7 @@
+│
+│          prefix = tuple(self.argv_prefix)
+│          for element in prefix:
+│ -            if not isinstance(element, str) or len(element) > MAX_ARG_LENGTH:
+│ +            if len(element) > MAX_ARG_LENGTH:
+│                  raise CommandConfigurationError("argv_prefix entries must be bounded strings")
+│              if "\x00" in element:
+│                  raise CommandConfigurationError("argv_prefix entries must not contain NUL")
+│ @@ -293,7 +293,7 @@
+│          if len(patterns) > MAX_EXTRA_ARG_PATTERNS:
+│              raise CommandConfigurationError("too many extra-argument patterns")
+│          for pattern in patterns:
+│ -            if not isinstance(pattern, str) or not 1 <= len(pattern) <= 256:
+│ +            if not 1 <= len(pattern) <= 256:
+│                  raise CommandConfigurationError(
+│                      "extra-argument patterns must be bounded strings"
+│                  )
+│ @@ -307,16 +307,16 @@
+│          if len(allowlist) > MAX_ENV_ALLOWLIST:
+│              raise CommandConfigurationError("environment allowlist is too large")
+│          for name in allowlist:
+│ -            if not isinstance(name, str) or _ENV_NAME_PATTERN.fullmatch(name) is None:
+│ +            if _ENV_NAME_PATTERN.fullmatch(name) is None:
+│                  raise CommandConfigurationError("environment allowlist has an invalid name")
+│          object.__setattr__(self, "env_allowlist", allowlist)
+│
+│ +        timeout = float(self.timeout_seconds)
+│          if (
+│ -            isinstance(self.timeout_seconds, bool)
+│ -            or not isinstance(self.timeout_seconds, (int, float))
+│ -            or not math.isfinite(self.timeout_seconds)
+│ -            or self.timeout_seconds <= 0
+│ -            or self.timeout_seconds > 3_600
+│ +            type(self.timeout_seconds) is bool
+│ +            or not math.isfinite(timeout)
+│ +            or timeout <= 0
+│ +            or timeout > 3_600
+│          ):
+│              raise CommandConfigurationError("timeout_seconds must be a positive finite duration")
+│          for field_name in ("max_stdout_bytes", "max_stderr_bytes"):
+│ src/yantra/tools/command_tools.py
+│ @@ -332,7 +332,7 @@
+│          raise CommandArgumentRejectedError("too many extra arguments")
+│      patterns = tuple(re.compile(pattern) for pattern in command.extra_arg_patterns)
+│      for argument in extra_args:
+│ -        if not isinstance(argument, str) or "\x00" in argument:
+│ +        if "\x00" in argument:
+│              raise CommandArgumentRejectedError("extra argument is not a valid string")
+│          if len(argument) > MAX_ARG_LENGTH:
+│              raise CommandArgumentRejectedError("extra argument exceeds the length bound")
+│ src/yantra/tools/command_tools.py
+│ @@ -820,9 +820,10 @@
+│      if not isinstance(refs, (tuple, list)):
+│          return ()
+│      sanitized: list[str] = []
+│ -    for ref in refs:
+│ -        if not isinstance(ref, str):
+│ +    for item in refs:
+│ +        if not isinstance(item, str):
+│              continue
+│ +        ref = item
+│          if not 1 <= len(ref) <= MAX_ARTIFACT_REF_LENGTH or not ref.isprintable():
+│              continue
+│          sanitized.append(ref)
+│ src/yantra/tools/command_tools.py
+│ @@ -64,7 +64,6 @@
+│  from enum import StrEnum
+│  from pathlib import Path
+│  from typing import Any, Final, Protocol, Self, runtime_checkable
+│ -from uuid import UUID
+│
+│  from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
+│
+│ src/yantra/tools/command_tools.py
+│ @@ -63,7 +63,7 @@
+│  from dataclasses import dataclass
+│  from enum import StrEnum
+│  from pathlib import Path
+│ -from typing import Any, Final, Protocol, Self, runtime_checkable
+│ +from typing import Any, Final, Protocol, Self, cast, runtime_checkable
+│
+│  from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
+│
+│ src/yantra/tools/command_tools.py
+│ @@ -819,7 +819,7 @@
+│      if not isinstance(refs, (tuple, list)):
+│          return ()
+│      sanitized: list[str] = []
+│ -    for item in refs:
+│ +    for item in cast(Sequence[object], refs):
+│          if not isinstance(item, str):
+│              continue
+│          ref = item
+│ tests/unit/test_v1_command_tools.py
+│ @@ -0,0 +1,684 @@
+│ +"""Red-first tests for the registered, host-approved command tool.
+│ +
+│ +All fixtures use temporary workspaces. Tests assert only controls this module
+│ +actually provides: an explicit allowlist, literal argv execution without a
+│ +shell, safe workspace-relative cwd resolution, a strict environment allowlist,
+│ +bounded output, direct-child timeout cleanup, failed status for non-zero exit
+│ +codes, changed-file reporting and fail-closed isolation handling.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +import os
+│ +import sys
+│ +import time
+│ +from collections.abc import Sequence
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from typing import Any
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.contracts import ProviderCapabilities
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
+│ +from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.runtime import AgentExecutionEngine, AgentRunConfig
+│ +from yantra.tools import (
+│ +    ApprovalDecision,
+│ +    ApprovalStatus,
+│ +    PolicyContext,
+│ +    SideEffect,
+│ +    ToolRegistry,
+│ +    ToolRiskLevel,
+│ +)
+│ +from yantra.tools.approvals import ApprovalRequest, compose_approval_preview
+│ +from yantra.tools.command_tools import (
+│ +    RUN_COMMAND_TOOL_NAME,
+│ +    WORKSPACE_COMMAND_SCOPE,
+│ +    ApprovedCommand,
+│ +    CommandConfigurationError,
+│ +    CommandDenialCode,
+│ +    CommandExecutionClass,
+│ +    CommandObservation,
+│ +    CommandObservationStatus,
+│ +    build_command_argv,
+│ +    build_command_tool,
+│ +    register_command_tool,
+│ +)
+│ +from yantra.tools.isolation import (
+│ +    CapabilityStatus,
+│ +    IsolationBackend,
+│ +    IsolationControl,
+│ +    IsolationPlatform,
+│ +    TrustedIsolationHost,
+│ +    WorkspaceBinding,
+│ +)
+│ +from yantra.tools.workspace import WorkspaceLimits, WorkspaceRoot
+│ +
+│ +OWNER = uuid4()
+│ +PYTHON = os.path.abspath(sys.executable)
+│ +
+│ +
+│ +def _root(path: Path) -> WorkspaceRoot:
+│ +    return WorkspaceRoot.open(
+│ +        path,
+│ +        owner_id=OWNER,
+│ +        limits=WorkspaceLimits(lease_wait_seconds=2.0),
+│ +    )
+│ +
+│ +
+│ +def _python_command(
+│ +    command_id: str = "run",
+│ +    *,
+│ +    script: str,
+│ … omitted 606 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_command_tools.py
+│ @@ -16,8 +16,8 @@
+│  from collections.abc import Sequence
+│  from datetime import UTC, datetime, timedelta
+│  from pathlib import Path
+│ -from typing import Any
+│ -from uuid import UUID, uuid4
+│ +from typing import Any, cast
+│ +from uuid import uuid4
+│
+│  import pytest
+│
+│ tests/unit/test_v1_command_tools.py
+│ @@ -663,7 +663,7 @@
+│      # The side-effect preview never reaches the model-facing observation.
+│      assert "argv" not in json.dumps(result.tool_results[0].result)
+│      assert result.tool_results[0].is_error is False
+│ -    observation = result.tool_results[0].result
+│ +    observation = cast(dict[str, Any], result.tool_results[0].result)
+│      assert observation["status"] == CommandObservationStatus.SUCCEEDED.value
+│      assert observation["exit_code"] == 0
+│      # The registered definition is the one that ran.
+│ tests/scenarios/test_scenario_a_local_coding.py
+│ @@ -39,15 +39,16 @@
+│      TaskStatus,
+│  )
+│  from yantra.tools import (
+│ +    RUN_COMMAND_TOOL_NAME,
+│      ApprovalDecision,
+│      ApprovalStatus,
+│ -    SideEffect,
+│ +    ApprovedCommand,
+│ +    CommandExecutionClass,
+│ +    CommandObservationStatus,
+│      ToolDefinition,
+│ -    ToolExecutionBoundaryMode,
+│      ToolRegistry,
+│ +    register_command_tool,
+│  )
+│ -from yantra.tools.execution import ExecutionResultStatus
+│ -from yantra.tools.subprocess_boundary import SubprocessExecutionBoundary
+│  from yantra.tools.workspace import WorkspaceLimits, WorkspaceRoot, WorkspaceWriteMode
+│  from yantra.tools.workspace_tools import (
+│      READ_FILE_TOOL_NAME,
+│ tests/scenarios/test_scenario_a_local_coding.py
+│ @@ -217,6 +217,7 @@
+│          repo: Path,
+│          root: WorkspaceRoot,
+│          read_tool: ToolDefinition,
+│ +        command_tool: ToolDefinition,
+│          tree: DelegationTree,
+│          tokens: dict[str, str],
+│          implementation: str,
+│ @@ -224,6 +225,7 @@
+│          self._repo = repo
+│          self._root = root
+│          self._read_tool = read_tool
+│ +        self._command_tool = command_tool
+│          self._tree = tree
+│          self._tokens = tokens
+│          self._implementation = implementation
+│ tests/scenarios/test_scenario_a_local_coding.py
+│ @@ -301,20 +301,21 @@
+│              return TaskOutcome(output={"diff_sha256": diff_digest, "evidence_ref": ref})
+│
+│          if request.task_id == "verify":
+│ -            proc = await asyncio.create_subprocess_exec(
+│ -                *APPROVED_TEST_COMMAND,
+│ -                cwd=self._repo,
+│ -                stdout=asyncio.subprocess.PIPE,
+│ -                stderr=asyncio.subprocess.PIPE,
+│ -                env={"PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1"},
+│ -            )
+│ -            stdout, stderr = await proc.communicate()
+│ -            code = proc.returncode if proc.returncode is not None else -1
+│ +            observation = await _invoke_async_tool(
+│ +                self._command_tool, {"command_id": "run-tests"}
+│ +            )
+│ +            code = observation.get("exit_code")
+│ +            code = code if isinstance(code, int) else -1
+│              self.exit_code = code
+│ +            stdout = observation.get("stdout", "")
+│ +            stderr = observation.get("stderr", "")
+│              receipt_source = f"{code}:{stdout!r}:{stderr!r}".encode()
+│              receipt_ref = f"test-receipt:{hashlib.sha256(receipt_source).hexdigest()}"
+│              self.evidence.append(receipt_ref)
+│ -            succeeded = code == 0
+│ +            succeeded = (
+│ +                code == 0
+│ +                and observation.get("status") == CommandObservationStatus.SUCCEEDED.value
+│ +            )
+│              await self._settle(
+│                  "verify",
+│                  TaskStatus.SUCCEEDED if succeeded else TaskStatus.FAILED,
+│ tests/scenarios/test_scenario_a_local_coding.py
+│ @@ -96,6 +96,16 @@
+│      return output.model_dump(mode="json")
+│
+│
+│ +async def _invoke_async_tool(
+│ +    tool: ToolDefinition, arguments: dict[str, Any]
+│ +) -> dict[str, Any]:
+│ +    assert tool.executor is not None
+│ +    validated = tool.validate_input(arguments)
+│ +    output = tool.validate_output(await tool.executor(validated))
+│ +    assert isinstance(output, BaseModel)
+│ +    return output.model_dump(mode="json")
+│ +
+│ +
+│  def _budget(**overrides: int) -> AgentBudget:
+│      values = {
+│          "max_steps": 5,
+│ tests/scenarios/test_scenario_a_local_coding.py
+│ @@ -408,6 +408,7 @@
+│          repo=repo,
+│          root=root,
+│          read_tool=read_tool,
+│ +        command_tool=command_tool,
+│          tree=tree,
+│          tokens=tokens,
+│          implementation=implementation,
+│ tests/scenarios/test_scenario_a_local_coding.py
+│ @@ -518,38 +518,36 @@
+│      )
+│
+│
+│ -class RunTestsInput(BaseModel):
+│ -    command: tuple[str, ...]
+│ -
+│ -
+│ -class RunTestsOutput(BaseModel):
+│ -    exit_code: int
+│ -
+│ -
+│ -@pytest.mark.xfail(
+│ -    strict=True,
+│ -    reason=(
+│ -        "Integration gap: the fixed-handler restricted worker boundary has no handler "
+│ -        "that executes an approved test command; arbitrary command execution is not "
+│ -        "implemented in src and adding it is outside this scenario-test scope."
+│ -    ),
+│ -)
+│ +@pytest.mark.asyncio
+│  async def test_approved_test_command_runs_in_restricted_worker(tmp_path: Path) -> None:
+│ -    definition = ToolDefinition(
+│ -        name="workspace.run_tests",
+│ -        input_model=RunTestsInput,
+│ -        output_model=RunTestsOutput,
+│ -        execution_boundary=ToolExecutionBoundaryMode.SUBPROCESS,
+│ -        worker_handler_id="yantra.workspace.run_tests",
+│ -        permission_scopes=frozenset({"workspace:test"}),
+│ -        side_effect=SideEffect.UNKNOWN,
+│ -    )
+│ -    boundary = SubprocessExecutionBoundary()
+│ -    result = await boundary.execute(
+│ -        definition,
+│ -        {"command": [*APPROVED_TEST_COMMAND]},
+│ -        invocation_id=uuid4(),
+│ -        timeout_seconds=10.0,
+│ -    )
+│ -    assert result.status is ExecutionResultStatus.SUCCEEDED
+│ -    assert result.value == {"exit_code": 0}
+│ +    repo = tmp_path / "repo"
+│ +    repo.mkdir()
+│ +    (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+│ +    (repo / "test_calc.py").write_text(
+│ +        "from calc import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+│ +        encoding="utf-8",
+│ +    )
+│ +    root = WorkspaceRoot.open(
+│ +        repo, owner_id=uuid4(), limits=WorkspaceLimits(lease_wait_seconds=2.0)
+│ +    )
+│ +    approved_command = ApprovedCommand(
+│ +        command_id="run-tests",
+│ +        executable=os.path.abspath(APPROVED_TEST_COMMAND[0]),
+│ +        execution_class=CommandExecutionClass.RESTRICTED_WORKER,
+│ +        trusted_repository_tooling=True,
+│ +        argv_prefix=APPROVED_TEST_COMMAND[1:],
+│ +        env_allowlist=("PATH", "SYSTEMROOT", "WINDIR", "PYTHONDONTWRITEBYTECODE"),
+│ +        timeout_seconds=30.0,
+│ +    )
+│ +    registry = ToolRegistry()
+│ +    tool = register_command_tool(registry, root, [approved_command])
+│ +
+│ +    assert tool.name == RUN_COMMAND_TOOL_NAME
+│ +    observation = await _invoke_async_tool(tool, {"command_id": "run-tests"})
+│ +
+│ +    assert observation["status"] == CommandObservationStatus.SUCCEEDED.value
+│ +    assert observation["exit_code"] == 0
+│ +    assert observation["stdout_truncated"] is False
+│ +    assert observation["stderr_truncated"] is False
+│ +    assert observation["denial"] is None
+│ +    assert observation["cleanup_confirmed"] is True
+│ tests/scenarios/test_scenario_a_local_coding.py
+│ @@ -381,6 +381,16 @@
+│      read_tool = next(tool for tool in read_tools if tool.name == READ_FILE_TOOL_NAME)
+│      registry = ToolRegistry()
+│      register_workspace_read_tools(registry, root)
+│ +    approved_test_command = ApprovedCommand(
+│ +        command_id="run-tests",
+│ +        executable=os.path.abspath(APPROVED_TEST_COMMAND[0]),
+│ +        execution_class=CommandExecutionClass.RESTRICTED_WORKER,
+│ +        trusted_repository_tooling=True,
+│ +        argv_prefix=APPROVED_TEST_COMMAND[1:],
+│ +        env_allowlist=("PATH", "SYSTEMROOT", "WINDIR", "PYTHONDONTWRITEBYTECODE"),
+│ +        timeout_seconds=30.0,
+│ +    )
+│ +    command_tool = register_command_tool(registry, root, [approved_test_command])
+│
+│      definition = _worker_definition()
+│      tree = DelegationTree(
+│ tests/scenarios/test_scenario_a_local_coding.py
+│ @@ -9,7 +9,6 @@
+│
+│  from __future__ import annotations
+│
+│ -import asyncio
+│  import hashlib
+│  import os
+│  import subprocess
+│ docs/features/filesystem-tools.md
+│ @@ -38,3 +38,64 @@
+│  Proposed.
+│  ## Open questions
+│  Portable safe-open baseline across supported operating systems.
+│ +
+│ +## Approved command execution (`yantra.tools.command_tools`)
+│ +
+│ +Status: implemented as a narrow opt-in tool over one owner-scoped
+│ +`WorkspaceRoot`, and verified on macOS arm64. Windows native workspace
+│ +primitives remain unverified, so the tool is not claimed compatible there.
+│ +
+│ +`ApprovedCommand` is a frozen host configuration record containing a command
+│ +id, an absolute executable path, a fixed argv prefix, optional full-match
+│ +regular-expression patterns for extra arguments, an environment-variable
+│ +allowlist, a timeout, bounded stdout/stderr byte limits and a required
+│ +execution class (`RESTRICTED_WORKER` or `ISOLATED_CODE`). The model never
+│ +supplies the executable, pattern, allowlist, timeout or limits.
+│ +
+│ +`build_command_tool(root, commands, ...)` and `register_command_tool(...)`
+│ +construct/register the single model-facing tool `workspace.run_command`
+│ +(scope `workspace:execute`, side effect `reversible`, risk `high`, owner pinned
+│ +to the root). Its input schema has only `command_id`, optional `extra_args`
+│ +and an optional workspace-relative `cwd`. Construction and import perform no
+│ +filesystem operation, spawn no process and register nothing implicitly.
+│ +
+│ +Behavior:
+│ +
+│ +- Commands execute through an argv vector (`create_subprocess_exec`); no shell
+│ +  is used, so metacharacters such as `;`, `$(...)` and backticks are literal
+│ +  argument bytes (or rejected by the host's argument patterns).
+│ +- `cwd` is validated and resolved through the scoped workspace primitives:
+│ +  traversal, absolute/drive-letter/backslash forms, symlinked components,
+│ +  non-directories and changed roots are denied.
+│ +- The child environment contains only allowlisted variables present in the
+│ +  host environment; every other inherited variable, including seeded secrets,
+│ +  is excluded.
+│ +- Stdout/stderr are read concurrently and capped at the configured byte
+│ +  limits; excess bytes are drained and reported via `stdout_truncated` /
+│ +  `stderr_truncated`, not buffered without bound.
+│ +- A timeout kills the direct child and reports `timed_out` with
+│ +  `cleanup_confirmed`. A non-zero exit code yields `failed`; only exit code 0
+│ +  yields `succeeded`. Output text never determines success.
+│ +- Results include exit code, bounded output, truncation flags, duration,
+│ +  `changed_files` from bounded before/after workspace SHA-256 snapshots, and
+│ +  bounded artifact references from an optional host-supplied
+│ +  `CommandArtifactPort`.
+│ +- Mail-delivery executables (`sendmail`, `mail`, `msmtp`, `mailx`, `exim`, ...)
+│ +  are always rejected. `curl`/`wget` require an explicit
+│ +  `allow_network_executable` host opt-in; the tool grants no network access.
+│ +- `RESTRICTED_WORKER` commands are accepted only when the owner's record sets
+│ +  `trusted_repository_tooling=True`. A subprocess is **not an OS sandbox**; it
+│ +  adds no filesystem, network or credential isolation and descendant cleanup
+│ +  beyond the direct child is not guaranteed.
+│ +- `ISOLATED_CODE` commands are denied fail-closed. Without a verified admission
+│ +  host the denial is `command_isolation_not_admitted`; even with verified
+│ +  admission evidence this module has no verified isolation execution backend
+│ +  wired, so it denies with `command_isolation_unavailable` rather than running
+│ +  the command as a plain subprocess.
+│ +
+│ +Approval: the tool is an ordinary `ToolDefinition` with a workspace-mutation
+│ +side effect and requires the host policy to request approval for its scope
+│ +(for example `PolicyContext(approval_required_scopes={"workspace:execute"})`).
+│ +The composed `ApprovalPreview` shows the validated `command_id`, `extra_args`,
+│ +`cwd` and the computed exact `argv`; the derived `argv` field is not part of
+│ +the model-facing input schema and cannot be supplied by the model.
+│ docs/features/terminal-tools.md
+│ @@ -35,6 +35,12 @@
+│  ## Priority
+│  P1.
+│  ## Implementation status
+│ -Proposed.
+│ +Partially implemented: `yantra.tools.command_tools` provides the opt-in
+│ +`workspace.run_command` tool for host-approved executable allowlists with
+│ +literal argv, workspace-relative cwd checks, environment allowlist, bounded
+│ +output, direct-child timeout cleanup, changed-file reporting, a mail/network
+│ +executable denylist and fail-closed `ISOLATED_CODE` denial. Restricted worker
+│ +subprocesses are not an OS sandbox and no verified isolation execution backend
+│ +is wired yet; see `docs/features/filesystem-tools.md` for details.
+│  ## Open questions
+│  Whether any host-local mode should ever be supported.
+│ src/yantra/tools/command_tools.py
+│ @@ -93,9 +93,9 @@
+│  from yantra.tools.workspace import (
+│      WorkspaceError,
+│      WorkspaceRoot,
+│ -    WorkspaceUnsupportedError,
+│      WorkspaceRootChangedError,
+│      WorkspaceSymlinkRejectedError,
+│ +    WorkspaceUnsupportedError,
+│      normalize_relative_path,
+│  )
+│
+│ src/yantra/tools/command_tools.py
+│ @@ -338,7 +338,9 @@
+│          if not patterns:
+│              raise CommandArgumentRejectedError("command does not accept extra arguments")
+│          if not any(pattern.fullmatch(argument) is not None for pattern in patterns):
+│ -            raise CommandArgumentRejectedError("extra argument does not match the approved patterns")
+│ +            raise CommandArgumentRejectedError(
+│ +                "extra argument does not match the approved patterns"
+│ +            )
+│
+│
+│  def _candidate_argv(command: ApprovedCommand, extra_args: Sequence[str]) -> list[str]:
+Implemented the approved-command tool and converted the Scenario A xfail into a passing functional test. No commit made; `dream_build.md` untouched.
+
+Files changed
+- `src/yantra/tools/command_tools.py` (new): `ApprovedCommand`, execution classes, argument-pattern validation, literal argv execution, workspace-relative `cwd` validation, environment allowlist, bounded stdout/stderr, timeout direct-child kill, changed-file digests, artifact port, denylist, isolation admission handling, `build_command_tool` / `register_command_tool`.
+- `src/yantra/tools/__init__.py`: exports for the new public surface.
+- `tests/unit/test_v1_command_tools.py` (new): 41 tests covering all red-first cases plus approval preview and engine integration.
+- `tests/scenarios/test_scenario_a_local_coding.py`: removed the strict xfail marker; `test_approved_test_command_runs_in_restricted_worker` now uses `workspace.run_command`; the scenario runner's `verify` task also uses the new tool.
+- `docs/features/filesystem-tools.md`: appended approved command tool contract/status.
+- `docs/features/terminal-tools.md`: updated implementation status to partial with scope/limitations.
+
+Verification actually run
+- `uv run ruff check .` — passed
+- `uv run ruff format --check .` — passed (441 files)
+- `uv run pyright` — 0 errors
+- `uv run pytest -q tests/unit -k "command or workspace" tests/scenarios tests/security` — 179 passed, 1 skipped, 3552 deselected (skip: optional `cryptography`)
+- `uv run pytest -q` — 3690 passed, 42 skipped (live PostgreSQL and optional broker/remote extras)
+- Dedicated new test file passed all 41 tests.
+
+Deviations / conservative decisions
+- `ISOLATED_CODE` is always denied fail-closed: it first evaluates `IsolationAdmission`, returning `command_isolation_not_admitted` when evidence is absent/invalid, and returns `command_isolation_unavailable` even with verified admission because no verified isolation execution backend is wired. It never falls back to a plain subprocess.
+- `RESTRICTED_WORKER` requires `trusted_repository_tooling=True` at construction.
+- Tool metadata uses scope `workspace:execute`, `SideEffect.REVERSIBLE`, `ToolRiskLevel.HIGH`; approval is required when host policy sets `approval_required_scopes` (or equivalent grant policy). The approval preview shows validated `command_id`, `extra_args`, `cwd`, and a computed exact `argv` field; the computed field is excluded from the provider schema and rejected in model input.
+- Mail-delivery executables are rejected at construction; `curl`/`wget` require explicit `allow_network_executable=True`.
+- Added observation fields `changed_files_complete`, `cleanup_confirmed`, and `artifact_refs`.
+- Windows `.exe` path validation is implemented, but runtime parity is not claimed: the workspace primitive fails closed there and Windows was not verified.
+- Also updated `docs/features/terminal-tools.md` alongside the requested filesystem tools doc.
+
+LANE NOTES
+- New tool name: `workspace.run_command`; IDs/limits/errors are stable and documented.
+- Scenario A `_Runner.verify` now uses the command tool, so `exit_code` and receipt digests derive from bounded observation output.
+- Pre-existing working-tree changes (`dream_build.md`, `PROGRESS.md`, PDF, `docs/review/`) were left untouched.
+
+session_id: local-c2ef88be04c3f0b5bf5b55ad04be0dd982e95de6eeb198ffcd43578aa98e041c
+EXIT=0

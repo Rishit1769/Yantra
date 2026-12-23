@@ -1,0 +1,367 @@
+ds: lane 'p02-engine-admission-r20261130' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p02-engine-admission-r20261130.md
+│ src/yantra/runtime/engine.py
+│ @@ -11,11 +11,20 @@
+│
+│  from yantra.core.contracts import TokenUsage
+│  from yantra.core.errors import ProviderError, ToolNotFoundError, YantraError
+│ +from yantra.core.identity import Principal
+│  from yantra.core.messages import Message, MessageRole, ToolCall, ToolResult
+│  from yantra.core.states import RunState, validate_transition
+│  from yantra.core.tools_schema import ProviderToolSchema
+│  from yantra.providers.base import GenerationSettings
+│  from yantra.providers.gateway import GatewayResponse, ModelGateway
+│ +from yantra.runtime.admission import (
+│ +    AdmissionDeadlineExceededError,
+│ +    AdmissionError,
+│ +    AdmissionLease,
+│ +    AdmissionRequest,
+│ +    AdmissionScheduler,
+│ +    ResourceVector,
+│ +)
+│  from yantra.runtime.models import (
+│      AgentRunConfig,
+│      AgentRunResult,
+│ tests/unit/test_v1_engine_admission.py
+│ @@ -0,0 +1,316 @@
+│ +"""Focused tests for P02 execution-slice admission in the agent loop.
+│ +
+│ +These tests drive the real engine with injected, deterministic providers. No
+│ +network, filesystem or clock sampling is involved: every wait is an event the
+│ +test controls, so the ordering assertions are reproducible.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import asyncio
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.core.states import RunState
+│ +from yantra.providers.base import FinishReason, ModelRequest, ModelResponse
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.runtime import (
+│ +    AgentExecutionEngine,
+│ +    AgentRunConfig,
+│ +    AgentTerminationReason,
+│ +    CancellationToken,
+│ +)
+│ +from yantra.runtime.admission import (
+│ +    AdmissionLease,
+│ +    AdmissionRequest,
+│ +    AdmissionScheduler,
+│ +    ResourceVector,
+│ +)
+│ +from yantra.tools import ToolRegistry
+│ +
+│ +
+│ +def user_message(text: str) -> Message:
+│ +    return Message(role=MessageRole.USER, content=(TextContent(text=text),))
+│ +
+│ +
+│ +def config_for(
+│ +    marker: str, *, timeout_seconds: float = 30.0, run_id: UUID | None = None
+│ +) -> AgentRunConfig:
+│ +    values: dict[str, object] = {
+│ +        "model": "test/model",
+│ +        "messages": (user_message(marker),),
+│ +        "timeout_seconds": timeout_seconds,
+│ +    }
+│ +    if run_id is not None:
+│ +        values["run_id"] = run_id
+│ +    return AgentRunConfig(**values)  # type: ignore[arg-type]
+│ +
+│ +
+│ +def principal_for(owner_id: UUID) -> Principal:
+│ +    return Principal(
+│ +        owner_id=owner_id,
+│ +        tenant_id=owner_id,
+│ +        instance_id=uuid4(),
+│ +        channel="test-host",
+│ +        policy_ref="policy:test",
+│ +        trust_level=TrustLevel.STANDARD,
+│ +    )
+│ +
+│ +
+│ +def _marker(request: ModelRequest) -> str:
+│ +    for message in request.messages:
+│ +        for content in message.content:
+│ +            if isinstance(content, TextContent):
+│ +                return content.text
+│ +    raise AssertionError("request carried no user text")
+│ +
+│ +
+│ +class KeyedProvider:
+│ +    """Answer immediately, but suspend one chosen marker until released."""
+│ +
+│ +    provider_id = "test"
+│ +    capabilities = ProviderCapabilities(tool_calling=True, token_usage=True, cancellation=True)
+│ +
+│ … omitted 238 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/runtime/engine.py
+│ @@ -129,8 +129,22 @@
+│          approval_ttl_seconds: float = 60.0,
+│          subprocess_boundary: SubprocessExecutionBoundary | None = None,
+│          execution_limits: ExecutionLimits | None = None,
+│ +        admission: AdmissionScheduler | None = None,
+│ +        admission_demand: ResourceVector | None = None,
+│ +        principal: Principal | None = None,
+│      ) -> None:
+│          self.gateway = gateway
+│ +        if admission_demand is not None and admission_demand.is_zero():
+│ +            raise ValueError("admission_demand must reserve at least one resource")
+│ +        if admission_demand is not None and admission is None:
+│ +            raise ValueError("admission_demand requires an admission scheduler")
+│ +        if principal is not None and not isinstance(principal, Principal):
+│ +            raise TypeError("principal must be a host-supplied Principal")
+│ +        self.admission = admission
+│ +        self.admission_demand = admission_demand or ResourceVector(execution=1)
+│ +        # One engine-local principal is reused for calls that do not supply a
+│ +        # trusted host principal, so legacy callers keep working unchanged.
+│ +        self.principal = principal or Principal.local_instance()
+│          self.__execution_authority = ExecutionAuthorizationAuthority()
+│          if isinstance(tools, ToolExecutor):
+│              selected_boundary = subprocess_boundary
+│ src/yantra/runtime/engine.py
+│ @@ -172,13 +172,25 @@
+│          self.approval_ttl_seconds = approval_ttl_seconds
+│
+│      async def run(
+│ -        self, config: AgentRunConfig, *, cancellation: CancellationToken | None = None
+│ +        self,
+│ +        config: AgentRunConfig,
+│ +        *,
+│ +        principal: Principal | None = None,
+│ +        cancellation: CancellationToken | None = None,
+│      ) -> AgentRunResult:
+│ -        return await self._run(config, cancellation)
+│ +        return await self._run(config, cancellation, principal=principal)
+│
+│      async def _run(
+│ -        self, config: AgentRunConfig, cancellation: CancellationToken | None
+│ +        self,
+│ +        config: AgentRunConfig,
+│ +        cancellation: CancellationToken | None,
+│ +        *,
+│ +        principal: Principal | None = None,
+│      ) -> AgentRunResult:
+│ +        scheduler = self.admission
+│ +        active_principal = principal if principal is not None else self.principal
+│ +        if not isinstance(active_principal, Principal):
+│ +            raise TypeError("principal must be a host-supplied Principal")
+│          state = RunState.CREATED
+│          trace: list[ExecutionTraceEntry] = []
+│          steps: list[AgentStep] = []
+│ src/yantra/runtime/engine.py
+│ @@ -246,9 +246,70 @@
+│                  set_state(target, event=event, error_code=error_code)
+│              return target
+│
+│ +        lease: AdmissionLease | None = None
+│ +        active_scheduler = scheduler
+│ +
+│ +        async def acquire_execution_lease() -> None:
+│ +            """Hold one atomic execution lease for the active slice.
+│ +
+│ +            The lease is bound to this run's identity, the trusted host
+│ +            principal and the run deadline, so a queued slice can never
+│ +            outlive the deadline it was admitted under.
+│ +            """
+│ +            nonlocal lease
+│ +            if active_scheduler is None or lease is not None:
+│ +                return
+│ +            loop = asyncio.get_running_loop()
+│ +            if deadline <= loop.time():
+│ +                raise TimeoutError
+│ +            request = AdmissionRequest(
+│ +                task_id=config.run_id,
+│ +                root_id=config.run_id,
+│ +                owner_id=active_principal.owner_id,
+│ +                demand=self.admission_demand,
+│ +                deadline=deadline,
+│ +            )
+│ +            try:
+│ +                granted = await self._await(
+│ +                    lambda: active_scheduler.acquire(request),
+│ +                    cancellation,
+│ +                    deadline=deadline,
+│ +                )
+│ +            except AdmissionDeadlineExceededError as exc:
+│ +                raise TimeoutError(str(exc)) from exc
+│ +            # Cancellation or the deadline may have raced the grant: a lease
+│ +            # that will not be used is released immediately, never leaked.
+│ +            if cancellation is not None and cancellation.is_cancelled:
+│ +                await granted.release()
+│ +                raise _CancellationRequested
+│ +            if deadline <= loop.time():
+│ +                await granted.release()
+│ +                raise TimeoutError
+│ +            lease = granted
+│ +            add_trace("execution_lease_acquired", outcome="granted")
+│ +
+│ +        async def release_execution_lease() -> None:
+│ +            """Drop the active execution lease before an external wait."""
+│ +            nonlocal lease
+│ +            held = lease
+│ +            if held is None:
+│ +                return
+│ +            lease = None
+│ +            add_trace("execution_lease_released", outcome="waiting")
+│ +            settlement = asyncio.ensure_future(held.release())
+│ +            try:
+│ +                await asyncio.shield(settlement)
+│ +            except asyncio.CancelledError:
+│ +                # Bounded shielded settlement: finish the release, then propagate.
+│ +                await asyncio.wait({settlement})
+│ +                raise
+│ +            except AdmissionError as exc:
+│ +                add_trace("execution_lease_release_failed", outcome=exc.code)
+│ +
+│          set_state(RunState.QUEUED, event="run_queued")
+│ -        set_state(RunState.RUNNING, event="run_started")
+│          try:
+│ +            await acquire_execution_lease()
+│ +            set_state(RunState.RUNNING, event="run_started")
+│              for _ in range(config.max_steps):
+│                  if cancellation is not None and cancellation.is_cancelled:
+│                      raise _CancellationRequested
+│ src/yantra/runtime/engine.py
+│ @@ -313,6 +313,8 @@
+│              for _ in range(config.max_steps):
+│                  if cancellation is not None and cancellation.is_cancelled:
+│                      raise _CancellationRequested
+│ +                if deadline <= asyncio.get_running_loop().time():
+│ +                    raise TimeoutError
+│                  if total_usage is not None and config.token_budget is not None:
+│                      if total_usage.total_tokens >= config.token_budget:
+│                          return self._result(
+│ src/yantra/runtime/engine.py
+│ @@ -336,6 +336,7 @@
+│                              "token budget exhausted",
+│                          )
+│                  set_state(RunState.WAITING_FOR_MODEL, event="model_waiting")
+│ +                await release_execution_lease()
+│                  remaining_tokens = None
+│                  if config.token_budget is not None:
+│                      remaining_tokens = (
+│ src/yantra/runtime/engine.py
+│ @@ -359,6 +359,7 @@
+│                      cancellation,
+│                      deadline=deadline,
+│                  )
+│ +                await acquire_execution_lease()
+│                  set_state(RunState.RUNNING, event="model_received")
+│                  response = gateway_result.response
+│                  if response.message.role != MessageRole.ASSISTANT:
+│ src/yantra/runtime/engine.py
+│ @@ -766,11 +766,13 @@
+│                                  ),
+│                              )
+│
+│ +                        await release_execution_lease()
+│                          result = await self._await(
+│                              execute_tool,
+│                              cancellation,
+│                              deadline=deadline,
+│                          )
+│ +                        await acquire_execution_lease()
+│                      tool_results.append(result)
+│                      tool_count += 1
+│                      messages.append(Message(role=MessageRole.TOOL, content=(), tool_result=result))
+│ src/yantra/runtime/engine.py
+│ @@ -138,9 +138,8 @@
+│              raise ValueError("admission_demand must reserve at least one resource")
+│          if admission_demand is not None and admission is None:
+│              raise ValueError("admission_demand requires an admission scheduler")
+│ -        if principal is not None and not isinstance(principal, Principal):
+│ +        if principal is not None and not isinstance(principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise TypeError("principal must be a host-supplied Principal")
+│ -        self.admission = admission
+│          self.admission_demand = admission_demand or ResourceVector(execution=1)
+│          # One engine-local principal is reused for calls that do not supply a
+│          # trusted host principal, so legacy callers keep working unchanged.
+│ src/yantra/runtime/engine.py
+│ @@ -140,6 +140,7 @@
+│              raise ValueError("admission_demand requires an admission scheduler")
+│          if principal is not None and not isinstance(principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise TypeError("principal must be a host-supplied Principal")
+│ +        self.admission = admission
+│          self.admission_demand = admission_demand or ResourceVector(execution=1)
+│          # One engine-local principal is reused for calls that do not supply a
+│          # trusted host principal, so legacy callers keep working unchanged.
+│ src/yantra/runtime/engine.py
+│ @@ -257,7 +257,8 @@
+│              outlive the deadline it was admitted under.
+│              """
+│              nonlocal lease
+│ -            if active_scheduler is None or lease is not None:
+│ +            admitted = active_scheduler
+│ +            if admitted is None or lease is not None:
+│                  return
+│              loop = asyncio.get_running_loop()
+│              if deadline <= loop.time():
+│ @@ -271,7 +272,7 @@
+│              )
+│              try:
+│                  granted = await self._await(
+│ -                    lambda: active_scheduler.acquire(request),
+│ +                    lambda: admitted.acquire(request),
+│                      cancellation,
+│                      deadline=deadline,
+│                  )
+│ src/yantra/runtime/engine.py
+│ @@ -889,6 +889,10 @@
+│                  "provider_error",
+│                  "model gateway execution failed unexpectedly",
+│              )
+│ +        finally:
+│ +            # Every exit path releases the active slice; cancellation during a
+│ +            # wait leaves no reservation behind.
+│ +            await release_execution_lease()
+│
+│      def _schemas(self, config: AgentRunConfig) -> tuple[ProviderToolSchema, ...]:
+│          definitions = self.tool_executor.registry.list()
+│ src/yantra/runtime/engine.py
+│ @@ -971,6 +971,10 @@
+│      ) -> _T:
+│          if cancellation is not None and cancellation.is_cancelled:
+│              raise _CancellationRequested
+│ +        if deadline <= asyncio.get_running_loop().time():
+│ +            # Reject before the operation starts: no callback runs at an
+│ +            # already elapsed deadline.
+│ +            raise TimeoutError
+│
+│          async def within_deadline() -> _T:
+│              remaining = deadline - asyncio.get_running_loop().time()
+│ tests/unit/test_v1_engine_admission.py
+│ @@ -174,8 +174,9 @@
+│      result = await engine.run(config_for("alpha"))
+│
+│      assert result.state == RunState.COMPLETED
+│ -    assert [request.owner_id for request in scheduler.requests] == [owner]
+│ -    assert [request.task_id for request in scheduler.requests] == [result.run_id]
+│ +    # One admission for the opening slice and one to process the response.
+│ +    assert [request.owner_id for request in scheduler.requests] == [owner, owner]
+│ +    assert [request.task_id for request in scheduler.requests] == [result.run_id, result.run_id]
+│      assert scheduler.requests[0].demand == ResourceVector(execution=1)
+│
+│
+│ tests/unit/test_v1_engine_admission.py
+│ @@ -191,7 +191,7 @@
+│      assert first.state == RunState.COMPLETED
+│      assert second.state == RunState.COMPLETED
+│      owners = {request.owner_id for request in scheduler.requests}
+│ -    assert len(scheduler.requests) == 2
+│ +    assert len(scheduler.requests) == 4
+│      assert len(owners) == 1
+│
+│
+
+session_id: local-45ff7da140e2682d42bf41174135e11fb90697315dd9a14de5109821e60e34a2
+ds: lane 'p02-engine-admission-r20261130' run failed (exit 130); next task starts a fresh session
+EXIT=130

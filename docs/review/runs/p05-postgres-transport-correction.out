@@ -1,0 +1,488 @@
+FORCE lane postgres-persistence fresh session (context limit)
+│ infra/persistence-service/src/https-server.ts
+│ @@ -5,8 +5,17 @@
+│   * adds exactly the deployment concerns the transport-neutral handler leaves
+│   * out: TLS termination with a caller-owned key and certificate, a TLS 1.2
+│   * floor, a loopback default, bounded streaming bytes, bounded headers and
+│ - * request time, a connection cap and stable JSON errors. It does not change
+│ - * routing, authentication, payload semantics or the existing body limit.
+│ + * request time, a connection cap, a listener-wide handler admission cap and
+│ + * stable JSON errors. It does not change routing, authentication, payload
+│ + * semantics or the existing body limit.
+│ + *
+│ + * Admission is counted from request start until the handler promise actually
+│ + * settles, not until the response is written or the socket closes. A client
+│ + * timeout or disconnect therefore does not free the slot while a store write
+│ + * is still in flight; excess work is rejected with a stable `503
+│ + * service_overloaded` instead of being queued without bound. Because a
+│ + * timed-out mutation may still commit after the `408`, a timeout means the
+│ + * outcome is unknown: callers must retry idempotently or re-read state.
+│   *
+│   * Nothing is logged. Raw bodies, bearer tokens, credential values and thrown
+│   * exception details are deliberately not written anywhere. Every failure the
+│ @@ -38,8 +47,14 @@
+│  const DEFAULT_MAX_CONNECTIONS = 100;
+│  const DEFAULT_SHUTDOWN_GRACE_MS = 5_000;
+│
+│ +/** Largest delay Node's `setTimeout` accepts; larger values fire immediately. */
+│ +const MAX_TIMER_MS = 2_147_483_647;
+│ +
+│  const JSON_CONTENT_TYPE = "application/json; charset=utf-8";
+│  const INTERNAL_ERROR_MESSAGE = "the persistence service failed to process the request";
+│ +const PAYLOAD_TOO_LARGE_MESSAGE = "the request body exceeds the configured limit";
+│ +const REQUEST_TIMEOUT_MESSAGE = "the request exceeded the configured deadline";
+│ +const OVERLOADED_MESSAGE = "the listener is at its concurrent handler limit";
+│
+│  /** Caller-owned server TLS material. The listener never generates or stores it. */
+│  export interface HttpsServerTlsOptions {
+│ @@ -70,6 +85,11 @@
+│    readonly requestTimeoutMs?: number;
+│    /** Concurrent TCP connection cap; defaults to 100. */
+│    readonly maxConnections?: number;
+│ +  /**
+│ +   * Concurrent handler admission cap; defaults to `maxConnections`. A slot is
+│ +   * held until the handler promise settles, even after a client timeout.
+│ +   */
+│ +  readonly maxConcurrentHandlers?: number;
+│  }
+│
+│  /** A listening HTTPS server plus its teardown handle. */
+│ @@ -80,14 +100,27 @@
+│    readonly origin: string;
+│    readonly tlsMinVersion: typeof TLS_MIN_VERSION;
+│    readonly maxConnections: number;
+│ +  readonly maxConcurrentHandlers: number;
+│    /** Connections currently open, counted from TCP accept to socket close. */
+│    activeConnections(): number;
+│ -  /** Stop accepting, drain idle sockets, then force-close after a grace period. */
+│ +  /** Requests currently admitted and not yet settled. */
+│ +  activeHandlers(): number;
+│ +  /**
+│ +   * Stop accepting, drain idle sockets, then force-close after a grace period.
+│ +   * Concurrent and repeated calls return the same teardown promise.
+│ +   */
+│    close(graceMs?: number): Promise<void>;
+│  }
+│
+│  interface HttpErrorEnvelope {
+│    readonly error: { readonly code: string; readonly message: string };
+│ +}
+│ +
+│ +interface AdmissionController {
+│ +  readonly limit: number;
+│ +  active(): number;
+│ +  tryAcquire(): boolean;
+│ +  release(): void;
+│  }
+│
+│  function errorBody(code: string, message: string): string {
+│ @@ -104,12 +137,32 @@
+│    }
+│  }
+│ … omitted 555 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/https-server.test.mjs
+│ @@ -13,6 +13,7 @@
+│  import { execFileSync } from "node:child_process";
+│  import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+│  import https from "node:https";
+│ +import net from "node:net";
+│  import { tmpdir } from "node:os";
+│  import { join } from "node:path";
+│  import { after, before, describe, it } from "node:test";
+│ infra/persistence-service/tests/https-server.test.mjs
+│ @@ -49,10 +49,36 @@
+│    constructor() {
+│      this.sessions = new Map();
+│      this.calls = 0;
+│ +    this.gate = null;
+│ +    this.entered = null;
+│ +    this.enteredResolve = null;
+│ +    this.gateResolve = null;
+│    }
+│
+│    key(identity, sessionId) {
+│      return `${identity.ownerId}/${identity.tenantId}/${sessionId}`;
+│ +  }
+│ +
+│ +  /** Make the next store call block until `release()` is invoked. */
+│ +  blockNext() {
+│ +    this.entered = new Promise((resolve) => {
+│ +      this.enteredResolve = resolve;
+│ +    });
+│ +    this.gate = new Promise((resolve) => {
+│ +      this.gateResolve = resolve;
+│ +    });
+│ +  }
+│ +
+│ +  release() {
+│ +    if (this.gateResolve !== null) {
+│ +      this.gateResolve();
+│ +      this.gateResolve = null;
+│ +    }
+│ +    this.gate = null;
+│ +  }
+│ +
+│ +  async waitUntilEntered() {
+│ +    await this.entered;
+│    }
+│
+│    async createSession(identity, input) {
+│ @@ -74,6 +100,14 @@
+│
+│    async getSession(identity, sessionId) {
+│      this.calls += 1;
+│ +    const gate = this.gate;
+│ +    if (gate !== null) {
+│ +      if (this.enteredResolve !== null) {
+│ +        this.enteredResolve();
+│ +        this.enteredResolve = null;
+│ +      }
+│ +      await gate;
+│ +    }
+│      const stored = this.sessions.get(this.key(identity, sessionId));
+│      if (stored === undefined) {
+│        throw new NotFoundError();
+│ infra/persistence-service/tests/https-server.test.mjs
+│ @@ -200,6 +200,16 @@
+│    }
+│  }
+│
+│ +async function waitFor(predicate, timeoutMs = 2_000) {
+│ +  const deadline = Date.now() + timeoutMs;
+│ +  while (!predicate()) {
+│ +    if (Date.now() > deadline) {
+│ +      throw new Error("condition was not met within the test deadline");
+│ +    }
+│ +    await new Promise((resolve) => setTimeout(resolve, 5));
+│ +  }
+│ +}
+│ +
+│  /**
+│   * Minimal HTTPS client that trusts the disposable certificate. It resolves on
+│   * the response even if the server closes the socket after a bound violation,
+│ infra/persistence-service/tests/https-server.test.mjs
+│ @@ -386,4 +386,167 @@
+│        assert.equal(store.calls, 0);
+│      });
+│    });
+│ +
+│ +  it("rejects out-of-range timer and admission configuration before binding", async () => {
+│ +    const base = {
+│ +      verifier,
+│ +      store: new FakeStore(),
+│ +      tls: { key: "unused-key", cert: "unused-cert" },
+│ +    };
+│ +    await assert.rejects(
+│ +      startHttpsServer({ ...base, requestTimeoutMs: 2_147_483_648 }),
+│ +      TypeError,
+│ +    );
+│ +    await assert.rejects(startHttpsServer({ ...base, headersTimeoutMs: 0 }), TypeError);
+│ +    await assert.rejects(startHttpsServer({ ...base, maxConcurrentHandlers: 0 }), TypeError);
+│ +  });
+│ +
+│ +  it("rejects an oversized declared body before sending 100 Continue", { skip: skipReason() }, async () => {
+│ +    await withServer({ maxRequestBytes: 64 }, async (server, store) => {
+│ +      let continued = false;
+│ +      const result = await new Promise((resolve, reject) => {
+│ +        const requestUnderTest = https.request(
+│ +          new URL("/v1/sessions", server.origin),
+│ +          {
+│ +            method: "POST",
+│ +            headers: {
+│ +              ...authorization(),
+│ +              "content-length": "4096",
+│ +              expect: "100-continue",
+│ +            },
+│ +            ca: fixture.cert,
+│ +            agent: false,
+│ +          },
+│ +          (response) => {
+│ +            const chunks = [];
+│ +            response.on("data", (chunk) => chunks.push(chunk));
+│ +            response.on("end", () => {
+│ +              resolve({
+│ +                status: response.statusCode,
+│ +                text: Buffer.concat(chunks).toString("utf8"),
+│ +              });
+│ +            });
+│ +            response.on("error", reject);
+│ +          },
+│ +        );
+│ +        requestUnderTest.on("continue", () => {
+│ +          continued = true;
+│ +          requestUnderTest.end();
+│ +        });
+│ +        requestUnderTest.on("error", reject);
+│ +        requestUnderTest.flushHeaders();
+│ +      });
+│ +
+│ +      assert.equal(continued, false);
+│ +      assert.equal(result.status, 413);
+│ +      assert.equal(JSON.parse(result.text).error.code, "payload_too_large");
+│ +      assert.equal(store.calls, 0);
+│ +    });
+│ +  });
+│ +
+│ +  it("caps concurrent handlers with 503 and recovers after a slot releases", { skip: skipReason() }, async () => {
+│ +    await withServer({ maxConcurrentHandlers: 1 }, async (server, store) => {
+│ +      store.blockNext();
+│ +      const first = request(server.origin, {
+│ +        path: `/v1/sessions/${SESSION_ID}`,
+│ +        headers: authorization(),
+│ +      });
+│ +      await store.waitUntilEntered();
+│ +      assert.equal(server.activeHandlers(), 1);
+│ +
+│ +      const overloaded = await request(server.origin, {
+│ +        path: `/v1/sessions/${SESSION_ID}`,
+│ +        headers: authorization(),
+│ +      });
+│ +      assert.equal(overloaded.status, 503);
+│ +      assert.equal(overloaded.json.error.code, "service_overloaded");
+│ +      assert.equal(overloaded.headers["retry-after"], "1");
+│ … omitted 89 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/https-server.test.mjs
+│ @@ -547,6 +547,8 @@
+│
+│      await server.close(20);
+│      assert.equal(server.server.listening, false);
+│ +    await waitFor(() => socket.destroyed);
+│      assert.equal(socket.destroyed, true);
+│ +    assert.equal(server.activeConnections(), 0);
+│    });
+│  });
+│ docs/database/persistence-service.md
+│ @@ -74,10 +74,17 @@
+│  | Headers | 16 KiB, 10 s | `maxHeaderSize` and `headersTimeout`; also bounds the TLS handshake |
+│  | Request time | 30 s | Whole request including handler execution; over-limit is `408 request_timeout` |
+│  | Connections | 100 | `server.maxConnections`; `activeConnections()` reports the live count |
+│ +| Concurrent handlers | 100 (defaults to `maxConnections`) | Listener-wide admission; a slot is held until the handler settles; excess is `503 service_overloaded` with `Retry-After: 1` |
+│
+│ -The listener itself uses the same `{ error: { code, message } }` envelope for transport failures: `payload_too_large` (413), `request_timeout` (408), `bad_request` (400, unparseable HTTP) and `internal_error` (500). Bound violations send `Connection: close`. Aborted or errored requests clear their deadline timer and destroy a response that can no longer be delivered.
+│ +The listener itself uses the same `{ error: { code, message } }` envelope for transport failures: `payload_too_large` (413), `request_timeout` (408), `service_overloaded` (503), `bad_request` (400, unparseable HTTP) and `internal_error` (500). Bound violations send `Connection: close`. Aborted or errored requests clear their deadline timer and destroy a response that can no longer be delivered.
+│
+│ -Nothing is logged: raw bodies, bearer tokens, credential values, peer details and exception messages are never written. `close(graceMs)` stops accepting, closes idle keep-alive sockets, and force-closes remaining connections after the grace period (default 5 s).
+│ +Admission is separate from the TCP connection cap. A request occupies one listener-wide handler slot from admission until the handler promise settles, not until the response is written or the socket closes. If a client times out or disconnects while a store call is still running, that slot remains held; when the cap is full the listener rejects the excess request immediately with `503 service_overloaded` instead of queueing it. A `408 request_timeout` only abandons the response: an in-flight mutation may still commit afterwards, so the outcome is unknown and the caller must retry idempotently, re-read state or reconcile through its idempotency key. Timed-out and aborted body buffers are released rather than retained.
+│ +
+│ +Node answers `Expect: 100-continue` automatically when no `checkContinue` listener is registered. This listener answers it explicitly: an oversized declared `Content-Length` is rejected with `413` before `100 Continue` is sent, so a client is never invited to upload a body the listener will refuse. Other `Expect: 100-continue` requests also pass through listener admission first.
+│ +
+│ +Timeout settings are validated against Node's timer range (maximum `2_147_483_647` ms); an invalid value is rejected with `TypeError` before binding rather than being silently clamped to a 1 ms timer. `close(graceMs)` validates a non-negative grace the same way.
+│ +
+│ +Nothing is logged: raw bodies, bearer tokens, credential values, peer details and exception messages are never written. `close(graceMs)` is concurrent and idempotent — repeated calls await the same teardown — stops accepting, closes idle keep-alive sockets, and force-closes tracked sockets after the grace period (default 5 s). Raw TCP sockets are tracked from accept, so a socket that never completes the TLS handshake is torn down too; the first caller's grace period wins.
+│
+│  ## Authentication and identity
+│
+│ docs/database/persistence-service.md
+│ @@ -152,8 +152,8 @@
+│
+│  - `npm ci` installed 157 packages from the committed lockfile; `npm audit` reported 0 vulnerabilities (all and `--omit=dev`).
+│  - `npm run check` passed: schema valid, client generated, `tsc --noEmit` clean, 25 models / 23 owner-scoped relations / 8 ordering tuples, migration reproducible at sha256 `baa2597c…38946c`, build succeeded.
+│ -- `npm run test` (without a database) passed 31 tests and skipped the one opt-in PostgreSQL test across six suites. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts and generic 500 mapping.
+│ -- The HTTPS suite binds real TLS on a loopback ephemeral port with a disposable self-signed certificate generated at test time and removed afterwards. It covers a configured identity creating and reading a session, denial of a missing identity without touching the store, an over-limit chunked request returning `413`, TLS 1.2 as the reported floor, and clean listener close (subsequent connections refuse).
+│ +- `npm run test` (without a database) passed 37 tests and skipped the one opt-in PostgreSQL test across six suites. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts and generic 500 mapping.
+│ +- The HTTPS suite binds real TLS on a loopback ephemeral port with a disposable self-signed certificate generated at test time and removed afterwards. It covers a configured identity creating and reading a session, denial of a missing identity without touching the store, an over-limit chunked request returning `413`, TLS 1.2 as the reported floor, clean listener close, a `503 service_overloaded` at the handler admission ceiling with recovery after the slot releases, the admission slot staying held after a `408` until a deferred store promise settles, an oversized `Expect: 100-continue` request rejected without `100 Continue`, invalid timer/admission configuration rejected before binding, concurrent idempotent close, and teardown of a socket that never completes the TLS handshake.
+│
+│  No test asserted mTLS/token introspection, deployment-managed certificate rotation, load/throttling, deployment, or Python interop. The live PostgreSQL and loopback TLS paths are covered.
+│
+│ docs/database/persistence-service.md
+│ @@ -162,7 +162,7 @@
+│  1. Extend the live PostgreSQL test to more of the store surface (events across sessions, retention/deletion) as those routes are added.
+│  2. Implement and test the Python client/adapter against the shared storage contract, including owner/tenant propagation and typed error mapping.
+│  3. Add the CAS/transition, effect-journal, memory-search and lease routes through the same authenticated boundary, with idempotent replay and deadlines.
+│ -4. Add real token introspection or mTLS verification, certificate rotation, rate limits and correlation IDs at the deployment edge. The listener already provides TLS 1.2, loopback binding, byte/header/time/connection bounds and graceful close.
+│ +4. Add real token introspection or mTLS verification, certificate rotation, rate limits and correlation IDs at the deployment edge. The listener already provides TLS 1.2, loopback binding, byte/header/time/connection/handler bounds, overload shedding and idempotent graceful close.
+│  5. Publish a versioned OpenAPI/JSON Schema artifact generated from or checked against the TypeScript contracts so cross-language clients share one request/response agreement.
+│  6. Rehearse migration/restore and retention/deletion before claiming any production readiness (dream_build.md 12.7).
+│
+│ docs/database/persistence-service.md
+│ @@ -177,8 +177,8 @@
+│  disposable database to reproduce the opt-in test; it creates fixture records.
+│
+│  The HTTPS listener tests added afterwards do not require a database: without the
+│ -fixture URL the suite reports 31 passed and 1 skipped (32 tests total). With a
+│ -migrated disposable database the expected result is 32 passed; that combination
+│ +fixture URL the suite reports 37 passed and 1 skipped (38 tests total). With a
+│ +migrated disposable database the expected result is 38 passed; that combination
+│  was not re-run in this change. The service still needs a Python client before it
+│  can serve the runtime, and a deployment still owns certificate lifecycle,
+│  verification policy and load balancing.
+│ infra/persistence-service/src/https-server.ts
+│ @@ -574,7 +574,15 @@
+│      };
+│      request.on("aborted", abort);
+│      request.on("error", abort);
+│ -    response.on("close", clearTimer);
+│ +    response.on("close", () => {
+│ +      clearTimer();
+│ +      // A response that closes while its request body is still incomplete can
+│ +      // otherwise keep the slot alive until the peer sends more bytes.
+│ +      if (!request.complete && !request.destroyed) {
+│ +        releaseBuffers();
+│ +        request.destroy();
+│ +      }
+│ +    });
+│
+│      await new Promise<void>((resolve) => {
+│        request.once("end", resolve);
+│ infra/persistence-service/src/https-server.ts
+│ @@ -356,13 +356,18 @@
+│
+│    // Raw TCP sockets are tracked from accept, so teardown also covers sockets
+│    // that never finish the TLS handshake and may not appear in Node's HTTP
+│ -  // connection bookkeeping.
+│ +  // connection bookkeeping. Once close starts, a late accepted socket is
+│ +  // destroyed immediately instead of escaping the teardown set.
+│ +  let closing = false;
+│    const sockets = new Set<Socket>();
+│    server.on("connection", (socket: Socket) => {
+│      sockets.add(socket);
+│      socket.once("close", () => {
+│        sockets.delete(socket);
+│      });
+│ +    if (closing) {
+│ +      socket.destroy();
+│ +    }
+│    });
+│
+│    // `Expect: 100-continue` is answered explicitly: an oversized declared body
+│ infra/persistence-service/src/https-server.ts
+│ @@ -435,6 +435,7 @@
+│      }
+│      // The first caller's grace period wins; concurrent and later callers await
+│      // the same teardown instead of issuing a second `server.close`.
+│ +    closing = true;
+│      closePromise ??= closeListener(server, grace, sockets);
+│      return closePromise;
+│    };
+│ docs/database/persistence-service.md
+│ @@ -114,6 +114,7 @@
+│  | Wrong method on a known route | 405 | `method_not_allowed` |
+│  | Conflicting append (duplicate id, non-next sequence, stale write) | 409 | `conflict` |
+│  | Body over the bound | 413 | `payload_too_large` |
+│ +| Listener handler admission exhausted | 503 | `service_overloaded` |
+│  | Store unreachable/unexpected failure | 503 / 500 | `persistence_unavailable` / `internal_error` |
+│
+│  An unexpected failure returns a generic message; SQL, connection strings and row contents are never surfaced.
+│ infra/persistence-service/tests/https-server.test.mjs
+│ @@ -511,6 +511,45 @@
+│      });
+│    });
+│
+│ +  it("holds the handler slot after a client disconnect until the handler settles", { skip: skipReason() }, async () => {
+│ +    await withServer({ maxConcurrentHandlers: 1 }, async (server, store) => {
+│ +      store.blockNext();
+│ +      const client = https.request(new URL(`/v1/sessions/${SESSION_ID}`, server.origin), {
+│ +        method: "GET",
+│ +        headers: authorization(),
+│ +        ca: fixture.cert,
+│ +        agent: false,
+│ +      });
+│ +      client.on("error", () => {
+│ +        // The deliberate disconnect surfaces as a client error.
+│ +      });
+│ +      client.end();
+│ +      await store.waitUntilEntered();
+│ +      assert.equal(server.activeHandlers(), 1);
+│ +
+│ +      client.destroy();
+│ +      await waitFor(() => server.activeConnections() === 0);
+│ +
+│ +      // The socket is gone but the deferred store promise still owns the slot.
+│ +      assert.equal(server.activeHandlers(), 1);
+│ +      const overloaded = await request(server.origin, {
+│ +        path: `/v1/sessions/${SESSION_ID}`,
+│ +        headers: authorization(),
+│ +      });
+│ +      assert.equal(overloaded.status, 503);
+│ +      assert.equal(overloaded.json.error.code, "service_overloaded");
+│ +
+│ +      store.release();
+│ +      await waitFor(() => server.activeHandlers() === 0);
+│ +
+│ +      const recovered = await request(server.origin, {
+│ +        path: `/v1/sessions/${SESSION_ID}`,
+│ +        headers: authorization(),
+│ +      });
+│ +      assert.equal(recovered.status, 404);
+│ +    });
+│ +  });
+│ +
+│    it("closes concurrently and idempotently with a bounded grace", { skip: skipReason() }, async () => {
+│      const store = new FakeStore();
+│      const server = await startHttpsServer({
+│ docs/database/persistence-service.md
+│ @@ -153,8 +153,8 @@
+│
+│  - `npm ci` installed 157 packages from the committed lockfile; `npm audit` reported 0 vulnerabilities (all and `--omit=dev`).
+│  - `npm run check` passed: schema valid, client generated, `tsc --noEmit` clean, 25 models / 23 owner-scoped relations / 8 ordering tuples, migration reproducible at sha256 `baa2597c…38946c`, build succeeded.
+│ -- `npm run test` (without a database) passed 37 tests and skipped the one opt-in PostgreSQL test across six suites. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts and generic 500 mapping.
+│ -- The HTTPS suite binds real TLS on a loopback ephemeral port with a disposable self-signed certificate generated at test time and removed afterwards. It covers a configured identity creating and reading a session, denial of a missing identity without touching the store, an over-limit chunked request returning `413`, TLS 1.2 as the reported floor, clean listener close, a `503 service_overloaded` at the handler admission ceiling with recovery after the slot releases, the admission slot staying held after a `408` until a deferred store promise settles, an oversized `Expect: 100-continue` request rejected without `100 Continue`, invalid timer/admission configuration rejected before binding, concurrent idempotent close, and teardown of a socket that never completes the TLS handshake.
+│ +- `npm run test` (without a database) passed 38 tests and skipped the one opt-in PostgreSQL test across six suites. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts and generic 500 mapping.
+│ +- The HTTPS suite binds real TLS on a loopback ephemeral port with a disposable self-signed certificate generated at test time and removed afterwards. It covers a configured identity creating and reading a session, denial of a missing identity without touching the store, an over-limit chunked request returning `413`, TLS 1.2 as the reported floor, clean listener close, a `503 service_overloaded` at the handler admission ceiling with recovery after the slot releases, the admission slot staying held after a `408` and after a client disconnect until a deferred store promise settles, an oversized `Expect: 100-continue` request rejected without `100 Continue`, invalid timer/admission configuration rejected before binding, concurrent idempotent close, and teardown of a socket that never completes the TLS handshake.
+│
+│  No test asserted mTLS/token introspection, deployment-managed certificate rotation, load/throttling, deployment, or Python interop. The live PostgreSQL and loopback TLS paths are covered.
+│
+│ docs/database/persistence-service.md
+│ @@ -178,8 +178,8 @@
+│  disposable database to reproduce the opt-in test; it creates fixture records.
+│
+│  The HTTPS listener tests added afterwards do not require a database: without the
+│ -fixture URL the suite reports 37 passed and 1 skipped (38 tests total). With a
+│ -migrated disposable database the expected result is 38 passed; that combination
+│ +fixture URL the suite reports 38 passed and 1 skipped (39 tests total). With a
+│ +migrated disposable database the expected result is 39 passed; that combination
+│  was not re-run in this change. The service still needs a Python client before it
+│  can serve the runtime, and a deployment still owns certificate lifecycle,
+│  verification policy and load balancing.
+│ docs/database/persistence-service.md
+│ @@ -156,7 +156,7 @@
+│  - `npm run test` (without a database) passed 38 tests and skipped the one opt-in PostgreSQL test across six suites. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts and generic 500 mapping.
+│  - The HTTPS suite binds real TLS on a loopback ephemeral port with a disposable self-signed certificate generated at test time and removed afterwards. It covers a configured identity creating and reading a session, denial of a missing identity without touching the store, an over-limit chunked request returning `413`, TLS 1.2 as the reported floor, clean listener close, a `503 service_overloaded` at the handler admission ceiling with recovery after the slot releases, the admission slot staying held after a `408` and after a client disconnect until a deferred store promise settles, an oversized `Expect: 100-continue` request rejected without `100 Continue`, invalid timer/admission configuration rejected before binding, concurrent idempotent close, and teardown of a socket that never completes the TLS handshake.
+│
+│ -No test asserted mTLS/token introspection, deployment-managed certificate rotation, load/throttling, deployment, or Python interop. The live PostgreSQL and loopback TLS paths are covered.
+│ +No test asserted mTLS/token introspection, deployment-managed certificate rotation, sustained throughput/load, deployment, or Python interop. The live PostgreSQL and loopback TLS paths are covered.
+│
+│  ## Required follow-on verification
+│
+Implemented the listener lifecycle corrections. No commit or push was made.
+
+Changed files
+  infra/persistence-service/src/https-server.ts
+    - Added listener-wide handler admission (`maxConcurrentHandlers`, default `maxConnections`) with `activeHandlers()`.
+    - Admission is acquired before body handling and held in `finally` until the handler promise settles, including after 408 timeout or client disconnect.
+    - Excess requests get stable `503 service_overloaded` plus `Retry-After: 1` and `Connection: close`.
+    - Released request-body buffers on timeout, abort, over-limit, and response close.
+    - Added explicit `checkContinue` handling: oversized declared bodies get 413 before `100 Continue`; other continue requests pass admission first.
+    - Made `close()` concurrent/idempotent, validated grace against Node's timer maximum, tracked raw sockets from accept, destroyed pre-handshake sockets at the grace boundary, and destroyed late accepted sockets once closing starts.
+    - Invalid timeout/admission/grace values fail with `TypeError` before binding.
+
+  infra/persistence-service/tests/https-server.test.mjs
+    - Added deferred-store regressions for admission ceiling, 408 timeout, and direct client disconnect, each proving the slot stays held and recovery works after release.
+    - Added tests for oversized `Expect: 100-continue`, invalid timer/admission config, concurrent idempotent close, and pre-handshake socket teardown.
+
+  docs/database/persistence-service.md
+    - Documented admission, overload 503, ambiguous mutation outcomes after 408, buffer release, checkContinue behavior, timer validation, and idempotent/bounded close.
+    - Updated verification counts and test coverage.
+
+Verification actually run
+  cd infra/persistence-service
+  - npm run check: exit 0. Prisma schema valid/generated, tsc --noEmit clean, schema and migration invariants pass, build succeeds. Migration sha256 baa2597c…38946c.
+  - npm test: 39 tests, 38 passed, 0 failed, 1 skipped (opt-in PostgreSQL test without YANTRA_FIXTURE_POSTGRES_URL).
+  - Focused HTTPS suite run 4 consecutive times: 12/12 passed each time.
+  - git diff --check: clean.
+
+Assumptions
+  - Admission is intentionally acquired before body read so slow or half-read requests consume a bounded slot; request timeout limits that exposure.
+  - `service_overloaded` is listener-only and is not added to the transport-neutral handler error class.
+  - The first `close()` caller's grace period wins; later concurrent calls await the same teardown.
+  - Timer values above 2_147_483_647 ms and negative grace are rejected; zero grace is allowed.
+  - A 408 after a store mutation means the outcome is unknown; documentation directs idempotent retry, re-read, or reconciliation.
+
+LANE NOTES
+  - Existing uncommitted listener/docs work from revision 3 was preserved and extended; `index.ts` export change was left intact.
+  - `dream_build.md` was not modified by me; its pre-existing working-tree change remains.
+  - Other unrelated Python/architecture files appeared in the shared working tree during the session; I did not touch them.
+  - No live PostgreSQL or Windows/macOS cross-platform run was performed beyond the macOS arm64, Node 24.20.0 checks above.
+
+session_id: local-8d0e4fe401b28dbedb51b9207d73def9931f1b9d8ef4ebb2f91a9a87f35352e9
+EXIT=0

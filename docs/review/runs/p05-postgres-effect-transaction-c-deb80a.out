@@ -1,0 +1,1066 @@
+FORCE lane postgres-persistence fresh session (context limit)
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -121,6 +121,16 @@
+│    PARTIAL
+│    FAILED
+│    UNKNOWN
+│ +}
+│ +
+│ +// What a bounded piece of trusted executor/provider evidence can prove. Mirrors
+│ +// the Python `EvidenceKind`; acceptance and completion stay distinct.
+│ +enum EffectEvidenceKind {
+│ +  PROVIDER_ACKNOWLEDGED
+│ +  PROVIDER_CONFIRMED
+│ +  PROVIDER_REJECTED
+│ +  PRE_DISPATCH_FAILED
+│ +  DISPATCH_UNCERTAIN
+│  }
+│
+│  enum ReviewState {
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -707,6 +707,8 @@
+│    run      Run             @relation(fields: [runId, ownerId, tenantId], references: [runId, ownerId, tenantId], onDelete: Restrict)
+│    attempts EffectAttempt[]
+│    outboundIntents EffectOutboundIntent[]
+│ +  evidence EffectEvidence[]
+│ +  settlements EffectSettlement[]
+│
+│    @@unique([effectId, ownerId, tenantId])
+│    @@unique([ownerId, idempotencyRef])
+│ infra/persistence-service/prisma/schema.prisma
+│ @@ -766,6 +766,63 @@
+│    @@map("effect_outbound_intent")
+│  }
+│
+│ +/// Host-owned evidence for one effect attempt, written once by the trusted
+│ +/// executor/provider recorder between transactions B and C. Transaction C
+│ +/// re-reads this durable row and never accepts a caller-supplied trust flag.
+│ +/// `evidence_digest` pins the bounded tuple so evidence cannot be re-pointed.
+│ +model EffectEvidence {
+│ +  evidenceId        String             @id @map("evidence_id") @db.Uuid
+│ +  effectId          String             @map("effect_id") @db.Uuid
+│ +  ownerId           String             @map("owner_id") @db.Uuid
+│ +  tenantId          String             @map("tenant_id") @db.Uuid
+│ +  attemptNumber     Int                @map("attempt_number")
+│ +  invocationId      String             @map("invocation_id") @db.Uuid
+│ +  kind              EffectEvidenceKind @map("kind")
+│ +  evidenceRef       String             @map("evidence_ref")
+│ +  evidenceDigest    String             @map("evidence_digest")
+│ +  providerReference String?            @map("provider_reference")
+│ +  observedAt        DateTime           @map("observed_at") @db.Timestamptz(6)
+│ +  recorderRef       String             @map("recorder_ref")
+│ +  recordedAt        DateTime           @default(now()) @map("recorded_at") @db.Timestamptz(6)
+│ +
+│ +  effect      Effect            @relation(fields: [effectId, ownerId, tenantId], references: [effectId, ownerId, tenantId], onDelete: Cascade)
+│ +  settlements EffectSettlement[]
+│ +
+│ +  @@unique([effectId, attemptNumber])
+│ +  @@unique([evidenceId, ownerId, tenantId])
+│ +  @@index([ownerId, tenantId, kind])
+│ +  @@map("effect_evidence")
+│ +}
+│ +
+│ +/// One committed settlement receipt for one effect attempt (transaction C).
+│ +/// `request_digest` makes a byte-identical retry return the committed result
+│ +/// and any changed receipt/claim/cursor a typed conflict; the unique attempt
+│ +/// tuple means an attempt can never be settled twice.
+│ +model EffectSettlement {
+│ +  settlementId    String       @id @map("settlement_id") @db.Uuid
+│ +  effectId        String       @map("effect_id") @db.Uuid
+│ +  ownerId         String       @map("owner_id") @db.Uuid
+│ +  tenantId        String       @map("tenant_id") @db.Uuid
+│ +  attemptNumber   Int          @map("attempt_number")
+│ +  invocationId    String       @map("invocation_id") @db.Uuid
+│ +  claimDigest     String       @map("claim_digest")
+│ +  outcome         ReceiptState @map("outcome")
+│ +  evidenceId      String       @map("evidence_id") @db.Uuid
+│ +  receiptDigest   String       @map("receipt_digest")
+│ +  requestDigest   String       @map("request_digest")
+│ +  eventSequence   Int          @map("event_sequence")
+│ +  cursor          Int          @default(0) @map("cursor")
+│ +  settledAt       DateTime     @map("settled_at") @db.Timestamptz(6)
+│ +  createdAt       DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+│ +
+│ +  effect   Effect         @relation(fields: [effectId, ownerId, tenantId], references: [effectId, ownerId, tenantId], onDelete: Cascade)
+│ +  evidence EffectEvidence @relation(fields: [evidenceId, ownerId, tenantId], references: [evidenceId, ownerId, tenantId], onDelete: Restrict)
+│ +
+│ +  @@unique([effectId, attemptNumber])
+│ +  @@index([ownerId, createdAt])
+│ +  @@map("effect_settlement")
+│ +}
+│ +
+│  /// Continuation state for a batched external response: which proposal position
+│  /// is next and whether a pending approval still blocks progress.
+│  model BatchContinuation {
+│ /private/tmp/yantra_delta.py
+│ @@ -0,0 +1,24 @@
+│ +import re, glob, collections
+│ +
+│ +root = "/Users/rishitsingh/Coding /Yantra/infra/persistence-service"
+│ +
+│ +
+│ +def split_stmts(src):
+│ +    no_comments = re.sub(r"^\s*--.*$", "", src, flags=re.M)
+│ +    return [re.sub(r"\s+", " ", s).strip() for s in no_comments.split(";") if s.strip()]
+│ +
+│ +
+│ +union = []
+│ +for p in sorted(glob.glob(root + "/prisma/migrations/*/migration.sql")):
+│ +    union += split_stmts(open(p).read())
+│ +full = split_stmts(open("/tmp/yantra_full_diff.sql").read())
+│ +u = collections.Counter(union)
+│ +f = collections.Counter(full)
+│ +delta = list((f - u).elements())
+│ +print("union", len(union), "full", len(full), "delta", len(delta))
+│ +for d in delta:
+│ +    print("---\n" + d + ";")
+│ +extra = list((u - f).elements())
+│ +print("in union not full:", len(extra))
+│ +for d in extra[:5]:
+│ +    print("EXTRA:", d[:160])
+│ infra/persistence-service/prisma/migrations/20261202050000_effect_settlement/migration.sql
+│ @@ -0,0 +1,74 @@
+│ +-- Additive durable evidence and settlement tables for effect transaction C.
+│ +--
+│ +-- `effect_evidence` is written once by the host-owned recorder after the
+│ +-- external boundary; `effect_settlement` records the committed receipt, event
+│ +-- sequence and batch cursor. The unique (effect_id, attempt_number) tuples make
+│ +-- evidence write-once and settlement exactly-once. No existing table, column or
+│ +-- enum is altered; the frozen `20261202000000_init` migration is untouched.
+│ +
+│ +-- CreateEnum
+│ +CREATE TYPE "EffectEvidenceKind" AS ENUM ('PROVIDER_ACKNOWLEDGED', 'PROVIDER_CONFIRMED', 'PROVIDER_REJECTED', 'PRE_DISPATCH_FAILED', 'DISPATCH_UNCERTAIN');
+│ +
+│ +-- CreateTable
+│ +CREATE TABLE "effect_evidence" (
+│ +    "evidence_id" UUID NOT NULL,
+│ +    "effect_id" UUID NOT NULL,
+│ +    "owner_id" UUID NOT NULL,
+│ +    "tenant_id" UUID NOT NULL,
+│ +    "attempt_number" INTEGER NOT NULL,
+│ +    "invocation_id" UUID NOT NULL,
+│ +    "kind" "EffectEvidenceKind" NOT NULL,
+│ +    "evidence_ref" TEXT NOT NULL,
+│ +    "evidence_digest" TEXT NOT NULL,
+│ +    "provider_reference" TEXT,
+│ +    "observed_at" TIMESTAMPTZ(6) NOT NULL,
+│ +    "recorder_ref" TEXT NOT NULL,
+│ +    "recorded_at" TIMESTAMPTZ(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+│ +
+│ +    CONSTRAINT "effect_evidence_pkey" PRIMARY KEY ("evidence_id")
+│ +);
+│ +
+│ +-- CreateTable
+│ +CREATE TABLE "effect_settlement" (
+│ +    "settlement_id" UUID NOT NULL,
+│ +    "effect_id" UUID NOT NULL,
+│ +    "owner_id" UUID NOT NULL,
+│ +    "tenant_id" UUID NOT NULL,
+│ +    "attempt_number" INTEGER NOT NULL,
+│ +    "invocation_id" UUID NOT NULL,
+│ +    "claim_digest" TEXT NOT NULL,
+│ +    "outcome" "ReceiptState" NOT NULL,
+│ +    "evidence_id" UUID NOT NULL,
+│ +    "receipt_digest" TEXT NOT NULL,
+│ +    "request_digest" TEXT NOT NULL,
+│ +    "event_sequence" INTEGER NOT NULL,
+│ +    "cursor" INTEGER NOT NULL DEFAULT 0,
+│ +    "settled_at" TIMESTAMPTZ(6) NOT NULL,
+│ +    "created_at" TIMESTAMPTZ(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+│ +
+│ +    CONSTRAINT "effect_settlement_pkey" PRIMARY KEY ("settlement_id")
+│ +);
+│ +
+│ +-- CreateIndex
+│ +CREATE INDEX "effect_evidence_owner_id_tenant_id_kind_idx" ON "effect_evidence"("owner_id", "tenant_id", "kind");
+│ +
+│ +-- CreateIndex
+│ +CREATE UNIQUE INDEX "effect_evidence_effect_id_attempt_number_key" ON "effect_evidence"("effect_id", "attempt_number");
+│ +
+│ +-- CreateIndex
+│ +CREATE UNIQUE INDEX "effect_evidence_evidence_id_owner_id_tenant_id_key" ON "effect_evidence"("evidence_id", "owner_id", "tenant_id");
+│ +
+│ +-- CreateIndex
+│ +CREATE INDEX "effect_settlement_owner_id_created_at_idx" ON "effect_settlement"("owner_id", "created_at");
+│ +
+│ +-- CreateIndex
+│ +CREATE UNIQUE INDEX "effect_settlement_effect_id_attempt_number_key" ON "effect_settlement"("effect_id", "attempt_number");
+│ +
+│ +-- AddForeignKey
+│ +ALTER TABLE "effect_evidence" ADD CONSTRAINT "effect_evidence_effect_id_owner_id_tenant_id_fkey" FOREIGN KEY ("effect_id", "owner_id", "tenant_id") REFERENCES "effect"("effect_id", "owner_id", "tenant_id") ON DELETE CASCADE ON UPDATE CASCADE;
+│ +
+│ +-- AddForeignKey
+│ +ALTER TABLE "effect_settlement" ADD CONSTRAINT "effect_settlement_effect_id_owner_id_tenant_id_fkey" FOREIGN KEY ("effect_id", "owner_id", "tenant_id") REFERENCES "effect"("effect_id", "owner_id", "tenant_id") ON DELETE CASCADE ON UPDATE CASCADE;
+│ +
+│ +-- AddForeignKey
+│ +ALTER TABLE "effect_settlement" ADD CONSTRAINT "effect_settlement_evidence_id_owner_id_tenant_id_fkey" FOREIGN KEY ("evidence_id", "owner_id", "tenant_id") REFERENCES "effect_evidence"("evidence_id", "owner_id", "tenant_id") ON DELETE RESTRICT ON UPDATE CASCADE;
+│ infra/persistence-service/src/contracts.ts
+│ @@ -1509,6 +1509,403 @@
+│    };
+│  }
+│
+│ +/**
+│ + * Durable effect-journal transaction C (dream_build.md 12.5, 13.4).
+│ + *
+│ + * Transaction B committed the exact outbound intent but proved nothing about the
+│ + * external effect. Transaction C is the receipt commit after the boundary: it
+│ + * re-reads the persisted B intent, requires durable host-owned evidence, and
+│ + * atomically stores the minimal receipt, attempt/effect settlement, one ordered
+│ + * event and the batch cursor/CAS. A byte-identical retry returns the committed
+│ + * result; a distinct disposition for the same attempt is a conflict. Unknown is
+│ + * never advanced. No external call, executor, retry or HTTP route lives here.
+│ + */
+│ +export const EFFECT_EVIDENCE_SCHEMA_VERSION = "yantra.effect-evidence.v1" as const;
+│ +export const EFFECT_SETTLEMENT_SCHEMA_VERSION = "yantra.effect-settlement.v1" as const;
+│ +export const EFFECT_SETTLED_EVENT_TYPE = "effect.settled" as const;
+│ +
+│ +/** What a bounded receipt can prove; acceptance is not confirmation. */
+│ +export const EFFECT_EVIDENCE_KINDS = [
+│ +  "provider_acknowledged",
+│ +  "provider_confirmed",
+│ +  "provider_rejected",
+│ +  "pre_dispatch_failed",
+│ +  "dispatch_uncertain",
+│ +] as const;
+│ +export type EffectEvidenceKind = (typeof EFFECT_EVIDENCE_KINDS)[number];
+│ +
+│ +/** Distinct settlement dispositions from dream_build.md 12.5. */
+│ +export const EFFECT_OUTCOMES = ["accepted", "confirmed", "partial", "failed", "unknown"] as const;
+│ +export type EffectOutcome = (typeof EFFECT_OUTCOMES)[number];
+│ +
+│ +/** Bounded reason an outcome remains unknown and requires reconciliation. */
+│ +export const EFFECT_UNCERTAINTY_REASONS = [
+│ +  "outbound_acceptance_unknown",
+│ +  "receipt_not_recorded",
+│ +  "reconciliation_unavailable",
+│ +  "fence_lost_during_dispatch",
+│ +] as const;
+│ +export type EffectUncertaintyReason = (typeof EFFECT_UNCERTAINTY_REASONS)[number];
+│ +
+│ +/** Direct port of the Python `_OUTCOME_EVIDENCE` table. */
+│ +export const EFFECT_OUTCOME_EVIDENCE: Readonly<Record<EffectOutcome, readonly EffectEvidenceKind[]>> =
+│ +  Object.freeze({
+│ +    accepted: ["provider_acknowledged"],
+│ +    confirmed: ["provider_confirmed"],
+│ +    partial: ["provider_acknowledged", "provider_confirmed"],
+│ +    failed: ["pre_dispatch_failed", "provider_rejected"],
+│ +    unknown: ["dispatch_uncertain"],
+│ +  });
+│ +
+│ +/** The stored enum label for each wire outcome; never caller-chosen. */
+│ +export const EFFECT_OUTCOME_EFFECT_STATE: Readonly<
+│ +  Record<EffectOutcome, "ACCEPTED" | "CONFIRMED" | "PARTIAL" | "FAILED" | "UNKNOWN">
+│ +> = Object.freeze({
+│ +  accepted: "ACCEPTED",
+│ +  confirmed: "CONFIRMED",
+│ +  partial: "PARTIAL",
+│ +  failed: "FAILED",
+│ +  unknown: "UNKNOWN",
+│ +});
+│ +
+│ +const PROVIDER_REFERENCE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$/;
+│ +
+│ +/**
+│ + * Host-owned input for one piece of durable effect evidence. Only the host
+│ + * process can call the recorder; the store derives the canonical digest itself,
+│ + * so a caller can neither invent a trust flag nor re-point an evidence row.
+│ + */
+│ +export interface RecordEffectEvidenceInput {
+│ +  readonly effectId: string;
+│ +  readonly attemptNumber: number;
+│ +  readonly invocationId: string;
+│ +  readonly kind: EffectEvidenceKind;
+│ +  /** Bounded scheme-prefixed reference; never raw provider payload. */
+│ +  readonly evidenceRef: string;
+│ +  readonly providerReference?: string;
+│ +  readonly observedAt: string;
+│ … omitted 325 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -28,6 +28,7 @@
+│    ToolExecutionStatus as DbToolExecutionStatus,
+│  } from "../prisma/generated/enums.js";
+│  import { EffectState as DbEffectState } from "../prisma/generated/enums.js";
+│ +import { EffectEvidenceKind as DbEffectEvidenceKind } from "../prisma/generated/enums.js";
+│  import type {
+│    AcquireWorkerLeaseInput,
+│    AppendEventInput,
+│ @@ -36,16 +37,22 @@
+│    CreateRunInput,
+│    CreateSessionInput,
+│    EffectClaimBinding,
+│ +  EffectEvidenceKind,
+│ +  EffectOutcome,
+│    ExecutionOutcome,
+│    MessageRole,
+│    ProvenanceSource,
+│ +  RecordEffectEvidenceInput,
+│    RecordExecutionOutcomeInput,
+│    RedeemEffectClaimInput,
+│    RunState,
+│    RunTransitionInput,
+│    RunTransitionResult,
+│ +  SettleEffectAttemptInput,
+│    StoredAuthorizedEffectAttempt,
+│    StoredCheckpoint,
+│ +  StoredEffectEvidence,
+│ +  StoredEffectSettlement,
+│    StoredEvent,
+│    StoredExecutionOutcome,
+│    StoredMessage,
+│ @@ -59,16 +66,24 @@
+│  } from "./contracts.js";
+│  import {
+│    EFFECT_AUTHORIZED_EVENT_TYPE,
+│ +  EFFECT_OUTCOME_EFFECT_STATE,
+│ +  EFFECT_OUTCOME_EVIDENCE,
+│    EFFECT_REDEEMED_EVENT_TYPE,
+│ +  EFFECT_SETTLED_EVENT_TYPE,
+│    MAX_EFFECT_CLAIM_SECONDS,
+│    RUN_STATES,
+│    effectClaimDigest,
+│ +  effectEvidenceDigest,
+│    effectOutboundIntentDigest,
+│ +  effectSettlementReceiptDigest,
+│ +  effectSettlementRequestDigest,
+│    executionEvidenceDigest,
+│    executionOutcomeDigest,
+│    isTerminalRunState,
+│    parseAuthorizeEffectAttempt,
+│ +  parseRecordEffectEvidence,
+│    parseRedeemEffectClaim,
+│ +  parseSettleEffectAttempt,
+│    runTransitionDigest,
+│  } from "./contracts.js";
+│  import {
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -118,6 +118,47 @@
+│    unknown: DbToolExecutionStatus.UNKNOWN,
+│  };
+│
+│ +/** Wire settlement dispositions map to the stored ReceiptState/EffectState. */
+│ +const EFFECT_OUTCOME_TO_DB_STATE: Record<EffectOutcome, DbEffectState> = {
+│ +  accepted: DbEffectState.ACCEPTED,
+│ +  confirmed: DbEffectState.CONFIRMED,
+│ +  partial: DbEffectState.PARTIAL,
+│ +  failed: DbEffectState.FAILED,
+│ +  unknown: DbEffectState.UNKNOWN,
+│ +};
+│ +
+│ +const EFFECT_OUTCOME_TO_RECEIPT: Record<EffectOutcome, DbReceiptState> = {
+│ +  accepted: DbReceiptState.ACCEPTED,
+│ +  confirmed: DbReceiptState.CONFIRMED,
+│ +  partial: DbReceiptState.PARTIAL,
+│ +  failed: DbReceiptState.FAILED,
+│ +  unknown: DbReceiptState.UNKNOWN,
+│ +};
+│ +
+│ +const DB_RECEIPT_TO_EFFECT_OUTCOME: Record<DbReceiptState, EffectOutcome> = {
+│ +  ACCEPTED: "accepted",
+│ +  CONFIRMED: "confirmed",
+│ +  PARTIAL: "partial",
+│ +  FAILED: "failed",
+│ +  UNKNOWN: "unknown",
+│ +};
+│ +
+│ +const EFFECT_EVIDENCE_TO_DB: Record<EffectEvidenceKind, DbEffectEvidenceKind> = {
+│ +  provider_acknowledged: DbEffectEvidenceKind.PROVIDER_ACKNOWLEDGED,
+│ +  provider_confirmed: DbEffectEvidenceKind.PROVIDER_CONFIRMED,
+│ +  provider_rejected: DbEffectEvidenceKind.PROVIDER_REJECTED,
+│ +  pre_dispatch_failed: DbEffectEvidenceKind.PRE_DISPATCH_FAILED,
+│ +  dispatch_uncertain: DbEffectEvidenceKind.DISPATCH_UNCERTAIN,
+│ +};
+│ +
+│ +const DB_EFFECT_EVIDENCE_TO_WIRE: Record<DbEffectEvidenceKind, EffectEvidenceKind> = {
+│ +  PROVIDER_ACKNOWLEDGED: "provider_acknowledged",
+│ +  PROVIDER_CONFIRMED: "provider_confirmed",
+│ +  PROVIDER_REJECTED: "provider_rejected",
+│ +  PRE_DISPATCH_FAILED: "pre_dispatch_failed",
+│ +  DISPATCH_UNCERTAIN: "dispatch_uncertain",
+│ +};
+│ +
+│  const OUTCOME_TO_INVOCATION: Record<ExecutionOutcome, DbInvocationOutcome> = {
+│    succeeded: DbInvocationOutcome.SUCCEEDED,
+│    failed: DbInvocationOutcome.FAILED,
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -1845,6 +1845,633 @@
+│      });
+│    }
+│
+│ +  /**
+│ +   * Record one write-once piece of host-owned evidence for a redeemed effect
+│ +   * attempt (between transactions B and C).
+│ +   *
+│ +   * This is a host-only seam: it is absent from the `PersistenceStore`
+│ +   * interface, the HTTP handler and the route table, so no transport can mint
+│ +   * evidence. The store derives the canonical evidence digest itself; a caller
+│ +   * cannot supply a digest or a trust flag. Evidence is refused unless the
+│ +   * effect is `IN_PROGRESS`, the attempt is the current redeemed attempt with a
+│ +   * committed outbound intent, and the observation instant lies between that
+│ +   * intent and the database clock read after the locks. A second evidence row
+│ +   * for the same attempt is a conflict.
+│ +   */
+│ +  async recordEffectEvidence(
+│ +    identity: WorkloadIdentity,
+│ +    input: RecordEffectEvidenceInput,
+│ +  ): Promise<StoredEffectEvidence> {
+│ +    const parsed = parseRecordEffectEvidence(input);
+│ +    return this.write("effect evidence", async (tx) => {
+│ +      const effects = await tx.$queryRaw<
+│ +        Array<{
+│ +          run_id: string;
+│ +          state: string;
+│ +          current_attempt: number;
+│ +          proposal_digest: string;
+│ +        }>
+│ +      >`
+│ +        SELECT "run_id"::text AS "run_id", "state"::text AS "state",
+│ +               "current_attempt", "proposal_digest"
+│ +        FROM "effect"
+│ +        WHERE "effect_id" = ${parsed.effectId}::uuid
+│ +          AND "owner_id" = ${identity.ownerId}::uuid
+│ +          AND "tenant_id" = ${identity.tenantId}::uuid
+│ +        FOR UPDATE
+│ +      `;
+│ +      const effect = effects[0];
+│ +      if (effect === undefined) {
+│ +        throw new NotFoundError();
+│ +      }
+│ +      if (
+│ +        String(effect.state).toUpperCase() !== DbEffectState.IN_PROGRESS ||
+│ +        effect.current_attempt !== parsed.attemptNumber
+│ +      ) {
+│ +        throw new ConflictError("effect state conflict");
+│ +      }
+│ +
+│ +      const attempts = await tx.$queryRaw<
+│ +        Array<{ invocation_id: string; dispatched_at: Date | null; outcome: string | null }>
+│ +      >`
+│ +        SELECT "invocation_id"::text AS "invocation_id", "dispatched_at",
+│ +               "outcome"::text AS "outcome"
+│ +        FROM "effect_attempt"
+│ +        WHERE "effect_id" = ${parsed.effectId}::uuid
+│ +          AND "attempt_number" = ${parsed.attemptNumber}
+│ +          AND "owner_id" = ${identity.ownerId}::uuid
+│ +          AND "tenant_id" = ${identity.tenantId}::uuid
+│ +        FOR UPDATE
+│ +      `;
+│ +      const attempt = attempts[0];
+│ +      if (attempt === undefined) {
+│ +        throw new NotFoundError();
+│ +      }
+│ +      if (attempt.invocation_id !== parsed.invocationId) {
+│ +        throw new ConflictError("the evidence invocation does not own this attempt");
+│ +      }
+│ +      if (attempt.dispatched_at === null) {
+│ +        throw new ConflictError("effect evidence requires a redeemed claim");
+│ +      }
+│ +      if (attempt.outcome !== null) {
+│ +        throw new ConflictError("the attempt is already settled");
+│ +      }
+│ +
+│ +      const intents = await tx.$queryRaw<Array<{ invocation_id: string; created_at: Date }>>`
+│ +        SELECT "invocation_id"::text AS "invocation_id", "created_at"
+│ +        FROM "effect_outbound_intent"
+│ … omitted 555 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -37,6 +37,7 @@
+│    CreateRunInput,
+│    CreateSessionInput,
+│    EffectClaimBinding,
+│ +  EffectBatchContinuationInput,
+│    EffectEvidenceKind,
+│    EffectOutcome,
+│    ExecutionOutcome,
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -2193,12 +2193,12 @@
+│          throw new ConflictError("the evidence invocation does not match the settlement");
+│        }
+│        const storedKind = String(evidenceRow.kind).toUpperCase();
+│ -      if (!Object.hasOwn(DB_EFFECT_EVIDENCE_TO_WIRE, storedKind)) {
+│ +      const evidenceKind = Object.hasOwn(DB_EFFECT_EVIDENCE_TO_WIRE, storedKind)
+│ +        ? DB_EFFECT_EVIDENCE_TO_WIRE[storedKind as DbEffectEvidenceKind]
+│ +        : undefined;
+│ +      if (evidenceKind === undefined) {
+│          throw new PersistenceUnavailableError("the stored effect evidence kind is invalid");
+│        }
+│ -      const evidenceKind = DB_EFFECT_EVIDENCE_TO_WIRE[
+│ -        storedKind as DbEffectEvidenceKind
+│ -      ];
+│        if (!EFFECT_OUTCOME_EVIDENCE[parsed.outcome].includes(evidenceKind)) {
+│          throw new ConflictError("the stored evidence does not support the requested outcome");
+│        }
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -2258,11 +2258,12 @@
+│        const existing = settlements[0];
+│        if (existing !== undefined) {
+│          const storedOutcomeLabel = String(existing.outcome).toUpperCase();
+│ -        if (!Object.hasOwn(DB_RECEIPT_TO_EFFECT_OUTCOME, storedOutcomeLabel)) {
+│ +        const storedOutcome = Object.hasOwn(DB_RECEIPT_TO_EFFECT_OUTCOME, storedOutcomeLabel)
+│ +          ? DB_RECEIPT_TO_EFFECT_OUTCOME[storedOutcomeLabel as DbReceiptState]
+│ +          : undefined;
+│ +        if (storedOutcome === undefined) {
+│            throw new PersistenceUnavailableError("the stored settlement outcome is invalid");
+│          }
+│ -        const storedOutcome =
+│ -          DB_RECEIPT_TO_EFFECT_OUTCOME[storedOutcomeLabel as DbReceiptState];
+│          const storedReceiptDigest = effectSettlementReceiptDigest({
+│            effectId: parsed.effectId,
+│            invocationId: parsed.invocationId,
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -2819,6 +2819,139 @@
+│    };
+│  }
+│
+│ +/** Read the committed batch position for a run without changing it. */
+│ +async function readCommittedBatchCursor(
+│ +  tx: Transaction,
+│ +  identity: WorkloadIdentity,
+│ +  runId: string,
+│ +): Promise<number> {
+│ +  const rows = await tx.$queryRaw<Array<{ next_position: number }>>`
+│ +    SELECT "next_position"
+│ +    FROM "batch_continuation"
+│ +    WHERE "run_id" = ${runId}::uuid
+│ +      AND "owner_id" = ${identity.ownerId}::uuid
+│ +      AND "tenant_id" = ${identity.tenantId}::uuid
+│ +  `;
+│ +  if (rows.length > 1) {
+│ +    throw new PersistenceUnavailableError("ambiguous batch continuation for this run");
+│ +  }
+│ +  return rows[0]?.next_position ?? 0;
+│ +}
+│ +
+│ +function storedProposalDigests(value: Prisma.JsonValue): readonly string[] | null {
+│ +  const decoded = typeof value === "string" ? (JSON.parse(value) as unknown) : value;
+│ +  if (!Array.isArray(decoded)) {
+│ +    return null;
+│ +  }
+│ +  return decoded.every((item) => typeof item === "string") ? (decoded as string[]) : null;
+│ +}
+│ +
+│ +/**
+│ + * Consume exactly one batch slot bound to the settled effect's proposal.
+│ + *
+│ + * The cursor may move only from its committed position to the next one, and the
+│ + * proposal digest recorded at the prior position must equal the proposal digest
+│ + * of the effect actually settled. A jump, a repeated position, a different
+│ + * batch or a digest for a different proposal is a typed conflict.
+│ + */
+│ +async function advanceBatchContinuation(
+│ +  tx: Transaction,
+│ +  identity: WorkloadIdentity,
+│ +  continuation: EffectBatchContinuationInput,
+│ +  effectRunId: string,
+│ +  settledProposalDigest: string,
+│ +  now: Date,
+│ +): Promise<number> {
+│ +  if (continuation.runId !== effectRunId) {
+│ +    throw new ForbiddenError(
+│ +      "effect_denied",
+│ +      "the batch continuation belongs to a different run",
+│ +    );
+│ +  }
+│ +  const rows = await tx.$queryRaw<
+│ +    Array<{
+│ +      continuation_id: string;
+│ +      response_digest: string;
+│ +      proposal_list: Prisma.JsonValue;
+│ +      next_position: number;
+│ +    }>
+│ +  >`
+│ +    SELECT "continuation_id"::text AS "continuation_id", "response_digest",
+│ +           "proposal_list", "next_position"
+│ +    FROM "batch_continuation"
+│ +    WHERE "run_id" = ${continuation.runId}::uuid
+│ +      AND "owner_id" = ${identity.ownerId}::uuid
+│ +      AND "tenant_id" = ${identity.tenantId}::uuid
+│ +    FOR UPDATE
+│ +  `;
+│ +  if (rows.length > 1) {
+│ +    throw new PersistenceUnavailableError("ambiguous batch continuation for this run");
+│ +  }
+│ +  const prior = rows[0];
+│ +  let priorPosition = 0;
+│ +  if (prior !== undefined) {
+│ +    if (prior.response_digest !== continuation.responseDigest) {
+│ +      throw new ConflictError("the batch continuation does not match the recorded batch");
+│ +    }
+│ +    const storedDigests = storedProposalDigests(prior.proposal_list);
+│ … omitted 61 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/index.ts
+│ @@ -24,8 +24,16 @@
+│    EFFECT_AUTHORIZATION_SCHEMA_VERSION,
+│    EFFECT_AUTHORIZED_EVENT_TYPE,
+│    EFFECT_CLAIM_SCHEMA_VERSION,
+│ +  EFFECT_EVIDENCE_KINDS,
+│ +  EFFECT_EVIDENCE_SCHEMA_VERSION,
+│ +  EFFECT_OUTCOMES,
+│ +  EFFECT_OUTCOME_EFFECT_STATE,
+│ +  EFFECT_OUTCOME_EVIDENCE,
+│    EFFECT_OUTBOUND_INTENT_SCHEMA_VERSION,
+│    EFFECT_REDEEMED_EVENT_TYPE,
+│ +  EFFECT_SETTLED_EVENT_TYPE,
+│ +  EFFECT_SETTLEMENT_SCHEMA_VERSION,
+│ +  EFFECT_UNCERTAINTY_REASONS,
+│    EVIDENCE_STATES,
+│    EXECUTION_EVIDENCE_SCHEMA_VERSION,
+│    EXECUTION_OUTCOMES,
+│ infra/persistence-service/src/index.ts
+│ @@ -53,7 +53,10 @@
+│    WORKER_LEASE_SCHEMA_VERSION,
+│    asObject,
+│    effectClaimDigest,
+│ +  effectEvidenceDigest,
+│    effectOutboundIntentDigest,
+│ +  effectSettlementReceiptDigest,
+│ +  effectSettlementRequestDigest,
+│    executionEvidenceDigest,
+│    executionOutcomeDigest,
+│    isEvidenceRef,
+│ infra/persistence-service/src/index.ts
+│ @@ -68,10 +68,12 @@
+│    parseAuthorizeEffectAttempt,
+│    parseCreateRun,
+│    parseCreateSession,
+│ +  parseRecordEffectEvidence,
+│    parseRecordExecutionOutcome,
+│    parseRedeemEffectClaim,
+│    parseRunState,
+│    parseRunTransition,
+│ +  parseSettleEffectAttempt,
+│    requireRecorderRef,
+│    runTransitionDigest,
+│    validateRunStateTransition,
+│ infra/persistence-service/src/index.ts
+│ @@ -85,6 +85,10 @@
+│    type CreateSessionInput,
+│    type EffectClaimBinding,
+│    type EffectClaimMaterial,
+│ +  type EffectBatchContinuationInput,
+│ +  type EffectEvidenceKind,
+│ +  type EffectOutcome,
+│ +  type EffectUncertaintyReason,
+│    type EvidenceState,
+│    type ExecutionOutcome,
+│    type MessageRole,
+│ infra/persistence-service/src/index.ts
+│ @@ -95,6 +95,7 @@
+│    type PersistenceCapabilities,
+│    type ProvenanceSource,
+│    type RecordConfirmedExecutionEvidenceInput,
+│ +  type RecordEffectEvidenceInput,
+│    type RecordExecutionOutcomeInput,
+│    type RedeemEffectClaimInput,
+│    type RunState,
+│ @@ -102,9 +103,13 @@
+│    type RunTransitionInput,
+│    type RunTransitionResult,
+│    type Scope,
+│ +  type SettleEffectAttemptInput,
+│    type StoredAuthorizedEffectAttempt,
+│    type StoredCheckpoint,
+│ +  type StoredEffectEvidence,
+│    type StoredEffectOutboundIntent,
+│ +  type StoredEffectSettlement,
+│ +  type StoredEffectSettlementEvidence,
+│    type StoredEvent,
+│    type StoredExecutionEvidence,
+│    type StoredExecutionOutcome,
+│ infra/persistence-service/scripts/check-schema-invariants.mjs
+│ @@ -96,6 +96,8 @@
+│    ["ExecutionReceipt", ["executionId", "ownerId", "tenantId"], "one settlement per tool execution"],
+│    ["ExecutionReceipt", ["ownerId", "tenantId", "idempotencyKey"], "exact execution-outcome replay key"],
+│    ["ExecutionEvidence", ["executionId", "ownerId", "tenantId"], "write-once trusted evidence per execution"],
+│ +  ["EffectEvidence", ["effectId", "attemptNumber"], "write-once host-owned evidence per effect attempt"],
+│ +  ["EffectSettlement", ["effectId", "attemptNumber"], "exactly-once settlement per effect attempt"],
+│  ];
+│  for (const [model, tuple, why] of REQUIRED_UNIQUE_TUPLES) {
+│    const body = models.get(model);
+│ infra/persistence-service/scripts/check-migration-invariants.mjs
+│ @@ -170,6 +170,8 @@
+│    ["execution_evidence", ["execution_id", "owner_id", "tenant_id"], "write-once trusted evidence per execution"],
+│    ["effect_outbound_intent", ["effect_id", "attempt_number"], "one outbound intent per attempt"],
+│    ["effect_outbound_intent", ["owner_id", "invocation_id"], "one outbound intent per invocation"],
+│ +  ["effect_evidence", ["effect_id", "attempt_number"], "write-once host-owned evidence per attempt"],
+│ +  ["effect_settlement", ["effect_id", "attempt_number"], "exactly-once settlement per attempt"],
+│  ];
+│  for (const [table, tuple, why] of REQUIRED_UNIQUE) {
+│    if (!hasUnique(table, tuple)) fail(`${table} is missing unique(${tuple.join(", ")}) for ${why}`);
+│ infra/persistence-service/tests/effect-transaction-c.test.mjs
+│ @@ -0,0 +1,805 @@
+│ +/**
+│ + * Durable effect-journal transaction C over the optional PostgreSQL backend.
+│ + *
+│ + * Transactions A and B are committed first, then one host-owned evidence row is
+│ + * recorded, then transaction C settles the receipt, attempt/effect state, one
+│ + * ordered event and the batch cursor in one atomic commit. Row assertions are
+│ + * skipped unless YANTRA_FIXTURE_POSTGRES_URL points at a disposable, migrated
+│ + * database (the same opt-in fixture as prisma-live.test.mjs).
+│ + *
+│ + * These tests never call the store through HTTP, never mint a claim from an
+│ + * executor and never perform an external call: transaction C starts from the
+│ + * persisted B outbound intent and trusted evidence.
+│ + */
+│ +
+│ +import assert from "node:assert/strict";
+│ +import { randomUUID } from "node:crypto";
+│ +import test from "node:test";
+│ +import {
+│ +  EFFECT_AUTHORIZED_EVENT_TYPE,
+│ +  EFFECT_REDEEMED_EVENT_TYPE,
+│ +  EFFECT_SETTLED_EVENT_TYPE,
+│ +  PERSISTENCE_CAPABILITIES,
+│ +  PrismaPersistenceStore,
+│ +  createPersistenceClient,
+│ +  effectClaimDigest,
+│ +  effectSettlementReceiptDigest,
+│ +  effectSettlementRequestDigest,
+│ +  parseRecordEffectEvidence,
+│ +  parseSettleEffectAttempt,
+│ +} from "../dist/src/index.js";
+│ +
+│ +const fixtureUrl = process.env["YANTRA_FIXTURE_POSTGRES_URL"];
+│ +const POLICY = "policy.v1";
+│ +
+│ +function identityFor(subject = "fixture-worker-c") {
+│ +  return { subjectId: subject, ownerId: randomUUID(), tenantId: randomUUID(), scopes: [] };
+│ +}
+│ +
+│ +function authority(policyVersion = POLICY) {
+│ +  return { sample: () => ({ policyVersion }) };
+│ +}
+│ +
+│ +async function readDbNow(client) {
+│ +  const rows = await client.$queryRaw`SELECT clock_timestamp() AS "now"`;
+│ +  return rows[0].now;
+│ +}
+│ +
+│ +function admissionInput(source, identity, overrides = {}) {
+│ +  const { claim: claimOverride, claimHash, ...rest } = overrides;
+│ +  const base = source.dbNow ?? Date.now();
+│ +  const issuedAt = new Date(base - 2_000).toISOString();
+│ +  const expiresAt = new Date(base + 20_000).toISOString();
+│ +  const input = {
+│ +    effectId: source.effectId,
+│ +    runId: source.runId,
+│ +    taskId: source.taskId,
+│ +    executionId: source.executionId,
+│ +    approvalId: source.approvalId,
+│ +    proposalDigest: source.proposalDigest,
+│ +    target: source.target,
+│ +    operation: source.operation,
+│ +    policyVersion: POLICY,
+│ +    idempotencyRef: source.idempotencyRef,
+│ +    expectedVersion: 0,
+│ +    leaseId: source.leaseId,
+│ +    fencingVersion: 1,
+│ +    eventId: randomUUID(),
+│ +    ...rest,
+│ +    claim: {
+│ +      claimId: randomUUID(),
+│ +      dispatchClaimHash: "",
+│ +      issuedAt,
+│ +      expiresAt,
+│ +      ...claimOverride,
+│ +    },
+│ +  };
+│ +  input.claim.dispatchClaimHash =
+│ +    claimHash ??
+│ … omitted 727 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/effect-transaction-c.test.mjs
+│ @@ -340,8 +340,7 @@
+│    assert.deepEqual(parseSettleEffectAttempt(valid), valid);
+│    assert.throws(() => parseSettleEffectAttempt({ ...valid, uncertaintyReason: undefined }), {
+│      status: 400,
+│ -  });
+│ -  assert.throws(
+│ +  });  assert.throws(
+│      () => parseSettleEffectAttempt({ ...valid, outcome: "confirmed", uncertaintyReason: "receipt_not_recorded" }),
+│      { status: 400 },
+│    );
+│ infra/persistence-service/tests/effect-transaction-c.test.mjs
+│ @@ -340,7 +340,8 @@
+│    assert.deepEqual(parseSettleEffectAttempt(valid), valid);
+│    assert.throws(() => parseSettleEffectAttempt({ ...valid, uncertaintyReason: undefined }), {
+│      status: 400,
+│ -  });  assert.throws(
+│ +  });
+│ +  assert.throws(
+│      () => parseSettleEffectAttempt({ ...valid, outcome: "confirmed", uncertaintyReason: "receipt_not_recorded" }),
+│      { status: 400 },
+│    );
+│ infra/persistence-service/tests/effect-transaction-c.test.mjs
+│ @@ -390,7 +390,7 @@
+│      observedAt: new Date().toISOString(),
+│      recorderRef: "recorder:fixture/trusted-executor",
+│    };
+│ -  assert.deepEqual(parseRecordEffectEvidence(valid), valid);
+│ +  assert.deepEqual(parseRecordEffectEvidence(valid), { ...valid, providerReference: undefined });
+│    assert.throws(() => parseRecordEffectEvidence({ ...valid, kind: "made_up" }), { status: 400 });
+│    assert.throws(() => parseRecordEffectEvidence({ ...valid, evidenceRef: "" }), { status: 400 });
+│    assert.throws(
+│ infra/persistence-service/tests/effect-transaction-c.test.mjs
+│ @@ -467,7 +467,15 @@
+│    assert.notEqual(
+│      effectSettlementRequestDigest(
+│        identity,
+│ -      { ...requestInput, eventId: requestInput.eventId, continuation: continuationFor({ runId: "x" }) },
+│ +      {
+│ +        ...requestInput,
+│ +        continuation: {
+│ +          runId: requestInput.runId,
+│ +          responseDigest: "c".repeat(64),
+│ +          proposalDigests: ["d".repeat(64)],
+│ +          nextPosition: 1,
+│ +        },
+│ +      },
+│        binding,
+│        digest,
+│      ),
+│ infra/persistence-service/tests/effect-transaction-c.test.mjs
+│ @@ -593,10 +593,19 @@
+│      assert.deepEqual(counts, { settlements: 1, evidence: 1, settledEvents: 1 });
+│
+│      // A different disposition for the same attempt is a conflict, not an update.
+│ -    const conflicting = await evidenceAndSettlement(client, store, identity, source, {
+│ -      outcome: "partial",
+│ -    }).catch(() => null);
+│ -    assert.equal(conflicting, null);
+│ +    await assert.rejects(
+│ +      store.settleEffectAttempt(identity, {
+│ +        ...input,
+│ +        outcome: "partial",
+│ +        eventId: randomUUID(),
+│ +      }),
+│ +      { status: 409 },
+│ +    );
+│ +    assert.deepEqual(await settlementCounts(client, source), {
+│ +      settlements: 1,
+│ +      evidence: 1,
+│ +      settledEvents: 1,
+│ +    });
+│    });
+│  });
+│
+│ infra/persistence-service/tests/effect-transaction-c.test.mjs
+│ @@ -377,7 +377,6 @@
+│        }),
+│      { status: 400 },
+│    );
+│ -  assert.equal(identity.ownerId.length > 0, true);
+│  });
+│
+│  test("evidence parsing rejects unknown kinds and provider references on pre-dispatch proof", () => {
+│ infra/persistence-service/tests/effect-transaction-c.test.mjs
+│ @@ -318,7 +318,6 @@
+│  // --------------------------------------------------------------------------
+│
+│  test("transaction C validates its trusted payload before any database access", () => {
+│ -  const identity = identityFor();
+│    const source = {
+│      effectId: randomUUID(),
+│      runId: randomUUID(),
+│ infra/persistence-service/tests/effect-transaction-c.test.mjs
+│ @@ -274,7 +274,7 @@
+│      evidenceRef,
+│      ...(providerReference === undefined ? {} : { providerReference }),
+│      observedAt: observedAt.toISOString(),
+│ -    recorderRef: "recorder:fixture/trusted-executor",
+│ +    recorderRef: "recorder:fixture-trusted-executor",
+│    });
+│    const settledAt = new Date(observedAt.getTime() + settledAtOffsetMs);
+│    const input = {
+│ @@ -386,7 +386,7 @@
+│      kind: "provider_confirmed",
+│      evidenceRef: "evidence:fixture/1",
+│      observedAt: new Date().toISOString(),
+│ -    recorderRef: "recorder:fixture/trusted-executor",
+│ +    recorderRef: "recorder:fixture-trusted-executor",
+│    };
+│    assert.deepEqual(parseRecordEffectEvidence(valid), { ...valid, providerReference: undefined });
+│    assert.throws(() => parseRecordEffectEvidence({ ...valid, kind: "made_up" }), { status: 400 });
+│ @@ -506,7 +506,7 @@
+│      kind: "provider_confirmed",
+│      evidenceRef: "evidence:fixture/1",
+│      observedAt: new Date().toISOString(),
+│ -    recorderRef: "recorder:fixture/trusted-executor",
+│ +    recorderRef: "recorder:fixture-trusted-executor",
+│    }), {
+│      status: 503,
+│    });
+│ @@ -639,7 +639,7 @@
+│        kind: "provider_acknowledged",
+│        evidenceRef: "evidence:fixture/ack-1",
+│        observedAt: observedAt.toISOString(),
+│ -      recorderRef: "recorder:fixture/trusted-executor",
+│ +      recorderRef: "recorder:fixture-trusted-executor",
+│      });
+│      await assert.rejects(
+│        store.settleEffectAttempt(identity, {
+│ @@ -812,7 +812,7 @@
+│          kind: "provider_confirmed",
+│          evidenceRef: "evidence:fixture/receipt-2",
+│          observedAt: observedAt.toISOString(),
+│ -        recorderRef: "recorder:fixture/trusted-executor",
+│ +        recorderRef: "recorder:fixture-trusted-executor",
+│        }),
+│        { status: 409 },
+│      );
+│ infra/persistence-service/tests/effect-transaction-c.test.mjs
+│ @@ -336,7 +336,7 @@
+│      uncertaintyReason: "receipt_not_recorded",
+│      eventId: randomUUID(),
+│    };
+│ -  assert.deepEqual(parseSettleEffectAttempt(valid), valid);
+│ +  assert.deepEqual(parseSettleEffectAttempt(valid), { ...valid, continuation: undefined });
+│    assert.throws(() => parseSettleEffectAttempt({ ...valid, uncertaintyReason: undefined }), {
+│      status: 400,
+│    });
+│ infra/persistence-service/tests/effect-transaction-c.test.mjs
+│ @@ -250,6 +250,7 @@
+│    );
+│    const input = redemptionInput(source, identity, authorized);
+│    const redeemed = await store.redeemEffectClaim(identity, input);
+│ +  source.redeemed = redeemed;
+│    return { source, authorized, redeemed };
+│  }
+│
+│ docs/database/postgres-effect-transaction-c.md
+│ @@ -0,0 +1,119 @@
+│ +# PostgreSQL effect settlement (transaction C)
+│ +
+│ +Status: implemented for the one **first** effect attempt committed by
+│ +transaction B of the optional TypeScript/Prisma service. Not exposed over HTTP,
+│ +not wired to an executor and not a complete effect journal.
+│ +`durableEffectJournal` and `distributedLeases` remain `false` in
+│ +`PERSISTENCE_CAPABILITIES`.
+│ +
+│ +## Purpose
+│ +
+│ +Transaction B committed the exact outbound intent but proved nothing about the
+│ +external effect. Transaction C (dream_build.md 12.5, 13.4) is the receipt commit
+│ +after the external boundary:
+│ +
+│ +1. Re-read the persisted B outbound intent and the durable host-owned evidence.
+│ +2. Recompute the canonical intent, evidence and receipt digests.
+│ +3. Store the minimal receipt, attempt/effect settlement, one ordered
+│ +   `effect.settled` event and the batch cursor/CAS in one transaction.
+│ +
+│ +`accepted`, `confirmed`, `partial`, `failed` and `unknown` stay distinct.
+│ +Acceptance is provider acknowledgment, not completion. A crash after provider
+│ +acceptance but before C is reconciled from provider identity/idempotency or
+│ +human review; this unit performs no automatic retry.
+│ +
+│ +## Seams
+│ +
+│ +Both methods are host-owned: they are absent from the `PersistenceStore`
+│ +interface, the HTTP handler and the route table.
+│ +
+│ +- `PrismaPersistenceStore.recordEffectEvidence(identity, input)` writes one
+│ +  write-once `effect_evidence` row between B and C. The store derives the
+│ +  canonical evidence digest itself; a caller supplies no digest and no trust
+│ +  flag. Evidence is refused unless the effect is `IN_PROGRESS`, the attempt is
+│ +  the current attempt with a non-null `dispatched_at` and a committed outbound
+│ +  intent, and `observed_at` lies between that intent's `created_at` and the
+│ +  database clock read after the locks.
+│ +- `PrismaPersistenceStore.settleEffectAttempt(identity, input)` commits C. It
+│ +  requires the same `TrustedEffectAuthority` as A and B and fails with
+│ +  `persistence_unavailable` (503) without it, before any query runs.
+│ +
+│ +## Settlement rules (one SERIALIZABLE transaction)
+│ +
+│ +Rows are locked in the same stable order as A and B: run, effect, attempt,
+│ +outbound intent, evidence, existing settlement. Only after the locks is the
+│ +database `clock_timestamp()` read and the host live policy version resampled.
+│ +
+│ +Rejected fail-closed:
+│ +
+│ +- run/effect/attempt/intent/evidence absent or outside the authenticated
+│ +  owner/tenant (`404`, indistinguishable from absent);
+│ +- effect not `IN_PROGRESS` at the settled attempt, attempt not the current
+│ +  attempt, attempt not `dispatched_at`-marked, or the presented claim digest not
+│ +  the stored `dispatch_claim_hash` (`409`);
+│ +- binding mismatch for `run_id`/`task_id` (`effect_denied`, 403);
+│ +- no committed outbound intent, a recomputed intent digest that does not match
+│ +  the stored `intent_digest`, or an intent for another invocation (`409`);
+│ +- no durable evidence row for this exact attempt/invocation, or evidence whose
+│ +  kind does not authorize the requested outcome (`409`);
+│ +- `settled_at` earlier than `observed_at`, or either instant ahead of the
+│ +  database clock (`effect_denied`, 403);
+│ +- `unknown` without a bounded `uncertaintyReason`, or a non-`unknown` outcome
+│ +  carrying one (validation, 400).
+│ +
+│ +Exact replay: when a settlement row already exists for the attempt, C rebuilds
+│ +the stored receipt digest from the row plus the immutable evidence row and
+│ +compares it with the incoming request and receipt digests. A byte-identical retry
+│ +returns the committed result with `replayed: true` and writes nothing. A
+│ +different outcome, claim, receipt, continuation or evidence digest for the same
+│ +attempt is `409`.
+│ +
+│ +## Cursor and continuation CAS
+│ +
+│ +The optional `continuation` input mirrors the SQLite `BatchContinuation` rules:
+│ +
+│ +- the continuation must belong to the settled effect's run;
+│ +- an existing `batch_continuation` row must carry the same response digest and
+│ +  the same proposal-digest list;
+│ +- `nextPosition` must be exactly the prior position plus one, and the proposal
+│ … omitted 41 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -2077,12 +2077,6 @@
+│            "the settlement binding does not match the recorded effect",
+│          );
+│        }
+│ -      if (
+│ -        String(effect.state).toUpperCase() !== DbEffectState.IN_PROGRESS ||
+│ -        effect.current_attempt !== parsed.attemptNumber
+│ -      ) {
+│ -        throw new ConflictError("effect state conflict");
+│ -      }
+│
+│        const attempts = await tx.$queryRaw<
+│          Array<{
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -2305,6 +2305,12 @@
+│          };
+│        }
+│
+│ +      if (
+│ +        String(effect.state).toUpperCase() !== DbEffectState.IN_PROGRESS ||
+│ +        effect.current_attempt !== parsed.attemptNumber
+│ +      ) {
+│ +        throw new ConflictError("effect state conflict");
+│ +      }
+│        if (attempt.outcome !== null) {
+│          throw new ConflictError("attempt state conflict");
+│        }
+Implemented PostgreSQL effect transaction C (receipt settlement) after `c1d0b5a`/`b551cbe`. Live fixture suite is green: 104/104 Node tests, 18/18 Python parity tests.
+
+Changed files (all in scope):
+- infra/persistence-service/prisma/schema.prisma — additive `EffectEvidence`, `EffectSettlement` models and `EffectEvidenceKind` enum; two relation fields added to `Effect` (no DDL change to existing tables).
+- infra/persistence-service/prisma/migrations/20261202050000_effect_settlement/migration.sql — new additive migration, byte-verified against `prisma migrate diff`; `20261202000000_init` unchanged (checksum matches).
+- infra/persistence-service/src/contracts.ts — schema versions, evidence/outcome/uncertainty unions, outcome→evidence table, canonical evidence/receipt/request digests, `parseRecordEffectEvidence`, `parseSettleEffectAttempt`.
+- infra/persistence-service/src/prisma-store.ts — `recordEffectEvidence` (host-only, write-once, digest derived, validated against the persisted B intent and DB clock) and `settleEffectAttempt` (one SERIALIZABLE transaction: exact-replay rebuild/compare, evidence-kind↔outcome enforcement, attempt CAS, effect CAS, `effect.settled` event, settlement row, continuation insert/update CAS).
+- infra/persistence-service/src/index.ts — exports.
+- infra/persistence-service/scripts/check-{schema,migration}-invariants.mjs — added write-once evidence and exactly-once settlement tuples.
+- infra/persistence-service/tests/effect-transaction-c.test.mjs — new suite (12 tests, 5 always-run, 7 live).
+- docs/database/postgres-effect-transaction-c.md — new feature doc with limitations.
+
+Verification actually run:
+- `npm run check` (prisma validate/generate, tsc, schema/migration invariants, build, contract check) — exit 0.
+- `npm test` offline — 104 tests, 75 pass, 29 live-only skips, contract check pass.
+- `bash scripts/verify-postgres-fixture.sh` from repo root — disposable private PostgreSQL 16.16: 104/104 Node tests pass, 18/18 Python parity pass, exit 0.
+Locked initial migration checksum and all prior migration digests remain unchanged.
+
+Design decisions / assumptions (conservative reading):
+- "Authorized host-owned evidence, never a caller trust flag" is implemented as a new host-only `recordEffectEvidence` seam writing `effect_evidence`; C re-reads that row and derives the digest itself. I did not reuse `execution_evidence` because it requires a `DISPATCHED` execution while B deliberately leaves the execution `PROPOSED`, so reuse would have changed B's frozen contract.
+- Effect rows have no `version` column, so C's CAS is on `state=IN_PROGRESS` + `current_attempt` + `outcome IS NULL` + write-once unique tuples; the settlement unique key and serializable retry provide exactly-once.
+- Cursor advancement matches SQLite: only `accepted`/`confirmed` under a live policy advance; `partial`/`failed`/`unknown` commit evidence but never advance. No executor, retry, HTTP route or capability promotion; `durableEffectJournal`/`distributedLeases` stay false.
+- Not touched: `dream_build.md`, `PROGRESS.md`, and the concurrent Python-restore-lane changes (`src/yantra/storage/effect_sql.py`, `docs/architecture/sqlite-backup.md`) present in the working tree.
+
+LANE NOTES:
+- Pre-existing working-tree changes from other lanes (dream_build.md, docs/architecture/sqlite-backup.md, src/yantra/storage/effect_sql.py, untracked PROGRESS.md/docs/review/PDF/restore files) were left untouched. Nothing staged, committed, pushed or deployed.
+- Remaining boundary for full effect-journal capability: verified pre-dispatch-failure retry authority and attempts ≥2, provider reconciliation for `unknown`, protected payload storage/retrieval, session-wide event query, executor integration, and HTTP/capability promotion. `recordEffectEvidence` is a host seam, not a route; evidence is a bounded reference plus digest, never raw payload.
+
+session_id: local-d471e69458bb82cbcd45706f2357419336ebfdf09a89f6b3bb64629aaa2fbc65
+EXIT=0

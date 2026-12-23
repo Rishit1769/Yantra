@@ -1,0 +1,978 @@
+FORCE lane skill-registry fresh session (previous task failed or was interrupted)
+│ src/yantra/skills/registry.py
+│ @@ -13,7 +13,10 @@
+│  * review state is host metadata. The package cannot self-assert approval, and
+│    importing always starts quarantined. Approval requires a separate
+│    :class:`SkillReviewAuthority` supplied by the trusted host plus the exact
+│ -  package digest the reviewer inspected;
+│ +  package digest the reviewer inspected. The authority's own
+│ +  :class:`SkillReviewVerifier` must independently confirm the exact action,
+│ +  skill identity, version, digest, declared scopes, tool requirements and
+│ +  policy reference; request labels alone never authorize anything;
+│  * every record is scoped to the authenticated :class:`~yantra.core.identity.Principal`
+│    owner and tenant. A foreign principal sees the same answer as a missing
+│    record, so ownership cannot be used as an existence oracle;
+│ src/yantra/skills/registry.py
+│ @@ -25,10 +25,12 @@
+│    digest-pin mismatches fail closed; a successful graph is ordered
+│    deterministically and digested canonically;
+│  * declared scopes and tool requirements are requirements only. Resolution
+│ -  intersects them with an existing :class:`~yantra.tools.policy.PolicyContext`
+│ -  and never returns a grant, approval or elevated scope. A prohibited
+│ -  mail-delivery requirement is denied before any policy field is consulted,
+│ -  even when the policy grants it.
+│ +  intersects scopes with an existing
+│ +  :class:`~yantra.tools.policy.PolicyContext`, checks every declared tool
+│ +  against the caller supplied set of currently available tools, and never
+│ +  returns a grant, approval or elevated scope. A prohibited mail-delivery
+│ +  requirement is denied before any policy field is consulted, even when the
+│ +  policy grants it.
+│
+│  What this module deliberately does not claim
+│  --------------------------------------------
+│ src/yantra/skills/registry.py
+│ @@ -79,7 +79,7 @@
+│  # ---------------------------------------------------------------------------
+│
+│  #: Domain separator for the deterministic resolution digest.
+│ -RESOLUTION_DIGEST_SCHEMA: Final = "skill.resolution/1"
+│ +RESOLUTION_DIGEST_SCHEMA: Final = "skill.resolution/2"
+│
+│  #: Bounds for one in-process registry and one resolution request.
+│  DEFAULT_MAX_VERSIONS_PER_SKILL: Final = 16
+│ @@ -90,6 +90,8 @@
+│  MAX_REGISTRY_RECORDS_CEILING: Final = 1024
+│  MAX_RESOLUTION_DEPTH_CEILING: Final = 16
+│  MAX_RESOLVED_SKILLS_CEILING: Final = 128
+│ +MAX_AVAILABLE_TOOLS: Final = 256
+│ +MAX_TOOL_NAME_LENGTH: Final = 128
+│
+│  _RESOLUTION_DIGEST_MAX_BYTES: Final = 256 * 1024
+│
+│ src/yantra/skills/registry.py
+│ @@ -165,6 +165,18 @@
+│      """The reviewer's expected digest or review request does not match."""
+│
+│      code = "skill_review_mismatch"
+│ +
+│ +
+│ +class SkillReviewUnverifiedError(SkillReviewMismatchError):
+│ +    """The independent host review verifier refused or could not confirm."""
+│ +
+│ +    code = "skill_review_unverified"
+│ +
+│ +
+│ +class SkillToolUnavailableError(SkillRegistryError):
+│ +    """A declared tool requirement is not currently available to the host."""
+│ +
+│ +    code = "skill_tool_unavailable"
+│
+│
+│  class SkillDependencyError(SkillRegistryError):
+│ src/yantra/skills/registry.py
+│ @@ -223,20 +223,76 @@
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ +class SkillReviewRequest:
+│ +    """The exact review facts presented to an independent host verifier.
+│ +
+│ +    The registry builds this from its own record and the authority's bounded
+│ +    references; nothing here is taken from package bytes, model output or
+│ +    caller-supplied labels. A verifier compares it against the host's own
+│ +    persisted review decision.
+│ +    """
+│ +
+│ +    action: SkillReviewAction
+│ +    reviewer_ref: str
+│ +    policy_ref: str
+│ +    skill_id: str
+│ +    version: str
+│ +    package_digest: str
+│ +    declared_scopes: frozenset[str]
+│ +    required_tools: frozenset[str]
+│ +
+│ +    def __post_init__(self) -> None:
+│ +        if not isinstance(self.action, SkillReviewAction):
+│ +            raise SkillRegistryInvalidError("action must be a SkillReviewAction")
+│ +        _require_host_label("reviewer_ref", self.reviewer_ref)
+│ +        _require_host_label("policy_ref", self.policy_ref)
+│ +        _require_identifier(self.skill_id, "skill_id", _SKILL_ID_PATTERN)
+│ +        _require_identifier(self.version, "version", _VERSION_PATTERN)
+│ +        _require_sha256(self.package_digest, "package_digest")
+│ +        if not isinstance(self.declared_scopes, frozenset) or not all(
+│ +            isinstance(scope, str) for scope in self.declared_scopes
+│ +        ):
+│ +            raise SkillRegistryInvalidError("declared_scopes must be a frozenset of strings")
+│ +        if not isinstance(self.required_tools, frozenset) or not all(
+│ +            isinstance(tool, str) for tool in self.required_tools
+│ +        ):
+│ +            raise SkillRegistryInvalidError("required_tools must be a frozenset of strings")
+│ +
+│ +
+│ +class SkillReviewVerifier(Protocol):
+│ +    """Independent host check that a review decision exists for exact facts.
+│ +
+│ +    Implementations query trusted host state. A verifier must return ``True``
+│ +    only when it has independently confirmed this exact action, reviewer,
+│ +    policy, skill identity, version, digest, scopes and tool requirements.
+│ +    Anything else fails closed.
+│ +    """
+│ +
+│ +    def verify(self, request: SkillReviewRequest) -> bool:
+│ +        """Return whether the exact review request is independently confirmed."""
+│ +        ...
+│ +
+│ +
+│ +@dataclass(frozen=True, slots=True)
+│  class SkillReviewAuthority:
+│      """Independent host review authority supplied outside the package.
+│
+│      The trusted host constructs this after authenticating a reviewer. The
+│      authority is not read from the manifest, a model request or package bytes,
+│ -    and it is not a credential: authentication remains the host's duty.
+│ +    and it is not a credential: authentication remains the host's duty. The
+│ +    bounded references are record metadata; authorization comes only from the
+│ +    verifier, which must confirm the exact request it is given.
+│      """
+│
+│      reviewer_ref: str
+│      policy_ref: str
+│ +    verifier: SkillReviewVerifier
+│
+│      def __post_init__(self) -> None:
+│          _require_host_label("reviewer_ref", self.reviewer_ref)
+│          _require_host_label("policy_ref", self.policy_ref)
+│ +        if not callable(getattr(self.verifier, "verify", None)):
+│ +            raise SkillRegistryInvalidError("verifier must expose a callable verify method")
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ src/yantra/skills/registry.py
+│ @@ -220,6 +220,13 @@
+│      QUARANTINED = "quarantined"
+│      APPROVED = "approved"
+│      REVOKED = "revoked"
+│ +
+│ +
+│ +class SkillReviewAction(StrEnum):
+│ +    """The exact review action a host verifier is asked to confirm."""
+│ +
+│ +    APPROVE = "approve"
+│ +    REVOKE = "revoke"
+│
+│
+│  @dataclass(frozen=True, slots=True)
+│ src/yantra/skills/registry.py
+│ @@ -336,13 +336,16 @@
+│
+│      ``packages`` are inert lower-trust inputs. ``effective_scopes`` is exactly
+│      the intersection of declared scopes with the host policy; it is never a
+│ -    grant, and it cannot exceed what the graph declared.
+│ +    grant, and it cannot exceed what the graph declared. ``effective_tools``
+│ +    is the declared tool requirements that the host reported available; it is
+│ +    likewise a satisfied requirement, not a grant.
+│      """
+│
+│      root: SkillVersionLock
+│      locks: tuple[SkillVersionLock, ...]
+│      packages: tuple[SkillPackage, ...]
+│      effective_scopes: frozenset[str]
+│ +    effective_tools: frozenset[str]
+│      runtime_version: str
+│      resolution_digest: str
+│
+│ src/yantra/skills/registry.py
+│ @@ -445,6 +445,7 @@
+│                  raise SkillReviewMismatchError(
+│                      "the reviewed package digest does not match the registered version"
+│                  )
+│ +            _require_verification(review, SkillReviewAction.APPROVE, record)
+│              if record.state is SkillReviewState.APPROVED:
+│                  return record
+│              approved = replace(
+│ src/yantra/skills/registry.py
+│ @@ -481,6 +481,7 @@
+│                  raise SkillReviewMismatchError(
+│                      "the reviewed package digest does not match the registered version"
+│                  )
+│ +            _require_verification(review, SkillReviewAction.REVOKE, record)
+│              if record.state is SkillReviewState.REVOKED:
+│                  return record
+│              revoked = replace(
+│ src/yantra/skills/registry.py
+│ @@ -503,10 +503,12 @@
+│          version: str,
+│          *,
+│          runtime_version: str,
+│ +        available_tools: AbstractSet[str] = frozenset(),
+│      ) -> SkillResolution:
+│          """Resolve one exact approved version and its exact dependency graph."""
+│          owner = _require_principal(principal)
+│          effective_policy = _require_policy(policy)
+│ +        available = _require_available_tools(available_tools)
+│          identifier = _require_identifier(skill_id, "skill_id", _SKILL_ID_PATTERN)
+│          exact_version = _require_identifier(version, "version", _VERSION_PATTERN)
+│          runtime = parse_runtime_version(runtime_version)
+│ src/yantra/skills/registry.py
+│ @@ -552,14 +552,18 @@
+│
+│              declared = _declared_scopes(ordered)
+│              effective_scopes = _require_scope_authority(declared, effective_policy)
+│ +            effective_tools = _require_available_graph_tools(ordered, available)
+│
+│              root_lock = _lock_of(root_record)
+│ -            digest = _resolution_digest(root_lock, locks, effective_scopes, runtime_version)
+│ +            digest = _resolution_digest(
+│ +                root_lock, locks, effective_scopes, effective_tools, runtime_version
+│ +            )
+│              return SkillResolution(
+│                  root=root_lock,
+│                  locks=locks,
+│                  packages=tuple(item.package for item in ordered),
+│                  effective_scopes=effective_scopes,
+│ +                effective_tools=effective_tools,
+│                  runtime_version=runtime_version,
+│                  resolution_digest=digest,
+│              )
+│ src/yantra/skills/registry.py
+│ @@ -632,6 +632,46 @@
+│      return value
+│
+│
+│ +def _require_verification(
+│ +    authority: SkillReviewAuthority, action: SkillReviewAction, record: SkillVersionRecord
+│ +) -> None:
+│ +    """Ask the host's independent verifier to confirm the exact review facts."""
+│ +    request = SkillReviewRequest(
+│ +        action=action,
+│ +        reviewer_ref=authority.reviewer_ref,
+│ +        policy_ref=authority.policy_ref,
+│ +        skill_id=record.skill_id,
+│ +        version=record.version,
+│ +        package_digest=record.package_digest,
+│ +        declared_scopes=frozenset(record.package.manifest.requested_scopes),
+│ +        required_tools=frozenset(record.package.manifest.requires_tools),
+│ +    )
+│ +    try:
+│ +        confirmed = authority.verifier.verify(request)
+│ +    except Exception:
+│ +        raise SkillReviewUnverifiedError("the review verification could not complete") from None
+│ +    if confirmed is not True:
+│ +        raise SkillReviewUnverifiedError(
+│ +            "the independent review verification did not confirm this exact request"
+│ +        )
+│ +
+│ +
+│ +def _require_available_tools(value: object) -> frozenset[str]:
+│ +    """Bound and normalize the caller supplied set of currently available tools."""
+│ +    if not isinstance(value, AbstractSet):
+│ +        raise SkillRegistryInvalidError("available_tools must be a set of tool names")
+│ +    if len(value) > MAX_AVAILABLE_TOOLS:
+│ +        raise SkillRegistryLimitExceededError("the available tool set exceeds its bound")
+│ +    tools: set[str] = set()
+│ +    for tool in value:
+│ +        if not isinstance(tool, str) or not tool or len(tool) > MAX_TOOL_NAME_LENGTH:
+│ +            raise SkillRegistryInvalidError("an available tool name is malformed")
+│ +        if any(ord(character) < 32 or ord(character) == 127 for character in tool):
+│ +            raise SkillRegistryInvalidError("an available tool name contains a control character")
+│ +        tools.add(tool)
+│ +    return frozenset(tools)
+│ +
+│ +
+│  def _require_policy(value: object) -> PolicyContext:
+│      if not isinstance(value, PolicyContext):
+│          raise SkillRegistryInvalidError("a PolicyContext is required")
+│ src/yantra/skills/registry.py
+│ @@ -804,6 +804,20 @@
+│      return declared & policy.granted_scopes
+│
+│
+│ +def _require_available_graph_tools(
+│ +    records: list[SkillVersionRecord], available: frozenset[str]
+│ +) -> frozenset[str]:
+│ +    """Every declared tool across the graph must be exactly available now."""
+│ +    required: set[str] = set()
+│ +    for record in records:
+│ +        required.update(record.package.manifest.requires_tools)
+│ +    if not required <= available:
+│ +        raise SkillToolUnavailableError(
+│ +            "a resolved skill requires a tool that the host has not made available"
+│ +        )
+│ +    return frozenset(required)
+│ +
+│ +
+│  # ---------------------------------------------------------------------------
+│  # Digest.
+│  # ---------------------------------------------------------------------------
+│ src/yantra/skills/registry.py
+│ @@ -827,12 +827,14 @@
+│      root: SkillVersionLock,
+│      locks: tuple[SkillVersionLock, ...],
+│      scopes: frozenset[str],
+│ +    tools: frozenset[str],
+│      runtime_version: str,
+│  ) -> str:
+│      document: dict[str, JsonValue] = {
+│          "root": _lock_document(root),
+│          "locks": [_lock_document(lock) for lock in locks],
+│          "effective_scopes": cast("list[JsonValue]", sorted(scopes)),
+│ +        "effective_tools": cast("list[JsonValue]", sorted(tools)),
+│          "runtime_version": runtime_version,
+│      }
+│      try:
+│ src/yantra/skills/registry.py
+│ @@ -863,9 +863,11 @@
+│      "DEFAULT_MAX_RESOLUTION_DEPTH",
+│      "DEFAULT_MAX_RESOLVED_SKILLS",
+│      "DEFAULT_MAX_VERSIONS_PER_SKILL",
+│ +    "MAX_AVAILABLE_TOOLS",
+│      "MAX_REGISTRY_RECORDS_CEILING",
+│      "MAX_RESOLUTION_DEPTH_CEILING",
+│      "MAX_RESOLVED_SKILLS_CEILING",
+│ +    "MAX_TOOL_NAME_LENGTH",
+│      "MAX_VERSIONS_PER_SKILL_CEILING",
+│      "RESOLUTION_DIGEST_SCHEMA",
+│      "SkillDependencyCycleError",
+│ @@ -878,11 +880,16 @@
+│      "SkillRegistryInvalidError",
+│      "SkillRegistryLimitExceededError",
+│      "SkillResolution",
+│ +    "SkillReviewAction",
+│      "SkillReviewAuthority",
+│      "SkillReviewMismatchError",
+│ +    "SkillReviewRequest",
+│      "SkillReviewState",
+│ +    "SkillReviewUnverifiedError",
+│ +    "SkillReviewVerifier",
+│      "SkillScopeDeniedError",
+│      "SkillScopeUnmetError",
+│ +    "SkillToolUnavailableError",
+│      "SkillVersionConflictError",
+│      "SkillVersionLock",
+│      "SkillVersionRecord",
+│ src/yantra/skills/__init__.py
+│ @@ -59,9 +59,11 @@
+│      DEFAULT_MAX_RESOLUTION_DEPTH,
+│      DEFAULT_MAX_RESOLVED_SKILLS,
+│      DEFAULT_MAX_VERSIONS_PER_SKILL,
+│ +    MAX_AVAILABLE_TOOLS,
+│      MAX_REGISTRY_RECORDS_CEILING,
+│      MAX_RESOLUTION_DEPTH_CEILING,
+│      MAX_RESOLVED_SKILLS_CEILING,
+│ +    MAX_TOOL_NAME_LENGTH,
+│      MAX_VERSIONS_PER_SKILL_CEILING,
+│      RESOLUTION_DIGEST_SCHEMA,
+│      SkillDependencyCycleError,
+│ @@ -74,11 +76,16 @@
+│      SkillRegistryInvalidError,
+│      SkillRegistryLimitExceededError,
+│      SkillResolution,
+│ +    SkillReviewAction,
+│      SkillReviewAuthority,
+│      SkillReviewMismatchError,
+│ +    SkillReviewRequest,
+│      SkillReviewState,
+│ +    SkillReviewUnverifiedError,
+│ +    SkillReviewVerifier,
+│      SkillScopeDeniedError,
+│      SkillScopeUnmetError,
+│ +    SkillToolUnavailableError,
+│      SkillVersionConflictError,
+│      SkillVersionLock,
+│      SkillVersionRecord,
+│ src/yantra/skills/__init__.py
+│ @@ -110,12 +110,14 @@
+│      "MAX_COMPATIBILITY_CLAUSES",
+│      "MAX_DEPENDENCIES",
+│      "MAX_DIRECTORY_DEPTH",
+│ +    "MAX_AVAILABLE_TOOLS",
+│      "MAX_MANIFEST_BYTES_CEILING",
+│      "MAX_PATH_LENGTH",
+│      "MAX_REGISTRY_RECORDS_CEILING",
+│      "MAX_RESOLUTION_DEPTH_CEILING",
+│      "MAX_RESOLVED_SKILLS_CEILING",
+│      "MAX_RESOURCES",
+│ +    "MAX_TOOL_NAME_LENGTH",
+│      "MAX_VERSIONS_PER_SKILL_CEILING",
+│      "PACKAGE_DIGEST_SCHEMA",
+│      "PROVENANCE_VALUES",
+│ src/yantra/skills/registry.py
+│ @@ -249,21 +249,11 @@
+│      required_tools: frozenset[str]
+│
+│      def __post_init__(self) -> None:
+│ -        if not isinstance(self.action, SkillReviewAction):
+│ -            raise SkillRegistryInvalidError("action must be a SkillReviewAction")
+│          _require_host_label("reviewer_ref", self.reviewer_ref)
+│          _require_host_label("policy_ref", self.policy_ref)
+│          _require_identifier(self.skill_id, "skill_id", _SKILL_ID_PATTERN)
+│          _require_identifier(self.version, "version", _VERSION_PATTERN)
+│          _require_sha256(self.package_digest, "package_digest")
+│ -        if not isinstance(self.declared_scopes, frozenset) or not all(
+│ -            isinstance(scope, str) for scope in self.declared_scopes
+│ -        ):
+│ -            raise SkillRegistryInvalidError("declared_scopes must be a frozenset of strings")
+│ -        if not isinstance(self.required_tools, frozenset) or not all(
+│ -            isinstance(tool, str) for tool in self.required_tools
+│ -        ):
+│ -            raise SkillRegistryInvalidError("required_tools must be a frozenset of strings")
+│
+│
+│  class SkillReviewVerifier(Protocol):
+│ src/yantra/skills/registry.py
+│ @@ -648,12 +648,13 @@
+│
+│  def _require_available_tools(value: object) -> frozenset[str]:
+│      """Bound and normalize the caller supplied set of currently available tools."""
+│ -    if not isinstance(value, AbstractSet):
+│ +    if not isinstance(value, (set, frozenset)):
+│          raise SkillRegistryInvalidError("available_tools must be a set of tool names")
+│ -    if len(value) > MAX_AVAILABLE_TOOLS:
+│ +    candidates = cast("AbstractSet[object]", value)
+│ +    if len(candidates) > MAX_AVAILABLE_TOOLS:
+│          raise SkillRegistryLimitExceededError("the available tool set exceeds its bound")
+│      tools: set[str] = set()
+│ -    for tool in value:
+│ +    for tool in candidates:
+│          if not isinstance(tool, str) or not tool or len(tool) > MAX_TOOL_NAME_LENGTH:
+│              raise SkillRegistryInvalidError("an available tool name is malformed")
+│          if any(ord(character) < 32 or ord(character) == 127 for character in tool):
+│ src/yantra/skills/registry.py
+│ @@ -650,7 +650,7 @@
+│      """Bound and normalize the caller supplied set of currently available tools."""
+│      if not isinstance(value, (set, frozenset)):
+│          raise SkillRegistryInvalidError("available_tools must be a set of tool names")
+│ -    candidates = cast("AbstractSet[object]", value)
+│ +    candidates = cast("set[object] | frozenset[object]", value)
+│      if len(candidates) > MAX_AVAILABLE_TOOLS:
+│          raise SkillRegistryLimitExceededError("the available tool set exceeds its bound")
+│      tools: set[str] = set()
+│ src/yantra/skills/registry.py
+│ @@ -50,10 +50,8 @@
+│
+│  import hashlib
+│  import hmac
+│ -import inspect
+│  import re
+│  import threading
+│ -from collections.abc import AbstractSet
+│  from dataclasses import dataclass, replace
+│  from enum import StrEnum
+│  from typing import Final, Protocol, cast
+│ src/yantra/skills/registry.py
+│ @@ -491,7 +491,7 @@
+│          version: str,
+│          *,
+│          runtime_version: str,
+│ -        available_tools: AbstractSet[str] = frozenset(),
+│ +        available_tools: set[str] | frozenset[str] = frozenset(),
+│      ) -> SkillResolution:
+│          """Resolve one exact approved version and its exact dependency graph."""
+│          owner = _require_principal(principal)
+│ src/yantra/skills/__init__.py
+│ @@ -150,12 +150,17 @@
+│      "SkillRegistryLimitExceededError",
+│      "SkillResolution",
+│      "SkillResource",
+│ +    "SkillReviewAction",
+│      "SkillReviewAuthority",
+│      "SkillReviewMismatchError",
+│ +    "SkillReviewRequest",
+│      "SkillReviewState",
+│ +    "SkillReviewUnverifiedError",
+│ +    "SkillReviewVerifier",
+│      "SkillRuntimeIncompatibleError",
+│      "SkillScopeDeniedError",
+│      "SkillScopeUnmetError",
+│ +    "SkillToolUnavailableError",
+│      "SkillVersionConflictError",
+│      "SkillVersionLock",
+│      "SkillVersionRecord",
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -26,12 +26,16 @@
+│      SkillRegistryInvalidError,
+│      SkillRegistryLimitExceededError,
+│      SkillResolution,
+│ +    SkillReviewAction,
+│      SkillReviewAuthority,
+│      SkillReviewMismatchError,
+│ +    SkillReviewRequest,
+│      SkillReviewState,
+│ +    SkillReviewUnverifiedError,
+│      SkillRuntimeIncompatibleError,
+│      SkillScopeDeniedError,
+│      SkillScopeUnmetError,
+│ +    SkillToolUnavailableError,
+│      SkillVersionConflictError,
+│      SkillVersionRevokedError,
+│      load_skill_package,
+│ @@ -42,8 +46,56 @@
+│  OWNER = UUID(int=1)
+│  TENANT = UUID(int=2)
+│  FOREIGN_OWNER = UUID(int=3)
+│ -REVIEWER = SkillReviewAuthority(reviewer_ref="reviewer-1", policy_ref="policy:skills")
+│  RUNTIME = "1.5.0"
+│ +
+│ +
+│ +class _HostReviewStore:
+│ +    """Stand-in for trusted host review state, keyed by exact review facts."""
+│ +
+│ +    def __init__(self, records: tuple[SkillReviewRequest, ...] = ()) -> None:
+│ +        self.records = list(records)
+│ +        self.observed: list[SkillReviewRequest] = []
+│ +
+│ +    def verify(self, request: SkillReviewRequest) -> bool:
+│ +        self.observed.append(request)
+│ +        return request in self.records
+│ +
+│ +    def confirm(self, request: SkillReviewRequest) -> None:
+│ +        self.records.append(request)
+│ +
+│ +
+│ +def _authority(store: _HostReviewStore) -> SkillReviewAuthority:
+│ +    return SkillReviewAuthority(
+│ +        reviewer_ref="reviewer-1",
+│ +        policy_ref="policy:skills",
+│ +        verifier=store,
+│ +    )
+│ +
+│ +
+│ +def _review_request(package: Any, action: SkillReviewAction) -> SkillReviewRequest:
+│ +    manifest = package.manifest
+│ +    return SkillReviewRequest(
+│ +        action=action,
+│ +        reviewer_ref="reviewer-1",
+│ +        policy_ref="policy:skills",
+│ +        skill_id=manifest.skill_id,
+│ +        version=manifest.version,
+│ +        package_digest=package.package_digest,
+│ +        declared_scopes=frozenset(manifest.requested_scopes),
+│ +        required_tools=frozenset(manifest.requires_tools),
+│ +    )
+│ +
+│ +
+│ +def _review_store(package: Any) -> _HostReviewStore:
+│ +    return _HostReviewStore(
+│ +        (
+│ +            _review_request(package, SkillReviewAction.APPROVE),
+│ +            _review_request(package, SkillReviewAction.REVOKE),
+│ +        )
+│ +    )
+│ +
+│ +
+│ +REVIEWER = _authority(_review_store(_placeholder) if False else _HostReviewStore())
+│
+│
+│  def _principal(owner: UUID = OWNER, tenant: UUID = TENANT) -> Principal:
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -95,7 +95,8 @@
+│      )
+│
+│
+│ -REVIEWER = _authority(_review_store(_placeholder) if False else _HostReviewStore())
+│ +def _reviewer_for(package: Any) -> SkillReviewAuthority:
+│ +    return _authority(_review_store(package))
+│
+│
+│  def _principal(owner: UUID = OWNER, tenant: UUID = TENANT) -> Principal:
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -219,7 +219,7 @@
+│  def _approve_and_return(registry: SkillRegistry, principal: Principal, package: Any):
+│      return registry.approve(
+│          principal,
+│ -        REVIEWER,
+│ +        _reviewer_for(package),
+│          package.manifest.skill_id,
+│          package.manifest.version,
+│          expected_package_digest=package.package_digest,
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -202,7 +202,7 @@
+│      with pytest.raises(SkillReviewMismatchError):
+│          registry.approve(
+│              _principal(),
+│ -            REVIEWER,
+│ +            _reviewer_for(package),
+│              "alpha",
+│              "1.0.0",
+│              expected_package_digest="0" * 64,
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -256,7 +256,7 @@
+│      with pytest.raises(SkillNotApprovedError):
+│          registry.approve(
+│              foreign,
+│ -            REVIEWER,
+│ +            _reviewer_for(package),
+│              "alpha",
+│              "1.0.0",
+│              expected_package_digest=package.package_digest,
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -318,7 +318,7 @@
+│
+│      revoked = registry.revoke(
+│          _principal(),
+│ -        REVIEWER,
+│ +        _reviewer_for(package),
+│          "alpha",
+│          "1.0.0",
+│          expected_package_digest=package.package_digest,
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -338,7 +338,7 @@
+│      with pytest.raises(SkillReviewMismatchError):
+│          registry.revoke(
+│              _principal(),
+│ -            REVIEWER,
+│ +            _reviewer_for(package),
+│              "alpha",
+│              "1.0.0",
+│              expected_package_digest="f" * 64,
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -554,7 +554,11 @@
+│      with pytest.raises(SkillRegistryInvalidError):
+│          SkillRegistry(max_resolution_depth=10_000)
+│      with pytest.raises(SkillRegistryInvalidError):
+│ -        SkillReviewAuthority(reviewer_ref="", policy_ref="policy:skills")
+│ +        SkillReviewAuthority(reviewer_ref="", policy_ref="policy:skills", verifier=_HostReviewStore())
+│ +    with pytest.raises(SkillRegistryInvalidError):
+│ +        SkillReviewAuthority(  # type: ignore[arg-type]
+│ +            reviewer_ref="reviewer-1", policy_ref="policy:skills", verifier=object()
+│ +        )
+│      with pytest.raises(SkillRegistryInvalidError):
+│          _resolve(SkillRegistry(), skill_id="UPPER")
+│
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -243,7 +243,6 @@
+│              expected_package_digest=package.package_digest,
+│          )
+│
+│ -
+│  def test_foreign_principal_cannot_see_approve_or_resolve() -> None:
+│      registry = SkillRegistry()
+│      package = _package()
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -243,6 +243,7 @@
+│              expected_package_digest=package.package_digest,
+│          )
+│
+│ +
+│  def test_foreign_principal_cannot_see_approve_or_resolve() -> None:
+│      registry = SkillRegistry()
+│      package = _package()
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -556,8 +556,10 @@
+│      with pytest.raises(SkillRegistryInvalidError):
+│          SkillReviewAuthority(reviewer_ref="", policy_ref="policy:skills", verifier=_HostReviewStore())
+│      with pytest.raises(SkillRegistryInvalidError):
+│ -        SkillReviewAuthority(  # type: ignore[arg-type]
+│ -            reviewer_ref="reviewer-1", policy_ref="policy:skills", verifier=object()
+│ +        SkillReviewAuthority(
+│ +            reviewer_ref="reviewer-1",
+│ +            policy_ref="policy:skills",
+│ +            verifier=object(),  # type: ignore[arg-type]
+│          )
+│      with pytest.raises(SkillRegistryInvalidError):
+│          _resolve(SkillRegistry(), skill_id="UPPER")
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -164,6 +164,7 @@
+│      skill_id: str = "alpha",
+│      version: str = "1.0.0",
+│      runtime_version: str = RUNTIME,
+│ +    available_tools: set[str] | frozenset[str] = frozenset(),
+│  ) -> SkillResolution:
+│      return registry.resolve(
+│          principal or _principal(),
+│ @@ -171,6 +172,7 @@
+│          skill_id,
+│          version,
+│          runtime_version=runtime_version,
+│ +        available_tools=available_tools,
+│      )
+│
+│
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -246,6 +246,126 @@
+│          )
+│
+│
+│ +def test_forged_review_labels_alone_never_approve() -> None:
+│ +    registry = SkillRegistry()
+│ +    package = _package()
+│ +    registry.import_candidate(_principal(), package)
+│ +    forged = SkillReviewAuthority(
+│ +        reviewer_ref="reviewer-1",
+│ +        policy_ref="policy:skills",
+│ +        verifier=_HostReviewStore(),
+│ +    )
+│ +
+│ +    with pytest.raises(SkillReviewUnverifiedError):
+│ +        registry.approve(
+│ +            _principal(),
+│ +            forged,
+│ +            "alpha",
+│ +            "1.0.0",
+│ +            expected_package_digest=package.package_digest,
+│ +        )
+│ +    with pytest.raises(SkillNotApprovedError):
+│ +        _resolve(registry)
+│ +
+│ +
+│ +class _ExplodingVerifier:
+│ +    def verify(self, request: SkillReviewRequest) -> bool:
+│ +        raise RuntimeError("host review store unavailable")
+│ +
+│ +
+│ +def test_failing_verifier_fails_closed() -> None:
+│ +    registry = SkillRegistry()
+│ +    package = _package()
+│ +    registry.import_candidate(_principal(), package)
+│ +    authority = SkillReviewAuthority(
+│ +        reviewer_ref="reviewer-1",
+│ +        policy_ref="policy:skills",
+│ +        verifier=_ExplodingVerifier(),
+│ +    )
+│ +
+│ +    with pytest.raises(SkillReviewUnverifiedError):
+│ +        registry.approve(
+│ +            _principal(),
+│ +            authority,
+│ +            "alpha",
+│ +            "1.0.0",
+│ +            expected_package_digest=package.package_digest,
+│ +        )
+│ +    with pytest.raises(SkillNotApprovedError):
+│ +        _resolve(registry)
+│ +
+│ +
+│ +def test_verifier_sees_exact_action_version_digest_scopes_and_policy() -> None:
+│ +    registry = SkillRegistry()
+│ +    package = _package(scopes=("workspace.read",), tools=("filesystem.read",))
+│ +    registry.import_candidate(_principal(), package)
+│ +    store = _review_store(package)
+│ +
+│ +    record = registry.approve(
+│ +        _principal(),
+│ +        _authority(store),
+│ +        "alpha",
+│ +        "1.0.0",
+│ +        expected_package_digest=package.package_digest,
+│ +    )
+│ +    assert record.state is SkillReviewState.APPROVED
+│ +
+│ +    request = store.observed[-1]
+│ +    assert request.action is SkillReviewAction.APPROVE
+│ +    assert request.reviewer_ref == "reviewer-1"
+│ +    assert request.policy_ref == "policy:skills"
+│ +    assert request.skill_id == "alpha"
+│ +    assert request.version == "1.0.0"
+│ +    assert request.package_digest == package.package_digest
+│ +    assert request.declared_scopes == frozenset({"workspace.read"})
+│ +    assert request.required_tools == frozenset({"filesystem.read"})
+│ +
+│ +
+│ … omitted 48 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -538,6 +538,72 @@
+│
+│
+│  # ---------------------------------------------------------------------------
+│ +# Available tool validation.
+│ +# ---------------------------------------------------------------------------
+│ +
+│ +
+│ +def test_declared_tool_must_be_available_on_resolve() -> None:
+│ +    registry = SkillRegistry()
+│ +    package = _package(scopes=(), tools=("filesystem.read",))
+│ +    registry.import_candidate(_principal(), package)
+│ +    _approve_and_return(registry, _principal(), package)
+│ +
+│ +    with pytest.raises(SkillToolUnavailableError):
+│ +        _resolve(registry, policy=_policy(granted=()))
+│ +    with pytest.raises(SkillToolUnavailableError):
+│ +        _resolve(
+│ +            registry,
+│ +            policy=_policy(granted=()),
+│ +            available_tools={"filesystem.write"},
+│ +        )
+│ +
+│ +    resolution = _resolve(
+│ +        registry,
+│ +        policy=_policy(granted=()),
+│ +        available_tools={"filesystem.read", "unrelated.tool"},
+│ +    )
+│ +    assert resolution.effective_tools == frozenset({"filesystem.read"})
+│ +
+│ +
+│ +def test_dependency_tool_requirement_is_checked_too() -> None:
+│ +    dependency = _package("delta", scopes=(), tools=("filesystem.read",))
+│ +    root = _package(
+│ +        "alpha",
+│ +        scopes=(),
+│ +        dependencies=(_dependency("delta"),),
+│ +    )
+│ +    registry = SkillRegistry()
+│ +    for package in (root, dependency):
+│ +        registry.import_candidate(_principal(), package)
+│ +        _approve_and_return(registry, _principal(), package)
+│ +
+│ +    with pytest.raises(SkillToolUnavailableError):
+│ +        _resolve(registry, policy=_policy(granted=()))
+│ +    resolution = _resolve(
+│ +        registry,
+│ +        policy=_policy(granted=()),
+│ +        available_tools={"filesystem.read"},
+│ +    )
+│ +    assert resolution.effective_tools == frozenset({"filesystem.read"})
+│ +
+│ +
+│ +def test_available_tools_input_is_bounded_and_typed() -> None:
+│ +    registry = SkillRegistry()
+│ +    package = _package()
+│ +    registry.import_candidate(_principal(), package)
+│ +    _approve_and_return(registry, _principal(), package)
+│ +
+│ +    with pytest.raises(SkillRegistryInvalidError):
+│ +        _resolve(registry, available_tools=["filesystem.read"])  # type: ignore[arg-type]
+│ +    with pytest.raises(SkillRegistryInvalidError):
+│ +        _resolve(registry, available_tools={""})
+│ +    with pytest.raises(SkillRegistryInvalidError):
+│ +        _resolve(registry, available_tools={"bad\x00tool"})
+│ +    with pytest.raises(SkillRegistryLimitExceededError):
+│ +        _resolve(registry, available_tools={f"tool.{index}" for index in range(300)})
+│ +
+│ +
+│ +# ---------------------------------------------------------------------------
+│  # Exact dependency resolution.
+│  # ---------------------------------------------------------------------------
+│
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -685,7 +685,7 @@
+│
+│      registry.revoke(
+│          _principal(),
+│ -        REVIEWER,
+│ +        _reviewer_for(dependency),
+│          "delta",
+│          "1.0.0",
+│          expected_package_digest=dependency.package_digest,
+│ tests/unit/test_v1_skill_registry.py
+│ @@ -742,7 +742,11 @@
+│      with pytest.raises(SkillRegistryInvalidError):
+│          SkillRegistry(max_resolution_depth=10_000)
+│      with pytest.raises(SkillRegistryInvalidError):
+│ -        SkillReviewAuthority(reviewer_ref="", policy_ref="policy:skills", verifier=_HostReviewStore())
+│ +        SkillReviewAuthority(
+│ +            reviewer_ref="",
+│ +            policy_ref="policy:skills",
+│ +            verifier=_HostReviewStore(),
+│ +        )
+│      with pytest.raises(SkillRegistryInvalidError):
+│          SkillReviewAuthority(
+│              reviewer_ref="reviewer-1",
+│ docs/architecture/skill-engine.md
+│ @@ -64,6 +64,7 @@
+│  - `import_candidate(principal, package)` rechecks manifest integrity, every file digest/size, module totals and the canonical package digest, then indexes the version as `QUARANTINED`. Importing never approves.
+│  - A `(owner_id, tenant_id, skill_id, version)` key pins exactly one package digest. Re-importing the identical package is idempotent; a different digest for the same version raises `SkillVersionConflictError`.
+│  - `approve` and `revoke` require a separate `SkillReviewAuthority` supplied by the trusted host and the exact package digest the reviewer inspected. A mismatch raises `SkillReviewMismatchError`; a revoked version cannot be re-approved in this unit.
+│ +- The authority carries a `SkillReviewVerifier`. Before any state change the registry builds a `SkillReviewRequest` from its own record — the exact `SkillReviewAction` (`approve`/`revoke`), reviewer and policy references, `skill_id`, version, package digest, declared scopes and declared tool requirements — and requires the verifier to return `True` for exactly those facts. A refusal, a non-`True` result or a verifier exception raises `SkillReviewUnverifiedError` and leaves the record unchanged. Forged reviewer/policy labels alone therefore never authorize anything, and an `approve` confirmation cannot stand in for a `revoke`.
+│  - Review state is registry metadata, never a package field. The manifest still has no representable approval, trust or grant field.
+│  - Records are scoped to the authenticated `Principal` owner and tenant. A foreign principal receives the same answer as a missing record, so ownership cannot be probed.
+│
+│ docs/architecture/skill-engine.md
+│ @@ -74,7 +74,7 @@
+│
+│  - Every node and dependency must be present, approved and not revoked. A dependency that declares a `sha256` must match the registered package digest exactly.
+│  - Cycles raise `SkillDependencyCycleError`; exceeding the configured depth, node count or registry record/version bounds raises `SkillRegistryLimitExceededError`.
+│ -- Each package is rechecked against the requested runtime. Results are sorted by `(skill_id, version)` and carry a canonical `skill.resolution/1` digest over the root, all version locks, the effective scopes and the runtime version. Import order and filesystem metadata cannot change the result.
+│ +- Each package is rechecked against the requested runtime. Results are sorted by `(skill_id, version)` and carry a canonical `skill.resolution/2` digest over the root, all version locks, the effective scopes, the effective tools and the runtime version. Import order and filesystem metadata cannot change the result.
+│
+│  ### Scope intersection and prohibited capabilities
+│
+│ docs/architecture/skill-engine.md
+│ @@ -79,6 +79,7 @@
+│  ### Scope intersection and prohibited capabilities
+│
+│  - Declared `requested_scopes` across the resolved graph are intersected with an existing `PolicyContext`. A denied scope raises `SkillScopeDeniedError`; a missing or approval-required scope raises `SkillScopeUnmetError`.
+│ +- Declared `requires_tools` across the resolved graph must be a subset of the `available_tools` the caller reports for this host and run (default: none). A missing tool raises `SkillToolUnavailableError` before any package is returned. `effective_tools` is exactly the declared requirements that were available; it is not a tool grant.
+│  - `effective_scopes` is exactly the intersection. Resolution never returns a grant, approval token or scope beyond what the graph declared, so a skill cannot elevate authority.
+│  - A `requested_scopes` or `requires_tools` token that denotes mail delivery (for example `email.send`, `mail.delivery`, `smtp.submit`, or a prefixed form such as `connector.email.send`) raises `SkillProhibitedCapabilityError` before any policy field is consulted, even when the policy grants it or the package was approved.
+│
+│ docs/architecture/skill-engine.md
+│ @@ -86,7 +86,7 @@
+│  ### Limits and known limitations
+│
+│  - Defaults: 16 versions per skill, 128 records, depth 8 and 32 resolved skills, all with explicit ceilings. Manifests remain bounded by the package seam.
+│ -- This unit is in-process only. Records are lost on restart; persistence, discovery, CLI, reviewer authentication, durable audit events and context integration are separate units.
+│ +- This unit is in-process only. Records are lost on restart; persistence, discovery, CLI, reviewer authentication, durable audit events and context integration are separate units. The registry enforces that a verifier confirms the exact review facts, but it does not authenticate the reviewer or prove that the supplied verifier is the host's authoritative store; that construction remains the trusted host's responsibility.
+│  - The in-process registry retains the already-validated `SkillPackage` object so it can return exact bytes. A persistent adapter should index only metadata and digests and fetch bounded artifacts separately.
+│  - Version ranges, prereleases, automatic upgrades and rollback-to-prior selection are not implemented. Callers select an exact approved version.
+│  - No package content is executed or installed, and no external marketplace exists. Instructions and resources remain inert lower-trust inputs for a future context compiler.
+│ docs/architecture/skill-engine.md
+│ @@ -70,7 +70,7 @@
+│
+│  ### Exact dependency resolution
+│
+│ -`resolve(principal, policy, skill_id, version, runtime_version=...)` accepts an exact root version and walks exact dependency versions only:
+│ +`resolve(principal, policy, skill_id, version, runtime_version=..., available_tools=...)` accepts an exact root version and walks exact dependency versions only:
+│
+│  - Every node and dependency must be present, approved and not revoked. A dependency that declares a `sha256` must match the registered package digest exactly.
+│  - Cycles raise `SkillDependencyCycleError`; exceeding the configured depth, node count or registry record/version bounds raises `SkillRegistryLimitExceededError`.
+Development summary
+
+Scope: YANTRA T-F07 skill registry (dream_build.md §10.2–10.4.1, lines 2119–2151). Implemented the corrective binding the brief specified. No execution, persistence, external calls, staging, commits or pushes.
+
+Changed files
+
+  src/yantra/skills/registry.py
+  src/yantra/skills/__init__.py
+  tests/unit/test_v1_skill_registry.py
+  docs/architecture/skill-engine.md
+
+What changed
+
+1. Review verification is now bound to an independent host verifier, not request labels.
+   - New SkillReviewAction (approve/revoke), SkillReviewRequest (exact action, reviewer_ref, policy_ref, skill_id, version, package_digest, declared_scopes, required_tools) and SkillReviewVerifier protocol.
+   - SkillReviewAuthority now requires a verifier alongside the bounded labels. approve()/revoke() build the request from the registry's own record and require verifier.verify(request) is True before any state change.
+   - New SkillReviewUnverifiedError (subclass of SkillReviewMismatchError) for refusal, non-True result, or verifier exception. Records are left unchanged.
+   - Forged reviewer/policy labels alone no longer authorize; an approve confirmation cannot satisfy revoke.
+
+2. Resolve validates available tools and keeps the policy intersection.
+   - resolve(..., available_tools=...) defaults to empty (fail closed) and is bounded (MAX_AVAILABLE_TOOLS=256, MAX_TOOL_NAME_LENGTH=128, type/control-char checks).
+   - Declared requires_tools across the whole graph must be a subset of available tools; otherwise SkillToolUnavailableError. effective_tools is returned as satisfied requirements, explicitly not a grant.
+   - Scope intersection with PolicyContext is unchanged; mail-delivery prohibition still runs before any policy field.
+
+3. Dispatch digest updated to skill.resolution/2 with effective_tools added to the canonical document.
+
+4. Tests added/updated: forged labels never approve, failing verifier fails closed, verifier sees exact action/version/digest/scopes/policy, narrower confirmed scope set refuses, revoke needs a revoke confirmation, missing tool (root and dependency) refuses, available-tools input bounds. Existing reviewer fixtures now use a host review store keyed by exact SkillReviewRequest.
+
+Verification actually run
+
+  uv run pytest tests/unit/test_v1_skill_registry.py -q               33 passed
+  uv run pytest tests/unit/test_v1_skill_registry.py test_v1_skill_manifest.py -q   71 passed
+  uv run pytest -q -x --ignore=tests/integration                      2444 passed, 6 skipped (251.69s)
+  uv run ruff check src/yantra/skills tests/unit/test_v1_skill_registry.py   All checks passed
+  uv run ruff format --check src/yantra/skills tests/unit/test_v1_skill_registry.py   5 files already formatted
+  uv run pyright src/yantra/skills tests/unit/test_v1_skill_registry.py      0 errors, 0 warnings
+
+Skipped tests are the pre-existing PostgreSQL-gated persistence-parity arms (YANTRA_FIXTURE_POSTGRES_URL unset); unrelated to this change.
+
+Spec and Git state
+
+  - dream_build.md was not touched by this task. Its pre-existing "Status: APPROVED" diff from session start is intact and unmodified.
+  - No files staged or committed. Other modified/untracked paths belong to disjoint active work and were left alone.
+
+Assumptions and limitations
+
+  - Conservative reading: available_tools defaults to the empty set, so any skill declaring tools now fails resolution unless the caller explicitly reports them. No production caller of SkillRegistry.resolve exists outside the focused tests, so no interface was silently changed for live code.
+  - The registry enforces that a verifier confirms the exact facts but does not authenticate the reviewer or prove the supplied verifier is the host's authoritative store. That construction stays the trusted host's responsibility and is documented as such.
+  - Available tool names are validated for shape and bounds, not against the manifest's internal token regex (kept local to avoid importing a private symbol).
+  - Windows parity not claimed; only macOS exercised.
+
+LANE NOTES (for orchestrator review)
+
+  - Review contract changed: SkillReviewAuthority now needs a verifier, and approve/revoke verify exact facts. Any out-of-tree host adapter must pass a SkillReviewVerifier; the label-only constructor is intentionally impossible.
+  - Digest version bumped to skill.resolution/2 because effective_tools is now bound. No committed consumer pins the old schema.
+  - resolve() gained a keyword-only available_tools; default empty is deliberately fail-closed. Track whether the context compiler integration should supply the host tool registry here.
+  - Files to stage for this unit when authorized: src/yantra/skills/registry.py, src/yantra/skills/__init__.py, tests/unit/test_v1_skill_registry.py, docs/architecture/skill-engine.md. Do not stage dream_build.md or the disjoint context/memory changes.
+
+session_id: local-4b2bc7f14dbb4db9025df3fb3048baa2f9cd2901fc50136c90983d9a0341a118
+EXIT=0

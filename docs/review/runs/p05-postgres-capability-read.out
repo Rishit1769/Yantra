@@ -1,0 +1,1064 @@
+FORCE lane postgres-persistence fresh session (context limit)
+│ infra/persistence-service/src/contracts.ts
+│ @@ -16,6 +16,25 @@
+│  export const API_VERSION = "1" as const;
+│  export const SERVICE_NAME = "yantra-persistence-service" as const;
+│  export const RUN_TRANSITION_SCHEMA_VERSION = "yantra.persistence-transition.v1" as const;
+│ +
+│ +/**
+│ + * The persistence guarantees this service actually implements, advertised to
+│ + * an authenticated caller so a runtime can negotiate before admission
+│ + * (dream_build.md 12.1, 12.6). Effect-journal, keyword/vector search and
+│ + * distributed leases are not implemented here and stay false; change a value
+│ + * only together with the code and tests that prove it.
+│ + */
+│ +export const PERSISTENCE_CAPABILITIES = Object.freeze({
+│ +  durable: true,
+│ +  atomicTransitions: true,
+│ +  durableEffectJournal: false,
+│ +  keywordSearch: false,
+│ +  vectorSearch: false,
+│ +  distributedLeases: false,
+│ +  schemaVersion: Number(API_VERSION),
+│ +});
+│ +
+│ +export type PersistenceCapabilities = typeof PERSISTENCE_CAPABILITIES;
+│
+│  /** Hard bound on a JSON request body, measured in UTF-8 bytes. */
+│  export const MAX_REQUEST_BYTES = 1_048_576;
+│ infra/persistence-service/src/contracts.ts
+│ @@ -237,6 +237,17 @@
+│    readonly updatedAt: string;
+│  }
+│
+│ +/** One committed safe-boundary checkpoint, scoped to its run. */
+│ +export interface StoredCheckpoint {
+│ +  readonly checkpointId: string;
+│ +  readonly runId: string;
+│ +  readonly stateVersion: number;
+│ +  readonly eventCursor: number;
+│ +  readonly digest: string;
+│ +  readonly stateRef: string | null;
+│ +  readonly createdAt: string;
+│ +}
+│ +
+│  export interface CreateRunInput {
+│    readonly runId: string;
+│    readonly sessionId: string;
+│ infra/persistence-service/src/store.ts
+│ @@ -21,6 +21,7 @@
+│    CreateSessionInput,
+│    RunTransitionInput,
+│    RunTransitionResult,
+│ +  StoredCheckpoint,
+│    StoredEvent,
+│    StoredMessage,
+│    StoredRun,
+│ infra/persistence-service/src/store.ts
+│ @@ -65,6 +65,17 @@
+│      input: RunTransitionInput,
+│    ): Promise<RunTransitionResult>;
+│
+│ +  /**
+│ +   * Read exactly one committed checkpoint under the caller's run scope. A
+│ +   * checkpoint that is absent, owned by another principal or belongs to a
+│ +   * different run is the same not-found error.
+│ +   */
+│ +  getCheckpoint(
+│ +    identity: WorkloadIdentity,
+│ +    runId: string,
+│ +    checkpointId: string,
+│ +  ): Promise<StoredCheckpoint>;
+│ +
+│    /** Allocate the next `(sessionId, ordinal)` and insert in one transaction. */
+│    appendMessage(
+│      identity: WorkloadIdentity,
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -33,6 +33,7 @@
+│    RunState,
+│    RunTransitionInput,
+│    RunTransitionResult,
+│ +  StoredCheckpoint,
+│    StoredEvent,
+│    StoredMessage,
+│    StoredRun,
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -421,8 +421,7 @@
+│      identity: WorkloadIdentity,
+│      sessionId: string,
+│      input: AppendMessageInput,
+│ -  ): Promise<StoredMessage> {
+│ -    return this.write("message", async (tx) => {
+│ +  ): Promise<StoredMessage> {    return this.write("message", async (tx) => {
+│        const session = await tx.session.findFirst({
+│          where: { sessionId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+│          select: { sessionId: true },
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -417,11 +417,36 @@
+│      });
+│    }
+│
+│ +  async getCheckpoint(
+│ +    identity: WorkloadIdentity,
+│ +    runId: string,
+│ +    checkpointId: string,
+│ +  ): Promise<StoredCheckpoint> {
+│ +    // A checkpoint outside the authenticated owner/tenant, or one attached to a
+│ +    // different run, is returned as the same not-found error so a caller cannot
+│ +    // probe for foreign boundaries.
+│ +    const row = await this.run(() =>
+│ +      this.#client.checkpoint.findFirst({
+│ +        where: {
+│ +          checkpointId,
+│ +          runId,
+│ +          ownerId: identity.ownerId,
+│ +          tenantId: identity.tenantId,
+│ +        },
+│ +      }),
+│ +    );
+│ +    if (row === null) {
+│ +      throw new NotFoundError();
+│ +    }
+│ +    return toStoredCheckpoint(row);
+│ +  }
+│ +
+│    async appendMessage(
+│      identity: WorkloadIdentity,
+│      sessionId: string,
+│      input: AppendMessageInput,
+│ -  ): Promise<StoredMessage> {    return this.write("message", async (tx) => {
+│ +  ): Promise<StoredMessage> {
+│ +    return this.write("message", async (tx) => {
+│        const session = await tx.session.findFirst({
+│          where: { sessionId, ownerId: identity.ownerId, tenantId: identity.tenantId },
+│          select: { sessionId: true },
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -744,8 +744,7 @@
+│    };
+│  }
+│
+│ -function toStoredMessage(row: {
+│ -  messageId: string;
+│ +function toStoredMessage(row: {  messageId: string;
+│    sessionId: string;
+│    runId: string | null;
+│    ordinal: number;
+│ infra/persistence-service/src/prisma-store.ts
+│ @@ -744,7 +744,28 @@
+│    };
+│  }
+│
+│ -function toStoredMessage(row: {  messageId: string;
+│ +function toStoredCheckpoint(row: {
+│ +  checkpointId: string;
+│ +  runId: string;
+│ +  stateVersion: bigint;
+│ +  eventCursor: bigint;
+│ +  digest: string;
+│ +  stateRef: string | null;
+│ +  createdAt: Date;
+│ +}): StoredCheckpoint {
+│ +  return {
+│ +    checkpointId: row.checkpointId,
+│ +    runId: row.runId,
+│ +    stateVersion: bigintToNumber(row.stateVersion, "checkpoint state version"),
+│ +    eventCursor: bigintToNumber(row.eventCursor, "checkpoint event cursor"),
+│ +    digest: row.digest,
+│ +    stateRef: row.stateRef,
+│ +    createdAt: row.createdAt.toISOString(),
+│ +  };
+│ +}
+│ +
+│ +function toStoredMessage(row: {
+│ +  messageId: string;
+│    sessionId: string;
+│    runId: string | null;
+│    ordinal: number;
+│ infra/persistence-service/src/http.ts
+│ @@ -9,6 +9,7 @@
+│   * Routes (all versioned under `/v1`):
+│   *
+│   *   GET  /v1/health                     unauthenticated readiness, no secrets
+│ + *   GET  /v1/capabilities               authenticated, implemented persistence guarantees
+│   *   POST /v1/sessions                   create an owner-scoped session
+│   *   GET  /v1/sessions/{id}              read an authorized session
+│   *   POST /v1/sessions/{id}/messages     append one message atomically
+│ @@ -18,6 +19,7 @@
+│   *   POST /v1/runs/{id}/transitions      CAS state + event + optional checkpoint
+│   *   POST /v1/runs/{id}/events           append the next per-run event
+│   *   GET  /v1/runs/{id}/events           list events by sequence cursor
+│ + *   GET  /v1/runs/{id}/checkpoints/{id} read one committed safe-boundary checkpoint
+│   *
+│   * TLS is terminated by the deployment proxy in front of this handler; the
+│   * bearer token is only meaningful over an authenticated transport. JSON bodies
+│ infra/persistence-service/src/http.ts
+│ @@ -37,6 +37,7 @@
+│  import {
+│    API_VERSION,
+│    MAX_REQUEST_BYTES,
+│ +  PERSISTENCE_CAPABILITIES,
+│    SERVICE_NAME,
+│    asObject,
+│    crossCheckIdentity,
+│ infra/persistence-service/src/http.ts
+│ @@ -90,6 +90,7 @@
+│    readonly request: ServiceRequest;
+│    readonly query: URLSearchParams;
+│    readonly segment: string | undefined;
+│ +  readonly segments: readonly string[];
+│  }
+│
+│  const JSON_HEADERS: Readonly<Record<string, string>> = {
+│ infra/persistence-service/src/http.ts
+│ @@ -194,10 +194,18 @@
+│          request,
+│          query,
+│          segment: segments[2],
+│ +        segments,
+│        };
+│
+│        if (segments[0] !== "v1") {
+│          throw new NotFoundError("the requested route does not exist");
+│ +      }
+│ +
+│ +      if (segments.length === 2 && segments[1] === "capabilities") {
+│ +        if (method !== "GET") {
+│ +          throw new MethodNotAllowedError();
+│ +        }
+│ +        return await getCapabilities(context);
+│        }
+│
+│        if (segments.length === 2 && segments[1] === "sessions") {
+│ infra/persistence-service/src/http.ts
+│ @@ -267,6 +267,17 @@
+│          throw new MethodNotAllowedError();
+│        }
+│
+│ +      if (
+│ +        segments.length === 5 &&
+│ +        segments[1] === "runs" &&
+│ +        segments[3] === "checkpoints"
+│ +      ) {
+│ +        if (method !== "GET") {
+│ +          throw new MethodNotAllowedError();
+│ +        }
+│ +        return await getCheckpoint(context);
+│ +      }
+│ +
+│        throw new NotFoundError("the requested route does not exist");
+│      } catch (error) {
+│        return errorResponse(error);
+│ infra/persistence-service/src/http.ts
+│ @@ -300,6 +300,15 @@
+│    return json(200, versionEnvelope({ session }));
+│  }
+│
+│ +async function getCapabilities(context: RouteContext): Promise<ServiceResponse> {
+│ +  // Capability negotiation is a read over the same durable run evidence, so it
+│ +  // requires the run-read scope. The payload is the static, verified feature
+│ +  // set; it is not a liveness probe (health covers readiness) and mentions no
+│ +  // store, deployment or credential detail.
+│ +  authorize(context.identity, "events:read");
+│ +  return json(200, versionEnvelope({ capabilities: PERSISTENCE_CAPABILITIES }));
+│ +}
+│ +
+│  async function createRun(context: RouteContext): Promise<ServiceResponse> {
+│    // Run creation is a write to the parent session; it needs the same grant as
+│    // appending to that session.
+│ infra/persistence-service/src/http.ts
+│ @@ -389,6 +389,18 @@
+│    return json(200, versionEnvelope({ runId, events, count: events.length }));
+│  }
+│
+│ +async function getCheckpoint(context: RouteContext): Promise<ServiceResponse> {
+│ +  authorize(context.identity, "events:read");
+│ +  const runId = requirePathUuid(context.segment, "runId");
+│ +  const checkpointId = requirePathUuid(context.segments[4], "checkpointId");
+│ +  const checkpoint = await context.store.getCheckpoint(
+│ +    context.identity,
+│ +    runId,
+│ +    checkpointId,
+│ +  );
+│ +  return json(200, versionEnvelope({ checkpoint }));
+│ +}
+│ +
+│  function requirePathUuid(value: string | undefined, field: string): string {
+│    if (!isUuid(value)) {
+│      throw new ValidationError(`${field} path segment must be a UUID`);
+│ infra/persistence-service/src/index.ts
+│ @@ -24,6 +24,7 @@
+│    MAX_PAGE_LIMIT,
+│    MAX_REQUEST_BYTES,
+│    MESSAGE_ROLES,
+│ +  PERSISTENCE_CAPABILITIES,
+│    PROVENANCE_SOURCES,
+│    RUN_STATES,
+│    RUN_TRANSITION_SCHEMA_VERSION,
+│ infra/persistence-service/src/index.ts
+│ @@ -45,12 +45,14 @@
+│    type CreateRunInput,
+│    type CreateSessionInput,
+│    type MessageRole,
+│ +  type PersistenceCapabilities,
+│    type ProvenanceSource,
+│    type RunState,
+│    type RunTransitionCheckpointInput,
+│    type RunTransitionInput,
+│    type RunTransitionResult,
+│    type Scope,
+│ +  type StoredCheckpoint,
+│    type StoredEvent,
+│    type StoredMessage,
+│    type StoredRun,
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -4,7 +4,7 @@
+│      "title": "YANTRA Persistence Service",
+│      "version": "1.0.0",
+│      "summary": "Versioned, authenticated HTTP/JSON contract for implemented v1 persistence routes.",
+│ -    "description": "Machine-readable agreement for the optional TypeScript/Prisma persistence service (dream_build.md 12.6-12.7). It publishes only behaviour implemented in infra/persistence-service: health, session create/read, message append/list, run create/read, run transition with checkpoint and exact replay, and event append/list. Identity is never read from a body; the bearer credential is verified by the deployment and its owner/tenant scope the request. An optional ownerId/tenantId body assertion is only cross-checked and never grants access. Requests are bounded by 1 MiB of UTF-8 body; list responses are bounded by limit=200. The transport origin, TLS termination and token verification policy are deployment responsibilities; see docs/database/persistence-service.md.",
+│ +    "description": "Machine-readable agreement for the optional TypeScript/Prisma persistence service (dream_build.md 12.6-12.7). It publishes only behaviour implemented in infra/persistence-service: health, authenticated capability negotiation, session create/read, message append/list, run create/read, run transition with checkpoint and exact replay, event append/list, and exact owner-scoped checkpoint read. Identity is never read from a body; the bearer credential is verified by the deployment and its owner/tenant scope the request. An optional ownerId/tenantId body assertion is only cross-checked and never grants access. Requests are bounded by 1 MiB of UTF-8 body; list responses are bounded by limit=200. The transport origin, TLS termination and token verification policy are deployment responsibilities; see docs/database/persistence-service.md.",
+│      "contact": { "name": "YANTRA maintainers" },
+│      "license": { "name": "Apache License 2.0", "identifier": "Apache-2.0" }
+│    },
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -12,8 +12,9 @@
+│    "security": [{ "bearerAuth": [] }],
+│    "tags": [
+│      { "name": "health", "description": "Unauthenticated readiness." },
+│ +    { "name": "capabilities", "description": "Authenticated advertisement of implemented persistence guarantees." },
+│      { "name": "sessions", "description": "Owner-scoped session and message records." },
+│ -    { "name": "runs", "description": "Owner-scoped run state, transitions and ordered events." }
+│ +    { "name": "runs", "description": "Owner-scoped run state, transitions, ordered events and checkpoints." }
+│    ],
+│    "paths": {
+│      "/v1/health": {
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -37,6 +37,31 @@
+│          }
+│        }
+│      },
+│ +    "/v1/capabilities": {
+│ +      "get": {
+│ +        "operationId": "getCapabilities",
+│ +        "tags": ["capabilities"],
+│ +        "summary": "Read the implemented persistence guarantees.",
+│ +        "x-yantra-scope": "events:read",
+│ +        "description": "Authenticated capability advertisement for a runtime negotiating the durable persistence surface before admission (dream_build.md 12.1). The payload is a static description of implemented behaviour, not a liveness probe: use /v1/health for readiness. durable and atomicTransitions are true because state, ordered event, optional checkpoint and replay receipt commit in one database transaction. durableEffectJournal, keywordSearch, vectorSearch and distributedLeases are false because those routes are not implemented.",
+│ +        "parameters": [{ "$ref": "#/components/parameters/XVersionHeader" }],
+│ +        "responses": {
+│ +          "200": {
+│ +            "description": "Implemented capability set.",
+│ +            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+│ +            "content": {
+│ +              "application/json": { "schema": { "$ref": "#/components/schemas/CapabilitiesEnvelope" } }
+│ +            }
+│ +          },
+│ +          "400": { "$ref": "#/components/responses/UnsupportedVersion" },
+│ +          "401": { "$ref": "#/components/responses/Unauthorized" },
+│ +          "403": { "$ref": "#/components/responses/Forbidden" },
+│ +          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+│ +          "500": { "$ref": "#/components/responses/InternalError" },
+│ +          "503": { "$ref": "#/components/responses/Unavailable" }
+│ +        }
+│ +      }
+│ +    },
+│      "/v1/sessions": {
+│        "post": {
+│          "operationId": "createSession",
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -355,6 +355,36 @@
+│            "503": { "$ref": "#/components/responses/Unavailable" }
+│          }
+│        }
+│ +    },
+│ +    "/v1/runs/{runId}/checkpoints/{checkpointId}": {
+│ +      "get": {
+│ +        "operationId": "getCheckpoint",
+│ +        "tags": ["runs"],
+│ +        "summary": "Read one committed safe-boundary checkpoint.",
+│ +        "x-yantra-scope": "events:read",
+│ +        "description": "Returns the exact committed checkpoint under the authenticated owner/tenant and the path run. A checkpoint that is absent, owned by another principal, or attached to a different run is the same 404. The response carries only the safe boundary needed to resume: stateVersion, eventCursor, digest, optional stateRef and createdAt.",
+│ +        "parameters": [
+│ +          { "$ref": "#/components/parameters/XVersionHeader" },
+│ +          { "$ref": "#/components/parameters/RunIdPath" },
+│ +          { "$ref": "#/components/parameters/CheckpointIdPath" }
+│ +        ],
+│ +        "responses": {
+│ +          "200": {
+│ +            "description": "Authorized checkpoint boundary.",
+│ +            "headers": { "Cache-Control": { "$ref": "#/components/headers/CacheControl" } },
+│ +            "content": {
+│ +              "application/json": { "schema": { "$ref": "#/components/schemas/CheckpointEnvelope" } }
+│ +            }
+│ +          },
+│ +          "400": { "$ref": "#/components/responses/BadRequest" },
+│ +          "401": { "$ref": "#/components/responses/Unauthorized" },
+│ +          "403": { "$ref": "#/components/responses/Forbidden" },
+│ +          "404": { "$ref": "#/components/responses/NotFound" },
+│ +          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+│ +          "500": { "$ref": "#/components/responses/InternalError" },
+│ +          "503": { "$ref": "#/components/responses/Unavailable" }
+│ +        }
+│ +      }
+│      }
+│    },
+│    "components": {
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -416,6 +416,12 @@
+│          "required": true,
+│          "schema": { "type": "string", "format": "uuid" }
+│        },
+│ +      "CheckpointIdPath": {
+│ +        "name": "checkpointId",
+│ +        "in": "path",
+│ +        "required": true,
+│ +        "schema": { "type": "string", "format": "uuid" }
+│ +      },
+│        "AfterOrdinal": {
+│          "name": "afterOrdinal",
+│          "in": "query",
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -565,6 +565,38 @@
+│            "schemaVersion": { "type": "integer", "const": 1 }
+│          }
+│        },
+│ +      "PersistenceCapabilities": {
+│ +        "type": "object",
+│ +        "additionalProperties": false,
+│ +        "required": [
+│ +          "durable",
+│ +          "atomicTransitions",
+│ +          "durableEffectJournal",
+│ +          "keywordSearch",
+│ +          "vectorSearch",
+│ +          "distributedLeases",
+│ +          "schemaVersion"
+│ +        ],
+│ +        "properties": {
+│ +          "durable": { "type": "boolean" },
+│ +          "atomicTransitions": { "type": "boolean" },
+│ +          "durableEffectJournal": { "type": "boolean" },
+│ +          "keywordSearch": { "type": "boolean" },
+│ +          "vectorSearch": { "type": "boolean" },
+│ +          "distributedLeases": { "type": "boolean" },
+│ +          "schemaVersion": { "type": "integer", "const": 1 }
+│ +        },
+│ +        "description": "Implemented persistence guarantees. The nested backend schemaVersion is numeric; the surrounding envelope schemaVersion is the string API version."
+│ +      },
+│ +      "CapabilitiesEnvelope": {
+│ +        "type": "object",
+│ +        "additionalProperties": false,
+│ +        "required": ["schemaVersion", "capabilities"],
+│ +        "properties": {
+│ +          "schemaVersion": { "type": "string", "const": "1" },
+│ +          "capabilities": { "$ref": "#/components/schemas/PersistenceCapabilities" }
+│ +        }
+│ +      },
+│        "IdentityAssertion": {
+│          "type": "object",
+│          "description": "Optional assertion cross-checked against the verified identity. It never grants access.",
+│ infra/persistence-service/contracts/openapi.v1.json
+│ @@ -1003,6 +1003,45 @@
+│            "schemaVersion": { "type": "string", "const": "1" },
+│            "transition": { "$ref": "#/components/schemas/RunTransitionResult" }
+│          }
+│ +      },
+│ +      "Checkpoint": {
+│ +        "type": "object",
+│ +        "additionalProperties": false,
+│ +        "required": [
+│ +          "checkpointId",
+│ +          "runId",
+│ +          "stateVersion",
+│ +          "eventCursor",
+│ +          "digest",
+│ +          "stateRef",
+│ +          "createdAt"
+│ +        ],
+│ +        "properties": {
+│ +          "checkpointId": { "type": "string", "format": "uuid" },
+│ +          "runId": { "type": "string", "format": "uuid" },
+│ +          "stateVersion": { "type": "integer", "minimum": 0 },
+│ +          "eventCursor": { "type": "integer", "minimum": 1 },
+│ +          "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+│ +          "stateRef": {
+│ +            "anyOf": [
+│ +              {
+│ +                "type": "string",
+│ +                "pattern": "^[a-z][a-z0-9+.-]{0,31}:[A-Za-z0-9_.:/-]{1,479}$"
+│ +              },
+│ +              { "type": "null" }
+│ +            ]
+│ +          },
+│ +          "createdAt": { "type": "string", "format": "date-time" }
+│ +        }
+│ +      },
+│ +      "CheckpointEnvelope": {
+│ +        "type": "object",
+│ +        "additionalProperties": false,
+│ +        "required": ["schemaVersion", "checkpoint"],
+│ +        "properties": {
+│ +          "schemaVersion": { "type": "string", "const": "1" },
+│ +          "checkpoint": { "$ref": "#/components/schemas/Checkpoint" }
+│ +        }
+│        }
+│      }
+│    }
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -52,6 +52,7 @@
+│  const EVENT = "77777777-7777-4777-8777-777777777777";
+│  const TRANSITION_EVENT = "99999999-9999-4999-8999-999999999991";
+│  const CHECKPOINT = "99999999-9999-4999-8999-999999999992";
+│ +const ABSENT_CHECKPOINT = "88888888-8888-4888-8888-888888888889";
+│  const ISO = "2026-12-02T00:00:00.000Z";
+│  const DIGEST = "a".repeat(64);
+│
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -366,7 +366,7 @@
+│  const artifactLeaves = new Set(
+│    [...artifactRoutes]
+│      .map((route) => route.split(" ")[1].split("/").filter(Boolean))
+│ -    .filter((segments) => segments.length === 4)
+│ +    .filter((segments) => segments.length >= 4)
+│      .map((segments) => segments[3]),
+│  );
+│  const setEqual = (left, right) =>
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -520,6 +520,18 @@
+│        occurredAt: ISO,
+│        actor: null,
+│        payloadRef: null,
+│ +    };
+│ +  }
+│ +
+│ +  #checkpoint(checkpointId = CHECKPOINT) {
+│ +    return {
+│ +      checkpointId,
+│ +      runId: RUN,
+│ +      stateVersion: 1,
+│ +      eventCursor: 2,
+│ +      digest: DIGEST,
+│ +      stateRef: `artifact:sha256:${"b".repeat(64)}`,
+│ +      createdAt: ISO,
+│      };
+│    }
+│
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -625,6 +625,12 @@
+│        this.#event(EVENT, 1, "run.created"),
+│        this.#event(TRANSITION_EVENT, 2, "run.started"),
+│      ];
+│ +  }
+│ +
+│ +  async getCheckpoint(identity, runId, checkpointId) {
+│ +    this.#gate();
+│ +    if (runId !== RUN || checkpointId === ABSENT_CHECKPOINT) throw new NotFoundError();
+│ +    return this.#checkpoint(checkpointId);
+│    }
+│  }
+│
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -658,6 +658,8 @@
+│    switch (operationId) {
+│      case "getHealth":
+│        return { method: "GET", path: "/v1/health" };
+│ +    case "getCapabilities":
+│ +      return { method: "GET", path: "/v1/capabilities" };
+│      case "createSession":
+│        return { method: "POST", path: "/v1/sessions", body: sessionBody };
+│      case "getSession":
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -678,6 +678,8 @@
+│        return { method: "POST", path: `/v1/runs/${RUN}/events`, body: eventBody };
+│      case "listEvents":
+│        return { method: "GET", path: `/v1/runs/${RUN}/events?afterSequence=0&limit=50` };
+│ +    case "getCheckpoint":
+│ +      return { method: "GET", path: `/v1/runs/${RUN}/checkpoints/${CHECKPOINT}` };
+│      default:
+│        throw new Error(`no fixture for ${operationId}`);
+│    }
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -882,6 +882,18 @@
+│      schema: () => document.components.schemas.ErrorEnvelope,
+│    },
+│    {
+│ +    label: "absent checkpoint",
+│ +    expected: 404,
+│ +    response: () =>
+│ +      invoke("GET", `/v1/runs/${RUN}/checkpoints/${ABSENT_CHECKPOINT}`, {
+│ +        token: [REDACTED],
+│ +      }),
+│ +    check: (response) => {
+│ +      if (JSON.parse(response.body).error?.code !== "not_found") fail("absent checkpoint code");
+│ +    },
+│ +    schema: () => document.components.schemas.ErrorEnvelope,
+│ +  },
+│ +  {
+│      label: "unknown route",
+│      expected: 404,
+│      response: () => invoke("GET", "/v1/does-not-exist", { token: [REDACTED] }),
+│ infra/persistence-service/scripts/check-contract.mjs
+│ @@ -994,6 +994,40 @@
+│    schemas.RunTransitionRequest,
+│    document,
+│  );
+│ +expectInvalid(
+│ +  "checkpoint response with a short digest",
+│ +  {
+│ +    schemaVersion: "1",
+│ +    checkpoint: {
+│ +      checkpointId: CHECKPOINT,
+│ +      runId: RUN,
+│ +      stateVersion: 1,
+│ +      eventCursor: 2,
+│ +      digest: "abc",
+│ +      stateRef: null,
+│ +      createdAt: ISO,
+│ +    },
+│ +  },
+│ +  schemas.CheckpointEnvelope,
+│ +  document,
+│ +);
+│ +expectInvalid(
+│ +  "capabilities with a boolean backend schemaVersion",
+│ +  {
+│ +    schemaVersion: "1",
+│ +    capabilities: {
+│ +      durable: true,
+│ +      atomicTransitions: true,
+│ +      durableEffectJournal: false,
+│ +      keywordSearch: false,
+│ +      vectorSearch: false,
+│ +      distributedLeases: false,
+│ +      schemaVersion: true,
+│ +    },
+│ +  },
+│ +  schemas.CapabilitiesEnvelope,
+│ +  document,
+│ +);
+│
+│  // Validator self-tests: prove the local validator is not vacuous.
+│  expectInvalid(
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -232,10 +232,39 @@
+│        scope: key,
+│      });
+│      if (input.checkpoint !== undefined) {
+│ -      this.checkpoints.push({ ...input.checkpoint, runId, scope: key });
+│ +      this.checkpoints.push({
+│ +        ...input.checkpoint,
+│ +        runId,
+│ +        createdAt: committedAt,
+│ +        scope: key,
+│ +      });
+│      }
+│      this.receipts.set(receiptKey, { requestDigest: digest, result });
+│      return result;
+│ +  }
+│ +
+│ +  async getCheckpoint(identity, runId, checkpointId) {
+│ +    this.calls += 1;
+│ +    const key = FakeStore.key(identity.ownerId, identity.tenantId, runId);
+│ +    const row = this.checkpoints.find(
+│ +      (entry) =>
+│ +        entry.scope === key &&
+│ +        entry.runId === runId &&
+│ +        entry.checkpointId === checkpointId,
+│ +    );
+│ +    if (row === undefined) {
+│ +      throw new NotFoundError();
+│ +    }
+│ +    // Deliberately the minimized wire shape: no owner/tenant echo.
+│ +    return {
+│ +      checkpointId: row.checkpointId,
+│ +      runId: row.runId,
+│ +      stateVersion: row.stateVersion,
+│ +      eventCursor: row.eventCursor,
+│ +      digest: row.digest,
+│ +      stateRef: row.stateRef ?? null,
+│ +      createdAt: row.createdAt,
+│ +    };
+│    }
+│
+│    async appendMessage(identity, sessionId, input) {
+│ infra/persistence-service/tests/service.test.mjs
+│ @@ -1138,3 +1138,136 @@
+│      );
+│    });
+│  });
+│ +
+│ +describe("capability negotiation and checkpoint retrieval", () => {
+│ +  it("advertises only the guarantees this service implements", async () => {
+│ +    const response = await call("GET", "/v1/capabilities", { headers: auth() });
+│ +    assert.equal(response.status, 200);
+│ +    assert.equal(response.payload.schemaVersion, "1");
+│ +    assert.deepEqual(response.payload.capabilities, {
+│ +      durable: true,
+│ +      atomicTransitions: true,
+│ +      durableEffectJournal: false,
+│ +      keywordSearch: false,
+│ +      vectorSearch: false,
+│ +      distributedLeases: false,
+│ +      schemaVersion: 1,
+│ +    });
+│ +    assert.equal(response.headers["cache-control"], "no-store");
+│ +
+│ +    const wrongMethod = await call("POST", "/v1/capabilities", { headers: auth() });
+│ +    assert.equal(wrongMethod.status, 405);
+│ +    assert.equal(wrongMethod.payload.error.code, "method_not_allowed");
+│ +  });
+│ +
+│ +  it("requires the run-read scope for capabilities and checkpoints", async () => {
+│ +    const capabilities = await call("GET", "/v1/capabilities", {
+│ +      headers: auth("fixture-token-none-a"),
+│ +    });
+│ +    assert.equal(capabilities.status, 403);
+│ +    assert.equal(capabilities.payload.error.code, "insufficient_scope");
+│ +
+│ +    const checkpoint = await call(
+│ +      "GET",
+│ +      `/v1/runs/${RUN_A}/checkpoints/${CHECKPOINT_ID}`,
+│ +      { headers: auth("fixture-token-none-a") },
+│ +    );
+│ +    assert.equal(checkpoint.status, 403);
+│ +    assert.equal(checkpoint.payload.error.code, "insufficient_scope");
+│ +  });
+│ +
+│ +  it("reads the exact committed safe boundary without an identity echo", async () => {
+│ +    const store = new FakeStore();
+│ +    const service = freshHandler(store);
+│ +    await createSessionAndRun(service);
+│ +    const transition = await invoke(service, "POST", `/v1/runs/${RUN_A}/transitions`, {
+│ +      headers: auth(),
+│ +      body: transitionBody({
+│ +        checkpoint: { checkpointId: CHECKPOINT_ID, digest: "a".repeat(64) },
+│ +      }),
+│ +    });
+│ +    assert.equal(transition.status, 200);
+│ +
+│ +    const read = await invoke(
+│ +      service,
+│ +      "GET",
+│ +      `/v1/runs/${RUN_A}/checkpoints/${CHECKPOINT_ID}`,
+│ +      { headers: auth() },
+│ +    );
+│ +    assert.equal(read.status, 200);
+│ +    assert.equal(read.payload.schemaVersion, "1");
+│ +    assert.equal(read.payload.checkpoint.checkpointId, CHECKPOINT_ID);
+│ +    assert.equal(read.payload.checkpoint.runId, RUN_A);
+│ +    assert.equal(read.payload.checkpoint.stateVersion, 1);
+│ +    assert.equal(read.payload.checkpoint.eventCursor, 2);
+│ +    assert.equal(read.payload.checkpoint.digest, "a".repeat(64));
+│ +    assert.equal(read.payload.checkpoint.stateRef, null);
+│ +    assert.equal(typeof read.payload.checkpoint.createdAt, "string");
+│ +    assert.equal("ownerId" in read.payload.checkpoint, false);
+│ +    assert.equal("tenantId" in read.payload.checkpoint, false);
+│ +
+│ +    // The same identifier under a different run boundary is not found.
+│ +    const wrongRun = await invoke(
+│ +      service,
+│ +      "GET",
+│ +      `/v1/runs/${UNKNOWN_ID}/checkpoints/${CHECKPOINT_ID}`,
+│ +      { headers: auth() },
+│ +    );
+│ … omitted 58 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/prisma-live.test.mjs
+│ @@ -95,9 +95,62 @@
+│    };
+│  }
+│
+│ -test("PostgreSQL commits run transitions with exact replay, CAS and rollback", {
+│ +test("PostgreSQL returns only the exact owner-scoped checkpoint boundary", {
+│    skip: !fixtureUrl,
+│  }, async () => {
+│ +  const client = createPersistenceClient({ connectionString: fixtureUrl });
+│ +  const identity = { subjectId: "fixture", ownerId: randomUUID(), tenantId: randomUUID(), scopes: [] };
+│ +  const foreign = { ...identity, ownerId: randomUUID(), tenantId: randomUUID() };
+│ +  const sessionId = randomUUID();
+│ +  const runId = randomUUID();
+│ +  const otherRunId = randomUUID();
+│ +  const checkpointId = randomUUID();
+│ +  const store = new PrismaPersistenceStore(client);
+│ +
+│ +  try {
+│ +    await client.owner.create({
+│ +      data: { ownerId: identity.ownerId, tenantId: identity.tenantId, display: "fixture" },
+│ +    });
+│ +    await store.createSession(identity, { sessionId, retentionPolicy: "fixture" });
+│ +    for (const id of [runId, otherRunId]) {
+│ +      await store.createRun(identity, {
+│ +        runId: id,
+│ +        sessionId,
+│ +        definitionVersion: "fixture.v1",
+│ +        event: {
+│ +          eventId: randomUUID(),
+│ +          sequence: 1,
+│ +          type: "run.created",
+│ +          occurredAt: new Date().toISOString(),
+│ +        },
+│ +      });
+│ +    }
+│ +
+│ +    const committed = await store.transitionRun(
+│ +      identity,
+│ +      runId,
+│ +      transitionInput({ runId, idempotencyKey: "fixture:checkpoint:1", checkpointId }),
+│ +    );
+│ +    assert.equal(committed.checkpointId, checkpointId);
+│ +
+│ +    const boundary = await store.getCheckpoint(identity, runId, checkpointId);
+│ +    assert.equal(boundary.checkpointId, checkpointId);
+│ +    assert.equal(boundary.runId, runId);
+│ +    assert.equal(boundary.stateVersion, 1);
+│ +    assert.equal(boundary.eventCursor, 2);
+│ +    assert.equal(boundary.digest, "a".repeat(64));
+│ +    assert.equal(boundary.stateRef, `artifact:sha256:${"b".repeat(64)}`);
+│ +    assert.equal(typeof boundary.createdAt, "string");
+│ +
+│ +    // A foreign principal, a different run boundary and an absent identifier
+│ +    // must be indistinguishable.
+│ +    await assert.rejects(store.getCheckpoint(foreign, runId, checkpointId), { status: 404 });
+│ +    await assert.rejects(store.getCheckpoint(identity, otherRunId, checkpointId), { status: 404 });
+│ +    await assert.rejects(store.getCheckpoint(identity, runId, randomUUID()), { status: 404 });
+│ +  } finally {
+│ +    await closePersistenceClient(client);
+│ +  }
+│ +});
+│    const client = createPersistenceClient({ connectionString: fixtureUrl });
+│    const identity = { subjectId: "fixture", ownerId: randomUUID(), tenantId: randomUUID(), scopes: [] };
+│    const foreign = { ...identity, ownerId: randomUUID(), tenantId: randomUUID() };
+│ infra/persistence-service/tests/prisma-live.test.mjs
+│ @@ -151,6 +151,10 @@
+│      await closePersistenceClient(client);
+│    }
+│  });
+│ +
+│ +test("PostgreSQL commits run transitions with exact replay, CAS and rollback", {
+│ +  skip: !fixtureUrl,
+│ +}, async () => {
+│    const client = createPersistenceClient({ connectionString: fixtureUrl });
+│    const identity = { subjectId: "fixture", ownerId: randomUUID(), tenantId: randomUUID(), scopes: [] };
+│    const foreign = { ...identity, ownerId: randomUUID(), tenantId: randomUUID() };
+│ docs/database/persistence-service.md
+│ @@ -10,6 +10,8 @@
+│  |---|---|
+│  | Scoped Node package, pinned Prisma 7 toolchain, schema, migration, generated client | Implemented (see [prisma.md](./prisma.md)) |
+│  | Fixed-route HTTP/JSON handler with bounded request/response | Implemented and unit-tested |
+│ +| Authenticated capability advertisement (`GET /v1/capabilities`) | Implemented and unit-tested; reports only the guarantees this service implements |
+│ +| Owner-scoped checkpoint read (`GET /v1/runs/{id}/checkpoints/{checkpointId}`) | Implemented; handler unit-tested and live retrieval opt-in |
+│  | Versioned OpenAPI 3.1 artifact for the implemented routes | Published at `contracts/openapi.v1.json`; drift-checked against the handler, route/scope tables and status fixtures |
+│  | Workload-identity authentication and scope authorization | Implemented and unit-tested with fixture identities |
+│  | Prisma-backed store for session/message/event and run-transition overlap | Implemented; session/message/event and run CAS/replay paths verified against a disposable PostgreSQL 16.16 instance |
+│ docs/database/persistence-service.md
+│ @@ -39,6 +39,7 @@
+│  | Method | Path | Scope | Behavior |
+│  |---|---|---|---|
+│  | `GET` | `/v1/health` | none | Readiness only; returns service name and schema version; no credentials or private data |
+│ +| `GET` | `/v1/capabilities` | `events:read` | Advertise only the persistence guarantees this service implements; no store, deployment or credential detail |
+│  | `POST` | `/v1/sessions` | `sessions:write` | Create an owner-scoped session with a retention policy; `201` |
+│  | `GET` | `/v1/sessions/{id}` | `sessions:read` | Read an authorized session; `404` for absent **and** foreign |
+│  | `POST` | `/v1/sessions/{id}/messages` | `sessions:write` | Append one message and allocate its ordinal atomically; `201` |
+│ docs/database/persistence-service.md
+│ @@ -49,6 +49,7 @@
+│  | `POST` | `/v1/runs/{id}/transitions` | `events:write` | Expected version/state CAS + exactly one next event + optional checkpoint + exact replay receipt; `200` |
+│  | `POST` | `/v1/runs/{id}/events` | `events:write` | Append the exact next per-run event sequence; `409` on non-next or duplicate |
+│  | `GET` | `/v1/runs/{id}/events` | `events:read` | List events with `afterSequence` and `limit` |
+│ +| `GET` | `/v1/runs/{id}/checkpoints/{checkpointId}` | `events:read` | Read one committed safe boundary; `404` for absent, foreign or wrong-run |
+│
+│  Run creation is the admission boundary: the new run starts in `created` at version `0`, and the same transaction writes its `run.created` event at sequence `1`. The transition route is the only place that advances state. It compares both `expectedVersion` and `currentState` against the stored row, requires `expectedEventSequence` to be the next per-run sequence, and commits the state update, ordered event, optional checkpoint and replay receipt in one `SERIALIZABLE` transaction. An undocumented or terminal-reopening state edge is `409`.
+│
+│ docs/database/persistence-service.md
+│ @@ -59,6 +59,10 @@
+│
+│  Responses carry `schemaVersion: "1"`. A request may declare `X-Yantra-Api-Version`; a value other than `1` is rejected with `unsupported_api_version`.
+│
+│ +`GET /v1/capabilities` is the authenticated negotiation surface for a runtime that must verify durable guarantees before admission (dream_build.md 12.1). It returns the static implemented set: `durable` and `atomicTransitions` are true because state, ordered event, optional checkpoint and replay receipt commit in one transaction, while `durableEffectJournal`, `keywordSearch`, `vectorSearch` and `distributedLeases` are false because those routes are not implemented. The nested `capabilities.schemaVersion` is the numeric backend schema version; the envelope `schemaVersion` remains the string API version. Capability negotiation requires `events:read` and is deliberately not a liveness probe — `/v1/health` remains the unauthenticated readiness check.
+│ +
+│ +`GET /v1/runs/{id}/checkpoints/{checkpointId}` returns the exact committed safe boundary a runtime needs to resume. One owner-scoped query filters on checkpoint id, run and the authenticated owner/tenant together; an absent checkpoint, another principal's checkpoint and a checkpoint attached to a different run are the same `404`. The response is minimized to `checkpointId`, `runId`, `stateVersion`, `eventCursor`, `digest`, `stateRef` and `createdAt` and does not echo the principal. Both path segments must be UUIDs; a malformed one is `400 invalid_request`. The committed checkpoint id is already returned by a transition, so a caller recovers the boundary by reading that id or by replaying the same idempotency key.
+│ +
+│  ## Published contract artifact
+│
+│  `contracts/openapi.v1.json` is the machine-readable agreement for exactly the routes above (OpenAPI 3.1, `info.version` `1.0.0`, bearer security, `application/json` only). It is written by hand from the implemented contracts and is not a generated projection of the Prisma schema; it publishes only behaviour the handler implements today.
+│ docs/database/persistence-service.md
+│ @@ -19,7 +19,7 @@
+│  | Effect-journal, memory search, leases | Planned, not implemented here |
+│  | Python client/adapter for this service | Not implemented |
+│  | mTLS/token introspection, certificate lifecycle, deployment job | Not implemented; deployment responsibility |
+│ -| Live PostgreSQL cross-owner/concurrency tests | Executed on disposable PostgreSQL 16.16 with both committed migrations applied; all 49 tests passed, including run CAS, exact replay and their negative cases |
+│ +| Live PostgreSQL cross-owner/concurrency tests | Executed on disposable PostgreSQL 16.16 with both committed migrations applied; all 54 tests passed, including run CAS, exact replay, checkpoint boundary retrieval and their negative cases |
+│
+│  ## Transport comparison
+│
+│ docs/database/persistence-service.md
+│ @@ -187,8 +187,8 @@
+│  Observed on macOS arm64, Node 24.20.0, Prisma 7.10.1, TypeScript 5.9.3:
+│
+│  - `npm ci` installed 157 packages from the committed lockfile; `npm audit` reported 0 vulnerabilities (all and `--omit=dev`).
+│ -- `npm run check` passed: schema valid, client generated, `tsc --noEmit` clean, 26 models / 25 owner-scoped relations / 9 ordering tuples, both migrations reproducible (initial SHA-256 `baa2597c…38946c`, receipt migration `fc5474a3…842959`), build succeeded, and the contract check passed for 10 operations, 10 documented routes, 4 scopes, 14 error fixtures and 7 schema-negative fixtures.
+│ -- `npm run test` (without a database) passed 47 tests and skipped the two opt-in PostgreSQL tests across seven suites, then passed the contract check. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts, run creation, state read, checkpoint transitions, stale-version conflicts, exact replay, mismatched-key conflicts, invalid state edges and generic 500 mapping.
+│ +- `npm run check` passed: schema valid, client generated, `tsc --noEmit` clean, 26 models / 25 owner-scoped relations / 9 ordering tuples, both migrations reproducible (initial SHA-256 `baa2597c…38946c`, receipt migration `fc5474a3…842959`), build succeeded, and the contract check passed for 12 operations, 12 documented routes, 4 scopes, 15 error fixtures and 9 schema-negative fixtures.
+│ +- `npm run test` (without a database) passed 51 tests and skipped the three opt-in PostgreSQL tests across eight suites, then passed the contract check. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts, run creation, state read, checkpoint transitions, stale-version conflicts, exact replay, mismatched-key conflicts, invalid state edges, capability negotiation, owner-scoped checkpoint retrieval and generic 500 mapping.
+│  - The HTTPS suite binds real TLS on a loopback ephemeral port with a disposable self-signed certificate generated at test time and removed afterwards. It covers a configured identity creating and reading a session, denial of a missing identity without touching the store, malformed UTF-8, an over-limit chunked request returning `413`, TLS 1.2 as the reported floor, clean listener close, a `503 service_overloaded` at the handler admission ceiling with recovery after the slot releases, the admission slot staying held after a `408` and after a client disconnect until a deferred store promise settles, an oversized `Expect: 100-continue` request rejected without `100 Continue`, invalid timer/admission configuration rejected before binding, concurrent idempotent close, and teardown of a socket that never completes the TLS handshake.
+│
+│  No test here asserted mTLS/token introspection, deployment-managed certificate rotation, sustained throughput/load, deployment, or Python interop. The loopback TLS path is covered; the two PostgreSQL tests are opt-in and require a migrated disposable fixture, where the suite passes 49/49.
+│ docs/database/persistence-service.md
+│ @@ -191,7 +191,7 @@
+│  - `npm run test` (without a database) passed 51 tests and skipped the three opt-in PostgreSQL tests across eight suites, then passed the contract check. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts, run creation, state read, checkpoint transitions, stale-version conflicts, exact replay, mismatched-key conflicts, invalid state edges, capability negotiation, owner-scoped checkpoint retrieval and generic 500 mapping.
+│  - The HTTPS suite binds real TLS on a loopback ephemeral port with a disposable self-signed certificate generated at test time and removed afterwards. It covers a configured identity creating and reading a session, denial of a missing identity without touching the store, malformed UTF-8, an over-limit chunked request returning `413`, TLS 1.2 as the reported floor, clean listener close, a `503 service_overloaded` at the handler admission ceiling with recovery after the slot releases, the admission slot staying held after a `408` and after a client disconnect until a deferred store promise settles, an oversized `Expect: 100-continue` request rejected without `100 Continue`, invalid timer/admission configuration rejected before binding, concurrent idempotent close, and teardown of a socket that never completes the TLS handshake.
+│
+│ -No test here asserted mTLS/token introspection, deployment-managed certificate rotation, sustained throughput/load, deployment, or Python interop. The loopback TLS path is covered; the two PostgreSQL tests are opt-in and require a migrated disposable fixture, where the suite passes 49/49.
+│ +No test here asserted mTLS/token introspection, deployment-managed certificate rotation, sustained throughput/load, deployment, or Python interop. The loopback TLS path is covered; the three PostgreSQL tests are opt-in and require a migrated disposable fixture, where the suite passes 54/54.
+│
+│  ## Required follow-on verification
+│
+│ docs/database/persistence-service.md
+│ @@ -212,17 +212,19 @@
+│  rejection of a competing event at the same sequence.
+│
+│  The additive receipt migration was then applied to the same kind of disposable
+│ -instance and the full suite passed 49 of 49 tests. The second opt-in test covers
+│ +instance and the full suite passed 54 of 54 tests. The second opt-in test covers
+│  run creation with its admission event, authorized state read, a foreign run
+│  denied on both read and transition (`404`), stale and competing CAS with exactly
+│  one winner (`409` for the loser), exact replay of a duplicate canonical request
+│  (same commit instant and digest), idempotency-key reuse with a changed digest
+│  (`409`), and rollback of state, event, checkpoint and receipt when a transition
+│ -conflicts, followed by a corrected retry that commits.
+│ +conflicts, followed by a corrected retry that commits. A third opt-in test reads
+│ +the committed checkpoint boundary for its owner and proves that a foreign
+│ +principal, a different run boundary and an absent identifier all return `404`.
+│
+│  Set `YANTRA_FIXTURE_POSTGRES_URL` only to a migrated disposable database with
+│  both committed migrations applied to reproduce the opt-in tests; they create
+│ -fixture records. Without the fixture URL the suite reports 47 passed and 2
+│ -skipped (49 tests total). The service still needs a Python storage client.
+│ +fixture records. Without the fixture URL the suite reports 51 passed and 3
+│ +skipped (54 tests total). The service still needs a Python storage client.
+│  Deployments supply certificate lifecycle, verification policy and load
+│  balancing.
+│ docs/database/persistence-service.md
+│ @@ -19,7 +19,7 @@
+│  | Effect-journal, memory search, leases | Planned, not implemented here |
+│  | Python client/adapter for this service | Not implemented |
+│  | mTLS/token introspection, certificate lifecycle, deployment job | Not implemented; deployment responsibility |
+│ -| Live PostgreSQL cross-owner/concurrency tests | Executed on disposable PostgreSQL 16.16 with both committed migrations applied; all 54 tests passed, including run CAS, exact replay, checkpoint boundary retrieval and their negative cases |
+│ +| Live PostgreSQL cross-owner/concurrency tests | Executed on disposable PostgreSQL 16.16 with both committed migrations applied; 49 tests passed before the checkpoint-read test was added. The new checkpoint-read case is opt-in and not yet executed here |
+│
+│  ## Transport comparison
+│
+│ docs/database/persistence-service.md
+│ @@ -191,7 +191,7 @@
+│  - `npm run test` (without a database) passed 51 tests and skipped the three opt-in PostgreSQL tests across eight suites, then passed the contract check. The handler suite covers health, auth failure modes, scopes, identity cross-checks, foreign-vs-absent indistinguishability, bounds/version rejection, ordinal/sequence semantics, duplicate conflicts, run creation, state read, checkpoint transitions, stale-version conflicts, exact replay, mismatched-key conflicts, invalid state edges, capability negotiation, owner-scoped checkpoint retrieval and generic 500 mapping.
+│  - The HTTPS suite binds real TLS on a loopback ephemeral port with a disposable self-signed certificate generated at test time and removed afterwards. It covers a configured identity creating and reading a session, denial of a missing identity without touching the store, malformed UTF-8, an over-limit chunked request returning `413`, TLS 1.2 as the reported floor, clean listener close, a `503 service_overloaded` at the handler admission ceiling with recovery after the slot releases, the admission slot staying held after a `408` and after a client disconnect until a deferred store promise settles, an oversized `Expect: 100-continue` request rejected without `100 Continue`, invalid timer/admission configuration rejected before binding, concurrent idempotent close, and teardown of a socket that never completes the TLS handshake.
+│
+│ -No test here asserted mTLS/token introspection, deployment-managed certificate rotation, sustained throughput/load, deployment, or Python interop. The loopback TLS path is covered; the three PostgreSQL tests are opt-in and require a migrated disposable fixture, where the suite passes 54/54.
+│ +No test here asserted mTLS/token introspection, deployment-managed certificate rotation, sustained throughput/load, deployment, or Python interop. The loopback TLS path is covered; the three PostgreSQL tests are opt-in and require a migrated disposable fixture. The two pre-existing live tests passed 49/49 on a migrated fixture; the added checkpoint-read test has not yet been executed against a live fixture.
+│
+│  ## Required follow-on verification
+│
+│ docs/database/persistence-service.md
+│ @@ -212,15 +212,18 @@
+│  rejection of a competing event at the same sequence.
+│
+│  The additive receipt migration was then applied to the same kind of disposable
+│ -instance and the full suite passed 54 of 54 tests. The second opt-in test covers
+│ +instance and the full suite passed 49 of 49 tests before the checkpoint-read
+│ +case was added. The second opt-in test covers
+│  run creation with its admission event, authorized state read, a foreign run
+│  denied on both read and transition (`404`), stale and competing CAS with exactly
+│  one winner (`409` for the loser), exact replay of a duplicate canonical request
+│  (same commit instant and digest), idempotency-key reuse with a changed digest
+│  (`409`), and rollback of state, event, checkpoint and receipt when a transition
+│ -conflicts, followed by a corrected retry that commits. A third opt-in test reads
+│ -the committed checkpoint boundary for its owner and proves that a foreign
+│ -principal, a different run boundary and an absent identifier all return `404`.
+│ +conflicts, followed by a corrected retry that commits. A third opt-in test was
+│ +added with the checkpoint read: it reads the committed boundary for its owner
+│ +and expects a foreign principal, a different run boundary and an absent
+│ +identifier all to return `404`. That third case must be run against a migrated
+│ +disposable fixture; it has not been executed in this change.
+│
+│  Set `YANTRA_FIXTURE_POSTGRES_URL` only to a migrated disposable database with
+│  both committed migrations applied to reproduce the opt-in tests; they create
+│ docs/specifications/persistence-contract.md
+│ @@ -1,6 +1,6 @@
+│  # Persistence Contract
+│
+│ -The TypeScript persistence service owns the language-neutral PostgreSQL contract. Implemented operations are create/get session, create/get run, compare-and-set run transition with event append and optional checkpoint, and append/list events by cursor. Planned operations are create/get checkpoint, model/tool attempt recording, approval lifecycle, workflow/task records, schedules, leases and retention/deletion requests. Each mutation carries tenant context from authentication, request ID and schema version; transitions additionally carry an idempotency key and expected state version.
+│ +The TypeScript persistence service owns the language-neutral PostgreSQL contract. Implemented operations are create/get session, authenticated capability advertisement, create/get run, compare-and-set run transition with event append and optional checkpoint, append/list events by cursor, and owner-scoped checkpoint read. Planned operations are model/tool attempt recording, approval lifecycle, workflow/task records, schedules, leases and retention/deletion requests. Each mutation carries tenant context from authentication, request ID and schema version; transitions additionally carry an idempotency key and expected state version.
+│
+│  Service errors normalize to validation, unauthorized, forbidden, not-found, conflict/stale-version, unavailable, deadline, quota, and unknown. The service enforces tenant filters on every query. HTTP request replay is safe only where the endpoint's idempotency semantics explicitly define it. Multi-entity operations use a local PostgreSQL transaction inside the service; no distributed transaction spans Python/provider/tool and database. Contract changes are additive within major version; destructive schema/API migration requires compatibility window. See [service transport](../database/persistence-service.md).
+│
+│ docs/specifications/persistence-contract.md
+│ @@ -31,6 +31,12 @@
+│
+│  The replay receipt is keyed by `(ownerId, tenantId, idempotencyKey)` and stores a canonical SHA-256 digest of the normalized request beside the committed result. Repeating the same canonical request returns the original result with `replayed: true` and the original commit instant; reusing the key with any changed field is `409`. The digest includes identity, run/session, both states, both versions, event cursor, event fields, checkpoint and key, so a replay cannot substitute different evidence. A request that never committed leaves no receipt and may be corrected under the same key.
+│
+│ +## Capability negotiation and checkpoint retrieval
+│ +
+│ +`GET /v1/capabilities` requires `events:read` and returns the negotiated persistence surface a runtime needs before admission (dream_build.md 12.1). The envelope `schemaVersion` is the string API version `"1"`; the nested `capabilities.schemaVersion` is the numeric backend schema version. `durable` and `atomicTransitions` are `true`; `durableEffectJournal`, `keywordSearch`, `vectorSearch` and `distributedLeases` are `false` because those routes are not implemented. The payload is a static, verified description of implemented behaviour, not a liveness probe; `/v1/health` remains the unauthenticated readiness check. A runtime must still refuse a capability it requires and does not receive.
+│ +
+│ +`GET /v1/runs/{id}/checkpoints/{checkpointId}` requires `events:read` and returns the exact committed safe boundary under the authenticated owner/tenant and path run. One query filters on checkpoint id, run and owner/tenant together, so an absent checkpoint, a foreign checkpoint and a checkpoint attached to a different run are the same `404`. The response is minimized to `checkpointId`, `runId`, `stateVersion`, `eventCursor`, `digest`, optional `stateRef` and `createdAt`; it does not echo the principal. Both path segments must be UUIDs, and a malformed segment is `400 invalid_request`. A transition returns its committed `checkpointId`, so recovery reads that exact boundary or replays the same idempotency key; the service does not guess a nearest boundary.
+│ +
+│  ## In-memory ownership boundary
+│
+│  The Python in-memory adapter binds each storage view to an immutable `Principal` that carries owner, tenant, instance, channel or device, policy reference, and trust level. The host constructs the principal from its authentication result. The principal's owner and tenant determine access to existing sessions.
+│ docs/database/persistence-service.md
+│ @@ -67,7 +67,7 @@
+│
+│  `contracts/openapi.v1.json` is the machine-readable agreement for exactly the routes above (OpenAPI 3.1, `info.version` `1.0.0`, bearer security, `application/json` only). It is written by hand from the implemented contracts and is not a generated projection of the Prisma schema; it publishes only behaviour the handler implements today.
+│
+│ -- Every operation declares its method, path, `operationId`, the optional `X-Yantra-Api-Version` header, its `x-yantra-scope`, bounded request schema and one success response. Health is the only unauthenticated operation and the only one whose `schemaVersion` is a number.
+│ +- Every operation declares its method, path, `operationId`, the optional `X-Yantra-Api-Version` header, its `x-yantra-scope`, bounded request schema and one success response. Health is the only unauthenticated operation and the only one with a numeric top-level `schemaVersion`; `GET /v1/capabilities` nests a numeric backend schema version inside its `capabilities` object while its envelope `schemaVersion` remains the string `"1"`.
+│  - Error responses share one `ErrorEnvelope` whose `code` enum is the handler's complete taxonomy (`invalid_request`, `unsupported_api_version`, `payload_too_large`, `unauthenticated`, `insufficient_scope`, `identity_mismatch`, `forbidden`, `not_found`, `conflict`, `persistence_unavailable`, `internal_error`, `method_not_allowed`). `401` documents `WWW-Authenticate: Bearer`; `405` documents `Allow: GET, POST`.
+│  - Transition requests document the canonical replay contract: `idempotencyKey`, `expectedVersion`/`nextVersion`, `expectedEventSequence`, the exact event and the optional checkpoint. The result documents `replayed`, `requestDigest` and `committedAt`, so a client can rely on exact replay rather than guessing.
+│  - Deliberately absent: a `servers` origin (the deployment owns the address and TLS termination), credentials or token formats, retention/deletion, effect-journal, memory-search and lease routes. The artifact is versioned by path (`/v1`) and by `info.version`; a breaking change needs a new major artifact rather than an edit in place.
+Implemented both read operations without touching dream_build.md, Python, or any migration. Pre-existing unrelated working-tree changes were left untouched; nothing committed or pushed.
+
+Changes
+  infra/persistence-service/src/contracts.ts
+    - PERSISTENCE_CAPABILITIES (durable + atomicTransitions true; effect journal/search/leases false; numeric schemaVersion 1)
+    - StoredCheckpoint wire type
+  infra/persistence-service/src/store.ts
+    - PersistenceStore.getCheckpoint(identity, runId, checkpointId)
+  infra/persistence-service/src/prisma-store.ts
+    - Owner/tenant/run/checkpoint-scoped findFirst; absent, foreign and wrong-run all map to NotFoundError
+    - toStoredCheckpoint mapper (bigint -> number, Date -> ISO)
+  infra/persistence-service/src/http.ts
+    - GET /v1/capabilities (requires events:read)
+    - GET /v1/runs/{runId}/checkpoints/{checkpointId} (requires events:read; both segments UUID-checked -> 400)
+    - route header updated; RouteContext carries all segments for the 5-segment route
+  infra/persistence-service/src/index.ts
+    - exports PERSISTENCE_CAPABILITIES, PersistenceCapabilities, StoredCheckpoint
+  infra/persistence-service/contracts/openapi.v1.json
+    - two new operations, CheckpointIdPath parameter, PersistenceCapabilities/CapabilitiesEnvelope/Checkpoint/CheckpointEnvelope schemas
+  infra/persistence-service/scripts/check-contract.mjs
+    - leaf extraction now handles 5-segment routes; fixtures and FixtureStore.getCheckpoint; absent-checkpoint 404 fixture; two new schema-negative fixtures
+  infra/persistence-service/tests/service.test.mjs
+    - FakeStore.getCheckpoint plus four tests: capability payload/405, scope denial, exact boundary + wrong-run + malformed path, foreign-vs-absent indistinguishability
+  infra/persistence-service/tests/prisma-live.test.mjs
+    - opt-in live checkpoint retrieval test: owner success, foreign 404, wrong-run 404, absent 404
+  docs/database/persistence-service.md
+  docs/specifications/persistence-contract.md
+    - routes/status/behavior, capability + checkpoint semantics, corrected verification counts
+
+Verification actually run (infra/persistence-service)
+  npm run check
+    PASS: prisma validate/generate, tsc --noEmit, schema invariants (26 models/25 relations/9 tuples), migration invariants (hashes unchanged), build, contract check
+    Contract check: 12 operations, 12 documented routes, 4 scopes, 15 error fixtures, 9 schema-negative fixtures
+  npm test
+    54 tests, 51 pass, 0 fail, 3 skipped (the opt-in PostgreSQL tests)
+    Contract check repeated and passed
+
+Not verified here
+  The new live checkpoint test was not executed because no disposable PostgreSQL fixture URL was provided. Set YANTRA_FIXTURE_POSTGRES_URL to a migrated disposable instance to run the three opt-in tests; the two pre-existing live tests previously passed 49/49, and the docs now state the new case is not yet live-executed.
+
+LANE NOTES
+  - Capabilities are a static, authenticated description of implemented service behavior, not a liveness probe; /v1/health remains readiness. Flags are covered by the handler test and artifact checker. I did not add a store-level probe.
+  - Both new routes reuse the existing stable scope events:read rather than introducing a new scope, so the deployed scope set stays at four.
+  - Checkpoint retrieval is exact-by-id under run + owner/tenant. I deliberately did not add a "latest" or nearest-boundary query: the transition result and replay receipt already return the committed checkpointId. Session boundary is implied by the run; no separate sessionId parameter.
+  - No migration was added; the checkpoint table and its (run_id, state_version) unique index already exist in the init migration.
+  - The contract checker was extended from 4-segment-only leaf matching to routes with at least four segments, so the new 5-segment checkpoint route is drift-checked normally.
+
+session_id: local-2e5c3338860fe401eb6b99d25ceb49e631344cc07411b1d1f95a99c4eff6c85c
+EXIT=0

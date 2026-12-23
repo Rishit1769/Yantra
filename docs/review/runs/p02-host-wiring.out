@@ -1,0 +1,571 @@
+ds: lane 'p02-host-wiring-r20261130' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p02-host-wiring-r20261130.md
+│ tests/unit/test_v1_engine_admission.py
+│ @@ -8,6 +8,7 @@
+│  from __future__ import annotations
+│
+│  import asyncio
+│ +import threading
+│  from uuid import UUID, uuid4
+│
+│  import pytest
+│ tests/unit/test_v1_engine_admission.py
+│ @@ -32,6 +32,12 @@
+│      AdmissionScheduler,
+│      ResourceVector,
+│  )
+│ +from yantra.runtime.host_capacity import (
+│ +    HostCapacityController,
+│ +    HostCapacityPolicy,
+│ +    HostSample,
+│ +    MemoryPressure,
+│ +)
+│  from yantra.tools import ToolRegistry
+│
+│
+│ tests/unit/test_v1_engine_admission.py
+│ @@ -125,6 +125,7 @@
+│      scheduler: AdmissionScheduler | None,
+│      *,
+│      principal: Principal | None = None,
+│ +    host_capacity: HostCapacityController | None = None,
+│  ) -> AgentExecutionEngine:
+│      providers = ProviderRegistry()
+│      providers.register(provider, is_local=True)
+│ @@ -133,6 +134,7 @@
+│          ToolRegistry(),
+│          admission=scheduler,
+│          principal=principal,
+│ +        host_capacity=host_capacity,
+│      )
+│
+│
+│ tests/unit/test_v1_engine_admission.py
+│ @@ -583,9 +583,7 @@
+│      token = [REDACTED]
+│
+│      run = asyncio.create_task(engine.run(config_for("gamma"), cancellation=token))
+│ -    await wait_until(lambda: scheduler.snapshot() is not None)
+│ -    await wait_until(lambda: True)
+│ -    await tick()
+│ +    await wait_until(lambda: getattr(scheduler, "_queued_count", 0) == 1)
+│      token.cancel()
+│      result = await asyncio.wait_for(run, timeout=5)
+│
+│ tests/unit/test_v1_engine_admission.py
+│ @@ -435,6 +435,17 @@
+│          await asyncio.sleep(0.005)
+│
+│
+│ +async def wait_for_scheduler(
+│ +    scheduler: AdmissionScheduler, predicate: "object", *, timeout: float = 5.0
+│ +) -> None:
+│ +    loop = asyncio.get_running_loop()
+│ +    end = loop.time() + timeout
+│ +    while not predicate(await scheduler.snapshot()):  # type: ignore[operator]
+│ +        if loop.time() >= end:
+│ +            raise AssertionError("scheduler condition was not reached before the deadline")
+│ +        await asyncio.sleep(0.005)
+│ +
+│ +
+│  @pytest.mark.asyncio
+│  async def test_injected_capacity_is_applied_before_the_first_provider_effect() -> None:
+│      sampler = InjectedSampler(healthy_sample(cpu_count=2))
+│ tests/unit/test_v1_engine_admission.py
+│ @@ -594,7 +594,7 @@
+│      token = [REDACTED]
+│
+│      run = asyncio.create_task(engine.run(config_for("gamma"), cancellation=token))
+│ -    await wait_until(lambda: getattr(scheduler, "_queued_count", 0) == 1)
+│ +    await wait_for_scheduler(scheduler, lambda snapshot: snapshot.queued == 1)
+│      token.cancel()
+│      result = await asyncio.wait_for(run, timeout=5)
+│
+│ tests/unit/test_v1_engine_admission.py
+│ @@ -426,21 +426,24 @@
+│      )
+│
+│
+│ -async def wait_until(predicate: "object", *, timeout: float = 5.0) -> None:
+│ +async def wait_until(predicate: Callable[[], bool], *, timeout: float = 5.0) -> None:
+│      loop = asyncio.get_running_loop()
+│      end = loop.time() + timeout
+│ -    while not predicate():  # type: ignore[operator]
+│ +    while not predicate():
+│          if loop.time() >= end:
+│              raise AssertionError("condition was not reached before the test deadline")
+│          await asyncio.sleep(0.005)
+│
+│
+│  async def wait_for_scheduler(
+│ -    scheduler: AdmissionScheduler, predicate: "object", *, timeout: float = 5.0
+│ +    scheduler: AdmissionScheduler,
+│ +    predicate: Callable[[AdmissionSnapshot], bool],
+│ +    *,
+│ +    timeout: float = 5.0,
+│  ) -> None:
+│      loop = asyncio.get_running_loop()
+│      end = loop.time() + timeout
+│ -    while not predicate(await scheduler.snapshot()):  # type: ignore[operator]
+│ +    while not predicate(await scheduler.snapshot()):
+│          if loop.time() >= end:
+│              raise AssertionError("scheduler condition was not reached before the deadline")
+│          await asyncio.sleep(0.005)
+│ tests/unit/test_v1_engine_admission.py
+│ @@ -9,6 +9,7 @@
+│
+│  import asyncio
+│  import threading
+│ +from collections.abc import Callable
+│  from uuid import UUID, uuid4
+│
+│  import pytest
+│ tests/unit/test_v1_engine_admission.py
+│ @@ -31,6 +31,7 @@
+│      AdmissionLease,
+│      AdmissionRequest,
+│      AdmissionScheduler,
+│ +    AdmissionSnapshot,
+│      ResourceVector,
+│  )
+│  from yantra.runtime.host_capacity import (
+│ src/yantra/runtime/engine.py
+│ @@ -25,6 +25,7 @@
+│      AdmissionScheduler,
+│      ResourceVector,
+│  )
+│ +from yantra.runtime.host_capacity import HostCapacityController
+│  from yantra.runtime.models import (
+│      AgentRunConfig,
+│      AgentRunResult,
+│ src/yantra/runtime/engine.py
+│ @@ -132,6 +132,7 @@
+│          execution_limits: ExecutionLimits | None = None,
+│          admission: AdmissionScheduler | None = None,
+│          admission_demand: ResourceVector | None = None,
+│ +        host_capacity: HostCapacityController | None = None,
+│          principal: Principal | None = None,
+│      ) -> None:
+│          self.gateway = gateway
+│ @@ -139,10 +140,17 @@
+│              raise ValueError("admission_demand must reserve at least one resource")
+│          if admission_demand is not None and admission is None:
+│              raise ValueError("admission_demand requires an admission scheduler")
+│ +        if host_capacity is not None and admission is None:
+│ +            raise ValueError("host_capacity requires an admission scheduler")
+│          if principal is not None and not isinstance(principal, Principal):  # pyright: ignore[reportUnnecessaryIsInstance]
+│              raise TypeError("principal must be a host-supplied Principal")
+│          self.admission = admission
+│          self.admission_demand = admission_demand or ResourceVector(execution=1)
+│ +        # An optional trusted host-capacity adapter; without one the engine is
+│ +        # deterministic and offline, exactly as before.
+│ +        self.host_capacity = host_capacity
+│ +        self._active_runs = 0
+│ +        self._maintenance_task: asyncio.Task[None] | None = None
+│          # One engine-local principal is reused for calls that do not supply a
+│          # trusted host principal, so legacy callers keep working unchanged.
+│          self.principal = principal or Principal.local_instance()
+│ src/yantra/runtime/engine.py
+│ @@ -188,6 +188,78 @@
+│          cancellation: CancellationToken | None = None,
+│      ) -> AgentRunResult:
+│          return await self._run(config, cancellation, principal=principal)
+│ +
+│ +    @property
+│ +    def host_capacity_diagnostics(self) -> dict[str, object] | None:
+│ +        """Return the latest sanitized capacity view, or ``None`` without a controller.
+│ +
+│ +        Only measured dimensions, safe reason codes and the sampler's exception
+│ +        type name are exposed; no probe output or exception message is included.
+│ +        """
+│ +        controller = self.host_capacity
+│ +        if controller is None:
+│ +            return None
+│ +        snapshot = controller.latest
+│ +        if snapshot is None:
+│ +            return None
+│ +        diagnostics = snapshot.as_diagnostics()
+│ +        diagnostics["sample_count"] = controller.sample_count
+│ +        diagnostics["last_sample_error"] = controller.last_sample_error
+│ +        return diagnostics
+│ +
+│ +    async def aclose(self) -> None:
+│ +        """Stop the shared capacity maintenance loop.
+│ +
+│ +        An in-flight OS probe is owned and shielded by the controller, so it is
+│ +        never cancelled here; a later refresh can still reuse its sample.
+│ +        """
+│ +        task = self._maintenance_task
+│ +        self._maintenance_task = None
+│ +        if task is not None:
+│ +            task.cancel()
+│ +            await asyncio.gather(task, return_exceptions=True)
+│ +
+│ +    def _start_maintenance(self) -> None:
+│ +        """Start the one shared bounded capacity tick if it is not already live."""
+│ +        if self.host_capacity is None or self.admission is None:
+│ +            return
+│ +        current = self._maintenance_task
+│ +        if current is not None and not current.done():
+│ +            return
+│ +        self._maintenance_task = asyncio.get_running_loop().create_task(
+│ +            self._maintenance_loop(),
+│ +            name="yantra-host-capacity-maintenance",
+│ +        )
+│ +
+│ +    async def _maintenance_loop(self) -> None:
+│ +        controller = self.host_capacity
+│ +        scheduler = self.admission
+│ +        if controller is None or scheduler is None:
+│ +            return
+│ +        interval = controller.policy.sample_interval_seconds
+│ +        while True:
+│ +            await asyncio.sleep(interval)
+│ +            try:
+│ +                snapshot = await controller.busy_tick(scheduler)
+│ +            except asyncio.CancelledError:
+│ +                raise
+│ +            except Exception:
+│ +                # Capacity and ledger failures must never break a run; the
+│ +                # controller already degrades to conservative, reason-tagged
+│ +                # capacity on its own.
+│ +                continue
+│ +            if snapshot is None and self._active_runs == 0:
+│ +                return
+│ +
+│ +    async def _stop_maintenance_if_idle(self) -> None:
+│ +        if self._active_runs > 0:
+│ +            return
+│ +        task = self._maintenance_task
+│ +        self._maintenance_task = None
+│ +        if task is None:
+│ +            return
+│ +        task.cancel()
+│ +        await asyncio.gather(task, return_exceptions=True)
+│
+│      async def _run(
+│          self,
+│ src/yantra/runtime/engine.py
+│ @@ -385,8 +385,57 @@
+│              except AdmissionError as exc:
+│                  add_trace("execution_lease_release_failed", outcome=exc.code)
+│
+│ +        async def refresh_capacity() -> None:
+│ +            """Refresh host capacity before this run's first admission attempt.
+│ +
+│ +            The caller's wait is deadline- and cancellation-bounded. The OS
+│ +            probe itself is shielded by the controller, so one in-flight sample
+│ +            stays shared instead of being cancelled by this caller.
+│ +            """
+│ +            controller = self.host_capacity
+│ +            if controller is None or scheduler is None:
+│ +                return
+│ +            await self._await(
+│ +                lambda: controller.on_admission(scheduler),
+│ +                cancellation,
+│ +                deadline=deadline,
+│ +            )
+│ +
+│ +        async def settle_capacity() -> None:
+│ +            """Apply a fresh host sample after the final lease settlement.
+│ +
+│ +            A cancelled or already-expired run does not wait for another probe,
+│ +            so cancellation and deadlines still return promptly.
+│ +            """
+│ +            controller = self.host_capacity
+│ +            if controller is None or scheduler is None:
+│ +                return
+│ +            if cancellation is not None and cancellation.is_cancelled:
+│ +                return
+│ +            loop = asyncio.get_running_loop()
+│ +            remaining = deadline - loop.time()
+│ +            if remaining <= 0:
+│ +                return
+│ +            settlement = asyncio.ensure_future(controller.on_completion(scheduler))
+│ +            try:
+│ +                await asyncio.wait_for(asyncio.shield(settlement), timeout=remaining)
+│ +            except TimeoutError:
+│ +                # The run deadline wins; the controller keeps its shared probe.
+│ +                settlement.cancel()
+│ +                await asyncio.gather(settlement, return_exceptions=True)
+│ +            except asyncio.CancelledError:
+│ +                await asyncio.gather(settlement, return_exceptions=True)
+│ +                raise
+│ +            except Exception:
+│ +                # Diagnostics already carry a safe reason; a capacity refresh
+│ +                # failure never changes the run outcome.
+│ +                return
+│ +
+│          set_state(RunState.QUEUED, event="run_queued")
+│ +        self._active_runs += 1
+│ +        self._start_maintenance()
+│          try:
+│ +            await refresh_capacity()
+│              await acquire_execution_lease()
+│              set_state(RunState.RUNNING, event="run_started")
+│              for _ in range(config.max_steps):
+│ src/yantra/runtime/engine.py
+│ @@ -1017,9 +1017,14 @@
+│                  "model gateway execution failed unexpectedly",
+│              )
+│          finally:
+│ -            # Every exit path releases the active slice; cancellation during a
+│ -            # wait leaves no reservation behind.
+│ -            await release_execution_lease()
+│ +            try:
+│ +                # Every exit path releases the active slice first; cancellation
+│ +                # during a wait leaves no reservation behind.
+│ +                await release_execution_lease()
+│ +                await settle_capacity()
+│ +            finally:
+│ +                self._active_runs -= 1
+│ +                await self._stop_maintenance_if_idle()
+│
+│      def _schemas(self, config: AgentRunConfig) -> tuple[ProviderToolSchema, ...]:
+│          definitions = self.tool_executor.registry.list()
+│ docs/architecture/agent-execution-engine.md
+│ @@ -97,8 +97,33 @@
+│  and deadline expiry settle queued or newly granted leases. The engine checks
+│  the deadline before starting the callback.
+│
+│ -Host-capacity refresh and distinct service reservations are follow-up P02
+│ -integration work.
+│ +### Host-capacity feedback
+│ +
+│ +A host may also inject a `HostCapacityController` together with the scheduler.
+│ +The controller is only accepted when a scheduler is present; either alone
+│ +leaves the legacy embedded call path unchanged, deterministic and offline.
+│ +When present, the engine:
+│ +
+│ +- refreshes capacity before the run's first admission attempt, so provider and
+│ +  tool effects never start under capacity the host already computed as stale;
+│ +- forces one fresh sample after the run's final lease settlement, bounded by
+│ +  the run deadline;
+│ +- runs one shared bounded maintenance task per engine while it has candidate or
+│ +  running work. The task uses the controller policy's sampling interval, calls
+│ +  `busy_tick` (which returns `None` when the scheduler is idle), and is
+│ +  reclaimed when the last run settles. `aclose()` stops it explicitly.
+│ +
+│ +Deadline and cancellation interrupt the engine's wait for a refresh, but the
+│ +controller shields its in-flight OS probe, so a shared sample is never
+│ +cancelled by one caller. A capacity shrink only changes future grants: leases
+│ +already held keep their reservation. A sampler failure degrades to the
+│ +controller's conservative single light slot and never changes the run outcome.
+│ +`engine.host_capacity_diagnostics` exposes the latest sanitized snapshot
+│ +(dimensions, pressure, limiting resource, remedy, sample count and the
+│ +sampler's exception type name only); probe output and exception messages are
+│ +not exposed. Distinct provider-request and worker-pool reservations remain
+│ +composition work for the host. The live macOS sampler is verified separately
+│ +from these mocked-host engine tests.
+│
+│  ## Safety and failures
+│
+│ docs/architecture/agent-execution-engine.md
+│ @@ -100,9 +100,8 @@
+│  ### Host-capacity feedback
+│
+│  A host may also inject a `HostCapacityController` together with the scheduler.
+│ -The controller is only accepted when a scheduler is present; either alone
+│ -leaves the legacy embedded call path unchanged, deterministic and offline.
+│ -When present, the engine:
+│ +The controller requires a scheduler; without one, the legacy embedded call path
+│ +remains unchanged, deterministic and offline. When present, the engine:
+│
+│  - refreshes capacity before the run's first admission attempt, so provider and
+│    tool effects never start under capacity the host already computed as stale;
+│ src/yantra/runtime/engine.py
+│ @@ -424,6 +424,9 @@
+│                  settlement.cancel()
+│                  await asyncio.gather(settlement, return_exceptions=True)
+│              except asyncio.CancelledError:
+│ +                # Stop waiting immediately; the controller keeps the shielded
+│ +                # probe and its result for a later refresh.
+│ +                settlement.cancel()
+│                  await asyncio.gather(settlement, return_exceptions=True)
+│                  raise
+│              except Exception:
+│ docs/architecture/agent-execution-engine.md
+│ @@ -106,7 +106,8 @@
+│  - refreshes capacity before the run's first admission attempt, so provider and
+│    tool effects never start under capacity the host already computed as stale;
+│  - forces one fresh sample after the run's final lease settlement, bounded by
+│ -  the run deadline;
+│ +  the run deadline; a cancelled or already-expired run returns without waiting
+│ +  for that sample;
+│  - runs one shared bounded maintenance task per engine while it has candidate or
+│    running work. The task uses the controller policy's sampling interval, calls
+│    `busy_tick` (which returns `None` when the scheduler is idle), and is
+│ src/yantra/runtime/engine.py
+│ @@ -437,6 +437,7 @@
+│          set_state(RunState.QUEUED, event="run_queued")
+│          self._active_runs += 1
+│          self._start_maintenance()
+│ +        run_cancelled = False
+│          try:
+│              await refresh_capacity()
+│              await acquire_execution_lease()
+│ src/yantra/runtime/engine.py
+│ @@ -946,6 +946,11 @@
+│                  "cancelled",
+│                  "agent run was cancelled",
+│              )
+│ +        except asyncio.CancelledError:
+│ +            # Normal task cancellation must propagate promptly; it never waits
+│ +            # for a fresh capacity sample on the way out.
+│ +            run_cancelled = True
+│ +            raise
+│          except TimeoutError:
+│              if state not in {RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED}:
+│                  set_state(RunState.FAILED, event="run_timeout", error_code="run_timeout")
+│ src/yantra/runtime/engine.py
+│ @@ -1030,7 +1030,8 @@
+│                  # Every exit path releases the active slice first; cancellation
+│                  # during a wait leaves no reservation behind.
+│                  await release_execution_lease()
+│ -                await settle_capacity()
+│ +                if not run_cancelled:
+│ +                    await settle_capacity()
+│              finally:
+│                  self._active_runs -= 1
+│                  await self._stop_maintenance_if_idle()
+│ tests/unit/test_v1_engine_admission.py
+│ @@ -578,6 +578,33 @@
+│
+│
+│  @pytest.mark.asyncio
+│ +async def test_external_cancellation_returns_without_waiting_for_the_probe() -> None:
+│ +    sampler = GatedSampler()
+│ +    controller = HostCapacityController(
+│ +        sampler=sampler, policy=HostCapacityPolicy(sample_interval_seconds=60.0)
+│ +    )
+│ +    scheduler = AdmissionScheduler(ResourceVector(execution=1))
+│ +    provider = KeyedProvider()
+│ +    engine = engine_with(provider, scheduler, host_capacity=controller)
+│ +
+│ +    run = asyncio.create_task(engine.run(config_for("alpha")))
+│ +    await wait_until(sampler.started.is_set)
+│ +    loop = asyncio.get_running_loop()
+│ +    cancelled_at = loop.time()
+│ +    run.cancel()
+│ +    with pytest.raises(asyncio.CancelledError):
+│ +        await asyncio.wait_for(run, timeout=0.5)
+│ +
+│ +    assert loop.time() - cancelled_at < 0.5
+│ +    assert provider.calls == []
+│ +    assert engine._maintenance_task is None  # pyright: ignore[reportPrivateUsage]
+│ +
+│ +    sampler.gate.set()
+│ +    await asyncio.wait_for(controller.refresh(scheduler), timeout=5)
+│ +    assert sampler.calls == 1
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│  async def test_cancelled_run_does_not_start_a_provider_effect() -> None:
+│      sampler = InjectedSampler(healthy_sample(cpu_count=1))
+│      controller = HostCapacityController(
+│ /Users/rishitsingh/.hermes/cache/scratch/exc_probe.py
+│ @@ -0,0 +1,40 @@
+│ +import asyncio
+│ +import sys
+│ +
+│ +
+│ +async def inner() -> None:
+│ +    try:
+│ +        await asyncio.sleep(10)
+│ +    finally:
+│ +        print("finally exc_info:", sys.exc_info()[0])
+│ +
+│ +
+│ +async def normal() -> None:
+│ +    try:
+│ +        return
+│ +    finally:
+│ +        print("normal exc_info:", sys.exc_info()[0])
+│ +
+│ +
+│ +async def handled() -> None:
+│ +    try:
+│ +        raise TimeoutError
+│ +    except TimeoutError:
+│ +        return
+│ +    finally:
+│ +        print("handled exc_info:", sys.exc_info()[0])
+│ +
+│ +
+│ +async def main() -> None:
+│ +    t = asyncio.create_task(inner())
+│ +    await asyncio.sleep(0)
+│ +    t.cancel()
+│ +    try:
+│ +        await t
+│ +    except asyncio.CancelledError:
+│ +        pass
+│ +    await normal()
+│ +    await handled()
+│ +
+│ +
+│ +asyncio.run(main())
+│ src/yantra/runtime/engine.py
+│ @@ -3,6 +3,7 @@
+│  from __future__ import annotations
+│
+│  import asyncio
+│ +import sys
+│  from collections.abc import Awaitable, Callable, Sequence
+│  from datetime import UTC, datetime, timedelta
+│  from decimal import Decimal
+│ src/yantra/runtime/engine.py
+│ @@ -412,6 +412,10 @@
+│              if controller is None or scheduler is None:
+│                  return
+│              if cancellation is not None and cancellation.is_cancelled:
+│ +                return
+│ +            if sys.exc_info()[0] is asyncio.CancelledError:
+│ +                # Normal task cancellation propagates promptly; it never waits
+│ +                # for a fresh capacity sample on the way out.
+│                  return
+│              loop = asyncio.get_running_loop()
+│              remaining = deadline - loop.time()
+│ src/yantra/runtime/engine.py
+│ @@ -442,7 +442,6 @@
+│          set_state(RunState.QUEUED, event="run_queued")
+│          self._active_runs += 1
+│          self._start_maintenance()
+│ -        run_cancelled = False
+│          try:
+│              await refresh_capacity()
+│              await acquire_execution_lease()
+│ src/yantra/runtime/engine.py
+│ @@ -950,11 +950,6 @@
+│                  "cancelled",
+│                  "agent run was cancelled",
+│              )
+│ -        except asyncio.CancelledError:
+│ -            # Normal task cancellation must propagate promptly; it never waits
+│ -            # for a fresh capacity sample on the way out.
+│ -            run_cancelled = True
+│ -            raise
+│          except TimeoutError:
+│              if state not in {RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED}:
+│                  set_state(RunState.FAILED, event="run_timeout", error_code="run_timeout")
+│ src/yantra/runtime/engine.py
+│ @@ -1029,8 +1029,7 @@
+│                  # Every exit path releases the active slice first; cancellation
+│                  # during a wait leaves no reservation behind.
+│                  await release_execution_lease()
+│ -                if not run_cancelled:
+│ -                    await settle_capacity()
+│ +                await settle_capacity()
+│              finally:
+│                  self._active_runs -= 1
+│                  await self._stop_maintenance_if_idle()
+Files: src/yantra/runtime/engine.py:136 (optional host_capacity), :194–263 (diagnostics, aclose, shared maintenance), :389–443 (pre-admission refresh, bounded post-settlement sample), :1026–1034 (lease-first cleanup); tests/unit/test_v1_engine_admission.py:455–663 (7 new tests); docs/architecture/agent-execution-engine.md:100.
+Red: new tests failed pre-change with TypeError: unexpected keyword 'host_capacity'.
+Green: 16 focused engine-admission tests; 106 admission + host-capacity + agent-engine tests; full suite 425 passed.
+Checks: ruff check/format clean on both changed Python files; pyright 0 errors on them. Repo-wide ruff/pyright still fail only on pre-existing untracked src/yantra/providers/lazy.py (out of scope, untouched).
+Assumption: cancelled/expired runs skip the post-settlement forced sample so cancellation returns promptly; the shielded in-flight probe stays controller-owned and is reused (verified by gated sampler).
+No commit/push; dream_build.md untouched; mocked host measurements only, no live providers.
+LANE NOTES: HostCapacityController is optional and requires an AdmissionScheduler; without it the legacy engine path is unchanged. The one maintenance task is named "yantra-host-capacity-maintenance" and is cancelled/awaited when the last run settles or aclose() runs. Controller.refresh/set_capacity never reclaims existing leases, so capacity shrink only gates future grants.
+
+session_id: local-16372de14aee4f8e23b850714b0cf0da8ebbd0c1cdf6e8b480c0630062defc45
+EXIT=0

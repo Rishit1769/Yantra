@@ -1,0 +1,424 @@
+FORCE lane postgres-persistence resuming local-e6795be42247c163b185b8e9329bbd90c20347b9fddde0119835f986dd3e5feb
+↻ Resumed session local-e6795be42247c163b185b8e9329bbd90c20347b9fddde0119835f986dd3e5feb (1 user message, 56 total messages)
+│ infra/persistence-service/src/memory-reconciliation.ts
+│ @@ -0,0 +1,843 @@
+│ +/**
+│ + * Private PostgreSQL restore reconciliation for protected memory (§12.7,
+│ + * §14.5, §12.8 restoration limits).
+│ + *
+│ + * A verified PostgreSQL restore is a *quarantined* point-in-time copy. Its
+│ + * `memory_revocation` ledger and `memory_index_epoch` row are as old as the
+│ + * backup, so revoked records can still be present, and a scope can be back at an
+│ + * epoch that has since been revoked. This module is the narrow seam that applies
+│ + * the *current* authoritative tombstone and scope-epoch evidence to one exact
+│ + * verified owner/tenant scope before memory may be served.
+│ + *
+│ + * Trust boundaries:
+│ + *  - the caller supplies a host-owned `MemoryRestoreIdentity` (restore id,
+│ + *    backup digest, source schema version) and one typed evidence bundle. It
+│ + *    cannot supply a "safe to serve" flag, a release switch or a capability;
+│ + *  - `MemoryRestoreAuthority` is the host-owned, independent verifier. It must
+│ + *    attest the canonical manifest digest for that exact restore identity and
+│ + *    scope. An absent authority, a negative verdict, an exception, or a verdict
+│ + *    for another bundle, restore identity or scope is a refusal, so well-formed
+│ + *    SHA-256 strings are not trust;
+│ + *  - `MemoryRestoreClock` is the host clock; evidence generated after it or
+│ + *    already expired is refused;
+│ + *  - inside one serializable transaction the module locks the exact scope epoch
+│ + *    row, samples database time, reads the restored ledger, proves the evidence
+│ + *    is a complete superset of every restored tombstone, then appends only the
+│ + *    missing immutable tombstones and advances the epoch monotonically.
+│ + *
+│ + * Guarantees:
+│ + *  - no record metadata, derived index entry, retention evidence or protected
+│ + *    payload is deleted; physical cleanup remains a separate unit;
+│ + *  - a record tombstone is permanent for that `memory_id`, and a scope tombstone
+│ + *    at epoch `E` denies entries at or below `E`, so applying current evidence
+│ + *    makes the restored records unavailable immediately;
+│ + *  - an epoch regression, an incomplete or conflicting manifest, a duplicate
+│ + *    key and a foreign/mismatched attestation all refuse and roll back, leaving
+│ + *    the restored copy exactly as quarantined;
+│ + *  - an identical replay is deterministic: it writes nothing and reports
+│ + *    `changed: false`.
+│ + *
+│ + * The module is deliberately not exported from `index.ts`. There is no HTTP
+│ + * route, capability announcement, release/unquarantine path, migration, Python
+│ + * storage or deployment composition in this unit. `keywordSearch` stays false,
+│ + * the default store stays read-fail-closed, and this module cannot make a
+│ + * restored database serve memory; an authorized release remains separate.
+│ + */
+│ +
+│ +import { createHash } from "node:crypto";
+│ +
+│ +import { Prisma, type PrismaClient } from "../prisma/generated/client.js";
+│ +import { isEvidenceRef, isUuid } from "./contracts.js";
+│ +import {
+│ +  ConflictError,
+│ +  ForbiddenError,
+│ +  PersistenceUnavailableError,
+│ +  ValidationError,
+│ +} from "./errors.js";
+│ +
+│ +/** PostgreSQL `integer` upper bound for an epoch. */
+│ +const MAX_INT32 = 2_147_483_647;
+│ +const MAX_WRITE_ATTEMPTS = 3;
+│ +const MAX_REASON_BYTES = 128;
+│ +const CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
+│ +const DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+│ +const EPOCH_REASON = "restore_reconciled";
+│ +
+│ +/** Exact, host-owned identity of the restored copy this evidence belongs to. */
+│ +export interface MemoryRestoreIdentity {
+│ +  /** Opaque restore/attempt identifier chosen by the host. */
+│ +  readonly restoreId: string;
+│ +  /** SHA-256 of the verified backup the copy was restored from. */
+│ +  readonly backupDigest: string;
+│ +  /** Service schema version recorded for the backup. */
+│ +  readonly sourceSchemaVersion: number;
+│ +}
+│ +
+│ +/** The exact verified owner/tenant scope being reconciled. */
+│ +export interface RestoredMemoryScope {
+│ +  readonly ownerId: string;
+│ … omitted 765 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/src/memory-reconciliation.ts
+│ @@ -198,11 +198,6 @@
+│    readonly scopeTombstones: readonly NormalizedScopeTombstone[];
+│  }
+│
+│ -interface Scope {
+│ -  readonly ownerId: string;
+│ -  readonly tenantId: string;
+│ -}
+│ -
+│  interface ExistingTombstone {
+│    readonly memoryId: string | null;
+│    readonly sourceEpoch: number;
+│ infra/persistence-service/src/memory-reconciliation.ts
+│ @@ -834,5 +834,3 @@
+│  function randomUuid(): string {
+│    return globalThis.crypto.randomUUID();
+│  }
+│ -
+│ -export type { Scope as MemoryRestoreScope };
+│ infra/persistence-service/tests/memory-restore-reconciliation.test.mjs
+│ @@ -0,0 +1,624 @@
+│ +// Focused tests for the *private* PostgreSQL memory restore reconciliation
+│ +// seam (dream_build.md 12.7, 12.8, 14.5).
+│ +//
+│ +// The module is not a route, a capability or a release path. These checks drive
+│ +// it directly against a migrated PostgreSQL: a quarantined restored scope with
+│ +// old content is reconciled from an independently attested current ledger, and
+│ +// the restored records become unavailable without deleting any metadata.
+│ +//
+│ +// Static assertions always run. Live assertions need a migrated PostgreSQL and
+│ +// are skipped unless YANTRA_FIXTURE_POSTGRES_URL is set (the repository's
+│ +// scripts/verify-postgres-fixture.sh supplies one).
+│ +
+│ +import assert from "node:assert/strict";
+│ +import { randomUUID } from "node:crypto";
+│ +import { readFileSync } from "node:fs";
+│ +import { resolve } from "node:path";
+│ +import test from "node:test";
+│ +
+│ +import { closePersistenceClient, createPersistenceClient } from "../dist/src/index.js";
+│ +import { ForbiddenError } from "../dist/src/errors.js";
+│ +import { PostgresMemoryCandidateQuery } from "../dist/src/memory-candidate-query.js";
+│ +import { PostgresMemorySearchStore } from "../dist/src/memory-hydration.js";
+│ +import {
+│ +  PostgresMemoryRestoreReconciler,
+│ +  memoryRestoreManifestDigest,
+│ +} from "../dist/src/memory-reconciliation.js";
+│ +import { PostgresMemoryRecordWriter } from "../dist/src/memory-writer.js";
+│ +
+│ +const fixtureUrl = process.env["YANTRA_FIXTURE_POSTGRES_URL"];
+│ +const DIGEST = "a".repeat(64);
+│ +const SOURCE_DIGEST = "b".repeat(64);
+│ +const BACKUP_DIGEST = "c".repeat(64);
+│ +const FIXED_EXPIRY = "2099-01-01T00:00:00.000Z";
+│ +const NOW = "2026-01-01T00:00:00.000Z";
+│ +const GENERATED = "2025-12-31T23:00:00.000Z";
+│ +const EXPIRES = "2026-01-01T01:00:00.000Z";
+│ +const REVOKED = "2025-12-31T22:00:00.000Z";
+│ +const SEARCH_QUERY = {
+│ +  query: "revoketerm",
+│ +  maxResults: 5,
+│ +  tokenBudget: 64,
+│ +  searchStrategy: "keyword",
+│ +};
+│ +const IDENTITY = {
+│ +  restoreId: randomUUID(),
+│ +  backupDigest: BACKUP_DIGEST,
+│ +  sourceSchemaVersion: 7,
+│ +};
+│ +
+│ +test("restore reconciliation stays private and never releases or deletes", () => {
+│ +  const index = readFileSync(resolve("src/index.ts"), "utf8");
+│ +  assert.doesNotMatch(index, /memory-reconciliation/, "the reconciler is not a public export");
+│ +
+│ +  const source = readFileSync(resolve("src/memory-reconciliation.ts"), "utf8")
+│ +    .replace(/\/\*[\s\S]*?\*\//g, "")
+│ +    .replace(/^\s*\/\/.*$/gm, "");
+│ +  assert.doesNotMatch(source, /console\./, "the reconciler never logs");
+│ +  assert.doesNotMatch(source, /\bfetch\(/, "the reconciler makes no external request");
+│ +  assert.doesNotMatch(source, /content_ref/, "the reconciler never touches the locator column");
+│ +  assert.doesNotMatch(source, /memoryRecord\.delete/, "record metadata is never deleted");
+│ +  assert.doesNotMatch(source, /deleteMany|\.delete\(/, "the reconciler deletes no rows");
+│ +  assert.doesNotMatch(source, /keywordSearch|capabilit|release|quarantine/i);
+│ +  assert.match(source, /FOR UPDATE/, "the scope epoch row is locked");
+│ +  assert.match(source, /clock_timestamp\(\)/, "database time is used");
+│ +  assert.match(source, /TransactionIsolationLevel\.Serializable/, "writes are serializable");
+│ +  assert.match(source, /memoryId: null/, "scope tombstones are scope-wide");
+│ +  assert.match(source, /createHash\("sha256"\)/, "the manifest digest is canonical SHA-256");
+│ +  assert.match(source, /epoch: evidence\.currentEpoch/, "the epoch is applied exactly");
+│ +
+│ +  assert.throws(
+│ +    () => new PostgresMemoryRestoreReconciler({ client: {}, authority: {}, clock: {} }),
+│ +    /not configured/,
+│ +  );
+│ +  assert.throws(
+│ +    () =>
+│ +      new PostgresMemoryRestoreReconciler({
+│ +        client: {},
+│ +        authority: { async authorizeRevocation() { return null; } },
+│ … omitted 546 diff line(s) across 1 additional file(s)/section(s)
+│ infra/persistence-service/tests/memory-restore-reconciliation.test.mjs
+│ @@ -426,10 +426,10 @@
+│        ["expired evidence", authorityFor(), evidenceFor(scope, { recordTombstones: [request] }), /expired/],
+│        ["future evidence", authorityFor(), evidenceFor(scope, { recordTombstones: [request], generatedAt: "2026-01-01T00:30:00.000Z" }), /generated after/],
+│        ["foreign provenance", authorityFor(), evidenceFor(scope, { recordTombstones: [request], provenanceSha256: "f".repeat(64) }), /provenance does not match/],
+│ -      ["record newer than epoch", authorityFor(), evidenceFor(scope, { currentEpoch: 1, recordTombstones: [request] }), /newer than the evidence epoch/],
+│ +      ["record newer than epoch", authorityFor(), evidenceFor(scope, { currentEpoch: 1, recordTombstones: [recordTombstone(record, { sourceEpoch: 2 })] }), /newer than the evidence epoch/],
+│        ["scope newer than epoch", authorityFor(), evidenceFor(scope, { currentEpoch: 1, scopeTombstones: [scopeRow] }), /newer than the evidence epoch/],
+│        ["duplicate record", authorityFor(), evidenceFor(scope, { recordTombstones: [request, { ...request }] }), /duplicate record/],
+│ -      ["duplicate scope ref", authorityFor(), evidenceFor(scope, { scopeTombstones: [scopeRow, { ...scopeRow, sourceEpoch: 3 }] }), /duplicate scope/],
+│ +      ["duplicate scope ref", authorityFor(), evidenceFor(scope, { currentEpoch: 3, scopeTombstones: [scopeRow, { ...scopeRow, sourceEpoch: 3 }] }), /duplicate scope/],
+│        ["duplicate scope epoch", authorityFor(), evidenceFor(scope, { scopeTombstones: [scopeRow, { ...scopeRow, requestRef: `request:${randomUUID()}` }] }), /two scope tombstones/],
+│        ["empty reason", authorityFor(), evidenceFor(scope, { recordTombstones: [{ ...request, reason: "" }] }), /bounded policy reason/],
+│        ["bad request ref", authorityFor(), evidenceFor(scope, { recordTombstones: [{ ...request, requestRef: "not a ref" }] }), /bounded opaque reference/],
+│ infra/persistence-service/tests/memory-restore-reconciliation.test.mjs
+│ @@ -452,7 +452,7 @@
+│        /SHA-256 hex digest|provenance does not match/,
+│      );
+│      await assert.rejects(
+│ -      reconcilerFor(client).reconcileMemoryScope(IDENTITY, evidenceFor(scope, { recordTombstones: [request] }), { ...IDENTITY, extra: true }),
+│ +      reconcilerFor(client).reconcileMemoryScope({ ...IDENTITY, extra: true }, evidenceFor(scope, { recordTombstones: [request] })),
+│        /unsupported field/,
+│      );
+│    } finally {
+│ docs/database/postgres-memory-restore-reconciliation.md
+│ @@ -0,0 +1,127 @@
+│ +# PostgreSQL memory restore reconciliation
+│ +
+│ +Status: implemented as a **private** module of the optional TypeScript/Prisma
+│ +service (`src/memory-reconciliation.ts`). It is not exported from `index.ts`, not
+│ +a route and not a capability. `keywordSearch` stays `false`, the default Prisma
+│ +store remains read-fail-closed, and no migration, OpenAPI artifact, HTTP handler,
+│ +Python storage or physical payload cleanup changes in this unit.
+│ +
+│ +## Purpose
+│ +
+│ +A verified PostgreSQL restore is a *quarantined* point-in-time copy
+│ +(dream_build.md 12.7, 12.8, 14.5). Its `memory_revocation` ledger and
+│ +`memory_index_epoch` row are as old as the backup, so a record revoked after the
+│ +backup can still be present and a scope can be back at a since-revoked epoch.
+│ +This module applies the current authoritative memory ledger to one exact verified
+│ +owner/tenant scope before memory may be served.
+│ +
+│ +It only touches the existing schema:
+│ +
+│ +- append-only `memory_revocation` rows (record tombstones and scope tombstones);
+│ +- the single `memory_index_epoch` row for the exact scope.
+│ +
+│ +It never deletes `memory_record` metadata, `memory_index_entry` rows,
+│ +`memory_retention_evidence` or protected payload, and it never removes a
+│ +quarantine marker, enables `keywordSearch` or exposes a release path.
+│ +
+│ +## Seam
+│ +
+│ +```ts
+│ +new PostgresMemoryRestoreReconciler({ client, authority, clock })
+│ +  .reconcileMemoryScope(identity, evidence)
+│ +    : Promise<MemoryReconciliationReport>
+│ +```
+│ +
+│ +`identity` is the host-owned restore identity: `restoreId` (UUID), `backupDigest`
+│ +(lowercase SHA-256 of the verified backup) and `sourceSchemaVersion`.
+│ +
+│ +`evidence` is one typed `RetainedMemoryScopeEvidence` bundle for one exact
+│ +`ownerId`/`tenantId` scope:
+│ +
+│ +- `provenanceSha256` — must equal the restore identity's `backupDigest`;
+│ +- `currentEpoch` — the live authoritative scope epoch;
+│ +- `generatedAt` / `expiresAt` — canonical ISO-8601 UTC instants bounding
+│ +  validity;
+│ +- `recordTombstones` — `{ memoryId, sourceEpoch, reason, requestRef, revokedAt }`;
+│ +- `scopeTombstones` — `{ sourceEpoch, reason, requestRef, revokedAt }`.
+│ +
+│ +No field lets a caller assert "safe to serve", nominate a capability, or supply
+│ +caller-computed trust. Unknown fields are rejected.
+│ +
+│ +## Trust boundary
+│ +
+│ +`MemoryRestoreAuthority.attest({ manifestDigest, identity, scope })` is the
+│ +host-owned, independent verifier. It must attest the canonical
+│ +`memoryRestoreManifestDigest(identity, evidence)` for the exact restore identity
+│ +and scope. An absent authority, a `null` verdict, an exception, or a verdict for
+│ +another digest, restore id, backup digest, owner or tenant is a refusal. A
+│ +well-formed SHA-256 string is never trust on its own.
+│ +
+│ +`MemoryRestoreClock` is the host clock. Evidence generated after it or already
+│ +expired is refused. Both host sources are sampled only after the scope lock is
+│ +held.
+│ +
+│ +## Write flow (fail closed)
+│ +
+│ +One serializable transaction per attempt, bounded to three retries for
+│ +serialization/unique conflicts:
+│ +
+│ +1. Lock the exact `memory_index_epoch` row `FOR UPDATE` and sample
+│ +   `clock_timestamp()`; an absent row means the scope is not provisioned.
+│ +2. Sample the host clock and refuse future or expired evidence.
+│ +3. Require the host attestation over the exact manifest, restore identity and
+│ +   scope.
+│ +4. Read the restored ledger. The manifest must be a **complete superset** of
+│ +   every restored tombstone with the exact epoch, reason, request reference and
+│ +   revocation instant. A missing or different restored row means the bundle is
+│ +   stale, incomplete or conflicting and is refused.
+│ +5. Refuse an epoch regression (`previousEpoch > currentEpoch`).
+│ … omitted 49 diff line(s) across 1 additional file(s)/section(s)
+│ docs/database/backups.md
+│ @@ -2,4 +2,6 @@
+│
+│  Production deployment must define encrypted backups, retention, access control, recovery point/recovery time objectives, and periodic restore drills before claiming operational readiness. Backups include PostgreSQL data and required artifact objects/keys with consistent references. Secrets are managed separately. Validate Prisma schema/migration compatibility during restore; coordinate point-in-time restore with external side effects because database rewind cannot undo tools.
+│
+│ +A restored PostgreSQL copy is quarantined: its protected-memory revocation ledger and scope epoch are as old as the backup. `src/memory-reconciliation.ts` is the private seam that applies an independently attested current record/scope tombstone and epoch manifest to one exact owner/tenant scope before memory may be served. It only appends tombstones and advances the epoch monotonically, refuses stale, incomplete, conflicting, foreign or regressing evidence, and has no release path. Physical cleanup, reopening a revoked scope and capability enablement remain separate host-authorized operations.
+│ +
+│  Document data deletion expectations against backups and legal retention. Restore drills record measured results; no RPO/RTO is asserted until tested.
+│ infra/persistence-service/tests/memory-restore-reconciliation.test.mjs
+│ @@ -523,11 +523,21 @@
+│                NULL, 1, 'restored_scope', 'request:restored-scope', ${REVOKED}::timestamptz)
+│      `;
+│      const withScope = await scopeState(client, scope);
+│ +    const stored = await client.memoryRevocation.findFirst({
+│ +      where: { ownerId: scope.ownerId, tenantId: scope.tenantId, memoryId: record.memoryId },
+│ +      select: { sourceEpoch: true, reason: true, requestRef: true, revokedAt: true },
+│ +    });
+│      await assert.rejects(
+│        reconcilerFor(client).reconcileMemoryScope(
+│          IDENTITY,
+│          evidenceFor(scope, {
+│ -          recordTombstones: [recordTombstone(record, { reason: "restored_reason", requestRef: "request:restored-record" })],
+│ +          recordTombstones: [{
+│ +            memoryId: record.memoryId,
+│ +            sourceEpoch: stored.sourceEpoch,
+│ +            reason: stored.reason,
+│ +            requestRef: stored.requestRef,
+│ +            revokedAt: stored.revokedAt.toISOString(),
+│ +          }],
+│          }),
+│        ),
+│        /incomplete for the restored scope/,
+│ infra/persistence-service/src/memory-reconciliation.ts
+│ @@ -776,6 +776,20 @@
+│          ),
+│      );
+│
+│ +    // A different scope tombstone at an epoch the restored ledger already uses
+│ +    // is contradictory evidence, not a second revocation.
+│ +    for (const tombstone of newScopes) {
+│ +      if (
+│ +        rows.some(
+│ +          (row) => row.memoryId === null && row.sourceEpoch === tombstone.sourceEpoch,
+│ +        )
+│ +      ) {
+│ +        throw new ConflictError(
+│ +          "retained memory evidence conflicts with a restored scope epoch",
+│ +        );
+│ +      }
+│ +    }
+│ +
+│      for (const tombstone of newRecords) {
+│        await tx.memoryRevocation.create({
+│          data: {
+Implemented the private PostgreSQL memory restore reconciliation seam. No release path, no migration change, no capability.
+
+Changed paths
+- infra/persistence-service/src/memory-reconciliation.ts (new)
+  - `PostgresMemoryRestoreReconciler.reconcileMemoryScope(identity, evidence)` plus
+    `MemoryRestoreIdentity`, `RestoredMemoryScope`, `RetainedMemoryScopeEvidence`,
+    `MemoryRestoreAuthority`, `MemoryRestoreClock`, `MemoryReconciliationReport`,
+    `memoryRestoreManifestDigest`.
+  - One serializable transaction: lock exact `memory_index_epoch` row `FOR UPDATE`,
+    sample DB time, sample host clock, require host attestation over the canonical
+    manifest digest for the exact restore id / backup digest / scope, read the
+    restored ledger, require the manifest to be a complete exact superset of every
+    restored record/scope tombstone, refuse epoch regression, append only missing
+    immutable tombstones, then set the epoch to the attested `currentEpoch` with
+    reason `restore_reconciled`.
+  - No row deletion, no `content_ref` access, no release/unquarantine/capability,
+    no logging or network. Retries only for serialization/unique conflicts.
+- infra/persistence-service/tests/memory-restore-reconciliation.test.mjs (new, 9 tests: 1 static + 8 live)
+- docs/database/postgres-memory-restore-reconciliation.md (new)
+- docs/database/backups.md (short quarantine/reconciliation paragraph)
+
+Key semantics
+- Record tombstones are permanent per `memory_id`; scope tombstones recorded at
+  `currentEpoch` deny entries at or below that epoch. Applying current evidence
+  therefore hides restored old content immediately, and a stale re-projection at
+  the reconciled epoch is still denied.
+- Replay is deterministic: identical manifest → `changed: false`, no insert, no
+  epoch write. Any differing restored row, omitted restored tombstone, duplicate
+  key, foreign/mismatched attestation, stale/expired/future evidence, provenance
+  mismatch or epoch regression refuses and rolls back.
+- Unrelated tenants are untouched.
+- Evidentiary equality is strict (epoch, reason, requestRef, revokedAt). Restored
+  scope tombstones without a `request_ref` cannot be matched and are refused,
+  preserving quarantine rather than guessing.
+
+Checks actually run
+- `npm run check` in infra/persistence-service: exit 0. Prisma validate/generate,
+  `tsc --noEmit`, schema invariants (36 models, 38 owner-scoped relations),
+  migration invariants (locked hashes unchanged), build, contract check
+  (16 operations, 16 routes, 8 scopes).
+- `bash scripts/verify-postgres-fixture.sh`: exit 0. Fresh PostgreSQL 16.16;
+  Node `node --test tests/*.test.mjs` 180 pass, 0 fail, 0 skipped; contract check
+  passed; Python parity 18 passed.
+- `node --test tests/memory-restore-reconciliation.test.mjs` without fixture:
+  1 pass, 8 live skipped (static contract only).
+
+Limitations / undecided
+- No durable PostgreSQL quarantine marker exists in the schema and this unit adds
+  none. "Quarantine preserved" means every refusal writes nothing and the module
+  has no release, unquarantine or capability path; it cannot prove the target is
+  physically a restored copy, so host invocation and attestation are the trust
+  anchor. A restore-identity/quarantine marker and an authorized release surface
+  remain separate.
+- Physical cleanup of derived rows/payload and staging of index entries at the
+  reconciled epoch are separate; reconciled records remain unavailable until a
+  separately reviewed re-projection.
+- Reopening a revoked scope with fresh consent is separate.
+- Evidence production and cross-language parity are out of scope.
+
+Assumptions
+- Applying current tombstones/epoch is monotone and safe even if invoked against
+  a non-restored copy; the attestation is the authority.
+- Strict full-manifest matching is the conservative reading of "incomplete or
+  stale evidence preserves quarantine".
+
+Not staged, not committed, no push/deploy. `dream_build.md` untouched.
+
+LANE NOTES
+- Domain: postgres-persistence. Additive private module; `index.ts`, migrations,
+  routes, OpenAPI and capability flags unchanged.
+- Record tombstone matching is by `memory_id` and requires exact
+  epoch/reason/requestRef/revokedAt; scope tombstones match by `requestRef`, and a
+  different scope tombstone at an already-used epoch is a conflict.
+- Epoch is applied absolutely but only upward (`previousEpoch > currentEpoch`
+  refused); replay is row-identity based, so no reconciliation ledger table was
+  added and no untracked PostgreSQL table is created.
+- Unrelated parallel-lane working-tree changes (admission.py, sqlite files,
+  tests) were present and untouched.
+
+session_id: local-e6795be42247c163b185b8e9329bbd90c20347b9fddde0119835f986dd3e5feb
+EXIT=0

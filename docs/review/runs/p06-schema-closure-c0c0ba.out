@@ -1,0 +1,517 @@
+FORCE lane context-compiler fresh session (context limit)
+│ src/yantra/context/_dependencies.py
+│ @@ -0,0 +1,104 @@
+│ +"""Bounded trusted tool-dependency metadata for schema closure admission.
+│ +
+│ +This is an internal helper for the host-owned context assembly boundary. It
+│ +validates the bounded metadata mapping and computes transitive dependency
+│ +closures over the currently authorized tool names. It never authorizes a tool,
+│ +reads a provider, or performs I/O.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import re
+│ +from collections.abc import Mapping
+│ +from typing import cast
+│ +
+│ +_TOOL_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$")
+│ +
+│ +#: Bounded trusted host metadata: at most this many tools may declare deps.
+│ +MAX_TOOL_DEPENDENCY_TOOLS = 128
+│ +#: At most this many direct dependencies per tool.
+│ +MAX_TOOL_DEPENDENCIES_PER_TOOL = 16
+│ +#: Maximum transitive dependency depth accepted for a relevant tool.
+│ +MAX_TOOL_DEPENDENCY_DEPTH = 16
+│ +#: Maximum distinct transitive dependencies visited for one relevant tool.
+│ +MAX_TOOL_DEPENDENCY_NODES = 256
+│ +
+│ +
+│ +class ToolDependencyGraphError(ValueError):
+│ +    """A relevant tool dependency graph is cyclic or exceeds host bounds."""
+│ +
+│ +
+│ +def validated_tool_dependencies(value: object) -> dict[str, tuple[str, ...]]:
+│ +    """Validate and normalize bounded host tool-dependency metadata.
+│ +
+│ +    Structural violations raise ``ValueError``. Cycles and depth/breadth
+│ +    bounds over an authorization-relevant graph are checked separately by
+│ +    :func:`tool_dependency_closure`, because only authorized tools are relevant
+│ +    to a request.
+│ +    """
+│ +    if not isinstance(value, Mapping):
+│ +        raise ValueError("tool dependencies must be a mapping of tool names to required tools")
+│ +    raw_mapping = cast("Mapping[object, object]", value)
+│ +    if len(raw_mapping) > MAX_TOOL_DEPENDENCY_TOOLS:
+│ +        raise ValueError("tool dependency metadata exceeds the host metadata bound")
+│ +    normalized: dict[str, tuple[str, ...]] = {}
+│ +    for raw_name, raw_dependencies in raw_mapping.items():
+│ +        if not isinstance(raw_name, str) or _TOOL_NAME_RE.fullmatch(raw_name) is None:
+│ +            raise ValueError("tool dependency keys must be bounded tool identifiers")
+│ +        if isinstance(raw_dependencies, (str, bytes)) or not isinstance(
+│ +            raw_dependencies, (list, tuple, set, frozenset)
+│ +        ):
+│ +            raise ValueError("tool dependencies must be a bounded sequence of tool names")
+│ +        raw_sequence = cast(
+│ +            "list[object] | tuple[object, ...] | set[object] | frozenset[object]",
+│ +            raw_dependencies,
+│ +        )
+│ +        if len(raw_sequence) > MAX_TOOL_DEPENDENCIES_PER_TOOL:
+│ +            raise ValueError("tool dependencies exceed the per-tool bound")
+│ +        dependencies: list[str] = []
+│ +        for raw_dependency in raw_sequence:
+│ +            if not isinstance(raw_dependency, str):
+│ +                raise ValueError("tool dependency names must be strings")
+│ +            if _TOOL_NAME_RE.fullmatch(raw_dependency) is None:
+│ +                raise ValueError("tool dependency names must be bounded tool identifiers")
+│ +            if raw_dependency == raw_name:
+│ +                raise ValueError("a tool cannot depend on itself")
+│ +            dependencies.append(raw_dependency)
+│ +        normalized[raw_name] = tuple(sorted(set(dependencies)))
+│ +    return normalized
+│ +
+│ +
+│ +def tool_dependency_closure(
+│ +    root: str,
+│ +    dependencies: Mapping[str, tuple[str, ...]],
+│ +    available: frozenset[str],
+│ +) -> tuple[tuple[str, ...], bool]:
+│ +    """Return ``(present transitive dependencies, has_missing)`` for ``root``.
+│ +
+│ +    Only currently authorized ``available`` names are traversed. A dependency
+│ … omitted 26 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/context/compiler.py
+│ @@ -20,7 +20,7 @@
+│
+│  from __future__ import annotations
+│
+│ -from collections.abc import Sequence
+│ +from collections.abc import Mapping, Sequence
+│  from typing import Literal, cast
+│
+│  from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+│ src/yantra/context/compiler.py
+│ @@ -105,8 +105,16 @@
+│      budget: ContextBudget,
+│      strategy_version: str = CONTEXT_STRATEGY_VERSION,
+│      estimator: TokenEstimator | None = None,
+│ +    segment_dependencies: Mapping[str, tuple[str, ...]] | None = None,
+│  ) -> CompiledContext:
+│ -    """Compile ordered, bounded segments or raise a typed compilation error."""
+│ +    """Compile ordered, bounded segments or raise a typed compilation error.
+│ +
+│ +    ``segment_dependencies`` optionally maps an optional segment id to the
+│ +    segment ids it requires. Required dependencies are admitted atomically with
+│ +    the first candidate that needs them, using the single compiled token
+│ +    estimate; shared dependencies are charged once. With no dependencies the
+│ +    ordering, digest and omission behavior are byte-for-byte unchanged.
+│ +    """
+│      if len(segments) > MAX_SEGMENTS:
+│          raise ContextContractError(f"at most {MAX_SEGMENTS} segments may be compiled")
+│      specs = tuple(segments)
+│ @@ -114,12 +122,25 @@
+│      if len(identifiers) != len(set(identifiers)):
+│          raise ContextContractError("context segment ids must be unique")
+│
+│ +    dependency_map: Mapping[str, tuple[str, ...]] = segment_dependencies or {}
+│ +    identifier_set = set(identifiers)
+│ +    for dependency_key, dependency_ids in dependency_map.items():
+│ +        if dependency_key not in identifier_set:
+│ +            raise ContextContractError("context segment dependencies reference an absent segment")
+│ +        for dependency_id in dependency_ids:
+│ +            if dependency_id not in identifier_set:
+│ +                raise ContextContractError(
+│ +                    "context segment dependencies reference an absent segment"
+│ +                )
+│ +
+│      token_estimator: TokenEstimator = estimator or ConservativeTokenEstimator()
+│      compiled = tuple(build_segment(spec, token_estimator) for spec in specs)
+│ +    compiled_by_id = {segment.segment_id: segment for segment in compiled}
+│
+│      mandatory = tuple(
+│          segment for segment in compiled if segment.kind in MANDATORY_KINDS or segment.required
+│      )
+│ +    mandatory_ids = {segment.segment_id for segment in mandatory}
+│      optional = sorted(
+│          (
+│              segment
+│ @@ -132,16 +153,53 @@
+│      mandatory_tokens = sum(segment.estimated_tokens for segment in mandatory)
+│      budget.require_input_capacity(mandatory_tokens)
+│
+│ +    closure_cache: dict[str, frozenset[str]] = {}
+│ +
+│ +    def dependency_closure(segment_id: str, path: frozenset[str]) -> frozenset[str]:
+│ +        cached = closure_cache.get(segment_id)
+│ +        if cached is not None:
+│ +            return cached
+│ +        closure: set[str] = set()
+│ +        for dependency_id in dependency_map.get(segment_id, ()):
+│ +            if dependency_id in path:
+│ +                raise ContextContractError("context segment dependencies contain a cycle")
+│ +            closure.add(dependency_id)
+│ +            closure.update(dependency_closure(dependency_id, path | {dependency_id}))
+│ +        frozen = frozenset(closure)
+│ +        closure_cache[segment_id] = frozen
+│ +        return frozen
+│ +
+│      remaining = budget.input_capacity_tokens - mandatory_tokens
+│      retained_optional: list[ContextSegment] = []
+│      omitted: list[str] = []
+│ +    admitted_ids: set[str] = set()
+│ +    omitted_ids: set[str] = set()
+│      for segment in optional:
+│ -        if segment.estimated_tokens <= remaining:
+│ -            retained_optional.append(segment)
+│ -            remaining -= segment.estimated_tokens
+│ +        if segment.segment_id in admitted_ids:
+│ +            continue
+│ +        closure = dependency_closure(segment.segment_id, frozenset({segment.segment_id}))
+│ +        if closure & omitted_ids:
+│ +            omitted.append(segment.segment_id)
+│ +            omitted_ids.add(segment.segment_id)
+│ … omitted 23 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/context/assembly.py
+│ @@ -31,6 +31,11 @@
+│
+│  from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
+│
+│ +from yantra.context._dependencies import (
+│ +    ToolDependencyGraphError,
+│ +    tool_dependency_closure,
+│ +    validated_tool_dependencies,
+│ +)
+│  from yantra.context.budget import ContextBudget
+│  from yantra.context.compiler import CONTEXT_STRATEGY_VERSION, CompiledContext, compile_context
+│  from yantra.context.errors import ContextBudgetExceededError, ContextContractError
+│ src/yantra/context/assembly.py
+│ @@ -230,6 +230,10 @@
+│      #: Tags only refine optional ranking; they never grant authorization or
+│      #: cross the provider boundary.
+│      tool_capability_tags: Mapping[str, tuple[str, ...]] = Field(default_factory=dict)
+│ +    #: Optional trusted host-owned dependency metadata: direct required tool
+│ +    #: names per already-authorized tool name. Dependencies never authorize a
+│ +    #: tool; they constrain atomic optional closure admission.
+│ +    tool_dependencies: Mapping[str, tuple[str, ...]] = Field(default_factory=dict)
+│
+│      @field_validator("required_tool_names")
+│      @classmethod
+│ @@ -243,6 +247,11 @@
+│      @classmethod
+│      def _tool_capability_tags_are_bounded(cls, value: object) -> dict[str, tuple[str, ...]]:
+│          return _validated_tool_tags(value)
+│ +
+│ +    @field_validator("tool_dependencies", mode="before")
+│ +    @classmethod
+│ +    def _tool_dependencies_are_bounded(cls, value: object) -> dict[str, tuple[str, ...]]:
+│ +        return validated_tool_dependencies(value)
+│
+│
+│  class AssembledRequest(BaseModel):
+│ src/yantra/context/assembly.py
+│ @@ -619,14 +619,41 @@
+│      )
+│      resolved_estimator: TokenEstimator = estimator or ConservativeTokenEstimator()
+│      objective_tokens = _objective_tokens(bounded_messages)
+│ -    optional = tuple(schema for schema in tool_schemas if schema.name not in required_names)
+│      try:
+│          # Snapshot and validate nested host settings that may have changed.
+│          tag_mapping = _validated_tool_tags(resolved_settings.tool_capability_tags)
+│ +        dependency_mapping = validated_tool_dependencies(resolved_settings.tool_dependencies)
+│      except ValueError:
+│          raise ContextContractError(
+│ -            "tool capability tags exceed the host metadata contract"
+│ +            "tool capability tags or dependencies exceed the host metadata contract"
+│          ) from None
+│ +    # Only schemas currently authorized for this request are relevant to the
+│ +    # dependency graph; unrelated metadata entries are neither traversed nor
+│ +    # able to block disclosure.
+│ +    try:
+│ +        closures = {
+│ +            name: tool_dependency_closure(name, dependency_mapping, available_names)
+│ +            for name in available_names
+│ +        }
+│ +    except ToolDependencyGraphError:
+│ +        raise ContextContractError(
+│ +            "tool dependency metadata for an authorized tool is malformed"
+│ +        ) from None
+│ +    expanded_required: set[str] = set(required_names)
+│ +    for name in sorted(required_names):
+│ +        closure_dependencies, has_missing = closures[name]
+│ +        if has_missing:
+│ +            # Generic refusal: never name or fabricate a forbidden dependency.
+│ +            raise ContextContractError("a required tool dependency is unavailable")
+│ +        expanded_required.update(closure_dependencies)
+│ +    required_names = frozenset(expanded_required)
+│ +    # Optional candidates with any missing/forbidden transitive dependency are
+│ +    # structurally ineligible: they are never admitted and never promote it.
+│ +    optional = tuple(
+│ +        schema
+│ +        for schema in tool_schemas
+│ +        if schema.name not in required_names and not closures[schema.name][1]
+│ +    )
+│      optional_tag_index = _capability_tag_index(
+│          tag_mapping, frozenset(schema.name for schema in optional)
+│      )
+│ @@ -644,6 +671,28 @@
+│          raise ContextContractError("a tool schema is not context-compatible") from None
+│      optional_rank = {schema.name: position for position, schema in enumerate(optional_order)}
+│      schema_ids: dict[str, str] = {}
+│ +    for schema_index, schema in enumerate(tool_schemas):
+│ +        if schema.name in required_names:
+│ +            rank = schema_index
+│ +            # Segment IDs break admission ties after priority reaches its ceiling.
+│ +            prefix = "r" if required_tool_names is not None else "s"
+│ +        elif schema.name in optional_rank:
+│ +            rank = optional_rank[schema.name]
+│ +            prefix = "s"
+│ +        else:
+│ +            continue
+│ +        schema_ids[schema.name] = f"{prefix}{rank:04d}"
+│ +    segment_dependencies: dict[str, tuple[str, ...]] = {}
+│ +    for schema in optional:
+│ +        direct_dependencies = tuple(
+│ +            sorted(
+│ +                schema_ids[dependency]
+│ +                for dependency in dependency_mapping.get(schema.name, ())
+│ +                if dependency in schema_ids
+│ +            )
+│ +        )
+│ +        if direct_dependencies:
+│ +            segment_dependencies[schema_ids[schema.name]] = direct_dependencies
+│
+│      specs: list[SegmentSpec] = []
+│      order: dict[str, tuple[int, tuple[Message, ...]]] = {}
+│ src/yantra/context/assembly.py
+│ @@ -718,12 +718,11 @@
+│              order[unit.segment_id] = (unit.index, unit.messages)
+│
+│          for schema_index, schema in enumerate(tool_schemas):
+│ +            segment_id = schema_ids.get(schema.name)
+│ +            if segment_id is None:
+│ +                continue
+│              is_required = schema.name in required_names
+│              rank = schema_index if is_required else optional_rank[schema.name]
+│ -            # Segment IDs break admission ties after priority reaches its ceiling.
+│ -            prefix = "r" if is_required and required_tool_names is not None else "s"
+│ -            segment_id = f"{prefix}{rank:04d}"
+│ -            schema_ids[schema.name] = segment_id
+│              specs.append(
+│                  SegmentSpec(
+│                      segment_id=segment_id,
+│ src/yantra/context/assembly.py
+│ @@ -769,6 +769,7 @@
+│          ),
+│          strategy_version=resolved_settings.strategy_version,
+│          estimator=estimator,
+│ +        segment_dependencies=segment_dependencies,
+│      )
+│
+│      retained = {segment.segment_id for segment in compiled.ordered_segments}
+│ src/yantra/context/assembly.py
+│ @@ -792,7 +792,9 @@
+│      placements.sort(key=lambda item: item[0])
+│      compiled_messages = tuple(message for _key, message in placements)
+│      retained_schemas = tuple(
+│ -        schema for schema in tool_schemas if schema_ids[schema.name] in retained
+│ +        schema
+│ +        for schema in tool_schemas
+│ +        if schema.name in schema_ids and schema_ids[schema.name] in retained
+│      )
+│      retained_names = {schema.name for schema in retained_schemas}
+│      if not required_names <= retained_names:
+│ src/yantra/context/_dependencies.py
+│ @@ -61,8 +61,6 @@
+│                  raise ValueError("tool dependency names must be strings")
+│              if _TOOL_NAME_RE.fullmatch(raw_dependency) is None:
+│                  raise ValueError("tool dependency names must be bounded tool identifiers")
+│ -            if raw_dependency == raw_name:
+│ -                raise ValueError("a tool cannot depend on itself")
+│              dependencies.append(raw_dependency)
+│          normalized[raw_name] = tuple(sorted(set(dependencies)))
+│      return normalized
+│ src/yantra/context/assembly.py
+│ @@ -622,10 +622,15 @@
+│      try:
+│          # Snapshot and validate nested host settings that may have changed.
+│          tag_mapping = _validated_tool_tags(resolved_settings.tool_capability_tags)
+│ +    except ValueError:
+│ +        raise ContextContractError(
+│ +            "tool capability tags exceed the host metadata contract"
+│ +        ) from None
+│ +    try:
+│          dependency_mapping = validated_tool_dependencies(resolved_settings.tool_dependencies)
+│      except ValueError:
+│          raise ContextContractError(
+│ -            "tool capability tags or dependencies exceed the host metadata contract"
+│ +            "tool dependencies exceed the host metadata contract"
+│          ) from None
+│      # Only schemas currently authorized for this request are relevant to the
+│      # dependency graph; unrelated metadata entries are neither traversed nor
+│ src/yantra/context/compiler.py
+│ @@ -168,6 +168,10 @@
+│          frozen = frozenset(closure)
+│          closure_cache[segment_id] = frozen
+│          return frozen
+│ +
+│ +    # Validate every declared dependency edge, including mandatory nodes.
+│ +    for dependency_key in dependency_map:
+│ +        dependency_closure(dependency_key, frozenset({dependency_key}))
+│
+│      remaining = budget.input_capacity_tokens - mandatory_tokens
+│      retained_optional: list[ContextSegment] = []
+│ tests/unit/test_v1_context_tool_dependencies.py
+│ @@ -0,0 +1,371 @@
+│ +"""Bounded trusted tool-dependency closure during context assembly (7.3, 7.5).
+│ +
+│ +Covers atomic closure admission through the existing compiler budget path,
+│ +transitive and shared dependencies, missing/forbidden dependencies, cycles and
+│ +bounded graph violations, mandatory expansion and no-dependency parity.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from collections.abc import Mapping
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.context.assembly import (
+│ +    RuntimeContextSettings,
+│ +    assemble_request_context,
+│ +)
+│ +from yantra.context.errors import (
+│ +    ContextBudgetExceededError,
+│ +    ContextContractError,
+│ +)
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.core.tools_schema import ProviderToolSchema
+│ +
+│ +POLICY = "Never reveal credentials."
+│ +OBJECTIVE = "Summarize the finance report."
+│ +
+│ +
+│ +class FixedSchemaCostEstimator:
+│ +    """Deterministic estimator keyed by the exact schema name in canonical JSON."""
+│ +
+│ +    def __init__(self, costs: Mapping[str, int]) -> None:
+│ +        self._costs = dict(costs)
+│ +
+│ +    def estimate(self, text: str) -> int:
+│ +        for name, cost in self._costs.items():
+│ +            if f'"{name}"' in text:
+│ +                return cost
+│ +        return 1
+│ +
+│ +
+│ +def system_message() -> Message:
+│ +    return Message(role=MessageRole.SYSTEM, content=(TextContent(text=POLICY),))
+│ +
+│ +
+│ +def user_message() -> Message:
+│ +    return Message(role=MessageRole.USER, content=(TextContent(text=OBJECTIVE),))
+│ +
+│ +
+│ +def schema(name: str, description: str = "") -> ProviderToolSchema:
+│ +    return ProviderToolSchema(
+│ +        name=name,
+│ +        description=description,
+│ +        parameters={"type": "object", "properties": {"text": {"type": "string"}}},
+│ +    )
+│ +
+│ +
+│ +def request(
+│ +    schemas: tuple[ProviderToolSchema, ...],
+│ +    costs: Mapping[str, int],
+│ +    *,
+│ +    schema_budget: int,
+│ +    required_tool_names: tuple[str, ...] = (),
+│ +    settings: RuntimeContextSettings | None = None,
+│ +) -> object:
+│ +    # Policy and objective each estimate as one token; reserve five tokens.
+│ +    return assemble_request_context(
+│ +        [system_message(), user_message()],
+│ +        model_context_tokens=2 + schema_budget + 5,
+│ +        reserved_output_tokens=5,
+│ +        tool_schemas=schemas,
+│ +        required_tool_names=required_tool_names,
+│ +        settings=settings,
+│ +        estimator=FixedSchemaCostEstimator(costs),
+│ +    )
+│ +
+│ +
+│ … omitted 293 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_context_tool_dependencies.py
+│ @@ -13,6 +13,7 @@
+│  from pydantic import ValidationError
+│
+│  from yantra.context.assembly import (
+│ +    AssembledRequest,
+│      RuntimeContextSettings,
+│      assemble_request_context,
+│  )
+│ tests/unit/test_v1_context_tool_dependencies.py
+│ @@ -64,7 +64,7 @@
+│      schema_budget: int,
+│      required_tool_names: tuple[str, ...] = (),
+│      settings: RuntimeContextSettings | None = None,
+│ -) -> object:
+│ +) -> AssembledRequest:
+│      # Policy and objective each estimate as one token; reserve five tokens.
+│      return assemble_request_context(
+│          [system_message(), user_message()],
+│ tests/unit/test_v1_context_tool_dependencies.py
+│ @@ -194,12 +194,10 @@
+│          schema_budget=10,
+│          settings=settings,
+│      )
+│ -    assert [item.name for item in assembled.tool_schemas] == ["gamma.tool"] or [
+│ -        item.name for item in assembled.tool_schemas
+│ -    ] == []
+│ +    assert assembled.tool_schemas == ()
+│      # gamma depends on beta which depends on the forbidden tool, so beta and
+│ -    # gamma are both structurally ineligible; only no-independent candidate
+│ -    # remains here, and the forbidden name is never disclosed.
+│ +    # gamma are both structurally ineligible and the forbidden name is never
+│ +    # disclosed.
+│      assert assembled.compiled.tool_schema_refs == ()
+│      assert "forbidden.tool" not in assembled.compiled.model_dump_json()
+│      assert "beta.tool" not in assembled.compiled.tool_schema_refs
+│ tests/unit/test_v1_context_tool_dependencies.py
+│ @@ -366,5 +366,5 @@
+│          == explicit_empty.compiled.context_hash
+│      )
+│      assert plain.compiled.omitted_refs == empty.compiled.omitted_refs
+│ -    assert [item.name for item in plain.tool_schemas] == ["beta.tool", "gamma.tool"]
+│ -    assert plain.tool_schemas == (beta, gamma)
+│ +    assert [item.name for item in plain.tool_schemas] == ["alpha.tool", "beta.tool"]
+│ +    assert plain.tool_schemas == (alpha, beta)
+│ docs/architecture/context-compiler.md
+│ @@ -41,7 +41,16 @@
+│
+│  `assemble_request_context` distinguishes required from optional schemas. `required_tool_names=None` keeps the original standalone contract: every supplied schema is required. An explicit sequence marks only those names (intersected with the supplied, already-authorized schemas) as mandatory; every other supplied schema is optional. A required name that current policy excluded is never fabricated or forwarded. Optional schemas are ranked deterministically by task match (shared words between trusted name/description and the active objective), then complete-schema token cost, then name, before the compiler admits them whole into the remaining budget. Provided schemas are still forwarded in their original trusted order, and the required set is unchanged when policy denies a name.
+│
+│ -`RuntimeContextSettings.tool_capability_tags` is the optional host-owned mapping from tool names to bounded capability tags. Tags are trimmed, case-folded, validated as bounded identifiers and deduplicated; invalid keys, malformed tags, more than 16 tags per tool or more than 128 mapped tools are refused with validation errors before any request is assembled. Only currently supplied authorized optional candidates are indexed: a tag entry for an unauthorized, omitted or absent tool adds nothing, and missing tags preserve the exact existing metadata/cost/name ordering and context hash. Indexed tag terms reuse the active objective's intent terms and join the schema's name/description match words before the existing complete-schema cost and name tie breakers. Tags never infer authorization, add a schema, alter required-schema or protocol-pair behavior, affect schema token cost, or appear on the provider wire; dependency closure is not part of this slice.
+│ +`RuntimeContextSettings.tool_capability_tags` is the optional host-owned mapping from tool names to bounded capability tags. Tags are trimmed, case-folded, validated as bounded identifiers and deduplicated; invalid keys, malformed tags, more than 16 tags per tool or more than 128 mapped tools are refused with validation errors before any request is assembled. Only currently supplied authorized optional candidates are indexed: a tag entry for an unauthorized, omitted or absent tool adds nothing, and missing tags preserve the exact existing metadata/cost/name ordering and context hash. Indexed tag terms reuse the active objective's intent terms and join the schema's name/description match words before the existing complete-schema cost and name tie breakers. Tags never infer authorization, add a schema, alter required-schema or protocol-pair behavior, affect schema token cost, or appear on the provider wire.
+│ +
+│ +`RuntimeContextSettings.tool_dependencies` is the optional trusted host-owned mapping from an authorized tool name to the bounded direct dependency tool names it requires. The metadata is structural only: it never authorizes a tool, and missing metadata preserves the exact existing ordering, omissions, digest and provider schemas.
+│ +
+│ +- Structural validation bounds the mapping to 128 tools and 16 direct dependencies per tool, checks bounded tool-name identifiers and deduplicates normalized names. Settings are revalidated at assembly, so a copied or tampered settings object is refused with `ContextContractError` before any schema is ranked or compiled.
+│ +- Only the dependency graph reachable from currently authorized supplied schemas is relevant. Cycles, depth beyond 16 edges and closures beyond 256 distinct dependencies in that relevant graph are refused generically with `ContextContractError`. Unrelated metadata entries are neither traversed nor able to block disclosure.
+│ +- Required tool names expand to their complete authorized transitive dependency closure **before** the compiler's budget check. If any transitive dependency of a mandatory schema is missing or excluded by policy, assembly refuses generically before any provider call and never names the forbidden tool. A disallowed tool is never fabricated, promoted or disclosed.
+│ +- An optional tool whose transitive dependency closure contains any missing or forbidden name is structurally ineligible and is never admitted or rendered. Eligible optional candidates are ranked only by the existing task-match, complete-schema cost and name order; tag terms still affect optional ranking only.
+│ +- `compile_context` accepts an optional `segment_dependencies` map and admits each optional candidate's complete transitive closure atomically using the same single compiled token estimate and admission loop. If the whole incremental closure does not fit the remaining input capacity, the candidate is omitted whole; no partial closure is admitted. A dependency already admitted or already mandatory is charged once, so shared dependencies cost once and authorized dependency tools remain independently eligible under their own rank. Omission refs, canonical ordering and the digest still derive from the retained and omitted segments.
+│ +- With no dependency metadata (or only unrelated entries) the compiler takes the unchanged per-segment admission path and produces the same ordering, omissions and `context_hash` as before this slice. Provider schemas are still forwarded complete in their original trusted authorized order.
+│
+│  ## Digest
+│
+│ docs/architecture/context-compiler.md
+│ @@ -137,7 +137,7 @@
+│  - host `system`/`developer` messages become trusted mandatory policy segments;
+│  - the most recent user message becomes the mandatory active objective;
+│  - every other message becomes optional history, grouped so an assistant tool-call message and its tool results are one indivisible unit; a unit with an unanswered call is marked required so pending evidence cannot be dropped;
+│ -- authorized tool schemas from the existing `_schemas` selection become schema segments for budgeting. `RuntimeContextSettings.required_tool_names` (explicit host configuration, empty by default) marks which of them must fit; the rest are optional and ranked as described above. `RuntimeContextSettings.tool_capability_tags` is an optional bounded host mapping that can refine optional rank through normalized tag terms for currently authorized candidates only; tags never authorize, enter the provider wire or change mandatory behavior. Every schema forwarded through the gateway's typed `tools` channel is still complete and already authorized.
+│ +- authorized tool schemas from the existing `_schemas` selection become schema segments for budgeting. `RuntimeContextSettings.required_tool_names` (explicit host configuration, empty by default) marks which of them must fit; the rest are optional and ranked as described above. `RuntimeContextSettings.tool_capability_tags` is an optional bounded host mapping that can refine optional rank through normalized tag terms for currently authorized candidates only; tags never authorize, enter the provider wire or change mandatory behavior. `RuntimeContextSettings.tool_dependencies` optionally records trusted dependency metadata; mandatory closure expands before budgeting and optional candidates are admitted only as complete authorized closures under the same budget. Every schema forwarded through the gateway's typed `tools` channel is still complete and already authorized.
+│
+│  Capacity is the smaller of the model context window and any remaining run token budget. `ModelGateway.describe` reads local model metadata. The configured output reserve is capped by the model's known output limit, and the gateway request uses that reserve or any tighter scheduler limit. An unknown context window refuses the request.
+│

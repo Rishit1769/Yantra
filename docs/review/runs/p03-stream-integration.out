@@ -1,0 +1,816 @@
+ds: lane 'p03-stream-integration-r20261201' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p03-stream-integration-r20261201.md
+│ tests/unit/test_v1_gateway_streams.py
+│ @@ -0,0 +1,557 @@
+│ +"""Gateway streaming lifecycle validation and provider terminal normalization (5.4-5.6)."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +from collections.abc import AsyncIterator, Callable
+│ +from contextlib import aclosing
+│ +from decimal import Decimal
+│ +from uuid import UUID, uuid4
+│ +
+│ +import httpx
+│ +import pytest
+│ +
+│ +from yantra.core.contracts import ModelCapability, ProviderCapabilities, TokenUsage
+│ +from yantra.core.errors import ProviderTimeoutError, ProviderUnavailableError
+│ +from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.providers.adapters.ollama import OllamaAdapter
+│ +from yantra.providers.adapters.openai_compatible import OpenAICompatibleAdapter
+│ +from yantra.providers.base import (
+│ +    FinishReason,
+│ +    GenerationSettings,
+│ +    ModelRequest,
+│ +    ModelStreamEvent,
+│ +    ModelStreamEventType,
+│ +    ToolCallDelta,
+│ +)
+│ +from yantra.providers.gateway import ModelGateway
+│ +from yantra.providers.registry import ProviderRegistry
+│ +from yantra.providers.stream_validation import StreamValidationError, StreamViolation
+│ +from yantra.routing.policy import ModelRoutingPolicy
+│ +
+│ +REQUEST_ID: UUID = uuid4()
+│ +
+│ +
+│ +def request(model: str = "test-model", *, request_id: UUID = REQUEST_ID) -> ModelRequest:
+│ +    return ModelRequest(
+│ +        request_id=request_id,
+│ +        model_id=model,
+│ +        messages=(Message(role=MessageRole.USER, content=(TextContent(text="hello"),)),),
+│ +        generation=GenerationSettings(max_output_tokens=32),
+│ +    )
+│ +
+│ +
+│ +def event(
+│ +    event_type: ModelStreamEventType,
+│ +    model_request: ModelRequest,
+│ +    *,
+│ +    provider_id: str = "primary",
+│ +    request_id: UUID | None = None,
+│ +    model_id: str | None = None,
+│ +    text_delta: str | None = None,
+│ +    tool_call_delta: ToolCallDelta | None = None,
+│ +    usage: TokenUsage | None = None,
+│ +    finish_reason: FinishReason | None = None,
+│ +) -> ModelStreamEvent:
+│ +    return ModelStreamEvent(
+│ +        event_type=event_type,
+│ +        request_id=request_id or model_request.request_id,
+│ +        provider_id=provider_id,
+│ +        model_id=model_id or model_request.model_id,
+│ +        text_delta=text_delta,
+│ +        tool_call_delta=tool_call_delta,
+│ +        usage=usage,
+│ +        finish_reason=finish_reason,
+│ +    )
+│ +
+│ +
+│ +Script = Callable[[ModelRequest], AsyncIterator[ModelStreamEvent]]
+│ +
+│ +
+│ +class ScriptedStreamProvider:
+│ +    """Deterministic streaming adapter double; records lifecycle observations."""
+│ +
+│ +    def __init__(self, provider_id: str, script: Script) -> None:
+│ +        self._provider_id = provider_id
+│ +        self._script = script
+│ +        self.stream_started = False
+│ +        self.stream_closed = False
+│ … omitted 479 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_gateway_streams.py
+│ @@ -6,6 +6,7 @@
+│  from collections.abc import AsyncIterator, Callable
+│  from contextlib import aclosing
+│  from decimal import Decimal
+│ +from typing import AsyncGenerator, cast
+│  from uuid import UUID, uuid4
+│
+│  import httpx
+│ tests/unit/test_v1_gateway_streams.py
+│ @@ -12,7 +12,7 @@
+│  import httpx
+│  import pytest
+│
+│ -from yantra.core.contracts import ModelCapability, ProviderCapabilities, TokenUsage
+│ +from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│  from yantra.core.errors import ProviderTimeoutError, ProviderUnavailableError
+│  from yantra.core.messages import Message, MessageRole, TextContent
+│  from yantra.providers.adapters.ollama import OllamaAdapter
+│ tests/unit/test_v1_gateway_streams.py
+│ @@ -381,7 +381,10 @@
+│          yield event(ModelStreamEventType.TEXT_DELTA, req, text_delta="never consumed")
+│
+│      provider = ScriptedStreamProvider("primary", script)
+│ -    stream = gateway_for(provider).stream(model_request, model="primary/model-a")
+│ +    stream = cast(
+│ +        "AsyncGenerator[ModelStreamEvent, None]",
+│ +        gateway_for(provider).stream(model_request, model="primary/model-a"),
+│ +    )
+│      async with aclosing(stream):
+│          first = await stream.__anext__()
+│          assert first.event_type is ModelStreamEventType.RESPONSE_STARTED
+│ tests/unit/test_v1_gateway_streams.py
+│ @@ -538,12 +538,7 @@
+│      http = httpx.AsyncClient(
+│          transport=httpx.MockTransport(handler), base_url="http://127.0.0.1:11434/"
+│      )
+│ -    adapter = OllamaAdapter(
+│ -        base_url="http://127.0.0.1:11434/",
+│ -        client=http,
+│ -        allow_private_network=True,
+│ -        trusted_hosts=frozenset({"127.0.0.1"}),
+│ -    )
+│ +    adapter = OllamaAdapter(base_url="http://127.0.0.1:11434/", client=http)
+│      registry = ProviderRegistry()
+│      registry.register(adapter, is_local=True)
+│      try:
+│ tests/unit/test_v1_gateway_streams.py
+│ @@ -553,4 +553,3 @@
+│      deltas = [item.tool_call_delta for item in events if item.tool_call_delta is not None]
+│      assert [delta.call_id for delta in deltas] == [f"{model_request.request_id}-0"]
+│      assert events[-1].finish_reason is FinishReason.TOOL_CALLS
+│ -    assert ModelCapability.STREAMING in model_request.required_capabilities or True
+│ src/yantra/providers/gateway.py
+│ @@ -517,29 +517,37 @@
+│              emitted = False
+│              try:
+│                  streaming_adapter = cast(StreamingModelProvider, adapter)
+│ -                async for event in streaming_adapter.stream(current):
+│ -                    emitted = True
+│ -                    if (
+│ -                        event.event_type == ModelStreamEventType.USAGE
+│ -                        and self.routing_policy.max_estimated_cost_usd is not None
+│ -                    ):
+│ -                        cost = (
+│ -                            event.usage.provider_reported_cost_usd
+│ -                            if event.usage is not None
+│ -                            else None
+│ -                        )
+│ +                # The validator runs before the consumer observes an event, so a
+│ +                # lifecycle violation never presents output as a valid response.
+│ +                # Closing or cancelling the consumer releases the adapter stream.
+│ +                async with ValidatedStream(
+│ +                    streaming_adapter.stream(current),
+│ +                    request_id=current.request_id,
+│ +                    provider_id=identifier.provider_id,
+│ +                ) as validated_stream:
+│ +                    async for event in validated_stream:
+│                          if (
+│ -                            cost is None
+│ -                            and event.usage is not None
+│ -                            and entry is not None
+│ -                            and entry.pricing
+│ +                            event.event_type == ModelStreamEventType.USAGE
+│ +                            and self.routing_policy.max_estimated_cost_usd is not None
+│                          ):
+│ -                            cost = entry.pricing.estimate(event.usage)
+│ -                        if cost is not None and cost > self.routing_policy.max_estimated_cost_usd:
+│ -                            raise ExecutionBudgetError(
+│ -                                "provider-reported or estimated streaming cost exceeded the limit"
+│ +                            cost = (
+│ +                                event.usage.provider_reported_cost_usd
+│ +                                if event.usage is not None
+│ +                                else None
+│                              )
+│ -                    yield event
+│ +                            if (
+│ +                                cost is None
+│ +                                and event.usage is not None
+│ +                                and entry is not None
+│ +                                and entry.pricing
+│ +                            ):
+│ +                                cost = entry.pricing.estimate(event.usage)
+│ +                            if cost is not None and cost > self.routing_policy.max_estimated_cost_usd:
+│ +                                raise ExecutionBudgetError(
+│ +                                    "provider-reported or estimated streaming cost exceeded the limit"
+│ +                                )
+│ +                        emitted = True
+│ +                        yield event
+│                  return
+│              except ProviderError as exc:
+│                  if emitted or candidate_index + 1 >= len(candidates):
+│ src/yantra/providers/gateway.py
+│ @@ -38,6 +38,7 @@
+│  from yantra.providers.identifiers import ModelIdentifier
+│  from yantra.providers.registry import ProviderAvailability, ProviderRegistry
+│  from yantra.providers.retries import RetryPolicy
+│ +from yantra.providers.stream_validation import ValidatedStream
+│  from yantra.providers.validation import (
+│      CredentialValidatingProvider,
+│      CredentialValidationResult,
+│ tests/unit/test_v1_gateway_streams.py
+│ @@ -275,7 +275,6 @@
+│          fallback_enabled=True,
+│          approved_models=frozenset({"primary/model-a", "fallback/model-b"}),
+│          fallback_chain=("fallback/model-b",),
+│ -        max_estimated_cost_usd=Decimal("1.00"),
+│      ).approve()
+│
+│
+│ tests/unit/test_v1_gateway_streams.py
+│ @@ -6,8 +6,7 @@
+│  from collections.abc import AsyncIterator, Callable
+│  from contextlib import aclosing
+│  from decimal import Decimal
+│ -from typing import AsyncGenerator, cast
+│ -from uuid import UUID, uuid4
+│ +from typing import AsyncGenerator, castfrom uuid import UUID, uuid4
+│
+│  import httpx
+│  import pytest
+│ tests/unit/test_v1_gateway_streams.py
+│ @@ -5,8 +5,8 @@
+│  import json
+│  from collections.abc import AsyncIterator, Callable
+│  from contextlib import aclosing
+│ -from decimal import Decimal
+│ -from typing import AsyncGenerator, castfrom uuid import UUID, uuid4
+│ +from typing import AsyncGenerator, cast
+│ +from uuid import UUID, uuid4
+│
+│  import httpx
+│  import pytest
+│ src/yantra/providers/adapters/openai_compatible.py
+│ @@ -281,6 +281,13 @@
+│                  provider_id=self.provider_id,
+│                  model_id=request.model_id,
+│              )
+│ +            # Chat Completions reports `finish_reason` on the chunk that ends the
+│ +            # choices, then may emit a trailing usage-only chunk. Hold the terminal
+│ +            # until the stream ends so usage always precedes response_completed.
+│ +            finish: FinishReason | None = None
+│ +            last_usage: TokenUsage | None = None
+│ +            model_id = request.model_id
+│ +            tool_call_ids: dict[int, str] = {}
+│              async for data in iter_sse_data(response, max_stream_bytes=self._max_stream_bytes):
+│                  if data == "[DONE]":
+│                      continue
+│ @@ -294,13 +301,15 @@
+│                      raise ProviderProtocolError(
+│                          "provider stream event was not an object", provider_id=self.provider_id
+│                      )
+│ +                model_id = str(chunk.get("model") or request.model_id)
+│                  usage = usage_from_openai(chunk.get("usage"), provider_id=self.provider_id)
+│                  if usage is not None:
+│ +                    last_usage = usage
+│                      yield ModelStreamEvent(
+│                          event_type=ModelStreamEventType.USAGE,
+│                          request_id=request.request_id,
+│                          provider_id=self.provider_id,
+│ -                        model_id=str(chunk.get("model") or request.model_id),
+│ +                        model_id=model_id,
+│                          usage=usage,
+│                      )
+│                  choices_value = chunk.get("choices")
+│ @@ -321,7 +330,7 @@
+│                                  event_type=ModelStreamEventType.TEXT_DELTA,
+│                                  request_id=request.request_id,
+│                                  provider_id=self.provider_id,
+│ -                                model_id=str(chunk.get("model") or request.model_id),
+│ +                                model_id=model_id,
+│                                  text_delta=text,
+│                              )
+│                          reasoning = delta.get("reasoning_content")
+│ @@ -330,7 +339,7 @@
+│                                  event_type=ModelStreamEventType.REASONING_DELTA,
+│                                  request_id=request.request_id,
+│                                  provider_id=self.provider_id,
+│ -                                model_id=str(chunk.get("model") or request.model_id),
+│ +                                model_id=model_id,
+│                                  text_delta=reasoning,
+│                              )
+│                          raw_tool_deltas_value = delta.get("tool_calls")
+│ @@ -342,19 +351,27 @@
+│                                  provider_id=self.provider_id,
+│                              )
+│                          for raw_delta in cast(list[Any], raw_tool_deltas_value):
+│ -                            event = _tool_delta_event(raw_delta, request, self.provider_id)
+│ +                            event = _tool_delta_event(
+│ +                                raw_delta, request, self.provider_id, tool_call_ids
+│ +                            )
+│                              if event is not None:
+│                                  yield event
+│ -                    finish = _finish_reason(choice.get("finish_reason"))
+│ -                    if finish is not None:
+│ -                        yield ModelStreamEvent(
+│ -                            event_type=ModelStreamEventType.RESPONSE_COMPLETED,
+│ -                            request_id=request.request_id,
+│ -                            provider_id=self.provider_id,
+│ -                            model_id=str(chunk.get("model") or request.model_id),
+│ -                            finish_reason=finish,
+│ -                            usage=usage,
+│ -                        )
+│ +                    choice_finish = _finish_reason(choice.get("finish_reason"))
+│ +                    if choice_finish is not None and finish is None:
+│ +                        finish = choice_finish
+│ +            if finish is None:
+│ +                raise ProviderProtocolError(
+│ +                    "provider stream ended without a finish reason",
+│ +                    provider_id=self.provider_id,
+│ +                )
+│ +            yield ModelStreamEvent(
+│ +                event_type=ModelStreamEventType.RESPONSE_COMPLETED,
+│ … omitted 9 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/providers/adapters/openai_compatible.py
+│ @@ -379,7 +379,10 @@
+│
+│
+│  def _tool_delta_event(
+│ -    raw: object, request: ModelRequest, provider_id: str
+│ +    raw: object,
+│ +    request: ModelRequest,
+│ +    provider_id: str,
+│ +    call_ids: dict[int, str],
+│  ) -> ModelStreamEvent | None:
+│      if not is_json_object(raw):
+│          raise ProviderProtocolError("provider tool delta was malformed", provider_id=provider_id)
+│ @@ -393,12 +396,21 @@
+│          raise ProviderProtocolError(
+│              "provider tool delta index was malformed", provider_id=provider_id
+│          )
+│ -    call_id = raw.get("id")
+│ +    if index not in call_ids:
+│ +        # Keep the first identity seen for an index. Endpoints that omit IDs get the
+│ +        # same deterministic "<request_id>-<index>" convention as the non-stream
+│ +        # Gemini and Ollama adapters.
+│ +        raw_call_id = raw.get("id")
+│ +        call_ids[index] = (
+│ +            raw_call_id
+│ +            if isinstance(raw_call_id, str) and raw_call_id
+│ +            else f"{request.request_id}-{index}"
+│ +        )
+│      name = function.get("name")
+│      arguments = function.get("arguments")
+│      delta = ToolCallDelta(
+│          index=index,
+│ -        call_id=call_id if isinstance(call_id, str) else None,
+│ +        call_id=call_ids[index],
+│          name_delta=name if isinstance(name, str) else None,
+│          arguments_delta=arguments if isinstance(arguments, str) else "",
+│      )
+│ src/yantra/providers/adapters/openai_compatible.py
+│ @@ -10,7 +10,7 @@
+│  import httpx
+│  from pydantic import SecretStr
+│
+│ -from yantra.core.contracts import ProviderCapabilities, merge_capabilities
+│ +from yantra.core.contracts import ProviderCapabilities, TokenUsage, merge_capabilities
+│  from yantra.core.errors import (
+│      ProviderError,
+│      ProviderProtocolError,
+│ src/yantra/providers/adapters/ollama.py
+│ @@ -256,11 +256,22 @@
+│                              model_id=str(payload.get("model") or request.model_id),
+│                              text_delta=text,
+│                          )
+│ -                    for index, tool_call in enumerate(message.get("tool_calls") or []):
+│ +                    raw_tool_calls = message.get("tool_calls") or []
+│ +                    if not isinstance(raw_tool_calls, list):
+│ +                        raise ProviderProtocolError(
+│ +                            "Ollama stream tool calls were malformed",
+│ +                            provider_id=self.provider_id,
+│ +                        )
+│ +                    for tool_call in cast(list[Any], raw_tool_calls):
+│                          if not is_json_object(tool_call):
+│                              continue
+│                          function = tool_call.get("function")
+│                          if is_json_object(function):
+│ +                            # Ollama omits tool-call identifiers when streaming; use the
+│ +                            # deterministic convention from the non-stream adapter and a
+│ +                            # stream-wide index so proposals never collide.
+│ +                            index = tool_calls_emitted
+│ +                            tool_calls_emitted += 1
+│                              yield ModelStreamEvent(
+│                                  event_type=ModelStreamEventType.TOOL_CALL_DELTA,
+│                                  request_id=request.request_id,
+│ @@ -268,6 +279,7 @@
+│                                  model_id=str(payload.get("model") or request.model_id),
+│                                  tool_call_delta=ToolCallDelta(
+│                                      index=index,
+│ +                                    call_id=f"{request.request_id}-{index}",
+│                                      name_delta=function.get("name")
+│                                      if isinstance(function.get("name"), str)
+│                                      else None,
+│ src/yantra/providers/adapters/ollama.py
+│ @@ -230,6 +230,7 @@
+│                  provider_id=self.provider_id,
+│                  model_id=request.model_id,
+│              )
+│ +            tool_calls_emitted = 0
+│              async for line in iter_bounded_lines(
+│                  response, max_bytes=self._max_response_bytes, provider_id=self.provider_id
+│              ):
+│ src/yantra/providers/adapters/ollama.py
+│ @@ -257,13 +257,15 @@
+│                              model_id=str(payload.get("model") or request.model_id),
+│                              text_delta=text,
+│                          )
+│ -                    raw_tool_calls = message.get("tool_calls") or []
+│ -                    if not isinstance(raw_tool_calls, list):
+│ +                    raw_tool_calls_value = message.get("tool_calls")
+│ +                    if raw_tool_calls_value is None:
+│ +                        raw_tool_calls_value = []
+│ +                    if not isinstance(raw_tool_calls_value, list):
+│                          raise ProviderProtocolError(
+│                              "Ollama stream tool calls were malformed",
+│                              provider_id=self.provider_id,
+│                          )
+│ -                    for tool_call in cast(list[Any], raw_tool_calls):
+│ +                    for tool_call in cast(list[Any], raw_tool_calls_value):
+│                          if not is_json_object(tool_call):
+│                              continue
+│                          function = tool_call.get("function")
+│ src/yantra/providers/adapters/ollama.py
+│ @@ -301,12 +301,17 @@
+│                          usage=usage,
+│                      )
+│                  if payload.get("done") is True:
+│ +                    finish = _ollama_finish(payload.get("done_reason"))
+│ +                    if tool_calls_emitted and finish is FinishReason.STOP:
+│ +                        # Ollama reports done_reason "stop" even when it proposed
+│ +                        # tool calls; normalize the observable outcome instead.
+│ +                        finish = FinishReason.TOOL_CALLS
+│                      yield ModelStreamEvent(
+│                          event_type=ModelStreamEventType.RESPONSE_COMPLETED,
+│                          request_id=request.request_id,
+│                          provider_id=self.provider_id,
+│                          model_id=str(payload.get("model") or request.model_id),
+│ -                        finish_reason=_ollama_finish(payload.get("done_reason")),
+│ +                        finish_reason=finish,
+│                          usage=usage,
+│                      )
+│
+│ src/yantra/providers/adapters/gemini.py
+│ @@ -255,7 +255,7 @@
+│                  content = candidate.get("content")
+│                  parts = content.get("parts") if is_json_object(content) else None
+│                  if isinstance(parts, list):
+│ -                    for index, part in enumerate(cast(list[Any], parts)):
+│ +                    for part in cast(list[Any], parts):
+│                          if not is_json_object(part):
+│                              continue
+│                          if isinstance(part.get("text"), str):
+│ @@ -273,6 +273,10 @@
+│                              )
+│                          function = part.get("functionCall")
+│                          if is_json_object(function):
+│ +                            # Part positions restart in every chunk, so a stream-wide
+│ +                            # counter keeps parallel proposals from colliding.
+│ +                            index = tool_calls_emitted
+│ +                            tool_calls_emitted += 1
+│                              call_id = function.get("id")
+│                              name = function.get("name")
+│                              args = function.get("args", {})
+│ @@ -283,13 +287,16 @@
+│                                  model_id=request.model_id,
+│                                  tool_call_delta=ToolCallDelta(
+│                                      index=index,
+│ -                                    call_id=call_id if isinstance(call_id, str) else None,
+│ +                                    call_id=call_id
+│ +                                    if isinstance(call_id, str) and call_id
+│ +                                    else f"{request.request_id}-{index}",
+│                                      name_delta=name if isinstance(name, str) else None,
+│                                      arguments_delta=json.dumps(args, separators=(",", ":")),
+│                                  ),
+│                              )
+│                  usage = _gemini_usage(payload.get("usageMetadata"), self.provider_id)
+│                  if usage is not None:
+│ +                    last_usage = usage
+│                      yield ModelStreamEvent(
+│                          event_type=ModelStreamEventType.USAGE,
+│                          request_id=request.request_id,
+│ @@ -297,21 +304,21 @@
+│                          model_id=request.model_id,
+│                          usage=usage,
+│                      )
+│ -                finish = _gemini_finish(candidate.get("finishReason"))
+│ -                if finish is not None:
+│ -                    yield ModelStreamEvent(
+│ -                        event_type=ModelStreamEventType.RESPONSE_COMPLETED,
+│ -                        request_id=request.request_id,
+│ -                        provider_id=self.provider_id,
+│ -                        model_id=request.model_id,
+│ -                        finish_reason=finish,
+│ -                        usage=usage,
+│ -                    )
+│ -                    completed = True
+│ -            if not completed:
+│ +                candidate_finish = _gemini_finish(candidate.get("finishReason"))
+│ +                if candidate_finish is not None and finish is None:
+│ +                    finish = candidate_finish
+│ +            if finish is None:
+│                  raise ProviderProtocolError(
+│                      "Gemini stream ended without a finish reason", provider_id=self.provider_id
+│                  )
+│ +            yield ModelStreamEvent(
+│ +                event_type=ModelStreamEventType.RESPONSE_COMPLETED,
+│ +                request_id=request.request_id,
+│ +                provider_id=self.provider_id,
+│ +                model_id=request.model_id,
+│ +                finish_reason=finish,
+│ +                usage=last_usage,
+│ +            )
+│
+│
+│  def _gemini_contents(
+│ src/yantra/providers/adapters/gemini.py
+│ @@ -239,7 +239,9 @@
+│                  provider_id=self.provider_id,
+│                  model_id=request.model_id,
+│              )
+│ -            completed = False
+│ +            finish: FinishReason | None = None
+│ +            last_usage: TokenUsage | None = None
+│ +            tool_calls_emitted = 0
+│              async for data in iter_sse_data(response, max_stream_bytes=self._max_response_bytes):
+│                  try:
+│                      payload = json.loads(data)
+│ src/yantra/providers/adapters/openai.py
+│ @@ -219,9 +219,12 @@
+│                          call_id = item.get("call_id")
+│                          item_id = item.get("id")
+│                          key = str(item_id or call_id or len(tool_items))
+│ +                        index = len(tool_items)
+│                          delta = ToolCallDelta(
+│ -                            index=len(tool_items),
+│ -                            call_id=call_id if isinstance(call_id, str) else None,
+│ +                            index=index,
+│ +                            call_id=call_id
+│ +                            if isinstance(call_id, str) and call_id
+│ +                            else f"{request.request_id}-{index}",
+│                              name_delta=item.get("name")
+│                              if isinstance(item.get("name"), str)
+│                              else None,
+│ src/yantra/providers/gateway.py
+│ @@ -531,21 +531,12 @@
+│                              event.event_type == ModelStreamEventType.USAGE
+│                              and self.routing_policy.max_estimated_cost_usd is not None
+│                          ):
+│ -                            cost = (
+│ -                                event.usage.provider_reported_cost_usd
+│ -                                if event.usage is not None
+│ -                                else None
+│ -                            )
+│ -                            if (
+│ -                                cost is None
+│ -                                and event.usage is not None
+│ -                                and entry is not None
+│ -                                and entry.pricing
+│ -                            ):
+│ -                                cost = entry.pricing.estimate(event.usage)
+│ -                            if cost is not None and cost > self.routing_policy.max_estimated_cost_usd:
+│ +                            cost = self._streaming_usage_cost(event, entry)
+│ +                            limit = self.routing_policy.max_estimated_cost_usd
+│ +                            if cost is not None and cost > limit:
+│                                  raise ExecutionBudgetError(
+│ -                                    "provider-reported or estimated streaming cost exceeded the limit"
+│ +                                    "provider-reported or estimated streaming cost "
+│ +                                    "exceeded the limit"
+│                                  )
+│                          emitted = True
+│                          yield event
+│ src/yantra/providers/gateway.py
+│ @@ -784,6 +784,19 @@
+│              return None
+│          return entry.pricing.estimate(response.usage)
+│
+│ +    @staticmethod
+│ +    def _streaming_usage_cost(
+│ +        event: ModelStreamEvent, entry: ModelCatalogEntry | None
+│ +    ) -> Decimal | None:
+│ +        """Prefer provider-reported stream cost, else estimate from catalog pricing."""
+│ +        if event.usage is None:
+│ +            return None
+│ +        if event.usage.provider_reported_cost_usd is not None:
+│ +            return event.usage.provider_reported_cost_usd
+│ +        if entry is None or entry.pricing is None:
+│ +            return None
+│ +        return entry.pricing.estimate(event.usage)
+│ +
+│      async def _emit(self, event: GatewayEvent) -> None:
+│          if self.event_handler is None:
+│              return
+│ tests/unit/test_v1_gateway_streams.py
+│ @@ -3,9 +3,9 @@
+│  from __future__ import annotations
+│
+│  import json
+│ -from collections.abc import AsyncIterator, Callable
+│ +from collections.abc import AsyncGenerator, AsyncIterator, Callable
+│  from contextlib import aclosing
+│ -from typing import AsyncGenerator, cast
+│ +from typing import cast
+│  from uuid import UUID, uuid4
+│
+│  import httpx
+│ src/yantra/providers/adapters/gemini.py
+│ @@ -313,6 +313,10 @@
+│                  raise ProviderProtocolError(
+│                      "Gemini stream ended without a finish reason", provider_id=self.provider_id
+│                  )
+│ +            if tool_calls_emitted and finish is FinishReason.STOP:
+│ +                # Gemini reports STOP alongside functionCall parts; normalize the
+│ +                # observable outcome so proposals are validated as tool calls.
+│ +                finish = FinishReason.TOOL_CALLS
+│              yield ModelStreamEvent(
+│                  event_type=ModelStreamEventType.RESPONSE_COMPLETED,
+│                  request_id=request.request_id,
+│ tests/unit/test_v1_gateway_streams.py
+│ @@ -547,3 +547,108 @@
+│      deltas = [item.tool_call_delta for item in events if item.tool_call_delta is not None]
+│      assert [delta.call_id for delta in deltas] == [f"{model_request.request_id}-0"]
+│      assert events[-1].finish_reason is FinishReason.TOOL_CALLS
+│ +
+│ +
+│ +def gemini_client(frames: list[dict[str, object]]) -> httpx.AsyncClient:
+│ +    data = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames).encode()
+│ +
+│ +    def handler(req: httpx.Request) -> httpx.Response:
+│ +        assert req.url.path.endswith(":streamGenerateContent")
+│ +        return httpx.Response(
+│ +            200, headers={"content-type": "text/event-stream"}, content=data
+│ +        )
+│ +
+│ +    return httpx.AsyncClient(
+│ +        transport=httpx.MockTransport(handler),
+│ +        base_url="https://generativelanguage.googleapis.com/v1beta/",
+│ +    )
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_gemini_stream_holds_terminal_until_after_trailing_usage() -> None:
+│ +    model_request = request("gemini-test")
+│ +    frames = [
+│ +        {
+│ +            "candidates": [
+│ +                {"content": {"parts": [{"text": "hi"}]}, "finishReason": "STOP"}
+│ +            ],
+│ +            "usageMetadata": {
+│ +                "promptTokenCount": 2,
+│ +                "candidatesTokenCount": 1,
+│ +                "totalTokenCount": 3,
+│ +            },
+│ +        },
+│ +        {
+│ +            "candidates": [{"content": {"parts": []}}],
+│ +            "usageMetadata": {
+│ +                "promptTokenCount": 2,
+│ +                "candidatesTokenCount": 2,
+│ +                "totalTokenCount": 4,
+│ +            },
+│ +        },
+│ +    ]
+│ +    http = gemini_client(frames)
+│ +    adapter = GeminiAdapter(client=http, credential_reference=None)
+│ +    registry = ProviderRegistry()
+│ +    registry.register(adapter)
+│ +    try:
+│ +        events = await collect(
+│ +            ModelGateway(registry, routing_policy=ModelRoutingPolicy()).stream(
+│ +                model_request, model="gemini/gemini-test"
+│ +            )
+│ +        )
+│ +    finally:
+│ +        await http.aclose()
+│ +
+│ +    types = [item.event_type for item in events]
+│ +    assert types.count(ModelStreamEventType.RESPONSE_COMPLETED) == 1
+│ +    assert types[-1] is ModelStreamEventType.RESPONSE_COMPLETED
+│ +    assert types.count(ModelStreamEventType.USAGE) == 2
+│ +    assert events[-1].usage is not None
+│ +    assert events[-1].usage.total_tokens == 4
+│ +
+│ +
+│ +@pytest.mark.asyncio
+│ +async def test_gemini_stream_keeps_tool_indices_distinct_across_chunks() -> None:
+│ +    model_request = request("gemini-test")
+│ +    frames = [
+│ +        {
+│ +            "candidates": [
+│ +                {
+│ +                    "content": {
+│ +                        "parts": [{"functionCall": {"name": "lookup", "args": {"q": "a"}}}]
+│ +                    },
+│ +                    "finishReason": "STOP",
+│ +                }
+│ +            ]
+│ +        },
+│ … omitted 30 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_gateway_streams.py
+│ @@ -14,6 +14,7 @@
+│  from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│  from yantra.core.errors import ProviderTimeoutError, ProviderUnavailableError
+│  from yantra.core.messages import Message, MessageRole, TextContent
+│ +from yantra.providers.adapters.gemini import GeminiAdapter
+│  from yantra.providers.adapters.ollama import OllamaAdapter
+│  from yantra.providers.adapters.openai_compatible import OpenAICompatibleAdapter
+│  from yantra.providers.base import (
+│ tests/unit/test_v1_gateway_streams.py
+│ @@ -568,7 +568,7 @@
+│  @pytest.mark.asyncio
+│  async def test_gemini_stream_holds_terminal_until_after_trailing_usage() -> None:
+│      model_request = request("gemini-test")
+│ -    frames = [
+│ +    frames: list[dict[str, object]] = [
+│          {
+│              "candidates": [
+│                  {"content": {"parts": [{"text": "hi"}]}, "finishReason": "STOP"}
+│ tests/unit/test_v1_gateway_streams.py
+│ @@ -612,7 +612,7 @@
+│  @pytest.mark.asyncio
+│  async def test_gemini_stream_keeps_tool_indices_distinct_across_chunks() -> None:
+│      model_request = request("gemini-test")
+│ -    frames = [
+│ +    frames: list[dict[str, object]] = [
+│          {
+│              "candidates": [
+│                  {
+│ tests/unit/test_v1_gateway_streams.py
+│ @@ -593,11 +593,12 @@
+│      registry = ProviderRegistry()
+│      registry.register(adapter)
+│      try:
+│ -        events = await collect(
+│ -            ModelGateway(registry, routing_policy=ModelRoutingPolicy()).stream(
+│ -                model_request, model="gemini/gemini-test"
+│ +        with adapter.use_credential(SecretStr("test-gemini-key")):
+│ +            events = await collect(
+│ +                ModelGateway(registry, routing_policy=ModelRoutingPolicy()).stream(
+│ +                    model_request, model="gemini/gemini-test"
+│ +                )
+│              )
+│ -        )
+│      finally:
+│          await http.aclose()
+│
+│ tests/unit/test_v1_gateway_streams.py
+│ @@ -639,11 +639,12 @@
+│      registry = ProviderRegistry()
+│      registry.register(adapter)
+│      try:
+│ -        events = await collect(
+│ -            ModelGateway(registry, routing_policy=ModelRoutingPolicy()).stream(
+│ -                model_request, model="gemini/gemini-test"
+│ +        with adapter.use_credential(SecretStr("test-gemini-key")):
+│ +            events = await collect(
+│ +                ModelGateway(registry, routing_policy=ModelRoutingPolicy()).stream(
+│ +                    model_request, model="gemini/gemini-test"
+│ +                )
+│              )
+│ -        )
+│      finally:
+│          await http.aclose()
+│
+│ tests/unit/test_v1_gateway_streams.py
+│ @@ -10,6 +10,7 @@
+│
+│  import httpx
+│  import pytest
+│ +from pydantic import SecretStr
+│
+│  from yantra.core.contracts import ProviderCapabilities, TokenUsage
+│  from yantra.core.errors import ProviderTimeoutError, ProviderUnavailableError
+│ docs/specifications/model-provider-contract.md
+│ @@ -10,4 +10,8 @@
+│
+│  `yantra.providers.stream_validation.ValidatedStream` wraps an adapter's normalized event iterator with an expected request and provider identity and enforces the lifecycle from specification sections 5.4-5.6 before a consumer sees an event: exactly one `response_started` precedes every delta, exactly one `response_completed` or `response_failed` ends the stream, no event follows that terminal event, and exhaustion without a terminal event is a protocol error. Every event must carry the expected request and provider identity. Provider-reported model IDs are preserved rather than compared with the request, and a mid-stream refinement is recorded in order, so an adapter may report the concrete deployment or dated snapshot it actually served.
+│
+│ -Bounds apply before fragments are retained: event count, distinct tool-call count, tool-call index, argument bytes per call and across the whole stream, plus depth and collection limits for decoded arguments. Defaults are 4096 events, 64 tool calls, index 255, 128 KiB per call, 512 KiB total, depth 32 and 10000 items; all are configurable through `StreamValidationLimits`. Argument byte counts measure UTF-8 encoding, not characters, and a violation is raised before the fragment is appended. Tool-call fragments are assembled only for validation and are never dispatched. A terminal `tool_calls` finish requires at least one fully identified proposal and canonical JSON object arguments for every proposal, with a unique call ID and a name; conflicting call IDs for one index, malformed JSON, non-object JSON, or a truncated proposal under that finish is a validation error. Streams ending in length, refusal, failure or without a terminal event keep their deltas as partial presentation evidence, report no validated completion, and do not assert argument validity. Violations raise `StreamValidationError`, a `ProviderProtocolError` carrying a stable `StreamViolation` category and counts or indices only, never raw stream content. Owned iterators are closed when the validator is closed or cancelled. This validator is exercised offline in `tests/unit/test_v1_normalized_stream.py` and is not yet wired into gateway streaming.
+│ +Bounds apply before fragments are retained: event count, distinct tool-call count, tool-call index, argument bytes per call and across the whole stream, plus depth and collection limits for decoded arguments. Defaults are 4096 events, 64 tool calls, index 255, 128 KiB per call, 512 KiB total, depth 32 and 10000 items; all are configurable through `StreamValidationLimits`. Argument byte counts measure UTF-8 encoding, not characters, and a violation is raised before the fragment is appended. Tool-call fragments are assembled only for validation and are never dispatched. A terminal `tool_calls` finish requires at least one fully identified proposal and canonical JSON object arguments for every proposal, with a unique call ID and a name; conflicting call IDs for one index, malformed JSON, non-object JSON, or a truncated proposal under that finish is a validation error. Streams ending in length, refusal, failure or without a terminal event keep their deltas as partial presentation evidence, report no validated completion, and do not assert argument validity. Violations raise `StreamValidationError`, a `ProviderProtocolError` carrying a stable `StreamViolation` category and counts or indices only, never raw stream content. Owned iterators are closed when the validator is closed or cancelled.
+│ +
+│ +`ModelGateway.stream` wraps every candidate adapter with `ValidatedStream` in an async context manager, so events reach the consumer only after validation and a closed or cancelled consumer releases the adapter stream. The gateway sets `emitted` only for events that passed validation, so an approved fallback still requires the failure to occur before any validated event; a failure or lifecycle violation after output is raised instead of failing over, and an error carrying ambiguous acceptance never fails over. Retry, circuit-breaker and cost-budget rules are unchanged.
+│ +
+│ +Each built-in adapter emits exactly one `response_started` and, when the provider signals completion, one terminal event with usage preceding it. Chat Completions holds `response_completed` until the stream ends because providers may place `finish_reason` before a trailing usage-only chunk; Gemini, OpenAI Responses and Ollama likewise report usage before the terminal, and Anthropic terminates on `message_stop`. A stream that ends without the provider's completion signal raises a typed protocol error rather than synthesizing a completion. Adapters that omit tool-call identifiers (Ollama, Gemini without function-call IDs, OpenAI-compatible deltas without `id`) use the deterministic `"<request_id>-<index>"` convention of the non-stream adapters, with stream-wide indices so proposals from separate chunks never collide. Gemini and Ollama report `done_reason`/`finishReason` `stop` alongside tool proposals; those streams normalize to `tool_calls` so the completed proposal is validated. This validator and the gateway wiring are exercised offline in `tests/unit/test_v1_normalized_stream.py` and `tests/unit/test_v1_gateway_streams.py`.
+│ tests/unit/test_v1_gateway_streams.py
+│ @@ -302,7 +302,9 @@
+│      )
+│
+│      assert [item.provider_id for item in events] == ["fallback", "fallback"]
+│ -    assert not primary.stream_closed or primary.stream_started
+│ +    assert primary.stream_started
+│ +    assert primary.stream_closed
+│ +    assert fallback.stream_closed
+│
+│
+│  @pytest.mark.asyncio
+Gateway streaming now runs through `ValidatedStream`; adapters normalized so one START plus one terminal with usage first.
+
+Changed:
+- `src/yantra/providers/gateway.py:524` wraps each candidate stream in `ValidatedStream` (async with), `emitted` set only after validation; `:788` `_streaming_usage_cost` helper keeps the budget check unchanged in behaviour.
+- `src/yantra/providers/adapters/openai_compatible.py:266` holds `response_completed` until EOF so trailing usage chunks precede it; raises when no finish reason; `:381` `_tool_delta_event` keeps one stable `"<request_id>-<index>"` ID when `id` is omitted.
+- `src/yantra/providers/adapters/gemini.py:226` terminal deferred after trailing `usageMetadata`, stream-wide tool indices, synthetic IDs, `STOP`+functionCall normalizes to `tool_calls`; `ollama.py:219` same for stream-wide indices/IDs and `done_reason` `stop`+tool calls; `openai.py:221` synthesizes `call_id` when absent.
+- `tests/unit/test_v1_gateway_streams.py` 16 new offline tests (identity, EOF, post-terminal, complete vs truncated proposals, failover-before-output only, ambiguous acceptance, early close, Chat trailing usage, Ollama/Gemini IDs and indices); `docs/specifications/model-provider-contract.md:13` documents the wiring.
+
+Checks: new file 16 passed; focused adapters/gateway/messages/smoke 164 passed; full suite 584 passed, 2 failed — both in the untracked parallel-lane `tests/unit/test_v1_provider_attempt_budget.py` (`'global' == 'global_tokens'`), never touched by me; `ruff check src` +
+`ruff format --check src` clean apart from that same lane file; Pyright strict with `.venv/bin/python` 0 errors on all seven changed modules (repo-wide has 2 pre-existing strict errors in that untracked `attempt_budget.py`).
+
+Assumptions: a stream ending without the provider's completion signal is a protocol error, not a synthesized completion (§5.5 partial content); `STOP` alongside tool proposals normalizes to `tool_calls` so validation applies; existing retry/circuit/cost-limit failure semantics untouched. Skipped: no live providers (mock transport only), attempt-gate/attempt-budget lane left alone, no commit.
+
+LANE NOTES: `ValidatedStream` denies `emitted`-after-terminal, so any adapter emitting usage after its terminal must defer the terminal (done for chat-compatible/Gemini); Chat Completions, Gemini and Ollama all need synthetic `"<request_id>-<index>"` tool IDs via stream-wide counters, matching non-stream adapters; the untracked attempt_budget lane currently fails 2–7 unit tests and 2 strict Pyright checks independent of this work.
+
+session_id: local-2672794de84f62ced1c8a031bd16ea0f0e4585313afab39c4358a47d7edae2c9
+EXIT=0

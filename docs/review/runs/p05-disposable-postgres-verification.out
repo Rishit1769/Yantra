@@ -1,0 +1,281 @@
+FORCE lane postgres-persistence fresh session (context limit)
+│ scripts/verify-postgres-fixture.sh
+│ @@ -0,0 +1,281 @@
+│ +#!/usr/bin/env bash
+│ +#
+│ +# One-command live PostgreSQL verification for YANTRA.
+│ +#
+│ +# Boots a fresh, disposable PostgreSQL, applies the optional service's committed
+│ +# Prisma migrations, then runs the Node service tests and the Python
+│ +# transition/checkpoint parity test against it. Everything lives under a private
+│ +# temporary directory owned by this process; the cluster is stopped and the
+│ +# directory removed on exit.
+│ +#
+│ +# The script deliberately ignores any ambient DATABASE_URL (or
+│ +# YANTRA_FIXTURE_POSTGRES_URL) and never connects to a caller-supplied server.
+│ +#
+│ +# PostgreSQL binaries come from one of:
+│ +#   1. YANTRA_PG_BINDIR (explicit, must contain initdb, pg_ctl and postgres);
+│ +#   2. initdb and pg_ctl discovered together on PATH;
+│ +#   3. on macOS arm64 only, the pinned @embedded-postgres/darwin-arm64 package,
+│ +#      after verifying its SHA-256 before unpacking.
+│ +#
+│ +# Advisory not required for normal use:
+│ +#   YANTRA_PG_FIXTURE_TARBALL=/path/to/darwin-arm64-16.16.0-beta.19.tgz
+│ +#       Use an already-downloaded copy of the pinned package instead of curl.
+│ +#       The same SHA-256 check still applies.
+│ +#
+│ +# Exit status is non-zero if any setup, migration, Node or Python check fails.
+│ +#
+│ +set -euo pipefail
+│ +IFS=$'\n\t'
+│ +umask 077
+│ +
+│ +readonly EMBEDDED_PACKAGE="@embedded-postgres/darwin-arm64"
+│ +readonly EMBEDDED_VERSION="16.16.0-beta.19"
+│ +readonly EMBEDDED_SHA256="ebbd3298ae83e47bcb5f6966969e67505a9c8e42657d6e263c616fb083bd0dea"
+│ +readonly EMBEDDED_URL="https://registry.npmjs.org/@embedded-postgres/darwin-arm64/-/darwin-arm64-16.16.0-beta.19.tgz"
+│ +readonly MINIMUM_PG_MAJOR=16
+│ +readonly FIXTURE_USER="fixture"
+│ +readonly FIXTURE_DB="yantra_fixture"
+│ +
+│ +readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+│ +readonly REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+│ +readonly SERVICE_DIR="$REPO_ROOT/infra/persistence-service"
+│ +readonly PARITY_TEST="tests/unit/test_v1_persistence_transition_parity.py"
+│ +
+│ +log() { printf '[verify-postgres] %s\n' "$*" >&2; }
+│ +die() { printf '[verify-postgres] ERROR: %s\n' "$*" >&2; exit 1; }
+│ +
+│ +# Refuse to inherit a caller database. This run only ever targets the fixture it
+│ +# creates below.
+│ +unset DATABASE_URL YANTRA_FIXTURE_POSTGRES_URL PGHOST PGPORT PGUSER PGDATABASE PGPASSWORD 2>/dev/null || true
+│ +
+│ +WORK=""
+│ +PG_BIN=""
+│ +PG_SOURCE=""
+│ +PG_STARTED=0
+│ +
+│ +cleanup() {
+│ +  local status=$?
+│ +  if [ "$PG_STARTED" = "1" ] && [ -n "$PG_BIN" ] && [ -n "$WORK" ]; then
+│ +    # Stop only the cluster this script started, identified by its own data dir.
+│ +    "$PG_BIN/pg_ctl" -D "$WORK/data" -m immediate -w -t 30 stop >/dev/null 2>&1 || true
+│ +  fi
+│ +  if [ -n "$WORK" ] && [ -d "$WORK" ]; then
+│ +    chmod -R u+rwX "$WORK" 2>/dev/null || true
+│ +    rm -rf -- "$WORK"
+│ +  fi
+│ +  return "$status"
+│ +}
+│ +trap cleanup EXIT
+│ +trap 'exit 130' INT
+│ +trap 'exit 143' TERM
+│ +
+│ +require_command() {
+│ +  command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
+│ +}
+│ +
+│ +sha256_of() {
+│ +  if command -v shasum >/dev/null 2>&1; then
+│ +    shasum -a 256 "$1" | awk '{print $1}'
+│ … omitted 203 diff line(s) across 1 additional file(s)/section(s)
+│ scripts/verify-postgres-fixture.sh
+│ @@ -237,15 +237,15 @@
+│  log "creating database $FIXTURE_DB"
+│  (
+│    cd "$SERVICE_DIR"
+│ -  node --input-type=module - "$PWD" "$SOCKET_DIR" "$FIXTURE_DB" <<'NODE'
+│ +  node --input-type=module - "$PWD" "$SOCKET_DIR" "$FIXTURE_USER" "$FIXTURE_DB" <<'NODE'
+│  import { createRequire } from "node:module";
+│  import path from "node:path";
+│
+│ -const [serviceDir, socketDir, database] = process.argv.slice(2);
+│ +const [serviceDir, socketDir, user, database] = process.argv.slice(2);
+│  const require = createRequire(path.join(serviceDir, "package.json"));
+│  const { Client } = require("pg");
+│  const admin = new Client({
+│ -  connectionString: `postgresql://${process.env.FIXTURE_USER ?? "fixture"}@localhost:5432/postgres?host=${encodeURIComponent(socketDir)}`,
+│ +  connectionString: `postgresql://${user}@localhost:5432/postgres?host=${encodeURIComponent(socketDir)}`,
+│  });
+│  await admin.connect();
+│  try {
+│ docs/database/postgres-transition-parity.md
+│ @@ -56,9 +56,70 @@
+│  either history; the live arm provisions the run through
+│  `PostgresServiceClient.create_run`.
+│
+│ +## One-command clean-checkout verification
+│ +
+│ +`scripts/verify-postgres-fixture.sh` performs the whole live check on a fresh
+│ +checkout. It needs no Docker, no provider credential, no global install and no
+│ +pre-existing database:
+│ +
+│ +```bash
+│ +scripts/verify-postgres-fixture.sh
+│ +```
+│ +
+│ +It resolves PostgreSQL binaries, installs the optional service, boots a
+│ +disposable cluster, migrates it, runs both live suites, then stops the cluster
+│ +and removes its temporary directory:
+│ +
+│ +1. Preflight refuses before any listener starts when a required command is
+│ +   missing, an explicitly selected `YANTRA_PG_BINDIR` is invalid, the selected
+│ +   `initdb`/`pg_ctl` are inconsistent, or the embedded package fails its
+│ +   SHA-256 check.
+│ +2. It ignores any ambient `DATABASE_URL`, `YANTRA_FIXTURE_POSTGRES_URL` or
+│ +   `PG*` connection variable. It never connects to or migrates a
+│ +   caller-supplied server; only the URL it builds for its own temporary socket
+│ +   is used.
+│ +3. It runs `npm ci` and `npm run check` in `infra/persistence-service`, then
+│ +   `uv sync --locked` at the repository root.
+│ +4. `initdb` creates a fresh cluster as the isolated `fixture` superuser with
+│ +   `trust` authentication, a `0700` data directory and a `0700` Unix-socket
+│ +   directory. `listen_addresses` is empty and the port exists only as the
+│ +   socket filename, so no TCP listener is created.
+│ +5. The generated URL targets that socket (never `localhost` over TCP). The
+│ +   script creates the `yantra_fixture` database with the service's own `pg`
+│ +   dependency and applies the committed Prisma migrations with
+│ +   `prisma migrate deploy`.
+│ +6. It runs `npm test` (build, Node tests, contract check) and the Python parity
+│ +   file with `YANTRA_FIXTURE_POSTGRES_URL` set to the fixture and
+│ +   `YANTRA_REQUIRE_LIVE_PG=1`, so a missing live arm fails instead of skipping.
+│ +7. On exit it stops only the cluster it started (by its own data directory) and
+│ +   removes only its private `mktemp` directory.
+│ +
+│ +PostgreSQL selection order:
+│ +
+│ +- `YANTRA_PG_BINDIR` — explicit directory containing executable `initdb`,
+│ +  `pg_ctl` and `postgres`. An invalid value is fatal; it does not fall back.
+│ +- `initdb` and `pg_ctl` discovered together on `PATH`. A partial installation
+│ +  is fatal.
+│ +- On **macOS arm64 only**, when neither exists, the pinned
+│ +  `@embedded-postgres/darwin-arm64@16.16.0-beta.19` tarball is downloaded and
+│ +  its SHA-256 must equal
+│ +  `ebbd3298ae83e47bcb5f6966969e67505a9c8e42657d6e263c616fb083bd0dea` before it
+│ +  is unpacked. Only `native/bin/{initdb,pg_ctl,postgres}` inside that package
+│ +  are executed; the package's install scripts are not run.
+│ +- Other platforms must provide a host PostgreSQL 16 or newer. The embedded
+│ +  fallback is not offered there.
+│ +
+│ +Requirements: `node` >= 24, `npm`, `uv`, `openssl`, `tar`, `mktemp`, and
+│ +`shasum` or `sha256sum`. The embedded path also needs `curl` unless a local
+│ +tarball is supplied. For air-gapped or repeated runs,
+│ +`YANTRA_PG_FIXTURE_TARBALL=/path/to/darwin-arm64-16.16.0-beta.19.tgz` uses an
+│ +already-downloaded package; the same SHA-256 check still applies.
+│ +
+│  ## Running
+│
+│ -The memory and SQLite arms need no external service:
+│ +The manual equivalent, if a disposable migrated PostgreSQL and a built service
+│ +are already available, is below. The memory and SQLite arms need no external
+│ +service:
+│
+│  ```bash
+│  uv run pytest tests/unit/test_v1_persistence_transition_parity.py -q
+│ docs/database/postgres-transition-parity.md
+│ @@ -161,19 +161,34 @@
+│
+│  ## Verification
+│
+│ -Observed in this repository checkout on macOS (Python 3.12, HTTPX, Pydantic 2):
+│ -
+│ -- Memory and SQLite arms: **12 passed**.
+│ -- Prisma arm: **6 skipped** — no `YANTRA_FIXTURE_POSTGRES_URL` was available in
+│ -  the session, and no local PostgreSQL server was installed. The live arm has
+│ -  **not** been exercised here.
+│ -- `YANTRA_REQUIRE_LIVE_PG=1` without a URL: **6 errors** (fail, not skip), as
+│ -  intended.
+│ -- `ruff check` and `ruff format --check` on the new test file: clean.
+│ -- `node --check` on the fixture script: clean.
+│ -
+│ -To complete live verification, supply a disposable migrated PostgreSQL as shown
+│ -above; the same six shared bodies will then execute against the wire path.
+│ +`scripts/verify-postgres-fixture.sh` was exercised end-to-end on macOS arm64
+│ +over a clean `git archive HEAD` snapshot with the pinned embedded PostgreSQL
+│ +16.16 package. The run observed:
+│ +
+│ +- Embedded package SHA-256 matched before unpacking.
+│ +- `npm ci` installed 157 packages; `npm run check` passed.
+│ +- `uv sync --locked` installed 23 packages.
+│ +- The fresh cluster started with a Unix socket only; **4 migrations** applied.
+│ +- `npm test`: **69 passed, 0 failed, 0 skipped**, including the 9 live
+│ +  PostgreSQL tests, plus the contract check (14 operations/routes).
+│ +- Python transition/checkpoint parity with `YANTRA_REQUIRE_LIVE_PG=1`:
+│ +  **18 passed, 0 skipped** — all three arms, including the Prisma wire path.
+│ +- Exit status **0**; the cluster was stopped and the temporary directory
+│ +  removed. No leftover fixture process or directory remained.
+│ +
+│ +Refusal paths were also checked directly: an invalid `YANTRA_PG_BINDIR`, a
+│ +missing `node`, and a tarball with the wrong SHA-256 all exited non-zero before
+│ +any cluster started.
+│ +
+│ +The script was not exercised on Windows or Linux, and the host-binary
+│ +(`YANTRA_PG_BINDIR`/`PATH`) selection path was not exercised in this session;
+│ +only the macOS arm64 embedded path is claimed as tested.
+│ +
+│ +Earlier, the memory and SQLite arms alone reported **12 passed**. Without
+│ +`YANTRA_FIXTURE_POSTGRES_URL`, the Prisma arm is **6 skipped**;
+│ +`YANTRA_REQUIRE_LIVE_PG=1` without a URL reports **6 errors** (fail, not skip),
+│ +as intended. `ruff check`, `ruff format --check` and `node --check` on the
+│ +fixture script were clean.
+│
+│  ## Limits
+│
+│ docs/database/postgres-transition-parity.md
+│ @@ -187,8 +187,8 @@
+│  Earlier, the memory and SQLite arms alone reported **12 passed**. Without
+│  `YANTRA_FIXTURE_POSTGRES_URL`, the Prisma arm is **6 skipped**;
+│  `YANTRA_REQUIRE_LIVE_PG=1` without a URL reports **6 errors** (fail, not skip),
+│ -as intended. `ruff check`, `ruff format --check` and `node --check` on the
+│ -fixture script were clean.
+│ +as intended. The earlier checks of `ruff check`, `ruff format --check` and
+│ +`node --check` on the Node live-transition fixture were clean.
+│
+│  ## Limits
+│
+│ scripts/verify-postgres-fixture.sh
+│ @@ -108,7 +108,7 @@
+│    local bindir="${YANTRA_PG_BINDIR:-}"
+│    if [ -n "$bindir" ]; then
+│      [ -d "$bindir" ] || die "YANTRA_PG_BINDIR is not a directory: $bindir"
+│ -    PG_BIN="$bindir"
+│ +    PG_BIN="$(cd -- "$bindir" && pwd)"
+│    else
+│      local initdb_path pgctl_path
+│      initdb_path="$(command -v initdb || true)"
+Implemented both scoped deliverables, no commits or pushes.
+
+Changed files
+  scripts/verify-postgres-fixture.sh   (new, executable)
+  docs/database/postgres-transition-parity.md
+
+What the script does
+  - Ignores ambient DATABASE_URL / YANTRA_FIXTURE_POSTGRES_URL / PG* and only ever uses its own temp socket URL.
+  - PostgreSQL selection: explicit YANTRA_PG_BINDIR, then initdb+pg_ctl together on PATH, then (macOS arm64 only) pinned @embedded-postgres/darwin-arm64 16.16.0-beta.19. Embedded tarball must match SHA-256 ebbd…0dea before unpacking; only native/bin/{initdb,pg_ctl,postgres} are executed.
+  - initdb as user fixture, trust auth confined to a 0700 unix-socket dir, listen_addresses='' (no TCP), fresh mktemp data dir.
+  - Runs npm ci, npm run check, uv sync --locked, prisma migrate deploy, npm test, and the parity test with YANTRA_REQUIRE_LIVE_PG=1.
+  - On exit stops only its own cluster (by data dir) and removes only its own temp dir.
+  - Optional YANTRA_PG_FIXTURE_TARBALL supports an already-downloaded package; same hash check applies.
+
+Verification actually run
+  - git status/HEAD checked: HEAD is 800346f.
+  - bash -n: clean. shellcheck not installed.
+  - Refusals: invalid YANTRA_PG_BINDIR exits 1; partial PATH (initdb only) exits 1; missing node exits 1; wrong-SHA tarball exits 1 before unpack — all before any listener. No leftover temp dirs.
+  - Host-binary path exercised through PG discovery/version parse; shimmed failing npm propagated exit 7 with no cluster started.
+  - End-to-end on a clean `git archive HEAD` snapshot (script copied in, pinned tarball supplied locally): exit 0. Hash verified; npm ci 157 packages; npm run check passed; uv sync 23 packages; 4 migrations applied; npm test 69 passed / 0 failed / 0 skipped; Python parity 18 passed / 0 skipped; cluster stopped and temp dir removed, no leftover processes.
+  - Did not run npm ci/uv sync in the shared checkout to avoid disturbing the concurrent transaction-A lane.
+
+Assumptions
+  - trust auth is acceptable because the socket directory is 0700 and TCP is disabled; fixture is a disposable superuser.
+  - Port 5432 is used only as the socket filename inside the private directory.
+  - Only macOS arm64 embedded path is claimed as tested; host-binary and other platforms are implemented but not exercised.
+
+LANE NOTES
+  - docs/database/postgres-transition-parity.md now records the actual script run (4 migrations, 69 Node tests, 18 Python parity) and the refusal checks; manual instructions retained.
+  - The parity doc’s earlier 12-passed/6-skipped observations remain, clearly scoped as earlier.
+  - Generated prisma/generated, node_modules and .venv are gitignored, so a clean-snapshot run leaves no tracked dirt.
+  - Lane A files (service src, migrations, new effect-transaction docs/tests) were not touched.
+
+session_id: local-af09414ad372227527360902bede8634758d48e2ac172b468794cc229c64f171
+EXIT=0

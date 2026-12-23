@@ -1,0 +1,299 @@
+FORCE lane sqlite-persistence fresh session (previous task failed or was interrupted)
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -0,0 +1,1148 @@
+│ +"""Host-only retained-evidence merge for a quarantined SQLite restore (§12.8, §13.4).
+│ +
+│ +A verified SQLite restore is a *quarantined* snapshot: :mod:`yantra.storage.sqlite`
+│ +refuses to open it until the host has reconciled external effects and post-backup
+│ +evidence. This module is that reconciliation seam for the effect journal. It runs
+│ +one exact writer transaction against the restored file that binds the merge to
+│ +the durable quarantine marker, the authenticated owner/tenant and one explicit
+│ +run scope, and to host-supplied trusted retained evidence.
+│ +
+│ +What one successful merge does
+│ +------------------------------
+│ +* re-reads the quarantine marker on the same write connection and requires it to
+│ +  equal the caller's exact marker (format, backup SHA-256, source ledger version,
+│ +  integrity digest);
+│ +* refuses unless the run exists in the authenticated owner/tenant scope;
+│ +* requires every attempt that the restored snapshot left unresolved to be covered
+│ +  by exactly one retained outcome, keyed by the exact effect, attempt sequence,
+│ +  invocation and claim digest that were persisted before the backup;
+│ +* merges only monotone revocation/deletion tombstones, refusing any incoming set
+│ +  that would withdraw evidence already merged for this restore;
+│ +* records a durable invalidation for every old claim so it can never be replayed,
+│ +  and classifies each one conservatively;
+│ +* records one conservative disposition per affected effect. An effect with any
+│ +  attempt still awaiting reconciliation is never recorded as ``confirmed``.
+│ +
+│ +What it deliberately does not do
+│ +--------------------------------
+│ +* It does not remove the quarantine marker. Release remains a separate,
+│ +  explicitly authorized unit; ordinary opens keep failing closed after a merge.
+│ +* It does not dispatch, retry, contact a provider, or replay an effect. Missing,
+│ +  incomplete, contradictory, expired or foreign evidence leaves the file
+│ +  quarantined and writes nothing.
+│ +* It accepts no unblock boolean and no caller-computed "safe to resume" flag.
+│ +  The only trust input is a host-owned clock source for evidence expiry; the
+│ +  evidence itself is typed and structurally validated against the restored rows.
+│ +
+│ +Trust boundary
+│ +--------------
+│ +* The restored file path is host-supplied and must be a local regular file. The
+│ +  connection is opened writable only by this module, with ``foreign_keys=ON`` and
+│ +  ``synchronous=FULL``; every read, validation and write happens inside one
+│ +  ``BEGIN IMMEDIATE`` transaction, so a refusal or crash rolls back to the
+│ +  unchanged quarantined snapshot.
+│ +* Error messages carry no SQL text, payloads, credentials or host paths.
+│ +* The marker proves provenance and quarantine state to cooperative readers, not
+│ +  tamper-proof authenticity against a hostile writer (see the marker module).
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import os
+│ +import re
+│ +import sqlite3
+│ +from dataclasses import dataclass
+│ +from datetime import UTC, datetime
+│ +from enum import StrEnum
+│ +from pathlib import Path
+│ +from typing import Final, Protocol
+│ +from uuid import UUID
+│ +
+│ +from yantra.core.identity import Principal
+│ +from yantra.storage.effect_contract import EvidenceKind
+│ +from yantra.storage.effect_sql import RecoveryEffectScope
+│ +from yantra.storage.sqlite_restore_quarantine import (
+│ +    RestoreQuarantineMarker,
+│ +    SQLiteQuarantineMarkerError,
+│ +    read_quarantine_marker,
+│ +)
+│ +
+│ +_MERGE_TABLE: Final = "yantra_restore_evidence_merge"
+│ +_CLAIM_TABLE: Final = "yantra_restore_claim_invalidation"
+│ +_TOMBSTONE_TABLE: Final = "yantra_restore_tombstone"
+│ +_DISPOSITION_TABLE: Final = "yantra_restore_effect_disposition"
+│ +
+│ +_DIGEST_PATTERN: Final = re.compile(r"[0-9a-f]{64}\Z")
+│ +_BUSY_TIMEOUT_MS: Final = 2000
+│ +_TABLE_PREFIX: Final = "yantra_restore_"
+│ … omitted 1070 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -53,7 +53,7 @@
+│  import re
+│  import sqlite3
+│  from dataclasses import dataclass
+│ -from datetime import UTC, datetime
+│ +from datetime import UTC, datetime, timedelta
+│  from enum import StrEnum
+│  from pathlib import Path
+│  from typing import Final, Protocol
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -75,7 +75,6 @@
+│
+│  _DIGEST_PATTERN: Final = re.compile(r"[0-9a-f]{64}\Z")
+│  _BUSY_TIMEOUT_MS: Final = 2000
+│ -_TABLE_PREFIX: Final = "yantra_restore_"
+│
+│  _EFFECT_TABLES: Final[tuple[str, ...]] = (
+│      "effect_journal_effect",
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -354,12 +354,9 @@
+│
+│
+│  def _require_utc(value: datetime, label: str) -> datetime:
+│ -    if value.tzinfo is None or value.utcoffset() is not None and value.utcoffset() != _ZERO:
+│ +    if value.tzinfo is None or value.utcoffset() != timedelta(0):
+│          raise RestoreEvidenceRefused(f"retained {label} must be a timezone-aware UTC instant")
+│      return value.astimezone(UTC)
+│ -
+│ -
+│ -_ZERO = __import__("datetime").timedelta(0)
+│
+│
+│  def _require_digest(value: str, label: str) -> str:
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -797,7 +797,7 @@
+│          )
+│      _require_utc(evidence.generated_at, "generation time")
+│      now = clock.sample()
+│ -    if now.tzinfo is None or now.utcoffset() != _ZERO:
+│ +    if now.tzinfo is None or now.utcoffset() != timedelta(0):
+│          raise RestoreEvidenceRefused("trusted restore clock is not a UTC instant")
+│
+│      # Duplicate outcomes for one attempt are ambiguous evidence, never merged.
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -814,7 +814,6 @@
+│          try:
+│              report = _merge_in_transaction(
+│                  connection,
+│ -                path=path,
+│                  marker=marker,
+│                  principal=principal,
+│                  evidence=evidence,
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -839,7 +839,6 @@
+│  def _merge_in_transaction(
+│      connection: sqlite3.Connection,
+│      *,
+│ -    path: Path,
+│      marker: RestoreQuarantineMarker,
+│      principal: Principal,
+│      evidence: RetainedRestoreEvidence,
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -903,7 +903,7 @@
+│      existing_tombstones = _Rows.existing_tombstones(connection, scope)
+│      existing_dispositions = _Rows.existing_dispositions(connection, scope)
+│      if existing_merge is not None:
+│ -        recorded_provenance, recorded_marker, recorded_version, recorded_digest = existing_merge
+│ +        recorded_provenance, recorded_marker, recorded_version, _recorded_digest = existing_merge
+│          if (
+│              recorded_provenance != provenance
+│              or recorded_marker != marker.marker_digest
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -1045,7 +1045,6 @@
+│              ),
+│          )
+│
+│ -    del path
+│      return RestoreEvidenceMergeReport(
+│          provenance_sha256=provenance,
+│          evidence_digest=evidence_digest,
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -474,7 +474,9 @@
+│
+│
+│  def _require_resolved_evidence_rows(
+│ -    connection: sqlite3.Connection, scope: RecoveryEffectScope, attempts: dict[UUID, dict[int, _PersistedAttempt]]
+│ +    connection: sqlite3.Connection,
+│ +    scope: RecoveryEffectScope,
+│ +    attempts: dict[UUID, dict[int, _PersistedAttempt]],
+│  ) -> None:
+│      """Prove a resolved attempt still carries the proof its state implies."""
+│      for effect_id, by_sequence in attempts.items():
+│ src/yantra/storage/sqlite_restore_retained_evidence.py
+│ @@ -807,7 +807,9 @@
+│      for outcome in evidence.outcomes:
+│          key = (outcome.effect_id, outcome.attempt_sequence)
+│          if key in seen:
+│ -            raise RestoreEvidenceRefused("retained evidence holds duplicate outcomes for one attempt")
+│ +            raise RestoreEvidenceRefused(
+│ +                "retained evidence holds duplicate outcomes for one attempt"
+│ +            )
+│          seen.add(key)
+│
+│      connection = _open_writer(path)
+│ tests/unit/test_v1_sqlite_restore_retained_evidence.py
+│ @@ -0,0 +1,824 @@
+│ +"""Retained-evidence merge for a quarantined SQLite restore (dream_build.md §12.8 / §13.4).
+│ +
+│ +Every test drives the real writer, real verified backup/restore and the real
+│ +quarantine marker on a temporary local database. The merge is exercised through
+│ +its public seam; no effect is dispatched and the quarantine marker is never
+│ +removed by these tests.
+│ +"""
+│ +
+│ +# pyright: reportPrivateUsage=false
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import sqlite3
+│ +from collections.abc import AsyncGenerator
+│ +from contextlib import asynccontextmanager
+│ +from dataclasses import dataclass
+│ +from datetime import UTC, datetime, timedelta
+│ +from pathlib import Path
+│ +from uuid import UUID
+│ +
+│ +import pytest
+│ +
+│ +from yantra.core.events import RunCreatedEvent
+│ +from yantra.core.identity import Principal, TrustLevel
+│ +from yantra.storage.base import SessionRecord
+│ +from yantra.storage.disk_reserve import (
+│ +    DEFAULT_RESERVE_FILENAME,
+│ +    DiskReservePolicy,
+│ +    SpaceSample,
+│ +)
+│ +from yantra.storage.effect_contract import (
+│ +    ApprovalConsumption,
+│ +    ApprovalState,
+│ +    AuthorizeAttemptRequest,
+│ +    EffectBinding,
+│ +    EffectState,
+│ +    EvidenceKind,
+│ +    LeaseFence,
+│ +    LogicalEffect,
+│ +    proposal_digest,
+│ +)
+│ +from yantra.storage.effect_sql import (
+│ +    LeaseProvisioningRequest,
+│ +    RecoveryEffectScope,
+│ +    TrustedAuthority,
+│ +)
+│ +from yantra.storage.sqlite import (
+│ +    SQLiteQuarantinedError,
+│ +    SQLiteReserveConfig,
+│ +    SQLiteStorage,
+│ +)
+│ +from yantra.storage.sqlite_backup import backup_database, restore_database
+│ +from yantra.storage.sqlite_effects import SQLiteEffectJournal
+│ +from yantra.storage.sqlite_restore_quarantine import (
+│ +    RestoreQuarantineMarker,
+│ +    inspect_quarantine_path,
+│ +)
+│ +from yantra.storage.sqlite_restore_retained_evidence import (
+│ +    RetainedEffectDisposition,
+│ +    RetainedEffectOutcome,
+│ +    RetainedRestoreEvidence,
+│ +    RetainedTombstone,
+│ +    RetainedTombstoneKind,
+│ +    RestoreEvidenceConflict,
+│ +    RestoreEvidenceRefused,
+│ +    merge_restored_effect_evidence,
+│ +    read_effect_disposition,
+│ +    require_restore_claim_admissible,
+│ +)
+│ +from yantra.tools.approvals import (
+│ +    ApprovalDecision,
+│ +    ApprovalPreview,
+│ +    ApprovalPreviewArgument,
+│ +    ApprovalRequest,
+│ +    ApprovalStatus,
+│ +    approval_preview_digest,
+│ +)
+│ +from yantra.tools.execution import ExactDispatchBinding
+│ … omitted 746 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_sqlite_restore_retained_evidence.py
+│ @@ -11,10 +11,8 @@
+│  from __future__ import annotations
+│
+│  import sqlite3
+│ -from collections.abc import AsyncGenerator
+│ -from contextlib import asynccontextmanager
+│  from dataclasses import dataclass
+│ -from datetime import UTC, datetime, timedelta
+│ +from datetime import UTC, datetime
+│  from pathlib import Path
+│  from uuid import UUID
+│
+│ tests/unit/test_v1_sqlite_restore_retained_evidence.py
+│ @@ -458,7 +458,11 @@
+│
+│
+│  def _merge_tables(path: Path) -> set[str]:
+│ -    return {name for name in _tables(path) if name.startswith("yantra_restore_") and name != "yantra_restore_quarantine"}
+│ +    return {
+│ +        name
+│ +        for name in _tables(path)
+│ +        if name.startswith("yantra_restore_") and name != "yantra_restore_quarantine"
+│ +    }
+│
+│
+│  async def _assert_still_quarantined(path: Path, marker: RestoreQuarantineMarker) -> None:
+Recoverable worker timeout after 20 minutes; review partial output before retry.
+
+session_id: local-cc3a390e349393ea7461466dd64c4dd1720bb203f575dcc8c1442cb996e78e16
+EXIT=130

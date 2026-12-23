@@ -1,0 +1,705 @@
+ds: lane 'p01-messages-r20261130' fresh session (new lane)
+ds: no primer at /Users/rishitsingh/Coding /Yantra/docs/ds-lanes/p01-messages-r20261130.md
+│ tests/unit/test_v1_messages.py
+│ @@ -0,0 +1,241 @@
+│ +"""Contract tests for canonical message content, provenance and transports."""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import json
+│ +from uuid import UUID, uuid4
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.core.errors import UnsupportedCapabilityError
+│ +from yantra.core.messages import (
+│ +    MediaRefContent,
+│ +    Message,
+│ +    MessageRole,
+│ +    ProvenanceSource,
+│ +    StructuredDataContent,
+│ +    TextContent,
+│ +    ToolCall,
+│ +    ToolResult,
+│ +)
+│ +from yantra.providers.adapters.common import chat_request_messages, parse_chat_response
+│ +from yantra.providers.adapters.ollama import OllamaAdapter
+│ +from yantra.providers.base import ModelRequest, ModelResponse
+│ +
+│ +REQUEST_ID = UUID("00000000-0000-4000-8000-000000000001")
+│ +MESSAGE_ID = UUID("00000000-0000-4000-8000-000000000002")
+│ +CREATED_AT = "2025-01-01T00:00:00Z"
+│ +
+│ +
+│ +def _request(*messages: Message) -> ModelRequest:
+│ +    return ModelRequest(model_id="local-test", messages=messages)
+│ +
+│ +
+│ +def test_content_blocks_use_explicit_literal_tags_and_reject_unknown_kinds() -> None:
+│ +    assert TextContent(text="hello").kind == "text"
+│ +    assert StructuredDataContent(data={"a": 1}).kind == "structured_data"
+│ +    assert (
+│ +        MediaRefContent(reference="blob://artifact-1", media_type="image/png", size_bytes=4).kind
+│ +        == "media_ref"
+│ +    )
+│ +
+│ +    with pytest.raises(ValidationError):
+│ +        Message.model_validate(
+│ +            {
+│ +                "role": "user",
+│ +                "content": [{"text": "legacy tag missing in direct validation"}],
+│ +            }
+│ +        )
+│ +    with pytest.raises(ValidationError):
+│ +        Message.model_validate({"role": "user", "content": [{"kind": "bogus", "text": "x"}]})
+│ +    with pytest.raises(ValidationError):
+│ +        Message.model_validate({"role": "user", "content": [{"kind": "text"}]})
+│ +    with pytest.raises(ValidationError):
+│ +        TextContent(text="hello", extra_field="nope")  # type: ignore[call-arg]
+│ +
+│ +
+│ +def test_legacy_text_without_kind_or_provenance_decodes_at_the_old_entry_point() -> None:
+│ +    legacy = json.dumps(
+│ +        {
+│ +            "schema_version": "1",
+│ +            "message_id": str(MESSAGE_ID),
+│ +            "role": "user",
+│ +            "content": [{"text": "hello"}],
+│ +            "tool_calls": [],
+│ +            "tool_result": None,
+│ +            "created_at": CREATED_AT,
+│ +            "metadata": {},
+│ +            "provider_extensions": {},
+│ +        }
+│ +    )
+│ +    decoded = Message.from_json(legacy)
+│ +    assert decoded.content == (TextContent(text="hello"),)
+│ +    assert decoded.provenance is ProvenanceSource.USER
+│ +    assert '"kind":"text"' in decoded.to_json()
+│ +    assert '"provenance":"user"' in decoded.to_json()
+│ +
+│ +    with pytest.raises(ValidationError):
+│ … omitted 163 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/core/messages.py
+│ @@ -1,12 +1,41 @@
+│ -"""Provider-neutral, typed conversation and tool-call messages."""
+│ +"""Provider-neutral, typed conversation and tool-call messages.
+│ +
+│ +Content is a discriminated union of explicitly tagged blocks: text, bounded
+│ +structured JSON and opaque media references. Messages also carry a bounded
+│ +provenance label assigned by the trusted caller; when a caller omits it, the
+│ +label is inferred from the runtime-assigned role so legacy payloads keep
+│ +decoding without silently gaining authority.
+│ +"""
+│
+│  from __future__ import annotations
+│
+│ +import json
+│  from datetime import UTC, datetime
+│  from enum import StrEnum
+│ +from typing import Annotated, Any, Final, Literal
+│  from uuid import UUID, uuid4
+│
+│ -from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+│ +from pydantic import (
+│ +    BaseModel,
+│ +    ConfigDict,
+│ +    Field,
+│ +    JsonValue,
+│ +    field_validator,
+│ +    model_validator,
+│ +)
+│ +
+│ +from yantra.core.serialization import CanonicalJSONError, canonical_json_dumps
+│ +
+│ +MAX_CONTENT_BLOCKS: Final = 64
+│ +MAX_STRUCTURED_DATA_BYTES: Final = 262_144
+│ +MAX_MEDIA_REFERENCE_LENGTH: Final = 1_024
+│ +MAX_MEDIA_TYPE_LENGTH: Final = 128
+│ +MAX_MEDIA_SIZE_BYTES: Final = 2**53 - 1
+│ +
+│ +_CONTENT_SCHEMA_VERSION: Final = "1"
+│ +_MEDIA_TYPE_PATTERN: Final = (
+│ +    r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}$"
+│ +)
+│
+│
+│  class MessageRole(StrEnum):
+│ @@ -17,13 +46,86 @@
+│      TOOL = "tool"
+│
+│
+│ +class ProvenanceSource(StrEnum):
+│ +    """Which trust domain produced a message's content.
+│ +
+│ +    ``host`` is the runtime or operator itself; ``user`` is the authenticated
+│ +    principal; ``model`` is a provider completion; ``tool`` is a tool
+│ +    observation; ``external`` is fetched/imported content that grants no
+│ +    authority. Only ``host`` may author system or developer messages.
+│ +    """
+│ +
+│ +    HOST = "host"
+│ +    USER = "user"
+│ +    MODEL = "model"
+│ +    TOOL = "tool"
+│ +    EXTERNAL = "external"
+│ +
+│ +
+│ +_ROLE_PROVENANCE: Final = {
+│ +    MessageRole.SYSTEM: ProvenanceSource.HOST,
+│ +    MessageRole.DEVELOPER: ProvenanceSource.HOST,
+│ +    MessageRole.USER: ProvenanceSource.USER,
+│ +    MessageRole.ASSISTANT: ProvenanceSource.MODEL,
+│ +    MessageRole.TOOL: ProvenanceSource.TOOL,
+│ +}
+│ +
+│ +
+│  class TextContent(BaseModel):
+│      """A textual content block."""
+│
+│      model_config = ConfigDict(extra="forbid", frozen=True)
+│
+│ -    kind: str = Field(default="text", pattern="^text$")
+│ … omitted 136 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/core/messages.py
+│ @@ -10,6 +10,7 @@
+│  from __future__ import annotations
+│
+│  import json
+│ +import re
+│  from datetime import UTC, datetime
+│  from enum import StrEnum
+│  from typing import Annotated, Any, Final, Literal
+│ src/yantra/core/messages.py
+│ @@ -116,8 +116,6 @@
+│      @field_validator("media_type")
+│      @classmethod
+│      def media_type_is_a_bounded_mime_type(cls, value: str) -> str:
+│ -        import re
+│ -
+│          if re.fullmatch(_MEDIA_TYPE_PATTERN, value) is None:
+│              raise ValueError("media_type must be a type/subtype MIME type, e.g. image/png")
+│          return value
+│ src/yantra/core/messages.py
+│ @@ -181,10 +181,25 @@
+│      content: tuple[ContentBlock, ...] = Field(default=(), max_length=MAX_CONTENT_BLOCKS)
+│      tool_calls: tuple[ToolCall, ...] = ()
+│      tool_result: ToolResult | None = None
+│ -    provenance: ProvenanceSource | None = None
+│ +    provenance: ProvenanceSource | None = Field(default=None, validate_default=True)
+│      created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+│      metadata: dict[str, JsonValue] = Field(default_factory=dict)
+│      provider_extensions: dict[str, dict[str, JsonValue]] = Field(default_factory=dict)
+│ +
+│ +    @field_validator("provenance")
+│ +    @classmethod
+│ +    def provenance_is_consistent_with_role(
+│ +        cls, value: ProvenanceSource | None, info: ValidationInfo
+│ +    ) -> ProvenanceSource | None:
+│ +        role = info.data.get("role")
+│ +        if not isinstance(role, MessageRole):
+│ +            return value
+│ +        if role in (MessageRole.SYSTEM, MessageRole.DEVELOPER):
+│ +            if value is not None and value != ProvenanceSource.HOST:
+│ +                raise ValueError(
+│ +                    "system and developer messages cannot carry untrusted provenance"
+│ +                )
+│ +        return value if value is not None else _ROLE_PROVENANCE[role]
+│
+│      @field_validator("created_at")
+│      @classmethod
+│ src/yantra/core/messages.py
+│ @@ -227,10 +227,6 @@
+│          if self.tool_calls and self.role != MessageRole.ASSISTANT:
+│              raise ValueError("tool_calls are only valid on assistant messages")
+│          if self.role in (MessageRole.SYSTEM, MessageRole.DEVELOPER):
+│ -            if self.provenance is not None and self.provenance != ProvenanceSource.HOST:
+│ -                raise ValueError(
+│ -                    "system and developer messages cannot carry untrusted provenance"
+│ -                )
+│              if not self.content:
+│                  raise ValueError(f"{self.role.value} messages require text content")
+│          elif self.role == MessageRole.ASSISTANT and not self.content and not self.tool_calls:
+│ src/yantra/core/messages.py
+│ @@ -13,7 +13,7 @@
+│  import re
+│  from datetime import UTC, datetime
+│  from enum import StrEnum
+│ -from typing import Annotated, Any, Final, Literal
+│ +from typing import Annotated, Any, Final, Literal, cast
+│  from uuid import UUID, uuid4
+│
+│  from pydantic import (
+│ @@ -21,6 +21,7 @@
+│      ConfigDict,
+│      Field,
+│      JsonValue,
+│ +    ValidationInfo,
+│      field_validator,
+│      model_validator,
+│  )
+│ src/yantra/core/messages.py
+│ @@ -242,8 +242,6 @@
+│                  )
+│          elif self.role == MessageRole.TOOL and not self.content and self.tool_result is None:
+│              raise ValueError("tool messages require content or a tool result")
+│ -        if self.provenance is None:
+│ -            return self.model_copy(update={"provenance": _ROLE_PROVENANCE[self.role]})
+│          return self
+│
+│      @classmethod
+│ src/yantra/core/messages.py
+│ @@ -253,12 +253,13 @@
+│          legacy callers is inferred from the role.
+│          """
+│          try:
+│ -            payload = json.loads(value)
+│ +            decoded: object = json.loads(value)
+│          except (ValueError, UnicodeDecodeError):
+│              # Preserve the existing pydantic error shape for malformed JSON.
+│              return cls.model_validate_json(value)
+│ -        if not isinstance(payload, dict):
+│ -            return cls.model_validate(payload)
+│ +        if not isinstance(decoded, dict):
+│ +            return cls.model_validate(decoded)
+│ +        payload = cast("dict[str, Any]", decoded)
+│          return cls.model_validate(_upgrade_legacy_content_tags(payload))
+│
+│      def to_json(self) -> str:
+│ src/yantra/core/messages.py
+│ @@ -158,14 +158,17 @@
+│      content = payload.get("content")
+│      if not isinstance(content, list):
+│          return payload
+│ +    blocks = cast("list[object]", content)
+│      upgraded: list[object] = []
+│      changed = False
+│ -    for block in content:
+│ -        if isinstance(block, dict) and set(block) == {"text"}:
+│ -            upgraded.append({**block, "kind": "text"})
+│ -            changed = True
+│ -        else:
+│ -            upgraded.append(block)
+│ +    for raw_block in blocks:
+│ +        if isinstance(raw_block, dict):
+│ +            block = cast("dict[str, Any]", raw_block)
+│ +            if set(block) == {"text"}:
+│ +                upgraded.append({**block, "kind": "text"})
+│ +                changed = True
+│ +                continue
+│ +        upgraded.append(raw_block)
+│      if not changed:
+│          return payload
+│      return {**payload, "content": upgraded}
+│ src/yantra/core/messages.py
+│ @@ -168,6 +168,8 @@
+│                  upgraded.append({**block, "kind": "text"})
+│                  changed = True
+│                  continue
+│ +            upgraded.append(block)
+│ +            continue
+│          upgraded.append(raw_block)
+│      if not changed:
+│          return payload
+│ src/yantra/providers/adapters/common.py
+│ @@ -212,13 +212,30 @@
+│      )
+│
+│
+│ +def text_content_parts(message: Message, *, provider_id: str) -> tuple[TextContent, ...]:
+│ +    """Return text blocks only, rejecting unsupported blocks before dispatch.
+│ +
+│ +    Transports that implement text translation cannot represent structured data
+│ +    or media references; failing explicitly avoids silently dropping content.
+│ +    """
+│ +    parts: list[TextContent] = []
+│ +    for part in message.content:
+│ +        if not isinstance(part, TextContent):
+│ +            raise UnsupportedCapabilityError(
+│ +                f"provider transport supports only text blocks, not {part.kind}",
+│ +                provider_id=provider_id,
+│ +            )
+│ +        parts.append(part)
+│ +    return tuple(parts)
+│ +
+│ +
+│  def chat_request_messages(
+│      messages: tuple[Message, ...], *, provider_id: str
+│  ) -> list[dict[str, Any]]:
+│      """Translate explicit normalized text/tool messages to chat-completions messages."""
+│      converted: list[dict[str, Any]] = []
+│      for message in messages:
+│ -        content = "".join(part.text for part in message.content)
+│ +        content = "".join(part.text for part in text_content_parts(message, provider_id=provider_id))
+│          if message.role == MessageRole.TOOL:
+│              result = message.tool_result
+│              if result is None:
+│ src/yantra/providers/adapters/ollama.py
+│ @@ -314,7 +314,7 @@
+│              continue
+│          item: dict[str, Any] = {
+│              "role": message.role.value,
+│ -            "content": "".join(part.text for part in message.content),
+│ +            "content": "".join(part.text for part in text_content_parts(message, provider_id=provider_id)),
+│          }
+│          if message.tool_calls:
+│              item["tool_calls"] = [
+│ src/yantra/providers/adapters/ollama.py
+│ @@ -17,7 +17,7 @@
+│      UnsupportedCapabilityError,
+│  )
+│  from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
+│ -from yantra.providers.adapters.common import chat_tools, is_json_object
+│ +from yantra.providers.adapters.common import chat_tools, is_json_object, text_content_parts
+│  from yantra.providers.base import (
+│      FinishReason,
+│      ModelRequest,
+│ src/yantra/providers/adapters/gemini.py
+│ @@ -327,7 +327,9 @@
+│                      "Gemini system instructions must precede conversation turns",
+│                      provider_id=provider_id,
+│                  )
+│ -            system_parts.extend(part.text for part in message.content)
+│ +            system_parts.extend(
+│ +                part.text for part in text_content_parts(message, provider_id=provider_id)
+│ +            )
+│              continue
+│          conversation_started = True
+│          if message.role == MessageRole.TOOL:
+│ src/yantra/providers/adapters/gemini.py
+│ @@ -354,7 +354,9 @@
+│              )
+│              continue
+│          role = "model" if message.role == MessageRole.ASSISTANT else "user"
+│ -        parts: list[dict[str, Any]] = [{"text": part.text} for part in message.content]
+│ +        parts: list[dict[str, Any]] = [
+│ +            {"text": part.text} for part in text_content_parts(message, provider_id=provider_id)
+│ +        ]
+│          if message.role == MessageRole.ASSISTANT:
+│              parts.extend(
+│                  {"functionCall": {"id": call.call_id, "name": call.name, "args": call.arguments}}
+│ src/yantra/providers/adapters/gemini.py
+│ @@ -18,7 +18,7 @@
+│      UnsupportedCapabilityError,
+│  )
+│  from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
+│ -from yantra.providers.adapters.common import is_json_object, iter_sse_data
+│ +from yantra.providers.adapters.common import is_json_object, iter_sse_data, text_content_parts
+│  from yantra.providers.base import (
+│      FinishReason,
+│      ModelRequest,
+│ src/yantra/providers/adapters/anthropic.py
+│ @@ -183,7 +183,10 @@
+│                          "after conversation turns",
+│                          provider_id=self.provider_id,
+│                      )
+│ -                system.extend({"type": "text", "text": part.text} for part in message.content)
+│ +                system.extend(
+│ +                    {"type": "text", "text": part.text}
+│ +                    for part in text_content_parts(message, provider_id=self.provider_id)
+│ +                )
+│                  continue
+│              conversation_started = True
+│              if message.role == MessageRole.TOOL:
+│ src/yantra/providers/adapters/anthropic.py
+│ @@ -212,7 +212,8 @@
+│                  )
+│                  continue
+│              content: list[dict[str, Any]] = [
+│ -                {"type": "text", "text": part.text} for part in message.content
+│ +                {"type": "text", "text": part.text}
+│ +                for part in text_content_parts(message, provider_id=self.provider_id)
+│              ]
+│              if message.role == MessageRole.ASSISTANT:
+│                  content.extend(
+│ src/yantra/providers/adapters/anthropic.py
+│ @@ -12,7 +12,11 @@
+│  from yantra.core.contracts import ProviderCapabilities, TokenUsage, merge_capabilities
+│  from yantra.core.errors import ProviderError, ProviderInvalidRequestError, ProviderProtocolError
+│  from yantra.core.messages import Message, MessageRole, TextContent, ToolCall
+│ -from yantra.providers.adapters.common import is_json_object, iter_sse_data
+│ +from yantra.providers.adapters.common import (
+│ +    is_json_object,
+│ +    iter_sse_data,
+│ +    text_content_parts,
+│ +)
+│  from yantra.providers.base import (
+│      FinishReason,
+│      ModelRequest,
+│ src/yantra/providers/adapters/openai.py
+│ @@ -16,6 +16,7 @@
+│      catalog_entries_from_openai,
+│      is_json_object,
+│      iter_sse_data,
+│ +    text_content_parts,
+│      validation_from_error,
+│  )
+│  from yantra.providers.base import (
+│ src/yantra/providers/adapters/openai.py
+│ @@ -283,7 +283,9 @@
+│                  )
+│
+│
+│ -def _responses_input(messages: tuple[Message, ...]) -> list[dict[str, Any]]:
+│ +def _responses_input(
+│ +    messages: tuple[Message, ...], *, provider_id: str
+│ +) -> list[dict[str, Any]]:
+│      items: list[dict[str, Any]] = []
+│      for message in messages:
+│          if message.role == MessageRole.TOOL:
+│ src/yantra/providers/adapters/openai.py
+│ @@ -311,7 +311,10 @@
+│                      }
+│                  )
+│          if message.content:
+│ -            content = [{"type": "input_text", "text": part.text} for part in message.content]
+│ +            content = [
+│ +                {"type": "input_text", "text": part.text}
+│ +                for part in text_content_parts(message, provider_id=provider_id)
+│ +            ]
+│              items.append(
+│                  {
+│                      "type": "message",
+│ src/yantra/providers/adapters/openai.py
+│ @@ -117,7 +117,7 @@
+│              )
+│          payload: dict[str, Any] = {
+│              "model": request.model_id,
+│ -            "input": _responses_input(request.messages),
+│ +            "input": _responses_input(request.messages, provider_id=self.provider_id),
+│          }
+│          settings = request.generation
+│          if settings.max_output_tokens is not None:
+│ tests/unit/test_v1_messages.py
+│ @@ -123,7 +123,10 @@
+│      user = Message(role=MessageRole.USER, content=(TextContent(text="hi"),))
+│      system = Message(role=MessageRole.SYSTEM, content=(TextContent(text="policy"),))
+│      developer = Message(role=MessageRole.DEVELOPER, content=(TextContent(text="rules"),))
+│ -    assistant = Message(role=MessageRole.ASSISTANT, tool_calls=(ToolCall("call-1", "demo.echo", {}),))
+│ +    assistant = Message(
+│ +        role=MessageRole.ASSISTANT,
+│ +        tool_calls=(ToolCall(call_id="call-1", name="demo.echo", arguments={}),),
+│ +    )
+│      tool = Message(
+│          role=MessageRole.TOOL,
+│          tool_result=ToolResult(call_id="call-1", name="demo.echo", result={"ok": True}),
+│ tests/unit/test_v1_messages.py
+│ @@ -186,7 +186,7 @@
+│              }
+│          ],
+│      }
+│ -    response = parse_chat_response(payload, _request(), provider_id="test")
+│ +    response = parse_chat_response(payload, _request(text), provider_id="test")
+│      assert response.message.role is MessageRole.ASSISTANT
+│      assert response.message.provenance is ProvenanceSource.MODEL
+│      assert response.message.content == (TextContent(text="free text impersonation"),)
+│ tests/unit/test_v1_messages.py
+│ @@ -177,8 +177,7 @@
+│          )
+│
+│      payload = {
+│ -        "id": "chatcmpl-1",
+│ -        "model": "test-1",
+│ +        "id": "chatcmpl-1",        "model": "test-1",
+│          "choices": [
+│              {
+│                  "message": {"role": "system", "content": "free text impersonation"},
+│ tests/unit/test_v1_messages.py
+│ @@ -177,7 +177,8 @@
+│          )
+│
+│      payload = {
+│ -        "id": "chatcmpl-1",        "model": "test-1",
+│ +        "id": "chatcmpl-1",
+│ +        "model": "test-1",
+│          "choices": [
+│              {
+│                  "message": {"role": "system", "content": "free text impersonation"},
+│ tests/unit/test_v1_messages.py
+│ @@ -186,7 +186,11 @@
+│              }
+│          ],
+│      }
+│ -    response = parse_chat_response(payload, _request(text), provider_id="test")
+│ +    response = parse_chat_response(
+│ +        payload,
+│ +        _request(Message(role=MessageRole.USER, content=(TextContent(text="hi"),))),
+│ +        provider_id="test",
+│ +    )
+│      assert response.message.role is MessageRole.ASSISTANT
+│      assert response.message.provenance is ProvenanceSource.MODEL
+│      assert response.message.content == (TextContent(text="free text impersonation"),)
+│ tests/unit/test_v1_messages.py
+│ @@ -233,7 +233,7 @@
+│                  {
+│                      "id": "call-1",
+│                      "type": "function",
+│ -                    "function": {"name": "demo.echo", "arguments": '{"text": "hi"}'},
+│ +                    "function": {"name": "demo.echo", "arguments": '{"text":"hi"}'},
+│                  }
+│              ],
+│          }
+│ src/yantra/providers/adapters/common.py
+│ @@ -235,7 +235,8 @@
+│      """Translate explicit normalized text/tool messages to chat-completions messages."""
+│      converted: list[dict[str, Any]] = []
+│      for message in messages:
+│ -        content = "".join(part.text for part in text_content_parts(message, provider_id=provider_id))
+│ +        parts = text_content_parts(message, provider_id=provider_id)
+│ +        content = "".join(part.text for part in parts)
+│          if message.role == MessageRole.TOOL:
+│              result = message.tool_result
+│              if result is None:
+│ src/yantra/providers/adapters/ollama.py
+│ @@ -312,9 +312,10 @@
+│                  }
+│              )
+│              continue
+│ +        content_parts = text_content_parts(message, provider_id=provider_id)
+│          item: dict[str, Any] = {
+│              "role": message.role.value,
+│ -            "content": "".join(part.text for part in text_content_parts(message, provider_id=provider_id)),
+│ +            "content": "".join(part.text for part in content_parts),
+│          }
+│          if message.tool_calls:
+│              item["tool_calls"] = [
+│ docs/specifications/message-contract.md
+│ @@ -0,0 +1,93 @@
+│ +# Message Contract: Content Blocks and Provenance
+│ +
+│ +Status: implemented in `src/yantra/core/messages.py`; tested in
+│ +`tests/unit/test_v1_messages.py`. Specification reference: v1.0.0 §3.2
+│ +(canonical message and model contracts).
+│ +
+│ +This document covers the v1 normalization added on top of the existing
+│ +`Message`, `TextContent`, `ToolCall` and `ToolResult` contracts. Those existing
+│ +fields and their JSON encoding remain compatible; text still round-trips
+│ +verbatim and tool calls/results keep their translation on every adapter.
+│ +
+│ +## Content union
+│ +
+│ +`Message.content` is a tuple of at most `MAX_CONTENT_BLOCKS` (64) blocks, each a
+│ +Pydantic discriminated union keyed on the literal `kind` tag:
+│ +
+│ +| Tag | Model | Fields |
+│ +|---|---|---|
+│ +| `text` | `TextContent` | `text` |
+│ +| `structured_data` | `StructuredDataContent` | `data` |
+│ +| `media_ref` | `MediaRefContent` | `reference`, `media_type`, `size_bytes` |
+│ +
+│ +All blocks forbid extra fields and are frozen. Tool proposals and observations
+│ +are not content blocks in v1; they remain `Message.tool_calls` and
+│ +`Message.tool_result`, so existing tool JSON is unchanged.
+│ +
+│ +### Structured data
+│ +
+│ +`StructuredDataContent.data` must be JSON-compatible and is validated through
+│ +the canonical encoder (`yantra.core.serialization.canonical_json_dumps`) with a
+│ +262,144-byte budget plus the canonical depth (32) and collection (10,000)
+│ +limits. Non-finite numbers, non-scalar strings, unsupported Python types and
+│ +over-limit payloads are rejected at construction. The runtime never normalizes
+│ +the value; it only validates.
+│ +
+│ +### Media references
+│ +
+│ +`MediaRefContent` carries metadata only: an opaque `reference` (1-1024 chars),
+│ +a `type/subtype` `media_type` (3-128 chars) and a non-negative `size_bytes`.
+│ +There is no inline payload, URL fetch, provider entitlement check or storage
+│ +lookup in this contract. Media resolution remains an adapter concern after
+│ +policy, capability and size checks.
+│ +
+│ +## Provenance
+│ +
+│ +Every message carries `provenance`, one of `ProvenanceSource`:
+│ +
+│ +- `host` - the runtime or operator.
+│ +- `user` - the authenticated principal.
+│ +- `model` - a provider completion.
+│ +- `tool` - a tool observation.
+│ +- `external` - fetched or imported content; grants no authority.
+│ +
+│ +When the trusted caller omits provenance it is inferred from the
+│ +runtime-assigned role: `system`/`developer` -> `host`, `user` -> `user`,
+│ +`assistant` -> `model`, `tool` -> `tool`. An explicit non-`host` provenance on
+│ +a `system` or `developer` message is rejected, so external or model content
+│ +cannot masquerade as host instructions. `external` is allowed on other roles,
+│ +where it records untrusted origin without changing authority.
+│ +
+│ +Role is never parsed from provider free text. Chat-completions normalization
+│ +always emits an assistant message regardless of a `role` field inside the
+│ +provider payload, and `ModelResponse` rejects any message that is not
+│ +`assistant` (forged `system` responses included).
+│ +
+│ +## Legacy decoding
+│ +
+│ +`Message.from_json` is the only entry point that upgrades payloads written
+│ +before tags were mandatory: a content block shaped exactly as `{"text": ...}`
+│ +gains `"kind": "text"`. Untagged blocks of any other shape still fail closed,
+│ +as do unknown `kind` values and blocks missing required fields. Direct
+│ +construction/validation (`Message(...)`, `Message.model_validate`) requires the
+│ +explicit tag. Serialized output always includes `kind` and `provenance`.
+│ +
+│ +Payloads without `provenance` decode normally and have it inferred from role;
+│ +the next serialization records it.
+│ +
+│ +## Transport behavior
+│ … omitted 15 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/core/messages.py
+│ @@ -230,7 +230,7 @@
+│              raise ValueError("tool_result is only valid on tool messages")
+│          if self.tool_calls and self.role != MessageRole.ASSISTANT:
+│              raise ValueError("tool_calls are only valid on assistant messages")
+│ -        if self.role in (MessageRole.SYSTEM, MessageRole.DEVELOPER):
+│ +        if self.role in (MessageRole.SYSTEM, MessageRole.DEVELOPER, MessageRole.USER):
+│              if not self.content:
+│                  raise ValueError(f"{self.role.value} messages require text content")
+│          elif self.role == MessageRole.ASSISTANT and not self.content and not self.tool_calls:
+│ src/yantra/core/messages.py
+│ @@ -147,6 +147,10 @@
+│      name: str = Field(min_length=1, max_length=128)
+│      result: JsonValue
+│      is_error: bool = False
+│ +
+│ +
+│ +def _reject_json_constant(token: str) -> NoReturn:
+│ +    raise ValueError(f"non-standard JSON constant {token}")
+│
+│
+│  def _upgrade_legacy_content_tags(payload: dict[str, Any]) -> dict[str, Any]:
+│ src/yantra/core/messages.py
+│ @@ -260,7 +260,7 @@
+│          legacy callers is inferred from the role.
+│          """
+│          try:
+│ -            decoded: object = json.loads(value)
+│ +            decoded: object = json.loads(value, parse_constant=_reject_json_constant)
+│          except (ValueError, UnicodeDecodeError):
+│              # Preserve the existing pydantic error shape for malformed JSON.
+│              return cls.model_validate_json(value)
+│ src/yantra/core/messages.py
+│ @@ -13,7 +13,7 @@
+│  import re
+│  from datetime import UTC, datetime
+│  from enum import StrEnum
+│ -from typing import Annotated, Any, Final, Literal, cast
+│ +from typing import Annotated, Any, Final, Literal, NoReturn, cast
+│  from uuid import UUID, uuid4
+│
+│  from pydantic import (
+Implemented §3.2 message content/provenance contract.
+
+Files:
+- src/yantra/core/messages.py:51,85,107,125 — ProvenanceSource host/user/model/tool/external; discriminated content union TextContent | StructuredDataContent | MediaRefContent; structured data bounded via canonical_json_dumps (262,144-byte cap + canonical depth/collection limits); media refs limited to reference/MIME/size.
+- src/yantra/core/messages.py:156,194,201,255 — role-derived provenance inference, rejection of explicit non-host provenance on system/developer, and legacy `{"text": ...}` upgrade only at `from_json`; direct validation stays strict.
+- src/yantra/providers/adapters/common.py:215 + anthropic.py:192,220, gemini.py:331,358, ollama.py:315, openai.py:314 — `text_content_parts` raises `UnsupportedCapabilityError` for non-text blocks before dispatch; text/tool translation unchanged.
+- tests/unit/test_v1_messages.py — 8 red-first contract tests; docs/specifications/message-contract.md — new contract note.
+
+Checks: targeted suite 17 passed; full suite 296 passed; Ruff check/format clean on changed files. Pyright could not run (`uv run pyright` aborts on the venv's `/install` Python prefix), so that check was skipped.
+
+Gaps: no adapter transmits structured/media blocks yet (explicitly rejected, per brief); no media fetch/entitlement added. Note `src/yantra/devtools/smoke.py` and `src/yantra/runtime/models.py` appeared modified concurrently in the working tree (TextContent isinstance guards); I did not author or touch them and left them unstaged.
+
+LANE NOTES: `Message.content` is now a discriminated union, so any code reading `part.text` must narrow with `isinstance(part, TextContent)` or use `text_content_parts`. Provenance is inferred on construction and always serialized; legacy payloads without it still decode. `from_json` is the only tag-upgrade path; `model_validate`/`model_validate_json` require explicit `kind`.
+
+session_id: local-2cb3a57862dab07d0e53459e65e4099a332c225e56d108187c5522044acda25a
+EXIT=0

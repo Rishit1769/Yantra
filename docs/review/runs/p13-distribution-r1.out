@@ -1,0 +1,733 @@
+FORCE lane distribution fresh session (new lane)
+│ pyproject.toml
+│ @@ -52,6 +52,23 @@
+│
+│  [tool.hatch.build.targets.sdist]
+│  include = ["src/yantra", "tests", "docs", "scripts", "README.md", "pyproject.toml", "LICENSE"]
+│ +exclude = [
+│ +  "docs/review",
+│ +  "docs/review/**",
+│ +  "**/*.out",
+│ +  "**/*.log",
+│ +  "**/dist",
+│ +  "**/dist/**",
+│ +  "**/.env",
+│ +  "**/.env.*",
+│ +  "**/__pycache__",
+│ +  "**/*.pyc",
+│ +  "**/*.pyo",
+│ +  "**/.pytest_cache",
+│ +  "**/.ruff_cache",
+│ +  "**/.mypy_cache",
+│ +  "**/.venv",
+│ +]
+│
+│  [tool.pytest.ini_options]
+│  testpaths = ["tests"]
+│ src/yantra/devtools/artifacts.py
+│ @@ -25,7 +25,17 @@
+│          raise ArtifactVerificationError(f"unsafe archive path: {name}")
+│      if any(part in {".git", ".venv", "__pycache__"} for part in path.parts):
+│          raise ArtifactVerificationError(f"unintended generated/private path: {name}")
+│ -    if path.suffix in {".pyc", ".pyo", ".pem", ".key", ".log"}:
+│ +    if any(
+│ +        first == "docs" and second == "review"
+│ +        for first, second in zip(path.parts, path.parts[1:], strict=False)
+│ +    ):
+│ +        raise ArtifactVerificationError(f"unintended review workspace path: {name}")
+│ +    if any(
+│ +        part in {"dist", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".hypothesis"}
+│ +        for part in path.parts
+│ +    ):
+│ +        raise ArtifactVerificationError(f"unintended generated/private path: {name}")
+│ +    if path.suffix in {".pyc", ".pyo", ".pem", ".key", ".log", ".out"}:
+│          raise ArtifactVerificationError(f"unintended generated/private file: {name}")
+│      if path.name == ".env" or (path.name.startswith(".env.") and path.name != ".env.example"):
+│          raise ArtifactVerificationError(f"unintended secret configuration file: {name}")
+│ scripts/verify_clean_install.py
+│ @@ -0,0 +1,300 @@
+│ +#!/usr/bin/env python3
+│ +"""Build, verify and install YANTRA in fresh isolated environments.
+│ +
+│ +The script intentionally uses only the standard library plus YANTRA's own
+│ +release artifact verifier. It builds the wheel and source distribution (unless
+│ +``--dist`` points at pre-built artifacts), verifies them, then installs each
+│ +archive into a separate temporary virtual environment outside the checkout and
+│ +runs the offline public CLI commands from a temporary working directory.
+│ +
+│ +Temporary build, virtual environment and working directories are removed on
+│ +exit. A JSON summary is printed to standard output.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import argparse
+│ +import hashlib
+│ +import json
+│ +import os
+│ +import platform
+│ +import shutil
+│ +import subprocess
+│ +import sys
+│ +import tempfile
+│ +import venv
+│ +from pathlib import Path
+│ +from typing import Any
+│ +
+│ +REPO_ROOT = Path(__file__).resolve().parents[1]
+│ +SCRIPT_NAME = "yantra"
+│ +_SECRET_SUFFIXES = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
+│ +
+│ +
+│ +class CleanInstallError(Exception):
+│ +    """Clean install verification could not complete."""
+│ +
+│ +
+│ +def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+│ +    parser = argparse.ArgumentParser(description=__doc__)
+│ +    parser.add_argument(
+│ +        "--dist",
+│ +        type=Path,
+│ +        default=None,
+│ +        help="use existing verified artifacts in this directory instead of building",
+│ +    )
+│ +    return parser.parse_args(argv)
+│ +
+│ +
+│ +def venv_python_path(venv_dir: Path, *, platform_name: str | None = None) -> Path:
+│ +    """Return the interpreter path inside ``venv_dir`` for the given platform."""
+│ +    name = platform_name if platform_name is not None else sys.platform
+│ +    if name == "win32":
+│ +        return venv_dir / "Scripts" / "python.exe"
+│ +    return venv_dir / "bin" / "python"
+│ +
+│ +
+│ +def console_script_path(
+│ +    venv_dir: Path, script_name: str = SCRIPT_NAME, *, platform_name: str | None = None
+│ +) -> Path:
+│ +    """Return the installed console-script path for the given platform."""
+│ +    name = platform_name if platform_name is not None else sys.platform
+│ +    if name == "win32":
+│ +        return venv_dir / "Scripts" / f"{script_name}.exe"
+│ +    return venv_dir / "bin" / script_name
+│ +
+│ +
+│ +def sha256_file(path: Path) -> str:
+│ +    digest = hashlib.sha256()
+│ +    with path.open("rb") as handle:
+│ +        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+│ +            digest.update(chunk)
+│ +    return digest.hexdigest()
+│ +
+│ +
+│ +def _run(
+│ +    command: list[str],
+│ +    *,
+│ +    cwd: Path,
+│ … omitted 222 diff line(s) across 1 additional file(s)/section(s)
+│ scripts/generate_release_inventory.py
+│ @@ -0,0 +1,429 @@
+│ +#!/usr/bin/env python3
+│ +"""Generate offline release supply-chain inventory from uv.lock and artifacts.
+│ +
+│ +Outputs written to ``--out`` (no network access, no signing):
+│ +
+│ +- ``sbom.cdx.json``: CycloneDX 1.5 JSON SBOM from ``uv.lock`` components.
+│ +- ``licenses.json``: license inventory from installed distribution metadata in
+│ +  the current environment, with missing licenses marked ``UNKNOWN``.
+│ +- ``SHA256SUMS``: SHA-256 checksums for the built release artifacts.
+│ +- ``provenance.json``: build inputs, git commit/dirty state, tool versions and
+│ +  known non-reproducible elements.
+│ +
+│ +This script does not sign, publish or attest anything; provenance is recorded
+│ +and non-reproducible elements are listed honestly.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import argparse
+│ +import hashlib
+│ +import importlib.metadata
+│ +import json
+│ +import platform
+│ +import re
+│ +import shutil
+│ +import subprocess
+│ +import sys
+│ +import tomllib
+│ +from collections.abc import Iterable, Mapping
+│ +from dataclasses import dataclass
+│ +from pathlib import Path
+│ +from typing import Any
+│ +from urllib.parse import quote
+│ +
+│ +REPO_ROOT = Path(__file__).resolve().parents[1]
+│ +KNOWN_NON_REPRODUCIBLE = [
+│ +    "archive timestamps and gzip header metadata unless SOURCE_DATE_EPOCH is honored",
+│ +    "zip/tar member ordering and compression output from the local backend/zlib",
+│ +    "build backend, hatchling and Python patch versions present in the build environment",
+│ +    "installed dependency resolution if an installer ignores uv.lock pins",
+│ +]
+│ +BUILD_INPUT_CANDIDATES = (
+│ +    "pyproject.toml",
+│ +    "uv.lock",
+│ +    "src/yantra/_version.py",
+│ +    "README.md",
+│ +    "LICENSE",
+│ +)
+│ +
+│ +
+│ +class ReleaseInventoryError(Exception):
+│ +    """Release inventory could not be generated from the supplied inputs."""
+│ +
+│ +
+│ +MetadataRecord = tuple[str, str, Mapping[str, str]]
+│ +
+│ +
+│ +@dataclass(frozen=True)
+│ +class LockArtifact:
+│ +    name: str
+│ +    version: str
+│ +    hashes: tuple[str, ...]
+│ +
+│ +
+│ +def sha256_file(path: Path) -> str:
+│ +    digest = hashlib.sha256()
+│ +    with path.open("rb") as handle:
+│ +        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+│ +            digest.update(chunk)
+│ +    return digest.hexdigest()
+│ +
+│ +
+│ +def normalize_name(name: str) -> str:
+│ +    return re.sub(r"[-_.]+", "-", name).lower()
+│ +
+│ +
+│ +def pypi_purl(name: str, version: str) -> str:
+│ +    return f"pkg:pypi/{quote(normalize_name(name), safe='-')}@{quote(version, safe='.+!')}"
+│ … omitted 351 diff line(s) across 1 additional file(s)/section(s)
+│ scripts/generate_release_inventory.py
+│ @@ -52,7 +52,20 @@
+│      """Release inventory could not be generated from the supplied inputs."""
+│
+│
+│ -MetadataRecord = tuple[str, str, Mapping[str, str]]
+│ +class UnknownMapping(Mapping[str, Any]):
+│ +    """Typing helper for tomllib/importlib metadata mappings read dynamically."""
+│ +
+│ +    def __getitem__(self, key: str) -> Any:
+│ +        raise KeyError(key)
+│ +
+│ +    def __iter__(self) -> Any:
+│ +        return iter(())
+│ +
+│ +    def __len__(self) -> int:
+│ +        return 0
+│ +
+│ +
+│ +MetadataRecord = tuple[str, str, Any]
+│
+│
+│  @dataclass(frozen=True)
+│ scripts/generate_release_inventory.py
+│ @@ -50,19 +50,6 @@
+│
+│  class ReleaseInventoryError(Exception):
+│      """Release inventory could not be generated from the supplied inputs."""
+│ -
+│ -
+│ -class UnknownMapping(Mapping[str, Any]):
+│ -    """Typing helper for tomllib/importlib metadata mappings read dynamically."""
+│ -
+│ -    def __getitem__(self, key: str) -> Any:
+│ -        raise KeyError(key)
+│ -
+│ -    def __iter__(self) -> Any:
+│ -        return iter(())
+│ -
+│ -    def __len__(self) -> int:
+│ -        return 0
+│
+│
+│  MetadataRecord = tuple[str, str, Any]
+│ scripts/generate_release_inventory.py
+│ @@ -106,13 +106,15 @@
+│          data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+│      except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+│          raise ReleaseInventoryError(f"cannot read lockfile: {lock_path}") from exc
+│ -    packages = data.get("package")
+│ -    if not isinstance(packages, list):
+│ +    packages_any: Any = data.get("package")
+│ +    if not isinstance(packages_any, list):
+│          raise ReleaseInventoryError("lockfile has no [[package]] entries")
+│ +    packages: list[Any] = packages_any
+│      components: dict[tuple[str, str], LockArtifact] = {}
+│ -    for entry in packages:
+│ -        if not isinstance(entry, Mapping):
+│ +    for raw_entry in packages:
+│ +        if not isinstance(raw_entry, dict):
+│              continue
+│ +        entry: dict[str, Any] = raw_entry
+│          name = entry.get("name")
+│          version = entry.get("version")
+│          if not isinstance(name, str) or not isinstance(version, str):
+│ scripts/generate_release_inventory.py
+│ @@ -176,15 +176,23 @@
+│      }
+│
+│
+│ -def _license_from_metadata(metadata: Mapping[str, str]) -> tuple[str, str]:
+│ +def _license_from_metadata(metadata: Any) -> tuple[str, str]:
+│      expression = (metadata.get("License-Expression") or "").strip()
+│      if expression:
+│          return expression, "license-expression"
+│ -    classifiers = metadata.get_all("Classifier") if hasattr(metadata, "get_all") else None
+│ -    if classifiers:
+│ -        for classifier in classifiers:
+│ -            if isinstance(classifier, str) and classifier.startswith("License ::"):
+│ -                return classifier.rsplit("::", 1)[-1].strip(), "classifier"
+│ +    classifiers: list[str] = []
+│ +    get_all = getattr(metadata, "get_all", None)
+│ +    if callable(get_all):
+│ +        raw_classifiers = get_all("Classifier")
+│ +        if isinstance(raw_classifiers, list):
+│ +            classifiers = [str(item) for item in raw_classifiers]
+│ +    else:
+│ +        single = metadata.get("Classifier")
+│ +        if isinstance(single, str):
+│ +            classifiers = [single]
+│ +    for classifier in classifiers:
+│ +        if classifier.startswith("License ::"):
+│ +            return classifier.rsplit("::", 1)[-1].strip(), "classifier"
+│      raw = (metadata.get("License") or "").strip()
+│      if raw and raw.upper() not in {"UNKNOWN", "NONE"} and len(raw) <= 200:
+│          return raw.splitlines()[0].strip(), "license-field"
+│ scripts/generate_release_inventory.py
+│ @@ -223,10 +223,12 @@
+│  def collect_current_environment_records() -> list[MetadataRecord]:
+│      records: list[MetadataRecord] = []
+│      for distribution in importlib.metadata.distributions():
+│ -        metadata = distribution.metadata
+│ -        name = metadata.get("Name") or distribution.name or "UNKNOWN"
+│ -        version = metadata.get("Version") or "UNKNOWN"
+│ -        records.append((name, version, metadata))
+│ +        metadata: Any = distribution.metadata
+│ +        name_value = metadata.get("Name")
+│ +        version_value = metadata.get("Version")
+│ +        name = name_value if isinstance(name_value, str) and name_value else distribution.name
+│ +        version = version_value if isinstance(version_value, str) and version_value else "UNKNOWN"
+│ +        records.append((name or "UNKNOWN", version, metadata))
+│      return records
+│
+│
+│ tests/unit/test_release_artifacts.py
+│ @@ -11,7 +11,12 @@
+│  from yantra.devtools.artifacts import ArtifactVerificationError, verify_artifacts
+│
+│
+│ -def _make_artifacts(directory: Path, *, extra_wheel_file: str | None = None) -> None:
+│ +def _make_artifacts(
+│ +    directory: Path,
+│ +    *,
+│ +    extra_wheel_file: str | None = None,
+│ +    extra_sdist_file: str | None = None,
+│ +) -> None:
+│      wheel_path = directory / "yantra-0.2.0-py3-none-any.whl"
+│      with zipfile.ZipFile(wheel_path, "w") as archive:
+│          archive.writestr("yantra/__init__.py", "__version__ = '0.2.0'\n")
+│ tests/unit/test_release_artifacts.py
+│ @@ -61,6 +61,11 @@
+│              info = tarfile.TarInfo(f"yantra-0.2.0/{relative_name}")
+│              info.size = len(data)
+│              archive.addfile(info, io.BytesIO(data))
+│ +        if extra_sdist_file is not None:
+│ +            data = b"unintended"
+│ +            info = tarfile.TarInfo(extra_sdist_file)
+│ +            info.size = len(data)
+│ +            archive.addfile(info, io.BytesIO(data))
+│
+│
+│  def test_verifier_checks_expected_distributions_and_writes_sha256(tmp_path: Path) -> None:
+│ tests/unit/test_release_artifacts.py
+│ @@ -100,3 +100,42 @@
+│          verify_artifacts(tmp_path)
+│
+│      assert checksum_path.read_text(encoding="ascii") == "incorrect\n"
+│ +
+│ +
+│ +@pytest.mark.parametrize(
+│ +    ("extra_sdist_file", "message"),
+│ +    [
+│ +        ("yantra-0.2.0/docs/review/runs/lane.out", "review workspace"),
+│ +        ("yantra-0.2.0/docs/review/notes.txt", "review workspace"),
+│ +        ("yantra-0.2.0/scripts/run.log", "generated/private"),
+│ +        ("yantra-0.2.0/src/yantra/trace.out", "generated/private"),
+│ +        ("yantra-0.2.0/dist/leftover.txt", "generated/private"),
+│ +        ("yantra-0.2.0/scripts/.env.local", "secret configuration"),
+│ +        ("yantra-0.2.0/src/yantra/__pycache__/x.pyc", "generated/private"),
+│ +    ],
+│ +)
+│ +def test_verifier_rejects_unintended_sdist_paths(
+│ +    tmp_path: Path, extra_sdist_file: str, message: str
+│ +) -> None:
+│ +    _make_artifacts(tmp_path, extra_sdist_file=extra_sdist_file)
+│ +
+│ +    with pytest.raises(ArtifactVerificationError, match=message):
+│ +        verify_artifacts(tmp_path)
+│ +
+│ +
+│ +@pytest.mark.parametrize(
+│ +    ("extra_wheel_file", "message"),
+│ +    [
+│ +        ("yantra/artifacts/result.out", "generated/private"),
+│ +        ("yantra/docs/review/runs/lane.out", "review workspace"),
+│ +        ("yantra/dist/leftover.txt", "generated/private"),
+│ +        ("yantra/.env.production", "secret configuration"),
+│ +    ],
+│ +)
+│ +def test_verifier_rejects_unintended_wheel_paths(
+│ +    tmp_path: Path, extra_wheel_file: str, message: str
+│ +) -> None:
+│ +    _make_artifacts(tmp_path, extra_wheel_file=extra_wheel_file)
+│ +
+│ +    with pytest.raises(ArtifactVerificationError, match=message):
+│ +        verify_artifacts(tmp_path)
+│ tests/unit/test_v1_release_inventory.py
+│ @@ -0,0 +1,245 @@
+│ +from __future__ import annotations
+│ +
+│ +import hashlib
+│ +import importlib.util
+│ +import json
+│ +import sys
+│ +from pathlib import Path
+│ +from types import ModuleType
+│ +
+│ +import pytest
+│ +
+│ +REPO_ROOT = Path(__file__).resolve().parents[2]
+│ +LOCK_TEXT = """version = 1
+│ +revision = 5
+│ +requires-python = ">=3.12"
+│ +
+│ +[[package]]
+│ +name = "yantra"
+│ +version = "0.2.0"
+│ +source = { editable = "." }
+│ +
+│ +[[package]]
+│ +name = "HTTPX"
+│ +version = "0.28.1"
+│ +source = { registry = "https://pypi.org/simple" }
+│ +sdist = { url = "https://example.invalid/httpx-0.28.1.tar.gz", hash = "sha256:%s", size = 10 }
+│ +wheels = [
+│ +    { url = "https://example.invalid/httpx-0.28.1-py3-none-any.whl", hash = "sha256:%s", size = 5 },
+│ +]
+│ +
+│ +[[package]]
+│ +name = "typing_extensions"
+│ +version = "4.12.2"
+│ +source = { registry = "https://pypi.org/simple" }
+│ +wheels = [
+│ +    { url = "https://example.invalid/te-4.12.2-py3-none-any.whl", hash = "sha256:%s", size = 5 },
+│ +]
+│ +""" % ("a" * 64, "b" * 64, "c" * 64)
+│ +
+│ +
+│ +def _load_script(name: str) -> ModuleType:
+│ +    path = REPO_ROOT / "scripts" / f"{name}.py"
+│ +    spec = importlib.util.spec_from_file_location(f"yantra_script_{name}", path)
+│ +    assert spec is not None and spec.loader is not None
+│ +    module = importlib.util.module_from_spec(spec)
+│ +    sys.modules[spec.name] = module
+│ +    spec.loader.exec_module(module)
+│ +    return module
+│ +
+│ +
+│ +@pytest.fixture(scope="module")
+│ +def inventory_module() -> ModuleType:
+│ +    return _load_script("generate_release_inventory")
+│ +
+│ +
+│ +@pytest.fixture(scope="module")
+│ +def clean_install_module() -> ModuleType:
+│ +    return _load_script("verify_clean_install")
+│ +
+│ +
+│ +def _write_lock(path: Path) -> None:
+│ +    path.write_text(LOCK_TEXT, encoding="utf-8")
+│ +
+│ +
+│ +def test_clean_install_argument_parsing_and_platform_paths(
+│ +    clean_install_module: ModuleType, tmp_path: Path
+│ +) -> None:
+│ +    empty = clean_install_module.parse_args([])
+│ +    assert empty.dist is None
+│ +    supplied = clean_install_module.parse_args(["--dist", str(tmp_path)])
+│ +    assert supplied.dist == tmp_path
+│ +
+│ +    venv_dir = tmp_path / "venv"
+│ +    assert clean_install_module.venv_python_path(venv_dir, platform_name="win32") == (
+│ +        venv_dir / "Scripts" / "python.exe"
+│ +    )
+│ +    assert clean_install_module.venv_python_path(venv_dir, platform_name="darwin") == (
+│ +        venv_dir / "bin" / "python"
+│ … omitted 167 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_release_inventory.py
+│ @@ -92,12 +92,6 @@
+│      assert clean_install_module._contains_secret("ok super-secret-value", env)
+│      assert not clean_install_module._contains_secret("abc only", env)
+│      assert not clean_install_module._contains_secret("nothing here", env)
+│ -
+│ -
+│ -def test_clean_install_detects_unexpected_temporary_location(
+│ -    clean_install_module: ModuleType,
+│ -) -> None:
+│ -    assert clean_install_module.REPO_ROOT.name == "Yantra"
+│
+│
+│  def test_lock_parsing_and_cyclonedx_components(inventory_module: ModuleType, tmp_path: Path) -> None:
+│ docs/releases/distribution-verification.md
+│ @@ -0,0 +1,95 @@
+│ +# Distribution verification and release inventory
+│ +
+│ +Status of this document: **implemented local tooling, not release authorization.**
+│ +Package version remains `0.2.0` in `src/yantra/_version.py`. Version `1.0.0`,
+│ +tagging, publishing, signing, and notarization require separate release
+│ +authorization and are **not performed**.
+│ +
+│ +## Commands
+│ +
+│ +Run from the repository root:
+│ +
+│ +```bash
+│ +# Build wheel and source distribution with the locked environment
+│ +uv lock --check
+│ +uv build
+│ +
+│ +# Verify archive contents, metadata, entry points, and write SHA256SUMS.txt
+│ +uv run python scripts/verify_release_artifacts.py --dist dist
+│ +
+│ +# Clean-install verification in fresh temporary environments outside the checkout
+│ +uv run python scripts/verify_clean_install.py
+│ +# or against existing artifacts
+│ +uv run python scripts/verify_clean_install.py --dist dist
+│ +
+│ +# Offline SBOM, license inventory, checksums, and build provenance
+│ +uv run python scripts/generate_release_inventory.py --dist dist --out build/release-inventory
+│ +```
+│ +
+│ +`scripts/verify_clean_install.py` builds artifacts into a temporary directory
+│ +unless `--dist` is supplied, verifies them with
+│ +`yantra.devtools.artifacts.verify_artifacts`, then for both the wheel and the
+│ +sdist creates a fresh temporary virtual environment, installs the artifact with
+│ +`uv pip install --python <venv>`, and runs from a temporary working directory:
+│ +
+│ +- `yantra --version` (matches the package version)
+│ +- `yantra doctor` (exit 0; output checked not to contain runtime credential values)
+│ +- `yantra quickstart` twice (exit 0, deterministic output, no network)
+│ +
+│ +It removes its temporary directories and prints a JSON summary containing the
+│ +Python version, platform, uv version, artifact SHA-256 values, and per-command
+│ +checks. The installer tries `uv pip install --offline` first and only falls back
+│ +to normal resolution when the local uv cache cannot satisfy the build or
+│ +dependency metadata; the summary records which mode was used.
+│ +
+│ +`scripts/generate_release_inventory.py` uses no network and performs no signing.
+│ +It writes:
+│ +
+│ +- `sbom.cdx.json` — CycloneDX 1.5 JSON SBOM for dependencies pinned in `uv.lock`,
+│ +  with name, version, PyPI purl and SHA-256 hashes where the lockfile records them.
+│ +- `licenses.json` — license inventory from installed distribution metadata in the
+│ +  current environment; packages without usable license metadata are marked
+│ +  `"license": "UNKNOWN"` and `"known": false`.
+│ +- `SHA256SUMS` — checksums for the release artifacts.
+│ +- `provenance.json` — exact Git commit, dirty flag, Python/uv versions, hashed
+│ +  build inputs, artifact hashes, and a list of known non-reproducible elements.
+│ +
+│ +## Sdist hygiene
+│ +
+│ +`[tool.hatch.build.targets.sdist]` in `pyproject.toml` excludes `docs/review/**`,
+│ +`*.out`, `*.log`, `dist/**`, `.env*`, caches, and compiled Python files even when
+│ +they exist untracked in the working tree. The artifact verifier rejects archives
+│ +containing any of those paths, review-workspace files, generated/private paths,
+│ +or secret configuration files.
+│ +
+│ +## Honest verification status
+│ +
+│ +| Area | Status |
+│ +|---|---|
+│ +| Local artifact build and verifier | Implemented; see executed check results below |
+│ +| Clean install of wheel and sdist outside checkout | Implemented; verified locally on macOS, Python 3.12 environment class as reported by the JSON summary |
+│ +| Clean-install CLI checks (`--version`, `doctor`, `quickstart`) | Implemented and executed locally |
+│ +| Offline CycloneDX 1.5 SBOM / license inventory / checksums / provenance | Implemented; generated from `uv.lock` and artifacts |
+│ +| Ubuntu/Linux clean-install matrix (Python 3.12, 3.13, 3.14) | **Pending hosted CI evidence**; not executed here |
+│ +| Windows clean-install matrix (Python 3.12, 3.13, 3.14) | **Pending hosted CI evidence**; not executed here |
+│ +| macOS Python 3.12–3.14 full matrix | Only the local interpreter used for the run is evidenced by this task |
+│ +| Artifact signing and platform notarization | **Pending protected release keys and release authorization**; not performed |
+│ +| Version `1.0.0` release contract | **Pending release authorization**; package version stays `0.2.0` |
+│ +
+│ … omitted 17 diff line(s) across 1 additional file(s)/section(s)
+│ scripts/generate_release_inventory.py
+│ @@ -123,7 +123,9 @@
+│          hashes = _hashes_from_lock_entry(entry)
+│          if key in components:
+│              merged = tuple(sorted(set(components[key].hashes) | set(hashes)))
+│ -            components[key] = LockArtifact(name=components[key].name, version=version, hashes=merged)
+│ +            components[key] = LockArtifact(
+│ +                name=components[key].name, version=version, hashes=merged
+│ +            )
+│          else:
+│              components[key] = LockArtifact(name=name, version=version, hashes=hashes)
+│      return [components[key] for key in sorted(components)]
+│ tests/unit/test_v1_release_inventory.py
+│ @@ -10,7 +10,11 @@
+│  import pytest
+│
+│  REPO_ROOT = Path(__file__).resolve().parents[2]
+│ -LOCK_TEXT = """version = 1
+│ +_HASH_A = "a" * 64
+│ +_HASH_B = "b" * 64
+│ +_HASH_C = "c" * 64
+│ +LOCK_TEXT = (
+│ +    """version = 1
+│  revision = 5
+│  requires-python = ">=3.12"
+│
+│ @@ -23,9 +27,13 @@
+│  name = "HTTPX"
+│  version = "0.28.1"
+│  source = { registry = "https://pypi.org/simple" }
+│ -sdist = { url = "https://example.invalid/httpx-0.28.1.tar.gz", hash = "sha256:%s", size = 10 }
+│ +sdist = { url = "https://example.invalid/httpx-0.28.1.tar.gz", hash = "sha256:"""
+│ +    + _HASH_A
+│ +    + """" , size = 10 }
+│  wheels = [
+│ -    { url = "https://example.invalid/httpx-0.28.1-py3-none-any.whl", hash = "sha256:%s", size = 5 },
+│ +    { url = "https://example.invalid/httpx-0.28.1-py3-none-any.whl", hash = "sha256:"""
+│ +    + _HASH_B
+│ +    + """", size = 5 },
+│  ]
+│
+│  [[package]]
+│ @@ -33,9 +41,12 @@
+│  version = "4.12.2"
+│  source = { registry = "https://pypi.org/simple" }
+│  wheels = [
+│ -    { url = "https://example.invalid/te-4.12.2-py3-none-any.whl", hash = "sha256:%s", size = 5 },
+│ +    { url = "https://example.invalid/te-4.12.2-py3-none-any.whl", hash = "sha256:"""
+│ +    + _HASH_C
+│ +    + """", size = 5 },
+│  ]
+│ -""" % ("a" * 64, "b" * 64, "c" * 64)
+│ +"""
+│ +)
+│
+│
+│  def _load_script(name: str) -> ModuleType:
+│ tests/unit/test_v1_release_inventory.py
+│ @@ -105,7 +105,9 @@
+│      assert not clean_install_module._contains_secret("nothing here", env)
+│
+│
+│ -def test_lock_parsing_and_cyclonedx_components(inventory_module: ModuleType, tmp_path: Path) -> None:
+│ +def test_lock_parsing_and_cyclonedx_components(
+│ +    inventory_module: ModuleType, tmp_path: Path
+│ +) -> None:
+│      lock_path = tmp_path / "uv.lock"
+│      _write_lock(lock_path)
+│      packages = inventory_module.load_lock_packages(lock_path)
+│ tests/unit/test_v1_release_inventory.py
+│ @@ -13,8 +13,7 @@
+│  _HASH_A = "a" * 64
+│  _HASH_B = "b" * 64
+│  _HASH_C = "c" * 64
+│ -LOCK_TEXT = (
+│ -    """version = 1
+│ +LOCK_TEXT = """version = 1
+│  revision = 5
+│  requires-python = ">=3.12"
+│
+│ @@ -27,13 +26,9 @@
+│  name = "HTTPX"
+│  version = "0.28.1"
+│  source = { registry = "https://pypi.org/simple" }
+│ -sdist = { url = "https://example.invalid/httpx-0.28.1.tar.gz", hash = "sha256:"""
+│ -    + _HASH_A
+│ -    + """" , size = 10 }
+│ +sdist = { url = "https://example.invalid/httpx-0.28.1.tar.gz", hash = "sha256:HASH_A", size = 10 }
+│  wheels = [
+│ -    { url = "https://example.invalid/httpx-0.28.1-py3-none-any.whl", hash = "sha256:"""
+│ -    + _HASH_B
+│ -    + """", size = 5 },
+│ +    { url = "https://example.invalid/httpx-0.28.1-py3-none-any.whl", hash = "sha256:HASH_B", size = 5 },
+│  ]
+│
+│  [[package]]
+│ @@ -41,12 +36,9 @@
+│  version = "4.12.2"
+│  source = { registry = "https://pypi.org/simple" }
+│  wheels = [
+│ -    { url = "https://example.invalid/te-4.12.2-py3-none-any.whl", hash = "sha256:"""
+│ -    + _HASH_C
+│ -    + """", size = 5 },
+│ +    { url = "https://example.invalid/te-4.12.2-py3-none-any.whl", hash = "sha256:HASH_C", size = 5 },
+│  ]
+│ -"""
+│ -)
+│ +""".replace("HASH_A", _HASH_A).replace("HASH_B", _HASH_B).replace("HASH_C", _HASH_C)
+│
+│
+│  def _load_script(name: str) -> ModuleType:
+│ tests/unit/test_v1_release_inventory.py
+│ @@ -27,9 +27,9 @@
+│  name = "HTTPX"
+│  version = "0.28.1"
+│  source = { registry = "https://pypi.org/simple" }
+│ -sdist = { url = "https://example.invalid/httpx-0.28.1.tar.gz", hash = "sha256:HASH_A", size = 10 }
+│ +sdist = { url = "https://x/httpx.tar.gz", hash = "sha256:HASH_A", size = 10 }
+│  wheels = [
+│ -    { url = "https://example.invalid/httpx-0.28.1-py3-none-any.whl", hash = "sha256:HASH_B", size = 5 },
+│ +    { url = "https://x/httpx.whl", hash = "sha256:HASH_B", size = 5 },
+│  ]
+│
+│  [[package]]
+│ tests/unit/test_v1_release_inventory.py
+│ @@ -37,7 +37,7 @@
+│  version = "4.12.2"
+│  source = { registry = "https://pypi.org/simple" }
+│  wheels = [
+│ -    { url = "https://example.invalid/te-4.12.2-py3-none-any.whl", hash = "sha256:HASH_C", size = 5 },
+│ +    { url = "https://x/te.whl", hash = "sha256:HASH_C", size = 5 },
+│  ]
+│  """.replace("HASH_A", _HASH_A)
+│      .replace("HASH_B", _HASH_B)
+Files changed (scope only; no commit, no push):
+- `pyproject.toml`: sdist excludes `docs/review/**`, `*.out`, `*.log`, `dist/**`, `.env*`, caches, `.pyc/.pyo`.
+- `src/yantra/devtools/artifacts.py`: `_validate_archive_path` rejects `docs/review` paths, `dist`/cache dirs, `.out` files (plus existing secret/log checks).
+- `scripts/verify_clean_install.py` (new): stdlib-only build/verify/clean-install runner; temp venv per wheel/sdist outside checkout, `uv pip install` offline-first with recorded fallback, runs `--version`, `doctor` (secret-value check), `quickstart` twice (determinism), prints JSON summary, cleans temp dirs.
+- `scripts/generate_release_inventory.py` (new): offline CycloneDX 1.5 SBOM, license inventory with explicit `UNKNOWN`, `SHA256SUMS`, provenance JSON (commit, dirty, python/uv, hashed inputs, artifacts, known non-reproducible list, `signed: false`, `no network_used`).
+- `tests/unit/test_release_artifacts.py`: added 11 rejection cases for unintended sdist/wheel paths (existing tests preserved).
+- `tests/unit/test_v1_release_inventory.py` (new): 9 tests covering arg parsing/platform paths, secret detection, lock parsing/SBOM, license unknown marking, end-to-end inventory outputs, provenance, error handling.
+- `docs/releases/distribution-verification.md` (new): commands and honest pending-status matrix.
+
+Verification actually run:
+- `uv run ruff check .` → pass; `uv run ruff format --check .` → pass; `uv run pyright` → 0 errors.
+- `uv run pytest -q tests/unit -k "release"` → 83 passed, 1 skipped (Postgres fixture skip), 3475 deselected.
+- `uv run pytest -q` → 3648 passed, 42 skipped, 1 xfailed.
+- `uv run python scripts/verify_clean_install.py` → ok true, exit 0. Summary: yantra 0.2.0; python 3.12.15; platform Darwin/arm64 (macOS 27.2.0); uv 0.13.0; wheel sha256 `f960acfb...7b3f050`; sdist sha256 `3f7f5ae6...deb159`; both wheel and sdist installed `offline: true`; both checks: import_inside_venv true, version matches, doctor exit 0/no secret values, quickstart deterministic exit 0.
+- `uv run python scripts/generate_release_inventory.py --dist dist --out build/release-inventory` → 40 components, 4 artifacts, signed false, files written under gitignored `build/release-inventory/`.
+
+Deviations / notes:
+- Package version unchanged at 0.2.0; tag/sign/publish not performed.
+- `verify_clean_install.py` uses the existing verifier (imports `yantra.devtools.artifacts`), so it relies on the repo dev environment rather than being fully standalone beyond stdlib.
+- `generate_release_inventory.py` ran against existing `dist/` which contains both 0.1.0 and 0.2.0 artifacts; `find_artifacts` discovers all matching wheel/sdist files.
+- Parallel lane changes appeared in `src/yantra/tools/**`, `docs/features/*`, `tests/scenarios/...` during the session; untouched by me. `dream_build.md` remains untouched.
+
+LANE NOTES:
+- `docs/review/` untracked workspace presence is now excluded from sdist and rejected by verifier; verified by successful sdist build/install while it exists.
+- Linux/Windows matrix, signing/notarization, and 1.0.0 remain documented as pending release authorization/hosted CI.
+- `build/release-inventory/` and `dist/` artifacts are ignored/pre-existing; no staged files.
+
+session_id: local-521a5db7fa2486bbef3c84d927c7556427065342d6443b3e0a1fc1f2872139b7
+EXIT=0

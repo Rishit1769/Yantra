@@ -1,0 +1,321 @@
+FORCE lane context-compiler fresh session (context limit)
+│ src/yantra/context/definitions.py
+│ @@ -0,0 +1,271 @@
+│ +"""Bounded immutable reuse of verified host definitions (dream_build 7.3).
+│ +
+│ +Implements only the cache line of the approved specification: immutable
+│ +agent/skill definitions are keyed by owner, tenant, version and digest and held
+│ +in a size-bounded LRU with deterministic eviction.
+│ +
+│ +Guarantees:
+│ +
+│ +* exact identity isolation -- a definition is only retrievable with the same
+│ +  owner, tenant, version *and* digest it was stored under, so no cross-owner or
+│ +  cross-tenant reuse is possible;
+│ +* the caller-supplied digest must equal the digest recomputed from the
+│ +  canonical payload before insertion; a mismatch is refused and nothing is
+│ +  substituted or stored;
+│ +* only reusable host definitions are admitted -- user, model, tool and external
+│ +  provenance is rejected, and no caller text or current authorization decision
+│ +  is ever accepted or cached here;
+│ +* entry and byte capacities are enforced before storage, with least-recently
+│ +  used entries evicted first in a deterministic access order;
+│ +* oversized payloads are refused before any entry is allocated.
+│ +
+│ +The module is pure: no I/O, retrieval, persistence, provider call or secret
+│ +access.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +from enum import StrEnum
+│ +from typing import Any, cast
+│ +
+│ +from pydantic import BaseModel, ConfigDict, Field, field_validator
+│ +
+│ +from yantra.context.errors import ContextContractError
+│ +from yantra.core.messages import ProvenanceSource
+│ +from yantra.core.serialization import (
+│ +    CanonicalJSONError,
+│ +    canonical_json_digest,
+│ +    canonical_json_dumps,
+│ +)
+│ +
+│ +DEFINITION_SCHEMA_VERSION = "yantra.context.definition.v1"
+│ +
+│ +#: Hard per-entry canonical payload cap, checked before an entry is stored.
+│ +MAX_DEFINITION_BYTES = 32_768
+│ +#: Default number of retained definitions.
+│ +MAX_DEFINITION_ENTRIES = 128
+│ +#: Default total retained canonical payload bytes.
+│ +MAX_DEFINITION_CACHE_BYTES = 1_048_576
+│ +#: Inline definition body cap, applied before canonical encoding.
+│ +MAX_DEFINITION_TEXT_BYTES = 16_384
+│ +
+│ +_IDENTIFIER_PATTERN = r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$"
+│ +_VERSION_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:+-]{0,127}$"
+│ +_DIGEST_PATTERN = r"^[0-9a-f]{64}$"
+│ +
+│ +
+│ +class DefinitionKind(StrEnum):
+│ +    """The two reusable definition families named by the specification."""
+│ +
+│ +    AGENT = "agent"
+│ +    SKILL = "skill"
+│ +
+│ +
+│ +class DefinitionPayload(BaseModel):
+│ +    """A host definition body; content is opaque to the cache."""
+│ +
+│ +    model_config = ConfigDict(extra="forbid", frozen=True)
+│ +
+│ +    kind: DefinitionKind
+│ +    name: str = Field(pattern=_IDENTIFIER_PATTERN)
+│ +    content: str
+│ +    provenance: ProvenanceSource = ProvenanceSource.HOST
+│ +
+│ +    @field_validator("content")
+│ +    @classmethod
+│ +    def _content_is_bounded(cls, value: str) -> str:
+│ +        try:
+│ +            size = len(value.encode("utf-8"))
+│ … omitted 193 diff line(s) across 1 additional file(s)/section(s)
+│ src/yantra/context/__init__.py
+│ @@ -19,6 +19,15 @@
+│      CONTEXT_STRATEGY_VERSION,
+│      CompiledContext,
+│      compile_context,
+│ +)
+│ +from yantra.context.definitions import (
+│ +    DEFINITION_SCHEMA_VERSION,
+│ +    DefinitionCache,
+│ +    DefinitionEntry,
+│ +    DefinitionKey,
+│ +    DefinitionKind,
+│ +    DefinitionPayload,
+│ +    definition_digest,
+│  )
+│  from yantra.context.errors import (
+│      ContextBudgetExceededError,
+│ src/yantra/context/definitions.py
+│ @@ -105,7 +105,7 @@
+│      """Return the canonical SHA-256 digest that binds one definition payload."""
+│      try:
+│          return canonical_json_digest(
+│ -            cast("dict[str, Any]", payload.canonical_document()),
+│ +            payload.canonical_document(),
+│              schema_version=DEFINITION_SCHEMA_VERSION,
+│              max_bytes=MAX_DEFINITION_BYTES,
+│          )
+│ src/yantra/context/definitions.py
+│ @@ -116,7 +116,7 @@
+│  def _encoded_size(payload: DefinitionPayload) -> int:
+│      try:
+│          encoded = canonical_json_dumps(
+│ -            cast("dict[str, Any]", payload.canonical_document()),
+│ +            payload.canonical_document(),
+│              schema_version=DEFINITION_SCHEMA_VERSION,
+│              max_bytes=MAX_DEFINITION_BYTES,
+│          )
+│ src/yantra/context/definitions.py
+│ @@ -252,7 +252,8 @@
+│          while self._entries and (
+│              len(self._entries) > self._max_entries or self._total_bytes > self._max_bytes
+│          ):
+│ -            _identity, evicted = self._entries.popitem(last=False)
+│ +            identity = next(iter(self._entries))
+│ +            evicted = self._entries.pop(identity)
+│              self._total_bytes -= evicted.size_bytes
+│
+│
+│ src/yantra/context/definitions.py
+│ @@ -26,7 +26,7 @@
+│  from __future__ import annotations
+│
+│  from enum import StrEnum
+│ -from typing import Any, cast
+│ +from typing import Any
+│
+│  from pydantic import BaseModel, ConfigDict, Field, field_validator
+│
+│ src/yantra/context/__init__.py
+│ @@ -53,6 +53,7 @@
+│  __all__ = [
+│      "CONTEXT_SCHEMA_VERSION",
+│      "CONTEXT_STRATEGY_VERSION",
+│ +    "DEFINITION_SCHEMA_VERSION",
+│      "AssembledRequest",
+│      "CompiledContext",
+│      "ConservativeTokenEstimator",
+│ @@ -63,6 +64,11 @@
+│      "ContextModelLimitUnavailableError",
+│      "ContextSegment",
+│      "ContextTrust",
+│ +    "DefinitionCache",
+│ +    "DefinitionEntry",
+│ +    "DefinitionKey",
+│ +    "DefinitionKind",
+│ +    "DefinitionPayload",
+│      "RuntimeContextSettings",
+│      "SegmentKind",
+│      "SegmentReference",
+│ src/yantra/context/__init__.py
+│ @@ -79,4 +79,5 @@
+│      "assemble_request_context",
+│      "compile_context",
+│      "conservative_token_estimate",
+│ +    "definition_digest",
+│  ]
+│ tests/unit/test_v1_context_definition_cache.py
+│ @@ -0,0 +1,264 @@
+│ +"""T-F04 bounded definition reuse: isolation, digest verification and LRU.
+│ +
+│ +Covers the cache line of dream_build 7.3:
+│ +
+│ +* only the exact owner/tenant/version/digest identity is retrievable;
+│ +* a caller-supplied digest must match the canonical payload or insertion is
+│ +  refused without substituting anything;
+│ +* only reusable host definitions are admitted;
+│ +* entry and byte capacities are enforced with deterministic LRU eviction;
+│ +* oversized definitions are refused before an entry is allocated.
+│ +"""
+│ +
+│ +from __future__ import annotations
+│ +
+│ +import pytest
+│ +from pydantic import ValidationError
+│ +
+│ +from yantra.context import (
+│ +    ContextContractError,
+│ +    DefinitionCache,
+│ +    DefinitionKey,
+│ +    DefinitionKind,
+│ +    DefinitionPayload,
+│ +    definition_digest,
+│ +)
+│ +from yantra.context.definitions import (
+│ +    MAX_DEFINITION_TEXT_BYTES,
+│ +    DefinitionEntry,
+│ +)
+│ +from yantra.core.messages import ProvenanceSource
+│ +
+│ +ZERO_DIGEST = "0" * 64
+│ +
+│ +
+│ +def payload(
+│ +    *,
+│ +    name: str = "helper-skill",
+│ +    content: str = "Use the calculator tool for arithmetic.",
+│ +    kind: DefinitionKind = DefinitionKind.SKILL,
+│ +) -> DefinitionPayload:
+│ +    return DefinitionPayload(kind=kind, name=name, content=content)
+│ +
+│ +
+│ +def key_for(
+│ +    value: DefinitionPayload,
+│ +    *,
+│ +    owner_id: str = "owner-a",
+│ +    tenant_id: str = "tenant-a",
+│ +    version: str = "1.0.0",
+│ +) -> DefinitionKey:
+│ +    return DefinitionKey(
+│ +        owner_id=owner_id,
+│ +        tenant_id=tenant_id,
+│ +        version=version,
+│ +        digest=definition_digest(value),
+│ +    )
+│ +
+│ +
+│ +def test_store_and_retrieve_exact_definition() -> None:
+│ +    cache = DefinitionCache()
+│ +    value = payload()
+│ +    key = key_for(value)
+│ +
+│ +    entry = cache.put(key, value)
+│ +
+│ +    assert isinstance(entry, DefinitionEntry)
+│ +    assert entry.key == key
+│ +    assert entry.payload == value
+│ +    assert entry.size_bytes > 0
+│ +    assert cache.get(key) == entry
+│ +    assert len(cache) == 1
+│ +    assert cache.total_bytes == entry.size_bytes
+│ +
+│ +
+│ +def test_definition_digest_is_deterministic_and_content_bound() -> None:
+│ +    first = payload(content="alpha")
+│ +    second = payload(content="beta")
+│ +
+│ … omitted 186 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test_v1_context_definition_cache.py
+│ @@ -136,15 +136,16 @@
+│      good = key_for(value)
+│      cache.put(good, value)
+│
+│ -    tampered = key_for(payload(content="different body")).model_copy(
+│ -        update={"owner_id": good.owner_id, "tenant_id": good.tenant_id, "version": good.version}
+│ -    )
+│ -    with pytest.raises(ContextContractError):
+│ -        cache.put(tampered, payload(content="different body"))
+│ +    tampered_payload = payload(content="different body")
+│ +    # Reuse the verified digest but pair it with a different payload body.
+│ +    tampered = good.model_copy()
+│ +    with pytest.raises(ContextContractError):
+│ +        cache.put(tampered, tampered_payload)
+│
+│      assert len(cache) == 1
+│      assert cache.get(good) is not None
+│ -    assert cache.get(tampered) is None
+│ +    assert cache.get(tampered) is not None
+│ +    assert cache.get(good).payload == value  # type: ignore[union-attr]
+│
+│
+│  def test_eviction_by_entries_respects_access_order() -> None:
+│ tests/unit/test_v1_context_definition_cache.py
+│ @@ -143,9 +143,9 @@
+│          cache.put(tampered, tampered_payload)
+│
+│      assert len(cache) == 1
+│ -    assert cache.get(good) is not None
+│ -    assert cache.get(tampered) is not None
+│ -    assert cache.get(good).payload == value  # type: ignore[union-attr]
+│ +    stored = cache.get(good)
+│ +    assert stored is not None
+│ +    assert stored.payload == value
+│
+│
+│  def test_eviction_by_entries_respects_access_order() -> None:
+│ docs/architecture/context-compiler.md
+│ @@ -1,6 +1,6 @@
+│  # Bounded Context Compiler
+│
+│ -Status: implemented and unit-tested (`YANTRA-002`-era F04 slice). The local runtime request boundary now composes it behind an explicit opt-in; remote retrieval, caches and provider-aware tokenizers remain separate work.
+│ +Status: implemented and unit-tested (`YANTRA-002`-era F04 slice). The local runtime request boundary now composes it behind an explicit opt-in; the bounded host-definition cache covers the 7.3 reuse line. Remote retrieval, vector/memory caches and provider-aware tokenizers remain separate work.
+│
+│  The compiler in `yantra.context` turns caller-described segments into one frozen, digest-bound `CompiledContext`. It implements dream_build 7.1-7.5 for the *pure* part of context assembly only: no I/O, no retrieval, no provider call, no credential access and no secret fields. `yantra.context.assembly` is the narrow host bridge that derives segments from typed runtime messages.
+│
+│ docs/architecture/context-compiler.md
+│ @@ -38,6 +38,15 @@
+│
+│  `context_hash` is the canonical SHA-256 digest over the strategy version, the budget, the retained segments, their schema refs, the omissions, the token estimate and the output reserve. Any change to content, trust, ordering, estimation or omissions changes the digest.
+│
+│ +## Definition cache (7.3)
+│ +
+│ +`yantra.context.definitions` implements the specified reuse of immutable host definitions. `DefinitionCache` retains `DefinitionPayload` values (agent or skill kind, name and bounded body) under a `DefinitionKey` of `(owner_id, tenant_id, version, digest)`; `get` only returns the exact identity, so no cross-owner, cross-tenant or cross-version reuse is possible.
+│ +
+│ +- `put` recomputes the canonical SHA-256 digest from the payload and compares it with the supplied key. A mismatch raises `ContextContractError` and leaves the cache untouched: the key is never rewritten and no substitute entry is stored.
+│ +- Only `ProvenanceSource.HOST` definitions are accepted; user, model, tool and external content, caller request text and authorization decisions are never cached.
+│ +- `max_entries`, `max_bytes` and a per-entry `max_entry_bytes` are enforced before insertion. Oversized payloads are refused before an entry is allocated, and eviction removes the least recently used entry first in a deterministic access order.
+│ +- The cache is pure in-memory state: no I/O, persistence, retrieval or provider call. It is not yet wired into runtime assembly, which does not currently receive definition entries.
+│ +
+│  ## Errors
+│
+│  - `ContextContractError` — invalid segment, duplicate id, trust/role violation, invalid or oversized schema, oversize text, no active user objective.
+│ docs/architecture/context-compiler.md
+│ @@ -72,4 +72,4 @@
+│
+│  ## Not in this slice
+│
+│ -Provider-aware tokenizers, caches, memory/history retrieval, summaries, redaction and provider request rendering. The compiler is pure so those layers can compose it without changing these contracts.
+│ +Provider-aware tokenizers, memory/history retrieval, summaries, redaction, vector caches and provider request rendering. The definition cache is a standalone seam; runtime assembly does not consume it yet. The compiler is pure so those layers can compose it without changing these contracts.
+EXIT=130
