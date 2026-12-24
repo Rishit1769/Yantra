@@ -22,6 +22,7 @@ dependencies = [
   "httpcore>=1,<2",
   "httpx>=0.28,<1",
   "pydantic>=2.10,<3",
+  "textual>=8.2,<9",
   "tzdata>=2024.1; sys_platform == \"win32\"",
 ]
 

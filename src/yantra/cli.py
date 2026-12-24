@@ -5,42 +5,20 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib.metadata
+import json
 import os
+import select
 import sys
 from collections.abc import Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
-import httpx
+from yantra._version import __version__
 
-from yantra import __version__
-from yantra.cli_runtime import (
-    CliServiceError,
-    ServiceClient,
-    approvals_list_command,
-    approvals_resolve_command,
-    approvals_show_command,
-    cancel_command,
-    connect_begin_command,
-    connect_disconnect_command,
-    connect_list_command,
-    connect_reauthorize_command,
-    connect_service,
-    events_command,
-    remote_list_command,
-    remote_pair_command,
-    remote_revoke_command,
-    remote_status_command,
-    run_async_operation,
-    run_command,
-    status_command,
-)
-from yantra.devtools.quickstart import run_quickstart
-from yantra.devtools.smoke import run_cli as run_smoke_cli
-from yantra.runtime.service.discovery import (
-    DiscoveryError,
-    default_state_dir,
-    read_metadata,
-)
+if TYPE_CHECKING:
+    from yantra.app.settings import Settings
+    from yantra.cli_runtime import ServiceClient
 
 _PROVIDERS = ("ollama", "opencode-zen", "opencode-go")
 _CREDENTIAL_ENV = {
@@ -55,6 +33,37 @@ _OPTIONAL_EXTRAS = {
 }
 _CONNECT_PROVIDERS = ("gmail", "outlook", "google-calendar", "microsoft-calendar")
 _REMOTE_CHANNELS = ("telegram", "discord")
+_MODES = ("ask", "auto-edit", "plan", "full")
+
+
+def __getattr__(name: str) -> object:
+    if name == "httpx":
+        import httpx
+
+        globals()["httpx"] = httpx
+        return httpx
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+async def connect_service(state_dir: Path | None = None) -> ServiceClient:
+    """Connect to the local runtime service without importing it at CLI startup."""
+    from yantra.cli_runtime import connect_service as _connect_service
+
+    return await _connect_service(state_dir)
+
+
+def run_smoke_cli(args: Sequence[str]) -> int:
+    """Run the developer smoke CLI without importing it at CLI startup."""
+    from yantra.devtools.smoke import run_cli as _run_cli
+
+    return _run_cli(list(args))
+
+
+def run_quickstart() -> int:
+    """Run the offline demonstration without importing it at CLI startup."""
+    from yantra.devtools.quickstart import run_quickstart as _run_quickstart
+
+    return _run_quickstart()
 
 
 def _uuid_argument(value: str) -> str:
@@ -105,17 +114,46 @@ def _digest_argument(value: str) -> str:
     return value
 
 
+def _add_tui_selection(parser: argparse.ArgumentParser, *, prefix: str = "") -> None:
+    parser.add_argument(
+        "--workspace",
+        dest=f"{prefix}workspace",
+        metavar="PATH",
+        help="workspace folder (default: current)",
+    )
+    parser.add_argument("--model", dest=f"{prefix}model", help="provider/model identifier")
+    parser.add_argument(
+        "--mode", dest=f"{prefix}mode", choices=_MODES, help="approval mode for the session"
+    )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--continue",
+        dest=f"{prefix}continue_session",
+        action="store_true",
+        help="continue the newest saved session for this folder",
+    )
+    group.add_argument(
+        "--resume",
+        dest=f"{prefix}resume",
+        type=_uuid_argument,
+        metavar="ID",
+        help="resume a saved session by id",
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="yantra",
         description=(
-            "Install, inspect, and try YANTRA locally. Model discovery is offline by default; "
-            "the quickstart never contacts a provider. Runtime commands are thin adapters over "
-            "the local runtime service and never start background services."
+            "YANTRA coding harness. With no command it opens the terminal UI in the current "
+            "folder. Use 'yantra run \"objective\"' for a headless one-turn run. Runtime "
+            "commands are thin adapters over the local runtime service and never start "
+            "background services."
         ),
     )
     parser.add_argument("--version", action="version", version=f"yantra {__version__}")
-    commands = parser.add_subparsers(dest="command", required=True)
+    _add_tui_selection(parser, prefix="default_")
+    commands = parser.add_subparsers(dest="command")
 
     doctor = commands.add_parser("doctor", help="check the local Python installation and readiness")
     doctor.add_argument(
@@ -135,13 +173,36 @@ def _build_parser() -> argparse.ArgumentParser:
 
     commands.add_parser("quickstart", help="run the deterministic offline agent demonstration")
 
-    run = commands.add_parser("run", help="start a run through the local runtime service")
-    run.add_argument("--model", required=True, help="provider/model identifier")
-    run.add_argument("--objective", required=True, help="task objective for the run")
-    run.add_argument("--session", type=_uuid_argument, help="existing session UUID")
-    run.add_argument("--max-steps", type=_positive_int, default=8)
-    run.add_argument("--max-tool-calls", type=_non_negative_int, default=16)
-    run.add_argument("--timeout", type=_positive_float, default=300.0, help="seconds")
+    run = commands.add_parser("run", help="run one turn headless in this process")
+    run.add_argument(
+        "objective",
+        nargs="*",
+        help="objective for the turn; piped stdin is added to it",
+    )
+    run.add_argument("--model", help="provider/model identifier")
+    run.add_argument("--mode", choices=_MODES, help="approval mode for the turn")
+    run.add_argument("--workspace", metavar="PATH", help="workspace folder (default: current)")
+    run.add_argument("--resume", type=_uuid_argument, metavar="ID", help="resume a saved session")
+    run.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON object per app event on stdout",
+    )
+    run.add_argument(
+        "--yes",
+        action="store_true",
+        help="approve approval requests during this run",
+    )
+
+    service_run = commands.add_parser(
+        "service-run", help="start a run through the local runtime service"
+    )
+    service_run.add_argument("--model", required=True, help="provider/model identifier")
+    service_run.add_argument("--objective", required=True, help="task objective for the run")
+    service_run.add_argument("--session", type=_uuid_argument, help="existing session UUID")
+    service_run.add_argument("--max-steps", type=_positive_int, default=8)
+    service_run.add_argument("--max-tool-calls", type=_non_negative_int, default=16)
+    service_run.add_argument("--timeout", type=_positive_float, default=300.0, help="seconds")
 
     status = commands.add_parser("status", help="show one run's status from the runtime service")
     status.add_argument("run_id", type=_uuid_argument)
@@ -208,11 +269,45 @@ def _build_parser() -> argparse.ArgumentParser:
     remote_status = remote_commands.add_parser("status", help="show remote online state")
     remote_status.add_argument("binding_id", nargs="?")
 
-    tui = commands.add_parser("tui", help="open the line-mode terminal interface")
+    tui = commands.add_parser("tui", help="open the terminal UI (line mode with --line)")
+    tui.add_argument(
+        "--line",
+        action="store_true",
+        help="use the old line-mode TUI over the local runtime service",
+    )
     tui.add_argument("--run-id", type=_uuid_argument)
     tui.add_argument("--session", type=_uuid_argument)
     tui.add_argument("--model")
     tui.add_argument("--account")
+    tui.add_argument("--workspace", metavar="PATH")
+    tui.add_argument("--mode", choices=_MODES)
+    tui_group = tui.add_mutually_exclusive_group()
+    tui_group.add_argument(
+        "--continue",
+        dest="continue_session",
+        action="store_true",
+        help="continue the newest saved session for this folder",
+    )
+    tui_group.add_argument(
+        "--resume",
+        dest="resume",
+        type=_uuid_argument,
+        metavar="ID",
+        help="resume a saved session by id",
+    )
+
+    commands.add_parser(
+        "init",
+        help="write a starter config file (asks for provider, key env var and model)",
+    )
+    sessions = commands.add_parser("sessions", help="list saved sessions for this workspace")
+    sessions.add_argument("--workspace", metavar="PATH", help="workspace folder (default: current)")
+    config_command = commands.add_parser(
+        "config", help="print merged settings with their source (no secrets)"
+    )
+    config_command.add_argument(
+        "--workspace", metavar="PATH", help="workspace folder (default: current)"
+    )
 
     inspect = commands.add_parser(
         "inspect", help="open the optional authenticated run inspector (loopback by default)"
@@ -269,6 +364,8 @@ def _doctor(*, check_ollama: bool) -> int:
     print("Provider ollama: local endpoint; credentials not required")
 
     if check_ollama:
+        import httpx
+
         try:
             with httpx.Client(
                 timeout=httpx.Timeout(0.8, connect=0.5),
@@ -284,6 +381,8 @@ def _doctor(*, check_ollama: bool) -> int:
     else:
         print("Ollama: not probed (use --check-ollama for a bounded loopback check)")
 
+    failures += _print_harness_readiness()
+
     _print_capability_readiness()
 
     print(
@@ -291,6 +390,45 @@ def _doctor(*, check_ollama: bool) -> int:
         + ("installation checks passed" if not failures else "installation problems found")
     )
     return int(failures > 0)
+
+
+def _print_harness_readiness() -> int:
+    from yantra.core.errors import ConfigurationError
+
+    try:
+        from yantra.app.settings import load_settings
+
+        settings = load_settings(Path.cwd())
+    except ConfigurationError as exc:
+        print(f"Configuration: FAIL ({exc})")
+        return 1
+    for warning in settings.warnings:
+        print(f"Warning: {warning}", file=sys.stderr)
+    if settings.model:
+        print(f"Model: {settings.model}")
+    else:
+        print("Model: not set (run 'yantra init' or pass --model)")
+
+    from yantra.app.providers import provider_status
+
+    print("Provider readiness (environment/keyring presence only; no network):")
+    for provider_id, ready, hint in provider_status(settings):
+        state = "ready" if ready else "not ready"
+        print(f"  {provider_id}: {state} ({hint})")
+    try:
+        from yantra.tools.local_sandbox import LocalSandbox
+
+        sandbox_status = LocalSandbox(
+            Path.cwd(),
+            enabled=settings.sandbox.enabled,
+            network=settings.sandbox.network,
+        ).status()
+    except Exception as exc:  # noqa: BLE001
+        print(f"Sandbox: unknown ({exc})")
+    else:
+        state = "available" if sandbox_status.available else "unavailable"
+        print(f"Sandbox: {sandbox_status.kind} {state} ({sandbox_status.detail})")
+    return 0
 
 
 def _print_capability_readiness() -> None:
@@ -305,6 +443,12 @@ def _print_capability_readiness() -> None:
         "Storage mode: local embedded (default); PostgreSQL is optional and "
         "not required for local execution"
     )
+    from yantra.runtime.service.discovery import (
+        DiscoveryError,
+        default_state_dir,
+        read_metadata,
+    )
+
     try:
         metadata = read_metadata(default_state_dir())
     except (DiscoveryError, OSError):
@@ -321,14 +465,243 @@ def _environment_credential_present(variable: str) -> bool:
     return bool(os.environ.get(variable))
 
 
-def _run_tui(args: argparse.Namespace) -> int:
+def _has_terminal() -> bool:
+    for stream in (sys.stdin, sys.stdout):
+        try:
+            if not stream.isatty():
+                return False
+        except (OSError, ValueError):
+            return False
+    return True
+
+
+def _show_settings_warnings(settings: Settings) -> None:
+    for warning in settings.warnings:
+        print(f"Warning: {warning}", file=sys.stderr)
+
+
+def _load_workspace_settings(workspace_arg: str | None) -> tuple[Path, Settings]:
+    from yantra.app.settings import load_settings
+
+    workspace = (
+        Path(workspace_arg).expanduser().resolve() if workspace_arg else Path.cwd().resolve()
+    )
+    settings = load_settings(workspace)
+    _show_settings_warnings(settings)
+    return workspace, settings
+
+
+def _apply_overrides(settings: Settings, *, model: str | None, mode: str | None) -> Settings:
+    updates: dict[str, Any] = {}
+    if model:
+        updates["model"] = model
+    if mode:
+        from yantra.app.settings import Mode
+
+        updates["mode"] = Mode(mode)
+    if not updates:
+        return settings
+    return settings.model_copy(update=updates)
+
+
+_STDIN_WAIT_SECONDS = 3.0
+
+
+def _stdin_stays_silent() -> bool:
+    """Whether stdin is an open pipe that delivers nothing within the wait."""
+    try:
+        ready, _, _ = select.select([sys.stdin], [], [], _STDIN_WAIT_SECONDS)
+    except (OSError, ValueError):
+        return False  # Not selectable (a test double or Windows): read it normally.
+    return not ready
+
+
+def _read_piped_stdin(*, optional: bool) -> str:
+    try:
+        if sys.stdin.isatty():
+            return ""
+        if optional and _stdin_stays_silent():
+            print(
+                f"warning: no input arrived on stdin within {_STDIN_WAIT_SECONDS:g}s; "
+                "continuing without it (use < /dev/null to skip the wait)",
+                file=sys.stderr,
+            )
+            return ""
+        return sys.stdin.read()
+    except (OSError, ValueError):
+        return ""
+
+
+def _compose_objective(parts: Sequence[str]) -> str | None:
+    objective = " ".join(part for part in parts if part).strip()
+    piped = _read_piped_stdin(optional=bool(objective)).strip()
+    if piped:
+        objective = f"{objective}\n\n{piped}" if objective else piped
+    return objective or None
+
+
+def _run_headless_command(args: argparse.Namespace) -> int:
+    from yantra.core.errors import ConfigurationError
+
+    try:
+        workspace, settings = _load_workspace_settings(args.workspace)
+    except ConfigurationError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    settings = _apply_overrides(settings, model=args.model, mode=args.mode)
+    objective = _compose_objective(args.objective)
+    if objective is None:
+        print("Error: run requires an objective argument or piped stdin", file=sys.stderr)
+        return 2
+    if not workspace.is_dir():
+        print(f"Error: workspace is not a directory: {workspace}", file=sys.stderr)
+        return 2
+
+    from yantra.app.headless import run_headless
+
+    try:
+        return asyncio.run(
+            run_headless(
+                settings,
+                workspace,
+                objective,
+                resume=args.resume,
+                json_output=bool(args.json),
+                yes=bool(args.yes),
+            )
+        )
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        return 130
+    except ConfigurationError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _run_terminal_ui(
+    *,
+    workspace_arg: str | None,
+    model: str | None,
+    mode: str | None,
+    continue_session: bool,
+    resume: UUID | None,
+) -> int:
+    if not _has_terminal():
+        print(
+            "Error: the terminal UI needs a terminal on stdin and stdout. "
+            "Use 'yantra run \"objective\"' for a headless one-turn run, "
+            "or 'yantra tui --line' for the line-mode TUI.",
+            file=sys.stderr,
+        )
+        return 2
+
+    from yantra.core.errors import ConfigurationError
+
+    try:
+        workspace, settings = _load_workspace_settings(workspace_arg)
+    except ConfigurationError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    settings = _apply_overrides(settings, model=model, mode=mode)
+    target = resume
+    if target is None and continue_session:
+        from yantra.app.transcript import list_sessions
+
+        sessions = list_sessions(workspace)
+        if not sessions:
+            print(f"Error: no saved sessions for {workspace}", file=sys.stderr)
+            return 2
+        target = sessions[0].id
+
+    async def _main() -> int:
+        try:
+            from yantra.app.tui import run_tui
+        except ImportError as exc:
+            print(f"Error: terminal UI is not available: {exc}", file=sys.stderr)
+            return 2
+        return await run_tui(settings, workspace, resume=target)
+
+    try:
+        return asyncio.run(_main())
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        return 130
+    except ConfigurationError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _redact_settings(value: Any) -> Any:
+    if isinstance(value, dict):
+        mapping = cast(dict[object, object], value)
+        result: dict[str, Any] = {}
+        for key, item in mapping.items():
+            name = str(key)
+            lowered = name.lower()
+            if lowered.endswith("_env"):
+                result[name] = item
+            elif lowered == "env" and isinstance(item, dict):
+                env_mapping = cast(dict[object, object], item)
+                result[name] = {str(env_key): "[redacted]" for env_key in env_mapping}
+            elif any(
+                marker in lowered for marker in ("key", "token", "secret", "password", "credential")
+            ):
+                result[name] = "[redacted]"
+            else:
+                result[name] = _redact_settings(item)
+        return result
+    if isinstance(value, list):
+        items = cast(list[object], value)
+        return [_redact_settings(item) for item in items]
+    return value
+
+
+def _run_config_command(args: argparse.Namespace) -> int:
+    from yantra.core.errors import ConfigurationError
+
+    try:
+        _, settings = _load_workspace_settings(args.workspace)
+    except ConfigurationError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    data = cast(dict[str, Any], _redact_settings(settings.model_dump(mode="json")))
+    for key, value in data.items():
+        source = settings.sources.get(key, "default")
+        rendered = json.dumps(value, ensure_ascii=False, sort_keys=True)
+        print(f"{key} = {rendered}  # source: {source}")
+    return 0
+
+
+def _run_sessions_command(args: argparse.Namespace) -> int:
+    workspace = (
+        Path(args.workspace).expanduser().resolve() if args.workspace else Path.cwd().resolve()
+    )
+    from yantra.app.transcript import list_sessions
+
+    sessions = list_sessions(workspace)
+    if not sessions:
+        print(f"No saved sessions for {workspace}.")
+        return 0
+    for item in sessions:
+        model = item.model or "-"
+        print(f"{item.id}  {item.updated.isoformat()}  {model}  {item.title}")
+    return 0
+
+
+def _run_init_command() -> int:
+    from yantra.app.setup import run_init
+
+    return run_init()
+
+
+def _run_line_tui(args: argparse.Namespace) -> int:
     if (args.run_id is None) != (args.session is None):
         print("Error: --run-id and --session must be provided together")
         return 2
 
+    from yantra.cli_runtime import CliServiceError
+
     async def _main() -> int:
         try:
-            client: ServiceClient = await connect_service()
+            client = await connect_service()
         except CliServiceError as exc:
             print(f"Error: {exc.message}")
             return 1
@@ -353,6 +726,14 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
     """Run the public developer CLI and return its process status."""
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.command is None:
+        return _run_terminal_ui(
+            workspace_arg=args.default_workspace,
+            model=args.default_model,
+            mode=args.default_mode,
+            continue_session=bool(args.default_continue_session),
+            resume=UUID(args.default_resume) if args.default_resume else None,
+        )
     if args.command == "doctor":
         return _doctor(check_ollama=args.check_ollama)
     if args.command == "providers":
@@ -373,6 +754,10 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
     if args.command == "quickstart":
         return run_quickstart()
     if args.command == "run":
+        return _run_headless_command(args)
+    if args.command == "service-run":
+        from yantra.cli_runtime import run_async_operation, run_command
+
         return run_async_operation(
             connect_service,
             lambda client: run_command(
@@ -386,16 +771,22 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             ),
         )
     if args.command == "status":
+        from yantra.cli_runtime import run_async_operation, status_command
+
         return run_async_operation(
             connect_service,
             lambda client: status_command(client, run_id=args.run_id, session_id=args.session),
         )
     if args.command == "cancel":
+        from yantra.cli_runtime import cancel_command, run_async_operation
+
         return run_async_operation(
             connect_service,
             lambda client: cancel_command(client, run_id=args.run_id, session_id=args.session),
         )
     if args.command == "events":
+        from yantra.cli_runtime import events_command, run_async_operation
+
         return run_async_operation(
             connect_service,
             lambda client: events_command(
@@ -407,6 +798,13 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             ),
         )
     if args.command == "approvals":
+        from yantra.cli_runtime import (
+            approvals_list_command,
+            approvals_resolve_command,
+            approvals_show_command,
+            run_async_operation,
+        )
+
         if args.approval_command == "list":
             return run_async_operation(connect_service, approvals_list_command)
         if args.approval_command == "show":
@@ -425,6 +823,14 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             ),
         )
     if args.command == "connect":
+        from yantra.cli_runtime import (
+            connect_begin_command,
+            connect_disconnect_command,
+            connect_list_command,
+            connect_reauthorize_command,
+            run_async_operation,
+        )
+
         if args.connect_command in _CONNECT_PROVIDERS:
             provider = args.connect_command
             manual = bool(args.manual)
@@ -447,6 +853,14 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             lambda client: connect_reauthorize_command(client, account_id=account, manual=manual),
         )
     if args.command == "remote":
+        from yantra.cli_runtime import (
+            remote_list_command,
+            remote_pair_command,
+            remote_revoke_command,
+            remote_status_command,
+            run_async_operation,
+        )
+
         if args.remote_command == "pair":
             channel = args.channel
             return run_async_operation(
@@ -466,6 +880,28 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             connect_service,
             lambda client: remote_status_command(client, binding_id=binding),
         )
+    if args.command == "tui":
+        if args.line:
+            return _run_line_tui(args)
+        if args.run_id is not None or args.session is not None or args.account is not None:
+            print(
+                "Error: --run-id, --session and --account require --line",
+                file=sys.stderr,
+            )
+            return 2
+        return _run_terminal_ui(
+            workspace_arg=args.workspace,
+            model=args.model,
+            mode=args.mode,
+            continue_session=bool(args.continue_session),
+            resume=UUID(args.resume) if args.resume else None,
+        )
+    if args.command == "init":
+        return _run_init_command()
+    if args.command == "sessions":
+        return _run_sessions_command(args)
+    if args.command == "config":
+        return _run_config_command(args)
     if args.command == "inspect":
         from yantra.inspector.server import run_inspect_command
 
@@ -478,8 +914,6 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             tls_cert=args.tls_cert,
             tls_key=args.tls_key,
         )
-    if args.command == "tui":
-        return _run_tui(args)
     parser.error("unknown command")
     return 2
 

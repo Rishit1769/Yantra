@@ -130,4 +130,4 @@ def test_token_usage_requires_consistent_totals() -> None:
 
 
 def test_package_has_version_metadata() -> None:
-    assert __version__ == version("yantra") == "0.2.0"
+    assert __version__ == version("yantra") == "0.3.0"

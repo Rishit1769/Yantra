@@ -39,6 +39,7 @@ from yantra.providers.validation import CredentialValidationResult, CredentialVa
 class OllamaAdapter(HttpxProvider):
     """Adapter for an explicitly configured local Ollama server."""
 
+    streams_equivalent_message = True
     _allowed_options = frozenset(
         {
             "seed",
@@ -232,6 +233,7 @@ class OllamaAdapter(HttpxProvider):
                 model_id=request.model_id,
             )
             tool_calls_emitted = 0
+            reasoning_parts: list[str] = []
             async for line in iter_bounded_lines(
                 response, max_bytes=self._max_response_bytes, provider_id=self.provider_id
             ):
@@ -258,6 +260,16 @@ class OllamaAdapter(HttpxProvider):
                             model_id=str(payload.get("model") or request.model_id),
                             text_delta=text,
                         )
+                    thinking = message.get("thinking")
+                    if isinstance(thinking, str) and thinking:
+                        reasoning_parts.append(thinking)
+                        yield ModelStreamEvent(
+                            event_type=ModelStreamEventType.REASONING_DELTA,
+                            request_id=request.request_id,
+                            provider_id=self.provider_id,
+                            model_id=str(payload.get("model") or request.model_id),
+                            text_delta=thinking,
+                        )
                     raw_tool_calls_value = message.get("tool_calls")
                     if raw_tool_calls_value is None:
                         raw_tool_calls_value = []
@@ -276,6 +288,12 @@ class OllamaAdapter(HttpxProvider):
                             # stream-wide index so proposals never collide.
                             index = tool_calls_emitted
                             tool_calls_emitted += 1
+                            raw_call_id = tool_call.get("id")
+                            call_id = (
+                                raw_call_id
+                                if isinstance(raw_call_id, str) and raw_call_id
+                                else f"{request.request_id}-{index}"
+                            )
                             yield ModelStreamEvent(
                                 event_type=ModelStreamEventType.TOOL_CALL_DELTA,
                                 request_id=request.request_id,
@@ -283,7 +301,7 @@ class OllamaAdapter(HttpxProvider):
                                 model_id=str(payload.get("model") or request.model_id),
                                 tool_call_delta=ToolCallDelta(
                                     index=index,
-                                    call_id=f"{request.request_id}-{index}",
+                                    call_id=call_id,
                                     name_delta=function.get("name")
                                     if isinstance(function.get("name"), str)
                                     else None,
@@ -307,6 +325,11 @@ class OllamaAdapter(HttpxProvider):
                         # Ollama reports done_reason "stop" even when it proposed
                         # tool calls; normalize the observable outcome instead.
                         finish = FinishReason.TOOL_CALLS
+                    provider_extensions: dict[str, dict[str, JsonValue]] = {}
+                    if reasoning_parts:
+                        provider_extensions["ollama.chat"] = {
+                            "reasoning_content": "".join(reasoning_parts)
+                        }
                     yield ModelStreamEvent(
                         event_type=ModelStreamEventType.RESPONSE_COMPLETED,
                         request_id=request.request_id,
@@ -314,6 +337,7 @@ class OllamaAdapter(HttpxProvider):
                         model_id=str(payload.get("model") or request.model_id),
                         finish_reason=finish,
                         usage=usage,
+                        provider_extensions=provider_extensions,
                     )
 
 
@@ -372,21 +396,39 @@ def parse_ollama_response(payload: Mapping[str, Any], request: ModelRequest) -> 
         arguments = function.get("arguments", {})
         if not isinstance(name, str) or not isinstance(arguments, dict):
             raise ProviderProtocolError("Ollama function call was malformed", provider_id="ollama")
+        raw_call_id = call.get("id")
+        call_id = (
+            raw_call_id
+            if isinstance(raw_call_id, str) and raw_call_id
+            else f"{request.request_id}-{index}"
+        )
         tool_calls.append(
             ToolCall(
-                call_id=f"{request.request_id}-{index}",
+                call_id=call_id,
                 name=name,
                 arguments=cast(dict[str, JsonValue], arguments),
             )
         )
     if not blocks and not tool_calls:
         raise ProviderProtocolError("Ollama returned no text or tool call", provider_id="ollama")
+    finish = _ollama_finish(payload.get("done_reason"))
+    if tool_calls and finish is FinishReason.STOP:
+        finish = FinishReason.TOOL_CALLS
+    thinking = message.get("thinking")
+    provider_extensions: dict[str, dict[str, JsonValue]] = {}
+    if isinstance(thinking, str) and thinking:
+        provider_extensions["ollama.chat"] = {"reasoning_content": thinking}
     return ModelResponse(
         request_id=request.request_id,
         provider_id="ollama",
         model_id=str(payload.get("model") or request.model_id),
-        message=Message(role=MessageRole.ASSISTANT, content=blocks, tool_calls=tuple(tool_calls)),
-        finish_reason=_ollama_finish(payload.get("done_reason")),
+        message=Message(
+            role=MessageRole.ASSISTANT,
+            content=blocks,
+            tool_calls=tuple(tool_calls),
+            provider_extensions=provider_extensions,
+        ),
+        finish_reason=finish,
         usage=_ollama_usage(payload),
         metadata={
             key: payload[key]

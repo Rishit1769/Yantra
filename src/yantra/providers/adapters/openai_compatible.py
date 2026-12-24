@@ -45,6 +45,10 @@ from yantra.security.credentials import CredentialManager
 class OpenAICompatibleAdapter(HttpxProvider):
     """Adapter for endpoints that implement a tested subset of Chat Completions."""
 
+    # Generated streams assemble the same normalized message complete() returns,
+    # including the provider reasoning extension needed by the next request.
+    streams_equivalent_message = True
+
     _allowed_options = frozenset(
         {
             "seed",

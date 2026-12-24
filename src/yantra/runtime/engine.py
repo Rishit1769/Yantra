@@ -62,6 +62,7 @@ from yantra.runtime.models import (
     AgentTerminationReason,
     ExecutionTraceEntry,
 )
+from yantra.runtime.observer import RunObserver
 from yantra.runtime.recovery import BudgetEnvelope
 from yantra.runtime.supplements import (
     HostSupplementPort,
@@ -85,6 +86,7 @@ from yantra.tools.approvals import (
 from yantra.tools.base import ToolDefinition
 from yantra.tools.execution import (
     ExactDispatchBinding,
+    ExecutionAuthorization,
     ExecutionAuthorizationAuthority,
     ExecutionLimits,
     ToolExecutionBoundaryMode,
@@ -108,6 +110,76 @@ from yantra.tools.policy import (
 )
 from yantra.tools.registry import ToolRegistry
 from yantra.tools.subprocess_boundary import SubprocessExecutionBoundary
+
+
+class _NoopRunObserver:
+    """Callback sink used when no observer was supplied to a run."""
+
+    async def on_text_delta(self, text: str) -> None:
+        return None
+
+    async def on_reasoning_delta(self, text: str) -> None:
+        return None
+
+    async def on_message(self, message: Message) -> None:
+        return None
+
+    async def on_tool_started(self, call: ToolCall) -> None:
+        return None
+
+    async def on_tool_finished(self, call: ToolCall, result: ToolResult) -> None:
+        return None
+
+
+_NOOP_OBSERVER: RunObserver = _NoopRunObserver()
+
+
+def _observer_or_noop(observer: RunObserver | None) -> RunObserver:
+    """Return the observer or the shared no-op sink when none was supplied."""
+    return _NOOP_OBSERVER if observer is None else observer
+
+
+async def _record_message(observer: RunObserver, messages: list[Message], message: Message) -> None:
+    """Append one message and deliver it to the observer in order."""
+    messages.append(message)
+    await observer.on_message(message)
+
+
+async def _record_tool_result(
+    observer: RunObserver,
+    messages: list[Message],
+    call: ToolCall,
+    result: ToolResult,
+) -> None:
+    """Append one tool observation and notify the observer in order."""
+    tool_message = Message(role=MessageRole.TOOL, content=(), tool_result=result)
+    messages.append(tool_message)
+    await observer.on_tool_finished(call, result)
+    await observer.on_message(tool_message)
+
+
+async def _execute_observed(
+    observer: RunObserver,
+    executor: ToolExecutor,
+    call: ToolCall,
+    *,
+    authorization: PolicyDecision,
+    execution_authorization: ExecutionAuthorization | None,
+    run_id: UUID,
+    expected_definition: ToolDefinition,
+    timeout_seconds: float,
+) -> ToolResult:
+    """Notify immediately before execution; an observer failure prevents the call."""
+    await observer.on_tool_started(call)
+    return await executor.execute(
+        call,
+        authorization=authorization,
+        execution_authorization=execution_authorization,
+        run_id=run_id,
+        expected_definition=expected_definition,
+        timeout_seconds=timeout_seconds,
+    )
+
 
 _T = TypeVar("_T")
 
@@ -742,6 +814,7 @@ class AgentExecutionEngine:
         principal: Principal | None = None,
         cancellation: CancellationToken | None = None,
         host: LocalHost | None = None,
+        observer: RunObserver | None = None,
     ) -> AgentRunResult:
         """Execute one bounded run.
 
@@ -752,8 +825,10 @@ class AgentExecutionEngine:
         if host is not None:
             if principal is not None:
                 raise ConfigurationError("a host-backed run takes its principal from the host")
-            return await self.run_with_host(host, config, cancellation=cancellation)
-        return await self._run(config, cancellation, principal=principal)
+            return await self.run_with_host(
+                host, config, cancellation=cancellation, observer=observer
+            )
+        return await self._run(config, cancellation, principal=principal, observer=observer)
 
     async def run_with_host(
         self,
@@ -761,6 +836,7 @@ class AgentExecutionEngine:
         config: AgentRunConfig,
         *,
         cancellation: CancellationToken | None = None,
+        observer: RunObserver | None = None,
     ) -> AgentRunResult:
         """Execute one run whose state transitions are committed through a host.
 
@@ -814,6 +890,7 @@ class AgentExecutionEngine:
             deadline=deadline,
             effect_authority=effect_authority,
             checkpoint_runtime=checkpoint_runtime,
+            observer=observer,
         )
 
     @property
@@ -898,7 +975,9 @@ class AgentExecutionEngine:
         deadline: float | None = None,
         effect_authority: DurableEffectAuthority | None = None,
         checkpoint_runtime: LocalCheckpointRuntime | None = None,
+        observer: RunObserver | None = None,
     ) -> AgentRunResult:
+        observer = _observer_or_noop(observer)
         scheduler = self.admission
         scheduled = scheduler is not None
         # Scheduler-backed runs report the v1 stop-specific terminal; the
@@ -1287,6 +1366,7 @@ class AgentExecutionEngine:
                         remaining_tokens=context_limit,
                         output_token_limit=output_token_limit,
                         step_index=len(steps),
+                        observer=observer,
                     )
 
                 provider_lease: AdmissionLease | None = None
@@ -1329,7 +1409,7 @@ class AgentExecutionEngine:
                         provider_reported_cost_usd=gateway_result.provider_reported_cost_usd,
                     )
                 )
-                messages.append(response.message)
+                await _record_message(observer, messages, response.message)
                 if response.usage is None:
                     usage_complete = False
                     total_usage = None
@@ -1937,7 +2017,9 @@ class AgentExecutionEngine:
                                     "tool_dispatched",
                                     outcome="approved" if approved else "authorized",
                                 )
-                                return await self.tool_executor.execute(
+                                return await _execute_observed(
+                                    observer,
+                                    self.tool_executor,
                                     current_call,
                                     authorization=current_decision,
                                     execution_authorization=execution_authorization,
@@ -1967,7 +2049,7 @@ class AgentExecutionEngine:
                         await acquire_execution_lease()
                     tool_results.append(result)
                     tool_count += 1
-                    messages.append(Message(role=MessageRole.TOOL, content=(), tool_result=result))
+                    await _record_tool_result(observer, messages, call, result)
                     add_trace(
                         "tool_result",
                         tool_name=call.name,
@@ -2113,6 +2195,7 @@ class AgentExecutionEngine:
         remaining_tokens: int | None,
         output_token_limit: int | None,
         step_index: int = 0,
+        observer: RunObserver | None = None,
     ) -> GatewayResponse:
         """Send one request; with compilation enabled it is bounded first.
 
@@ -2122,14 +2205,36 @@ class AgentExecutionEngine:
         """
         tool_schemas = self._schemas(config, principal)
         generation = GenerationSettings(max_output_tokens=output_token_limit)
-        if self.context_settings is None:
-            return await self.gateway.generate(
+        active_observer = _observer_or_noop(observer)
+
+        async def send(
+            request_messages: Sequence[Message],
+            request_tools: tuple[ProviderToolSchema, ...],
+            request_generation: GenerationSettings,
+            estimated_input_tokens: int | None = None,
+        ) -> GatewayResponse:
+            if active_observer is _NOOP_OBSERVER:
+                return await self.gateway.generate(
+                    model=config.model,
+                    messages=request_messages,
+                    tools=request_tools,
+                    generation=request_generation,
+                    timeout_seconds=config.timeout_seconds,
+                    estimated_input_tokens=estimated_input_tokens,
+                )
+            return await self.gateway.generate_streaming(
                 model=config.model,
-                messages=messages,
-                tools=tool_schemas,
-                generation=generation,
+                messages=request_messages,
+                tools=request_tools,
+                generation=request_generation,
                 timeout_seconds=config.timeout_seconds,
+                estimated_input_tokens=estimated_input_tokens,
+                on_text=active_observer.on_text_delta,
+                on_reasoning=active_observer.on_reasoning_delta,
             )
+
+        if self.context_settings is None:
+            return await send(messages, tool_schemas, generation)
         assembled = await self._assemble_context(
             config,
             messages,
@@ -2144,13 +2249,11 @@ class AgentExecutionEngine:
             if output_token_limit is None
             else min(output_token_limit, reserved_output)
         )
-        return await self.gateway.generate(
-            model=config.model,
-            messages=assembled.messages,
-            tools=assembled.tool_schemas,
-            generation=GenerationSettings(max_output_tokens=bounded_output),
-            timeout_seconds=config.timeout_seconds,
-            estimated_input_tokens=assembled.input_tokens,
+        return await send(
+            assembled.messages,
+            assembled.tool_schemas,
+            GenerationSettings(max_output_tokens=bounded_output),
+            assembled.input_tokens,
         )
 
     async def _assemble_context(
